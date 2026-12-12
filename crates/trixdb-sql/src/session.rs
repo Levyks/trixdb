@@ -169,7 +169,8 @@ impl Engine {
             engine: self.clone(),
             config,
             txn: None,
-            statement_savepoints: 0,
+            pending_statement_frame: None,
+            poisoned: false,
             sequence_currval: HashMap::new(),
             catalog_dirty: false,
             statement_cache: HashMap::new(),
@@ -268,7 +269,13 @@ pub struct Session {
     engine: Engine,
     config: SessionConfig,
     txn: Option<Transaction>,
-    statement_savepoints: u64,
+    /// Proof token of a statement frame left behind when an execute future is
+    /// dropped mid-statement. Repaired synchronously at the entry of the next
+    /// session operation so partial writes can never become usable.
+    pending_statement_frame: Option<trixdb_storage::StatementFrameToken>,
+    /// Set when statement atomicity could not be proved. A poisoned session
+    /// only accepts full rollback; everything else fails.
+    poisoned: bool,
     sequence_currval: HashMap<(String, String), i64>,
     catalog_dirty: bool,
     statement_cache: HashMap<String, Arc<ParsedStatement>>,
@@ -402,6 +409,7 @@ impl Session {
                 statements.len()
             )));
         }
+        self.repair_pending_statement()?;
         self.ensure_txn()?;
         // Parse once before sequence substitution so syntax errors do not
         // consume sequence values. CREATE TABLE is the important exception:
@@ -502,12 +510,15 @@ impl Session {
             _ => None,
         };
 
-        self.statement_savepoints += 1;
-        let savepoint_name = format!("__trixdb_stmt_{}", self.statement_savepoints);
-        self.txn
+        let frame_token = self
+            .txn
             .as_mut()
             .expect("transaction ensured")
-            .savepoint(savepoint_name.clone());
+            .push_statement_frame();
+        // Record the in-flight frame so a dropped execute future is repaired
+        // at the entry of the next session operation: partial writes of a
+        // cancelled statement must never become usable.
+        self.pending_statement_frame = Some(frame_token);
         let result = {
             let txn = self.txn.as_mut().expect("transaction ensured");
             let sequence_currval = &mut self.sequence_currval;
@@ -526,10 +537,14 @@ impl Session {
             )
             .await
         };
+        self.pending_statement_frame = None;
         let txn = self.txn.as_mut().expect("transaction ensured");
         match result {
             Ok((result, physical_partitions)) => {
-                txn.release_savepoint(&savepoint_name)?;
+                if let Err(error) = txn.commit_statement_frame(frame_token) {
+                    self.poisoned = true;
+                    return Err(error);
+                }
                 if is_ddl || self.config.autocommit {
                     self.commit().await?;
                     // Physical unlinking is deliberately post-commit. If the
@@ -549,11 +564,37 @@ impl Session {
                 }
                 Ok(result)
             }
-            Err(error) => {
-                txn.rollback_to_savepoint(&savepoint_name)?;
-                Err(error)
-            }
+            Err(error) => match txn.rollback_statement_frame(frame_token) {
+                Ok(()) => Err(error),
+                Err(undo_error) => {
+                    // Statement atomicity cannot be proved; the session must
+                    // not continue applying writes on top of unknown state.
+                    self.poisoned = true;
+                    Err(undo_error)
+                }
+            },
         }
+    }
+
+    /// Repair a statement frame left behind by a cancelled execution and
+    /// enforce the poisoned-session contract. Runs synchronously at the entry
+    /// of every session operation so no partial write can be observed or
+    /// committed, regardless of how the previous future was dropped.
+    fn repair_pending_statement(&mut self) -> Result<(), DbError> {
+        if self.poisoned {
+            return Err(DbError::Internal(
+                "session is poisoned because statement atomicity could not be proved;                  roll back the transaction before continuing"
+                    .into(),
+            ));
+        }
+        if let Some(token) = self.pending_statement_frame.take()
+            && let Some(txn) = self.txn.as_mut()
+            && let Err(error) = txn.rollback_statement_frame(token)
+        {
+            self.poisoned = true;
+            return Err(error);
+        }
+        Ok(())
     }
 
     async fn execute_statement(
@@ -838,6 +879,7 @@ impl Session {
     }
 
     pub async fn commit(&mut self) -> Result<(), DbError> {
+        self.repair_pending_statement()?;
         let catalog_dirty = self.catalog_dirty;
         if let Some(txn) = self.txn.take() {
             txn.commit().await?;
@@ -853,6 +895,8 @@ impl Session {
     }
 
     pub async fn rollback(&mut self) -> Result<(), DbError> {
+        self.pending_statement_frame = None;
+        self.poisoned = false;
         if let Some(txn) = self.txn.take() {
             txn.rollback();
         }
@@ -864,6 +908,7 @@ impl Session {
     }
 
     pub async fn savepoint(&mut self, name: &str) -> Result<(), DbError> {
+        self.repair_pending_statement()?;
         self.ensure_txn()?;
         self.txn
             .as_mut()
@@ -873,6 +918,7 @@ impl Session {
     }
 
     pub async fn rollback_to_savepoint(&mut self, name: &str) -> Result<(), DbError> {
+        self.repair_pending_statement()?;
         self.ensure_txn()?;
         self.txn
             .as_mut()

@@ -23,8 +23,67 @@ pub type SequenceNumber = u64;
 pub type ConflictKey = (PartitionId, Vec<u8>);
 /// Undo payload for one savepoint: previous write-buffer state for a key.
 pub type SavepointUndo = (ConflictKey, Option<WriteOp>);
-/// Named savepoint plus the undo records written after it was created.
-pub type Savepoint = (String, HashMap<ConflictKey, Option<WriteOp>>);
+
+/// Who created one savepoint frame. User frames are visible to SQL
+/// SAVEPOINT/ROLLBACK TO/RELEASE by name; statement frames are private to the
+/// statement-atomicity machinery and can never be matched by a user-supplied
+/// name, so no user savepoint can alias or corrupt them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SavepointKind {
+    User(String),
+    Statement,
+}
+
+/// One savepoint frame: undo records for writes made after the frame was
+/// pushed, plus the conflict-key depth at push time so a rolled-back frame
+/// can also retract its optimistic-concurrency footprint.
+#[derive(Debug)]
+pub struct Savepoint {
+    pub kind: SavepointKind,
+    pub undo: HashMap<ConflictKey, Option<WriteOp>>,
+    pub conflict_len: usize,
+}
+
+impl Savepoint {
+    fn user(name: String, conflict_len: usize) -> Self {
+        Self {
+            kind: SavepointKind::User(name),
+            undo: HashMap::new(),
+            conflict_len,
+        }
+    }
+
+    fn statement(conflict_len: usize) -> Self {
+        Self {
+            kind: SavepointKind::Statement,
+            undo: HashMap::new(),
+            conflict_len,
+        }
+    }
+
+    fn user_name(&self) -> Option<&str> {
+        match &self.kind {
+            SavepointKind::User(name) => Some(name),
+            SavepointKind::Statement => None,
+        }
+    }
+}
+
+/// Proof token for one live statement frame. The token records the frame
+/// depth it refers to; rolling back or committing a statement frame validates
+/// the token against the current stack so a mismatched frame is detected
+/// rather than silently corrupting the undo structure.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StatementFrameToken {
+    depth: usize,
+    conflict_len: usize,
+}
+
+impl StatementFrameToken {
+    pub fn depth(&self) -> usize {
+        self.depth
+    }
+}
 
 /// Per-session transaction state. The snapshot is immutable; all mutations are
 /// buffered in memory until the commit coordinator validates and flushes them.
@@ -583,39 +642,28 @@ impl Transaction {
     }
 
     fn record_undo(&mut self, partition: PartitionId, key: &[u8]) {
-        let Some((_, undo)) = self.ctx.savepoints.last_mut() else {
+        let Some(frame) = self.ctx.savepoints.last_mut() else {
             return;
         };
         let compound = (partition, key.to_vec());
-        if undo.contains_key(&compound) {
+        if frame.undo.contains_key(&compound) {
             return;
         }
         let prior = self.ctx.write_buf.get(&compound).cloned();
-        undo.insert(compound, prior);
+        frame.undo.insert(compound, prior);
     }
 
     pub fn savepoint(&mut self, name: impl Into<String>) {
-        self.ctx.savepoints.push((name.into(), HashMap::new()));
+        let conflict_len = self.ctx.conflict_keys.len();
+        self.ctx
+            .savepoints
+            .push(Savepoint::user(name.into(), conflict_len));
     }
 
-    pub fn rollback_to_savepoint(&mut self, name: &str) -> Result<(), DbError> {
-        let Some(index) = self
-            .ctx
-            .savepoints
-            .iter()
-            .rposition(|(n, _)| n.eq_ignore_ascii_case(name))
-        else {
-            return Err(DbError::Constraint(format!(
-                "savepoint {name} does not exist"
-            )));
-        };
-        let savepoints = self.ctx.savepoints.split_off(index);
-        let target_name = savepoints
-            .first()
-            .map(|(name, _)| name.clone())
-            .unwrap_or_else(|| name.to_string());
-        for (_, undo) in savepoints.into_iter().rev() {
-            for (compound, prior) in undo {
+    fn replay_frames(&mut self, frames: Vec<Savepoint>) {
+        for frame in frames.into_iter().rev() {
+            self.ctx.conflict_keys.truncate(frame.conflict_len);
+            for (compound, prior) in frame.undo {
                 match prior {
                     Some(op) => {
                         self.ctx.write_buf.insert(compound, op);
@@ -626,36 +674,107 @@ impl Transaction {
                 }
             }
         }
-        // Oracle keeps the named savepoint after ROLLBACK TO, but its already
-        // consumed undo entries must not be replayed by a second rollback.
-        self.ctx.savepoints.push((target_name, HashMap::new()));
-        Ok(())
     }
 
-    pub fn release_savepoint(&mut self, name: &str) -> Result<(), DbError> {
-        let Some(index) = self
-            .ctx
-            .savepoints
-            .iter()
-            .rposition(|(n, _)| n.eq_ignore_ascii_case(name))
-        else {
+    /// Absorb released frame undo into the parent frame, keeping the oldest
+    /// record for every key. Without a parent the undo can be dropped: no
+    /// earlier frame exists that could still roll back to it.
+    fn merge_frames_down(&mut self, frames: Vec<Savepoint>) {
+        if let Some(parent) = self.ctx.savepoints.last_mut() {
+            for frame in frames {
+                for (compound, prior) in frame.undo {
+                    parent.undo.entry(compound).or_insert(prior);
+                }
+            }
+        }
+    }
+
+    pub fn rollback_to_savepoint(&mut self, name: &str) -> Result<(), DbError> {
+        let Some(index) = self.ctx.savepoints.iter().rposition(|frame| {
+            frame
+                .user_name()
+                .is_some_and(|n| n.eq_ignore_ascii_case(name))
+        }) else {
             return Err(DbError::Constraint(format!(
                 "savepoint {name} does not exist"
             )));
         };
-        // RELEASE also destroys savepoints nested after the target. Move their
-        // undo records oldest-first into the parent savepoint (when one
-        // exists), keeping only the oldest record for each key. If there is no
-        // parent the undo information can be discarded because there is no
-        // earlier savepoint left to roll back to.
+        let frames = self.ctx.savepoints.split_off(index);
+        let target = frames
+            .first()
+            .and_then(|frame| frame.user_name().map(str::to_string))
+            .unwrap_or_else(|| name.to_string());
+        self.replay_frames(frames);
+        // Oracle keeps the named savepoint after ROLLBACK TO, but its already
+        // consumed undo entries must not be replayed by a second rollback.
+        let conflict_len = self.ctx.conflict_keys.len();
+        self.ctx
+            .savepoints
+            .push(Savepoint::user(target, conflict_len));
+        Ok(())
+    }
+
+    pub fn release_savepoint(&mut self, name: &str) -> Result<(), DbError> {
+        let Some(index) = self.ctx.savepoints.iter().rposition(|frame| {
+            frame
+                .user_name()
+                .is_some_and(|n| n.eq_ignore_ascii_case(name))
+        }) else {
+            return Err(DbError::Constraint(format!(
+                "savepoint {name} does not exist"
+            )));
+        };
+        // RELEASE also destroys savepoints nested after the target.
         let released = self.ctx.savepoints.split_off(index);
-        if let Some((_, parent)) = self.ctx.savepoints.last_mut() {
-            for (_, undo) in released {
-                for (compound, prior) in undo {
-                    parent.entry(compound).or_insert(prior);
-                }
-            }
+        self.merge_frames_down(released);
+        Ok(())
+    }
+
+    /// Push a private statement frame. The returned token is the only handle
+    /// for resolving it; user savepoint operations can never see or match the
+    /// frame.
+    pub fn push_statement_frame(&mut self) -> StatementFrameToken {
+        let conflict_len = self.ctx.conflict_keys.len();
+        self.ctx.savepoints.push(Savepoint::statement(conflict_len));
+        StatementFrameToken {
+            depth: self.ctx.savepoints.len(),
+            conflict_len,
         }
+    }
+
+    fn validate_statement_frame(&self, token: StatementFrameToken) -> Result<(), DbError> {
+        let valid = self.ctx.savepoints.len() == token.depth
+            && self
+                .ctx
+                .savepoints
+                .last()
+                .is_some_and(|frame| frame.kind == SavepointKind::Statement);
+        if valid {
+            Ok(())
+        } else {
+            Err(DbError::Internal(
+                "statement frame token does not match the savepoint stack;                  statement atomicity cannot be proved"
+                    .into(),
+            ))
+        }
+    }
+
+    /// Statement failed: replay the frame's undo, retract its conflict keys
+    /// and drop the frame entirely. User frames below are untouched.
+    pub fn rollback_statement_frame(&mut self, token: StatementFrameToken) -> Result<(), DbError> {
+        self.validate_statement_frame(token)?;
+        let frame = self.ctx.savepoints.pop().expect("depth validated");
+        self.replay_frames(vec![frame]);
+        self.ctx.conflict_keys.truncate(token.conflict_len);
+        Ok(())
+    }
+
+    /// Statement succeeded: drop the frame while retaining undo required by
+    /// earlier user savepoints. Conflict keys stay because the writes stay.
+    pub fn commit_statement_frame(&mut self, token: StatementFrameToken) -> Result<(), DbError> {
+        self.validate_statement_frame(token)?;
+        let frame = self.ctx.savepoints.pop().expect("depth validated");
+        self.merge_frames_down(vec![frame]);
         Ok(())
     }
 
@@ -779,6 +898,91 @@ mod tests {
             b.commit().await,
             Err(DbError::SerializationConflict)
         ));
+    }
+
+    #[test]
+    fn statement_frame_failure_replays_undo_and_restores_depth() {
+        let storage = storage();
+        let mut txn = storage.begin().unwrap();
+        txn.put(0, b"base".to_vec(), b"1".to_vec());
+        let depth_before = txn.context().savepoints.len();
+        for round in 0..3 {
+            let token = txn.push_statement_frame();
+            txn.put(0, format!("k{round}").into_bytes(), b"v".to_vec());
+            txn.put(0, b"base".to_vec(), b"corrupted".to_vec());
+            txn.rollback_statement_frame(token).unwrap();
+            assert_eq!(txn.context().savepoints.len(), depth_before);
+            assert_eq!(txn.get(0, b"base").unwrap(), Some(b"1".to_vec()));
+            assert_eq!(txn.get(0, format!("k{round}").as_bytes()).unwrap(), None);
+        }
+    }
+
+    #[test]
+    fn statement_frame_success_merges_undo_into_user_savepoint() {
+        let storage = storage();
+        let mut txn = storage.begin().unwrap();
+        txn.savepoint("user_sp");
+        let token = txn.push_statement_frame();
+        txn.put(0, b"x".to_vec(), b"1".to_vec());
+        txn.commit_statement_frame(token).unwrap();
+        // Statement write is visible now...
+        assert_eq!(txn.get(0, b"x").unwrap(), Some(b"1".to_vec()));
+        // ...but the user savepoint still owns its undo: rolling back to it
+        // removes the successful statement's write.
+        txn.rollback_to_savepoint("user_sp").unwrap();
+        assert_eq!(txn.get(0, b"x").unwrap(), None);
+    }
+
+    #[test]
+    fn statement_frame_success_without_parent_drops_undo() {
+        let storage = storage();
+        let mut txn = storage.begin().unwrap();
+        let token = txn.push_statement_frame();
+        txn.put(0, b"x".to_vec(), b"1".to_vec());
+        txn.commit_statement_frame(token).unwrap();
+        assert!(txn.context().savepoints.is_empty());
+        assert_eq!(txn.get(0, b"x").unwrap(), Some(b"1".to_vec()));
+    }
+
+    #[test]
+    fn statement_frames_are_invisible_to_user_names() {
+        let storage = storage();
+        let mut txn = storage.begin().unwrap();
+        let token = txn.push_statement_frame();
+        // No user savepoint exists; user-directed operations must not see the
+        // internal frame even though it is on the stack.
+        assert!(txn.rollback_to_savepoint("__trixdb_stmt_1").is_err());
+        assert!(txn.release_savepoint("__trixdb_stmt_1").is_err());
+        txn.rollback_statement_frame(token).unwrap();
+    }
+
+    #[test]
+    fn statement_frame_token_validation_rejects_mismatch() {
+        let storage = storage();
+        let mut txn = storage.begin().unwrap();
+        let token = txn.push_statement_frame();
+        // A user frame on top invalidates the token's depth proof.
+        txn.savepoint("user_sp");
+        assert!(txn.rollback_statement_frame(token).is_err());
+        assert!(txn.commit_statement_frame(token).is_err());
+    }
+
+    #[test]
+    fn user_savepoint_mimicking_internal_name_does_not_confuse_frames() {
+        let storage = storage();
+        let mut txn = storage.begin().unwrap();
+        // User creates a savepoint whose name collides with the historical
+        // internal naming scheme.
+        txn.savepoint("__trixdb_stmt_1");
+        txn.put(0, b"before".to_vec(), b"1".to_vec());
+        let token = txn.push_statement_frame();
+        txn.put(0, b"stmt".to_vec(), b"1".to_vec());
+        txn.commit_statement_frame(token).unwrap();
+        // ROLLBACK TO the user-named savepoint must undo the statement write
+        // exactly once and keep working afterwards.
+        txn.rollback_to_savepoint("__trixdb_stmt_1").unwrap();
+        assert_eq!(txn.get(0, b"before").unwrap(), None);
+        assert_eq!(txn.get(0, b"stmt").unwrap(), None);
     }
 
     #[tokio::test]

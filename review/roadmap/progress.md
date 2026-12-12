@@ -167,3 +167,55 @@ and validated:
 (10,000 failing duplicate inserts test, depth/undo-length restoration,
 savepoint interactions). Then C1 (queue order: C1 → C2 → C3 → K1–K3 → Q2 →
 D3 → C4 → M1/M2 → P1–P3 → W1–W3 → R1).
+
+
+## 2025-continuation — Q1.3 statement undo COMPLETE (commit pending)
+
+**Status: Q1.3 section 4 (statement undo) done.** Sections 1-3 (access-path
+proof machinery) remain — see below.
+
+Implemented:
+- `trixdb-storage`: savepoint stack is now typed frames —
+  `SavepointKind::User(String)` vs `SavepointKind::Statement`. User-directed
+  `savepoint/rollback_to/release` only match User frames; internal frames are
+  structurally invisible to user names (no more `__trixdb_stmt_N` collision
+  vector). Frames record `conflict_len` at push; rollback replays undo AND
+  truncates conflict keys.
+- `Transaction::push_statement_frame()` returns a `StatementFrameToken`
+  (depth proof). `rollback_statement_frame` (failure: replay + drop frame)
+  and `commit_statement_frame` (success: merge undo into parent user frame —
+  required for later user rollback-to — or discard when no parent). Token
+  validation failure → `DbError::Internal` (atomicity unprovable).
+- `Session`: pending-frame repair marker — a dropped execute future leaves
+  `pending_statement_frame` which is rolled back synchronously at the entry
+  of the next session operation (execute/commit/savepoint/rollback_to), so
+  partial writes of cancelled statements can never be observed or committed.
+  Validation failure poisons the session: all operations fail until full
+  `rollback()` (the sanctioned recovery, clears poison). `commit()` also
+  repairs first — partial writes can never be committed.
+- Tests: 6 storage-level frame unit tests + `tests/statement_undo.rs` —
+  10,000 failing duplicate inserts under a mimicry user savepoint
+  (`__trixdb_stmt_1`) with zero residue and full usability afterwards;
+  success+rollback-to disappearance; final-tuple failure atomicity;
+  cancellation repair; autocommit failure storm.
+- All 37 workspace suites green, clippy -D warnings clean both feature
+  configs, fmt clean.
+
+**Q1 remaining after this commit:**
+1. Q1.1 step 2: full logical join binding — equated slot pairs, output slot
+   mapping, backwards-computed needed slots, decode_row_projected
+   presence-bitmap instrumentation that FAILS reads of omitted slots. Only
+   then remove the projected-decode disable for implicit joins.
+2. Q1.3 sections 1-3: access-path proof machinery — exact range-bound
+   arithmetic for composite prefixes (successor boundary math already
+   partially in key_codec), consumed-predicate-ID tracking (only remove
+   predicates actually enforced), the NUMBER(5,2)/probe-matrix regression
+   table, forced-scan cross-comparison of SELECT/UPDATE/DELETE/joins/
+   partition selection. Note: Q1.2 already landed the type-exactness half of
+   this (probe_exactly_comparable); sections 1-3 are the bound-arithmetic
+   and predicate-consumption proofs.
+
+**Resume state:** working tree clean at the Q1.3 commit. Canonical queue:
+Q1 rest → C1 → C2 → C3 → K1–K3 → Q2 → D3 → C4 → M1/M2 → P1–P3 → W1–W3 → R1,
+then Oracle-Docker comparison. Verify with
+`python -B review/roadmap/check.py root <timeout> <args>`.
