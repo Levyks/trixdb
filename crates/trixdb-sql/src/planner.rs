@@ -27,10 +27,7 @@ use crate::expr::{
     contains_aggregate,
 };
 use crate::ident::{fold_unquoted, normalize_ident};
-use crate::rowstore::{
-    partitions_for_scan, predicate_exactly_enforced, scan_covering_index_values,
-    scan_table_rows_projected,
-};
+use crate::rowstore::{scan_covering_index_values, scan_table_rows_projected};
 use crate::virtual_tables::{scan_virtual_table, virtual_schema, virtual_table_for_name};
 
 pub struct ReadContext<'a> {
@@ -50,6 +47,10 @@ pub struct ReadContext<'a> {
     /// their stored SQL at execution time; this immutable path rejects direct
     /// and indirect recursive definitions without relying on a depth heuristic.
     pub view_path: &'a [(String, String)],
+    /// Per-session plan controls and execution counters. `None` means stock
+    /// behavior with no counting and is what internal DDL/DML read contexts
+    /// use when no session instrumentation is available.
+    pub instr: Option<&'a crate::controls::PlanInstrumentation>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -782,6 +783,12 @@ fn compile_join_lookup(
     if join_type != JoinType::Inner || ctx.explain_only {
         return None;
     }
+    if ctx
+        .instr
+        .is_some_and(|instr| instr.controls.disable_join_lookup)
+    {
+        return None;
+    }
     let JoinConstraint::On(expr) = constraint else {
         return None;
     };
@@ -1315,7 +1322,13 @@ fn plan_table_factor(
             })
             .transpose()?;
         let scan_predicate = bound_filter.as_ref();
-        let partition_list = partitions_for_scan(ctx.txn, ctx.catalog, &table, scan_predicate)?;
+        let partition_list = crate::rowstore::partitions_for_scan_controlled(
+            ctx.txn,
+            ctx.catalog,
+            &table,
+            scan_predicate,
+            ctx.instr,
+        )?;
         if let Some(trace) = ctx.partition_trace {
             let total_partitions = if table.partition.is_some() {
                 scan_partitions_visible(ctx.txn, ctx.catalog, table.id)?.len()
@@ -1351,14 +1364,23 @@ fn plan_table_factor(
                 // post-join filter still applies the full WHERE, so skipping
                 // the cloned scan predicate here is a correctness-preserving
                 // superset scan.
-                if let Some(located) = scan_covering_index_values(
-                    ctx.txn,
-                    &table,
-                    &partition_list,
-                    lookup.column_idx,
-                    &lookup.values,
-                    needed_columns.as_deref(),
-                )? {
+                let covering_disabled = ctx.instr.is_some_and(|instr| {
+                    instr.controls.full_decode || instr.controls.force_base_scan
+                });
+                if !covering_disabled
+                    && let Some(located) = scan_covering_index_values(
+                        ctx.txn,
+                        &table,
+                        &partition_list,
+                        lookup.column_idx,
+                        &lookup.values,
+                        needed_columns.as_deref(),
+                    )?
+                {
+                    if let Some(instr) = ctx.instr {
+                        instr.stats.count(&instr.stats.covering_index_scans, 1);
+                        instr.stats.count(&instr.stats.join_lookup_scans, 1);
+                    }
                     located
                         .into_iter()
                         .map(|located| Row::new(located.values))
@@ -1368,6 +1390,9 @@ fn plan_table_factor(
                     // point/range access-path analyzer, and row-key deduplication
                     // prevents overlapping coerced ranges from duplicating a right
                     // row in the join input.
+                    if let Some(instr) = ctx.instr {
+                        instr.stats.count(&instr.stats.join_lookup_scans, 1);
+                    }
                     let mut rows = Vec::new();
                     let mut seen_keys = std::collections::BTreeSet::new();
                     for value in &lookup.values {
@@ -1387,6 +1412,7 @@ fn plan_table_factor(
                             &partition_list,
                             access_predicate.as_ref(),
                             needed_columns.as_deref(),
+                            ctx.instr,
                         )? {
                             if seen_keys.insert(located.key) {
                                 rows.push(Row::new(located.values));
@@ -1402,6 +1428,7 @@ fn plan_table_factor(
                     &partition_list,
                     scan_predicate,
                     needed_columns.as_deref(),
+                    ctx.instr,
                 )?
                 .into_iter()
                 .map(|located| Row::new(located.values))
@@ -1415,7 +1442,11 @@ fn plan_table_factor(
             scan_schema.pop();
         }
         let residual_filter = match bound_filter {
-            Some(predicate) if predicate_exactly_enforced(&predicate, &table) => None,
+            Some(predicate)
+                if crate::rowstore::scan_exactly_enforces(&predicate, &table, ctx.instr) =>
+            {
+                None
+            }
             other => other,
         };
         let mut materialized_rows = None;
@@ -1460,6 +1491,7 @@ fn plan_table_factor(
             partition_trace: ctx.partition_trace,
             explain_only: ctx.explain_only,
             view_path: &view_path,
+            instr: ctx.instr,
         };
         let exec =
             plan_query(&query, &child_ctx).map_err(|error| invalid_view_error(&view, error))?;

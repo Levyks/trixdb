@@ -11,6 +11,7 @@ use crate::catalog::{
     delete_partition_metadata, persist_partition, scan_partitions, scan_partitions_visible,
     write_partition_bucket_guard,
 };
+use crate::controls::PlanInstrumentation;
 use crate::expr::BoundExpr;
 use crate::keyutil::{
     decode_exact_key_component, index_key_pk_suffix, partitioned_primary_key_guard_key,
@@ -260,6 +261,23 @@ pub(crate) fn predicate_exactly_enforced(predicate: &BoundExpr, table: &TableDef
         })
 }
 
+/// Whether the scan that [`scan_table_rows_projected`] will actually perform
+/// under these controls exactly enforces the predicate, so the executor may
+/// skip residual filtering. This is the single decision point shared by the
+/// scan operator and every residual-elimination caller: access selection is a
+/// deterministic function of (table, predicate, controls), and a forced base
+/// scan never enforces anything.
+pub(crate) fn scan_exactly_enforces(
+    predicate: &BoundExpr,
+    table: &TableDef,
+    instr: Option<&PlanInstrumentation>,
+) -> bool {
+    if instr.is_some_and(|instr| instr.controls.force_base_scan) {
+        return false;
+    }
+    predicate_exactly_enforced(predicate, table)
+}
+
 fn record_column_comparison(
     table: &TableDef,
     column_idx: usize,
@@ -309,6 +327,19 @@ pub fn partitions_for_scan(
     table: &TableDef,
     predicate: Option<&BoundExpr>,
 ) -> Result<Vec<PartitionMeta>, DbError> {
+    partitions_for_scan_controlled(txn, catalog, table, predicate, None)
+}
+
+/// Instrumented variant of [`partitions_for_scan`]. `disable_pruning` keeps
+/// every partition; otherwise pruning is identical to production behavior and
+/// the number of pruned partitions is counted.
+pub(crate) fn partitions_for_scan_controlled(
+    txn: &Transaction,
+    catalog: &Catalog,
+    table: &TableDef,
+    predicate: Option<&BoundExpr>,
+    instr: Option<&PlanInstrumentation>,
+) -> Result<Vec<PartitionMeta>, DbError> {
     if table.partition.is_none() {
         return Ok(vec![PartitionMeta {
             id: 0,
@@ -320,7 +351,18 @@ pub fn partitions_for_scan(
     let parts = scan_partitions_visible(txn, catalog, table.id)?;
     let analysis = analyze_predicate(predicate, table);
     let bounds = bounds_from_comparisons(&analysis.partition_comparisons);
-    Ok(prune_partitions(&parts, &bounds))
+    if instr.is_some_and(|instr| instr.controls.disable_pruning) {
+        return Ok(parts);
+    }
+    let pruned = prune_partitions(&parts, &bounds);
+    if let Some(instr) = instr {
+        let dropped = parts.len().saturating_sub(pruned.len()) as u64;
+        instr
+            .stats
+            .partitions_pruned
+            .fetch_add(dropped, std::sync::atomic::Ordering::Relaxed);
+    }
+    Ok(pruned)
 }
 
 pub async fn find_or_create_partition(
@@ -434,7 +476,7 @@ pub fn scan_table_rows(
     partitions: &[PartitionMeta],
     predicate: Option<&BoundExpr>,
 ) -> Result<Vec<LocatedRow>, DbError> {
-    scan_table_rows_projected(txn, table, partitions, predicate, None)
+    scan_table_rows_projected(txn, table, partitions, predicate, None, None)
 }
 
 /// Scan a table while decoding only columns proven needed by the query. The
@@ -446,6 +488,7 @@ pub fn scan_table_rows_projected(
     partitions: &[PartitionMeta],
     predicate: Option<&BoundExpr>,
     needed_columns: Option<&[bool]>,
+    instr: Option<&PlanInstrumentation>,
 ) -> Result<Vec<LocatedRow>, DbError> {
     if needed_columns.is_some_and(|needed| needed.len() != table.columns.len()) {
         return Err(DbError::Internal(format!(
@@ -453,44 +496,84 @@ pub fn scan_table_rows_projected(
             table.qualified_name()
         )));
     }
+    // Full-decode control: ignore the projection mask so scan rows decode
+    // every column. This is strictly a representation change; the executor
+    // receives the same logical values.
+    let needed_columns = if instr.is_some_and(|instr| instr.controls.full_decode) {
+        None
+    } else {
+        needed_columns
+    };
+    // Force-base control: point/index access paths are candidate-discovery
+    // optimizations. Disabling them must leave every row visible exactly once,
+    // which the sequential row scan below satisfies.
+    let force_base = instr.is_some_and(|instr| instr.controls.force_base_scan);
     let analysis = analyze_predicate(predicate, table);
     let mut out = Vec::new();
     for partition in partitions {
-        if let Some(key) = full_pk_lookup_key(table, &analysis) {
+        if !force_base && let Some(key) = full_pk_lookup_key(table, &analysis) {
+            if let Some(instr) = instr {
+                instr.stats.count(&instr.stats.point_scans, 1);
+            }
             if let Some(bytes) = txn.get(partition.id, &key)? {
                 out.push(LocatedRow {
                     partition: partition.id,
                     key,
-                    values: decode_scanned_row(&bytes, needed_columns)?,
+                    values: decode_scanned_row(&bytes, needed_columns, instr)?,
                 });
             }
             continue;
         }
 
-        if let Some((start, end)) = pk_scan_range(table, &analysis) {
-            scan_row_range(txn, partition.id, &start, &end, needed_columns, &mut out)?;
+        if !force_base && let Some((start, end)) = pk_scan_range(table, &analysis) {
+            if let Some(instr) = instr {
+                instr.stats.count(&instr.stats.index_scans, 1);
+            }
+            scan_row_range(
+                txn,
+                partition.id,
+                &start,
+                &end,
+                ScanRead {
+                    needed_columns,
+                    instr,
+                },
+                &mut out,
+            )?;
             continue;
         }
 
-        if let Some((index, start, end)) = index_scan_range(table, &analysis) {
+        if !force_base && let Some((index, start, end)) = index_scan_range(table, &analysis) {
+            if let Some(instr) = instr {
+                instr.stats.count(&instr.stats.index_scans, 1);
+            }
             scan_index_range(
                 txn,
                 table,
                 partition.id,
                 index,
                 (&start, &end),
-                needed_columns,
+                ScanRead {
+                    needed_columns,
+                    instr,
+                },
                 &mut out,
             )?;
             continue;
         }
 
+        if let Some(instr) = instr {
+            instr.stats.count(&instr.stats.full_scans, 1);
+        }
         scan_row_range(
             txn,
             partition.id,
             &key_codec::row_prefix(table.id),
             &key_codec::row_prefix_end(table.id),
-            needed_columns,
+            ScanRead {
+                needed_columns,
+                instr,
+            },
             &mut out,
         )?;
     }
@@ -679,12 +762,26 @@ fn index_scan_range<'a>(
 fn decode_scanned_row(
     bytes: &[u8],
     needed_columns: Option<&[bool]>,
+    instr: Option<&PlanInstrumentation>,
 ) -> Result<Vec<Value>, DbError> {
     if let Some(needed) = needed_columns {
+        if let Some(instr) = instr {
+            instr.stats.count(&instr.stats.projected_row_decodes, 1);
+        }
         key_codec::decode_row_projected(bytes, needed)
     } else {
+        if let Some(instr) = instr {
+            instr.stats.count(&instr.stats.full_row_decodes, 1);
+        }
         key_codec::decode_row(bytes)
     }
+}
+
+/// Decode/instrumentation context shared by scan loops.
+#[derive(Clone, Copy)]
+struct ScanRead<'a> {
+    needed_columns: Option<&'a [bool]>,
+    instr: Option<&'a PlanInstrumentation>,
 }
 
 fn scan_row_range(
@@ -692,14 +789,14 @@ fn scan_row_range(
     partition: PartitionId,
     start: &[u8],
     end: &[u8],
-    needed_columns: Option<&[bool]>,
+    read: ScanRead<'_>,
     out: &mut Vec<LocatedRow>,
 ) -> Result<(), DbError> {
     for (key, bytes) in txn.scan(partition, start, end)? {
         out.push(LocatedRow {
             partition,
             key,
-            values: decode_scanned_row(&bytes, needed_columns)?,
+            values: decode_scanned_row(&bytes, read.needed_columns, read.instr)?,
         });
     }
     Ok(())
@@ -711,7 +808,7 @@ fn scan_index_range(
     partition: PartitionId,
     index: &crate::catalog::IndexDef,
     range: (&[u8], &[u8]),
-    needed_columns: Option<&[bool]>,
+    read: ScanRead<'_>,
     out: &mut Vec<LocatedRow>,
 ) -> Result<(), DbError> {
     let index_columns = index
@@ -731,7 +828,7 @@ fn scan_index_range(
             out.push(LocatedRow {
                 partition,
                 key: row_key,
-                values: decode_scanned_row(&bytes, needed_columns)?,
+                values: decode_scanned_row(&bytes, read.needed_columns, read.instr)?,
             });
         }
     }

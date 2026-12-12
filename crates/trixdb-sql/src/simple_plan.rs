@@ -22,7 +22,7 @@ use crate::executor::compare_values_for_sort;
 use crate::expr::BoundExpr;
 use crate::ident::normalize_ident;
 use crate::planner::{object_name_parts, resolve_schema_name};
-use crate::rowstore::{partitions_for_scan, predicate_exactly_enforced, scan_table_rows_projected};
+use crate::rowstore::scan_table_rows_projected;
 
 #[derive(Debug, Clone)]
 pub(crate) struct SimpleSelectPlan {
@@ -441,6 +441,7 @@ pub(crate) fn execute_simple_select(
     catalog: &Catalog,
     config: &SessionConfig,
     binds: &[Value],
+    instr: Option<&crate::controls::PlanInstrumentation>,
 ) -> Result<(Vec<ColumnMeta>, Vec<Row>), DbError> {
     if plan.catalog_generation != catalog.generation() {
         return Err(DbError::Internal(
@@ -448,16 +449,30 @@ pub(crate) fn execute_simple_select(
         ));
     }
     let predicate = instantiate_predicate(plan, binds, config)?;
-    let partition_list = partitions_for_scan(txn, catalog, &plan.table, predicate.as_ref())?;
+    let partition_list = crate::rowstore::partitions_for_scan_controlled(
+        txn,
+        catalog,
+        &plan.table,
+        predicate.as_ref(),
+        instr,
+    )?;
     let rows = scan_table_rows_projected(
         txn,
         &plan.table,
         &partition_list,
         predicate.as_ref(),
         Some(&plan.needed_columns),
+        instr,
     )?;
+    // The residual filter may only be skipped when the scan actually
+    // performed enforces the predicate exactly; `scan_exactly_enforces` is
+    // the single decision point shared with the scan operator.
     let residual = match predicate {
-        Some(predicate) if predicate_exactly_enforced(&predicate, &plan.table) => None,
+        Some(predicate)
+            if crate::rowstore::scan_exactly_enforces(&predicate, &plan.table, instr) =>
+        {
+            None
+        }
         other => other,
     };
 

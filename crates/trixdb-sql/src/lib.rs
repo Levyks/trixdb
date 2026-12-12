@@ -2,6 +2,7 @@
 
 pub mod catalog;
 pub mod config;
+pub mod controls;
 pub mod datetime;
 pub mod ddl;
 pub mod dml;
@@ -19,4 +20,5 @@ pub mod values;
 pub mod virtual_tables;
 
 pub use config::{Dialect, EngineOptions, SessionConfig};
+pub use controls::{PlanControls, PlanStats, PlanStatsSnapshot};
 pub use session::{Engine, ExecResult, QueryResult, Session};

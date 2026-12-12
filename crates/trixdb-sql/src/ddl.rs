@@ -339,6 +339,7 @@ pub async fn create_view(
             binds: &[],
             partition_trace: None,
             explain_only: true,
+            instr: None,
             view_path: &self_path,
         };
         let executor = plan_query(&create.query, &ctx)?;

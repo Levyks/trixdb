@@ -197,6 +197,7 @@ fn insert_input_rows(
                 binds,
                 partition_trace: None,
                 explain_only: false,
+                instr: None,
                 view_path: &[],
             };
             let (schema, rows) = collect_planned(source, &ctx)?;

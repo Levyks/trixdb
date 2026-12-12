@@ -175,6 +175,7 @@ impl Engine {
             statement_cache: HashMap::new(),
             query_usage_cache: HashMap::new(),
             simple_plan_cache: HashMap::new(),
+            instrumentation: crate::controls::PlanInstrumentation::new(),
         }
     }
 
@@ -273,11 +274,13 @@ pub struct Session {
     statement_cache: HashMap<String, Arc<ParsedStatement>>,
     query_usage_cache: HashMap<String, Arc<QueryColumnUsage>>,
     simple_plan_cache: HashMap<String, Arc<SimpleSelectPlan>>,
+    instrumentation: crate::controls::PlanInstrumentation,
 }
 
 struct PreparedQuery<'a> {
     column_usage: Option<&'a QueryColumnUsage>,
     simple_plan: Option<Arc<SimpleSelectPlan>>,
+    instr: &'a crate::controls::PlanInstrumentation,
 }
 
 impl Session {
@@ -285,8 +288,40 @@ impl Session {
         &self.config
     }
 
+    /// Replace this session's execution-path controls. Test-support only:
+    /// controls force alternative execution paths whose results must be
+    /// identical; they are diagnostics, not tuning knobs.
+    #[cfg(feature = "test-support")]
+    pub fn set_plan_controls(&mut self, controls: crate::controls::PlanControls) {
+        self.instrumentation.controls = controls;
+    }
+
+    /// Current execution-path controls.
+    #[cfg(feature = "test-support")]
+    pub fn plan_controls(&self) -> crate::controls::PlanControls {
+        self.instrumentation.controls
+    }
+
+    /// Counters of execution paths actually taken since the last reset.
+    #[cfg(feature = "test-support")]
+    pub fn plan_stats(&self) -> crate::controls::PlanStatsSnapshot {
+        self.instrumentation.stats.snapshot()
+    }
+
+    /// Zero this session's execution counters.
+    #[cfg(feature = "test-support")]
+    pub fn reset_plan_stats(&mut self) {
+        self.instrumentation.stats.reset();
+    }
+
     fn parse_statement_cached(&mut self, sql: &str) -> Result<Arc<ParsedStatement>, DbError> {
+        if self.instrumentation.controls.disable_cache {
+            return Ok(Arc::new(parse_statement(sql, self.config.dialect)?));
+        }
         if let Some(parsed) = self.statement_cache.get(sql) {
+            self.instrumentation
+                .stats
+                .count(&self.instrumentation.stats.parse_cache_hits, 1);
             return Ok(Arc::clone(parsed));
         }
         let parsed = Arc::new(parse_statement(sql, self.config.dialect)?);
@@ -303,6 +338,9 @@ impl Session {
         sql: &str,
         query: &sqlparser::ast::Query,
     ) -> Arc<QueryColumnUsage> {
+        if self.instrumentation.controls.disable_cache {
+            return Arc::new(analyze_query_column_usage(query, self.config.dialect));
+        }
         if let Some(usage) = self.query_usage_cache.get(sql) {
             return Arc::clone(usage);
         }
@@ -320,9 +358,16 @@ impl Session {
         sql: &str,
         query: &sqlparser::ast::Query,
     ) -> Option<Arc<SimpleSelectPlan>> {
+        if self.instrumentation.controls.disable_cache || self.instrumentation.controls.generic_only
+        {
+            return None;
+        }
         let generation = self.engine.inner.catalog.generation();
         if let Some(plan) = self.simple_plan_cache.get(sql) {
             if plan.catalog_generation == generation {
+                self.instrumentation
+                    .stats
+                    .count(&self.instrumentation.stats.simple_plan_cache_hits, 1);
                 return Some(Arc::clone(plan));
             }
             self.simple_plan_cache.remove(sql);
@@ -449,6 +494,7 @@ impl Session {
                 PreparedQuery {
                     column_usage: query_usage.as_deref(),
                     simple_plan,
+                    instr: &self.instrumentation,
                 },
             )
             .await
@@ -494,18 +540,22 @@ impl Session {
     ) -> Result<(ExecResult, Vec<u64>), DbError> {
         match &parsed.statement {
             Statement::Query(query) => {
+                let instr = prepared_query.instr;
                 if let Some(plan) = prepared_query.simple_plan
                     && plan.catalog_generation == engine.inner.catalog.generation()
                 {
+                    instr.stats.count(&instr.stats.simple_selects, 1);
                     let (schema, rows) = execute_simple_select(
                         &plan,
                         txn,
                         engine.inner.catalog.as_ref(),
                         config,
                         binds,
+                        Some(instr),
                     )?;
                     return Ok((ExecResult::Rows(QueryResult::new(schema, rows)), Vec::new()));
                 }
+                instr.stats.count(&instr.stats.generic_selects, 1);
                 let ctx = ReadContext {
                     txn,
                     catalog: engine.inner.catalog.as_ref(),
@@ -514,6 +564,7 @@ impl Session {
                     partition_trace: None,
                     explain_only: false,
                     view_path: &[],
+                    instr: Some(instr),
                 };
                 let plan = if let Some(usage) = prepared_query.column_usage {
                     plan_query_with_column_usage(query, &ctx, usage)?
@@ -553,6 +604,7 @@ impl Session {
                         partition_trace: Some(&trace),
                         explain_only: true,
                         view_path: &[],
+                        instr: Some(prepared_query.instr),
                     };
                     // Build and validate the ordinary physical plan, including
                     // access-path selection and pruning, but do not pull rows.

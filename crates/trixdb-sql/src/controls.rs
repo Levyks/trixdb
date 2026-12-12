@@ -1,0 +1,138 @@
+//! Per-session planner/executor controls and execution counters used by the
+//! differential correctness suite.
+//!
+//! Controls are diagnostics, not configuration: production sessions keep the
+//! default (everything enabled) and each switch exists to force an alternative
+//! execution path whose results must be identical. They are stored per
+//! session, never in global state, so concurrent tests cannot interfere. The
+//! public setters are gated behind the `test-support` feature; the plumbing
+//! itself is always compiled so production and test behavior share one
+//! evaluator.
+
+use std::sync::atomic::AtomicU64;
+use std::sync::atomic::Ordering;
+
+/// Execution-path switches. Every field defaults to `false` (stock engine).
+#[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PlanControls {
+    /// Bypass the cached simple-SELECT fast path and always use the generic
+    /// planner/executor pipeline.
+    pub generic_only: bool,
+    /// Decode every column of scanned rows instead of projection-aware
+    /// partial decoding. Also disables covering-index row reconstruction,
+    /// which is the extreme end of column elimination.
+    pub full_decode: bool,
+    /// Disable point and secondary-index access paths in scan candidate
+    /// discovery, forcing base table scans. Never affects constraint
+    /// enforcement, which is not an optimization.
+    pub force_base_scan: bool,
+    /// Disable the indexed nested-loop join lookup rewrite.
+    pub disable_join_lookup: bool,
+    /// Bypass the per-session parse, column-usage and simple-plan caches.
+    pub disable_cache: bool,
+    /// Disable interval-partition pruning so scans visit every partition.
+    pub disable_pruning: bool,
+}
+
+/// Which access path a scan actually took. Counted per scan operation, so a
+/// single statement may increment several counters (one per table scan).
+#[derive(Default, Debug)]
+pub struct PlanStats {
+    pub simple_selects: AtomicU64,
+    pub generic_selects: AtomicU64,
+    pub point_scans: AtomicU64,
+    pub index_scans: AtomicU64,
+    pub covering_index_scans: AtomicU64,
+    pub full_scans: AtomicU64,
+    pub join_lookup_scans: AtomicU64,
+    pub projected_row_decodes: AtomicU64,
+    pub full_row_decodes: AtomicU64,
+    pub parse_cache_hits: AtomicU64,
+    pub simple_plan_cache_hits: AtomicU64,
+    pub partitions_pruned: AtomicU64,
+}
+
+impl PlanStats {
+    pub(crate) fn count(&self, counter: &AtomicU64, n: u64) {
+        counter.fetch_add(n, Ordering::Relaxed);
+    }
+
+    /// Consistent-enough point-in-time copy for test assertions. Counters are
+    /// per session and sessions are not shared across threads while executing,
+    /// so relaxed atomics observe a stable state between statements.
+    pub fn snapshot(&self) -> PlanStatsSnapshot {
+        macro_rules! read {
+            ($($field:ident),*) => {
+                PlanStatsSnapshot { $($field: self.$field.load(Ordering::Relaxed)),* }
+            };
+        }
+        read!(
+            simple_selects,
+            generic_selects,
+            point_scans,
+            index_scans,
+            covering_index_scans,
+            full_scans,
+            join_lookup_scans,
+            projected_row_decodes,
+            full_row_decodes,
+            parse_cache_hits,
+            simple_plan_cache_hits,
+            partitions_pruned
+        )
+    }
+
+    pub fn reset(&self) {
+        for counter in [
+            &self.simple_selects,
+            &self.generic_selects,
+            &self.point_scans,
+            &self.index_scans,
+            &self.covering_index_scans,
+            &self.full_scans,
+            &self.join_lookup_scans,
+            &self.projected_row_decodes,
+            &self.full_row_decodes,
+            &self.parse_cache_hits,
+            &self.simple_plan_cache_hits,
+            &self.partitions_pruned,
+        ] {
+            counter.store(0, Ordering::Relaxed);
+        }
+    }
+}
+
+/// Plain data copy of [`PlanStats`] for assertions.
+#[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PlanStatsSnapshot {
+    pub simple_selects: u64,
+    pub generic_selects: u64,
+    pub point_scans: u64,
+    pub index_scans: u64,
+    pub covering_index_scans: u64,
+    pub full_scans: u64,
+    pub join_lookup_scans: u64,
+    pub projected_row_decodes: u64,
+    pub full_row_decodes: u64,
+    pub parse_cache_hits: u64,
+    pub simple_plan_cache_hits: u64,
+    pub partitions_pruned: u64,
+}
+
+/// Session-owned instrumentation bundle threaded through planning and scan
+/// execution. Internal: public sessions interact only through the feature-gated
+/// accessors on `Session`.
+#[doc(hidden)]
+pub struct PlanInstrumentation {
+    pub controls: PlanControls,
+    pub stats: PlanStats,
+}
+
+impl PlanInstrumentation {
+    pub(crate) fn new() -> Self {
+        Self {
+            controls: PlanControls::default(),
+            stats: PlanStats::default(),
+        }
+    }
+}
