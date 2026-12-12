@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
-use trixdb_core::{DbError, PartitionId, PartitionMeta, Value};
+use trixdb_core::{DataType, DbError, PartitionId, PartitionMeta, Value};
 use trixdb_storage::key_codec;
 use trixdb_storage::{Storage, Transaction};
 
@@ -123,6 +123,36 @@ fn normalize_bound_comparison(
     None
 }
 
+/// Whether a literal probe can be used as an exact key constraint for the
+/// column: the SQL comparison domain for the pair must coincide with key
+/// equality of the type-directed conversion.
+///
+/// - Integer/decimal columns compare exactly inside the decimal domain, so
+///   integer and decimal probes are exact (non-integral decimal probes fail
+///   conversion and fall back to a residual scan).
+/// - Float columns compare inside the finite f64 domain after promotion, so
+///   any numeric probe converts once to the probe's promoted f64 key.
+/// - Float probes against integer/decimal columns are never exact: many
+///   exact values promote to the same f64, so no single key implements the
+///   comparison.
+/// - Non-numeric types are exact only within the same type family; directed
+///   cross-type conversion must never decide row visibility.
+fn probe_exactly_comparable(column_type: &DataType, probe: &Value) -> bool {
+    match column_type {
+        DataType::Int64 | DataType::Decimal { .. } => {
+            matches!(probe, Value::Int64(_) | Value::Decimal(_))
+        }
+        DataType::Float64 => matches!(
+            probe,
+            Value::Int64(_) | Value::Decimal(_) | Value::Float64(_)
+        ),
+        DataType::Varchar { .. } => matches!(probe, Value::Varchar(_)),
+        DataType::Timestamp => matches!(probe, Value::Timestamp(_)),
+        DataType::Bool => matches!(probe, Value::Bool(_)),
+        DataType::Bytes => matches!(probe, Value::Bytes(_)),
+    }
+}
+
 #[derive(Default)]
 struct ExactPredicateStats {
     total: usize,
@@ -134,7 +164,8 @@ struct ExactPredicateStats {
 
 fn exact_comparison_literal(table: &TableDef, column_idx: usize, value: &Value) -> bool {
     table.columns.get(column_idx).is_some_and(|column| {
-        coerce_value(value.clone(), &column.data_type).is_ok_and(|value| !value.is_null())
+        probe_exactly_comparable(&column.data_type, value)
+            && coerce_value(value.clone(), &column.data_type).is_ok_and(|value| !value.is_null())
     })
 }
 
@@ -288,6 +319,9 @@ fn record_column_comparison(
     let Some(column) = table.columns.get(column_idx) else {
         return;
     };
+    if !probe_exactly_comparable(&column.data_type, &literal) {
+        return;
+    }
     let Ok(value) = coerce_value(literal, &column.data_type) else {
         return;
     };

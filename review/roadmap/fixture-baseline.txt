@@ -1,0 +1,39 @@
+PASS shared Database::clone, isolated manual KV fork, committed state only, view, index, sequence, partition, child DDL, parent drop
+MySql SELECT COUNT(*) FROM items [] => error table or view does not exist: DEFAULT.items
+MySql CREATE TABLE items (id INT PRIMARY KEY, v INT) [] => affected 0
+MySql INSERT INTO items VALUES (1,10),(2,NULL) [] => affected 2
+MySql SELECT id FROM items ORDER BY v [] => [[Int64(1)], [Int64(2)]]
+MySql SELECT id FROM items ORDER BY v+1 [] => [[Int64(1)], [Int64(2)]]
+MySql SELECT NVL(NULL,5) [] => [[Int64(5)]]
+MySql SELECT IFNULL(NULL,5) [] => error unsupported operation: unsupported scalar function `IFNULL`
+MySql SELECT NOW() [] => error unsupported operation: unsupported scalar function `NOW`
+MySql SELECT ? AS x FROM items WHERE id = ? [Int64(42), Int64(1)] => []
+MySql SELECT id FROM items WHERE id = ? LIMIT 1 [Int64(1)] => [[Int64(1)]]
+MySql SELECT '' [] => [[Varchar("")]]
+MySql START TRANSACTION [] => error unsupported operation: unsupported SQL statement `START TRANSACTION`
+MySql ROLLBACK [] => affected 0
+Database::in_memory n=100 p50=29.60us p95=50.70us
+drop empty n=100 p50=90.30us p95=124.40us
+new + migrate + one event (janitor off) n=100 p50=344.60us p95=481.70us
+seed rows 0
+kv fork n=50 p50=0.30us p95=0.40us
+wrap n=50 p50=32.00us p95=37.30us
+session + first read n=50 p50=28.40us p95=45.10us
+insert + commit n=50 p50=32.00us p95=43.80us
+drop n=50 p50=51.30us p95=75.20us
+total n=50 p50=144.40us p95=183.40us
+seed rows 5000
+kv fork n=50 p50=0.60us p95=0.80us
+wrap n=50 p50=46.90us p95=68.80us
+session + first read n=50 p50=62.50us p95=88.30us
+insert + commit n=50 p50=1844.70us p95=2229.30us
+drop n=50 p50=876.70us p95=1144.80us
+total n=50 p50=2825.10us p95=3328.10us
+seed rows 50000
+kv fork n=50 p50=0.80us p95=1.20us
+wrap n=50 p50=60.20us p95=77.80us
+session + first read n=50 p50=78.20us p95=88.40us
+insert + commit n=50 p50=18681.20us p95=19868.60us
+drop n=50 p50=8703.60us p95=9412.60us
+total n=50 p50=27462.50us p95=29315.70us
+

@@ -11,6 +11,7 @@ pub mod executor;
 pub mod expr;
 pub mod ident;
 pub mod keyutil;
+pub mod numeric;
 pub mod params;
 pub mod parser;
 pub mod partition;

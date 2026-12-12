@@ -1,0 +1,67 @@
+# trixdb performance assessment — handoff document
+
+## What trixdb is
+
+Pure-Rust embedded OLTP SQL database with an Oracle-compatible TNS/TTI wire server, at `C:\Users\Levyks\dev\libs\trixdb` (local git, `master`, latest commit `f29545a`, clean tree, no remote). No C dependencies, no external database — storage, SQL engine, and wire protocol are all in-repo. Workspace layout:
+
+- `crates/trixdb-core` — `Value`/`DataType` model, error types
+- `crates/trixdb-storage` — order-preserving key codec, `InMemoryKv`/`RedbKv` ordered KV backends, MVCC transactions (snapshot isolation, OCC conflict detection, savepoints), group commit coordinator, multi-partition roll-forward WAL
+- `crates/trixdb-sql` — catalog, parser binding, planner, pull-based executor, row access paths, interval partitioning
+- `crates/trixdb-server-tns` + sibling crate `tnswire` — Oracle wire protocol
+- `bench/` — separate cargo workspace comparing against SQLite/GlueSQL/DuckDB; `bench/README.md` is the authoritative methodology+results doc, `bench/results-final.json` the current numbers
+
+Validation state: `cargo test --workspace` 181/181 pass, strict clippy clean both workspaces, fmt clean. Benchmark checksums match across all 9 engines (row-level results are cross-validated, not just timing).
+
+## Execution architecture (performance-relevant)
+
+1. **Session path**: `Session::execute` (crates/trixdb-sql/src/session.rs) → parse via per-session `statement_cache` (parse alone is ~7.5µs, so this cache is essential) → AST column-usage analysis (`query_usage_cache`) → simple-plan lookup (`simple_plan_cache`) → bind → plan → execute against an MVCC snapshot. Oracle-style lazy transactions: consecutive reads share one snapshot.
+2. **Executor**: pull-based volcano-style (`executor.rs`): `VecExec` (materialized scan rows), `FilterExec`, `ProjectExec`, `HashJoinExec` (hash right side, probe left, collision-recheck with `cmp_sql`), nested-loop `JoinExec`, `HashAggregateExec`, `DistinctExec`, sort/limit ops. All operators materialize.
+3. **Scans**: `rowstore.rs` analyzes ANDed predicates into PK point lookups / PK ranges / secondary-index ranges / full scans. Secondary-index scans read index entries, extract the PK suffix, probe the base row per entry. **Everything materializes**: `Transaction::scan` collects `Vec<KvPair>`; rows decode into `Vec<Row>`; there is no streaming anywhere in the pipeline.
+4. **Storage**: rows are postcard-serialized `Vec<Value>`; keys use a custom order-preserving codec. Writes go through a commit coordinator with OCC; file mode is per-partition redb files + WAL in partition zero.
+
+## Optimizations already done (two rounds — do not redo these)
+
+**Round 1** (commit `8fa78b5`): quadratic conflict-work elimination, snapshot copy-on-write amplification fix (the 77x in-memory transfer win), per-session parse cache, tightened scan bounds, exact secondary-index bounds instead of scan+filter, single-table WHERE pushdown extraction for inner joins, hash-based grouping, move-instead-of-clone projection, Arc-shared catalog table defs.
+
+**Round 2** (commit `f29545a`, the most recent work):
+
+- **Projection-aware row decoding** — `decode_row_projected` in `key_codec.rs` manually parses postcard and skips unneeded columns (Null placeholders preserve indexes). Driven by conservative AST usage analysis; any uncertainty marks more columns needed.
+- **Simple SELECT plan cache** — `simple_plan.rs`: single-table SELECTs with direct column projection + ANDed column/placeholder comparisons compile once per SQL text; invalidated by monotonic catalog generation on DDL; binds re-instantiated and access path re-analyzed every execution (so bind changes still flip point/range/index/full scan); ORDER BY ordinals/aliases/carry-columns supported. Point-select throughput ~doubled.
+- **Indexed nested-loop join** — for inner joins with a base-table right input, planner uses already-materialized outer rows (≤128 distinct keys) as lookup keys into right-side index ranges. Pure scan restriction: join predicate still runs, row-key dedup, NULL keys never match. Restricted to exact-type-compatible key pairs because SQL float equality is broader than type-directed key coercion (correctness trap — cross-FLOAT lookup exclusion is deliberate).
+- **Covering index scans** — when the join key is the only needed right column and type is int/timestamp/bool/varchar/bytes, rows reconstruct from index keys with zero base-row probes. Decimal/float excluded: their order-preserving encoding normalizes scale/signed-zero (lossy — another deliberate correctness boundary). Round-trip unit tests in `keyutil.rs`.
+- **Relaxed redb durability** — `RedbDurability::{Immediate,Eventual,None}`, opt-in only; multi-partition batches/recovery records always immediate. `None` is volatile-until-sync/clean-close.
+- Hash join inner loop uses `Arc<Row>` for probe rows instead of deep clones per probe.
+
+## Current benchmark results (ops/s, `results-final.json`, all checksums matching)
+
+| workload | trixdb-mem | sqlite-mem | gluesql-mem | duckdb-mem | trixdb-file | sqlite-file |
+|---|---:|---:|---:|---:|---:|---:|
+| bulk_insert | 117,186 | 1,373,287 | 99,012 | 3,502 | 36,384 | 418,123 |
+| point_select | 395,742 | 1,271,375 | 68,786 | 3,289 | 332,817 | 422,779 |
+| range_scan_100 | 29,559 | 42,735 | 743 | 1,897 | 25,242 | 31,913 |
+| index_branch_scan | 31,206 | 58,665 | 992 | 2,345 | 17,499 | 53,163 |
+| aggregate_group_by | 548 | 1,524 | 694 | 1,876 | 475 | 1,539 |
+| transfer_txn | 22,893 | 281,785 | 530 | 863 | 638 / 3,842 volatile | 20,010 |
+| join_audit_count | 12,341 | 93,226 | 758 | 1,352 | 7,281 | 77,061 |
+
+Workload shape: 5k accounts, batches of 100-row inserts/txn, PK point selects, 100-row range scans, ~50-row index scans, grouped aggregate over all rows (100 groups), transfer = 2 updates + 1 insert per txn, join count with selective outer (~50 keys). Comparing memory-to-memory: **trixdb beats GlueSQL everywhere except aggregation, crushes DuckDB on OLTP (but DuckDB leads aggregation ~3.4x via vectorization), and trails SQLite by: 3.2x point selects, 1.4–1.9x scans, 2.8x aggregation, 7.6x joins, 12x write transactions, 11x bulk insert.**
+
+Phase-probe ground truth (memory): parse 7.5µs; `SELECT 1 FROM DUAL` 2.6µs; cached point select 2.2µs; 100-row scan 26.3µs; aggregate 1.9ms; insert-in-txn 7.3µs; single-row insert+commit 21.4µs.
+
+## Known bottlenecks, ranked by expected payoff (my hypotheses, not yet profiled deeply)
+
+1. **DML has no plan cache** — the simple-plan cache covers only SELECT. INSERT/UPDATE/DELETE re-bind/re-plan every execution through the fully generic path. This is the biggest lever for the 12x write-transaction and 11x bulk-insert gaps. Extending `simple_plan.rs` machinery to single-row INSERT and PK-keyed UPDATE/DELETE is the natural next project.
+2. **Fixed per-statement overhead ~2.5µs** — even `SELECT 1 FROM DUAL` costs 2.6µs; SQLite answers a prepared point query in 0.7µs. Overhead lives in the session execute path: txn-state management, snapshot acquisition, catalog access, result construction. Needs a real profile (never done — no flamegraph/instrumented profile exists yet; all optimization so far was phase-probe-driven).
+3. **Full materialization** — `Vec<KvPair>` then `Vec<Row>` then operator-level copies. True streaming requires architectural change (redb iterators are lifetime-bound; `unsafe`/self-referential or index-based approaches are the options). Mostly a memory/large-scan issue, less a throughput one at these sizes.
+4. **Aggregation** — hash grouping exists but per-row work is generic `Value` arithmetic + per-row expression eval; no vectorization, no specialized integer fast paths. 548 vs SQLite 1,524 vs DuckDB 1,876 ops/s.
+5. **Join residual gap** — even after nested-loop+covering (5.2k→12.3k), SQLite is 7.6x ahead on join count. Suspect per-statement fixed overhead + hash-table build cost per query dominate now that scan work is minimal; verify before optimizing.
+6. **Default file durability** — immediate redb commits cost ~1.2–1.7ms/write-txn. Structurally irreducible without weakening durability (volatile mode exists for opt-in).
+
+## Correctness invariants to respect when optimizing
+
+- Omitted columns from projected decode must never be semantically visible (the usage analysis is conservative-by-design — don't make it aggressive).
+- Lookup/covering join rewrites are scan *restrictions/reconstructions* only; join predicates must always still execute. Type-compatibility restrictions (`lookup_types_exactly_compatible`) exist because SQL numeric equality semantics differ from key-order equality — do not relax without deep analysis.
+- Oracle semantics: empty string = NULL, `NVL`, ROWNUM-before-ordering, sequence behavior; 181 tests pin these, run them with timeouts (outer-join infinite-loop bug once caused a 20GB hang — that class of bug is fixed, but keep tests bounded).
+- Multi-partition WAL/recovery writes must never use relaxed durability.
+
+Good starting points for the next agent: `bench/README.md` (full methodology + probe instructions), `bench/src/bin/trixdb_phase_probe.rs` (extend it — it's how all optimization decisions were made), `crates/trixdb-sql/src/session.rs` (fixed-overhead hunting), `crates/trixdb-sql/src/simple_plan.rs` (the pattern to replicate for DML). No profiler has been run against this codebase yet — that is the single most obvious missing evidence.

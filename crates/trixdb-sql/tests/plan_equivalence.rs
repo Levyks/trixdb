@@ -11,7 +11,7 @@ mod support;
 use support::rows;
 use trixdb_core::Value;
 use trixdb_sql::controls::PlanControls;
-use trixdb_sql::{Engine, ExecResult, SessionConfig};
+use trixdb_sql::{Engine, SessionConfig};
 use trixdb_storage::Storage;
 
 fn decode_modes() -> Vec<(&'static str, PlanControls)> {
@@ -46,8 +46,12 @@ async fn seed_lr(engine: &Engine, extra: &str) {
     s.execute("CREATE TABLE rgt(k INTEGER, y INTEGER)", &[])
         .await
         .unwrap();
-    s.execute("INSERT INTO lft VALUES (1,10)", &[]).await.unwrap();
-    s.execute("INSERT INTO rgt VALUES (1,11)", &[]).await.unwrap();
+    s.execute("INSERT INTO lft VALUES (1,10)", &[])
+        .await
+        .unwrap();
+    s.execute("INSERT INTO rgt VALUES (1,11)", &[])
+        .await
+        .unwrap();
     if !extra.is_empty() {
         s.execute(extra, &[]).await.unwrap();
     }
@@ -74,9 +78,24 @@ async fn using_natural_on_joins_produce_identical_rows() {
     let engine = fresh_engine().await;
     seed_lr(&engine, "").await;
     let expected = vec![vec![Value::Int64(10), Value::Int64(11)]];
-    assert_modes(&engine, "SELECT x,y FROM lft JOIN rgt USING(k)", expected.clone()).await;
-    assert_modes(&engine, "SELECT x,y FROM lft NATURAL JOIN rgt", expected.clone()).await;
-    assert_modes(&engine, "SELECT x,y FROM lft JOIN rgt ON lft.k=rgt.k", expected).await;
+    assert_modes(
+        &engine,
+        "SELECT x,y FROM lft JOIN rgt USING(k)",
+        expected.clone(),
+    )
+    .await;
+    assert_modes(
+        &engine,
+        "SELECT x,y FROM lft NATURAL JOIN rgt",
+        expected.clone(),
+    )
+    .await;
+    assert_modes(
+        &engine,
+        "SELECT x,y FROM lft JOIN rgt ON lft.k=rgt.k",
+        expected,
+    )
+    .await;
 }
 
 #[tokio::test]
@@ -102,8 +121,12 @@ async fn using_inner_wildcard_exposes_common_key_once() {
 async fn using_repeated_keys_preserve_bag_multiplicity() {
     let engine = fresh_engine().await;
     let mut s = engine.session(SessionConfig::oracle());
-    s.execute("CREATE TABLE lft(k INTEGER, x INTEGER)", &[]).await.unwrap();
-    s.execute("CREATE TABLE rgt(k INTEGER, y INTEGER)", &[]).await.unwrap();
+    s.execute("CREATE TABLE lft(k INTEGER, x INTEGER)", &[])
+        .await
+        .unwrap();
+    s.execute("CREATE TABLE rgt(k INTEGER, y INTEGER)", &[])
+        .await
+        .unwrap();
     // Two left rows and two right rows on the same key: 2x2 = 4 pairs.
     for sql in [
         "INSERT INTO lft VALUES (1,10)",
@@ -138,12 +161,24 @@ async fn using_repeated_keys_preserve_bag_multiplicity() {
 async fn using_null_keys_never_match() {
     let engine = fresh_engine().await;
     let mut s = engine.session(SessionConfig::oracle());
-    s.execute("CREATE TABLE lft(k INTEGER, x INTEGER)", &[]).await.unwrap();
-    s.execute("CREATE TABLE rgt(k INTEGER, y INTEGER)", &[]).await.unwrap();
-    s.execute("INSERT INTO lft VALUES (NULL,10)", &[]).await.unwrap();
-    s.execute("INSERT INTO rgt VALUES (NULL,11)", &[]).await.unwrap();
-    s.execute("INSERT INTO lft VALUES (1,1)", &[]).await.unwrap();
-    s.execute("INSERT INTO rgt VALUES (1,2)", &[]).await.unwrap();
+    s.execute("CREATE TABLE lft(k INTEGER, x INTEGER)", &[])
+        .await
+        .unwrap();
+    s.execute("CREATE TABLE rgt(k INTEGER, y INTEGER)", &[])
+        .await
+        .unwrap();
+    s.execute("INSERT INTO lft VALUES (NULL,10)", &[])
+        .await
+        .unwrap();
+    s.execute("INSERT INTO rgt VALUES (NULL,11)", &[])
+        .await
+        .unwrap();
+    s.execute("INSERT INTO lft VALUES (1,1)", &[])
+        .await
+        .unwrap();
+    s.execute("INSERT INTO rgt VALUES (1,2)", &[])
+        .await
+        .unwrap();
     s.commit().await.unwrap();
     assert_modes(
         &engine,
@@ -165,10 +200,12 @@ async fn natural_join_without_shared_columns_is_cross_product() {
     s.commit().await.unwrap();
     let mut got = {
         let mut session = engine.session(SessionConfig::oracle());
-        rows(session
-            .execute("SELECT p,q FROM a NATURAL JOIN b", &[])
-            .await
-            .unwrap())
+        rows(
+            session
+                .execute("SELECT p,q FROM a NATURAL JOIN b", &[])
+                .await
+                .unwrap(),
+        )
         .await
     };
     got.sort_by_key(|row| format!("{row:?}"));
@@ -185,9 +222,15 @@ async fn natural_join_without_shared_columns_is_cross_product() {
 async fn using_with_empty_side_produces_no_rows() {
     let engine = fresh_engine().await;
     let mut s = engine.session(SessionConfig::oracle());
-    s.execute("CREATE TABLE lft(k INTEGER, x INTEGER)", &[]).await.unwrap();
-    s.execute("CREATE TABLE rgt(k INTEGER, y INTEGER)", &[]).await.unwrap();
-    s.execute("INSERT INTO lft VALUES (1,10)", &[]).await.unwrap();
+    s.execute("CREATE TABLE lft(k INTEGER, x INTEGER)", &[])
+        .await
+        .unwrap();
+    s.execute("CREATE TABLE rgt(k INTEGER, y INTEGER)", &[])
+        .await
+        .unwrap();
+    s.execute("INSERT INTO lft VALUES (1,10)", &[])
+        .await
+        .unwrap();
     s.commit().await.unwrap();
     assert_modes(&engine, "SELECT x,y FROM lft JOIN rgt USING(k)", vec![]).await;
 }
@@ -220,10 +263,18 @@ async fn chained_using_joins_match_keys_across_three_tables() {
 async fn same_name_non_key_columns_both_survive_qualified() {
     let engine = fresh_engine().await;
     let mut s = engine.session(SessionConfig::oracle());
-    s.execute("CREATE TABLE lft(k INTEGER, v INTEGER)", &[]).await.unwrap();
-    s.execute("CREATE TABLE rgt(k INTEGER, v INTEGER)", &[]).await.unwrap();
-    s.execute("INSERT INTO lft VALUES (1,10)", &[]).await.unwrap();
-    s.execute("INSERT INTO rgt VALUES (1,11)", &[]).await.unwrap();
+    s.execute("CREATE TABLE lft(k INTEGER, v INTEGER)", &[])
+        .await
+        .unwrap();
+    s.execute("CREATE TABLE rgt(k INTEGER, v INTEGER)", &[])
+        .await
+        .unwrap();
+    s.execute("INSERT INTO lft VALUES (1,10)", &[])
+        .await
+        .unwrap();
+    s.execute("INSERT INTO rgt VALUES (1,11)", &[])
+        .await
+        .unwrap();
     s.commit().await.unwrap();
     assert_modes(
         &engine,
@@ -249,18 +300,30 @@ async fn using_join_with_aliases_resolves_through_alias() {
 async fn left_outer_using_keeps_unmatched_left_rows() {
     let engine = fresh_engine().await;
     let mut s = engine.session(SessionConfig::oracle());
-    s.execute("CREATE TABLE lft(k INTEGER, x INTEGER)", &[]).await.unwrap();
-    s.execute("CREATE TABLE rgt(k INTEGER, y INTEGER)", &[]).await.unwrap();
-    s.execute("INSERT INTO lft VALUES (1,10)", &[]).await.unwrap();
-    s.execute("INSERT INTO lft VALUES (2,20)", &[]).await.unwrap();
-    s.execute("INSERT INTO rgt VALUES (1,11)", &[]).await.unwrap();
+    s.execute("CREATE TABLE lft(k INTEGER, x INTEGER)", &[])
+        .await
+        .unwrap();
+    s.execute("CREATE TABLE rgt(k INTEGER, y INTEGER)", &[])
+        .await
+        .unwrap();
+    s.execute("INSERT INTO lft VALUES (1,10)", &[])
+        .await
+        .unwrap();
+    s.execute("INSERT INTO lft VALUES (2,20)", &[])
+        .await
+        .unwrap();
+    s.execute("INSERT INTO rgt VALUES (1,11)", &[])
+        .await
+        .unwrap();
     s.commit().await.unwrap();
     let mut got = {
         let mut session = engine.session(SessionConfig::oracle());
-        rows(session
-            .execute("SELECT x,y FROM lft LEFT JOIN rgt USING(k)", &[])
-            .await
-            .unwrap())
+        rows(
+            session
+                .execute("SELECT x,y FROM lft LEFT JOIN rgt USING(k)", &[])
+                .await
+                .unwrap(),
+        )
         .await
     };
     got.sort_by_key(|row| format!("{row:?}"));
@@ -294,14 +357,17 @@ async fn self_equality_join_pair_count_matches_review() {
 #[tokio::test]
 async fn file_backend_implicit_joins_agree_with_memory() {
     let dir = tempfile::tempdir().unwrap();
-    let engine = Engine::open_with_options(
-        dir.path().join("db"),
-        trixdb_sql::EngineOptions::default(),
-    )
-    .unwrap();
+    let engine =
+        Engine::open_with_options(dir.path().join("db"), trixdb_sql::EngineOptions::default())
+            .unwrap();
     let _keep = dir;
     seed_lr(&engine, "").await;
     let expected = vec![vec![Value::Int64(10), Value::Int64(11)]];
-    assert_modes(&engine, "SELECT x,y FROM lft JOIN rgt USING(k)", expected.clone()).await;
+    assert_modes(
+        &engine,
+        "SELECT x,y FROM lft JOIN rgt USING(k)",
+        expected.clone(),
+    )
+    .await;
     assert_modes(&engine, "SELECT x,y FROM lft NATURAL JOIN rgt", expected).await;
 }

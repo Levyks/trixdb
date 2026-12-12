@@ -92,12 +92,12 @@ pub fn coerce_value(value: Value, target: &DataType) -> Result<Value, DbError> {
     let out = match target {
         DataType::Int64 => match value {
             Value::Int64(v) => Value::Int64(v),
-            Value::Decimal(v) if v.scale() == 0 => {
-                v.to_string()
-                    .parse::<i64>()
-                    .map(Value::Int64)
-                    .map_err(|_| DbError::TypeMismatch("decimal is outside Int64 range".into()))?
-            }
+            Value::Decimal(v) if v.fract().is_zero() => v
+                .trunc()
+                .to_string()
+                .parse::<i64>()
+                .map(Value::Int64)
+                .map_err(|_| DbError::TypeMismatch("decimal is outside Int64 range".into()))?,
             Value::Float64(v)
                 if v.fract() == 0.0 && v >= i64::MIN as f64 && v <= i64::MAX as f64 =>
             {
@@ -148,19 +148,26 @@ pub fn coerce_value(value: Value, target: &DataType) -> Result<Value, DbError> {
                 _ => Value::Decimal(decimal),
             }
         }
-        DataType::Float64 => match value {
-            Value::Float64(v) => Value::Float64(v),
-            Value::Int64(v) => Value::Float64(v as f64),
-            Value::Decimal(v) => Value::Float64(v.to_string().parse::<f64>().map_err(|_| {
-                DbError::TypeMismatch("decimal cannot be represented as FLOAT".into())
-            })?),
-            Value::Varchar(s) => s
-                .trim()
-                .parse::<f64>()
-                .map(Value::Float64)
-                .map_err(|_| DbError::TypeMismatch(format!("cannot cast `{s}` to FLOAT")))?,
-            other => return type_err(&other, target),
-        },
+        DataType::Float64 => {
+            let converted = match value {
+                Value::Float64(v) => v,
+                Value::Int64(v) => v as f64,
+                Value::Decimal(v) => v.to_string().parse::<f64>().map_err(|_| {
+                    DbError::TypeMismatch("decimal cannot be represented as FLOAT".into())
+                })?,
+                Value::Varchar(s) => s
+                    .trim()
+                    .parse::<f64>()
+                    .map_err(|_| DbError::TypeMismatch(format!("cannot cast `{s}` to FLOAT")))?,
+                other => return type_err(&other, target),
+            };
+            if !converted.is_finite() {
+                return Err(DbError::TypeMismatch(
+                    "non-finite FLOAT value is not representable in SQL comparison domains".into(),
+                ));
+            }
+            Value::Float64(converted)
+        }
         DataType::Varchar { max_len } => {
             let s = match value {
                 Value::Varchar(s) => s,
@@ -342,7 +349,7 @@ pub fn numeric_binary(left: &Value, right: &Value, op: NumericOp) -> Result<Valu
     if matches!(left, Value::Float64(_)) || matches!(right, Value::Float64(_)) {
         let a = numeric_to_f64(left)?;
         let b = numeric_to_f64(right)?;
-        return Ok(Value::Float64(match op {
+        let result = match op {
             NumericOp::Add => a + b,
             NumericOp::Sub => a - b,
             NumericOp::Mul => a * b,
@@ -358,7 +365,13 @@ pub fn numeric_binary(left: &Value, right: &Value, op: NumericOp) -> Result<Valu
                 }
                 a % b
             }
-        }));
+        };
+        if !result.is_finite() {
+            return Err(DbError::TypeMismatch(
+                "floating-point arithmetic produced a non-finite result".into(),
+            ));
+        }
+        return Ok(Value::Float64(result));
     }
     if matches!(left, Value::Decimal(_))
         || matches!(right, Value::Decimal(_))

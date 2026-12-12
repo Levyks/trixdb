@@ -109,3 +109,61 @@ Append one entry per completed, rejected or blocked ID below. Link the relevant 
   4. Q1.4 statement undo (not started): replace synthetic `__trixdb_stmt_N` savepoint names with private undo-length tokens, RAII cancellation safety, poison-on-unprovable-rollback, 10k-failing-inserts depth test.
   5. After all four: `trixdb-sql/tests/plan_equivalence.rs` should grow the corresponding cases; the chapter gate is no plan-dependent differences across the supported matrix.
 - Next after Q1 completion: C1 (queue order in the checkpoint above remains accurate).
+
+
+## 2025-continuation — Q1.2 comparison domains COMPLETE (commit pending)
+
+**Status: Q1.2 done.** One comparison domain per bound operation, implemented
+and validated:
+
+- `crates/trixdb-sql/src/numeric.rs` — `NumericDomain::{Int,Decimal,Float}`
+  chosen per key position from STATIC types (`BoundExpr::data_type()` /
+  schema columns); coercion widens only, runtime family mismatches error
+  loudly (never wrong answers); `finite_hash_bits` collapses signed zeros;
+  decimal keys normalized (mantissa+scale); opaque representation-exact
+  fallback for non-numeric positions.
+- Integrated: `HashJoinExec` (domains from input schemas; build stores
+  coerced keys per row, probe coerces once; NULL keys still never match),
+  `HashAggregateExec` GROUP BY (coerced keys for grouping only — output rows
+  keep original representations), `DistinctExec` (schema-typed domains),
+  `COUNT(DISTINCT x)` dedup.
+- `cmp_sort` numeric ordering replaced: lexicographic composite of promoted
+  f64 total order + representation rank + exact within-type comparison.
+  Pairwise promotion is PROVABLY non-transitive near 2^53 (property test
+  caught Int64(2^53+1)/Float64(2^53)/Int64(2^53) violation); no total order
+  can agree with promotion equality everywhere — documented. NaN/±0 handled
+  defensively (NaNs equal, after all numbers; ±0 equal).
+- **Access-path correctness fix** (`rowstore.probe_exactly_comparable`):
+  directed type coercion no longer decides row visibility. Float probes
+  against int/decimal columns are NEVER exact (many exact values promote to
+  one f64) → scan+residual fallback; float columns accept any numeric probe
+  exactly (promotion converts the probe once); int/decimal columns accept
+  int/decimal probes; cross-type non-numeric never exact. This fixed the
+  review's 2^53 scan-vs-index divergence.
+- Non-finite ingress rejection: binds rejected in `Session::execute` before
+  side effects; float arithmetic results checked finite (overflow → error);
+  `coerce_value` Float64 outputs checked finite (covers CAST + column
+  assignment). Division-by-zero was already an error.
+- Test battery `tests/comparison_domain.rs` (10 tests, no test-support
+  gate): signed-zero GROUP BY/DISTINCT/self-join-4-pairs/indexed-probe/
+  unique-build-fails, literals AND binds; 2^53 mixed join domains; scan/index
+  agreement; non-finite rejection; property tests — cmp_sort reflexive/
+  antisymmetric/transitive over a 27-value corpus (both NULL placements),
+  equal-in-domain ⇒ equal-hash, symmetry.
+- Widened `coerce_value` decimal→int64 to accept any zero-fract decimal
+  (scale-1 `2.0` was needlessly rejected).
+- All workspace tests green (36 suites), clippy -D warnings clean with and
+  without test-support.
+
+**Architectural invariants added:**
+- Grouping/join/distinct keys NEVER use pairwise cmp_sql; they coerce into
+  the operation domain once and compare within it.
+- `cmp_sql` remains the pairwise three-valued boolean semantics for WHERE
+  predicates; `cmp_sort` is the only total order and is transitive.
+- Scan access-path extraction may only use probes exact in the column's
+  comparison domain; everything else falls back to scan+residual.
+
+**Next:** Q1.3 — residual safety/access proofs + statement undo tokens
+(10,000 failing duplicate inserts test, depth/undo-length restoration,
+savepoint interactions). Then C1 (queue order: C1 → C2 → C3 → K1–K3 → Q2 →
+D3 → C4 → M1/M2 → P1–P3 → W1–W3 → R1).

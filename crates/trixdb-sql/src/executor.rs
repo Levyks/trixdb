@@ -3,9 +3,13 @@
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 
-use trixdb_core::{ColumnMeta, DbError, Row, Value};
+use trixdb_core::{ColumnMeta, DataType, DbError, Row, Value};
 
 use crate::expr::{AggregateFunc, AggregateSpec, BoundExpr};
+use crate::numeric::{
+    NumericDomain, coerce_key_value, domain_value_eq, domain_value_hash, opaque_key_eq,
+    opaque_key_hash,
+};
 use crate::values::{NumericOp, numeric_binary};
 
 pub trait Executor: Send {
@@ -324,25 +328,101 @@ impl Executor for RownumFilterExec {
     }
 }
 
+/// Per-position comparison domains plus the key operations built on them.
+/// Grouping, distinct and join keys share these so every operation compares,
+/// hashes and orders within exactly one numeric domain per key position.
+fn key_domains_for_types<'a>(
+    types: impl Iterator<Item = &'a DataType>,
+) -> Vec<Option<NumericDomain>> {
+    types.map(NumericDomain::for_type).collect()
+}
+
+/// Coerce every value of a key into its position domain. NULL passes through
+/// so grouping can coalesce NULL keys; joins filter NULL keys beforehand.
+fn coerce_key_row(
+    values: &[Value],
+    domains: &[Option<NumericDomain>],
+) -> Result<Vec<Value>, DbError> {
+    values
+        .iter()
+        .zip(domains.iter().copied())
+        .map(|(value, domain)| coerce_key_value(value.clone(), domain))
+        .collect()
+}
+
+fn hash_key_position(
+    value: &Value,
+    domain: Option<NumericDomain>,
+    hasher: &mut impl std::hash::Hasher,
+) {
+    use std::hash::Hash;
+    if value.is_null() {
+        0u8.hash(hasher);
+        return;
+    }
+    match domain {
+        Some(domain) => domain_value_hash(value, domain).hash(hasher),
+        None => opaque_key_hash(value).hash(hasher),
+    }
+}
+
+fn hash_key_row(values: &[Value], domains: &[Option<NumericDomain>]) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    values.len().hash(&mut hasher);
+    for (value, domain) in values.iter().zip(domains.iter().copied()) {
+        hash_key_position(value, domain, &mut hasher);
+    }
+    hasher.finish()
+}
+
+fn key_position_eq(a: &Value, b: &Value, domain: Option<NumericDomain>) -> bool {
+    match (a.is_null(), b.is_null()) {
+        (true, true) => return true,
+        (false, false) => {}
+        _ => return false,
+    }
+    match domain {
+        Some(domain) => domain_value_eq(a, b, domain),
+        None => opaque_key_eq(a, b),
+    }
+}
+
+fn key_rows_equal(a: &[Value], b: &[Value], domains: &[Option<NumericDomain>]) -> bool {
+    a.len() == b.len()
+        && a.iter()
+            .zip(b)
+            .zip(domains.iter().copied())
+            .all(|((a, b), domain)| key_position_eq(a, b, domain))
+}
+
 pub struct DistinctExec {
     input: Box<dyn Executor>,
     seen: Vec<Row>,
+    seen_keys: Vec<Vec<Value>>,
+    key_domains: Vec<Option<NumericDomain>>,
     distinct_width: Option<usize>,
 }
 
 impl DistinctExec {
     pub fn new(input: Box<dyn Executor>) -> Self {
+        let key_domains = key_domains_for_types(input.schema().iter().map(|c| &c.data_type));
         Self {
             input,
             seen: Vec::new(),
+            seen_keys: Vec::new(),
+            key_domains,
             distinct_width: None,
         }
     }
 
     pub fn new_with_width(input: Box<dyn Executor>, width: usize) -> Self {
+        let key_domains = key_domains_for_types(input.schema().iter().map(|c| &c.data_type));
         Self {
             input,
             seen: Vec::new(),
+            seen_keys: Vec::new(),
+            key_domains,
             distinct_width: Some(width),
         }
     }
@@ -356,12 +436,15 @@ impl Executor for DistinctExec {
     fn next_row(&mut self) -> Result<Option<Row>, DbError> {
         while let Some(row) = self.input.next_row()? {
             let width = self.distinct_width.unwrap_or(row.values.len());
-            if !self
-                .seen
+            let domains = &self.key_domains[..width];
+            let key = coerce_key_row(&row.values[..width], domains)?;
+            let duplicate = self
+                .seen_keys
                 .iter()
-                .any(|seen| rows_equal(&seen.values[..width], &row.values[..width]))
-            {
+                .any(|seen| key_rows_equal(seen, &key, domains));
+            if !duplicate {
                 self.seen.push(row.clone());
+                self.seen_keys.push(key);
                 return Ok(Some(row));
             }
         }
@@ -493,13 +576,6 @@ fn compare_rows_for_sort(
         }
     }
     Ok(std::cmp::Ordering::Equal)
-}
-
-fn rows_equal(a: &[Value], b: &[Value]) -> bool {
-    a.len() == b.len()
-        && a.iter()
-            .zip(b)
-            .all(|(a, b)| a.cmp_sort(b, true) == std::cmp::Ordering::Equal)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -687,6 +763,9 @@ pub struct HashJoinExec {
     right_width: usize,
     left_keys: Vec<usize>,
     right_keys: Vec<usize>,
+    key_domains: Vec<Option<NumericDomain>>,
+    right_keys_coerced: Vec<Option<Vec<Value>>>,
+    probe_key_values: Option<Vec<Value>>,
     residual: Option<BoundExpr>,
     join_type: JoinType,
     schema: Vec<ColumnMeta>,
@@ -712,6 +791,18 @@ impl HashJoinExec {
         assert!(!left_keys.is_empty());
         let left_width = left.schema().len();
         let right_width = right.schema().len();
+        // One comparison domain per key position, chosen once from the static
+        // types of both inputs so hash build and probe always agree.
+        let key_domains = left_keys
+            .iter()
+            .zip(&right_keys)
+            .map(|(left_index, right_index)| {
+                NumericDomain::join(
+                    NumericDomain::for_type(&left.schema()[*left_index].data_type),
+                    NumericDomain::for_type(&right.schema()[*right_index].data_type),
+                )
+            })
+            .collect();
         let schema = left
             .schema()
             .iter()
@@ -730,6 +821,9 @@ impl HashJoinExec {
             right_width,
             left_keys,
             right_keys,
+            key_domains,
+            right_keys_coerced: Vec::new(),
+            probe_key_values: None,
             residual,
             join_type,
             schema,
@@ -751,9 +845,19 @@ impl HashJoinExec {
         };
         while let Some(row) = right.next_row()? {
             let row_index = self.right_rows.len();
-            if let Some(hash) = join_key_hash(&row.values, &self.right_keys) {
+            let key_values = self
+                .right_keys
+                .iter()
+                .map(|index| row.values[*index].clone())
+                .collect::<Vec<_>>();
+            let coerced = coerce_key_row(&key_values, &self.key_domains)?;
+            let has_null_key = coerced.iter().any(Value::is_null);
+            if !has_null_key {
+                let hash = hash_key_row(&coerced, &self.key_domains);
                 self.hash_table.entry(hash).or_default().push(row_index);
             }
+            self.right_keys_coerced
+                .push((!has_null_key).then_some(coerced));
             self.right_rows.push(row);
         }
         self.matched_right = vec![false; self.right_rows.len()];
@@ -779,14 +883,14 @@ impl HashJoinExec {
         Row::new(values)
     }
 
-    fn key_matches(&self, left: &Row, right: &Row) -> bool {
-        self.left_keys
-            .iter()
-            .zip(&self.right_keys)
-            .all(|(left_index, right_index)| {
-                left.values[*left_index].cmp_sql(&right.values[*right_index])
-                    == Some(std::cmp::Ordering::Equal)
-            })
+    fn key_matches(&self, right_index: usize) -> bool {
+        let Some(probe) = &self.probe_key_values else {
+            return false;
+        };
+        let Some(Some(build)) = self.right_keys_coerced.get(right_index) else {
+            return false;
+        };
+        key_rows_equal(probe, build, &self.key_domains)
     }
 
     fn residual_matches(&self, row: &Row) -> Result<bool, DbError> {
@@ -796,15 +900,25 @@ impl HashJoinExec {
         }
     }
 
-    fn load_probe_candidates(&mut self, left: &Row) {
+    fn load_probe_candidates(&mut self, left: &Row) -> Result<(), DbError> {
         self.probe_candidates.clear();
         self.probe_index = 0;
-        let Some(hash) = join_key_hash(&left.values, &self.left_keys) else {
-            return;
-        };
+        self.probe_key_values = None;
+        let key_values = self
+            .left_keys
+            .iter()
+            .map(|index| left.values[*index].clone())
+            .collect::<Vec<_>>();
+        let coerced = coerce_key_row(&key_values, &self.key_domains)?;
+        if coerced.iter().any(Value::is_null) {
+            return Ok(());
+        }
+        let hash = hash_key_row(&coerced, &self.key_domains);
+        self.probe_key_values = Some(coerced);
         if let Some(candidates) = self.hash_table.get(&hash) {
             self.probe_candidates.extend(candidates.iter().copied());
         }
+        Ok(())
     }
 }
 
@@ -826,7 +940,7 @@ impl Executor for HashJoinExec {
                 self.current_left_matched = false;
                 self.emitted_left_null = false;
                 if let Some(left) = self.current_left.clone() {
-                    self.load_probe_candidates(&left);
+                    self.load_probe_candidates(&left)?;
                 } else {
                     if matches!(self.join_type, JoinType::Right | JoinType::Full) {
                         if self.emitted_unmatched_right {
@@ -861,7 +975,7 @@ impl Executor for HashJoinExec {
             let right_index = self.probe_candidates[self.probe_index];
             self.probe_index += 1;
             let right = &self.right_rows[right_index];
-            if !self.key_matches(&left, right) {
+            if !self.key_matches(right_index) {
                 // Hash collisions are expected for values whose canonical
                 // numeric hash agrees even when SQL equality does not.
                 continue;
@@ -876,62 +990,11 @@ impl Executor for HashJoinExec {
     }
 }
 
-fn join_key_hash(values: &[Value], indexes: &[usize]) -> Option<u64> {
-    use std::hash::{Hash, Hasher};
-    let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    for index in indexes {
-        let value = values.get(*index)?;
-        if value.is_null() {
-            return None;
-        }
-        match value {
-            Value::Null => unreachable!(),
-            Value::Bool(value) => {
-                1u8.hash(&mut hasher);
-                value.hash(&mut hasher);
-            }
-            Value::Int64(_) | Value::Decimal(_) | Value::Float64(_) => {
-                2u8.hash(&mut hasher);
-                canonical_numeric_hash(value).hash(&mut hasher);
-            }
-            Value::Varchar(value) => {
-                3u8.hash(&mut hasher);
-                value.hash(&mut hasher);
-            }
-            Value::Timestamp(value) => {
-                4u8.hash(&mut hasher);
-                value.hash(&mut hasher);
-            }
-            Value::Bytes(value) => {
-                5u8.hash(&mut hasher);
-                value.hash(&mut hasher);
-            }
-        }
-    }
-    Some(hasher.finish())
-}
-
-/// Hash numeric values through the same f64 domain used by cross-type SQL
-/// numeric equality. Collisions are safe because bucket entries are rechecked
-/// with `cmp_sql`; equal numeric values must merely share one bucket.
-fn canonical_numeric_hash(value: &Value) -> u64 {
-    let number = match value {
-        Value::Int64(value) => *value as f64,
-        Value::Decimal(value) => value.to_string().parse::<f64>().unwrap_or(f64::NAN),
-        Value::Float64(value) => *value,
-        _ => unreachable!(),
-    };
-    if number.is_nan() {
-        0x7ff8_0000_0000_0000
-    } else {
-        number.to_bits()
-    }
-}
-
 pub struct HashAggregateExec {
     input: Option<Box<dyn Executor>>,
     input_width: usize,
     group_exprs: Vec<BoundExpr>,
+    key_domains: Vec<Option<NumericDomain>>,
     aggregates: Vec<AggregateSpec>,
     output_exprs: Vec<BoundExpr>,
     having: Option<BoundExpr>,
@@ -952,10 +1015,15 @@ impl HashAggregateExec {
         having: Option<BoundExpr>,
         schema: Vec<ColumnMeta>,
     ) -> Self {
+        let key_domains = group_exprs
+            .iter()
+            .map(|expr| NumericDomain::for_type(&expr.data_type()))
+            .collect();
         Self {
             input: Some(input),
             input_width,
             group_exprs,
+            key_domains,
             aggregates,
             output_exprs,
             having,
@@ -984,12 +1052,13 @@ impl HashAggregateExec {
             for expression in &self.group_exprs {
                 key.push(expression.eval(&row, None)?);
             }
-            let hash = group_key_hash(&key);
+            let key = coerce_key_row(&key, &self.key_domains)?;
+            let hash = hash_key_row(&key, &self.key_domains);
             let group_index = hash_table.get(&hash).and_then(|candidates| {
                 candidates.iter().copied().find(|index| {
-                    groups
-                        .get(*index)
-                        .is_some_and(|(existing, _, _)| value_vec_equal(existing, &key))
+                    groups.get(*index).is_some_and(|(existing, _, _)| {
+                        key_rows_equal(existing, &key, &self.key_domains)
+                    })
                 })
             });
             let index = match group_index {
@@ -1060,46 +1129,6 @@ impl Executor for HashAggregateExec {
     }
 }
 
-fn group_key_hash(values: &[Value]) -> u64 {
-    use std::hash::{Hash, Hasher};
-    let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    for value in values {
-        match value {
-            Value::Null => {
-                0u8.hash(&mut hasher);
-            }
-            Value::Bool(value) => {
-                1u8.hash(&mut hasher);
-                value.hash(&mut hasher);
-            }
-            Value::Int64(_) | Value::Decimal(_) | Value::Float64(_) => {
-                2u8.hash(&mut hasher);
-                canonical_numeric_hash(value).hash(&mut hasher);
-            }
-            Value::Varchar(value) => {
-                3u8.hash(&mut hasher);
-                value.hash(&mut hasher);
-            }
-            Value::Timestamp(value) => {
-                4u8.hash(&mut hasher);
-                value.hash(&mut hasher);
-            }
-            Value::Bytes(value) => {
-                5u8.hash(&mut hasher);
-                value.hash(&mut hasher);
-            }
-        }
-    }
-    hasher.finish()
-}
-
-fn value_vec_equal(a: &[Value], b: &[Value]) -> bool {
-    a.len() == b.len()
-        && a.iter()
-            .zip(b)
-            .all(|(a, b)| a.cmp_sort(b, true) == std::cmp::Ordering::Equal)
-}
-
 #[derive(Debug)]
 struct AggState {
     func: AggregateFunc,
@@ -1126,14 +1155,19 @@ impl AggState {
             None => Value::Int64(1),
         };
         if spec.distinct && spec.arg.is_some() {
+            let domain = spec
+                .arg
+                .as_ref()
+                .and_then(|arg| NumericDomain::for_type(&arg.data_type()));
+            let identity = coerce_key_value(value.clone(), domain)?;
             if self
                 .distinct_seen
                 .iter()
-                .any(|seen| seen.cmp_sort(&value, true) == std::cmp::Ordering::Equal)
+                .any(|seen| key_position_eq(seen, &identity, domain))
             {
                 return Ok(());
             }
-            self.distinct_seen.push(value.clone());
+            self.distinct_seen.push(identity);
         }
         match self.func {
             AggregateFunc::Count => {

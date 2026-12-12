@@ -88,6 +88,16 @@ impl Value {
     /// Deterministic total order for indexes and ORDER BY. Unlike SQL boolean
     /// comparisons this must always order values; non-comparable types are
     /// ordered by a stable type tag after all compatible comparisons.
+    ///
+    /// Numeric values compare through a transitive composite: first the
+    /// promoted finite-f64 magnitude (the same promotion SQL equality uses),
+    /// then exact within-representation comparison as a tiebreak. Pairwise
+    /// SQL promotion alone is not transitive near 2^53 — an integer can
+    /// promote-equal a float that a neighboring integer does not — so the
+    /// exact tiebreak is what makes sorting a total order. Cross-type pairs
+    /// that SQL-promotion calls equal may therefore sort adjacent but
+    /// unequal; no total order can avoid that without abandoning either
+    /// promotion semantics or transitivity.
     pub fn cmp_sort(&self, other: &Self, nulls_first: bool) -> Ordering {
         if self.is_null() || other.is_null() {
             return match (self.is_null(), other.is_null()) {
@@ -98,6 +108,9 @@ impl Value {
                 (false, true) => Ordering::Less,
                 (false, false) => unreachable!("null check already excluded non-null pair"),
             };
+        }
+        if let (Some(a), Some(b)) = (numeric_sort_key(self), numeric_sort_key(other)) {
+            return numeric_sort_cmp(a, b);
         }
         if let Some(ord) = self.cmp_sql(other) {
             return ord;
@@ -152,6 +165,81 @@ impl Row {
     pub fn new(values: Vec<Value>) -> Self {
         Self { values }
     }
+}
+
+/// Exact sort key for one numeric value: the promoted f64 in total order
+/// (NaN sorts after all finite numbers and positive infinity), then the
+/// representation rank, then the exact within-representation value. The
+/// lexicographic composite of total preorders is itself a total order.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct NumericSortKey {
+    promoted: f64,
+    rank: u8,
+    exact: ExactNumeric,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum ExactNumeric {
+    Int(i64),
+    Decimal(Decimal),
+    Float(f64),
+}
+
+fn numeric_sort_key(value: &Value) -> Option<NumericSortKey> {
+    match value {
+        Value::Int64(v) => Some(NumericSortKey {
+            promoted: *v as f64,
+            rank: 0,
+            exact: ExactNumeric::Int(*v),
+        }),
+        Value::Decimal(v) => Some(NumericSortKey {
+            promoted: decimal_to_f64_lossy(*v),
+            rank: 1,
+            exact: ExactNumeric::Decimal(*v),
+        }),
+        Value::Float64(v) => Some(NumericSortKey {
+            promoted: *v,
+            rank: 2,
+            exact: ExactNumeric::Float(*v),
+        }),
+        _ => None,
+    }
+}
+
+fn decimal_to_f64_lossy(value: Decimal) -> f64 {
+    use std::str::FromStr;
+    f64::from_str(&value.to_string()).unwrap_or(if value.is_sign_negative() {
+        f64::NEG_INFINITY
+    } else {
+        f64::INFINITY
+    })
+}
+
+/// Total ordering over f64 bit patterns: negative numbers ordered by value,
+/// then positive, with NaN sorted after everything and all NaN payloads
+/// equal. Signed zeros compare equal, matching SQL numeric equality.
+fn total_f64_cmp(a: f64, b: f64) -> Ordering {
+    match (a.is_nan(), b.is_nan()) {
+        (true, true) => return Ordering::Equal,
+        (true, false) => return Ordering::Greater,
+        (false, true) => return Ordering::Less,
+        (false, false) => {}
+    }
+    a.partial_cmp(&b).unwrap_or(Ordering::Equal)
+}
+
+fn numeric_sort_cmp(a: NumericSortKey, b: NumericSortKey) -> Ordering {
+    total_f64_cmp(a.promoted, b.promoted)
+        .then_with(|| a.rank.cmp(&b.rank))
+        .then_with(|| match (a.exact, b.exact) {
+            (ExactNumeric::Int(x), ExactNumeric::Int(y)) => x.cmp(&y),
+            (ExactNumeric::Decimal(x), ExactNumeric::Decimal(y)) => x.cmp(&y),
+            (ExactNumeric::Float(x), ExactNumeric::Float(y)) => total_f64_cmp(x, y),
+            // Cross-representation ties in both promotion and rank cannot
+            // occur: the rank orders representations, so same-rank pairs are
+            // always the same representation.
+            _ => unreachable!("equal rank implies equal representation"),
+        })
 }
 
 enum Numeric {

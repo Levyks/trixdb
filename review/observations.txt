@@ -1,0 +1,403 @@
+SQL and live oracle-rs probes, f29545a
+Memory
+CREATE TABLE nums(id NUMBER PRIMARY KEY) [] => affected 0
+INSERT INTO nums VALUES(1) [] => affected 1
+SELECT id FROM nums WHERE id=1.0 [] => []
+SELECT id FROM nums WHERE id+0=1.0 [] => [[Int64(1)]]
+INSERT INTO nums VALUES(1.0) [] => affected 1
+SELECT id FROM nums [] => [[Int64(1)], [Decimal(1.0)]]
+CREATE TABLE prices(id INTEGER PRIMARY KEY, p NUMBER(5,2)) [] => affected 0
+INSERT INTO prices VALUES(1,1.23) [] => affected 1
+SELECT id FROM prices WHERE p=1.234 [] => []
+CREATE INDEX pi ON prices(p) [] => affected 0
+SELECT id FROM prices WHERE p=1.234 [] => [[Int64(1)]]
+SELECT id FROM prices WHERE p<1.234 [] => []
+SELECT id FROM prices WHERE p+0<1.234 [] => [[Int64(1)]]
+CREATE TABLE flags(id INTEGER PRIMARY KEY, v INTEGER DEFAULT 42, a INTEGER, b INTEGER, UNIQUE(a,b)) [] => affected 0
+INSERT INTO flags VALUES(1,NULL,1,NULL) [] => affected 1
+INSERT INTO flags VALUES(2,NULL,1,NULL) [] => affected 1
+SELECT id,v FROM flags [] => [[Int64(1), Int64(42)], [Int64(2), Int64(42)]]
+CREATE SEQUENCE s START WITH 1 [] => affected 0
+SELECT s.nextval FROM flags [] => [[Int64(1)], [Int64(1)]]
+SELECT s.nextval,s.nextval FROM dual [] => [[Int64(2), Int64(3)]]
+CREATE TABLE t(id INTEGER PRIMARY KEY, k INTEGER) [] => affected 0
+INSERT INTO t VALUES(1,10) [] => affected 1
+COMMIT [] => affected 0
+INSERT INTO t VALUES(2,20) [] => affected 1
+CREATE UNIQUE INDEX tk ON t(k) [] => affected 0
+SELECT id FROM t WHERE k=10 [] => []
+SELECT id FROM t WHERE k+0=10 [] => [[Int64(1)]]
+SELECT id FROM t WHERE k=20 [] => []
+SELECT id FROM t WHERE k+0=20 [] => [[Int64(2)]]
+INSERT INTO t VALUES(3,20) [] => affected 1
+COMMIT [] => affected 0
+SELECT id,k FROM t ORDER BY id [] => [[Int64(1), Int64(10)], [Int64(2), Int64(20)], [Int64(3), Int64(20)]]
+CREATE TABLE bigs(id INTEGER PRIMARY KEY) [] => affected 0
+INSERT INTO bigs VALUES(9007199254740993) [] => affected 1
+SELECT id FROM bigs WHERE id=$1 [Float64(9007199254740992.0)] => []
+SELECT id FROM bigs WHERE id+0=$1 [Float64(9007199254740992.0)] => [[Int64(9007199254740993)]]
+CREATE TABLE nx(id INTEGER PRIMARY KEY, k NUMBER) [] => affected 0
+CREATE INDEX ix ON nx(k) [] => affected 0
+INSERT INTO nx VALUES(1,7) [] => affected 1
+SELECT id FROM nx WHERE k=7 [] => []
+SELECT id FROM nx WHERE k+0=7 [] => [[Int64(1)]]
+CREATE TABLE lft(k INTEGER PRIMARY KEY,x INTEGER) [] => affected 0
+CREATE TABLE rgt(k INTEGER PRIMARY KEY,y INTEGER) [] => affected 0
+INSERT INTO lft VALUES(1,10) [] => affected 1
+INSERT INTO rgt VALUES(1,11) [] => affected 1
+SELECT x,y FROM lft JOIN rgt USING(k) [] => []
+SELECT x,y FROM lft NATURAL JOIN rgt [] => []
+SELECT x,y FROM lft JOIN rgt ON lft.k=rgt.k [] => [[Int64(10), Int64(11)]]
+CREATE TABLE z(id INTEGER PRIMARY KEY, v BINARY_DOUBLE) [] => affected 0
+INSERT INTO z VALUES($1,$2) [Int64(1), Float64(-0.0)] => affected 1
+INSERT INTO z VALUES($1,$2) [Int64(2), Float64(0.0)] => affected 1
+SELECT v,COUNT(*) FROM z GROUP BY v [] => [[Float64(-0.0), Int64(1)], [Float64(0.0), Int64(1)]]
+SELECT COUNT(*) FROM z a JOIN z b ON a.v=b.v [] => [[Int64(2)]]
+SELECT x FROM lft [] => [[Int64(10)]]
+UPDATE lft SET x=42 [] => affected 1
+SELECT x FROM lft [] => [[Int64(10)]]
+SELECT x FROM lft [] => [[Int64(42)]]
+File
+CREATE TABLE nums(id NUMBER PRIMARY KEY) [] => affected 0
+INSERT INTO nums VALUES(1) [] => affected 1
+SELECT id FROM nums WHERE id=1.0 [] => []
+SELECT id FROM nums WHERE id+0=1.0 [] => [[Int64(1)]]
+INSERT INTO nums VALUES(1.0) [] => affected 1
+SELECT id FROM nums [] => [[Int64(1)], [Decimal(1.0)]]
+CREATE TABLE prices(id INTEGER PRIMARY KEY, p NUMBER(5,2)) [] => affected 0
+INSERT INTO prices VALUES(1,1.23) [] => affected 1
+SELECT id FROM prices WHERE p=1.234 [] => []
+CREATE INDEX pi ON prices(p) [] => affected 0
+SELECT id FROM prices WHERE p=1.234 [] => [[Int64(1)]]
+SELECT id FROM prices WHERE p<1.234 [] => []
+SELECT id FROM prices WHERE p+0<1.234 [] => [[Int64(1)]]
+CREATE TABLE flags(id INTEGER PRIMARY KEY, v INTEGER DEFAULT 42, a INTEGER, b INTEGER, UNIQUE(a,b)) [] => affected 0
+INSERT INTO flags VALUES(1,NULL,1,NULL) [] => affected 1
+INSERT INTO flags VALUES(2,NULL,1,NULL) [] => affected 1
+SELECT id,v FROM flags [] => [[Int64(1), Int64(42)], [Int64(2), Int64(42)]]
+CREATE SEQUENCE s START WITH 1 [] => affected 0
+SELECT s.nextval FROM flags [] => [[Int64(1)], [Int64(1)]]
+SELECT s.nextval,s.nextval FROM dual [] => [[Int64(2), Int64(3)]]
+CREATE TABLE t(id INTEGER PRIMARY KEY, k INTEGER) [] => affected 0
+INSERT INTO t VALUES(1,10) [] => affected 1
+COMMIT [] => affected 0
+INSERT INTO t VALUES(2,20) [] => affected 1
+CREATE UNIQUE INDEX tk ON t(k) [] => affected 0
+SELECT id FROM t WHERE k=10 [] => []
+SELECT id FROM t WHERE k+0=10 [] => [[Int64(1)]]
+SELECT id FROM t WHERE k=20 [] => []
+SELECT id FROM t WHERE k+0=20 [] => [[Int64(2)]]
+INSERT INTO t VALUES(3,20) [] => affected 1
+COMMIT [] => affected 0
+SELECT id,k FROM t ORDER BY id [] => [[Int64(1), Int64(10)], [Int64(2), Int64(20)], [Int64(3), Int64(20)]]
+CREATE TABLE bigs(id INTEGER PRIMARY KEY) [] => affected 0
+INSERT INTO bigs VALUES(9007199254740993) [] => affected 1
+SELECT id FROM bigs WHERE id=$1 [Float64(9007199254740992.0)] => []
+SELECT id FROM bigs WHERE id+0=$1 [Float64(9007199254740992.0)] => [[Int64(9007199254740993)]]
+CREATE TABLE nx(id INTEGER PRIMARY KEY, k NUMBER) [] => affected 0
+CREATE INDEX ix ON nx(k) [] => affected 0
+INSERT INTO nx VALUES(1,7) [] => affected 1
+SELECT id FROM nx WHERE k=7 [] => []
+SELECT id FROM nx WHERE k+0=7 [] => [[Int64(1)]]
+CREATE TABLE lft(k INTEGER PRIMARY KEY,x INTEGER) [] => affected 0
+CREATE TABLE rgt(k INTEGER PRIMARY KEY,y INTEGER) [] => affected 0
+INSERT INTO lft VALUES(1,10) [] => affected 1
+INSERT INTO rgt VALUES(1,11) [] => affected 1
+SELECT x,y FROM lft JOIN rgt USING(k) [] => []
+SELECT x,y FROM lft NATURAL JOIN rgt [] => []
+SELECT x,y FROM lft JOIN rgt ON lft.k=rgt.k [] => [[Int64(10), Int64(11)]]
+CREATE TABLE z(id INTEGER PRIMARY KEY, v BINARY_DOUBLE) [] => affected 0
+INSERT INTO z VALUES($1,$2) [Int64(1), Float64(-0.0)] => affected 1
+INSERT INTO z VALUES($1,$2) [Int64(2), Float64(0.0)] => affected 1
+SELECT v,COUNT(*) FROM z GROUP BY v [] => [[Float64(-0.0), Int64(1)], [Float64(0.0), Int64(1)]]
+SELECT COUNT(*) FROM z a JOIN z b ON a.v=b.v [] => [[Int64(2)]]
+SELECT x FROM lft [] => [[Int64(10)]]
+UPDATE lft SET x=42 [] => affected 1
+SELECT x FROM lft [] => [[Int64(10)]]
+SELECT x FROM lft [] => [[Int64(42)]]
+Reopened
+SELECT id FROM t WHERE k=20 [] => [[Int64(3)]]
+SELECT id FROM t WHERE k+0=20 [] => [[Int64(2)], [Int64(3)]]
+SELECT id FROM nums [] => [[Int64(1)], [Decimal(1.0)]]
+SELECT 1 FROM DUAL => Ok(1)
+/* trace */ SELECT 1 FROM DUAL => Err(OracleError { code: 900, message: "statement produced a result set and has no affected row count" })
+Query after stop => Ok(1)
+
+Stock | reader FILE HELD p50_ns p95_ns | writers FILE TASKS ops_per_second groups p50_ns p95_ns
+reader false false 32900 44800
+reader false true 1164200 1551700
+reader false false 34000 45400
+reader false true 1242000 1665300
+writers false 1 30728 320 29500 46500
+writers false 4 2222 156 1760000 5294900
+writers false 16 1757 83 8401400 12975500
+reader true false 1274400 1449000
+reader true true 1253400 1419100
+reader true false 1282400 1470700
+reader true true 1255000 1433300
+writers true 1 780 160 1279000 1586200
+writers true 4 1519 72 2577600 4893400
+writers true 16 2096 42 6583700 10885500
+reader false false 33600 43200
+reader false true 1179000 1543700
+reader false false 33100 43600
+reader false true 971000 1478800
+writers false 1 27913 320 35500 50500
+writers false 4 2437 164 1548500 5322000
+writers false 16 2399 85 5923700 10513000
+reader true false 1276300 1452000
+reader true true 1262400 1427700
+reader true false 1138800 1581000
+reader true true 1267700 1589600
+writers true 1 769 160 1281500 1484500
+writers true 4 1214 103 3552300 4477800
+writers true 16 2251 42 6396900 10078500
+reader false false 23900 47100
+reader false true 1271700 1597100
+reader false false 21500 40100
+reader false true 1248400 1765000
+writers false 1 33515 320 27200 49200
+writers false 4 1969 167 1969400 5669300
+writers false 16 2158 83 6476800 11340600
+reader true false 1285800 1747600
+reader true true 1260900 1598800
+reader true false 1273200 1455300
+reader true true 1272300 1421200
+writers true 1 788 160 1281300 1495900
+writers true 4 1417 86 2751200 4396300
+writers true 16 2250 42 6711100 9895700
+
+Paged prototype | reader FILE HELD p50_ns p95_ns | writers FILE TASKS ops_per_second groups p50_ns p95_ns
+reader false false 27400 50100
+reader false true 53300 90100
+reader false false 22700 48200
+reader false true 65400 78500
+writers false 1 24460 320 39500 60800
+writers false 4 53606 183 66200 120200
+writers false 16 78351 88 172500 314300
+reader true false 1644200 3518400
+reader true true 1276500 1729400
+reader true false 1148900 1477900
+reader true true 1714500 7216500
+writers true 1 644 160 1302600 3063700
+writers true 4 1332 47 1950700 8862400
+writers true 16 1997 41 6987500 12884400
+reader false false 38300 63000
+reader false true 85000 206700
+reader false false 45600 100800
+reader false true 73200 85300
+writers false 1 15505 320 48900 144500
+writers false 4 32980 176 93400 186000
+writers false 16 62923 91 221400 353400
+reader true false 1155700 1610600
+reader true true 1257800 1422800
+reader true false 1312100 2247300
+reader true true 1266500 1914500
+writers true 1 658 160 1309600 2658000
+writers true 4 1495 83 2710200 3864300
+writers true 16 2260 41 7012400 9499100
+reader false false 30200 42500
+reader false true 62200 75900
+reader false false 29800 49500
+reader false true 36900 72500
+writers false 1 32939 320 27200 46800
+writers false 4 47953 189 73700 136600
+writers false 16 84126 84 169600 262400
+reader true false 1455800 1948300
+reader true true 1564800 1838400
+reader true false 1442400 3341100
+reader true true 1571500 2581600
+writers true 1 650 160 1447800 2382300
+writers true 4 1679 54 1905000 4075900
+writers true 16 1637 44 8420400 15799100
+
+memory | original phase probe
+parse point select                             7573.6 ns/op  (132038.21 ops/s)
+parse insert                                   6993.2 ns/op  (142996.97 ops/s)
+parse update                                   5682.5 ns/op  (175977.80 ops/s)
+postcard encode bench row                       140.8 ns/op  (7099852.32 ops/s)
+postcard decode bench row                       112.5 ns/op  (8885571.61 ops/s)
+empty COMMIT through session                    381.9 ns/op  (2618623.65 ops/s)
+SELECT 1 FROM DUAL                             2437.7 ns/op  (410219.39 ops/s)
+point select execute                           2129.5 ns/op  (469589.39 ops/s)
+EXPLAIN point select plan-only                 5414.8 ns/op  (184678.35 ops/s)
+range scan 100 rows execute                   26135.8 ns/op  (38261.62 ops/s)
+aggregate group execute                     1848046.0 ns/op  (541.11 ops/s)
+insert one row inside one large txn            7060.6 ns/op  (141631.02 ops/s)
+single-row insert + commit                    19524.6 ns/op  (51217.44 ops/s)
+point update + commit                         21851.6 ns/op  (45763.24 ops/s)
+
+file | original phase probe
+parse point select                             7955.2 ns/op  (125703.15 ops/s)
+parse insert                                   6838.2 ns/op  (146238.17 ops/s)
+parse update                                   5719.9 ns/op  (174826.70 ops/s)
+postcard encode bench row                       140.1 ns/op  (7138879.77 ops/s)
+postcard decode bench row                       112.5 ns/op  (8885729.52 ops/s)
+empty COMMIT through session                    642.8 ns/op  (1555693.84 ops/s)
+SELECT 1 FROM DUAL                             2415.3 ns/op  (414027.24 ops/s)
+point select execute                           2659.1 ns/op  (376065.68 ops/s)
+EXPLAIN point select plan-only                 5503.4 ns/op  (181704.86 ops/s)
+range scan 100 rows execute                   31390.2 ns/op  (31857.03 ops/s)
+aggregate group execute                     2118287.0 ns/op  (472.08 ops/s)
+insert one row inside one large txn            8475.6 ns/op  (117985.05 ops/s)
+single-row insert + commit                  1328848.3 ns/op  (752.53 ops/s)
+point update + commit                       1348073.7 ns/op  (741.80 ops/s)
+
+file-volatile | original phase probe
+parse point select                             8409.6 ns/op  (118911.79 ops/s)
+parse insert                                   6967.7 ns/op  (143519.28 ops/s)
+parse update                                   5977.5 ns/op  (167295.28 ops/s)
+postcard encode bench row                       151.8 ns/op  (6585879.87 ops/s)
+postcard decode bench row                       117.9 ns/op  (8478312.48 ops/s)
+empty COMMIT through session                    666.6 ns/op  (1500195.03 ops/s)
+SELECT 1 FROM DUAL                             2526.3 ns/op  (395842.07 ops/s)
+point select execute                           2856.0 ns/op  (350141.28 ops/s)
+EXPLAIN point select plan-only                 6033.4 ns/op  (165744.57 ops/s)
+range scan 100 rows execute                   33885.8 ns/op  (29510.93 ops/s)
+aggregate group execute                     2510354.0 ns/op  (398.35 ops/s)
+insert one row inside one large txn           10134.8 ns/op  (98670.42 ops/s)
+single-row insert + commit                   186251.2 ns/op  (5369.09 ops/s)
+point update + commit                        192462.7 ns/op  (5195.81 ops/s)
+
+Instrumented run 0 | ns workload wall_ns [I_setup,I_prepare,I_write,U_setup_scan,U_write,session,commit,scan,simple_scan,aggregate]
+ns bulk_insert 56876900 [6945100, 966500, 24573100, 0, 0, 4713400, 15441600, 0, 0, 0]
+ns point_select 142500000 [0, 0, 0, 0, 0, 41829500, 0, 0, 55736000, 0]
+ns range_scan_100_rows 41145000 [0, 0, 0, 0, 0, 1236000, 0, 0, 25334200, 0]
+ns index_branch_scan 43704000 [0, 0, 0, 0, 0, 1067700, 0, 0, 35289800, 0]
+ns aggregate_group_by 148985000 [0, 0, 0, 0, 0, 430800, 0, 87251500, 0, 53265400]
+ns transfer_txn_2_updates_1_insert 166351400 [3740700, 546100, 12669800, 21305400, 37454900, 10572800, 66956100, 0, 0, 0]
+ns join_audit_count 121830500 [0, 0, 0, 0, 0, 1381800, 0, 83013800, 0, 19275700]
+
+Instrumented run 1 | ns workload wall_ns [I_setup,I_prepare,I_write,U_setup_scan,U_write,session,commit,scan,simple_scan,aggregate]
+ns bulk_insert 65876600 [8450400, 1089400, 27895700, 0, 0, 5753800, 17414400, 0, 0, 0]
+ns point_select 143922100 [0, 0, 0, 0, 0, 43055900, 0, 0, 55558800, 0]
+ns range_scan_100_rows 42437100 [0, 0, 0, 0, 0, 1425700, 0, 0, 25856200, 0]
+ns index_branch_scan 42257000 [0, 0, 0, 0, 0, 1087700, 0, 0, 33959100, 0]
+ns aggregate_group_by 130883900 [0, 0, 0, 0, 0, 331500, 0, 76937200, 0, 46630300]
+ns transfer_txn_2_updates_1_insert 164851400 [3776100, 581000, 12533400, 21191900, 36945800, 10578800, 65793100, 0, 0, 0]
+ns join_audit_count 122272200 [0, 0, 0, 0, 0, 1384400, 0, 82338200, 0, 19725900]
+
+Instrumented run 2 | ns workload wall_ns [I_setup,I_prepare,I_write,U_setup_scan,U_write,session,commit,scan,simple_scan,aggregate]
+ns bulk_insert 51474500 [6620900, 896300, 22431900, 0, 0, 4390400, 13225700, 0, 0, 0]
+ns point_select 141831700 [0, 0, 0, 0, 0, 41608300, 0, 0, 55863700, 0]
+ns range_scan_100_rows 38884300 [0, 0, 0, 0, 0, 1296500, 0, 0, 23985900, 0]
+ns index_branch_scan 40659700 [0, 0, 0, 0, 0, 991000, 0, 0, 32956100, 0]
+ns aggregate_group_by 127120900 [0, 0, 0, 0, 0, 296100, 0, 72830900, 0, 47629800]
+ns transfer_txn_2_updates_1_insert 166318500 [3731000, 567500, 12694800, 21133600, 37098500, 10555200, 67474900, 0, 0, 0]
+ns join_audit_count 123878500 [0, 0, 0, 0, 0, 1436900, 0, 83621700, 0, 19829200]
+
+
+Repeat run Stock
+reader false false 32000 45700
+reader false true 1684500 2591100
+reader false false 21300 22600
+reader false true 1489400 2299900
+writers false 1 33414 320 24800 46600
+writers false 4 729 189 4308700 11820200
+writers false 16 1308 72 12444200 22658300
+reader true false 1303200 1610300
+reader true true 1399000 1827100
+reader true false 1485900 1838300
+reader true true 1162900 2049100
+writers true 1 668 160 1452600 1943500
+writers true 4 1243 87 2937100 4823100
+writers true 16 1831 50 7235900 12325300
+reader false false 22200 23200
+reader false true 2419800 2809600
+reader false false 30000 32900
+reader false true 1980500 2686600
+writers false 1 32036 320 26000 49400
+writers false 4 769 213 3980400 11234600
+writers false 16 1595 83 9022400 18199700
+reader true false 1284800 1600100
+reader true true 1276700 1592900
+reader true false 1436400 1763800
+reader true true 1259600 1608000
+writers true 1 690 160 1294800 2463000
+writers true 4 1899 71 2263300 3390900
+writers true 16 1988 42 7079600 11658500
+reader false false 34100 48500
+reader false true 1381800 2080900
+reader false false 30900 33200
+reader false true 1863600 2637300
+writers false 1 31934 320 30500 41700
+writers false 4 978 156 3373600 12546200
+writers false 16 1271 67 12682900 22450500
+reader true false 1468200 2463100
+reader true true 1555500 3320300
+reader true false 1450800 1943900
+reader true true 1440700 1746500
+writers true 1 608 160 1468500 2531400
+writers true 4 1344 77 2894100 5658100
+writers true 16 1999 44 6776100 11993000
+
+Repeat run Paged
+reader false false 22000 23200
+reader false true 32400 34400
+reader false false 22300 29600
+reader false true 32400 57000
+writers false 1 36061 320 26100 45300
+writers false 4 68342 166 47900 100900
+writers false 16 78562 86 179600 336600
+reader true false 1291300 2943400
+reader true true 1427200 3448300
+reader true false 1273800 2973900
+reader true true 1168000 1590100
+writers true 1 591 160 1437500 2973600
+writers true 4 1178 104 3389900 5282700
+writers true 16 2291 42 6007700 11640700
+reader false false 22600 23000
+reader false true 33300 69800
+reader false false 22500 24700
+reader false true 34400 70400
+writers false 1 31405 320 26600 50100
+writers false 4 60118 165 59300 112600
+writers false 16 93762 83 148100 229600
+reader true false 989400 2221200
+reader true true 971200 1263700
+reader true false 972700 1124900
+reader true true 978500 1844000
+writers true 1 384 160 2877400 4560000
+writers true 4 478 91 7796500 11595400
+writers true 16 908 42 15669900 24895600
+reader false false 22300 22900
+reader false true 32800 69000
+reader false false 21900 22400
+reader false true 31900 75600
+writers false 1 36051 320 26100 33500
+writers false 4 63857 168 54500 107600
+writers false 16 84023 86 169200 270100
+reader true false 1134500 1441500
+reader true true 1120400 1390600
+reader true false 986300 1301200
+reader true true 1120500 1959200
+writers true 1 900 160 995200 1435100
+writers true 4 1835 77 2095200 3286100
+writers true 16 2290 42 6244900 9178800
+
+Repeat profile 0
+ns bulk_insert 51237900 [7008700, 908200, 22441200, 0, 0, 4477100, 12353300, 0, 0, 0]
+ns point_select 135097800 [0, 0, 0, 0, 0, 40510300, 0, 0, 50941100, 0]
+ns range_scan_100_rows 31776100 [0, 0, 0, 0, 0, 1084100, 0, 0, 18219900, 0]
+ns index_branch_scan 38949100 [0, 0, 0, 0, 0, 1091800, 0, 0, 30565200, 0]
+ns aggregate_group_by 115549600 [0, 0, 0, 0, 0, 228200, 0, 65078500, 0, 44715600]
+ns transfer_txn_2_updates_1_insert 143270900 [3314200, 481400, 11627000, 18589200, 33132600, 9373600, 54989700, 0, 0, 0]
+ns join_audit_count 103361500 [0, 0, 0, 0, 0, 1167200, 0, 67438100, 0, 18196000]
+
+Repeat profile 1
+ns bulk_insert 47950000 [6580300, 876000, 21299000, 0, 0, 4215400, 11176000, 0, 0, 0]
+ns point_select 139627600 [0, 0, 0, 0, 0, 41780600, 0, 0, 52909100, 0]
+ns range_scan_100_rows 34539500 [0, 0, 0, 0, 0, 1288300, 0, 0, 19669400, 0]
+ns index_branch_scan 35614700 [0, 0, 0, 0, 0, 1076900, 0, 0, 27590300, 0]
+ns aggregate_group_by 127654200 [0, 0, 0, 0, 0, 301800, 0, 72936500, 0, 47625800]
+ns transfer_txn_2_updates_1_insert 242477300 [5199400, 1048400, 15303300, 31221100, 46862300, 15423100, 106229300, 0, 0, 0]
+ns join_audit_count 132987900 [0, 0, 0, 0, 0, 1802300, 0, 87127300, 0, 21026900]
+
+Repeat profile 2
+ns bulk_insert 65297000 [8124900, 1114100, 27983100, 0, 0, 5605800, 17559000, 0, 0, 0]
+ns point_select 146864500 [0, 0, 0, 0, 0, 43523100, 0, 0, 57109200, 0]
+ns range_scan_100_rows 44709300 [0, 0, 0, 0, 0, 1575900, 0, 0, 27216600, 0]
+ns index_branch_scan 43373100 [0, 0, 0, 0, 0, 1252900, 0, 0, 34530600, 0]
+ns aggregate_group_by 125635100 [0, 0, 0, 0, 0, 324600, 0, 72130700, 0, 46239200]
+ns transfer_txn_2_updates_1_insert 183600000 [4065900, 720200, 12793400, 24272700, 38912900, 11745500, 75865400, 0, 0, 0]
+ns join_audit_count 114671700 [0, 0, 0, 0, 0, 1311300, 0, 77287300, 0, 18575700]

@@ -421,6 +421,17 @@ impl Session {
                 binds.len()
             )));
         }
+        // Non-finite floats cannot participate in any comparison domain and
+        // are rejected at the bind boundary rather than leaking into storage,
+        // keys or expression evaluation.
+        if binds
+            .iter()
+            .any(|value| matches!(value, Value::Float64(v) if !v.is_finite()))
+        {
+            return Err(DbError::TypeMismatch(
+                "non-finite FLOAT bind values are not supported".to_string(),
+            ));
+        }
         let is_create_table = matches!(initially_parsed.statement, Statement::CreateTable(_));
         let is_create_view = matches!(initially_parsed.statement, Statement::CreateView(_));
         let is_explain = matches!(initially_parsed.statement, Statement::Explain { .. });

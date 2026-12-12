@@ -1,3 +1,5 @@
+#![allow(dead_code)]
+
 //! Shared test fixture and comparison helpers for trixdb-sql integration
 //! suites.
 //!
