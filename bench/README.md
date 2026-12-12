@@ -36,13 +36,53 @@ Default workload configuration:
 - 30 join/count queries between accounts and audit rows
 
 Every result row is consumed and checksummed by the harness. The checksums for
-point selects, range scans, grouped aggregates, and join counts are identical
-across all engines, which validates comparable query results rather than only
-measuring query submission time. `ops/s` uses the operation unit named in the
-workload: rows for bulk insert, statements for selects/scans/aggregates/joins,
-and complete multi-statement transactions for transfers. For bulk insert the
-per-operation latency fields describe batch latency, while throughput is rows
-per second.
+point selects, range scans, grouped aggregates, and join counts must be
+identical across all engines; any divergence is a hard failure, never a
+warning. `ops/s` uses the operation unit named in the workload: rows for bulk
+insert, statements for selects/scans/aggregates/joins, and complete
+multi-statement transactions for transfers. For bulk insert the per-operation
+latency fields describe batch latency, while throughput is rows per second.
+
+## Harness verification contract (report schema v2)
+
+Report schema version 2 replaces the original harness. **Schema v1 result
+files (`results-baseline.json`, `results-final.json` and the other
+`results-*.json` in this directory) are incomparable with v2 output**: v1
+picked zero-based account ids against one-based data (id 0 never existed, id N
+was never queried — the known 50k-point-operation failure), hashed only value
+lengths for strings, and downgraded mismatches and engine failures to
+warnings.
+
+Schema v2 verification, all of which must pass for a run to exit zero:
+
+- `pick_index` is zero-based mixing; `account_id` adds one, so every picked id
+  exists. Harness unit tests cover n=1,2,99,100,101,5000 including first/last
+  legal range windows and a 50,000-operation point-select no-miss run.
+- Every transfer requires exactly one affected row per UPDATE and per INSERT;
+  any deviation rolls back and fails the engine.
+- After bulk insert and again after transfers, each engine performs an
+  untimed ordered full-table export of accounts and audit. The harness
+  verifies every row — id, branch, exact balance and full name content —
+  against an independent Rust model of the operation trace, plus the complete
+  audit triple sequence.
+- Before each timed read workload, fixed probe reads are replayed untimed at
+  the same database state and compared value-by-value against the model:
+  point lookups as sequences, range scans as ordered sequences, branch scans
+  as sorted multisets (they carry no ORDER BY), aggregates and join counts as
+  exact rows. No sum-only or count-only verification.
+- Timed results are consumed through one harness-owned sink with identical
+  semantics for every engine: a type tag, a length and the complete bytes of
+  every value feed the checksum (ordered workloads in arrival order, the
+  unordered branch scan as a sorted multiset). Time spent inside the sink is
+  measured separately and reported per workload as `checksum_overhead_ms`.
+- Any engine error, verification failure or cross-engine checksum divergence
+  produces a machine-readable `failures` / `checksum_mismatches` entry in the
+  JSON report (which is still written) and a nonzero process exit. Nothing is
+  skipped or downgraded to a warning.
+- Harness self-tests (`cargo test` in this workspace) inject a bad balance,
+  an equal-length changed name, a dropped tuple, a duplicated tuple and a
+  failing adapter; each must make verification fail, while a permutation of
+  an unordered result must pass.
 
 Important comparability notes:
 
@@ -220,8 +260,8 @@ Interpretation:
   (548 vs 694 ops/s) and is far ahead of GlueSQL-redb everywhere. It remains
   far ahead of DuckDB on every OLTP-shaped workload except aggregation, where
   DuckDB's vectorized execution leads by roughly 3.4x.
-- trixdb file-mode point selects are now slightly ahead of SQLite file mode in
-  this run (333k vs 423k is within run-to-run variance; they are the same order
+- trixdb file-mode point selects are now within variance of SQLite file mode
+  in this run (333k vs 423k — trixdb remains behind, but they are the same order
   of magnitude), and range scans are close (25k vs 32k). SQLite memory remains
   about 3.2x faster on point selects, 1.4-1.9x on scans, 2.8x on aggregation,
   7.6x on the join/count, and 12x on small write transactions.

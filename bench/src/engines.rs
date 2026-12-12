@@ -2,7 +2,7 @@ use std::path::Path;
 
 use anyhow::{Context, Result, anyhow};
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AccountRow {
     pub id: i64,
     pub branch: i64,
@@ -10,33 +10,35 @@ pub struct AccountRow {
     pub name: String,
 }
 
-#[derive(Clone, Copy, Debug, Default)]
-pub struct QueryOutcome {
-    pub rows: u64,
-    pub checksum: u64,
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AuditRow {
+    pub id: i64,
+    pub account_id: i64,
+    pub amount_cents: i64,
 }
 
-impl QueryOutcome {
-    pub fn absorb(&mut self, other: QueryOutcome) {
-        self.rows += other.rows;
-        self.checksum = combine_checksum(self.checksum, other.checksum);
+/// Canonical typed value used for full-value comparison across engines.
+/// Every adapter converts its native representation into this model, so the
+/// harness — not the engines — owns result consumption, checksums and
+/// verification with literally identical sink semantics.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum BenchValue {
+    Null,
+    Int(i64),
+    Text(String),
+}
+
+impl BenchValue {
+    pub fn as_int(&self) -> Result<i64> {
+        match self {
+            BenchValue::Int(v) => Ok(*v),
+            other => Err(anyhow!("expected integer value, got {other:?}")),
+        }
     }
 }
 
-pub fn combine_checksum(left: u64, right: u64) -> u64 {
-    left.wrapping_mul(1_099_511_628_211)
-        .wrapping_add(right)
-        .rotate_left(7)
-}
-
-pub fn row_checksum(parts: &[u64]) -> u64 {
-    let mut hash = 0xcbf2_9ce4_8422_2325u64;
-    for part in parts {
-        hash ^= *part;
-        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
-    }
-    hash
-}
+/// One result row in canonical form.
+pub type BenchRow = Vec<BenchValue>;
 
 pub trait BenchEngine {
     fn name(&self) -> &'static str;
@@ -46,6 +48,7 @@ pub trait BenchEngine {
     fn setup(&mut self) -> Result<()>;
     fn begin(&mut self) -> Result<()>;
     fn commit(&mut self) -> Result<()>;
+    fn rollback(&mut self) -> Result<()>;
     fn checkpoint(&mut self) -> Result<()> {
         Ok(())
     }
@@ -53,11 +56,20 @@ pub trait BenchEngine {
     fn insert_account(&mut self, row: &AccountRow) -> Result<u64>;
     fn insert_audit(&mut self, id: i64, account_id: i64, amount_cents: i64) -> Result<u64>;
     fn update_balance(&mut self, id: i64, delta_cents: i64) -> Result<u64>;
-    fn point_select(&mut self, id: i64) -> Result<QueryOutcome>;
-    fn range_scan(&mut self, start_id: i64, end_id: i64) -> Result<QueryOutcome>;
-    fn branch_scan(&mut self, branch: i64) -> Result<QueryOutcome>;
-    fn aggregate_accounts(&mut self) -> Result<QueryOutcome>;
-    fn join_audit_count(&mut self, branch: i64) -> Result<QueryOutcome>;
+
+    /// Read methods return fully typed rows. The timed loop consumes them
+    /// through the harness sink; validation compares them value by value.
+    fn point_select(&mut self, id: i64) -> Result<Vec<BenchRow>>;
+    fn range_scan(&mut self, start_id: i64, end_id: i64) -> Result<Vec<BenchRow>>;
+    fn branch_scan(&mut self, branch: i64) -> Result<Vec<BenchRow>>;
+    /// `(branch, count, sum)` ordered by branch.
+    fn aggregate_accounts(&mut self) -> Result<Vec<BenchRow>>;
+    fn join_audit_count(&mut self, branch: i64) -> Result<Vec<BenchRow>>;
+
+    /// Untimed full-table ordered exports used by the independent-model
+    /// state verification. Accounts ordered by id, audit by id.
+    fn export_accounts(&mut self) -> Result<Vec<AccountRow>>;
+    fn export_audit(&mut self) -> Result<Vec<AuditRow>>;
 }
 
 const CREATE_ACCOUNTS: &str = "CREATE TABLE bench_accounts (
@@ -84,12 +96,54 @@ fn setup_sql() -> [&'static str; 4] {
     ]
 }
 
+const EXPORT_ACCOUNTS_SQL: &str =
+    "SELECT id, branch, balance_cents, name FROM bench_accounts ORDER BY id";
+const EXPORT_AUDIT_SQL: &str = "SELECT id, account_id, amount_cents FROM bench_audit ORDER BY id";
+
 fn validate_affected(affected: u64) -> Result<u64> {
     if affected == 0 {
         Err(anyhow!("statement affected zero rows"))
     } else {
         Ok(affected)
     }
+}
+
+fn account_from_row(row: &BenchRow) -> Result<AccountRow> {
+    if row.len() != 4 {
+        return Err(anyhow!(
+            "account row has {} columns instead of 4",
+            row.len()
+        ));
+    }
+    let name = match &row[3] {
+        BenchValue::Text(name) => name.clone(),
+        other => return Err(anyhow!("account name is not text: {other:?}")),
+    };
+    Ok(AccountRow {
+        id: row[0].as_int()?,
+        branch: row[1].as_int()?,
+        balance_cents: row[2].as_int()?,
+        name,
+    })
+}
+
+fn audit_from_row(row: &BenchRow) -> Result<AuditRow> {
+    if row.len() != 3 {
+        return Err(anyhow!("audit row has {} columns instead of 3", row.len()));
+    }
+    Ok(AuditRow {
+        id: row[0].as_int()?,
+        account_id: row[1].as_int()?,
+        amount_cents: row[2].as_int()?,
+    })
+}
+
+pub fn accounts_from_rows(rows: &[BenchRow]) -> Result<Vec<AccountRow>> {
+    rows.iter().map(account_from_row).collect()
+}
+
+pub fn audit_from_rows(rows: &[BenchRow]) -> Result<Vec<AuditRow>> {
+    rows.iter().map(audit_from_row).collect()
 }
 
 // ---------- trixdb ----------
@@ -137,43 +191,55 @@ impl TrixdbEngine {
             .map_err(|error| anyhow!(error.to_string()))
     }
 
-    fn execute_outcome(&mut self, sql: &str, binds: &[trixdb::Value]) -> Result<QueryOutcome> {
+    fn query_rows(&mut self, sql: &str, binds: &[trixdb::Value]) -> Result<Vec<BenchRow>> {
         match self.execute(sql, binds)? {
             trixdb::ExecResult::Rows(mut rows) => {
-                let mut outcome = QueryOutcome::default();
+                let mut out = Vec::new();
                 while let Some(row) = rows
                     .next_row()
                     .map_err(|error| anyhow!(error.to_string()))?
                 {
-                    outcome.rows += 1;
-                    let parts = row
-                        .values
-                        .iter()
-                        .map(trix_value_checksum)
-                        .collect::<Vec<_>>();
-                    outcome.checksum = combine_checksum(outcome.checksum, row_checksum(&parts));
+                    out.push(
+                        row.values
+                            .iter()
+                            .map(bench_value_from_trix)
+                            .collect::<Result<Vec<_>>>()?,
+                    );
                 }
-                Ok(outcome)
+                Ok(out)
             }
-            trixdb::ExecResult::Affected(count) => Ok(QueryOutcome {
-                rows: count,
-                checksum: count,
-            }),
+            trixdb::ExecResult::Affected(count) => {
+                Err(anyhow!("expected rows but statement affected {count} rows"))
+            }
+        }
+    }
+
+    fn execute_affected(&mut self, sql: &str, binds: &[trixdb::Value]) -> Result<u64> {
+        match self.execute(sql, binds)? {
+            trixdb::ExecResult::Affected(count) => validate_affected(count),
+            trixdb::ExecResult::Rows(_) => Err(anyhow!("expected affected count, got rows")),
         }
     }
 }
 
-fn trix_value_checksum(value: &trixdb::Value) -> u64 {
-    match value {
-        trixdb::Value::Null => 0,
-        trixdb::Value::Bool(v) => u64::from(*v),
-        trixdb::Value::Int64(v) => *v as u64,
-        trixdb::Value::Float64(v) => *v as u64,
-        trixdb::Value::Decimal(v) => v.mantissa() as u64,
-        trixdb::Value::Varchar(v) => v.len() as u64,
-        trixdb::Value::Timestamp(v) => *v as u64,
-        trixdb::Value::Bytes(v) => v.len() as u64,
-    }
+fn bench_value_from_trix(value: &trixdb::Value) -> Result<BenchValue> {
+    Ok(match value {
+        trixdb::Value::Null => BenchValue::Null,
+        trixdb::Value::Bool(v) => BenchValue::Int(i64::from(*v)),
+        trixdb::Value::Int64(v) => BenchValue::Int(*v),
+        trixdb::Value::Decimal(v) => {
+            if v.scale() != 0 {
+                return Err(anyhow!("non-integer decimal in benchmark row: {v}"));
+            }
+            BenchValue::Int(
+                v.mantissa()
+                    .try_into()
+                    .map_err(|_| anyhow!("decimal {v} does not fit i64"))?,
+            )
+        }
+        trixdb::Value::Varchar(v) => BenchValue::Text(v.clone()),
+        other => return Err(anyhow!("unsupported trixdb value in benchmark: {other:?}")),
+    })
 }
 
 impl BenchEngine for TrixdbEngine {
@@ -202,8 +268,13 @@ impl BenchEngine for TrixdbEngine {
         Ok(())
     }
 
+    fn rollback(&mut self) -> Result<()> {
+        self.execute("ROLLBACK", &[])?;
+        Ok(())
+    }
+
     fn insert_account(&mut self, row: &AccountRow) -> Result<u64> {
-        let outcome = self.execute_outcome(
+        self.execute_affected(
             "INSERT INTO bench_accounts(id, branch, balance_cents, name) VALUES ($1, $2, $3, $4)",
             &[
                 trixdb::Value::Int64(row.id),
@@ -211,63 +282,68 @@ impl BenchEngine for TrixdbEngine {
                 trixdb::Value::Int64(row.balance_cents),
                 trixdb::Value::Varchar(row.name.clone()),
             ],
-        )?;
-        validate_affected(outcome.rows)
+        )
     }
 
     fn insert_audit(&mut self, id: i64, account_id: i64, amount_cents: i64) -> Result<u64> {
-        let outcome = self.execute_outcome(
+        self.execute_affected(
             "INSERT INTO bench_audit(id, account_id, amount_cents) VALUES ($1, $2, $3)",
             &[
                 trixdb::Value::Int64(id),
                 trixdb::Value::Int64(account_id),
                 trixdb::Value::Int64(amount_cents),
             ],
-        )?;
-        validate_affected(outcome.rows)
+        )
     }
 
     fn update_balance(&mut self, id: i64, delta_cents: i64) -> Result<u64> {
-        let outcome = self.execute_outcome(
+        self.execute_affected(
             "UPDATE bench_accounts SET balance_cents = balance_cents + $1 WHERE id = $2",
             &[trixdb::Value::Int64(delta_cents), trixdb::Value::Int64(id)],
-        )?;
-        validate_affected(outcome.rows)
+        )
     }
 
-    fn point_select(&mut self, id: i64) -> Result<QueryOutcome> {
-        self.execute_outcome(
+    fn point_select(&mut self, id: i64) -> Result<Vec<BenchRow>> {
+        self.query_rows(
             "SELECT id, branch, balance_cents, name FROM bench_accounts WHERE id = $1",
             &[trixdb::Value::Int64(id)],
         )
     }
 
-    fn range_scan(&mut self, start_id: i64, end_id: i64) -> Result<QueryOutcome> {
-        self.execute_outcome(
+    fn range_scan(&mut self, start_id: i64, end_id: i64) -> Result<Vec<BenchRow>> {
+        self.query_rows(
             "SELECT id, branch, balance_cents, name FROM bench_accounts WHERE id >= $1 AND id < $2 ORDER BY id",
             &[trixdb::Value::Int64(start_id), trixdb::Value::Int64(end_id)],
         )
     }
 
-    fn branch_scan(&mut self, branch: i64) -> Result<QueryOutcome> {
-        self.execute_outcome(
+    fn branch_scan(&mut self, branch: i64) -> Result<Vec<BenchRow>> {
+        self.query_rows(
             "SELECT id, branch, balance_cents, name FROM bench_accounts WHERE branch = $1",
             &[trixdb::Value::Int64(branch)],
         )
     }
 
-    fn aggregate_accounts(&mut self) -> Result<QueryOutcome> {
-        self.execute_outcome(
+    fn aggregate_accounts(&mut self) -> Result<Vec<BenchRow>> {
+        self.query_rows(
             "SELECT branch, COUNT(*), SUM(balance_cents) FROM bench_accounts GROUP BY branch ORDER BY branch",
             &[],
         )
     }
 
-    fn join_audit_count(&mut self, branch: i64) -> Result<QueryOutcome> {
-        self.execute_outcome(
+    fn join_audit_count(&mut self, branch: i64) -> Result<Vec<BenchRow>> {
+        self.query_rows(
             "SELECT COUNT(*) FROM bench_accounts a JOIN bench_audit t ON t.account_id = a.id WHERE a.branch = $1",
             &[trixdb::Value::Int64(branch)],
         )
+    }
+
+    fn export_accounts(&mut self) -> Result<Vec<AccountRow>> {
+        accounts_from_rows(&self.query_rows(EXPORT_ACCOUNTS_SQL, &[])?)
+    }
+
+    fn export_audit(&mut self) -> Result<Vec<AuditRow>> {
+        audit_from_rows(&self.query_rows(EXPORT_AUDIT_SQL, &[])?)
     }
 }
 
@@ -301,32 +377,30 @@ impl SqliteEngine {
         Ok(Self { conn, memory })
     }
 
-    fn query_outcome(&mut self, sql: &str, params: impl rusqlite::Params) -> Result<QueryOutcome> {
+    fn query_rows(&mut self, sql: &str, params: impl rusqlite::Params) -> Result<Vec<BenchRow>> {
         let mut stmt = self.conn.prepare_cached(sql)?;
         let mut rows = stmt.query(params)?;
-        let mut outcome = QueryOutcome::default();
+        let mut out = Vec::new();
         while let Some(row) = rows.next()? {
-            outcome.rows += 1;
             let width = row.as_ref().column_count();
-            let mut parts = Vec::with_capacity(width);
+            let mut bench_row = Vec::with_capacity(width);
             for index in 0..width {
                 let value: rusqlite::types::Value = row.get(index)?;
-                parts.push(sqlite_value_checksum(&value));
+                bench_row.push(bench_value_from_sqlite(&value)?);
             }
-            outcome.checksum = combine_checksum(outcome.checksum, row_checksum(&parts));
+            out.push(bench_row);
         }
-        Ok(outcome)
+        Ok(out)
     }
 }
 
-fn sqlite_value_checksum(value: &rusqlite::types::Value) -> u64 {
-    match value {
-        rusqlite::types::Value::Null => 0,
-        rusqlite::types::Value::Integer(v) => *v as u64,
-        rusqlite::types::Value::Real(v) => *v as u64,
-        rusqlite::types::Value::Text(v) => v.len() as u64,
-        rusqlite::types::Value::Blob(v) => v.len() as u64,
-    }
+fn bench_value_from_sqlite(value: &rusqlite::types::Value) -> Result<BenchValue> {
+    Ok(match value {
+        rusqlite::types::Value::Null => BenchValue::Null,
+        rusqlite::types::Value::Integer(v) => BenchValue::Int(*v),
+        rusqlite::types::Value::Text(v) => BenchValue::Text(v.clone()),
+        other => return Err(anyhow!("unsupported sqlite value in benchmark: {other:?}")),
+    })
 }
 
 impl BenchEngine for SqliteEngine {
@@ -360,6 +434,11 @@ impl BenchEngine for SqliteEngine {
 
     fn commit(&mut self) -> Result<()> {
         self.conn.execute_batch("COMMIT")?;
+        Ok(())
+    }
+
+    fn rollback(&mut self) -> Result<()> {
+        self.conn.execute_batch("ROLLBACK")?;
         Ok(())
     }
 
@@ -408,39 +487,47 @@ impl BenchEngine for SqliteEngine {
         validate_affected(affected)
     }
 
-    fn point_select(&mut self, id: i64) -> Result<QueryOutcome> {
-        self.query_outcome(
+    fn point_select(&mut self, id: i64) -> Result<Vec<BenchRow>> {
+        self.query_rows(
             "SELECT id, branch, balance_cents, name FROM bench_accounts WHERE id = $1",
             rusqlite::params![id],
         )
     }
 
-    fn range_scan(&mut self, start_id: i64, end_id: i64) -> Result<QueryOutcome> {
-        self.query_outcome(
+    fn range_scan(&mut self, start_id: i64, end_id: i64) -> Result<Vec<BenchRow>> {
+        self.query_rows(
             "SELECT id, branch, balance_cents, name FROM bench_accounts WHERE id >= $1 AND id < $2 ORDER BY id",
             rusqlite::params![start_id, end_id],
         )
     }
 
-    fn branch_scan(&mut self, branch: i64) -> Result<QueryOutcome> {
-        self.query_outcome(
+    fn branch_scan(&mut self, branch: i64) -> Result<Vec<BenchRow>> {
+        self.query_rows(
             "SELECT id, branch, balance_cents, name FROM bench_accounts WHERE branch = $1",
             rusqlite::params![branch],
         )
     }
 
-    fn aggregate_accounts(&mut self) -> Result<QueryOutcome> {
-        self.query_outcome(
+    fn aggregate_accounts(&mut self) -> Result<Vec<BenchRow>> {
+        self.query_rows(
             "SELECT branch, COUNT(*), SUM(balance_cents) FROM bench_accounts GROUP BY branch ORDER BY branch",
             [],
         )
     }
 
-    fn join_audit_count(&mut self, branch: i64) -> Result<QueryOutcome> {
-        self.query_outcome(
+    fn join_audit_count(&mut self, branch: i64) -> Result<Vec<BenchRow>> {
+        self.query_rows(
             "SELECT COUNT(*) FROM bench_accounts a JOIN bench_audit t ON t.account_id = a.id WHERE a.branch = $1",
             rusqlite::params![branch],
         )
+    }
+
+    fn export_accounts(&mut self) -> Result<Vec<AccountRow>> {
+        accounts_from_rows(&self.query_rows(EXPORT_ACCOUNTS_SQL, [])?)
+    }
+
+    fn export_audit(&mut self) -> Result<Vec<AuditRow>> {
+        audit_from_rows(&self.query_rows(EXPORT_AUDIT_SQL, [])?)
     }
 }
 
@@ -481,23 +568,25 @@ where
             .map_err(|error| anyhow!(error.to_string()))
     }
 
-    fn query_outcome(
+    fn query_rows(
         &mut self,
         sql: &str,
         params: Vec<gluesql::core::prelude::ParamLiteral>,
-    ) -> Result<QueryOutcome> {
+    ) -> Result<Vec<BenchRow>> {
         let payloads = self.execute_params(sql, params)?;
-        let mut outcome = QueryOutcome::default();
+        let mut out = Vec::new();
         for payload in payloads {
             if let gluesql::core::prelude::Payload::Select { rows, .. } = payload {
                 for row in rows {
-                    outcome.rows += 1;
-                    let parts = row.iter().map(glue_value_checksum).collect::<Vec<_>>();
-                    outcome.checksum = combine_checksum(outcome.checksum, row_checksum(&parts));
+                    out.push(
+                        row.iter()
+                            .map(bench_value_from_glue)
+                            .collect::<Result<Vec<_>>>()?,
+                    );
                 }
             }
         }
-        Ok(outcome)
+        Ok(out)
     }
 
     fn execute_affected(
@@ -521,28 +610,33 @@ where
     }
 }
 
-fn glue_value_checksum(value: &gluesql::core::data::Value) -> u64 {
+fn bench_value_from_glue(value: &gluesql::core::data::Value) -> Result<BenchValue> {
     use gluesql::core::data::Value as V;
-    match value {
-        V::Bool(v) => u64::from(*v),
-        V::I8(v) => *v as u64,
-        V::I16(v) => *v as u64,
-        V::I32(v) => *v as u64,
-        V::I64(v) => *v as u64,
-        V::I128(v) => *v as u64,
-        V::U8(v) => u64::from(*v),
-        V::U16(v) => u64::from(*v),
-        V::U32(v) => u64::from(*v),
-        V::U64(v) => *v,
-        V::U128(v) => *v as u64,
-        V::F32(v) => *v as u64,
-        V::F64(v) => *v as u64,
-        V::Decimal(v) => v.mantissa() as u64,
-        V::Str(v) => v.len() as u64,
-        V::Bytea(v) => v.len() as u64,
-        V::Null => 0,
-        other => format!("{other:?}").len() as u64,
-    }
+    Ok(match value {
+        V::Bool(v) => BenchValue::Int(i64::from(*v)),
+        V::I8(v) => BenchValue::Int(i64::from(*v)),
+        V::I16(v) => BenchValue::Int(i64::from(*v)),
+        V::I32(v) => BenchValue::Int(i64::from(*v)),
+        V::I64(v) => BenchValue::Int(*v),
+        V::U8(v) => BenchValue::Int(i64::from(*v)),
+        V::U16(v) => BenchValue::Int(i64::from(*v)),
+        V::U32(v) => BenchValue::Int(i64::from(*v)),
+        V::U64(v) => BenchValue::Int(
+            (*v).try_into()
+                .map_err(|_| anyhow!("u64 value {v} does not fit i64"))?,
+        ),
+        V::I128(v) => BenchValue::Int(
+            (*v).try_into()
+                .map_err(|_| anyhow!("i128 value {v} does not fit i64"))?,
+        ),
+        V::U128(v) => BenchValue::Int(
+            (*v).try_into()
+                .map_err(|_| anyhow!("u128 value {v} does not fit i64"))?,
+        ),
+        V::Str(v) => BenchValue::Text(v.clone()),
+        V::Null => BenchValue::Null,
+        other => return Err(anyhow!("unsupported gluesql value in benchmark: {other:?}")),
+    })
 }
 
 macro_rules! glue_params {
@@ -596,6 +690,13 @@ where
         Ok(())
     }
 
+    fn rollback(&mut self) -> Result<()> {
+        if !self.memory {
+            self.execute_params("ROLLBACK", Vec::new())?;
+        }
+        Ok(())
+    }
+
     fn insert_account(&mut self, row: &AccountRow) -> Result<u64> {
         self.execute_affected(
             "INSERT INTO bench_accounts(id, branch, balance_cents, name) VALUES ($1, $2, $3, $4)",
@@ -617,39 +718,47 @@ where
         )
     }
 
-    fn point_select(&mut self, id: i64) -> Result<QueryOutcome> {
-        self.query_outcome(
+    fn point_select(&mut self, id: i64) -> Result<Vec<BenchRow>> {
+        self.query_rows(
             "SELECT id, branch, balance_cents, name FROM bench_accounts WHERE id = $1",
             glue_params![id],
         )
     }
 
-    fn range_scan(&mut self, start_id: i64, end_id: i64) -> Result<QueryOutcome> {
-        self.query_outcome(
+    fn range_scan(&mut self, start_id: i64, end_id: i64) -> Result<Vec<BenchRow>> {
+        self.query_rows(
             "SELECT id, branch, balance_cents, name FROM bench_accounts WHERE id >= $1 AND id < $2 ORDER BY id",
             glue_params![start_id, end_id],
         )
     }
 
-    fn branch_scan(&mut self, branch: i64) -> Result<QueryOutcome> {
-        self.query_outcome(
+    fn branch_scan(&mut self, branch: i64) -> Result<Vec<BenchRow>> {
+        self.query_rows(
             "SELECT id, branch, balance_cents, name FROM bench_accounts WHERE branch = $1",
             glue_params![branch],
         )
     }
 
-    fn aggregate_accounts(&mut self) -> Result<QueryOutcome> {
-        self.query_outcome(
+    fn aggregate_accounts(&mut self) -> Result<Vec<BenchRow>> {
+        self.query_rows(
             "SELECT branch, COUNT(*), SUM(balance_cents) FROM bench_accounts GROUP BY branch ORDER BY branch",
             Vec::new(),
         )
     }
 
-    fn join_audit_count(&mut self, branch: i64) -> Result<QueryOutcome> {
-        self.query_outcome(
+    fn join_audit_count(&mut self, branch: i64) -> Result<Vec<BenchRow>> {
+        self.query_rows(
             "SELECT COUNT(*) FROM bench_accounts a JOIN bench_audit t ON t.account_id = a.id WHERE a.branch = $1",
             glue_params![branch],
         )
+    }
+
+    fn export_accounts(&mut self) -> Result<Vec<AccountRow>> {
+        accounts_from_rows(&self.query_rows(EXPORT_ACCOUNTS_SQL, Vec::new())?)
+    }
+
+    fn export_audit(&mut self) -> Result<Vec<AuditRow>> {
+        audit_from_rows(&self.query_rows(EXPORT_AUDIT_SQL, Vec::new())?)
     }
 }
 
@@ -673,45 +782,44 @@ impl DuckdbEngine {
         Ok(Self { conn, memory })
     }
 
-    fn query_outcome(&mut self, sql: &str, params: impl duckdb::Params) -> Result<QueryOutcome> {
+    fn query_rows(&mut self, sql: &str, params: impl duckdb::Params) -> Result<Vec<BenchRow>> {
         let mut stmt = self.conn.prepare_cached(sql)?;
         let mut rows = stmt.query(params)?;
-        let mut outcome = QueryOutcome::default();
+        let mut out = Vec::new();
         while let Some(row) = rows.next()? {
-            outcome.rows += 1;
             let width = row.as_ref().column_count();
-            let mut parts = Vec::with_capacity(width);
+            let mut bench_row = Vec::with_capacity(width);
             for index in 0..width {
                 let value: duckdb::types::Value = row.get(index)?;
-                parts.push(duckdb_value_checksum(&value));
+                bench_row.push(bench_value_from_duckdb(&value)?);
             }
-            outcome.checksum = combine_checksum(outcome.checksum, row_checksum(&parts));
+            out.push(bench_row);
         }
-        Ok(outcome)
+        Ok(out)
     }
 }
 
-fn duckdb_value_checksum(value: &duckdb::types::Value) -> u64 {
+fn bench_value_from_duckdb(value: &duckdb::types::Value) -> Result<BenchValue> {
     use duckdb::types::Value as V;
-    match value {
-        V::Null => 0,
-        V::Boolean(v) => u64::from(*v),
-        V::TinyInt(v) => *v as u64,
-        V::SmallInt(v) => *v as u64,
-        V::Int(v) => *v as u64,
-        V::BigInt(v) => *v as u64,
-        V::HugeInt(v) => *v as u64,
-        V::UHugeInt(v) => *v as u64,
-        V::UTinyInt(v) => u64::from(*v),
-        V::USmallInt(v) => u64::from(*v),
-        V::UInt(v) => u64::from(*v),
-        V::UBigInt(v) => *v,
-        V::Float(v) => *v as u64,
-        V::Double(v) => *v as u64,
-        V::Text(v) => v.len() as u64,
-        V::Blob(v) | V::Geometry(v) => v.len() as u64,
-        other => format!("{other:?}").len() as u64,
-    }
+    Ok(match value {
+        V::Null => BenchValue::Null,
+        V::Boolean(v) => BenchValue::Int(i64::from(*v)),
+        V::TinyInt(v) => BenchValue::Int(i64::from(*v)),
+        V::SmallInt(v) => BenchValue::Int(i64::from(*v)),
+        V::Int(v) => BenchValue::Int(i64::from(*v)),
+        V::BigInt(v) => BenchValue::Int(*v),
+        // DuckDB returns COUNT(*) as HugeInt; benchmark counts fit i64.
+        V::HugeInt(v) => BenchValue::Int(
+            (*v).try_into()
+                .map_err(|_| anyhow!("hugeint value {v} does not fit i64"))?,
+        ),
+        V::UHugeInt(v) => BenchValue::Int(
+            (*v).try_into()
+                .map_err(|_| anyhow!("uhugeint value {v} does not fit i64"))?,
+        ),
+        V::Text(v) => BenchValue::Text(v.clone()),
+        other => return Err(anyhow!("unsupported duckdb value in benchmark: {other:?}")),
+    })
 }
 
 impl BenchEngine for DuckdbEngine {
@@ -741,6 +849,11 @@ impl BenchEngine for DuckdbEngine {
 
     fn commit(&mut self) -> Result<()> {
         self.conn.execute_batch("COMMIT")?;
+        Ok(())
+    }
+
+    fn rollback(&mut self) -> Result<()> {
+        self.conn.execute_batch("ROLLBACK")?;
         Ok(())
     }
 
@@ -786,39 +899,47 @@ impl BenchEngine for DuckdbEngine {
         validate_affected(affected)
     }
 
-    fn point_select(&mut self, id: i64) -> Result<QueryOutcome> {
-        self.query_outcome(
+    fn point_select(&mut self, id: i64) -> Result<Vec<BenchRow>> {
+        self.query_rows(
             "SELECT id, branch, balance_cents, name FROM bench_accounts WHERE id = $1",
             duckdb::params![id],
         )
     }
 
-    fn range_scan(&mut self, start_id: i64, end_id: i64) -> Result<QueryOutcome> {
-        self.query_outcome(
+    fn range_scan(&mut self, start_id: i64, end_id: i64) -> Result<Vec<BenchRow>> {
+        self.query_rows(
             "SELECT id, branch, balance_cents, name FROM bench_accounts WHERE id >= $1 AND id < $2 ORDER BY id",
             duckdb::params![start_id, end_id],
         )
     }
 
-    fn branch_scan(&mut self, branch: i64) -> Result<QueryOutcome> {
-        self.query_outcome(
+    fn branch_scan(&mut self, branch: i64) -> Result<Vec<BenchRow>> {
+        self.query_rows(
             "SELECT id, branch, balance_cents, name FROM bench_accounts WHERE branch = $1",
             duckdb::params![branch],
         )
     }
 
-    fn aggregate_accounts(&mut self) -> Result<QueryOutcome> {
-        self.query_outcome(
+    fn aggregate_accounts(&mut self) -> Result<Vec<BenchRow>> {
+        self.query_rows(
             "SELECT branch, COUNT(*), SUM(balance_cents) FROM bench_accounts GROUP BY branch ORDER BY branch",
             [],
         )
     }
 
-    fn join_audit_count(&mut self, branch: i64) -> Result<QueryOutcome> {
-        self.query_outcome(
+    fn join_audit_count(&mut self, branch: i64) -> Result<Vec<BenchRow>> {
+        self.query_rows(
             "SELECT COUNT(*) FROM bench_accounts a JOIN bench_audit t ON t.account_id = a.id WHERE a.branch = $1",
             duckdb::params![branch],
         )
+    }
+
+    fn export_accounts(&mut self) -> Result<Vec<AccountRow>> {
+        accounts_from_rows(&self.query_rows(EXPORT_ACCOUNTS_SQL, [])?)
+    }
+
+    fn export_audit(&mut self) -> Result<Vec<AuditRow>> {
+        audit_from_rows(&self.query_rows(EXPORT_AUDIT_SQL, [])?)
     }
 }
 
