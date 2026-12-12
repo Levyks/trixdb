@@ -219,3 +219,39 @@ Implemented:
 Q1 rest → C1 → C2 → C3 → K1–K3 → Q2 → D3 → C4 → M1/M2 → P1–P3 → W1–W3 → R1,
 then Oracle-Docker comparison. Verify with
 `python -B review/roadmap/check.py root <timeout> <args>`.
+
+
+## 2025-continuation — probe-rounding wrong-results fix (commit pending)
+
+Found while starting Q1.3 sections 1-3: probe literals were converted with
+ASSIGNMENT coercion, which rounds decimals to the column scale —
+`stored 1.23 = probe 1.234` wrongly matched on NUMBER(5,2). Fixed:
+`rowstore::convert_probe_value` converts probes in the exact comparison
+domain without scale rounding (decimal key encoding is scale-normalized, so
+unchanged-scale probes encode correctly). Probe-matrix regression tests in
+comparison_domain.rs cover the spec's NUMBER(5,2) cases with and without an
+index, plus integral-decimal cross-scale matching. 12/12 battery tests pass,
+all 37 workspace suites green.
+
+**IMPORTANT pre-existing issue documented for K2:** NUMBER columns store
+Int64 fast-path values for integer input but Decimal values for decimal
+input — mixed representations in one column encode to different key bytes,
+so key ordering interleaves and probes can miss rows across representations.
+This is the canonical-key-representation problem K2/K3 own; do not try to
+fix it in probe conversion.
+
+**Resume here — Q1 remainder:**
+1. Q1.1 step 2: full logical join binding (equated slot pairs, output slot
+   mapping, backwards-computed needed slots, decode presence-bitmap
+   instrumentation that fails reads of omitted slots; only then remove the
+   projected-decode disable for implicit joins from Q1.1 step 1).
+2. Q1.3 sections 1-3 remaining pieces: consumed-predicate-ID tracking
+   (residual elision currently proof-by-ExactPredicateStats-shape rather
+   than tracked predicate consumption), composite-prefix range arithmetic
+   verification, forced-scan cross-comparison of SELECT/UPDATE/DELETE/joins/
+   partition pruning via the test-support controls. The type-exactness and
+   scale-exactness halves are DONE (probe_exactly_comparable +
+   convert_probe_value).
+
+Then C1 → C2 → C3 → K1–K3 → Q2 → D3 → C4 → M1/M2 → P1–P3 → W1–W3 → R1,
+then the final Oracle-Docker comparison.

@@ -470,3 +470,93 @@ fn numeric_domain_equal_values_share_hashes() {
     }
     let _ = Decimal::from_str("0").unwrap();
 }
+
+// ------------------------------------------------------- probe-bound matrix
+
+/// The spec's probe matrix: fixed-scale decimal columns must compare probes
+/// in the exact decimal domain. Assignment-style probe rounding would invent
+/// matches; every row count is asserted with and without an index present.
+#[tokio::test]
+async fn fixed_scale_probe_matrix_no_false_positives() {
+    for with_index in [false, true] {
+        let engine = fresh_engine().await;
+        let mut session = engine.session(SessionConfig::oracle());
+        session
+            .execute("CREATE TABLE pm(v NUMBER(5,2))", &[])
+            .await
+            .unwrap();
+        session
+            .execute("INSERT INTO pm VALUES (1.23)", &[])
+            .await
+            .unwrap();
+        session
+            .execute("INSERT INTO pm VALUES (-1.23)", &[])
+            .await
+            .unwrap();
+        if with_index {
+            session
+                .execute("CREATE INDEX pm_v ON pm(v)", &[])
+                .await
+                .unwrap();
+        }
+        session.commit().await.unwrap();
+
+        // Rows are 1.23 and -1.23; counts below are for the two-row table.
+        // The decisive cases are the first and last: without exact-domain
+        // probes, directed scale rounding invents or drops matches.
+        let cases = [
+            ("SELECT COUNT(*) FROM pm WHERE v = 1.234", 0),
+            ("SELECT COUNT(*) FROM pm WHERE v < 1.234", 2),
+            ("SELECT COUNT(*) FROM pm WHERE v > -1.234", 2),
+            ("SELECT COUNT(*) FROM pm WHERE v <= -1.234", 0),
+            // Exact-scale probes behave exactly as the literal comparison.
+            ("SELECT COUNT(*) FROM pm WHERE v = 1.23", 1),
+            ("SELECT COUNT(*) FROM pm WHERE v <= 1.23", 2),
+            ("SELECT COUNT(*) FROM pm WHERE v >= 1.23", 1),
+            // Rounded-down trap: -1.234 rounds toward -1.23 under assignment
+            // scale coercion, which would wrongly match the -1.23 row here.
+            ("SELECT COUNT(*) FROM pm WHERE v = -1.234", 0),
+        ];
+        for (sql, expected) in cases {
+            let result = session.execute(sql, &[]).await.unwrap();
+            let rows = rows(result).await;
+            assert_eq!(
+                rows[0][0],
+                Value::Int64(expected),
+                "{sql} (with_index={with_index})"
+            );
+        }
+    }
+}
+
+/// Scale-1 decimal probes still match exact integer-valued decimal rows
+/// across representations: 2.0 must equal a stored 2.
+#[tokio::test]
+async fn integral_decimal_probes_match_across_scale() {
+    let engine = fresh_engine().await;
+    let mut session = engine.session(SessionConfig::oracle());
+    session
+        .execute("CREATE TABLE ii(v INTEGER)", &[])
+        .await
+        .unwrap();
+    session
+        .execute("INSERT INTO ii VALUES (2)", &[])
+        .await
+        .unwrap();
+    session.commit().await.unwrap();
+    for sql in [
+        "SELECT COUNT(*) FROM ii WHERE v = 2.0",
+        "SELECT COUNT(*) FROM ii WHERE v = 2",
+    ] {
+        let result = session.execute(sql, &[]).await.unwrap();
+        let rows = rows(result).await;
+        assert_eq!(rows[0][0], Value::Int64(1), "{sql}");
+    }
+    // Non-integral decimal probes never match integer columns.
+    let result = session
+        .execute("SELECT COUNT(*) FROM ii WHERE v = 2.5", &[])
+        .await
+        .unwrap();
+    let rows = rows(result).await;
+    assert_eq!(rows[0][0], Value::Int64(0));
+}

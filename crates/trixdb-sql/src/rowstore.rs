@@ -162,11 +162,48 @@ struct ExactPredicateStats {
     columns: BTreeSet<usize>,
 }
 
+/// Convert a probe literal for key extraction without lossy assignment
+/// semantics. Assignment coercion rounds decimal input to the column scale;
+/// comparison must never do that — `stored 1.23 = probe 1.234` is false in
+/// the exact decimal domain, and rounding the probe to 1.23 would invent a
+/// match. Probes therefore keep their exact decimal representation (decimal
+/// key encoding is scale-normalized, so range and equality boundaries stay
+/// correct across scales). Returns `None` when the probe cannot be represented
+/// exactly, in which case the scan must fall back to residual evaluation.
+fn convert_probe_value(probe: &Value, column_type: &DataType) -> Option<Value> {
+    if probe.is_null() || !probe_exactly_comparable(column_type, probe) {
+        return None;
+    }
+    match (column_type, probe) {
+        (DataType::Decimal { .. }, Value::Decimal(v)) => Some(Value::Decimal(*v)),
+        (DataType::Decimal { .. }, Value::Int64(v)) => Some(Value::Int64(*v)),
+        (DataType::Int64, Value::Int64(v)) => Some(Value::Int64(*v)),
+        (DataType::Int64, Value::Decimal(v)) => {
+            if !v.fract().is_zero() {
+                return None;
+            }
+            v.trunc().to_string().parse::<i64>().ok().map(Value::Int64)
+        }
+        (DataType::Float64, Value::Float64(v)) if v.is_finite() => Some(Value::Float64(*v)),
+        (DataType::Float64, Value::Int64(v)) => Some(Value::Float64(*v as f64)),
+        (DataType::Float64, Value::Decimal(v)) => {
+            use std::str::FromStr;
+            let converted = f64::from_str(&v.to_string()).ok()?;
+            converted.is_finite().then_some(Value::Float64(converted))
+        }
+        (DataType::Varchar { .. }, Value::Varchar(v)) => Some(Value::Varchar(v.clone())),
+        (DataType::Timestamp, Value::Timestamp(v)) => Some(Value::Timestamp(*v)),
+        (DataType::Bool, Value::Bool(v)) => Some(Value::Bool(*v)),
+        (DataType::Bytes, Value::Bytes(v)) => Some(Value::Bytes(v.clone())),
+        _ => None,
+    }
+}
+
 fn exact_comparison_literal(table: &TableDef, column_idx: usize, value: &Value) -> bool {
-    table.columns.get(column_idx).is_some_and(|column| {
-        probe_exactly_comparable(&column.data_type, value)
-            && coerce_value(value.clone(), &column.data_type).is_ok_and(|value| !value.is_null())
-    })
+    table
+        .columns
+        .get(column_idx)
+        .is_some_and(|column| convert_probe_value(value, &column.data_type).is_some())
 }
 
 fn record_exact_comparison(stats: &mut ExactPredicateStats, column_idx: usize, op: RangeOp) {
@@ -319,10 +356,7 @@ fn record_column_comparison(
     let Some(column) = table.columns.get(column_idx) else {
         return;
     };
-    if !probe_exactly_comparable(&column.data_type, &literal) {
-        return;
-    }
-    let Ok(value) = coerce_value(literal, &column.data_type) else {
+    let Some(value) = convert_probe_value(&literal, &column.data_type) else {
         return;
     };
     if value.is_null() {
