@@ -69,12 +69,26 @@ impl Scope {
             }
             matches.push(idx);
         }
-        match matches.len() {
+        // Hidden columns (merged USING-key copies, internal identity) lose
+        // ties against visible ones: the visible shape is what unqualified
+        // resolution means. Several visible or several hidden matches stay
+        // genuinely ambiguous.
+        let visible: Vec<usize> = matches
+            .iter()
+            .copied()
+            .filter(|index| !self.columns[*index].hidden)
+            .collect();
+        let effective = if visible.len() == 1 {
+            &visible
+        } else {
+            &matches
+        };
+        match effective.len() {
             0 => Err(DbError::ColumnNotFound(match qualifier {
                 Some(q) => format!("{q}.{name}"),
                 None => name.to_string(),
             })),
-            1 => Ok(matches[0]),
+            1 => Ok(effective[0]),
             _ if qualifier.is_none() => Err(DbError::ColumnNotFound(format!(
                 "ambiguous column reference `{name}`"
             ))),

@@ -702,36 +702,43 @@ fn plan_table_with_joins(
         )?;
         let left_width = left.scope.columns.len();
         let right_width = right.scope.columns.len();
-        let merged_scope = left.scope.merge(&right.scope);
+        let mut merged_scope = left.scope.merge(&right.scope);
+        // Shared key columns of a USING/NATURAL join, in USING order or
+        // left-to-right natural discovery order.
+        let using_columns: Vec<String> = match constraint {
+            JoinConstraint::Using(columns) => columns
+                .iter()
+                .filter_map(|object| {
+                    object_name_parts(object, &crate::config::SessionConfig::oracle())
+                        .ok()
+                        .and_then(|mut parts| parts.pop())
+                })
+                .collect(),
+            JoinConstraint::Natural => left
+                .scope
+                .columns
+                .iter()
+                .filter(|column| !column.hidden)
+                .filter(|column| {
+                    right
+                        .scope
+                        .columns
+                        .iter()
+                        .any(|right| !right.hidden && right.name == column.name)
+                })
+                .map(|column| column.name.clone())
+                .collect(),
+            _ => Vec::new(),
+        };
         let predicate = match constraint {
             JoinConstraint::On(expr) => Some(binder.bind(expr, &merged_scope)?),
             JoinConstraint::None => None,
-            JoinConstraint::Using(columns) => Some(build_using_predicate(
-                columns,
-                &left.scope,
-                &right.scope,
-                left_width,
-            )?),
-            JoinConstraint::Natural => {
-                let columns = left
-                    .scope
-                    .columns
-                    .iter()
-                    .filter(|column| !column.hidden)
-                    .filter(|column| {
-                        right
-                            .scope
-                            .columns
-                            .iter()
-                            .any(|right| !right.hidden && right.name == column.name)
-                    })
-                    .map(|column| column.name.clone())
-                    .collect::<Vec<_>>();
-                if columns.is_empty() {
+            JoinConstraint::Using(_) | JoinConstraint::Natural => {
+                if using_columns.is_empty() {
                     None
                 } else {
                     Some(build_using_predicate(
-                        &columns
+                        &using_columns
                             .iter()
                             .map(|name| ObjectName::from(vec![sqlparser::ast::Ident::new(name)]))
                             .collect::<Vec<_>>(),
@@ -742,6 +749,23 @@ fn plan_table_with_joins(
                 }
             }
         };
+        // Oracle exposes the common key once in unqualified `*` expansion for
+        // inner joins. Marking the right copy hidden achieves exactly that:
+        // qualified references still resolve because resolution ignores the
+        // hidden flag. Outer joins deliberately keep both copies visible
+        // until the logical-join rewrite (Q1 step 2) can represent the
+        // correct coalesced outer-join value; fabricating it from one side
+        // would be wrong for unmatched rows.
+        if join_type == JoinType::Inner {
+            for name in &using_columns {
+                if let Ok(right_index) = right.scope.resolve(None, name) {
+                    let merged_index = left_width + right_index;
+                    if let Some(column) = merged_scope.columns.get_mut(merged_index) {
+                        column.hidden = true;
+                    }
+                }
+            }
+        }
         debug_assert_eq!(merged_scope.columns.len(), left_width + right_width);
         let hash_join = if join_type == JoinType::Cross {
             None
@@ -1106,6 +1130,37 @@ pub(crate) fn analyze_query_column_usage(
                 SelectItem::Wildcard(_) | SelectItem::QualifiedWildcard(_, _)
             )
         });
+        // USING/NATURAL equate columns that never appear as expressions in
+        // the AST, so the usage visitor cannot see them. Until the planner
+        // represents the synthetic equality's dependencies explicitly
+        // (roadmap Q1 step 2), conservatively require full decoding for any
+        // query containing an implicit join, including nested joins. This is
+        // deliberately an overapproximation: the decode contract permits
+        // marking more columns, never fewer.
+        let has_implicit_join = select.from.iter().any(|table| {
+            table.joins.iter().any(|join| {
+                matches!(
+                    join.join_operator,
+                    JoinOperator::Join(JoinConstraint::Using(_))
+                        | JoinOperator::Join(JoinConstraint::Natural)
+                        | JoinOperator::Inner(JoinConstraint::Using(_))
+                        | JoinOperator::Inner(JoinConstraint::Natural)
+                        | JoinOperator::Left(JoinConstraint::Using(_))
+                        | JoinOperator::Left(JoinConstraint::Natural)
+                        | JoinOperator::LeftOuter(JoinConstraint::Using(_))
+                        | JoinOperator::LeftOuter(JoinConstraint::Natural)
+                        | JoinOperator::Right(JoinConstraint::Using(_))
+                        | JoinOperator::Right(JoinConstraint::Natural)
+                        | JoinOperator::RightOuter(JoinConstraint::Using(_))
+                        | JoinOperator::RightOuter(JoinConstraint::Natural)
+                        | JoinOperator::FullOuter(JoinConstraint::Using(_))
+                        | JoinOperator::FullOuter(JoinConstraint::Natural)
+                )
+            })
+        });
+        if has_implicit_join {
+            usage.all_columns = true;
+        }
     }
     let _ = visit_expressions(query, |expr| {
         match expr {
