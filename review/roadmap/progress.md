@@ -255,3 +255,20 @@ fix it in probe conversion.
 
 Then C1 → C2 → C3 → K1–K3 → Q2 → D3 → C4 → M1/M2 → P1–P3 → W1–W3 → R1,
 then the final Oracle-Docker comparison.
+
+
+## Session boundary — commits landed
+
+This session landed, all gates green (37 suites, clippy ±test-support, fmt):
+
+- `e811c97` Q1.2 comparison-domain unification (COMPLETE)
+- `274e793` Q1.3 statement undo (section 4 COMPLETE)
+- `8b40c8d` probe scale-rounding wrong-results fix
+- `4939457` composite-prefix indexed-vs-scan verification matrix
+
+**Resume exactly at:** Q1.1 step 2 OR Q1.3 sections 1-3 remainder (both
+documented in detail above), then C1 per queue order. C1 spec is in
+review/roadmap/04-transactions.md — WAL outcome fencing, structured
+CommitOutcomeUnknown/RecoveryRequired errors, process_batch error
+preservation, fault-injection crash harness (the full stop-point matrix is
+in the spec). Nothing from C1 has been started.
