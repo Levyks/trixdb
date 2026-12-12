@@ -4,10 +4,14 @@
 //! and partition pruning happen at the table scan, expressions are folded where
 //! literals are bound, and LIMIT is applied as the outermost Volcano operator.
 
+use std::collections::HashSet;
+use std::ops::ControlFlow;
+use std::sync::Arc;
+
 use sqlparser::ast::{
     BinaryOperator, Distinct, Expr, GroupByExpr, JoinConstraint, JoinOperator, LimitClause,
     ObjectName, OrderByKind, Query, Select, SelectItem, SelectItemQualifiedWildcardKind, SetExpr,
-    TableFactor, Value as AstValue,
+    TableFactor, Value as AstValue, visit_expressions,
 };
 use trixdb_core::{ColumnMeta, DataType, DbError, Row, Value};
 use trixdb_storage::Transaction;
@@ -23,7 +27,10 @@ use crate::expr::{
     contains_aggregate,
 };
 use crate::ident::{fold_unquoted, normalize_ident};
-use crate::rowstore::{partitions_for_scan, predicate_exactly_enforced, scan_table_rows};
+use crate::rowstore::{
+    partitions_for_scan, predicate_exactly_enforced, scan_covering_index_values,
+    scan_table_rows_projected,
+};
 use crate::virtual_tables::{scan_virtual_table, virtual_schema, virtual_table_for_name};
 
 pub struct ReadContext<'a> {
@@ -59,6 +66,22 @@ struct PlannedRelation {
     exec: Box<dyn Executor>,
     scope: Scope,
     filter: Option<BoundExpr>,
+    /// Rows retained only for the first base scan in a join chain. Join
+    /// planning can use them as the outer side of a selective indexed lookup
+    /// without changing the executor's public pull model.
+    materialized_rows: Option<Arc<Vec<Row>>>,
+}
+
+#[derive(Debug, Default)]
+struct TableScanDirectives {
+    preserve_rows: bool,
+    lookup: Option<JoinLookup>,
+}
+
+#[derive(Debug)]
+struct JoinLookup {
+    column_idx: usize,
+    values: Vec<Value>,
 }
 
 struct PlannedSelect {
@@ -72,6 +95,15 @@ struct PlannedSelect {
 }
 
 pub fn plan_query(query: &Query, ctx: &ReadContext<'_>) -> Result<Box<dyn Executor>, DbError> {
+    let column_usage = analyze_query_column_usage(query, ctx.config.dialect);
+    plan_query_with_column_usage(query, ctx, &column_usage)
+}
+
+pub(crate) fn plan_query_with_column_usage(
+    query: &Query,
+    ctx: &ReadContext<'_>,
+    column_usage: &QueryColumnUsage,
+) -> Result<Box<dyn Executor>, DbError> {
     if query.with.is_some() {
         return Err(DbError::Unsupported(
             "WITH queries are not supported".into(),
@@ -96,7 +128,13 @@ pub fn plan_query(query: &Query, ctx: &ReadContext<'_>) -> Result<Box<dyn Execut
                 OrderByKind::Expressions(expressions) => !expressions.is_empty(),
                 OrderByKind::All(_) => false,
             });
-    let planned = plan_select(select, ctx, &mut binder, carry_input_for_order)?;
+    let planned = plan_select(
+        select,
+        ctx,
+        &mut binder,
+        carry_input_for_order,
+        column_usage,
+    )?;
     let output_width = planned.output_schema.len();
     let mut exec = planned.exec;
 
@@ -264,6 +302,7 @@ fn plan_select(
     ctx: &ReadContext<'_>,
     binder: &mut Binder<'_>,
     carry_input_for_order: bool,
+    column_usage: &QueryColumnUsage,
 ) -> Result<PlannedSelect, DbError> {
     if select.into.is_some()
         || select.prewhere.is_some()
@@ -295,6 +334,7 @@ fn plan_select(
             exec,
             scope,
             filter: None,
+            materialized_rows: None,
         }
     } else {
         let mut planned: Option<PlannedRelation> = None;
@@ -305,6 +345,7 @@ fn plan_select(
                 binder,
                 select.selection.as_ref(),
                 simple_table,
+                column_usage,
             )?;
             planned = Some(match planned {
                 None => one,
@@ -592,6 +633,7 @@ fn cross_join(left: PlannedRelation, right: PlannedRelation) -> Result<PlannedRe
         exec: Box::new(JoinExec::new(left.exec, right.exec, JoinType::Cross, None)),
         scope,
         filter: None,
+        materialized_rows: None,
     })
 }
 
@@ -601,6 +643,7 @@ fn plan_table_with_joins(
     binder: &mut Binder<'_>,
     selection: Option<&Expr>,
     simple_with_rownum: bool,
+    column_usage: &QueryColumnUsage,
 ) -> Result<PlannedRelation, DbError> {
     let scan_selection = selection.filter(|_| {
         table.joins.iter().all(|join| {
@@ -616,12 +659,13 @@ fn plan_table_with_joins(
         binder,
         scan_selection,
         simple_with_rownum,
+        column_usage,
+        TableScanDirectives {
+            preserve_rows: !table.joins.is_empty(),
+            lookup: None,
+        },
     )?;
     for join in &table.joins {
-        let right = plan_table_factor(&join.relation, ctx, binder, scan_selection, false)?;
-        let left_width = left.scope.columns.len();
-        let right_width = right.scope.columns.len();
-        let merged_scope = left.scope.merge(&right.scope);
         let (join_type, constraint) = match &join.join_operator {
             JoinOperator::Join(constraint) | JoinOperator::Inner(constraint) => {
                 (JoinType::Inner, constraint)
@@ -640,6 +684,22 @@ fn plan_table_with_joins(
                 )));
             }
         };
+        let lookup = compile_join_lookup(&left, &join.relation, constraint, join_type, ctx, binder);
+        let right = plan_table_factor(
+            &join.relation,
+            ctx,
+            binder,
+            scan_selection,
+            false,
+            column_usage,
+            TableScanDirectives {
+                preserve_rows: false,
+                lookup,
+            },
+        )?;
+        let left_width = left.scope.columns.len();
+        let right_width = right.scope.columns.len();
+        let merged_scope = left.scope.merge(&right.scope);
         let predicate = match constraint {
             JoinConstraint::On(expr) => Some(binder.bind(expr, &merged_scope)?),
             JoinConstraint::None => None,
@@ -698,9 +758,148 @@ fn plan_table_with_joins(
             exec,
             scope: merged_scope,
             filter: None,
+            materialized_rows: None,
         };
     }
     Ok(left)
+}
+
+const JOIN_LOOKUP_KEY_LIMIT: usize = 128;
+
+/// Compile a conservative inner-join lookup restriction for a base-table
+/// right input. The ordinary planner materializes base scans eagerly, so the
+/// already-scanned left rows can be used as outer keys without introducing a
+/// lifetime-bound streaming executor. The lookup is only a scan restriction:
+/// the original join predicate still runs unchanged in the join operator.
+fn compile_join_lookup(
+    left: &PlannedRelation,
+    factor: &TableFactor,
+    constraint: &JoinConstraint,
+    join_type: JoinType,
+    ctx: &ReadContext<'_>,
+    binder: &Binder<'_>,
+) -> Option<JoinLookup> {
+    if join_type != JoinType::Inner || ctx.explain_only {
+        return None;
+    }
+    let JoinConstraint::On(expr) = constraint else {
+        return None;
+    };
+    let TableFactor::Table {
+        name,
+        alias,
+        args,
+        with_hints,
+        partitions,
+        index_hints,
+        ..
+    } = factor
+    else {
+        return None;
+    };
+    if args.is_some()
+        || !with_hints.is_empty()
+        || !partitions.is_empty()
+        || !index_hints.is_empty()
+        || alias
+            .as_ref()
+            .is_some_and(|alias| !alias.columns.is_empty())
+    {
+        return None;
+    }
+    let parts = object_name_parts(name, ctx.config).ok()?;
+    let (schema, table_name) = resolve_schema_name(&parts, ctx.config);
+    let table = ctx.catalog.table(&schema, &table_name)?;
+    // Partition pruning is computed once per scan today. Restrict the eager
+    // lookup rewrite to unpartitioned tables rather than weakening pruning or
+    // duplicating partition-trace semantics per outer key.
+    if table.partition.is_some() {
+        return None;
+    }
+    let qualifier = alias
+        .as_ref()
+        .map(|alias| normalize_ident(&alias.name, ctx.config.dialect))
+        .unwrap_or_else(|| table.name.clone());
+    let right_scope = table.scope(Some(qualifier));
+    let merged_scope = left.scope.merge(&right_scope);
+    let left_width = left.scope.columns.len();
+    // Use a trial binder exactly as the real join binding will. If binding
+    // fails, the ordinary path must report that error unchanged.
+    let bound = binder.clone().bind(expr, &merged_scope).ok()?;
+    let (left_keys, right_keys, _) = extract_hash_join(&bound, left_width)?;
+    let rows = left.materialized_rows.as_ref()?;
+
+    for (left_key, right_key) in left_keys.iter().zip(&right_keys) {
+        if !ordered_lookup_access(&table, *right_key)
+            || !lookup_types_exactly_compatible(
+                &left.scope.columns[*left_key].data_type,
+                &table.columns[*right_key].data_type,
+            )
+        {
+            continue;
+        }
+        if let Some(values) =
+            distinct_lookup_values(rows.as_slice(), *left_key, JOIN_LOOKUP_KEY_LIMIT)
+        {
+            return Some(JoinLookup {
+                column_idx: *right_key,
+                values,
+            });
+        }
+    }
+    None
+}
+
+/// Numeric FLOAT equality in the SQL layer deliberately follows the values'
+/// floating-point domain, while ordered-key lookup coercion is type-directed.
+/// Those agree for same-type FLOAT keys and for exact integer/decimal pairs,
+/// but cross-FLOAT lookup coercion can be narrower than SQL equality. Keep the
+/// rewrite to representations whose key ordering is exact for SQL equality.
+fn lookup_types_exactly_compatible(left: &DataType, right: &DataType) -> bool {
+    fn integer_or_decimal(data_type: &DataType) -> bool {
+        matches!(data_type, DataType::Int64 | DataType::Decimal { .. })
+    }
+    if integer_or_decimal(left) && integer_or_decimal(right) {
+        return true;
+    }
+    matches!(
+        (left, right),
+        (DataType::Float64, DataType::Float64)
+            | (DataType::Varchar { .. }, DataType::Varchar { .. })
+            | (DataType::Timestamp, DataType::Timestamp)
+            | (DataType::Bytes, DataType::Bytes)
+            | (DataType::Bool, DataType::Bool)
+    )
+}
+
+fn ordered_lookup_access(table: &crate::catalog::TableDef, column_idx: usize) -> bool {
+    table.primary_key.first().copied() == Some(column_idx)
+        || table.indexes.iter().any(|index| {
+            index
+                .columns
+                .first()
+                .is_some_and(|column| column.column_idx == column_idx)
+        })
+}
+
+fn distinct_lookup_values(rows: &[Row], column_idx: usize, limit: usize) -> Option<Vec<Value>> {
+    let mut values = Vec::new();
+    for row in rows {
+        let value = row.values.get(column_idx)?.clone();
+        if value.is_null() {
+            continue;
+        }
+        if !values
+            .iter()
+            .any(|existing: &Value| existing.cmp_sort(&value, true) == std::cmp::Ordering::Equal)
+        {
+            values.push(value);
+            if values.len() > limit {
+                return None;
+            }
+        }
+    }
+    Some(values)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -876,6 +1075,84 @@ fn validate_view_runtime_shape(view: &ViewDef, runtime: &[ColumnMeta]) -> Result
     Ok(())
 }
 
+#[derive(Debug, Clone, Default)]
+pub(crate) struct QueryColumnUsage {
+    all_columns: bool,
+    unqualified: HashSet<String>,
+    qualified: HashSet<(String, String)>,
+}
+
+/// Collect every column reference in the query before binding. The scan uses
+/// this only as a conservative CPU optimization: any uncertainty marks more
+/// columns as needed, never fewer. Wildcards conservatively require all columns.
+pub(crate) fn analyze_query_column_usage(
+    query: &Query,
+    dialect: crate::Dialect,
+) -> QueryColumnUsage {
+    let mut usage = QueryColumnUsage::default();
+    if let SetExpr::Select(select) = query.body.as_ref() {
+        usage.all_columns = select.projection.iter().any(|item| {
+            matches!(
+                item,
+                SelectItem::Wildcard(_) | SelectItem::QualifiedWildcard(_, _)
+            )
+        });
+    }
+    let _ = visit_expressions(query, |expr| {
+        match expr {
+            Expr::Identifier(ident) => {
+                usage.unqualified.insert(normalize_ident(ident, dialect));
+            }
+            Expr::CompoundIdentifier(parts) if parts.len() >= 2 => {
+                let column = normalize_ident(
+                    parts.last().expect("compound identifier len checked"),
+                    dialect,
+                );
+                let qualifier_parts = &parts[..parts.len() - 1];
+                let full = qualifier_parts
+                    .iter()
+                    .map(|part| normalize_ident(part, dialect))
+                    .collect::<Vec<_>>()
+                    .join(".");
+                let terminal = normalize_ident(
+                    qualifier_parts.last().expect("qualifier len checked"),
+                    dialect,
+                );
+                usage.qualified.insert((full, column.clone()));
+                usage.qualified.insert((terminal, column));
+            }
+            _ => {}
+        }
+        ControlFlow::<()>::Continue(())
+    });
+    usage
+}
+
+fn needed_columns_for_table(
+    table: &crate::catalog::TableDef,
+    qualifier: &str,
+    usage: &QueryColumnUsage,
+) -> Option<Vec<bool>> {
+    if usage.all_columns {
+        return None;
+    }
+    let qualified_table = format!("{}.{}", table.schema, table.name);
+    let qualifiers = [qualifier, table.name.as_str(), qualified_table.as_str()];
+    let needed = table
+        .columns
+        .iter()
+        .map(|column| {
+            usage.unqualified.contains(&column.name)
+                || qualifiers.iter().any(|qualifier| {
+                    usage
+                        .qualified
+                        .contains(&((*qualifier).to_string(), column.name.clone()))
+                })
+        })
+        .collect::<Vec<_>>();
+    Some(needed)
+}
+
 fn collect_ast_conjuncts<'a>(expr: &'a Expr, out: &mut Vec<&'a Expr>) {
     if let Expr::BinaryOp {
         left,
@@ -981,6 +1258,8 @@ fn plan_table_factor(
     binder: &mut Binder<'_>,
     selection: Option<&Expr>,
     with_rownum: bool,
+    column_usage: &QueryColumnUsage,
+    scan_directives: TableScanDirectives,
 ) -> Result<PlannedRelation, DbError> {
     let TableFactor::Table {
         name,
@@ -1020,7 +1299,7 @@ fn plan_table_factor(
     };
 
     if let Some(table) = ctx.catalog.table(&schema, &table_name) {
-        let mut scope = table.scope(Some(qualifier));
+        let mut scope = table.scope(Some(qualifier.clone()));
         if with_rownum {
             scope
                 .columns
@@ -1064,10 +1343,70 @@ fn plan_table_factor(
         let rows = if ctx.explain_only {
             Vec::new()
         } else {
-            scan_table_rows(ctx.txn, &table, &partition_list, scan_predicate)?
+            let needed_columns = needed_columns_for_table(&table, &qualifier, column_usage);
+            if let Some(lookup) = &scan_directives.lookup {
+                // Covering batch lookup: when the join key is the only needed
+                // column of a single-column indexed exact type, rows are
+                // reconstructed from index keys with no base-row probes. The
+                // post-join filter still applies the full WHERE, so skipping
+                // the cloned scan predicate here is a correctness-preserving
+                // superset scan.
+                if let Some(located) = scan_covering_index_values(
+                    ctx.txn,
+                    &table,
+                    &partition_list,
+                    lookup.column_idx,
+                    &lookup.values,
+                    needed_columns.as_deref(),
+                )? {
+                    located
+                        .into_iter()
+                        .map(|located| Row::new(located.values))
+                        .collect()
+                } else {
+                    // Eager nested-loop lookup: each outer key uses the normal
+                    // point/range access-path analyzer, and row-key deduplication
+                    // prevents overlapping coerced ranges from duplicating a right
+                    // row in the join input.
+                    let mut rows = Vec::new();
+                    let mut seen_keys = std::collections::BTreeSet::new();
+                    for value in &lookup.values {
+                        let lookup_predicate = BoundExpr::Binary {
+                            left: Box::new(BoundExpr::Column {
+                                index: lookup.column_idx,
+                                data_type: table.columns[lookup.column_idx].data_type.clone(),
+                            }),
+                            op: BinaryOperator::Eq,
+                            right: Box::new(BoundExpr::Literal(value.clone())),
+                        };
+                        let access_predicate =
+                            combine_and(scan_predicate.cloned(), Some(lookup_predicate));
+                        for located in scan_table_rows_projected(
+                            ctx.txn,
+                            &table,
+                            &partition_list,
+                            access_predicate.as_ref(),
+                            needed_columns.as_deref(),
+                        )? {
+                            if seen_keys.insert(located.key) {
+                                rows.push(Row::new(located.values));
+                            }
+                        }
+                    }
+                    rows
+                }
+            } else {
+                scan_table_rows_projected(
+                    ctx.txn,
+                    &table,
+                    &partition_list,
+                    scan_predicate,
+                    needed_columns.as_deref(),
+                )?
                 .into_iter()
                 .map(|located| Row::new(located.values))
                 .collect()
+            }
         };
         let mut scan_schema = scope.column_meta(true);
         if with_rownum {
@@ -1079,11 +1418,19 @@ fn plan_table_factor(
             Some(predicate) if predicate_exactly_enforced(&predicate, &table) => None,
             other => other,
         };
-        let exec: Box<dyn Executor> = Box::new(VecExec::new(scan_schema, rows));
+        let mut materialized_rows = None;
+        let exec: Box<dyn Executor> = if scan_directives.preserve_rows {
+            let rows = Arc::new(rows);
+            materialized_rows = Some(Arc::clone(&rows));
+            Box::new(VecExec::shared(scan_schema, rows))
+        } else {
+            Box::new(VecExec::new(scan_schema, rows))
+        };
         return Ok(PlannedRelation {
             exec,
             scope,
             filter: residual_filter,
+            materialized_rows,
         });
     }
 
@@ -1137,6 +1484,7 @@ fn plan_table_factor(
             exec,
             scope,
             filter: bound_filter,
+            materialized_rows: None,
         });
     }
 
@@ -1177,6 +1525,7 @@ fn plan_table_factor(
             exec,
             scope,
             filter: bound_filter,
+            materialized_rows: None,
         });
     }
 

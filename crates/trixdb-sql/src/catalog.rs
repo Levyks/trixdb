@@ -1,6 +1,7 @@
 //! Persistent catalog metadata and its committed in-memory cache.
 
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 
 use serde::{Deserialize, Serialize};
@@ -191,6 +192,10 @@ pub struct Catalog {
     /// their committed effects globally rather than making namespace membership
     /// part of a reader's row snapshot.
     partitions: RwLock<BTreeMap<u32, Vec<PartitionMeta>>>,
+    /// Monotonic committed-catalog version. SQL plan caches key on this
+    /// generation so DDL and interval-partition publication invalidate cached
+    /// object shapes without every read paying a catalog reload.
+    generation: AtomicU64,
 }
 
 impl Catalog {
@@ -221,6 +226,10 @@ impl Catalog {
         Ok(catalog)
     }
 
+    pub fn generation(&self) -> u64 {
+        self.generation.load(Ordering::Acquire)
+    }
+
     /// Replace the cache after a commit or rollback boundary. This method is
     /// intentionally simple: catalog cardinality is small for the embedded
     /// OLTP use case and correctness is more important than incremental DDL
@@ -241,6 +250,7 @@ impl Catalog {
             .partitions
             .into_inner()
             .unwrap_or_else(|e| e.into_inner());
+        self.generation.fetch_add(1, Ordering::AcqRel);
         Ok(())
     }
 

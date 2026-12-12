@@ -11,9 +11,14 @@ fn main() -> Result<()> {
         .build()?;
     let options = trixdb::EngineOptions {
         retention_janitor_interval: None,
+        redb_durability: if mode == "file-volatile" {
+            trixdb::storage::RedbDurability::None
+        } else {
+            trixdb::storage::RedbDurability::Immediate
+        },
     };
     let _tempdir;
-    let db = if mode == "file" {
+    let db = if mode == "file" || mode == "file-volatile" {
         _tempdir = tempfile::tempdir()?;
         trixdb::Database::open_with_options(_tempdir.path().join("db"), options)?
     } else {
@@ -98,6 +103,14 @@ fn main() -> Result<()> {
     timeit("point select execute", 10_000, |_| {
         runtime
             .block_on(session.execute(point_sql, &[trixdb::Value::Int64(2500)]))
+            .unwrap();
+    });
+    timeit("EXPLAIN point select plan-only", 10_000, |_| {
+        runtime
+            .block_on(session.execute(
+                "EXPLAIN SELECT id, branch, balance_cents, name FROM bench_accounts WHERE id = $1",
+                &[trixdb::Value::Int64(2500)],
+            ))
             .unwrap();
     });
     timeit("range scan 100 rows execute", 2_000, |_| {

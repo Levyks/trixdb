@@ -97,11 +97,16 @@ fn validate_affected(affected: u64) -> Result<u64> {
 struct TrixdbEngine {
     runtime: tokio::runtime::Runtime,
     session: trixdb::Session,
-    memory: bool,
+    name: &'static str,
 }
 
 impl TrixdbEngine {
-    fn new(memory: bool, path: Option<&Path>) -> Result<Self> {
+    fn new(
+        memory: bool,
+        path: Option<&Path>,
+        durability: trixdb::storage::RedbDurability,
+        name: &'static str,
+    ) -> Result<Self> {
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
             .enable_all()
@@ -109,6 +114,7 @@ impl TrixdbEngine {
             .context("build trixdb benchmark runtime")?;
         let options = trixdb::EngineOptions {
             retention_janitor_interval: None,
+            redb_durability: durability,
         };
         let db = if memory {
             trixdb::Database::in_memory_with_options(options)
@@ -120,7 +126,7 @@ impl TrixdbEngine {
         Ok(Self {
             runtime,
             session,
-            memory,
+            name,
         })
     }
 
@@ -172,11 +178,7 @@ fn trix_value_checksum(value: &trixdb::Value) -> u64 {
 
 impl BenchEngine for TrixdbEngine {
     fn name(&self) -> &'static str {
-        if self.memory {
-            "trixdb-memory"
-        } else {
-            "trixdb-file"
-        }
+        self.name
     }
 
     fn notes(&self) -> &'static str {
@@ -825,6 +827,7 @@ impl BenchEngine for DuckdbEngine {
 pub fn available_engines() -> &'static [&'static str] {
     &[
         "trixdb-file",
+        "trixdb-file-volatile",
         "trixdb-memory",
         "sqlite-file",
         "sqlite-memory",
@@ -841,9 +844,29 @@ pub fn create_engine(kind: &str, root: &Path) -> Result<Box<dyn BenchEngine>> {
         "trixdb-file" => {
             let path = root.join("trixdb");
             std::fs::create_dir_all(&path)?;
-            Ok(Box::new(TrixdbEngine::new(false, Some(&path))?))
+            Ok(Box::new(TrixdbEngine::new(
+                false,
+                Some(&path),
+                trixdb::storage::RedbDurability::Immediate,
+                "trixdb-file",
+            )?))
         }
-        "trixdb-memory" => Ok(Box::new(TrixdbEngine::new(true, None)?)),
+        "trixdb-file-volatile" => {
+            let path = root.join("trixdb-volatile");
+            std::fs::create_dir_all(&path)?;
+            Ok(Box::new(TrixdbEngine::new(
+                false,
+                Some(&path),
+                trixdb::storage::RedbDurability::None,
+                "trixdb-file-volatile",
+            )?))
+        }
+        "trixdb-memory" => Ok(Box::new(TrixdbEngine::new(
+            true,
+            None,
+            trixdb::storage::RedbDurability::Immediate,
+            "trixdb-memory",
+        )?)),
         "sqlite-file" => Ok(Box::new(SqliteEngine::new(
             false,
             Some(&root.join("sqlite.db")),

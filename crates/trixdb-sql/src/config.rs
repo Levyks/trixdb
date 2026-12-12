@@ -50,12 +50,21 @@ pub struct EngineOptions {
     /// default is 60 seconds, matching the design contract. Set to `None` to
     /// disable the background task while retaining `run_retention_now`.
     pub retention_janitor_interval: Option<std::time::Duration>,
+    /// Durability for ordinary persistent redb commits when opening through
+    /// [`crate::Engine::open_with_options`]. The default `Immediate` mode
+    /// preserves commit durability. `Eventual` is an explicit relaxed-durability
+    /// latency mode and can lose recently acknowledged single-file transactions
+    /// in a crash; multi-file atomic batches still use immediate ordering.
+    /// Caller-constructed storage passed to `Engine::new_with_options` keeps
+    /// the durability selected when that storage was opened.
+    pub redb_durability: trixdb_storage::RedbDurability,
 }
 
 impl Default for EngineOptions {
     fn default() -> Self {
         Self {
             retention_janitor_interval: Some(std::time::Duration::from_secs(60)),
+            redb_durability: trixdb_storage::RedbDurability::Immediate,
         }
     }
 }

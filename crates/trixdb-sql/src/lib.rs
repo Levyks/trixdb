@@ -14,6 +14,7 @@ pub mod partition;
 pub mod planner;
 pub mod rowstore;
 pub mod session;
+mod simple_plan;
 pub mod values;
 pub mod virtual_tables;
 

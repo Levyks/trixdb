@@ -1,5 +1,5 @@
 use trixdb_storage::key_codec::meta_partition_key;
-use trixdb_storage::{OrderedKv, RedbKv, WriteOp};
+use trixdb_storage::{OrderedKv, RedbDurability, RedbKv, WriteOp};
 
 const KV_TABLE: redb::TableDefinition<&[u8], &[u8]> = redb::TableDefinition::new("kv");
 
@@ -31,6 +31,28 @@ fn redb_persists_and_reopens_partitions() {
         let snapshot = kv.snapshot().unwrap();
         assert_eq!(snapshot.get(0, b"meta").unwrap(), Some(b"m".to_vec()));
         assert_eq!(snapshot.get(7, b"data").unwrap(), Some(b"d".to_vec()));
+        kv.close().unwrap();
+    }
+}
+
+#[test]
+fn volatile_redb_commits_are_flushed_by_clean_close() {
+    let dir = tempfile::tempdir().unwrap();
+    {
+        let kv = RedbKv::open_with_durability(dir.path(), RedbDurability::None).unwrap();
+        kv.apply_batch(&[(
+            0,
+            vec![(b"volatile".to_vec(), WriteOp::Put(b"flushed".to_vec()))],
+        )])
+        .unwrap();
+        kv.close().unwrap();
+    }
+    {
+        let kv = RedbKv::open(dir.path()).unwrap();
+        assert_eq!(
+            kv.snapshot().unwrap().get(0, b"volatile").unwrap(),
+            Some(b"flushed".to_vec())
+        );
         kv.close().unwrap();
     }
 }

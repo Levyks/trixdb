@@ -48,6 +48,12 @@ pub trait OrderedKv: Send + Sync + 'static {
     fn ensure_partition(&self, partition: PartitionId) -> Result<(), DbError>;
     fn mark_partition_dropped(&self, partition: PartitionId) -> Result<(), DbError>;
 
+    /// Flush any backend-level volatile committed state. Backends without a
+    /// volatile durability mode use the default no-op.
+    fn sync(&self) -> Result<(), DbError> {
+        Ok(())
+    }
+
     /// Close backend file handles/resources without destroying committed data.
     /// Backends with no external resources use the default no-op.
     fn close(&self) -> Result<(), DbError> {
@@ -330,6 +336,38 @@ impl Drop for PartitionHandle {
     }
 }
 
+/// Durability requested for ordinary redb commits.
+///
+/// `Immediate` is the default and preserves the database contract that a
+/// successful commit is durable when it returns. `Eventual` uses the backend's
+/// weaker sync barrier where one exists; on platforms without a distinct weaker
+/// barrier it is equivalent to `Immediate`. `None` is a volatile mode: ordinary
+/// single-file commits become visible in process without any durability
+/// guarantee and can vanish after a crash or unclean shutdown. `sync` and clean
+/// close perform one immediate empty redb commit per open file, which also
+/// persists preceding volatile redb commits. Multi-partition atomic batches,
+/// recovery records, partition lifecycle transitions that cross files, and
+/// startup/open metadata writes always use immediate durability because
+/// weakening their ordering would endanger atomicity rather than merely
+/// durability.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum RedbDurability {
+    #[default]
+    Immediate,
+    Eventual,
+    None,
+}
+
+impl RedbDurability {
+    fn redb(self) -> redb::Durability {
+        match self {
+            Self::Immediate => redb::Durability::Immediate,
+            Self::Eventual => redb::Durability::Eventual,
+            Self::None => redb::Durability::None,
+        }
+    }
+}
+
 pub struct RedbKv {
     root: PathBuf,
     partitions: RwLock<BTreeMap<PartitionId, Arc<PartitionHandle>>>,
@@ -348,6 +386,7 @@ pub struct RedbKv {
     /// in-doubt atomic batch safely.
     wal_in_doubt: AtomicBool,
     next_wal_id: AtomicU64,
+    durability: RedbDurability,
 }
 
 impl RedbKv {
@@ -357,6 +396,15 @@ impl RedbKv {
     }
 
     pub fn open(root: impl AsRef<Path>) -> Result<Self, DbError> {
+        Self::open_with_durability(root, RedbDurability::Immediate)
+    }
+
+    /// Open persistent storage with an explicit ordinary-commit durability
+    /// mode. See [`RedbDurability`] for the exact crash-safety tradeoff.
+    pub fn open_with_durability(
+        root: impl AsRef<Path>,
+        durability: RedbDurability,
+    ) -> Result<Self, DbError> {
         let root = root.as_ref().to_path_buf();
         std::fs::create_dir_all(root.join("chunks"))?;
         let kv = Self {
@@ -366,6 +414,7 @@ impl RedbKv {
             consistency: RwLock::new(()),
             wal_in_doubt: AtomicBool::new(false),
             next_wal_id: AtomicU64::new(1),
+            durability,
         };
         kv.open_partition(0, true)?;
         // Roll forward every durable commit-WAL record before classifying or
@@ -557,7 +606,17 @@ impl RedbKv {
         ops: &[(Vec<u8>, WriteOp)],
         extra_deletes: &[Vec<u8>],
     ) -> Result<(), DbError> {
-        let write = handle.begin_write()?;
+        Self::commit_ops_with_durability(handle, ops, extra_deletes, redb::Durability::Immediate)
+    }
+
+    fn commit_ops_with_durability(
+        handle: &PartitionHandle,
+        ops: &[(Vec<u8>, WriteOp)],
+        extra_deletes: &[Vec<u8>],
+        durability: redb::Durability,
+    ) -> Result<(), DbError> {
+        let mut write = handle.begin_write()?;
+        write.set_durability(durability);
         {
             let mut table = write.open_table(KV_TABLE).map_err(storage_error)?;
             for (key, op) in ops {
@@ -839,12 +898,35 @@ impl KvSnapshot for RedbSnapshot {
 }
 
 impl OrderedKv for RedbKv {
+    fn sync(&self) -> Result<(), DbError> {
+        let _consistency = self.consistency.write().unwrap_or_else(|e| e.into_inner());
+        let handles: Vec<Arc<PartitionHandle>> = self
+            .partitions
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .values()
+            .cloned()
+            .collect();
+        for handle in handles {
+            // An empty immediate redb commit republishes the current root with
+            // durable ordering. redb guarantees that this also persists earlier
+            // non-durable commits in the same file.
+            Self::commit_ops(&handle, &[], &[])?;
+        }
+        Ok(())
+    }
+
     fn close(&self) -> Result<(), DbError> {
         let _consistency = self.consistency.write().unwrap_or_else(|e| e.into_inner());
         let handles: Vec<Arc<PartitionHandle>> = {
             let mut guard = self.partitions.write().unwrap_or_else(|e| e.into_inner());
             std::mem::take(&mut *guard).into_values().collect()
         };
+        if self.durability == RedbDurability::None {
+            for handle in &handles {
+                Self::commit_ops(handle, &[], &[])?;
+            }
+        }
         for handle in &handles {
             // Close even when an old snapshot pins the Arc. redb transactions
             // may retain internal resources briefly, but dropping this handle's
@@ -917,9 +999,14 @@ impl OrderedKv for RedbKv {
                 let handle = handles
                     .get(partition)
                     .expect("all batch partitions were resolved before writing");
-                Self::commit_ops(handle, ops, &[])?;
+                Self::commit_ops_with_durability(handle, ops, &[], self.durability.redb())?;
             } else {
-                Self::commit_ops(&meta, &metadata_ops, &[])?;
+                Self::commit_ops_with_durability(
+                    &meta,
+                    &metadata_ops,
+                    &[],
+                    self.durability.redb(),
+                )?;
             }
         } else {
             // Multi-file batch: make the roll-forward record durable before

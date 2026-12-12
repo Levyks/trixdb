@@ -27,7 +27,7 @@ postcard = { version = "1", features = ["alloc"] }
 redb = "2"
 rust_decimal = "1"
 serde = { version = "1", features = ["derive"] }
-sqlparser = "0.62"
+sqlparser = { version = "0.62", features = ["visitor"] }
 thiserror = "2"
 tokio = { version = "1", features = ["full"] }
 tracing = "0.1"

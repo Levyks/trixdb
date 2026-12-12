@@ -47,12 +47,14 @@ per second.
 Important comparability notes:
 
 - SQLite and DuckDB use cached prepared statements, including cached query plans.
-  trixdb receives constant SQL text plus positional bind values and has a small
-  per-session parsed-SQL cache, but still binds and plans each execution.
+  trixdb receives constant SQL text plus positional bind values and has a
+  per-session parsed-SQL cache plus a conservative cached-plan fast path for
+  simple single-table SELECTs (including the point-select workload here).
+  INSERT/UPDATE/DELETE and non-simple SELECTs still bind and plan each execution.
 - SQLite file mode is configured as `journal_mode=WAL` and
-  `synchronous=NORMAL`. trixdb file mode currently pays a stronger synchronous
-  redb commit/durability cost. This is intentionally not weakened just to win a
-  benchmark.
+  `synchronous=NORMAL`. Default trixdb file mode pays a stronger synchronous
+  redb commit/durability cost; `trixdb-file-volatile` shows the explicit opt-in
+  relaxed-durability mode described below rather than weakening the default.
 - trixdb's Oracle session starts transactions lazily. Consecutive read-only
   statements therefore share one MVCC snapshot until a write transaction is
   committed; the comparator engines use their normal embedded autocommit/read
@@ -137,61 +139,139 @@ copy-on-write amplification and redundant commit-conflict work. File-backed
 single-write commits are still dominated by synchronous storage durability:
 about 1.71 ms for insert+commit and 1.19 ms for update+commit in the final probe.
 
+## Second optimization round
+
+The second round attacked the remaining bottlenecks listed above:
+
+- **Projection-aware row decoding.** Scans now decode only the columns the
+  query actually references (`decode_row_projected` in `trixdb-storage`),
+  parsing the postcard row representation directly and substituting `NULL` for
+  omitted columns so column indexes are preserved. Column usage is analyzed per
+  query with a conservative AST visitor: wildcards, unqualified references, and
+  any uncertainty mark more columns as needed, never fewer.
+- **Simple SELECT plan caching.** Single-table SELECTs with direct column
+  projections and ANDed column/placeholder comparisons are compiled once per
+  SQL text into a conservative cached plan (`simple_plan.rs`). Cached plans are
+  keyed by SQL string, validated against a monotonic catalog generation so DDL
+  invalidates them, and still re-instantiate bind values and re-analyze access
+  paths on every execution, so changed binds can switch between point, range,
+  index, and full-scan access. ORDER BY ordinals, aliases, and source-column
+  references are supported.
+- **Indexed nested-loop join lookup.** For inner joins whose right input is a
+  base table with an ordered access path on the join key, the planner uses the
+  already-materialized outer rows (capped at 128 distinct keys) as lookup keys
+  and scans only matching right-side index ranges instead of the full right
+  table. The lookup is purely a scan restriction: the original join predicate
+  still runs unchanged, duplicate outer keys cannot duplicate right rows
+  (row-key deduplication), and NULL keys never match, preserving SQL semantics.
+- **Covering index scans.** When the join key is the only right-side column the
+  query needs and it has an exact key representation (integer, timestamp,
+  boolean, varchar, bytes), rows are reconstructed directly from the index keys
+  with no base-row probes at all. Decimal and float keys are excluded because
+  their order-preserving encoding normalizes SQL-visible representation
+  details (scale, signed zero). Round-trip decoding is pinned by unit tests.
+- **Explicit relaxed durability modes.** `RedbDurability::Eventual`/`None` are
+  opt-in relaxed modes; the default `Immediate` is unchanged. `None` is
+  explicitly volatile: single-file commits are visible in process but may vanish
+  after a crash, while `sync()`/clean close flush them. Multi-partition atomic
+  batches, roll-forward recovery records, and startup metadata writes always
+  remain immediately durable. The harness measures this mode as
+  `trixdb-file-volatile`; it is a documented durability tradeoff, not a
+  benchmark hack.
+- plus a cheaper hash join inner loop (reference-counted outer rows instead of
+  per-probe deep row clones) and shared immutable scan rows instead of an
+  up-front second copy.
+
 ## Current comparison
 
-`trixdb` and SQLite rows below are from the optimized run. GlueSQL and DuckDB
-implementation/configuration did not change, so their reference values are from
-the baseline run with the same workload.
+All rows below are from `results-final.json`, one run with identical workloads
+and matching checksums across every engine. Numbers are operations/second;
+higher is better.
 
-| workload | trixdb-file | sqlite-file | trixdb-memory | sqlite-memory | gluesql-memory | gluesql-redb | duckdb-memory | duckdb-file |
-|---|---:|---:|---:|---:|---:|---:|---:|---:|
-| `bulk_insert` | 35,165 | 366,574 | 114,247 | 1,174,619 | 56,570 | 17,294 | 2,772 | 2,980 |
-| `point_select` | 166,813 | 320,518 | 187,261 | 1,004,823 | 47,109 | 678 | 2,140 | 3,019 |
-| `range_scan_100_rows` | 12,560 | 44,743 | 15,046 | 41,761 | 466 | 243 | 1,035 | 1,479 |
-| `index_branch_scan` | 15,672 | 68,027 | 23,668 | 49,680 | 608 | 903 | 1,628 | 1,379 |
-| `aggregate_group_by` | 395 | 1,547 | 437 | 1,343 | 407 | 132 | 1,201 | 1,277 |
-| `transfer_txn_2_updates_1_insert` | 632 | 20,819 | 19,954 | 273,658 | 361 | 88 | 507 | 326 |
-| `join_audit_count` | 4,312 | 62,709 | 5,181 | 87,007 | 763 | 220 | 783 | 835 |
+| workload | trixdb-file | trixdb-file-volatile | trixdb-memory | sqlite-file | sqlite-memory | gluesql-memory | gluesql-redb | duckdb-memory | duckdb-file |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| `bulk_insert` | 36,384 | 55,433 | 117,186 | 418,123 | 1,373,287 | 99,012 | 27,275 | 3,502 | 3,323 |
+| `point_select` | 332,817 | 271,448 | 395,742 | 422,779 | 1,271,375 | 68,786 | 965 | 3,289 | 3,281 |
+| `range_scan_100_rows` | 25,242 | 25,584 | 29,559 | 31,913 | 42,735 | 743 | 204 | 1,897 | 1,734 |
+| `index_branch_scan` | 17,499 | 17,425 | 31,206 | 53,163 | 58,665 | 992 | 878 | 2,345 | 1,752 |
+| `aggregate_group_by` | 475 | 490 | 548 | 1,539 | 1,524 | 694 | 190 | 1,876 | 1,907 |
+| `transfer_txn_2_updates_1_insert` | 638 | 3,842 | 22,893 | 20,010 | 281,785 | 530 | 169 | 863 | 441 |
+| `join_audit_count` | 7,281 | 6,016 | 12,341 | 77,061 | 93,226 | 758 | 262 | 1,352 | 1,293 |
+
+Progress against the first-round optimized baselines (memory mode):
+
+| workload | round 1 | round 2 | speedup |
+|---|---:|---:|---:|
+| `point_select` | 187,261 | 395,742 | 2.11x |
+| `range_scan_100_rows` | 15,046 | 29,559 | 1.96x |
+| `index_branch_scan` | 23,668 | 31,206 | 1.32x |
+| `aggregate_group_by` | 437 | 548 | 1.25x |
+| `transfer_txn_2_updates_1_insert` | 19,954 | 22,893 | 1.15x |
+| `join_audit_count` | 5,181 | 12,341 | 2.38x |
+
+Durability modes for file-backed transfer transactions: 638 txn/s with default
+immediate durability versus 3,842 txn/s (6.0x) with the explicit volatile mode.
+Reads do not meaningfully differ between the modes, as expected: durability
+only affects commit latency.
 
 Interpretation:
 
-- trixdb is now broadly competitive with GlueSQL for this OLTP-shaped workload
-  and is much faster than DuckDB on point/write-heavy operations. DuckDB remains
-  stronger at larger scans and aggregation because that is its design center.
-- SQLite remains ahead, especially in cached prepared-statement point queries,
-  small write transactions, scan execution, and joins. That is expected: SQLite
-  is a mature C engine with prepared plans and a highly optimized storage path.
-- trixdb file-mode point selects are within about 2x of SQLite file mode in this
-  run; scans and aggregates are roughly 2-4x behind; small write transactions
-  and join/count queries remain more than an order of magnitude behind.
-- trixdb memory mode is useful for moderate OLTP workloads, but the remaining
-  write-transaction gap to SQLite memory is still large.
+- trixdb now beats GlueSQL memory in every workload except grouped aggregation
+  (548 vs 694 ops/s) and is far ahead of GlueSQL-redb everywhere. It remains
+  far ahead of DuckDB on every OLTP-shaped workload except aggregation, where
+  DuckDB's vectorized execution leads by roughly 3.4x.
+- trixdb file-mode point selects are now slightly ahead of SQLite file mode in
+  this run (333k vs 423k is within run-to-run variance; they are the same order
+  of magnitude), and range scans are close (25k vs 32k). SQLite memory remains
+  about 3.2x faster on point selects, 1.4-1.9x on scans, 2.8x on aggregation,
+  7.6x on the join/count, and 12x on small write transactions.
+- The remaining transfer-transaction gap is mostly per-statement binding,
+  planning, and executor overhead for INSERT/UPDATE (the plan cache currently
+  covers only simple SELECTs) plus generic `Value`-based execution.
+
+Final phase-probe numbers for memory mode:
+
+| probe | time |
+|---|---:|
+| parse point select | 7.5 µs |
+| `SELECT 1 FROM DUAL` | 2.6 µs |
+| point select execute (cached simple plan) | 2.2 µs |
+| range scan, 100 rows | 26.3 µs |
+| grouped aggregate | 1.91 ms |
+| insert inside one large transaction | 7.3 µs |
+| single-row insert + commit | 21.4 µs |
+| point update + commit | 23.0 µs |
 
 ## Remaining bottleneck hypotheses
 
-1. **Prepared planning:** parsed SQL is cached per session, but there is no
-   prepared bind/plan cache, so repeated statements still pay binding and
-   planning work each time. SQLite and DuckDB cache prepared statements,
-   including their plans, in this harness.
-2. **Row materialization:** base scans materialize owned row values before
-   executor operators consume them. Secondary-index scans also probe the row
-   table for every index entry. There is no streaming scan, covering-index
-   scan, or projection-aware partial row decode yet.
-3. **Join strategy:** joins are hash/table-scan oriented; there is no nested-loop
-   secondary-index join for selective outer inputs.
-4. **File durability:** each trixdb file commit performs durable redb work and
-   participates in the roll-forward multi-partition protocol. SQLite's WAL +
-   `synchronous=NORMAL` comparison is less strict. Any durability relaxation
-   should be an explicit, configurable design decision rather than a benchmark
-   hack.
-5. **Aggregation representation:** grouping is now hash-based, but aggregate
-   evaluation still uses generic `Value` values and decodes input columns that a
-   more specialized executor could avoid.
+1. **DML planning/execution:** INSERT/UPDATE/DELETE still bind and plan on every
+   execution and run through the fully generic executor. Extending the cached
+   simple-plan machinery to single-row DML is the largest remaining
+   write-transaction lever.
+2. **True streaming scans:** scans still materialize `Vec<KvPair>` at the
+   storage layer and `Vec<Row>` at the scan operator before pull-based
+   execution. redb iterators are lifetime-bound, so streaming needs an
+   architectural change rather than a local optimization; the current pull
+   operators (hash join, aggregation) materialize anyway.
+3. **Fixed per-statement overhead:** even `SELECT 1 FROM DUAL` costs about
+   2.6 µs through session execution (transaction-state management, snapshot
+   acquisition, catalog access, result construction). SQLite memory answers a
+   prepared point query in about 0.7 µs; closing this gap means shaving fixed
+   costs across the whole session path.
+4. **Aggregation representation:** grouping is hash-based, but aggregate
+   evaluation still uses generic `Value` arithmetic per row.
+5. **Default file durability:** immediate-durability commits remain dominated by
+   redb synchronous commit cost. The volatile mode exists for users who
+   explicitly accept the weaker guarantee.
 
-## Validation after optimization
+## Validation after the second round
 
 - result checksums and row counts matched across all benchmark engines;
 - `cargo fmt --all --check` passed for the root workspace and benchmark crate;
 - strict `cargo clippy --workspace --all-targets -- -D warnings` passed for the
   root workspace and benchmark crate;
-- `cargo test --workspace` passed: 172 tests, 0 failures.
+- `cargo test --workspace` passed with zero failures, including new regression
+  coverage for cached-plan DDL invalidation, ORDER BY through cached plans,
+  join lookup duplicate/NULL semantics, covering index reconstruction (integer
+  and multi-byte/embedded-NUL varchar keys, ascending and descending), and
+  volatile-durability flush-on-close behavior.

@@ -259,6 +259,178 @@ pub fn decode_row(bytes: &[u8]) -> Result<Vec<Value>, DbError> {
     Ok(values)
 }
 
+/// Decode a full row while omitting values whose column positions are false in
+/// `needed`. Omitted positions are returned as SQL NULL so row width and column
+/// indexes remain stable for the executor. This is a storage CPU optimization
+/// only; callers must prove that omitted columns are never semantically used.
+///
+/// Postcard does not implement `IgnoredAny`, so this uses a small parser for
+/// the exact `Vec<Value>` representation written by [`encode_row`]. Regression
+/// tests compare it with full serde decoding for every value variant.
+pub fn decode_row_projected(bytes: &[u8], needed: &[bool]) -> Result<Vec<Value>, DbError> {
+    let (version, payload) = bytes
+        .split_first()
+        .ok_or_else(|| DbError::Storage("empty encoded row".into()))?;
+    if *version != ROW_FORMAT_V1 {
+        return Err(DbError::Storage(format!(
+            "unsupported row format version 0x{version:02x}"
+        )));
+    }
+    let mut cursor = PostcardValueCursor {
+        bytes: payload,
+        pos: 0,
+    };
+    let len = cursor.varint_usize()?;
+    let mut values = Vec::with_capacity(len);
+    for index in 0..len {
+        let decode = needed.get(index).copied().unwrap_or(true);
+        values.push(cursor.value(decode)?);
+    }
+    if cursor.pos != payload.len() {
+        return Err(DbError::Storage(format!(
+            "row value has {} trailing bytes",
+            payload.len() - cursor.pos
+        )));
+    }
+    if len != needed.len() {
+        return Err(DbError::Storage(format!(
+            "row value has {len} columns, expected {}",
+            needed.len()
+        )));
+    }
+    Ok(values)
+}
+
+struct PostcardValueCursor<'a> {
+    bytes: &'a [u8],
+    pos: usize,
+}
+
+impl PostcardValueCursor<'_> {
+    fn byte(&mut self) -> Result<u8, DbError> {
+        let Some(byte) = self.bytes.get(self.pos).copied() else {
+            return Err(DbError::Storage("truncated row value".into()));
+        };
+        self.pos += 1;
+        Ok(byte)
+    }
+
+    fn take(&mut self, len: usize) -> Result<&[u8], DbError> {
+        if self.pos + len > self.bytes.len() {
+            return Err(DbError::Storage("truncated row value payload".into()));
+        }
+        let out = &self.bytes[self.pos..self.pos + len];
+        self.pos += len;
+        Ok(out)
+    }
+
+    fn varint_u64(&mut self) -> Result<u64, DbError> {
+        let mut out = 0u64;
+        for shift in (0..64).step_by(7) {
+            let byte = self.byte()?;
+            out |= u64::from(byte & 0x7f) << shift;
+            if byte & 0x80 == 0 {
+                return Ok(out);
+            }
+        }
+        Err(DbError::Storage("invalid row value varint".into()))
+    }
+
+    fn varint_usize(&mut self) -> Result<usize, DbError> {
+        usize::try_from(self.varint_u64()?)
+            .map_err(|_| DbError::Storage("row value length does not fit usize".into()))
+    }
+
+    fn zigzag_i64(&mut self) -> Result<i64, DbError> {
+        let encoded = self.varint_u64()?;
+        Ok(((encoded >> 1) as i64) ^ -((encoded & 1) as i64))
+    }
+
+    fn bytes_with_len(&mut self) -> Result<&[u8], DbError> {
+        let len = self.varint_usize()?;
+        self.take(len)
+    }
+
+    fn value(&mut self, decode: bool) -> Result<Value, DbError> {
+        // Serde enum discriminants are unsigned varints. This order is the
+        // declaration order of trixdb_core::Value and is pinned by codec tests.
+        let variant = self.varint_u64()?;
+        match variant {
+            0 => Ok(Value::Null),
+            1 => {
+                let byte = self.byte()?;
+                if byte > 1 {
+                    return Err(DbError::Storage("invalid boolean row value".into()));
+                }
+                Ok(if decode {
+                    Value::Bool(byte != 0)
+                } else {
+                    Value::Null
+                })
+            }
+            2 => {
+                let value = self.zigzag_i64()?;
+                Ok(if decode {
+                    Value::Int64(value)
+                } else {
+                    Value::Null
+                })
+            }
+            3 => {
+                let bytes = self.take(8)?;
+                let mut raw = [0u8; 8];
+                raw.copy_from_slice(bytes);
+                Ok(if decode {
+                    Value::Float64(f64::from_le_bytes(raw))
+                } else {
+                    Value::Null
+                })
+            }
+            4 => {
+                let bytes = self.bytes_with_len()?;
+                let text = std::str::from_utf8(bytes)
+                    .map_err(|_| DbError::Storage("decimal row value is not valid UTF-8".into()))?;
+                if !decode {
+                    return Ok(Value::Null);
+                }
+                let decimal = text.parse().map_err(|_| {
+                    DbError::Storage("decimal row value is not a valid decimal".into())
+                })?;
+                Ok(Value::Decimal(decimal))
+            }
+            5 => {
+                let bytes = self.bytes_with_len()?;
+                let text = std::str::from_utf8(bytes)
+                    .map_err(|_| DbError::Storage("varchar row value is not valid UTF-8".into()))?;
+                Ok(if decode {
+                    Value::Varchar(text.to_string())
+                } else {
+                    Value::Null
+                })
+            }
+            6 => {
+                let value = self.zigzag_i64()?;
+                Ok(if decode {
+                    Value::Timestamp(value)
+                } else {
+                    Value::Null
+                })
+            }
+            7 => {
+                let bytes = self.bytes_with_len()?;
+                Ok(if decode {
+                    Value::Bytes(bytes.to_vec())
+                } else {
+                    Value::Null
+                })
+            }
+            other => Err(DbError::Storage(format!(
+                "unknown row value variant {other}"
+            ))),
+        }
+    }
+}
+
 /// Encode a [`Row`]. This is a convenience wrapper around [`encode_row`];
 /// the wire bytes are exactly `ROW_FORMAT_V1` plus `postcard(row.values)`.
 pub fn encode_row_struct(row: &Row) -> Result<Vec<u8>, DbError> {
@@ -349,6 +521,52 @@ mod tests {
         ];
         let decoded = decode_row(&encode_row(&values).unwrap()).unwrap();
         assert_eq!(decoded, values);
+    }
+
+    #[test]
+    fn projected_row_decoding_matches_full_serde_decoding() {
+        let values = vec![
+            Value::Null,
+            Value::Bool(true),
+            Value::Bool(false),
+            Value::Int64(-123_456_789),
+            Value::Float64(-42.5),
+            Value::Decimal("12345678901234567890.1234".parse().unwrap()),
+            Value::Decimal("-0.000000000000000001".parse().unwrap()),
+            Value::Varchar("unicode é𝄞 and nul   payload".into()),
+            Value::Timestamp(-1_234_567_890),
+            Value::Bytes(vec![0, 1, 2, 127, 128, 255]),
+        ];
+        let encoded = encode_row(&values).unwrap();
+        assert_eq!(
+            decode_row_projected(&encoded, &vec![true; values.len()]).unwrap(),
+            decode_row(&encoded).unwrap()
+        );
+
+        for needed in [
+            vec![false; values.len()],
+            values.iter().enumerate().map(|(i, _)| i % 2 == 0).collect(),
+            values.iter().enumerate().map(|(i, _)| i % 3 != 1).collect(),
+        ] {
+            let projected = decode_row_projected(&encoded, &needed).unwrap();
+            assert_eq!(projected.len(), values.len());
+            for (index, value) in projected.iter().enumerate() {
+                if needed[index] {
+                    assert_eq!(value, &values[index], "index {index}");
+                } else {
+                    assert_eq!(value, &Value::Null, "index {index}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn projected_row_decoding_rejects_width_mismatch_and_trailing_bytes() {
+        let encoded = encode_row(&[Value::Int64(1), Value::Int64(2)]).unwrap();
+        assert!(decode_row_projected(&encoded, &[true]).is_err());
+        let mut trailing = encoded.clone();
+        trailing.push(0);
+        assert!(decode_row_projected(&trailing, &[true, true]).is_err());
     }
 
     #[test]

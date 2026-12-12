@@ -330,6 +330,18 @@ impl Storage {
         Self::new(Arc::new(crate::kv::RedbKv::open(path)?))
     }
 
+    /// Open persistent redb storage with an explicit ordinary-commit
+    /// durability mode. Multi-file atomic commits remain immediately durable;
+    /// see [`crate::RedbDurability`] for the exact relaxed-durability contract.
+    pub fn redb_with_durability(
+        path: impl AsRef<std::path::Path>,
+        durability: crate::RedbDurability,
+    ) -> Result<Self, DbError> {
+        Self::new(Arc::new(crate::kv::RedbKv::open_with_durability(
+            path, durability,
+        )?))
+    }
+
     pub fn kv(&self) -> Arc<dyn OrderedKv> {
         self.inner.kv.clone()
     }
@@ -378,6 +390,12 @@ impl Storage {
 
     pub fn mark_partition_dropped(&self, partition: PartitionId) -> Result<(), DbError> {
         self.inner.kv.mark_partition_dropped(partition)
+    }
+
+    /// Flush backend-level volatile committed state. This is meaningful for
+    /// redb's explicit volatile durability mode and is a no-op otherwise.
+    pub fn sync(&self) -> Result<(), DbError> {
+        self.inner.kv.sync()
     }
 
     /// Gracefully stop and join the commit coordinator, then close persistent

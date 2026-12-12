@@ -20,8 +20,12 @@ use crate::dml::{delete, insert, update};
 use crate::executor::collect;
 use crate::parser::{ParsedStatement, parse_statement, split_statements};
 use crate::partition::{expired_partitions, retention_cutoff};
-use crate::planner::{ReadContext, plan_query};
+use crate::planner::{
+    QueryColumnUsage, ReadContext, analyze_query_column_usage, plan_query,
+    plan_query_with_column_usage,
+};
 use crate::rowstore::delete_constraint_guards;
+use crate::simple_plan::{SimpleSelectPlan, compile_simple_select, execute_simple_select};
 
 #[derive(Debug)]
 pub enum ExecResult {
@@ -109,7 +113,10 @@ impl Engine {
         path: impl AsRef<std::path::Path>,
         options: EngineOptions,
     ) -> Result<Self, DbError> {
-        Self::new_with_options(Storage::redb(path)?, options)
+        Self::new_with_options(
+            Storage::redb_with_durability(path, options.redb_durability)?,
+            options,
+        )
     }
 
     pub fn new(storage: Storage) -> Result<Self, DbError> {
@@ -163,6 +170,8 @@ impl Engine {
             sequence_currval: HashMap::new(),
             catalog_dirty: false,
             statement_cache: HashMap::new(),
+            query_usage_cache: HashMap::new(),
+            simple_plan_cache: HashMap::new(),
         }
     }
 
@@ -185,6 +194,13 @@ impl Engine {
 
     pub fn catalog(&self) -> &Catalog {
         &self.inner.catalog
+    }
+
+    /// Flush backend-level volatile committed state. With the default
+    /// immediate durability mode this is a no-op; with redb volatile commits it
+    /// performs a durable empty redb commit per open partition file.
+    pub fn sync(&self) -> Result<(), DbError> {
+        self.inner.storage.sync()
     }
 }
 
@@ -244,6 +260,13 @@ pub struct Session {
     sequence_currval: HashMap<(String, String), i64>,
     catalog_dirty: bool,
     statement_cache: HashMap<String, Arc<ParsedStatement>>,
+    query_usage_cache: HashMap<String, Arc<QueryColumnUsage>>,
+    simple_plan_cache: HashMap<String, Arc<SimpleSelectPlan>>,
+}
+
+struct PreparedQuery<'a> {
+    column_usage: Option<&'a QueryColumnUsage>,
+    simple_plan: Option<Arc<SimpleSelectPlan>>,
 }
 
 impl Session {
@@ -262,6 +285,48 @@ impl Session {
         self.statement_cache
             .insert(sql.to_string(), Arc::clone(&parsed));
         Ok(parsed)
+    }
+
+    fn query_usage_cached(
+        &mut self,
+        sql: &str,
+        query: &sqlparser::ast::Query,
+    ) -> Arc<QueryColumnUsage> {
+        if let Some(usage) = self.query_usage_cache.get(sql) {
+            return Arc::clone(usage);
+        }
+        let usage = Arc::new(analyze_query_column_usage(query, self.config.dialect));
+        if self.query_usage_cache.len() >= 256 {
+            self.query_usage_cache.clear();
+        }
+        self.query_usage_cache
+            .insert(sql.to_string(), Arc::clone(&usage));
+        usage
+    }
+
+    fn simple_plan_cached(
+        &mut self,
+        sql: &str,
+        query: &sqlparser::ast::Query,
+    ) -> Option<Arc<SimpleSelectPlan>> {
+        let generation = self.engine.inner.catalog.generation();
+        if let Some(plan) = self.simple_plan_cache.get(sql) {
+            if plan.catalog_generation == generation {
+                return Some(Arc::clone(plan));
+            }
+            self.simple_plan_cache.remove(sql);
+        }
+        let plan = Arc::new(compile_simple_select(
+            query,
+            &self.engine.inner.catalog,
+            &self.config,
+        )?);
+        if self.simple_plan_cache.len() >= 256 {
+            self.simple_plan_cache.clear();
+        }
+        self.simple_plan_cache
+            .insert(sql.to_string(), Arc::clone(&plan));
+        Some(plan)
     }
 
     fn ensure_txn(&mut self) -> Result<(), DbError> {
@@ -345,6 +410,15 @@ impl Session {
             self.catalog_dirty = true;
         }
 
+        let query_usage = match &parsed.statement {
+            Statement::Query(query) => Some(self.query_usage_cached(&statements[0], query)),
+            _ => None,
+        };
+        let simple_plan = match &parsed.statement {
+            Statement::Query(query) => self.simple_plan_cached(&statements[0], query),
+            _ => None,
+        };
+
         self.statement_savepoints += 1;
         let savepoint_name = format!("__trixdb_stmt_{}", self.statement_savepoints);
         self.txn
@@ -361,6 +435,10 @@ impl Session {
                 sequence_currval,
                 &parsed,
                 binds,
+                PreparedQuery {
+                    column_usage: query_usage.as_deref(),
+                    simple_plan,
+                },
             )
             .await
         };
@@ -401,9 +479,22 @@ impl Session {
         sequence_currval: &mut HashMap<(String, String), i64>,
         parsed: &ParsedStatement,
         binds: &[Value],
+        prepared_query: PreparedQuery<'_>,
     ) -> Result<(ExecResult, Vec<u64>), DbError> {
         match &parsed.statement {
             Statement::Query(query) => {
+                if let Some(plan) = prepared_query.simple_plan
+                    && plan.catalog_generation == engine.inner.catalog.generation()
+                {
+                    let (schema, rows) = execute_simple_select(
+                        &plan,
+                        txn,
+                        engine.inner.catalog.as_ref(),
+                        config,
+                        binds,
+                    )?;
+                    return Ok((ExecResult::Rows(QueryResult::new(schema, rows)), Vec::new()));
+                }
                 let ctx = ReadContext {
                     txn,
                     catalog: engine.inner.catalog.as_ref(),
@@ -413,7 +504,12 @@ impl Session {
                     explain_only: false,
                     view_path: &[],
                 };
-                let (schema, rows) = collect(plan_query(query, &ctx)?)?;
+                let plan = if let Some(usage) = prepared_query.column_usage {
+                    plan_query_with_column_usage(query, &ctx, usage)?
+                } else {
+                    plan_query(query, &ctx)?
+                };
+                let (schema, rows) = collect(plan)?;
                 Ok((ExecResult::Rows(QueryResult::new(schema, rows)), Vec::new()))
             }
             Statement::Explain {

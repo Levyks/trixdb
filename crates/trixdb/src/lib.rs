@@ -108,6 +108,13 @@ impl Database {
         trixdb_server_tns::serve(self.engine.clone(), listen_addr, options).await
     }
 
+    /// Flush backend-level volatile committed state. With default immediate
+    /// durability this is a no-op; with explicit volatile redb durability it
+    /// makes preceding commits durable without changing transaction semantics.
+    pub fn sync(&self) -> Result<(), DbError> {
+        self.engine.sync()
+    }
+
     /// Run one retention pass synchronously. This is deterministic and therefore
     /// suitable for tests; the engine also runs the background janitor when it
     /// is available.

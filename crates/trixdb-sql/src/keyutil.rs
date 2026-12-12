@@ -206,3 +206,149 @@ fn skip_terminated(key: &[u8], mut pos: usize, desc: bool) -> Result<usize, DbEr
         }
     }
 }
+
+/// Decode one exact-representation key component starting at `pos`, returning
+/// the value and the position immediately after it. Decimal and float keys are
+/// deliberately not decoded here: their order-preserving representations
+/// canonicalize scale/sign details that are visible in the SQL value model, so
+/// covering-index reconstruction is restricted to exact types.
+pub fn decode_exact_key_component(
+    key: &[u8],
+    pos: usize,
+    data_type: &DataType,
+    desc: bool,
+) -> Result<(Value, usize), DbError> {
+    let end = skip_key_component(key, pos, data_type, desc)?;
+    let mut component = key[pos..end].to_vec();
+    if desc {
+        for byte in &mut component {
+            *byte = !*byte;
+        }
+    }
+    let Some((&tag, payload)) = component.split_first() else {
+        return Err(DbError::Storage("empty key component".into()));
+    };
+    if tag == key_codec::KEY_TAG_NULL {
+        return Ok((Value::Null, end));
+    }
+    if tag != key_codec::KEY_TAG_NON_NULL {
+        return Err(DbError::Storage(format!(
+            "invalid key component tag 0x{tag:02x}"
+        )));
+    }
+    let value = match data_type {
+        DataType::Bool => {
+            if payload.len() != 1 || payload[0] > 1 {
+                return Err(DbError::Storage("invalid boolean key payload".into()));
+            }
+            Value::Bool(payload[0] != 0)
+        }
+        DataType::Int64 | DataType::Timestamp => {
+            if payload.len() != 8 {
+                return Err(DbError::Storage("invalid integer key payload width".into()));
+            }
+            let mut bytes = [0u8; 8];
+            bytes.copy_from_slice(payload);
+            let value = (u64::from_be_bytes(bytes) ^ (1u64 << 63)) as i64;
+            if matches!(data_type, DataType::Timestamp) {
+                Value::Timestamp(value)
+            } else {
+                Value::Int64(value)
+            }
+        }
+        DataType::Varchar { .. } => Value::Varchar(
+            String::from_utf8(decode_terminated_key_bytes(payload)?)
+                .map_err(|_| DbError::Storage("varchar key payload is not valid UTF-8".into()))?,
+        ),
+        DataType::Bytes => Value::Bytes(decode_terminated_key_bytes(payload)?),
+        DataType::Decimal { .. } | DataType::Float64 => {
+            return Err(DbError::Internal(
+                "lossy key representation cannot reconstruct exact SQL value".into(),
+            ));
+        }
+    };
+    Ok((value, end))
+}
+
+fn decode_terminated_key_bytes(bytes: &[u8]) -> Result<Vec<u8>, DbError> {
+    let mut out = Vec::new();
+    let mut pos = 0usize;
+    while pos < bytes.len() {
+        let byte = bytes[pos];
+        pos += 1;
+        if byte != 0 {
+            out.push(byte);
+            continue;
+        }
+        let Some(&escape) = bytes.get(pos) else {
+            return Err(DbError::Storage("unterminated key byte escape".into()));
+        };
+        pos += 1;
+        match escape {
+            0x00 => {
+                if pos != bytes.len() {
+                    return Err(DbError::Storage(
+                        "key byte terminator is not at the component end".into(),
+                    ));
+                }
+                return Ok(out);
+            }
+            0xff => out.push(0),
+            _ => return Err(DbError::Storage("invalid key byte escape".into())),
+        }
+    }
+    Err(DbError::Storage("unterminated key byte payload".into()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn roundtrip(value: Value, data_type: DataType, desc: bool) {
+        let encoded = key_codec::encode_key_component(&value, desc);
+        let (decoded, end) =
+            decode_exact_key_component(&encoded, 0, &data_type, desc).expect("decode");
+        assert_eq!(end, encoded.len());
+        assert_eq!(decoded, value);
+    }
+
+    #[test]
+    fn exact_key_components_roundtrip_in_both_directions() {
+        for desc in [false, true] {
+            roundtrip(Value::Int64(0), DataType::Int64, desc);
+            roundtrip(Value::Int64(i64::MIN), DataType::Int64, desc);
+            roundtrip(Value::Int64(i64::MAX), DataType::Int64, desc);
+            roundtrip(Value::Int64(-42), DataType::Int64, desc);
+            roundtrip(
+                Value::Timestamp(1_700_000_000_000_000),
+                DataType::Timestamp,
+                desc,
+            );
+            roundtrip(Value::Bool(true), DataType::Bool, desc);
+            roundtrip(Value::Bool(false), DataType::Bool, desc);
+            roundtrip(
+                Value::Varchar("héllo".into()),
+                DataType::Varchar { max_len: None },
+                desc,
+            );
+            roundtrip(
+                Value::Varchar("with\u{0}nul".into()),
+                DataType::Varchar { max_len: None },
+                desc,
+            );
+            roundtrip(Value::Bytes(vec![0, 1, 0, 255, 0]), DataType::Bytes, desc);
+            roundtrip(Value::Null, DataType::Int64, desc);
+        }
+    }
+
+    #[test]
+    fn decoder_rejects_lossy_types_and_truncation() {
+        let encoded = key_codec::encode_key_component(&Value::Float64(1.5), false);
+        assert!(decode_exact_key_component(&encoded, 0, &DataType::Float64, false).is_err());
+        let encoded = key_codec::encode_key_component(&Value::Int64(1), false);
+        assert!(
+            decode_exact_key_component(&encoded[..encoded.len() - 1], 0, &DataType::Int64, false)
+                .is_err()
+        );
+    }
+}

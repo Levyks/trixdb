@@ -588,6 +588,7 @@ async fn number_precision_accounts_for_scale_and_negative_scale_rounds() {
 async fn background_retention_janitor_drops_expired_partition() {
     let engine = Engine::in_memory_with_options(EngineOptions {
         retention_janitor_interval: Some(std::time::Duration::from_millis(20)),
+        ..Default::default()
     })
     .unwrap();
     let mut setup = session(&engine);
@@ -985,5 +986,366 @@ async fn update_partition_key_moves_row_to_target_interval_partition() {
                 .unwrap(),
         ),
         vec![2]
+    );
+}
+
+#[tokio::test]
+async fn cached_simple_selects_rebind_predicates_and_invalidate_on_ddl() {
+    let engine = engine();
+    let mut session = session(&engine);
+    session
+        .execute(
+            "CREATE TABLE fast_t (id INTEGER PRIMARY KEY, branch INTEGER NOT NULL, name TEXT)",
+            &[],
+        )
+        .await
+        .unwrap();
+    for (id, branch, name) in [(1, 10, "one"), (2, 20, "two"), (3, 20, "three")] {
+        session
+            .execute(
+                "INSERT INTO fast_t (id, branch, name) VALUES (:1, :2, :3)",
+                &[
+                    Value::Int64(id),
+                    Value::Int64(branch),
+                    Value::Varchar(name.into()),
+                ],
+            )
+            .await
+            .unwrap();
+    }
+    session.commit().await.unwrap();
+
+    let point_sql = "SELECT id, branch, name FROM fast_t WHERE id = $1";
+    assert_eq!(
+        rows(
+            session
+                .execute(point_sql, &[Value::Int64(1)])
+                .await
+                .unwrap()
+        ),
+        vec![vec![
+            Value::Int64(1),
+            Value::Int64(10),
+            Value::Varchar("one".into())
+        ]]
+    );
+    assert_eq!(
+        rows(
+            session
+                .execute(point_sql, &[Value::Int64(2)])
+                .await
+                .unwrap()
+        ),
+        vec![vec![
+            Value::Int64(2),
+            Value::Int64(20),
+            Value::Varchar("two".into())
+        ]]
+    );
+    assert!(rows(session.execute(point_sql, &[Value::Null]).await.unwrap()).is_empty());
+
+    // Dollar placeholders use named-bind first-use order. The cached simple
+    // plan must preserve repeated/ordered bind assignment exactly.
+    let reordered = "SELECT id FROM fast_t WHERE id = $id_bind AND branch = $branch_bind";
+    assert_eq!(
+        int_rows(
+            session
+                .execute(reordered, &[Value::Int64(2), Value::Int64(20)])
+                .await
+                .unwrap()
+        ),
+        vec![2]
+    );
+
+    assert_eq!(
+        int_rows(
+            session
+                .execute("SELECT id FROM fast_t WHERE id <> $1", &[Value::Int64(2)])
+                .await
+                .unwrap()
+        ),
+        vec![1, 3]
+    );
+    assert_eq!(
+        rows(
+            session
+                .execute(
+                    "SELECT id, id FROM fast_t WHERE id = $1",
+                    &[Value::Int64(2)]
+                )
+                .await
+                .unwrap()
+        ),
+        vec![vec![Value::Int64(2), Value::Int64(2)]]
+    );
+    assert!(
+        rows(
+            session
+                .execute(
+                    "SELECT name FROM fast_t WHERE name = $1",
+                    &[Value::Varchar(String::new())]
+                )
+                .await
+                .unwrap()
+        )
+        .is_empty()
+    );
+
+    session.execute("DROP TABLE fast_t", &[]).await.unwrap();
+    session
+        .execute(
+            "CREATE TABLE fast_t (branch INTEGER NOT NULL, id INTEGER PRIMARY KEY, name TEXT)",
+            &[],
+        )
+        .await
+        .unwrap();
+    session
+        .execute(
+            "INSERT INTO fast_t (branch, id, name) VALUES (30, 4, 'four')",
+            &[],
+        )
+        .await
+        .unwrap();
+    session.commit().await.unwrap();
+    assert_eq!(
+        rows(
+            session
+                .execute(point_sql, &[Value::Int64(4)])
+                .await
+                .unwrap()
+        ),
+        vec![vec![
+            Value::Int64(4),
+            Value::Int64(30),
+            Value::Varchar("four".into())
+        ]]
+    );
+}
+
+#[tokio::test]
+async fn cached_simple_selects_preserve_order_by_alias_and_source_columns() {
+    let engine = engine();
+    let mut session = session(&engine);
+    session
+        .execute(
+            "CREATE TABLE fast_order_t (id INTEGER PRIMARY KEY, x INTEGER NOT NULL, payload INTEGER)",
+            &[],
+        )
+        .await
+        .unwrap();
+    for (id, x, payload) in [(1, 30, 100), (2, 10, 200), (3, 20, 300)] {
+        session
+            .execute(
+                "INSERT INTO fast_order_t VALUES (:1, :2, :3)",
+                &[Value::Int64(id), Value::Int64(x), Value::Int64(payload)],
+            )
+            .await
+            .unwrap();
+    }
+    session.commit().await.unwrap();
+
+    // The projection alias X shadows the base-table column X in ORDER BY.
+    // Execute twice so the second run definitely uses the cached simple plan.
+    let alias_sql = "SELECT id AS x FROM fast_order_t ORDER BY x";
+    for _ in 0..2 {
+        assert_eq!(
+            int_rows(session.execute(alias_sql, &[]).await.unwrap()),
+            vec![1, 2, 3]
+        );
+    }
+
+    let source_sql = "SELECT id FROM fast_order_t ORDER BY x DESC, id ASC";
+    for _ in 0..2 {
+        assert_eq!(
+            int_rows(session.execute(source_sql, &[]).await.unwrap()),
+            vec![1, 3, 2]
+        );
+    }
+
+    let qualified_sql = "SELECT o.id FROM fast_order_t o ORDER BY o.x DESC";
+    for _ in 0..2 {
+        assert_eq!(
+            int_rows(session.execute(qualified_sql, &[]).await.unwrap()),
+            vec![1, 3, 2]
+        );
+    }
+}
+
+#[tokio::test]
+async fn indexed_inner_join_lookup_preserves_duplicate_and_null_semantics() {
+    let engine = engine();
+    let mut session = session(&engine);
+    session
+        .execute(
+            "CREATE TABLE lookup_l (id INTEGER PRIMARY KEY, k INTEGER, side INTEGER)",
+            &[],
+        )
+        .await
+        .unwrap();
+    session
+        .execute(
+            "CREATE TABLE lookup_r (id INTEGER PRIMARY KEY, l_id INTEGER, w INTEGER)",
+            &[],
+        )
+        .await
+        .unwrap();
+    session
+        .execute("CREATE INDEX lookup_r_lid_idx ON lookup_r(l_id)", &[])
+        .await
+        .unwrap();
+    session
+        .execute(
+            "INSERT INTO lookup_l VALUES (1, 1, 10), (2, 2, 10), (3, NULL, 10), (4, 2, 20)",
+            &[],
+        )
+        .await
+        .unwrap();
+    session
+        .execute(
+            "INSERT INTO lookup_r VALUES (1, 1, 100), (2, 1, 200), (3, 2, 300), (4, 3, 400), (5, NULL, 500)",
+            &[],
+        )
+        .await
+        .unwrap();
+    session.commit().await.unwrap();
+
+    assert_eq!(
+        rows(session
+            .execute(
+                "SELECT l.k, COUNT(*) FROM lookup_l l JOIN lookup_r r ON r.l_id = l.k GROUP BY l.k ORDER BY l.k",
+                &[],
+            )
+            .await
+            .unwrap()),
+        vec![
+            vec![Value::Int64(1), Value::Int64(2)],
+            vec![Value::Int64(2), Value::Int64(2)],
+        ]
+    );
+    assert_eq!(
+        int_rows(
+            session
+                .execute(
+                    "SELECT COUNT(*) FROM lookup_l l JOIN lookup_r r ON r.l_id = l.k WHERE l.k = -1",
+                    &[],
+                )
+                .await
+                .unwrap(),
+        ),
+        vec![0]
+    );
+    assert_eq!(
+        int_rows(
+            session
+                .execute(
+                    "SELECT COUNT(*) FROM lookup_l l LEFT JOIN lookup_r r ON r.l_id = l.k",
+                    &[],
+                )
+                .await
+                .unwrap(),
+        ),
+        vec![5]
+    );
+}
+
+#[tokio::test]
+async fn covering_join_lookup_reconstructs_exact_index_values() {
+    let engine = engine();
+    let mut session = session(&engine);
+    session
+        .execute(
+            "CREATE TABLE cov_l (id INTEGER PRIMARY KEY, k INTEGER)",
+            &[],
+        )
+        .await
+        .unwrap();
+    session
+        .execute(
+            "CREATE TABLE cov_r (id INTEGER PRIMARY KEY, l_id INTEGER, w INTEGER)",
+            &[],
+        )
+        .await
+        .unwrap();
+    session
+        .execute("CREATE INDEX cov_r_lid_idx ON cov_r(l_id)", &[])
+        .await
+        .unwrap();
+    session
+        .execute("INSERT INTO cov_l VALUES (1, 7), (2, 8), (3, 9)", &[])
+        .await
+        .unwrap();
+    session
+        .execute(
+            "INSERT INTO cov_r VALUES (1, 7, 100), (2, 7, 200), (3, 8, 300), (4, 9, 400)",
+            &[],
+        )
+        .await
+        .unwrap();
+    session.commit().await.unwrap();
+
+    // The only right-side column needed is the indexed join key itself, so the
+    // covering lookup reconstructs rows from index keys without base-row
+    // probes. Reconstructed values must be exact: duplicates appear once per
+    // matching right row and no unrelated key leaks in.
+    assert_eq!(
+        int_rows(
+            session
+                .execute(
+                    "SELECT r.l_id FROM cov_l l JOIN cov_r r ON r.l_id = l.k ORDER BY r.l_id",
+                    &[],
+                )
+                .await
+                .unwrap(),
+        ),
+        vec![7, 7, 8, 9]
+    );
+
+    // VARCHAR keys round-trip through the exact key decoder, including empty
+    // strings (NULL under Oracle semantics) and multi-byte UTF-8.
+    session
+        .execute(
+            "CREATE TABLE cov_s (id INTEGER PRIMARY KEY, k VARCHAR(40))",
+            &[],
+        )
+        .await
+        .unwrap();
+    session
+        .execute(
+            "CREATE TABLE cov_t (id INTEGER PRIMARY KEY, s_id VARCHAR(40), w INTEGER)",
+            &[],
+        )
+        .await
+        .unwrap();
+    session
+        .execute("CREATE INDEX cov_t_sid_idx ON cov_t(s_id)", &[])
+        .await
+        .unwrap();
+    session
+        .execute("INSERT INTO cov_s VALUES (1, 'héllo'), (2, 'plain')", &[])
+        .await
+        .unwrap();
+    session
+        .execute(
+            "INSERT INTO cov_t VALUES (1, 'héllo', 1), (2, 'plain', 2), (3, 'other', 3)",
+            &[],
+        )
+        .await
+        .unwrap();
+    session.commit().await.unwrap();
+    let result = rows(
+        session
+            .execute(
+                "SELECT t.s_id FROM cov_s s JOIN cov_t t ON t.s_id = s.k ORDER BY t.s_id",
+                &[],
+            )
+            .await
+            .unwrap(),
+    );
+    assert_eq!(
+        result,
+        vec![
+            vec![Value::Varchar("héllo".into())],
+            vec![Value::Varchar("plain".into())],
+        ]
     );
 }

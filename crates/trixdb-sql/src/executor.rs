@@ -1,6 +1,7 @@
 //! Pull-style Volcano execution operators.
 
 use std::collections::{HashMap, VecDeque};
+use std::sync::Arc;
 
 use trixdb_core::{ColumnMeta, DbError, Row, Value};
 
@@ -24,14 +25,32 @@ pub fn collect(mut executor: Box<dyn Executor>) -> Result<(Vec<ColumnMeta>, Vec<
 
 pub struct VecExec {
     schema: Vec<ColumnMeta>,
-    rows: VecDeque<Row>,
+    rows: VecExecRows,
+}
+
+enum VecExecRows {
+    Owned(VecDeque<Row>),
+    Shared {
+        rows: Arc<Vec<Row>>,
+        position: usize,
+    },
 }
 
 impl VecExec {
     pub fn new(schema: Vec<ColumnMeta>, rows: Vec<Row>) -> Self {
         Self {
             schema,
-            rows: rows.into(),
+            rows: VecExecRows::Owned(rows.into()),
+        }
+    }
+
+    /// Share immutable input rows with join planning. Rows are cloned only if
+    /// execution actually reaches them, avoiding a second full up-front copy
+    /// of the outer join input.
+    pub fn shared(schema: Vec<ColumnMeta>, rows: Arc<Vec<Row>>) -> Self {
+        Self {
+            schema,
+            rows: VecExecRows::Shared { rows, position: 0 },
         }
     }
 }
@@ -42,7 +61,14 @@ impl Executor for VecExec {
     }
 
     fn next_row(&mut self) -> Result<Option<Row>, DbError> {
-        Ok(self.rows.pop_front())
+        match &mut self.rows {
+            VecExecRows::Owned(rows) => Ok(rows.pop_front()),
+            VecExecRows::Shared { rows, position } => {
+                let row = rows.get(*position).cloned();
+                *position += usize::from(row.is_some());
+                Ok(row)
+            }
+        }
     }
 }
 
@@ -430,6 +456,29 @@ impl Executor for SortExec {
     }
 }
 
+pub(crate) fn compare_values_for_sort(
+    av: &Value,
+    bv: &Value,
+    desc: bool,
+    explicit_nulls_first: Option<bool>,
+) -> std::cmp::Ordering {
+    // SQL/Oracle default: NULLS LAST for ASC, NULLS FIRST for DESC. Unlike the
+    // value comparison, NULL placement is a positional rule and must not
+    // itself be reversed for DESC.
+    let nulls_first = explicit_nulls_first.unwrap_or(desc);
+    match (av.is_null(), bv.is_null()) {
+        (true, true) => std::cmp::Ordering::Equal,
+        (true, false) if nulls_first => std::cmp::Ordering::Less,
+        (true, false) => std::cmp::Ordering::Greater,
+        (false, true) if nulls_first => std::cmp::Ordering::Greater,
+        (false, true) => std::cmp::Ordering::Less,
+        (false, false) => {
+            let ordering = av.cmp_sort(bv, true);
+            if desc { ordering.reverse() } else { ordering }
+        }
+    }
+}
+
 fn compare_rows_for_sort(
     a: &Row,
     b: &Row,
@@ -438,26 +487,7 @@ fn compare_rows_for_sort(
     for key in keys {
         let av = key.expr.eval(a, None)?;
         let bv = key.expr.eval(b, None)?;
-        // SQL/Oracle default: NULLS LAST for ASC, NULLS FIRST for DESC.
-        // Unlike the value comparison, NULL placement is a positional rule and
-        // must not itself be reversed for DESC; reversing it would turn the
-        // Oracle default into NULLS LAST and invert explicit NULLS FIRST/LAST.
-        let nulls_first = key.nulls_first.unwrap_or(key.desc);
-        let ordering = match (av.is_null(), bv.is_null()) {
-            (true, true) => std::cmp::Ordering::Equal,
-            (true, false) if nulls_first => std::cmp::Ordering::Less,
-            (true, false) => std::cmp::Ordering::Greater,
-            (false, true) if nulls_first => std::cmp::Ordering::Greater,
-            (false, true) => std::cmp::Ordering::Less,
-            (false, false) => {
-                let ordering = av.cmp_sort(&bv, true);
-                if key.desc {
-                    ordering.reverse()
-                } else {
-                    ordering
-                }
-            }
-        };
+        let ordering = compare_values_for_sort(&av, &bv, key.desc, key.nulls_first);
         if ordering != std::cmp::Ordering::Equal {
             return Ok(ordering);
         }
@@ -489,7 +519,7 @@ pub struct JoinExec {
     right: Option<Box<dyn Executor>>,
     right_rows: Vec<Row>,
     right_index: usize,
-    current_left: Option<Row>,
+    current_left: Option<Arc<Row>>,
     left_width: usize,
     right_width: usize,
     join_type: JoinType,
@@ -592,7 +622,7 @@ impl Executor for JoinExec {
                 return Ok(Some(row));
             }
             if self.current_left.is_none() {
-                self.current_left = self.left.next_row()?;
+                self.current_left = self.left.next_row()?.map(Arc::new);
                 self.right_index = 0;
                 self.current_left_matched = false;
                 self.emitted_left_null = false;
