@@ -593,3 +593,41 @@ async fn persistent_interval_partitions_and_constraints_survive_reopen() {
         Err(DbError::UniqueViolation(_))
     ));
 }
+
+#[tokio::test]
+async fn persistent_views_survive_reopen() {
+    let dir = tempfile::tempdir().unwrap();
+    {
+        let db = Database::open(dir.path()).unwrap();
+        let mut s = db.oracle_session();
+        s.execute(
+            "CREATE TABLE persisted_view_base (id NUMBER PRIMARY KEY, v VARCHAR2(20))",
+            &[],
+        )
+        .await
+        .unwrap();
+        s.execute("INSERT INTO persisted_view_base VALUES (1, 'yes')", &[])
+            .await
+            .unwrap();
+        s.execute(
+            "CREATE VIEW persisted_view (renamed_id, renamed_v) AS SELECT id, v FROM persisted_view_base",
+            &[],
+        )
+        .await
+        .unwrap();
+        s.commit().await.unwrap();
+    }
+    let db = Database::open(dir.path()).unwrap();
+    let mut s = db.oracle_session();
+    let rows = collect_rows(
+        s.execute(
+            "SELECT renamed_id, renamed_v FROM persisted_view WHERE renamed_id = 1",
+            &[],
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].values[1], Value::Varchar("yes".into()));
+}

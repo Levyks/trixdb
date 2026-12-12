@@ -81,6 +81,25 @@ async fn oracle_rs_connects_and_executes_over_tns() {
     assert_eq!(result.rows.len(), 1);
     assert_eq!(result.rows[0].get_string(0), Some("network"));
 
+    conn.execute(
+        "CREATE VIEW wire_people_view (person_id, person_name) AS SELECT id, name FROM wire_people",
+        &[],
+    )
+    .await
+    .unwrap();
+    let result = conn
+        .query(
+            "SELECT person_name FROM wire_people_view WHERE person_id = :1",
+            &[OracleValue::Integer(1)],
+        )
+        .await
+        .unwrap();
+    assert_eq!(result.rows.len(), 1);
+    assert_eq!(result.rows[0].get_string(0), Some("network"));
+    conn.execute("DROP VIEW wire_people_view", &[])
+        .await
+        .unwrap();
+
     conn.close().await.unwrap();
     listener.stop().await;
 }

@@ -12,7 +12,7 @@ use sqlparser::ast::{
 use trixdb_core::{ColumnMeta, DataType, DbError, Row, Value};
 use trixdb_storage::Transaction;
 
-use crate::catalog::{Catalog, scan_partitions_visible};
+use crate::catalog::{Catalog, ViewDef, scan_partitions_visible};
 use crate::config::SessionConfig;
 use crate::executor::{
     DistinctExec, Executor, FilterExec, HashAggregateExec, HashJoinExec, JoinExec, JoinType,
@@ -39,6 +39,10 @@ pub struct ReadContext<'a> {
     /// The executor is never pulled in this mode; EXPLAIN uses it only to
     /// validate bindability and observe deterministic scan decisions.
     pub explain_only: bool,
+    /// Canonical `(schema, view)` expansion chain. Views are re-planned from
+    /// their stored SQL at execution time; this immutable path rejects direct
+    /// and indirect recursive definitions without relying on a depth heuristic.
+    pub view_path: &'a [(String, String)],
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -823,6 +827,43 @@ fn build_using_predicate(
     predicate.ok_or_else(|| DbError::Syntax("empty USING column list".into()))
 }
 
+/// Present definition/binding failures while expanding an existing view as an
+/// invalid view, matching Oracle's ORA-04063 behavior. Operational storage and
+/// concurrency failures are not definition errors and propagate unchanged.
+fn invalid_view_error(view: &ViewDef, error: DbError) -> DbError {
+    match error {
+        DbError::InvalidObject(_)
+        | DbError::Storage(_)
+        | DbError::Internal(_)
+        | DbError::SerializationConflict
+        | DbError::Partition(_) => error,
+        definition_error => DbError::InvalidObject(format!(
+            "{} has errors: {definition_error}",
+            view.qualified_name()
+        )),
+    }
+}
+
+/// Validate that re-planning a stored view still produces the column shape
+/// captured when the view was created or replaced. TrixDB does not yet track
+/// fine-grained dependencies, so positional count/type agreement is the safety
+/// boundary that prevents a dropped/recreated base object from silently
+/// changing the wire metadata of an existing view.
+fn validate_view_runtime_shape(view: &ViewDef, runtime: &[ColumnMeta]) -> Result<(), DbError> {
+    let shape_changed = runtime.len() != view.columns.len()
+        || runtime
+            .iter()
+            .zip(&view.columns)
+            .any(|(runtime, stored)| runtime.data_type != stored.data_type);
+    if shape_changed {
+        return Err(DbError::InvalidObject(format!(
+            "{} column shape changed; recreate the view",
+            view.qualified_name()
+        )));
+    }
+    Ok(())
+}
+
 fn plan_table_factor(
     factor: &TableFactor,
     ctx: &ReadContext<'_>,
@@ -908,6 +949,53 @@ fn plan_table_factor(
             scan_schema.pop();
         }
         let exec: Box<dyn Executor> = Box::new(VecExec::new(scan_schema, rows));
+        return Ok(PlannedRelation {
+            exec,
+            scope,
+            filter: bound_filter,
+        });
+    }
+
+    if let Some(view) = ctx.catalog.view(&schema, &table_name) {
+        let key = (schema.clone(), table_name.clone());
+        if ctx.view_path.contains(&key) {
+            return Err(DbError::InvalidObject(format!(
+                "recursive view reference {}",
+                view.qualified_name()
+            )));
+        }
+        let parsed = crate::parser::parse_statement(&view.query_sql, ctx.config.dialect)
+            .map_err(|error| invalid_view_error(&view, error))?;
+        let sqlparser::ast::Statement::Query(query) = parsed.statement else {
+            return Err(DbError::InvalidObject(format!(
+                "view {} does not contain a SELECT query",
+                view.qualified_name()
+            )));
+        };
+        let mut view_path = ctx.view_path.to_vec();
+        view_path.push(key);
+        let child_ctx = ReadContext {
+            txn: ctx.txn,
+            catalog: ctx.catalog,
+            config: ctx.config,
+            binds: ctx.binds,
+            partition_trace: ctx.partition_trace,
+            explain_only: ctx.explain_only,
+            view_path: &view_path,
+        };
+        let exec =
+            plan_query(&query, &child_ctx).map_err(|error| invalid_view_error(&view, error))?;
+        validate_view_runtime_shape(&view, exec.schema())?;
+
+        let mut scope = view.scope(Some(qualifier));
+        if with_rownum {
+            scope
+                .columns
+                .push(ScopeColumn::new("ROWNUM", None, DataType::Int64, true));
+        }
+        let bound_filter = selection
+            .map(|expr| binder.bind(expr, &scope))
+            .transpose()?;
         return Ok(PlannedRelation {
             exec,
             scope,

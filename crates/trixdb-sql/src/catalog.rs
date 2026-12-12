@@ -11,12 +11,13 @@ use trixdb_storage::{Storage, Transaction};
 use crate::expr::{Scope, ScopeColumn};
 
 /// Catalog key namespace extensions used for internal counters and namespace
-/// guards. The storage codec reserves `0x10..=0x14`; `0x15`, `0x16`, and
-/// `0x18` are SQL-engine metadata extensions and never overlap user row keys because
+/// guards. The storage codec reserves `0x10..=0x14`; `0x15`, `0x16`, `0x18`,
+/// and `0x19` are SQL-engine metadata extensions and never overlap user row keys because
 /// those live behind `[table_id][0x01|0x02]` prefixes.
 const META_COUNTER: u8 = 0x15;
 const META_SEQUENCE_CATALOG: u8 = 0x16;
 const META_PARTITION_BUCKET: u8 = 0x18;
+const META_VIEW_CATALOG: u8 = 0x19;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ColumnDef {
@@ -131,6 +132,43 @@ impl TableDef {
     }
 }
 
+/// Persistent definition of a read-only relational view. The defining query is
+/// stored as normalized SQL text and re-planned for each execution. Column
+/// names/types are captured at CREATE/REPLACE time so dependency changes that
+/// alter the shape of the query are reported as invalid views rather than
+/// silently changing result metadata.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ViewDef {
+    pub id: u32,
+    pub schema: String,
+    pub name: String,
+    pub query_sql: String,
+    pub columns: Vec<ColumnDef>,
+}
+
+impl ViewDef {
+    pub fn qualified_name(&self) -> String {
+        format!("{}.{}", self.schema, self.name)
+    }
+
+    pub fn scope(&self, qualifier: Option<String>) -> Scope {
+        Scope {
+            columns: self
+                .columns
+                .iter()
+                .map(|column| {
+                    ScopeColumn::new(
+                        column.name.clone(),
+                        qualifier.clone().or_else(|| Some(self.name.clone())),
+                        column.data_type.clone(),
+                        false,
+                    )
+                })
+                .collect(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SequenceDef {
     pub id: u32,
@@ -146,6 +184,7 @@ pub struct SequenceDef {
 #[derive(Debug, Default)]
 pub struct Catalog {
     tables: RwLock<BTreeMap<(String, String), TableDef>>,
+    views: RwLock<BTreeMap<(String, String), ViewDef>>,
     sequences: RwLock<BTreeMap<(String, String), SequenceDef>>,
     /// Latest committed partition metadata by table. Partition DDL and
     /// interval-partition creation are catalog operations; Oracle exposes
@@ -163,6 +202,11 @@ impl Catalog {
             let table: TableDef = postcard::from_bytes(&value)
                 .map_err(|e| DbError::Storage(format!("corrupt table catalog entry: {e}")))?;
             catalog.insert_table_cache(table);
+        }
+        for (_, value) in scan_prefix(&txn, 0, &[META_VIEW_CATALOG])? {
+            let view: ViewDef = postcard::from_bytes(&value)
+                .map_err(|e| DbError::Storage(format!("corrupt view catalog entry: {e}")))?;
+            catalog.insert_view_cache(view);
         }
         for (_, value) in scan_prefix(&txn, 0, &[META_SEQUENCE_CATALOG])? {
             let sequence: SequenceDef = postcard::from_bytes(&value)
@@ -187,6 +231,8 @@ impl Catalog {
             .tables
             .into_inner()
             .unwrap_or_else(|e| e.into_inner());
+        *self.views.write().unwrap_or_else(|e| e.into_inner()) =
+            loaded.views.into_inner().unwrap_or_else(|e| e.into_inner());
         *self.sequences.write().unwrap_or_else(|e| e.into_inner()) = loaded
             .sequences
             .into_inner()
@@ -207,6 +253,20 @@ impl Catalog {
 
     pub fn remove_table_cache(&self, schema: &str, name: &str) {
         self.tables
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&(schema.to_string(), name.to_string()));
+    }
+
+    pub fn insert_view_cache(&self, view: ViewDef) {
+        self.views
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert((view.schema.clone(), view.name.clone()), view);
+    }
+
+    pub fn remove_view_cache(&self, schema: &str, name: &str) {
+        self.views
             .write()
             .unwrap_or_else(|e| e.into_inner())
             .remove(&(schema.to_string(), name.to_string()));
@@ -234,6 +294,14 @@ impl Catalog {
             .cloned()
     }
 
+    pub fn view(&self, schema: &str, name: &str) -> Option<ViewDef> {
+        self.views
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&(schema.to_string(), name.to_string()))
+            .cloned()
+    }
+
     pub fn sequence(&self, schema: &str, name: &str) -> Option<SequenceDef> {
         self.sequences
             .read()
@@ -244,6 +312,15 @@ impl Catalog {
 
     pub fn tables(&self) -> Vec<TableDef> {
         self.tables
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .values()
+            .cloned()
+            .collect()
+    }
+
+    pub fn views(&self) -> Vec<ViewDef> {
+        self.views
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .values()
@@ -316,6 +393,32 @@ pub fn delete_table_catalog_entry(txn: &mut Transaction, table: &TableDef) {
         0,
         key_codec::meta_name_index_key(&table.schema, &table.name),
     );
+}
+
+fn view_catalog_key(view_id: u32) -> Vec<u8> {
+    let mut out = vec![META_VIEW_CATALOG];
+    out.extend_from_slice(&view_id.to_be_bytes());
+    out
+}
+
+pub fn persist_view(txn: &mut Transaction, view: &ViewDef) -> Result<(), DbError> {
+    let payload = postcard::to_allocvec(view)
+        .map_err(|e| DbError::Storage(format!("view catalog encoding failed: {e}")))?;
+    txn.put(0, view_catalog_key(view.id), payload);
+    // Tables and views share Oracle's schema-object namespace. Writing the same
+    // deterministic name key from either object type makes concurrent creation
+    // of conflicting names collide at the commit coordinator.
+    txn.put(
+        0,
+        key_codec::meta_name_index_key(&view.schema, &view.name),
+        view.id.to_be_bytes().to_vec(),
+    );
+    Ok(())
+}
+
+pub fn delete_view_catalog_entry(txn: &mut Transaction, view: &ViewDef) {
+    txn.delete(0, view_catalog_key(view.id));
+    txn.delete(0, key_codec::meta_name_index_key(&view.schema, &view.name));
 }
 
 fn sequence_catalog_key(schema: &str, name: &str) -> Vec<u8> {

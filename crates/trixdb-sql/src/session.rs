@@ -13,7 +13,7 @@ use crate::catalog::{
 use crate::config::{Dialect, EngineOptions, SessionConfig};
 use crate::datetime::now_micros;
 use crate::ddl::{
-    create_index, create_sequence, create_table, drop_object, drop_table_partitions,
+    create_index, create_sequence, create_table, create_view, drop_object, drop_table_partitions,
     truncate_table_partitions,
 };
 use crate::dml::{delete, insert, update};
@@ -270,8 +270,9 @@ impl Session {
         // DDL time. Defaults are evaluated per inserted row by DML.
         let initially_parsed = parse_statement(&statements[0], self.config.dialect)?;
         let is_create_table = matches!(initially_parsed.statement, Statement::CreateTable(_));
+        let is_create_view = matches!(initially_parsed.statement, Statement::CreateView(_));
         let is_explain = matches!(initially_parsed.statement, Statement::Explain { .. });
-        let parsed = if is_create_table || is_explain {
+        let parsed = if is_create_table || is_create_view || is_explain {
             initially_parsed
         } else {
             let rewritten = self.rewrite_sequence_references(&statements[0]).await?;
@@ -317,6 +318,7 @@ impl Session {
         let is_ddl = matches!(
             parsed.statement,
             Statement::CreateTable(_)
+                | Statement::CreateView(_)
                 | Statement::CreateIndex(_)
                 | Statement::CreateSequence { .. }
                 | Statement::Drop { .. }
@@ -394,6 +396,7 @@ impl Session {
                     binds,
                     partition_trace: None,
                     explain_only: false,
+                    view_path: &[],
                 };
                 let (schema, rows) = collect(plan_query(query, &ctx)?)?;
                 Ok((ExecResult::Rows(QueryResult::new(schema, rows)), Vec::new()))
@@ -427,6 +430,7 @@ impl Session {
                         binds,
                         partition_trace: Some(&trace),
                         explain_only: true,
+                        view_path: &[],
                     };
                     // Build and validate the ordinary physical plan, including
                     // access-path selection and pruning, but do not pull rows.
@@ -515,6 +519,17 @@ impl Session {
                 // The cache is rebuilt from committed catalog state after the
                 // implicit DDL commit. Installing objects here would expose
                 // them before commit and risk phantoms if commit failed.
+                Ok((ExecResult::Affected(0), Vec::new()))
+            }
+            Statement::CreateView(create) => {
+                create_view(
+                    txn,
+                    &engine.inner.storage,
+                    engine.inner.catalog.as_ref(),
+                    config,
+                    create,
+                )
+                .await?;
                 Ok((ExecResult::Affected(0), Vec::new()))
             }
             Statement::CreateIndex(create) => {

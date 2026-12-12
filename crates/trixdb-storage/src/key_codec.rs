@@ -19,8 +19,9 @@
 //! Catalog/meta keys are single-byte kinds (`0x10..=0x14`) in partition zero,
 //! followed by fixed-width ids or name payloads. The `0x14` range stores the
 //! multi-partition roll-forward commit WAL. SQL catalog counters/sequences use
-//! `0x15`/`0x16`; storage-private partition lifecycle metadata uses `0x17` and
-//! is not part of the SQL catalog key namespace.
+//! `0x15`/`0x16`; higher SQL catalog extensions use `0x18..=0x19`. Storage-private
+//! partition lifecycle metadata uses `0x17` and is not part of
+//! the SQL catalog key namespace.
 
 use rust_decimal::Decimal;
 use trixdb_core::{DbError, Row, Value};

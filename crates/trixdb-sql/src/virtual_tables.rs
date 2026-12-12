@@ -12,6 +12,8 @@ pub enum VirtualTable {
     Dual,
     UserTables,
     AllTables,
+    UserViews,
+    AllViews,
     UserTabColumns,
     AllTabColumns,
     UserIndexes,
@@ -26,6 +28,8 @@ pub fn virtual_table_for_name(name: &str) -> Option<VirtualTable> {
         "DUAL" => Some(VirtualTable::Dual),
         "USER_TABLES" => Some(VirtualTable::UserTables),
         "ALL_TABLES" => Some(VirtualTable::AllTables),
+        "USER_VIEWS" => Some(VirtualTable::UserViews),
+        "ALL_VIEWS" => Some(VirtualTable::AllViews),
         "USER_TAB_COLUMNS" => Some(VirtualTable::UserTabColumns),
         "ALL_TAB_COLUMNS" => Some(VirtualTable::AllTabColumns),
         "USER_INDEXES" => Some(VirtualTable::UserIndexes),
@@ -59,6 +63,14 @@ pub fn virtual_schema(table: VirtualTable) -> Vec<ColumnMeta> {
             meta("OWNER", varchar()),
             meta("TABLE_NAME", varchar()),
             meta("TABLE_TYPE", varchar()),
+        ],
+        VirtualTable::UserViews => {
+            vec![meta("VIEW_NAME", varchar()), meta("TEXT", varchar())]
+        }
+        VirtualTable::AllViews => vec![
+            meta("OWNER", varchar()),
+            meta("VIEW_NAME", varchar()),
+            meta("TEXT", varchar()),
         ],
         VirtualTable::UserTabColumns => vec![
             meta("TABLE_NAME", varchar()),
@@ -132,6 +144,21 @@ pub fn scan_virtual_table(
                 rows.push(Row::new(values));
             }
         }
+        VirtualTable::UserViews | VirtualTable::AllViews => {
+            let all = table == VirtualTable::AllViews;
+            for view_def in catalog.views() {
+                if !all && view_def.schema != session_schema {
+                    continue;
+                }
+                let mut values = Vec::new();
+                if all {
+                    values.push(Value::Varchar(view_def.schema.clone()));
+                }
+                values.push(Value::Varchar(view_def.name.clone()));
+                values.push(Value::Varchar(view_def.query_sql.clone()));
+                rows.push(Row::new(values));
+            }
+        }
         VirtualTable::UserTabColumns | VirtualTable::AllTabColumns => {
             let all = table == VirtualTable::AllTabColumns;
             for table_def in catalog.tables() {
@@ -160,6 +187,34 @@ pub fn scan_virtual_table(
                         Value::Int64(data_len),
                         Value::Varchar(nullable.into()),
                         Value::Int64(column_id),
+                    ]);
+                    rows.push(Row::new(values));
+                }
+            }
+            for view_def in catalog.views() {
+                if !all && view_def.schema != session_schema {
+                    continue;
+                }
+                for (position, column) in view_def.columns.iter().enumerate() {
+                    let data_len = match column.data_type {
+                        DataType::Varchar { max_len: Some(len) } => i64::from(len),
+                        DataType::Int64 => 19,
+                        DataType::Timestamp => 11,
+                        DataType::Bool => 1,
+                        _ => 22,
+                    };
+                    let nullable = if column.nullable { "Y" } else { "N" };
+                    let mut values = Vec::new();
+                    if all {
+                        values.push(Value::Varchar(view_def.schema.clone()));
+                    }
+                    values.extend([
+                        Value::Varchar(view_def.name.clone()),
+                        Value::Varchar(column.name.clone()),
+                        Value::Varchar(type_name(&column.data_type)),
+                        Value::Int64(data_len),
+                        Value::Varchar(nullable.into()),
+                        Value::Int64(position as i64 + 1),
                     ]);
                     rows.push(Row::new(values));
                 }

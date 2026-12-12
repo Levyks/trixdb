@@ -31,4 +31,4 @@ cargo test -p trixdb
 cargo clippy --workspace --all-targets -- -D warnings
 ```
 
-The network integration test uses the pure-Rust `oracle-rs` client against `Database::serve_tns("127.0.0.1:0")`; it requires no Docker or external Oracle server. The default development wire password is `trixdb` unless explicit `TnsOptions` credentials are supplied.
+The network integration tests use `oracle-rs`, Python `oracledb` thin mode, ODP.NET managed, and Oracle JDBC Thin against `Database::serve_tns("127.0.0.1:0")`; they require no Docker or external Oracle server. The JDBC probe uses `JAVA_HOME` or `PATH`, honors `TRIXDB_OJDBC_JAR`, and otherwise downloads pinned `ojdbc11` 23.5.0.24.07 into the ignored workspace `target/` directory. The default development wire password is `trixdb` unless explicit `TnsOptions` credentials are supplied.

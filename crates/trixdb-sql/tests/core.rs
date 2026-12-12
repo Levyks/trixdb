@@ -788,3 +788,291 @@ async fn sequence_bounds_cycle_and_drop() {
             .is_err()
     );
 }
+
+#[tokio::test]
+async fn create_select_replace_and_drop_view() {
+    let (_engine, mut session) = engine_session();
+    session
+        .execute(
+            "CREATE TABLE view_users (id NUMBER PRIMARY KEY, name VARCHAR2(50), age NUMBER)",
+            &[],
+        )
+        .await
+        .unwrap();
+    session
+        .execute(
+            "INSERT INTO view_users VALUES (1, 'Ada', 36), (2, 'Young', 12), (3, 'Grace', 85)",
+            &[],
+        )
+        .await
+        .unwrap();
+    session
+        .execute(
+            "CREATE VIEW adult_users AS SELECT id, name FROM view_users WHERE age >= 18",
+            &[],
+        )
+        .await
+        .unwrap();
+
+    let rows = row_values(
+        session
+            .execute("SELECT id, name FROM adult_users ORDER BY id", &[])
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(
+        rows,
+        vec![
+            vec![Value::Int64(1), Value::Varchar("Ada".into())],
+            vec![Value::Int64(3), Value::Varchar("Grace".into())]
+        ]
+    );
+
+    let rows = row_values(
+        session
+            .execute("SELECT v.name FROM adult_users v WHERE v.id = 1", &[])
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(rows, vec![vec![Value::Varchar("Ada".into())]]);
+
+    session
+        .execute(
+            "CREATE OR REPLACE VIEW adult_users (user_id, display_name) AS \
+             SELECT id, name FROM view_users WHERE age >= 30",
+            &[],
+        )
+        .await
+        .unwrap();
+    let result = session
+        .execute(
+            "SELECT user_id, display_name FROM adult_users ORDER BY user_id",
+            &[],
+        )
+        .await
+        .unwrap();
+    let ExecResult::Rows(rows_result) = result else {
+        panic!("expected rows")
+    };
+    assert_eq!(rows_result.schema()[0].name, "USER_ID");
+    assert_eq!(rows_result.schema()[1].name, "DISPLAY_NAME");
+    let rows = row_values(ExecResult::Rows(rows_result)).await;
+    assert_eq!(
+        rows,
+        vec![
+            vec![Value::Int64(1), Value::Varchar("Ada".into())],
+            vec![Value::Int64(3), Value::Varchar("Grace".into())]
+        ]
+    );
+
+    session.execute("DROP VIEW adult_users", &[]).await.unwrap();
+    assert!(matches!(
+        session.execute("SELECT * FROM adult_users", &[]).await,
+        Err(trixdb_core::DbError::TableNotFound(_))
+    ));
+}
+
+#[tokio::test]
+async fn nested_views_cycles_conflicts_and_dml_errors() {
+    let (_engine, mut session) = engine_session();
+    session
+        .execute(
+            "CREATE TABLE cycle_base (id NUMBER PRIMARY KEY, v NUMBER)",
+            &[],
+        )
+        .await
+        .unwrap();
+    session
+        .execute("INSERT INTO cycle_base VALUES (1, 10), (2, 20)", &[])
+        .await
+        .unwrap();
+    session
+        .execute("CREATE VIEW va AS SELECT id, v FROM cycle_base", &[])
+        .await
+        .unwrap();
+    session
+        .execute("CREATE VIEW vb AS SELECT id, v FROM va WHERE v >= 10", &[])
+        .await
+        .unwrap();
+    assert_eq!(
+        row_values(
+            session
+                .execute("SELECT v FROM vb WHERE id = 2", &[])
+                .await
+                .unwrap()
+        )
+        .await,
+        vec![vec![Value::Int64(20)]]
+    );
+
+    assert!(matches!(
+        session
+            .execute("CREATE OR REPLACE VIEW va AS SELECT id, v FROM vb", &[])
+            .await,
+        Err(trixdb_core::DbError::InvalidObject(_))
+    ));
+    // Failed replacement is statement-atomic: the original view still works.
+    assert_eq!(
+        row_values(
+            session
+                .execute("SELECT v FROM va WHERE id = 1", &[])
+                .await
+                .unwrap()
+        )
+        .await,
+        vec![vec![Value::Int64(10)]]
+    );
+
+    assert!(matches!(
+        session
+            .execute("CREATE TABLE va (id NUMBER PRIMARY KEY)", &[])
+            .await,
+        Err(trixdb_core::DbError::TableAlreadyExists(_))
+    ));
+    assert!(matches!(
+        session.execute("INSERT INTO vb VALUES (1, 10)", &[]).await,
+        Err(trixdb_core::DbError::Unsupported(_))
+    ));
+    assert!(matches!(
+        session.execute("UPDATE vb SET v = 1", &[]).await,
+        Err(trixdb_core::DbError::Unsupported(_))
+    ));
+    assert!(matches!(
+        session.execute("DELETE FROM vb", &[]).await,
+        Err(trixdb_core::DbError::Unsupported(_))
+    ));
+}
+
+#[tokio::test]
+async fn view_dictionary_and_invalidation() {
+    let (_engine, mut session) = engine_session();
+    session
+        .execute(
+            "CREATE TABLE dict_base (id NUMBER PRIMARY KEY, label VARCHAR2(20))",
+            &[],
+        )
+        .await
+        .unwrap();
+    session
+        .execute(
+            "CREATE VIEW dict_view (renamed_id, renamed_label) AS SELECT id, label FROM dict_base",
+            &[],
+        )
+        .await
+        .unwrap();
+
+    let rows = row_values(
+        session
+            .execute(
+                "SELECT VIEW_NAME FROM USER_VIEWS WHERE VIEW_NAME = 'DICT_VIEW'",
+                &[],
+            )
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(rows, vec![vec![Value::Varchar("DICT_VIEW".into())]]);
+    let rows = row_values(
+        session
+            .execute(
+                "SELECT COLUMN_NAME FROM USER_TAB_COLUMNS WHERE TABLE_NAME = 'DICT_VIEW' ORDER BY COLUMN_ID",
+                &[],
+            )
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(
+        rows,
+        vec![
+            vec![Value::Varchar("RENAMED_ID".into())],
+            vec![Value::Varchar("RENAMED_LABEL".into())]
+        ]
+    );
+
+    session.execute("DROP TABLE dict_base", &[]).await.unwrap();
+    assert!(matches!(
+        session.execute("SELECT * FROM dict_view", &[]).await,
+        Err(trixdb_core::DbError::InvalidObject(_))
+    ));
+    session
+        .execute(
+            "CREATE TABLE dict_base (id VARCHAR2(20) PRIMARY KEY, label VARCHAR2(20))",
+            &[],
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        session.execute("SELECT * FROM dict_view", &[]).await,
+        Err(trixdb_core::DbError::InvalidObject(_))
+    ));
+}
+
+#[tokio::test]
+async fn duplicate_view_columns_and_column_count_are_rejected() {
+    let (_engine, mut session) = engine_session();
+    session
+        .execute("CREATE TABLE shape_base (a NUMBER, b NUMBER)", &[])
+        .await
+        .unwrap();
+    assert!(matches!(
+        session
+            .execute(
+                "CREATE VIEW bad_shape AS SELECT a AS x, b AS x FROM shape_base",
+                &[]
+            )
+            .await,
+        Err(trixdb_core::DbError::Constraint(_))
+    ));
+    assert!(matches!(
+        session
+            .execute(
+                "CREATE VIEW bad_shape (only_one) AS SELECT a, b FROM shape_base",
+                &[]
+            )
+            .await,
+        Err(trixdb_core::DbError::TypeMismatch(_))
+    ));
+}
+
+#[tokio::test]
+async fn stored_view_sql_reparses_oracle_literals() {
+    let (_engine, mut session) = engine_session();
+    session
+        .execute(
+            "CREATE TABLE literal_base (id NUMBER PRIMARY KEY, ts TIMESTAMP, label VARCHAR2(30))",
+            &[],
+        )
+        .await
+        .unwrap();
+    session
+        .execute(
+            "INSERT INTO literal_base VALUES \
+             (1, TIMESTAMP '2023-12-31 23:59:59', 'before'), \
+             (2, TIMESTAMP '2024-02-29 13:14:15', 'it''s after')",
+            &[],
+        )
+        .await
+        .unwrap();
+    session
+        .execute(
+            "CREATE VIEW literal_view AS SELECT id, label FROM literal_base \
+             WHERE ts >= TIMESTAMP '2024-01-01 00:00:00' AND label IS NOT NULL",
+            &[],
+        )
+        .await
+        .unwrap();
+    let rows = row_values(
+        session
+            .execute("SELECT id, label FROM literal_view", &[])
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(
+        rows,
+        vec![vec![Value::Int64(2), Value::Varchar("it's after".into())]]
+    );
+}

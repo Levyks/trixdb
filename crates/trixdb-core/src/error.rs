@@ -6,6 +6,8 @@ pub enum DbError {
     Syntax(String),
     #[error("table or view does not exist: {0}")]
     TableNotFound(String),
+    #[error("view is invalid: {0}")]
+    InvalidObject(String),
     #[error("table already exists: {0}")]
     TableAlreadyExists(String),
     #[error("column not found: {0}")]
@@ -38,6 +40,7 @@ impl DbError {
         match self {
             Self::Syntax(_) => 900,
             Self::TableNotFound(_) => 942,
+            Self::InvalidObject(_) => 4063,
             Self::TableAlreadyExists(_) => 955,
             Self::ColumnNotFound(_) => 904,
             Self::UniqueViolation(_) => 1,
@@ -59,6 +62,7 @@ impl DbError {
         match self {
             Self::Syntax(_) => 1064,
             Self::TableNotFound(_) => 1146,
+            Self::InvalidObject(_) => 1356,
             Self::TableAlreadyExists(_) => 1050,
             Self::ColumnNotFound(_) => 1054,
             Self::UniqueViolation(_) => 1062,

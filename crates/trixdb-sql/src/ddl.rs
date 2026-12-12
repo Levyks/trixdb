@@ -1,18 +1,19 @@
 //! DDL execution and persistent catalog maintenance.
 
 use sqlparser::ast::{
-    ColumnOption, CreateIndex, CreateTable, Expr, IndexColumn, ObjectType, SequenceOptions,
-    TableConstraint,
+    ColumnOption, CreateIndex, CreateTable, CreateTableOptions, CreateView, Expr, IndexColumn,
+    ObjectType, SequenceOptions, TableConstraint,
 };
 use trixdb_core::{DataType, DbError, PartitionMeta, PartitionSpec};
 use trixdb_storage::key_codec;
 use trixdb_storage::{Storage, Transaction};
 
 use crate::catalog::{
-    Catalog, ColumnDef, IndexColumnDef, IndexDef, SequenceDef, TableDef, allocate_counter_range,
-    delete_partition_bucket_guard, delete_partition_metadata, delete_sequence_catalog_entry,
-    delete_table_catalog_entry, persist_partition, persist_sequence, persist_table,
-    scan_partitions, write_partition_bucket_guard,
+    Catalog, ColumnDef, IndexColumnDef, IndexDef, SequenceDef, TableDef, ViewDef,
+    allocate_counter_range, delete_partition_bucket_guard, delete_partition_metadata,
+    delete_sequence_catalog_entry, delete_table_catalog_entry, delete_view_catalog_entry,
+    persist_partition, persist_sequence, persist_table, persist_view, scan_partitions,
+    write_partition_bucket_guard,
 };
 use crate::config::SessionConfig;
 use crate::expr::{Binder, Scope};
@@ -22,7 +23,7 @@ use crate::keyutil::{
     unique_index_guard_range,
 };
 use crate::parser::PartitionClause;
-use crate::planner::{object_name_parts, resolve_schema_name};
+use crate::planner::{ReadContext, object_name_parts, plan_query, resolve_schema_name};
 use crate::rowstore::{
     delete_constraint_guards, delete_row_and_indexes, drop_partition_data_and_metadata,
     partitions_for_scan, scan_table_rows,
@@ -65,6 +66,11 @@ pub async fn create_table(
         }
         return Err(DbError::TableAlreadyExists(format!(
             "table {schema}.{name}"
+        )));
+    }
+    if catalog.view(&schema, &name).is_some() {
+        return Err(DbError::TableAlreadyExists(format!(
+            "view {schema}.{name} already uses this object name"
         )));
     }
 
@@ -274,6 +280,127 @@ pub async fn create_table(
         }
     }
     Ok(Some(table))
+}
+
+/// Create or replace a persistent read-only view. The defining query is
+/// validated immediately with row reads disabled; execution re-plans the stored
+/// query later so schema changes fail as invalid objects instead of relying on
+/// a stale compiled plan.
+pub async fn create_view(
+    txn: &mut Transaction,
+    storage: &Storage,
+    catalog: &Catalog,
+    config: &SessionConfig,
+    create: &CreateView,
+) -> Result<Option<ViewDef>, DbError> {
+    if create.or_alter
+        || create.materialized
+        || create.secure
+        || create.temporary
+        || create.copy_grants
+        || create.to.is_some()
+        || create.params.is_some()
+        || create.options != CreateTableOptions::None
+        || !create.cluster_by.is_empty()
+        || create.comment.is_some()
+        || create.with_no_schema_binding
+    {
+        return Err(DbError::Unsupported(
+            "unsupported CREATE VIEW form for embedded Oracle v1".into(),
+        ));
+    }
+    let parts = object_name_parts(&create.name, config)?;
+    let (schema, name) = resolve_schema_name(&parts, config);
+    if catalog.table(&schema, &name).is_some() {
+        return Err(DbError::TableAlreadyExists(format!(
+            "table {schema}.{name} already uses this object name"
+        )));
+    }
+    let existing_view = catalog.view(&schema, &name);
+    if existing_view.is_some() {
+        if create.if_not_exists {
+            return Ok(None);
+        }
+        if !create.or_replace {
+            return Err(DbError::TableAlreadyExists(format!("view {schema}.{name}")));
+        }
+    }
+
+    // Seed the expansion path with the object being defined. This rejects a
+    // direct `CREATE OR REPLACE VIEW v AS SELECT * FROM v` and indirect cycles
+    // through existing views rather than validating against the pre-replace
+    // definition of `v`.
+    let self_path = [(schema.clone(), name.clone())];
+    let inferred = {
+        let ctx = ReadContext {
+            txn,
+            catalog,
+            config,
+            binds: &[],
+            partition_trace: None,
+            explain_only: true,
+            view_path: &self_path,
+        };
+        let executor = plan_query(&create.query, &ctx)?;
+        executor.schema().to_vec()
+    };
+
+    let explicit_names = create
+        .columns
+        .iter()
+        .map(|column| {
+            if column.data_type.is_some() || column.options.is_some() {
+                return Err(DbError::Unsupported(
+                    "view column types/options are not supported".into(),
+                ));
+            }
+            Ok(normalize_ident(&column.name, config.dialect))
+        })
+        .collect::<Result<Vec<_>, DbError>>()?;
+    if !explicit_names.is_empty() && explicit_names.len() != inferred.len() {
+        return Err(DbError::TypeMismatch(format!(
+            "view column list has {} names but query produces {} columns",
+            explicit_names.len(),
+            inferred.len()
+        )));
+    }
+
+    let mut seen = std::collections::HashSet::new();
+    let mut columns = Vec::with_capacity(inferred.len());
+    for (index, runtime) in inferred.iter().enumerate() {
+        let column_name = explicit_names
+            .get(index)
+            .cloned()
+            .unwrap_or_else(|| runtime.name.clone());
+        if !seen.insert(column_name.clone()) {
+            return Err(DbError::Constraint(format!(
+                "duplicate view column name {column_name}"
+            )));
+        }
+        columns.push(ColumnDef::visible(
+            column_name,
+            runtime.data_type.clone(),
+            runtime.nullable,
+        ));
+    }
+    if columns.is_empty() {
+        return Err(DbError::Syntax("CREATE VIEW query has no columns".into()));
+    }
+
+    let id = match existing_view.as_ref() {
+        Some(existing) => existing.id,
+        None => u32::try_from(allocate_counter_range(storage, "VIEW_ID", 1, 1).await?)
+            .map_err(|_| DbError::Internal("view id overflow".into()))?,
+    };
+    let view = ViewDef {
+        id,
+        schema,
+        name,
+        query_sql: create.query.to_string(),
+        columns,
+    };
+    persist_view(txn, &view)?;
+    Ok(Some(view))
 }
 
 fn validate_initial_partition_bounds(clause: &PartitionClause) -> Result<(), DbError> {
@@ -654,6 +781,22 @@ pub fn drop_object(
                     schema,
                     name: object_name,
                     physical_partitions,
+                });
+            }
+            ObjectType::View => {
+                let Some(view) = catalog.view(&schema, &object_name) else {
+                    if if_exists {
+                        continue;
+                    }
+                    return Err(DbError::TableNotFound(format!(
+                        "view {schema}.{object_name}"
+                    )));
+                };
+                delete_view_catalog_entry(txn, &view);
+                dropped.push(DroppedObject {
+                    schema,
+                    name: object_name,
+                    physical_partitions: Vec::new(),
                 });
             }
             ObjectType::Index => {

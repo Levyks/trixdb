@@ -55,6 +55,11 @@ pub async fn insert(
     };
     let parts = object_name_parts(table_name, config)?;
     let (schema, name) = resolve_schema_name(&parts, config);
+    if catalog.table(&schema, &name).is_none() && catalog.view(&schema, &name).is_some() {
+        return Err(DbError::Unsupported(
+            "DML through views is not supported".into(),
+        ));
+    }
     let table = catalog
         .table(&schema, &name)
         .ok_or_else(|| DbError::TableNotFound(format!("{schema}.{name}")))?;
@@ -192,6 +197,7 @@ fn insert_input_rows(
                 binds,
                 partition_trace: None,
                 explain_only: false,
+                view_path: &[],
             };
             let (schema, rows) = collect_planned(source, &ctx)?;
             if schema.len() != width {
@@ -479,6 +485,12 @@ fn single_write_table(
     };
     let parts = object_name_parts(name, config)?;
     let (schema, table_name) = resolve_schema_name(&parts, config);
+    if catalog.table(&schema, &table_name).is_none() && catalog.view(&schema, &table_name).is_some()
+    {
+        return Err(DbError::Unsupported(
+            "DML through views is not supported".into(),
+        ));
+    }
     let table = catalog
         .table(&schema, &table_name)
         .ok_or_else(|| DbError::TableNotFound(format!("{schema}.{table_name}")))?;
