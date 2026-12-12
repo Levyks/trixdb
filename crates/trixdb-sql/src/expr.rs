@@ -1,7 +1,5 @@
 //! Expression binding, type inference, and SQL three-valued evaluation.
 
-use std::collections::HashMap;
-
 use rust_decimal::Decimal;
 use sqlparser::ast::{
     BinaryOperator, CaseWhen, CastKind, DataType as AstDataType, Expr, FunctionArg,
@@ -219,17 +217,22 @@ fn bind_like_escape_char(
 pub struct Binder<'a> {
     binds: &'a [Value],
     config: &'a SessionConfig,
-    next_positional: usize,
-    named_positions: HashMap<String, usize>,
+    /// Lexical slot assignment fixed at parse time. The binder never
+    /// allocates positions: every placeholder already carries an internal
+    /// occurrence id, and this map is the only way to resolve it.
+    layout: &'a crate::params::BindLayout,
 }
 
 impl<'a> Binder<'a> {
-    pub fn new(binds: &'a [Value], config: &'a SessionConfig) -> Self {
+    pub fn new(
+        binds: &'a [Value],
+        config: &'a SessionConfig,
+        layout: &'a crate::params::BindLayout,
+    ) -> Self {
         Self {
             binds,
             config,
-            next_positional: 0,
-            named_positions: HashMap::new(),
+            layout,
         }
     }
 
@@ -518,38 +521,23 @@ impl<'a> Binder<'a> {
     }
 
     fn bind_value_for_placeholder(&mut self, text: &str) -> Result<Value, DbError> {
-        let index = if text == "?" {
-            let index = self.next_positional;
-            self.next_positional += 1;
-            index
-        } else if let Some(number) = text.strip_prefix(':').and_then(|v| v.parse::<usize>().ok()) {
-            if number == 0 {
-                return Err(DbError::TypeMismatch(
-                    "Oracle bind positions are one-based".into(),
-                ));
-            }
-            number - 1
-        } else if text.starts_with(':') || text.starts_with('$') {
-            // Named binds are supplied positionally by this embedded API, but a
-            // repeated name denotes the same Oracle bind variable rather than a
-            // new positional slot.
-            if let Some(index) = self.named_positions.get(text) {
-                *index
-            } else {
-                let index = self.next_positional;
-                self.next_positional += 1;
-                self.named_positions.insert(text.to_string(), index);
-                index
-            }
-        } else {
-            return Err(DbError::TypeMismatch(format!(
-                "unsupported bind placeholder `{text}`"
-            )));
-        };
+        let id = crate::params::BindLayout::decode_internal(text).ok_or_else(|| {
+            DbError::Internal(format!(
+                "placeholder `{text}` was not assigned a lexical occurrence at parse time"
+            ))
+        })?;
+        let occurrence = self.layout.occurrence(id).ok_or_else(|| {
+            DbError::Internal(format!("unknown bind occurrence id {id} in this statement"))
+        })?;
+        let index = occurrence.slot as usize;
         let Some(value) = self.binds.get(index) else {
+            let label = match &occurrence.label {
+                crate::params::BindLabel::Numbered(number) => format!(":{number}"),
+                crate::params::BindLabel::Named { spelling, .. } => spelling.clone(),
+                crate::params::BindLabel::Anonymous => "?".to_string(),
+            };
             return Err(DbError::TypeMismatch(format!(
-                "bind `{}` requires value at index {index}, but only {} values were supplied",
-                text,
+                "bind `{label}` requires value at index {index}, but only {} values were supplied",
                 self.binds.len()
             )));
         };

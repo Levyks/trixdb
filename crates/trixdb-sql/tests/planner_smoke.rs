@@ -98,6 +98,7 @@ fn query_rows(storage: &Storage, catalog: &Catalog, sql: &str) -> Vec<Row> {
         catalog,
         config: &cfg,
         binds: &[],
+        layout: &parsed.bind_layout,
         partition_trace: None,
         explain_only: false,
         view_path: &[],

@@ -357,6 +357,7 @@ impl Session {
         &mut self,
         sql: &str,
         query: &sqlparser::ast::Query,
+        layout: &crate::params::BindLayout,
     ) -> Option<Arc<SimpleSelectPlan>> {
         if self.instrumentation.controls.disable_cache || self.instrumentation.controls.generic_only
         {
@@ -376,6 +377,7 @@ impl Session {
             query,
             &self.engine.inner.catalog,
             &self.config,
+            layout,
         )?);
         if self.simple_plan_cache.len() >= 256 {
             self.simple_plan_cache.clear();
@@ -407,6 +409,18 @@ impl Session {
         // symbolic (`seq.NEXTVAL`) rather than being baked into a literal at
         // DDL time. Defaults are evaluated per inserted row by DML.
         let initially_parsed = self.parse_statement_cached(&statements[0])?;
+        // Verify bind arity before any engine side effect — including sequence
+        // number consumption and the implicit DDL commit. Extra values are
+        // tolerated for wire-client compatibility; missing values are not.
+        // The initial parse's layout is authoritative because the sequence
+        // rewrite only substitutes literals and cannot add occurrences.
+        if binds.len() < initially_parsed.bind_layout.arity {
+            return Err(DbError::TypeMismatch(format!(
+                "statement requires {} bind values, but only {} were supplied",
+                initially_parsed.bind_layout.arity,
+                binds.len()
+            )));
+        }
         let is_create_table = matches!(initially_parsed.statement, Statement::CreateTable(_));
         let is_create_view = matches!(initially_parsed.statement, Statement::CreateView(_));
         let is_explain = matches!(initially_parsed.statement, Statement::Explain { .. });
@@ -471,7 +485,9 @@ impl Session {
             _ => None,
         };
         let simple_plan = match &parsed.statement {
-            Statement::Query(query) => self.simple_plan_cached(&statements[0], query),
+            Statement::Query(query) => {
+                self.simple_plan_cached(&statements[0], query, &parsed.bind_layout)
+            }
             _ => None,
         };
 
@@ -561,6 +577,7 @@ impl Session {
                     catalog: engine.inner.catalog.as_ref(),
                     config,
                     binds,
+                    layout: &parsed.bind_layout,
                     partition_trace: None,
                     explain_only: false,
                     view_path: &[],
@@ -601,6 +618,7 @@ impl Session {
                         catalog: engine.inner.catalog.as_ref(),
                         config,
                         binds,
+                        layout: &parsed.bind_layout,
                         partition_trace: Some(&trace),
                         explain_only: true,
                         view_path: &[],
@@ -656,7 +674,7 @@ impl Session {
                     &engine.inner.storage,
                     engine.inner.catalog.as_ref(),
                     config,
-                    binds,
+                    crate::params::BindInputs::new(binds, &parsed.bind_layout),
                     statement,
                     sequence_currval,
                 )
@@ -669,15 +687,20 @@ impl Session {
                     &engine.inner.storage,
                     engine.inner.catalog.as_ref(),
                     config,
-                    binds,
+                    crate::params::BindInputs::new(binds, &parsed.bind_layout),
                     statement,
                 )
                 .await?;
                 Ok((ExecResult::Affected(affected), Vec::new()))
             }
             Statement::Delete(statement) => {
-                let affected =
-                    delete(txn, engine.inner.catalog.as_ref(), config, binds, statement)?;
+                let affected = delete(
+                    txn,
+                    engine.inner.catalog.as_ref(),
+                    config,
+                    crate::params::BindInputs::new(binds, &parsed.bind_layout),
+                    statement,
+                )?;
                 Ok((ExecResult::Affected(affected), Vec::new()))
             }
             Statement::CreateTable(create) => {

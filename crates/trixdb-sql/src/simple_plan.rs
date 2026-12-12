@@ -6,7 +6,6 @@
 //! and planner for every other query. Cached plans are keyed by catalog
 //! generation, so DDL and interval-partition publication force recompilation.
 
-use std::collections::HashMap;
 use std::sync::Arc;
 
 use sqlparser::ast::{
@@ -68,6 +67,7 @@ pub(crate) fn compile_simple_select(
     query: &Query,
     catalog: &Catalog,
     config: &SessionConfig,
+    layout: &crate::params::BindLayout,
 ) -> Option<SimpleSelectPlan> {
     if query.with.is_some()
         || query.limit_clause.is_some()
@@ -155,7 +155,6 @@ pub(crate) fn compile_simple_select(
         .len()
         == projection.len();
 
-    let mut bind_positions = SimpleBindPositions::default();
     let mut predicate = Vec::new();
     if let Some(selection) = &select.selection {
         let mut conjuncts = Vec::new();
@@ -175,8 +174,8 @@ pub(crate) fn compile_simple_select(
             ) {
                 return None;
             }
-            let left = simple_operand(left, &table, &qualifier, config, &mut bind_positions)?;
-            let right = simple_operand(right, &table, &qualifier, config, &mut bind_positions)?;
+            let left = simple_operand(left, &table, &qualifier, config, layout)?;
+            let right = simple_operand(right, &table, &qualifier, config, layout)?;
             for operand in [&left, &right] {
                 if let SimpleOperand::Column { index, .. } = operand {
                     needed_columns[*index] = true;
@@ -308,45 +307,12 @@ fn column_reference(
     table.column_index(&column)
 }
 
-#[derive(Default)]
-struct SimpleBindPositions {
-    next_positional: usize,
-    named_positions: HashMap<String, usize>,
-}
-
-impl SimpleBindPositions {
-    /// Mirror `Binder::bind_value_for_placeholder`'s positional assignment
-    /// without needing a value. Oracle-style `:1` remains an explicit numeric
-    /// position; `$name`/`:name` are assigned in first-use order and repeated
-    /// names reuse their slot.
-    fn placeholder_index(&mut self, text: &str) -> Option<usize> {
-        if text == "?" {
-            let index = self.next_positional;
-            self.next_positional += 1;
-            return Some(index);
-        }
-        if let Some(number) = text.strip_prefix(':').and_then(|v| v.parse::<usize>().ok()) {
-            return (number != 0).then_some(number - 1);
-        }
-        if text.starts_with(':') || text.starts_with('$') {
-            if let Some(index) = self.named_positions.get(text) {
-                return Some(*index);
-            }
-            let index = self.next_positional;
-            self.next_positional += 1;
-            self.named_positions.insert(text.to_string(), index);
-            return Some(index);
-        }
-        None
-    }
-}
-
 fn simple_operand(
     expr: &Expr,
     table: &TableDef,
     qualifier: &str,
     config: &SessionConfig,
-    bind_positions: &mut SimpleBindPositions,
+    layout: &crate::params::BindLayout,
 ) -> Option<SimpleOperand> {
     if let Some(index) = column_reference(expr, table, qualifier, config) {
         return Some(SimpleOperand::Column {
@@ -360,10 +326,19 @@ fn simple_operand(
     let AstValue::Placeholder(text) = &value.value else {
         return None;
     };
-    let index = bind_positions.placeholder_index(text)?;
+    // Placeholders carry internal occurrence ids fixed at parse time. Slots
+    // are looked up, never allocated here, so cached plans are independent of
+    // compilation visitation order.
+    let id = crate::params::BindLayout::decode_internal(text)?;
+    let occurrence = layout.occurrence(id)?;
+    let label = match &occurrence.label {
+        crate::params::BindLabel::Numbered(number) => format!(":{number}"),
+        crate::params::BindLabel::Named { spelling, .. } => spelling.clone(),
+        crate::params::BindLabel::Anonymous => "?".to_string(),
+    };
     Some(SimpleOperand::Bind {
-        index,
-        text: text.clone(),
+        index: occurrence.slot as usize,
+        text: label,
     })
 }
 

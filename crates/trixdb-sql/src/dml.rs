@@ -26,10 +26,12 @@ pub async fn insert(
     storage: &Storage,
     catalog: &Catalog,
     config: &SessionConfig,
-    binds: &[Value],
+    inputs: crate::params::BindInputs<'_>,
     insert: &Insert,
     sequence_currval: &mut HashMap<(String, String), i64>,
 ) -> Result<u64, DbError> {
+    let binds = inputs.values;
+    let layout = inputs.layout;
     if insert.ignore
         || insert.overwrite
         || insert.partitioned.is_some()
@@ -64,7 +66,15 @@ pub async fn insert(
         .table(&schema, &name)
         .ok_or_else(|| DbError::TableNotFound(format!("{schema}.{name}")))?;
     let target_columns = insert_target_columns(&table, insert, config)?;
-    let rows = insert_input_rows(txn, catalog, config, binds, insert, target_columns.len())?;
+    let rows = insert_input_rows(
+        txn,
+        catalog,
+        config,
+        binds,
+        layout,
+        insert,
+        target_columns.len(),
+    )?;
 
     let needs_rowid = table
         .columns
@@ -155,6 +165,7 @@ fn insert_input_rows(
     catalog: &Catalog,
     config: &SessionConfig,
     binds: &[Value],
+    layout: &crate::params::BindLayout,
     insert: &Insert,
     width: usize,
 ) -> Result<Vec<Vec<Value>>, DbError> {
@@ -170,7 +181,7 @@ fn insert_input_rows(
                 && source.limit_clause.is_none()
                 && source.fetch.is_none() =>
         {
-            let mut binder = Binder::new(binds, config);
+            let mut binder = Binder::new(binds, config, layout);
             let empty_scope = crate::expr::Scope::default();
             let empty_row = Row::new(Vec::new());
             let mut rows = Vec::with_capacity(values.rows.len());
@@ -195,6 +206,7 @@ fn insert_input_rows(
                 catalog,
                 config,
                 binds,
+                layout,
                 partition_trace: None,
                 explain_only: false,
                 instr: None,
@@ -248,7 +260,7 @@ async fn prepare_insert_row(
             {
                 value
             } else {
-                let mut binder = Binder::new(&[], config);
+                let mut binder = Binder::new(&[], config, crate::params::BindLayout::empty());
                 binder
                     .bind(&expr, &crate::expr::Scope::default())?
                     .eval(&Row::new(Vec::new()), None)?
@@ -351,9 +363,11 @@ pub async fn update(
     storage: &Storage,
     catalog: &Catalog,
     config: &SessionConfig,
-    binds: &[Value],
+    inputs: crate::params::BindInputs<'_>,
     update: &Update,
 ) -> Result<u64, DbError> {
+    let binds = inputs.values;
+    let layout = inputs.layout;
     if update.from.is_some()
         || update.returning.is_some()
         || update.output.is_some()
@@ -366,7 +380,7 @@ pub async fn update(
         ));
     }
     let (table, scope) = single_write_table(&update.table, catalog, config)?;
-    let mut binder = Binder::new(binds, config);
+    let mut binder = Binder::new(binds, config, layout);
     let mut assignments = Vec::with_capacity(update.assignments.len());
     for assignment in &update.assignments {
         let AssignmentTarget::ColumnName(object) = &assignment.target else {
@@ -424,9 +438,11 @@ pub fn delete(
     txn: &mut Transaction,
     catalog: &Catalog,
     config: &SessionConfig,
-    binds: &[Value],
+    inputs: crate::params::BindInputs<'_>,
     delete: &Delete,
 ) -> Result<u64, DbError> {
+    let binds = inputs.values;
+    let layout = inputs.layout;
     if delete.returning.is_some()
         || delete.output.is_some()
         || delete.using.is_some()
@@ -447,7 +463,7 @@ pub fn delete(
         ));
     }
     let (table, scope) = single_write_table(&tables[0], catalog, config)?;
-    let mut binder = Binder::new(binds, config);
+    let mut binder = Binder::new(binds, config, layout);
     let predicate = delete
         .selection
         .as_ref()

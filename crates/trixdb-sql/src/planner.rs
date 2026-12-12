@@ -35,6 +35,8 @@ pub struct ReadContext<'a> {
     pub catalog: &'a Catalog,
     pub config: &'a SessionConfig,
     pub binds: &'a [Value],
+    /// Lexical bind layout fixed at parse time for the executing statement.
+    pub layout: &'a crate::params::BindLayout,
     /// Optional planner trace used by EXPLAIN. Normal execution leaves this
     /// unset; the trace records committed/MVCC-visible partition pruning
     /// decisions without executing the scan operators.
@@ -120,7 +122,7 @@ pub(crate) fn plan_query_with_column_usage(
             "only plain SELECT query bodies are supported".into(),
         ));
     };
-    let mut binder = Binder::new(ctx.binds, ctx.config);
+    let mut binder = Binder::new(ctx.binds, ctx.config, ctx.layout);
     let carry_input_for_order =
         query
             .order_by
@@ -1488,6 +1490,7 @@ fn plan_table_factor(
             catalog: ctx.catalog,
             config: ctx.config,
             binds: ctx.binds,
+            layout: &parsed.bind_layout,
             partition_trace: ctx.partition_trace,
             explain_only: ctx.explain_only,
             view_path: &view_path,

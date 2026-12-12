@@ -96,7 +96,18 @@ pub async fn create_table(
             match &option_def.option {
                 ColumnOption::Null => nullable = true,
                 ColumnOption::NotNull => nullable = false,
-                ColumnOption::Default(expr) => default_sql = Some(expr.to_string()),
+                ColumnOption::Default(expr) => {
+                    // Parameters are rejected in stored defaults for the same
+                    // reason as in stored views: the serialized text is
+                    // re-parsed standalone for every inserted row.
+                    let serialized = expr.to_string();
+                    if serialized.contains('\u{1}') {
+                        return Err(DbError::Unsupported(
+                            "parameters are not supported in stored column defaults".into(),
+                        ));
+                    }
+                    default_sql = Some(serialized);
+                }
                 ColumnOption::PrimaryKey(_) => {
                     nullable = false;
                     pk_sets.push(vec![column_idx]);
@@ -326,6 +337,18 @@ pub async fn create_view(
         }
     }
 
+    // Parameters are rejected in stored view definitions: a placeholder
+    // inside the query carries an internal occurrence id meaningful only
+    // within the CREATE statement itself, and the stored text is re-parsed
+    // standalone at every use. The control-character spelling is the precise
+    // serialization marker of an internal occurrence.
+    let view_query_sql = create.query.to_string();
+    if view_query_sql.contains('\u{1}') {
+        return Err(DbError::Unsupported(
+            "parameters are not supported in stored view definitions".into(),
+        ));
+    }
+
     // Seed the expansion path with the object being defined. This rejects a
     // direct `CREATE OR REPLACE VIEW v AS SELECT * FROM v` and indirect cycles
     // through existing views rather than validating against the pre-replace
@@ -337,6 +360,7 @@ pub async fn create_view(
             catalog,
             config,
             binds: &[],
+            layout: crate::params::BindLayout::empty(),
             partition_trace: None,
             explain_only: true,
             instr: None,
@@ -397,7 +421,7 @@ pub async fn create_view(
         id,
         schema,
         name,
-        query_sql: create.query.to_string(),
+        query_sql: view_query_sql,
         columns,
     };
     persist_view(txn, &view)?;
@@ -1006,7 +1030,7 @@ pub async fn create_sequence(
 }
 
 fn sequence_i64(expr: &Expr, config: &SessionConfig) -> Result<i64, DbError> {
-    let mut binder = Binder::new(&[], config);
+    let mut binder = Binder::new(&[], config, crate::params::BindLayout::empty());
     let bound = binder.bind(expr, &Scope::default())?;
     match bound.eval(&trixdb_core::Row::new(Vec::new()), None)? {
         trixdb_core::Value::Int64(value) => Ok(value),
