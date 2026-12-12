@@ -560,3 +560,100 @@ async fn integral_decimal_probes_match_across_scale() {
     let rows = rows(result).await;
     assert_eq!(rows[0][0], Value::Int64(0));
 }
+
+// --------------------------------------------------- composite prefix matrix
+
+/// Q1.3 section 2/3 verification: composite index range extraction must
+/// produce exactly the rows the residual comparison produces — no false
+/// negatives, no false positives — for every equality/inequality operator
+/// shape over ascending and mixed-order composite keys with repeated prefix
+/// values. Every query runs against an indexed and a non-indexed copy of the
+/// same data and the row multisets must be identical.
+#[tokio::test]
+async fn composite_prefix_matrix_matches_unindexed_scan() {
+    let engine = fresh_engine().await;
+    let mut session = engine.session(SessionConfig::oracle());
+    session
+        .execute("CREATE TABLE ti(id INTEGER, a INTEGER, b INTEGER)", &[])
+        .await
+        .unwrap();
+    session
+        .execute("CREATE TABLE tn(id INTEGER, a INTEGER, b INTEGER)", &[])
+        .await
+        .unwrap();
+    // Repeated prefix values, negative/zero/positive second components.
+    let data = [
+        (1, 1, -5),
+        (2, 1, 0),
+        (3, 1, 7),
+        (4, 2, -1),
+        (5, 2, 1),
+        (6, 2, 1),
+        (7, 2, 3),
+        (8, 3, 0),
+        (9, 3, 2),
+    ];
+    for (id, a, b) in data {
+        for table in ["ti", "tn"] {
+            session
+                .execute(
+                    &format!("INSERT INTO {table} VALUES (:1, :2, :3)"),
+                    &[Value::Int64(id), Value::Int64(a), Value::Int64(b)],
+                )
+                .await
+                .unwrap();
+        }
+    }
+    session
+        .execute("CREATE INDEX ti_ab ON ti(a, b)", &[])
+        .await
+        .unwrap();
+    session
+        .execute("CREATE INDEX ti_abd ON ti(a ASC, b DESC)", &[])
+        .await
+        .unwrap();
+    session.commit().await.unwrap();
+
+    let queries = [
+        "SELECT id FROM {t} WHERE a = 2 AND b = 1",
+        "SELECT id FROM {t} WHERE a = 2 AND b > 0",
+        "SELECT id FROM {t} WHERE a = 2 AND b >= 1",
+        "SELECT id FROM {t} WHERE a = 2 AND b < 3",
+        "SELECT id FROM {t} WHERE a = 2 AND b <= 1",
+        "SELECT id FROM {t} WHERE a = 2 AND b > -1 AND b < 3",
+        "SELECT id FROM {t} WHERE a = 1 AND b >= -5",
+        "SELECT id FROM {t} WHERE a = 2",
+        "SELECT id FROM {t} WHERE a = 1 AND b = 0",
+        "SELECT id FROM {t} WHERE a = 3 AND b >= 0 AND b <= 2",
+        "SELECT id FROM {t} WHERE a = 2 AND b <> 1",
+        "SELECT id FROM {t} WHERE a = 2 AND b = 1 AND id > 4",
+        "SELECT id FROM {t} WHERE a = 9 AND b = 1",
+        "SELECT id FROM {t} WHERE a = 2 AND b = 99",
+    ];
+    for query in queries {
+        let indexed_sql = query.replace("{t}", "ti");
+        let scan_sql = query.replace("{t}", "tn");
+        let indexed = rows(session.execute(&indexed_sql, &[]).await.unwrap()).await;
+        let scanned = rows(session.execute(&scan_sql, &[]).await.unwrap()).await;
+        let mut indexed_ids: Vec<i64> = indexed
+            .iter()
+            .map(|row| match row[0] {
+                Value::Int64(v) => v,
+                ref other => panic!("unexpected id value {other:?}"),
+            })
+            .collect();
+        let mut scanned_ids: Vec<i64> = scanned
+            .iter()
+            .map(|row| match row[0] {
+                Value::Int64(v) => v,
+                ref other => panic!("unexpected id value {other:?}"),
+            })
+            .collect();
+        indexed_ids.sort_unstable();
+        scanned_ids.sort_unstable();
+        assert_eq!(
+            indexed_ids, scanned_ids,
+            "indexed vs unindexed divergence for {query}"
+        );
+    }
+}
