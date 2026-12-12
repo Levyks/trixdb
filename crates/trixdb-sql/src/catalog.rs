@@ -1,7 +1,7 @@
 //! Persistent catalog metadata and its committed in-memory cache.
 
 use std::collections::BTreeMap;
-use std::sync::RwLock;
+use std::sync::{Arc, RwLock};
 
 use serde::{Deserialize, Serialize};
 use trixdb_core::{DataType, DbError, PartitionMeta, PartitionSpec};
@@ -183,7 +183,7 @@ pub struct SequenceDef {
 
 #[derive(Debug, Default)]
 pub struct Catalog {
-    tables: RwLock<BTreeMap<(String, String), TableDef>>,
+    tables: RwLock<BTreeMap<(String, String), Arc<TableDef>>>,
     views: RwLock<BTreeMap<(String, String), ViewDef>>,
     sequences: RwLock<BTreeMap<(String, String), SequenceDef>>,
     /// Latest committed partition metadata by table. Partition DDL and
@@ -248,7 +248,7 @@ impl Catalog {
         self.tables
             .write()
             .unwrap_or_else(|e| e.into_inner())
-            .insert((table.schema.clone(), table.name.clone()), table);
+            .insert((table.schema.clone(), table.name.clone()), Arc::new(table));
     }
 
     pub fn remove_table_cache(&self, schema: &str, name: &str) {
@@ -286,7 +286,7 @@ impl Catalog {
             .remove(&(schema.to_string(), name.to_string()));
     }
 
-    pub fn table(&self, schema: &str, name: &str) -> Option<TableDef> {
+    pub fn table(&self, schema: &str, name: &str) -> Option<Arc<TableDef>> {
         self.tables
             .read()
             .unwrap_or_else(|e| e.into_inner())
@@ -315,7 +315,7 @@ impl Catalog {
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .values()
-            .cloned()
+            .map(|table| table.as_ref().clone())
             .collect()
     }
 

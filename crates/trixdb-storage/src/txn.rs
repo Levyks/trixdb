@@ -24,13 +24,13 @@ pub type ConflictKey = (PartitionId, Vec<u8>);
 /// Undo payload for one savepoint: previous write-buffer state for a key.
 pub type SavepointUndo = (ConflictKey, Option<WriteOp>);
 /// Named savepoint plus the undo records written after it was created.
-pub type Savepoint = (String, Vec<SavepointUndo>);
+pub type Savepoint = (String, HashMap<ConflictKey, Option<WriteOp>>);
 
 /// Per-session transaction state. The snapshot is immutable; all mutations are
 /// buffered in memory until the commit coordinator validates and flushes them.
 pub struct TxnContext {
     pub snapshot_seq: u64,
-    pub snapshot: Arc<dyn KvSnapshot>,
+    pub snapshot: Option<Arc<dyn KvSnapshot>>,
     /// Uncommitted writes for this session, keyed by `(partition, key)`.
     pub write_buf: BTreeMap<ConflictKey, WriteOp>,
     /// Keys modified or explicitly locked by this transaction. They are checked
@@ -48,24 +48,16 @@ pub struct CommitRequest {
     pub reply: oneshot::Sender<Result<u64, DbError>>,
 }
 
-fn has_conflict(
+fn key_has_conflict(
     committed_writers: &HashMap<(PartitionId, Vec<u8>), u64>,
     batch_written: &HashSet<(PartitionId, Vec<u8>)>,
     snapshot_seq: u64,
-    conflict_keys: &[(PartitionId, Vec<u8>)],
+    key: &(PartitionId, Vec<u8>),
 ) -> bool {
-    for key in conflict_keys {
-        if batch_written.contains(key) {
-            return true;
-        }
-        if committed_writers
+    batch_written.contains(key)
+        || committed_writers
             .get(key)
             .is_some_and(|commit_seq| *commit_seq > snapshot_seq)
-        {
-            return true;
-        }
-    }
-    false
 }
 
 fn collect_batch(
@@ -111,6 +103,7 @@ impl CoordinatorState {
     }
 
     fn process_batch(&mut self, batch: Vec<CommitRequest>) {
+        let batch_len = batch.len();
         let mut merged_writes: BTreeMap<PartitionId, Vec<(Vec<u8>, WriteOp)>> = BTreeMap::new();
         let mut accepted = Vec::new();
         // Only physical writes belong in this set. Lock-only validation keys
@@ -119,30 +112,36 @@ impl CoordinatorState {
         let mut batch_written: HashSet<ConflictKey> = HashSet::new();
 
         for req in batch {
-            let mut write_keys: HashSet<ConflictKey> = HashSet::new();
+            let mut write_keys = Vec::new();
             for (pid, ops) in &req.writes {
+                write_keys.reserve(ops.len());
                 for (key, _) in ops {
-                    write_keys.insert((*pid, key.clone()));
+                    write_keys.push((*pid, key.clone()));
                 }
             }
-
-            let mut validation_keys = write_keys.clone();
-            for (pid, key) in &req.conflict_keys {
-                validation_keys.insert((*pid, key.clone()));
-            }
-            let validation_keys: Vec<ConflictKey> = validation_keys.into_iter().collect();
-            if has_conflict(
-                &self.committed_writers,
-                &batch_written,
-                req.snapshot_seq,
-                &validation_keys,
-            ) {
+            let has_write_conflict = write_keys.iter().any(|key| {
+                key_has_conflict(
+                    &self.committed_writers,
+                    &batch_written,
+                    req.snapshot_seq,
+                    key,
+                )
+            });
+            let has_lock_conflict = req.conflict_keys.iter().any(|key| {
+                key_has_conflict(
+                    &self.committed_writers,
+                    &batch_written,
+                    req.snapshot_seq,
+                    key,
+                )
+            });
+            if has_write_conflict || has_lock_conflict {
                 let _ = req.reply.send(Err(DbError::SerializationConflict));
                 continue;
             }
 
-            for key in &write_keys {
-                batch_written.insert(key.clone());
+            if batch_len > 1 {
+                batch_written.extend(write_keys.iter().cloned());
             }
             for (pid, ops) in req.writes {
                 merged_writes.entry(pid).or_default().extend(ops);
@@ -160,12 +159,10 @@ impl CoordinatorState {
                 let new_seq = self.current_seq.fetch_add(1, Ordering::AcqRel) + 1;
                 // Only actual writes become committed versions. Lock-only keys
                 // validate against committed writes but never create a version.
-                for (_, keys) in &accepted {
+                for (reply, keys) in accepted {
                     for key in keys {
-                        self.committed_writers.insert(key.clone(), new_seq);
+                        self.committed_writers.insert(key, new_seq);
                     }
-                }
-                for (reply, _) in accepted {
                     let _ = reply.send(Ok(new_seq));
                 }
             }
@@ -363,7 +360,7 @@ impl Storage {
         Ok(Transaction {
             ctx: TxnContext {
                 snapshot_seq,
-                snapshot,
+                snapshot: Some(snapshot),
                 write_buf: BTreeMap::new(),
                 conflict_keys: Vec::new(),
                 savepoints: Vec::new(),
@@ -440,7 +437,11 @@ impl Transaction {
                 WriteOp::Delete => None,
             });
         }
-        self.ctx.snapshot.get(partition, key)
+        self.ctx
+            .snapshot
+            .as_ref()
+            .expect("transaction snapshot is present before commit")
+            .get(partition, key)
     }
 
     /// Two-way merged ordered scan over `[start, end)`. Buffered writes shadow
@@ -451,56 +452,60 @@ impl Transaction {
         start: &[u8],
         end: &[u8],
     ) -> Result<Vec<KvPair>, DbError> {
-        let snapshot_rows: Vec<KvPair> = self
+        if start >= end {
+            return Ok(Vec::new());
+        }
+        let mut snapshot_rows: std::collections::VecDeque<KvPair> = self
             .ctx
             .snapshot
+            .as_ref()
+            .expect("transaction snapshot is present before commit")
             .scan(partition, start, end)?
             .collect::<Result<_, _>>()?;
-        let mut buffered: Vec<(&(PartitionId, Vec<u8>), &WriteOp)> = self
+        let start_key = (partition, start.to_vec());
+        let end_key = (partition, end.to_vec());
+        let mut buffered: std::collections::VecDeque<_> = self
             .ctx
             .write_buf
-            .iter()
-            .filter(|((pid, key), _)| {
-                *pid == partition && key.as_slice() >= start && key.as_slice() < end
-            })
+            .range((
+                std::ops::Bound::Included(start_key),
+                std::ops::Bound::Excluded(end_key),
+            ))
             .collect();
-        buffered.sort_by(|a, b| a.0.1.cmp(&b.0.1));
 
         let mut out = Vec::new();
-        let mut snap_index = 0usize;
-        let mut buf_index = 0usize;
-        while snap_index < snapshot_rows.len() || buf_index < buffered.len() {
-            if buf_index >= buffered.len() {
-                out.push(snapshot_rows[snap_index].clone());
-                snap_index += 1;
-                continue;
-            }
-            let ((_, buf_key), op) = buffered[buf_index];
-            if snap_index >= snapshot_rows.len() {
-                if let WriteOp::Put(value) = op {
-                    out.push((buf_key.clone(), value.clone()));
+        while !snapshot_rows.is_empty() || !buffered.is_empty() {
+            let Some(((_, buf_key), op)) = buffered.front().copied() else {
+                while let Some(row) = snapshot_rows.pop_front() {
+                    out.push(row);
                 }
-                buf_index += 1;
-                continue;
-            }
-            let (snap_key, snap_value) = &snapshot_rows[snap_index];
+                break;
+            };
+            let Some((snap_key, _)) = snapshot_rows.front() else {
+                while let Some(((_, buf_key), op)) = buffered.pop_front() {
+                    if let WriteOp::Put(value) = op {
+                        out.push((buf_key.clone(), value.clone()));
+                    }
+                }
+                break;
+            };
             match buf_key.cmp(snap_key) {
                 std::cmp::Ordering::Less => {
                     if let WriteOp::Put(value) = op {
                         out.push((buf_key.clone(), value.clone()));
                     }
-                    buf_index += 1;
+                    buffered.pop_front();
                 }
                 std::cmp::Ordering::Equal => {
                     if let WriteOp::Put(value) = op {
                         out.push((buf_key.clone(), value.clone()));
                     }
-                    buf_index += 1;
-                    snap_index += 1;
+                    buffered.pop_front();
+                    snapshot_rows.pop_front();
                 }
                 std::cmp::Ordering::Greater => {
-                    out.push((snap_key.clone(), snap_value.clone()));
-                    snap_index += 1;
+                    let row = snapshot_rows.pop_front().expect("front checked");
+                    out.push(row);
                 }
             }
         }
@@ -511,23 +516,12 @@ impl Transaction {
         self.record_undo(partition, &key);
         self.ctx
             .write_buf
-            .insert((partition, key.clone()), WriteOp::Put(value));
-        self.push_conflict_key(partition, key);
+            .insert((partition, key), WriteOp::Put(value));
     }
 
     pub fn delete(&mut self, partition: PartitionId, key: Vec<u8>) {
         self.record_undo(partition, &key);
-        self.ctx
-            .write_buf
-            .insert((partition, key.clone()), WriteOp::Delete);
-        self.push_conflict_key(partition, key);
-    }
-
-    fn push_conflict_key(&mut self, partition: PartitionId, key: Vec<u8>) {
-        let key = (partition, key);
-        if !self.ctx.conflict_keys.contains(&key) {
-            self.ctx.conflict_keys.push(key);
-        }
+        self.ctx.write_buf.insert((partition, key), WriteOp::Delete);
     }
 
     fn record_undo(&mut self, partition: PartitionId, key: &[u8]) {
@@ -535,15 +529,15 @@ impl Transaction {
             return;
         };
         let compound = (partition, key.to_vec());
-        if undo.iter().any(|((p, k), _)| *p == partition && k == key) {
+        if undo.contains_key(&compound) {
             return;
         }
         let prior = self.ctx.write_buf.get(&compound).cloned();
-        undo.push((compound, prior));
+        undo.insert(compound, prior);
     }
 
     pub fn savepoint(&mut self, name: impl Into<String>) {
-        self.ctx.savepoints.push((name.into(), Vec::new()));
+        self.ctx.savepoints.push((name.into(), HashMap::new()));
     }
 
     pub fn rollback_to_savepoint(&mut self, name: &str) -> Result<(), DbError> {
@@ -563,7 +557,7 @@ impl Transaction {
             .map(|(name, _)| name.clone())
             .unwrap_or_else(|| name.to_string());
         for (_, undo) in savepoints.into_iter().rev() {
-            for (compound, prior) in undo.into_iter().rev() {
+            for (compound, prior) in undo {
                 match prior {
                     Some(op) => {
                         self.ctx.write_buf.insert(compound, op);
@@ -574,14 +568,9 @@ impl Transaction {
                 }
             }
         }
-        // Writes automatically own their conflict keys. Rebuild that derived
-        // set after undoing so a rolled-back write cannot cause a spurious OCC
-        // conflict later. Keys manually inserted into the public conflict_keys
-        // field are outside this invariant and are not retained here.
-        self.ctx.conflict_keys = self.ctx.write_buf.keys().cloned().collect();
         // Oracle keeps the named savepoint after ROLLBACK TO, but its already
         // consumed undo entries must not be replayed by a second rollback.
-        self.ctx.savepoints.push((target_name, Vec::new()));
+        self.ctx.savepoints.push((target_name, HashMap::new()));
         Ok(())
     }
 
@@ -604,10 +593,8 @@ impl Transaction {
         let released = self.ctx.savepoints.split_off(index);
         if let Some((_, parent)) = self.ctx.savepoints.last_mut() {
             for (_, undo) in released {
-                for entry in undo {
-                    if !parent.iter().any(|(compound, _)| compound == &entry.0) {
-                        parent.push(entry);
-                    }
+                for (compound, prior) in undo {
+                    parent.entry(compound).or_insert(prior);
                 }
             }
         }
@@ -621,6 +608,7 @@ impl Transaction {
             return Err(DbError::Internal("transaction already finished".into()));
         }
         self.finished = true;
+        drop(self.ctx.snapshot.take());
         let mut grouped: BTreeMap<PartitionId, Vec<(Vec<u8>, WriteOp)>> = BTreeMap::new();
         for ((partition, key), op) in std::mem::take(&mut self.ctx.write_buf) {
             grouped.entry(partition).or_default().push((key, op));

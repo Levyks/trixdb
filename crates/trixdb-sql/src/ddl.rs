@@ -487,9 +487,10 @@ pub fn create_index(
     let index_name = name_parts.last().cloned().unwrap_or_default();
     let table_parts = object_name_parts(&create.table_name, config)?;
     let (schema, table_name) = resolve_schema_name(&table_parts, config);
-    let Some(mut table) = catalog.table(&schema, &table_name) else {
+    let Some(table) = catalog.table(&schema, &table_name) else {
         return Err(DbError::TableNotFound(format!("{schema}.{table_name}")));
     };
+    let mut table = table.as_ref().clone();
     if catalog.find_index(&schema, &index_name).is_some() {
         if create.if_not_exists {
             return Ok(None);
@@ -619,7 +620,7 @@ fn partitioned_maintenance_table(
             "partition maintenance requires a partitioned table: {schema}.{name}"
         )));
     }
-    Ok(table)
+    Ok(table.as_ref().clone())
 }
 
 fn delete_partition_guard_rows(

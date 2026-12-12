@@ -498,5 +498,5 @@ fn single_write_table(
         .as_ref()
         .map(|alias| normalize_ident(&alias.name, config.dialect))
         .unwrap_or_else(|| table.name.clone());
-    Ok((table.clone(), table.scope(Some(qualifier))))
+    Ok((table.as_ref().clone(), table.scope(Some(qualifier))))
 }

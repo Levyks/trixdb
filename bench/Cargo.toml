@@ -1,0 +1,25 @@
+[package]
+name = "trixdb-bench"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+publish = false
+default-run = "trixdb-bench"
+
+# This benchmark harness is deliberately a separate workspace so database
+# benchmark dependencies never become dependencies of the embedded trixdb crates.
+[workspace]
+
+[dependencies]
+trixdb = { path = "../crates/trixdb" }
+anyhow = "1"
+duckdb = "1.20001.0"
+gluesql = { version = "0.21.0", default-features = false, features = [
+    "gluesql_memory_storage",
+    "gluesql-redb-storage",
+] }
+rusqlite = { version = "0.43.0", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tempfile = "3"
+tokio = { version = "1", features = ["rt-multi-thread"] }

@@ -23,7 +23,7 @@ use crate::expr::{
     contains_aggregate,
 };
 use crate::ident::{fold_unquoted, normalize_ident};
-use crate::rowstore::{partitions_for_scan, scan_table_rows};
+use crate::rowstore::{partitions_for_scan, predicate_exactly_enforced, scan_table_rows};
 use crate::virtual_tables::{scan_virtual_table, virtual_schema, virtual_table_for_name};
 
 pub struct ReadContext<'a> {
@@ -303,11 +303,7 @@ fn plan_select(
                 table_with_joins,
                 ctx,
                 binder,
-                if simple_table {
-                    select.selection.as_ref()
-                } else {
-                    None
-                },
+                select.selection.as_ref(),
                 simple_table,
             )?;
             planned = Some(match planned {
@@ -322,7 +318,9 @@ fn plan_select(
         relation
     };
 
-    let predicate = if let Some(filter) = relation.filter.take() {
+    let predicate = if simple_table {
+        relation.filter.take()
+    } else if let Some(filter) = relation.filter.take() {
         Some(filter)
     } else {
         select
@@ -604,9 +602,23 @@ fn plan_table_with_joins(
     selection: Option<&Expr>,
     simple_with_rownum: bool,
 ) -> Result<PlannedRelation, DbError> {
-    let mut left = plan_table_factor(&table.relation, ctx, binder, selection, simple_with_rownum)?;
+    let scan_selection = selection.filter(|_| {
+        table.joins.iter().all(|join| {
+            matches!(
+                join.join_operator,
+                JoinOperator::Join(_) | JoinOperator::Inner(_) | JoinOperator::CrossJoin(_)
+            )
+        })
+    });
+    let mut left = plan_table_factor(
+        &table.relation,
+        ctx,
+        binder,
+        scan_selection,
+        simple_with_rownum,
+    )?;
     for join in &table.joins {
-        let right = plan_table_factor(&join.relation, ctx, binder, None, false)?;
+        let right = plan_table_factor(&join.relation, ctx, binder, scan_selection, false)?;
         let left_width = left.scope.columns.len();
         let right_width = right.scope.columns.len();
         let merged_scope = left.scope.merge(&right.scope);
@@ -864,6 +876,105 @@ fn validate_view_runtime_shape(view: &ViewDef, runtime: &[ColumnMeta]) -> Result
     Ok(())
 }
 
+fn collect_ast_conjuncts<'a>(expr: &'a Expr, out: &mut Vec<&'a Expr>) {
+    if let Expr::BinaryOp {
+        left,
+        op: BinaryOperator::And,
+        right,
+    } = expr
+    {
+        collect_ast_conjuncts(left, out);
+        collect_ast_conjuncts(right, out);
+    } else {
+        out.push(expr);
+    }
+}
+
+fn ast_column_belongs_to_qualifier(expr: &Expr, qualifier: &str, dialect: crate::Dialect) -> bool {
+    let Expr::CompoundIdentifier(parts) = expr else {
+        return false;
+    };
+    let normalized = parts
+        .iter()
+        .map(|part| normalize_ident(part, dialect))
+        .collect::<Vec<_>>();
+    match normalized.as_slice() {
+        [candidate, _] => candidate == qualifier,
+        [_, candidate, _] => candidate == qualifier,
+        _ => false,
+    }
+}
+
+fn constant_ast_expr(expr: &Expr) -> bool {
+    match expr {
+        Expr::Value(_) | Expr::TypedString(_) => true,
+        Expr::Nested(inner) => constant_ast_expr(inner),
+        Expr::UnaryOp { expr, .. } => constant_ast_expr(expr),
+        _ => false,
+    }
+}
+
+fn simple_local_scan_predicate(expr: &Expr, qualifier: &str, dialect: crate::Dialect) -> bool {
+    match expr {
+        Expr::BinaryOp {
+            left,
+            op:
+                BinaryOperator::Eq
+                | BinaryOperator::Gt
+                | BinaryOperator::GtEq
+                | BinaryOperator::Lt
+                | BinaryOperator::LtEq,
+            right,
+        } => {
+            (ast_column_belongs_to_qualifier(left, qualifier, dialect) && constant_ast_expr(right))
+                || (constant_ast_expr(left)
+                    && ast_column_belongs_to_qualifier(right, qualifier, dialect))
+        }
+        Expr::Between {
+            expr,
+            negated: false,
+            low,
+            high,
+        } => {
+            ast_column_belongs_to_qualifier(expr, qualifier, dialect)
+                && constant_ast_expr(low)
+                && constant_ast_expr(high)
+        }
+        _ => false,
+    }
+}
+
+fn combine_ast_conjunct(left: Option<Expr>, right: Expr) -> Option<Expr> {
+    match left {
+        None => Some(right),
+        Some(left) => Some(Expr::BinaryOp {
+            left: Box::new(left),
+            op: BinaryOperator::And,
+            right: Box::new(right),
+        }),
+    }
+}
+
+/// Conservative single-table WHERE extraction for scan access paths. The full
+/// predicate remains in the executor; this cloned subset only narrows the KV
+/// range. Qualified direct column/literal comparisons are intentionally the
+/// boundary so placeholders, coercion, and outer-join semantics stay simple.
+fn extract_scan_pushdown(
+    selection: &Expr,
+    qualifier: &str,
+    dialect: crate::Dialect,
+) -> Option<Expr> {
+    let mut conjuncts = Vec::new();
+    collect_ast_conjuncts(selection, &mut conjuncts);
+    let mut extracted = None;
+    for conjunct in conjuncts {
+        if simple_local_scan_predicate(conjunct, qualifier, dialect) {
+            extracted = combine_ast_conjunct(extracted, conjunct.clone());
+        }
+    }
+    extracted
+}
+
 fn plan_table_factor(
     factor: &TableFactor,
     ctx: &ReadContext<'_>,
@@ -897,6 +1008,16 @@ fn plan_table_factor(
         .as_ref()
         .map(|alias| normalize_ident(&alias.name, ctx.config.dialect))
         .unwrap_or_else(|| table_name.clone());
+    let extracted_selection = if with_rownum {
+        None
+    } else {
+        selection.and_then(|expr| extract_scan_pushdown(expr, &qualifier, ctx.config.dialect))
+    };
+    let scan_selection = if with_rownum {
+        selection
+    } else {
+        extracted_selection.as_ref()
+    };
 
     if let Some(table) = ctx.catalog.table(&schema, &table_name) {
         let mut scope = table.scope(Some(qualifier));
@@ -905,8 +1026,14 @@ fn plan_table_factor(
                 .columns
                 .push(ScopeColumn::new("ROWNUM", None, DataType::Int64, true));
         }
-        let bound_filter = selection
-            .map(|expr| binder.bind(expr, &scope))
+        let bound_filter = scan_selection
+            .map(|expr| {
+                if with_rownum {
+                    binder.bind(expr, &scope)
+                } else {
+                    binder.clone().bind(expr, &scope)
+                }
+            })
             .transpose()?;
         let scan_predicate = bound_filter.as_ref();
         let partition_list = partitions_for_scan(ctx.txn, ctx.catalog, &table, scan_predicate)?;
@@ -948,11 +1075,15 @@ fn plan_table_factor(
             // operator is inserted only after non-ROWNUM filters have run.
             scan_schema.pop();
         }
+        let residual_filter = match bound_filter {
+            Some(predicate) if predicate_exactly_enforced(&predicate, &table) => None,
+            other => other,
+        };
         let exec: Box<dyn Executor> = Box::new(VecExec::new(scan_schema, rows));
         return Ok(PlannedRelation {
             exec,
             scope,
-            filter: bound_filter,
+            filter: residual_filter,
         });
     }
 
@@ -993,8 +1124,14 @@ fn plan_table_factor(
                 .columns
                 .push(ScopeColumn::new("ROWNUM", None, DataType::Int64, true));
         }
-        let bound_filter = selection
-            .map(|expr| binder.bind(expr, &scope))
+        let bound_filter = scan_selection
+            .map(|expr| {
+                if with_rownum {
+                    binder.bind(expr, &scope)
+                } else {
+                    binder.clone().bind(expr, &scope)
+                }
+            })
             .transpose()?;
         return Ok(PlannedRelation {
             exec,
@@ -1025,8 +1162,14 @@ fn plan_table_factor(
                 .columns
                 .push(ScopeColumn::new("ROWNUM", None, DataType::Int64, true));
         }
-        let bound_filter = selection
-            .map(|expr| binder.bind(expr, &scope))
+        let bound_filter = scan_selection
+            .map(|expr| {
+                if with_rownum {
+                    binder.bind(expr, &scope)
+                } else {
+                    binder.clone().bind(expr, &scope)
+                }
+            })
             .transpose()?;
         let rows = scan_virtual_table(virtual_table, ctx.catalog, &ctx.config.schema, ctx.txn)?;
         let exec: Box<dyn Executor> = Box::new(VecExec::new(columns, rows));

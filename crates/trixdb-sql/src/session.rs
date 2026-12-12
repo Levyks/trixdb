@@ -161,6 +161,8 @@ impl Engine {
             txn: None,
             statement_savepoints: 0,
             sequence_currval: HashMap::new(),
+            catalog_dirty: false,
+            statement_cache: HashMap::new(),
         }
     }
 
@@ -240,11 +242,26 @@ pub struct Session {
     txn: Option<Transaction>,
     statement_savepoints: u64,
     sequence_currval: HashMap<(String, String), i64>,
+    catalog_dirty: bool,
+    statement_cache: HashMap<String, Arc<ParsedStatement>>,
 }
 
 impl Session {
     pub fn config(&self) -> &SessionConfig {
         &self.config
+    }
+
+    fn parse_statement_cached(&mut self, sql: &str) -> Result<Arc<ParsedStatement>, DbError> {
+        if let Some(parsed) = self.statement_cache.get(sql) {
+            return Ok(Arc::clone(parsed));
+        }
+        let parsed = Arc::new(parse_statement(sql, self.config.dialect)?);
+        if self.statement_cache.len() >= 256 {
+            self.statement_cache.clear();
+        }
+        self.statement_cache
+            .insert(sql.to_string(), Arc::clone(&parsed));
+        Ok(parsed)
     }
 
     fn ensure_txn(&mut self) -> Result<(), DbError> {
@@ -268,19 +285,16 @@ impl Session {
         // column defaults are stored as expression text and must remain
         // symbolic (`seq.NEXTVAL`) rather than being baked into a literal at
         // DDL time. Defaults are evaluated per inserted row by DML.
-        let initially_parsed = parse_statement(&statements[0], self.config.dialect)?;
+        let initially_parsed = self.parse_statement_cached(&statements[0])?;
         let is_create_table = matches!(initially_parsed.statement, Statement::CreateTable(_));
         let is_create_view = matches!(initially_parsed.statement, Statement::CreateView(_));
         let is_explain = matches!(initially_parsed.statement, Statement::Explain { .. });
         let parsed = if is_create_table || is_create_view || is_explain {
             initially_parsed
+        } else if let Some(rewritten) = self.rewrite_sequence_references(&statements[0]).await? {
+            Arc::new(parse_statement(&rewritten, self.config.dialect)?)
         } else {
-            let rewritten = self.rewrite_sequence_references(&statements[0]).await?;
-            if rewritten == statements[0] {
-                initially_parsed
-            } else {
-                parse_statement(&rewritten, self.config.dialect)?
-            }
+            initially_parsed
         };
 
         // SQL transaction-control statements are session operations rather
@@ -328,6 +342,7 @@ impl Session {
         if is_ddl {
             self.commit().await?;
             self.ensure_txn()?;
+            self.catalog_dirty = true;
         }
 
         self.statement_savepoints += 1;
@@ -630,13 +645,17 @@ impl Session {
     }
 
     pub async fn commit(&mut self) -> Result<(), DbError> {
+        let catalog_dirty = self.catalog_dirty;
         if let Some(txn) = self.txn.take() {
             txn.commit().await?;
         }
-        self.engine
-            .inner
-            .catalog
-            .reload_from(&self.engine.inner.storage)?;
+        self.catalog_dirty = false;
+        if catalog_dirty {
+            self.engine
+                .inner
+                .catalog
+                .reload_from(&self.engine.inner.storage)?;
+        }
         Ok(())
     }
 
@@ -682,7 +701,12 @@ impl Session {
     /// ownership outside this module; per-row sequence *defaults* are already
     /// handled in DML because defaults are evaluated while materializing each
     /// inserted row.
-    async fn rewrite_sequence_references(&mut self, sql: &str) -> Result<String, DbError> {
+    async fn rewrite_sequence_references(&mut self, sql: &str) -> Result<Option<String>, DbError> {
+        if !contains_ascii_case_insensitive(sql.as_bytes(), b"nextval")
+            && !contains_ascii_case_insensitive(sql.as_bytes(), b"currval")
+        {
+            return Ok(None);
+        }
         let bytes = sql.as_bytes();
         let mut out = String::with_capacity(sql.len());
         let mut i = 0usize;
@@ -771,7 +795,7 @@ impl Session {
             }
             i += push_sql_char_at(&mut out, sql, i);
         }
-        Ok(out)
+        Ok(Some(out))
     }
 
     async fn evaluate_sequence_reference(
@@ -815,6 +839,13 @@ impl Session {
         self.sequence_currval.insert((schema, name), value);
         Ok(value)
     }
+}
+
+fn contains_ascii_case_insensitive(haystack: &[u8], needle: &[u8]) -> bool {
+    needle.len() <= haystack.len()
+        && haystack
+            .windows(needle.len())
+            .any(|window| window.eq_ignore_ascii_case(needle))
 }
 
 fn is_ident_start(byte: u8) -> bool {

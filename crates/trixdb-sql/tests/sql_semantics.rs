@@ -243,3 +243,189 @@ async fn distinct_limit_offset_fetch_and_outer_joins() {
             .any(|row| row[0] == Value::Null && row[1] == Value::Varchar("five".into()))
     );
 }
+
+#[tokio::test]
+async fn exact_scan_predicates_and_redundant_bounds_stay_correct() {
+    let mut session = ordered_fixture().await;
+    session
+        .execute("CREATE INDEX sem_grp_idx ON sem(grp)", &[])
+        .await
+        .unwrap();
+
+    assert_eq!(
+        values(
+            session
+                .execute(
+                    "SELECT id FROM sem WHERE id >= 2 AND id < 4 ORDER BY id",
+                    &[]
+                )
+                .await
+                .unwrap()
+        )
+        .await,
+        vec![vec![Value::Int64(2)], vec![Value::Int64(3)]]
+    );
+    assert_eq!(
+        values(
+            session
+                .execute(
+                    "SELECT id FROM sem WHERE id BETWEEN 2 AND 3 ORDER BY id",
+                    &[]
+                )
+                .await
+                .unwrap()
+        )
+        .await,
+        vec![vec![Value::Int64(2)], vec![Value::Int64(3)]]
+    );
+    assert_eq!(
+        values(
+            session
+                .execute("SELECT id FROM sem WHERE grp = 'a' ORDER BY id", &[])
+                .await
+                .unwrap()
+        )
+        .await,
+        vec![vec![Value::Int64(1)], vec![Value::Int64(2)]]
+    );
+
+    // Repeated/contradictory bounds are deliberately not treated as exactly
+    // enforced by one KV range; the residual predicate must still be applied.
+    assert_eq!(
+        values(
+            session
+                .execute(
+                    "SELECT id FROM sem WHERE id > 1 AND id > 2 ORDER BY id",
+                    &[]
+                )
+                .await
+                .unwrap()
+        )
+        .await,
+        vec![vec![Value::Int64(3)], vec![Value::Int64(4)]]
+    );
+    assert!(
+        values(
+            session
+                .execute("SELECT id FROM sem WHERE id = 2 AND id = 3", &[])
+                .await
+                .unwrap()
+        )
+        .await
+        .is_empty()
+    );
+}
+
+#[tokio::test]
+async fn inner_join_single_table_where_pushdown_preserves_results() {
+    let (_engine, mut session) = engine_session();
+    session
+        .execute(
+            "CREATE TABLE push_a (id INTEGER PRIMARY KEY, grp VARCHAR2(10), v INTEGER)",
+            &[],
+        )
+        .await
+        .unwrap();
+    session
+        .execute(
+            "CREATE TABLE push_b (id INTEGER PRIMARY KEY, a_id INTEGER, w INTEGER)",
+            &[],
+        )
+        .await
+        .unwrap();
+    session
+        .execute("CREATE INDEX push_a_grp_idx ON push_a(grp)", &[])
+        .await
+        .unwrap();
+    session
+        .execute(
+            "INSERT INTO push_a VALUES (1,'x',10),(2,'y',20),(3,'x',30)",
+            &[],
+        )
+        .await
+        .unwrap();
+    session
+        .execute(
+            "INSERT INTO push_b VALUES (1,1,100),(2,1,200),(3,2,300),(4,3,400)",
+            &[],
+        )
+        .await
+        .unwrap();
+
+    let rows = values(
+        session
+            .execute(
+                "SELECT a.id, b.w FROM push_a a JOIN push_b b ON b.a_id = a.id WHERE a.grp = 'x' ORDER BY a.id, b.w",
+                &[],
+            )
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(
+        rows,
+        vec![
+            vec![Value::Int64(1), Value::Int64(100)],
+            vec![Value::Int64(1), Value::Int64(200)],
+            vec![Value::Int64(3), Value::Int64(400)],
+        ]
+    );
+
+    // Scan extraction may use only part of the WHERE clause for an access
+    // path; non-extractable conjuncts must remain in the joined residual.
+    let rows = values(
+        session
+            .execute(
+                "SELECT a.id, b.w FROM push_a a JOIN push_b b ON b.a_id = a.id WHERE b.w > 150 AND a.grp || '' = 'x' ORDER BY a.id, b.w",
+                &[],
+            )
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(
+        rows,
+        vec![
+            vec![Value::Int64(1), Value::Int64(200)],
+            vec![Value::Int64(3), Value::Int64(400)],
+        ]
+    );
+}
+
+#[tokio::test]
+async fn exclusive_and_contradictory_scan_bounds_return_exact_rows() {
+    let mut session = ordered_fixture().await;
+    assert_eq!(
+        values(
+            session
+                .execute(
+                    "SELECT id FROM sem WHERE id > 1 AND id < 3 ORDER BY id",
+                    &[]
+                )
+                .await
+                .unwrap()
+        )
+        .await,
+        vec![vec![Value::Int64(2)]]
+    );
+    assert!(
+        values(
+            session
+                .execute("SELECT id FROM sem WHERE id > 3 AND id < 3", &[])
+                .await
+                .unwrap()
+        )
+        .await
+        .is_empty()
+    );
+    assert!(
+        values(
+            session
+                .execute("SELECT id FROM sem WHERE id >= 3 AND id < 3", &[])
+                .await
+                .unwrap()
+        )
+        .await
+        .is_empty()
+    );
+}

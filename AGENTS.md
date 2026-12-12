@@ -32,3 +32,7 @@ cargo clippy --workspace --all-targets -- -D warnings
 ```
 
 The network integration tests use `oracle-rs`, Python `oracledb` thin mode, ODP.NET managed, and Oracle JDBC Thin against `Database::serve_tns("127.0.0.1:0")`; they require no Docker or external Oracle server. The JDBC probe uses `JAVA_HOME` or `PATH`, honors `TRIXDB_OJDBC_JAR`, and otherwise downloads pinned `ojdbc11` 23.5.0.24.07 into the ignored workspace `target/` directory. The default development wire password is `trixdb` unless explicit `TnsOptions` credentials are supplied.
+
+## Benchmarks
+
+Embedded benchmark harnesses live in the separate `bench/` Cargo workspace so SQLite, GlueSQL, and DuckDB never become dependencies of the pure-Rust database crates. Use `cargo run --release -- --quick` from `bench/` for a smoke benchmark, `cargo run --release -- --out results.json` for the default comparison, and `cargo run --release --bin trixdb_phase_probe -- memory|file` for phase-level trixdb timings. See `bench/README.md` for methodology and committed baseline/optimized results.

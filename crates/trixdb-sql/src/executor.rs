@@ -75,6 +75,7 @@ impl Executor for FilterExec {
 pub struct ProjectExec {
     input: Box<dyn Executor>,
     expressions: Vec<BoundExpr>,
+    direct_projection: Option<Vec<usize>>,
     schema: Vec<ColumnMeta>,
     append_input_row: bool,
 }
@@ -85,9 +86,11 @@ impl ProjectExec {
         expressions: Vec<BoundExpr>,
         schema: Vec<ColumnMeta>,
     ) -> Self {
+        let direct_projection = Self::compute_direct_projection(&expressions, false);
         Self {
             input,
             expressions,
+            direct_projection,
             schema,
             append_input_row: false,
         }
@@ -105,9 +108,33 @@ impl ProjectExec {
         Self {
             input,
             expressions,
+            direct_projection: None,
             schema,
             append_input_row: true,
         }
+    }
+}
+
+impl ProjectExec {
+    fn compute_direct_projection(
+        expressions: &[BoundExpr],
+        append_input_row: bool,
+    ) -> Option<Vec<usize>> {
+        if append_input_row {
+            return None;
+        }
+        let indexes = expressions
+            .iter()
+            .map(|expression| match expression {
+                BoundExpr::Column { index, .. } => Some(*index),
+                _ => None,
+            })
+            .collect::<Option<Vec<_>>>()?;
+        let unique = indexes
+            .iter()
+            .collect::<std::collections::BTreeSet<_>>()
+            .len();
+        (unique == indexes.len()).then_some(indexes)
     }
 }
 
@@ -120,6 +147,19 @@ impl Executor for ProjectExec {
         let Some(row) = self.input.next_row()? else {
             return Ok(None);
         };
+        if let Some(indexes) = &self.direct_projection {
+            let mut source = row.values;
+            let mut values = Vec::with_capacity(indexes.len());
+            for index in indexes {
+                let Some(value) = source.get_mut(*index) else {
+                    return Err(DbError::Internal(format!(
+                        "row column index {index} out of bounds"
+                    )));
+                };
+                values.push(std::mem::replace(value, Value::Null));
+            }
+            return Ok(Some(Row::new(values)));
+        }
         let mut values = Vec::with_capacity(self.expressions.len());
         for expression in &self.expressions {
             values.push(expression.eval(&row, None)?);
@@ -342,25 +382,34 @@ impl SortExec {
             return Ok(());
         };
         let mut rows = Vec::new();
+        let mut input_sorted = true;
         while let Some(row) = input.next_row()? {
+            if input_sorted
+                && let Some(previous) = rows.last()
+                && compare_rows_for_sort(previous, &row, &self.keys)? == std::cmp::Ordering::Greater
+            {
+                input_sorted = false;
+            }
             rows.push(row);
         }
-        let keys = self.keys.clone();
-        let mut error = None;
-        rows.sort_by(|a, b| {
-            if error.is_some() {
-                return std::cmp::Ordering::Equal;
-            }
-            match compare_rows_for_sort(a, b, &keys) {
-                Ok(ordering) => ordering,
-                Err(err) => {
-                    error = Some(err);
-                    std::cmp::Ordering::Equal
+        if !input_sorted {
+            let keys = self.keys.clone();
+            let mut error = None;
+            rows.sort_by(|a, b| {
+                if error.is_some() {
+                    return std::cmp::Ordering::Equal;
                 }
+                match compare_rows_for_sort(a, b, &keys) {
+                    Ok(ordering) => ordering,
+                    Err(err) => {
+                        error = Some(err);
+                        std::cmp::Ordering::Equal
+                    }
+                }
+            });
+            if let Some(err) = error {
+                return Err(err);
             }
-        });
-        if let Some(err) = error {
-            return Err(err);
         }
         self.rows = rows.into();
         self.initialized = true;
@@ -897,6 +946,7 @@ impl HashAggregateExec {
             return Ok(());
         };
         let mut groups: Vec<(Vec<Value>, Row, Vec<AggState>)> = Vec::new();
+        let mut hash_table: HashMap<u64, Vec<usize>> = HashMap::new();
         let mut row_count = 0usize;
         while let Some(row) = input.next_row()? {
             row_count += 1;
@@ -904,18 +954,25 @@ impl HashAggregateExec {
             for expression in &self.group_exprs {
                 key.push(expression.eval(&row, None)?);
             }
-            let group_index = groups
-                .iter()
-                .position(|(existing, _, _)| value_vec_equal(existing, &key));
+            let hash = group_key_hash(&key);
+            let group_index = hash_table.get(&hash).and_then(|candidates| {
+                candidates.iter().copied().find(|index| {
+                    groups
+                        .get(*index)
+                        .is_some_and(|(existing, _, _)| value_vec_equal(existing, &key))
+                })
+            });
             let index = match group_index {
                 Some(index) => index,
                 None => {
+                    let index = groups.len();
                     groups.push((
                         key,
                         row.clone(),
                         self.aggregates.iter().map(AggState::new).collect(),
                     ));
-                    groups.len() - 1
+                    hash_table.entry(hash).or_default().push(index);
+                    index
                 }
             };
             let (_, _, states) = &mut groups[index];
@@ -971,6 +1028,39 @@ impl Executor for HashAggregateExec {
         }
         Ok(self.rows.pop_front())
     }
+}
+
+fn group_key_hash(values: &[Value]) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    for value in values {
+        match value {
+            Value::Null => {
+                0u8.hash(&mut hasher);
+            }
+            Value::Bool(value) => {
+                1u8.hash(&mut hasher);
+                value.hash(&mut hasher);
+            }
+            Value::Int64(_) | Value::Decimal(_) | Value::Float64(_) => {
+                2u8.hash(&mut hasher);
+                canonical_numeric_hash(value).hash(&mut hasher);
+            }
+            Value::Varchar(value) => {
+                3u8.hash(&mut hasher);
+                value.hash(&mut hasher);
+            }
+            Value::Timestamp(value) => {
+                4u8.hash(&mut hasher);
+                value.hash(&mut hasher);
+            }
+            Value::Bytes(value) => {
+                5u8.hash(&mut hasher);
+                value.hash(&mut hasher);
+            }
+        }
+    }
+    hasher.finish()
 }
 
 fn value_vec_equal(a: &[Value], b: &[Value]) -> bool {

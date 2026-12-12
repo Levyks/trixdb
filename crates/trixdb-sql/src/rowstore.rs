@@ -122,6 +122,144 @@ fn normalize_bound_comparison(
     None
 }
 
+#[derive(Default)]
+struct ExactPredicateStats {
+    total: usize,
+    equalities: usize,
+    lower_bounds: usize,
+    upper_bounds: usize,
+    columns: BTreeSet<usize>,
+}
+
+fn exact_comparison_literal(table: &TableDef, column_idx: usize, value: &Value) -> bool {
+    table.columns.get(column_idx).is_some_and(|column| {
+        coerce_value(value.clone(), &column.data_type).is_ok_and(|value| !value.is_null())
+    })
+}
+
+fn record_exact_comparison(stats: &mut ExactPredicateStats, column_idx: usize, op: RangeOp) {
+    stats.total += 1;
+    stats.columns.insert(column_idx);
+    match op {
+        RangeOp::Eq => stats.equalities += 1,
+        RangeOp::Gt | RangeOp::Gte => stats.lower_bounds += 1,
+        RangeOp::Lt | RangeOp::Lte => stats.upper_bounds += 1,
+    }
+}
+
+fn collect_exact_covering_predicate(
+    expr: &BoundExpr,
+    table: &TableDef,
+    stats: &mut ExactPredicateStats,
+) -> bool {
+    use sqlparser::ast::BinaryOperator;
+    match expr {
+        BoundExpr::Binary {
+            left,
+            op: BinaryOperator::And,
+            right,
+        } => {
+            collect_exact_covering_predicate(left, table, stats)
+                && collect_exact_covering_predicate(right, table, stats)
+        }
+        BoundExpr::Binary { left, op, right } => {
+            let base = match op {
+                BinaryOperator::Eq => RangeOp::Eq,
+                BinaryOperator::Gt => RangeOp::Gt,
+                BinaryOperator::GtEq => RangeOp::Gte,
+                BinaryOperator::Lt => RangeOp::Lt,
+                BinaryOperator::LtEq => RangeOp::Lte,
+                _ => return false,
+            };
+            if let (BoundExpr::Column { index, .. }, BoundExpr::Literal(value)) =
+                (left.as_ref(), right.as_ref())
+                && exact_comparison_literal(table, *index, value)
+            {
+                record_exact_comparison(stats, *index, base);
+                return true;
+            }
+            if let (BoundExpr::Literal(value), BoundExpr::Column { index, .. }) =
+                (left.as_ref(), right.as_ref())
+                && exact_comparison_literal(table, *index, value)
+            {
+                let flipped = match base {
+                    RangeOp::Eq => RangeOp::Eq,
+                    RangeOp::Gt => RangeOp::Lt,
+                    RangeOp::Gte => RangeOp::Lte,
+                    RangeOp::Lt => RangeOp::Gt,
+                    RangeOp::Lte => RangeOp::Gte,
+                };
+                record_exact_comparison(stats, *index, flipped);
+                return true;
+            }
+            false
+        }
+        BoundExpr::Between {
+            expr,
+            negated: false,
+            low,
+            high,
+        } => {
+            let (
+                BoundExpr::Column { index, .. },
+                BoundExpr::Literal(low),
+                BoundExpr::Literal(high),
+            ) = (expr.as_ref(), low.as_ref(), high.as_ref())
+            else {
+                return false;
+            };
+            if !exact_comparison_literal(table, *index, low)
+                || !exact_comparison_literal(table, *index, high)
+            {
+                return false;
+            }
+            record_exact_comparison(stats, *index, RangeOp::Gte);
+            record_exact_comparison(stats, *index, RangeOp::Lte);
+            true
+        }
+        _ => false,
+    }
+}
+
+/// Conservative test for predicates whose KV access range is exactly the SQL
+/// predicate, allowing the redundant executor residual filter to be omitted.
+/// Only a single column with at most one lower and one upper bound qualifies;
+/// contradictory or repeated bounds remain correct but residual-filtered.
+pub(crate) fn predicate_exactly_enforced(predicate: &BoundExpr, table: &TableDef) -> bool {
+    let mut stats = ExactPredicateStats::default();
+    if !collect_exact_covering_predicate(predicate, table, &mut stats)
+        || stats.total == 0
+        || stats.columns.len() != 1
+    {
+        return false;
+    }
+    if stats.equalities > 0 {
+        // Multiple equalities can be contradictory; the access-path analysis
+        // intentionally keeps only one equality value, so those need residual
+        // evaluation even though the result is usually empty.
+        if stats.total != 1 {
+            return false;
+        }
+    } else if stats.lower_bounds > 1
+        || stats.upper_bounds > 1
+        || stats.total != stats.lower_bounds + stats.upper_bounds
+    {
+        return false;
+    }
+    let column_idx = stats.columns.iter().next().copied().expect("one column");
+    if table.primary_key.first().copied() == Some(column_idx) {
+        return true;
+    }
+    stats.total == 1
+        && stats.equalities == 1
+        && table.indexes.iter().any(|index| {
+            index
+                .columns
+                .first()
+                .is_some_and(|column| column.column_idx == column_idx)
+        })
+}
+
 fn record_column_comparison(
     table: &TableDef,
     column_idx: usize,
@@ -365,50 +503,59 @@ fn pk_scan_range(table: &TableDef, analysis: &PredicateAnalysis) -> Option<(Vec<
     }
     first_open_column?;
 
-    let mut encoded_prefix = key_codec::encode_composite_key(&prefix_values, &[]);
-    let mut start = key_codec::row_prefix(table.id);
-    let mut end_inclusive_target: Option<Vec<u8>> = None;
-
+    let equality_prefix = key_codec::encode_composite_key(&prefix_values, &[]);
+    let mut lower = None;
+    let mut upper = None;
     if let Some((position, column_idx)) = first_open_column
         && (position == 0 || !prefix_values.is_empty())
         && let Some(ranges) = analysis.ranges.get(&column_idx)
     {
-        let mut lower = None;
-        let mut upper = None;
         for (op, value) in ranges {
             match op {
                 RangeOp::Eq => {
-                    lower = Some(value.clone());
-                    upper = Some(value.clone());
+                    lower = Some((value.clone(), true));
+                    upper = Some((value.clone(), true));
                 }
-                RangeOp::Gt | RangeOp::Gte => lower = Some(value.clone()),
-                RangeOp::Lt | RangeOp::Lte => upper = Some(value.clone()),
+                RangeOp::Gt => lower = Some((value.clone(), false)),
+                RangeOp::Gte => lower = Some((value.clone(), true)),
+                RangeOp::Lt => upper = Some((value.clone(), false)),
+                RangeOp::Lte => upper = Some((value.clone(), true)),
             }
-        }
-        if let Some(lower) = lower {
-            encoded_prefix.extend_from_slice(&key_codec::encode_key_component(&lower, false));
-        }
-        if let Some(upper) = upper {
-            let mut end = key_codec::row_prefix(table.id);
-            end.extend_from_slice(&key_codec::encode_composite_key(&prefix_values, &[]));
-            end.extend_from_slice(&key_codec::encode_key_component(&upper, false));
-            end.push(0xff);
-            end_inclusive_target = Some(end);
         }
     }
 
-    start.extend_from_slice(&encoded_prefix);
-    let has_upper_target = end_inclusive_target.is_some();
-    let end = end_inclusive_target.unwrap_or_else(|| {
-        let mut end_prefix = key_codec::row_prefix(table.id);
-        end_prefix.extend_from_slice(&key_codec::encode_composite_key(&prefix_values, &[]));
-        crate::catalog::prefix_successor(&end_prefix)
-            .unwrap_or_else(|| key_codec::row_prefix_end(table.id))
-    });
-    if start >= end {
-        return None;
+    let mut constrained_prefix = equality_prefix.clone();
+    if let Some((lower, _)) = &lower {
+        constrained_prefix.extend_from_slice(&key_codec::encode_key_component(lower, false));
     }
-    if encoded_prefix.is_empty() && !has_upper_target {
+    let mut start = key_codec::row_prefix(table.id);
+    start.extend_from_slice(&constrained_prefix);
+    if let Some((_, false)) = lower {
+        start = key_codec::prefix_successor(&start)
+            .unwrap_or_else(|| key_codec::row_prefix_end(table.id));
+    }
+
+    let has_upper_target = upper.is_some();
+    let end = if let Some((upper, inclusive)) = upper {
+        let mut upper_prefix = key_codec::row_prefix(table.id);
+        upper_prefix.extend_from_slice(&equality_prefix);
+        upper_prefix.extend_from_slice(&key_codec::encode_key_component(&upper, false));
+        if inclusive {
+            key_codec::prefix_successor(&upper_prefix)
+                .unwrap_or_else(|| key_codec::row_prefix_end(table.id))
+        } else {
+            upper_prefix
+        }
+    } else {
+        let mut end_prefix = key_codec::row_prefix(table.id);
+        end_prefix.extend_from_slice(&equality_prefix);
+        key_codec::prefix_successor(&end_prefix)
+            .unwrap_or_else(|| key_codec::row_prefix_end(table.id))
+    };
+    if start >= end {
+        return Some((start, end));
+    }
+    if constrained_prefix.is_empty() && !has_upper_target {
         return None; // no usable PK predicate
     }
     Some((start, end))
@@ -423,7 +570,11 @@ fn index_scan_range<'a>(
             continue;
         };
         let column_idx = first_column.column_idx;
-        let mut lower = analysis.equalities.get(&column_idx).cloned();
+        let mut lower = analysis
+            .equalities
+            .get(&column_idx)
+            .cloned()
+            .map(|value| (value, true));
         let mut upper = lower.clone();
         if lower.is_none()
             && let Some(ranges) = analysis.ranges.get(&column_idx)
@@ -431,17 +582,27 @@ fn index_scan_range<'a>(
             for (op, value) in ranges {
                 match op {
                     RangeOp::Eq => {
-                        lower = Some(value.clone());
-                        upper = Some(value.clone());
+                        lower = Some((value.clone(), true));
+                        upper = Some((value.clone(), true));
                     }
-                    RangeOp::Gt | RangeOp::Gte => {
+                    RangeOp::Gt => {
                         if lower.is_none() {
-                            lower = Some(value.clone());
+                            lower = Some((value.clone(), false));
                         }
                     }
-                    RangeOp::Lt | RangeOp::Lte => {
+                    RangeOp::Gte => {
+                        if lower.is_none() {
+                            lower = Some((value.clone(), true));
+                        }
+                    }
+                    RangeOp::Lt => {
                         if upper.is_none() {
-                            upper = Some(value.clone());
+                            upper = Some((value.clone(), false));
+                        }
+                    }
+                    RangeOp::Lte => {
+                        if upper.is_none() {
+                            upper = Some((value.clone(), true));
                         }
                     }
                 }
@@ -453,20 +614,33 @@ fn index_scan_range<'a>(
         // Range ordering is only byte-order-preserving for ascending leading
         // columns. Equality remains exact for DESC because the inverted bytes
         // are deterministic.
-        if first_column.desc && lower != upper {
+        if first_column.desc
+            && !matches!((&lower, &upper), (Some((lower, _)), Some((upper, _))) if lower == upper)
+        {
             continue;
         }
-        let mut start = key_codec::index_prefix(table.id, index.id);
-        let mut end = key_codec::index_prefix(table.id, index.id);
-        if let Some(lower) = lower {
+        let base = key_codec::index_prefix(table.id, index.id);
+        let mut start = base.clone();
+        if let Some((lower, inclusive)) = lower {
             start.extend_from_slice(&key_codec::encode_key_component(&lower, first_column.desc));
+            if !inclusive {
+                start = key_codec::prefix_successor(&start)
+                    .unwrap_or_else(|| key_codec::row_prefix_end(table.id));
+            }
         }
-        if let Some(upper) = upper {
-            end.extend_from_slice(&key_codec::encode_key_component(&upper, first_column.desc));
-            end.push(0xff);
+        let end = if let Some((upper, inclusive)) = upper {
+            let mut upper_prefix = base.clone();
+            upper_prefix
+                .extend_from_slice(&key_codec::encode_key_component(&upper, first_column.desc));
+            if inclusive {
+                key_codec::prefix_successor(&upper_prefix)
+                    .unwrap_or_else(|| key_codec::row_prefix_end(table.id))
+            } else {
+                upper_prefix
+            }
         } else {
-            end = crate::catalog::prefix_successor(&key_codec::index_prefix(table.id, index.id))?;
-        }
+            key_codec::prefix_successor(&base)?
+        };
         if start < end {
             return Some((index, start, end));
         }
