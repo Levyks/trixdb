@@ -6,14 +6,13 @@
 
 use std::path::Path;
 
-pub use trixdb_core as core;
 pub use trixdb_core::{ColumnMeta, DataType, DbError, Row, Value};
+#[cfg(feature = "tns")]
 pub use trixdb_server_tns::{TnsError, TnsHandle, TnsOptions};
-pub use trixdb_sql as sql;
-pub use trixdb_sql::{
-    Dialect, Engine, EngineOptions, ExecResult, QueryResult, Session, SessionConfig,
-};
-pub use trixdb_storage as storage;
+pub use trixdb_sql::{Dialect, EngineOptions, ExecResult, QueryResult, Session, SessionConfig};
+pub use trixdb_storage::RedbDurability;
+
+use trixdb_sql::Engine;
 
 /// A database instance embedded in the current process.
 ///
@@ -41,7 +40,7 @@ pub struct Database {
 /// file-backed databases are rejected with [`DbError::Unsupported`].
 #[derive(Clone)]
 pub struct MemoryTemplate {
-    image: storage::MemoryImage,
+    image: trixdb_storage::MemoryImage,
 }
 
 impl MemoryTemplate {
@@ -114,16 +113,12 @@ impl Database {
         self.memory_template()?.fork()
     }
 
-    /// Build a database around caller-provided storage.
-    pub fn from_storage(storage: storage::Storage) -> Result<Self, DbError> {
-        Ok(Self {
-            engine: Engine::new(storage)?,
-        })
-    }
-
-    /// Build a database around caller-provided storage and explicit maintenance options.
-    pub fn from_storage_with_options(
-        storage: storage::Storage,
+    /// Build a database around caller-provided storage. Private: custom
+    /// engine construction belongs to the lower-level `trixdb-sql` crate;
+    /// the application facade intentionally exposes only file and memory
+    /// opening plus memory-template forks.
+    fn from_storage_with_options(
+        storage: trixdb_storage::Storage,
         options: EngineOptions,
     ) -> Result<Self, DbError> {
         Ok(Self {
@@ -131,31 +126,30 @@ impl Database {
         })
     }
 
-    /// Start a protocol-agnostic SQL session.
-    pub fn session(&self, config: SessionConfig) -> Session {
+    /// Start a session with the default Oracle profile. One session owns one
+    /// mutable transaction context; there is no hidden global session.
+    pub fn session(&self) -> Session {
+        self.engine.session(SessionConfig::oracle())
+    }
+
+    /// Start a session with explicit configuration, e.g.
+    /// `SessionConfig::mysql()` or a custom schema/autocommit override.
+    pub fn session_with(&self, config: SessionConfig) -> Session {
         self.engine.session(config)
-    }
-
-    /// Start an Oracle-dialect session using the default Oracle session settings.
-    pub fn oracle_session(&self) -> Session {
-        self.session(SessionConfig::oracle())
-    }
-
-    /// Access the lower-level engine for catalog, retention, and advanced use.
-    pub fn engine(&self) -> &Engine {
-        &self.engine
     }
 
     /// Start an Oracle-compatible TNS/TTI listener sharing this exact embedded
     /// engine instance. The default development credential is password
     /// `trixdb` for any user; use [`Database::serve_tns_with_options`] and a
     /// real credential store for non-loopback deployments.
+    #[cfg(feature = "tns")]
     pub async fn serve_tns(&self, listen_addr: &str) -> Result<TnsHandle, TnsError> {
         self.serve_tns_with_options(listen_addr, TnsOptions::default())
             .await
     }
 
     /// Start an Oracle-compatible TNS/TTI listener with explicit options.
+    #[cfg(feature = "tns")]
     pub async fn serve_tns_with_options(
         &self,
         listen_addr: &str,

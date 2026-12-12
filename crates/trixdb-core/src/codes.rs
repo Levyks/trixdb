@@ -1,0 +1,100 @@
+//! Vendor error-code mappings for protocol adapters.
+//!
+//! These functions live at the adapter boundary: the semantic [`DbError`]
+//! type deliberately carries no vendor methods, and adapters must never parse
+//! display strings to choose a code. Both mappings are exhaustive over the
+//! error enum — adding a variant fails compilation here until a conscious
+//! code choice is made.
+
+use crate::DbError;
+
+/// Oracle ORA-xxxxx error code for a structured error.
+pub fn oracle(error: &DbError) -> u32 {
+    match error {
+        DbError::Syntax(_) => 900,
+        DbError::TableNotFound(_) => 942,
+        DbError::InvalidObject(_) => 4063,
+        DbError::TableAlreadyExists(_) => 955,
+        DbError::ColumnNotFound(_) => 904,
+        DbError::UniqueViolation(_) => 1,
+        DbError::NotNullViolation(_) => 1400,
+        DbError::TypeMismatch(_) => 932,
+        DbError::SerializationConflict => 8177,
+        DbError::Partition(_) => 14400,
+        DbError::Storage(_) => 600,
+        DbError::AuthenticationFailed => 1017,
+        DbError::Unsupported(_) => 3001,
+        DbError::Constraint(_) => 2290,
+        DbError::Internal(_) => 600,
+    }
+}
+
+/// MySQL error number for a structured error. Kept for the future second
+/// adapter even though no MySQL listener exists in this program.
+pub fn mysql(error: &DbError) -> u16 {
+    match error {
+        DbError::Syntax(_) => 1064,
+        DbError::TableNotFound(_) => 1146,
+        DbError::InvalidObject(_) => 1356,
+        DbError::TableAlreadyExists(_) => 1050,
+        DbError::ColumnNotFound(_) => 1054,
+        DbError::UniqueViolation(_) => 1062,
+        DbError::NotNullViolation(_) => 1048,
+        DbError::TypeMismatch(_) => 1366,
+        DbError::SerializationConflict => 1213,
+        DbError::Partition(_) => 1526,
+        DbError::Storage(_) => 1105,
+        DbError::AuthenticationFailed => 1045,
+        DbError::Unsupported(_) => 1235,
+        DbError::Constraint(_) => 3819,
+        DbError::Internal(_) => 1105,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_errors() -> Vec<DbError> {
+        vec![
+            DbError::Syntax("s".into()),
+            DbError::TableNotFound("t".into()),
+            DbError::InvalidObject("v".into()),
+            DbError::TableAlreadyExists("t".into()),
+            DbError::ColumnNotFound("c".into()),
+            DbError::UniqueViolation("u".into()),
+            DbError::NotNullViolation("n".into()),
+            DbError::TypeMismatch("t".into()),
+            DbError::SerializationConflict,
+            DbError::Partition("p".into()),
+            DbError::Storage("s".into()),
+            DbError::AuthenticationFailed,
+            DbError::Unsupported("u".into()),
+            DbError::Constraint("c".into()),
+            DbError::Internal("i".into()),
+        ]
+    }
+
+    #[test]
+    fn oracle_codes_are_distinct_where_semantics_differ() {
+        let errors = sample_errors();
+        assert_eq!(oracle(&DbError::TableNotFound("x".into())), 942);
+        assert_eq!(oracle(&DbError::UniqueViolation("x".into())), 1);
+        assert_eq!(oracle(&DbError::SerializationConflict), 8177);
+        assert_eq!(oracle(&DbError::AuthenticationFailed), 1017);
+        // Every variant maps to a nonzero code.
+        for error in errors {
+            assert!(oracle(&error) > 0);
+        }
+    }
+
+    #[test]
+    fn mysql_codes_cover_every_variant() {
+        assert_eq!(mysql(&DbError::TableNotFound("x".into())), 1146);
+        assert_eq!(mysql(&DbError::UniqueViolation("x".into())), 1062);
+        assert_eq!(mysql(&DbError::SerializationConflict), 1213);
+        for error in sample_errors() {
+            assert!(mysql(&error) > 0);
+        }
+    }
+}

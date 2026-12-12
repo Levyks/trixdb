@@ -12,9 +12,9 @@ fn main() -> Result<()> {
     let options = trixdb::EngineOptions {
         retention_janitor_interval: None,
         redb_durability: if mode == "file-volatile" {
-            trixdb::storage::RedbDurability::None
+            trixdb_storage::RedbDurability::None
         } else {
-            trixdb::storage::RedbDurability::Immediate
+            trixdb_storage::RedbDurability::Immediate
         },
     };
     let _tempdir;
@@ -24,7 +24,7 @@ fn main() -> Result<()> {
     } else {
         trixdb::Database::in_memory_with_options(options)?
     };
-    let mut session = db.oracle_session();
+    let mut session = db.session();
 
     let point_sql = "SELECT id, branch, balance_cents, name FROM bench_accounts WHERE id = $1";
     let insert_sql =
@@ -33,17 +33,17 @@ fn main() -> Result<()> {
 
     timeit("parse point select", 20_000, |_| {
         black_box(
-            trixdb::sql::parser::parse_statement(point_sql, trixdb::Dialect::Oracle).unwrap(),
+            trixdb_sql::parser::parse_statement(point_sql, trixdb_sql::Dialect::Oracle).unwrap(),
         );
     });
     timeit("parse insert", 20_000, |_| {
         black_box(
-            trixdb::sql::parser::parse_statement(insert_sql, trixdb::Dialect::Oracle).unwrap(),
+            trixdb_sql::parser::parse_statement(insert_sql, trixdb_sql::Dialect::Oracle).unwrap(),
         );
     });
     timeit("parse update", 20_000, |_| {
         black_box(
-            trixdb::sql::parser::parse_statement(update_sql, trixdb::Dialect::Oracle).unwrap(),
+            trixdb_sql::parser::parse_statement(update_sql, trixdb_sql::Dialect::Oracle).unwrap(),
         );
     });
 
@@ -53,12 +53,12 @@ fn main() -> Result<()> {
         trixdb::Value::Int64(102_500),
         trixdb::Value::Varchar("account-00002500-benchmark-key".to_string()),
     ];
-    let encoded_codec_row = trixdb::storage::key_codec::encode_row(&codec_row).unwrap();
+    let encoded_codec_row = trixdb_storage::key_codec::encode_row(&codec_row).unwrap();
     timeit("postcard encode bench row", 50_000, |_| {
-        black_box(trixdb::storage::key_codec::encode_row(black_box(&codec_row)).unwrap());
+        black_box(trixdb_storage::key_codec::encode_row(black_box(&codec_row)).unwrap());
     });
     timeit("postcard decode bench row", 50_000, |_| {
-        black_box(trixdb::storage::key_codec::decode_row(black_box(&encoded_codec_row)).unwrap());
+        black_box(trixdb_storage::key_codec::decode_row(black_box(&encoded_codec_row)).unwrap());
     });
 
     runtime.block_on(async {

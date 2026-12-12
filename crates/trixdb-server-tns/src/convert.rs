@@ -122,7 +122,7 @@ fn timestamp_naive(micros: i64) -> Result<NaiveDateTime> {
 
 pub(crate) fn db_error(error: trixdb_core::DbError) -> Error {
     Error::Ora {
-        code: error.oracle_code(),
+        code: trixdb_core::codes::oracle(&error),
         message: error.to_string(),
         position: None,
     }

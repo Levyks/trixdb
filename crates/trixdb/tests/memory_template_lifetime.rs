@@ -17,9 +17,9 @@ async fn repeated_child_creation_leaves_no_threads_or_files() -> Result<(), DbEr
     for _ in 0..5 {
         drop(image.fork()?);
     }
-    let mut baseline = trixdb::storage::live_commit_coordinators();
+    let mut baseline = trixdb_storage::live_commit_coordinators();
     for _ in 0..50 {
-        let count = trixdb::storage::live_commit_coordinators();
+        let count = trixdb_storage::live_commit_coordinators();
         if count == baseline {
             break;
         }
@@ -28,14 +28,14 @@ async fn repeated_child_creation_leaves_no_threads_or_files() -> Result<(), DbEr
     }
     for _ in 0..20 {
         let child = image.fork()?;
-        let mut s = child.oracle_session();
+        let mut s = child.session();
         s.execute("SELECT 1 FROM dual", &[]).await?;
         drop(s);
         drop(child);
     }
     let mut settled = false;
     for _ in 0..100 {
-        if trixdb::storage::live_commit_coordinators() == baseline {
+        if trixdb_storage::live_commit_coordinators() == baseline {
             settled = true;
             break;
         }
@@ -44,7 +44,7 @@ async fn repeated_child_creation_leaves_no_threads_or_files() -> Result<(), DbEr
     assert!(
         settled,
         "coordinator threads leaked: baseline {baseline}, now {}",
-        trixdb::storage::live_commit_coordinators()
+        trixdb_storage::live_commit_coordinators()
     );
     Ok(())
 }

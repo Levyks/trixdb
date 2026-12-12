@@ -1,3 +1,4 @@
+#![cfg(feature = "tns")]
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};

@@ -158,7 +158,7 @@ impl TrixdbEngine {
     fn new(
         memory: bool,
         path: Option<&Path>,
-        durability: trixdb::storage::RedbDurability,
+        durability: trixdb_storage::RedbDurability,
         name: &'static str,
     ) -> Result<Self> {
         let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -176,7 +176,7 @@ impl TrixdbEngine {
             trixdb::Database::open_with_options(path.expect("persistent trixdb path"), options)
         }
         .map_err(|error| anyhow!(error.to_string()))?;
-        let session = db.oracle_session();
+        let session = db.session();
         Ok(Self {
             runtime,
             session,
@@ -968,7 +968,7 @@ pub fn create_engine(kind: &str, root: &Path) -> Result<Box<dyn BenchEngine>> {
             Ok(Box::new(TrixdbEngine::new(
                 false,
                 Some(&path),
-                trixdb::storage::RedbDurability::Immediate,
+                trixdb_storage::RedbDurability::Immediate,
                 "trixdb-file",
             )?))
         }
@@ -978,14 +978,14 @@ pub fn create_engine(kind: &str, root: &Path) -> Result<Box<dyn BenchEngine>> {
             Ok(Box::new(TrixdbEngine::new(
                 false,
                 Some(&path),
-                trixdb::storage::RedbDurability::None,
+                trixdb_storage::RedbDurability::None,
                 "trixdb-file-volatile",
             )?))
         }
         "trixdb-memory" => Ok(Box::new(TrixdbEngine::new(
             true,
             None,
-            trixdb::storage::RedbDurability::Immediate,
+            trixdb_storage::RedbDurability::Immediate,
             "trixdb-memory",
         )?)),
         "sqlite-file" => Ok(Box::new(SqliteEngine::new(

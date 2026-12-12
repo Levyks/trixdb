@@ -1,3 +1,4 @@
+#![cfg(feature = "tns")]
 use std::process::Command;
 
 use trixdb::Database;

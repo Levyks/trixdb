@@ -1,3 +1,4 @@
+#![cfg(feature = "tns")]
 use oracle_rs::{
     Config as OracleConfig, Connection as OracleConnection, OracleType, Value as OracleValue,
 };

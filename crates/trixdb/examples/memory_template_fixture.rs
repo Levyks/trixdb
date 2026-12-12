@@ -7,7 +7,7 @@ async fn seed() -> Result<MemoryTemplate, DbError> {
         retention_janitor_interval: None,
         ..Default::default()
     })?;
-    let mut s = db.oracle_session();
+    let mut s = db.session();
     s.execute(
         "CREATE TABLE items(id INTEGER PRIMARY KEY, label VARCHAR2(20))",
         &[],
@@ -20,7 +20,7 @@ async fn seed() -> Result<MemoryTemplate, DbError> {
 }
 
 async fn count_items(db: &Database) -> Result<i64, DbError> {
-    let mut session = db.oracle_session();
+    let mut session = db.session();
     let ExecResult::Rows(rows) = session.execute("SELECT COUNT(*) FROM items", &[]).await? else {
         panic!("expected rows");
     };
@@ -35,7 +35,7 @@ async fn main() -> Result<(), DbError> {
     let template = seed().await?;
     // Each child is independent: writes in one never leak into another.
     let first = template.fork()?;
-    let mut writer = first.oracle_session();
+    let mut writer = first.session();
     writer
         .execute("INSERT INTO items VALUES (2, 'first')", &[])
         .await?;

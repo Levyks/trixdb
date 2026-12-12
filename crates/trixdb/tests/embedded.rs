@@ -28,7 +28,7 @@ async fn scalar(session: &mut Session, sql: &str) -> Value {
 #[tokio::test]
 async fn embedded_crud_and_constraints() {
     let db = Database::in_memory().unwrap();
-    let mut s = db.oracle_session();
+    let mut s = db.session();
 
     affected(
         s.execute(
@@ -92,7 +92,7 @@ async fn embedded_crud_and_constraints() {
 #[tokio::test]
 async fn transactions_savepoints_and_binds() {
     let db = Database::in_memory().unwrap();
-    let mut s = db.oracle_session();
+    let mut s = db.session();
     s.execute(
         "CREATE TABLE accounts (id NUMBER PRIMARY KEY, balance NUMBER)",
         &[],
@@ -129,7 +129,7 @@ async fn transactions_savepoints_and_binds() {
 #[tokio::test]
 async fn oracle_empty_string_is_null_and_dual() {
     let db = Database::in_memory().unwrap();
-    let mut s = db.oracle_session();
+    let mut s = db.session();
     assert_eq!(scalar(&mut s, "SELECT 1 FROM DUAL").await, Value::Int64(1));
     assert_eq!(
         scalar(&mut s, "SELECT NVL('', 'fallback') FROM DUAL").await,
@@ -140,7 +140,7 @@ async fn oracle_empty_string_is_null_and_dual() {
 #[tokio::test]
 async fn joins_grouping_order_and_limit() {
     let db = Database::in_memory().unwrap();
-    let mut s = db.oracle_session();
+    let mut s = db.session();
     s.execute(
         "CREATE TABLE dept (id NUMBER PRIMARY KEY, name VARCHAR2(50))",
         &[],
@@ -182,7 +182,7 @@ async fn persistent_catalog_and_rows_survive_reopen() {
     let dir = tempfile::tempdir().unwrap();
     {
         let db = Database::open(dir.path()).unwrap();
-        let mut s = db.oracle_session();
+        let mut s = db.session();
         s.execute(
             "CREATE TABLE persisted (id NUMBER PRIMARY KEY, v VARCHAR2(20))",
             &[],
@@ -195,7 +195,7 @@ async fn persistent_catalog_and_rows_survive_reopen() {
         s.commit().await.unwrap();
     }
     let db = Database::open(dir.path()).unwrap();
-    let mut s = db.oracle_session();
+    let mut s = db.session();
     assert_eq!(
         scalar(&mut s, "SELECT v FROM persisted WHERE id = 1").await,
         Value::Varchar("yes".into())
@@ -205,7 +205,7 @@ async fn persistent_catalog_and_rows_survive_reopen() {
 #[tokio::test]
 async fn interval_partitions_and_manual_retention() {
     let db = Database::in_memory().unwrap();
-    let mut s = db.oracle_session();
+    let mut s = db.session();
     s.execute(
         "CREATE TABLE events (id NUMBER PRIMARY KEY, ts TIMESTAMP NOT NULL, msg VARCHAR2(100)) \
          PARTITION BY RANGE (ts) INTERVAL (NUMTOYMINTERVAL(1, 'MONTH')) \
@@ -239,7 +239,7 @@ async fn interval_partitions_and_manual_retention() {
 #[tokio::test]
 async fn concurrent_sessions_snapshot_isolation_and_occ() {
     let db = Database::in_memory().unwrap();
-    let mut setup = db.oracle_session();
+    let mut setup = db.session();
     setup
         .execute(
             "CREATE TABLE occ_accounts (id NUMBER PRIMARY KEY, balance NUMBER)",
@@ -253,8 +253,8 @@ async fn concurrent_sessions_snapshot_isolation_and_occ() {
         .unwrap();
     setup.commit().await.unwrap();
 
-    let mut a = db.oracle_session();
-    let mut b = db.oracle_session();
+    let mut a = db.session();
+    let mut b = db.session();
     // Open b's snapshot before a commits.
     assert_eq!(
         scalar(&mut b, "SELECT balance FROM occ_accounts WHERE id = 1").await,
@@ -278,7 +278,7 @@ async fn concurrent_sessions_snapshot_isolation_and_occ() {
         Err(DbError::SerializationConflict)
     ));
 
-    let mut c = db.oracle_session();
+    let mut c = db.session();
     assert_eq!(
         scalar(&mut c, "SELECT balance FROM occ_accounts WHERE id = 1").await,
         Value::Int64(40)
@@ -288,7 +288,7 @@ async fn concurrent_sessions_snapshot_isolation_and_occ() {
 #[tokio::test]
 async fn virtual_catalog_tables_reflect_ddl() {
     let db = Database::in_memory().unwrap();
-    let mut s = db.oracle_session();
+    let mut s = db.session();
     s.execute(
         "CREATE TABLE catalog_probe (id NUMBER PRIMARY KEY, label VARCHAR2(30) NOT NULL)",
         &[],
@@ -321,7 +321,7 @@ async fn virtual_catalog_tables_reflect_ddl() {
 #[tokio::test]
 async fn sequences_nextval_and_currval() {
     let db = Database::in_memory().unwrap();
-    let mut s = db.oracle_session();
+    let mut s = db.session();
     s.execute(
         "CREATE SEQUENCE probe_seq START WITH 10 INCREMENT BY 5",
         &[],
@@ -345,7 +345,7 @@ async fn sequences_nextval_and_currval() {
 #[tokio::test]
 async fn update_delete_and_secondary_unique_index() {
     let db = Database::in_memory().unwrap();
-    let mut s = db.oracle_session();
+    let mut s = db.session();
     s.execute(
         "CREATE TABLE indexed_people (id NUMBER PRIMARY KEY, email VARCHAR2(100) UNIQUE, age NUMBER)",
         &[],
@@ -410,7 +410,7 @@ async fn update_delete_and_secondary_unique_index() {
 async fn disk_partitions_file_layout_and_explain_pruning_evidence() {
     let dir = tempfile::tempdir().unwrap();
     let db = Database::open(dir.path()).unwrap();
-    let mut s = db.oracle_session();
+    let mut s = db.session();
     s.execute(
         "CREATE TABLE disk_events (id NUMBER PRIMARY KEY, ts TIMESTAMP NOT NULL, msg VARCHAR2(20)) \
          PARTITION BY RANGE (ts) INTERVAL (NUMTOYMINTERVAL(1, 'MONTH'))",
@@ -478,7 +478,7 @@ async fn disk_partitions_file_layout_and_explain_pruning_evidence() {
 async fn retention_with_open_reader_snapshot_unlinks_file_after_reader_drops() {
     let dir = tempfile::tempdir().unwrap();
     let db = Database::open(dir.path()).unwrap();
-    let mut setup = db.oracle_session();
+    let mut setup = db.session();
     setup
         .execute(
             "CREATE TABLE retained_events (id NUMBER PRIMARY KEY, ts TIMESTAMP NOT NULL) \
@@ -508,7 +508,7 @@ async fn retention_with_open_reader_snapshot_unlinks_file_after_reader_drops() {
         .expect("one interval partition file");
     assert!(partition_path.exists());
 
-    let mut reader = db.oracle_session();
+    let mut reader = db.session();
     assert_eq!(
         scalar(&mut reader, "SELECT COUNT(*) FROM retained_events").await,
         Value::Int64(1)
@@ -540,7 +540,7 @@ async fn persistent_interval_partitions_and_constraints_survive_reopen() {
     let dir = tempfile::tempdir().unwrap();
     {
         let db = Database::open(dir.path()).unwrap();
-        let mut s = db.oracle_session();
+        let mut s = db.session();
         s.execute(
             "CREATE TABLE persistent_events (id NUMBER PRIMARY KEY, ts TIMESTAMP NOT NULL, email VARCHAR2(40) UNIQUE) \
              PARTITION BY RANGE (ts) INTERVAL (NUMTOYMINTERVAL(1, 'MONTH'))",
@@ -560,7 +560,7 @@ async fn persistent_interval_partitions_and_constraints_survive_reopen() {
     }
 
     let db = Database::open(dir.path()).unwrap();
-    let mut s = db.oracle_session();
+    let mut s = db.session();
     let rows = collect_rows(
         s.execute("SELECT id, email FROM persistent_events ORDER BY id", &[])
             .await
@@ -599,7 +599,7 @@ async fn persistent_views_survive_reopen() {
     let dir = tempfile::tempdir().unwrap();
     {
         let db = Database::open(dir.path()).unwrap();
-        let mut s = db.oracle_session();
+        let mut s = db.session();
         s.execute(
             "CREATE TABLE persisted_view_base (id NUMBER PRIMARY KEY, v VARCHAR2(20))",
             &[],
@@ -618,7 +618,7 @@ async fn persistent_views_survive_reopen() {
         s.commit().await.unwrap();
     }
     let db = Database::open(dir.path()).unwrap();
-    let mut s = db.oracle_session();
+    let mut s = db.session();
     let rows = collect_rows(
         s.execute(
             "SELECT renamed_id, renamed_v FROM persisted_view WHERE renamed_id = 1",

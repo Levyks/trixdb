@@ -12,7 +12,7 @@ fn empty_db() -> Result<Database, DbError> {
 
 async fn seed_image() -> Result<(Database, MemoryTemplate), DbError> {
     let db = empty_db()?;
-    let mut s = db.oracle_session();
+    let mut s = db.session();
     for sql in [
         "CREATE TABLE items(id INTEGER PRIMARY KEY, label VARCHAR2(20) UNIQUE)",
         "CREATE VIEW labels AS SELECT id,label FROM items",
@@ -30,7 +30,7 @@ async fn seed_image() -> Result<(Database, MemoryTemplate), DbError> {
 }
 
 async fn scalar(db: &Database, sql: &str) -> Result<Value, DbError> {
-    let ExecResult::Rows(r) = db.oracle_session().execute(sql, &[]).await? else {
+    let ExecResult::Rows(r) = db.session().execute(sql, &[]).await? else {
         panic!("query returned no result set: {sql}");
     };
     let mut rows = r.into_rows();
@@ -57,7 +57,7 @@ async fn clone_shares_fork_isolates() -> Result<(), DbError> {
     check_count(&alias, 2).await?;
     check_count(&live_child, 2).await?;
     check_count(&sibling, 1).await?;
-    let mut writer = alias.oracle_session();
+    let mut writer = alias.session();
     writer.execute("DELETE FROM items", &[]).await?;
     writer.commit().await?;
     check_count(&db, 0).await?;
@@ -84,7 +84,7 @@ fn survives_runtime_drop() -> Result<(), DbError> {
             scalar(&child, "SELECT tick.NEXTVAL FROM dual").await?,
             Value::Int64(11)
         );
-        let mut s = child.oracle_session();
+        let mut s = child.session();
         assert!(matches!(
             s.execute("INSERT INTO items VALUES (2,'seed')", &[]).await,
             Err(DbError::UniqueViolation(_))
@@ -107,7 +107,7 @@ async fn parallel_children() -> Result<(), DbError> {
         tasks.spawn(async move {
             gate.wait().await;
             let child = img.fork()?;
-            let mut s = child.oracle_session();
+            let mut s = child.session();
             let label = Value::Varchar(format!("child{i}"));
             s.execute(
                 "INSERT INTO items VALUES (2,:1)",
@@ -144,7 +144,7 @@ async fn file_rejects_template() -> Result<(), DbError> {
     let dir = tempfile::tempdir()?;
     {
         let db = Database::open(dir.path())?;
-        let mut s = db.oracle_session();
+        let mut s = db.session();
         s.execute("CREATE TABLE sentinel(id INTEGER PRIMARY KEY)", &[])
             .await?;
         s.execute("INSERT INTO sentinel VALUES(1)", &[]).await?;
@@ -174,7 +174,7 @@ async fn template_has_only_commits() -> Result<(), DbError> {
     check_count(&child, 1).await?;
     // A fresh child session has no CURRVAL for the sequence even though the
     // committed sequence state itself travels with the image.
-    let mut s = child.oracle_session();
+    let mut s = child.session();
     assert!(
         s.execute("SELECT tick.CURRVAL FROM dual", &[])
             .await
@@ -188,7 +188,7 @@ async fn template_has_only_commits() -> Result<(), DbError> {
     // The same primary key can be inserted independently in two siblings.
     let sibling = image.fork()?;
     for db in [&child, &sibling] {
-        let mut writer = db.oracle_session();
+        let mut writer = db.session();
         writer
             .execute("INSERT INTO items VALUES (2,'mine')", &[])
             .await?;
@@ -204,7 +204,7 @@ async fn schema_objects_survive_in_children() -> Result<(), DbError> {
         retention_janitor_interval: None,
         ..Default::default()
     })?;
-    let mut s = db.oracle_session();
+    let mut s = db.session();
     for sql in [
         "CREATE TABLE rich(id INTEGER PRIMARY KEY, label VARCHAR2(20) DEFAULT 'dflt', amount NUMBER(10,2))",
         "CREATE INDEX rich_label_idx ON rich(label)",
@@ -234,7 +234,7 @@ async fn schema_objects_survive_in_children() -> Result<(), DbError> {
     );
     // DDL in one child never affects a sibling.
     let sibling = image.fork()?;
-    let mut ddl = child.oracle_session();
+    let mut ddl = child.session();
     ddl.execute("DROP VIEW rich_view", &[]).await?;
     ddl.commit().await?;
     assert_eq!(
@@ -242,7 +242,7 @@ async fn schema_objects_survive_in_children() -> Result<(), DbError> {
         Value::Int64(2)
     );
     // Uniqueness still enforced inside a child.
-    let mut writer = sibling.oracle_session();
+    let mut writer = sibling.session();
     writer
         .execute("INSERT INTO rich VALUES (3, 'alpha', 0)", &[])
         .await?;
@@ -264,7 +264,7 @@ async fn atomic_image_never_shows_partial_commits() -> Result<(), DbError> {
         retention_janitor_interval: None,
         ..Default::default()
     })?;
-    let mut s = db.oracle_session();
+    let mut s = db.session();
     s.execute(
         "CREATE TABLE pairs(id INTEGER PRIMARY KEY, grp INTEGER)",
         &[],
@@ -272,7 +272,7 @@ async fn atomic_image_never_shows_partial_commits() -> Result<(), DbError> {
     .await?;
     s.commit().await?;
     for round in 0..30i64 {
-        let mut w = db.oracle_session();
+        let mut w = db.session();
         w.execute(
             "INSERT INTO pairs VALUES (:1, :2)",
             &[Value::Int64(round * 2), Value::Int64(round)],
@@ -290,7 +290,7 @@ async fn atomic_image_never_shows_partial_commits() -> Result<(), DbError> {
         // pairs commit atomically, so a group of two rows is either fully
         // visible or invisible at the captured instant.
         let ExecResult::Rows(r) = child
-            .oracle_session()
+            .session()
             .execute("SELECT grp, COUNT(*) FROM pairs GROUP BY grp", &[])
             .await?
         else {
@@ -319,7 +319,7 @@ async fn shared_test_db() -> Result<Database, DbError> {
     let image = SHARED_BASE
         .get_or_try_init(|| async {
             let db = empty_db()?;
-            let mut s = db.oracle_session();
+            let mut s = db.session();
             s.execute("CREATE TABLE shared_items(id INTEGER PRIMARY KEY)", &[])
                 .await?;
             s.execute("INSERT INTO shared_items VALUES (1)", &[])
@@ -334,7 +334,7 @@ async fn shared_test_db() -> Result<Database, DbError> {
 #[tokio::test]
 async fn oncecell_child_a_writes_without_dirtying_b() -> Result<(), DbError> {
     let a = shared_test_db().await?;
-    let mut s = a.oracle_session();
+    let mut s = a.session();
     s.execute("INSERT INTO shared_items VALUES (2)", &[])
         .await?;
     s.commit().await?;
@@ -344,7 +344,7 @@ async fn oncecell_child_a_writes_without_dirtying_b() -> Result<(), DbError> {
 #[tokio::test]
 async fn oncecell_child_b_can_insert_same_key() -> Result<(), DbError> {
     let b = shared_test_db().await?;
-    let mut other = b.oracle_session();
+    let mut other = b.session();
     other
         .execute("INSERT INTO shared_items VALUES (2)", &[])
         .await?;
@@ -367,7 +367,7 @@ async fn oncecell_template_shares_across_runtimes() -> Result<(), DbError> {
             .expect("second runtime");
         other_runtime.block_on(async {
             let child = shared_test_db().await?;
-            let mut s = child.oracle_session();
+            let mut s = child.session();
             s.execute("INSERT INTO shared_items VALUES (5)", &[])
                 .await?;
             s.commit().await
@@ -391,7 +391,7 @@ async fn parallel_children_current_thread_runtime() -> Result<(), DbError> {
         tasks.spawn(async move {
             gate.wait().await;
             let child = img.fork()?;
-            let mut s = child.oracle_session();
+            let mut s = child.session();
             let label = Value::Varchar(format!("ct{i}"));
             s.execute(
                 "INSERT INTO items VALUES (2,:1)",

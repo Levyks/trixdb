@@ -1,5 +1,6 @@
-/// Structured database error. Codes are deliberately stable because protocol
-/// adapters map them onto wire-level database errors.
+/// Structured database error. Vendor numeric codes live in
+/// [`crate::codes`] at the protocol-adapter boundary; the semantic type
+/// deliberately carries no vendor methods.
 #[derive(Debug, thiserror::Error)]
 pub enum DbError {
     #[error("syntax error: {0}")]
@@ -32,51 +33,6 @@ pub enum DbError {
     Constraint(String),
     #[error("internal error: {0}")]
     Internal(String),
-}
-
-impl DbError {
-    /// Oracle ORA-xxxxx error code.
-    pub fn oracle_code(&self) -> u32 {
-        match self {
-            Self::Syntax(_) => 900,
-            Self::TableNotFound(_) => 942,
-            Self::InvalidObject(_) => 4063,
-            Self::TableAlreadyExists(_) => 955,
-            Self::ColumnNotFound(_) => 904,
-            Self::UniqueViolation(_) => 1,
-            Self::NotNullViolation(_) => 1400,
-            Self::TypeMismatch(_) => 932,
-            Self::SerializationConflict => 8177,
-            Self::Partition(_) => 14400,
-            Self::Storage(_) => 600,
-            Self::AuthenticationFailed => 1017,
-            Self::Unsupported(_) => 3001,
-            Self::Constraint(_) => 2290,
-            Self::Internal(_) => 600,
-        }
-    }
-
-    /// MySQL error number. Kept in the core error type even though the MySQL
-    /// listener is intentionally outside the current implementation scope.
-    pub fn mysql_code(&self) -> u16 {
-        match self {
-            Self::Syntax(_) => 1064,
-            Self::TableNotFound(_) => 1146,
-            Self::InvalidObject(_) => 1356,
-            Self::TableAlreadyExists(_) => 1050,
-            Self::ColumnNotFound(_) => 1054,
-            Self::UniqueViolation(_) => 1062,
-            Self::NotNullViolation(_) => 1048,
-            Self::TypeMismatch(_) => 1366,
-            Self::SerializationConflict => 1213,
-            Self::Partition(_) => 1526,
-            Self::Storage(_) => 1105,
-            Self::AuthenticationFailed => 1045,
-            Self::Unsupported(_) => 1235,
-            Self::Constraint(_) => 3819,
-            Self::Internal(_) => 1105,
-        }
-    }
 }
 
 impl From<std::io::Error> for DbError {

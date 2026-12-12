@@ -8,10 +8,18 @@ license.workspace = true
 trixdb-core.workspace = true
 trixdb-storage.workspace = true
 trixdb-sql.workspace = true
-trixdb-server-tns.workspace = true
-tokio.workspace = true
+
+[dependencies.trixdb-server-tns]
+workspace = true
+optional = true
 
 [dev-dependencies]
+tokio.workspace = true
 tempfile = "3"
 chrono.workspace = true
 oracle-rs = "0.1"
+
+[features]
+default = []
+# Oracle TNS/TTI listener. Default builds are embedded-only.
+tns = ["dep:trixdb-server-tns"]
