@@ -1,0 +1,17 @@
+[package]
+name = "trixdb"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+trixdb-core.workspace = true
+trixdb-storage.workspace = true
+trixdb-sql.workspace = true
+trixdb-server-tns.workspace = true
+tokio.workspace = true
+
+[dev-dependencies]
+tempfile = "3"
+chrono.workspace = true
+oracle-rs = "0.1"

@@ -1,0 +1,1093 @@
+//! Binder plus deterministic logical/physical planning for SELECT queries.
+//!
+//! The optimizer is deliberately small and deterministic: access-path selection
+//! and partition pruning happen at the table scan, expressions are folded where
+//! literals are bound, and LIMIT is applied as the outermost Volcano operator.
+
+use sqlparser::ast::{
+    BinaryOperator, Distinct, Expr, GroupByExpr, JoinConstraint, JoinOperator, LimitClause,
+    ObjectName, OrderByKind, Query, Select, SelectItem, SelectItemQualifiedWildcardKind, SetExpr,
+    TableFactor, Value as AstValue,
+};
+use trixdb_core::{ColumnMeta, DataType, DbError, Row, Value};
+use trixdb_storage::Transaction;
+
+use crate::catalog::{Catalog, scan_partitions_visible};
+use crate::config::SessionConfig;
+use crate::executor::{
+    DistinctExec, Executor, FilterExec, HashAggregateExec, HashJoinExec, JoinExec, JoinType,
+    LimitExec, ProjectExec, RownumExec, RownumFilterExec, SortExec, SortKey, VecExec, collect,
+};
+use crate::expr::{
+    AggregateSpec, Binder, BoundExpr, Scope, ScopeColumn, child_exprs, collect_aggregates,
+    contains_aggregate,
+};
+use crate::ident::{fold_unquoted, normalize_ident};
+use crate::rowstore::{partitions_for_scan, scan_table_rows};
+use crate::virtual_tables::{scan_virtual_table, virtual_schema, virtual_table_for_name};
+
+pub struct ReadContext<'a> {
+    pub txn: &'a Transaction,
+    pub catalog: &'a Catalog,
+    pub config: &'a SessionConfig,
+    pub binds: &'a [Value],
+    /// Optional planner trace used by EXPLAIN. Normal execution leaves this
+    /// unset; the trace records committed/MVCC-visible partition pruning
+    /// decisions without executing the scan operators.
+    pub partition_trace: Option<&'a std::sync::Mutex<Vec<PartitionScanTrace>>>,
+    /// When true, build the same access-path plan but do not read row data.
+    /// The executor is never pulled in this mode; EXPLAIN uses it only to
+    /// validate bindability and observe deterministic scan decisions.
+    pub explain_only: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PartitionScanTrace {
+    pub schema: String,
+    pub table: String,
+    pub selected_partition_ids: Vec<u64>,
+    pub selected_partition_names: Vec<String>,
+    pub selected_partitions: usize,
+    pub total_partitions: usize,
+}
+
+struct PlannedRelation {
+    exec: Box<dyn Executor>,
+    scope: Scope,
+    filter: Option<BoundExpr>,
+}
+
+struct PlannedSelect {
+    exec: Box<dyn Executor>,
+    /// User-visible projection schema, without internal ORDER BY carry columns.
+    output_schema: Vec<ColumnMeta>,
+    /// Pre-projection input row scope. In carried rows these values are
+    /// positioned after all user-visible projection values.
+    input_scope: Scope,
+    distinct: bool,
+}
+
+pub fn plan_query(query: &Query, ctx: &ReadContext<'_>) -> Result<Box<dyn Executor>, DbError> {
+    if query.with.is_some() {
+        return Err(DbError::Unsupported(
+            "WITH queries are not supported".into(),
+        ));
+    }
+    if !query.locks.is_empty() || query.for_clause.is_some() || !query.pipe_operators.is_empty() {
+        return Err(DbError::Unsupported(
+            "locking, FOR XML/JSON, and pipe operators are not supported".into(),
+        ));
+    }
+    let SetExpr::Select(select) = query.body.as_ref() else {
+        return Err(DbError::Unsupported(
+            "only plain SELECT query bodies are supported".into(),
+        ));
+    };
+    let mut binder = Binder::new(ctx.binds, ctx.config);
+    let carry_input_for_order =
+        query
+            .order_by
+            .as_ref()
+            .is_some_and(|order_by| match &order_by.kind {
+                OrderByKind::Expressions(expressions) => !expressions.is_empty(),
+                OrderByKind::All(_) => false,
+            });
+    let planned = plan_select(select, ctx, &mut binder, carry_input_for_order)?;
+    let output_width = planned.output_schema.len();
+    let mut exec = planned.exec;
+
+    if let Some(order_by) = &query.order_by {
+        let OrderByKind::Expressions(expressions) = &order_by.kind else {
+            return Err(DbError::Unsupported("ORDER BY ALL is not supported".into()));
+        };
+        if !expressions.is_empty() {
+            let output_scope = scope_from_meta(&planned.output_schema);
+            let mut keys = Vec::with_capacity(expressions.len());
+            for order in expressions {
+                let expr = bind_order_expr(
+                    order_expr_as_usize(&order.expr, output_width),
+                    &order.expr,
+                    &mut binder,
+                    &output_scope,
+                    (carry_input_for_order && !planned.distinct).then_some(&planned.input_scope),
+                )?;
+                keys.push(SortKey {
+                    expr,
+                    desc: order.options.asc == Some(false),
+                    nulls_first: order.options.nulls_first,
+                });
+            }
+            exec = Box::new(SortExec::new(exec, keys));
+        }
+    }
+
+    if carry_input_for_order {
+        // Remove internal input-row carry values after sorting. Output aliases
+        // and ordinals see only the public projection; the carried tail exists
+        // solely while ORDER BY keys are evaluated.
+        let strip_exprs = planned
+            .output_schema
+            .iter()
+            .enumerate()
+            .map(|(index, column)| BoundExpr::Column {
+                index,
+                data_type: column.data_type.clone(),
+            })
+            .collect();
+        exec = Box::new(ProjectExec::new(
+            exec,
+            strip_exprs,
+            planned.output_schema.clone(),
+        ));
+    }
+
+    let (limit, offset) = limit_offset(query, &mut binder)?;
+    if limit.is_some() || offset > 0 {
+        exec = Box::new(LimitExec::new(exec, limit.unwrap_or(u64::MAX), offset));
+    }
+    Ok(exec)
+}
+
+fn order_expr_as_usize(expr: &Expr, width: usize) -> Option<usize> {
+    let Expr::Value(value) = expr else {
+        return None;
+    };
+    let AstValue::Number(text, _) = &value.value else {
+        return None;
+    };
+    let index = text.parse::<usize>().ok()?;
+    (index > 0 && index <= width).then_some(index - 1)
+}
+
+fn bind_order_expr(
+    ordinal: Option<usize>,
+    expr: &Expr,
+    binder: &mut Binder<'_>,
+    output_scope: &Scope,
+    input_scope: Option<&Scope>,
+) -> Result<BoundExpr, DbError> {
+    if let Some(index) = ordinal {
+        let column = output_scope
+            .columns
+            .get(index)
+            .ok_or_else(|| DbError::ColumnNotFound(format!("ORDER BY position {}", index + 1)))?;
+        return Ok(BoundExpr::Column {
+            index,
+            data_type: column.data_type.clone(),
+        });
+    }
+    // Use a trial binder for output-name resolution so placeholders in a
+    // failed resolution attempt are not consumed before input-scope fallback.
+    let mut output_binder = binder.clone();
+    match output_binder.bind(expr, output_scope) {
+        Ok(bound) => {
+            *binder = output_binder;
+            Ok(bound)
+        }
+        Err(error @ DbError::ColumnNotFound(_)) => {
+            let Some(input_scope) = input_scope else {
+                return Err(error);
+            };
+            // Output aliases take precedence. If a term is not an output
+            // column at all, SQL also permits ordering by a source-column
+            // expression; internally those source values are carried after
+            // the projection until sorting completes.
+            let combined = output_scope.merge(input_scope);
+            binder.bind(expr, &combined)
+        }
+        Err(error) => Err(error),
+    }
+}
+
+fn limit_offset(query: &Query, binder: &mut Binder<'_>) -> Result<(Option<u64>, u64), DbError> {
+    let mut limit = None;
+    let mut offset = 0;
+    if let Some(limit_clause) = &query.limit_clause {
+        match limit_clause {
+            LimitClause::LimitOffset {
+                limit: limit_expr,
+                offset: offset_expr,
+                limit_by,
+            } => {
+                if !limit_by.is_empty() {
+                    return Err(DbError::Unsupported("LIMIT BY is not supported".into()));
+                }
+                if let Some(expr) = limit_expr {
+                    limit = Some(eval_u64_constant(expr, binder, "LIMIT")?);
+                }
+                if let Some(offset_expr) = offset_expr {
+                    offset = eval_u64_constant(&offset_expr.value, binder, "OFFSET")?;
+                }
+            }
+            LimitClause::OffsetCommaLimit {
+                offset: offset_expr,
+                limit: limit_expr,
+            } => {
+                offset = eval_u64_constant(offset_expr, binder, "LIMIT offset")?;
+                limit = Some(eval_u64_constant(limit_expr, binder, "LIMIT")?);
+            }
+        }
+    }
+    if let Some(fetch) = &query.fetch {
+        if fetch.with_ties || fetch.percent {
+            return Err(DbError::Unsupported(
+                "FETCH WITH TIES/PERCENT is not supported".into(),
+            ));
+        }
+        limit = Some(match &fetch.quantity {
+            Some(expr) => eval_u64_constant(expr, binder, "FETCH FIRST")?,
+            None => 1,
+        });
+    }
+    Ok((limit, offset))
+}
+
+fn eval_u64_constant(expr: &Expr, binder: &mut Binder<'_>, context: &str) -> Result<u64, DbError> {
+    let bound = binder.bind(expr, &Scope::default())?;
+    let value = bound.eval(&Row::new(Vec::new()), None)?;
+    let negative = DbError::TypeMismatch(format!("{context} must be a non-negative integer"));
+    match value {
+        Value::Int64(v) if v >= 0 => Ok(v as u64),
+        Value::Decimal(v) if v >= rust_decimal::Decimal::ZERO && v.fract().is_zero() => {
+            v.to_string().parse::<u64>().map_err(|_| negative)
+        }
+        _ => Err(negative),
+    }
+}
+
+fn plan_select(
+    select: &Select,
+    ctx: &ReadContext<'_>,
+    binder: &mut Binder<'_>,
+    carry_input_for_order: bool,
+) -> Result<PlannedSelect, DbError> {
+    if select.into.is_some()
+        || select.prewhere.is_some()
+        || !select.lateral_views.is_empty()
+        || !select.connect_by.is_empty()
+        || !select.cluster_by.is_empty()
+        || !select.distribute_by.is_empty()
+        || !select.sort_by.is_empty()
+        || select.qualify.is_some()
+        || select.top.is_some()
+    {
+        return Err(DbError::Unsupported(
+            "unsupported SELECT clause in embedded Oracle v1".into(),
+        ));
+    }
+
+    let simple_table = select.from.len() == 1
+        && select.from[0].joins.is_empty()
+        && matches!(select.from[0].relation, TableFactor::Table { .. });
+
+    let mut relation = if select.from.is_empty() {
+        let exec: Box<dyn Executor> =
+            Box::new(VecExec::new(Vec::new(), vec![Row::new(Vec::new())]));
+        let mut scope = Scope::default();
+        scope
+            .columns
+            .push(ScopeColumn::new("ROWNUM", None, DataType::Int64, true));
+        PlannedRelation {
+            exec,
+            scope,
+            filter: None,
+        }
+    } else {
+        let mut planned: Option<PlannedRelation> = None;
+        for table_with_joins in &select.from {
+            let one = plan_table_with_joins(
+                table_with_joins,
+                ctx,
+                binder,
+                if simple_table {
+                    select.selection.as_ref()
+                } else {
+                    None
+                },
+                simple_table,
+            )?;
+            planned = Some(match planned {
+                None => one,
+                Some(left) => cross_join(left, one)?,
+            });
+        }
+        let mut relation = planned.expect("from list checked non-empty");
+        if !simple_table {
+            relation = append_rownum(relation);
+        }
+        relation
+    };
+
+    let predicate = if let Some(filter) = relation.filter.take() {
+        Some(filter)
+    } else {
+        select
+            .selection
+            .as_ref()
+            .map(|expr| binder.bind(expr, &relation.scope))
+            .transpose()?
+    };
+    let (ordinary_predicate, rownum_predicate) = predicate
+        .map(|predicate| split_rownum_predicate(predicate, &relation.scope))
+        .unwrap_or((None, None));
+    if let Some(predicate) = ordinary_predicate {
+        relation.exec = Box::new(FilterExec::new(relation.exec, predicate));
+    }
+    if relation
+        .scope
+        .columns
+        .iter()
+        .any(|column| column.name == "ROWNUM")
+    {
+        relation.exec = if let Some(predicate) = rownum_predicate {
+            Box::new(RownumFilterExec::new(relation.exec, predicate))
+        } else {
+            Box::new(RownumExec::new(relation.exec))
+        };
+    }
+
+    let input_scope = relation.scope.clone();
+    let input_width = input_scope.columns.len();
+    let group_exprs = match &select.group_by {
+        GroupByExpr::Expressions(exprs, modifiers) => {
+            if !modifiers.is_empty() {
+                return Err(DbError::Unsupported(
+                    "GROUP BY modifiers are not supported".into(),
+                ));
+            }
+            exprs
+                .iter()
+                .map(|expr| binder.bind(expr, &input_scope))
+                .collect::<Result<Vec<_>, _>>()?
+        }
+        GroupByExpr::All(_) => {
+            return Err(DbError::Unsupported("GROUP BY ALL is not supported".into()));
+        }
+    };
+
+    let raw_projection = expand_projection(&select.projection, &input_scope, binder)?;
+    let mut output_exprs = Vec::with_capacity(raw_projection.len());
+    let mut output_names = Vec::with_capacity(raw_projection.len());
+    for (expr, name) in raw_projection {
+        output_exprs.push(expr);
+        output_names.push(name);
+    }
+
+    let mut raw_having = select
+        .having
+        .as_ref()
+        .map(|expr| binder.bind(expr, &input_scope))
+        .transpose()?;
+    let has_aggregates = output_exprs.iter().any(contains_aggregate)
+        || raw_having.as_ref().is_some_and(contains_aggregate)
+        || !group_exprs.is_empty();
+
+    let output_schema: Vec<ColumnMeta>;
+    if has_aggregates {
+        validate_grouped_references(&output_exprs, raw_having.as_ref(), &group_exprs)?;
+        let mut specs: Vec<AggregateSpec> = Vec::new();
+        output_exprs = output_exprs
+            .iter()
+            .map(|expr| collect_aggregates(expr, &mut specs))
+            .collect();
+        raw_having = raw_having
+            .as_ref()
+            .map(|expr| collect_aggregates(expr, &mut specs));
+        output_schema = output_exprs
+            .iter()
+            .zip(&output_names)
+            .map(|(expr, name)| {
+                ColumnMeta::new(name.clone(), aggregate_aware_type(expr, &specs), true)
+            })
+            .collect();
+        let physical_schema =
+            schema_with_input_carry(&output_schema, &input_scope, carry_input_for_order);
+        let aggregate = HashAggregateExec::new(
+            relation.exec,
+            input_width,
+            group_exprs,
+            specs,
+            output_exprs,
+            raw_having,
+            physical_schema,
+        );
+        relation.exec = Box::new(if carry_input_for_order {
+            aggregate.with_input_carry()
+        } else {
+            aggregate
+        });
+    } else {
+        if raw_having.is_some() {
+            return Err(DbError::TypeMismatch(
+                "HAVING requires aggregation or GROUP BY".into(),
+            ));
+        }
+        output_schema = output_exprs
+            .iter()
+            .zip(&output_names)
+            .map(|(expr, name)| ColumnMeta::new(name.clone(), expr.data_type(), true))
+            .collect();
+        let physical_schema =
+            schema_with_input_carry(&output_schema, &input_scope, carry_input_for_order);
+        relation.exec = Box::new(if carry_input_for_order {
+            ProjectExec::new_with_input_carry(relation.exec, output_exprs, physical_schema)
+        } else {
+            ProjectExec::new(relation.exec, output_exprs, physical_schema)
+        });
+    }
+
+    if matches!(select.distinct, Some(Distinct::Distinct)) {
+        relation.exec = Box::new(if carry_input_for_order {
+            DistinctExec::new_with_width(relation.exec, output_schema.len())
+        } else {
+            DistinctExec::new(relation.exec)
+        });
+    } else if matches!(select.distinct, Some(Distinct::On(_))) {
+        return Err(DbError::Unsupported("DISTINCT ON is not supported".into()));
+    }
+    Ok(PlannedSelect {
+        exec: relation.exec,
+        output_schema,
+        input_scope,
+        distinct: matches!(select.distinct, Some(Distinct::Distinct)),
+    })
+}
+
+fn schema_with_input_carry(
+    output_schema: &[ColumnMeta],
+    input_scope: &Scope,
+    carry: bool,
+) -> Vec<ColumnMeta> {
+    let mut schema = output_schema.to_vec();
+    if carry {
+        schema.extend(
+            input_scope
+                .columns
+                .iter()
+                .enumerate()
+                .map(|(index, column)| {
+                    ColumnMeta::new(
+                        format!("__TRIXDB_ORDER_CARRY_{index}"),
+                        column.data_type.clone(),
+                        true,
+                    )
+                }),
+        );
+    }
+    schema
+}
+
+fn aggregate_aware_type(expr: &BoundExpr, specs: &[AggregateSpec]) -> DataType {
+    if let BoundExpr::AggregateRef(index) = expr
+        && let Some(spec) = specs.get(*index)
+    {
+        return BoundExpr::Aggregate(spec.clone()).data_type();
+    }
+    expr.data_type()
+}
+
+fn mentions_rownum(expr: &BoundExpr, scope: &Scope) -> bool {
+    match expr {
+        BoundExpr::Column { index, .. } => scope
+            .columns
+            .get(*index)
+            .is_some_and(|column| column.name == "ROWNUM"),
+        _ => child_exprs(expr)
+            .into_iter()
+            .any(|child| mentions_rownum(child, scope)),
+    }
+}
+
+fn combine_and(left: Option<BoundExpr>, right: Option<BoundExpr>) -> Option<BoundExpr> {
+    match (left, right) {
+        (Some(left), Some(right)) => Some(BoundExpr::Binary {
+            left: Box::new(left),
+            op: BinaryOperator::And,
+            right: Box::new(right),
+        }),
+        (Some(expr), None) | (None, Some(expr)) => Some(expr),
+        (None, None) => None,
+    }
+}
+
+/// Split top-level AND conjuncts into predicates independent of ROWNUM and
+/// predicates that mention it. The independent part must run before row
+/// numbering; the ROWNUM part is evaluated by the numbering operator itself.
+fn split_rownum_predicate(
+    expr: BoundExpr,
+    scope: &Scope,
+) -> (Option<BoundExpr>, Option<BoundExpr>) {
+    if !mentions_rownum(&expr, scope) {
+        return (Some(expr), None);
+    }
+    if let BoundExpr::Binary {
+        left,
+        op: BinaryOperator::And,
+        right,
+    } = expr
+    {
+        let (left_ordinary, left_rownum) = split_rownum_predicate(*left, scope);
+        let (right_ordinary, right_rownum) = split_rownum_predicate(*right, scope);
+        return (
+            combine_and(left_ordinary, right_ordinary),
+            combine_and(left_rownum, right_rownum),
+        );
+    }
+    (None, Some(expr))
+}
+
+/// Oracle rejects non-aggregate column references that are not derived from
+/// GROUP BY expressions; it must not substitute values from an arbitrary first
+/// row in a group. A grouped subexpression may be wrapped in deterministic
+/// scalar expressions (`UPPER(x)` is valid when `x` is grouped), while columns
+/// inside aggregate arguments are intentionally outside this check.
+fn grouped_expression_valid(expr: &BoundExpr, group_exprs: &[BoundExpr]) -> bool {
+    if group_exprs.iter().any(|group| group == expr) {
+        return true;
+    }
+    match expr {
+        BoundExpr::Literal(_) | BoundExpr::Aggregate(_) | BoundExpr::AggregateRef(_) => true,
+        BoundExpr::Column { .. } => false,
+        _ => child_exprs(expr)
+            .into_iter()
+            .all(|child| grouped_expression_valid(child, group_exprs)),
+    }
+}
+
+fn validate_grouped_references(
+    output_exprs: &[BoundExpr],
+    having: Option<&BoundExpr>,
+    group_exprs: &[BoundExpr],
+) -> Result<(), DbError> {
+    if group_exprs.iter().any(contains_aggregate) {
+        return Err(DbError::TypeMismatch(
+            "GROUP BY expressions cannot contain aggregate functions".into(),
+        ));
+    }
+    let invalid = output_exprs
+        .iter()
+        .chain(having)
+        .any(|expr| !grouped_expression_valid(expr, group_exprs));
+    if invalid {
+        return Err(DbError::TypeMismatch(
+            "column reference must appear in GROUP BY or inside an aggregate".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn append_rownum(mut relation: PlannedRelation) -> PlannedRelation {
+    relation
+        .scope
+        .columns
+        .push(ScopeColumn::new("ROWNUM", None, DataType::Int64, true));
+    relation
+}
+
+fn cross_join(left: PlannedRelation, right: PlannedRelation) -> Result<PlannedRelation, DbError> {
+    let scope = left.scope.merge(&right.scope);
+    Ok(PlannedRelation {
+        exec: Box::new(JoinExec::new(left.exec, right.exec, JoinType::Cross, None)),
+        scope,
+        filter: None,
+    })
+}
+
+fn plan_table_with_joins(
+    table: &sqlparser::ast::TableWithJoins,
+    ctx: &ReadContext<'_>,
+    binder: &mut Binder<'_>,
+    selection: Option<&Expr>,
+    simple_with_rownum: bool,
+) -> Result<PlannedRelation, DbError> {
+    let mut left = plan_table_factor(&table.relation, ctx, binder, selection, simple_with_rownum)?;
+    for join in &table.joins {
+        let right = plan_table_factor(&join.relation, ctx, binder, None, false)?;
+        let left_width = left.scope.columns.len();
+        let right_width = right.scope.columns.len();
+        let merged_scope = left.scope.merge(&right.scope);
+        let (join_type, constraint) = match &join.join_operator {
+            JoinOperator::Join(constraint) | JoinOperator::Inner(constraint) => {
+                (JoinType::Inner, constraint)
+            }
+            JoinOperator::Left(constraint) | JoinOperator::LeftOuter(constraint) => {
+                (JoinType::Left, constraint)
+            }
+            JoinOperator::Right(constraint) | JoinOperator::RightOuter(constraint) => {
+                (JoinType::Right, constraint)
+            }
+            JoinOperator::FullOuter(constraint) => (JoinType::Full, constraint),
+            JoinOperator::CrossJoin(constraint) => (JoinType::Cross, constraint),
+            other => {
+                return Err(DbError::Unsupported(format!(
+                    "join operator `{other:?}` is not supported"
+                )));
+            }
+        };
+        let predicate = match constraint {
+            JoinConstraint::On(expr) => Some(binder.bind(expr, &merged_scope)?),
+            JoinConstraint::None => None,
+            JoinConstraint::Using(columns) => Some(build_using_predicate(
+                columns,
+                &left.scope,
+                &right.scope,
+                left_width,
+            )?),
+            JoinConstraint::Natural => {
+                let columns = left
+                    .scope
+                    .columns
+                    .iter()
+                    .filter(|column| !column.hidden)
+                    .filter(|column| {
+                        right
+                            .scope
+                            .columns
+                            .iter()
+                            .any(|right| !right.hidden && right.name == column.name)
+                    })
+                    .map(|column| column.name.clone())
+                    .collect::<Vec<_>>();
+                if columns.is_empty() {
+                    None
+                } else {
+                    Some(build_using_predicate(
+                        &columns
+                            .iter()
+                            .map(|name| ObjectName::from(vec![sqlparser::ast::Ident::new(name)]))
+                            .collect::<Vec<_>>(),
+                        &left.scope,
+                        &right.scope,
+                        left_width,
+                    )?)
+                }
+            }
+        };
+        debug_assert_eq!(merged_scope.columns.len(), left_width + right_width);
+        let hash_join = if join_type == JoinType::Cross {
+            None
+        } else {
+            predicate
+                .as_ref()
+                .and_then(|predicate| extract_hash_join(predicate, left_width))
+        };
+        let exec: Box<dyn Executor> = if let Some((left_keys, right_keys, residual)) = hash_join {
+            Box::new(HashJoinExec::new(
+                left.exec, right.exec, join_type, left_keys, right_keys, residual,
+            ))
+        } else {
+            Box::new(JoinExec::new(left.exec, right.exec, join_type, predicate))
+        };
+        left = PlannedRelation {
+            exec,
+            scope: merged_scope,
+            filter: None,
+        };
+    }
+    Ok(left)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum JoinColumnSide {
+    Left(usize),
+    Right(usize),
+}
+
+fn join_column_side(expr: &BoundExpr, left_width: usize) -> Option<(JoinColumnSide, &DataType)> {
+    let BoundExpr::Column { index, data_type } = expr else {
+        return None;
+    };
+    if *index < left_width {
+        Some((JoinColumnSide::Left(*index), data_type))
+    } else {
+        Some((JoinColumnSide::Right(*index - left_width), data_type))
+    }
+}
+
+fn hash_join_types_compatible(left: &DataType, right: &DataType) -> bool {
+    fn numeric(data_type: &DataType) -> bool {
+        matches!(
+            data_type,
+            DataType::Decimal { .. } | DataType::Int64 | DataType::Float64
+        )
+    }
+    if numeric(left) && numeric(right) {
+        return true;
+    }
+    matches!(
+        (left, right),
+        (DataType::Varchar { .. }, DataType::Varchar { .. })
+            | (DataType::Timestamp, DataType::Timestamp)
+            | (DataType::Bytes, DataType::Bytes)
+            | (DataType::Bool, DataType::Bool)
+    )
+}
+
+fn collect_conjuncts<'a>(expr: &'a BoundExpr, out: &mut Vec<&'a BoundExpr>) {
+    if let BoundExpr::Binary {
+        left,
+        op: BinaryOperator::And,
+        right,
+    } = expr
+    {
+        collect_conjuncts(left, out);
+        collect_conjuncts(right, out);
+    } else {
+        out.push(expr);
+    }
+}
+
+/// Extract direct column equi-join keys from a predicate bound against the
+/// merged left+right scope. Non-key conjuncts are returned as the residual
+/// predicate. Expression equalities intentionally remain residual: the hash
+/// operator is for the common relational equi-key shape, not expression
+/// memoization.
+fn extract_hash_join(
+    predicate: &BoundExpr,
+    left_width: usize,
+) -> Option<(Vec<usize>, Vec<usize>, Option<BoundExpr>)> {
+    let mut conjuncts = Vec::new();
+    collect_conjuncts(predicate, &mut conjuncts);
+    let mut left_keys = Vec::new();
+    let mut right_keys = Vec::new();
+    let mut residual = None;
+
+    for conjunct in conjuncts {
+        let key = if let BoundExpr::Binary {
+            left,
+            op: BinaryOperator::Eq,
+            right,
+        } = conjunct
+        {
+            match (
+                join_column_side(left, left_width),
+                join_column_side(right, left_width),
+            ) {
+                (
+                    Some((JoinColumnSide::Left(left), left_type)),
+                    Some((JoinColumnSide::Right(right), right_type)),
+                ) if hash_join_types_compatible(left_type, right_type) => Some((left, right)),
+                (
+                    Some((JoinColumnSide::Right(right), right_type)),
+                    Some((JoinColumnSide::Left(left), left_type)),
+                ) if hash_join_types_compatible(left_type, right_type) => Some((left, right)),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        if let Some((left, right)) = key {
+            left_keys.push(left);
+            right_keys.push(right);
+        } else {
+            residual = combine_and(residual, Some(conjunct.clone()));
+        }
+    }
+
+    (!left_keys.is_empty()).then_some((left_keys, right_keys, residual))
+}
+
+fn build_using_predicate(
+    columns: &[ObjectName],
+    left: &Scope,
+    right: &Scope,
+    left_width: usize,
+) -> Result<BoundExpr, DbError> {
+    let mut predicate: Option<BoundExpr> = None;
+    for object in columns {
+        let name = object_name_parts(object, &crate::config::SessionConfig::oracle())?
+            .pop()
+            .ok_or_else(|| DbError::Syntax("empty USING column".into()))?;
+        let l = left.resolve(None, &name)?;
+        let r = right.resolve(None, &name)? + left_width;
+        let equality = BoundExpr::Binary {
+            left: Box::new(BoundExpr::Column {
+                index: l,
+                data_type: left.columns[l].data_type.clone(),
+            }),
+            op: BinaryOperator::Eq,
+            right: Box::new(BoundExpr::Column {
+                index: r,
+                data_type: right.columns[r - left_width].data_type.clone(),
+            }),
+        };
+        predicate = Some(match predicate {
+            None => equality,
+            Some(existing) => BoundExpr::Binary {
+                left: Box::new(existing),
+                op: BinaryOperator::And,
+                right: Box::new(equality),
+            },
+        });
+    }
+    predicate.ok_or_else(|| DbError::Syntax("empty USING column list".into()))
+}
+
+fn plan_table_factor(
+    factor: &TableFactor,
+    ctx: &ReadContext<'_>,
+    binder: &mut Binder<'_>,
+    selection: Option<&Expr>,
+    with_rownum: bool,
+) -> Result<PlannedRelation, DbError> {
+    let TableFactor::Table {
+        name,
+        alias,
+        args,
+        with_hints,
+        partitions,
+        index_hints,
+        ..
+    } = factor
+    else {
+        return Err(DbError::Unsupported(
+            "only base tables and virtual tables are supported in FROM".into(),
+        ));
+    };
+    if args.is_some() || !with_hints.is_empty() || !partitions.is_empty() || !index_hints.is_empty()
+    {
+        return Err(DbError::Unsupported(
+            "table functions, hints, and partition selection are not supported".into(),
+        ));
+    }
+    let parts = object_name_parts(name, ctx.config)?;
+    let (schema, table_name) = resolve_schema_name(&parts, ctx.config);
+    let qualifier = alias
+        .as_ref()
+        .map(|alias| normalize_ident(&alias.name, ctx.config.dialect))
+        .unwrap_or_else(|| table_name.clone());
+
+    if let Some(table) = ctx.catalog.table(&schema, &table_name) {
+        let mut scope = table.scope(Some(qualifier));
+        if with_rownum {
+            scope
+                .columns
+                .push(ScopeColumn::new("ROWNUM", None, DataType::Int64, true));
+        }
+        let bound_filter = selection
+            .map(|expr| binder.bind(expr, &scope))
+            .transpose()?;
+        let scan_predicate = bound_filter.as_ref();
+        let partition_list = partitions_for_scan(ctx.txn, ctx.catalog, &table, scan_predicate)?;
+        if let Some(trace) = ctx.partition_trace {
+            let total_partitions = if table.partition.is_some() {
+                scan_partitions_visible(ctx.txn, ctx.catalog, table.id)?.len()
+            } else {
+                1
+            };
+            trace
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .push(PartitionScanTrace {
+                    schema: table.schema.clone(),
+                    table: table.name.clone(),
+                    selected_partition_ids: partition_list
+                        .iter()
+                        .map(|partition| partition.id)
+                        .collect(),
+                    selected_partition_names: partition_list
+                        .iter()
+                        .map(|partition| partition.name.clone())
+                        .collect(),
+                    selected_partitions: partition_list.len(),
+                    total_partitions,
+                });
+        }
+        let rows = if ctx.explain_only {
+            Vec::new()
+        } else {
+            scan_table_rows(ctx.txn, &table, &partition_list, scan_predicate)?
+                .into_iter()
+                .map(|located| Row::new(located.values))
+                .collect()
+        };
+        let mut scan_schema = scope.column_meta(true);
+        if with_rownum {
+            // ROWNUM is a logical scope entry at this stage; the numbering
+            // operator is inserted only after non-ROWNUM filters have run.
+            scan_schema.pop();
+        }
+        let exec: Box<dyn Executor> = Box::new(VecExec::new(scan_schema, rows));
+        return Ok(PlannedRelation {
+            exec,
+            scope,
+            filter: bound_filter,
+        });
+    }
+
+    if schema == ctx.config.schema
+        && let Some(virtual_table) = virtual_table_for_name(&table_name)
+    {
+        let columns = virtual_schema(virtual_table);
+        let mut scope = Scope {
+            columns: columns
+                .iter()
+                .map(|column| {
+                    ScopeColumn::new(
+                        column.name.clone(),
+                        Some(qualifier.clone()),
+                        column.data_type.clone(),
+                        false,
+                    )
+                })
+                .collect(),
+        };
+        if with_rownum {
+            scope
+                .columns
+                .push(ScopeColumn::new("ROWNUM", None, DataType::Int64, true));
+        }
+        let bound_filter = selection
+            .map(|expr| binder.bind(expr, &scope))
+            .transpose()?;
+        let rows = scan_virtual_table(virtual_table, ctx.catalog, &ctx.config.schema, ctx.txn)?;
+        let exec: Box<dyn Executor> = Box::new(VecExec::new(columns, rows));
+        return Ok(PlannedRelation {
+            exec,
+            scope,
+            filter: bound_filter,
+        });
+    }
+
+    Err(DbError::TableNotFound(format!("{schema}.{table_name}")))
+}
+
+pub fn object_name_parts(
+    name: &ObjectName,
+    config: &SessionConfig,
+) -> Result<Vec<String>, DbError> {
+    object_name_parts_for_dialect(name, config.dialect)
+}
+
+pub fn object_name_parts_for_dialect(
+    name: &ObjectName,
+    dialect: crate::Dialect,
+) -> Result<Vec<String>, DbError> {
+    let mut out = Vec::new();
+    for part in &name.0 {
+        let Some(ident) = part.as_ident() else {
+            return Err(DbError::Unsupported(
+                "dynamic object name parts are not supported".into(),
+            ));
+        };
+        out.push(normalize_ident(ident, dialect));
+    }
+    Ok(out)
+}
+
+pub fn resolve_schema_name(parts: &[String], config: &SessionConfig) -> (String, String) {
+    match parts {
+        [name] => (config.schema.clone(), name.clone()),
+        [schema, name] => (schema.clone(), name.clone()),
+        _ => (
+            config.schema.clone(),
+            parts.last().cloned().unwrap_or_default(),
+        ),
+    }
+}
+
+fn expand_projection(
+    projection: &[SelectItem],
+    scope: &Scope,
+    binder: &mut Binder<'_>,
+) -> Result<Vec<(BoundExpr, String)>, DbError> {
+    let mut out = Vec::new();
+    for item in projection {
+        match item {
+            SelectItem::Wildcard(_) => {
+                for (index, column) in scope.columns.iter().enumerate() {
+                    if column.hidden {
+                        continue;
+                    }
+                    out.push((
+                        BoundExpr::Column {
+                            index,
+                            data_type: column.data_type.clone(),
+                        },
+                        column.name.clone(),
+                    ));
+                }
+            }
+            SelectItem::QualifiedWildcard(kind, _) => {
+                let qualifier = match kind {
+                    SelectItemQualifiedWildcardKind::ObjectName(object) => {
+                        object_name_parts_for_dialect(object, binder.dialect())?
+                            .last()
+                            .cloned()
+                            .unwrap_or_default()
+                    }
+                    SelectItemQualifiedWildcardKind::Expr(_) => {
+                        return Err(DbError::Unsupported(
+                            "expression qualified wildcards are not supported".into(),
+                        ));
+                    }
+                };
+                let mut matched = false;
+                for (index, column) in scope.columns.iter().enumerate() {
+                    if column.hidden || column.qualifier.as_deref() != Some(qualifier.as_str()) {
+                        continue;
+                    }
+                    matched = true;
+                    out.push((
+                        BoundExpr::Column {
+                            index,
+                            data_type: column.data_type.clone(),
+                        },
+                        column.name.clone(),
+                    ));
+                }
+                if !matched {
+                    return Err(DbError::TableNotFound(format!(
+                        "wildcard qualifier `{qualifier}`"
+                    )));
+                }
+            }
+            SelectItem::UnnamedExpr(expr) => {
+                let name = infer_expression_name(expr, binder.dialect());
+                out.push((binder.bind(expr, scope)?, name));
+            }
+            SelectItem::ExprWithAlias { expr, alias } => {
+                let name = normalize_ident(alias, binder.dialect());
+                out.push((binder.bind(expr, scope)?, name));
+            }
+            SelectItem::ExprWithAliases { .. } => {
+                return Err(DbError::Unsupported(
+                    "multi-column expression aliases are not supported".into(),
+                ));
+            }
+        }
+    }
+    if out.is_empty() {
+        return Err(DbError::Syntax("SELECT projection is empty".into()));
+    }
+    Ok(out)
+}
+
+fn infer_expression_name(expr: &Expr, dialect: crate::Dialect) -> String {
+    match expr {
+        Expr::Identifier(ident) => normalize_ident(ident, dialect),
+        Expr::CompoundIdentifier(parts) => parts
+            .last()
+            .map(|part| normalize_ident(part, dialect))
+            .unwrap_or_else(|| "EXPR".into()),
+        other => fold_unquoted(&other.to_string(), dialect),
+    }
+}
+
+fn scope_from_meta(meta: &[ColumnMeta]) -> Scope {
+    Scope {
+        columns: meta
+            .iter()
+            .map(|column| {
+                ScopeColumn::new(column.name.clone(), None, column.data_type.clone(), false)
+            })
+            .collect(),
+    }
+}
+
+pub fn collect_planned(
+    query: &Query,
+    ctx: &ReadContext<'_>,
+) -> Result<(Vec<ColumnMeta>, Vec<Row>), DbError> {
+    collect(plan_query(query, ctx)?)
+}

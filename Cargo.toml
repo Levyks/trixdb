@@ -1,0 +1,36 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/trixdb-core",
+    "crates/trixdb-storage",
+    "crates/trixdb-sql",
+    "crates/trixdb-server-tns",
+    "crates/trixdb",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+repository = "https://github.com/Levyks/trixdb"
+
+[workspace.dependencies]
+trixdb-core = { path = "crates/trixdb-core" }
+trixdb-storage = { path = "crates/trixdb-storage" }
+trixdb-sql = { path = "crates/trixdb-sql" }
+trixdb-server-tns = { path = "crates/trixdb-server-tns" }
+tnswire = { path = "../tnswire" }
+async-trait = "0.1"
+bytes = "1"
+chrono = "0.4"
+postcard = { version = "1", features = ["alloc"] }
+redb = "2"
+rust_decimal = "1"
+serde = { version = "1", features = ["derive"] }
+sqlparser = "0.62"
+thiserror = "2"
+tokio = { version = "1", features = ["full"] }
+tracing = "0.1"
+
+[profile.dev]
+opt-level = 1

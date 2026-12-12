@@ -1,0 +1,643 @@
+//! Persistent catalog metadata and its committed in-memory cache.
+
+use std::collections::BTreeMap;
+use std::sync::RwLock;
+
+use serde::{Deserialize, Serialize};
+use trixdb_core::{DataType, DbError, PartitionMeta, PartitionSpec};
+use trixdb_storage::key_codec;
+use trixdb_storage::{Storage, Transaction};
+
+use crate::expr::{Scope, ScopeColumn};
+
+/// Catalog key namespace extensions used for internal counters and namespace
+/// guards. The storage codec reserves `0x10..=0x14`; `0x15`, `0x16`, and
+/// `0x18` are SQL-engine metadata extensions and never overlap user row keys because
+/// those live behind `[table_id][0x01|0x02]` prefixes.
+const META_COUNTER: u8 = 0x15;
+const META_SEQUENCE_CATALOG: u8 = 0x16;
+const META_PARTITION_BUCKET: u8 = 0x18;
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ColumnDef {
+    pub name: String,
+    pub data_type: DataType,
+    pub nullable: bool,
+    pub hidden: bool,
+    /// SQL expression text captured from DDL. It is parsed and bound at insert
+    /// time so deterministic literals and SYSDATE-style defaults both work.
+    pub default_sql: Option<String>,
+}
+
+impl ColumnDef {
+    pub fn visible(name: impl Into<String>, data_type: DataType, nullable: bool) -> Self {
+        Self {
+            name: name.into(),
+            data_type,
+            nullable,
+            hidden: false,
+            default_sql: None,
+        }
+    }
+
+    pub fn hidden_rowid() -> Self {
+        Self {
+            name: "_ROWID".into(),
+            data_type: DataType::Int64,
+            nullable: false,
+            hidden: true,
+            default_sql: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct IndexColumnDef {
+    pub column_idx: usize,
+    pub desc: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct IndexDef {
+    pub id: u32,
+    pub name: String,
+    pub columns: Vec<IndexColumnDef>,
+    pub unique: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TableDef {
+    pub id: u32,
+    pub schema: String,
+    pub name: String,
+    /// Physical row columns in canonical storage order. If a table has no
+    /// user-defined primary key, a hidden `_ROWID` column is appended.
+    pub columns: Vec<ColumnDef>,
+    pub primary_key: Vec<usize>,
+    pub indexes: Vec<IndexDef>,
+    pub partition: Option<PartitionSpec>,
+}
+
+impl TableDef {
+    pub fn qualified_name(&self) -> String {
+        format!("{}.{}", self.schema, self.name)
+    }
+
+    pub fn column_index(&self, name: &str) -> Option<usize> {
+        self.columns.iter().position(|column| column.name == name)
+    }
+
+    pub fn pk_values(&self, row: &[trixdb_core::Value]) -> Vec<trixdb_core::Value> {
+        self.primary_key
+            .iter()
+            .map(|index| row[*index].clone())
+            .collect()
+    }
+
+    pub fn index_values(
+        &self,
+        index: &IndexDef,
+        row: &[trixdb_core::Value],
+    ) -> Vec<trixdb_core::Value> {
+        index
+            .columns
+            .iter()
+            .map(|column| row[column.column_idx].clone())
+            .collect()
+    }
+
+    pub fn scope(&self, qualifier: Option<String>) -> Scope {
+        Scope {
+            columns: self
+                .columns
+                .iter()
+                .map(|column| {
+                    ScopeColumn::new(
+                        column.name.clone(),
+                        qualifier.clone().or_else(|| Some(self.name.clone())),
+                        column.data_type.clone(),
+                        column.hidden,
+                    )
+                })
+                .collect(),
+        }
+    }
+
+    pub fn partition_column_name(&self) -> Option<&str> {
+        self.partition
+            .as_ref()
+            .and_then(|spec| self.columns.get(spec.column_idx))
+            .map(|column| column.name.as_str())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SequenceDef {
+    pub id: u32,
+    pub schema: String,
+    pub name: String,
+    pub start: i64,
+    pub increment: i64,
+    pub min_value: Option<i64>,
+    pub max_value: Option<i64>,
+    pub cycle: bool,
+}
+
+#[derive(Debug, Default)]
+pub struct Catalog {
+    tables: RwLock<BTreeMap<(String, String), TableDef>>,
+    sequences: RwLock<BTreeMap<(String, String), SequenceDef>>,
+    /// Latest committed partition metadata by table. Partition DDL and
+    /// interval-partition creation are catalog operations; Oracle exposes
+    /// their committed effects globally rather than making namespace membership
+    /// part of a reader's row snapshot.
+    partitions: RwLock<BTreeMap<u32, Vec<PartitionMeta>>>,
+}
+
+impl Catalog {
+    /// Load all committed catalog objects from partition zero.
+    pub fn load(storage: &Storage) -> Result<Self, DbError> {
+        let txn = storage.begin()?;
+        let catalog = Self::default();
+        for (_, value) in scan_prefix(&txn, 0, &key_codec::meta_table_catalog_prefix())? {
+            let table: TableDef = postcard::from_bytes(&value)
+                .map_err(|e| DbError::Storage(format!("corrupt table catalog entry: {e}")))?;
+            catalog.insert_table_cache(table);
+        }
+        for (_, value) in scan_prefix(&txn, 0, &[META_SEQUENCE_CATALOG])? {
+            let sequence: SequenceDef = postcard::from_bytes(&value)
+                .map_err(|e| DbError::Storage(format!("corrupt sequence catalog entry: {e}")))?;
+            catalog.insert_sequence_cache(sequence);
+        }
+        for table in catalog.tables() {
+            let parts = scan_partitions(&txn, table.id)?;
+            catalog.set_partitions_cache(table.id, parts);
+        }
+        txn.rollback();
+        Ok(catalog)
+    }
+
+    /// Replace the cache after a commit or rollback boundary. This method is
+    /// intentionally simple: catalog cardinality is small for the embedded
+    /// OLTP use case and correctness is more important than incremental DDL
+    /// cache maintenance.
+    pub fn reload_from(&self, storage: &Storage) -> Result<(), DbError> {
+        let loaded = Self::load(storage)?;
+        *self.tables.write().unwrap_or_else(|e| e.into_inner()) = loaded
+            .tables
+            .into_inner()
+            .unwrap_or_else(|e| e.into_inner());
+        *self.sequences.write().unwrap_or_else(|e| e.into_inner()) = loaded
+            .sequences
+            .into_inner()
+            .unwrap_or_else(|e| e.into_inner());
+        *self.partitions.write().unwrap_or_else(|e| e.into_inner()) = loaded
+            .partitions
+            .into_inner()
+            .unwrap_or_else(|e| e.into_inner());
+        Ok(())
+    }
+
+    pub fn insert_table_cache(&self, table: TableDef) {
+        self.tables
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert((table.schema.clone(), table.name.clone()), table);
+    }
+
+    pub fn remove_table_cache(&self, schema: &str, name: &str) {
+        self.tables
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&(schema.to_string(), name.to_string()));
+    }
+
+    pub fn insert_sequence_cache(&self, sequence: SequenceDef) {
+        self.sequences
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert((sequence.schema.clone(), sequence.name.clone()), sequence);
+    }
+
+    pub fn remove_sequence_cache(&self, schema: &str, name: &str) {
+        self.sequences
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&(schema.to_string(), name.to_string()));
+    }
+
+    pub fn table(&self, schema: &str, name: &str) -> Option<TableDef> {
+        self.tables
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&(schema.to_string(), name.to_string()))
+            .cloned()
+    }
+
+    pub fn sequence(&self, schema: &str, name: &str) -> Option<SequenceDef> {
+        self.sequences
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&(schema.to_string(), name.to_string()))
+            .cloned()
+    }
+
+    pub fn tables(&self) -> Vec<TableDef> {
+        self.tables
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .values()
+            .cloned()
+            .collect()
+    }
+
+    pub fn sequences(&self) -> Vec<SequenceDef> {
+        self.sequences
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .values()
+            .cloned()
+            .collect()
+    }
+
+    pub fn set_partitions_cache(&self, table_id: u32, partitions: Vec<PartitionMeta>) {
+        self.partitions
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(table_id, partitions);
+    }
+
+    pub fn remove_partitions_cache(&self, table_id: u32) {
+        self.partitions
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&table_id);
+    }
+
+    pub fn partitions(&self, table_id: u32) -> Vec<PartitionMeta> {
+        self.partitions
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&table_id)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    pub fn find_index(&self, schema: &str, index_name: &str) -> Option<(TableDef, IndexDef)> {
+        self.tables()
+            .into_iter()
+            .filter(|table| table.schema == schema)
+            .find_map(|table| {
+                table
+                    .indexes
+                    .iter()
+                    .find(|index| index.name == index_name)
+                    .cloned()
+                    .map(|index| (table, index))
+            })
+    }
+}
+
+pub fn persist_table(txn: &mut Transaction, table: &TableDef) -> Result<(), DbError> {
+    let payload = postcard::to_allocvec(table)
+        .map_err(|e| DbError::Storage(format!("table catalog encoding failed: {e}")))?;
+    txn.put(0, key_codec::meta_table_catalog_key(table.id), payload);
+    txn.put(
+        0,
+        key_codec::meta_name_index_key(&table.schema, &table.name),
+        table.id.to_be_bytes().to_vec(),
+    );
+    Ok(())
+}
+
+pub fn delete_table_catalog_entry(txn: &mut Transaction, table: &TableDef) {
+    txn.delete(0, key_codec::meta_table_catalog_key(table.id));
+    txn.delete(
+        0,
+        key_codec::meta_name_index_key(&table.schema, &table.name),
+    );
+}
+
+fn sequence_catalog_key(schema: &str, name: &str) -> Vec<u8> {
+    let mut out = vec![META_SEQUENCE_CATALOG];
+    out.extend_from_slice(schema.as_bytes());
+    out.push(0);
+    out.extend_from_slice(name.as_bytes());
+    out
+}
+
+pub fn persist_sequence(txn: &mut Transaction, sequence: &SequenceDef) -> Result<(), DbError> {
+    let payload = postcard::to_allocvec(sequence)
+        .map_err(|e| DbError::Storage(format!("sequence catalog encoding failed: {e}")))?;
+    txn.put(
+        0,
+        sequence_catalog_key(&sequence.schema, &sequence.name),
+        payload,
+    );
+    Ok(())
+}
+
+pub fn delete_sequence_catalog_entry(txn: &mut Transaction, sequence: &SequenceDef) {
+    txn.delete(0, sequence_catalog_key(&sequence.schema, &sequence.name));
+    txn.delete(0, key_codec::meta_sequence_key(sequence.id));
+}
+
+pub fn read_sequence_state(txn: &Transaction, sequence_id: u32) -> Result<Option<i64>, DbError> {
+    let Some(bytes) = txn.get(0, &key_codec::meta_sequence_key(sequence_id))? else {
+        return Ok(None);
+    };
+    if bytes.len() != 8 {
+        return Err(DbError::Storage("corrupt sequence state length".into()));
+    }
+    let mut raw = [0u8; 8];
+    raw.copy_from_slice(&bytes);
+    Ok(Some(i64::from_be_bytes(raw)))
+}
+
+pub fn write_sequence_state(txn: &mut Transaction, sequence_id: u32, value: i64) {
+    txn.put(
+        0,
+        key_codec::meta_sequence_key(sequence_id),
+        value.to_be_bytes().to_vec(),
+    );
+}
+
+fn counter_key(name: &str) -> Vec<u8> {
+    let mut out = vec![META_COUNTER];
+    out.extend_from_slice(name.as_bytes());
+    out
+}
+
+/// Commit a tiny metadata mutation, retrying optimistic-concurrency failures
+/// internally. Allocation and sequence state are deliberately kept out of the
+/// caller's transaction: rolling back user work must neither reuse already
+/// handed-out values nor make unrelated sessions conflict on a shared counter.
+pub(crate) async fn commit_metadata_mutation<T>(
+    storage: &Storage,
+    mut mutate: impl FnMut(&mut Transaction) -> Result<T, DbError>,
+) -> Result<T, DbError> {
+    loop {
+        let mut txn = storage.begin()?;
+        let value = mutate(&mut txn)?;
+        match txn.commit().await {
+            Ok(_) => return Ok(value),
+            Err(DbError::SerializationConflict) => {
+                tokio::task::yield_now().await;
+            }
+            Err(error) => return Err(error),
+        }
+    }
+}
+
+/// Atomically reserve `count` values from a persistent counter and return the
+/// first reserved value. The counter write is committed in its own retried
+/// mini-transaction, so independent user transactions never inherit an OCC
+/// dependency on this shared allocation key.
+pub async fn allocate_counter_range(
+    storage: &Storage,
+    name: &str,
+    first: u64,
+    count: u64,
+) -> Result<u64, DbError> {
+    if count == 0 {
+        return Err(DbError::Internal(format!(
+            "cannot allocate zero values from counter `{name}`"
+        )));
+    }
+    let key = counter_key(name);
+    commit_metadata_mutation(storage, |txn| {
+        let first_value = match txn.get(0, &key)? {
+            Some(bytes) if bytes.len() == 8 => {
+                let mut raw = [0u8; 8];
+                raw.copy_from_slice(&bytes);
+                u64::from_be_bytes(raw)
+                    .checked_add(1)
+                    .ok_or_else(|| DbError::Internal(format!("counter `{name}` overflow")))?
+            }
+            Some(_) => return Err(DbError::Storage(format!("corrupt counter `{name}`"))),
+            None => first,
+        };
+        let last_value = first_value
+            .checked_add(count - 1)
+            .ok_or_else(|| DbError::Internal(format!("counter `{name}` overflow")))?;
+        txn.put(0, key.clone(), last_value.to_be_bytes().to_vec());
+        Ok(first_value)
+    })
+    .await
+}
+
+/// Reserve a range of hidden rowids for `table_id`, returning the first id.
+/// Gaps created by rolled-back or failed inserts are intentional; durability
+/// and uniqueness are the correctness requirements for these internal ids.
+pub async fn allocate_table_rowids(
+    storage: &Storage,
+    table_id: u32,
+    count: u64,
+) -> Result<i64, DbError> {
+    let first = allocate_counter_range(storage, &format!("ROWID:{table_id}"), 1, count).await?;
+    let last = first
+        .checked_add(count - 1)
+        .ok_or_else(|| DbError::Internal("rowid counter overflow".into()))?;
+    i64::try_from(last).map_err(|_| DbError::Internal("rowid counter overflow".into()))?;
+    i64::try_from(first).map_err(|_| DbError::Internal("rowid counter overflow".into()))
+}
+
+fn advance_sequence_value(current: Option<i64>, sequence: &SequenceDef) -> Result<i64, DbError> {
+    let mut next = match current {
+        None => sequence.start,
+        Some(value) => value
+            .checked_add(sequence.increment)
+            .ok_or_else(|| DbError::Constraint(format!("sequence {} overflow", sequence.name)))?,
+    };
+    if sequence.increment > 0 {
+        if let Some(max) = sequence.max_value
+            && next > max
+        {
+            if !sequence.cycle {
+                return Err(DbError::Constraint(format!(
+                    "sequence {} exceeds MAXVALUE",
+                    sequence.name
+                )));
+            }
+            next = sequence.min_value.unwrap_or(1);
+        }
+        if let Some(min) = sequence.min_value
+            && next < min
+        {
+            next = min;
+        }
+    } else if let Some(min) = sequence.min_value
+        && next < min
+    {
+        if !sequence.cycle {
+            return Err(DbError::Constraint(format!(
+                "sequence {} exceeds MINVALUE",
+                sequence.name
+            )));
+        }
+        next = sequence.max_value.unwrap_or(-1);
+    }
+    Ok(next)
+}
+
+/// Allocate the next sequence value in a committed mini-transaction. Oracle
+/// sequence allocation is non-transactional: rollback and statement failure do
+/// not return the value to the sequence. Concurrent allocations may conflict
+/// internally at the commit coordinator, but those conflicts are retried here
+/// rather than exposed as user-transaction serialization failures.
+pub async fn next_sequence_value_committed(
+    storage: &Storage,
+    sequence: &SequenceDef,
+) -> Result<i64, DbError> {
+    commit_metadata_mutation(storage, |txn| {
+        // A racing DROP SEQUENCE may win before a retried allocation. Do not
+        // resurrect the state key in that fresh snapshot merely because the
+        // caller is still holding the old committed SequenceDef.
+        if txn
+            .get(0, &sequence_catalog_key(&sequence.schema, &sequence.name))?
+            .is_none()
+        {
+            return Err(DbError::TableNotFound(format!(
+                "sequence {}.{}",
+                sequence.schema, sequence.name
+            )));
+        }
+        let next = advance_sequence_value(read_sequence_state(txn, sequence.id)?, sequence)?;
+        write_sequence_state(txn, sequence.id, next);
+        Ok(next)
+    })
+    .await
+}
+
+/// Namespace guard for an interval bucket. Concurrent creators write the same
+/// deterministic key, so exactly one metadata mini-transaction can win; losers
+/// retry on a fresh snapshot and use the winner's partition. Unlike the
+/// partition-id counter, this key is part of the metadata transaction and is
+/// removed when the partition is dropped.
+pub fn partition_bucket_key(table_id: u32, low_bound: i64, high_bound: i64) -> Vec<u8> {
+    let mut out = vec![META_PARTITION_BUCKET];
+    out.extend_from_slice(&table_id.to_be_bytes());
+    out.extend_from_slice(&low_bound.to_be_bytes());
+    out.extend_from_slice(&high_bound.to_be_bytes());
+    out
+}
+
+pub fn write_partition_bucket_guard(
+    txn: &mut Transaction,
+    table_id: u32,
+    partition: &PartitionMeta,
+) {
+    txn.put(
+        0,
+        partition_bucket_key(table_id, partition.low_bound, partition.high_bound),
+        partition.id.to_be_bytes().to_vec(),
+    );
+}
+
+pub fn delete_partition_bucket_guard(
+    txn: &mut Transaction,
+    table_id: u32,
+    partition: &PartitionMeta,
+) {
+    txn.delete(
+        0,
+        partition_bucket_key(table_id, partition.low_bound, partition.high_bound),
+    );
+}
+
+pub fn scan_partitions(txn: &Transaction, table_id: u32) -> Result<Vec<PartitionMeta>, DbError> {
+    let rows = scan_prefix(txn, 0, &key_codec::meta_partition_prefix(table_id))?;
+    let mut out: Vec<PartitionMeta> = Vec::with_capacity(rows.len());
+    for (_, value) in rows {
+        out.push(
+            postcard::from_bytes(&value)
+                .map_err(|e| DbError::Storage(format!("corrupt partition metadata entry: {e}")))?,
+        );
+    }
+    out.sort_by_key(|part| part.low_bound);
+    Ok(out)
+}
+
+/// Read partition metadata using the catalog cache as the committed-current
+/// base and overlay entries visible only in the current transaction. This
+/// preserves read-your-own-writes for lazily created interval partitions while
+/// ensuring partition drops performed by retention/DDL are namespace changes
+/// visible to subsequent statements even in an older row snapshot.
+pub fn scan_partitions_visible(
+    txn: &Transaction,
+    catalog: &Catalog,
+    table_id: u32,
+) -> Result<Vec<PartitionMeta>, DbError> {
+    let mut by_id: BTreeMap<u64, PartitionMeta> = catalog
+        .partitions(table_id)
+        .into_iter()
+        .map(|part| (part.id, part))
+        .collect();
+    for part in scan_partitions(txn, table_id)? {
+        // Entries already present in the committed catalog cache win over the
+        // transaction snapshot. Entries absent from the cache are included
+        // only when this transaction itself wrote them; otherwise they are
+        // stale metadata for a partition dropped after the snapshot opened.
+        let key = key_codec::meta_partition_key(table_id, part.id);
+        let written_here = matches!(
+            txn.context().write_buf.get(&(0, key.clone())),
+            Some(trixdb_storage::WriteOp::Put(_))
+        );
+        if written_here {
+            by_id.entry(part.id).or_insert(part);
+        }
+    }
+    let mut out: Vec<_> = by_id.into_values().collect();
+    out.sort_by_key(|part| part.low_bound);
+    Ok(out)
+}
+
+pub fn persist_partition(
+    txn: &mut Transaction,
+    table_id: u32,
+    partition: &PartitionMeta,
+) -> Result<(), DbError> {
+    let payload = postcard::to_allocvec(partition)
+        .map_err(|e| DbError::Storage(format!("partition metadata encoding failed: {e}")))?;
+    txn.put(
+        0,
+        key_codec::meta_partition_key(table_id, partition.id),
+        payload,
+    );
+    Ok(())
+}
+
+pub fn delete_partition_metadata(txn: &mut Transaction, table_id: u32, partition_id: u64) {
+    txn.delete(0, key_codec::meta_partition_key(table_id, partition_id));
+}
+
+pub type ScanEntry = (Vec<u8>, Vec<u8>);
+
+/// Scan all keys beginning with `prefix`. The end key is the smallest strict
+/// byte-string successor; for a prefix of only `0xff` bytes an oversized end
+/// key is used, which is sufficient for finite engine metadata keys.
+pub fn scan_prefix(
+    txn: &Transaction,
+    partition: u64,
+    prefix: &[u8],
+) -> Result<Vec<ScanEntry>, DbError> {
+    let end = prefix_successor(prefix).unwrap_or_else(|| {
+        let mut end = prefix.to_vec();
+        end.push(0xff);
+        end
+    });
+    txn.scan(partition, prefix, &end)
+}
+
+pub fn prefix_successor(prefix: &[u8]) -> Option<Vec<u8>> {
+    let mut out = prefix.to_vec();
+    while let Some(last) = out.last_mut() {
+        if *last == 0xff {
+            out.pop();
+        } else {
+            *last += 1;
+            return Some(out);
+        }
+    }
+    None
+}

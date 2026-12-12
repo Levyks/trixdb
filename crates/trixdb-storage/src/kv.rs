@@ -1,0 +1,1248 @@
+//! Ordered key-value storage abstraction with in-memory and redb backends.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
+
+use redb::{Database, TableDefinition};
+use serde::{Deserialize, Serialize};
+use trixdb_core::{DbError, PartitionId};
+
+use crate::key_codec::{META_2PC_WAL, META_PARTITION, meta_2pc_key};
+
+pub type KvPair = (Vec<u8>, Vec<u8>);
+
+/// One partition's portion of an atomic commit batch.
+pub type PartitionWrites = (PartitionId, Vec<(Vec<u8>, WriteOp)>);
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum WriteOp {
+    Put(Vec<u8>),
+    Delete,
+}
+
+pub trait KvSnapshot: Send + Sync {
+    fn get(&self, partition: PartitionId, key: &[u8]) -> Result<Option<Vec<u8>>, DbError>;
+
+    /// Returns keys in `[start, end)` in ascending byte order. Implementations
+    /// may collect eagerly; the iterator still preserves snapshot isolation
+    /// because all reads are resolved before it is returned.
+    fn scan(
+        &self,
+        partition: PartitionId,
+        start: &[u8],
+        end: &[u8],
+    ) -> Result<Box<dyn Iterator<Item = Result<KvPair, DbError>> + Send>, DbError>;
+}
+
+pub trait OrderedKv: Send + Sync + 'static {
+    fn snapshot(&self) -> Result<Arc<dyn KvSnapshot>, DbError>;
+
+    /// Apply a batch as one logical atomic commit. Called only by the single
+    /// commit coordinator. Implementations that commit partition files
+    /// separately use the `0x14` partition-zero WAL range to roll incomplete
+    /// multi-file batches forward during startup recovery.
+    fn apply_batch(&self, writes: &[PartitionWrites]) -> Result<(), DbError>;
+
+    fn ensure_partition(&self, partition: PartitionId) -> Result<(), DbError>;
+    fn mark_partition_dropped(&self, partition: PartitionId) -> Result<(), DbError>;
+
+    /// Close backend file handles/resources without destroying committed data.
+    /// Backends with no external resources use the default no-op.
+    fn close(&self) -> Result<(), DbError> {
+        Ok(())
+    }
+}
+
+type MemoryPartition = BTreeMap<Vec<u8>, Vec<u8>>;
+type SharedMemoryPartition = Arc<MemoryPartition>;
+type MemoryPartitions = BTreeMap<PartitionId, SharedMemoryPartition>;
+
+// ---------------------------------------------------------------------------
+// InMemoryKv
+// ---------------------------------------------------------------------------
+
+#[derive(Clone)]
+pub struct InMemoryKv {
+    partitions: Arc<RwLock<MemoryPartitions>>,
+}
+
+impl Default for InMemoryKv {
+    fn default() -> Self {
+        // Partition zero is the catalog/default unpartitioned store and always
+        // exists, matching the persistent redb layout.
+        let mut partitions = BTreeMap::new();
+        partitions.insert(0, Arc::new(BTreeMap::new()));
+        Self {
+            partitions: Arc::new(RwLock::new(partitions)),
+        }
+    }
+}
+
+impl InMemoryKv {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Cheap copy-on-write fork for tests. Existing partitions are shared as
+    /// immutable Arc snapshots; future writes clone before mutation.
+    pub fn fork(&self) -> Self {
+        let guard = self.partitions.read().unwrap_or_else(|e| e.into_inner());
+        Self {
+            partitions: Arc::new(RwLock::new(guard.clone())),
+        }
+    }
+}
+
+struct InMemorySnapshot {
+    partitions: MemoryPartitions,
+}
+
+impl KvSnapshot for InMemorySnapshot {
+    fn get(&self, partition: PartitionId, key: &[u8]) -> Result<Option<Vec<u8>>, DbError> {
+        Ok(self
+            .partitions
+            .get(&partition)
+            .and_then(|map| map.get(key).cloned()))
+    }
+
+    fn scan(
+        &self,
+        partition: PartitionId,
+        start: &[u8],
+        end: &[u8],
+    ) -> Result<Box<dyn Iterator<Item = Result<KvPair, DbError>> + Send>, DbError> {
+        if start >= end {
+            return Ok(Box::new(Vec::new().into_iter()));
+        }
+        let Some(map) = self.partitions.get(&partition) else {
+            return Ok(Box::new(Vec::new().into_iter()));
+        };
+        let rows: Vec<KvPair> = map
+            .range(start.to_vec()..end.to_vec())
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        Ok(Box::new(rows.into_iter().map(Ok)))
+    }
+}
+
+impl OrderedKv for InMemoryKv {
+    fn snapshot(&self) -> Result<Arc<dyn KvSnapshot>, DbError> {
+        let guard = self.partitions.read().unwrap_or_else(|e| e.into_inner());
+        Ok(Arc::new(InMemorySnapshot {
+            partitions: guard.clone(),
+        }))
+    }
+
+    fn apply_batch(
+        &self,
+        writes: &[(PartitionId, Vec<(Vec<u8>, WriteOp)>)],
+    ) -> Result<(), DbError> {
+        let mut guard = self.partitions.write().unwrap_or_else(|e| e.into_inner());
+        for (partition, _) in writes {
+            if !guard.contains_key(partition) {
+                return Err(DbError::Partition(format!(
+                    "partition {partition} does not exist or has been dropped"
+                )));
+            }
+        }
+        for (partition, ops) in writes {
+            let Some(map) = guard.get_mut(partition) else {
+                continue;
+            };
+            let map = Arc::make_mut(map);
+            for (key, op) in ops {
+                match op {
+                    WriteOp::Put(value) => {
+                        map.insert(key.clone(), value.clone());
+                    }
+                    WriteOp::Delete => {
+                        map.remove(key);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn ensure_partition(&self, partition: PartitionId) -> Result<(), DbError> {
+        let mut guard = self.partitions.write().unwrap_or_else(|e| e.into_inner());
+        guard.entry(partition).or_default();
+        Ok(())
+    }
+
+    fn mark_partition_dropped(&self, partition: PartitionId) -> Result<(), DbError> {
+        let mut guard = self.partitions.write().unwrap_or_else(|e| e.into_inner());
+        guard.remove(&partition);
+        Ok(())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// RedbKv
+// ---------------------------------------------------------------------------
+
+pub const KV_TABLE: TableDefinition<&[u8], &[u8]> = TableDefinition::new("kv");
+
+// Storage-private lifecycle metadata lives after the catalog/2PC key kinds
+// (0x10..=0x14) owned by key_codec. The SQL catalog owns 0x15/0x16/0x18, so
+// storage uses the deliberately reserved 0x17 lane. These keys are never SQL
+// row keys; they record whether a part_N.redb file is merely an uncommitted
+// creation, a committed live partition, or a committed drop tombstone.
+
+const WAL_FORMAT_V1: u8 = 1;
+
+/// Durable roll-forward record for one atomic multi-file commit batch. Once
+/// this record commits in partition zero, the batch is logically committed;
+/// recovery replays the idempotent key operations and then applies the
+/// partition-zero operations and WAL deletion in one final redb transaction.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct MultiPartCommitRecord {
+    version: u8,
+    writes: Vec<PartitionWrites>,
+}
+
+fn commit_wal_range() -> ([u8; 1], [u8; 1]) {
+    ([META_2PC_WAL], [META_2PC_WAL + 1])
+}
+
+const STORAGE_PARTITION_LIFECYCLE: u8 = 0x17;
+const LIFECYCLE_PENDING: u8 = b'P';
+const LIFECYCLE_LIVE: u8 = b'L';
+const LIFECYCLE_DROPPED: u8 = b'D';
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PartitionLifecycle {
+    Pending,
+    Live,
+    Dropped,
+}
+
+#[derive(Default)]
+struct LifecycleTransitions {
+    publish_live: BTreeSet<PartitionId>,
+    mark_dropped: BTreeSet<PartitionId>,
+}
+
+impl PartitionLifecycle {
+    fn byte(self) -> u8 {
+        match self {
+            Self::Pending => LIFECYCLE_PENDING,
+            Self::Live => LIFECYCLE_LIVE,
+            Self::Dropped => LIFECYCLE_DROPPED,
+        }
+    }
+
+    fn from_byte(byte: u8) -> Option<Self> {
+        match byte {
+            LIFECYCLE_PENDING => Some(Self::Pending),
+            LIFECYCLE_LIVE => Some(Self::Live),
+            LIFECYCLE_DROPPED => Some(Self::Dropped),
+            _ => None,
+        }
+    }
+}
+
+fn partition_lifecycle_key(partition: PartitionId) -> Vec<u8> {
+    let mut key = Vec::with_capacity(9);
+    key.push(STORAGE_PARTITION_LIFECYCLE);
+    key.extend_from_slice(&partition.to_be_bytes());
+    key
+}
+
+fn catalog_partition_id(key: &[u8]) -> Option<PartitionId> {
+    // META_PARTITION keys are [0x12][table_id: u32][partition_id: u64].
+    if key.len() != 13 || key.first().copied() != Some(META_PARTITION) {
+        return None;
+    }
+    let mut raw = [0u8; 8];
+    raw.copy_from_slice(&key[5..13]);
+    Some(PartitionId::from_be_bytes(raw))
+}
+
+pub struct PartitionHandle {
+    pub id: PartitionId,
+    pub path: PathBuf,
+    db: Mutex<Option<Database>>,
+    pub unlink_on_drop: AtomicBool,
+}
+
+impl PartitionHandle {
+    fn open(id: PartitionId, path: PathBuf) -> Result<Self, DbError> {
+        let db = Database::create(&path).map_err(storage_error)?;
+        Ok(Self {
+            id,
+            path,
+            db: Mutex::new(Some(db)),
+            unlink_on_drop: AtomicBool::new(false),
+        })
+    }
+
+    fn begin_read(&self) -> Result<redb::ReadTransaction, DbError> {
+        let guard = self.db.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(db) = guard.as_ref() else {
+            return Err(DbError::Storage(format!(
+                "partition {} is already closed",
+                self.id
+            )));
+        };
+        db.begin_read().map_err(storage_error)
+    }
+
+    fn begin_write(&self) -> Result<redb::WriteTransaction, DbError> {
+        let guard = self.db.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(db) = guard.as_ref() else {
+            return Err(DbError::Storage(format!(
+                "partition {} is already closed",
+                self.id
+            )));
+        };
+        db.begin_write().map_err(storage_error)
+    }
+
+    fn close_database(&self) {
+        if let Ok(mut guard) = self.db.lock() {
+            guard.take();
+        }
+    }
+
+    /// Close this handle's redb object and unlink when the partition was
+    /// dropped. If an old snapshot's redb transaction still has OS resources,
+    /// unlink can fail on Windows; a later `Drop` retries it.
+    fn close_and_unlink_if_needed(&self) {
+        if self.unlink_on_drop.load(Ordering::Acquire) {
+            self.close_database();
+            let _ = std::fs::remove_file(&self.path);
+        } else {
+            self.close_database();
+        }
+    }
+}
+
+impl Drop for PartitionHandle {
+    fn drop(&mut self) {
+        // Snapshots hold an Arc<PartitionHandle>, so deletion is deferred
+        // until the last reader disappears. That deferred unlink is deliberate
+        // and Windows-safe: no attempt is made while another reference can
+        // still use the handle through this object.
+        self.close_and_unlink_if_needed();
+    }
+}
+
+pub struct RedbKv {
+    root: PathBuf,
+    partitions: RwLock<BTreeMap<PartitionId, Arc<PartitionHandle>>>,
+    /// Durable lifecycle state mirrored in memory. Only `Live` partitions are
+    /// opened at database startup; pending creation files and dropped/unknown
+    /// files are orphan cleanup candidates rather than live data.
+    lifecycle: RwLock<BTreeMap<PartitionId, PartitionLifecycle>>,
+    /// Serializes snapshot creation against application of a whole batch and
+    /// against partition namespace transitions. Without this, a snapshot could
+    /// begin one partition's read transaction before a batch and another
+    /// partition's transaction between that batch's two redb commits.
+    consistency: RwLock<()>,
+    /// Set if an error occurs after the roll-forward WAL became durable but
+    /// before the batch completion record committed. The backend then refuses
+    /// new work because only startup recovery can determine and complete the
+    /// in-doubt atomic batch safely.
+    wal_in_doubt: AtomicBool,
+    next_wal_id: AtomicU64,
+}
+
+impl RedbKv {
+    /// Alias for [`RedbKv::open`].
+    pub fn new(root: impl AsRef<Path>) -> Result<Self, DbError> {
+        Self::open(root)
+    }
+
+    pub fn open(root: impl AsRef<Path>) -> Result<Self, DbError> {
+        let root = root.as_ref().to_path_buf();
+        std::fs::create_dir_all(root.join("chunks"))?;
+        let kv = Self {
+            root,
+            partitions: RwLock::new(BTreeMap::new()),
+            lifecycle: RwLock::new(BTreeMap::new()),
+            consistency: RwLock::new(()),
+            wal_in_doubt: AtomicBool::new(false),
+            next_wal_id: AtomicU64::new(1),
+        };
+        kv.open_partition(0, true)?;
+        // Roll forward every durable commit-WAL record before classifying or
+        // cleaning partition files. A lazy partition referenced only by an
+        // incomplete committed batch is authoritative WAL data, not an orphan.
+        kv.recover_commit_wal()?;
+        kv.load_partition_lifecycle()?;
+        kv.cleanup_orphaned_partition_files()?;
+        Ok(kv)
+    }
+
+    /// Load storage-private lifecycle state and open only committed live
+    /// partitions. Catalog META_PARTITION rows are additional evidence of a
+    /// committed live partition; pending files left by rolled-back lazy
+    /// creation are deliberately not opened merely because the file exists.
+    fn load_partition_lifecycle(&self) -> Result<(), DbError> {
+        let meta = self.handle(0)?;
+        let read = meta.begin_read()?;
+        let table = read.open_table(KV_TABLE).map_err(storage_error)?;
+        let mut states = BTreeMap::new();
+
+        let lifecycle_start = [STORAGE_PARTITION_LIFECYCLE];
+        let lifecycle_end = [STORAGE_PARTITION_LIFECYCLE + 1];
+        let rows = table
+            .range(&lifecycle_start[..]..&lifecycle_end[..])
+            .map_err(storage_error)?;
+        for item in rows {
+            let (key, value) = item.map_err(storage_error)?;
+            let key = key.value();
+            if key.len() != 9 {
+                continue;
+            }
+            let mut raw = [0u8; 8];
+            raw.copy_from_slice(&key[1..9]);
+            let partition = PartitionId::from_be_bytes(raw);
+            let Some(value) = value.value().first().copied() else {
+                continue;
+            };
+            match PartitionLifecycle::from_byte(value) {
+                Some(state) => {
+                    states.insert(partition, state);
+                }
+                None => {
+                    tracing::warn!(
+                        partition,
+                        value,
+                        "ignoring unknown partition lifecycle state"
+                    );
+                }
+            }
+        }
+
+        // Committed catalog partition metadata also proves that a partition is
+        // live. This both covers empty partitions and provides a migration path
+        // for metadata written before storage-private lifecycle keys existed.
+        let catalog_start = [META_PARTITION];
+        let catalog_end = [META_PARTITION + 1];
+        let rows = table
+            .range(&catalog_start[..]..&catalog_end[..])
+            .map_err(storage_error)?;
+        for item in rows {
+            let (key, _) = item.map_err(storage_error)?;
+            let Some(partition) = catalog_partition_id(key.value()) else {
+                continue;
+            };
+            if partition != 0 && states.get(&partition) != Some(&PartitionLifecycle::Dropped) {
+                states.insert(partition, PartitionLifecycle::Live);
+            }
+        }
+
+        for (partition, state) in &states {
+            if *state == PartitionLifecycle::Live && *partition != 0 {
+                self.open_partition(*partition, false)?;
+            }
+        }
+        *self.lifecycle.write().unwrap_or_else(|e| e.into_inner()) = states;
+        Ok(())
+    }
+
+    /// Remove files that are not committed-live according to partition zero.
+    /// Startup is the one point where this is always Windows-safe for files
+    /// this process has not opened yet; if an external reader prevents
+    /// removal, the file is still ignored rather than resurrected.
+    fn cleanup_orphaned_partition_files(&self) -> Result<(), DbError> {
+        let chunks = self.root.join("chunks");
+        for entry in std::fs::read_dir(chunks)? {
+            let entry = entry?;
+            let name = entry.file_name();
+            let Some(name) = name.to_str() else {
+                continue;
+            };
+            let Some(id_text) = name
+                .strip_prefix("part_")
+                .and_then(|stem| stem.strip_suffix(".redb"))
+            else {
+                continue;
+            };
+            let Ok(partition) = id_text.parse::<PartitionId>() else {
+                continue;
+            };
+            let state = self
+                .lifecycle
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&partition)
+                .copied();
+            if state == Some(PartitionLifecycle::Live) {
+                continue;
+            }
+            if let Err(error) = std::fs::remove_file(entry.path())
+                && error.kind() != std::io::ErrorKind::NotFound
+            {
+                tracing::warn!(
+                    partition,
+                    %error,
+                    "could not remove orphaned redb partition file"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    fn partition_path(&self, partition: PartitionId) -> PathBuf {
+        if partition == 0 {
+            self.root.join("meta.redb")
+        } else {
+            self.root
+                .join("chunks")
+                .join(format!("part_{partition}.redb"))
+        }
+    }
+
+    fn open_partition(
+        &self,
+        partition: PartitionId,
+        create_if_missing: bool,
+    ) -> Result<Arc<PartitionHandle>, DbError> {
+        // Keep check-and-insert in one write-lock critical section. Holding
+        // the lock across the tiny redb open avoids two concurrent creators
+        // both trying to open the same file, which redb rejects with
+        // "Database already open".
+        let mut guard = self.partitions.write().unwrap_or_else(|e| e.into_inner());
+        if let Some(existing) = guard.get(&partition) {
+            return Ok(existing.clone());
+        }
+        let path = self.partition_path(partition);
+        if !create_if_missing && !path.exists() {
+            return Err(DbError::Storage(format!(
+                "committed-live partition {partition} file {} is missing",
+                path.display()
+            )));
+        }
+        let handle = Arc::new(PartitionHandle::open(partition, path)?);
+        // Create the singleton KV table if absent. This write transaction is
+        // intentionally tiny and never crosses an await point.
+        let write = handle.begin_write()?;
+        {
+            let _table = write.open_table(KV_TABLE).map_err(storage_error)?;
+        }
+        write.commit().map_err(storage_error)?;
+        Ok(guard.entry(partition).or_insert(handle).clone())
+    }
+
+    fn handle(&self, partition: PartitionId) -> Result<Arc<PartitionHandle>, DbError> {
+        self.partitions
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&partition)
+            .cloned()
+            .ok_or_else(|| DbError::Partition(format!("partition {partition} does not exist")))
+    }
+
+    fn ensure_not_in_doubt(&self) -> Result<(), DbError> {
+        if self.wal_in_doubt.load(Ordering::Acquire) {
+            Err(DbError::Storage(
+                "a multi-partition commit is in doubt after an I/O error; close and reopen the database so startup WAL recovery can complete it".into(),
+            ))
+        } else {
+            Ok(())
+        }
+    }
+
+    fn mark_wal_in_doubt(&self) {
+        self.wal_in_doubt.store(true, Ordering::Release);
+    }
+
+    fn commit_ops(
+        handle: &PartitionHandle,
+        ops: &[(Vec<u8>, WriteOp)],
+        extra_deletes: &[Vec<u8>],
+    ) -> Result<(), DbError> {
+        let write = handle.begin_write()?;
+        {
+            let mut table = write.open_table(KV_TABLE).map_err(storage_error)?;
+            for (key, op) in ops {
+                match op {
+                    WriteOp::Put(value) => {
+                        table
+                            .insert(key.as_slice(), value.as_slice())
+                            .map_err(storage_error)?;
+                    }
+                    WriteOp::Delete => {
+                        table.remove(key.as_slice()).map_err(storage_error)?;
+                    }
+                }
+            }
+            for key in extra_deletes {
+                table.remove(key.as_slice()).map_err(storage_error)?;
+            }
+        }
+        write.commit().map_err(storage_error)?;
+        Ok(())
+    }
+
+    fn normalized_writes(
+        writes: &[PartitionWrites],
+    ) -> BTreeMap<PartitionId, Vec<(Vec<u8>, WriteOp)>> {
+        let mut normalized: BTreeMap<PartitionId, Vec<(Vec<u8>, WriteOp)>> = BTreeMap::new();
+        for (partition, ops) in writes {
+            normalized
+                .entry(*partition)
+                .or_default()
+                .extend(ops.iter().cloned());
+        }
+        normalized.retain(|_, ops| !ops.is_empty());
+        normalized
+    }
+
+    fn final_metadata_ops(
+        metadata_ops: &[(Vec<u8>, WriteOp)],
+        transitions: &LifecycleTransitions,
+    ) -> Vec<(Vec<u8>, WriteOp)> {
+        let mut ops = metadata_ops.to_vec();
+        for published in &transitions.publish_live {
+            ops.push((
+                partition_lifecycle_key(*published),
+                WriteOp::Put(vec![PartitionLifecycle::Live.byte()]),
+            ));
+        }
+        // Drop markers are written after live markers so a corrupt batch
+        // containing both transitions for one id fails closed.
+        for dropped in &transitions.mark_dropped {
+            ops.push((
+                partition_lifecycle_key(*dropped),
+                WriteOp::Put(vec![PartitionLifecycle::Dropped.byte()]),
+            ));
+        }
+        ops
+    }
+
+    fn write_commit_wal_record(
+        &self,
+        txn_id: u64,
+        record: &MultiPartCommitRecord,
+    ) -> Result<Vec<u8>, DbError> {
+        let encoded = postcard::to_allocvec(record).map_err(|error| {
+            DbError::Storage(format!("could not encode commit WAL record: {error}"))
+        })?;
+        let key = meta_2pc_key(txn_id);
+        let meta = self.handle(0)?;
+        Self::commit_ops(&meta, &[(key.clone(), WriteOp::Put(encoded))], &[])?;
+        Ok(key)
+    }
+
+    /// Roll forward all durable multi-partition commit records. This runs
+    /// before lifecycle loading and orphan cleanup during `open`, so files
+    /// referenced by committed-but-incomplete batches are authoritative even
+    /// if their live markers were never reached before the crash.
+    fn recover_commit_wal(&self) -> Result<(), DbError> {
+        let _consistency = self.consistency.write().unwrap_or_else(|e| e.into_inner());
+        let meta = self.handle(0)?;
+        let read = meta.begin_read()?;
+        let (wal_start, wal_end) = commit_wal_range();
+        let mut records = Vec::new();
+        {
+            let table = read.open_table(KV_TABLE).map_err(storage_error)?;
+            let rows = table
+                .range(&wal_start[..]..&wal_end[..])
+                .map_err(storage_error)?;
+            for item in rows {
+                let (key, value) = item.map_err(storage_error)?;
+                records.push((key.value().to_vec(), value.value().to_vec()));
+            }
+        }
+        drop(read);
+        if records.is_empty() {
+            return Ok(());
+        }
+
+        for (wal_key, encoded) in records {
+            let record: MultiPartCommitRecord =
+                postcard::from_bytes(&encoded).map_err(|error| {
+                    DbError::Storage(format!(
+                        "corrupt multi-partition commit WAL record {wal_key:02x?}: {error}"
+                    ))
+                })?;
+            if record.version != WAL_FORMAT_V1 {
+                return Err(DbError::Storage(format!(
+                    "unsupported multi-partition commit WAL version {}",
+                    record.version
+                )));
+            }
+
+            // Data partitions are replayed before metadata, mirroring the
+            // original protocol. Puts and deletes are exact final-state key
+            // operations, so replay after a partial data commit is idempotent.
+            for (partition, ops) in &record.writes {
+                if *partition == 0 || ops.is_empty() {
+                    continue;
+                }
+                let handle = match self.handle(*partition) {
+                    Ok(handle) => handle,
+                    Err(_) => self.open_partition(*partition, true)?,
+                };
+                Self::commit_ops(&handle, ops, &[])?;
+            }
+
+            let metadata_ops = record
+                .writes
+                .iter()
+                .filter(|(partition, _)| *partition == 0)
+                .flat_map(|(_, ops)| ops.iter().cloned())
+                .collect::<Vec<_>>();
+            Self::commit_ops(&meta, &metadata_ops, &[wal_key])?;
+        }
+        Ok(())
+    }
+
+    #[cfg(test)]
+    fn scan_commit_wal_keys(&self) -> Result<Vec<Vec<u8>>, DbError> {
+        let meta = self.handle(0)?;
+        let read = meta.begin_read()?;
+        let table = read.open_table(KV_TABLE).map_err(storage_error)?;
+        let (wal_start, wal_end) = commit_wal_range();
+        let rows = table
+            .range(&wal_start[..]..&wal_end[..])
+            .map_err(storage_error)?;
+        let mut keys = Vec::new();
+        for item in rows {
+            let (key, _) = item.map_err(storage_error)?;
+            keys.push(key.value().to_vec());
+        }
+        Ok(keys)
+    }
+
+    fn persist_lifecycle(
+        &self,
+        partition: PartitionId,
+        state: PartitionLifecycle,
+    ) -> Result<(), DbError> {
+        let meta = self.handle(0)?;
+        let write = meta.begin_write()?;
+        {
+            let mut table = write.open_table(KV_TABLE).map_err(storage_error)?;
+            insert_lifecycle_marker(&mut table, partition, state)?;
+        }
+        write.commit().map_err(storage_error)?;
+        self.lifecycle
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(partition, state);
+        Ok(())
+    }
+
+    /// Partitions whose committed write/catalog registration must be published
+    /// live, plus catalog registrations whose committed deletion must tombstone
+    /// the partition. Both transitions are written in the partition-zero
+    /// transaction for this batch, so a crash cannot leave catalog metadata and
+    /// storage lifecycle visibility pointing in opposite directions.
+    fn lifecycle_transitions(&self, writes: &[PartitionWrites]) -> LifecycleTransitions {
+        let mut publish_candidates = BTreeSet::new();
+        let mut written_partitions = BTreeSet::new();
+        let mut mark_dropped = BTreeSet::new();
+        for (partition, ops) in writes {
+            if *partition != 0 && !ops.is_empty() {
+                publish_candidates.insert(*partition);
+                written_partitions.insert(*partition);
+            }
+            if *partition == 0 {
+                for (key, op) in ops {
+                    let Some(partition) = catalog_partition_id(key) else {
+                        continue;
+                    };
+                    if partition == 0 {
+                        continue;
+                    }
+                    match op {
+                        WriteOp::Put(_) => {
+                            publish_candidates.insert(partition);
+                        }
+                        WriteOp::Delete => {
+                            mark_dropped.insert(partition);
+                        }
+                    }
+                }
+            }
+        }
+
+        let states = self.lifecycle.read().unwrap_or_else(|e| e.into_inner());
+        let handles = self.partitions.read().unwrap_or_else(|e| e.into_inner());
+        let publish_live = publish_candidates
+            .into_iter()
+            .filter(|partition| {
+                states.get(partition) != Some(&PartitionLifecycle::Live)
+                    && (written_partitions.contains(partition) || handles.contains_key(partition))
+            })
+            .collect();
+        LifecycleTransitions {
+            publish_live,
+            mark_dropped,
+        }
+    }
+
+    fn note_partitions_live(&self, partitions: &BTreeSet<PartitionId>) {
+        let mut states = self.lifecycle.write().unwrap_or_else(|e| e.into_inner());
+        for partition in partitions {
+            states.insert(*partition, PartitionLifecycle::Live);
+        }
+    }
+
+    fn note_partitions_dropped(&self, partitions: &BTreeSet<PartitionId>) {
+        let mut states = self.lifecycle.write().unwrap_or_else(|e| e.into_inner());
+        for partition in partitions {
+            states.insert(*partition, PartitionLifecycle::Dropped);
+        }
+    }
+}
+
+struct RedbSnapshotPartition {
+    // Field order matters for drop order: the read transaction is released
+    // before the partition handle that may unlink a dropped file.
+    txn: redb::ReadTransaction,
+    _handle: Arc<PartitionHandle>,
+}
+
+struct RedbSnapshot {
+    partitions: BTreeMap<PartitionId, RedbSnapshotPartition>,
+}
+
+impl KvSnapshot for RedbSnapshot {
+    fn get(&self, partition: PartitionId, key: &[u8]) -> Result<Option<Vec<u8>>, DbError> {
+        let Some(partition) = self.partitions.get(&partition) else {
+            return Ok(None);
+        };
+        let table = partition.txn.open_table(KV_TABLE).map_err(storage_error)?;
+        table
+            .get(key)
+            .map_err(storage_error)?
+            .map(|guard| guard.value().to_vec())
+            .map_or(Ok(None), |v| Ok(Some(v)))
+    }
+
+    fn scan(
+        &self,
+        partition: PartitionId,
+        start: &[u8],
+        end: &[u8],
+    ) -> Result<Box<dyn Iterator<Item = Result<KvPair, DbError>> + Send>, DbError> {
+        let Some(partition) = self.partitions.get(&partition) else {
+            return Ok(Box::new(Vec::new().into_iter()));
+        };
+        let table = partition.txn.open_table(KV_TABLE).map_err(storage_error)?;
+        let iter = table.range(start..end).map_err(storage_error)?;
+        let mut rows = Vec::new();
+        for item in iter {
+            let (key, value) = item.map_err(storage_error)?;
+            rows.push((key.value().to_vec(), value.value().to_vec()));
+        }
+        Ok(Box::new(rows.into_iter().map(Ok)))
+    }
+}
+
+impl OrderedKv for RedbKv {
+    fn close(&self) -> Result<(), DbError> {
+        let _consistency = self.consistency.write().unwrap_or_else(|e| e.into_inner());
+        let handles: Vec<Arc<PartitionHandle>> = {
+            let mut guard = self.partitions.write().unwrap_or_else(|e| e.into_inner());
+            std::mem::take(&mut *guard).into_values().collect()
+        };
+        for handle in &handles {
+            // Close even when an old snapshot pins the Arc. redb transactions
+            // may retain internal resources briefly, but dropping this handle's
+            // Database object is synchronous and immediate reopen is no longer
+            // dependent on the commit coordinator still owning RedbKv.
+            handle.close_and_unlink_if_needed();
+        }
+        drop(handles);
+        Ok(())
+    }
+
+    fn snapshot(&self) -> Result<Arc<dyn KvSnapshot>, DbError> {
+        self.ensure_not_in_doubt()?;
+        let _consistency = self.consistency.read().unwrap_or_else(|e| e.into_inner());
+        let handles: Vec<Arc<PartitionHandle>> = self
+            .partitions
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .values()
+            .cloned()
+            .collect();
+        let mut partitions = BTreeMap::new();
+        for handle in handles {
+            let txn = handle.begin_read()?;
+            partitions.insert(
+                handle.id,
+                RedbSnapshotPartition {
+                    txn,
+                    _handle: handle,
+                },
+            );
+        }
+        Ok(Arc::new(RedbSnapshot { partitions }))
+    }
+
+    fn apply_batch(
+        &self,
+        writes: &[(PartitionId, Vec<(Vec<u8>, WriteOp)>)],
+    ) -> Result<(), DbError> {
+        self.ensure_not_in_doubt()?;
+        let _consistency = self.consistency.write().unwrap_or_else(|e| e.into_inner());
+        let normalized = Self::normalized_writes(writes);
+        if normalized.is_empty() {
+            return Ok(());
+        }
+        let transitions = self.lifecycle_transitions(writes);
+        let metadata_input = normalized.get(&0).cloned().unwrap_or_default();
+        let metadata_ops = Self::final_metadata_ops(&metadata_input, &transitions);
+        let data_writes = normalized
+            .iter()
+            .filter(|(partition, _)| **partition != 0)
+            .map(|(partition, ops)| (*partition, ops.clone()))
+            .collect::<Vec<_>>();
+
+        // Resolve all partition handles before the first commit so a missing
+        // partition cannot itself cause a partially applied batch.
+        let mut handles = BTreeMap::new();
+        for (partition, _) in &data_writes {
+            let handle = self.handle(*partition)?;
+            handles.insert(*partition, handle);
+        }
+        let meta = self.handle(0)?;
+
+        let touched_files = data_writes.len() + usize::from(!metadata_ops.is_empty());
+        if touched_files <= 1 {
+            // A single redb transaction is already atomic. This fast path
+            // covers ordinary unpartitioned/metadata-only commits and writes
+            // to one already-live data partition.
+            if let Some((partition, ops)) = data_writes.first() {
+                let handle = handles
+                    .get(partition)
+                    .expect("all batch partitions were resolved before writing");
+                Self::commit_ops(handle, ops, &[])?;
+            } else {
+                Self::commit_ops(&meta, &metadata_ops, &[])?;
+            }
+        } else {
+            // Multi-file batch: make the roll-forward record durable before
+            // any data commit. After that point the batch is logically
+            // committed; startup recovery replays exact final-state key
+            // operations idempotently if the process dies before completion.
+            let mut wal_writes = data_writes.clone();
+            wal_writes.push((0, metadata_ops.clone()));
+            wal_writes.sort_by_key(|(partition, _)| *partition);
+            let record = MultiPartCommitRecord {
+                version: WAL_FORMAT_V1,
+                writes: wal_writes,
+            };
+            let txn_id = self.next_wal_id.fetch_add(1, Ordering::AcqRel);
+            let wal_key = self.write_commit_wal_record(txn_id, &record)?;
+
+            for (partition, ops) in &data_writes {
+                let handle = handles
+                    .get(partition)
+                    .expect("all batch partitions were resolved before writing");
+                if let Err(error) = Self::commit_ops(handle, ops, &[]) {
+                    self.mark_wal_in_doubt();
+                    return Err(error);
+                }
+            }
+            if let Err(error) = Self::commit_ops(&meta, &metadata_ops, &[wal_key]) {
+                self.mark_wal_in_doubt();
+                return Err(error);
+            }
+        }
+
+        if !transitions.publish_live.is_empty() {
+            self.note_partitions_live(&transitions.publish_live);
+        }
+        if !transitions.mark_dropped.is_empty() {
+            self.note_partitions_dropped(&transitions.mark_dropped);
+        }
+        Ok(())
+    }
+
+    fn ensure_partition(&self, partition: PartitionId) -> Result<(), DbError> {
+        self.ensure_not_in_doubt()?;
+        let _consistency = self.consistency.write().unwrap_or_else(|e| e.into_inner());
+        if partition == 0 {
+            self.open_partition(0, true)?;
+            return Ok(());
+        }
+        let state = self
+            .lifecycle
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&partition)
+            .copied();
+        if state == Some(PartitionLifecycle::Dropped) {
+            return Err(DbError::Partition(format!(
+                "partition {partition} has been dropped"
+            )));
+        }
+        if self
+            .partitions
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains_key(&partition)
+        {
+            return Ok(());
+        }
+
+        if state == Some(PartitionLifecycle::Live) {
+            return Err(DbError::Storage(format!(
+                "live partition {partition} is missing from the open partition map"
+            )));
+        }
+        let path = self.partition_path(partition);
+        if path.exists() {
+            // A non-live file is quarantined, never trusted. Startup normally
+            // unlinks it, but deletion can be deferred on Windows; if the id
+            // is later reused, reuse must either remove that orphan first or
+            // fail rather than adopting stale bytes.
+            std::fs::remove_file(&path).map_err(|error| {
+                DbError::Storage(format!(
+                    "could not remove orphaned partition file {} before reuse: {error}",
+                    path.display()
+                ))
+            })?;
+        }
+        self.open_partition(partition, true)?;
+        if state.is_none() {
+            // Pending is process-local only. There is no need to dirty
+            // partition zero outside the commit coordinator: an unknown file
+            // and a pending file are both ignored on reopen. The partition
+            // becomes durable live only when a commit batch publishes it in
+            // partition 0.
+            self.lifecycle
+                .write()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(partition, PartitionLifecycle::Pending);
+        }
+        Ok(())
+    }
+
+    fn mark_partition_dropped(&self, partition: PartitionId) -> Result<(), DbError> {
+        self.ensure_not_in_doubt()?;
+        if partition == 0 {
+            return Err(DbError::Partition(
+                "the metadata partition cannot be dropped".into(),
+            ));
+        }
+        let _consistency = self.consistency.write().unwrap_or_else(|e| e.into_inner());
+        let known = self
+            .partitions
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains_key(&partition)
+            || self
+                .lifecycle
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .contains_key(&partition)
+            || self.partition_path(partition).exists();
+        if !known {
+            return Ok(());
+        }
+
+        // Persist the drop tombstone before removing the in-memory handle. A
+        // stale file left by a deferred/failed unlink can therefore never be
+        // resurrected into the live partition map by a later reopen.
+        self.persist_lifecycle(partition, PartitionLifecycle::Dropped)?;
+        let handle = self
+            .partitions
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&partition);
+        if let Some(handle) = handle {
+            handle.unlink_on_drop.store(true, Ordering::Release);
+            // If no snapshot holds the handle this is the last strong Arc and
+            // Drop unlinks now; otherwise unlink happens when readers finish.
+            drop(handle);
+        } else {
+            let _ = std::fs::remove_file(self.partition_path(partition));
+        }
+        Ok(())
+    }
+}
+
+impl Drop for RedbKv {
+    fn drop(&mut self) {
+        let _ = self.close();
+    }
+}
+
+fn insert_lifecycle_marker(
+    table: &mut redb::Table<'_, &[u8], &[u8]>,
+    partition: PartitionId,
+    state: PartitionLifecycle,
+) -> Result<(), DbError> {
+    let key = partition_lifecycle_key(partition);
+    let value = [state.byte()];
+    table
+        .insert(key.as_slice(), &value[..])
+        .map_err(storage_error)?;
+    Ok(())
+}
+
+fn storage_error(error: impl std::fmt::Display) -> DbError {
+    DbError::Storage(error.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn memory_snapshot_is_isolated_and_forked() {
+        let kv = InMemoryKv::default();
+        kv.apply_batch(&[(0, vec![(b"a".to_vec(), WriteOp::Put(b"one".to_vec()))])])
+            .unwrap();
+        let snap = kv.snapshot().unwrap();
+        let fork = kv.fork();
+        kv.apply_batch(&[(0, vec![(b"a".to_vec(), WriteOp::Put(b"two".to_vec()))])])
+            .unwrap();
+        assert_eq!(snap.get(0, b"a").unwrap(), Some(b"one".to_vec()));
+        assert_eq!(
+            fork.snapshot().unwrap().get(0, b"a").unwrap(),
+            Some(b"one".to_vec())
+        );
+        assert_eq!(
+            kv.snapshot().unwrap().get(0, b"a").unwrap(),
+            Some(b"two".to_vec())
+        );
+    }
+
+    fn snapshot_value(kv: &RedbKv, partition: PartitionId, key: &[u8]) -> Option<Vec<u8>> {
+        kv.snapshot().unwrap().get(partition, key).unwrap()
+    }
+
+    #[test]
+    fn redb_multi_partition_batch_uses_and_clears_rollforward_wal() {
+        let root = tempfile::tempdir().unwrap();
+        let kv = RedbKv::open(root.path()).unwrap();
+        kv.ensure_partition(1).unwrap();
+        kv.ensure_partition(2).unwrap();
+        kv.apply_batch(&[
+            (1, vec![(b"a".to_vec(), WriteOp::Put(b"one".to_vec()))]),
+            (2, vec![(b"b".to_vec(), WriteOp::Put(b"two".to_vec()))]),
+        ])
+        .unwrap();
+
+        assert!(
+            kv.scan_commit_wal_keys().unwrap().is_empty(),
+            "completed multi-partition batch must delete its WAL record"
+        );
+        assert_eq!(snapshot_value(&kv, 1, b"a"), Some(b"one".to_vec()));
+        assert_eq!(snapshot_value(&kv, 2, b"b"), Some(b"two".to_vec()));
+        assert_eq!(
+            kv.lifecycle
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&1),
+            Some(&PartitionLifecycle::Live)
+        );
+        assert_eq!(
+            kv.lifecycle
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&2),
+            Some(&PartitionLifecycle::Live)
+        );
+    }
+
+    #[test]
+    fn redb_startup_rolls_forward_partial_multi_partition_commit_before_cleanup() {
+        let root = tempfile::tempdir().unwrap();
+        let partition_one_ops = vec![(b"a".to_vec(), WriteOp::Put(b"one".to_vec()))];
+        let partition_two_ops = vec![(b"b".to_vec(), WriteOp::Put(b"two".to_vec()))];
+        let metadata_ops = vec![
+            (
+                partition_lifecycle_key(1),
+                WriteOp::Put(vec![PartitionLifecycle::Live.byte()]),
+            ),
+            (
+                partition_lifecycle_key(2),
+                WriteOp::Put(vec![PartitionLifecycle::Live.byte()]),
+            ),
+            (b"meta-test".to_vec(), WriteOp::Put(b"visible".to_vec())),
+        ];
+        let record = MultiPartCommitRecord {
+            version: WAL_FORMAT_V1,
+            writes: vec![
+                (1, partition_one_ops.clone()),
+                (2, partition_two_ops.clone()),
+                (0, metadata_ops),
+            ],
+        };
+
+        {
+            let kv = RedbKv::open(root.path()).unwrap();
+            kv.ensure_partition(1).unwrap();
+            kv.ensure_partition(2).unwrap();
+            kv.write_commit_wal_record(7, &record).unwrap();
+            // Simulate a crash after the first data partition commit but
+            // before partition two and the final metadata/WAL-deletion commit.
+            let handle = kv.handle(1).unwrap();
+            RedbKv::commit_ops(&handle, &partition_one_ops, &[]).unwrap();
+        }
+
+        let kv = RedbKv::open(root.path()).unwrap();
+        assert!(
+            kv.scan_commit_wal_keys().unwrap().is_empty(),
+            "recovery must remove the completed WAL record"
+        );
+        assert_eq!(snapshot_value(&kv, 1, b"a"), Some(b"one".to_vec()));
+        assert_eq!(snapshot_value(&kv, 2, b"b"), Some(b"two".to_vec()));
+        assert_eq!(
+            snapshot_value(&kv, 0, b"meta-test"),
+            Some(b"visible".to_vec())
+        );
+        assert_eq!(
+            kv.lifecycle
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&1),
+            Some(&PartitionLifecycle::Live)
+        );
+        assert_eq!(
+            kv.lifecycle
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&2),
+            Some(&PartitionLifecycle::Live)
+        );
+        assert!(root.path().join("chunks/part_1.redb").exists());
+        assert!(root.path().join("chunks/part_2.redb").exists());
+
+        // A second reopen proves the replayed partitions were classified as
+        // committed-live rather than cleaned as pending orphan files.
+        drop(kv);
+        let reopened = RedbKv::open(root.path()).unwrap();
+        assert_eq!(snapshot_value(&reopened, 1, b"a"), Some(b"one".to_vec()));
+        assert_eq!(snapshot_value(&reopened, 2, b"b"), Some(b"two".to_vec()));
+    }
+
+    #[test]
+    fn memory_scan_range_is_ordered() {
+        let kv = InMemoryKv::default();
+        kv.apply_batch(&[(
+            0,
+            vec![
+                (b"a".to_vec(), WriteOp::Put(vec![1])),
+                (b"c".to_vec(), WriteOp::Put(vec![3])),
+                (b"b".to_vec(), WriteOp::Put(vec![2])),
+            ],
+        )])
+        .unwrap();
+        let rows: Vec<_> = kv
+            .snapshot()
+            .unwrap()
+            .scan(0, b"a", b"c")
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(
+            rows,
+            vec![(b"a".to_vec(), vec![1]), (b"b".to_vec(), vec![2])]
+        );
+    }
+}

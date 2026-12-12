@@ -1,0 +1,22 @@
+[package]
+name = "trixdb-sql"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+trixdb-core.workspace = true
+trixdb-storage.workspace = true
+async-trait.workspace = true
+bytes.workspace = true
+chrono.workspace = true
+postcard.workspace = true
+rust_decimal.workspace = true
+serde.workspace = true
+sqlparser.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+tempfile = "3"

@@ -1,0 +1,872 @@
+//! DDL execution and persistent catalog maintenance.
+
+use sqlparser::ast::{
+    ColumnOption, CreateIndex, CreateTable, Expr, IndexColumn, ObjectType, SequenceOptions,
+    TableConstraint,
+};
+use trixdb_core::{DataType, DbError, PartitionMeta, PartitionSpec};
+use trixdb_storage::key_codec;
+use trixdb_storage::{Storage, Transaction};
+
+use crate::catalog::{
+    Catalog, ColumnDef, IndexColumnDef, IndexDef, SequenceDef, TableDef, allocate_counter_range,
+    delete_partition_bucket_guard, delete_partition_metadata, delete_sequence_catalog_entry,
+    delete_table_catalog_entry, persist_partition, persist_sequence, persist_table,
+    scan_partitions, write_partition_bucket_guard,
+};
+use crate::config::SessionConfig;
+use crate::expr::{Binder, Scope};
+use crate::ident::normalize_ident;
+use crate::keyutil::{
+    all_unique_index_guard_range, primary_key_guard_range, unique_index_guard_key,
+    unique_index_guard_range,
+};
+use crate::parser::PartitionClause;
+use crate::planner::{object_name_parts, resolve_schema_name};
+use crate::rowstore::{
+    delete_constraint_guards, delete_row_and_indexes, drop_partition_data_and_metadata,
+    partitions_for_scan, scan_table_rows,
+};
+use crate::values::convert_data_type;
+
+pub async fn create_table(
+    txn: &mut Transaction,
+    storage: &Storage,
+    catalog: &Catalog,
+    config: &SessionConfig,
+    create: &CreateTable,
+    partition_clause: Option<&PartitionClause>,
+) -> Result<Option<TableDef>, DbError> {
+    if create.or_replace
+        || create.temporary
+        || create.external
+        || create.dynamic
+        || create.transient
+        || create.volatile
+        || create.iceberg
+        || create.snapshot
+        || create.query.is_some()
+        || create.like.is_some()
+        || create.clone.is_some()
+        || create.partition_of.is_some()
+    {
+        return Err(DbError::Unsupported(
+            "unsupported CREATE TABLE form for embedded Oracle v1".into(),
+        ));
+    }
+    if create.columns.is_empty() {
+        return Err(DbError::Syntax("CREATE TABLE requires columns".into()));
+    }
+    let parts = object_name_parts(&create.name, config)?;
+    let (schema, name) = resolve_schema_name(&parts, config);
+    if catalog.table(&schema, &name).is_some() {
+        if create.if_not_exists {
+            return Ok(None);
+        }
+        return Err(DbError::TableAlreadyExists(format!(
+            "table {schema}.{name}"
+        )));
+    }
+
+    let mut columns = Vec::with_capacity(create.columns.len() + 1);
+    let mut pk_sets: Vec<Vec<usize>> = Vec::new();
+    let mut unique_sets: Vec<(Option<String>, Vec<usize>)> = Vec::new();
+
+    for ast_column in &create.columns {
+        let column_name = normalize_ident(&ast_column.name, config.dialect);
+        if columns
+            .iter()
+            .any(|column: &ColumnDef| column.name == column_name)
+        {
+            return Err(DbError::TableAlreadyExists(format!(
+                "duplicate column {column_name}"
+            )));
+        }
+        let data_type = convert_data_type(&ast_column.data_type, config.dialect)?;
+        let mut nullable = true;
+        let mut default_sql = None;
+        let column_idx = columns.len();
+        for option_def in &ast_column.options {
+            match &option_def.option {
+                ColumnOption::Null => nullable = true,
+                ColumnOption::NotNull => nullable = false,
+                ColumnOption::Default(expr) => default_sql = Some(expr.to_string()),
+                ColumnOption::PrimaryKey(_) => {
+                    nullable = false;
+                    pk_sets.push(vec![column_idx]);
+                }
+                ColumnOption::Unique(unique) => {
+                    let constraint_name = unique
+                        .name
+                        .as_ref()
+                        .or(unique.index_name.as_ref())
+                        .map(|ident| normalize_ident(ident, config.dialect));
+                    unique_sets.push((constraint_name, vec![column_idx]));
+                }
+                ColumnOption::Comment(_) | ColumnOption::DialectSpecific(_) => {}
+                other => {
+                    return Err(DbError::Unsupported(format!(
+                        "column option `{other}` is not supported"
+                    )));
+                }
+            }
+        }
+        let mut column = ColumnDef::visible(column_name, data_type, nullable);
+        column.default_sql = default_sql;
+        columns.push(column);
+    }
+
+    for constraint in &create.constraints {
+        match constraint {
+            TableConstraint::PrimaryKey(pk) => {
+                pk_sets.push(resolve_index_columns(&columns, &pk.columns, config)?);
+            }
+            TableConstraint::Unique(unique) => {
+                let constraint_name = unique
+                    .name
+                    .as_ref()
+                    .or(unique.index_name.as_ref())
+                    .map(|ident| normalize_ident(ident, config.dialect));
+                unique_sets.push((
+                    constraint_name,
+                    resolve_index_columns(&columns, &unique.columns, config)?,
+                ));
+            }
+            TableConstraint::Index(index) => {
+                let constraint_name = index
+                    .name
+                    .as_ref()
+                    .map(|ident| normalize_ident(ident, config.dialect));
+                unique_sets.push((
+                    constraint_name,
+                    resolve_index_columns(&columns, &index.columns, config)?,
+                ));
+            }
+            other => {
+                return Err(DbError::Unsupported(format!(
+                    "table constraint `{other}` is not supported"
+                )));
+            }
+        }
+    }
+
+    let primary_key = match pk_sets.len() {
+        0 => Vec::new(),
+        1 => pk_sets.remove(0),
+        _ => {
+            return Err(DbError::Constraint(
+                "multiple PRIMARY KEY constraints".into(),
+            ));
+        }
+    };
+    for index in &primary_key {
+        columns[*index].nullable = false;
+    }
+
+    let has_user_pk = !primary_key.is_empty();
+    let mut primary_key = primary_key;
+    if !has_user_pk {
+        columns.push(ColumnDef::hidden_rowid());
+        primary_key = vec![columns.len() - 1];
+    }
+
+    let partition = match partition_clause {
+        Some(clause) => {
+            let column_idx = columns
+                .iter()
+                .position(|column| column.name == clause.column)
+                .ok_or_else(|| {
+                    DbError::ColumnNotFound(format!("partition column {}", clause.column))
+                })?;
+            if columns[column_idx].data_type != DataType::Timestamp {
+                return Err(DbError::TypeMismatch(
+                    "partition column must have TIMESTAMP/DATE type".into(),
+                ));
+            }
+            columns[column_idx].nullable = false;
+            Some(PartitionSpec {
+                column_idx,
+                interval_unit: clause.interval_unit,
+                interval_count: clause.interval_count,
+                retention: clause.retention,
+                transition_bound: clause
+                    .initial_partitions
+                    .last()
+                    .map(|partition| partition.high_bound),
+            })
+        }
+        None => None,
+    };
+
+    // Allocate the object id outside the DDL transaction. This committed
+    // allocation cannot be rolled back (ids may have gaps), but independent
+    // concurrent DDL no longer conflicts on the shared counter key.
+    let table_id_u64 = allocate_counter_range(storage, "TABLE_ID", 1, 1).await?;
+    let table_id =
+        u32::try_from(table_id_u64).map_err(|_| DbError::Internal("table id overflow".into()))?;
+
+    let mut indexes = Vec::new();
+    let mut next_index_id = 1u32;
+    if has_user_pk {
+        indexes.push(IndexDef {
+            id: next_index_id,
+            name: format!("SYS_C{table_id}_PK"),
+            columns: primary_key
+                .iter()
+                .map(|column_idx| IndexColumnDef {
+                    column_idx: *column_idx,
+                    desc: false,
+                })
+                .collect(),
+            unique: true,
+        });
+        next_index_id += 1;
+    }
+    for (ordinal, (constraint_name, column_indexes)) in unique_sets.into_iter().enumerate() {
+        indexes.push(IndexDef {
+            id: next_index_id,
+            name: constraint_name.unwrap_or_else(|| format!("SYS_C{table_id}_U{ordinal}")),
+            columns: column_indexes
+                .into_iter()
+                .map(|column_idx| IndexColumnDef {
+                    column_idx,
+                    desc: false,
+                })
+                .collect(),
+            unique: true,
+        });
+        next_index_id += 1;
+    }
+    let _ = next_index_id;
+
+    let table = TableDef {
+        id: table_id,
+        schema,
+        name,
+        columns,
+        primary_key,
+        indexes,
+        partition,
+    };
+    persist_table(txn, &table)?;
+
+    // Oracle allows one or more explicit range partitions before the interval
+    // transition point. Their physical files are registered in the same
+    // catalog commit as the table: META_PARTITION writes make the storage
+    // transaction adopt them only when the whole DDL statement commits.
+    if let Some(clause) = partition_clause
+        && !clause.initial_partitions.is_empty()
+    {
+        validate_initial_partition_bounds(clause)?;
+        let mut low_bound = i64::MIN;
+        for initial in &clause.initial_partitions {
+            let id = allocate_counter_range(storage, "PARTITION_ID", 1, 1).await?;
+            storage.ensure_partition(id)?;
+            let partition = PartitionMeta {
+                id,
+                name: initial.name.clone(),
+                low_bound,
+                high_bound: initial.high_bound,
+            };
+            persist_partition(txn, table_id, &partition)?;
+            write_partition_bucket_guard(txn, table_id, &partition);
+            low_bound = initial.high_bound;
+        }
+    }
+    Ok(Some(table))
+}
+
+fn validate_initial_partition_bounds(clause: &PartitionClause) -> Result<(), DbError> {
+    let mut names = std::collections::HashSet::new();
+    let mut previous = i64::MIN;
+    for partition in &clause.initial_partitions {
+        if !names.insert(partition.name.clone()) {
+            return Err(DbError::Partition(format!(
+                "duplicate partition name {}",
+                partition.name
+            )));
+        }
+        if partition.high_bound <= previous {
+            return Err(DbError::Partition(
+                "initial partition bounds must be strictly increasing".into(),
+            ));
+        }
+        previous = partition.high_bound;
+    }
+    let transition = clause
+        .initial_partitions
+        .last()
+        .map(|partition| partition.high_bound)
+        .unwrap_or(i64::MIN);
+    if transition == i64::MAX {
+        return Err(DbError::Partition(
+            "interval transition bound cannot be MAXVALUE".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn resolve_index_columns(
+    columns: &[ColumnDef],
+    index_columns: &[IndexColumn],
+    config: &SessionConfig,
+) -> Result<Vec<usize>, DbError> {
+    let mut out = Vec::new();
+    for index_column in index_columns {
+        let name = match &index_column.column.expr {
+            Expr::Identifier(ident) => normalize_ident(ident, config.dialect),
+            Expr::CompoundIdentifier(parts) if parts.len() == 1 => {
+                normalize_ident(&parts[0], config.dialect)
+            }
+            other => {
+                return Err(DbError::Unsupported(format!(
+                    "index expression `{other}` is not supported"
+                )));
+            }
+        };
+        let index = columns
+            .iter()
+            .position(|column| column.name == name)
+            .ok_or_else(|| DbError::ColumnNotFound(name.clone()))?;
+        out.push(index);
+    }
+    if out.is_empty() {
+        return Err(DbError::Syntax("index requires columns".into()));
+    }
+    Ok(out)
+}
+
+pub fn create_index(
+    txn: &mut Transaction,
+    catalog: &Catalog,
+    config: &SessionConfig,
+    create: &CreateIndex,
+) -> Result<Option<(TableDef, IndexDef)>, DbError> {
+    if create.concurrently
+        || !create.include.is_empty()
+        || !create.with.is_empty()
+        || create.predicate.is_some()
+        || !create.index_options.is_empty()
+        || !create.alter_options.is_empty()
+    {
+        return Err(DbError::Unsupported(
+            "unsupported CREATE INDEX options".into(),
+        ));
+    }
+    let Some(name_object) = &create.name else {
+        return Err(DbError::Syntax("CREATE INDEX requires a name".into()));
+    };
+    let name_parts = object_name_parts(name_object, config)?;
+    let index_name = name_parts.last().cloned().unwrap_or_default();
+    let table_parts = object_name_parts(&create.table_name, config)?;
+    let (schema, table_name) = resolve_schema_name(&table_parts, config);
+    let Some(mut table) = catalog.table(&schema, &table_name) else {
+        return Err(DbError::TableNotFound(format!("{schema}.{table_name}")));
+    };
+    if catalog.find_index(&schema, &index_name).is_some() {
+        if create.if_not_exists {
+            return Ok(None);
+        }
+        return Err(DbError::TableAlreadyExists(format!(
+            "index {schema}.{index_name}"
+        )));
+    }
+    let columns = resolve_index_columns_with_direction(&table, &create.columns, config)?;
+    let id = table
+        .indexes
+        .iter()
+        .map(|index| index.id)
+        .max()
+        .unwrap_or(0)
+        + 1;
+    let index = IndexDef {
+        id,
+        name: index_name,
+        columns,
+        unique: create.unique,
+    };
+    table.indexes.push(index.clone());
+
+    // Backfill existing rows. `row_and_index_keys` uses the updated index list;
+    // the new index is always last, so write only that final key. Uniqueness is
+    // checked against rows already present in all table partitions.
+    let partitions = partitions_for_scan(txn, catalog, &table, None)?;
+    let rows = scan_table_rows(txn, &table, &partitions, None)?;
+    let desc = index
+        .columns
+        .iter()
+        .map(|column| column.desc)
+        .collect::<Vec<_>>();
+    let mut seen: Vec<Vec<trixdb_core::Value>> = Vec::new();
+    for row in rows {
+        let values = table.index_values(&index, &row.values);
+        if create.unique
+            && !values.iter().any(trixdb_core::Value::is_null)
+            && seen.iter().any(|existing| {
+                existing.len() == values.len()
+                    && existing
+                        .iter()
+                        .zip(&values)
+                        .all(|(a, b)| a.cmp_sort(b, true) == std::cmp::Ordering::Equal)
+            })
+        {
+            return Err(DbError::UniqueViolation(format!(
+                "existing rows violate unique index {}",
+                index.name
+            )));
+        }
+        seen.push(values.clone());
+        if create.unique && !values.iter().any(trixdb_core::Value::is_null) {
+            txn.put(
+                0,
+                unique_index_guard_key(table.id, index.id, &values),
+                Vec::new(),
+            );
+        }
+        let pk_values = table.pk_values(&row.values);
+        let key = key_codec::index_key(table.id, index.id, &values, &desc, &pk_values);
+        txn.put(row.partition, key, Vec::new());
+    }
+    persist_table(txn, &table)?;
+    Ok(Some((table, index)))
+}
+
+fn resolve_index_columns_with_direction(
+    table: &TableDef,
+    index_columns: &[IndexColumn],
+    config: &SessionConfig,
+) -> Result<Vec<IndexColumnDef>, DbError> {
+    let mut out = Vec::new();
+    for index_column in index_columns {
+        let name = match &index_column.column.expr {
+            Expr::Identifier(ident) => normalize_ident(ident, config.dialect),
+            Expr::CompoundIdentifier(parts) if parts.len() == 1 => {
+                normalize_ident(&parts[0], config.dialect)
+            }
+            other => {
+                return Err(DbError::Unsupported(format!(
+                    "index expression `{other}` is not supported"
+                )));
+            }
+        };
+        let column_idx = table
+            .column_index(&name)
+            .ok_or_else(|| DbError::ColumnNotFound(name.clone()))?;
+        if table.columns[column_idx].hidden {
+            return Err(DbError::Unsupported(
+                "indexes on hidden rowid columns are not supported".into(),
+            ));
+        }
+        out.push(IndexColumnDef {
+            column_idx,
+            desc: index_column.column.options.asc == Some(false),
+        });
+    }
+    if out.is_empty() {
+        return Err(DbError::Syntax("CREATE INDEX requires columns".into()));
+    }
+    Ok(out)
+}
+
+fn maintenance_partition_name(expr: &Expr, config: &SessionConfig) -> Result<String, DbError> {
+    match expr {
+        Expr::Identifier(ident) => Ok(normalize_ident(ident, config.dialect)),
+        other => Err(DbError::Unsupported(format!(
+            "partition name must be an identifier, got `{other}`"
+        ))),
+    }
+}
+
+fn partitioned_maintenance_table(
+    catalog: &Catalog,
+    config: &SessionConfig,
+    table_name: &sqlparser::ast::ObjectName,
+) -> Result<TableDef, DbError> {
+    let parts = object_name_parts(table_name, config)?;
+    let (schema, name) = resolve_schema_name(&parts, config);
+    let table = catalog
+        .table(&schema, &name)
+        .ok_or_else(|| DbError::TableNotFound(format!("{schema}.{name}")))?;
+    if table.partition.is_none() {
+        return Err(DbError::Unsupported(format!(
+            "partition maintenance requires a partitioned table: {schema}.{name}"
+        )));
+    }
+    Ok(table)
+}
+
+fn delete_partition_guard_rows(
+    txn: &mut Transaction,
+    table: &TableDef,
+    partition: u64,
+) -> Result<(), DbError> {
+    let (row_start, row_end) = key_codec::table_range(table.id);
+    for (_, encoded) in txn.scan(partition, &row_start, &row_end)? {
+        let row = key_codec::decode_row(&encoded)?;
+        delete_constraint_guards(txn, table, &row);
+    }
+    Ok(())
+}
+
+/// Execute Oracle `ALTER TABLE ... DROP PARTITION ...` for one or more named
+/// partitions. Data files are only unlinked by the session layer after the
+/// catalog-removal transaction commits.
+pub fn drop_table_partitions(
+    txn: &mut Transaction,
+    catalog: &Catalog,
+    config: &SessionConfig,
+    table_name: &sqlparser::ast::ObjectName,
+    partition_exprs: &[Expr],
+    if_exists: bool,
+) -> Result<Vec<u64>, DbError> {
+    let table = partitioned_maintenance_table(catalog, config, table_name)?;
+    let partitions = scan_partitions(txn, table.id)?;
+    let mut physical_partitions = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for expr in partition_exprs {
+        let partition_name = maintenance_partition_name(expr, config)?;
+        if !seen.insert(partition_name.clone()) {
+            continue;
+        }
+        let Some(partition) = partitions
+            .iter()
+            .find(|partition| partition.name == partition_name)
+            .cloned()
+        else {
+            if if_exists {
+                continue;
+            }
+            return Err(DbError::Partition(format!(
+                "partition {partition_name} does not exist on {}",
+                table.qualified_name()
+            )));
+        };
+        // Unique/PK guard keys deliberately live in metadata partition zero,
+        // so whole-partition removal must first remove the guards owned by
+        // rows in this partition.
+        delete_partition_guard_rows(txn, &table, partition.id)?;
+        drop_partition_data_and_metadata(txn, &table, partition.id)?;
+        if partition.id != 0 {
+            physical_partitions.push(partition.id);
+        }
+    }
+    Ok(physical_partitions)
+}
+
+/// Execute `TRUNCATE TABLE` / `ALTER TABLE ... TRUNCATE PARTITION` by removing
+/// row and secondary-index entries while preserving partition metadata.
+pub fn truncate_table_partitions(
+    txn: &mut Transaction,
+    catalog: &Catalog,
+    config: &SessionConfig,
+    table_name: &sqlparser::ast::ObjectName,
+    partition_exprs: Option<&[Expr]>,
+) -> Result<u64, DbError> {
+    let parts = object_name_parts(table_name, config)?;
+    let (schema, name) = resolve_schema_name(&parts, config);
+    let table = catalog
+        .table(&schema, &name)
+        .ok_or_else(|| DbError::TableNotFound(format!("{schema}.{name}")))?;
+    let available = if table.partition.is_some() {
+        scan_partitions(txn, table.id)?
+    } else {
+        vec![PartitionMeta {
+            id: 0,
+            name: "P0".into(),
+            low_bound: i64::MIN,
+            high_bound: i64::MAX,
+        }]
+    };
+    let selected: Vec<PartitionMeta> = match partition_exprs {
+        Some(exprs) => {
+            if table.partition.is_none() {
+                return Err(DbError::Unsupported(format!(
+                    "TRUNCATE PARTITION requires a partitioned table: {schema}.{name}"
+                )));
+            }
+            let mut selected = Vec::new();
+            let mut seen = std::collections::HashSet::new();
+            for expr in exprs {
+                let partition_name = maintenance_partition_name(expr, config)?;
+                if !seen.insert(partition_name.clone()) {
+                    continue;
+                }
+                let Some(partition) = available
+                    .iter()
+                    .find(|partition| partition.name == partition_name)
+                    .cloned()
+                else {
+                    return Err(DbError::Partition(format!(
+                        "partition {partition_name} does not exist on {}",
+                        table.qualified_name()
+                    )));
+                };
+                selected.push(partition);
+            }
+            selected
+        }
+        None => available,
+    };
+
+    let (row_start, row_end) = key_codec::table_range(table.id);
+    let mut affected = 0u64;
+    for partition in selected {
+        for (row_key, encoded) in txn.scan(partition.id, &row_start, &row_end)? {
+            let row = key_codec::decode_row(&encoded)?;
+            delete_row_and_indexes(txn, &table, partition.id, row_key, &row)?;
+            affected += 1;
+        }
+    }
+    Ok(affected)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DroppedObject {
+    pub schema: String,
+    pub name: String,
+    /// Physical partitions that may be unlinked only after the catalog-removal
+    /// transaction has committed successfully.
+    pub physical_partitions: Vec<u64>,
+}
+
+pub fn drop_object(
+    txn: &mut Transaction,
+    catalog: &Catalog,
+    config: &SessionConfig,
+    object_type: &ObjectType,
+    if_exists: bool,
+    names: &[sqlparser::ast::ObjectName],
+) -> Result<Vec<DroppedObject>, DbError> {
+    let mut dropped = Vec::new();
+    for name in names {
+        let parts = object_name_parts(name, config)?;
+        let (schema, object_name) = resolve_schema_name(&parts, config);
+        match object_type {
+            ObjectType::Table => {
+                let Some(table) = catalog.table(&schema, &object_name) else {
+                    if if_exists {
+                        continue;
+                    }
+                    return Err(DbError::TableNotFound(format!("{schema}.{object_name}")));
+                };
+                let physical_partitions = drop_table(txn, &table)?;
+                dropped.push(DroppedObject {
+                    schema,
+                    name: object_name,
+                    physical_partitions,
+                });
+            }
+            ObjectType::Index => {
+                let Some((table, index)) = catalog.find_index(&schema, &object_name) else {
+                    if if_exists {
+                        continue;
+                    }
+                    return Err(DbError::TableNotFound(format!(
+                        "index {schema}.{object_name}"
+                    )));
+                };
+                drop_index(txn, &table, &index)?;
+                dropped.push(DroppedObject {
+                    schema,
+                    name: object_name,
+                    physical_partitions: Vec::new(),
+                });
+            }
+            ObjectType::Sequence => {
+                let Some(sequence) = catalog.sequence(&schema, &object_name) else {
+                    if if_exists {
+                        continue;
+                    }
+                    return Err(DbError::TableNotFound(format!(
+                        "sequence {schema}.{object_name}"
+                    )));
+                };
+                delete_sequence_catalog_entry(txn, &sequence);
+                dropped.push(DroppedObject {
+                    schema,
+                    name: object_name,
+                    physical_partitions: Vec::new(),
+                });
+            }
+            other => {
+                return Err(DbError::Unsupported(format!(
+                    "DROP {other} is not supported"
+                )));
+            }
+        }
+    }
+    Ok(dropped)
+}
+
+fn drop_table(txn: &mut Transaction, table: &TableDef) -> Result<Vec<u64>, DbError> {
+    let partitions = if table.partition.is_some() {
+        scan_partitions(txn, table.id)?
+    } else {
+        vec![PartitionMeta {
+            id: 0,
+            name: "P0".into(),
+            low_bound: i64::MIN,
+            high_bound: i64::MAX,
+        }]
+    };
+    for partition in &partitions {
+        delete_table_keys_in_partition(txn, table, partition.id)?;
+    }
+    for partition in &partitions {
+        if table.partition.is_some() {
+            delete_partition_metadata(txn, table.id, partition.id);
+            delete_partition_bucket_guard(txn, table.id, partition);
+        }
+    }
+    // Cross-partition primary-key guards live in metadata partition zero and
+    // are not covered by per-partition row/index range deletion.
+    let (guard_start, guard_end) = primary_key_guard_range(table.id);
+    for (key, _) in txn.scan(0, &guard_start, &guard_end)? {
+        txn.delete(0, key);
+    }
+    let (unique_start, unique_end) = all_unique_index_guard_range(table.id);
+    for (key, _) in txn.scan(0, &unique_start, &unique_end)? {
+        txn.delete(0, key);
+    }
+    delete_table_catalog_entry(txn, table);
+    // The caller performs physical unlinking only after the catalog-removal
+    // transaction commits. Doing it here would make a failed/rolled-back DROP
+    // destroy data whose catalog entry survived.
+    Ok(partitions
+        .iter()
+        .filter(|partition| table.partition.is_some() && partition.id != 0)
+        .map(|partition| partition.id)
+        .collect())
+}
+
+fn delete_table_keys_in_partition(
+    txn: &mut Transaction,
+    table: &TableDef,
+    partition: u64,
+) -> Result<(), DbError> {
+    let (row_start, row_end) = key_codec::table_range(table.id);
+    for (key, _) in txn.scan(partition, &row_start, &row_end)? {
+        txn.delete(partition, key);
+    }
+    for index in &table.indexes {
+        let (start, end) = key_codec::index_range(table.id, index.id);
+        for (key, _) in txn.scan(partition, &start, &end)? {
+            txn.delete(partition, key);
+        }
+    }
+    Ok(())
+}
+
+fn drop_index(txn: &mut Transaction, table: &TableDef, index: &IndexDef) -> Result<(), DbError> {
+    let partitions = if table.partition.is_some() {
+        scan_partitions(txn, table.id)?
+    } else {
+        vec![PartitionMeta {
+            id: 0,
+            name: "P0".into(),
+            low_bound: i64::MIN,
+            high_bound: i64::MAX,
+        }]
+    };
+    let (start, end) = key_codec::index_range(table.id, index.id);
+    for partition in partitions {
+        for (key, _) in txn.scan(partition.id, &start, &end)? {
+            txn.delete(partition.id, key);
+        }
+    }
+    let (guard_start, guard_end) = unique_index_guard_range(table.id, index.id);
+    for (key, _) in txn.scan(0, &guard_start, &guard_end)? {
+        txn.delete(0, key);
+    }
+    let mut updated = table.clone();
+    updated.indexes.retain(|candidate| candidate.id != index.id);
+    persist_table(txn, &updated)?;
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn create_sequence(
+    txn: &mut Transaction,
+    storage: &Storage,
+    catalog: &Catalog,
+    config: &SessionConfig,
+    temporary: bool,
+    if_not_exists: bool,
+    name_object: &sqlparser::ast::ObjectName,
+    data_type: Option<&sqlparser::ast::DataType>,
+    sequence_options: &[SequenceOptions],
+    owned_by: Option<&sqlparser::ast::ObjectName>,
+) -> Result<Option<SequenceDef>, DbError> {
+    if temporary || owned_by.is_some() || data_type.is_some() {
+        return Err(DbError::Unsupported(
+            "temporary/typed/owned sequences are not supported".into(),
+        ));
+    }
+    let parts = object_name_parts(name_object, config)?;
+    let (schema, name) = resolve_schema_name(&parts, config);
+    if catalog.sequence(&schema, &name).is_some() {
+        if if_not_exists {
+            return Ok(None);
+        }
+        return Err(DbError::TableAlreadyExists(format!(
+            "sequence {schema}.{name}"
+        )));
+    }
+    let mut start = 1i64;
+    let mut increment = 1i64;
+    let mut min_value = None;
+    let mut max_value = None;
+    let mut cycle = false;
+    for option in sequence_options {
+        match option {
+            SequenceOptions::IncrementBy(expr, _) => increment = sequence_i64(expr, config)?,
+            SequenceOptions::StartWith(expr, _) => start = sequence_i64(expr, config)?,
+            SequenceOptions::MinValue(expr) => {
+                min_value = expr
+                    .as_ref()
+                    .map(|expr| sequence_i64(expr, config))
+                    .transpose()?
+            }
+            SequenceOptions::MaxValue(expr) => {
+                max_value = expr
+                    .as_ref()
+                    .map(|expr| sequence_i64(expr, config))
+                    .transpose()?
+            }
+            // In sqlparser this boolean represents the presence of `NO` in
+            // `NO CYCLE`; invert it for the actual cycle permission.
+            SequenceOptions::Cycle(no_cycle) => cycle = !*no_cycle,
+            SequenceOptions::Cache(_) => {}
+        }
+    }
+    if increment == 0 {
+        return Err(DbError::Constraint(
+            "sequence INCREMENT cannot be zero".into(),
+        ));
+    }
+    let id = u32::try_from(allocate_counter_range(storage, "SEQUENCE_ID", 1, 1).await?)
+        .map_err(|_| DbError::Internal("sequence id overflow".into()))?;
+    let sequence = SequenceDef {
+        id,
+        schema,
+        name,
+        start,
+        increment,
+        min_value,
+        max_value,
+        cycle,
+    };
+    persist_sequence(txn, &sequence)?;
+    Ok(Some(sequence))
+}
+
+fn sequence_i64(expr: &Expr, config: &SessionConfig) -> Result<i64, DbError> {
+    let mut binder = Binder::new(&[], config);
+    let bound = binder.bind(expr, &Scope::default())?;
+    match bound.eval(&trixdb_core::Row::new(Vec::new()), None)? {
+        trixdb_core::Value::Int64(value) => Ok(value),
+        other => Err(DbError::TypeMismatch(format!(
+            "sequence option must be an integer, got {other:?}"
+        ))),
+    }
+}

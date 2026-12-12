@@ -1,0 +1,20 @@
+[package]
+name = "trixdb-storage"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+trixdb-core.workspace = true
+bytes.workspace = true
+postcard.workspace = true
+redb.workspace = true
+rust_decimal = { workspace = true, features = ["serde-str"] }
+serde.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+tokio.workspace = true
+tempfile = "3"

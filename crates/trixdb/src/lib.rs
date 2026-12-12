@@ -1,0 +1,117 @@
+//! Embedded facade API for TrixDB.
+//!
+//! The facade is intentionally thin: all durable state and execution logic live
+//! in [`trixdb_sql::Engine`], while this crate provides the ergonomic embedding
+//! surface and re-exports the public types applications need.
+
+use std::path::Path;
+
+pub use trixdb_core as core;
+pub use trixdb_core::{ColumnMeta, DataType, DbError, Row, Value};
+pub use trixdb_server_tns::{TnsError, TnsHandle, TnsOptions};
+pub use trixdb_sql as sql;
+pub use trixdb_sql::{
+    Dialect, Engine, EngineOptions, ExecResult, QueryResult, Session, SessionConfig,
+};
+pub use trixdb_storage as storage;
+
+/// A database instance embedded in the current process.
+///
+/// Cloning is cheap: every clone shares the same underlying engine, storage,
+/// transaction coordinator, and catalog. Network listeners created through the
+/// server crate share that same engine rather than opening another database.
+#[derive(Clone)]
+pub struct Database {
+    engine: Engine,
+}
+
+impl Database {
+    /// Open or create a persistent database rooted at `path`.
+    pub fn open(path: impl AsRef<Path>) -> Result<Self, DbError> {
+        Ok(Self {
+            engine: Engine::open(path)?,
+        })
+    }
+
+    /// Create an ephemeral in-memory database. Startup is allocation-only and
+    /// intended for tests and embedded short-lived workloads.
+    pub fn in_memory() -> Result<Self, DbError> {
+        Ok(Self {
+            engine: Engine::in_memory()?,
+        })
+    }
+
+    /// Open or create a persistent database with explicit engine maintenance options.
+    pub fn open_with_options(
+        path: impl AsRef<Path>,
+        options: EngineOptions,
+    ) -> Result<Self, DbError> {
+        Ok(Self {
+            engine: Engine::open_with_options(path, options)?,
+        })
+    }
+
+    /// Create an ephemeral in-memory database with explicit engine maintenance options.
+    pub fn in_memory_with_options(options: EngineOptions) -> Result<Self, DbError> {
+        Ok(Self {
+            engine: Engine::in_memory_with_options(options)?,
+        })
+    }
+
+    /// Build a database around caller-provided storage.
+    pub fn from_storage(storage: storage::Storage) -> Result<Self, DbError> {
+        Ok(Self {
+            engine: Engine::new(storage)?,
+        })
+    }
+
+    /// Build a database around caller-provided storage and explicit maintenance options.
+    pub fn from_storage_with_options(
+        storage: storage::Storage,
+        options: EngineOptions,
+    ) -> Result<Self, DbError> {
+        Ok(Self {
+            engine: Engine::new_with_options(storage, options)?,
+        })
+    }
+
+    /// Start a protocol-agnostic SQL session.
+    pub fn session(&self, config: SessionConfig) -> Session {
+        self.engine.session(config)
+    }
+
+    /// Start an Oracle-dialect session using the default Oracle session settings.
+    pub fn oracle_session(&self) -> Session {
+        self.session(SessionConfig::oracle())
+    }
+
+    /// Access the lower-level engine for catalog, retention, and advanced use.
+    pub fn engine(&self) -> &Engine {
+        &self.engine
+    }
+
+    /// Start an Oracle-compatible TNS/TTI listener sharing this exact embedded
+    /// engine instance. The default development credential is password
+    /// `trixdb` for any user; use [`Database::serve_tns_with_options`] and a
+    /// real credential store for non-loopback deployments.
+    pub async fn serve_tns(&self, listen_addr: &str) -> Result<TnsHandle, TnsError> {
+        self.serve_tns_with_options(listen_addr, TnsOptions::default())
+            .await
+    }
+
+    /// Start an Oracle-compatible TNS/TTI listener with explicit options.
+    pub async fn serve_tns_with_options(
+        &self,
+        listen_addr: &str,
+        options: TnsOptions,
+    ) -> Result<TnsHandle, TnsError> {
+        trixdb_server_tns::serve(self.engine.clone(), listen_addr, options).await
+    }
+
+    /// Run one retention pass synchronously. This is deterministic and therefore
+    /// suitable for tests; the engine also runs the background janitor when it
+    /// is available.
+    pub async fn run_retention_now(&self) -> Result<(), DbError> {
+        self.engine.run_retention_now().await.map(|_| ())
+    }
+}

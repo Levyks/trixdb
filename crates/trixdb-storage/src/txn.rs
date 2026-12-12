@@ -1,0 +1,758 @@
+//! MVCC session transactions and the single group-commit coordinator.
+//!
+//! The coordinator serializes OCC validation and makes one `apply_batch` call
+//! per accepted group. `InMemoryKv` is atomic in process. `RedbKv` commits
+//! multi-partition batches through a partition-zero roll-forward WAL: the
+//! complete final-state write record becomes durable before any data partition
+//! commit, startup recovery replays incomplete records idempotently, and the
+//! metadata operations plus WAL deletion finish in one final redb transaction.
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+
+use tokio::sync::{mpsc, oneshot, watch};
+use trixdb_core::{DbError, PartitionId};
+
+use crate::kv::{KvPair, KvSnapshot, OrderedKv, PartitionWrites, WriteOp};
+
+/// Monotonic commit sequence number.
+pub type SequenceNumber = u64;
+
+/// Compound physical key used by the transaction/OCC layer.
+pub type ConflictKey = (PartitionId, Vec<u8>);
+/// Undo payload for one savepoint: previous write-buffer state for a key.
+pub type SavepointUndo = (ConflictKey, Option<WriteOp>);
+/// Named savepoint plus the undo records written after it was created.
+pub type Savepoint = (String, Vec<SavepointUndo>);
+
+/// Per-session transaction state. The snapshot is immutable; all mutations are
+/// buffered in memory until the commit coordinator validates and flushes them.
+pub struct TxnContext {
+    pub snapshot_seq: u64,
+    pub snapshot: Arc<dyn KvSnapshot>,
+    /// Uncommitted writes for this session, keyed by `(partition, key)`.
+    pub write_buf: BTreeMap<ConflictKey, WriteOp>,
+    /// Keys modified or explicitly locked by this transaction. They are checked
+    /// against committed write sets at commit time (optimistic concurrency).
+    pub conflict_keys: Vec<ConflictKey>,
+    /// Savepoint stack. Each entry owns the undo records for writes made after
+    /// that savepoint (and before any child savepoint).
+    pub savepoints: Vec<Savepoint>,
+}
+
+pub struct CommitRequest {
+    pub snapshot_seq: u64,
+    pub writes: Vec<PartitionWrites>,
+    pub conflict_keys: Vec<ConflictKey>,
+    pub reply: oneshot::Sender<Result<u64, DbError>>,
+}
+
+fn has_conflict(
+    committed_writers: &HashMap<(PartitionId, Vec<u8>), u64>,
+    batch_written: &HashSet<(PartitionId, Vec<u8>)>,
+    snapshot_seq: u64,
+    conflict_keys: &[(PartitionId, Vec<u8>)],
+) -> bool {
+    for key in conflict_keys {
+        if batch_written.contains(key) {
+            return true;
+        }
+        if committed_writers
+            .get(key)
+            .is_some_and(|commit_seq| *commit_seq > snapshot_seq)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn collect_batch(
+    first: CommitRequest,
+    rx: &mut mpsc::Receiver<CommitRequest>,
+) -> Vec<CommitRequest> {
+    let mut batch = vec![first];
+    while batch.len() < 64 {
+        match rx.try_recv() {
+            Ok(req) => batch.push(req),
+            Err(_) => break,
+        }
+    }
+    batch
+}
+
+fn partition_zero_last(mut writes: Vec<PartitionWrites>) -> Vec<PartitionWrites> {
+    // Data partitions are made durable before catalog/metadata writes. Redb
+    // uses this order inside its roll-forward WAL protocol; keeping it in the
+    // coordinator contract also prevents metadata visibility from preceding
+    // data durability in alternative OrderedKv implementations.
+    writes.sort_by_key(|(partition, _)| (*partition == 0, *partition));
+    writes
+}
+
+struct CoordinatorState {
+    kv: Arc<dyn OrderedKv>,
+    current_seq: Arc<AtomicU64>,
+    // Latest committed writer per key. Because commit sequence numbers are
+    // monotonic, this retains all information needed for OCC validation. Its
+    // memory is proportional to distinct written keys rather than the number
+    // of commits, and no correctness-critical history is truncated.
+    committed_writers: HashMap<ConflictKey, u64>,
+}
+
+impl CoordinatorState {
+    fn new(kv: Arc<dyn OrderedKv>, current_seq: Arc<AtomicU64>) -> Self {
+        Self {
+            kv,
+            current_seq,
+            committed_writers: HashMap::new(),
+        }
+    }
+
+    fn process_batch(&mut self, batch: Vec<CommitRequest>) {
+        let mut merged_writes: BTreeMap<PartitionId, Vec<(Vec<u8>, WriteOp)>> = BTreeMap::new();
+        let mut accepted = Vec::new();
+        // Only physical writes belong in this set. Lock-only validation keys
+        // must not poison later independent writers, while a lock key is still
+        // checked against writes that were serialized before it in this batch.
+        let mut batch_written: HashSet<ConflictKey> = HashSet::new();
+
+        for req in batch {
+            let mut write_keys: HashSet<ConflictKey> = HashSet::new();
+            for (pid, ops) in &req.writes {
+                for (key, _) in ops {
+                    write_keys.insert((*pid, key.clone()));
+                }
+            }
+
+            let mut validation_keys = write_keys.clone();
+            for (pid, key) in &req.conflict_keys {
+                validation_keys.insert((*pid, key.clone()));
+            }
+            let validation_keys: Vec<ConflictKey> = validation_keys.into_iter().collect();
+            if has_conflict(
+                &self.committed_writers,
+                &batch_written,
+                req.snapshot_seq,
+                &validation_keys,
+            ) {
+                let _ = req.reply.send(Err(DbError::SerializationConflict));
+                continue;
+            }
+
+            for key in &write_keys {
+                batch_written.insert(key.clone());
+            }
+            for (pid, ops) in req.writes {
+                merged_writes.entry(pid).or_default().extend(ops);
+            }
+            accepted.push((req.reply, write_keys));
+        }
+
+        if accepted.is_empty() {
+            return;
+        }
+
+        let write_vec = partition_zero_last(merged_writes.into_iter().collect());
+        match self.kv.apply_batch(&write_vec) {
+            Ok(()) => {
+                let new_seq = self.current_seq.fetch_add(1, Ordering::AcqRel) + 1;
+                // Only actual writes become committed versions. Lock-only keys
+                // validate against committed writes but never create a version.
+                for (_, keys) in &accepted {
+                    for key in keys {
+                        self.committed_writers.insert(key.clone(), new_seq);
+                    }
+                }
+                for (reply, _) in accepted {
+                    let _ = reply.send(Ok(new_seq));
+                }
+            }
+            Err(error) => {
+                let message = error.to_string();
+                for (reply, _) in accepted {
+                    let _ = reply.send(Err(DbError::Storage(message.clone())));
+                }
+            }
+        }
+    }
+}
+
+/// Single background task owning physical commits. Concurrent, non-conflicting
+/// transactions are validated in order and then flushed as one physical batch.
+pub async fn run_commit_coordinator(
+    kv: Arc<dyn OrderedKv>,
+    mut rx: mpsc::Receiver<CommitRequest>,
+    current_seq: Arc<AtomicU64>,
+) {
+    let mut state = CoordinatorState::new(kv, current_seq);
+    while let Some(first) = rx.recv().await {
+        let batch = collect_batch(first, &mut rx);
+        state.process_batch(batch);
+    }
+}
+
+/// Coordinator loop used by [`Storage`]. Shutdown is graceful: once signalled,
+/// the receiver is closed to new senders and already queued requests are
+/// drained before the dedicated thread exits.
+async fn run_commit_coordinator_with_shutdown(
+    kv: Arc<dyn OrderedKv>,
+    mut rx: mpsc::Receiver<CommitRequest>,
+    current_seq: Arc<AtomicU64>,
+    mut shutdown: watch::Receiver<bool>,
+) {
+    let mut state = CoordinatorState::new(kv, current_seq);
+    let mut closing = *shutdown.borrow();
+    if closing {
+        rx.close();
+    }
+
+    loop {
+        let first = if closing {
+            match rx.recv().await {
+                Some(first) => first,
+                None => break,
+            }
+        } else {
+            tokio::select! {
+                changed = shutdown.changed() => {
+                    if changed.is_err() || *shutdown.borrow() {
+                        rx.close();
+                        closing = true;
+                    }
+                    continue;
+                }
+                first = rx.recv() => {
+                    match first {
+                        Some(first) => first,
+                        None => break,
+                    }
+                }
+            }
+        };
+        let batch = collect_batch(first, &mut rx);
+        state.process_batch(batch);
+    }
+}
+
+struct CoordinatorHandle {
+    shutdown: watch::Sender<bool>,
+    join: std::thread::JoinHandle<()>,
+}
+
+impl CoordinatorHandle {
+    /// Ask the coordinator to drain queued work and exit, then synchronously
+    /// join its dedicated thread. Joining is what makes database close/drop
+    /// deterministic enough for an immediate redb reopen.
+    fn shutdown_and_join(self) -> Result<(), DbError> {
+        let _ = self.shutdown.send(true);
+        self.join
+            .join()
+            .map_err(|_| DbError::Storage("commit coordinator panicked".into()))
+    }
+}
+
+struct StorageInner {
+    kv: Arc<dyn OrderedKv>,
+    commit_tx: mpsc::Sender<CommitRequest>,
+    current_seq: Arc<AtomicU64>,
+    coordinator: Mutex<Option<CoordinatorHandle>>,
+}
+
+impl Drop for StorageInner {
+    fn drop(&mut self) {
+        if let Some(handle) = self
+            .coordinator
+            .get_mut()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        {
+            let _ = handle.shutdown_and_join();
+        }
+        let _ = self.kv.close();
+    }
+}
+
+/// Shared storage owner. Clones share the same backend, sequence counter,
+/// coordinator thread, and commit coordinator channel.
+#[derive(Clone)]
+pub struct Storage {
+    inner: Arc<StorageInner>,
+}
+
+impl Storage {
+    /// Create storage around an ordered KV backend. A small dedicated thread
+    /// runs the coordinator, so constructors are safe both inside and outside
+    /// an application Tokio runtime.
+    pub fn new(kv: Arc<dyn OrderedKv>) -> Result<Self, DbError> {
+        let (tx, rx) = mpsc::channel(1024);
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let current_seq = Arc::new(AtomicU64::new(0));
+        let coordinator_kv = kv.clone();
+        let coordinator_seq = current_seq.clone();
+        let join = std::thread::Builder::new()
+            .name("trixdb-commit-coordinator".into())
+            .spawn(move || {
+                let runtime = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build();
+                match runtime {
+                    Ok(runtime) => {
+                        runtime.block_on(run_commit_coordinator_with_shutdown(
+                            coordinator_kv,
+                            rx,
+                            coordinator_seq,
+                            shutdown_rx,
+                        ));
+                    }
+                    Err(error) => {
+                        tracing::error!(%error, "could not start commit coordinator runtime");
+                    }
+                }
+            })
+            .map_err(|e| DbError::Storage(format!("could not spawn commit coordinator: {e}")))?;
+        Ok(Self {
+            inner: Arc::new(StorageInner {
+                kv,
+                commit_tx: tx,
+                current_seq,
+                coordinator: Mutex::new(Some(CoordinatorHandle {
+                    shutdown: shutdown_tx,
+                    join,
+                })),
+            }),
+        })
+    }
+
+    pub fn in_memory() -> Result<Self, DbError> {
+        Self::new(Arc::new(crate::kv::InMemoryKv::default()))
+    }
+
+    pub fn redb(path: impl AsRef<std::path::Path>) -> Result<Self, DbError> {
+        Self::new(Arc::new(crate::kv::RedbKv::open(path)?))
+    }
+
+    pub fn kv(&self) -> Arc<dyn OrderedKv> {
+        self.inner.kv.clone()
+    }
+
+    pub fn current_seq(&self) -> u64 {
+        self.inner.current_seq.load(Ordering::Acquire)
+    }
+
+    /// Long-form alias for [`Storage::current_seq`].
+    pub fn current_sequence(&self) -> u64 {
+        self.current_seq()
+    }
+
+    pub fn begin(&self) -> Result<Transaction, DbError> {
+        // The coordinator increments the sequence only after a batch has been
+        // physically applied. Reading the sequence both before and after the
+        // snapshot therefore detects a commit racing snapshot creation. Retry
+        // in that rare race; otherwise the sequence and snapshot describe the
+        // same commit boundary rather than merely a conservative approximation.
+        let (snapshot_seq, snapshot) = loop {
+            let before = self.current_seq();
+            let snapshot = self.inner.kv.snapshot()?;
+            let after = self.current_seq();
+            if before == after {
+                break (before, snapshot);
+            }
+        };
+        Ok(Transaction {
+            ctx: TxnContext {
+                snapshot_seq,
+                snapshot,
+                write_buf: BTreeMap::new(),
+                conflict_keys: Vec::new(),
+                savepoints: Vec::new(),
+            },
+            commit_tx: self.inner.commit_tx.clone(),
+            finished: false,
+        })
+    }
+
+    /// Ensure a partition exists. Concurrent creation is synchronized by the
+    /// backend implementation.
+    pub fn ensure_partition(&self, partition: PartitionId) -> Result<(), DbError> {
+        self.inner.kv.ensure_partition(partition)
+    }
+
+    pub fn mark_partition_dropped(&self, partition: PartitionId) -> Result<(), DbError> {
+        self.inner.kv.mark_partition_dropped(partition)
+    }
+
+    /// Gracefully stop and join the commit coordinator, then close persistent
+    /// backend handles. This is idempotent; after it returns an immediate
+    /// redb reopen is deterministic once callers have dropped old snapshots.
+    pub fn close(&self) -> Result<(), DbError> {
+        let handle = self
+            .inner
+            .coordinator
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        let shutdown_result = match handle {
+            Some(handle) => handle.shutdown_and_join(),
+            None => Ok(()),
+        };
+        let close_result = self.inner.kv.close();
+        shutdown_result?;
+        close_result
+    }
+}
+
+/// One session transaction. Reads merge the immutable snapshot with this
+/// transaction's private write buffer, giving read-your-own-writes behavior
+/// without blocking other sessions.
+pub struct Transaction {
+    ctx: TxnContext,
+    commit_tx: mpsc::Sender<CommitRequest>,
+    finished: bool,
+}
+
+impl Transaction {
+    /// Immutable access to the underlying transaction context for executors
+    /// that need write-buffer/savepoint metadata.
+    pub fn context(&self) -> &TxnContext {
+        &self.ctx
+    }
+
+    /// Mutable context access. Prefer the `Transaction` methods so undo and
+    /// conflict-key invariants are maintained.
+    pub fn context_mut(&mut self) -> &mut TxnContext {
+        &mut self.ctx
+    }
+
+    pub fn snapshot_seq(&self) -> u64 {
+        self.ctx.snapshot_seq
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.ctx.write_buf.is_empty()
+    }
+
+    pub fn get(&self, partition: PartitionId, key: &[u8]) -> Result<Option<Vec<u8>>, DbError> {
+        if let Some(op) = self.ctx.write_buf.get(&(partition, key.to_vec())) {
+            return Ok(match op {
+                WriteOp::Put(value) => Some(value.clone()),
+                WriteOp::Delete => None,
+            });
+        }
+        self.ctx.snapshot.get(partition, key)
+    }
+
+    /// Two-way merged ordered scan over `[start, end)`. Buffered writes shadow
+    /// snapshot rows and buffered deletes suppress them.
+    pub fn scan(
+        &self,
+        partition: PartitionId,
+        start: &[u8],
+        end: &[u8],
+    ) -> Result<Vec<KvPair>, DbError> {
+        let snapshot_rows: Vec<KvPair> = self
+            .ctx
+            .snapshot
+            .scan(partition, start, end)?
+            .collect::<Result<_, _>>()?;
+        let mut buffered: Vec<(&(PartitionId, Vec<u8>), &WriteOp)> = self
+            .ctx
+            .write_buf
+            .iter()
+            .filter(|((pid, key), _)| {
+                *pid == partition && key.as_slice() >= start && key.as_slice() < end
+            })
+            .collect();
+        buffered.sort_by(|a, b| a.0.1.cmp(&b.0.1));
+
+        let mut out = Vec::new();
+        let mut snap_index = 0usize;
+        let mut buf_index = 0usize;
+        while snap_index < snapshot_rows.len() || buf_index < buffered.len() {
+            if buf_index >= buffered.len() {
+                out.push(snapshot_rows[snap_index].clone());
+                snap_index += 1;
+                continue;
+            }
+            let ((_, buf_key), op) = buffered[buf_index];
+            if snap_index >= snapshot_rows.len() {
+                if let WriteOp::Put(value) = op {
+                    out.push((buf_key.clone(), value.clone()));
+                }
+                buf_index += 1;
+                continue;
+            }
+            let (snap_key, snap_value) = &snapshot_rows[snap_index];
+            match buf_key.cmp(snap_key) {
+                std::cmp::Ordering::Less => {
+                    if let WriteOp::Put(value) = op {
+                        out.push((buf_key.clone(), value.clone()));
+                    }
+                    buf_index += 1;
+                }
+                std::cmp::Ordering::Equal => {
+                    if let WriteOp::Put(value) = op {
+                        out.push((buf_key.clone(), value.clone()));
+                    }
+                    buf_index += 1;
+                    snap_index += 1;
+                }
+                std::cmp::Ordering::Greater => {
+                    out.push((snap_key.clone(), snap_value.clone()));
+                    snap_index += 1;
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn put(&mut self, partition: PartitionId, key: Vec<u8>, value: Vec<u8>) {
+        self.record_undo(partition, &key);
+        self.ctx
+            .write_buf
+            .insert((partition, key.clone()), WriteOp::Put(value));
+        self.push_conflict_key(partition, key);
+    }
+
+    pub fn delete(&mut self, partition: PartitionId, key: Vec<u8>) {
+        self.record_undo(partition, &key);
+        self.ctx
+            .write_buf
+            .insert((partition, key.clone()), WriteOp::Delete);
+        self.push_conflict_key(partition, key);
+    }
+
+    fn push_conflict_key(&mut self, partition: PartitionId, key: Vec<u8>) {
+        let key = (partition, key);
+        if !self.ctx.conflict_keys.contains(&key) {
+            self.ctx.conflict_keys.push(key);
+        }
+    }
+
+    fn record_undo(&mut self, partition: PartitionId, key: &[u8]) {
+        let Some((_, undo)) = self.ctx.savepoints.last_mut() else {
+            return;
+        };
+        let compound = (partition, key.to_vec());
+        if undo.iter().any(|((p, k), _)| *p == partition && k == key) {
+            return;
+        }
+        let prior = self.ctx.write_buf.get(&compound).cloned();
+        undo.push((compound, prior));
+    }
+
+    pub fn savepoint(&mut self, name: impl Into<String>) {
+        self.ctx.savepoints.push((name.into(), Vec::new()));
+    }
+
+    pub fn rollback_to_savepoint(&mut self, name: &str) -> Result<(), DbError> {
+        let Some(index) = self
+            .ctx
+            .savepoints
+            .iter()
+            .rposition(|(n, _)| n.eq_ignore_ascii_case(name))
+        else {
+            return Err(DbError::Constraint(format!(
+                "savepoint {name} does not exist"
+            )));
+        };
+        let savepoints = self.ctx.savepoints.split_off(index);
+        let target_name = savepoints
+            .first()
+            .map(|(name, _)| name.clone())
+            .unwrap_or_else(|| name.to_string());
+        for (_, undo) in savepoints.into_iter().rev() {
+            for (compound, prior) in undo.into_iter().rev() {
+                match prior {
+                    Some(op) => {
+                        self.ctx.write_buf.insert(compound, op);
+                    }
+                    None => {
+                        self.ctx.write_buf.remove(&compound);
+                    }
+                }
+            }
+        }
+        // Writes automatically own their conflict keys. Rebuild that derived
+        // set after undoing so a rolled-back write cannot cause a spurious OCC
+        // conflict later. Keys manually inserted into the public conflict_keys
+        // field are outside this invariant and are not retained here.
+        self.ctx.conflict_keys = self.ctx.write_buf.keys().cloned().collect();
+        // Oracle keeps the named savepoint after ROLLBACK TO, but its already
+        // consumed undo entries must not be replayed by a second rollback.
+        self.ctx.savepoints.push((target_name, Vec::new()));
+        Ok(())
+    }
+
+    pub fn release_savepoint(&mut self, name: &str) -> Result<(), DbError> {
+        let Some(index) = self
+            .ctx
+            .savepoints
+            .iter()
+            .rposition(|(n, _)| n.eq_ignore_ascii_case(name))
+        else {
+            return Err(DbError::Constraint(format!(
+                "savepoint {name} does not exist"
+            )));
+        };
+        // RELEASE also destroys savepoints nested after the target. Move their
+        // undo records oldest-first into the parent savepoint (when one
+        // exists), keeping only the oldest record for each key. If there is no
+        // parent the undo information can be discarded because there is no
+        // earlier savepoint left to roll back to.
+        let released = self.ctx.savepoints.split_off(index);
+        if let Some((_, parent)) = self.ctx.savepoints.last_mut() {
+            for (_, undo) in released {
+                for entry in undo {
+                    if !parent.iter().any(|(compound, _)| compound == &entry.0) {
+                        parent.push(entry);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Commit through the group coordinator. On success the transaction is
+    /// consumed and the returned sequence is the commit sequence.
+    pub async fn commit(mut self) -> Result<u64, DbError> {
+        if self.finished {
+            return Err(DbError::Internal("transaction already finished".into()));
+        }
+        self.finished = true;
+        let mut grouped: BTreeMap<PartitionId, Vec<(Vec<u8>, WriteOp)>> = BTreeMap::new();
+        for ((partition, key), op) in std::mem::take(&mut self.ctx.write_buf) {
+            grouped.entry(partition).or_default().push((key, op));
+        }
+        let writes: Vec<_> = grouped.into_iter().collect();
+        if writes.is_empty() && self.ctx.conflict_keys.is_empty() {
+            return Ok(self.ctx.snapshot_seq);
+        }
+        let (tx, rx) = oneshot::channel();
+        let request = CommitRequest {
+            snapshot_seq: self.ctx.snapshot_seq,
+            writes,
+            conflict_keys: std::mem::take(&mut self.ctx.conflict_keys),
+            reply: tx,
+        };
+        self.commit_tx
+            .send(request)
+            .await
+            .map_err(|_| DbError::Storage("commit coordinator stopped".into()))?;
+        rx.await
+            .map_err(|_| DbError::Storage("commit coordinator dropped reply".into()))?
+    }
+
+    /// Roll back by discarding the in-memory write buffer. Nothing was written
+    /// to the backend before commit, so no physical undo is needed.
+    pub fn rollback(mut self) {
+        self.finished = true;
+        self.ctx.write_buf.clear();
+        self.ctx.conflict_keys.clear();
+        self.ctx.savepoints.clear();
+    }
+}
+
+impl Drop for Transaction {
+    fn drop(&mut self) {
+        // Dropping without commit is rollback-by-abandonment. The snapshot Arc
+        // is released here, which also allows a dropped redb partition file to
+        // unlink once it was the last reader.
+        self.ctx.write_buf.clear();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::kv::InMemoryKv;
+
+    fn storage() -> Storage {
+        Storage::new(Arc::new(InMemoryKv::default())).unwrap()
+    }
+
+    #[tokio::test]
+    async fn read_your_own_writes_and_scan_merge() {
+        let storage = storage();
+        let setup = storage.begin().unwrap();
+        let mut setup = setup;
+        setup.put(0, b"b".to_vec(), b"snap".to_vec());
+        setup.commit().await.unwrap();
+
+        let mut txn = storage.begin().unwrap();
+        txn.put(0, b"a".to_vec(), b"new".to_vec());
+        txn.put(0, b"b".to_vec(), b"shadow".to_vec());
+        txn.delete(0, b"c".to_vec());
+        assert_eq!(txn.get(0, b"a").unwrap(), Some(b"new".to_vec()));
+        assert_eq!(txn.get(0, b"b").unwrap(), Some(b"shadow".to_vec()));
+        let rows = txn.scan(0, b"a", b"z").unwrap();
+        assert_eq!(
+            rows,
+            vec![
+                (b"a".to_vec(), b"new".to_vec()),
+                (b"b".to_vec(), b"shadow".to_vec())
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn tombstone_suppresses_snapshot_row() {
+        let storage = storage();
+        let mut setup = storage.begin().unwrap();
+        setup.put(0, b"x".to_vec(), b"old".to_vec());
+        setup.commit().await.unwrap();
+        let mut txn = storage.begin().unwrap();
+        txn.delete(0, b"x".to_vec());
+        assert_eq!(txn.get(0, b"x").unwrap(), None);
+        assert!(txn.scan(0, b"a", b"z").unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn savepoint_rolls_back_only_later_writes() {
+        let storage = storage();
+        let mut txn = storage.begin().unwrap();
+        txn.put(0, b"a".to_vec(), b"1".to_vec());
+        txn.savepoint("s");
+        txn.put(0, b"a".to_vec(), b"2".to_vec());
+        txn.put(0, b"b".to_vec(), b"2".to_vec());
+        txn.rollback_to_savepoint("s").unwrap();
+        assert_eq!(txn.get(0, b"a").unwrap(), Some(b"1".to_vec()));
+        assert_eq!(txn.get(0, b"b").unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn occ_rejects_concurrent_same_key_commit() {
+        let storage = storage();
+        let mut a = storage.begin().unwrap();
+        let mut b = storage.begin().unwrap();
+        a.put(0, b"x".to_vec(), b"a".to_vec());
+        b.put(0, b"x".to_vec(), b"b".to_vec());
+        a.commit().await.unwrap();
+        assert!(matches!(
+            b.commit().await,
+            Err(DbError::SerializationConflict)
+        ));
+    }
+
+    #[tokio::test]
+    async fn group_commit_accepts_many_independent_writers() {
+        let storage = storage();
+        let mut tasks = Vec::new();
+        for i in 0..32u8 {
+            let storage = storage.clone();
+            tasks.push(tokio::spawn(async move {
+                let mut txn = storage.begin().unwrap();
+                txn.put(0, vec![i], vec![i]);
+                txn.commit().await
+            }));
+        }
+        for task in tasks {
+            task.await.unwrap().unwrap();
+        }
+        let snapshot = storage.kv().snapshot().unwrap();
+        for i in 0..32u8 {
+            assert_eq!(snapshot.get(0, &[i]).unwrap(), Some(vec![i]));
+        }
+    }
+}

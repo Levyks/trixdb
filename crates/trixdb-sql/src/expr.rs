@@ -1,0 +1,1379 @@
+//! Expression binding, type inference, and SQL three-valued evaluation.
+
+use std::collections::HashMap;
+
+use rust_decimal::Decimal;
+use sqlparser::ast::{
+    BinaryOperator, CaseWhen, CastKind, DataType as AstDataType, Expr, FunctionArg,
+    FunctionArgExpr, FunctionArguments, Ident, UnaryOperator, Value as AstValue,
+};
+use trixdb_core::{DataType, DbError, Row, Value};
+
+use crate::config::{Dialect, SessionConfig};
+use crate::datetime::{now_micros, parse_timestamp, parse_timestamp_with_format};
+use crate::ident::normalize_ident;
+use crate::values::{
+    NumericOp, coerce_value, convert_data_type, hex_decode, negate_numeric, numeric_binary,
+    value_to_display_string,
+};
+
+/// A column visible to the binder. Column ordering is row ordering.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ScopeColumn {
+    pub name: String,
+    pub qualifier: Option<String>,
+    pub data_type: DataType,
+    pub hidden: bool,
+}
+
+impl ScopeColumn {
+    pub fn new(
+        name: impl Into<String>,
+        qualifier: Option<String>,
+        data_type: DataType,
+        hidden: bool,
+    ) -> Self {
+        Self {
+            name: name.into(),
+            qualifier,
+            data_type,
+            hidden,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Scope {
+    pub columns: Vec<ScopeColumn>,
+}
+
+impl Scope {
+    pub fn empty_row() -> Self {
+        Self::default()
+    }
+
+    pub fn merge(&self, other: &Self) -> Self {
+        let mut columns = self.columns.clone();
+        columns.extend(other.columns.iter().cloned());
+        Self { columns }
+    }
+
+    pub fn resolve(&self, qualifier: Option<&str>, name: &str) -> Result<usize, DbError> {
+        let mut matches = Vec::new();
+        for (idx, column) in self.columns.iter().enumerate() {
+            if column.name != name {
+                continue;
+            }
+            if let Some(qualifier) = qualifier
+                && column.qualifier.as_deref() != Some(qualifier)
+            {
+                continue;
+            }
+            matches.push(idx);
+        }
+        match matches.len() {
+            0 => Err(DbError::ColumnNotFound(match qualifier {
+                Some(q) => format!("{q}.{name}"),
+                None => name.to_string(),
+            })),
+            1 => Ok(matches[0]),
+            _ if qualifier.is_none() => Err(DbError::ColumnNotFound(format!(
+                "ambiguous column reference `{name}`"
+            ))),
+            _ => Err(DbError::ColumnNotFound(format!(
+                "ambiguous qualified column reference `{name}`"
+            ))),
+        }
+    }
+
+    pub fn column_meta(&self, include_hidden: bool) -> Vec<trixdb_core::ColumnMeta> {
+        self.columns
+            .iter()
+            .filter(|column| include_hidden || !column.hidden)
+            .map(|column| {
+                trixdb_core::ColumnMeta::new(column.name.clone(), column.data_type.clone(), true)
+            })
+            .collect()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum BoundExpr {
+    Literal(Value),
+    Column {
+        index: usize,
+        data_type: DataType,
+    },
+    Unary {
+        op: UnaryOperator,
+        expr: Box<BoundExpr>,
+    },
+    Binary {
+        left: Box<BoundExpr>,
+        op: BinaryOperator,
+        right: Box<BoundExpr>,
+    },
+    IsNull {
+        expr: Box<BoundExpr>,
+        negated: bool,
+    },
+    IsBool {
+        expr: Box<BoundExpr>,
+        value: bool,
+        negated: bool,
+    },
+    Between {
+        expr: Box<BoundExpr>,
+        negated: bool,
+        low: Box<BoundExpr>,
+        high: Box<BoundExpr>,
+    },
+    InList {
+        expr: Box<BoundExpr>,
+        list: Vec<BoundExpr>,
+        negated: bool,
+    },
+    Like {
+        expr: Box<BoundExpr>,
+        negated: bool,
+        pattern: Box<BoundExpr>,
+        case_insensitive: bool,
+        escape_char: Option<char>,
+    },
+    Scalar {
+        func: ScalarFunc,
+        args: Vec<BoundExpr>,
+    },
+    Cast {
+        expr: Box<BoundExpr>,
+        data_type: DataType,
+    },
+    Case {
+        operand: Option<Box<BoundExpr>>,
+        conditions: Vec<(BoundExpr, BoundExpr)>,
+        else_result: Option<Box<BoundExpr>>,
+    },
+    Aggregate(AggregateSpec),
+    AggregateRef(usize),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScalarFunc {
+    Nvl,
+    Coalesce,
+    Upper,
+    Lower,
+    Length,
+    Sysdate,
+    Systimestamp,
+    ToDate,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AggregateFunc {
+    Count,
+    Sum,
+    Min,
+    Max,
+    Avg,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct AggregateSpec {
+    pub func: AggregateFunc,
+    /// `None` represents `COUNT(*)`.
+    pub arg: Option<Box<BoundExpr>>,
+    pub distinct: bool,
+}
+
+fn bind_like_escape_char(
+    escape_char: Option<&sqlparser::ast::ValueWithSpan>,
+) -> Result<Option<char>, DbError> {
+    let Some(escape_char) = escape_char else {
+        return Ok(None);
+    };
+    let text = match &escape_char.value {
+        AstValue::SingleQuotedString(text)
+        | AstValue::DoubleQuotedString(text)
+        | AstValue::EscapedStringLiteral(text)
+        | AstValue::UnicodeStringLiteral(text)
+        | AstValue::NationalStringLiteral(text) => text.as_str(),
+        AstValue::QuoteDelimitedStringLiteral(text)
+        | AstValue::NationalQuoteDelimitedStringLiteral(text) => text.value.as_str(),
+        other => {
+            return Err(DbError::TypeMismatch(format!(
+                "LIKE ESCAPE must be a one-character string, got `{other}`"
+            )));
+        }
+    };
+    let mut chars = text.chars();
+    match (chars.next(), chars.next()) {
+        (Some(ch), None) => Ok(Some(ch)),
+        _ => Err(DbError::TypeMismatch(
+            "LIKE ESCAPE must be exactly one character".into(),
+        )),
+    }
+}
+
+#[derive(Clone)]
+pub struct Binder<'a> {
+    binds: &'a [Value],
+    config: &'a SessionConfig,
+    next_positional: usize,
+    named_positions: HashMap<String, usize>,
+}
+
+impl<'a> Binder<'a> {
+    pub fn new(binds: &'a [Value], config: &'a SessionConfig) -> Self {
+        Self {
+            binds,
+            config,
+            next_positional: 0,
+            named_positions: HashMap::new(),
+        }
+    }
+
+    pub fn dialect(&self) -> Dialect {
+        self.config.dialect
+    }
+
+    pub fn bind(&mut self, expr: &Expr, scope: &Scope) -> Result<BoundExpr, DbError> {
+        match expr {
+            Expr::Identifier(ident) => self.bind_identifier(ident, scope),
+            Expr::CompoundIdentifier(parts) => self.bind_compound_identifier(parts, scope),
+            Expr::Nested(inner) => self.bind(inner, scope),
+            Expr::OuterJoin(_) => Err(DbError::Unsupported(
+                "Oracle (+) outer-join syntax is not supported; use ANSI OUTER JOIN".into(),
+            )),
+            Expr::Value(value) => self.bind_literal(value),
+            Expr::TypedString(typed) => {
+                let raw = typed
+                    .value
+                    .value
+                    .clone()
+                    .into_string()
+                    .ok_or_else(|| DbError::Syntax("typed literal must be a string".into()))?;
+                match typed.data_type {
+                    AstDataType::Date
+                    | AstDataType::Timestamp(_, _)
+                    | AstDataType::TimestampNtz(_) => {
+                        Ok(BoundExpr::Literal(Value::Timestamp(parse_timestamp(&raw)?)))
+                    }
+                    _ => {
+                        let target = convert_data_type(&typed.data_type, self.config.dialect)?;
+                        let coerced = coerce_value(self.normalize_string(raw), &target)?;
+                        Ok(BoundExpr::Literal(coerced))
+                    }
+                }
+            }
+            Expr::UnaryOp { op, expr } => Ok(BoundExpr::Unary {
+                op: *op,
+                expr: Box::new(self.bind(expr, scope)?),
+            }),
+            Expr::BinaryOp { left, op, right } => Ok(BoundExpr::Binary {
+                left: Box::new(self.bind(left, scope)?),
+                op: op.clone(),
+                right: Box::new(self.bind(right, scope)?),
+            }),
+            Expr::IsNull(inner) => Ok(BoundExpr::IsNull {
+                expr: Box::new(self.bind(inner, scope)?),
+                negated: false,
+            }),
+            Expr::IsNotNull(inner) => Ok(BoundExpr::IsNull {
+                expr: Box::new(self.bind(inner, scope)?),
+                negated: true,
+            }),
+            Expr::IsTrue(inner) => Ok(BoundExpr::IsBool {
+                expr: Box::new(self.bind(inner, scope)?),
+                value: true,
+                negated: false,
+            }),
+            Expr::IsNotTrue(inner) => Ok(BoundExpr::IsBool {
+                expr: Box::new(self.bind(inner, scope)?),
+                value: true,
+                negated: true,
+            }),
+            Expr::IsFalse(inner) => Ok(BoundExpr::IsBool {
+                expr: Box::new(self.bind(inner, scope)?),
+                value: false,
+                negated: false,
+            }),
+            Expr::IsNotFalse(inner) => Ok(BoundExpr::IsBool {
+                expr: Box::new(self.bind(inner, scope)?),
+                value: false,
+                negated: true,
+            }),
+            Expr::Between {
+                expr: inner,
+                negated,
+                low,
+                high,
+            } => Ok(BoundExpr::Between {
+                expr: Box::new(self.bind(inner, scope)?),
+                negated: *negated,
+                low: Box::new(self.bind(low, scope)?),
+                high: Box::new(self.bind(high, scope)?),
+            }),
+            Expr::InList {
+                expr: inner,
+                list,
+                negated,
+            } => Ok(BoundExpr::InList {
+                expr: Box::new(self.bind(inner, scope)?),
+                list: list
+                    .iter()
+                    .map(|item| self.bind(item, scope))
+                    .collect::<Result<Vec<_>, _>>()?,
+                negated: *negated,
+            }),
+            Expr::Like {
+                negated,
+                expr: inner,
+                pattern,
+                escape_char,
+                ..
+            } => Ok(BoundExpr::Like {
+                expr: Box::new(self.bind(inner, scope)?),
+                negated: *negated,
+                pattern: Box::new(self.bind(pattern, scope)?),
+                case_insensitive: false,
+                escape_char: bind_like_escape_char(escape_char.as_ref())?,
+            }),
+            Expr::ILike {
+                negated,
+                expr: inner,
+                pattern,
+                escape_char,
+                ..
+            } => Ok(BoundExpr::Like {
+                expr: Box::new(self.bind(inner, scope)?),
+                negated: *negated,
+                pattern: Box::new(self.bind(pattern, scope)?),
+                case_insensitive: true,
+                escape_char: bind_like_escape_char(escape_char.as_ref())?,
+            }),
+            Expr::Function(function) => self.bind_function(function, scope),
+            Expr::Cast {
+                kind,
+                expr: inner,
+                data_type,
+                ..
+            } => {
+                if matches!(kind, CastKind::TryCast | CastKind::SafeCast) {
+                    return Err(DbError::Unsupported("TRY_CAST is not supported".into()));
+                }
+                Ok(BoundExpr::Cast {
+                    expr: Box::new(self.bind(inner, scope)?),
+                    data_type: convert_data_type(data_type, self.config.dialect)?,
+                })
+            }
+            Expr::Case {
+                operand,
+                conditions,
+                else_result,
+                ..
+            } => {
+                let operand = operand
+                    .as_ref()
+                    .map(|expr| self.bind(expr, scope).map(Box::new))
+                    .transpose()?;
+                let mut bound_conditions = Vec::with_capacity(conditions.len());
+                for CaseWhen { condition, result } in conditions {
+                    bound_conditions
+                        .push((self.bind(condition, scope)?, self.bind(result, scope)?));
+                }
+                Ok(BoundExpr::Case {
+                    operand,
+                    conditions: bound_conditions,
+                    else_result: else_result
+                        .as_ref()
+                        .map(|expr| self.bind(expr, scope).map(Box::new))
+                        .transpose()?,
+                })
+            }
+            other => Err(DbError::Unsupported(format!(
+                "unsupported expression `{other}`"
+            ))),
+        }
+    }
+
+    fn bind_identifier(&mut self, ident: &Ident, scope: &Scope) -> Result<BoundExpr, DbError> {
+        let name = normalize_ident(ident, self.config.dialect);
+        if ident.quote_style.is_none() {
+            match name.as_str() {
+                "SYSDATE" => {
+                    return Ok(BoundExpr::Scalar {
+                        func: ScalarFunc::Sysdate,
+                        args: Vec::new(),
+                    });
+                }
+                "SYSTIMESTAMP" => {
+                    return Ok(BoundExpr::Scalar {
+                        func: ScalarFunc::Systimestamp,
+                        args: Vec::new(),
+                    });
+                }
+                _ => {}
+            }
+        }
+        let index = scope.resolve(None, &name)?;
+        Ok(BoundExpr::Column {
+            index,
+            data_type: scope.columns[index].data_type.clone(),
+        })
+    }
+
+    fn bind_compound_identifier(
+        &mut self,
+        parts: &[Ident],
+        scope: &Scope,
+    ) -> Result<BoundExpr, DbError> {
+        if parts.len() == 1 {
+            return self.bind_identifier(&parts[0], scope);
+        }
+        let normalized = parts
+            .iter()
+            .map(|part| normalize_ident(part, self.config.dialect))
+            .collect::<Vec<_>>();
+        if normalized
+            .last()
+            .is_some_and(|part| part == "NEXTVAL" || part == "CURRVAL")
+        {
+            return Err(DbError::Internal(
+                "sequence reference escaped statement preprocessing".into(),
+            ));
+        }
+        let (qualifier, column) = match normalized.as_slice() {
+            [qualifier, column] => (qualifier.clone(), column.clone()),
+            [schema, table, column] => (format!("{schema}.{table}"), column.clone()),
+            _ => {
+                return Err(DbError::Unsupported(
+                    "too many qualification parts in column reference".into(),
+                ));
+            }
+        };
+        // Prefer exact alias qualification, but accept schema.table qualification.
+        let index = scope.resolve(Some(&qualifier), &column).or_else(|_| {
+            let alias = qualifier
+                .rsplit('.')
+                .next()
+                .unwrap_or(&qualifier)
+                .to_string();
+            scope.resolve(Some(&alias), &column)
+        })?;
+        Ok(BoundExpr::Column {
+            index,
+            data_type: scope.columns[index].data_type.clone(),
+        })
+    }
+
+    fn bind_literal(
+        &mut self,
+        value: &sqlparser::ast::ValueWithSpan,
+    ) -> Result<BoundExpr, DbError> {
+        let value = match &value.value {
+            AstValue::Number(text, _) => {
+                if !text.contains(['.', 'e', 'E']) {
+                    if let Ok(v) = text.parse::<i64>() {
+                        Value::Int64(v)
+                    } else {
+                        Value::Decimal(text.parse::<Decimal>().map_err(|_| {
+                            DbError::Syntax(format!("invalid numeric literal `{text}`"))
+                        })?)
+                    }
+                } else {
+                    Value::Decimal(text.parse::<Decimal>().map_err(|_| {
+                        DbError::Syntax(format!("invalid numeric literal `{text}`"))
+                    })?)
+                }
+            }
+            AstValue::SingleQuotedString(s)
+            | AstValue::DoubleQuotedString(s)
+            | AstValue::EscapedStringLiteral(s)
+            | AstValue::UnicodeStringLiteral(s)
+            | AstValue::NationalStringLiteral(s) => self.normalize_string(s.clone()),
+            AstValue::QuoteDelimitedStringLiteral(s)
+            | AstValue::NationalQuoteDelimitedStringLiteral(s) => {
+                self.normalize_string(s.value.clone())
+            }
+            AstValue::HexStringLiteral(s) => Value::Bytes(hex_decode(s)?),
+            AstValue::Boolean(v) => Value::Bool(*v),
+            AstValue::Null => Value::Null,
+            AstValue::Placeholder(text) => self.bind_value_for_placeholder(text)?,
+            other => {
+                return Err(DbError::Unsupported(format!(
+                    "unsupported literal `{other}`"
+                )));
+            }
+        };
+        Ok(BoundExpr::Literal(value))
+    }
+
+    fn normalize_string(&self, value: String) -> Value {
+        if self.config.empty_string_as_null && value.is_empty() {
+            Value::Null
+        } else {
+            Value::Varchar(value)
+        }
+    }
+
+    fn bind_value_for_placeholder(&mut self, text: &str) -> Result<Value, DbError> {
+        let index = if text == "?" {
+            let index = self.next_positional;
+            self.next_positional += 1;
+            index
+        } else if let Some(number) = text.strip_prefix(':').and_then(|v| v.parse::<usize>().ok()) {
+            if number == 0 {
+                return Err(DbError::TypeMismatch(
+                    "Oracle bind positions are one-based".into(),
+                ));
+            }
+            number - 1
+        } else if text.starts_with(':') || text.starts_with('$') {
+            // Named binds are supplied positionally by this embedded API, but a
+            // repeated name denotes the same Oracle bind variable rather than a
+            // new positional slot.
+            if let Some(index) = self.named_positions.get(text) {
+                *index
+            } else {
+                let index = self.next_positional;
+                self.next_positional += 1;
+                self.named_positions.insert(text.to_string(), index);
+                index
+            }
+        } else {
+            return Err(DbError::TypeMismatch(format!(
+                "unsupported bind placeholder `{text}`"
+            )));
+        };
+        let Some(value) = self.binds.get(index) else {
+            return Err(DbError::TypeMismatch(format!(
+                "bind `{}` requires value at index {index}, but only {} values were supplied",
+                text,
+                self.binds.len()
+            )));
+        };
+        Ok(match value {
+            Value::Varchar(s) if self.config.empty_string_as_null && s.is_empty() => Value::Null,
+            other => other.clone(),
+        })
+    }
+
+    fn bind_function(
+        &mut self,
+        function: &sqlparser::ast::Function,
+        scope: &Scope,
+    ) -> Result<BoundExpr, DbError> {
+        let Some(name_part) = function.name.0.last().and_then(|part| part.as_ident()) else {
+            return Err(DbError::Unsupported("dynamic function name".into()));
+        };
+        // Function names are case-insensitive keywords in both dialects. In
+        // particular, MySQL-style lower-case identifier folding must not make
+        // built-in functions unreachable.
+        let name = name_part.value.to_uppercase();
+        if function.over.is_some() {
+            return Err(DbError::Unsupported(format!(
+                "window function `{name}` is not supported"
+            )));
+        }
+
+        if matches!(name.as_str(), "COUNT" | "SUM" | "MIN" | "MAX" | "AVG") {
+            let func = match name.as_str() {
+                "COUNT" => AggregateFunc::Count,
+                "SUM" => AggregateFunc::Sum,
+                "MIN" => AggregateFunc::Min,
+                "MAX" => AggregateFunc::Max,
+                _ => AggregateFunc::Avg,
+            };
+            let mut args = self.function_args(function, scope)?;
+            let wildcard = function_arg_is_wildcard(function);
+            if wildcard {
+                if func != AggregateFunc::Count {
+                    return Err(DbError::TypeMismatch(format!(
+                        "{name}(*) is only valid for COUNT"
+                    )));
+                }
+                args.clear();
+            }
+            let expected = usize::from(func != AggregateFunc::Count || !wildcard);
+            if args.len() != expected && !(func == AggregateFunc::Count && args.len() <= 1) {
+                return Err(DbError::TypeMismatch(format!(
+                    "{name} expects {} argument(s), got {}",
+                    expected,
+                    args.len()
+                )));
+            }
+            let distinct = matches!(
+                &function.args,
+                FunctionArguments::List(list)
+                    if matches!(list.duplicate_treatment, Some(sqlparser::ast::DuplicateTreatment::Distinct))
+            );
+            return Ok(BoundExpr::Aggregate(AggregateSpec {
+                func,
+                arg: args.pop().map(Box::new),
+                distinct,
+            }));
+        }
+
+        let args = self.function_args(function, scope)?;
+        let func = match name.as_str() {
+            "NVL" => ScalarFunc::Nvl,
+            "COALESCE" => ScalarFunc::Coalesce,
+            "UPPER" => ScalarFunc::Upper,
+            "LOWER" => ScalarFunc::Lower,
+            "LENGTH" => ScalarFunc::Length,
+            "SYSDATE" => ScalarFunc::Sysdate,
+            "SYSTIMESTAMP" | "CURRENT_TIMESTAMP" => ScalarFunc::Systimestamp,
+            "TO_DATE" => ScalarFunc::ToDate,
+            _ => {
+                return Err(DbError::Unsupported(format!(
+                    "unsupported scalar function `{name}`"
+                )));
+            }
+        };
+        let valid = match func {
+            ScalarFunc::Nvl => args.len() == 2,
+            ScalarFunc::Coalesce => !args.is_empty(),
+            ScalarFunc::Upper | ScalarFunc::Lower | ScalarFunc::Length => args.len() == 1,
+            ScalarFunc::Sysdate | ScalarFunc::Systimestamp => args.is_empty(),
+            ScalarFunc::ToDate => (1..=2).contains(&args.len()),
+        };
+        if !valid {
+            return Err(DbError::TypeMismatch(format!(
+                "wrong number of arguments to `{name}`"
+            )));
+        }
+        Ok(BoundExpr::Scalar { func, args })
+    }
+
+    fn function_args(
+        &mut self,
+        function: &sqlparser::ast::Function,
+        scope: &Scope,
+    ) -> Result<Vec<BoundExpr>, DbError> {
+        let FunctionArguments::List(list) = &function.args else {
+            return Ok(Vec::new());
+        };
+        let mut out = Vec::new();
+        for arg in &list.args {
+            let expr = match arg {
+                FunctionArg::Unnamed(FunctionArgExpr::Expr(expr)) => expr,
+                FunctionArg::Unnamed(FunctionArgExpr::Wildcard) => continue,
+                _ => {
+                    return Err(DbError::Unsupported(
+                        "named or wildcard function arguments are not supported here".into(),
+                    ));
+                }
+            };
+            out.push(self.bind(expr, scope)?);
+        }
+        Ok(out)
+    }
+}
+
+fn function_arg_is_wildcard(function: &sqlparser::ast::Function) -> bool {
+    match &function.args {
+        FunctionArguments::List(list) => list.args.iter().any(|arg| {
+            matches!(
+                arg,
+                FunctionArg::Unnamed(FunctionArgExpr::Wildcard)
+                    | FunctionArg::Unnamed(FunctionArgExpr::QualifiedWildcard(_))
+            )
+        }),
+        _ => false,
+    }
+}
+
+impl BoundExpr {
+    pub fn eval(&self, row: &Row, aggregate_values: Option<&[Value]>) -> Result<Value, DbError> {
+        match self {
+            Self::Literal(value) => Ok(value.clone()),
+            Self::Column { index, .. } => row.values.get(*index).cloned().ok_or_else(|| {
+                DbError::Internal(format!("row column index {index} out of bounds"))
+            }),
+            Self::Unary { op, expr } => {
+                let value = expr.eval(row, aggregate_values)?;
+                match op {
+                    UnaryOperator::Minus => negate_numeric(&value),
+                    UnaryOperator::Plus => Ok(value),
+                    UnaryOperator::Not | UnaryOperator::BangNot => match value.truthy() {
+                        Some(v) => Ok(Value::Bool(!v)),
+                        None if value.is_null() => Ok(Value::Null),
+                        None => Err(DbError::TypeMismatch("NOT requires a boolean value".into())),
+                    },
+                    _ => Err(DbError::Unsupported(format!(
+                        "unsupported unary operator `{op}`"
+                    ))),
+                }
+            }
+            Self::Binary { left, op, right } => {
+                let a = left.eval(row, aggregate_values)?;
+                let b = right.eval(row, aggregate_values)?;
+                eval_binary(&a, op, &b)
+            }
+            Self::IsNull { expr, negated } => {
+                let is_null = expr.eval(row, aggregate_values)?.is_null();
+                Ok(Value::Bool(if *negated { !is_null } else { is_null }))
+            }
+            Self::IsBool {
+                expr,
+                value,
+                negated,
+            } => {
+                let v = expr.eval(row, aggregate_values)?;
+                let result = match v.truthy() {
+                    Some(actual) => actual == *value,
+                    None => false,
+                };
+                Ok(Value::Bool(if *negated { !result } else { result }))
+            }
+            Self::Between {
+                expr,
+                negated,
+                low,
+                high,
+            } => {
+                let value = expr.eval(row, aggregate_values)?;
+                let low = low.eval(row, aggregate_values)?;
+                let high = high.eval(row, aggregate_values)?;
+                let lower = compare_sql_values(&value, &low)?;
+                let upper = compare_sql_values(&value, &high)?;
+                let result = match (lower, upper) {
+                    (Some(lo), Some(hi)) => {
+                        Some(lo != std::cmp::Ordering::Less && hi != std::cmp::Ordering::Greater)
+                    }
+                    _ => None,
+                };
+                Ok(match result {
+                    Some(v) => Value::Bool(if *negated { !v } else { v }),
+                    None => Value::Null,
+                })
+            }
+            Self::InList {
+                expr,
+                list,
+                negated,
+            } => {
+                let needle = expr.eval(row, aggregate_values)?;
+                let mut saw_null = needle.is_null();
+                let mut found = false;
+                for item in list {
+                    let candidate = item.eval(row, aggregate_values)?;
+                    match compare_sql_values(&needle, &candidate)? {
+                        Some(std::cmp::Ordering::Equal) => found = true,
+                        None => saw_null = true,
+                        _ => {}
+                    }
+                }
+                if found {
+                    Ok(Value::Bool(!*negated))
+                } else if saw_null {
+                    Ok(Value::Null)
+                } else {
+                    Ok(Value::Bool(*negated))
+                }
+            }
+            Self::Like {
+                expr,
+                negated,
+                pattern,
+                case_insensitive,
+                escape_char,
+            } => {
+                let value = expr.eval(row, aggregate_values)?;
+                let pattern = pattern.eval(row, aggregate_values)?;
+                match (&value, &pattern) {
+                    (Value::Null, _) | (_, Value::Null) => Ok(Value::Null),
+                    (Value::Varchar(value), Value::Varchar(pattern)) => {
+                        let matched = like_match(value, pattern, *case_insensitive, *escape_char);
+                        Ok(Value::Bool(if *negated { !matched } else { matched }))
+                    }
+                    _ => Err(DbError::TypeMismatch(
+                        "LIKE requires string operands".into(),
+                    )),
+                }
+            }
+            Self::Scalar { func, args } => eval_scalar(*func, args, row, aggregate_values),
+            Self::Cast { expr, data_type } => {
+                coerce_value(expr.eval(row, aggregate_values)?, data_type)
+            }
+            Self::Case {
+                operand,
+                conditions,
+                else_result,
+            } => {
+                let operand_value = operand
+                    .as_ref()
+                    .map(|expr| expr.eval(row, aggregate_values))
+                    .transpose()?;
+                for (condition, result) in conditions {
+                    let matched = if let Some(operand_value) = &operand_value {
+                        let condition = condition.eval(row, aggregate_values)?;
+                        compare_sql_values(operand_value, &condition)?
+                            == Some(std::cmp::Ordering::Equal)
+                    } else {
+                        condition.eval(row, aggregate_values)?.truthy() == Some(true)
+                    };
+                    if matched {
+                        return result.eval(row, aggregate_values);
+                    }
+                }
+                match else_result {
+                    Some(expr) => expr.eval(row, aggregate_values),
+                    None => Ok(Value::Null),
+                }
+            }
+            Self::Aggregate(_) => Err(DbError::Internal(
+                "aggregate evaluated outside aggregate executor".into(),
+            )),
+            Self::AggregateRef(index) => aggregate_values
+                .and_then(|values| values.get(*index))
+                .cloned()
+                .ok_or_else(|| DbError::Internal("aggregate reference out of bounds".into())),
+        }
+    }
+
+    pub fn data_type(&self) -> DataType {
+        match self {
+            Self::Literal(value) => match value {
+                Value::Null => DataType::Varchar { max_len: None },
+                Value::Bool(_) => DataType::Bool,
+                Value::Int64(_) => DataType::Int64,
+                Value::Float64(_) => DataType::Float64,
+                Value::Decimal(_) => DataType::Decimal {
+                    precision: None,
+                    scale: None,
+                },
+                Value::Varchar(_) => DataType::Varchar { max_len: None },
+                Value::Timestamp(_) => DataType::Timestamp,
+                Value::Bytes(_) => DataType::Bytes,
+            },
+            Self::Column { data_type, .. } => data_type.clone(),
+            Self::Unary { op, expr } => match op {
+                UnaryOperator::Not | UnaryOperator::BangNot => DataType::Bool,
+                _ => expr.data_type(),
+            },
+            Self::Binary { left, op, right } => match op {
+                BinaryOperator::Eq
+                | BinaryOperator::NotEq
+                | BinaryOperator::Gt
+                | BinaryOperator::GtEq
+                | BinaryOperator::Lt
+                | BinaryOperator::LtEq
+                | BinaryOperator::And
+                | BinaryOperator::Or => DataType::Bool,
+                BinaryOperator::StringConcat => DataType::Varchar { max_len: None },
+                BinaryOperator::Plus
+                | BinaryOperator::Minus
+                | BinaryOperator::Multiply
+                | BinaryOperator::Divide
+                | BinaryOperator::Modulo => {
+                    if matches!(left.data_type(), DataType::Float64)
+                        || matches!(right.data_type(), DataType::Float64)
+                    {
+                        DataType::Float64
+                    } else if matches!(left.data_type(), DataType::Decimal { .. })
+                        || matches!(right.data_type(), DataType::Decimal { .. })
+                        || matches!(op, BinaryOperator::Divide)
+                    {
+                        DataType::Decimal {
+                            precision: None,
+                            scale: None,
+                        }
+                    } else {
+                        DataType::Int64
+                    }
+                }
+                _ => DataType::Varchar { max_len: None },
+            },
+            Self::IsNull { .. }
+            | Self::IsBool { .. }
+            | Self::Between { .. }
+            | Self::InList { .. }
+            | Self::Like { .. } => DataType::Bool,
+            Self::Scalar { func, args } => match func {
+                ScalarFunc::Nvl | ScalarFunc::Coalesce => args
+                    .first()
+                    .map_or(DataType::Varchar { max_len: None }, BoundExpr::data_type),
+                ScalarFunc::Upper | ScalarFunc::Lower => DataType::Varchar { max_len: None },
+                ScalarFunc::Length => DataType::Int64,
+                ScalarFunc::Sysdate | ScalarFunc::Systimestamp | ScalarFunc::ToDate => {
+                    DataType::Timestamp
+                }
+            },
+            Self::Cast { data_type, .. } => data_type.clone(),
+            Self::Case {
+                conditions,
+                else_result,
+                ..
+            } => conditions
+                .first()
+                .map(|(_, result)| result.data_type())
+                .or_else(|| else_result.as_ref().map(|expr| expr.data_type()))
+                .unwrap_or(DataType::Varchar { max_len: None }),
+            Self::Aggregate(spec) => match spec.func {
+                AggregateFunc::Count => DataType::Int64,
+                AggregateFunc::Sum | AggregateFunc::Avg => DataType::Decimal {
+                    precision: None,
+                    scale: None,
+                },
+                AggregateFunc::Min | AggregateFunc::Max => spec
+                    .arg
+                    .as_ref()
+                    .map_or(DataType::Varchar { max_len: None }, |arg| arg.data_type()),
+            },
+            Self::AggregateRef(_) => DataType::Varchar { max_len: None },
+        }
+    }
+}
+
+fn eval_binary(left: &Value, op: &BinaryOperator, right: &Value) -> Result<Value, DbError> {
+    use std::cmp::Ordering;
+    match op {
+        BinaryOperator::Eq => Ok(match compare_sql_values(left, right)? {
+            Some(Ordering::Equal) => Value::Bool(true),
+            Some(_) => Value::Bool(false),
+            None => Value::Null,
+        }),
+        BinaryOperator::NotEq => Ok(match compare_sql_values(left, right)? {
+            Some(Ordering::Equal) => Value::Bool(false),
+            Some(_) => Value::Bool(true),
+            None => Value::Null,
+        }),
+        BinaryOperator::Gt | BinaryOperator::GtEq | BinaryOperator::Lt | BinaryOperator::LtEq => {
+            let Some(ordering) = compare_sql_values(left, right)? else {
+                return Ok(Value::Null);
+            };
+            let result = match op {
+                BinaryOperator::Gt => ordering == Ordering::Greater,
+                BinaryOperator::GtEq => ordering != Ordering::Less,
+                BinaryOperator::Lt => ordering == Ordering::Less,
+                BinaryOperator::LtEq => ordering != Ordering::Greater,
+                _ => unreachable!(),
+            };
+            Ok(Value::Bool(result))
+        }
+        BinaryOperator::And => match (left.truthy(), right.truthy()) {
+            (Some(false), _) | (_, Some(false)) => Ok(Value::Bool(false)),
+            (Some(true), Some(true)) => Ok(Value::Bool(true)),
+            (None, _) | (_, None) if left.is_null() || right.is_null() => Ok(Value::Null),
+            _ => Err(DbError::TypeMismatch(
+                "AND requires boolean operands".into(),
+            )),
+        },
+        BinaryOperator::Or => match (left.truthy(), right.truthy()) {
+            (Some(true), _) | (_, Some(true)) => Ok(Value::Bool(true)),
+            (Some(false), Some(false)) => Ok(Value::Bool(false)),
+            (None, _) | (_, None) if left.is_null() || right.is_null() => Ok(Value::Null),
+            _ => Err(DbError::TypeMismatch("OR requires boolean operands".into())),
+        },
+        BinaryOperator::Plus => numeric_binary(left, right, NumericOp::Add),
+        BinaryOperator::Minus => numeric_binary(left, right, NumericOp::Sub),
+        BinaryOperator::Multiply => numeric_binary(left, right, NumericOp::Mul),
+        BinaryOperator::Divide => numeric_binary(left, right, NumericOp::Div),
+        BinaryOperator::Modulo => numeric_binary(left, right, NumericOp::Mod),
+        BinaryOperator::StringConcat => {
+            if left.is_null() && right.is_null() {
+                return Ok(Value::Null);
+            }
+            let a = if left.is_null() {
+                String::new()
+            } else {
+                value_to_display_string(left)
+            };
+            let b = if right.is_null() {
+                String::new()
+            } else {
+                value_to_display_string(right)
+            };
+            Ok(Value::Varchar(format!("{a}{b}")))
+        }
+        _ => Err(DbError::Unsupported(format!(
+            "unsupported binary operator `{op}`"
+        ))),
+    }
+}
+
+/// Compare values with Oracle-style implicit conversion for common
+/// string/number/timestamp combinations.
+pub fn compare_sql_values(
+    left: &Value,
+    right: &Value,
+) -> Result<Option<std::cmp::Ordering>, DbError> {
+    if let Some(ordering) = left.cmp_sql(right) {
+        return Ok(Some(ordering));
+    }
+    if left.is_null() || right.is_null() {
+        return Ok(None);
+    }
+
+    let numeric_kind = |value: &Value| {
+        matches!(
+            value,
+            Value::Int64(_) | Value::Decimal(_) | Value::Float64(_)
+        )
+    };
+    if numeric_kind(left)
+        && matches!(right, Value::Varchar(_))
+        && let Some(converted) = parse_numeric_like(right, left)
+    {
+        return Ok(left.cmp_sql(&converted));
+    }
+    if numeric_kind(right)
+        && matches!(left, Value::Varchar(_))
+        && let Some(converted) = parse_numeric_like(left, right)
+    {
+        return Ok(converted.cmp_sql(right));
+    }
+    if matches!(left, Value::Timestamp(_))
+        && matches!(right, Value::Varchar(_))
+        && let Ok(ts) = parse_timestamp(match right {
+            Value::Varchar(s) => s,
+            _ => unreachable!(),
+        })
+    {
+        return Ok(left.cmp_sql(&Value::Timestamp(ts)));
+    }
+    if matches!(right, Value::Timestamp(_))
+        && matches!(left, Value::Varchar(_))
+        && let Ok(ts) = parse_timestamp(match left {
+            Value::Varchar(s) => s,
+            _ => unreachable!(),
+        })
+    {
+        return Ok(Value::Timestamp(ts).cmp_sql(right));
+    }
+    Err(DbError::TypeMismatch(format!(
+        "cannot compare {left:?} with {right:?}"
+    )))
+}
+
+fn parse_numeric_like(value: &Value, model: &Value) -> Option<Value> {
+    let Value::Varchar(text) = value else {
+        return None;
+    };
+    match model {
+        Value::Int64(_) => text.trim().parse::<i64>().ok().map(Value::Int64),
+        Value::Decimal(_) => text.trim().parse::<Decimal>().ok().map(Value::Decimal),
+        Value::Float64(_) => text.trim().parse::<f64>().ok().map(Value::Float64),
+        _ => None,
+    }
+}
+
+fn eval_scalar(
+    func: ScalarFunc,
+    args: &[BoundExpr],
+    row: &Row,
+    aggregate_values: Option<&[Value]>,
+) -> Result<Value, DbError> {
+    match func {
+        ScalarFunc::Nvl => {
+            let first = args[0].eval(row, aggregate_values)?;
+            if !first.is_null() {
+                Ok(first)
+            } else {
+                args[1].eval(row, aggregate_values)
+            }
+        }
+        ScalarFunc::Coalesce => {
+            for arg in args {
+                let value = arg.eval(row, aggregate_values)?;
+                if !value.is_null() {
+                    return Ok(value);
+                }
+            }
+            Ok(Value::Null)
+        }
+        ScalarFunc::Upper | ScalarFunc::Lower => {
+            let value = args[0].eval(row, aggregate_values)?;
+            match value {
+                Value::Null => Ok(Value::Null),
+                Value::Varchar(s) => Ok(Value::Varchar(if func == ScalarFunc::Upper {
+                    s.to_uppercase()
+                } else {
+                    s.to_lowercase()
+                })),
+                other => Err(DbError::TypeMismatch(format!(
+                    "string function requires VARCHAR, got {other:?}"
+                ))),
+            }
+        }
+        ScalarFunc::Length => match args[0].eval(row, aggregate_values)? {
+            Value::Null => Ok(Value::Null),
+            Value::Varchar(s) => Ok(Value::Int64(s.chars().count() as i64)),
+            Value::Bytes(v) => Ok(Value::Int64(v.len() as i64)),
+            other => Err(DbError::TypeMismatch(format!(
+                "LENGTH requires VARCHAR or RAW, got {other:?}"
+            ))),
+        },
+        ScalarFunc::Sysdate | ScalarFunc::Systimestamp => Ok(Value::Timestamp(now_micros())),
+        ScalarFunc::ToDate => {
+            let value = args[0].eval(row, aggregate_values)?;
+            if value.is_null() {
+                return Ok(Value::Null);
+            }
+            let Value::Varchar(text) = value else {
+                return Err(DbError::TypeMismatch(
+                    "TO_DATE requires a string input".into(),
+                ));
+            };
+            let format = if args.len() == 2 {
+                match args[1].eval(row, aggregate_values)? {
+                    Value::Varchar(format) => Some(format),
+                    Value::Null => None,
+                    other => {
+                        return Err(DbError::TypeMismatch(format!(
+                            "TO_DATE format must be a string, got {other:?}"
+                        )));
+                    }
+                }
+            } else {
+                None
+            };
+            Ok(Value::Timestamp(parse_timestamp_with_format(
+                &text,
+                format.as_deref(),
+            )?))
+        }
+    }
+}
+
+fn like_match(
+    value: &str,
+    pattern: &str,
+    case_insensitive: bool,
+    escape_char: Option<char>,
+) -> bool {
+    fn inner(value: &[char], pattern: &[char], ci: bool, escape_char: Option<char>) -> bool {
+        if pattern.is_empty() {
+            return value.is_empty();
+        }
+
+        let mut literal = pattern[0];
+        let mut consumed = 1;
+        let mut escaped = false;
+        if Some(literal) == escape_char {
+            escaped = true;
+            if pattern.len() > 1 {
+                literal = pattern[1];
+                consumed = 2;
+            }
+        }
+
+        if !escaped && literal == '%' {
+            for skip in 0..=value.len() {
+                if inner(&value[skip..], &pattern[consumed..], ci, escape_char) {
+                    return true;
+                }
+            }
+            return false;
+        }
+        if !escaped && literal == '_' {
+            return !value.is_empty() && inner(&value[1..], &pattern[consumed..], ci, escape_char);
+        }
+        if value.is_empty() {
+            return false;
+        }
+        let eq = if ci {
+            literal.eq_ignore_ascii_case(&value[0])
+        } else {
+            literal == value[0]
+        };
+        eq && inner(&value[1..], &pattern[consumed..], ci, escape_char)
+    }
+    inner(
+        &value.chars().collect::<Vec<_>>(),
+        &pattern.chars().collect::<Vec<_>>(),
+        case_insensitive,
+        escape_char,
+    )
+}
+
+/// Return direct child expressions in deterministic evaluation order. This is
+/// a binder/planner utility; it deliberately includes aggregate arguments so
+/// callers can decide whether to cross aggregate boundaries themselves.
+pub fn child_exprs(expr: &BoundExpr) -> Vec<&BoundExpr> {
+    match expr {
+        BoundExpr::Unary { expr, .. }
+        | BoundExpr::IsNull { expr, .. }
+        | BoundExpr::IsBool { expr, .. }
+        | BoundExpr::Cast { expr, .. } => vec![expr],
+        BoundExpr::Binary { left, right, .. } => vec![left, right],
+        BoundExpr::Between {
+            expr, low, high, ..
+        } => vec![expr, low, high],
+        BoundExpr::InList { expr, list, .. } => {
+            let mut out = Vec::with_capacity(list.len() + 1);
+            out.push(expr.as_ref());
+            out.extend(list.iter());
+            out
+        }
+        BoundExpr::Like { expr, pattern, .. } => vec![expr, pattern],
+        BoundExpr::Scalar { args, .. } => args.iter().collect(),
+        BoundExpr::Case {
+            operand,
+            conditions,
+            else_result,
+        } => {
+            let mut out = Vec::new();
+            if let Some(operand) = operand {
+                out.push(operand.as_ref());
+            }
+            for (condition, result) in conditions {
+                out.push(condition);
+                out.push(result);
+            }
+            if let Some(else_result) = else_result {
+                out.push(else_result.as_ref());
+            }
+            out
+        }
+        BoundExpr::Aggregate(spec) => spec.arg.as_deref().into_iter().collect(),
+        BoundExpr::Literal(_) | BoundExpr::Column { .. } | BoundExpr::AggregateRef(_) => Vec::new(),
+    }
+}
+
+pub fn contains_aggregate(expr: &BoundExpr) -> bool {
+    match expr {
+        BoundExpr::Aggregate(_) => true,
+        BoundExpr::Unary { expr, .. }
+        | BoundExpr::IsNull { expr, .. }
+        | BoundExpr::IsBool { expr, .. }
+        | BoundExpr::Cast { expr, .. } => contains_aggregate(expr),
+        BoundExpr::Binary { left, right, .. } => {
+            contains_aggregate(left) || contains_aggregate(right)
+        }
+        BoundExpr::Between {
+            expr, low, high, ..
+        } => contains_aggregate(expr) || contains_aggregate(low) || contains_aggregate(high),
+        BoundExpr::InList { expr, list, .. } => {
+            contains_aggregate(expr) || list.iter().any(contains_aggregate)
+        }
+        BoundExpr::Like { expr, pattern, .. } => {
+            contains_aggregate(expr) || contains_aggregate(pattern)
+        }
+        BoundExpr::Scalar { args, .. } => args.iter().any(contains_aggregate),
+        BoundExpr::Case {
+            operand,
+            conditions,
+            else_result,
+        } => {
+            operand
+                .as_ref()
+                .is_some_and(|expr| contains_aggregate(expr))
+                || conditions.iter().any(|(condition, result)| {
+                    contains_aggregate(condition) || contains_aggregate(result)
+                })
+                || else_result
+                    .as_ref()
+                    .is_some_and(|expr| contains_aggregate(expr))
+        }
+        _ => false,
+    }
+}
+
+/// Replace aggregate subtrees with ordinal references while collecting their
+/// specs in first-use order.
+pub fn collect_aggregates(expr: &BoundExpr, specs: &mut Vec<AggregateSpec>) -> BoundExpr {
+    match expr {
+        BoundExpr::Aggregate(spec) => {
+            let mut spec = spec.clone();
+            if let Some(arg) = &spec.arg {
+                spec.arg = Some(Box::new(collect_aggregates(arg, specs)));
+            }
+            specs.push(spec);
+            BoundExpr::AggregateRef(specs.len() - 1)
+        }
+        BoundExpr::Unary { op, expr } => BoundExpr::Unary {
+            op: *op,
+            expr: Box::new(collect_aggregates(expr, specs)),
+        },
+        BoundExpr::Binary { left, op, right } => BoundExpr::Binary {
+            left: Box::new(collect_aggregates(left, specs)),
+            op: op.clone(),
+            right: Box::new(collect_aggregates(right, specs)),
+        },
+        BoundExpr::IsNull { expr, negated } => BoundExpr::IsNull {
+            expr: Box::new(collect_aggregates(expr, specs)),
+            negated: *negated,
+        },
+        BoundExpr::IsBool {
+            expr,
+            value,
+            negated,
+        } => BoundExpr::IsBool {
+            expr: Box::new(collect_aggregates(expr, specs)),
+            value: *value,
+            negated: *negated,
+        },
+        BoundExpr::Between {
+            expr,
+            negated,
+            low,
+            high,
+        } => BoundExpr::Between {
+            expr: Box::new(collect_aggregates(expr, specs)),
+            negated: *negated,
+            low: Box::new(collect_aggregates(low, specs)),
+            high: Box::new(collect_aggregates(high, specs)),
+        },
+        BoundExpr::InList {
+            expr,
+            list,
+            negated,
+        } => BoundExpr::InList {
+            expr: Box::new(collect_aggregates(expr, specs)),
+            list: list
+                .iter()
+                .map(|item| collect_aggregates(item, specs))
+                .collect(),
+            negated: *negated,
+        },
+        BoundExpr::Like {
+            expr,
+            negated,
+            pattern,
+            case_insensitive,
+            escape_char,
+        } => BoundExpr::Like {
+            expr: Box::new(collect_aggregates(expr, specs)),
+            negated: *negated,
+            pattern: Box::new(collect_aggregates(pattern, specs)),
+            case_insensitive: *case_insensitive,
+            escape_char: *escape_char,
+        },
+        BoundExpr::Scalar { func, args } => BoundExpr::Scalar {
+            func: *func,
+            args: args
+                .iter()
+                .map(|arg| collect_aggregates(arg, specs))
+                .collect(),
+        },
+        BoundExpr::Cast { expr, data_type } => BoundExpr::Cast {
+            expr: Box::new(collect_aggregates(expr, specs)),
+            data_type: data_type.clone(),
+        },
+        BoundExpr::Case {
+            operand,
+            conditions,
+            else_result,
+        } => BoundExpr::Case {
+            operand: operand
+                .as_ref()
+                .map(|expr| Box::new(collect_aggregates(expr, specs))),
+            conditions: conditions
+                .iter()
+                .map(|(condition, result)| {
+                    (
+                        collect_aggregates(condition, specs),
+                        collect_aggregates(result, specs),
+                    )
+                })
+                .collect(),
+            else_result: else_result
+                .as_ref()
+                .map(|expr| Box::new(collect_aggregates(expr, specs))),
+        },
+        other => other.clone(),
+    }
+}

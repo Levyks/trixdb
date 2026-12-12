@@ -1,0 +1,886 @@
+//! Public embedded engine, session, transaction, and result API.
+
+use std::collections::{HashMap, VecDeque};
+use std::sync::{Arc, Mutex as StdMutex};
+
+use sqlparser::ast::Statement;
+use trixdb_core::{ColumnMeta, DataType, DbError, Row, Value};
+use trixdb_storage::{Storage, Transaction};
+
+use crate::catalog::{
+    Catalog, delete_partition_bucket_guard, next_sequence_value_committed, scan_partitions,
+};
+use crate::config::{Dialect, EngineOptions, SessionConfig};
+use crate::datetime::now_micros;
+use crate::ddl::{
+    create_index, create_sequence, create_table, drop_object, drop_table_partitions,
+    truncate_table_partitions,
+};
+use crate::dml::{delete, insert, update};
+use crate::executor::collect;
+use crate::parser::{ParsedStatement, parse_statement, split_statements};
+use crate::partition::{expired_partitions, retention_cutoff};
+use crate::planner::{ReadContext, plan_query};
+use crate::rowstore::delete_constraint_guards;
+
+#[derive(Debug)]
+pub enum ExecResult {
+    Rows(QueryResult),
+    Affected(u64),
+}
+
+#[derive(Debug)]
+pub struct QueryResult {
+    schema: Vec<ColumnMeta>,
+    rows: VecDeque<Row>,
+}
+
+impl QueryResult {
+    pub fn new(schema: Vec<ColumnMeta>, rows: Vec<Row>) -> Self {
+        Self {
+            schema,
+            rows: rows.into(),
+        }
+    }
+
+    pub fn schema(&self) -> &[ColumnMeta] {
+        &self.schema
+    }
+
+    /// Alias for embedded clients that think in terms of result columns.
+    pub fn columns(&self) -> &[ColumnMeta] {
+        self.schema()
+    }
+
+    pub fn next_row(&mut self) -> Result<Option<Row>, DbError> {
+        Ok(self.rows.pop_front())
+    }
+
+    pub fn into_rows(self) -> Vec<Row> {
+        self.rows.into()
+    }
+}
+
+/// Cloneable embedded database engine. Clones share the same storage,
+/// committed catalog cache, and commit coordinator.
+struct EngineInner {
+    storage: Storage,
+    catalog: Arc<Catalog>,
+    retention_lock: Arc<tokio::sync::Mutex<()>>,
+    janitor: StdMutex<Option<tokio::task::JoinHandle<()>>>,
+}
+
+impl Drop for EngineInner {
+    fn drop(&mut self) {
+        if let Some(handle) = self
+            .janitor
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .take()
+        {
+            handle.abort();
+        }
+        // Close redb partition handles deterministically when the final Engine
+        // clone is dropped. This is especially important on Windows, where a
+        // lingering file lock prevents immediate reopening of the database.
+        let _ = self.storage.close();
+    }
+}
+
+#[derive(Clone)]
+pub struct Engine {
+    inner: Arc<EngineInner>,
+}
+
+impl Engine {
+    pub fn in_memory() -> Result<Self, DbError> {
+        Self::new(Storage::in_memory()?)
+    }
+
+    pub fn in_memory_with_options(options: EngineOptions) -> Result<Self, DbError> {
+        Self::new_with_options(Storage::in_memory()?, options)
+    }
+
+    pub fn open(path: impl AsRef<std::path::Path>) -> Result<Self, DbError> {
+        Self::new(Storage::redb(path)?)
+    }
+
+    pub fn open_with_options(
+        path: impl AsRef<std::path::Path>,
+        options: EngineOptions,
+    ) -> Result<Self, DbError> {
+        Self::new_with_options(Storage::redb(path)?, options)
+    }
+
+    pub fn new(storage: Storage) -> Result<Self, DbError> {
+        Self::new_with_options(storage, EngineOptions::default())
+    }
+
+    pub fn new_with_options(storage: Storage, options: EngineOptions) -> Result<Self, DbError> {
+        let catalog = Catalog::load(&storage)?;
+        let inner = Arc::new(EngineInner {
+            storage,
+            catalog: Arc::new(catalog),
+            retention_lock: Arc::new(tokio::sync::Mutex::new(())),
+            janitor: StdMutex::new(None),
+        });
+        if let Some(period) = options.retention_janitor_interval
+            && let Ok(runtime) = tokio::runtime::Handle::try_current()
+        {
+            let storage = inner.storage.clone();
+            let catalog = inner.catalog.clone();
+            let retention_lock = inner.retention_lock.clone();
+            let handle = runtime.spawn(async move {
+                let mut ticks = tokio::time::interval(period);
+                // `interval` fires immediately the first time. Consume that
+                // startup tick so the first maintenance pass happens after one
+                // configured period rather than racing database initialization.
+                ticks.tick().await;
+                loop {
+                    ticks.tick().await;
+                    if let Err(error) =
+                        run_retention_pass(&storage, catalog.as_ref(), retention_lock.as_ref())
+                            .await
+                    {
+                        tracing::warn!(%error, "background retention pass failed");
+                    }
+                }
+            });
+            *inner
+                .janitor
+                .lock()
+                .unwrap_or_else(|error| error.into_inner()) = Some(handle);
+        }
+        Ok(Self { inner })
+    }
+
+    pub fn session(&self, config: SessionConfig) -> Session {
+        Session {
+            engine: self.clone(),
+            config,
+            txn: None,
+            statement_savepoints: 0,
+            sequence_currval: HashMap::new(),
+        }
+    }
+
+    /// Run interval-partition retention once. Returns the number of dropped
+    /// partitions. Physical removal is deliberately performed only after the
+    /// catalog-removal commit succeeds; redb unlinks files when the last old
+    /// snapshot handle is dropped.
+    pub async fn run_retention_now(&self) -> Result<u64, DbError> {
+        run_retention_pass(
+            &self.inner.storage,
+            self.inner.catalog.as_ref(),
+            self.inner.retention_lock.as_ref(),
+        )
+        .await
+    }
+
+    pub fn storage(&self) -> &Storage {
+        &self.inner.storage
+    }
+
+    pub fn catalog(&self) -> &Catalog {
+        &self.inner.catalog
+    }
+}
+
+async fn run_retention_pass(
+    storage: &Storage,
+    catalog: &Catalog,
+    retention_lock: &tokio::sync::Mutex<()>,
+) -> Result<u64, DbError> {
+    let _guard = retention_lock.lock().await;
+    let now = now_micros();
+    let mut dropped = 0u64;
+    for table in catalog.tables() {
+        let Some(spec) = &table.partition else {
+            continue;
+        };
+        let Some((unit, count)) = spec.retention else {
+            continue;
+        };
+        let cutoff = retention_cutoff(now, unit, count)?;
+        let mut txn = storage.begin()?;
+        let parts = scan_partitions(&txn, table.id)?;
+        let expired = expired_partitions(&parts, cutoff);
+        if expired.is_empty() {
+            txn.rollback();
+            continue;
+        }
+        for partition in &expired {
+            // Row and index entries are removed wholesale with the physical
+            // partition, but uniqueness guards deliberately live in metadata
+            // partition zero. Remove exactly the guards belonging to rows in
+            // the expired partition before publishing its metadata removal.
+            let (row_start, row_end) = trixdb_storage::key_codec::table_range(table.id);
+            for (_, encoded) in txn.scan(partition.id, &row_start, &row_end)? {
+                let row = trixdb_storage::key_codec::decode_row(&encoded)?;
+                delete_constraint_guards(&mut txn, &table, &row);
+            }
+            crate::catalog::delete_partition_metadata(&mut txn, table.id, partition.id);
+            delete_partition_bucket_guard(&mut txn, table.id, partition);
+        }
+        txn.commit().await?;
+        catalog.reload_from(storage)?;
+        for partition in expired {
+            if partition.id != 0 {
+                storage.mark_partition_dropped(partition.id)?;
+                dropped += 1;
+            }
+        }
+    }
+    Ok(dropped)
+}
+
+pub struct Session {
+    engine: Engine,
+    config: SessionConfig,
+    txn: Option<Transaction>,
+    statement_savepoints: u64,
+    sequence_currval: HashMap<(String, String), i64>,
+}
+
+impl Session {
+    pub fn config(&self) -> &SessionConfig {
+        &self.config
+    }
+
+    fn ensure_txn(&mut self) -> Result<(), DbError> {
+        if self.txn.is_none() {
+            self.txn = Some(self.engine.inner.storage.begin()?);
+        }
+        Ok(())
+    }
+
+    pub async fn execute(&mut self, sql: &str, binds: &[Value]) -> Result<ExecResult, DbError> {
+        let statements = split_statements(sql)?;
+        if statements.len() != 1 {
+            return Err(DbError::Syntax(format!(
+                "expected one SQL statement, got {}",
+                statements.len()
+            )));
+        }
+        self.ensure_txn()?;
+        // Parse once before sequence substitution so syntax errors do not
+        // consume sequence values. CREATE TABLE is the important exception:
+        // column defaults are stored as expression text and must remain
+        // symbolic (`seq.NEXTVAL`) rather than being baked into a literal at
+        // DDL time. Defaults are evaluated per inserted row by DML.
+        let initially_parsed = parse_statement(&statements[0], self.config.dialect)?;
+        let is_create_table = matches!(initially_parsed.statement, Statement::CreateTable(_));
+        let is_explain = matches!(initially_parsed.statement, Statement::Explain { .. });
+        let parsed = if is_create_table || is_explain {
+            initially_parsed
+        } else {
+            let rewritten = self.rewrite_sequence_references(&statements[0]).await?;
+            if rewritten == statements[0] {
+                initially_parsed
+            } else {
+                parse_statement(&rewritten, self.config.dialect)?
+            }
+        };
+
+        // SQL transaction-control statements are session operations rather
+        // than ordinary savepoint-wrapped work.
+        match &parsed.statement {
+            Statement::Commit { .. } => {
+                self.commit().await?;
+                return Ok(ExecResult::Affected(0));
+            }
+            Statement::Rollback { savepoint, .. } => {
+                if let Some(name) = savepoint {
+                    self.rollback_to_savepoint(&name.value).await?;
+                } else {
+                    self.rollback().await?;
+                }
+                return Ok(ExecResult::Affected(0));
+            }
+            Statement::Savepoint { name } => {
+                self.savepoint(&name.value).await?;
+                return Ok(ExecResult::Affected(0));
+            }
+            Statement::ReleaseSavepoint { name } => {
+                let txn = self.txn.as_mut().ok_or_else(|| {
+                    DbError::Constraint(format!("savepoint {} does not exist", name.value))
+                })?;
+                txn.release_savepoint(&name.value)?;
+                return Ok(ExecResult::Affected(0));
+            }
+            _ => {}
+        }
+
+        // Oracle DDL performs an implicit commit before and after the DDL
+        // statement. Start the DDL in a fresh transaction so a later rollback
+        // cannot remove the object just created.
+        let is_ddl = matches!(
+            parsed.statement,
+            Statement::CreateTable(_)
+                | Statement::CreateIndex(_)
+                | Statement::CreateSequence { .. }
+                | Statement::Drop { .. }
+                | Statement::AlterTable(_)
+                | Statement::Truncate(_)
+        );
+        if is_ddl {
+            self.commit().await?;
+            self.ensure_txn()?;
+        }
+
+        self.statement_savepoints += 1;
+        let savepoint_name = format!("__trixdb_stmt_{}", self.statement_savepoints);
+        self.txn
+            .as_mut()
+            .expect("transaction ensured")
+            .savepoint(savepoint_name.clone());
+        let result = {
+            let txn = self.txn.as_mut().expect("transaction ensured");
+            let sequence_currval = &mut self.sequence_currval;
+            Self::execute_statement(
+                &self.engine,
+                &self.config,
+                txn,
+                sequence_currval,
+                &parsed,
+                binds,
+            )
+            .await
+        };
+        let txn = self.txn.as_mut().expect("transaction ensured");
+        match result {
+            Ok((result, physical_partitions)) => {
+                txn.release_savepoint(&savepoint_name)?;
+                if is_ddl || self.config.autocommit {
+                    self.commit().await?;
+                    // Physical unlinking is deliberately post-commit. If the
+                    // catalog-removal commit fails, these files still belong to
+                    // the surviving catalog object and must not be touched.
+                    for partition in physical_partitions {
+                        if let Err(error) =
+                            self.engine.inner.storage.mark_partition_dropped(partition)
+                        {
+                            tracing::warn!(
+                                partition,
+                                %error,
+                                "committed DROP could not unlink a physical partition"
+                            );
+                        }
+                    }
+                }
+                Ok(result)
+            }
+            Err(error) => {
+                txn.rollback_to_savepoint(&savepoint_name)?;
+                Err(error)
+            }
+        }
+    }
+
+    async fn execute_statement(
+        engine: &Engine,
+        config: &SessionConfig,
+        txn: &mut Transaction,
+        sequence_currval: &mut HashMap<(String, String), i64>,
+        parsed: &ParsedStatement,
+        binds: &[Value],
+    ) -> Result<(ExecResult, Vec<u64>), DbError> {
+        match &parsed.statement {
+            Statement::Query(query) => {
+                let ctx = ReadContext {
+                    txn,
+                    catalog: engine.inner.catalog.as_ref(),
+                    config,
+                    binds,
+                    partition_trace: None,
+                    explain_only: false,
+                };
+                let (schema, rows) = collect(plan_query(query, &ctx)?)?;
+                Ok((ExecResult::Rows(QueryResult::new(schema, rows)), Vec::new()))
+            }
+            Statement::Explain {
+                analyze,
+                verbose: _,
+                query_plan: _,
+                estimate,
+                statement,
+                format,
+                options,
+                ..
+            } => {
+                if *analyze || *estimate || format.is_some() || options.is_some() {
+                    return Err(DbError::Unsupported(
+                        "EXPLAIN ANALYZE/ESTIMATE and output formats are not supported".into(),
+                    ));
+                }
+                let Statement::Query(query) = statement.as_ref() else {
+                    return Err(DbError::Unsupported(
+                        "EXPLAIN currently supports SELECT queries".into(),
+                    ));
+                };
+                let trace = std::sync::Mutex::new(Vec::new());
+                {
+                    let ctx = ReadContext {
+                        txn,
+                        catalog: engine.inner.catalog.as_ref(),
+                        config,
+                        binds,
+                        partition_trace: Some(&trace),
+                        explain_only: true,
+                    };
+                    // Build and validate the ordinary physical plan, including
+                    // access-path selection and pruning, but do not pull rows.
+                    drop(plan_query(query, &ctx)?);
+                }
+                let trace = trace
+                    .into_inner()
+                    .unwrap_or_else(|error| error.into_inner());
+                let mut lines = vec!["TRIXDB QUERY PLAN".to_string()];
+                if trace.is_empty() {
+                    lines.push("NO PHYSICAL TABLE SCAN".to_string());
+                }
+                for scan in trace {
+                    let names = if scan.selected_partition_names.is_empty() {
+                        "<none>".to_string()
+                    } else {
+                        scan.selected_partition_names.join(",")
+                    };
+                    lines.push(format!(
+                        "PARTITION SCAN table={}.{} selected_partitions={} total_partitions={} partitions={}",
+                        scan.schema,
+                        scan.table,
+                        scan.selected_partitions,
+                        scan.total_partitions,
+                        names
+                    ));
+                }
+                let rows = lines
+                    .into_iter()
+                    .map(|line| Row::new(vec![Value::Varchar(line)]))
+                    .collect();
+                Ok((
+                    ExecResult::Rows(QueryResult::new(
+                        vec![ColumnMeta::new(
+                            "PLAN_OUTPUT",
+                            DataType::Varchar {
+                                max_len: Some(4000),
+                            },
+                            false,
+                        )],
+                        rows,
+                    )),
+                    Vec::new(),
+                ))
+            }
+            Statement::Insert(statement) => {
+                let affected = insert(
+                    txn,
+                    &engine.inner.storage,
+                    engine.inner.catalog.as_ref(),
+                    config,
+                    binds,
+                    statement,
+                    sequence_currval,
+                )
+                .await?;
+                Ok((ExecResult::Affected(affected), Vec::new()))
+            }
+            Statement::Update(statement) => {
+                let affected = update(
+                    txn,
+                    &engine.inner.storage,
+                    engine.inner.catalog.as_ref(),
+                    config,
+                    binds,
+                    statement,
+                )
+                .await?;
+                Ok((ExecResult::Affected(affected), Vec::new()))
+            }
+            Statement::Delete(statement) => {
+                let affected =
+                    delete(txn, engine.inner.catalog.as_ref(), config, binds, statement)?;
+                Ok((ExecResult::Affected(affected), Vec::new()))
+            }
+            Statement::CreateTable(create) => {
+                create_table(
+                    txn,
+                    &engine.inner.storage,
+                    engine.inner.catalog.as_ref(),
+                    config,
+                    create,
+                    parsed.partition_clause.as_ref(),
+                )
+                .await?;
+                // The cache is rebuilt from committed catalog state after the
+                // implicit DDL commit. Installing objects here would expose
+                // them before commit and risk phantoms if commit failed.
+                Ok((ExecResult::Affected(0), Vec::new()))
+            }
+            Statement::CreateIndex(create) => {
+                create_index(txn, engine.inner.catalog.as_ref(), config, create)?;
+                Ok((ExecResult::Affected(0), Vec::new()))
+            }
+            Statement::CreateSequence {
+                temporary,
+                if_not_exists,
+                name,
+                data_type,
+                sequence_options,
+                owned_by,
+            } => {
+                create_sequence(
+                    txn,
+                    &engine.inner.storage,
+                    engine.inner.catalog.as_ref(),
+                    config,
+                    *temporary,
+                    *if_not_exists,
+                    name,
+                    data_type.as_ref(),
+                    sequence_options,
+                    owned_by.as_ref(),
+                )
+                .await?;
+                Ok((ExecResult::Affected(0), Vec::new()))
+            }
+            Statement::Drop {
+                object_type,
+                if_exists,
+                names,
+                ..
+            } => {
+                let dropped = drop_object(
+                    txn,
+                    engine.inner.catalog.as_ref(),
+                    config,
+                    object_type,
+                    *if_exists,
+                    names,
+                )?;
+                let physical_partitions = dropped
+                    .iter()
+                    .flat_map(|object| object.physical_partitions.iter().copied())
+                    .collect();
+                Ok((ExecResult::Affected(0), physical_partitions))
+            }
+            Statement::AlterTable(alter) => {
+                if alter.operations.len() != 1 {
+                    return Err(DbError::Unsupported(
+                        "ALTER TABLE supports one partition operation at a time".into(),
+                    ));
+                }
+                match &alter.operations[0] {
+                    sqlparser::ast::AlterTableOperation::DropPartitions {
+                        partitions,
+                        if_exists,
+                    } => {
+                        let physical_partitions = drop_table_partitions(
+                            txn,
+                            engine.inner.catalog.as_ref(),
+                            config,
+                            &alter.name,
+                            partitions,
+                            *if_exists,
+                        )?;
+                        Ok((ExecResult::Affected(0), physical_partitions))
+                    }
+                    other => Err(DbError::Unsupported(format!(
+                        "unsupported ALTER TABLE operation `{other}`"
+                    ))),
+                }
+            }
+            Statement::Truncate(truncate) => {
+                if truncate.table_names.len() != 1
+                    || truncate.table_names[0].only
+                    || truncate.table_names[0].has_asterisk
+                {
+                    return Err(DbError::Unsupported(
+                        "TRUNCATE supports exactly one plain table name".into(),
+                    ));
+                }
+                let affected = truncate_table_partitions(
+                    txn,
+                    engine.inner.catalog.as_ref(),
+                    config,
+                    &truncate.table_names[0].name,
+                    truncate.partitions.as_deref(),
+                )?;
+                Ok((ExecResult::Affected(affected), Vec::new()))
+            }
+            other => Err(DbError::Unsupported(format!(
+                "unsupported SQL statement `{other}`"
+            ))),
+        }
+    }
+
+    pub async fn commit(&mut self) -> Result<(), DbError> {
+        if let Some(txn) = self.txn.take() {
+            txn.commit().await?;
+        }
+        self.engine
+            .inner
+            .catalog
+            .reload_from(&self.engine.inner.storage)?;
+        Ok(())
+    }
+
+    pub async fn rollback(&mut self) -> Result<(), DbError> {
+        if let Some(txn) = self.txn.take() {
+            txn.rollback();
+        }
+        self.engine
+            .inner
+            .catalog
+            .reload_from(&self.engine.inner.storage)?;
+        Ok(())
+    }
+
+    pub async fn savepoint(&mut self, name: &str) -> Result<(), DbError> {
+        self.ensure_txn()?;
+        self.txn
+            .as_mut()
+            .expect("transaction ensured")
+            .savepoint(name);
+        Ok(())
+    }
+
+    pub async fn rollback_to_savepoint(&mut self, name: &str) -> Result<(), DbError> {
+        self.ensure_txn()?;
+        self.txn
+            .as_mut()
+            .expect("transaction ensured")
+            .rollback_to_savepoint(name)?;
+        // Savepoint rollback can undo DDL writes in the transaction buffer.
+        // Rebuilding the committed cache and then re-adding cache-only objects
+        // is intentionally conservative; statement-level use never performs DDL.
+        Ok(())
+    }
+
+    /// Substitute sequence pseudocolumns visible in the SQL text.
+    ///
+    /// Architectural limitation: `expr.rs`/`planner.rs` do not yet have a
+    /// row-evaluated sequence expression node, so one lexical reference is
+    /// substituted once per statement. Consequently `SELECT seq.NEXTVAL FROM
+    /// multi_row_table` produces one value for the whole projection rather
+    /// than incrementing per row. Fixing that requires planner/expression
+    /// ownership outside this module; per-row sequence *defaults* are already
+    /// handled in DML because defaults are evaluated while materializing each
+    /// inserted row.
+    async fn rewrite_sequence_references(&mut self, sql: &str) -> Result<String, DbError> {
+        let bytes = sql.as_bytes();
+        let mut out = String::with_capacity(sql.len());
+        let mut i = 0usize;
+        let mut single = false;
+        let mut line_comment = false;
+        let mut block_comment = false;
+        while i < bytes.len() {
+            let byte = bytes[i];
+            if line_comment {
+                let width = push_sql_char_at(&mut out, sql, i);
+                if byte == b'\n' {
+                    line_comment = false;
+                }
+                i += width;
+                continue;
+            }
+            if block_comment {
+                if byte == b'*' && bytes.get(i + 1) == Some(&b'/') {
+                    out.push('*');
+                    out.push('/');
+                    i += 2;
+                    block_comment = false;
+                } else {
+                    i += push_sql_char_at(&mut out, sql, i);
+                }
+                continue;
+            }
+            if single {
+                if byte == b'\'' {
+                    out.push('\'');
+                    if bytes.get(i + 1) == Some(&b'\'') {
+                        out.push('\'');
+                        i += 2;
+                    } else {
+                        i += 1;
+                        single = false;
+                    }
+                } else {
+                    i += push_sql_char_at(&mut out, sql, i);
+                }
+                continue;
+            }
+            if byte == b'\''
+                || (byte == b'N' && bytes.get(i + 1) == Some(&b'\''))
+                || (byte == b'n' && bytes.get(i + 1) == Some(&b'\''))
+            {
+                single = true;
+                out.push(byte as char);
+                i += 1;
+                continue;
+            }
+            if byte == b'-' && bytes.get(i + 1) == Some(&b'-') {
+                line_comment = true;
+                out.push('-');
+                out.push('-');
+                i += 2;
+                continue;
+            }
+            if byte == b'/' && bytes.get(i + 1) == Some(&b'*') {
+                block_comment = true;
+                out.push('/');
+                out.push('*');
+                i += 2;
+                continue;
+            }
+            if (is_ident_start(byte) || byte == b'"')
+                && let Some((end, parts)) = parse_identifier_chain(sql, i, self.config.dialect)
+            {
+                if parts.len() >= 2
+                    && matches!(
+                        parts.last().map(String::as_str),
+                        Some("NEXTVAL" | "CURRVAL")
+                    )
+                {
+                    let terminal = parts.last().expect("len checked").as_str();
+                    let sequence_parts = &parts[..parts.len() - 1];
+                    let value = self
+                        .evaluate_sequence_reference(sequence_parts, terminal)
+                        .await?;
+                    out.push_str(&value.to_string());
+                } else {
+                    out.push_str(&sql[i..end]);
+                }
+                i = end;
+                continue;
+            }
+            i += push_sql_char_at(&mut out, sql, i);
+        }
+        Ok(out)
+    }
+
+    async fn evaluate_sequence_reference(
+        &mut self,
+        parts: &[String],
+        terminal: &str,
+    ) -> Result<i64, DbError> {
+        let (schema, name) = match parts {
+            [name] => (self.config.schema.clone(), name.clone()),
+            [schema, name] => (schema.clone(), name.clone()),
+            _ => {
+                return Err(DbError::Unsupported(
+                    "sequence references support at most schema.sequence".into(),
+                ));
+            }
+        };
+        let sequence = self
+            .engine
+            .inner
+            .catalog
+            .sequence(&schema, &name)
+            .ok_or_else(|| DbError::TableNotFound(format!("sequence {schema}.{name}")))?;
+        if terminal == "CURRVAL" {
+            return self
+                .sequence_currval
+                .get(&(schema, name))
+                .copied()
+                .ok_or_else(|| {
+                    DbError::Constraint(format!(
+                        "CURRVAL before NEXTVAL for sequence {}",
+                        sequence.name
+                    ))
+                });
+        }
+        // Sequence state is intentionally not touched through `self.txn`. The
+        // allocation commits independently before the SQL statement runs, so
+        // rollback/savepoint rollback/statement failure cannot return values
+        // to the sequence and user transactions never carry the sequence key
+        // in their OCC write sets.
+        let value = next_sequence_value_committed(&self.engine.inner.storage, &sequence).await?;
+        self.sequence_currval.insert((schema, name), value);
+        Ok(value)
+    }
+}
+
+fn is_ident_start(byte: u8) -> bool {
+    byte.is_ascii_alphabetic() || matches!(byte, b'_' | b'$' | b'#')
+}
+
+fn is_ident_continue(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'$' | b'#')
+}
+
+fn parse_identifier_chain(
+    sql: &str,
+    start: usize,
+    dialect: Dialect,
+) -> Option<(usize, Vec<String>)> {
+    let bytes = sql.as_bytes();
+    let mut pos = start;
+    let mut parts = Vec::new();
+    loop {
+        pos = skip_ascii_ws(bytes, pos);
+        let (next, part) = parse_one_identifier(sql, pos, dialect)?;
+        parts.push(part);
+        pos = skip_ascii_ws(bytes, next);
+        if bytes.get(pos) == Some(&b'.') {
+            pos += 1;
+            continue;
+        }
+        return Some((pos, parts));
+    }
+}
+
+fn parse_one_identifier(sql: &str, pos: usize, dialect: Dialect) -> Option<(usize, String)> {
+    let bytes = sql.as_bytes();
+    if bytes.get(pos) == Some(&b'"') {
+        let mut cursor = pos + 1;
+        let mut value = String::new();
+        while cursor < bytes.len() {
+            if bytes[cursor] == b'"' {
+                if bytes.get(cursor + 1) == Some(&b'"') {
+                    value.push('"');
+                    cursor += 2;
+                } else {
+                    return Some((cursor + 1, value));
+                }
+            } else {
+                cursor += push_sql_char_at(&mut value, sql, cursor);
+            }
+        }
+        return None;
+    }
+    if !bytes.get(pos).copied().is_some_and(is_ident_start) {
+        return None;
+    }
+    let mut end = pos + 1;
+    while bytes.get(end).copied().is_some_and(is_ident_continue) {
+        end += 1;
+    }
+    let raw = &sql[pos..end];
+    let normalized = match dialect {
+        Dialect::Oracle => raw.to_uppercase(),
+        Dialect::MySql => raw.to_lowercase(),
+    };
+    Some((end, normalized))
+}
+
+/// Copy one UTF-8 scalar at a byte position and return its byte width. The
+/// scanner only inspects ASCII syntax bytes, but SQL text and quoted
+/// identifiers may contain arbitrary Unicode; copying raw bytes through
+/// `byte as char` would mojibake every non-ASCII sequence.
+fn push_sql_char_at(out: &mut String, sql: &str, pos: usize) -> usize {
+    let ch = sql[pos..]
+        .chars()
+        .next()
+        .expect("byte position is within valid UTF-8 SQL");
+    out.push(ch);
+    ch.len_utf8()
+}
+
+fn skip_ascii_ws(bytes: &[u8], mut pos: usize) -> usize {
+    while bytes.get(pos).is_some_and(u8::is_ascii_whitespace) {
+        pos += 1;
+    }
+    pos
+}

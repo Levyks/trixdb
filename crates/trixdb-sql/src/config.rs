@@ -1,0 +1,61 @@
+//! Session dialect configuration.
+
+/// SQL dialect mode for a session.
+///
+/// Oracle is the fully supported mode. `MySql` is reserved for the future
+/// network adapter and currently only selects parser/identifier defaults; it
+/// does not imply MySQL wire-protocol support.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Dialect {
+    Oracle,
+    MySql,
+}
+
+/// Per-session behavior knobs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionConfig {
+    pub dialect: Dialect,
+    /// Default schema used for unqualified object names.
+    pub schema: String,
+    /// Oracle-compatible normalization of `''` to SQL NULL.
+    pub empty_string_as_null: bool,
+    /// Whether each DML statement commits implicitly.
+    pub autocommit: bool,
+}
+
+impl SessionConfig {
+    pub fn oracle() -> Self {
+        Self {
+            dialect: Dialect::Oracle,
+            schema: "DEFAULT".to_string(),
+            empty_string_as_null: true,
+            autocommit: false,
+        }
+    }
+
+    pub fn mysql() -> Self {
+        Self {
+            dialect: Dialect::MySql,
+            schema: "DEFAULT".to_string(),
+            empty_string_as_null: false,
+            autocommit: true,
+        }
+    }
+}
+
+/// Engine-wide background maintenance configuration.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EngineOptions {
+    /// Interval for the automatic interval-partition retention janitor. The
+    /// default is 60 seconds, matching the design contract. Set to `None` to
+    /// disable the background task while retaining `run_retention_now`.
+    pub retention_janitor_interval: Option<std::time::Duration>,
+}
+
+impl Default for EngineOptions {
+    fn default() -> Self {
+        Self {
+            retention_janitor_interval: Some(std::time::Duration::from_secs(60)),
+        }
+    }
+}

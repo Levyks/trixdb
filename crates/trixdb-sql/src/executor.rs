@@ -1,0 +1,1078 @@
+//! Pull-style Volcano execution operators.
+
+use std::collections::{HashMap, VecDeque};
+
+use trixdb_core::{ColumnMeta, DbError, Row, Value};
+
+use crate::expr::{AggregateFunc, AggregateSpec, BoundExpr};
+use crate::values::{NumericOp, numeric_binary};
+
+pub trait Executor: Send {
+    fn schema(&self) -> &[ColumnMeta];
+    fn next_row(&mut self) -> Result<Option<Row>, DbError>;
+}
+
+/// Drain an executor into the materialized public result representation.
+pub fn collect(mut executor: Box<dyn Executor>) -> Result<(Vec<ColumnMeta>, Vec<Row>), DbError> {
+    let schema = executor.schema().to_vec();
+    let mut rows = Vec::new();
+    while let Some(row) = executor.next_row()? {
+        rows.push(row);
+    }
+    Ok((schema, rows))
+}
+
+pub struct VecExec {
+    schema: Vec<ColumnMeta>,
+    rows: VecDeque<Row>,
+}
+
+impl VecExec {
+    pub fn new(schema: Vec<ColumnMeta>, rows: Vec<Row>) -> Self {
+        Self {
+            schema,
+            rows: rows.into(),
+        }
+    }
+}
+
+impl Executor for VecExec {
+    fn schema(&self) -> &[ColumnMeta] {
+        &self.schema
+    }
+
+    fn next_row(&mut self) -> Result<Option<Row>, DbError> {
+        Ok(self.rows.pop_front())
+    }
+}
+
+pub struct FilterExec {
+    input: Box<dyn Executor>,
+    predicate: BoundExpr,
+}
+
+impl FilterExec {
+    pub fn new(input: Box<dyn Executor>, predicate: BoundExpr) -> Self {
+        Self { input, predicate }
+    }
+}
+
+impl Executor for FilterExec {
+    fn schema(&self) -> &[ColumnMeta] {
+        self.input.schema()
+    }
+
+    fn next_row(&mut self) -> Result<Option<Row>, DbError> {
+        while let Some(row) = self.input.next_row()? {
+            if self.predicate.eval(&row, None)?.truthy() == Some(true) {
+                return Ok(Some(row));
+            }
+        }
+        Ok(None)
+    }
+}
+
+pub struct ProjectExec {
+    input: Box<dyn Executor>,
+    expressions: Vec<BoundExpr>,
+    schema: Vec<ColumnMeta>,
+    append_input_row: bool,
+}
+
+impl ProjectExec {
+    pub fn new(
+        input: Box<dyn Executor>,
+        expressions: Vec<BoundExpr>,
+        schema: Vec<ColumnMeta>,
+    ) -> Self {
+        Self {
+            input,
+            expressions,
+            schema,
+            append_input_row: false,
+        }
+    }
+
+    /// Project expressions and append the complete input row after the
+    /// projected values. The planner uses this internal representation only
+    /// to evaluate ORDER BY terms that are not themselves projected; the extra
+    /// values are stripped before rows reach the public cursor.
+    pub fn new_with_input_carry(
+        input: Box<dyn Executor>,
+        expressions: Vec<BoundExpr>,
+        schema: Vec<ColumnMeta>,
+    ) -> Self {
+        Self {
+            input,
+            expressions,
+            schema,
+            append_input_row: true,
+        }
+    }
+}
+
+impl Executor for ProjectExec {
+    fn schema(&self) -> &[ColumnMeta] {
+        &self.schema
+    }
+
+    fn next_row(&mut self) -> Result<Option<Row>, DbError> {
+        let Some(row) = self.input.next_row()? else {
+            return Ok(None);
+        };
+        let mut values = Vec::with_capacity(self.expressions.len());
+        for expression in &self.expressions {
+            values.push(expression.eval(&row, None)?);
+        }
+        if self.append_input_row {
+            values.extend(row.values);
+        }
+        Ok(Some(Row::new(values)))
+    }
+}
+
+pub struct LimitExec {
+    input: Box<dyn Executor>,
+    remaining: u64,
+    offset: u64,
+}
+
+impl LimitExec {
+    pub fn new(input: Box<dyn Executor>, limit: u64, offset: u64) -> Self {
+        Self {
+            input,
+            remaining: limit,
+            offset,
+        }
+    }
+}
+
+impl Executor for LimitExec {
+    fn schema(&self) -> &[ColumnMeta] {
+        self.input.schema()
+    }
+
+    fn next_row(&mut self) -> Result<Option<Row>, DbError> {
+        if self.remaining == 0 {
+            return Ok(None);
+        }
+        while self.offset > 0 {
+            self.offset -= 1;
+            if self.input.next_row()?.is_none() {
+                self.remaining = 0;
+                return Ok(None);
+            }
+        }
+        let row = self.input.next_row()?;
+        if row.is_some() {
+            self.remaining -= 1;
+        }
+        Ok(row)
+    }
+}
+
+/// Appends Oracle's hidden one-based ROWNUM pseudo-column. It is intentionally
+/// part of the internal row, not the public projection unless explicitly
+/// referenced.
+pub struct RownumExec {
+    input: Box<dyn Executor>,
+    schema: Vec<ColumnMeta>,
+    next: i64,
+}
+
+impl RownumExec {
+    pub fn new(input: Box<dyn Executor>) -> Self {
+        let mut schema = input.schema().to_vec();
+        schema.push(ColumnMeta::new(
+            "ROWNUM",
+            trixdb_core::DataType::Int64,
+            false,
+        ));
+        Self {
+            input,
+            schema,
+            next: 1,
+        }
+    }
+}
+
+impl Executor for RownumExec {
+    fn schema(&self) -> &[ColumnMeta] {
+        &self.schema
+    }
+
+    fn next_row(&mut self) -> Result<Option<Row>, DbError> {
+        let Some(mut row) = self.input.next_row()? else {
+            return Ok(None);
+        };
+        row.values.push(Value::Int64(self.next));
+        self.next = self.next.saturating_add(1);
+        Ok(Some(row))
+    }
+}
+
+/// Assign Oracle ROWNUM values while evaluating a predicate that mentions
+/// ROWNUM. Oracle does not consume a row number for a candidate rejected by
+/// that predicate: the first candidate is always numbered 1, and only an
+/// accepted row advances the next number. Consequently `WHERE ROWNUM = 2`
+/// (or any predicate whose first acceptable number is greater than one)
+/// correctly returns no rows.
+pub struct RownumFilterExec {
+    input: Box<dyn Executor>,
+    predicate: BoundExpr,
+    schema: Vec<ColumnMeta>,
+    next: i64,
+}
+
+impl RownumFilterExec {
+    pub fn new(input: Box<dyn Executor>, predicate: BoundExpr) -> Self {
+        let mut schema = input.schema().to_vec();
+        schema.push(ColumnMeta::new(
+            "ROWNUM",
+            trixdb_core::DataType::Int64,
+            false,
+        ));
+        Self {
+            input,
+            predicate,
+            schema,
+            next: 1,
+        }
+    }
+}
+
+impl Executor for RownumFilterExec {
+    fn schema(&self) -> &[ColumnMeta] {
+        &self.schema
+    }
+
+    fn next_row(&mut self) -> Result<Option<Row>, DbError> {
+        while let Some(mut row) = self.input.next_row()? {
+            row.values.push(Value::Int64(self.next));
+            if self.predicate.eval(&row, None)?.truthy() == Some(true) {
+                self.next = self.next.saturating_add(1);
+                return Ok(Some(row));
+            }
+        }
+        Ok(None)
+    }
+}
+
+pub struct DistinctExec {
+    input: Box<dyn Executor>,
+    seen: Vec<Row>,
+    distinct_width: Option<usize>,
+}
+
+impl DistinctExec {
+    pub fn new(input: Box<dyn Executor>) -> Self {
+        Self {
+            input,
+            seen: Vec::new(),
+            distinct_width: None,
+        }
+    }
+
+    pub fn new_with_width(input: Box<dyn Executor>, width: usize) -> Self {
+        Self {
+            input,
+            seen: Vec::new(),
+            distinct_width: Some(width),
+        }
+    }
+}
+
+impl Executor for DistinctExec {
+    fn schema(&self) -> &[ColumnMeta] {
+        self.input.schema()
+    }
+
+    fn next_row(&mut self) -> Result<Option<Row>, DbError> {
+        while let Some(row) = self.input.next_row()? {
+            let width = self.distinct_width.unwrap_or(row.values.len());
+            if !self
+                .seen
+                .iter()
+                .any(|seen| rows_equal(&seen.values[..width], &row.values[..width]))
+            {
+                self.seen.push(row.clone());
+                return Ok(Some(row));
+            }
+        }
+        Ok(None)
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct SortKey {
+    pub expr: BoundExpr,
+    pub desc: bool,
+    pub nulls_first: Option<bool>,
+}
+
+pub struct SortExec {
+    input: Option<Box<dyn Executor>>,
+    keys: Vec<SortKey>,
+    schema: Vec<ColumnMeta>,
+    rows: VecDeque<Row>,
+    initialized: bool,
+    carry_input_row: bool,
+}
+
+impl SortExec {
+    pub fn new(input: Box<dyn Executor>, keys: Vec<SortKey>) -> Self {
+        let schema = input.schema().to_vec();
+        Self {
+            input: Some(input),
+            keys,
+            schema,
+            rows: VecDeque::new(),
+            initialized: false,
+            carry_input_row: false,
+        }
+    }
+
+    pub fn with_input_carry(mut self) -> Self {
+        self.carry_input_row = true;
+        self
+    }
+
+    fn initialize(&mut self) -> Result<(), DbError> {
+        let Some(mut input) = self.input.take() else {
+            return Ok(());
+        };
+        let mut rows = Vec::new();
+        while let Some(row) = input.next_row()? {
+            rows.push(row);
+        }
+        let keys = self.keys.clone();
+        let mut error = None;
+        rows.sort_by(|a, b| {
+            if error.is_some() {
+                return std::cmp::Ordering::Equal;
+            }
+            match compare_rows_for_sort(a, b, &keys) {
+                Ok(ordering) => ordering,
+                Err(err) => {
+                    error = Some(err);
+                    std::cmp::Ordering::Equal
+                }
+            }
+        });
+        if let Some(err) = error {
+            return Err(err);
+        }
+        self.rows = rows.into();
+        self.initialized = true;
+        Ok(())
+    }
+}
+
+impl Executor for SortExec {
+    fn schema(&self) -> &[ColumnMeta] {
+        &self.schema
+    }
+
+    fn next_row(&mut self) -> Result<Option<Row>, DbError> {
+        if !self.initialized {
+            self.initialize()?;
+        }
+        Ok(self.rows.pop_front())
+    }
+}
+
+fn compare_rows_for_sort(
+    a: &Row,
+    b: &Row,
+    keys: &[SortKey],
+) -> Result<std::cmp::Ordering, DbError> {
+    for key in keys {
+        let av = key.expr.eval(a, None)?;
+        let bv = key.expr.eval(b, None)?;
+        // SQL/Oracle default: NULLS LAST for ASC, NULLS FIRST for DESC.
+        // Unlike the value comparison, NULL placement is a positional rule and
+        // must not itself be reversed for DESC; reversing it would turn the
+        // Oracle default into NULLS LAST and invert explicit NULLS FIRST/LAST.
+        let nulls_first = key.nulls_first.unwrap_or(key.desc);
+        let ordering = match (av.is_null(), bv.is_null()) {
+            (true, true) => std::cmp::Ordering::Equal,
+            (true, false) if nulls_first => std::cmp::Ordering::Less,
+            (true, false) => std::cmp::Ordering::Greater,
+            (false, true) if nulls_first => std::cmp::Ordering::Greater,
+            (false, true) => std::cmp::Ordering::Less,
+            (false, false) => {
+                let ordering = av.cmp_sort(&bv, true);
+                if key.desc {
+                    ordering.reverse()
+                } else {
+                    ordering
+                }
+            }
+        };
+        if ordering != std::cmp::Ordering::Equal {
+            return Ok(ordering);
+        }
+    }
+    Ok(std::cmp::Ordering::Equal)
+}
+
+fn rows_equal(a: &[Value], b: &[Value]) -> bool {
+    a.len() == b.len()
+        && a.iter()
+            .zip(b)
+            .all(|(a, b)| a.cmp_sort(b, true) == std::cmp::Ordering::Equal)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum JoinType {
+    Inner,
+    Left,
+    Right,
+    Full,
+    Cross,
+}
+
+/// Correctness-first nested-loop join. The right input is buffered once, while
+/// the left input is consumed incrementally; output rows always use
+/// left-columns-then-right-columns order.
+pub struct JoinExec {
+    left: Box<dyn Executor>,
+    right: Option<Box<dyn Executor>>,
+    right_rows: Vec<Row>,
+    right_index: usize,
+    current_left: Option<Row>,
+    left_width: usize,
+    right_width: usize,
+    join_type: JoinType,
+    predicate: Option<BoundExpr>,
+    schema: Vec<ColumnMeta>,
+    matched_right: Vec<bool>,
+    current_left_matched: bool,
+    emitted_left_null: bool,
+    unmatched_right: VecDeque<Row>,
+    initialized_right: bool,
+    emitted_unmatched_right: bool,
+}
+
+impl JoinExec {
+    pub fn new(
+        left: Box<dyn Executor>,
+        right: Box<dyn Executor>,
+        join_type: JoinType,
+        predicate: Option<BoundExpr>,
+    ) -> Self {
+        let left_width = left.schema().len();
+        let right_width = right.schema().len();
+        let schema = left
+            .schema()
+            .iter()
+            .chain(right.schema())
+            .cloned()
+            .collect();
+        Self {
+            left,
+            right: Some(right),
+            right_rows: Vec::new(),
+            right_index: 0,
+            current_left: None,
+            left_width,
+            right_width,
+            join_type,
+            predicate,
+            schema,
+            matched_right: Vec::new(),
+            current_left_matched: false,
+            emitted_left_null: false,
+            unmatched_right: VecDeque::new(),
+            initialized_right: false,
+            emitted_unmatched_right: false,
+        }
+    }
+
+    fn initialize_right(&mut self) -> Result<(), DbError> {
+        if self.initialized_right {
+            return Ok(());
+        }
+        let Some(mut right) = self.right.take() else {
+            return Ok(());
+        };
+        while let Some(row) = right.next_row()? {
+            self.right_rows.push(row);
+        }
+        self.matched_right = vec![false; self.right_rows.len()];
+        self.initialized_right = true;
+        Ok(())
+    }
+
+    fn combined(&self, left: &Row, right: &Row) -> Row {
+        let mut values = left.values.clone();
+        values.extend(right.values.iter().cloned());
+        Row::new(values)
+    }
+
+    fn padded_right_null(&self, left: &Row) -> Row {
+        let mut values = left.values.clone();
+        values.extend(std::iter::repeat_n(Value::Null, self.right_width));
+        Row::new(values)
+    }
+
+    fn padded_left_null(&self, right: &Row) -> Row {
+        let mut values = vec![Value::Null; self.left_width];
+        values.extend(right.values.iter().cloned());
+        Row::new(values)
+    }
+
+    fn predicate_matches(&self, row: &Row) -> Result<bool, DbError> {
+        match (&self.join_type, &self.predicate) {
+            (JoinType::Cross, _) => Ok(true),
+            (_, Some(predicate)) => Ok(predicate.eval(row, None)?.truthy() == Some(true)),
+            (_, None) => Ok(true),
+        }
+    }
+}
+
+impl Executor for JoinExec {
+    fn schema(&self) -> &[ColumnMeta] {
+        &self.schema
+    }
+
+    fn next_row(&mut self) -> Result<Option<Row>, DbError> {
+        self.initialize_right()?;
+        loop {
+            if let Some(row) = self.unmatched_right.pop_front() {
+                return Ok(Some(row));
+            }
+            if self.current_left.is_none() {
+                self.current_left = self.left.next_row()?;
+                self.right_index = 0;
+                self.current_left_matched = false;
+                self.emitted_left_null = false;
+                if self.current_left.is_none() {
+                    if matches!(self.join_type, JoinType::Right | JoinType::Full) {
+                        // Unmatched right rows are a finite postfix, not a
+                        // repeatable input. Emitting them again on every EOF
+                        // made FULL/RIGHT joins generate an unbounded stream.
+                        if self.emitted_unmatched_right {
+                            return Ok(None);
+                        }
+                        self.emitted_unmatched_right = true;
+                        for (index, right) in self.right_rows.iter().enumerate() {
+                            if !self.matched_right[index] {
+                                let padded = self.padded_left_null(right);
+                                self.unmatched_right.push_back(padded);
+                            }
+                        }
+                        continue;
+                    }
+                    return Ok(None);
+                }
+            }
+            let left = self.current_left.clone().expect("current_left checked");
+            if self.right_index >= self.right_rows.len() {
+                self.current_left = None;
+                if matches!(self.join_type, JoinType::Left | JoinType::Full)
+                    && !self.current_left_matched
+                    && !self.emitted_left_null
+                {
+                    self.emitted_left_null = true;
+                    return Ok(Some(self.padded_right_null(&left)));
+                }
+                continue;
+            }
+            let right_index = self.right_index;
+            self.right_index += 1;
+            let right = &self.right_rows[right_index];
+            let combined = self.combined(&left, right);
+            if self.predicate_matches(&combined)? {
+                self.current_left_matched = true;
+                self.matched_right[right_index] = true;
+                return Ok(Some(combined));
+            }
+        }
+    }
+}
+
+/// Equi-join executor that hashes the right input once and probes it with
+/// rows from the left input. SQL NULL keys never match. Residual non-equality
+/// predicates are evaluated against the combined row exactly as in the
+/// nested-loop operator.
+pub struct HashJoinExec {
+    left: Box<dyn Executor>,
+    right: Option<Box<dyn Executor>>,
+    right_rows: Vec<Row>,
+    hash_table: HashMap<u64, Vec<usize>>,
+    probe_candidates: Vec<usize>,
+    probe_index: usize,
+    current_left: Option<Row>,
+    left_width: usize,
+    right_width: usize,
+    left_keys: Vec<usize>,
+    right_keys: Vec<usize>,
+    residual: Option<BoundExpr>,
+    join_type: JoinType,
+    schema: Vec<ColumnMeta>,
+    matched_right: Vec<bool>,
+    current_left_matched: bool,
+    emitted_left_null: bool,
+    unmatched_right: VecDeque<Row>,
+    initialized_right: bool,
+    emitted_unmatched_right: bool,
+}
+
+impl HashJoinExec {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        left: Box<dyn Executor>,
+        right: Box<dyn Executor>,
+        join_type: JoinType,
+        left_keys: Vec<usize>,
+        right_keys: Vec<usize>,
+        residual: Option<BoundExpr>,
+    ) -> Self {
+        assert_eq!(left_keys.len(), right_keys.len());
+        assert!(!left_keys.is_empty());
+        let left_width = left.schema().len();
+        let right_width = right.schema().len();
+        let schema = left
+            .schema()
+            .iter()
+            .chain(right.schema())
+            .cloned()
+            .collect();
+        Self {
+            left,
+            right: Some(right),
+            right_rows: Vec::new(),
+            hash_table: HashMap::new(),
+            probe_candidates: Vec::new(),
+            probe_index: 0,
+            current_left: None,
+            left_width,
+            right_width,
+            left_keys,
+            right_keys,
+            residual,
+            join_type,
+            schema,
+            matched_right: Vec::new(),
+            current_left_matched: false,
+            emitted_left_null: false,
+            unmatched_right: VecDeque::new(),
+            initialized_right: false,
+            emitted_unmatched_right: false,
+        }
+    }
+
+    fn initialize_right(&mut self) -> Result<(), DbError> {
+        if self.initialized_right {
+            return Ok(());
+        }
+        let Some(mut right) = self.right.take() else {
+            return Ok(());
+        };
+        while let Some(row) = right.next_row()? {
+            let row_index = self.right_rows.len();
+            if let Some(hash) = join_key_hash(&row.values, &self.right_keys) {
+                self.hash_table.entry(hash).or_default().push(row_index);
+            }
+            self.right_rows.push(row);
+        }
+        self.matched_right = vec![false; self.right_rows.len()];
+        self.initialized_right = true;
+        Ok(())
+    }
+
+    fn combined(&self, left: &Row, right: &Row) -> Row {
+        let mut values = left.values.clone();
+        values.extend(right.values.iter().cloned());
+        Row::new(values)
+    }
+
+    fn padded_right_null(&self, left: &Row) -> Row {
+        let mut values = left.values.clone();
+        values.extend(std::iter::repeat_n(Value::Null, self.right_width));
+        Row::new(values)
+    }
+
+    fn padded_left_null(&self, right: &Row) -> Row {
+        let mut values = vec![Value::Null; self.left_width];
+        values.extend(right.values.iter().cloned());
+        Row::new(values)
+    }
+
+    fn key_matches(&self, left: &Row, right: &Row) -> bool {
+        self.left_keys
+            .iter()
+            .zip(&self.right_keys)
+            .all(|(left_index, right_index)| {
+                left.values[*left_index].cmp_sql(&right.values[*right_index])
+                    == Some(std::cmp::Ordering::Equal)
+            })
+    }
+
+    fn residual_matches(&self, row: &Row) -> Result<bool, DbError> {
+        match &self.residual {
+            Some(predicate) => Ok(predicate.eval(row, None)?.truthy() == Some(true)),
+            None => Ok(true),
+        }
+    }
+
+    fn load_probe_candidates(&mut self, left: &Row) {
+        self.probe_candidates.clear();
+        self.probe_index = 0;
+        let Some(hash) = join_key_hash(&left.values, &self.left_keys) else {
+            return;
+        };
+        if let Some(candidates) = self.hash_table.get(&hash) {
+            self.probe_candidates.extend(candidates.iter().copied());
+        }
+    }
+}
+
+impl Executor for HashJoinExec {
+    fn schema(&self) -> &[ColumnMeta] {
+        &self.schema
+    }
+
+    fn next_row(&mut self) -> Result<Option<Row>, DbError> {
+        self.initialize_right()?;
+        loop {
+            if let Some(row) = self.unmatched_right.pop_front() {
+                return Ok(Some(row));
+            }
+            if self.current_left.is_none() {
+                self.current_left = self.left.next_row()?;
+                self.probe_candidates.clear();
+                self.probe_index = 0;
+                self.current_left_matched = false;
+                self.emitted_left_null = false;
+                if let Some(left) = self.current_left.clone() {
+                    self.load_probe_candidates(&left);
+                } else {
+                    if matches!(self.join_type, JoinType::Right | JoinType::Full) {
+                        if self.emitted_unmatched_right {
+                            return Ok(None);
+                        }
+                        self.emitted_unmatched_right = true;
+                        for (index, right) in self.right_rows.iter().enumerate() {
+                            if !self.matched_right[index] {
+                                let padded = self.padded_left_null(right);
+                                self.unmatched_right.push_back(padded);
+                            }
+                        }
+                        continue;
+                    }
+                    return Ok(None);
+                }
+            }
+
+            let left = self.current_left.clone().expect("current_left checked");
+            if self.probe_index >= self.probe_candidates.len() {
+                self.current_left = None;
+                if matches!(self.join_type, JoinType::Left | JoinType::Full)
+                    && !self.current_left_matched
+                    && !self.emitted_left_null
+                {
+                    self.emitted_left_null = true;
+                    return Ok(Some(self.padded_right_null(&left)));
+                }
+                continue;
+            }
+
+            let right_index = self.probe_candidates[self.probe_index];
+            self.probe_index += 1;
+            let right = &self.right_rows[right_index];
+            if !self.key_matches(&left, right) {
+                // Hash collisions are expected for values whose canonical
+                // numeric hash agrees even when SQL equality does not.
+                continue;
+            }
+            let combined = self.combined(&left, right);
+            if self.residual_matches(&combined)? {
+                self.current_left_matched = true;
+                self.matched_right[right_index] = true;
+                return Ok(Some(combined));
+            }
+        }
+    }
+}
+
+fn join_key_hash(values: &[Value], indexes: &[usize]) -> Option<u64> {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    for index in indexes {
+        let value = values.get(*index)?;
+        if value.is_null() {
+            return None;
+        }
+        match value {
+            Value::Null => unreachable!(),
+            Value::Bool(value) => {
+                1u8.hash(&mut hasher);
+                value.hash(&mut hasher);
+            }
+            Value::Int64(_) | Value::Decimal(_) | Value::Float64(_) => {
+                2u8.hash(&mut hasher);
+                canonical_numeric_hash(value).hash(&mut hasher);
+            }
+            Value::Varchar(value) => {
+                3u8.hash(&mut hasher);
+                value.hash(&mut hasher);
+            }
+            Value::Timestamp(value) => {
+                4u8.hash(&mut hasher);
+                value.hash(&mut hasher);
+            }
+            Value::Bytes(value) => {
+                5u8.hash(&mut hasher);
+                value.hash(&mut hasher);
+            }
+        }
+    }
+    Some(hasher.finish())
+}
+
+/// Hash numeric values through the same f64 domain used by cross-type SQL
+/// numeric equality. Collisions are safe because bucket entries are rechecked
+/// with `cmp_sql`; equal numeric values must merely share one bucket.
+fn canonical_numeric_hash(value: &Value) -> u64 {
+    let number = match value {
+        Value::Int64(value) => *value as f64,
+        Value::Decimal(value) => value.to_string().parse::<f64>().unwrap_or(f64::NAN),
+        Value::Float64(value) => *value,
+        _ => unreachable!(),
+    };
+    if number.is_nan() {
+        0x7ff8_0000_0000_0000
+    } else {
+        number.to_bits()
+    }
+}
+
+pub struct HashAggregateExec {
+    input: Option<Box<dyn Executor>>,
+    input_width: usize,
+    group_exprs: Vec<BoundExpr>,
+    aggregates: Vec<AggregateSpec>,
+    output_exprs: Vec<BoundExpr>,
+    having: Option<BoundExpr>,
+    schema: Vec<ColumnMeta>,
+    rows: VecDeque<Row>,
+    initialized: bool,
+    carry_input_row: bool,
+}
+
+impl HashAggregateExec {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        input: Box<dyn Executor>,
+        input_width: usize,
+        group_exprs: Vec<BoundExpr>,
+        aggregates: Vec<AggregateSpec>,
+        output_exprs: Vec<BoundExpr>,
+        having: Option<BoundExpr>,
+        schema: Vec<ColumnMeta>,
+    ) -> Self {
+        Self {
+            input: Some(input),
+            input_width,
+            group_exprs,
+            aggregates,
+            output_exprs,
+            having,
+            schema,
+            rows: VecDeque::new(),
+            initialized: false,
+            carry_input_row: false,
+        }
+    }
+
+    pub fn with_input_carry(mut self) -> Self {
+        self.carry_input_row = true;
+        self
+    }
+
+    fn initialize(&mut self) -> Result<(), DbError> {
+        let Some(mut input) = self.input.take() else {
+            return Ok(());
+        };
+        let mut groups: Vec<(Vec<Value>, Row, Vec<AggState>)> = Vec::new();
+        let mut row_count = 0usize;
+        while let Some(row) = input.next_row()? {
+            row_count += 1;
+            let mut key = Vec::with_capacity(self.group_exprs.len());
+            for expression in &self.group_exprs {
+                key.push(expression.eval(&row, None)?);
+            }
+            let group_index = groups
+                .iter()
+                .position(|(existing, _, _)| value_vec_equal(existing, &key));
+            let index = match group_index {
+                Some(index) => index,
+                None => {
+                    groups.push((
+                        key,
+                        row.clone(),
+                        self.aggregates.iter().map(AggState::new).collect(),
+                    ));
+                    groups.len() - 1
+                }
+            };
+            let (_, _, states) = &mut groups[index];
+            for (state, spec) in states.iter_mut().zip(&self.aggregates) {
+                state.update(spec, &row)?;
+            }
+        }
+
+        if groups.is_empty() && self.group_exprs.is_empty() {
+            // Aggregate queries without GROUP BY always emit one row, even for
+            // an empty input. COUNT(*) is zero and all other aggregates NULL.
+            let base = Row::new(vec![Value::Null; self.input_width]);
+            groups.push((
+                Vec::new(),
+                base,
+                self.aggregates.iter().map(AggState::new).collect(),
+            ));
+        }
+        let _ = row_count;
+
+        for (_, base_row, states) in groups {
+            let aggregate_values = states
+                .iter()
+                .map(AggState::finish)
+                .collect::<Result<Vec<_>, _>>()?;
+            if let Some(having) = &self.having
+                && having.eval(&base_row, Some(&aggregate_values))?.truthy() != Some(true)
+            {
+                continue;
+            }
+            let mut values = Vec::with_capacity(self.output_exprs.len());
+            for expression in &self.output_exprs {
+                values.push(expression.eval(&base_row, Some(&aggregate_values))?);
+            }
+            if self.carry_input_row {
+                values.extend(base_row.values);
+            }
+            self.rows.push_back(Row::new(values));
+        }
+        self.initialized = true;
+        Ok(())
+    }
+}
+
+impl Executor for HashAggregateExec {
+    fn schema(&self) -> &[ColumnMeta] {
+        &self.schema
+    }
+
+    fn next_row(&mut self) -> Result<Option<Row>, DbError> {
+        if !self.initialized {
+            self.initialize()?;
+        }
+        Ok(self.rows.pop_front())
+    }
+}
+
+fn value_vec_equal(a: &[Value], b: &[Value]) -> bool {
+    a.len() == b.len()
+        && a.iter()
+            .zip(b)
+            .all(|(a, b)| a.cmp_sort(b, true) == std::cmp::Ordering::Equal)
+}
+
+#[derive(Debug)]
+struct AggState {
+    func: AggregateFunc,
+    count: u64,
+    sum: Value,
+    extreme: Value,
+    distinct_seen: Vec<Value>,
+}
+
+impl AggState {
+    fn new(spec: &AggregateSpec) -> Self {
+        Self {
+            func: spec.func,
+            count: 0,
+            sum: Value::Null,
+            extreme: Value::Null,
+            distinct_seen: Vec::new(),
+        }
+    }
+
+    fn update(&mut self, spec: &AggregateSpec, row: &Row) -> Result<(), DbError> {
+        let value = match &spec.arg {
+            Some(arg) => arg.eval(row, None)?,
+            None => Value::Int64(1),
+        };
+        if spec.distinct && spec.arg.is_some() {
+            if self
+                .distinct_seen
+                .iter()
+                .any(|seen| seen.cmp_sort(&value, true) == std::cmp::Ordering::Equal)
+            {
+                return Ok(());
+            }
+            self.distinct_seen.push(value.clone());
+        }
+        match self.func {
+            AggregateFunc::Count => {
+                if spec.arg.is_none() || !value.is_null() {
+                    self.count += 1;
+                }
+            }
+            AggregateFunc::Sum | AggregateFunc::Avg => {
+                if !value.is_null() {
+                    self.count += 1;
+                    self.sum = if self.sum.is_null() {
+                        value
+                    } else {
+                        numeric_binary(&self.sum, &value, NumericOp::Add)?
+                    };
+                }
+            }
+            AggregateFunc::Min | AggregateFunc::Max => {
+                if !value.is_null() {
+                    if self.extreme.is_null() {
+                        self.extreme = value;
+                    } else {
+                        let ordering = crate::expr::compare_sql_values(&value, &self.extreme)?;
+                        let replace = match (self.func, ordering) {
+                            (AggregateFunc::Min, Some(std::cmp::Ordering::Less)) => true,
+                            (AggregateFunc::Max, Some(std::cmp::Ordering::Greater)) => true,
+                            (_, None) => {
+                                return Err(DbError::TypeMismatch(
+                                    "cannot compare aggregate values".into(),
+                                ));
+                            }
+                            _ => false,
+                        };
+                        if replace {
+                            self.extreme = value;
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn finish(&self) -> Result<Value, DbError> {
+        Ok(match self.func {
+            AggregateFunc::Count => Value::Int64(self.count as i64),
+            AggregateFunc::Sum => self.sum.clone(),
+            AggregateFunc::Min | AggregateFunc::Max => self.extreme.clone(),
+            AggregateFunc::Avg => {
+                if self.count == 0 || self.sum.is_null() {
+                    Value::Null
+                } else {
+                    numeric_binary(
+                        &self.sum,
+                        &Value::Decimal(rust_decimal::Decimal::from(self.count)),
+                        NumericOp::Div,
+                    )?
+                }
+            }
+        })
+    }
+}

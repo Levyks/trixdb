@@ -1,0 +1,458 @@
+//! SQL type conversion and value arithmetic.
+
+use rust_decimal::{Decimal, RoundingStrategy};
+use sqlparser::ast::{CharacterLength, DataType as AstDataType, ExactNumberInfo, ObjectNamePart};
+use trixdb_core::{DataType, DbError, Value};
+
+use crate::Dialect;
+use crate::datetime::parse_timestamp;
+use crate::ident::normalize_ident;
+
+pub fn convert_data_type(ast: &AstDataType, dialect: Dialect) -> Result<DataType, DbError> {
+    use AstDataType::*;
+    Ok(match ast {
+        Numeric(info) | Decimal(info) | Dec(info) | BigNumeric(info) | BigDecimal(info) => {
+            decimal_type(*info)?
+        }
+        Int2(_) | SmallInt(_) | Int(_) | Int4(_) | Int8(_) | Integer(_) | BigInt(_) | Signed
+        | SignedInteger => DataType::Int64,
+        Float(_) | Real | Float4 | Float32 | Float64 | Float8 | Double(_) | DoublePrecision => {
+            DataType::Float64
+        }
+        Character(length) | Char(length) => DataType::Varchar {
+            max_len: character_len(*length),
+        },
+        CharacterVarying(length) | CharVarying(length) | Varchar(length) | Nvarchar(length) => {
+            DataType::Varchar {
+                max_len: character_len(*length),
+            }
+        }
+        Clob(_) | Text | String(_) => DataType::Varchar { max_len: None },
+        Date | Datetime(_) | Timestamp(_, _) | TimestampNtz(_) => DataType::Timestamp,
+        Binary(_) | Varbinary(_) | Blob(_) | Bytes(_) | Bytea => DataType::Bytes,
+        Bool | Boolean => DataType::Bool,
+        Custom(name, modifiers) => {
+            let Some(ObjectNamePart::Identifier(ident)) = name.0.first() else {
+                return Err(DbError::Unsupported(format!("unsupported type `{ast}`")));
+            };
+            let type_name = normalize_ident(ident, dialect);
+            match type_name.as_str() {
+                "NUMBER" => {
+                    let precision = modifiers.first().and_then(|v| v.parse::<u8>().ok());
+                    let scale = modifiers.get(1).and_then(|v| v.parse::<i8>().ok());
+                    DataType::Decimal { precision, scale }
+                }
+                "VARCHAR2" | "NVARCHAR2" => DataType::Varchar {
+                    max_len: modifiers.first().and_then(|v| v.parse::<u32>().ok()),
+                },
+                "CHAR" => DataType::Varchar {
+                    max_len: modifiers
+                        .first()
+                        .and_then(|v| v.parse::<u32>().ok())
+                        .or(Some(1)),
+                },
+                "RAW" => DataType::Bytes,
+                "BINARY_DOUBLE" | "BINARY_FLOAT" => DataType::Float64,
+                "INTEGER" | "INT" => DataType::Int64,
+                _ => return Err(DbError::Unsupported(format!("unsupported type `{ast}`"))),
+            }
+        }
+        other => return Err(DbError::Unsupported(format!("unsupported type `{other}`"))),
+    })
+}
+
+fn decimal_type(info: ExactNumberInfo) -> Result<DataType, DbError> {
+    let (precision, scale) = match info {
+        ExactNumberInfo::None => (None, None),
+        ExactNumberInfo::Precision(p) => (Some(p), None),
+        ExactNumberInfo::PrecisionAndScale(p, s) => (Some(p), Some(s)),
+    };
+    let precision = precision
+        .map(u8::try_from)
+        .transpose()
+        .map_err(|_| DbError::TypeMismatch("decimal precision exceeds u8".into()))?;
+    let scale = scale
+        .map(i8::try_from)
+        .transpose()
+        .map_err(|_| DbError::TypeMismatch("decimal scale exceeds i8".into()))?;
+    Ok(DataType::Decimal { precision, scale })
+}
+
+fn character_len(length: Option<CharacterLength>) -> Option<u32> {
+    match length {
+        Some(CharacterLength::IntegerLength { length, .. }) => u32::try_from(length).ok(),
+        Some(CharacterLength::Max) | None => None,
+    }
+}
+
+pub fn coerce_value(value: Value, target: &DataType) -> Result<Value, DbError> {
+    if value.is_null() {
+        return Ok(Value::Null);
+    }
+    let out = match target {
+        DataType::Int64 => match value {
+            Value::Int64(v) => Value::Int64(v),
+            Value::Decimal(v) if v.scale() == 0 => {
+                v.to_string()
+                    .parse::<i64>()
+                    .map(Value::Int64)
+                    .map_err(|_| DbError::TypeMismatch("decimal is outside Int64 range".into()))?
+            }
+            Value::Float64(v)
+                if v.fract() == 0.0 && v >= i64::MIN as f64 && v <= i64::MAX as f64 =>
+            {
+                Value::Int64(v as i64)
+            }
+            Value::Varchar(s) => s
+                .trim()
+                .parse::<i64>()
+                .map(Value::Int64)
+                .map_err(|_| DbError::TypeMismatch(format!("cannot cast `{s}` to INTEGER")))?,
+            other => return type_err(&other, target),
+        },
+        DataType::Decimal { precision, scale } => {
+            let integer_input = match value {
+                Value::Int64(v) => Some(v),
+                _ => None,
+            };
+            let decimal = match value {
+                Value::Int64(v) => Decimal::from(v),
+                Value::Decimal(v) => v,
+                Value::Float64(v) => Decimal::try_from(v).map_err(|_| {
+                    DbError::TypeMismatch(format!("cannot cast float `{v}` to DECIMAL"))
+                })?,
+                Value::Varchar(s) => s
+                    .trim()
+                    .parse::<Decimal>()
+                    .map_err(|_| DbError::TypeMismatch(format!("cannot cast `{s}` to DECIMAL")))?,
+                other => return type_err(&other, target),
+            };
+            // In Oracle, `NUMBER(p)` is `NUMBER(p,0)` while unconstrained
+            // `NUMBER` has no fixed scale. The internal type stores only two
+            // optional fields, so infer the scale-zero case from the presence
+            // of precision.
+            let effective_scale = (*scale).or((*precision).map(|_| 0));
+            let decimal = if let Some(scale) = effective_scale {
+                round_decimal_to_scale(decimal, scale)?
+            } else {
+                decimal
+            };
+            validate_decimal_precision(decimal, *precision, effective_scale)?;
+            // NUMBER is exact decimal semantically, but the canonical value
+            // representation has an Int64 fast path. Keep integer input in
+            // that fast path when the column scale does not require fixed
+            // decimal places; arithmetic over integer NUMBERs then remains
+            // integer arithmetic, matching the embedded API contract.
+            match (integer_input, scale) {
+                (Some(v), None | Some(0)) => Value::Int64(v),
+                _ => Value::Decimal(decimal),
+            }
+        }
+        DataType::Float64 => match value {
+            Value::Float64(v) => Value::Float64(v),
+            Value::Int64(v) => Value::Float64(v as f64),
+            Value::Decimal(v) => Value::Float64(v.to_string().parse::<f64>().map_err(|_| {
+                DbError::TypeMismatch("decimal cannot be represented as FLOAT".into())
+            })?),
+            Value::Varchar(s) => s
+                .trim()
+                .parse::<f64>()
+                .map(Value::Float64)
+                .map_err(|_| DbError::TypeMismatch(format!("cannot cast `{s}` to FLOAT")))?,
+            other => return type_err(&other, target),
+        },
+        DataType::Varchar { max_len } => {
+            let s = match value {
+                Value::Varchar(s) => s,
+                Value::Int64(v) => v.to_string(),
+                Value::Decimal(v) => v.to_string(),
+                Value::Float64(v) => v.to_string(),
+                Value::Bool(v) => {
+                    if v {
+                        "TRUE".into()
+                    } else {
+                        "FALSE".into()
+                    }
+                }
+                Value::Timestamp(v) => crate::datetime::timestamp_to_string(v),
+                other => return type_err(&other, target),
+            };
+            if let Some(max_len) = max_len
+                && s.chars().count() > *max_len as usize
+            {
+                return Err(DbError::Constraint(format!(
+                    "value exceeds VARCHAR length {max_len}"
+                )));
+            }
+            Value::Varchar(s)
+        }
+        DataType::Timestamp => match value {
+            Value::Timestamp(v) => Value::Timestamp(v),
+            Value::Varchar(s) => Value::Timestamp(parse_timestamp(&s)?),
+            other => return type_err(&other, target),
+        },
+        DataType::Bytes => match value {
+            Value::Bytes(v) => Value::Bytes(v),
+            Value::Varchar(s) => Value::Bytes(s.into_bytes()),
+            other => return type_err(&other, target),
+        },
+        DataType::Bool => match value {
+            Value::Bool(v) => Value::Bool(v),
+            Value::Int64(0) => Value::Bool(false),
+            Value::Int64(1) => Value::Bool(true),
+            Value::Varchar(s) if s.eq_ignore_ascii_case("true") => Value::Bool(true),
+            Value::Varchar(s) if s.eq_ignore_ascii_case("false") => Value::Bool(false),
+            other => return type_err(&other, target),
+        },
+    };
+    Ok(out)
+}
+
+fn round_decimal_to_scale(value: Decimal, scale: i8) -> Result<Decimal, DbError> {
+    if scale >= 0 {
+        return Ok(value.round_dp_with_strategy(
+            u32::try_from(scale).unwrap_or(28),
+            RoundingStrategy::MidpointAwayFromZero,
+        ));
+    }
+
+    // Negative scale rounds left of the decimal point: NUMBER(5,-2) rounds to
+    // hundreds. rust_decimal's public rounding API is fractional-digit based,
+    // so rescale, round to an integer, and scale back with checked arithmetic.
+    let places = u32::from(scale.unsigned_abs());
+    if places > 28 {
+        return Err(DbError::TypeMismatch(format!(
+            "negative NUMBER scale {scale} exceeds the exact decimal representation"
+        )));
+    }
+    let mut factor = Decimal::from(1u32);
+    for _ in 0..places {
+        factor = factor
+            .checked_mul(Decimal::from(10u32))
+            .ok_or_else(|| DbError::TypeMismatch("negative-scale rounding overflow".into()))?;
+    }
+    let scaled = value
+        .checked_div(factor)
+        .ok_or_else(|| DbError::TypeMismatch("negative-scale rounding overflow".into()))?
+        .round_dp_with_strategy(0, RoundingStrategy::MidpointAwayFromZero);
+    scaled
+        .checked_mul(factor)
+        .ok_or_else(|| DbError::TypeMismatch("negative-scale rounding overflow".into()))
+}
+
+fn validate_decimal_precision(
+    value: Decimal,
+    precision: Option<u8>,
+    scale: Option<i8>,
+) -> Result<(), DbError> {
+    let Some(precision) = precision else {
+        return Ok(());
+    };
+    let digits = value.mantissa().unsigned_abs().to_string().len() as u32;
+    let integer_digits = digits.saturating_sub(value.scale());
+    // Precision counts digits on both sides of the decimal point. Thus the
+    // integer-digit budget is `p - s`: NUMBER(5,2) permits at most three
+    // integer digits, while NUMBER(5,-2) permits seven (five significant
+    // digits followed by the two zeroes implied by negative scale). Clamp at
+    // zero for the unusual `s > p` case; sub-unit values remain subject to
+    // rust_decimal's exact representation limits.
+    let max_integer_digits = (i32::from(precision) - i32::from(scale.unwrap_or(0))).max(0);
+    if i32::try_from(integer_digits).unwrap_or(i32::MAX) > max_integer_digits {
+        return Err(DbError::Constraint(format!(
+            "NUMBER precision {precision} exceeded"
+        )));
+    }
+    Ok(())
+}
+
+fn type_err<T>(value: &Value, target: &DataType) -> Result<T, DbError> {
+    Err(DbError::TypeMismatch(format!(
+        "cannot cast {value:?} to {target:?}"
+    )))
+}
+
+pub fn type_name(data_type: &DataType) -> String {
+    match data_type {
+        DataType::Decimal { precision, scale } => match (precision, scale) {
+            (Some(p), Some(s)) => format!("NUMBER({p},{s})"),
+            (Some(p), None) => format!("NUMBER({p})"),
+            _ => "NUMBER".into(),
+        },
+        DataType::Int64 => "INTEGER".into(),
+        DataType::Float64 => "BINARY_DOUBLE".into(),
+        DataType::Varchar { max_len } => {
+            max_len.map_or_else(|| "VARCHAR2".into(), |len| format!("VARCHAR2({len})"))
+        }
+        DataType::Timestamp => "TIMESTAMP".into(),
+        DataType::Bytes => "BLOB".into(),
+        DataType::Bool => "BOOLEAN".into(),
+    }
+}
+
+pub fn value_to_display_string(value: &Value) -> String {
+    match value {
+        Value::Null => String::new(),
+        Value::Bool(v) => v.to_string(),
+        Value::Int64(v) => v.to_string(),
+        Value::Float64(v) => v.to_string(),
+        Value::Decimal(v) => v.to_string(),
+        Value::Varchar(v) => v.clone(),
+        Value::Timestamp(v) => crate::datetime::timestamp_to_string(*v),
+        Value::Bytes(v) => hex_encode(v),
+    }
+}
+
+pub fn hex_encode(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        out.push(HEX[usize::from(byte >> 4)] as char);
+        out.push(HEX[usize::from(byte & 0x0f)] as char);
+    }
+    out
+}
+
+pub fn hex_decode(text: &str) -> Result<Vec<u8>, DbError> {
+    if !text.len().is_multiple_of(2) {
+        return Err(DbError::TypeMismatch("hex literal has odd length".into()));
+    }
+    let mut out = Vec::with_capacity(text.len() / 2);
+    let bytes = text.as_bytes();
+    for pair in bytes.as_chunks::<2>().0 {
+        let hi = hex_digit(pair[0])?;
+        let lo = hex_digit(pair[1])?;
+        out.push((hi << 4) | lo);
+    }
+    Ok(out)
+}
+
+fn hex_digit(byte: u8) -> Result<u8, DbError> {
+    match byte {
+        b'0'..=b'9' => Ok(byte - b'0'),
+        b'a'..=b'f' => Ok(byte - b'a' + 10),
+        b'A'..=b'F' => Ok(byte - b'A' + 10),
+        _ => Err(DbError::TypeMismatch("invalid hex literal digit".into())),
+    }
+}
+
+pub fn numeric_binary(left: &Value, right: &Value, op: NumericOp) -> Result<Value, DbError> {
+    if left.is_null() || right.is_null() {
+        return Ok(Value::Null);
+    }
+    if matches!(left, Value::Float64(_)) || matches!(right, Value::Float64(_)) {
+        let a = numeric_to_f64(left)?;
+        let b = numeric_to_f64(right)?;
+        return Ok(Value::Float64(match op {
+            NumericOp::Add => a + b,
+            NumericOp::Sub => a - b,
+            NumericOp::Mul => a * b,
+            NumericOp::Div => {
+                if b == 0.0 {
+                    return Err(DbError::TypeMismatch("division by zero".into()));
+                }
+                a / b
+            }
+            NumericOp::Mod => {
+                if b == 0.0 {
+                    return Err(DbError::TypeMismatch("division by zero".into()));
+                }
+                a % b
+            }
+        }));
+    }
+    if matches!(left, Value::Decimal(_))
+        || matches!(right, Value::Decimal(_))
+        || op == NumericOp::Div
+    {
+        let a = numeric_to_decimal(left)?;
+        let b = numeric_to_decimal(right)?;
+        let result = match op {
+            NumericOp::Add => a.checked_add(b),
+            NumericOp::Sub => a.checked_sub(b),
+            NumericOp::Mul => a.checked_mul(b),
+            NumericOp::Div => {
+                if b.is_zero() {
+                    return Err(DbError::TypeMismatch("division by zero".into()));
+                }
+                a.checked_div(b)
+            }
+            NumericOp::Mod => {
+                if b.is_zero() {
+                    return Err(DbError::TypeMismatch("division by zero".into()));
+                }
+                a.checked_rem(b)
+            }
+        }
+        .ok_or_else(|| DbError::TypeMismatch("numeric arithmetic overflow".into()))?;
+        return Ok(Value::Decimal(result));
+    }
+    match (left, right) {
+        (Value::Int64(a), Value::Int64(b)) => {
+            let result = match op {
+                NumericOp::Add => a.checked_add(*b),
+                NumericOp::Sub => a.checked_sub(*b),
+                NumericOp::Mul => a.checked_mul(*b),
+                NumericOp::Mod => {
+                    if *b == 0 {
+                        return Err(DbError::TypeMismatch("division by zero".into()));
+                    }
+                    a.checked_rem(*b)
+                }
+                NumericOp::Div => unreachable!("integer division is decimal division above"),
+            }
+            .ok_or_else(|| DbError::TypeMismatch("integer arithmetic overflow".into()))?;
+            Ok(Value::Int64(result))
+        }
+        _ => Err(DbError::TypeMismatch(format!(
+            "arithmetic requires numeric operands, got {left:?} and {right:?}"
+        ))),
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NumericOp {
+    Add,
+    Sub,
+    Mul,
+    Div,
+    Mod,
+}
+
+fn numeric_to_decimal(value: &Value) -> Result<Decimal, DbError> {
+    match value {
+        Value::Int64(v) => Ok(Decimal::from(*v)),
+        Value::Decimal(v) => Ok(*v),
+        other => Err(DbError::TypeMismatch(format!(
+            "expected numeric value, got {other:?}"
+        ))),
+    }
+}
+
+fn numeric_to_f64(value: &Value) -> Result<f64, DbError> {
+    match value {
+        Value::Int64(v) => Ok(*v as f64),
+        Value::Decimal(v) => v
+            .to_string()
+            .parse::<f64>()
+            .map_err(|_| DbError::TypeMismatch("decimal is outside float range".into())),
+        Value::Float64(v) => Ok(*v),
+        other => Err(DbError::TypeMismatch(format!(
+            "expected numeric value, got {other:?}"
+        ))),
+    }
+}
+
+pub fn negate_numeric(value: &Value) -> Result<Value, DbError> {
+    match value {
+        Value::Null => Ok(Value::Null),
+        Value::Int64(v) => v
+            .checked_neg()
+            .map(Value::Int64)
+            .ok_or_else(|| DbError::TypeMismatch("integer negation overflow".into())),
+        Value::Decimal(v) => Ok(Value::Decimal(-*v)),
+        Value::Float64(v) => Ok(Value::Float64(-*v)),
+        other => Err(DbError::TypeMismatch(format!(
+            "cannot negate non-numeric value {other:?}"
+        ))),
+    }
+}

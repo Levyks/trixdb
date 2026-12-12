@@ -1,0 +1,778 @@
+//! Table row access paths, partition routing, and secondary-index access.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+
+use trixdb_core::{DbError, PartitionId, PartitionMeta, Value};
+use trixdb_storage::key_codec;
+use trixdb_storage::{Storage, Transaction};
+
+use crate::catalog::{
+    Catalog, IndexDef, TableDef, allocate_counter_range, commit_metadata_mutation,
+    delete_partition_metadata, persist_partition, scan_partitions, scan_partitions_visible,
+    write_partition_bucket_guard,
+};
+use crate::expr::BoundExpr;
+use crate::keyutil::{
+    index_key_pk_suffix, partitioned_primary_key_guard_key, row_key_for_pk_suffix,
+    unique_index_guard_key,
+};
+use crate::partition::{
+    CompareOp, TimestampComparison, anchored_bucket_bounds, bounds_from_comparisons,
+    partition_name, prune_partitions,
+};
+use crate::values::coerce_value;
+
+#[derive(Debug, Clone)]
+pub struct LocatedRow {
+    pub partition: PartitionId,
+    pub key: Vec<u8>,
+    pub values: Vec<Value>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RangeOp {
+    Eq,
+    Gt,
+    Gte,
+    Lt,
+    Lte,
+}
+
+#[derive(Default)]
+pub(crate) struct PredicateAnalysis {
+    equalities: HashMap<usize, Value>,
+    ranges: BTreeMap<usize, Vec<(RangeOp, Value)>>,
+    partition_comparisons: Vec<TimestampComparison>,
+}
+
+pub(crate) fn analyze_predicate(
+    predicate: Option<&BoundExpr>,
+    table: &TableDef,
+) -> PredicateAnalysis {
+    let mut out = PredicateAnalysis::default();
+    if let Some(predicate) = predicate {
+        collect_predicate(predicate, table, &mut out);
+    }
+    out
+}
+
+fn collect_predicate(expr: &BoundExpr, table: &TableDef, out: &mut PredicateAnalysis) {
+    use sqlparser::ast::BinaryOperator;
+    match expr {
+        BoundExpr::Binary {
+            left,
+            op: BinaryOperator::And,
+            right,
+        } => {
+            collect_predicate(left, table, out);
+            collect_predicate(right, table, out);
+        }
+        BoundExpr::Binary { left, op, right } => {
+            let base = match op {
+                BinaryOperator::Eq => RangeOp::Eq,
+                BinaryOperator::Gt => RangeOp::Gt,
+                BinaryOperator::GtEq => RangeOp::Gte,
+                BinaryOperator::Lt => RangeOp::Lt,
+                BinaryOperator::LtEq => RangeOp::Lte,
+                _ => return,
+            };
+            if let Some((column, literal, range_op)) = normalize_bound_comparison(left, base, right)
+            {
+                record_column_comparison(table, column, literal, range_op, out);
+            }
+        }
+        BoundExpr::Between {
+            expr,
+            negated: false,
+            low,
+            high,
+        } => {
+            let BoundExpr::Column { index, .. } = expr.as_ref() else {
+                return;
+            };
+            if let (BoundExpr::Literal(low), BoundExpr::Literal(high)) =
+                (low.as_ref(), high.as_ref())
+            {
+                record_column_comparison(table, *index, low.clone(), RangeOp::Gte, out);
+                record_column_comparison(table, *index, high.clone(), RangeOp::Lte, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn normalize_bound_comparison(
+    left: &BoundExpr,
+    op: RangeOp,
+    right: &BoundExpr,
+) -> Option<(usize, Value, RangeOp)> {
+    if let (BoundExpr::Column { index, .. }, BoundExpr::Literal(value)) = (left, right) {
+        return Some((*index, value.clone(), op));
+    }
+    if let (BoundExpr::Literal(value), BoundExpr::Column { index, .. }) = (left, right) {
+        let flipped = match op {
+            RangeOp::Eq => RangeOp::Eq,
+            RangeOp::Gt => RangeOp::Lt,
+            RangeOp::Gte => RangeOp::Lte,
+            RangeOp::Lt => RangeOp::Gt,
+            RangeOp::Lte => RangeOp::Gte,
+        };
+        return Some((*index, value.clone(), flipped));
+    }
+    None
+}
+
+fn record_column_comparison(
+    table: &TableDef,
+    column_idx: usize,
+    literal: Value,
+    op: RangeOp,
+    out: &mut PredicateAnalysis,
+) {
+    let Some(column) = table.columns.get(column_idx) else {
+        return;
+    };
+    let Ok(value) = coerce_value(literal, &column.data_type) else {
+        return;
+    };
+    if value.is_null() {
+        return;
+    }
+    if op == RangeOp::Eq {
+        out.equalities.insert(column_idx, value.clone());
+    }
+    out.ranges
+        .entry(column_idx)
+        .or_default()
+        .push((op, value.clone()));
+    if table
+        .partition
+        .as_ref()
+        .is_some_and(|spec| spec.column_idx == column_idx)
+        && let Value::Timestamp(micros) = value
+    {
+        let compare = match op {
+            RangeOp::Eq => CompareOp::Eq,
+            RangeOp::Gt => CompareOp::Gt,
+            RangeOp::Gte => CompareOp::GtEq,
+            RangeOp::Lt => CompareOp::Lt,
+            RangeOp::Lte => CompareOp::LtEq,
+        };
+        out.partition_comparisons
+            .push(TimestampComparison::new(compare, micros));
+    }
+}
+
+/// Load partition metadata visible to this transaction and apply deterministic
+/// constant-predicate pruning. Partition zero represents an unpartitioned table.
+pub fn partitions_for_scan(
+    txn: &Transaction,
+    catalog: &Catalog,
+    table: &TableDef,
+    predicate: Option<&BoundExpr>,
+) -> Result<Vec<PartitionMeta>, DbError> {
+    if table.partition.is_none() {
+        return Ok(vec![PartitionMeta {
+            id: 0,
+            name: "P0".into(),
+            low_bound: i64::MIN,
+            high_bound: i64::MAX,
+        }]);
+    }
+    let parts = scan_partitions_visible(txn, catalog, table.id)?;
+    let analysis = analyze_predicate(predicate, table);
+    let bounds = bounds_from_comparisons(&analysis.partition_comparisons);
+    Ok(prune_partitions(&parts, &bounds))
+}
+
+pub async fn find_or_create_partition(
+    txn: &Transaction,
+    storage: &Storage,
+    catalog: &Catalog,
+    table: &TableDef,
+    row: &[Value],
+) -> Result<PartitionMeta, DbError> {
+    let Some(spec) = &table.partition else {
+        return Ok(PartitionMeta {
+            id: 0,
+            name: "P0".into(),
+            low_bound: i64::MIN,
+            high_bound: i64::MAX,
+        });
+    };
+    let value = row
+        .get(spec.column_idx)
+        .ok_or_else(|| DbError::Internal("partition column index outside row".into()))?;
+    let Value::Timestamp(ts) = value else {
+        return Err(DbError::Partition(format!(
+            "partition column {} requires a non-null TIMESTAMP, got {value:?}",
+            table.columns[spec.column_idx].name
+        )));
+    };
+    let parts = scan_partitions_visible(txn, catalog, table.id)?;
+    if let Some(part) = parts
+        .iter()
+        .find(|part| part.low_bound <= *ts && *ts < part.high_bound)
+    {
+        return Ok(part.clone());
+    }
+    let (low, high) = anchored_bucket_bounds(
+        *ts,
+        spec.interval_unit,
+        spec.interval_count,
+        spec.transition_bound,
+    )?;
+    if let Some(part) = parts
+        .iter()
+        .find(|part| part.low_bound == low && part.high_bound == high)
+    {
+        return Ok(part.clone());
+    }
+    create_interval_partition_committed(storage, catalog, table, spec, *ts, low, high).await
+}
+
+/// Create an interval partition in a committed metadata mini-transaction.
+/// Keeping this catalog mutation out of the user transaction prevents the
+/// monotonic partition-id counter from making unrelated inserts conflict. The
+/// deterministic bucket guard serializes only creators of the *same* bucket;
+/// losers retry internally and then use the winner's metadata.
+async fn create_interval_partition_committed(
+    storage: &Storage,
+    catalog: &Catalog,
+    table: &TableDef,
+    spec: &trixdb_core::PartitionSpec,
+    ts: i64,
+    low: i64,
+    high: i64,
+) -> Result<PartitionMeta, DbError> {
+    let id = allocate_counter_range(storage, "PARTITION_ID", 1, 1).await?;
+    // Create the physical partition before publishing metadata. If another
+    // creator wins the bucket race this unused empty partition is removed
+    // again below.
+    storage.ensure_partition(id)?;
+    let candidate = PartitionMeta {
+        id,
+        name: partition_name(low, spec.interval_unit),
+        low_bound: low,
+        high_bound: high,
+    };
+    let partition = commit_metadata_mutation(storage, |meta_txn| {
+        let committed = scan_partitions(meta_txn, table.id)?;
+        if let Some(existing) = committed
+            .iter()
+            .find(|part| part.low_bound <= ts && ts < part.high_bound)
+            .or_else(|| {
+                committed
+                    .iter()
+                    .find(|part| part.low_bound == low && part.high_bound == high)
+            })
+        {
+            return Ok(existing.clone());
+        }
+        write_partition_bucket_guard(meta_txn, table.id, &candidate);
+        persist_partition(meta_txn, table.id, &candidate)?;
+        Ok(candidate.clone())
+    })
+    .await?;
+    if partition.id != id {
+        // The allocated id was never published because another creator won.
+        // It is impossible for user data to exist in this private empty
+        // partition, so dropping it only removes the redundant physical file.
+        storage.mark_partition_dropped(id)?;
+    }
+    // Partition namespace membership is committed-current rather than part of
+    // a reader's row snapshot. Reload only after the metadata commit succeeded.
+    catalog.reload_from(storage)?;
+    Ok(partition)
+}
+
+/// Scan a table using the best deterministic access path available for the
+/// predicate: full-PK point lookup, PK prefix/range, secondary-index range, or
+/// row-order sequential scan. Rows returned may be a superset of the predicate;
+/// the executor always evaluates the residual SQL filter.
+pub fn scan_table_rows(
+    txn: &Transaction,
+    table: &TableDef,
+    partitions: &[PartitionMeta],
+    predicate: Option<&BoundExpr>,
+) -> Result<Vec<LocatedRow>, DbError> {
+    let analysis = analyze_predicate(predicate, table);
+    let mut out = Vec::new();
+    for partition in partitions {
+        if let Some(key) = full_pk_lookup_key(table, &analysis) {
+            if let Some(bytes) = txn.get(partition.id, &key)? {
+                out.push(LocatedRow {
+                    partition: partition.id,
+                    key,
+                    values: key_codec::decode_row(&bytes)?,
+                });
+            }
+            continue;
+        }
+
+        if let Some((start, end)) = pk_scan_range(table, &analysis) {
+            scan_row_range(txn, partition.id, &start, &end, &mut out)?;
+            continue;
+        }
+
+        if let Some((index, start, end)) = index_scan_range(table, &analysis) {
+            scan_index_range(txn, table, partition.id, index, &start, &end, &mut out)?;
+            continue;
+        }
+
+        scan_row_range(
+            txn,
+            partition.id,
+            &key_codec::row_prefix(table.id),
+            &key_codec::row_prefix_end(table.id),
+            &mut out,
+        )?;
+    }
+    Ok(out)
+}
+
+fn full_pk_lookup_key(table: &TableDef, analysis: &PredicateAnalysis) -> Option<Vec<u8>> {
+    if table.primary_key.is_empty() {
+        return None;
+    }
+    let mut values = Vec::with_capacity(table.primary_key.len());
+    for column in &table.primary_key {
+        let value = analysis.equalities.get(column)?.clone();
+        if value.is_null() {
+            return None;
+        }
+        values.push(value);
+    }
+    Some(key_codec::row_key(table.id, &values))
+}
+
+fn pk_scan_range(table: &TableDef, analysis: &PredicateAnalysis) -> Option<(Vec<u8>, Vec<u8>)> {
+    if table.primary_key.is_empty() {
+        return None;
+    }
+    let mut prefix_values = Vec::new();
+    let mut first_open_column = None;
+    for (position, column_idx) in table.primary_key.iter().enumerate() {
+        if let Some(value) = analysis.equalities.get(column_idx) {
+            if value.is_null() {
+                return None;
+            }
+            prefix_values.push(value.clone());
+        } else {
+            first_open_column = Some((position, *column_idx));
+            break;
+        }
+    }
+    first_open_column?;
+
+    let mut encoded_prefix = key_codec::encode_composite_key(&prefix_values, &[]);
+    let mut start = key_codec::row_prefix(table.id);
+    let mut end_inclusive_target: Option<Vec<u8>> = None;
+
+    if let Some((position, column_idx)) = first_open_column
+        && (position == 0 || !prefix_values.is_empty())
+        && let Some(ranges) = analysis.ranges.get(&column_idx)
+    {
+        let mut lower = None;
+        let mut upper = None;
+        for (op, value) in ranges {
+            match op {
+                RangeOp::Eq => {
+                    lower = Some(value.clone());
+                    upper = Some(value.clone());
+                }
+                RangeOp::Gt | RangeOp::Gte => lower = Some(value.clone()),
+                RangeOp::Lt | RangeOp::Lte => upper = Some(value.clone()),
+            }
+        }
+        if let Some(lower) = lower {
+            encoded_prefix.extend_from_slice(&key_codec::encode_key_component(&lower, false));
+        }
+        if let Some(upper) = upper {
+            let mut end = key_codec::row_prefix(table.id);
+            end.extend_from_slice(&key_codec::encode_composite_key(&prefix_values, &[]));
+            end.extend_from_slice(&key_codec::encode_key_component(&upper, false));
+            end.push(0xff);
+            end_inclusive_target = Some(end);
+        }
+    }
+
+    start.extend_from_slice(&encoded_prefix);
+    let has_upper_target = end_inclusive_target.is_some();
+    let end = end_inclusive_target.unwrap_or_else(|| {
+        let mut end_prefix = key_codec::row_prefix(table.id);
+        end_prefix.extend_from_slice(&key_codec::encode_composite_key(&prefix_values, &[]));
+        crate::catalog::prefix_successor(&end_prefix)
+            .unwrap_or_else(|| key_codec::row_prefix_end(table.id))
+    });
+    if start >= end {
+        return None;
+    }
+    if encoded_prefix.is_empty() && !has_upper_target {
+        return None; // no usable PK predicate
+    }
+    Some((start, end))
+}
+
+fn index_scan_range<'a>(
+    table: &'a TableDef,
+    analysis: &PredicateAnalysis,
+) -> Option<(&'a crate::catalog::IndexDef, Vec<u8>, Vec<u8>)> {
+    for index in &table.indexes {
+        let Some(first_column) = index.columns.first() else {
+            continue;
+        };
+        let column_idx = first_column.column_idx;
+        let mut lower = analysis.equalities.get(&column_idx).cloned();
+        let mut upper = lower.clone();
+        if lower.is_none()
+            && let Some(ranges) = analysis.ranges.get(&column_idx)
+        {
+            for (op, value) in ranges {
+                match op {
+                    RangeOp::Eq => {
+                        lower = Some(value.clone());
+                        upper = Some(value.clone());
+                    }
+                    RangeOp::Gt | RangeOp::Gte => {
+                        if lower.is_none() {
+                            lower = Some(value.clone());
+                        }
+                    }
+                    RangeOp::Lt | RangeOp::Lte => {
+                        if upper.is_none() {
+                            upper = Some(value.clone());
+                        }
+                    }
+                }
+            }
+        }
+        if lower.is_none() && upper.is_none() {
+            continue;
+        }
+        // Range ordering is only byte-order-preserving for ascending leading
+        // columns. Equality remains exact for DESC because the inverted bytes
+        // are deterministic.
+        if first_column.desc && lower != upper {
+            continue;
+        }
+        let mut start = key_codec::index_prefix(table.id, index.id);
+        let mut end = key_codec::index_prefix(table.id, index.id);
+        if let Some(lower) = lower {
+            start.extend_from_slice(&key_codec::encode_key_component(&lower, first_column.desc));
+        }
+        if let Some(upper) = upper {
+            end.extend_from_slice(&key_codec::encode_key_component(&upper, first_column.desc));
+            end.push(0xff);
+        } else {
+            end = crate::catalog::prefix_successor(&key_codec::index_prefix(table.id, index.id))?;
+        }
+        if start < end {
+            return Some((index, start, end));
+        }
+    }
+    None
+}
+
+fn scan_row_range(
+    txn: &Transaction,
+    partition: PartitionId,
+    start: &[u8],
+    end: &[u8],
+    out: &mut Vec<LocatedRow>,
+) -> Result<(), DbError> {
+    for (key, bytes) in txn.scan(partition, start, end)? {
+        out.push(LocatedRow {
+            partition,
+            key,
+            values: key_codec::decode_row(&bytes)?,
+        });
+    }
+    Ok(())
+}
+
+fn scan_index_range(
+    txn: &Transaction,
+    table: &TableDef,
+    partition: PartitionId,
+    index: &crate::catalog::IndexDef,
+    start: &[u8],
+    end: &[u8],
+    out: &mut Vec<LocatedRow>,
+) -> Result<(), DbError> {
+    let index_columns = index
+        .columns
+        .iter()
+        .map(|column| {
+            (
+                table.columns[column.column_idx].data_type.clone(),
+                column.desc,
+            )
+        })
+        .collect::<Vec<_>>();
+    for (key, _) in txn.scan(partition, start, end)? {
+        let suffix = index_key_pk_suffix(&key, table.id, index.id, &index_columns)?;
+        let row_key = row_key_for_pk_suffix(table.id, &suffix);
+        if let Some(bytes) = txn.get(partition, &row_key)? {
+            out.push(LocatedRow {
+                partition,
+                key: row_key,
+                values: key_codec::decode_row(&bytes)?,
+            });
+        }
+    }
+    Ok(())
+}
+
+pub type RowAndIndexKeys = (Vec<u8>, Vec<(Vec<u8>, bool)>);
+
+pub fn row_and_index_keys(table: &TableDef, row: &[Value]) -> Result<RowAndIndexKeys, DbError> {
+    let pk_values = table.pk_values(row);
+    if pk_values.iter().any(Value::is_null) {
+        return Err(DbError::Constraint(
+            "primary key columns cannot contain NULL".into(),
+        ));
+    }
+    let row_key = key_codec::row_key(table.id, &pk_values);
+    let mut indexes = Vec::new();
+    for index in &table.indexes {
+        let index_values = table.index_values(index, row);
+        let desc = index
+            .columns
+            .iter()
+            .map(|column| column.desc)
+            .collect::<Vec<_>>();
+        indexes.push((
+            key_codec::index_key(table.id, index.id, &index_values, &desc, &pk_values),
+            index.unique,
+        ));
+    }
+    Ok((row_key, indexes))
+}
+
+pub fn write_row_and_indexes(
+    txn: &mut Transaction,
+    table: &TableDef,
+    partition: PartitionId,
+    row: &[Value],
+) -> Result<(), DbError> {
+    write_row_and_indexes_impl(txn, None, table, partition, row)
+}
+
+/// Write a row using committed-current partition metadata for constraint
+/// enforcement. DML uses this variant; the catalog-free wrapper remains for
+/// low-level planner smoke tests and unpartitioned manual construction.
+pub(crate) fn write_row_and_indexes_visible(
+    txn: &mut Transaction,
+    catalog: &Catalog,
+    table: &TableDef,
+    partition: PartitionId,
+    row: &[Value],
+) -> Result<(), DbError> {
+    write_row_and_indexes_impl(txn, Some(catalog), table, partition, row)
+}
+
+fn write_row_and_indexes_impl(
+    txn: &mut Transaction,
+    catalog: Option<&Catalog>,
+    table: &TableDef,
+    partition: PartitionId,
+    row: &[Value],
+) -> Result<(), DbError> {
+    let (row_key, index_keys) = row_and_index_keys(table, row)?;
+    if txn.get(partition, &row_key)?.is_some() {
+        return Err(DbError::UniqueViolation(format!(
+            "primary key on {}",
+            table.qualified_name()
+        )));
+    }
+    let pk_guard = partitioned_user_primary_key_guard(table, row);
+    if let Some(guard_key) = &pk_guard
+        && txn.get(0, guard_key)?.is_some()
+    {
+        return Err(DbError::UniqueViolation(format!(
+            "primary key on {}",
+            table.qualified_name()
+        )));
+    }
+    let unique_guards = unique_index_guards(table, row);
+    for (guard_key, index) in &unique_guards {
+        if txn.get(0, guard_key)?.is_some() {
+            return Err(DbError::UniqueViolation(format!(
+                "unique index {} on {}",
+                index.name,
+                table.qualified_name()
+            )));
+        }
+    }
+    enforce_unique_indexes_impl(txn, catalog, table, partition, row, None)?;
+    let encoded_row = key_codec::encode_row(row)?;
+    if let Some(guard_key) = pk_guard {
+        txn.put(0, guard_key, Vec::new());
+    }
+    for (guard_key, _) in &unique_guards {
+        txn.put(0, guard_key.clone(), Vec::new());
+    }
+    txn.put(partition, row_key, encoded_row);
+    for (index_key, _) in index_keys {
+        txn.put(partition, index_key, Vec::new());
+    }
+    Ok(())
+}
+
+fn unique_index_guards<'a>(table: &'a TableDef, row: &[Value]) -> Vec<(Vec<u8>, &'a IndexDef)> {
+    table
+        .indexes
+        .iter()
+        .filter(|index| index.unique)
+        .filter_map(|index| {
+            let values = table.index_values(index, row);
+            // SQL unique constraints permit multiple rows when any key
+            // component is NULL, so those rows intentionally have no guard.
+            (!values.iter().any(Value::is_null))
+                .then(|| (unique_index_guard_key(table.id, index.id, &values), index))
+        })
+        .collect()
+}
+
+fn partitioned_user_primary_key_guard(table: &TableDef, row: &[Value]) -> Option<Vec<u8>> {
+    if table.partition.is_none()
+        || table.primary_key.is_empty()
+        || table
+            .primary_key
+            .iter()
+            .any(|index| table.columns.get(*index).is_none_or(|column| column.hidden))
+    {
+        return None;
+    }
+    let pk_values = table.pk_values(row);
+    if pk_values.iter().any(Value::is_null) {
+        return None;
+    }
+    Some(partitioned_primary_key_guard_key(table.id, &pk_values))
+}
+
+/// Enforce unique secondary indexes by scanning the exact indexed-value
+/// prefix. The full index key also contains the PK suffix, so a point lookup of
+/// the new key cannot detect a duplicate value under another PK.
+pub fn enforce_unique_indexes(
+    txn: &Transaction,
+    table: &TableDef,
+    partition: PartitionId,
+    row: &[Value],
+    ignore_row_key: Option<&[u8]>,
+) -> Result<(), DbError> {
+    enforce_unique_indexes_impl(txn, None, table, partition, row, ignore_row_key)
+}
+
+fn enforce_unique_indexes_impl(
+    txn: &Transaction,
+    catalog: Option<&Catalog>,
+    table: &TableDef,
+    partition: PartitionId,
+    row: &[Value],
+    ignore_row_key: Option<&[u8]>,
+) -> Result<(), DbError> {
+    let mut partition_ids = BTreeSet::new();
+    partition_ids.insert(partition);
+    if table.partition.is_some() {
+        let metadata_partitions = match catalog {
+            Some(catalog) => scan_partitions_visible(txn, catalog, table.id)?,
+            None => scan_partitions(txn, table.id)?,
+        };
+        partition_ids.extend(metadata_partitions.into_iter().map(|part| part.id));
+    }
+    let partitions: Vec<_> = partition_ids.into_iter().collect();
+    for index in table.indexes.iter().filter(|index| index.unique) {
+        let index_values = table.index_values(index, row);
+        // Oracle permits multiple rows when any component of a nullable unique
+        // key is NULL. The engine follows that practical behavior for all
+        // unique keys containing NULL.
+        if index_values.iter().any(Value::is_null) {
+            continue;
+        }
+        let desc = index
+            .columns
+            .iter()
+            .map(|column| column.desc)
+            .collect::<Vec<_>>();
+        let mut start = key_codec::index_prefix(table.id, index.id);
+        start.extend_from_slice(&key_codec::encode_composite_key(&index_values, &desc));
+        let end = crate::catalog::prefix_successor(&start)
+            .ok_or_else(|| DbError::Internal("unique index prefix has no successor".into()))?;
+        for scan_partition in &partitions {
+            for (key, _) in txn.scan(*scan_partition, &start, &end)? {
+                let index_columns = index
+                    .columns
+                    .iter()
+                    .map(|column| {
+                        (
+                            table.columns[column.column_idx].data_type.clone(),
+                            column.desc,
+                        )
+                    })
+                    .collect::<Vec<_>>();
+                let suffix = index_key_pk_suffix(&key, table.id, index.id, &index_columns)?;
+                let existing_row_key = row_key_for_pk_suffix(table.id, &suffix);
+                if Some(existing_row_key.as_slice()) != ignore_row_key {
+                    return Err(DbError::UniqueViolation(format!(
+                        "unique index {} on {}",
+                        index.name,
+                        table.qualified_name()
+                    )));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+pub fn delete_row_and_indexes(
+    txn: &mut Transaction,
+    table: &TableDef,
+    partition: PartitionId,
+    row_key: Vec<u8>,
+    row: &[Value],
+) -> Result<(), DbError> {
+    let (_, index_keys) = row_and_index_keys(table, row)?;
+    delete_constraint_guards(txn, table, row);
+    for (index_key, _) in index_keys {
+        txn.delete(partition, index_key);
+    }
+    txn.delete(partition, row_key);
+    Ok(())
+}
+
+/// Remove partition-zero uniqueness guards belonging to one row. Whole-partition
+/// retention/drop operations must call this before physically discarding the
+/// partition because these guard keys intentionally live outside it.
+pub(crate) fn delete_constraint_guards(txn: &mut Transaction, table: &TableDef, row: &[Value]) {
+    if let Some(guard_key) = partitioned_user_primary_key_guard(table, row) {
+        txn.delete(0, guard_key);
+    }
+    for (guard_key, _) in unique_index_guards(table, row) {
+        txn.delete(0, guard_key);
+    }
+}
+
+/// Delete all row/index data and metadata for a partition. Physical redb
+/// removal is delegated to `mark_partition_dropped` by the caller.
+pub fn drop_partition_data_and_metadata(
+    txn: &mut Transaction,
+    table: &TableDef,
+    partition: PartitionId,
+) -> Result<(), DbError> {
+    // Retention/drop removes whole partitions, so scanning and deleting every
+    // key is unnecessary for redb. For the in-memory backend the partition map
+    // is likewise removed atomically by mark_partition_dropped. Remove the
+    // deterministic bucket guard with the catalog metadata so a later insert
+    // into the same logical bucket can create a fresh partition.
+    if let Some(meta) = scan_partitions(txn, table.id)?
+        .into_iter()
+        .find(|meta| meta.id == partition)
+    {
+        crate::catalog::delete_partition_bucket_guard(txn, table.id, &meta);
+    }
+    delete_partition_metadata(txn, table.id, partition);
+    Ok(())
+}

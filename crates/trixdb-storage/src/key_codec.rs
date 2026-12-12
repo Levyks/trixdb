@@ -1,0 +1,426 @@
+//! Order-preserving binary key encoding and row value encoding.
+//!
+//! Keys in this module are never serialized with serde/postcard. Byte order is
+//! SQL sort order for the column type, which lets range predicates and ORDER
+//! BY map directly onto ordered KV scans. Postcard is used only for row values.
+//!
+//! Row keys are `[table_id: u32 BE][0x01][encoded pk...]`; secondary index
+//! keys are `[table_id][0x02][index_id: u32 BE][encoded index columns...]
+//! [encoded ascending pk...]`. SQL NULL is tag `0x00` and sorts first. Every
+//! non-null payload starts with tag `0x01`; distinct type tags are deliberately
+//! unnecessary because the catalog fixes one type per key column. Signed
+//! integers/timestamps use sign-bit-flipped big-endian u64, floats use the
+//! standard IEEE-754 sign/magnitude total-order transform with `-0.0`
+//! canonicalized to `+0.0`, bytes/strings escape NUL as `00 ff` and terminate
+//! with `00 00`, and decimals use normalized scientific notation bounded by
+//! `rust_decimal`'s precision. A descending column bitwise-inverts only that
+//! column's complete encoding before composite concatenation.
+//!
+//! Catalog/meta keys are single-byte kinds (`0x10..=0x14`) in partition zero,
+//! followed by fixed-width ids or name payloads. The `0x14` range stores the
+//! multi-partition roll-forward commit WAL. SQL catalog counters/sequences use
+//! `0x15`/`0x16`; storage-private partition lifecycle metadata uses `0x17` and
+//! is not part of the SQL catalog key namespace.
+
+use rust_decimal::Decimal;
+use trixdb_core::{DbError, Row, Value};
+
+pub const ROW_FORMAT_V1: u8 = 0x01;
+pub const KIND_ROW: u8 = 0x01;
+pub const KIND_INDEX: u8 = 0x02;
+/// Alias using namespace terminology from the storage specification.
+pub const NAMESPACE_ROW: u8 = KIND_ROW;
+/// Alias using namespace terminology from the storage specification.
+pub const NAMESPACE_INDEX: u8 = KIND_INDEX;
+
+/// Key tag for SQL NULL. It is deliberately smaller than every non-null key.
+pub const KEY_TAG_NULL: u8 = 0x00;
+/// Common tag for non-null values. Column type is supplied by the catalog, so
+/// type tags are not needed to separate int/string/etc. within one key column.
+pub const KEY_TAG_NON_NULL: u8 = 0x01;
+
+pub const META_TABLE_CATALOG: u8 = 0x10;
+pub const META_NAME_INDEX: u8 = 0x11;
+pub const META_PARTITION: u8 = 0x12;
+pub const META_SEQUENCE: u8 = 0x13;
+pub const META_2PC_WAL: u8 = 0x14;
+
+/// Encode one key column. `desc` bitwise-inverts the column bytes, reversing
+/// its order while preserving composite-key concatenation.
+pub fn encode_key_component(value: &Value, desc: bool) -> Vec<u8> {
+    let mut out = Vec::new();
+    match value {
+        Value::Null => out.push(KEY_TAG_NULL),
+        Value::Bool(v) => {
+            out.push(KEY_TAG_NON_NULL);
+            out.push(u8::from(*v));
+        }
+        Value::Int64(v) => {
+            out.push(KEY_TAG_NON_NULL);
+            out.extend_from_slice(&encode_i64_order(*v));
+        }
+        Value::Timestamp(v) => {
+            out.push(KEY_TAG_NON_NULL);
+            out.extend_from_slice(&encode_i64_order(*v));
+        }
+        Value::Float64(v) => {
+            out.push(KEY_TAG_NON_NULL);
+            out.extend_from_slice(&encode_f64_order(*v));
+        }
+        Value::Varchar(v) => {
+            out.push(KEY_TAG_NON_NULL);
+            encode_terminated_bytes(v.as_bytes(), &mut out);
+        }
+        Value::Bytes(v) => {
+            out.push(KEY_TAG_NON_NULL);
+            encode_terminated_bytes(v, &mut out);
+        }
+        Value::Decimal(v) => {
+            out.push(KEY_TAG_NON_NULL);
+            out.extend_from_slice(&encode_decimal_order(v));
+        }
+    }
+    if desc {
+        for byte in &mut out {
+            *byte = !*byte;
+        }
+    }
+    out
+}
+
+/// Encode a composite key. Missing `desc` entries default to ascending.
+pub fn encode_composite_key(values: &[Value], desc: &[bool]) -> Vec<u8> {
+    let mut out = Vec::new();
+    for (i, value) in values.iter().enumerate() {
+        out.extend_from_slice(&encode_key_component(
+            value,
+            desc.get(i).copied().unwrap_or(false),
+        ));
+    }
+    out
+}
+
+pub fn row_key(table_id: u32, pk_values: &[Value]) -> Vec<u8> {
+    let mut out = row_prefix(table_id);
+    out.extend_from_slice(&encode_composite_key(pk_values, &[]));
+    out
+}
+
+pub fn row_prefix(table_id: u32) -> Vec<u8> {
+    let mut out = Vec::with_capacity(5);
+    out.extend_from_slice(&table_id.to_be_bytes());
+    out.push(KIND_ROW);
+    out
+}
+
+/// Alias for [`row_prefix`], using table terminology.
+pub fn table_prefix(table_id: u32) -> Vec<u8> {
+    row_prefix(table_id)
+}
+
+/// Exclusive end prefix covering every row key but no secondary-index key.
+pub fn row_prefix_end(table_id: u32) -> Vec<u8> {
+    let mut out = Vec::with_capacity(5);
+    out.extend_from_slice(&table_id.to_be_bytes());
+    out.push(KIND_INDEX);
+    out
+}
+
+pub fn index_key(
+    table_id: u32,
+    index_id: u32,
+    index_values: &[Value],
+    index_desc: &[bool],
+    pk_values: &[Value],
+) -> Vec<u8> {
+    let mut out = index_prefix(table_id, index_id);
+    out.extend_from_slice(&encode_composite_key(index_values, index_desc));
+    // The primary-key suffix makes every index entry unique and provides the
+    // row lookup key payload. It is always ascending: uniqueness/order of the
+    // suffix is independent of the indexed column directions.
+    out.extend_from_slice(&encode_composite_key(pk_values, &[]));
+    out
+}
+
+pub fn index_prefix(table_id: u32, index_id: u32) -> Vec<u8> {
+    let mut out = Vec::with_capacity(9);
+    out.extend_from_slice(&table_id.to_be_bytes());
+    out.push(KIND_INDEX);
+    out.extend_from_slice(&index_id.to_be_bytes());
+    out
+}
+
+/// Smallest strict byte-string successor of `prefix`, or `None` for a prefix
+/// consisting entirely of `0xff` bytes.
+pub fn prefix_successor(prefix: &[u8]) -> Option<Vec<u8>> {
+    let mut out = prefix.to_vec();
+    while let Some(last) = out.last_mut() {
+        if *last == 0xff {
+            out.pop();
+        } else {
+            *last += 1;
+            return Some(out);
+        }
+    }
+    None
+}
+
+/// Half-open scan range containing every row of `table_id`.
+pub fn table_range(table_id: u32) -> (Vec<u8>, Vec<u8>) {
+    (row_prefix(table_id), row_prefix_end(table_id))
+}
+
+/// Half-open scan range containing every entry of one index.  The finite
+/// prefixes generated here always have a successor.
+pub fn index_range(table_id: u32, index_id: u32) -> (Vec<u8>, Vec<u8>) {
+    let start = index_prefix(table_id, index_id);
+    let end = prefix_successor(&start).unwrap_or_default();
+    (start, end)
+}
+
+pub fn meta_table_catalog_key(table_id: u32) -> Vec<u8> {
+    prefixed_u32(META_TABLE_CATALOG, table_id)
+}
+
+pub fn meta_table_catalog_prefix() -> Vec<u8> {
+    vec![META_TABLE_CATALOG]
+}
+
+pub fn meta_name_index_key(schema: &str, name: &str) -> Vec<u8> {
+    let mut out = vec![META_NAME_INDEX];
+    out.extend_from_slice(schema.as_bytes());
+    out.push(0);
+    out.extend_from_slice(name.as_bytes());
+    out
+}
+
+pub fn meta_partition_key(table_id: u32, partition_id: u64) -> Vec<u8> {
+    let mut out = prefixed_u32(META_PARTITION, table_id);
+    out.extend_from_slice(&partition_id.to_be_bytes());
+    out
+}
+
+pub fn meta_partition_prefix(table_id: u32) -> Vec<u8> {
+    prefixed_u32(META_PARTITION, table_id)
+}
+
+pub fn meta_sequence_key(sequence_id: u32) -> Vec<u8> {
+    prefixed_u32(META_SEQUENCE, sequence_id)
+}
+
+pub fn meta_sequence_prefix() -> Vec<u8> {
+    vec![META_SEQUENCE]
+}
+
+pub fn meta_2pc_key(txn_id: u64) -> Vec<u8> {
+    let mut out = vec![META_2PC_WAL];
+    out.extend_from_slice(&txn_id.to_be_bytes());
+    out
+}
+
+fn prefixed_u32(tag: u8, value: u32) -> Vec<u8> {
+    let mut out = Vec::with_capacity(5);
+    out.push(tag);
+    out.extend_from_slice(&value.to_be_bytes());
+    out
+}
+
+/// Encode a full row value.
+pub fn encode_row(values: &[Value]) -> Result<Vec<u8>, DbError> {
+    let payload = postcard::to_allocvec(values)
+        .map_err(|e| DbError::Storage(format!("row value encoding failed: {e}")))?;
+    let mut out = Vec::with_capacity(payload.len() + 1);
+    out.push(ROW_FORMAT_V1);
+    out.extend_from_slice(&payload);
+    Ok(out)
+}
+
+/// Decode a full row value. Malformed persisted bytes are a storage error,
+/// never a panic. Trailing bytes are rejected so schema/version mistakes do
+/// not silently decode to a prefix row.
+pub fn decode_row(bytes: &[u8]) -> Result<Vec<Value>, DbError> {
+    let (version, payload) = bytes
+        .split_first()
+        .ok_or_else(|| DbError::Storage("empty encoded row".into()))?;
+    if *version != ROW_FORMAT_V1 {
+        return Err(DbError::Storage(format!(
+            "unsupported row format version 0x{version:02x}"
+        )));
+    }
+    let (values, trailing) = postcard::take_from_bytes::<Vec<Value>>(payload)
+        .map_err(|e| DbError::Storage(format!("row value decoding failed: {e}")))?;
+    if !trailing.is_empty() {
+        return Err(DbError::Storage(format!(
+            "row value has {} trailing bytes",
+            trailing.len()
+        )));
+    }
+    Ok(values)
+}
+
+/// Encode a [`Row`]. This is a convenience wrapper around [`encode_row`];
+/// the wire bytes are exactly `ROW_FORMAT_V1` plus `postcard(row.values)`.
+pub fn encode_row_struct(row: &Row) -> Result<Vec<u8>, DbError> {
+    encode_row(&row.values)
+}
+
+/// Decode directly into a [`Row`].
+pub fn decode_row_struct(bytes: &[u8]) -> Result<Row, DbError> {
+    decode_row(bytes).map(Row::new)
+}
+
+fn encode_i64_order(value: i64) -> [u8; 8] {
+    ((value as u64) ^ (1u64 << 63)).to_be_bytes()
+}
+
+fn encode_f64_order(value: f64) -> [u8; 8] {
+    let value = if value == 0.0 { 0.0 } else { value };
+    let bits = value.to_bits();
+    if (bits >> 63) == 1 {
+        (!bits).to_be_bytes()
+    } else {
+        (bits ^ (1u64 << 63)).to_be_bytes()
+    }
+}
+
+fn encode_terminated_bytes(bytes: &[u8], out: &mut Vec<u8>) {
+    for byte in bytes {
+        if *byte == 0 {
+            out.extend_from_slice(&[0x00, 0xFF]);
+        } else {
+            out.push(*byte);
+        }
+    }
+    out.extend_from_slice(&[0x00, 0x00]);
+}
+
+/// Decimal order encoding. rust_decimal values have at most 29 significant
+/// decimal digits, so after conversion to scientific form the mantissa is
+/// fixed-width padded to 29 digits. Positive values are sign byte `0xC0` +
+/// order-preserving i16 decimal exponent + base-100 digit bytes + zero
+/// terminator; zero is sentinel `0x80`; negative values invert every byte of
+/// the corresponding positive magnitude encoding and use the inverted sign
+/// byte `0x3F`. This preserves total numeric order byte-for-byte.
+fn encode_decimal_order(value: &Decimal) -> Vec<u8> {
+    if value.is_zero() {
+        return vec![0x80];
+    }
+    let normalized = value.normalize();
+    let negative = normalized.is_sign_negative();
+    let mantissa = normalized.mantissa().unsigned_abs().to_string();
+    // value = 0.<digits> * 10^exponent, where digits is the normalized integer
+    // mantissa padded on the right to the fixed rust_decimal precision width.
+    let exponent = mantissa.len() as i32 - normalized.scale() as i32;
+    let mut digits = mantissa;
+    debug_assert!(digits.len() <= 29);
+    while digits.len() < 30 {
+        digits.push('0');
+    }
+    let mut digit_bytes = Vec::with_capacity(15);
+    for pair in digits.as_bytes().as_chunks::<2>().0 {
+        let n = (pair[0] - b'0') * 10 + (pair[1] - b'0');
+        digit_bytes.push(n + 1); // reserve zero as a terminator
+    }
+    let exponent_bytes = (((exponent as i16) as u16) ^ 0x8000).to_be_bytes();
+    let mut positive = Vec::with_capacity(1 + 2 + digit_bytes.len() + 1);
+    positive.push(0xC0);
+    positive.extend_from_slice(&exponent_bytes);
+    positive.extend_from_slice(&digit_bytes);
+    positive.push(0x00);
+    if !negative {
+        return positive;
+    }
+    positive.into_iter().map(|byte| !byte).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cmp::Ordering;
+
+    #[test]
+    fn row_round_trip() {
+        let values = vec![
+            Value::Null,
+            Value::Int64(-4),
+            Value::Varchar("a\0b".into()),
+            Value::Bytes(vec![0, 1, 255]),
+        ];
+        let decoded = decode_row(&encode_row(&values).unwrap()).unwrap();
+        assert_eq!(decoded, values);
+    }
+
+    #[test]
+    fn signed_ints_sort_by_bytes() {
+        let values = [i64::MIN, -2, -1, 0, 1, 2, i64::MAX];
+        for pair in values.windows(2) {
+            assert!(
+                encode_key_component(&Value::Int64(pair[0]), false)
+                    < encode_key_component(&Value::Int64(pair[1]), false)
+            );
+        }
+    }
+
+    #[test]
+    fn decimal_examples_sort_by_bytes() {
+        let ordered = [
+            "-20", "-2", "-1.5", "-0.01", "0", "0.01", "0.2", "1", "2", "20",
+        ];
+        for pair in ordered.windows(2) {
+            let a: Decimal = pair[0].parse().unwrap();
+            let b: Decimal = pair[1].parse().unwrap();
+            assert_eq!(a.cmp(&b), Ordering::Less);
+            assert!(
+                encode_key_component(&Value::Decimal(a), false)
+                    < encode_key_component(&Value::Decimal(b), false),
+                "{} < {}",
+                pair[0],
+                pair[1]
+            );
+        }
+    }
+
+    #[test]
+    fn deterministic_numeric_ordering_sample() {
+        let mut state = 0x9e3779b97f4a7c15u64;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        for _ in 0..1_000 {
+            let a = next() as i64;
+            let b = next() as i64;
+            assert_eq!(
+                a.cmp(&b),
+                encode_key_component(&Value::Int64(a), false)
+                    .cmp(&encode_key_component(&Value::Int64(b), false))
+            );
+        }
+    }
+
+    #[test]
+    fn null_and_descending_order() {
+        assert!(
+            encode_key_component(&Value::Null, false)
+                < encode_key_component(&Value::Int64(i64::MIN), false)
+        );
+        assert!(
+            encode_key_component(&Value::Int64(2), true)
+                < encode_key_component(&Value::Int64(1), true)
+        );
+    }
+
+    #[test]
+    fn strings_escape_nul_and_preserve_order() {
+        for (a, b) in [("", "a"), ("a", "a\0"), ("a\0", "a\0b"), ("ab", "b")] {
+            assert_eq!(
+                a.cmp(b),
+                encode_key_component(&Value::Varchar(a.into()), false)
+                    .cmp(&encode_key_component(&Value::Varchar(b.into()), false)),
+                "{a:?} vs {b:?}"
+            );
+        }
+    }
+}

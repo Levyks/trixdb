@@ -1,0 +1,163 @@
+use std::net::SocketAddr;
+use std::sync::Arc;
+
+use tnswire::backend::{DescribeCaps, LoginContext, OracleBackend, OracleBackendFactory};
+use tnswire::error::Error;
+use tnswire::profile::WireProfile;
+use tnswire::server::OracleVersion;
+use tnswire::wire::{self, BindStyle, BindValue};
+use trixdb_server_tns::TrixdbBackendFactory;
+use trixdb_sql::Engine;
+
+fn login() -> LoginContext {
+    LoginContext {
+        username: "SCOTT".into(),
+        password: "trixdb".into(),
+        peer_addr: SocketAddr::from(([127, 0, 0, 1], 49_000)),
+        oracle_version: OracleVersion::V19c,
+        session_id: 1,
+        profile: WireProfile::default(),
+    }
+}
+
+async fn open_backend() -> Arc<dyn OracleBackend> {
+    let engine = Engine::in_memory().unwrap();
+    TrixdbBackendFactory::new(engine)
+        .open_session(login())
+        .await
+        .unwrap()
+}
+
+async fn backend_with_row(initial_a: i64, initial_b: i64) -> Arc<dyn OracleBackend> {
+    let backend = open_backend().await;
+    backend
+        .execute_ddl("CREATE TABLE bind_test (a NUMBER, b NUMBER)", &[])
+        .await
+        .unwrap();
+    backend
+        .execute_simple(
+            &format!("INSERT INTO bind_test VALUES ({initial_a}, {initial_b})"),
+            &[],
+        )
+        .await
+        .unwrap();
+    backend
+}
+
+async fn fetch_single_number(backend: &Arc<dyn OracleBackend>, sql: &str) -> Option<Vec<u8>> {
+    let mut cursor = backend
+        .open_cursor(sql, &[], DescribeCaps::LENIENT)
+        .await
+        .unwrap();
+    let rows = cursor.next_batch(10).await.unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].len(), 1);
+    rows[0][0].clone()
+}
+
+#[tokio::test]
+async fn reordered_numeric_binds_follow_first_appearance_vector() {
+    let backend = backend_with_row(0, 1).await;
+    let oracle_sql = "UPDATE bind_test SET a = :2 WHERE b = :1";
+    let bound = wire::bind_parameters(
+        oracle_sql,
+        &[BindValue::Number("1".into()), BindValue::Number("2".into())],
+        BindStyle::PassThrough,
+    )
+    .unwrap();
+    assert_eq!(bound.sql, oracle_sql);
+    assert_eq!(
+        bound.binds,
+        vec![BindValue::Number("2".into()), BindValue::Number("1".into())]
+    );
+
+    let affected = backend
+        .execute_simple(&bound.sql, &bound.binds)
+        .await
+        .unwrap();
+    assert_eq!(affected, 1);
+    assert_eq!(
+        fetch_single_number(&backend, "SELECT a FROM bind_test WHERE b = 1").await,
+        Some(wire::encode_oracle_number_i64(2))
+    );
+}
+
+#[tokio::test]
+async fn repeated_named_bind_uses_one_first_appearance_value() {
+    let backend = backend_with_row(0, 7).await;
+    let oracle_sql = "UPDATE bind_test SET a = :name WHERE b = :name";
+    let bound = wire::bind_parameters(
+        oracle_sql,
+        &[BindValue::Number("7".into())],
+        BindStyle::PassThrough,
+    )
+    .unwrap();
+    assert_eq!(bound.sql, oracle_sql);
+    assert_eq!(bound.binds, vec![BindValue::Number("7".into())]);
+
+    let affected = backend
+        .execute_simple(&bound.sql, &bound.binds)
+        .await
+        .unwrap();
+    assert_eq!(affected, 1);
+    assert_eq!(
+        fetch_single_number(&backend, "SELECT a FROM bind_test WHERE b = 7").await,
+        Some(wire::encode_oracle_number_i64(7))
+    );
+}
+
+#[tokio::test]
+async fn alter_session_current_schema_is_an_explicit_unsupported_error() {
+    let backend = open_backend().await;
+    let result = backend
+        .session_statement("ALTER SESSION SET CURRENT_SCHEMA = other")
+        .await
+        .expect("ALTER SESSION should stay backend-intercepted");
+    let error = result.unwrap_err();
+    match error {
+        Error::Ora { code, message, .. } => {
+            assert_eq!(code, 2097);
+            assert!(message.contains("CURRENT_SCHEMA"));
+            assert!(message.contains("not supported"));
+        }
+        other => panic!("unexpected error kind: {other}"),
+    }
+
+    let nls = backend
+        .session_statement("ALTER SESSION SET NLS_DATE_FORMAT = 'YYYY-MM-DD'")
+        .await
+        .expect("NLS setting should stay backend-intercepted")
+        .unwrap();
+    assert_eq!(nls, 0);
+}
+
+#[tokio::test]
+async fn execute_simple_rejects_select_after_draining_it() {
+    let backend = open_backend().await;
+    let error = backend
+        .execute_simple("SELECT 1 FROM dual", &[])
+        .await
+        .unwrap_err();
+    match error {
+        Error::Ora { code, message, .. } => {
+            assert_eq!(code, 900);
+            assert!(message.contains("no affected row count"));
+        }
+        other => panic!("unexpected error kind: {other}"),
+    }
+}
+
+#[tokio::test]
+async fn returning_into_is_explicitly_deferred_to_dml_support() {
+    let backend = open_backend().await;
+    let error = backend
+        .execute_returning("INSERT INTO bind_test VALUES (1, 1) RETURNING a", &[])
+        .await
+        .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("trixdb-sql DML does not implement RETURNING"),
+        "unexpected error: {error}"
+    );
+}

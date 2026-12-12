@@ -1,0 +1,160 @@
+use sqlparser::ast::Statement;
+use trixdb_core::{DataType, Row, Value};
+use trixdb_sql::catalog::{Catalog, ColumnDef, TableDef};
+use trixdb_sql::executor::collect;
+use trixdb_sql::parser::parse_statement;
+use trixdb_sql::planner::{ReadContext, plan_query};
+use trixdb_sql::rowstore::write_row_and_indexes;
+use trixdb_sql::{Dialect, SessionConfig};
+use trixdb_storage::Storage;
+
+fn table(id: u32, name: &str, columns: Vec<ColumnDef>, primary_key: Vec<usize>) -> TableDef {
+    TableDef {
+        id,
+        schema: "DEFAULT".into(),
+        name: name.into(),
+        columns,
+        primary_key,
+        indexes: Vec::new(),
+        partition: None,
+    }
+}
+
+fn visible(name: &str, data_type: DataType) -> ColumnDef {
+    ColumnDef::visible(name, data_type, true)
+}
+
+fn config() -> SessionConfig {
+    SessionConfig {
+        dialect: Dialect::Oracle,
+        schema: "DEFAULT".into(),
+        empty_string_as_null: true,
+        autocommit: false,
+    }
+}
+
+async fn seed() -> (Storage, Catalog) {
+    let storage = Storage::in_memory().unwrap();
+    let catalog = Catalog::default();
+    let dept = table(
+        1,
+        "DEPT",
+        vec![
+            visible("ID", DataType::Int64),
+            visible("NAME", DataType::Varchar { max_len: None }),
+        ],
+        vec![0],
+    );
+    let emp = table(
+        2,
+        "EMP",
+        vec![
+            visible("ID", DataType::Int64),
+            visible("DEPT_ID", DataType::Int64),
+            visible("NAME", DataType::Varchar { max_len: None }),
+            visible("SALARY", DataType::Int64),
+        ],
+        vec![0],
+    );
+    let mut txn = storage.begin().unwrap();
+    for (id, name) in [(1, "ENG"), (2, "OPS")] {
+        write_row_and_indexes(
+            &mut txn,
+            &dept,
+            0,
+            &[Value::Int64(id), Value::Varchar(name.into())],
+        )
+        .unwrap();
+    }
+    for (id, dept_id, name, salary) in [(1, 1, "a", 10), (2, 1, "b", 20), (3, 2, "c", 40)] {
+        write_row_and_indexes(
+            &mut txn,
+            &emp,
+            0,
+            &[
+                Value::Int64(id),
+                Value::Int64(dept_id),
+                Value::Varchar(name.into()),
+                Value::Int64(salary),
+            ],
+        )
+        .unwrap();
+    }
+    txn.commit().await.unwrap();
+    catalog.insert_table_cache(dept);
+    catalog.insert_table_cache(emp);
+    (storage, catalog)
+}
+
+fn query_rows(storage: &Storage, catalog: &Catalog, sql: &str) -> Vec<Row> {
+    let txn = storage.begin().unwrap();
+    let cfg = config();
+    let parsed = parse_statement(sql, Dialect::Oracle).unwrap();
+    let Statement::Query(query) = parsed.statement else {
+        panic!("not a query");
+    };
+    let ctx = ReadContext {
+        txn: &txn,
+        catalog,
+        config: &cfg,
+        binds: &[],
+        partition_trace: None,
+        explain_only: false,
+    };
+    let (_, rows) = collect(plan_query(&query, &ctx).unwrap()).unwrap();
+    txn.rollback();
+    rows
+}
+
+#[tokio::test]
+async fn planner_filters_projects_sorts_and_limits() {
+    let (storage, catalog) = seed().await;
+    let rows = query_rows(
+        &storage,
+        &catalog,
+        "SELECT name, salary FROM emp WHERE salary >= 20 ORDER BY salary DESC FETCH FIRST 1 ROWS ONLY",
+    );
+    assert_eq!(rows.len(), 1);
+    assert_eq!(
+        rows[0].values,
+        vec![Value::Varchar("c".into()), Value::Int64(40)]
+    );
+}
+
+#[tokio::test]
+async fn planner_joins_groups_and_aggregates() {
+    let (storage, catalog) = seed().await;
+    let rows = query_rows(
+        &storage,
+        &catalog,
+        "SELECT d.name, COUNT(*) AS n, SUM(e.salary) AS total \
+         FROM emp e JOIN dept d ON d.id = e.dept_id \
+         GROUP BY d.name ORDER BY total DESC",
+    );
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0].values[0], Value::Varchar("OPS".into()));
+    assert_eq!(rows[0].values[1], Value::Int64(1));
+    assert_eq!(rows[0].values[2], Value::Int64(40));
+    assert_eq!(rows[1].values[1], Value::Int64(2));
+}
+
+#[tokio::test]
+async fn planner_dual_and_oracle_empty_string() {
+    let storage = Storage::in_memory().unwrap();
+    let catalog = Catalog::default();
+    let rows = query_rows(&storage, &catalog, "SELECT NVL('', 'fallback') FROM DUAL");
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].values, vec![Value::Varchar("fallback".into())]);
+}
+
+#[tokio::test]
+async fn planner_uses_rownum_before_ordering() {
+    let (storage, catalog) = seed().await;
+    let rows = query_rows(
+        &storage,
+        &catalog,
+        "SELECT name FROM emp WHERE ROWNUM <= 1 ORDER BY name DESC",
+    );
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].values, vec![Value::Varchar("a".into())]);
+}

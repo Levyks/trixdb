@@ -1,0 +1,18 @@
+//! Ordered key-value storage, MVCC transactions, and group commit.
+//!
+//! `InMemoryKv` is intended for tests and ephemeral embedded use; `RedbKv`
+//! provides persistent per-partition files. SQL sessions never write directly
+//! to either backend: they buffer changes in a transaction and physical writes
+//! are serialized through the group-commit coordinator.
+
+pub mod key_codec;
+mod kv;
+mod txn;
+
+pub use kv::{
+    InMemoryKv, KvPair, KvSnapshot, OrderedKv, PartitionHandle, PartitionWrites, RedbKv, WriteOp,
+};
+pub use txn::{
+    CommitRequest, ConflictKey, Savepoint, SavepointUndo, SequenceNumber, Storage, Transaction,
+    TxnContext, run_commit_coordinator,
+};

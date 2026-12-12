@@ -1,0 +1,265 @@
+use std::sync::atomic::AtomicU64;
+use std::sync::{Arc, Mutex};
+
+use tokio::sync::{mpsc, oneshot};
+use trixdb_core::{DbError, PartitionId};
+use trixdb_storage::{
+    CommitRequest, InMemoryKv, KvSnapshot, OrderedKv, PartitionWrites, Storage, WriteOp,
+    run_commit_coordinator,
+};
+
+struct RecordingKv {
+    inner: InMemoryKv,
+    batches: Mutex<Vec<Vec<PartitionId>>>,
+}
+
+impl RecordingKv {
+    fn new() -> Self {
+        Self {
+            inner: InMemoryKv::new(),
+            batches: Mutex::new(Vec::new()),
+        }
+    }
+}
+
+impl OrderedKv for RecordingKv {
+    fn snapshot(&self) -> Result<Arc<dyn KvSnapshot>, DbError> {
+        self.inner.snapshot()
+    }
+
+    fn apply_batch(&self, writes: &[PartitionWrites]) -> Result<(), DbError> {
+        self.batches
+            .lock()
+            .unwrap()
+            .push(writes.iter().map(|(partition, _)| *partition).collect());
+        self.inner.apply_batch(writes)
+    }
+
+    fn ensure_partition(&self, partition: PartitionId) -> Result<(), DbError> {
+        self.inner.ensure_partition(partition)
+    }
+
+    fn mark_partition_dropped(&self, partition: PartitionId) -> Result<(), DbError> {
+        self.inner.mark_partition_dropped(partition)
+    }
+}
+
+#[tokio::test]
+async fn savepoint_rollback_removes_derived_conflict_key() {
+    let storage = Storage::in_memory().unwrap();
+    let mut rolled_back = storage.begin().unwrap();
+    let mut winner = storage.begin().unwrap();
+
+    rolled_back.savepoint("s");
+    rolled_back.put(0, b"x".to_vec(), b"after".to_vec());
+    rolled_back.rollback_to_savepoint("s").unwrap();
+    assert_eq!(rolled_back.get(0, b"x").unwrap(), None);
+    rolled_back.put(0, b"y".to_vec(), b"unrelated".to_vec());
+
+    winner.put(0, b"x".to_vec(), b"winner".to_vec());
+    winner.commit().await.unwrap();
+
+    // If rollback failed to remove the derived conflict key for x, this commit
+    // would incorrectly fail with OCC serialization conflict.
+    rolled_back.commit().await.unwrap();
+}
+
+#[tokio::test]
+async fn coordinator_rejects_same_batch_write_conflict() {
+    let kv: Arc<dyn OrderedKv> = Arc::new(InMemoryKv::new());
+    let sequence = Arc::new(AtomicU64::new(0));
+    let (tx, rx) = mpsc::channel(8);
+
+    let writes = || vec![(0, vec![(b"same".to_vec(), WriteOp::Put(b"v".to_vec()))])];
+    let (reply1, response1) = oneshot::channel();
+    let (reply2, response2) = oneshot::channel();
+    tx.send(CommitRequest {
+        snapshot_seq: 0,
+        writes: writes(),
+        conflict_keys: Vec::new(),
+        reply: reply1,
+    })
+    .await
+    .unwrap();
+    tx.send(CommitRequest {
+        snapshot_seq: 0,
+        writes: writes(),
+        conflict_keys: Vec::new(),
+        reply: reply2,
+    })
+    .await
+    .unwrap();
+    drop(tx);
+
+    run_commit_coordinator(kv, rx, sequence).await;
+    assert!(matches!(response1.await.unwrap(), Ok(1)));
+    assert!(matches!(
+        response2.await.unwrap(),
+        Err(DbError::SerializationConflict)
+    ));
+}
+
+#[tokio::test]
+async fn coordinator_lock_only_keys_do_not_poison_same_batch() {
+    let kv: Arc<dyn OrderedKv> = Arc::new(InMemoryKv::new());
+    let sequence = Arc::new(AtomicU64::new(0));
+    let (tx, rx) = mpsc::channel(8);
+    let mut responses = Vec::new();
+
+    // A lock-only key is a validation key, not a physical write version. The
+    // batch can therefore be serialized as lock(x) -> write(x), and multiple
+    // lock-only transactions on y do not conflict with one another.
+    let requests = [
+        (Vec::new(), vec![(0, b"x".to_vec())]),
+        (
+            vec![(0, vec![(b"x".to_vec(), WriteOp::Put(b"write".to_vec()))])],
+            Vec::new(),
+        ),
+        (Vec::new(), vec![(0, b"y".to_vec())]),
+        (Vec::new(), vec![(0, b"y".to_vec())]),
+    ];
+    for (writes, conflict_keys) in requests {
+        let (reply, response) = oneshot::channel();
+        responses.push(response);
+        tx.send(CommitRequest {
+            snapshot_seq: 0,
+            writes,
+            conflict_keys,
+            reply,
+        })
+        .await
+        .unwrap();
+    }
+    drop(tx);
+
+    run_commit_coordinator(kv, rx, sequence).await;
+    for response in responses {
+        assert!(matches!(response.await.unwrap(), Ok(1)));
+    }
+}
+
+#[tokio::test]
+async fn coordinator_rejects_same_batch_write_then_lock_conflict() {
+    let kv: Arc<dyn OrderedKv> = Arc::new(InMemoryKv::new());
+    let sequence = Arc::new(AtomicU64::new(0));
+    let (tx, rx) = mpsc::channel(8);
+    let (reply1, response1) = oneshot::channel();
+    let (reply2, response2) = oneshot::channel();
+
+    tx.send(CommitRequest {
+        snapshot_seq: 0,
+        writes: vec![(0, vec![(b"same".to_vec(), WriteOp::Put(b"v".to_vec()))])],
+        conflict_keys: Vec::new(),
+        reply: reply1,
+    })
+    .await
+    .unwrap();
+    tx.send(CommitRequest {
+        snapshot_seq: 0,
+        writes: Vec::new(),
+        conflict_keys: vec![(0, b"same".to_vec())],
+        reply: reply2,
+    })
+    .await
+    .unwrap();
+    drop(tx);
+
+    run_commit_coordinator(kv, rx, sequence).await;
+    assert!(matches!(response1.await.unwrap(), Ok(1)));
+    assert!(matches!(
+        response2.await.unwrap(),
+        Err(DbError::SerializationConflict)
+    ));
+}
+
+#[tokio::test]
+async fn lock_only_commit_does_not_create_a_committed_write_version() {
+    let storage = Storage::in_memory().unwrap();
+    let mut lock_only = storage.begin().unwrap();
+    let mut writer = storage.begin().unwrap();
+
+    lock_only
+        .context_mut()
+        .conflict_keys
+        .push((0, b"x".to_vec()));
+    writer.put(0, b"x".to_vec(), b"write".to_vec());
+
+    lock_only.commit().await.unwrap();
+    // The lock-only transaction validated x but did not write it. A writer
+    // whose snapshot predates that lock-only commit must therefore still pass
+    // OCC; otherwise validation metadata has been incorrectly versioned.
+    writer.commit().await.unwrap();
+}
+
+#[tokio::test]
+async fn committed_write_conflicts_with_lock_only_validation() {
+    let storage = Storage::in_memory().unwrap();
+    let mut writer = storage.begin().unwrap();
+    let mut lock_only = storage.begin().unwrap();
+
+    writer.put(0, b"x".to_vec(), b"write".to_vec());
+    lock_only
+        .context_mut()
+        .conflict_keys
+        .push((0, b"x".to_vec()));
+
+    writer.commit().await.unwrap();
+    assert!(matches!(
+        lock_only.commit().await,
+        Err(DbError::SerializationConflict)
+    ));
+}
+
+#[tokio::test]
+async fn coordinator_applies_partition_zero_after_data_partitions() {
+    let recording = Arc::new(RecordingKv::new());
+    recording.ensure_partition(7).unwrap();
+    let kv: Arc<dyn OrderedKv> = recording.clone();
+    let sequence = Arc::new(AtomicU64::new(0));
+    let (tx, rx) = mpsc::channel(8);
+    let (reply1, response1) = oneshot::channel();
+    let (reply2, response2) = oneshot::channel();
+
+    tx.send(CommitRequest {
+        snapshot_seq: 0,
+        writes: vec![(0, vec![(b"meta".to_vec(), WriteOp::Put(b"m".to_vec()))])],
+        conflict_keys: Vec::new(),
+        reply: reply1,
+    })
+    .await
+    .unwrap();
+    tx.send(CommitRequest {
+        snapshot_seq: 0,
+        writes: vec![(7, vec![(b"data".to_vec(), WriteOp::Put(b"d".to_vec()))])],
+        conflict_keys: Vec::new(),
+        reply: reply2,
+    })
+    .await
+    .unwrap();
+    drop(tx);
+
+    run_commit_coordinator(kv, rx, sequence).await;
+    assert!(matches!(response1.await.unwrap(), Ok(1)));
+    assert!(matches!(response2.await.unwrap(), Ok(1)));
+    assert_eq!(
+        recording.batches.lock().unwrap().as_slice(),
+        &[vec![7, 0]],
+        "metadata partition 0 must be the final partition in a multi-partition batch"
+    );
+}
+
+#[tokio::test]
+async fn release_savepoint_releases_nested_savepoints_and_preserves_writes() {
+    let storage = Storage::in_memory().unwrap();
+    let mut txn = storage.begin().unwrap();
+    txn.savepoint("outer");
+    txn.put(0, b"a".to_vec(), b"outer".to_vec());
+    txn.savepoint("inner");
+    txn.put(0, b"b".to_vec(), b"inner".to_vec());
+    txn.release_savepoint("outer").unwrap();
+
+    assert!(txn.rollback_to_savepoint("inner").is_err());
+    assert_eq!(txn.get(0, b"a").unwrap(), Some(b"outer".to_vec()));
+    assert_eq!(txn.get(0, b"b").unwrap(), Some(b"inner".to_vec()));
+    txn.commit().await.unwrap();
+}

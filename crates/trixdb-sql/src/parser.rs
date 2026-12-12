@@ -1,0 +1,1210 @@
+//! SQL statement splitting, sqlparser integration, and Oracle clause extensions.
+
+use sqlparser::ast::{Expr, Ident, ObjectName, Statement};
+use sqlparser::dialect::{MySqlDialect, OracleDialect};
+use sqlparser::parser::Parser;
+use trixdb_core::{DbError, IntervalUnit};
+
+use crate::config::Dialect;
+use crate::datetime::parse_timestamp;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InitialPartitionClause {
+    pub name: String,
+    /// Exclusive upper transition bound in UTC microseconds. The first
+    /// explicit range partition covers `( -inf, high_bound )` and each later
+    /// one starts at the preceding partition's high bound.
+    pub high_bound: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PartitionClause {
+    pub column: String,
+    pub interval_unit: IntervalUnit,
+    pub interval_count: u32,
+    pub retention: Option<(IntervalUnit, u32)>,
+    pub initial_partitions: Vec<InitialPartitionClause>,
+}
+
+#[derive(Debug, Clone)]
+pub struct ParsedStatement {
+    pub statement: Statement,
+    pub partition_clause: Option<PartitionClause>,
+    pub original_sql: String,
+}
+
+/// Split input at top-level semicolons while respecting strings, quoted
+/// identifiers, and line/block comments.
+pub fn split_statements(sql: &str) -> Result<Vec<String>, DbError> {
+    let mut statements = Vec::new();
+    let mut current = String::new();
+    let mut chars = sql.chars().peekable();
+    let mut single = false;
+    let mut double = false;
+    let mut backtick = false;
+    let mut line_comment = false;
+    let mut block_comment = false;
+
+    while let Some(ch) = chars.next() {
+        if line_comment {
+            current.push(ch);
+            if ch == '\n' {
+                line_comment = false;
+            }
+            continue;
+        }
+        if block_comment {
+            current.push(ch);
+            if ch == '*' && chars.peek() == Some(&'/') {
+                current.push(chars.next().expect("peeked slash"));
+                block_comment = false;
+            }
+            continue;
+        }
+        if single {
+            current.push(ch);
+            if ch == '\'' {
+                if chars.peek() == Some(&'\'') {
+                    current.push(chars.next().expect("peeked quote"));
+                } else {
+                    single = false;
+                }
+            }
+            continue;
+        }
+        if double {
+            current.push(ch);
+            if ch == '"' {
+                if chars.peek() == Some(&'"') {
+                    current.push(chars.next().expect("peeked quote"));
+                } else {
+                    double = false;
+                }
+            }
+            continue;
+        }
+        if backtick {
+            current.push(ch);
+            if ch == '`' {
+                backtick = false;
+            }
+            continue;
+        }
+
+        match ch {
+            '\'' => {
+                single = true;
+                current.push(ch);
+            }
+            '"' => {
+                double = true;
+                current.push(ch);
+            }
+            '`' => {
+                backtick = true;
+                current.push(ch);
+            }
+            '-' if chars.peek() == Some(&'-') => {
+                line_comment = true;
+                current.push(ch);
+                current.push(chars.next().expect("peeked dash"));
+            }
+            '/' if chars.peek() == Some(&'*') => {
+                block_comment = true;
+                current.push(ch);
+                current.push(chars.next().expect("peeked star"));
+            }
+            ';' => {
+                let trimmed = current.trim();
+                if !trimmed.is_empty() {
+                    statements.push(trimmed.to_string());
+                }
+                current.clear();
+            }
+            _ => current.push(ch),
+        }
+    }
+    if single || double || backtick || block_comment {
+        return Err(DbError::Syntax("unterminated string or comment".into()));
+    }
+    let trimmed = current.trim();
+    if !trimmed.is_empty() {
+        statements.push(trimmed.to_string());
+    }
+    Ok(statements)
+}
+
+fn is_identifier_continue(ch: char) -> bool {
+    ch.is_ascii_alphanumeric() || matches!(ch, '_' | '$' | '#')
+}
+
+/// Quote Oracle's hidden `_rowid` pseudo-column before invoking sqlparser.
+/// sqlparser's Oracle tokenizer does not accept identifiers beginning with
+/// `_`, while unquoted Oracle references normalize to `_ROWID`.
+fn preprocess_hidden_rowid(sql: &str) -> String {
+    let bytes = sql.as_bytes();
+    // Copy bytes rather than widening each byte to a `char`. UTF-8 continuation
+    // bytes never collide with the ASCII quotes/comments/`_rowid` token being
+    // scanned here, and byte-for-byte copying preserves non-ASCII SQL exactly.
+    let mut out = Vec::with_capacity(sql.len() + 8);
+    let mut i = 0usize;
+    let mut single = false;
+    let mut double = false;
+    let mut line_comment = false;
+    let mut block_comment = false;
+    while i < bytes.len() {
+        let byte = bytes[i];
+        if line_comment {
+            out.push(byte);
+            if byte == b'\n' {
+                line_comment = false;
+            }
+            i += 1;
+            continue;
+        }
+        if block_comment {
+            out.push(byte);
+            if byte == b'*' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+                out.push(b'/');
+                i += 1;
+                block_comment = false;
+            }
+            i += 1;
+            continue;
+        }
+        if single {
+            out.push(byte);
+            if byte == b'\'' {
+                if i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
+                    out.push(b'\'');
+                    i += 1;
+                } else {
+                    single = false;
+                }
+            }
+            i += 1;
+            continue;
+        }
+        if double {
+            out.push(byte);
+            if byte == b'"' {
+                double = false;
+            }
+            i += 1;
+            continue;
+        }
+        if byte == b'-' && i + 1 < bytes.len() && bytes[i + 1] == b'-' {
+            line_comment = true;
+            out.push(byte);
+            i += 1;
+            continue;
+        }
+        if byte == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
+            block_comment = true;
+            out.push(byte);
+            i += 1;
+            continue;
+        }
+        match byte {
+            b'\'' => {
+                single = true;
+                out.push(byte);
+                i += 1;
+            }
+            b'"' => {
+                double = true;
+                out.push(byte);
+                i += 1;
+            }
+            b'_' if i + 6 <= bytes.len() && bytes[i..i + 6].eq_ignore_ascii_case(b"_rowid") => {
+                let before_ok = i == 0 || !is_ident_byte(bytes[i - 1]);
+                let after = i + 6;
+                let after_ok = after >= bytes.len() || !is_ident_byte(bytes[after]);
+                if before_ok && after_ok {
+                    out.extend_from_slice(b"\"_ROWID\"");
+                    i += 6;
+                } else {
+                    out.push(byte);
+                    i += 1;
+                }
+            }
+            _ => {
+                out.push(byte);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8(out).expect("preprocessing only removes ASCII `_rowid` bytes")
+}
+
+/// sqlparser accepts SQLite/Postgres-style `EXPLAIN SELECT ...` but not
+/// Oracle's spelling `EXPLAIN PLAN FOR SELECT ...`. Normalize only that
+/// leading utility-statement prefix; the inner query text is left untouched.
+fn normalize_explain_plan_for(sql: &str) -> String {
+    let mut pos = skip_ws(sql, 0);
+    if !word_at(sql, pos, "EXPLAIN") {
+        return sql.to_string();
+    }
+    pos += "EXPLAIN".len();
+    pos = skip_ws(sql, pos);
+    if !word_at(sql, pos, "PLAN") {
+        return sql.to_string();
+    }
+    pos += "PLAN".len();
+    pos = skip_ws(sql, pos);
+    if !word_at(sql, pos, "FOR") {
+        return sql.to_string();
+    }
+    pos += "FOR".len();
+    format!("EXPLAIN{}", &sql[pos..])
+}
+
+pub fn parse_statement(sql: &str, dialect: Dialect) -> Result<ParsedStatement, DbError> {
+    let sql = normalize_explain_plan_for(sql);
+    let sql = preprocess_hidden_rowid(&sql);
+    let (base_sql, partition_clause) = extract_partition_clause(&sql, dialect)?;
+    let parse_with = |text: &str| match dialect {
+        Dialect::Oracle => Parser::parse_sql(&OracleDialect {}, text),
+        Dialect::MySql => Parser::parse_sql(&MySqlDialect {}, text),
+    };
+    let mut statements = match parse_with(&base_sql) {
+        Ok(statements) => statements,
+        Err(first_error) => {
+            if let Some(statement) = parse_oracle_partition_ddl(&base_sql) {
+                vec![statement]
+            } else {
+                // sqlparser 0.62 accepts `INCREMENT n` but not Oracle's canonical
+                // `INCREMENT BY n` in CREATE SEQUENCE. Normalize only that exact
+                // clause spelling and retry; no SQL-dialect translation is involved
+                // in execution.
+                let upper = base_sql.to_uppercase();
+                if upper.trim_start().starts_with("CREATE SEQUENCE") {
+                    if let Some(normalized) = reorder_start_before_increment(&base_sql) {
+                        parse_with(&normalized)
+                            .map_err(|_| DbError::Syntax(first_error.to_string()))?
+                    } else {
+                        return Err(DbError::Syntax(first_error.to_string()));
+                    }
+                } else {
+                    return Err(DbError::Syntax(first_error.to_string()));
+                }
+            }
+        }
+    };
+    if statements.len() != 1 {
+        return Err(DbError::Syntax(format!(
+            "expected one statement, parsed {}",
+            statements.len()
+        )));
+    }
+    Ok(ParsedStatement {
+        statement: statements.remove(0),
+        partition_clause,
+        original_sql: sql.to_string(),
+    })
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PartitionDdlToken {
+    text: String,
+    quoted: bool,
+}
+
+fn lex_partition_ddl_tokens(sql: &str) -> Option<Vec<PartitionDdlToken>> {
+    let bytes = sql.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let byte = bytes[i];
+        if byte.is_ascii_whitespace() {
+            i += 1;
+            continue;
+        }
+        if byte == b'"' {
+            i += 1;
+            let mut value = String::new();
+            loop {
+                if i >= bytes.len() {
+                    return None;
+                }
+                if bytes[i] == b'"' {
+                    if bytes.get(i + 1) == Some(&b'"') {
+                        value.push('"');
+                        i += 2;
+                    } else {
+                        i += 1;
+                        break;
+                    }
+                } else {
+                    let ch = sql.get(i..)?.chars().next()?;
+                    value.push(ch);
+                    i += ch.len_utf8();
+                }
+            }
+            out.push(PartitionDdlToken {
+                text: value,
+                quoted: true,
+            });
+            continue;
+        }
+        if byte.is_ascii_alphabetic() || matches!(byte, b'_' | b'$' | b'#') {
+            let start = i;
+            i += 1;
+            while i < bytes.len() && is_ident_byte(bytes[i]) {
+                i += 1;
+            }
+            out.push(PartitionDdlToken {
+                text: sql[start..i].to_string(),
+                quoted: false,
+            });
+            continue;
+        }
+        if matches!(byte, b'.' | b',' | b'(' | b')') {
+            out.push(PartitionDdlToken {
+                text: (byte as char).to_string(),
+                quoted: false,
+            });
+            i += 1;
+            continue;
+        }
+        return None;
+    }
+    Some(out)
+}
+
+fn ddl_token_is(tokens: &[PartitionDdlToken], index: usize, word: &str) -> bool {
+    tokens
+        .get(index)
+        .is_some_and(|token| !token.quoted && token.text.eq_ignore_ascii_case(word))
+}
+
+fn parse_ddl_object_name(tokens: &[PartitionDdlToken], pos: &mut usize) -> Option<ObjectName> {
+    let mut idents = Vec::new();
+    loop {
+        let token = tokens.get(*pos)?;
+        if token.quoted {
+            idents.push(Ident::with_quote('"', token.text.clone()));
+        } else if token
+            .text
+            .chars()
+            .next()
+            .is_some_and(|ch| ch.is_ascii_alphabetic() || matches!(ch, '_' | '$' | '#'))
+        {
+            idents.push(Ident::new(token.text.clone()));
+        } else {
+            return None;
+        }
+        *pos += 1;
+        if ddl_token_is(tokens, *pos, ".") {
+            *pos += 1;
+            continue;
+        }
+        return Some(ObjectName::from(idents));
+    }
+}
+
+fn parse_ddl_partition_list(tokens: &[PartitionDdlToken], pos: &mut usize) -> Option<Vec<Expr>> {
+    let parenthesized = ddl_token_is(tokens, *pos, "(");
+    if parenthesized {
+        *pos += 1;
+    }
+    let mut partitions = Vec::new();
+    loop {
+        let token = tokens.get(*pos)?;
+        if token
+            .text
+            .chars()
+            .next()
+            .is_none_or(|ch| !(ch.is_ascii_alphabetic() || matches!(ch, '_' | '$' | '#')))
+            && !token.quoted
+        {
+            return None;
+        }
+        let ident = if token.quoted {
+            Ident::with_quote('"', token.text.clone())
+        } else {
+            Ident::new(token.text.clone())
+        };
+        partitions.push(Expr::Identifier(ident));
+        *pos += 1;
+        if ddl_token_is(tokens, *pos, ",") {
+            *pos += 1;
+            continue;
+        }
+        break;
+    }
+    if parenthesized {
+        if !ddl_token_is(tokens, *pos, ")") {
+            return None;
+        }
+        *pos += 1;
+    }
+    (!partitions.is_empty()).then_some(partitions)
+}
+
+fn consume_update_indexes(tokens: &[PartitionDdlToken], pos: &mut usize) -> bool {
+    if ddl_token_is(tokens, *pos, "UPDATE") && ddl_token_is(tokens, *pos + 1, "INDEXES") {
+        *pos += 2;
+        return true;
+    }
+    false
+}
+
+/// Parse Oracle's manual partition maintenance forms that sqlparser does not
+/// tokenize as Oracle syntax:
+///
+/// * `ALTER TABLE t DROP PARTITION p [UPDATE INDEXES]`
+/// * `ALTER TABLE t TRUNCATE PARTITION p [DROP|REUSE STORAGE] [UPDATE INDEXES]`
+///
+/// The result is still the normal sqlparser AST (`AlterTable`/`Truncate`), so
+/// execution continues to operate on typed AST nodes rather than SQL strings.
+fn parse_oracle_partition_ddl(sql: &str) -> Option<Statement> {
+    let tokens = lex_partition_ddl_tokens(sql)?;
+    let mut pos = 0usize;
+    if !ddl_token_is(&tokens, pos, "ALTER") {
+        return None;
+    }
+    pos += 1;
+    if !ddl_token_is(&tokens, pos, "TABLE") {
+        return None;
+    }
+    pos += 1;
+    let table_name = parse_ddl_object_name(&tokens, &mut pos)?;
+
+    if ddl_token_is(&tokens, pos, "DROP") {
+        pos += 1;
+        if !ddl_token_is(&tokens, pos, "PARTITION") {
+            return None;
+        }
+        pos += 1;
+        if ddl_token_is(&tokens, pos, "IF") {
+            return None;
+        }
+        let partitions = parse_ddl_partition_list(&tokens, &mut pos)?;
+        consume_update_indexes(&tokens, &mut pos);
+        if pos != tokens.len() {
+            return None;
+        }
+        let partition_sql = partitions
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join(", ");
+        let normalized = format!("ALTER TABLE {table_name} DROP PARTITION ({partition_sql})");
+        return Parser::parse_sql(&OracleDialect {}, &normalized)
+            .ok()?
+            .into_iter()
+            .next();
+    }
+
+    if ddl_token_is(&tokens, pos, "TRUNCATE") {
+        pos += 1;
+        if !ddl_token_is(&tokens, pos, "PARTITION") {
+            return None;
+        }
+        pos += 1;
+        let partitions = parse_ddl_partition_list(&tokens, &mut pos)?;
+        if (ddl_token_is(&tokens, pos, "DROP") || ddl_token_is(&tokens, pos, "REUSE"))
+            && ddl_token_is(&tokens, pos + 1, "STORAGE")
+        {
+            pos += 2;
+        }
+        consume_update_indexes(&tokens, &mut pos);
+        if pos != tokens.len() {
+            return None;
+        }
+        let partition_sql = partitions
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join(", ");
+        let normalized = format!("TRUNCATE TABLE {table_name} PARTITION ({partition_sql})");
+        return Parser::parse_sql(&OracleDialect {}, &normalized)
+            .ok()?
+            .into_iter()
+            .next();
+    }
+
+    None
+}
+
+#[derive(Debug)]
+struct SequenceToken {
+    start: usize,
+    end: usize,
+    text: String,
+}
+
+fn lex_sequence_tokens(sql: &str) -> Vec<SequenceToken> {
+    let bytes = sql.as_bytes();
+    let mut tokens = Vec::new();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let ch = bytes[i] as char;
+        if ch.is_whitespace() {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        if ch == '"' {
+            i += 1;
+            while i < bytes.len() {
+                if bytes[i] == b'"' {
+                    i += 1;
+                    if i < bytes.len() && bytes[i] == b'"' {
+                        i += 1;
+                        continue;
+                    }
+                    break;
+                }
+                i += 1;
+            }
+        } else if ch.is_ascii_alphabetic() || matches!(ch, '_' | '$' | '#') {
+            i += 1;
+            while i < bytes.len() && is_identifier_continue(bytes[i] as char) {
+                i += 1;
+            }
+        } else if ch.is_ascii_digit() {
+            i += 1;
+            while i < bytes.len() && (bytes[i] as char).is_ascii_digit() {
+                i += 1;
+            }
+        } else {
+            i += 1;
+        }
+        tokens.push(SequenceToken {
+            start,
+            end: i,
+            text: sql[start..i].to_string(),
+        });
+    }
+    tokens
+}
+
+fn sequence_token_is(tokens: &[SequenceToken], index: usize, word: &str) -> bool {
+    tokens
+        .get(index)
+        .is_some_and(|token| token.text.eq_ignore_ascii_case(word))
+}
+
+fn sequence_number_end(tokens: &[SequenceToken], mut index: usize) -> Option<usize> {
+    if sequence_token_is(tokens, index, "+") || sequence_token_is(tokens, index, "-") {
+        index += 1;
+    }
+    let token = tokens.get(index)?;
+    token
+        .text
+        .chars()
+        .next()
+        .is_some_and(|ch| ch.is_ascii_digit())
+        .then_some(index + 1)
+}
+
+fn parse_sequence_clause(
+    sql: &str,
+    tokens: &[SequenceToken],
+    index: usize,
+) -> Option<(usize, String, usize)> {
+    let numeric = |keyword_end: usize| -> Option<(String, usize)> {
+        let end = sequence_number_end(tokens, keyword_end)?;
+        let start = if sequence_token_is(tokens, keyword_end, "+")
+            || sequence_token_is(tokens, keyword_end, "-")
+        {
+            tokens[keyword_end].start
+        } else {
+            tokens[end - 1].start
+        };
+        Some((sql[start..tokens[end - 1].end].trim().to_string(), end))
+    };
+    if sequence_token_is(tokens, index, "INCREMENT") {
+        let mut cursor = index + 1;
+        if sequence_token_is(tokens, cursor, "BY") {
+            cursor += 1;
+        }
+        let (number, end) = numeric(cursor)?;
+        return Some((0, format!("INCREMENT BY {number}"), end));
+    }
+    if sequence_token_is(tokens, index, "MINVALUE") {
+        let (number, end) = numeric(index + 1)?;
+        return Some((1, format!("MINVALUE {number}"), end));
+    }
+    if sequence_token_is(tokens, index, "MAXVALUE") {
+        let (number, end) = numeric(index + 1)?;
+        return Some((2, format!("MAXVALUE {number}"), end));
+    }
+    if sequence_token_is(tokens, index, "START") {
+        let mut cursor = index + 1;
+        if sequence_token_is(tokens, cursor, "WITH") {
+            cursor += 1;
+        }
+        let (number, end) = numeric(cursor)?;
+        return Some((3, format!("START WITH {number}"), end));
+    }
+    if sequence_token_is(tokens, index, "CACHE") {
+        let (number, end) = numeric(index + 1)?;
+        return Some((4, format!("CACHE {number}"), end));
+    }
+    if sequence_token_is(tokens, index, "NOCACHE") {
+        return Some((4, String::new(), index + 1));
+    }
+    if sequence_token_is(tokens, index, "CYCLE") {
+        return Some((5, "CYCLE".into(), index + 1));
+    }
+    if sequence_token_is(tokens, index, "NOCYCLE") {
+        return Some((5, "NO CYCLE".into(), index + 1));
+    }
+    if sequence_token_is(tokens, index, "NOMINVALUE") {
+        return Some((1, "NO MINVALUE".into(), index + 1));
+    }
+    if sequence_token_is(tokens, index, "NOMAXVALUE") {
+        return Some((2, "NO MAXVALUE".into(), index + 1));
+    }
+    if sequence_token_is(tokens, index, "NO") {
+        if sequence_token_is(tokens, index + 1, "MINVALUE") {
+            return Some((1, "NO MINVALUE".into(), index + 2));
+        }
+        if sequence_token_is(tokens, index + 1, "MAXVALUE") {
+            return Some((2, "NO MAXVALUE".into(), index + 2));
+        }
+        if sequence_token_is(tokens, index + 1, "CACHE") {
+            return Some((4, String::new(), index + 2));
+        }
+        if sequence_token_is(tokens, index + 1, "CYCLE") {
+            return Some((5, "NO CYCLE".into(), index + 2));
+        }
+    }
+    None
+}
+
+/// sqlparser accepts sequence options only in PostgreSQL's fixed order, while
+/// Oracle permits the clauses in any order and also spells `NO CACHE`,
+/// `NOCACHE`, `NOMAXVALUE`, and `NOCYCLE` compactly. Tokenize the simple
+/// numeric clauses and re-emit them in sqlparser's order. This is lexical DDL
+/// normalization only; sequence execution still uses the parsed AST directly.
+fn reorder_start_before_increment(sql: &str) -> Option<String> {
+    let tokens = lex_sequence_tokens(sql);
+    let mut cursor = 0usize;
+    if !sequence_token_is(&tokens, cursor, "CREATE") {
+        return None;
+    }
+    cursor += 1;
+    if sequence_token_is(&tokens, cursor, "TEMPORARY") || sequence_token_is(&tokens, cursor, "TEMP")
+    {
+        cursor += 1;
+    }
+    if !sequence_token_is(&tokens, cursor, "SEQUENCE") {
+        return None;
+    }
+    cursor += 1;
+    if sequence_token_is(&tokens, cursor, "IF")
+        && sequence_token_is(&tokens, cursor + 1, "NOT")
+        && sequence_token_is(&tokens, cursor + 2, "EXISTS")
+    {
+        cursor += 3;
+    }
+    cursor += 1; // first object-name token
+    while sequence_token_is(&tokens, cursor, ".") && tokens.get(cursor + 1).is_some() {
+        cursor += 2;
+    }
+    if cursor >= tokens.len() || sequence_token_is(&tokens, cursor, "AS") {
+        return None;
+    }
+    let prefix_end = tokens.get(cursor.wrapping_sub(1))?.end;
+    let mut clauses = Vec::new();
+    while cursor < tokens.len() {
+        let (rank, clause, end) = parse_sequence_clause(sql, &tokens, cursor)?;
+        clauses.push((rank, clause));
+        cursor = end;
+    }
+    clauses.sort_by_key(|(rank, _)| *rank);
+    if clauses.is_empty() {
+        return None;
+    }
+    let mut out = sql[..prefix_end].trim_end().to_string();
+    for (_, clause) in clauses.into_iter().filter(|(_, clause)| !clause.is_empty()) {
+        out.push(' ');
+        out.push_str(&clause);
+    }
+    Some(out)
+}
+
+/// Remove and parse an Oracle `PARTITION BY RANGE ... INTERVAL ... RETENTION`
+/// suffix. sqlparser does not understand this Oracle DDL form, so the base
+/// `CREATE TABLE` is parsed by sqlparser and this small clause is parsed here.
+pub fn extract_partition_clause(
+    sql: &str,
+    dialect: Dialect,
+) -> Result<(String, Option<PartitionClause>), DbError> {
+    let upper = sql.to_uppercase();
+    if !upper.trim_start().starts_with("CREATE") || !upper.contains("TABLE") {
+        return Ok((sql.to_string(), None));
+    }
+    let Some(partition_pos) = find_top_level_partition_by(sql) else {
+        return Ok((sql.to_string(), None));
+    };
+    let base = sql[..partition_pos].trim().to_string();
+    let suffix = sql[partition_pos..].trim();
+    let clause = parse_partition_suffix(suffix, dialect)?;
+    Ok((base, Some(clause)))
+}
+
+fn find_top_level_partition_by(sql: &str) -> Option<usize> {
+    let bytes = sql.as_bytes();
+    let mut depth = 0usize;
+    let mut i = 0usize;
+    let mut single = false;
+    let mut double = false;
+    while i < bytes.len() {
+        let ch = bytes[i] as char;
+        if single {
+            if ch == '\'' {
+                if i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
+                    i += 1;
+                } else {
+                    single = false;
+                }
+            }
+            i += 1;
+            continue;
+        }
+        if double {
+            if ch == '"' {
+                double = false;
+            }
+            i += 1;
+            continue;
+        }
+        match ch {
+            '\'' => single = true,
+            '"' => double = true,
+            '(' => depth += 1,
+            ')' => depth = depth.saturating_sub(1),
+            'P' | 'p' if depth == 0 && word_at(sql, i, "PARTITION") => {
+                let mut cursor = i + "PARTITION".len();
+                cursor = skip_ws(sql, cursor);
+                if word_at(sql, cursor, "BY") {
+                    cursor += 2;
+                    cursor = skip_ws(sql, cursor);
+                    if word_at(sql, cursor, "RANGE") {
+                        return Some(i);
+                    }
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+fn word_at(text: &str, pos: usize, word: &str) -> bool {
+    let end = pos.saturating_add(word.len());
+    if end > text.len() || !text[pos..end].eq_ignore_ascii_case(word) {
+        return false;
+    }
+    let before_ok = pos == 0 || !is_ident_byte(text.as_bytes()[pos - 1]);
+    let after_ok = end == text.len() || !is_ident_byte(text.as_bytes()[end]);
+    before_ok && after_ok
+}
+
+fn skip_ws(text: &str, mut pos: usize) -> usize {
+    while pos < text.len() && text.as_bytes()[pos].is_ascii_whitespace() {
+        pos += 1;
+    }
+    pos
+}
+
+fn is_ident_byte(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'$' | b'#')
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Token {
+    Word(String),
+    QuotedWord(String),
+    Number(String),
+    Str(String),
+    LParen,
+    RParen,
+    Comma,
+}
+
+fn lex_clause(text: &str) -> Result<Vec<Token>, DbError> {
+    let mut out = Vec::new();
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        let byte = bytes[i];
+        if byte.is_ascii_whitespace() {
+            i += 1;
+            continue;
+        }
+        match byte {
+            b'(' => {
+                out.push(Token::LParen);
+                i += 1;
+            }
+            b')' => {
+                out.push(Token::RParen);
+                i += 1;
+            }
+            b',' => {
+                out.push(Token::Comma);
+                i += 1;
+            }
+            b'\'' => {
+                i += 1;
+                let mut value = String::new();
+                loop {
+                    if i >= bytes.len() {
+                        return Err(DbError::Syntax(
+                            "unterminated string in partition clause".into(),
+                        ));
+                    }
+                    if bytes[i] == b'\'' {
+                        if i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
+                            value.push('\'');
+                            i += 2;
+                        } else {
+                            i += 1;
+                            break;
+                        }
+                    } else {
+                        value.push(bytes[i] as char);
+                        i += 1;
+                    }
+                }
+                out.push(Token::Str(value));
+            }
+            b'"' => {
+                i += 1;
+                let start = i;
+                while i < bytes.len() && bytes[i] != b'"' {
+                    i += 1;
+                }
+                if i == bytes.len() {
+                    return Err(DbError::Syntax("unterminated quoted identifier".into()));
+                }
+                out.push(Token::QuotedWord(text[start..i].to_string()));
+                i += 1;
+            }
+            b'0'..=b'9' => {
+                let start = i;
+                while i < bytes.len() && bytes[i].is_ascii_digit() {
+                    i += 1;
+                }
+                out.push(Token::Number(text[start..i].to_string()));
+            }
+            _ if is_ident_byte(byte) => {
+                let start = i;
+                while i < bytes.len() && is_ident_byte(bytes[i]) {
+                    i += 1;
+                }
+                out.push(Token::Word(text[start..i].to_uppercase()));
+            }
+            other => {
+                return Err(DbError::Syntax(format!(
+                    "unexpected character `{}` in partition clause",
+                    other as char
+                )));
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn parse_partition_suffix(suffix: &str, dialect: Dialect) -> Result<PartitionClause, DbError> {
+    let tokens = lex_clause(suffix)?;
+    let mut pos = 0usize;
+    expect_word(&tokens, &mut pos, "PARTITION")?;
+    expect_word(&tokens, &mut pos, "BY")?;
+    expect_word(&tokens, &mut pos, "RANGE")?;
+    expect_token(&tokens, &mut pos, &Token::LParen)?;
+    let column_token = tokens
+        .get(pos)
+        .ok_or_else(|| DbError::Syntax("missing partition column in PARTITION BY RANGE".into()))?;
+    pos += 1;
+    let column = match column_token {
+        Token::Word(word) => match dialect {
+            Dialect::Oracle => word.to_uppercase(),
+            Dialect::MySql => word.to_lowercase(),
+        },
+        Token::QuotedWord(word) => word.clone(),
+        _ => {
+            return Err(DbError::Syntax(
+                "partition column must be an identifier".into(),
+            ));
+        }
+    };
+    expect_token(&tokens, &mut pos, &Token::RParen)?;
+    expect_word(&tokens, &mut pos, "INTERVAL")?;
+    let (interval_count, interval_unit) = parse_interval_function(&tokens, &mut pos)?;
+
+    // Oracle places the optional explicit range-partition list after the
+    // INTERVAL clause. TrixDB's RETENTION extension may appear either before
+    // or after that list; accepting both keeps the extension unambiguous
+    // because the list always starts with `(` and retention with a word.
+    let mut initial_partitions = Vec::new();
+    let mut retention = None;
+    loop {
+        if matches!(tokens.get(pos), Some(Token::LParen)) {
+            if !initial_partitions.is_empty() {
+                return Err(DbError::Syntax(
+                    "duplicate initial partition list in partition clause".into(),
+                ));
+            }
+            initial_partitions = parse_initial_partition_list(&tokens, &mut pos, dialect)?;
+            continue;
+        }
+        if peek_word(&tokens, pos, "RETENTION") {
+            if retention.is_some() {
+                return Err(DbError::Syntax(
+                    "duplicate RETENTION clause in partition clause".into(),
+                ));
+            }
+            expect_word(&tokens, &mut pos, "RETENTION")?;
+            retention = Some(parse_interval_function(&tokens, &mut pos)?);
+            continue;
+        }
+        break;
+    }
+    if pos != tokens.len() {
+        return Err(DbError::Syntax(
+            "unexpected trailing text in partition clause".into(),
+        ));
+    }
+    // `NUMTO...` parser returns `(count, unit)`.
+    Ok(PartitionClause {
+        column,
+        interval_unit,
+        interval_count,
+        retention: retention.map(|(count, unit)| (unit, count)),
+        initial_partitions,
+    })
+}
+
+fn partition_identifier(
+    token: Option<&Token>,
+    dialect: Dialect,
+    what: &str,
+) -> Result<String, DbError> {
+    match token {
+        Some(Token::Word(word)) => Ok(match dialect {
+            Dialect::Oracle => word.to_uppercase(),
+            Dialect::MySql => word.to_lowercase(),
+        }),
+        Some(Token::QuotedWord(word)) => Ok(word.clone()),
+        _ => Err(DbError::Syntax(format!(
+            "{what} must be an identifier in partition clause"
+        ))),
+    }
+}
+
+fn parse_temporal_bound(tokens: &[Token], pos: &mut usize) -> Result<i64, DbError> {
+    let typed = match tokens.get(*pos) {
+        Some(Token::Word(word)) if matches!(word.as_str(), "TIMESTAMP" | "DATE") => {
+            *pos += 1;
+            true
+        }
+        _ => false,
+    };
+    let Some(Token::Str(text)) = tokens.get(*pos) else {
+        return Err(DbError::Syntax(
+            "partition boundary must be a DATE or TIMESTAMP literal".into(),
+        ));
+    };
+    *pos += 1;
+    let _ = typed;
+    parse_timestamp(text)
+}
+
+fn parse_initial_partition_list(
+    tokens: &[Token],
+    pos: &mut usize,
+    dialect: Dialect,
+) -> Result<Vec<InitialPartitionClause>, DbError> {
+    expect_token(tokens, pos, &Token::LParen)?;
+    let mut out = Vec::new();
+    loop {
+        expect_word(tokens, pos, "PARTITION")?;
+        let name = partition_identifier(tokens.get(*pos), dialect, "partition name")?;
+        *pos += 1;
+        expect_word(tokens, pos, "VALUES")?;
+        expect_word(tokens, pos, "LESS")?;
+        expect_word(tokens, pos, "THAN")?;
+        expect_token(tokens, pos, &Token::LParen)?;
+        let high_bound = parse_temporal_bound(tokens, pos)?;
+        expect_token(tokens, pos, &Token::RParen)?;
+        out.push(InitialPartitionClause { name, high_bound });
+        if matches!(tokens.get(*pos), Some(Token::Comma)) {
+            *pos += 1;
+            continue;
+        }
+        expect_token(tokens, pos, &Token::RParen)?;
+        break;
+    }
+    if out.is_empty() {
+        return Err(DbError::Syntax(
+            "initial partition list cannot be empty".into(),
+        ));
+    }
+    Ok(out)
+}
+
+fn parse_interval_function(
+    tokens: &[Token],
+    pos: &mut usize,
+) -> Result<(u32, IntervalUnit), DbError> {
+    expect_token(tokens, pos, &Token::LParen)?;
+    let function = expect_any_word(tokens, pos)?;
+    expect_token(tokens, pos, &Token::LParen)?;
+    let count_token = tokens
+        .get(*pos)
+        .ok_or_else(|| DbError::Syntax("missing interval count".into()))?;
+    *pos += 1;
+    let Token::Number(number) = count_token else {
+        return Err(DbError::Syntax(
+            "interval count must be a positive integer".into(),
+        ));
+    };
+    let count = number
+        .parse::<u32>()
+        .ok()
+        .filter(|count| *count > 0)
+        .ok_or_else(|| DbError::Syntax("interval count must be a positive integer".into()))?;
+    expect_token(tokens, pos, &Token::Comma)?;
+    let unit_token = tokens
+        .get(*pos)
+        .ok_or_else(|| DbError::Syntax("missing interval unit".into()))?;
+    *pos += 1;
+    let Token::Str(unit) = unit_token else {
+        return Err(DbError::Syntax("interval unit must be a string".into()));
+    };
+    let unit_upper = unit.to_uppercase();
+    let unit = match (function.as_str(), unit_upper.as_str()) {
+        ("NUMTOYMINTERVAL", "YEAR") => IntervalUnit::Year,
+        ("NUMTOYMINTERVAL", "MONTH") => IntervalUnit::Month,
+        ("NUMTODSINTERVAL", "DAY") => IntervalUnit::Day,
+        ("NUMTODSINTERVAL", "HOUR") => IntervalUnit::Hour,
+        _ => {
+            return Err(DbError::Unsupported(format!(
+                "unsupported interval function/unit {function}(_, '{unit_upper}')"
+            )));
+        }
+    };
+    expect_token(tokens, pos, &Token::RParen)?;
+    expect_token(tokens, pos, &Token::RParen)?;
+    Ok((count, unit))
+}
+
+fn expect_word(tokens: &[Token], pos: &mut usize, expected: &str) -> Result<(), DbError> {
+    if peek_word(tokens, *pos, expected) {
+        *pos += 1;
+        Ok(())
+    } else {
+        Err(DbError::Syntax(format!(
+            "expected {expected} in partition clause"
+        )))
+    }
+}
+
+fn expect_any_word(tokens: &[Token], pos: &mut usize) -> Result<String, DbError> {
+    match tokens.get(*pos) {
+        Some(Token::Word(word)) => {
+            *pos += 1;
+            Ok(word.clone())
+        }
+        _ => Err(DbError::Syntax(
+            "expected identifier in partition clause".into(),
+        )),
+    }
+}
+
+fn peek_word(tokens: &[Token], pos: usize, expected: &str) -> bool {
+    matches!(tokens.get(pos), Some(Token::Word(word)) if word == expected)
+}
+
+fn expect_token(tokens: &[Token], pos: &mut usize, expected: &Token) -> Result<(), DbError> {
+    if tokens.get(*pos) == Some(expected) {
+        *pos += 1;
+        Ok(())
+    } else {
+        Err(DbError::Syntax(format!(
+            "expected {expected:?} in partition clause"
+        )))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::Dialect;
+
+    #[test]
+    fn splits_semicolons_outside_strings() {
+        let parts = split_statements("select ';'; select 2;").unwrap();
+        assert_eq!(parts.len(), 2);
+    }
+
+    #[test]
+    fn hidden_rowid_preprocessing_preserves_utf8_exactly() {
+        let sql = "select _rowid, 'café 🚀 ' as txt -- comentário 🚀\nfrom t";
+        let out = preprocess_hidden_rowid(sql);
+        assert!(out.contains("'café 🚀 '"));
+        assert!(out.contains("-- comentário 🚀"));
+        assert!(out.contains("\"_ROWID\""));
+        assert!(!out.contains(" _rowid,"));
+    }
+
+    #[test]
+    fn parse_statement_preserves_unicode_sql_text() {
+        let sql = "select 'café 🚀 ' as txt from dual";
+        let parsed = parse_statement(sql, Dialect::Oracle).unwrap();
+        assert_eq!(parsed.original_sql, sql);
+    }
+
+    #[test]
+    fn parses_oracle_explain_plan_for_as_explain() {
+        let parsed =
+            parse_statement("EXPLAIN PLAN FOR SELECT * FROM dual", Dialect::Oracle).unwrap();
+        assert!(matches!(parsed.statement, Statement::Explain { .. }));
+    }
+
+    #[test]
+    fn parses_oracle_manual_partition_ddl_as_ast() {
+        let parsed = parse_statement(
+            "ALTER TABLE events DROP PARTITION P_2020_01",
+            Dialect::Oracle,
+        )
+        .unwrap();
+        assert!(matches!(parsed.statement, Statement::AlterTable(_)));
+
+        let parsed = parse_statement(
+            "ALTER TABLE events TRUNCATE PARTITION P_2020_01 DROP STORAGE",
+            Dialect::Oracle,
+        )
+        .unwrap();
+        assert!(matches!(parsed.statement, Statement::Truncate(_)));
+    }
+
+    #[test]
+    fn extracts_oracle_partition_clause_with_initial_partition() {
+        let sql = "CREATE TABLE events (id NUMBER PRIMARY KEY, ts TIMESTAMP)              PARTITION BY RANGE (ts) INTERVAL (NUMTOYMINTERVAL(1, 'MONTH'))              (PARTITION p0 VALUES LESS THAN (TIMESTAMP '2020-02-01 00:00:00'))              RETENTION (NUMTOYMINTERVAL(6, 'MONTH'))";
+        let (_, clause) = extract_partition_clause(sql, Dialect::Oracle).unwrap();
+        let clause = clause.unwrap();
+        assert_eq!(clause.initial_partitions.len(), 1);
+        assert_eq!(clause.initial_partitions[0].name, "P0");
+        assert_eq!(clause.retention, Some((IntervalUnit::Month, 6)));
+    }
+
+    #[test]
+    fn extracts_oracle_partition_clause() {
+        let sql = "CREATE TABLE events (id NUMBER PRIMARY KEY, ts TIMESTAMP) PARTITION BY RANGE (ts) INTERVAL (NUMTOYMINTERVAL(1, 'MONTH')) RETENTION (NUMTOYMINTERVAL(6, 'MONTH'))";
+        let (base, clause) = extract_partition_clause(sql, Dialect::Oracle).unwrap();
+        assert!(!base.contains("PARTITION"));
+        let clause = clause.unwrap();
+        assert_eq!(clause.column, "TS");
+        assert_eq!(clause.interval_unit, IntervalUnit::Month);
+        assert_eq!(clause.retention, Some((IntervalUnit::Month, 6)));
+    }
+}
