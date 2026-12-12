@@ -25,6 +25,42 @@ pub struct Database {
     engine: Engine,
 }
 
+/// Frozen committed image of an in-memory database, used as a test fixture
+/// template.
+///
+/// The template is opaque, cheaply cloneable and `Send + Sync`. It shares no
+/// runtime, engine, worker thread, session, lock, statement cache or open
+/// transaction with databases forked from it. [`MemoryTemplate::fork`] opens
+/// an independent in-memory child whose initial committed state is exactly
+/// the captured instant; children cannot observe later parent or sibling
+/// writes, and their own writes never propagate anywhere else.
+///
+/// The capture covers only committed physical data at one instant. A commit
+/// concurrent with capture appears wholly before or wholly after the cut;
+/// uncommitted transaction state is never part of the image. Persistent
+/// file-backed databases are rejected with [`DbError::Unsupported`].
+#[derive(Clone)]
+pub struct MemoryTemplate {
+    image: storage::MemoryImage,
+}
+
+impl MemoryTemplate {
+    /// Open an independent in-memory child database with deterministic
+    /// maintenance defaults (background retention janitor disabled).
+    pub fn fork(&self) -> Result<Database, DbError> {
+        self.fork_with_options(EngineOptions {
+            retention_janitor_interval: None,
+            ..Default::default()
+        })
+    }
+
+    /// Open an independent in-memory child database with explicit engine
+    /// maintenance options.
+    pub fn fork_with_options(&self, options: EngineOptions) -> Result<Database, DbError> {
+        Database::from_storage_with_options(self.image.open_storage()?, options)
+    }
+}
+
 impl Database {
     /// Open or create a persistent database rooted at `path`.
     pub fn open(path: impl AsRef<Path>) -> Result<Self, DbError> {
@@ -33,8 +69,11 @@ impl Database {
         })
     }
 
-    /// Create an ephemeral in-memory database. Startup is allocation-only and
-    /// intended for tests and embedded short-lived workloads.
+    /// Create an ephemeral in-memory database intended for tests and embedded
+    /// short-lived workloads. Startup spawns the database's own commit
+    /// coordinator thread, and the engine may spawn a retention janitor when
+    /// constructed inside a Tokio runtime; use `in_memory_with_options` or a
+    /// [`MemoryTemplate`] fork to control that background work.
     pub fn in_memory() -> Result<Self, DbError> {
         Ok(Self {
             engine: Engine::in_memory()?,
@@ -56,6 +95,23 @@ impl Database {
         Ok(Self {
             engine: Engine::in_memory_with_options(options)?,
         })
+    }
+
+    /// Capture this database's committed state as a frozen in-memory
+    /// template. Only committed physical data is captured: a concurrent
+    /// commit appears wholly before or wholly after the cut, so callers that
+    /// need their own seeding writes must wait for the seeding commit to
+    /// return first. Persistent backends are rejected.
+    pub fn memory_template(&self) -> Result<MemoryTemplate, DbError> {
+        Ok(MemoryTemplate {
+            image: self.engine.storage().memory_image()?,
+        })
+    }
+
+    /// Convenience shorthand for `database.memory_template()?.fork()`: an
+    /// independent in-memory child forked from the current committed state.
+    pub fn fork_in_memory(&self) -> Result<Self, DbError> {
+        self.memory_template()?.fork()
     }
 
     /// Build a database around caller-provided storage.

@@ -11,7 +11,6 @@ use crate::catalog::{
     Catalog, delete_partition_bucket_guard, next_sequence_value_committed, scan_partitions,
 };
 use crate::config::{Dialect, EngineOptions, SessionConfig};
-use crate::datetime::now_micros;
 use crate::ddl::{
     create_index, create_sequence, create_table, create_view, drop_object, drop_table_partitions,
     truncate_table_partitions,
@@ -145,9 +144,13 @@ impl Engine {
                 ticks.tick().await;
                 loop {
                     ticks.tick().await;
-                    if let Err(error) =
-                        run_retention_pass(&storage, catalog.as_ref(), retention_lock.as_ref())
-                            .await
+                    if let Err(error) = run_retention_pass(
+                        &storage,
+                        catalog.as_ref(),
+                        retention_lock.as_ref(),
+                        crate::datetime::now_micros(),
+                    )
+                    .await
                     {
                         tracing::warn!(%error, "background retention pass failed");
                     }
@@ -180,10 +183,18 @@ impl Engine {
     /// catalog-removal commit succeeds; redb unlinks files when the last old
     /// snapshot handle is dropped.
     pub async fn run_retention_now(&self) -> Result<u64, DbError> {
+        self.run_retention_at(crate::datetime::now_micros()).await
+    }
+
+    /// Run one retention pass with an explicit clock reading, in microseconds
+    /// UTC. Tests use this to control the cutoff deterministically; production
+    /// entry points pass the current time.
+    pub async fn run_retention_at(&self, now_utc_micros: i64) -> Result<u64, DbError> {
         run_retention_pass(
             &self.inner.storage,
             self.inner.catalog.as_ref(),
             self.inner.retention_lock.as_ref(),
+            now_utc_micros,
         )
         .await
     }
@@ -208,9 +219,9 @@ async fn run_retention_pass(
     storage: &Storage,
     catalog: &Catalog,
     retention_lock: &tokio::sync::Mutex<()>,
+    now: i64,
 ) -> Result<u64, DbError> {
     let _guard = retention_lock.lock().await;
-    let now = now_micros();
     let mut dropped = 0u64;
     for table in catalog.tables() {
         let Some(spec) = &table.partition else {

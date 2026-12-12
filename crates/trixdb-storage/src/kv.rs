@@ -59,11 +59,50 @@ pub trait OrderedKv: Send + Sync + 'static {
     fn close(&self) -> Result<(), DbError> {
         Ok(())
     }
+
+    /// Capture a frozen committed in-memory image for database fixtures.
+    /// Only `InMemoryKv` supports this today; persistent and custom backends
+    /// inherit the default unsupported error rather than silently copying a
+    /// mutable database.
+    fn memory_image(&self) -> Result<MemoryImage, DbError> {
+        Err(DbError::Unsupported(
+            "memory templates require InMemoryKv".into(),
+        ))
+    }
 }
 
 type MemoryPartition = BTreeMap<Vec<u8>, Vec<u8>>;
 type SharedMemoryPartition = Arc<MemoryPartition>;
 type MemoryPartitions = BTreeMap<PartitionId, SharedMemoryPartition>;
+
+/// Frozen committed in-memory database image. Cloning is cheap: the partition
+/// directory and every partition map inside it are immutable shared `Arc`s, so
+/// an image never observes later writes and never shares a lock, writer,
+/// coordinator or session with databases forked from it.
+///
+/// The image is opaque on purpose. The only supported use is opening an
+/// independent child storage through [`MemoryImage::open_storage`], which
+/// copies the directory shallowly; copy-on-write then isolates each child the
+/// first time it writes a shared partition.
+#[derive(Clone)]
+pub struct MemoryImage {
+    partitions: Arc<MemoryPartitions>,
+}
+
+impl MemoryImage {
+    pub(crate) fn capture(partitions: &MemoryPartitions) -> Self {
+        Self {
+            partitions: Arc::new(partitions.clone()),
+        }
+    }
+
+    /// Build a fresh in-memory KV whose initial contents are this image. The
+    /// child gets its own directory lock; existing partition maps stay shared
+    /// and immutable until copy-on-write.
+    pub(crate) fn open_kv(&self) -> InMemoryKv {
+        InMemoryKv::from_partitions((*self.partitions).clone())
+    }
+}
 
 // ---------------------------------------------------------------------------
 // InMemoryKv
@@ -95,8 +134,12 @@ impl InMemoryKv {
     /// immutable Arc snapshots; future writes clone before mutation.
     pub fn fork(&self) -> Self {
         let guard = self.partitions.read().unwrap_or_else(|e| e.into_inner());
+        Self::from_partitions(guard.clone())
+    }
+
+    fn from_partitions(partitions: MemoryPartitions) -> Self {
         Self {
-            partitions: Arc::new(RwLock::new(guard.clone())),
+            partitions: Arc::new(RwLock::new(partitions)),
         }
     }
 }
@@ -182,6 +225,15 @@ impl OrderedKv for InMemoryKv {
         let mut guard = self.partitions.write().unwrap_or_else(|e| e.into_inner());
         guard.remove(&partition);
         Ok(())
+    }
+
+    fn memory_image(&self) -> Result<MemoryImage, DbError> {
+        // Capture under the same read lock as snapshots so the directory is
+        // one consistent publication instant. Individual partition maps are
+        // immutable once shared; a concurrent commit either completed its
+        // publication before the capture or is entirely absent from it.
+        let guard = self.partitions.read().unwrap_or_else(|e| e.into_inner());
+        Ok(MemoryImage::capture(&guard))
     }
 }
 

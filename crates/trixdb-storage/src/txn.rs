@@ -271,6 +271,16 @@ impl Drop for StorageInner {
     }
 }
 
+/// Process-wide count of commit coordinator threads currently running. This
+/// is a lifecycle diagnostic: fixture tests use it to prove that dropping a
+/// database joins its coordinator instead of leaking one thread per child.
+static LIVE_COORDINATORS: AtomicU64 = AtomicU64::new(0);
+
+/// Number of commit coordinator threads currently alive in this process.
+pub fn live_commit_coordinators() -> u64 {
+    LIVE_COORDINATORS.load(Ordering::Acquire)
+}
+
 /// Shared storage owner. Clones share the same backend, sequence counter,
 /// coordinator thread, and commit coordinator channel.
 #[derive(Clone)]
@@ -288,9 +298,19 @@ impl Storage {
         let current_seq = Arc::new(AtomicU64::new(0));
         let coordinator_kv = kv.clone();
         let coordinator_seq = current_seq.clone();
+        LIVE_COORDINATORS.fetch_add(1, Ordering::AcqRel);
         let join = std::thread::Builder::new()
             .name("trixdb-commit-coordinator".into())
             .spawn(move || {
+                // Drop guard: the count decrements even if the coordinator
+                // panics, keeping the diagnostic honest for leak detection.
+                struct DecrementOnDrop;
+                impl Drop for DecrementOnDrop {
+                    fn drop(&mut self) {
+                        LIVE_COORDINATORS.fetch_sub(1, Ordering::AcqRel);
+                    }
+                }
+                let _guard = DecrementOnDrop;
                 let runtime = tokio::runtime::Builder::new_current_thread()
                     .enable_all()
                     .build();
@@ -308,7 +328,10 @@ impl Storage {
                     }
                 }
             })
-            .map_err(|e| DbError::Storage(format!("could not spawn commit coordinator: {e}")))?;
+            .map_err(|e| {
+                LIVE_COORDINATORS.fetch_sub(1, Ordering::AcqRel);
+                DbError::Storage(format!("could not spawn commit coordinator: {e}"))
+            })?;
         Ok(Self {
             inner: Arc::new(StorageInner {
                 kv,
@@ -324,6 +347,12 @@ impl Storage {
 
     pub fn in_memory() -> Result<Self, DbError> {
         Self::new(Arc::new(crate::kv::InMemoryKv::default()))
+    }
+
+    /// Capture a frozen committed image of an in-memory backend. Returns the
+    /// backend's `Unsupported` error for persistent or custom backends.
+    pub fn memory_image(&self) -> Result<crate::kv::MemoryImage, DbError> {
+        self.inner.kv.memory_image()
     }
 
     pub fn redb(path: impl AsRef<std::path::Path>) -> Result<Self, DbError> {
@@ -415,6 +444,17 @@ impl Storage {
         let close_result = self.inner.kv.close();
         shutdown_result?;
         close_result
+    }
+}
+
+impl crate::kv::MemoryImage {
+    /// Open an independent in-memory storage whose initial committed contents
+    /// are this image. The child owns a fresh commit coordinator, sequence
+    /// counter and partition-directory lock. Partition maps are shared
+    /// copy-on-write, so neither parent nor sibling writes can ever become
+    /// visible in the child.
+    pub fn open_storage(&self) -> Result<Storage, DbError> {
+        Storage::new(Arc::new(self.open_kv()))
     }
 }
 

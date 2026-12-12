@@ -10,10 +10,10 @@ mod kv;
 mod txn;
 
 pub use kv::{
-    InMemoryKv, KvPair, KvSnapshot, OrderedKv, PartitionHandle, PartitionWrites, RedbDurability,
-    RedbKv, WriteOp,
+    InMemoryKv, KvPair, KvSnapshot, MemoryImage, OrderedKv, PartitionHandle, PartitionWrites,
+    RedbDurability, RedbKv, WriteOp,
 };
 pub use txn::{
     CommitRequest, ConflictKey, Savepoint, SavepointUndo, SequenceNumber, Storage, Transaction,
-    TxnContext, run_commit_coordinator,
+    TxnContext, live_commit_coordinators, run_commit_coordinator,
 };
