@@ -1240,6 +1240,10 @@ impl RedbKv {
     }
 }
 
+type SnapshotTableCell = std::sync::OnceLock<
+    Result<redb::ReadOnlyTable<&'static [u8], &'static [u8]>, String>,
+>;
+
 struct RedbSnapshotPartition {
     // Field order matters for drop order: the read transaction is released
     // before the partition handle that may unlink a dropped file.
@@ -1251,9 +1255,7 @@ struct RedbSnapshotPartition {
     /// changes — and initialization is fallible exactly where the first
     /// access previously failed. Errors are permanent per snapshot (the table
     /// set of a read transaction cannot change), so caching them is sound.
-    table: std::sync::OnceLock<
-        Result<redb::ReadOnlyTable<&'static [u8], &'static [u8]>, String>,
-    >,
+    table: SnapshotTableCell,
     _handle: Arc<PartitionHandle>,
 }
 
