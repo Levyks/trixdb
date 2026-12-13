@@ -469,21 +469,43 @@ impl CoordinatorHandle {
     }
 }
 
+/// How commits are serialized and applied (M2). `Group` is the threaded
+/// group-commit coordinator used for redb and custom backends. `Inline` is
+/// the serialized in-process coordinator for built-in memory storage: no
+/// dedicated commit thread per database, admission ordered by a Tokio mutex,
+/// small commits applied synchronously on the caller's task budget.
+enum CommitStrategy {
+    Group {
+        commit_tx: mpsc::Sender<CommitRequest>,
+        coordinator: Mutex<Option<CoordinatorHandle>>,
+    },
+    Inline(Arc<InlineCommit>),
+}
+
+/// State for the inline memory coordinator. The Tokio mutex orders
+/// admission without blocking executor threads; once admitted, validation,
+/// application and publication run inside the synchronous state mutex with
+/// no `.await` anywhere in the section.
+struct InlineCommit {
+    admission: Arc<tokio::sync::Mutex<()>>,
+    state: std::sync::Mutex<CoordinatorState>,
+}
+
+/// Batches larger than this many mutations are handed to the bounded
+/// blocking worker pool instead of running on the executor thread (M2.2).
+const INLINE_SMALL_BATCH_LIMIT: usize = 256;
+
 struct StorageInner {
     kv: Arc<dyn OrderedKv>,
-    commit_tx: mpsc::Sender<CommitRequest>,
+    strategy: CommitStrategy,
     current_seq: Arc<AtomicU64>,
     publication: Arc<std::sync::RwLock<Publication>>,
-    coordinator: Mutex<Option<CoordinatorHandle>>,
 }
 
 impl Drop for StorageInner {
     fn drop(&mut self) {
-        if let Some(handle) = self
-            .coordinator
-            .get_mut()
-            .unwrap_or_else(|e| e.into_inner())
-            .take()
+        if let CommitStrategy::Group { coordinator, .. } = &self.strategy
+            && let Some(handle) = coordinator.lock().unwrap_or_else(|e| e.into_inner()).take()
         {
             let _ = handle.shutdown_and_join();
         }
@@ -558,19 +580,45 @@ impl Storage {
         Ok(Self {
             inner: Arc::new(StorageInner {
                 kv,
-                commit_tx: tx,
+                strategy: CommitStrategy::Group {
+                    commit_tx: tx,
+                    coordinator: Mutex::new(Some(CoordinatorHandle {
+                        shutdown: shutdown_tx,
+                        join,
+                    })),
+                },
                 current_seq,
                 publication,
-                coordinator: Mutex::new(Some(CoordinatorHandle {
-                    shutdown: shutdown_tx,
-                    join,
-                })),
             }),
         })
     }
 
+    /// Storage around a built-in memory backend with the serialized inline
+    /// coordinator (M2): no dedicated commit thread, no channel machinery.
+    /// Validation, application and publication run the exact same
+    /// `CoordinatorState::process_batch` logic as group commit — only the
+    /// admission and execution strategy differ.
+    fn inline_memory(kv: Arc<dyn OrderedKv>) -> Self {
+        let current_seq = Arc::new(AtomicU64::new(0));
+        let publication = Arc::new(std::sync::RwLock::new(Publication::default()));
+        let state = CoordinatorState::new(kv.clone(), current_seq.clone(), publication.clone());
+        Self {
+            inner: Arc::new(StorageInner {
+                kv,
+                strategy: CommitStrategy::Inline(Arc::new(InlineCommit {
+                    admission: Arc::new(tokio::sync::Mutex::new(())),
+                    state: std::sync::Mutex::new(state),
+                })),
+                current_seq,
+                publication,
+            }),
+        }
+    }
+
     pub fn in_memory() -> Result<Self, DbError> {
-        Self::new(Arc::new(crate::kv::InMemoryKv::default()))
+        Ok(Self::inline_memory(Arc::new(
+            crate::kv::InMemoryKv::default(),
+        )))
     }
 
     /// Capture a frozen committed image of an in-memory backend. Returns the
@@ -653,7 +701,12 @@ impl Storage {
                     conflict_keys: Vec::new(),
                     savepoints: Vec::new(),
                 },
-                commit_tx: self.inner.commit_tx.clone(),
+                submit: match &self.inner.strategy {
+                    CommitStrategy::Group { commit_tx, .. } => {
+                        CommitSubmit::Group(commit_tx.clone())
+                    }
+                    CommitStrategy::Inline(inline) => CommitSubmit::Inline(inline.clone()),
+                },
                 lease: Some(lease),
                 finished: false,
             },
@@ -681,15 +734,16 @@ impl Storage {
     /// backend handles. This is idempotent; after it returns an immediate
     /// redb reopen is deterministic once callers have dropped old snapshots.
     pub fn close(&self) -> Result<(), DbError> {
-        let handle = self
-            .inner
-            .coordinator
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .take();
-        let shutdown_result = match handle {
-            Some(handle) => handle.shutdown_and_join(),
-            None => Ok(()),
+        let shutdown_result = match &self.inner.strategy {
+            CommitStrategy::Group { coordinator, .. } => {
+                let handle = coordinator.lock().unwrap_or_else(|e| e.into_inner()).take();
+                match handle {
+                    Some(handle) => handle.shutdown_and_join(),
+                    None => Ok(()),
+                }
+            }
+            // Inline commits run on caller tasks: nothing to drain or join.
+            CommitStrategy::Inline(_) => Ok(()),
         };
         let close_result = self.inner.kv.close();
         shutdown_result?;
@@ -704,16 +758,27 @@ impl crate::kv::MemoryImage {
     /// copy-on-write, so neither parent nor sibling writes can ever become
     /// visible in the child.
     pub fn open_storage(&self) -> Result<Storage, DbError> {
-        Storage::new(Arc::new(self.open_kv()))
+        // Memory children deliberately use the inline coordinator: a fixture
+        // child must not cost one dedicated commit thread each (M2.4).
+        Ok(Storage::inline_memory(Arc::new(self.open_kv())))
     }
 }
 
 /// One session transaction. Reads merge the immutable snapshot with this
 /// transaction's private write buffer, giving read-your-own-writes behavior
 /// without blocking other sessions.
+/// How a transaction hands its commit to the storage engine (M2). Group
+/// routes through the coordinator channel; inline serializes on the shared
+/// admission mutex and applies inside the caller's task for small batches.
+#[derive(Clone)]
+enum CommitSubmit {
+    Group(mpsc::Sender<CommitRequest>),
+    Inline(Arc<InlineCommit>),
+}
+
 pub struct Transaction {
     ctx: TxnContext,
-    commit_tx: mpsc::Sender<CommitRequest>,
+    submit: CommitSubmit,
     lease: Option<WriterLease>,
     finished: bool,
 }
@@ -1000,25 +1065,80 @@ impl Transaction {
             drop(self.ctx.snapshot.take());
             return Ok(self.ctx.snapshot_seq);
         }
-        let (tx, rx) = oneshot::channel();
-        let request = CommitRequest {
-            snapshot_seq: self.ctx.snapshot_seq,
-            writes,
-            conflict_keys: std::mem::take(&mut self.ctx.conflict_keys),
-            reply: tx,
-            // The lease moves into the request before the snapshot release:
-            // even if the caller drops the reply future, the coordinator owns
-            // completion state and the lease through validation/publication.
-            lease,
-            completion,
-        };
-        drop(self.ctx.snapshot.take());
-        self.commit_tx
-            .send(request)
-            .await
-            .map_err(|_| DbError::Storage("commit coordinator stopped".into()))?;
-        rx.await
-            .map_err(|_| DbError::Storage("commit coordinator dropped reply".into()))?
+        let submit = self.submit.clone();
+        match submit {
+            CommitSubmit::Group(commit_tx) => {
+                let (tx, rx) = oneshot::channel();
+                let request = CommitRequest {
+                    snapshot_seq: self.ctx.snapshot_seq,
+                    writes,
+                    conflict_keys: std::mem::take(&mut self.ctx.conflict_keys),
+                    reply: tx,
+                    // The lease moves into the request before the snapshot release:
+                    // even if the caller drops the reply future, the coordinator owns
+                    // completion state and the lease through validation/publication.
+                    lease,
+                    completion,
+                };
+                drop(self.ctx.snapshot.take());
+                commit_tx
+                    .send(request)
+                    .await
+                    .map_err(|_| DbError::Storage("commit coordinator stopped".into()))?;
+                rx.await
+                    .map_err(|_| DbError::Storage("commit coordinator dropped reply".into()))?
+            }
+            CommitSubmit::Inline(inline) => {
+                // M2.2: admission is awaited BEFORE any transaction resources
+                // detach, so a cancelled commit future releases the snapshot
+                // and lease through the ordinary transaction drop with no
+                // commit half-submitted.
+                let permit = inline.admission.clone().lock_owned().await;
+                let mutations: usize = writes.iter().map(|(_, ops)| ops.len()).sum();
+                let (tx, rx) = oneshot::channel();
+                let request = CommitRequest {
+                    snapshot_seq: self.ctx.snapshot_seq,
+                    writes,
+                    conflict_keys: std::mem::take(&mut self.ctx.conflict_keys),
+                    reply: tx,
+                    lease,
+                    completion,
+                };
+                drop(self.ctx.snapshot.take());
+                if mutations <= INLINE_SMALL_BATCH_LIMIT {
+                    // Small commit: validate, apply and publish synchronously
+                    // on the caller's task budget. No `.await` occurs while
+                    // the state mutex or the permit is held.
+                    {
+                        let mut state = inline.state.lock().unwrap_or_else(|e| e.into_inner());
+                        state.process_batch(vec![request]);
+                    }
+                    drop(permit);
+                    rx.await
+                        .map_err(|_| DbError::Storage("inline commit dropped reply".into()))?
+                } else {
+                    // Large batch: hand the owned admission permit and request
+                    // to the bounded blocking worker pool. Awaiting the join
+                    // handle yields the executor thread rather than blocking
+                    // it, and a dropped reply future never cancels the
+                    // already-admitted work — process_batch tolerates closed
+                    // reply receivers on every path.
+                    let worker = move || {
+                        let _permit = permit;
+                        {
+                            let mut state = inline.state.lock().unwrap_or_else(|e| e.into_inner());
+                            state.process_batch(vec![request]);
+                        }
+                        rx
+                    };
+                    let rx = tokio::task::spawn_blocking(worker).await.map_err(|error| {
+                        DbError::Storage(format!("inline commit worker failed: {error}"))
+                    })?;
+                    rx.await
+                        .map_err(|_| DbError::Storage("inline commit dropped reply".into()))?
+                }
+            }
+        }
     }
 
     /// Roll back by discarding the in-memory write buffer. Nothing was written
