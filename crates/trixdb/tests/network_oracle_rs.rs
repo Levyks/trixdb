@@ -128,3 +128,64 @@ async fn oracle_rs_transaction_rollback_over_tns() {
     conn.close().await.unwrap();
     listener.stop().await;
 }
+
+/// W1 regression: the historical `stop` aborted only the accept task — an
+/// already-connected client could still run queries after stop returned.
+/// Shutdown must end every session: a query on the pre-shutdown connection
+/// fails, and the report accounts for the session.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn shutdown_ends_live_sessions_and_reports() {
+    use std::time::Duration;
+    let db = Database::in_memory().unwrap();
+    let listener = db.serve_tns("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().port();
+
+    let conn = connect(port).await;
+    let result = conn.query("SELECT 1 FROM DUAL", &[]).await.unwrap();
+    assert_eq!(result.rows.len(), 1);
+
+    let report = listener.shutdown(Duration::from_millis(500)).await.unwrap();
+    assert_eq!(report.accepted, 1, "exactly one client connected: {report}");
+    assert_eq!(
+        report.drained + report.cancelled,
+        1,
+        "the session must be accounted for: {report}"
+    );
+    assert_eq!(
+        report.timed_out, 0,
+        "nothing may outlive the abort wait: {report}"
+    );
+
+    // The pre-shutdown connection is dead: the server end is gone, so any
+    // further use must fail rather than silently execute.
+    let outcome = conn.query("SELECT 1 FROM DUAL", &[]).await;
+    assert!(
+        outcome.is_err(),
+        "query after shutdown must fail, got {outcome:?}"
+    );
+}
+
+/// W1 regression: dropping the handle without an explicit shutdown still
+/// stops the listener — connecting afterwards must fail.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn dropped_handle_stops_listener() {
+    let db = Database::in_memory().unwrap();
+    let listener = db.serve_tns("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().port();
+    let conn = connect(port).await;
+    let result = conn.query("SELECT 1 FROM DUAL", &[]).await.unwrap();
+    assert_eq!(result.rows.len(), 1);
+    drop(conn);
+    drop(listener);
+    // Give the abort a moment to land, then a fresh connect must fail.
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    let outcome = OracleConnection::connect_with_config(OracleConfig::new(
+        "127.0.0.1",
+        port,
+        "TRIXDB",
+        "scott",
+        "trixdb",
+    ))
+    .await;
+    assert!(outcome.is_err(), "connect after handle drop must fail");
+}

@@ -17,7 +17,6 @@ use tnswire::credentials::Credentials;
 pub use tnswire::error::Error as TnsError;
 use tnswire::error::Result;
 use tnswire::server::{OracleVersion, Server, ServerConfig};
-use tokio::task::JoinHandle;
 use trixdb_sql::Engine;
 
 /// Options for an embedded TNS listener.
@@ -55,30 +54,33 @@ impl Default for TnsOptions {
 
 /// Handle for a background TNS listener sharing an embedded engine.
 pub struct TnsHandle {
-    local_addr: SocketAddr,
-    join: Option<JoinHandle<Result<()>>>,
+    server: Option<tnswire::server::ServerHandle>,
 }
 
 impl TnsHandle {
     pub fn local_addr(&self) -> SocketAddr {
-        self.local_addr
+        self.server
+            .as_ref()
+            .expect("TnsHandle server present until shutdown")
+            .local_addr()
     }
 
-    /// Stop accepting and abort the server task. In-flight protocol tasks are
-    /// owned by that task tree and drop their embedded sessions when aborted.
-    pub async fn stop(mut self) {
-        if let Some(join) = self.join.take() {
-            join.abort();
-            let _ = join.await;
-        }
+    /// Orderly shutdown: stop accepting, signal live wire sessions, wait up
+    /// to `grace`, then abort the remainder and join every session task.
+    /// Returns the supervisor's accounting report.
+    pub async fn shutdown(mut self, grace: Duration) -> Result<tnswire::server::ShutdownReport> {
+        let server = self
+            .server
+            .take()
+            .expect("TnsHandle server present until shutdown");
+        server.shutdown(grace).await
     }
-}
 
-impl Drop for TnsHandle {
-    fn drop(&mut self) {
-        if let Some(join) = &self.join {
-            join.abort();
-        }
+    /// Immediate shutdown with zero grace. Replaces the historical `stop`,
+    /// which aborted the accept task while leaving live sessions able to
+    /// keep querying.
+    pub async fn stop(self) {
+        let _ = self.shutdown(Duration::ZERO).await;
     }
 }
 
@@ -110,9 +112,8 @@ pub async fn serve_with_listener(
     };
     let factory = Arc::new(TrixdbBackendFactory::new(engine));
     let server = Server::new(config, factory);
-    let join = tokio::spawn(server.run_with_listener(listener));
+    let handle = server.start_with_listener(listener).await?;
     Ok(TnsHandle {
-        local_addr,
-        join: Some(join),
+        server: Some(handle),
     })
 }
