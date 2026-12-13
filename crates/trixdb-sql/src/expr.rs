@@ -196,9 +196,18 @@ pub enum ScalarFunc {
     Upper,
     Lower,
     Length,
-    Sysdate,
-    Systimestamp,
     ToDate,
+    Concat(ConcatMode),
+}
+
+/// NULL propagation for the CONCAT builtin, fixed at bind time from the
+/// session dialect (D3.3): Oracle treats one NULL operand as the empty
+/// string and yields NULL only when every operand is NULL, while MySQL
+/// propagates any NULL to the result. The evaluator itself is dialect-free.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConcatMode {
+    OracleNullAsEmpty,
+    MysqlPropagateNull,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -260,6 +269,90 @@ pub struct Binder<'a> {
     /// other binding context — predicates, grouping, ordering, joins —
     /// leaves this false so references are rejected at bind time.
     pub allow_sequence_refs: bool,
+    /// One stable UTC instant in microseconds for the whole statement
+    /// (D3.3). NOW()/SYSDATE/SYSTIMESTAMP substitute this exact value at
+    /// bind time so every row and every occurrence in the statement agree.
+    /// Captured once when the binder is constructed; clones share it. The
+    /// one-shot plan architecture makes binder construction part of the
+    /// statement boundary — prepared-plan caching (P2) must re-capture per
+    /// execution and is documented in the roadmap ledger.
+    statement_instant: i64,
+}
+
+/// A typed builtin primitive with its arity contract, resolved once per
+/// dialect through the registry below (D3.3). Dialects never share a flat
+/// namespace: Oracle spellings are unreachable in MySQL sessions and vice
+/// versa, so a wrong-dialect function fails at bind time rather than
+/// silently executing with the wrong semantics.
+#[derive(Debug, Clone, Copy)]
+struct BuiltinDef {
+    min_args: usize,
+    max_args: usize,
+    kind: BuiltinKind,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum BuiltinKind {
+    /// An ordinary row-evaluated scalar primitive.
+    Scalar(ScalarFunc),
+    /// A statement-clock reading substituted as a literal at bind time.
+    StatementTimestamp,
+}
+
+fn builtin_def(dialect: Dialect, name: &str) -> Option<BuiltinDef> {
+    const fn scalar(func: ScalarFunc, min_args: usize, max_args: usize) -> BuiltinDef {
+        BuiltinDef {
+            min_args,
+            max_args,
+            kind: BuiltinKind::Scalar(func),
+        }
+    }
+    const fn clock() -> BuiltinDef {
+        BuiltinDef {
+            min_args: 0,
+            max_args: 0,
+            kind: BuiltinKind::StatementTimestamp,
+        }
+    }
+    // Functions common to both dialects of the shared embedded subset.
+    let common = match name {
+        "COALESCE" => Some(scalar(ScalarFunc::Coalesce, 1, usize::MAX)),
+        "UPPER" => Some(scalar(ScalarFunc::Upper, 1, 1)),
+        "LOWER" => Some(scalar(ScalarFunc::Lower, 1, 1)),
+        "LENGTH" => Some(scalar(ScalarFunc::Length, 1, 1)),
+        _ => None,
+    };
+    if common.is_some() {
+        return common;
+    }
+    match dialect {
+        Dialect::Oracle => match name {
+            "NVL" => Some(scalar(ScalarFunc::Nvl, 2, 2)),
+            "SYSDATE" | "SYSTIMESTAMP" | "CURRENT_TIMESTAMP" => Some(clock()),
+            "TO_DATE" => Some(scalar(ScalarFunc::ToDate, 1, 2)),
+            "CONCAT" => Some(scalar(
+                ScalarFunc::Concat(ConcatMode::OracleNullAsEmpty),
+                2,
+                2,
+            )),
+            _ => None,
+        },
+        Dialect::MySql => match name {
+            // IFNULL is the MySQL spelling of the same two-argument null
+            // coalescing primitive; the name maps to one primitive once.
+            "IFNULL" => Some(scalar(ScalarFunc::Nvl, 2, 2)),
+            // NOW() is one stable UTC statement instant. Precision arguments
+            // are outside the current timestamp domain and rejected through
+            // the arity contract below.
+            "NOW" => Some(clock()),
+            "CONCAT" => Some(scalar(
+                ScalarFunc::Concat(ConcatMode::MysqlPropagateNull),
+                1,
+                usize::MAX,
+            )),
+            _ => None,
+        },
+    }
 }
 
 impl<'a> Binder<'a> {
@@ -273,11 +366,19 @@ impl<'a> Binder<'a> {
             binds,
             config,
             layout,
+            statement_instant: now_micros(),
         }
     }
 
     pub fn dialect(&self) -> Dialect {
         self.config.dialect
+    }
+
+    /// The statement clock reading substituted for NOW()/SYSDATE/
+    /// SYSTIMESTAMP: one stable UTC instant shared by every occurrence and
+    /// every row of the executing statement (D3.3).
+    fn statement_timestamp(&self) -> BoundExpr {
+        BoundExpr::Literal(Value::Timestamp(self.statement_instant))
     }
 
     pub fn bind(&mut self, expr: &Expr, scope: &Scope) -> Result<BoundExpr, DbError> {
@@ -313,11 +414,24 @@ impl<'a> Binder<'a> {
                 op: *op,
                 expr: Box::new(self.bind(expr, scope)?),
             }),
-            Expr::BinaryOp { left, op, right } => Ok(BoundExpr::Binary {
-                left: Box::new(self.bind(left, scope)?),
-                op: op.clone(),
-                right: Box::new(self.bind(right, scope)?),
-            }),
+            Expr::BinaryOp { left, op, right } => {
+                // `||` is Oracle concatenation syntax. MySQL's PIPES_AS_CONCAT
+                // sql mode is outside the supported subset, so the operator
+                // is rejected explicitly rather than silently applying Oracle
+                // NULL-as-empty semantics in a MySQL session (D3.3).
+                if matches!(op, BinaryOperator::StringConcat)
+                    && matches!(self.config.dialect, Dialect::MySql)
+                {
+                    return Err(DbError::Unsupported(
+                        "the `||` operator is not supported in MySQL mode; use CONCAT".into(),
+                    ));
+                }
+                Ok(BoundExpr::Binary {
+                    left: Box::new(self.bind(left, scope)?),
+                    op: op.clone(),
+                    right: Box::new(self.bind(right, scope)?),
+                })
+            }
             Expr::IsNull(inner) => Ok(BoundExpr::IsNull {
                 expr: Box::new(self.bind(inner, scope)?),
                 negated: false,
@@ -442,19 +556,13 @@ impl<'a> Binder<'a> {
 
     fn bind_identifier(&mut self, ident: &Ident, scope: &Scope) -> Result<BoundExpr, DbError> {
         let name = normalize_ident(ident, self.config.dialect);
-        if ident.quote_style.is_none() {
+        if ident.quote_style.is_none() && matches!(self.config.dialect, Dialect::Oracle) {
             match name.as_str() {
                 "SYSDATE" => {
-                    return Ok(BoundExpr::Scalar {
-                        func: ScalarFunc::Sysdate,
-                        args: Vec::new(),
-                    });
+                    return Ok(self.statement_timestamp());
                 }
                 "SYSTIMESTAMP" => {
-                    return Ok(BoundExpr::Scalar {
-                        func: ScalarFunc::Systimestamp,
-                        args: Vec::new(),
-                    });
+                    return Ok(self.statement_timestamp());
                 }
                 _ => {}
             }
@@ -684,34 +792,20 @@ impl<'a> Binder<'a> {
         }
 
         let args = self.function_args(function, scope)?;
-        let func = match name.as_str() {
-            "NVL" => ScalarFunc::Nvl,
-            "COALESCE" => ScalarFunc::Coalesce,
-            "UPPER" => ScalarFunc::Upper,
-            "LOWER" => ScalarFunc::Lower,
-            "LENGTH" => ScalarFunc::Length,
-            "SYSDATE" => ScalarFunc::Sysdate,
-            "SYSTIMESTAMP" | "CURRENT_TIMESTAMP" => ScalarFunc::Systimestamp,
-            "TO_DATE" => ScalarFunc::ToDate,
-            _ => {
-                return Err(DbError::Unsupported(format!(
-                    "unsupported scalar function `{name}`"
-                )));
-            }
+        let Some(def) = builtin_def(self.config.dialect, &name) else {
+            return Err(DbError::Unsupported(format!(
+                "unsupported scalar function `{name}`"
+            )));
         };
-        let valid = match func {
-            ScalarFunc::Nvl => args.len() == 2,
-            ScalarFunc::Coalesce => !args.is_empty(),
-            ScalarFunc::Upper | ScalarFunc::Lower | ScalarFunc::Length => args.len() == 1,
-            ScalarFunc::Sysdate | ScalarFunc::Systimestamp => args.is_empty(),
-            ScalarFunc::ToDate => (1..=2).contains(&args.len()),
-        };
-        if !valid {
+        if args.len() < def.min_args || args.len() > def.max_args {
             return Err(DbError::TypeMismatch(format!(
                 "wrong number of arguments to `{name}`"
             )));
         }
-        Ok(BoundExpr::Scalar { func, args })
+        match def.kind {
+            BuiltinKind::StatementTimestamp => Ok(self.statement_timestamp()),
+            BuiltinKind::Scalar(func) => Ok(BoundExpr::Scalar { func, args }),
+        }
     }
 
     fn function_args(
@@ -967,11 +1061,11 @@ impl BoundExpr {
                 ScalarFunc::Nvl | ScalarFunc::Coalesce => args
                     .first()
                     .map_or(DataType::Varchar { max_len: None }, BoundExpr::data_type),
-                ScalarFunc::Upper | ScalarFunc::Lower => DataType::Varchar { max_len: None },
-                ScalarFunc::Length => DataType::Int64,
-                ScalarFunc::Sysdate | ScalarFunc::Systimestamp | ScalarFunc::ToDate => {
-                    DataType::Timestamp
+                ScalarFunc::Upper | ScalarFunc::Lower | ScalarFunc::Concat(_) => {
+                    DataType::Varchar { max_len: None }
                 }
+                ScalarFunc::Length => DataType::Int64,
+                ScalarFunc::ToDate => DataType::Timestamp,
             },
             Self::Cast { data_type, .. } => data_type.clone(),
             Self::Case {
@@ -1178,7 +1272,29 @@ fn eval_scalar(
                 "LENGTH requires VARCHAR or RAW, got {other:?}"
             ))),
         },
-        ScalarFunc::Sysdate | ScalarFunc::Systimestamp => Ok(Value::Timestamp(now_micros())),
+        ScalarFunc::Concat(mode) => {
+            let mut pieces = Vec::with_capacity(args.len());
+            let mut any_non_null = false;
+            for arg in args {
+                let value = arg.eval(row, aggregate_values)?;
+                match value {
+                    Value::Null => {
+                        if matches!(mode, ConcatMode::MysqlPropagateNull) {
+                            return Ok(Value::Null);
+                        }
+                        pieces.push(String::new());
+                    }
+                    other => {
+                        any_non_null = true;
+                        pieces.push(value_to_display_string(&other));
+                    }
+                }
+            }
+            if !any_non_null && matches!(mode, ConcatMode::OracleNullAsEmpty) {
+                return Ok(Value::Null);
+            }
+            Ok(Value::Varchar(pieces.concat()))
+        }
         ScalarFunc::ToDate => {
             let value = args[0].eval(row, aggregate_values)?;
             if value.is_null() {
