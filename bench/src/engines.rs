@@ -168,6 +168,7 @@ impl TrixdbEngine {
             .context("build trixdb benchmark runtime")?;
         let options = trixdb::EngineOptions {
             retention_janitor_interval: None,
+            unique_build_budget: 1_000_000,
             redb_durability: durability,
         };
         let db = if memory {

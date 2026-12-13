@@ -11,6 +11,7 @@ fn main() -> Result<()> {
         .build()?;
     let options = trixdb::EngineOptions {
         retention_janitor_interval: None,
+            unique_build_budget: 1_000_000,
         redb_durability: if mode == "file-volatile" {
             trixdb_storage::RedbDurability::None
         } else {
