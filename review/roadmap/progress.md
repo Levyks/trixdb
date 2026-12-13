@@ -984,3 +984,23 @@ C4 complete: debt/sweeping (1e1a0e2), isolation exposure (94b68fc), scaling
 measured and documented. Deferred with no correctness impact: debt-age
 measurement (needs retirement-evidence timestamps), read-committed isolation
 (per-statement snapshots — explicitly separate work per spec).
+
+## Checkpoint — M1 tree implemented, adoption next
+
+memory_tree.rs committed: persistent copy-on-write B+ tree (128-leaf /
+32-branch, exact subtree maximums, no sibling links, Arc-shared payloads).
+Oracle-verified against BTreeMap at all capacity boundaries incl. the
+4096-entry branch-split horizon; 20x10k-op soak with invariant checks.
+9/9 tests green, 63 workspace suites green, strict clippy both configs.
+
+NOT yet adopted: InMemoryKv still uses BTreeMap. Next slice: wire Tree
+behind the existing KV and image contracts (memory_image/fork semantics,
+directory write lock for atomic multi-partition publication, prevalidate
+every partition before any mutation), then M1.5 instrumentation (copied
+nodes/slots/payload bytes per write with a live snapshot — at most one node
+per level) and the G0 adoption gates (10x lower p50 child fork, 50k/5k
+first-write ratio <=3, 3x throughput for 4 disjoint writers, <=10% median
+loss single-client). If gates fail: experimental feature + fanout/leaf-size
+matrix, never workload substitution.
+
+Remaining queue after M1/M2: P1-P3, W1-W3, R1, Oracle-Docker comparison.
