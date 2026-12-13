@@ -1572,3 +1572,35 @@ decisions recorded:
 - Validation matrix needs Docker client harnesses (available here).
 
 **After W2/W3**: R1 evidence pack, Oracle-Docker endgame.
+
+## Checkpoint — W2/W3 migration mechanism in place; loop surgery next
+
+tnswire: LegacyBridge committed with routing proofs. CRITICAL DESIGN
+DECISIONS for the session-loop conversion (next slice, indivisible
+~600-line surgery in server.rs handle_connection):
+
+1. Loop takes typed `Arc<dyn BackendSession>` alongside legacy backend;
+   convert dispatch paths ONE AT A TIME in small green commits, deleting
+   the bridge + OracleBackend when all consumers migrate.
+2. Conversion order: simple DML/DDL path → query path → batch path →
+   RETURNING path → session_statement hook (moves INTO backends in typed
+   world — bridge must call inner.session_statement first).
+3. Response framing details that STAY decode-side (not execution
+   dispatch): DmlKind::of for OCI frame subtype, is_ddl_statement for
+   OCI DDL frame shape, REEXECUTE compact ack. These are wire-encoding
+   metadata, not kind sniffing.
+4. Input values are CLIENT-ORDER as decoded; slots resolve per the
+   layout (positional=index, appearance=order position). Verified
+   consistent with dense rendering in the TrixDB typed path.
+5. Bind rewriting/translation move INTO backends. Bridge replicates
+   legacy rewrite+translate for unmigrated consumers.
+6. autocommit_after call sites disappear for typed sessions — the
+   backend owns exactly-once commit (already in contract).
+7. Reexecute resolution (oci_seq_to_sql etc.) becomes Statement cache
+   keyed the same way — metadata reuse without rescanning.
+
+**Factory boundary**: factories keep vending OracleBackend until the
+loop conversion lands; then the factory trait switches to typed
+sessions (trixdb ready via open_typed; mock + DbSaci migrate after).
+
+**After W2/W3**: R1 evidence pack, Oracle-Docker endgame.
