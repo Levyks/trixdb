@@ -69,18 +69,21 @@ Final state after all P3 scan slices (same harness, same host):
 | op | trixdb | oracle | winner |
 |---|---:|---:|---|
 | point select by PK | 2 µs | 523 µs | trixdb (in-process advantage — see below) |
-| point insert + commit | 1,157 µs | 2,962 µs | **trixdb 2.6×** |
-| point update + commit | 1,156 µs | 4,454 µs | **trixdb 3.9×** |
+| point insert + commit | 1,079 µs | 2,962 µs | **trixdb 2.6×** |
+| point update + commit | 1,076 µs | 4,454 µs | **trixdb 3.9×** |
 | bulk insert | 7,308 µs | 9,656 µs | **trixdb 1.3×** |
-| full-scan COUNT(*) | 7,406 µs | 2,046 µs | oracle 3.6× |
-| SUM(amount) | 14,096 µs | 3,140 µs | oracle 4.5× |
+| full-scan COUNT(*) | 5,603 µs | 2,046 µs | oracle 2.7× |
+| SUM(amount) | 10,278 µs | 3,140 µs | oracle 3.3× |
 | ORDER BY id DESC first page | 22 µs | 604 µs | **trixdb 27.5×** |
 
-Point-transaction results are unchanged (1.2ms durable commits, 4µs point
-selects). The scan/aggregate numbers reflect the completed P3.2 drain
+Point-transaction results hold through every scan-layer redesign (1.1ms
+durable commits, 2µs point selects — no regression from cursor streaming;
+the simple OLTP fast path skips the per-statement frozen-read capture
+entirely). The scan/aggregate numbers reflect the completed P3.2 drain
 pipeline (push-based scan consumption with a scratch-reusing row walker,
-typed integer aggregate states): full-scan COUNT improved 12.9→7.4ms and
-SUM 26.4→14.1ms over the zero-copy slice. The residual gap to oracle is
+typed integer aggregate states) plus P3.1.3 frozen read positions:
+full-scan COUNT improved 42.1→5.6ms and SUM 46.6→10.3ms across the
+session. The residual gap to oracle is
 postcard per-value decode cost (~40ns/row for a single integer column,
 including skipped-column walking) plus redb read amplification — the
 memory-backend floor is 40ns/row for COUNT(*) end-to-end, so roughly half

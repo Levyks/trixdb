@@ -2519,3 +2519,24 @@ the owned-Arc design exists precisely to satisfy it.
   budget concatenation 1/2/127/128/129/1000, byte-budget starvation,
   cancellation at fetch, concurrent independent cursors), workspace +
   test-support + clippy gates below.
+
+### P3.1.3 post-measurement — 2026-01-31
+
+Endgame re-measured after the streaming conversion: zero regressions,
+scans improved further — full-scan COUNT 7.4→**5.6ms** (oracle gap now
+2.7×, was 21× at the endgame's first run), SUM 14.1→**10.3ms** (3.3×),
+point insert+commit 1,079µs / point select 2µs unchanged. ENDGAME.md
+updated. P3.1.3 committed as ecfea2b.
+
+**P3 status — all major items closed**: reverse scans (P3.1.3 reversal),
+scan drain/typed aggregates (P3.2), join cliff indexed nested loop
+(P3.3), fetch matrix (P3.1.5), streaming cursors (P3.1.3 ownership).
+Remaining open increments, none blocking:
+1. Simple-path SELECTs still materialize (small-read fast path —
+   converting costs the fast path or needs a streaming simple executor;
+   low value).
+2. Wire-layer exploitation of streaming unverified end-to-end (oracle-rs
+   streaming gate stays open from R1).
+3. Join cost-based selection — blocked on statistics infrastructure.
+4. Residual scan gap is decode+storage cost, not plumbing: batching
+   redesign optional, diminishing returns.
