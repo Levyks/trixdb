@@ -2261,3 +2261,107 @@ spec's batched indexed nested loop operator (06-performance.md lines
   the structural race predates P3. Now scoped per-engine (Arc slot on
   EngineInner, engine methods replace free functions). 8/8 parallel runs
   green (was failing ~2/3). Remaining risk: none known in this mechanism.
+
+## Checkpoint — P3.2 fused aggregate scan DESIGN AUTHORITY (resume here)
+
+Probe layers (file mode, 100k rows, bench/src/bin/scan_probe.rs):
+- layer1 raw redb scan_visit: 50 ns/row (floor)
+- layer2 COUNT(*): 127 ns/row (+77 over floor: LazyScan chunk machinery +
+  zero-width Row construction + 2-3 virtual dispatches/row + account_row)
+- layer3 SUM(amount): 245 ns/row (+118 over COUNT: per-row Vec alloc for
+  the 3-slot row, skip-walk placeholders, decode, BoundExpr column eval
+  CLONE per row, generic aggregate crunching)
+- oracle reference: COUNT ~20ns/row, SUM ~31ns/row.
+
+### Decision: fused aggregate scan, NOT a volcano-to-batch rewrite
+The spec P3.2 item list is targeted optimizations, not a batching mandate.
+Implement FusedAggregateScanExec for the shape: SELECT aggregates FROM
+single base table, no GROUP BY, no joins, no HAVING-with-side-effects —
+covering COUNT/SUM/AVG/MIN/MAX endgame shapes. Key elements:
+1. LazyScan gains a scratch-reusing row walker (decode into ONE reused
+   Vec<Value> per scan instead of allocating per row; visitor borrows
+   values only for the callback duration). Correct because aggregate
+   states COPY out only the numeric contribution per row.
+2. Typed aggregate states: bare-column integer/decimal inputs take direct
+   checked arithmetic matching the generic path EXACTLY: same i64 left-fold
+   in scan order, same overflow error at the same partial sum (scan order
+   through the fused path is identical to pipeline order — linear pull).
+   Non-bare expressions fall back to BoundExpr eval per row.
+3. All accounting preserved: cancellation per 256 examined rows, operator
+   byte budgets, instrumentation counters identical to the pipeline shape
+   (full_scans/point_scans from LazyScan unchanged; row decodes counted
+   the same — decode happens once per row either way).
+4. Planner gate: fuse ONLY when the aggregate query shape is exactly
+   global aggregation over one scan-owned table with no residual filter
+   outside the scan, no joins, no ROWNUM sensitivity, no DISTINCT inside
+   aggregates v1 (DISTINCT states already hash-bucketed; fusion with
+   distinct is a later increment). All other shapes keep the generic
+   pipeline — correctness harness must show byte-identical results across
+   shapes and across the fusion boundary.
+5. Tests: reuse p3_scan/p3_distinct matrices + forced-control parity
+   (disable fusion via instr control if one exists for this — check
+   controls.rs; otherwise shape-based parity) + overflow-ordering cases:
+   i64 SUM hitting exact-overflow partial sums must error identically
+   fused vs generic.
+
+### P3.2 scan drain pipeline + typed aggregate states — 2026-01-31 — implemented, validated
+
+- **Design deviation from the ledgered FusedAggregateScanExec plan, with
+  rationale**: instead of a planner-fused aggregate-scan operator, the
+  Executor trait gained a `drain` push-consumption method (default: the
+  ordinary pull loop). ScanExec overrides it with a scratch-reusing push
+  walk through the new `LazyScan::scan_each`; RownumExec overrides it as a
+  numbering pass-through. Strictly more general than fusion: no planner
+  gate, no shape restriction, no special-case parity matrix — every
+  pipeline above a scan benefits automatically, and future operators
+  (filter/project/limit) can join the chain with one method each.
+  Correctness argument is simpler too: identical rows in identical order,
+  because drain IS the pull loop unless an operator opts in, and opting in
+  never reorders or re-filters.
+- **The critical discovery**: drain initially delivered ZERO end-to-end
+  improvement despite being 2-2.4× faster at the LazyScan machinery level,
+  because Oracle-mode planning wraps EVERY simple-table scan in RownumExec
+  (for the ROWNUM pseudocolumn scope) — an invisible barrier breaking the
+  push chain. Fixed by changing the drain contract to `&mut Row` so
+  RownumExec can stamp numbers in place; safe because the scan rebuilds
+  the scratch row per row (verified: decode does out.clear() first), so
+  the appended slot never leaks into a successor row.
+- Scratch-reusing scan walker: `LazyScan::scan_each` decodes into ONE
+  reused Row for the whole scan — no per-row allocation, no chunked
+  intermediate copies, no per-row virtual dispatch. `key_codec` gained
+  `decode_row_projected_into`. Cancellation counting identical to pull
+  (every examined row, checked per 256).
+- Typed aggregate states: bare-column inputs read the slot directly
+  (evaluator dispatch skipped); integer SUM/AVG accumulation stays in a
+  bare i64 with checked_add — bit-identical to the generic pairwise
+  left-fold including overflow error at the exact same row, because the
+  generic path performs the same checked additions in the same scan order.
+  First non-Int64 contribution flushes the accumulator through
+  numeric_binary once and continues generically — again exactly the
+  generic computation. Invariant: at most one of sum_int/sum active.
+- Measured (memory backend, min-of-30-runs, stable across repeats):
+  SQL COUNT(*) 112→40 ns/row end-to-end; SQL SUM(int column) 291→84
+  ns/row. Machinery floor: scan_each empty-projection 24-30 ns/row,
+  scan+decode 65-66. Pipeline residual above machinery now ~15 ns/row.
+- Endgame file-mode (100k rows): full_scan_count 12.9→7.4ms (74 ns/row),
+  sum_aggregate 26.4→14.1ms (141 ns/row). Oracle gap narrowed: COUNT
+  6.3×→3.7×, SUM 8.4×→4.5×. point/insert/update/ordered-first-page
+  unchanged (already optimal).
+- Tests: `crates/trixdb-sql/tests/p3_typed_agg.rs` 10/10 — exact large-batch
+  sums, i64::MAX boundary success, overflow error position and message,
+  NULL skipping, empty-set semantics, expression-input fallback, decimal
+  AVG division, mixed-sign folding, grouped aggregation. Existing
+  p3_scan/p3_distinct/core/correctness_regressions suites all green
+  unchanged — behavioral equivalence evidence.
+- `tests/z_ablation.rs` is the measurement harness (layer-by-layer scan
+  cost decomposition); marked #[ignore] — measurement, not a correctness
+  gate. `LazyScan::scan_each` is #[doc(hidden)] pub for it.
+- Validation: workspace 77 suites green, test-support c4_sweep 7/7 +
+  differential 19/19 green, clippy clean both feature configurations.
+- Remaining scan gap is decode cost itself (~40ns/row for one int column
+  through the postcard cursor: version byte + length varint + per-column
+  zigzag/varint walk including skipped-column skipping) plus redb read
+  overhead in file mode. Next candidates: decode specialization,
+  columnar/covering encodings — but diminishing returns vs remaining
+  roadmap items (P3.1.3 cursor-owned snapshots, join cost-based selection).
+- Decision: accepted. Next: commit, then reassess queue priorities.

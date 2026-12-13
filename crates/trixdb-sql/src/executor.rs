@@ -15,6 +15,28 @@ use crate::values::{NumericOp, numeric_binary};
 pub trait Executor: Send {
     fn schema(&self) -> &[ColumnMeta];
     fn next_row(&mut self) -> Result<Option<Row>, DbError>;
+
+    /// Consume every remaining row, invoking `sink` once per row in order
+    /// (P3.2). The default implementation is the ordinary pull loop; scan
+    /// operators override it with a scratch-reusing push walk that skips
+    /// per-row row construction and virtual dispatch. The borrowed row is
+    /// valid only for the duration of the callback — implementations may
+    /// reuse its storage for the next row — so the sink must clone anything
+    /// it retains. The row is mutable so pass-through operators (ROWNUM
+    /// numbering) can stamp values in place; mutating what you do not own
+    /// is safe exactly because the producer rebuilds the storage per row,
+    /// and a sink must never assume its mutations survive the callback.
+    /// Either pull or drain consumes an executor; mixing them on one
+    /// instance is a logic error the operators never commit.
+    fn drain(
+        &mut self,
+        sink: &mut dyn FnMut(&mut Row) -> Result<(), DbError>,
+    ) -> Result<(), DbError> {
+        while let Some(mut row) = self.next_row()? {
+            sink(&mut row)?;
+        }
+        Ok(())
+    }
 }
 
 /// Drain an executor into the materialized public result representation.
@@ -352,6 +374,23 @@ impl<'a> Executor for RownumExec<'a> {
         row.values.push(Value::Int64(self.next));
         self.next = self.next.saturating_add(1);
         Ok(Some(row))
+    }
+
+    fn drain(
+        &mut self,
+        sink: &mut dyn FnMut(&mut Row) -> Result<(), DbError>,
+    ) -> Result<(), DbError> {
+        // Stamping into the drained row is safe: the producer rebuilds its
+        // storage for the next row, so the appended ROWNUM slot never leaks
+        // into a successor row.
+        let mut next = self.next;
+        self.input.drain(&mut |row| {
+            row.values.push(Value::Int64(next));
+            next = next.saturating_add(1);
+            sink(row)
+        })?;
+        self.next = next;
+        Ok(())
     }
 }
 
@@ -1474,20 +1513,27 @@ impl<'a> HashAggregateExec<'a> {
             let mut states: Vec<AggState> = self.aggregates.iter().map(AggState::new).collect();
             let mut base_row = Row::new(vec![Value::Null; self.input_width]);
             let mut saw_row = false;
-            while let Some(row) = input.next_row()? {
+            // Drain pushes rows through the input — scans reuse one scratch
+            // row for the whole scan — with accounting and state updates
+            // identical to the pull loop: every consumed row accounted
+            // exactly once, states see rows in the same scan order (P3.2).
+            let aggregates = &self.aggregates;
+            let limits = &mut self.limits;
+            input.drain(&mut |row| {
                 row_count += 1;
-                self.limits
-                    .account_row(row_count as u64, &row, "hash aggregate")?;
+                limits.account_row(row_count as u64, row, "hash aggregate")?;
                 if !saw_row {
                     // The single group's representative row is the first input
-                    // row, exactly as the grouped path materializes it.
+                    // row, exactly as the grouped path materializes it. The
+                    // drain borrow ends with the callback, so this must clone.
                     base_row = row.clone();
                 }
                 saw_row = true;
-                for (state, spec) in states.iter_mut().zip(&self.aggregates) {
-                    state.update(spec, &row)?;
+                for (state, spec) in states.iter_mut().zip(aggregates) {
+                    state.update(spec, row)?;
                 }
-            }
+                Ok(())
+            })?;
             let _ = row_count;
             // Aggregate queries without GROUP BY always emit one row, even
             // for an empty input: COUNT(*) is zero, everything else NULL.
@@ -1608,6 +1654,21 @@ struct AggState {
     count: u64,
     sum: Value,
     extreme: Value,
+    /// Bare-column input position when the aggregate argument is exactly a
+    /// column reference (P3.2): values read without round-tripping the
+    /// expression evaluator. Outer `None` means the aggregate has no
+    /// argument (COUNT(*)); inner `None` means a generic expression input.
+    input_column: Option<Option<usize>>,
+    /// Specialized integer accumulation (P3.2): while every contribution
+    /// is Int64 the running sum lives here as a bare i64, bit-identical to
+    /// the generic pairwise left-fold because the generic path performs
+    /// exactly the same checked additions in the same scan order —
+    /// including the overflow error at the exact same row. On the first
+    /// non-Int64 contribution the accumulator flushes into `sum` once and
+    /// accumulation continues generically, again exactly as the generic
+    /// path computes it. Invariant: at most one of `sum_int`/`sum` is
+    /// active (`sum` non-null implies `sum_int` is None).
+    sum_int: Option<i64>,
     distinct_seen: Vec<Value>,
     /// Hash buckets over `distinct_seen` indices (P3.2): membership probes
     /// recheck equality only inside one bucket instead of scanning every
@@ -1619,20 +1680,33 @@ struct AggState {
 
 impl AggState {
     fn new(spec: &AggregateSpec) -> Self {
+        let input_column = spec.arg.as_ref().map(|arg| match arg.as_ref() {
+            BoundExpr::Column { index, .. } => Some(*index),
+            _ => None,
+        });
         Self {
             func: spec.func,
             count: 0,
             sum: Value::Null,
             extreme: Value::Null,
+            input_column,
+            sum_int: None,
             distinct_seen: Vec::new(),
             distinct_buckets: HashMap::new(),
         }
     }
 
     fn update(&mut self, spec: &AggregateSpec, row: &Row) -> Result<(), DbError> {
-        let value = match &spec.arg {
-            Some(arg) => arg.eval(row, None)?,
-            None => Value::Int64(1),
+        // Bare-column inputs read the slot directly (P3.2) — same value the
+        // evaluator would produce, without the dispatch. Small scalar clones
+        // are memcpy-cheap; allocation-bearing values only clone where the
+        // generic path requires ownership anyway.
+        let value = match (self.input_column, &spec.arg) {
+            (Some(Some(index)), Some(_)) => row.values.get(index).cloned().ok_or_else(|| {
+                DbError::Internal(format!("row column index {index} out of bounds"))
+            })?,
+            (_, Some(arg)) => arg.eval(row, None)?,
+            (_, None) => Value::Int64(1),
         };
         if spec.distinct && spec.arg.is_some() {
             let domain = spec
@@ -1663,11 +1737,31 @@ impl AggState {
             AggregateFunc::Sum | AggregateFunc::Avg => {
                 if !value.is_null() {
                     self.count += 1;
-                    self.sum = if self.sum.is_null() {
-                        value
+                    if self.sum.is_null()
+                        && let Value::Int64(contribution) = value
+                    {
+                        // Integer fast path: checked addition in scan order,
+                        // erroring at exactly the row the generic pairwise
+                        // fold would.
+                        let acc = self.sum_int.unwrap_or(0);
+                        self.sum_int = Some(acc.checked_add(contribution).ok_or_else(|| {
+                            DbError::TypeMismatch("integer arithmetic overflow".into())
+                        })?);
+                        return Ok(());
+                    }
+                    // First contribution, or a non-integer/mixed input: flush
+                    // any integer accumulator into the generic sum exactly as
+                    // the generic path would hold it, then fold generically.
+                    if self.sum.is_null() {
+                        self.sum = match self.sum_int.take() {
+                            Some(acc) => {
+                                numeric_binary(&Value::Int64(acc), &value, NumericOp::Add)?
+                            }
+                            None => value,
+                        };
                     } else {
-                        numeric_binary(&self.sum, &value, NumericOp::Add)?
-                    };
+                        self.sum = numeric_binary(&self.sum, &value, NumericOp::Add)?;
+                    }
                 }
             }
             AggregateFunc::Min | AggregateFunc::Max => {
@@ -1699,14 +1793,21 @@ impl AggState {
     fn finish(&self) -> Result<Value, DbError> {
         Ok(match self.func {
             AggregateFunc::Count => Value::Int64(self.count as i64),
-            AggregateFunc::Sum => self.sum.clone(),
+            AggregateFunc::Sum => match self.sum_int {
+                Some(acc) => Value::Int64(acc),
+                None => self.sum.clone(),
+            },
             AggregateFunc::Min | AggregateFunc::Max => self.extreme.clone(),
             AggregateFunc::Avg => {
-                if self.count == 0 || self.sum.is_null() {
+                let sum = match self.sum_int {
+                    Some(acc) => Value::Int64(acc),
+                    None => self.sum.clone(),
+                };
+                if self.count == 0 || sum.is_null() {
                     Value::Null
                 } else {
                     numeric_binary(
-                        &self.sum,
+                        &sum,
                         &Value::Decimal(rust_decimal::Decimal::from(self.count)),
                         NumericOp::Div,
                     )?

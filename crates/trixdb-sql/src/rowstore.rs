@@ -845,6 +845,41 @@ fn index_scan_range<'a>(
     None
 }
 
+/// Scratch-filling variant of [`decode_scanned_row`] used by the push-scan
+/// walker: identical decode, instrumentation and poison behavior, but the
+/// row memory is the caller's reused buffer (P3.2).
+fn decode_scanned_row_into(
+    bytes: &[u8],
+    needed_columns: Option<&[bool]>,
+    instr: Option<&PlanInstrumentation>,
+    out: &mut Vec<Value>,
+) -> Result<(), DbError> {
+    if let Some(needed) = needed_columns {
+        if let Some(instr) = instr {
+            instr.stats.count(&instr.stats.projected_row_decodes, 1);
+        }
+        if !needed.iter().any(|needed| *needed) {
+            out.clear();
+            return Ok(());
+        }
+        key_codec::decode_row_projected_into(bytes, needed, out)?;
+        #[cfg(feature = "test-support")]
+        if instr.is_some_and(|instr| instr.controls.poison_decode) {
+            for (value, needed) in out.iter_mut().zip(needed.iter().copied()) {
+                if !needed {
+                    *value = Value::Bytes(OMITTED_SLOT_POISON.to_vec());
+                }
+            }
+        }
+        Ok(())
+    } else {
+        if let Some(instr) = instr {
+            instr.stats.count(&instr.stats.full_row_decodes, 1);
+        }
+        key_codec::decode_row_into(bytes, out)
+    }
+}
+
 /// Payload placed in omitted slots when `poison_decode` instrumentation is
 /// active. Real user data cannot contain embedded NUL-and-0xFF frames in
 /// normal test fixtures, so any appearance of this value in comparisons or
@@ -1460,7 +1495,8 @@ enum ScanPhase {
 /// `FETCH FIRST 1` pipeline therefore touches only a bounded prefix of the
 /// first partition regardless of table size. State is plain data — no
 /// self-referential iterators, no borrowed KV slices retained.
-pub(crate) struct LazyScan<'a> {
+#[doc(hidden)]
+pub struct LazyScan<'a> {
     txn: &'a Transaction,
     table: TableDef,
     partitions: std::vec::IntoIter<PartitionMeta>,
@@ -1502,7 +1538,8 @@ impl<'a> LazyScan<'a> {
     /// Constructor with explicit scan direction. `desc` reverses only
     /// row-range scans — point lookups are direction-neutral and index
     /// scans never reverse (their order is index order either way).
-    pub(crate) fn with_direction(
+    #[doc(hidden)]
+    pub fn with_direction(
         txn: &'a Transaction,
         table: &TableDef,
         partitions: Vec<PartitionMeta>,
@@ -1577,7 +1614,8 @@ impl<'a> LazyScan<'a> {
 
     /// Pull the next row in scan order, or `None` at end of the last
     /// partition. All storage access is chunked and resumable.
-    pub(crate) fn next_row(&mut self) -> Result<Option<LocatedRow>, DbError> {
+    #[doc(hidden)]
+    pub fn next_row(&mut self) -> Result<Option<LocatedRow>, DbError> {
         loop {
             // Drain buffered row bytes first.
             if let Some((key, bytes)) = self.row_chunk.pop_front() {
@@ -1639,6 +1677,127 @@ impl<'a> LazyScan<'a> {
                 self.resume = Some(start.clone());
                 self.range_end = end.clone();
                 self.phase = ScanPhase::IndexEntries;
+            }
+        }
+        Ok(())
+    }
+
+    /// Push-consumption variant of the scan (P3.2): walks every remaining
+    /// row exactly once, decoding each into one caller-owned scratch buffer
+    /// and invoking `sink` with the decoded values. Unlike the chunked pull
+    /// path this never copies row bytes into an intermediate chunk — the
+    /// decode reads the storage visitor's borrowed slices directly — and
+    /// row memory is allocated once per scan instead of once per row.
+    ///
+    /// Contract: the scan must be unconsumed (the aggregate drain fast path
+    /// is the only caller and drains fresh inputs); sink borrows the values
+    /// only for the duration of the call and must clone anything it keeps.
+    /// Instrumentation — decode counters, poison slots — is identical to
+    /// the pull path, one decode per row either way.
+    #[doc(hidden)]
+    pub fn scan_each(
+        &mut self,
+        sink: &mut dyn FnMut(&mut trixdb_core::Row) -> Result<(), DbError>,
+    ) -> Result<(), DbError> {
+        let mut row = trixdb_core::Row::new(Vec::new());
+        self.scan_each_inner(&mut row, sink)
+    }
+
+    fn scan_each_inner(
+        &mut self,
+        row: &mut trixdb_core::Row,
+        sink: &mut dyn FnMut(&mut trixdb_core::Row) -> Result<(), DbError>,
+    ) -> Result<(), DbError> {
+        // Access parameters are fixed for the whole scan; copy them once up
+        // front so the per-partition visitors never borrow self.access while
+        // self.txn is in use.
+        enum AccessShape {
+            Point(Vec<u8>),
+            RowRange(Vec<u8>, Vec<u8>),
+            IndexRange(Vec<u8>, Vec<u8>, Vec<(trixdb_core::DataType, bool)>),
+        }
+        let shape = match &self.access {
+            AccessDecision::Point { key } => AccessShape::Point(key.clone()),
+            AccessDecision::RowRange { start, end } => {
+                AccessShape::RowRange(start.clone(), end.clone())
+            }
+            AccessDecision::IndexRange {
+                start,
+                end,
+                index_columns,
+                ..
+            } => AccessShape::IndexRange(start.clone(), end.clone(), index_columns.clone()),
+        };
+        let needed = self.needed_columns.clone();
+        let instr = self.instr;
+        let table_id = self.table.id;
+        let desc = self.desc;
+        while let Some(partition) = self.partitions.next() {
+            let partition_id = partition.id;
+            match &shape {
+                AccessShape::Point(key) => {
+                    if let Some(bytes) = self.txn.get(partition_id, key)? {
+                        decode_scanned_row_into(&bytes, needed.as_deref(), instr, &mut row.values)?;
+                        sink(row)?;
+                    }
+                }
+                AccessShape::RowRange(start, end) => {
+                    let mut visitor = |key: &[u8], value: &[u8]| {
+                        let _ = key;
+                        decode_scanned_row_into(value, needed.as_deref(), instr, &mut row.values)?;
+                        sink(row)?;
+                        Ok(trixdb_storage::Visit::Continue)
+                    };
+                    if desc {
+                        self.txn
+                            .scan_visit_reverse(partition_id, start, end, &mut visitor)?;
+                    } else {
+                        self.txn
+                            .scan_visit(partition_id, start, end, &mut visitor)?;
+                    }
+                }
+                AccessShape::IndexRange(start, end, index_columns) => {
+                    let index_id = self.index_id()?;
+                    // Mirror the pull path exactly: walk index entries in
+                    // index order, probe the row by its primary key, skip
+                    // entries whose row is gone.
+                    let mut probe_error: Option<DbError> = None;
+                    self.txn
+                        .scan_visit(partition_id, start, end, &mut |index_key, _value| {
+                            if probe_error.is_some() {
+                                return Ok(trixdb_storage::Visit::Stop);
+                            }
+                            let outcome = (|| -> Result<bool, DbError> {
+                                let suffix = index_key_pk_suffix(
+                                    index_key,
+                                    table_id,
+                                    index_id,
+                                    index_columns,
+                                )?;
+                                let row_key = row_key_for_pk_suffix(table_id, &suffix);
+                                if let Some(bytes) = self.txn.get(partition_id, &row_key)? {
+                                    decode_scanned_row_into(
+                                        &bytes,
+                                        needed.as_deref(),
+                                        instr,
+                                        &mut row.values,
+                                    )?;
+                                    sink(row)?;
+                                }
+                                Ok(true)
+                            })();
+                            match outcome {
+                                Ok(_) => Ok(trixdb_storage::Visit::Continue),
+                                Err(error) => {
+                                    probe_error = Some(error);
+                                    Ok(trixdb_storage::Visit::Stop)
+                                }
+                            }
+                        })?;
+                    if let Some(error) = probe_error {
+                        return Err(error);
+                    }
+                }
             }
         }
         Ok(())
@@ -1895,5 +2054,26 @@ impl crate::executor::Executor for ScanExec<'_> {
             .scan
             .next_row()?
             .map(|located| trixdb_core::Row::new(located.values)))
+    }
+
+    fn drain(
+        &mut self,
+        sink: &mut dyn FnMut(&mut trixdb_core::Row) -> Result<(), DbError>,
+    ) -> Result<(), DbError> {
+        // Scratch-reusing push walk (P3.2): one row buffer for the whole
+        // scan — no per-row allocation, no chunked intermediate copies, no
+        // per-row virtual dispatch layers. Cancellation counting is
+        // identical to the pull path: every examined row, checked every 256.
+        let mut examined = self.examined;
+        let cancel = self.cancel.clone();
+        self.scan.scan_each(&mut |row: &mut trixdb_core::Row| {
+            examined += 1;
+            if examined.is_multiple_of(256) {
+                cancel.check()?;
+            }
+            sink(row)
+        })?;
+        self.examined = examined;
+        Ok(())
     }
 }

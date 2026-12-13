@@ -592,8 +592,11 @@ async fn operator_engages_only_when_eligible() {
             // (300), and the right table is never full-scanned for the join.
             let probes = session.plan_stats().point_scans - probes_before;
             assert_eq!(probes, 300, "one probe per distinct key");
-            assert_eq!(session.plan_stats().full_scans - scans_before, 1,
-                "only the left input scans fully");
+            assert_eq!(
+                session.plan_stats().full_scans - scans_before,
+                1,
+                "only the left input scans fully"
+            );
         }
     }
 }

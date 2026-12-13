@@ -305,15 +305,10 @@ pub fn decode_row(bytes: &[u8]) -> Result<Vec<Value>, DbError> {
     Ok(values)
 }
 
-/// Decode a full row while omitting values whose column positions are false in
-/// `needed`. Omitted positions are returned as SQL NULL so row width and column
-/// indexes remain stable for the executor. This is a storage CPU optimization
-/// only; callers must prove that omitted columns are never semantically used.
-///
-/// Postcard does not implement `IgnoredAny`, so this uses a small parser for
-/// the exact `Vec<Value>` representation written by [`encode_row`]. Regression
-/// tests compare it with full serde decoding for every value variant.
-pub fn decode_row_projected(bytes: &[u8], needed: &[bool]) -> Result<Vec<Value>, DbError> {
+/// Scratch-reusing full-row decode (P3.2): same format validation as the
+/// projected walker with every column decoded. Used by the push-scan path
+/// so scan memory is allocated once per scan, not once per row.
+pub fn decode_row_into(bytes: &[u8], out: &mut Vec<Value>) -> Result<(), DbError> {
     let (version, payload) = bytes
         .split_first()
         .ok_or_else(|| DbError::Storage("empty encoded row".into()))?;
@@ -327,10 +322,62 @@ pub fn decode_row_projected(bytes: &[u8], needed: &[bool]) -> Result<Vec<Value>,
         pos: 0,
     };
     let len = cursor.varint_usize()?;
-    let mut values = Vec::with_capacity(len);
+    out.clear();
+    out.reserve(len);
+    for _ in 0..len {
+        out.push(cursor.value(true)?);
+    }
+    if cursor.pos != payload.len() {
+        return Err(DbError::Storage(format!(
+            "row value has {} trailing bytes",
+            payload.len() - cursor.pos
+        )));
+    }
+    Ok(())
+}
+
+/// Decode a full row while omitting values whose column positions are false in
+/// `needed`. Omitted positions are returned as SQL NULL so row width and column
+/// indexes remain stable for the executor. This is a storage CPU optimization
+/// only; callers must prove that omitted columns are never semantically used.
+///
+/// Postcard does not implement `IgnoredAny`, so this uses a small parser for
+/// the exact `Vec<Value>` representation written by [`encode_row`]. Regression
+/// tests compare it with full serde decoding for every value variant.
+pub fn decode_row_projected(bytes: &[u8], needed: &[bool]) -> Result<Vec<Value>, DbError> {
+    let mut values = Vec::with_capacity(needed.len());
+    decode_row_projected_into(bytes, needed, &mut values)?;
+    Ok(values)
+}
+
+/// Scratch-reusing variant of [`decode_row_projected`]: fills `out` instead
+/// of allocating a fresh vector per row. Decode walks are the scan hot
+/// path; with a reused buffer a scan allocates row memory once per scan
+/// rather than once per row (P3.2). Semantics — validation, placeholder
+/// Nulls for unneeded slots, trailing-byte rejection — are identical.
+pub fn decode_row_projected_into(
+    bytes: &[u8],
+    needed: &[bool],
+    out: &mut Vec<Value>,
+) -> Result<(), DbError> {
+    let (version, payload) = bytes
+        .split_first()
+        .ok_or_else(|| DbError::Storage("empty encoded row".into()))?;
+    if *version != ROW_FORMAT_V1 {
+        return Err(DbError::Storage(format!(
+            "unsupported row format version 0x{version:02x}"
+        )));
+    }
+    let mut cursor = PostcardValueCursor {
+        bytes: payload,
+        pos: 0,
+    };
+    let len = cursor.varint_usize()?;
+    out.clear();
+    out.reserve(len);
     for index in 0..len {
         let decode = needed.get(index).copied().unwrap_or(true);
-        values.push(cursor.value(decode)?);
+        out.push(cursor.value(decode)?);
     }
     if cursor.pos != payload.len() {
         return Err(DbError::Storage(format!(
@@ -344,7 +391,7 @@ pub fn decode_row_projected(bytes: &[u8], needed: &[bool]) -> Result<Vec<Value>,
             needed.len()
         )));
     }
-    Ok(values)
+    Ok(())
 }
 
 struct PostcardValueCursor<'a> {

@@ -72,14 +72,19 @@ Final state after all P3 scan slices (same harness, same host):
 | point insert + commit | 1,157 µs | 2,962 µs | **trixdb 2.6×** |
 | point update + commit | 1,156 µs | 4,454 µs | **trixdb 3.9×** |
 | bulk insert | 7,308 µs | 9,656 µs | **trixdb 1.3×** |
-| full-scan COUNT(*) | 12,884 µs | 2,046 µs | oracle 6.3× |
-| SUM(amount) | 26,444 µs | 3,140 µs | oracle 8.4× |
+| full-scan COUNT(*) | 7,406 µs | 2,046 µs | oracle 3.6× |
+| SUM(amount) | 14,096 µs | 3,140 µs | oracle 4.5× |
 | ORDER BY id DESC first page | 22 µs | 604 µs | **trixdb 27.5×** |
 
 Point-transaction results are unchanged (1.2ms durable commits, 4µs point
-selects). The remaining scan/aggregate gap is volcano row-at-a-time pipeline
-plumbing — per-row `Vec` materialization and virtual dispatch — which the
-P3.2 batching/vectorization redesign targets.
+selects). The scan/aggregate numbers reflect the completed P3.2 drain
+pipeline (push-based scan consumption with a scratch-reusing row walker,
+typed integer aggregate states): full-scan COUNT improved 12.9→7.4ms and
+SUM 26.4→14.1ms over the zero-copy slice. The residual gap to oracle is
+postcard per-value decode cost (~40ns/row for a single integer column,
+including skipped-column walking) plus redb read amplification — the
+memory-backend floor is 40ns/row for COUNT(*) end-to-end, so roughly half
+the remaining file-mode cost is storage reads, not execution.
 
 Seed ingestion itself is comparable: 100k rows in 0.90s (trixdb batched
 `execute_many`) vs 1.04s (oracle `executemany`).

@@ -41,6 +41,21 @@ fn per_row(elapsed: std::time::Duration) -> u64 {
     elapsed.as_nanos() as u64 / ITERS / ROWS as u64
 }
 
+/// Time each iteration separately and report the MINIMUM per-row cost —
+/// robust against interference from concurrent builds on a shared machine,
+/// unlike the mean.
+macro_rules! measure_min {
+    ($iters:expr, $body:expr) => {{
+        let mut best = u128::MAX;
+        for _ in 0..$iters {
+            let started = Instant::now();
+            $body;
+            best = best.min(started.elapsed().as_nanos());
+        }
+        best as u64 / ROWS as u64
+    }};
+}
+
 async fn run() -> Result<()> {
     // ---- Layer 1: raw storage scan, no SQL anywhere. ----
     {
@@ -107,34 +122,28 @@ async fn run() -> Result<()> {
     println!("seeded {ROWS} rows (file mode)");
 
     // Layer 2: COUNT(*).
-    let started = Instant::now();
-    for _ in 0..ITERS {
+    let ns = measure_min!(ITERS, {
         let outcome = session.execute("SELECT COUNT(*) FROM probe_big", &[]).await?;
         let ExecResult::Rows(rows) = outcome else { panic!() };
         std::hint::black_box(rows.into_rows());
-    }
-    println!("layer2 SELECT COUNT(*): {} ns/row", per_row(started.elapsed()));
+    });
+    println!("layer2 SELECT COUNT(*): {ns} ns/row (min)");
 
     // Layer 3: SUM(amount).
-    let started = Instant::now();
-    for _ in 0..ITERS {
+    let ns = measure_min!(ITERS, {
         let outcome = session.execute("SELECT SUM(amount) FROM probe_big", &[]).await?;
         let ExecResult::Rows(rows) = outcome else { panic!() };
         std::hint::black_box(rows.into_rows());
-    }
-    println!("layer3 SELECT SUM(amount): {} ns/row", per_row(started.elapsed()));
+    });
+    println!("layer3 SELECT SUM(amount): {ns} ns/row (min)");
 
     // Layer 4: full materialization.
-    let started = Instant::now();
-    for _ in 0..ITERS {
+    let ns = measure_min!(ITERS, {
         let outcome = session.execute("SELECT amount, label FROM probe_big", &[]).await?;
         let ExecResult::Rows(rows) = outcome else { panic!() };
         std::hint::black_box(rows.into_rows().len());
-    }
-    println!(
-        "layer4 SELECT amount,label materialized: {} ns/row",
-        per_row(started.elapsed())
-    );
+    });
+    println!("layer4 SELECT amount,label materialized: {ns} ns/row (min)");
 
     // Layer 5: same queries against the memory backend — splits redb cost
     // from engine-pipeline cost.
@@ -160,25 +169,17 @@ async fn run() -> Result<()> {
         msession.commit().await?;
         base += 1000;
     }
-    let started = Instant::now();
-    for _ in 0..ITERS {
+    let ns = measure_min!(ITERS, {
         let outcome = msession.execute("SELECT COUNT(*) FROM probe_big", &[]).await?;
         let ExecResult::Rows(rows) = outcome else { panic!() };
         std::hint::black_box(rows.into_rows());
-    }
-    println!(
-        "layer5 COUNT(*) memory backend: {} ns/row",
-        per_row(started.elapsed())
-    );
-    let started = Instant::now();
-    for _ in 0..ITERS {
+    });
+    println!("layer5 COUNT(*) memory backend: {ns} ns/row (min)");
+    let ns = measure_min!(ITERS, {
         let outcome = msession.execute("SELECT SUM(amount) FROM probe_big", &[]).await?;
         let ExecResult::Rows(rows) = outcome else { panic!() };
         std::hint::black_box(rows.into_rows());
-    }
-    println!(
-        "layer5 SUM(amount) memory backend: {} ns/row",
-        per_row(started.elapsed())
-    );
+    });
+    println!("layer5 SUM(amount) memory backend: {ns} ns/row (min)");
     Ok(())
 }
