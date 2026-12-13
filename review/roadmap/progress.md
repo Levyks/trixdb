@@ -1230,3 +1230,50 @@ NEXT QUEUE:
 2. R1 evidence pack.
 3. Oracle-Docker in-process comparison (endgame).
 Alternatively finish P3 remainder first if budget allows.
+
+## Checkpoint — W1.1 listener ownership done (3-repo commit)
+
+tnswire `24b5895`, sybil `4028f19`, trixdb `2e6a7e9`.
+
+DONE: per-instance state (semaphore admission before spawn, registry with
+cooperative cancel tokens, supervisor-owned listener socket + JoinSet),
+ServerHandle control surface (local_addr/stop_accepting/cancel_session/
+shutdown(grace) -> ShutdownReport{accepted,drained,cancelled,timed_out,
+task_errors}), stop_accepting drops socket (OS-refuses), drop-without-
+shutdown cancels, signal handling host-owned (sybil drives its own),
+TnsHandle::shutdown/grace, regression tests: query-after-shutdown fails
+(2e6a7e9 network_oracle_rs), two capacity-one listeners independent,
+stop_accepting keeps established sessions. Session ids monotonic per
+instance — stale-id cancel structurally cannot hit a replacement.
+70 trixdb suites + all tnswire suites green, clippy clean all repos.
+
+KEY DESIGN FACTS for continuation:
+- tnswire/src/server.rs: supervise() owns accept loop; Control enum over
+  unbounded mpsc (StopAccepting/Shutdown(Duration)); SessionCancel =
+  AtomicBool+Notify racing the WHOLE connection handler future — cancel
+  currently drops in-flight work at await boundaries, NOT per-statement.
+- count_outcome: drained overlaps task_errors by design (different dims).
+- sybil tests still use DbSaci's own run_with_listener wrapper (intact).
+
+W1 REMAINING:
+1. W1.1 budgets: per-session 64 cursors / 128 cached statements / 4MiB
+   pending output, enforced before allocating, segmented-at-row-boundary
+   fetches or explicit resource errors; handshake/idle time budgets;
+   two-listener budget isolation tests; Windows drop-handles-reopen-file
+   test.
+2. W1.2: persistent per-connection decoder replacing race_break local
+   state (split at every header byte tests); per-request cancellation
+   token threaded to P3 operators (every-256-rows checks — P3 remainder!),
+   bounded compute pool; Q1 undo on cancellation; post-enqueue commit
+   finalization accurate reporting.
+3. W1.3 transaction contract table: clean-logoff commit, forced-stop
+   rollback, cursor-survival capability on commit/rollback, autocommit
+   exactly-once, array failure contracts.
+4. W1.4: DbSaci admin kill -> cancel_session mapping.
+5. W2 (OEX/execute-fetch lifecycle) + W3 (interface migration) — read
+   review/roadmap/07-wire.md sections before starting.
+
+ENGINE-SIDE P3 remainder (feeds W1.2): cancellation checks every 256
+scanned entries in scan/filter/sort operators; byte budgets on blocking
+operators with explicit resource errors. Can be done independently of
+wire work — good next slice since W1.2 depends on it.
