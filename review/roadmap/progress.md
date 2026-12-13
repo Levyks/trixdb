@@ -1192,3 +1192,41 @@ NEXT QUEUE:
    coordinated change after P3.
 3. R1 evidence pack.
 4. Oracle-Docker in-process comparison (endgame — no wire dependency).
+
+## Checkpoint — P3.3 core done (lazy scans + sort elimination)
+
+`597bd83`: LazyScan chunked streaming (128-row chunks, exclusive-successor
+resume), lifetime-parameterized executors, ReadContext split lifetimes
+('t txn vs planning), ordering claims + sort elimination. 70 suites
+green, strict clippy both configs. Proofs: ORDER BY pk LIMIT 1 cost
+independent of table size (was ~37x at 8x rows); exact ordering across
+chunks; adversarial elimination tests (DESC/expression/reversed/index-
+scan cases keep sorts).
+
+Architecture notes for continuation:
+- LazyScan in rowstore.rs; ScanExec executor adapter; decide_access
+  mirrors eager access choice. Join outer + mutation scans still eager
+  (spec-sanctioned explicit materialization).
+- Ordering claim: table.primary_key positions, single-partition lazy
+  row-order scans with non-nullable pk only. resolve_scan_position in
+  planner.rs resolves output refs through projection + carry region.
+- Index scans produce index order — never claim row order (regression
+  test p3_ordering::index_scan_never_eliminates_pk_sort).
+
+P3 REMAINING (documented gaps, spec items 3-5):
+- Cursor-owned snapshots: cursors still materialize the full pipeline
+  output at execute() — true fetch-across-calls streaming needs cursor
+  = snapshot Arc + frozen overlay + operator state. Large redesign,
+  mostly matters for wire streaming of unbounded results (W-series
+  adjacent). QueryCursor fetch budgets already enforced on the buffer.
+- Cancellation checks every 256 rows, byte budgets with explicit
+  resource errors for blocking operators — not started.
+- Join fanout tracking, merge heap for multi-partition ordered scans.
+
+NEXT QUEUE:
+1. W1-W3 wire work (07-wire.md, tnswire sibling) — the roadmap says
+   W2+W3 one coordinated change after P2/P3; P2/P3 are now substantially
+   there. W1 can also move directly per roadmap note.
+2. R1 evidence pack.
+3. Oracle-Docker in-process comparison (endgame).
+Alternatively finish P3 remainder first if budget allows.
