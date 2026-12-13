@@ -2051,10 +2051,26 @@ pairs per row even inside scan_visit — a borrowing visitor variant may be
 needed in the memory tree itself; (3) only then optimize. Do NOT optimize
 before the probe pins the cost center.
 
-## Checkpoint — reverse-scan slice IN PROGRESS (design authority; resume here if interrupted)
+## Checkpoint — reverse-scan slice COMPLETE (2f189f8 storage + 26ffb00 upper layers)
 
-Goal: ORDER BY pk DESC (+ FETCH FIRST) must scan k rows in reverse instead
-of materializing+sorting the table. Endgame gap: 75ms vs oracle 0.6ms.
+ORDER BY pk DESC FETCH FIRST k now scans k rows in reverse: endgame
+ordered_first_page 75,166us -> ~25us (~20x faster than real Oracle's 604us).
+full_scan_count halved to ~21ms. All 73 workspace suites green, strict
+clippy clean, adversarial battery in tests/p3_ordering.rs +
+trixdb-storage/tests/scan_visit_reverse.rs. ENDGAME.md updated.
+
+REMAINING P3 QUEUE (in priority order):
+1. P3.2 volcano plumbing elimination — COUNT(*) steady-state is now
+   219ns/row file / 202 memory vs oracle ~20: the residual is per-row Vec
+   materialization + virtual dispatch + Row construction. This is the
+   batching/vectorized-decode redesign — the last major scan gap
+   (oracle still ~10x ahead on full_scan_count).
+2. P3.1.3 cursor-owned snapshots (wire streaming of unbounded results).
+3. P3.3 join cliff: batched indexed nested loop (JOIN_LOOKUP_KEY_LIMIT
+   128/129 discontinuity).
+4. P3.1.5 fetch-concatenation verification matrix.
+Probe harness: bench/src/bin/scan_probe.rs (layer attribution). Endgame
+harness in bench/ENDGAME.md.
 
 ### Committed foundation (e36fab3): scan-cost microslice
 COUNT(*) 419->219ns/row; probe = bench/src/bin/scan_probe.rs.
