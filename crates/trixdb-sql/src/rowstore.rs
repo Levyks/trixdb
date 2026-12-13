@@ -1612,7 +1612,11 @@ pub struct LazyScan {
     /// (columns, defaults, index metadata) per probe was a measurable share
     /// of per-probe cost.
     table: std::sync::Arc<TableDef>,
-    partitions: std::vec::IntoIter<PartitionMeta>,
+    /// Shared partition list plus the iteration cursor (J2): resetting the
+    /// scan for the next probe key restarts at position zero instead of
+    /// rebuilding the scan — the list is invariant for a scan shape.
+    partition_list: std::sync::Arc<Vec<PartitionMeta>>,
+    partition_pos: usize,
     current_partition: Option<PartitionMeta>,
     access: AccessDecision,
     needed_columns: Option<Vec<bool>>,
@@ -1670,6 +1674,7 @@ impl LazyScan {
         instr: Option<std::sync::Arc<PlanInstrumentation>>,
         desc: bool,
     ) -> Self {
+        let partition_list = std::sync::Arc::new(partitions);
         // Full-decode control: ignore the projection mask so scan rows
         // decode every column — the same representation-only override the
         // eager scan path applies. The lazy path is the dominant scan path;
@@ -1737,7 +1742,8 @@ impl LazyScan {
             covering,
             read,
             table,
-            partitions: partitions.into_iter(),
+            partition_list,
+            partition_pos: 0,
             current_partition: None,
             access,
             needed_columns,
@@ -1825,6 +1831,7 @@ impl LazyScan {
         output_reachable: Option<Vec<bool>>,
         layout_override: Option<std::sync::Arc<CoveringLayout>>,
     ) -> Self {
+        let partition_list = std::sync::Arc::new(partitions);
         let instr_ref = instr.as_deref();
         let needed_columns = if instr_ref.is_some_and(|instr| instr.controls.full_decode) {
             None
@@ -1876,7 +1883,8 @@ impl LazyScan {
             covering,
             read,
             table,
-            partitions: partitions.into_iter(),
+            partition_list,
+            partition_pos: 0,
             current_partition: None,
             access,
             needed_columns,
@@ -1937,9 +1945,14 @@ impl LazyScan {
             }
             match self.phase {
                 ScanPhase::PartitionDone => {
-                    let Some(partition) = self.partitions.next() else {
+                    let Some(partition) = self
+                        .partition_list
+                        .get(self.partition_pos)
+                        .cloned()
+                    else {
                         return Ok(None);
                     };
+                    self.partition_pos += 1;
                     self.begin_partition(partition)?;
                 }
                 ScanPhase::Rows => {
@@ -1982,6 +1995,46 @@ impl LazyScan {
                 self.phase = ScanPhase::IndexEntries;
             }
         }
+        Ok(())
+    }
+
+    /// Reset an exhausted index-range scan for the next probe key group
+    /// (J2): same table, partitions, index and coverage — only the equality
+    /// range bytes change. Every allocation the construction would make —
+    /// partition list, decode layout, instrumentation wiring — survives.
+    /// The scan must be fully consumed (chunks empty, iteration done); the
+    /// indexed nested loop exhausts every probe before advancing groups,
+    /// so this is a state reset, never a truncation.
+    pub(crate) fn reset_index_range(
+        &mut self,
+        start: Vec<u8>,
+        end: Vec<u8>,
+    ) -> Result<(), DbError> {
+        let AccessDecision::IndexRange {
+            start: access_start,
+            end: access_end,
+            ..
+        } = &mut self.access
+        else {
+            return Err(DbError::Internal(
+                "probe reuse requires an index-range scan".into(),
+            ));
+        };
+        *access_start = start;
+        *access_end = end;
+        self.partition_pos = 0;
+        self.current_partition = None;
+        self.row_chunk.clear();
+        self.index_chunk.clear();
+        self.covering_rows.clear();
+        self.resume = None;
+        self.range_end = Vec::new();
+        self.range_start = None;
+        self.point_done = false;
+        // PartitionDone restarts iteration: the next pull opens the first
+        // partition fresh, which seeds resume/range/phase from the access
+        // range exactly like a newly constructed scan.
+        self.phase = ScanPhase::PartitionDone;
         Ok(())
     }
 
@@ -2038,7 +2091,8 @@ impl LazyScan {
         let desc = self.desc;
         let covering = self.covering.clone();
         let column_count = self.table.columns.len();
-        while let Some(partition) = self.partitions.next() {
+        while let Some(partition) = self.partition_list.get(self.partition_pos).cloned() {
+            self.partition_pos += 1;
             let partition_id = partition.id;
             match &shape {
                 AccessShape::Point(key) => {

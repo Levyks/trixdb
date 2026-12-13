@@ -1133,6 +1133,12 @@ pub struct IndexedNestedLoopExec {
     /// raw types differ re-analyzes instead of risking exactness drift.
     probe_template: Option<(ProbeTemplate, Vec<std::mem::Discriminant<Value>>)>,
     active_scan: Option<crate::rowstore::LazyScan>,
+    /// Exhausted probe scan retained for reuse (J2): the next group resets
+    /// its range in place instead of reconstructing — the scan shape is
+    /// invariant across groups of one template. Only template-path probes
+    /// reuse; full-analysis fallbacks construct fresh scans because their
+    /// shape can differ.
+    spare_scan: Option<crate::rowstore::LazyScan>,
     active_positions: Vec<usize>,
     active_coerced: Vec<Value>,
     active_right: Option<Row>,
@@ -1181,6 +1187,7 @@ impl IndexedNestedLoopExec {
             output_reachable,
             probe_template: None,
             active_scan: None,
+            spare_scan: None,
             active_positions: Vec::new(),
             active_coerced: Vec::new(),
             active_right: None,
@@ -1333,6 +1340,13 @@ impl IndexedNestedLoopExec {
                             .unwrap_or_else(|| {
                                 trixdb_storage::key_codec::row_prefix_end(self.table.id)
                             });
+                        if let Some(mut scan) = self.spare_scan.take() {
+                            // Probe reuse: the exhausted scan resets to the
+                            // new equality range in place — no construction,
+                            // no allocation, no coverage re-analysis.
+                            scan.reset_index_range(start, end)?;
+                            return Ok(scan);
+                        }
                         return Ok(crate::rowstore::LazyScan::with_covering_layout(
                             std::sync::Arc::clone(&self.read),
                             std::sync::Arc::clone(&self.table),
@@ -1540,7 +1554,9 @@ impl Executor for IndexedNestedLoopExec {
                 // Positions exhausted for this right row — advance the scan.
                 self.active_right = None;
             }
-            self.active_scan = None;
+            // The scan is fully exhausted — retain it for range-reset reuse
+            // by the next probe group instead of dropping every allocation.
+            self.spare_scan = self.active_scan.take();
         }
     }
 }
