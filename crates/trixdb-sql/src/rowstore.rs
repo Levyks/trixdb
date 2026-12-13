@@ -2507,6 +2507,104 @@ impl LazyScan {
         }
     }
 
+    /// Count exactly the rows this scan would yield, without decoding any
+    /// of them (J2 scan count). Visibility is identical to row production
+    /// because the same merged-view visitors walk the same ranges — entries
+    /// are counted as they arrive instead of decoded. Secondary-index scans
+    /// replicate the pull path's base-row existence probe unless the scan
+    /// is covering, where the atomic index/base commit invariant makes the
+    /// entry count exactly the row count.
+    pub(crate) fn count_rows_exact(&mut self) -> Result<u64, DbError> {
+        enum AccessShape {
+            Point(Vec<u8>),
+            RowRange(Vec<u8>, Vec<u8>),
+            IndexRange(Vec<u8>, Vec<u8>, Vec<(trixdb_core::DataType, bool)>),
+        }
+        let shape = match &self.access {
+            AccessDecision::Point { key } => AccessShape::Point(key.clone()),
+            AccessDecision::RowRange { start, end } => {
+                AccessShape::RowRange(start.clone(), end.clone())
+            }
+            AccessDecision::IndexRange {
+                start,
+                end,
+                index_columns,
+                ..
+            } => AccessShape::IndexRange(start.clone(), end.clone(), index_columns.clone()),
+        };
+        let instr = self.instr.clone();
+        let covering = self.covering.clone();
+        let table_id = self.table.id;
+        let desc = self.desc;
+        let mut total: u64 = 0;
+        while let Some(partition) = self.partition_list.get(self.partition_pos).cloned() {
+            self.partition_pos += 1;
+            let partition_id = partition.id;
+            match &shape {
+                AccessShape::Point(key) => {
+                    if self.read.get(partition_id, key)?.is_some() {
+                        total += 1;
+                    }
+                }
+                AccessShape::RowRange(start, end) => {
+                    let mut visitor = |_key: &[u8], _value: &[u8]| {
+                        total += 1;
+                        Ok(trixdb_storage::Visit::Continue)
+                    };
+                    if let Some(instr) = instr.as_deref() {
+                        instr.stats.count(&instr.stats.scan_visit_calls, 1);
+                    }
+                    if desc {
+                        self.read
+                            .scan_visit_reverse(partition_id, start, end, &mut visitor)?;
+                    } else {
+                        self.read
+                            .scan_visit(partition_id, start, end, &mut visitor)?;
+                    }
+                }
+                AccessShape::IndexRange(start, end, index_columns) => {
+                    let index_id = self.index_id()?;
+                    let mut probe_error: Option<DbError> = None;
+                    if let Some(instr) = instr.as_deref() {
+                        instr.stats.count(&instr.stats.scan_visit_calls, 1);
+                    }
+                    self.read
+                        .scan_visit(partition_id, start, end, &mut |index_key, _value| {
+                            if probe_error.is_some() {
+                                return Ok(trixdb_storage::Visit::Stop);
+                            }
+                            if covering.is_some() {
+                                total += 1;
+                                return Ok(trixdb_storage::Visit::Continue);
+                            }
+                            let outcome = (|| -> Result<(), DbError> {
+                                let suffix = index_key_pk_suffix(
+                                    index_key,
+                                    table_id,
+                                    index_id,
+                                    index_columns,
+                                )?;
+                                let row_key = row_key_for_pk_suffix(table_id, &suffix);
+                                if self.read.get(partition_id, &row_key)?.is_some() {
+                                    total += 1;
+                                }
+                                Ok(())
+                            })();
+                            if let Err(error) = outcome {
+                                probe_error = Some(error);
+                                return Ok(trixdb_storage::Visit::Stop);
+                            }
+                            Ok(trixdb_storage::Visit::Continue)
+                        })?;
+                    if let Some(error) = probe_error {
+                        return Err(error);
+                    }
+                }
+            }
+        }
+        Ok(total)
+    }
+
     /// Whether this scan physically yields rows in ascending row-key order.
     /// Row-range and point scans do; secondary-index scans yield index order
     /// and must never back a sort-elimination claim.
@@ -2588,5 +2686,18 @@ impl crate::executor::Executor for ScanExec {
         })?;
         self.examined = examined;
         Ok(())
+    }
+
+    /// Scan output counting needs no decode at all (J2): rows the scan
+    /// yields are exactly the visible entries in its ranges — the scan
+    /// count walks them with the same visitors and visibility, counting
+    /// instead of materializing. Predicates the range does not enforce
+    /// never reach this operator as residuals — the planner keeps those in
+    /// a filter above, which does not forward the count.
+    fn count_output_exact(&mut self) -> Result<Option<u64>, DbError> {
+        let count = self.scan.count_rows_exact()?;
+        self.examined = self.examined.saturating_add(count);
+        self.cancel.check()?;
+        Ok(Some(count))
     }
 }

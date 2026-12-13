@@ -242,3 +242,58 @@ failed sql+storage, feature-gated scan_budget/covering suites green,
 clippy clean including --features test-support. All measurements and
 the prioritized remainder are in this ledger — resume at the
 "Remaining program" list above.
+
+## Session continuation 6 — count sinks + join decomposition
+
+- **J2 count sink committed**: `count_output_exact` protocol on Executor —
+  operators that can count their exact output without materializing it do
+  so; None consumes nothing and falls back to draining. INL counts matched
+  rows per probe group with multiplicity (residuals exclude engagement);
+  scans count visible entries with zero decode; projection/ROWNUM forward
+  (cardinality-preserving); filters/outer joins correctly don't. 8 count_sink
+  regression tests: multiplicity, duplicates, NULL keys, own uncommitted
+  writes, tombstones, rollback, residual shapes, outer joins, high fanout.
+  528/0 validated, clippy clean.
+- Scan count: COUNT(*) is at the raw storage floor (50ns/row file,
+  28ns/row memory) — decode-free counting.
+
+### Decisive join decomposition (this session, measured)
+
+- INL probe reuse engages universally (176680/176680 reused probes —
+  verified via temporary instrumentation, since removed).
+- scan_visit count already minimal: exactly 1 per probe (scan_budget).
+- Per-probe residual ~1.5-3µs vs storage floor ~300ns: the cost is in the
+  per-probe SQL machinery (key encode, reset, refill, state) AND in the
+  outer side: outer rows materialize fully (~460ns/row) + grouping
+  (~300ns/row) — measured: outer+fixed for 50 rows ≈ 40µs of the ~120µs
+  motivating join.
+- **Conclusion: the INL is near its structural floor for this shape. The
+  J3 ordered merge is the only path to the spec target (≤30µs): it
+  eliminates grouping (streaming), full outer materialization (keys only
+  for count) and per-probe scan machinery (one sequential right scan).
+  Lab evidence: merge kernel 4.64µs vs 8.55µs seeks at audit-500 (raw KV).**
+
+### Merge join design (verified against code, ready to implement)
+
+1. Kernel: streaming forward-only two-input merge. v1 scope per J3:
+   inner equality, single key pair, unique left keys (proof: join key is
+   the left table's full primary key), ascending exact-int domains.
+   Advance smaller key, skip NULLs. Right duplicates stream against the
+   held left row. `count_output_exact` counts without construction.
+2. Ordering proofs needed in planner: LEFT — scan_ordering currently
+   PK-only (planner.rs:2379); must extend to index scans whose leading
+   columns are equality-fixed with the join key as next component
+   (branch-index scan with branch=X yields id-ascending order). RIGHT —
+   constructed as an index scan ordered by the join key by construction.
+3. Planner integration + cost selection need statistics (J3) — force
+   controls first for correctness testing, stats/selection after.
+4. Correctness matrix required: duplicates right side, NULLs both sides,
+   unmatched both directions, empty sides, multiplicity in count,
+   cancellation, own-writes visibility, rollback, file+memory.
+
+### Exact next actions
+
+1. Validate + commit scan count_rows_exact (in progress).
+2. Implement MergeJoinExec kernel + direct correctness tests.
+3. Extend planner ordering proofs; wire force controls.
+4. Statistics infrastructure (analyze) + cost selection — multi-session.
