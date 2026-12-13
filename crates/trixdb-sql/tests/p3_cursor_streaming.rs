@@ -180,20 +180,85 @@ async fn fetch_byte_budgets_never_drop_or_duplicate_rows() {
     assert_eq!(all, expected_rows(), "one-row-per-fetch byte budget");
     drop(cursor);
 
-    // Tiny budget: first row does not fit — empty batch, nothing consumed.
-    // Then a generous budget must still produce every row.
+    // Tiny budget: the first row does not fit — spec P3.1.4 demands the
+    // stream still make progress, so the row emits ALONE as a one-row
+    // batch rather than starving. Every row still arrives exactly once.
     let mut cursor = open_cursor(&mut session).await;
-    let empty = cursor.fetch(1000, 4).unwrap();
-    assert!(empty.is_empty());
     let mut all = Vec::new();
-    loop {
-        let batch = cursor.fetch(1000, 1 << 20).unwrap();
+    let mut lone_batches = 0usize;
+    for _ in 0..500 {
+        let batch = cursor.fetch(1000, 4).unwrap();
         if batch.is_empty() {
             break;
         }
+        assert_eq!(batch.len(), 1, "oversized rows emit alone");
+        lone_batches += 1;
         all.extend(int_rows(batch));
     }
-    assert_eq!(all, expected_rows(), "rows survive a starved fetch");
+    assert_eq!(lone_batches, 200, "every row is its own batch");
+    assert_eq!(all, expected_rows(), "no row dropped or duplicated");
+}
+
+#[tokio::test]
+async fn fetch_zero_rows_is_a_caller_error() {
+    let mut session = fixture().await;
+    let mut cursor = open_cursor(&mut session).await;
+    let result = cursor.fetch(0, 1 << 20);
+    assert!(result.is_err(), "zero-row fetch is a caller error");
+    // The error consumes nothing: the stream is intact.
+    let batch = cursor.fetch(3, 1 << 20).unwrap();
+    assert_eq!(int_rows(batch), expected_rows()[..3]);
+}
+
+#[tokio::test]
+async fn oversized_wide_row_emits_alone_mid_stream() {
+    let engine = Engine::in_memory().unwrap();
+    let mut session = engine.session(SessionConfig::oracle());
+    session
+        .execute("CREATE TABLE w (id NUMBER PRIMARY KEY, blob VARCHAR2(4000))", &[])
+        .await
+        .unwrap();
+    session.execute("COMMIT", &[]).await.unwrap();
+    let wide = "x".repeat(2000);
+    for i in 1..=5i64 {
+        let blob = if i == 3 { wide.clone() } else { "ab".to_string() };
+        session
+            .execute(
+                &format!("INSERT INTO w (id, blob) VALUES ({i}, '{blob}')"),
+                &[],
+            )
+            .await
+            .unwrap();
+    }
+    session.execute("COMMIT", &[]).await.unwrap();
+    let stmt = session
+        .prepare("SELECT id, blob FROM w WHERE id + 1 > 0 ORDER BY id")
+        .await
+        .unwrap();
+    let execution = session.execute_prepared(&stmt, &[]).await.unwrap();
+    let Outcome::Rows(mut cursor) = execution.outcome else {
+        panic!()
+    };
+    // Budget 100 bytes: narrow rows (8+2 bytes) pack several per batch, but
+    // the 2000-byte row must arrive as a batch of exactly one.
+    let mut all = Vec::new();
+    let mut saw_lone_wide = false;
+    for _ in 0..100 {
+        let batch = cursor.fetch(1000, 100).unwrap();
+        if batch.is_empty() {
+            break;
+        }
+        if batch.len() == 1 {
+            if let Value::Varchar(text) = &batch[0].values[1] {
+                if text.len() == 2000 {
+                    saw_lone_wide = true;
+                }
+            }
+        }
+        all.extend(batch);
+    }
+    assert_eq!(all.len(), 5);
+    assert!(saw_lone_wide, "the wide row was emitted as a lone batch");
 }
 
 #[tokio::test]

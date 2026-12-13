@@ -255,10 +255,18 @@ impl QueryCursor {
     }
 
     /// Fetch up to `max_rows` rows within `max_bytes` of encoded value
-    /// bytes. A row is only produced when it fits the byte budget; the row
-    /// stays queued otherwise, so a too-small budget yields an empty batch
-    /// rather than a partial row.
+    /// bytes. `max_bytes` is a soft batch limit, not a hard cap: a row that
+    /// exceeds it on its own is emitted as a one-row batch so the stream
+    /// always makes progress (spec P3.1.4); rows after the first defer to
+    /// the next batch. A zero `max_rows` is a caller error — schema-only
+    /// consumers use [`QueryCursor::schema`] without fetching.
     pub fn fetch(&mut self, max_rows: usize, max_bytes: usize) -> Result<Vec<Row>, DbError> {
+        if max_rows == 0 {
+            return Err(DbError::TypeMismatch(
+                "fetch with max_rows = 0 makes no progress; use schema() for describe-only"
+                    .into(),
+            ));
+        }
         let row_size = |row: &Row| -> usize {
             row.values
                 .iter()
@@ -282,9 +290,8 @@ impl QueryCursor {
                     if !out.is_empty() && bytes + row_bytes > max_bytes {
                         break;
                     }
-                    if out.is_empty() && row_bytes > max_bytes && max_bytes > 0 {
-                        break;
-                    }
+                    // The first row of a batch always emits — even when it
+                    // alone exceeds the soft byte limit (progress guarantee).
                     bytes += row_bytes;
                     out.push(rows.pop_front().expect("front row"));
                 }
@@ -303,10 +310,7 @@ impl QueryCursor {
                         *pending = Some(row);
                         break;
                     }
-                    if out.is_empty() && row_bytes > max_bytes && max_bytes > 0 {
-                        *pending = Some(row);
-                        break;
-                    }
+                    // First row of the batch always emits (progress).
                     bytes += row_bytes;
                     out.push(row);
                 }

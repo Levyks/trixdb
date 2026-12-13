@@ -2540,3 +2540,22 @@ Remaining open increments, none blocking:
 3. Join cost-based selection — blocked on statistics infrastructure.
 4. Residual scan gap is decode+storage cost, not plumbing: batching
    redesign optional, diminishing returns.
+
+### P3.1.4/1.5 spec-compliance slice — 2026-01-31
+
+- **Oversized-row progress fixed**: fetch previously starved a row larger
+  than the byte budget forever (infinite empty batches — a liveness bug).
+  Spec: "if a valid row exceeds a soft batch limit, emit it alone." Both
+  cursor paths now emit the first row of a batch unconditionally; the wide
+  row test (2000-byte row in a 100-byte budget) proves lone-batch emission
+  mid-stream. Zero-row fetches are now a caller error per spec (schema is
+  available without fetching).
+- **P3.1.5 scaling acceptance measured** (p3_fetch_scaling.rs): first
+  batch of 100 rows costs 44µs on a 5k table vs 45µs on a 100k table —
+  ratio 1.02, table-size independence proven. Batch cost tracks requested
+  size (10 rows = 12µs, 1000 rows = 465µs). Both properties asserted as
+  permanent regression tests.
+- Remaining P3.1.5 cell: "slow wire consumer" — belongs to the wire
+  streaming exploitation item (trixdb-server-tns still materializes
+  through session.execute; the protocol-level fetch path is the open
+  end-to-end piece).
