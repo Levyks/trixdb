@@ -1771,7 +1771,9 @@ pub(crate) fn merged_get(
     partition: PartitionId,
     key: &[u8],
 ) -> Result<Option<Vec<u8>>, DbError> {
-    if let Some(op) = write_buf.get(&(partition, key.to_vec())) {
+    if !write_buf.is_empty()
+        && let Some(op) = write_buf.get(&(partition, key.to_vec()))
+    {
         return Ok(match op {
             WriteOp::Put(value) => Some(value.clone()),
             WriteOp::Delete => None,
@@ -1793,6 +1795,13 @@ pub(crate) fn merged_scan(
 ) -> Result<Vec<KvPair>, DbError> {
     if start >= end {
         return Ok(Vec::new());
+    }
+    if write_buf.is_empty() {
+        return snapshot
+            .as_ref()
+            .expect("transaction snapshot is present before commit")
+            .scan(partition, start, end)?
+            .collect();
     }
     let mut snapshot_rows: std::collections::VecDeque<KvPair> = snapshot
         .as_ref()
@@ -1859,6 +1868,12 @@ pub(crate) fn merged_scan_visit(
 ) -> Result<(), DbError> {
     if start >= end {
         return Ok(());
+    }
+    if write_buf.is_empty() {
+        return snapshot
+            .as_ref()
+            .expect("transaction snapshot is present before commit")
+            .visit(partition, start, end, visitor);
     }
     let start_key = (partition, start.to_vec());
     let end_key = (partition, end.to_vec());
@@ -1965,6 +1980,12 @@ pub(crate) fn merged_scan_visit_reverse(
 ) -> Result<(), DbError> {
     if start >= end {
         return Ok(());
+    }
+    if write_buf.is_empty() {
+        return snapshot
+            .as_ref()
+            .expect("transaction snapshot is present before commit")
+            .visit_reverse(partition, start, end, visitor);
     }
     let start_key = (partition, start.to_vec());
     let end_key = (partition, end.to_vec());
