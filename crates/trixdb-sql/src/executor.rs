@@ -1179,6 +1179,53 @@ impl<'a> HashAggregateExec<'a> {
         let Some(mut input) = self.input.take() else {
             return Ok(());
         };
+        // Fast path: aggregation without GROUP BY has exactly one group, so
+        // no key construction, coercion, hashing or lookup happens per row.
+        if self.group_exprs.is_empty() {
+            let mut row_count = 0usize;
+            let mut states: Vec<AggState> = self.aggregates.iter().map(AggState::new).collect();
+            let mut base_row = Row::new(vec![Value::Null; self.input_width]);
+            let mut saw_row = false;
+            while let Some(row) = input.next_row()? {
+                row_count += 1;
+                self.limits
+                    .account_row(row_count as u64, &row, "hash aggregate")?;
+                if !saw_row {
+                    // The single group's representative row is the first input
+                    // row, exactly as the grouped path materializes it.
+                    base_row = row.clone();
+                }
+                saw_row = true;
+                for (state, spec) in states.iter_mut().zip(&self.aggregates) {
+                    state.update(spec, &row)?;
+                }
+            }
+            let _ = row_count;
+            // Aggregate queries without GROUP BY always emit one row, even
+            // for an empty input: COUNT(*) is zero, everything else NULL.
+            let aggregate_values = states
+                .iter()
+                .map(AggState::finish)
+                .collect::<Result<Vec<_>, _>>()?;
+            if let Some(having) = &self.having
+                && having.eval(&base_row, Some(&aggregate_values))?.truthy() != Some(true)
+            {
+                self.initialized = true;
+                return Ok(());
+            }
+            {
+                let mut values = Vec::with_capacity(self.output_exprs.len());
+                for expression in &self.output_exprs {
+                    values.push(expression.eval(&base_row, Some(&aggregate_values))?);
+                }
+                if self.carry_input_row {
+                    values.extend(base_row.values);
+                }
+                self.rows.push_back(Row::new(values));
+            }
+            self.initialized = true;
+            return Ok(());
+        }
         let mut groups: Vec<(Vec<Value>, Row, Vec<AggState>)> = Vec::new();
         let mut hash_table: HashMap<u64, Vec<usize>> = HashMap::new();
         let mut row_count = 0usize;

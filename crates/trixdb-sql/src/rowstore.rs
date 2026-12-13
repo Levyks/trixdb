@@ -861,6 +861,11 @@ fn decode_scanned_row(
         if let Some(instr) = instr {
             instr.stats.count(&instr.stats.projected_row_decodes, 1);
         }
+        if !needed.iter().any(|needed| *needed) {
+            // No consumer reads any column of this row (COUNT(*) shape): the
+            // bytes never decode. The scan may not even have copied them.
+            return Ok(vec![Value::Null; needed.len()]);
+        }
         #[allow(unused_mut)]
         let mut row = key_codec::decode_row_projected(bytes, needed)?;
         #[cfg(feature = "test-support")]
@@ -1461,6 +1466,9 @@ pub(crate) struct LazyScan<'a> {
     access: AccessDecision,
     needed_columns: Option<Vec<bool>>,
     instr: Option<&'a PlanInstrumentation>,
+    /// Whether any consumer reads a column value. When false (COUNT(*)
+    /// shape) chunk rows store no value bytes at all.
+    copy_values: bool,
     /// Buffered raw row (key, bytes) pairs of the current chunk.
     row_chunk: std::collections::VecDeque<(Vec<u8>, Vec<u8>)>,
     /// Buffered index keys of the current chunk awaiting row probes.
@@ -1508,6 +1516,9 @@ impl<'a> LazyScan<'a> {
                 }
             }
         }
+        let copy_values = needed_columns
+            .as_ref()
+            .is_none_or(|needed| needed.iter().any(|needed| *needed));
         Self {
             txn,
             table: table.clone(),
@@ -1515,6 +1526,7 @@ impl<'a> LazyScan<'a> {
             current_partition: None,
             access,
             needed_columns,
+            copy_values,
             instr,
             row_chunk: std::collections::VecDeque::new(),
             index_chunk: std::collections::VecDeque::new(),
@@ -1599,13 +1611,19 @@ impl<'a> LazyScan<'a> {
             return Ok(());
         }
         let mut count = 0usize;
-        let mut last_key: Option<Vec<u8>> = None;
+        let copy_values = self.copy_values;
         let mut chunk: std::collections::VecDeque<(Vec<u8>, Vec<u8>)> =
             std::collections::VecDeque::new();
         self.txn
             .scan_visit(partition, &start, &end, &mut |key, value| {
-                chunk.push_back((key.to_vec(), value.to_vec()));
-                last_key = Some(key.to_vec());
+                chunk.push_back((
+                    key.to_vec(),
+                    if copy_values {
+                        value.to_vec()
+                    } else {
+                        Vec::new()
+                    },
+                ));
                 count += 1;
                 if count >= SCAN_CHUNK {
                     Ok(trixdb_storage::Visit::Stop)
@@ -1613,6 +1631,7 @@ impl<'a> LazyScan<'a> {
                     Ok(trixdb_storage::Visit::Continue)
                 }
             })?;
+        let last_key = chunk.back().map(|(key, _)| key.clone());
         self.row_chunk = chunk;
         match last_key {
             Some(key) if count >= SCAN_CHUNK => {
