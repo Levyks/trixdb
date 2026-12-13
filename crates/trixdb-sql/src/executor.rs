@@ -186,11 +186,23 @@ impl Executor for VecExec {
 pub struct FilterExec {
     input: Box<dyn Executor>,
     predicate: BoundExpr,
+    limits: OperatorLimits,
+    examined: u64,
 }
 
 impl FilterExec {
     pub fn new(input: Box<dyn Executor>, predicate: BoundExpr) -> Self {
-        Self { input, predicate }
+        Self {
+            input,
+            predicate,
+            limits: OperatorLimits::default(),
+            examined: 0,
+        }
+    }
+
+    pub(crate) fn with_limits(mut self, limits: OperatorLimits) -> Self {
+        self.limits = limits;
+        self
     }
 }
 
@@ -201,6 +213,12 @@ impl Executor for FilterExec {
 
     fn next_row(&mut self) -> Result<Option<Row>, DbError> {
         while let Some(row) = self.input.next_row()? {
+            // Rejection loops are unbounded work — a selective filter over a
+            // large input must stay cancellable between matching rows.
+            self.examined += 1;
+            if self.examined.is_multiple_of(256) {
+                self.limits.cancel.check()?;
+            }
             if self.predicate.eval(&row, None)?.truthy() == Some(true) {
                 return Ok(Some(row));
             }
@@ -213,12 +231,20 @@ impl Executor for FilterExec {
         sink: &mut dyn FnMut(&mut Row) -> Result<(), DbError>,
     ) -> Result<(), DbError> {
         let predicate = &self.predicate;
-        self.input.drain(&mut |row| {
+        let limits = &self.limits;
+        let mut examined = self.examined;
+        let result = self.input.drain(&mut |row| {
+            examined += 1;
+            if examined.is_multiple_of(256) {
+                limits.cancel.check()?;
+            }
             if predicate.eval(row, None)?.truthy() == Some(true) {
                 sink(row)?;
             }
             Ok(())
-        })
+        });
+        self.examined = examined;
+        result
     }
 }
 
@@ -479,6 +505,8 @@ pub struct RownumFilterExec {
     predicate: BoundExpr,
     schema: Vec<ColumnMeta>,
     next: i64,
+    limits: OperatorLimits,
+    examined: u64,
 }
 
 impl RownumFilterExec {
@@ -494,7 +522,14 @@ impl RownumFilterExec {
             predicate,
             schema,
             next: 1,
+            limits: OperatorLimits::default(),
+            examined: 0,
         }
+    }
+
+    pub(crate) fn with_limits(mut self, limits: OperatorLimits) -> Self {
+        self.limits = limits;
+        self
     }
 }
 
@@ -505,6 +540,10 @@ impl Executor for RownumFilterExec {
 
     fn next_row(&mut self) -> Result<Option<Row>, DbError> {
         while let Some(mut row) = self.input.next_row()? {
+            self.examined += 1;
+            if self.examined.is_multiple_of(256) {
+                self.limits.cancel.check()?;
+            }
             row.values.push(Value::Int64(self.next));
             if self.predicate.eval(&row, None)?.truthy() == Some(true) {
                 self.next = self.next.saturating_add(1);
@@ -1086,6 +1125,10 @@ impl Executor for JoinExec {
             }
             if self.current_left.is_none() {
                 self.current_left = self.left.next_row()?.map(Arc::new);
+                self.examined += 1;
+                if self.examined.is_multiple_of(256) {
+                    self.limits.cancel.check()?;
+                }
                 self.right_index = 0;
                 self.current_left_matched = false;
                 self.emitted_left_null = false;
@@ -1123,6 +1166,14 @@ impl Executor for JoinExec {
             }
             let right_index = self.right_index;
             self.right_index += 1;
+            // Pair examinations are the dominant cost of cross and
+            // low-selectivity joins — the enumeration loop must poll
+            // cancellation or a client break only lands after the whole
+            // product is scanned.
+            self.examined += 1;
+            if self.examined.is_multiple_of(256) {
+                self.limits.cancel.check()?;
+            }
             let right = &self.right_rows[right_index];
             let combined = self.combined(&left, right);
             if self.predicate_matches(&combined)? {

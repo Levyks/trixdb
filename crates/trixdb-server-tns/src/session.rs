@@ -33,7 +33,7 @@ impl TrixdbBackend {
                     .collect();
                 Ok(Reply::Rows(Box::new(TypedCursor {
                     columns,
-                    cursor,
+                    cursor: Some(cursor),
                     caps,
                     exhausted: false,
                 })))
@@ -48,7 +48,10 @@ impl TrixdbBackend {
 /// per batch as the client fetches, never ahead of demand.
 struct TypedCursor {
     columns: Vec<ColumnMeta>,
-    cursor: trixdb_sql::prepared::QueryCursor,
+    /// Option only so the cursor can move onto the blocking worker pool for
+    /// the duration of a fetch and come back — it is always `Some` outside
+    /// that handoff.
+    cursor: Option<trixdb_sql::prepared::QueryCursor>,
     caps: DescribeCaps,
     exhausted: bool,
 }
@@ -67,10 +70,26 @@ impl OracleCursor for TypedCursor {
         if self.exhausted || n == 0 {
             return Ok(Vec::new());
         }
+        // Fetch runs on the blocking worker pool, not the connection task
+        // (G wire ownership): engine row production is synchronous CPU work,
+        // and polling it inline starved the socket reader in `race_break` —
+        // a client break could not even be observed until the query finished.
+        // On the pool the wire task stays responsive, `cancel()` lands within
+        // one cooperative poll interval (256 rows), and the engine aborts the
+        // scan instead of running to completion.
+        let mut cursor = self.cursor.take().expect("cursor present outside fetch");
+        let fetched = tokio::task::spawn_blocking(move || {
+            let result = cursor.fetch(n, usize::MAX);
+            (cursor, result)
+        })
+        .await
+        .map_err(|join| db_error(trixdb_core::DbError::Internal(format!("fetch worker join: {join}"))))?;
+        let (cursor_back, result) = fetched;
+        self.cursor = Some(cursor_back);
         // No byte budget: the batch row count alone bounds memory, which
         // makes a short batch unambiguous EOF evidence (a byte budget could
         // cut a batch short mid-stream and look identical).
-        let rows = self.cursor.fetch(n, usize::MAX).map_err(db_error)?;
+        let rows = result.map_err(db_error)?;
         if rows.len() < n {
             self.exhausted = true;
         }

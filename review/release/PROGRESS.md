@@ -518,3 +518,35 @@ PACKAGING GATE PASS. tnswire needed no rewrite (no workspace
 inheritance). The verification already caught one real rewriting hazard
 (member-level `optional` merging), demonstrating it exercises the
 manifest transformations that actually break releases.
+
+### G cancellation slice (tnswire 4b6080d + this commit)
+
+Two halves of the wire-ownership finding landed:
+
+1. **EOF protocol** (tnswire commit): BufferedCursor carries explicit EOF
+   plus a pushback queue — byte-capped fetches now stop exactly at row
+   boundaries at or below the W1.1 budget instead of overshooting by up to
+   32 large rows. Six boundary tests pin exact-inclusive budgets,
+   narrow-then-large retention, mid-stream oversized rows, conservation.
+
+2. **Cancellation responsiveness** (this commit): the root cause was
+   twofold. (a) The adapter polled engine fetch inline on the connection
+   task — the socket could not even be read during CPU work. Fetch now
+   runs on tokio's bounded blocking pool; the wire task stays responsive.
+   (b) Cancellation polling had structural holes: the cross/nested-loop
+   join enumeration loop never polled (a single `next_row` could scan an
+   entire cross product), `JoinExec` never even received the cancel token
+   (`OperatorLimits::default()` — never cancellable), and FilterExec /
+   RownumFilterExec rejection loops had no limits at all. All now wired.
+
+   Evidence: cancel-during-long-fetch test — ORA-01013 delivered, work
+   terminates **71µs after the cancel lands** (one cooperative poll
+   interval) vs previously unobservable until natural completion; total
+   cancelled runtime 34ms vs 119ms uncancelled control; post-cancel
+   session work verified unaffected (no cross-generation contamination).
+   tnswire 88/88 + trixdb wire adapter tests green.
+
+   Remaining documented gaps: execute-path CPU (large DML, execute_many
+   batches) still runs inline on the connection task — same worker-pool
+   treatment is the follow-up; driver-level break tests (oracle-rs cancel
+   end-to-end) and disconnect-during-cancel scenarios not yet added.

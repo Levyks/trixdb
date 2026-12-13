@@ -676,7 +676,14 @@ fn plan_select<'t>(
             )?;
             planned = Some(match planned {
                 None => one,
-                Some(left) => cross_join(left, one)?,
+                Some(left) => cross_join(
+                    left,
+                    one,
+                    crate::executor::OperatorLimits::new(
+                        ctx.cancel.clone(),
+                        ctx.config.operator_budget_bytes,
+                    ),
+                )?,
             });
         }
         let mut relation = planned.expect("from list checked non-empty");
@@ -707,7 +714,14 @@ fn plan_select<'t>(
         .map(|predicate| split_rownum_predicate(predicate, &relation.scope))
         .unwrap_or((None, None));
     if let Some(predicate) = ordinary_predicate {
-        relation.exec = Box::new(FilterExec::new(relation.exec, predicate));
+        relation.exec = Box::new(
+            FilterExec::new(relation.exec, predicate).with_limits(
+                crate::executor::OperatorLimits::new(
+                    ctx.cancel.clone(),
+                    ctx.config.operator_budget_bytes,
+                ),
+            ),
+        );
     }
     if relation
         .scope
@@ -716,7 +730,14 @@ fn plan_select<'t>(
         .any(|column| column.name == "ROWNUM")
     {
         relation.exec = if let Some(predicate) = rownum_predicate {
-            Box::new(RownumFilterExec::new(relation.exec, predicate))
+            Box::new(
+                RownumFilterExec::new(relation.exec, predicate).with_limits(
+                    crate::executor::OperatorLimits::new(
+                        ctx.cancel.clone(),
+                        ctx.config.operator_budget_bytes,
+                    ),
+                ),
+            )
         } else {
             Box::new(RownumExec::new(relation.exec))
         };
@@ -1032,12 +1053,18 @@ fn append_rownum(mut relation: PlannedRelation) -> PlannedRelation {
     relation
 }
 
-fn cross_join(left: PlannedRelation, right: PlannedRelation) -> Result<PlannedRelation, DbError> {
+fn cross_join(
+    left: PlannedRelation,
+    right: PlannedRelation,
+    limits: crate::executor::OperatorLimits,
+) -> Result<PlannedRelation, DbError> {
     let scope = left.scope.merge(&right.scope);
     let mut enforced_conjuncts = left.enforced_conjuncts.clone();
     enforced_conjuncts.extend(right.enforced_conjuncts.iter().cloned());
     Ok(PlannedRelation {
-        exec: Box::new(JoinExec::new(left.exec, right.exec, JoinType::Cross, None)),
+        exec: Box::new(
+            JoinExec::new(left.exec, right.exec, JoinType::Cross, None).with_limits(limits),
+        ),
         scope,
         filter: None,
         enforced_conjuncts,

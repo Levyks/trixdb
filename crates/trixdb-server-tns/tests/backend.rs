@@ -230,3 +230,77 @@ async fn typed_autocommit_is_exactly_once() {
         "autocommitted row survives rollback"
     );
 }
+
+/// G wire ownership: a client break during a long fetch cancels engine work
+/// cooperatively. The fetch errors with ORA-01013 in a small fraction of the
+/// uncancelled runtime instead of scanning the full cross product, and the
+/// cancellation never crosses into the next cursor — subsequent work is
+/// unaffected.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cancel_during_long_fetch_terminates_engine_work_early() {
+    let backend = open_typed_backend().await;
+    run(&backend, "CREATE TABLE cancel_a (a NUMBER)").await;
+    run(&backend, "CREATE TABLE cancel_b (b NUMBER)").await;
+    // 700 + 700 rows — the unindexed join examines ~490k row pairs for a
+    // handful of matches, so one fetch batch is seconds-scale CPU work.
+    for i in 1..=700i64 {
+        run(&backend, &format!("INSERT INTO cancel_a VALUES ({i})")).await;
+        run(&backend, &format!("INSERT INTO cancel_b VALUES ({i})")).await;
+    }
+    backend.commit().await.unwrap();
+
+    let sql = "SELECT a.a, b.b FROM cancel_a a, cancel_b b WHERE a.a = b.b AND a.a < 0";
+
+    // Control: the uncancelled fetch scans to completion.
+    let control_start = std::time::Instant::now();
+    let mut control_cursor = match run(&backend, sql).await {
+        Reply::Rows(cursor) => cursor,
+        other => panic!("expected rows, got {other:?}"),
+    };
+    let control_rows = control_cursor.next_batch(1000).await.unwrap();
+    assert!(control_rows.is_empty(), "no negative matches exist");
+    let control = control_start.elapsed();
+    assert!(
+        control >= std::time::Duration::from_millis(50),
+        "control query too fast to measure cancellation against: {control:?}"
+    );
+
+    // Cancelled run: start the same fetch, break shortly after.
+    let mut cursor = match run(&backend, sql).await {
+        Reply::Rows(cursor) => cursor,
+        other => panic!("expected rows, got {other:?}"),
+    };
+    let cancel_backend = backend.clone();
+    let started = std::time::Instant::now();
+    let fetch = tokio::spawn(async move { cursor.next_batch(1000).await });
+    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    use tnswire::contract::BackendSession as _;
+    cancel_backend.cancel().await;
+    let result = fetch.await.unwrap();
+    let cancelled = started.elapsed();
+
+    let error = result.expect_err("cancelled fetch must error, not deliver rows");
+    match error {
+        Error::Ora { code, .. } => assert_eq!(code, 1013, "ORA-01013 user cancel"),
+        other => panic!("unexpected error kind: {other}"),
+    }
+    assert!(
+        cancelled < control / 3,
+        "cancellation must terminate work early: cancelled {cancelled:?} vs control {control:?}"
+    );
+
+    // The break never crosses into the next cursor: a fresh query on the same
+    // session runs correctly and completely.
+    let mut fresh = match run(
+        &backend,
+        "SELECT a.a FROM cancel_a a WHERE a.a = 42",
+    )
+    .await
+    {
+        Reply::Rows(cursor) => cursor,
+        other => panic!("expected rows, got {other:?}"),
+    };
+    let rows = fresh.next_batch(10).await.unwrap();
+    assert_eq!(rows.len(), 1, "post-cancel work unaffected");
+}
+
