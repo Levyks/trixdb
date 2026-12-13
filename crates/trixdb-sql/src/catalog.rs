@@ -274,197 +274,77 @@ pub struct SequenceDef {
     pub cycle: bool,
 }
 
+/// One immutable committed catalog state (C3). Every reader that pins this
+/// Arc observes a single consistent cut — tables, views, sequences, partition
+/// membership and the destructive schema generation never skew against each
+/// other, because the state itself is immutable and publication is one
+/// atomic pointer swap.
 #[derive(Debug, Default)]
-pub struct Catalog {
-    tables: RwLock<BTreeMap<(String, String), Arc<TableDef>>>,
-    views: RwLock<BTreeMap<(String, String), ViewDef>>,
-    sequences: RwLock<BTreeMap<(String, String), SequenceDef>>,
+pub struct CatalogState {
+    tables: BTreeMap<(String, String), Arc<TableDef>>,
+    views: BTreeMap<(String, String), Arc<ViewDef>>,
+    sequences: BTreeMap<(String, String), Arc<SequenceDef>>,
     /// Latest committed partition metadata by table. Partition DDL and
     /// interval-partition creation are catalog operations; Oracle exposes
     /// their committed effects globally rather than making namespace membership
     /// part of a reader's row snapshot.
-    partitions: RwLock<BTreeMap<u32, Vec<PartitionMeta>>>,
+    partitions: BTreeMap<u32, Vec<PartitionMeta>>,
     /// Monotonic committed-catalog version. SQL plan caches key on this
     /// generation so DDL and interval-partition publication invalidate cached
-    /// object shapes without every read paying a catalog reload.
-    generation: AtomicU64,
+    /// object shapes without every read paying a catalog reload. Never
+    /// decrements and is never reused across drop/recreate.
+    generation: u64,
 }
 
-impl Catalog {
-    /// Load all committed catalog objects from partition zero.
-    pub fn load(storage: &Storage) -> Result<Self, DbError> {
-        let txn = storage.begin()?;
-        let catalog = Self::default();
-        for (_, value) in scan_prefix(&txn, 0, &key_codec::meta_table_catalog_prefix())? {
-            let table: TableDef = crate::catalog_codec::decode_table(&value)
-                .map_err(|e| DbError::Storage(format!("corrupt table catalog entry: {e}")))?;
-            catalog.insert_table_cache(table);
-        }
-        for (_, value) in scan_prefix(&txn, 0, &[META_VIEW_CATALOG])? {
-            let view: ViewDef = crate::catalog_codec::decode_view(&value)
-                .map_err(|e| DbError::Storage(format!("corrupt view catalog entry: {e}")))?;
-            catalog.insert_view_cache(view);
-        }
-        for (_, value) in scan_prefix(&txn, 0, &[META_SEQUENCE_CATALOG])? {
-            let sequence: SequenceDef = crate::catalog_codec::decode_sequence(&value)
-                .map_err(|e| DbError::Storage(format!("corrupt sequence catalog entry: {e}")))?;
-            catalog.insert_sequence_cache(sequence);
-        }
-        for table in catalog.tables() {
-            let parts = scan_partitions(&txn, table.id)?;
-            catalog.set_partitions_cache(table.id, parts);
-        }
-        txn.rollback();
-        Ok(catalog)
-    }
-
+impl CatalogState {
     pub fn generation(&self) -> u64 {
-        self.generation.load(Ordering::Acquire)
-    }
-
-    /// Replace the cache after a commit or rollback boundary. This method is
-    /// intentionally simple: catalog cardinality is small for the embedded
-    /// OLTP use case and correctness is more important than incremental DDL
-    /// cache maintenance.
-    pub fn reload_from(&self, storage: &Storage) -> Result<(), DbError> {
-        let loaded = Self::load(storage)?;
-        *self.tables.write().unwrap_or_else(|e| e.into_inner()) = loaded
-            .tables
-            .into_inner()
-            .unwrap_or_else(|e| e.into_inner());
-        *self.views.write().unwrap_or_else(|e| e.into_inner()) =
-            loaded.views.into_inner().unwrap_or_else(|e| e.into_inner());
-        *self.sequences.write().unwrap_or_else(|e| e.into_inner()) = loaded
-            .sequences
-            .into_inner()
-            .unwrap_or_else(|e| e.into_inner());
-        *self.partitions.write().unwrap_or_else(|e| e.into_inner()) = loaded
-            .partitions
-            .into_inner()
-            .unwrap_or_else(|e| e.into_inner());
-        self.generation.fetch_add(1, Ordering::AcqRel);
-        Ok(())
-    }
-
-    pub fn insert_table_cache(&self, table: TableDef) {
-        self.tables
-            .write()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert((table.schema.clone(), table.name.clone()), Arc::new(table));
-    }
-
-    pub fn remove_table_cache(&self, schema: &str, name: &str) {
-        self.tables
-            .write()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(&(schema.to_string(), name.to_string()));
-    }
-
-    pub fn insert_view_cache(&self, view: ViewDef) {
-        self.views
-            .write()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert((view.schema.clone(), view.name.clone()), view);
-    }
-
-    pub fn remove_view_cache(&self, schema: &str, name: &str) {
-        self.views
-            .write()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(&(schema.to_string(), name.to_string()));
-    }
-
-    pub fn insert_sequence_cache(&self, sequence: SequenceDef) {
-        self.sequences
-            .write()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert((sequence.schema.clone(), sequence.name.clone()), sequence);
-    }
-
-    pub fn remove_sequence_cache(&self, schema: &str, name: &str) {
-        self.sequences
-            .write()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(&(schema.to_string(), name.to_string()));
+        self.generation
     }
 
     pub fn table(&self, schema: &str, name: &str) -> Option<Arc<TableDef>> {
         self.tables
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
             .get(&(schema.to_string(), name.to_string()))
             .cloned()
     }
 
-    pub fn view(&self, schema: &str, name: &str) -> Option<ViewDef> {
+    pub fn view(&self, schema: &str, name: &str) -> Option<Arc<ViewDef>> {
         self.views
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
             .get(&(schema.to_string(), name.to_string()))
             .cloned()
     }
 
-    pub fn sequence(&self, schema: &str, name: &str) -> Option<SequenceDef> {
+    pub fn sequence(&self, schema: &str, name: &str) -> Option<Arc<SequenceDef>> {
         self.sequences
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
             .get(&(schema.to_string(), name.to_string()))
             .cloned()
     }
 
-    pub fn tables(&self) -> Vec<TableDef> {
-        self.tables
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .values()
-            .map(|table| table.as_ref().clone())
-            .collect()
+    pub fn tables(&self) -> impl Iterator<Item = &Arc<TableDef>> + '_ {
+        self.tables.values()
     }
 
-    pub fn views(&self) -> Vec<ViewDef> {
-        self.views
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .values()
-            .cloned()
-            .collect()
+    pub fn table_count(&self) -> usize {
+        self.tables.len()
     }
 
-    pub fn sequences(&self) -> Vec<SequenceDef> {
-        self.sequences
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .values()
-            .cloned()
-            .collect()
+    pub fn views(&self) -> impl Iterator<Item = &Arc<ViewDef>> + '_ {
+        self.views.values()
     }
 
-    pub fn set_partitions_cache(&self, table_id: u32, partitions: Vec<PartitionMeta>) {
+    pub fn sequences_list(&self) -> impl Iterator<Item = &Arc<SequenceDef>> + '_ {
+        self.sequences.values()
+    }
+
+    pub fn partitions(&self, table_id: u32) -> &[PartitionMeta] {
         self.partitions
-            .write()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(table_id, partitions);
-    }
-
-    pub fn remove_partitions_cache(&self, table_id: u32) {
-        self.partitions
-            .write()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(&table_id);
-    }
-
-    pub fn partitions(&self, table_id: u32) -> Vec<PartitionMeta> {
-        self.partitions
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
             .get(&table_id)
-            .cloned()
-            .unwrap_or_default()
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
     }
 
-    pub fn find_index(&self, schema: &str, index_name: &str) -> Option<(TableDef, IndexDef)> {
-        self.tables()
-            .into_iter()
+    pub fn find_index(&self, schema: &str, index_name: &str) -> Option<(Arc<TableDef>, IndexDef)> {
+        self.tables
+            .values()
             .filter(|table| table.schema == schema)
             .find_map(|table| {
                 table
@@ -472,8 +352,167 @@ impl Catalog {
                     .iter()
                     .find(|index| index.name == index_name)
                     .cloned()
-                    .map(|index| (table, index))
+                    .map(|index| (Arc::clone(table), index))
             })
+    }
+}
+
+/// The catalog publication cell (C3). The word-sized lock is held only for
+/// the pointer swap or the pin clone — never across I/O, never across
+/// client work. Mutation methods of the old independent-map design are gone:
+/// publication is the only way catalog contents change, and publication
+/// builds the next immutable state completely before swapping.
+#[derive(Debug, Default)]
+pub struct Catalog {
+    state: RwLock<Arc<CatalogState>>,
+    /// Allocation counter for the next state's generation. Lives outside the
+    /// immutable state because it must increase even across reloads that
+    /// produce otherwise identical contents.
+    next_generation: AtomicU64,
+}
+
+impl Catalog {
+    /// Load all committed catalog objects from partition zero.
+    pub fn load(storage: &Storage) -> Result<Self, DbError> {
+        let txn = storage.begin()?;
+        let state = Self::load_state(&txn)?;
+        txn.rollback();
+        let generation = state.generation;
+        Ok(Self {
+            state: RwLock::new(Arc::new(state)),
+            next_generation: AtomicU64::new(generation + 1),
+        })
+    }
+
+    /// Read the committed catalog contents from an open partition-zero
+    /// snapshot into one immutable state.
+    fn load_state(txn: &Transaction) -> Result<CatalogState, DbError> {
+        let mut tables = BTreeMap::new();
+        let mut views = BTreeMap::new();
+        let mut sequences = BTreeMap::new();
+        let mut partitions = BTreeMap::new();
+        for (_, value) in scan_prefix(txn, 0, &key_codec::meta_table_catalog_prefix())? {
+            let table: TableDef = crate::catalog_codec::decode_table(&value)
+                .map_err(|e| DbError::Storage(format!("corrupt table catalog entry: {e}")))?;
+            tables.insert((table.schema.clone(), table.name.clone()), Arc::new(table));
+        }
+        for (_, value) in scan_prefix(txn, 0, &[META_VIEW_CATALOG])? {
+            let view: ViewDef = crate::catalog_codec::decode_view(&value)
+                .map_err(|e| DbError::Storage(format!("corrupt view catalog entry: {e}")))?;
+            views.insert((view.schema.clone(), view.name.clone()), Arc::new(view));
+        }
+        for (_, value) in scan_prefix(txn, 0, &[META_SEQUENCE_CATALOG])? {
+            let sequence: SequenceDef = crate::catalog_codec::decode_sequence(&value)
+                .map_err(|e| DbError::Storage(format!("corrupt sequence catalog entry: {e}")))?;
+            sequences.insert(
+                (sequence.schema.clone(), sequence.name.clone()),
+                Arc::new(sequence),
+            );
+        }
+        for table in tables.values() {
+            let parts = scan_partitions(txn, table.id)?;
+            partitions.insert(table.id, parts);
+        }
+        Ok(CatalogState {
+            tables,
+            views,
+            sequences,
+            partitions,
+            generation: 0,
+        })
+    }
+
+    /// Pin the current immutable catalog state. This is the cheap Arc clone
+    /// every planning, description and read path uses (C3): the pinned cut
+    /// can never change underneath the reader, so object definitions and
+    /// partition membership stay consistent with each other for the whole
+    /// pinned lifetime.
+    pub fn pin(&self) -> Arc<CatalogState> {
+        Arc::clone(&self.state.read().unwrap_or_else(|e| e.into_inner()))
+    }
+
+    pub fn generation(&self) -> u64 {
+        self.pin().generation()
+    }
+
+    /// Replace the committed contents after a commit or rollback boundary.
+    /// Builds the next immutable state completely and swaps one pointer;
+    /// readers already pinning the previous state are unaffected.
+    pub fn reload_from(&self, storage: &Storage) -> Result<(), DbError> {
+        let txn = storage.begin()?;
+        let mut state = Self::load_state(&txn)?;
+        txn.rollback();
+        state.generation = self.next_generation.fetch_add(1, Ordering::AcqRel);
+        *self.state.write().unwrap_or_else(|e| e.into_inner()) = Arc::new(state);
+        Ok(())
+    }
+
+    /// Test-fixture injection: publish a new immutable state with this table
+    /// added. Production publication goes through the storage-backed reload
+    /// or the DDL completion path; this exists so planner unit fixtures can
+    /// build catalogs without a storage engine.
+    #[doc(hidden)]
+    pub fn insert_table_cache(&self, table: TableDef) {
+        let current = self.pin();
+        let mut tables = current.tables.clone();
+        tables.insert((table.schema.clone(), table.name.clone()), Arc::new(table));
+        let generation = self.next_generation.fetch_add(1, Ordering::AcqRel);
+        *self.state.write().unwrap_or_else(|e| e.into_inner()) = Arc::new(CatalogState {
+            tables,
+            views: current.views.clone(),
+            sequences: current.sequences.clone(),
+            partitions: current.partitions.clone(),
+            generation,
+        });
+    }
+
+    // ------------------------------------------------------------------
+    // Read-through convenience accessors. Each pins the current state for
+    // the duration of the call. Callers that need several consistent reads
+    // must pin once themselves.
+    // ------------------------------------------------------------------
+
+    pub fn table(&self, schema: &str, name: &str) -> Option<Arc<TableDef>> {
+        self.pin().table(schema, name)
+    }
+
+    pub fn view(&self, schema: &str, name: &str) -> Option<Arc<ViewDef>> {
+        self.pin().view(schema, name)
+    }
+
+    pub fn sequence(&self, schema: &str, name: &str) -> Option<Arc<SequenceDef>> {
+        self.pin().sequence(schema, name)
+    }
+
+    pub fn tables(&self) -> Vec<TableDef> {
+        self.pin()
+            .tables()
+            .map(|table| table.as_ref().clone())
+            .collect()
+    }
+
+    pub fn views(&self) -> Vec<ViewDef> {
+        self.pin()
+            .views()
+            .map(|view| view.as_ref().clone())
+            .collect()
+    }
+
+    pub fn sequences(&self) -> Vec<SequenceDef> {
+        self.pin()
+            .sequences_list()
+            .map(|sequence| sequence.as_ref().clone())
+            .collect()
+    }
+
+    pub fn partitions(&self, table_id: u32) -> Vec<PartitionMeta> {
+        self.pin().partitions(table_id).to_vec()
+    }
+
+    pub fn find_index(&self, schema: &str, index_name: &str) -> Option<(TableDef, IndexDef)> {
+        self.pin()
+            .find_index(schema, index_name)
+            .map(|(table, index)| (table.as_ref().clone(), index))
     }
 }
 
