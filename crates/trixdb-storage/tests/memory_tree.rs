@@ -389,10 +389,8 @@ fn ascending_insert_copy_bound() {
     let snapshot = tree.clone();
     let height = tree.height();
     reset_copy_metrics();
-    let mut next = 2000u64;
-    for _ in 0..100 {
+    for next in (2000u64..).take(100) {
         tree.insert(key(next), key(next));
-        next += 1;
     }
     let metrics = copy_metrics();
     assert_eq!(metrics.payload_bytes_copied, 0);
