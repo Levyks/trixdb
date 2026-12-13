@@ -844,3 +844,49 @@ revalidation.
 ### Queue after C3 (B3-B6)
 
 K3.6 → C4 → M1/M2 → P1-P3 → W1-W3 → R1 → Oracle-Docker comparison.
+
+## Checkpoint — C3 slices B1-B3 complete
+
+`ab99270` — catalog publication is now atomic with commits. Key facts:
+
+- `CatalogDiff`/`CatalogDiffOp` in catalog.rs: decodes definition writes
+  (0x10 tables / 0x19 views / 0x16 sequence-defs / 0x12 partitions) from a
+  txn write_buf. IGNORES 0x11 name-index, 0x13 sequence-runtime-values,
+  0x14 2pc, guards, counters. `Catalog::publish_diff` applies onto CURRENT
+  cell state inside the completion (never a prebuild) — merge-safe vs
+  concurrent additive partition creation.
+- Catalog is now Clone (Arc-shared cell + Arc<AtomicU64> next_generation).
+- `reload_from` DELETED. `Catalog::load` startup-only bulk read.
+- commit_metadata_mutation signature: `(storage, Option<&Catalog>, mutate)`
+  — counters pass None, partition creation passes Some(live_catalog).
+- Retention pass signature: schema_generation_arc: &Arc<AtomicU64> (was &atomic).
+- DDL commit completion ALWAYS bumps schema_generation even for no-write
+  commits (TRUNCATE/no-op DDL) — preserves pre-B3 staleness semantics exactly.
+- Lock ordering proof: the ONLY production catalog-cell writer is the
+  completion itself; it never acquires the publication lock; begin_with is
+  read/read. No cycle exists.
+- Documented residual skew is the C2-analyzed physical-newer-than-label
+  direction only — OCC-safe, unchanged.
+
+### C3 remaining: B4/B5/B6 — smaller than B1-B3
+
+- **B4**: find_or_create_partition through exclusive short metadata op —
+  mostly EXISTS (commit_metadata_mutation + bucket guards); winner/loser
+  recheck exists. Remaining: verify admission-lock interaction — partition
+  creation currently bypasses schema admission entirely (by design — it's
+  additive); confirm against spec.
+- **B5**: retention visibility pinning — DONE in B2 via pinned membership
+  (catalog_pinning.rs proves). Verify and close out.
+- **B6**: sequence/counter revalidation under admission — sequence
+  allocation currently revalidates against PIN; next_sequence_value_committed
+  revalidates existence in its mini-txn (resurrection guard). Audit whether
+  hidden-counter operations can mutate committed catalog state for
+  uncommitted work.
+- **Exit criteria testing**: concurrent CREATE INDEX vs writer schedules in
+  both directions EXIST (schema_race/ddl_dml_race suites); pause-point
+  schedules at admission/snapshot/enqueue/apply/delivery with cancellation
+  and reopen validation still needed — use the fault-injection harness.
+
+### Queue after C3
+
+K3.6 → C4 → M1/M2 → P1-P3 → W1-W3 → R1 → Oracle-Docker comparison.
