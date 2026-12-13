@@ -511,7 +511,7 @@ async fn create_interval_partition_committed(
         low_bound: low,
         high_bound: high,
     };
-    let partition = commit_metadata_mutation(storage, |meta_txn| {
+    let partition = commit_metadata_mutation(storage, Some(live_catalog), |meta_txn| {
         let committed = scan_partitions(meta_txn, table.id)?;
         if let Some(existing) = committed
             .iter()
@@ -535,9 +535,8 @@ async fn create_interval_partition_committed(
         // partition, so dropping it only removes the redundant physical file.
         storage.mark_partition_dropped(id)?;
     }
-    // Partition namespace membership is committed-current rather than part of
-    // a reader's row snapshot. Reload only after the metadata commit succeeded.
-    live_catalog.reload_from(storage)?;
+    // The partition metadata published atomically with its commit through
+    // the completion hook inside commit_metadata_mutation; no reload needed.
     Ok(partition)
 }
 

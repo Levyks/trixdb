@@ -165,7 +165,7 @@ impl Engine {
                         catalog.as_ref(),
                         retention_lock.as_ref(),
                         schema_admission.as_ref(),
-                        schema_generation.as_ref(),
+                        &schema_generation,
                         crate::datetime::now_micros(),
                     )
                     .await
@@ -219,7 +219,7 @@ impl Engine {
             self.inner.catalog.as_ref(),
             self.inner.retention_lock.as_ref(),
             self.inner.schema_admission.as_ref(),
-            self.inner.schema_generation.as_ref(),
+            &self.inner.schema_generation,
             now_utc_micros,
         )
         .await
@@ -246,7 +246,7 @@ async fn run_retention_pass(
     catalog: &Catalog,
     retention_lock: &tokio::sync::Mutex<()>,
     schema_admission: &tokio::sync::RwLock<()>,
-    schema_generation: &std::sync::atomic::AtomicU64,
+    schema_generation_arc: &Arc<std::sync::atomic::AtomicU64>,
     now: i64,
 ) -> Result<u64, DbError> {
     let _guard = retention_lock.lock().await;
@@ -255,7 +255,6 @@ async fn run_retention_pass(
     // commits bump the destructive generation so overlapping writers are
     // rejected rather than silently writing into dropped partitions.
     let _schema_write = schema_admission.write().await;
-    let mut any_committed = false;
     let mut dropped = 0u64;
     for table in catalog.tables() {
         let Some(spec) = &table.partition else {
@@ -285,18 +284,26 @@ async fn run_retention_pass(
             crate::catalog::delete_partition_metadata(&mut txn, table.id, partition.id);
             delete_partition_bucket_guard(&mut txn, table.id, partition);
         }
-        txn.commit().await?;
-        any_committed = true;
-        catalog.reload_from(storage)?;
+        // Retention publishes its catalog diff atomically with the commit
+        // and bumps the destructive generation in the same cut (C3), exactly
+        // like DDL: a transaction beginning after this commit can never mix
+        // pre-drop definitions with post-drop rows.
+        let diff = crate::catalog::CatalogDiff::from_write_buf(&txn.context().write_buf)?;
+        let completion = diff.map(|diff| {
+            let catalog = catalog.clone();
+            let schema_generation = schema_generation_arc.clone();
+            Box::new(move || {
+                catalog.publish_diff(diff);
+                schema_generation.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+            }) as trixdb_storage::CommitCompletion
+        });
+        txn.commit_with(completion).await?;
         for partition in expired {
             if partition.id != 0 {
                 storage.mark_partition_dropped(partition.id)?;
                 dropped += 1;
             }
         }
-    }
-    if any_committed {
-        schema_generation.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
     }
     Ok(dropped)
 }
@@ -1223,20 +1230,30 @@ impl Session {
         let has_work =
             !txn.context().write_buf.is_empty() || !txn.context().conflict_keys.is_empty();
         if catalog_dirty {
-            // This commit publishes DDL. The caller already holds exclusive
-            // schema admission for the whole statement, so no generation
-            // recheck is needed; the generation advances only after a
-            // successful commit, still under that admission.
-            txn.commit().await?;
+            // This commit publishes DDL. The catalog diff is decoded from the
+            // staged write buffer BEFORE commit — fallibly, so a corrupt
+            // staging can never reach the coordinator — and published by the
+            // completion hook inside the same publication cut as the commit
+            // sequence (C3): a concurrent begin captures either everything or
+            // nothing of this DDL. The destructive generation bump is part of
+            // the same atomic publication, so staleness detection can never
+            // observe committed rows without the generation that invalidates
+            // them. The caller already holds exclusive schema admission for
+            // the whole statement, so no generation recheck is needed.
+            // The destructive generation bumps for every DDL commit — even
+            // no-write ones like TRUNCATE or no-op IF NOT EXISTS — exactly as
+            // before, but now in the same atomic cut as the publication.
+            let diff = crate::catalog::CatalogDiff::from_write_buf(&txn.context().write_buf)?;
+            let catalog = self.engine.inner.catalog.as_ref().clone();
+            let schema_generation = self.engine.inner.schema_generation.clone();
+            txn.commit_with(Some(Box::new(move || {
+                if let Some(diff) = diff {
+                    catalog.publish_diff(diff);
+                }
+                schema_generation.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+            })))
+            .await?;
             self.catalog_dirty = false;
-            self.engine
-                .inner
-                .catalog
-                .reload_from(&self.engine.inner.storage)?;
-            self.engine
-                .inner
-                .schema_generation
-                .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
             return Ok(());
         }
         if !has_work {

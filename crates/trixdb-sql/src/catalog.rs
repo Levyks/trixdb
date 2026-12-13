@@ -397,13 +397,13 @@ impl CatalogState {
 /// client work. Mutation methods of the old independent-map design are gone:
 /// publication is the only way catalog contents change, and publication
 /// builds the next immutable state completely before swapping.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub struct Catalog {
-    state: RwLock<Arc<CatalogState>>,
+    state: Arc<RwLock<Arc<CatalogState>>>,
     /// Allocation counter for the next state's generation. Lives outside the
     /// immutable state because it must increase even across reloads that
     /// produce otherwise identical contents.
-    next_generation: AtomicU64,
+    next_generation: Arc<AtomicU64>,
 }
 
 impl Catalog {
@@ -414,8 +414,8 @@ impl Catalog {
         txn.rollback();
         let generation = state.generation;
         Ok(Self {
-            state: RwLock::new(Arc::new(state)),
-            next_generation: AtomicU64::new(generation + 1),
+            state: Arc::new(RwLock::new(Arc::new(state))),
+            next_generation: Arc::new(AtomicU64::new(generation + 1)),
         })
     }
 
@@ -470,22 +470,10 @@ impl Catalog {
         self.pin().generation()
     }
 
-    /// Replace the committed contents after a commit or rollback boundary.
-    /// Builds the next immutable state completely and swaps one pointer;
-    /// readers already pinning the previous state are unaffected.
-    pub fn reload_from(&self, storage: &Storage) -> Result<(), DbError> {
-        let txn = storage.begin()?;
-        let mut state = Self::load_state(&txn)?;
-        txn.rollback();
-        state.generation = self.next_generation.fetch_add(1, Ordering::AcqRel);
-        *self.state.write().unwrap_or_else(|e| e.into_inner()) = Arc::new(state);
-        Ok(())
-    }
-
     /// Test-fixture injection: publish a new immutable state with this table
-    /// added. Production publication goes through the storage-backed reload
-    /// or the DDL completion path; this exists so planner unit fixtures can
-    /// build catalogs without a storage engine.
+    /// added. Production publication goes through the commit-completion diff
+    /// path; this exists so planner unit fixtures can build catalogs without
+    /// a storage engine.
     #[doc(hidden)]
     pub fn insert_table_cache(&self, table: TableDef) {
         let current = self.pin();
@@ -650,12 +638,29 @@ fn counter_key(name: &str) -> Vec<u8> {
 /// handed-out values nor make unrelated sessions conflict on a shared counter.
 pub(crate) async fn commit_metadata_mutation<T>(
     storage: &Storage,
+    catalog: Option<&Catalog>,
     mut mutate: impl FnMut(&mut Transaction) -> Result<T, DbError>,
 ) -> Result<T, DbError> {
     loop {
         let mut txn = storage.begin()?;
         let value = mutate(&mut txn)?;
-        match txn.commit().await {
+        // Metadata mini-transactions that carry catalog-definition writes
+        // (interval partition creation) publish their diff atomically with
+        // the commit through the completion hook; counter allocations have
+        // no definition writes and complete as before. These mutations are
+        // additive metadata, never destructive — no schema generation bump.
+        let completion = match catalog {
+            Some(catalog) => match CatalogDiff::from_write_buf(&txn.context().write_buf)? {
+                Some(diff) => {
+                    let catalog = catalog.clone();
+                    Some(Box::new(move || catalog.publish_diff(diff))
+                        as trixdb_storage::CommitCompletion)
+                }
+                None => None,
+            },
+            None => None,
+        };
+        match txn.commit_with(completion).await {
             Ok(_) => return Ok(value),
             Err(DbError::SerializationConflict) => {
                 tokio::task::yield_now().await;
@@ -688,7 +693,7 @@ pub async fn allocate_counter_range(
         )));
     }
     let key = counter_key(name);
-    commit_metadata_mutation(storage, |txn| {
+    commit_metadata_mutation(storage, None, |txn| {
         let first_value = match txn.get(0, &key)? {
             Some(bytes) if bytes.len() == 8 => {
                 let mut raw = [0u8; 8];
@@ -772,7 +777,7 @@ pub async fn next_sequence_value_committed(
     storage: &Storage,
     sequence: &SequenceDef,
 ) -> Result<i64, DbError> {
-    commit_metadata_mutation(storage, |txn| {
+    commit_metadata_mutation(storage, None, |txn| {
         // A racing DROP SEQUENCE may win before a retried allocation. Do not
         // resurrect the state key in that fresh snapshot merely because the
         // caller is still holding the old committed SequenceDef.
@@ -826,6 +831,207 @@ pub fn delete_partition_bucket_guard(
         0,
         partition_bucket_key(table_id, partition.low_bound, partition.high_bound),
     );
+}
+
+/// One staged catalog mutation decoded from a transaction's write buffer
+/// (C3). Diff construction is fallible and happens before commit; applying
+/// the diff inside the publication completion is infallible.
+#[derive(Debug)]
+pub(crate) enum CatalogDiffOp {
+    PutTable(Arc<TableDef>),
+    DropTable(u32),
+    PutView(Arc<ViewDef>),
+    DropView(u32),
+    PutSequence(Arc<SequenceDef>),
+    DropSequence(String, String),
+    PutPartition(u32, PartitionMeta),
+    DropPartition(u32, u64),
+}
+
+/// Decoded catalog diff of one transaction. Empty diffs carry no publication
+/// work — pure DML commits never build one.
+#[derive(Debug, Default)]
+pub(crate) struct CatalogDiff {
+    ops: Vec<CatalogDiffOp>,
+}
+
+fn parse_prefixed_u32_key(key: &[u8], tag: u8) -> Option<u32> {
+    if key.len() == 5 && key[0] == tag {
+        Some(u32::from_be_bytes([key[1], key[2], key[3], key[4]]))
+    } else {
+        None
+    }
+}
+
+impl CatalogDiff {
+    /// Decode the catalog-definition writes out of a transaction write
+    /// buffer. Keys outside the definition keyspaces — the redundant name
+    /// index, sequence runtime values, two-phase WAL, uniqueness guards,
+    /// counters — are not catalog state and are ignored here; their presence
+    /// never makes a commit catalog-bearing.
+    pub(crate) fn from_write_buf(
+        write_buf: &std::collections::BTreeMap<(u64, Vec<u8>), trixdb_storage::WriteOp>,
+    ) -> Result<Option<CatalogDiff>, DbError> {
+        let mut diff = CatalogDiff::default();
+        for ((partition, key), op) in write_buf {
+            if *partition != 0 {
+                continue;
+            }
+            let tag = key[0];
+            if tag == key_codec::META_TABLE_CATALOG {
+                let id = parse_prefixed_u32_key(key, tag)
+                    .ok_or_else(|| DbError::Storage("malformed table catalog key".into()))?;
+                match op {
+                    trixdb_storage::WriteOp::Put(payload) => {
+                        let table = crate::catalog_codec::decode_table(payload)
+                            .map_err(|e| DbError::Storage(format!("staged table decode: {e}")))?;
+                        diff.ops.push(CatalogDiffOp::PutTable(Arc::new(table)));
+                    }
+                    trixdb_storage::WriteOp::Delete => diff.ops.push(CatalogDiffOp::DropTable(id)),
+                }
+            } else if tag == META_VIEW_CATALOG {
+                let id = parse_prefixed_u32_key(key, tag)
+                    .ok_or_else(|| DbError::Storage("malformed view catalog key".into()))?;
+                match op {
+                    trixdb_storage::WriteOp::Put(payload) => {
+                        let view = crate::catalog_codec::decode_view(payload)
+                            .map_err(|e| DbError::Storage(format!("staged view decode: {e}")))?;
+                        diff.ops.push(CatalogDiffOp::PutView(Arc::new(view)));
+                    }
+                    trixdb_storage::WriteOp::Delete => diff.ops.push(CatalogDiffOp::DropView(id)),
+                }
+            } else if tag == META_SEQUENCE_CATALOG {
+                // Key layout: tag, schema bytes, NUL, name bytes.
+                let body = &key[1..];
+                let nul = body
+                    .iter()
+                    .position(|b| *b == 0)
+                    .ok_or_else(|| DbError::Storage("malformed sequence catalog key".into()))?;
+                let schema = String::from_utf8_lossy(&body[..nul]).into_owned();
+                let name = String::from_utf8_lossy(&body[nul + 1..]).into_owned();
+                match op {
+                    trixdb_storage::WriteOp::Put(payload) => {
+                        let sequence =
+                            crate::catalog_codec::decode_sequence(payload).map_err(|e| {
+                                DbError::Storage(format!("staged sequence decode: {e}"))
+                            })?;
+                        diff.ops
+                            .push(CatalogDiffOp::PutSequence(Arc::new(sequence)));
+                    }
+                    trixdb_storage::WriteOp::Delete => {
+                        diff.ops.push(CatalogDiffOp::DropSequence(schema, name));
+                    }
+                }
+            } else if tag == key_codec::META_PARTITION && key.len() == 13 {
+                let table_id = u32::from_be_bytes([key[1], key[2], key[3], key[4]]);
+                let partition_id = u64::from_be_bytes([
+                    key[5], key[6], key[7], key[8], key[9], key[10], key[11], key[12],
+                ]);
+                match op {
+                    trixdb_storage::WriteOp::Put(payload) => {
+                        let meta =
+                            crate::catalog_codec::decode_partition_meta(payload).map_err(|e| {
+                                DbError::Storage(format!("staged partition decode: {e}"))
+                            })?;
+                        diff.ops.push(CatalogDiffOp::PutPartition(table_id, meta));
+                    }
+                    trixdb_storage::WriteOp::Delete => {
+                        diff.ops
+                            .push(CatalogDiffOp::DropPartition(table_id, partition_id));
+                    }
+                }
+            }
+        }
+        if diff.ops.is_empty() {
+            Ok(None)
+        } else {
+            Ok(Some(diff))
+        }
+    }
+
+    /// Apply onto a base state, producing the next immutable state. Purely
+    /// structural and infallible: unknown ids are no-ops because object
+    /// identity, not position, decides every operation.
+    fn apply(&self, base: &CatalogState, generation: u64) -> CatalogState {
+        let mut tables = base.tables.clone();
+        let mut views = base.views.clone();
+        let mut sequences = base.sequences.clone();
+        let mut partitions = base.partitions.clone();
+        for op in &self.ops {
+            match op {
+                CatalogDiffOp::PutTable(table) => {
+                    tables.insert((table.schema.clone(), table.name.clone()), table.clone());
+                }
+                CatalogDiffOp::DropTable(id) => {
+                    let key = tables
+                        .iter()
+                        .find(|(_, t)| t.id == *id)
+                        .map(|(k, _)| k.clone());
+                    if let Some(key) = key {
+                        tables.remove(&key);
+                    }
+                    partitions.remove(id);
+                }
+                CatalogDiffOp::PutView(view) => {
+                    views.insert((view.schema.clone(), view.name.clone()), view.clone());
+                }
+                CatalogDiffOp::DropView(id) => {
+                    let key = views
+                        .iter()
+                        .find(|(_, v)| v.id == *id)
+                        .map(|(k, _)| k.clone());
+                    if let Some(key) = key {
+                        views.remove(&key);
+                    }
+                }
+                CatalogDiffOp::PutSequence(sequence) => {
+                    sequences.insert(
+                        (sequence.schema.clone(), sequence.name.clone()),
+                        sequence.clone(),
+                    );
+                }
+                CatalogDiffOp::DropSequence(schema, name) => {
+                    sequences.remove(&(schema.clone(), name.clone()));
+                }
+                CatalogDiffOp::PutPartition(table_id, meta) => {
+                    let entry = partitions.entry(*table_id).or_default();
+                    match entry.iter_mut().find(|p| p.id == meta.id) {
+                        Some(existing) => *existing = meta.clone(),
+                        None => entry.push(meta.clone()),
+                    }
+                    entry.sort_by_key(|part| part.low_bound);
+                }
+                CatalogDiffOp::DropPartition(table_id, partition_id) => {
+                    if let Some(entry) = partitions.get_mut(table_id) {
+                        entry.retain(|p| p.id != *partition_id);
+                        if entry.is_empty() {
+                            partitions.remove(table_id);
+                        }
+                    }
+                }
+            }
+        }
+        CatalogState {
+            tables,
+            views,
+            sequences,
+            partitions,
+            generation,
+        }
+    }
+}
+
+impl Catalog {
+    /// Publish a prebuilt diff atomically with its commit (C3). Runs inside
+    /// the coordinator's publication critical section: applies the diff onto
+    /// whatever state is current — never a stale prebuild — assigns the next
+    /// generation and swaps the cell in one infallible step.
+    pub(crate) fn publish_diff(&self, diff: CatalogDiff) {
+        let generation = self.next_generation.fetch_add(1, Ordering::AcqRel);
+        let mut cell = self.state.write().unwrap_or_else(|e| e.into_inner());
+        let next = diff.apply(&cell, generation);
+        *cell = Arc::new(next);
+    }
 }
 
 pub fn scan_partitions(txn: &Transaction, table_id: u32) -> Result<Vec<PartitionMeta>, DbError> {
