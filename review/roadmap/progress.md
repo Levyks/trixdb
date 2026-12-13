@@ -543,3 +543,52 @@ Next per canonical order: **K3** (constraints module, IndexKind::PrimaryAlias, o
 ## Standard gates
 python -B review/roadmap/check.py root 600 test --workspace ; cargo clippy --workspace --all-targets -- -D warnings (also --features test-support) ; cargo fmt.
 Workspace at dda7217: 42 suites green, all gates clean.
+
+## Checkpoint — K3 complete + Q2.1 (in-progress session)
+
+Committed this session (all validated, workspace green, strict clippy clean):
+
+- `a4181ca` — **K3.3 owner-bearing guards**: guard values encode version byte +
+  owner partition + incarnation generation + canonical PK suffix. Validation is
+  explicit tri-state: live owner = UniqueViolation, absent owner = reclaimable
+  retired debt, malformed bytes = corruption error that fails closed. Backfill
+  writes owners identically to live inserts. `crates/trixdb-sql/tests/owner_guards.rs`
+  (5 tests incl. fail-closed corruption, delete/reinsert, self-update).
+- `d5e2d9c` — **K3.4 unique-index build**: hash set of exact canonical guard bytes
+  replaces the quadratic vector scan; `EngineOptions::unique_build_budget` (default
+  1M guards) bounds workspace with an explicit error and publish-nothing failure.
+  Nonunique builds track nothing. `tests/unique_build.rs` (3 tests).
+- `f316239` — **K3.5 consistency checker** (test-support only):
+  `crates/trixdb-sql/src/consistency.rs` `check_table_consistency` rebuilds row
+  keys/secondaries/guards-with-owners/partition placement from row payloads and
+  diffs both directions; buckets: missing/stale/dangling/misplaced/corrupt-owners.
+  `tests/consistency_gate.rs` verifies a fixture is clean at create/close/reopen×2
+  plus writes-through-reopen, and classifies injected corruption correctly.
+- `fe0f7c4` — **Q2.1 InputCell**: INSERT cells are Omitted/DefaultKeyword/Supplied;
+  supplied NULL no longer receives column defaults (was a wrong-results bug).
+  DEFAULT keyword recognized from sqlparser's bare-identifier surface. INSERT
+  SELECT cells always supplied. `tests/input_cells.rs` (6 tests).
+
+### Next in queue
+
+1. **Q2.2 per-row sequence evaluation** — remove `rewrite_sequence_references` +
+   lexical helpers from session.rs; bind `seq.NEXTVAL/CURRVAL` in expr.rs to
+   SequenceRef{sequence_id, generation, op}; allocation at operator boundary per
+   qualifying row in first-use order; session currval survives user rollback;
+   spec pseudocode + matrix in 03-semantics.md §Q2.2 (START WITH 11 two-row
+   `(11,11,11),(12,12,12)` shape). Nothing started.
+2. **C3 slice B** — immutable catalog refactor (snapshot-visible catalog versions;
+   admission gate + commit-time generation validation from slice A already landed).
+3. **K3.6 remainder** — broaden the matrix: cross-partition conflicts, partition
+   moves, savepoint rollback of guard claims, drop/recreate guard reuse. Much is
+   covered by existing suites; the checker exists for the gates.
+4. Then D3, C4, M1/M2, P1-P3, W1-W3, R1, Oracle-Docker comparison.
+
+### Invariants future work must respect
+
+- Guard owner layout is versioned: byte 0 = version 1, then partition u64,
+  generation u64, canonical PK key suffix. `encode_guard_owner`/`decode_guard_owner`
+  in keyutil.rs are the only codec.
+- The consistency checker derives generation as 0 — when table incarnations land
+  (drop/recreate reuse), both encode and checker must read the real generation.
+- `unique_build_budget` is usize count of guards, not bytes.
