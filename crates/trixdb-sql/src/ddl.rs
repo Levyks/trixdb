@@ -390,6 +390,9 @@ pub async fn create_view(
             explain_only: true,
             instr: None,
             view_path: &self_path,
+            // Validation is explain-only: no row is ever pulled, so an inert
+            // token is correct here.
+            cancel: crate::cancel::Cancel::never(),
         };
         let planned = plan_query(&create.query, &ctx)?;
         if planned.deferred.is_some() {
@@ -525,6 +528,7 @@ pub fn create_index(
     config: &SessionConfig,
     create: &CreateIndex,
     unique_build_budget: usize,
+    cancel: &crate::cancel::Cancel,
 ) -> Result<Option<(TableDef, IndexDef)>, DbError> {
     if create.concurrently
         || !create.include.is_empty()
@@ -578,7 +582,7 @@ pub fn create_index(
     // the new index is always last, so write only that final key. Uniqueness is
     // checked against rows already present in all table partitions.
     let partitions = partitions_for_scan(txn, catalog, &table, None)?;
-    let rows = scan_table_rows(txn, &table, &partitions, None)?;
+    let rows = scan_table_rows(txn, &table, &partitions, None, cancel)?;
     let desc = index
         .columns
         .iter()

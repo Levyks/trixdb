@@ -58,6 +58,9 @@ pub struct ReadContext<'a, 't> {
     /// behavior with no counting and is what internal DDL/DML read contexts
     /// use when no session instrumentation is available.
     pub instr: Option<&'t crate::controls::PlanInstrumentation>,
+    /// Cooperative cancellation token for the executing statement. Scan and
+    /// blocking operators poll it at least every 256 examined rows.
+    pub cancel: crate::cancel::Cancel,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -243,7 +246,12 @@ pub(crate) fn plan_query_with_column_usage<'t>(
                     })
             });
             if !eliminate {
-                exec = Box::new(SortExec::new(exec, keys));
+                exec = Box::new(SortExec::new(exec, keys).with_limits(
+                    crate::executor::OperatorLimits::new(
+                        ctx.cancel.clone(),
+                        ctx.config.operator_budget_bytes,
+                    ),
+                ));
             }
         }
     }
@@ -782,10 +790,14 @@ fn plan_select<'t>(
             raw_having,
             physical_schema,
         );
+        let limits = crate::executor::OperatorLimits::new(
+            ctx.cancel.clone(),
+            ctx.config.operator_budget_bytes,
+        );
         relation.exec = Box::new(if carry_input_for_order {
-            aggregate.with_input_carry()
+            aggregate.with_input_carry().with_limits(limits)
         } else {
-            aggregate
+            aggregate.with_limits(limits)
         });
     } else {
         if raw_having.is_some() {
@@ -808,10 +820,14 @@ fn plan_select<'t>(
     }
 
     if matches!(select.distinct, Some(Distinct::Distinct)) {
+        let limits = crate::executor::OperatorLimits::new(
+            ctx.cancel.clone(),
+            ctx.config.operator_budget_bytes,
+        );
         relation.exec = Box::new(if carry_input_for_order {
-            DistinctExec::new_with_width(relation.exec, output_schema.len())
+            DistinctExec::new_with_width(relation.exec, output_schema.len()).with_limits(limits)
         } else {
-            DistinctExec::new(relation.exec)
+            DistinctExec::new(relation.exec).with_limits(limits)
         });
     } else if matches!(select.distinct, Some(Distinct::On(_))) {
         return Err(DbError::Unsupported("DISTINCT ON is not supported".into()));
@@ -1131,11 +1147,24 @@ fn plan_table_with_joins<'t>(
                 .and_then(|predicate| extract_hash_join(predicate, left_width))
         };
         let exec: Box<dyn Executor> = if let Some((left_keys, right_keys, residual)) = hash_join {
-            Box::new(HashJoinExec::new(
-                left.exec, right.exec, join_type, left_keys, right_keys, residual,
-            ))
+            Box::new(
+                HashJoinExec::new(
+                    left.exec, right.exec, join_type, left_keys, right_keys, residual,
+                )
+                .with_limits(crate::executor::OperatorLimits::new(
+                    ctx.cancel.clone(),
+                    ctx.config.operator_budget_bytes,
+                )),
+            )
         } else {
-            Box::new(JoinExec::new(left.exec, right.exec, join_type, predicate))
+            Box::new(
+                JoinExec::new(left.exec, right.exec, join_type, predicate).with_limits(
+                    crate::executor::OperatorLimits::new(
+                        ctx.cancel.clone(),
+                        ctx.config.operator_budget_bytes,
+                    ),
+                ),
+            )
         };
         left = PlannedRelation {
             exec,
@@ -1880,6 +1909,7 @@ fn plan_table_factor<'t>(
                             access_predicate.as_ref(),
                             needed_columns.as_deref(),
                             ctx.instr,
+                            &ctx.cancel,
                         )? {
                             if seen_keys.insert(located.key) {
                                 rows.push(Row::new(located.values));
@@ -1898,6 +1928,7 @@ fn plan_table_factor<'t>(
                     scan_predicate,
                     needed_columns.as_deref(),
                     ctx.instr,
+                    &ctx.cancel,
                 )?
                 .into_iter()
                 .map(|located| Row::new(located.values))
@@ -1945,7 +1976,11 @@ fn plan_table_factor<'t>(
             .is_some_and(|scan| scan.produces_row_order());
         let mut materialized_rows = None;
         let exec: Box<dyn Executor + '_> = if let Some(scan) = lazy_scan {
-            Box::new(crate::rowstore::ScanExec::new(scan, scan_schema))
+            Box::new(crate::rowstore::ScanExec::new(
+                scan,
+                scan_schema,
+                ctx.cancel.clone(),
+            ))
         } else if scan_directives.preserve_rows {
             let rows = Arc::new(rows);
             materialized_rows = Some(Arc::clone(&rows));
@@ -2018,6 +2053,7 @@ fn plan_table_factor<'t>(
             explain_only: ctx.explain_only,
             view_path: &view_path,
             instr: ctx.instr,
+            cancel: ctx.cancel.clone(),
         };
         let planned =
             plan_query(&query, &child_ctx).map_err(|error| invalid_view_error(&view, error))?;

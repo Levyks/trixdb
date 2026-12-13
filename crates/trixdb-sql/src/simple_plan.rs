@@ -425,6 +425,7 @@ pub(crate) fn execute_simple_select(
     config: &SessionConfig,
     binds: &[Value],
     instr: Option<&crate::controls::PlanInstrumentation>,
+    cancel: &crate::cancel::Cancel,
 ) -> Result<(Vec<ColumnMeta>, Vec<Row>), DbError> {
     if plan.catalog_generation != catalog.generation() {
         return Err(DbError::Internal(
@@ -446,6 +447,7 @@ pub(crate) fn execute_simple_select(
         predicate.as_ref(),
         Some(&plan.needed_columns),
         instr,
+        cancel,
     )?;
     // The residual filter may only be skipped when the scan actually
     // performed enforces the predicate exactly; `scan_exactly_enforces` is
@@ -460,16 +462,35 @@ pub(crate) fn execute_simple_select(
     };
 
     let mut filtered = Vec::with_capacity(rows.len());
+    let mut examined = 0u64;
+    let mut charged = 0u64;
+    let sorting = !plan.sort_keys.is_empty();
     for located in rows {
+        examined += 1;
+        if examined.is_multiple_of(256) {
+            cancel.check()?;
+        }
         let row = Row::new(located.values);
         if let Some(predicate) = &residual
             && predicate.eval(&row, None)?.truthy() != Some(true)
         {
             continue;
         }
+        // Rows that survive the filter and then sort are the blocking
+        // workspace; charge them against the operator budget exactly as the
+        // generic sort executor would.
+        if sorting {
+            charged += crate::executor::estimate_row_bytes(&row);
+            if charged > config.operator_budget_bytes {
+                return Err(DbError::ResourceExceeded(format!(
+                    "sort materialization exceeds the operator budget of {} bytes",
+                    config.operator_budget_bytes
+                )));
+            }
+        }
         filtered.push(row);
     }
-    if !plan.sort_keys.is_empty() {
+    if sorting {
         let mut input_sorted = true;
         for pair in filtered.windows(2) {
             if compare_simple_rows_for_sort(&pair[0], &pair[1], &plan.sort_keys)

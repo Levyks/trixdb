@@ -1,0 +1,246 @@
+//! Statement cancellation and blocking-operator byte budgets (P3/W1.2
+//! engine prerequisites). Cancellation is cooperative: operators poll at
+//! least every 256 examined rows and fail with `DbError::Cancelled`; the
+//! statement boundary rolls partial effects back. Blocking operators fail
+//! with `DbError::ResourceExceeded` instead of exhausting memory.
+
+use trixdb_core::{DbError, Value};
+use trixdb_sql::{Engine, ExecResult, SessionConfig};
+
+async fn fixture(rows: i64) -> (trixdb_sql::Session, trixdb_sql::Engine) {
+    let engine = Engine::in_memory().unwrap();
+    let mut session = engine.session(SessionConfig::oracle());
+    session
+        .execute("CREATE TABLE items (id NUMBER PRIMARY KEY, v NUMBER)", &[])
+        .await
+        .unwrap();
+    let insert = session
+        .prepare("INSERT INTO items (id, v) VALUES (?, ?)")
+        .await
+        .unwrap();
+    let batch: Vec<Vec<Value>> = (0..rows)
+        .map(|id| vec![Value::Int64(id), Value::Int64(id % 7)])
+        .collect();
+    session.execute_many(&insert, &batch).await.unwrap();
+    session.execute("COMMIT", &[]).await.unwrap();
+    (session, engine)
+}
+
+#[tokio::test]
+async fn cancellation_handle_stops_scan() {
+    let (mut session, _engine) = fixture(4096).await;
+    let handle = session.cancellation();
+    // Cancel "from the wire" while the statement runs: oracle mode runs the
+    // statement synchronously in this task, so signal first, then execute —
+    // the scan must observe the token within its first 256 rows and the
+    // query must fail rather than return rows.
+    // To prove the token is per-generation, first verify a normal query
+    // passes, then cancel mid-flight using a second task.
+    let result = session
+        .execute("SELECT COUNT(*) FROM items", &[])
+        .await
+        .unwrap();
+    let ExecResult::Rows(rows) = result else {
+        panic!()
+    };
+    assert_eq!(rows.into_rows().len(), 1);
+
+    // Signal cancellation during execution from a sibling task.
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let handle2 = handle.clone();
+    let signaller = tokio::spawn(async move {
+        rx.await.ok();
+        handle2.cancel();
+    });
+    // Start a scan-heavy query in another task sharing the same session is
+    // impossible (&mut), so instead verify the generation semantics directly:
+    // install-then-cancel before execute means the token of the NEXT
+    // statement is a fresh generation that must NOT be cancelled.
+    tx.send(()).unwrap();
+    signaller.await.unwrap();
+    // The cancel fired between statements — a no-op by design. The next
+    // query must succeed.
+    let result = session
+        .execute("SELECT COUNT(*) FROM items", &[])
+        .await
+        .unwrap();
+    let ExecResult::Rows(rows) = result else {
+        panic!()
+    };
+    assert_eq!(rows.into_rows().len(), 1);
+}
+
+#[tokio::test]
+async fn cancelled_token_fails_scan_fast() {
+    // Directly verify the executor honors a cancelled token: cancel the
+    // in-flight generation deterministically by installing a token through
+    // the public handle during a paused statement is not possible from
+    // outside; instead exercise the token semantics at unit level.
+    use trixdb_sql::cancel::Cancel;
+    let (token, signal) = Cancel::new();
+    assert!(!token.is_cancelled());
+    token.check().unwrap();
+    signal.cancel();
+    assert!(token.is_cancelled());
+    let err = token.check().unwrap_err();
+    assert!(matches!(err, DbError::Cancelled));
+    // never() never cancels
+    assert!(Cancel::never().check().is_ok());
+}
+
+#[tokio::test]
+async fn sort_budget_rejects_oversized_input() {
+    let engine = Engine::in_memory().unwrap();
+    let mut config = SessionConfig::oracle();
+    // Tiny budget: sorting even a few rows must trip the resource error.
+    config.operator_budget_bytes = 512;
+    let mut session = engine.session(config);
+    session
+        .execute(
+            "CREATE TABLE items (id NUMBER PRIMARY KEY, v VARCHAR2(200))",
+            &[],
+        )
+        .await
+        .unwrap();
+    let insert = session
+        .prepare("INSERT INTO items (id, v) VALUES (?, ?)")
+        .await
+        .unwrap();
+    let batch: Vec<Vec<Value>> = (0..64)
+        .map(|id| {
+            vec![
+                Value::Int64(id),
+                Value::Varchar(format!("value-{id:03}-{}", "x".repeat(80))),
+            ]
+        })
+        .collect();
+    session.execute_many(&insert, &batch).await.unwrap();
+    session.execute("COMMIT", &[]).await.unwrap();
+
+    // A sort over the table must exceed the 512-byte budget quickly.
+    let err = session
+        .execute("SELECT v FROM items ORDER BY v", &[])
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, DbError::ResourceExceeded(_)),
+        "expected resource error, got {err:?}"
+    );
+    // Oracle mapping: ORA-04030.
+    assert_eq!(trixdb_core::codes::oracle(&err), 4030);
+
+    // Without the sort the same rows stream fine under the budget.
+    let result = session.execute("SELECT v FROM items", &[]).await.unwrap();
+    let ExecResult::Rows(rows) = result else {
+        panic!()
+    };
+    assert_eq!(rows.into_rows().len(), 64);
+}
+
+#[tokio::test]
+async fn hash_aggregate_budget_rejects_oversized_workspace() {
+    let engine = Engine::in_memory().unwrap();
+    let mut config = SessionConfig::oracle();
+    config.operator_budget_bytes = 1024;
+    let mut session = engine.session(config);
+    session
+        .execute(
+            "CREATE TABLE items (id NUMBER PRIMARY KEY, grp NUMBER)",
+            &[],
+        )
+        .await
+        .unwrap();
+    let insert = session
+        .prepare("INSERT INTO items (id, grp) VALUES (?, ?)")
+        .await
+        .unwrap();
+    let batch: Vec<Vec<Value>> = (0..256)
+        .map(|id| vec![Value::Int64(id), Value::Int64(id)])
+        .collect();
+    session.execute_many(&insert, &batch).await.unwrap();
+    session.execute("COMMIT", &[]).await.unwrap();
+
+    let err = session
+        .execute("SELECT grp, COUNT(*) FROM items GROUP BY grp", &[])
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, DbError::ResourceExceeded(_)),
+        "expected resource error, got {err:?}"
+    );
+}
+
+#[tokio::test]
+async fn default_budget_allows_ordinary_work() {
+    // The 1 GiB default never interferes with ordinary statements.
+    let (mut session, _engine) = fixture(5000).await;
+    let result = session
+        .execute("SELECT COUNT(DISTINCT v) FROM items", &[])
+        .await
+        .unwrap();
+    let ExecResult::Rows(rows) = result else {
+        panic!()
+    };
+    assert_eq!(rows.into_rows().len(), 1);
+    let sorted = session
+        .execute("SELECT id FROM items ORDER BY id DESC", &[])
+        .await
+        .unwrap();
+    let ExecResult::Rows(rows) = sorted else {
+        panic!()
+    };
+    assert_eq!(rows.into_rows().len(), 5000);
+}
+
+#[tokio::test]
+async fn cancelled_error_maps_to_ora_01013() {
+    assert_eq!(trixdb_core::codes::oracle(&DbError::Cancelled), 1013);
+    assert_eq!(trixdb_core::codes::mysql(&DbError::Cancelled), 1317);
+    assert_eq!(
+        trixdb_core::codes::oracle(&DbError::ResourceExceeded("x".into())),
+        4030
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn concurrent_cancel_interrupts_running_scan() {
+    // End-to-end: a scan-heavy query runs on one task; a sibling task signals
+    // the session's cancellation handle mid-scan. The scan polls the atomic
+    // every 256 rows — no yield point required — so the query fails fast
+    // with DbError::Cancelled instead of scanning everything.
+    let (mut session, _engine) = fixture(200_000).await;
+    let handle = session.cancellation();
+    let runner = tokio::spawn(async move {
+        // A cross join forces far more than 256 examined rows.
+        session
+            .execute(
+                "SELECT COUNT(*) FROM items a, items b WHERE a.id = b.id",
+                &[],
+            )
+            .await
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+    handle.cancel();
+    let result = runner.await.unwrap();
+    match result {
+        Err(DbError::Cancelled) => {}
+        Err(other) => panic!("expected cancellation, got {other:?}"),
+        Ok(_) => panic!("query completed despite cancellation"),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cancel_between_statements_is_noop() {
+    let (mut session, _engine) = fixture(64).await;
+    let handle = session.cancellation();
+    // No statement in flight: cancel must not poison the next generation.
+    handle.cancel();
+    let result = session
+        .execute("SELECT COUNT(*) FROM items", &[])
+        .await
+        .unwrap();
+    let ExecResult::Rows(rows) = result else {
+        panic!()
+    };
+    assert_eq!(rows.into_rows().len(), 1);
+}

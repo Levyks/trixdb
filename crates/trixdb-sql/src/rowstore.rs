@@ -549,8 +549,9 @@ pub fn scan_table_rows(
     table: &TableDef,
     partitions: &[PartitionMeta],
     predicate: Option<&BoundExpr>,
+    cancel: &crate::cancel::Cancel,
 ) -> Result<Vec<LocatedRow>, DbError> {
-    scan_table_rows_projected(txn, table, partitions, predicate, None, None)
+    scan_table_rows_projected(txn, table, partitions, predicate, None, None, cancel)
 }
 
 /// Scan a table while decoding only columns proven needed by the query. The
@@ -563,6 +564,7 @@ pub fn scan_table_rows_projected(
     predicate: Option<&BoundExpr>,
     needed_columns: Option<&[bool]>,
     instr: Option<&PlanInstrumentation>,
+    cancel: &crate::cancel::Cancel,
 ) -> Result<Vec<LocatedRow>, DbError> {
     if needed_columns.is_some_and(|needed| needed.len() != table.columns.len()) {
         return Err(DbError::Internal(format!(
@@ -584,7 +586,14 @@ pub fn scan_table_rows_projected(
     let force_base = instr.is_some_and(|instr| instr.controls.force_base_scan);
     let analysis = analyze_predicate(predicate, table);
     let mut out = Vec::new();
+    let mut examined = 0u64;
     for partition in partitions {
+        // Cancellation is polled per partition batch and per scanned row in
+        // the range helpers below; a point lookup examines one key.
+        examined += 1;
+        if examined.is_multiple_of(256) {
+            cancel.check()?;
+        }
         if !force_base && let Some(key) = full_pk_lookup_key(table, &analysis) {
             if let Some(instr) = instr {
                 instr.stats.count(&instr.stats.point_scans, 1);
@@ -611,6 +620,7 @@ pub fn scan_table_rows_projected(
                 ScanRead {
                     needed_columns,
                     instr,
+                    cancel,
                 },
                 &mut out,
             )?;
@@ -630,6 +640,7 @@ pub fn scan_table_rows_projected(
                 ScanRead {
                     needed_columns,
                     instr,
+                    cancel,
                 },
                 &mut out,
             )?;
@@ -647,6 +658,7 @@ pub fn scan_table_rows_projected(
             ScanRead {
                 needed_columns,
                 instr,
+                cancel,
             },
             &mut out,
         )?;
@@ -873,6 +885,7 @@ fn decode_scanned_row(
 struct ScanRead<'a> {
     needed_columns: Option<&'a [bool]>,
     instr: Option<&'a PlanInstrumentation>,
+    cancel: &'a crate::cancel::Cancel,
 }
 
 fn scan_row_range(
@@ -883,7 +896,12 @@ fn scan_row_range(
     read: ScanRead<'_>,
     out: &mut Vec<LocatedRow>,
 ) -> Result<(), DbError> {
+    let mut examined = 0u64;
     for (key, bytes) in txn.scan(partition, start, end)? {
+        examined += 1;
+        if examined.is_multiple_of(256) {
+            read.cancel.check()?;
+        }
         out.push(LocatedRow {
             partition,
             key,
@@ -912,7 +930,12 @@ fn scan_index_range(
             )
         })
         .collect::<Vec<_>>();
+    let mut examined = 0u64;
     for (key, _) in txn.scan(partition, range.0, range.1)? {
+        examined += 1;
+        if examined.is_multiple_of(256) {
+            read.cancel.check()?;
+        }
         let suffix = index_key_pk_suffix(&key, table.id, index.id, &index_columns)?;
         let row_key = row_key_for_pk_suffix(table.id, &suffix);
         if let Some(bytes) = txn.get(partition, &row_key)? {
@@ -1697,11 +1720,22 @@ impl<'a> LazyScan<'a> {
 pub(crate) struct ScanExec<'a> {
     scan: LazyScan<'a>,
     schema: Vec<trixdb_core::ColumnMeta>,
+    cancel: crate::cancel::Cancel,
+    examined: u64,
 }
 
 impl<'a> ScanExec<'a> {
-    pub(crate) fn new(scan: LazyScan<'a>, schema: Vec<trixdb_core::ColumnMeta>) -> Self {
-        Self { scan, schema }
+    pub(crate) fn new(
+        scan: LazyScan<'a>,
+        schema: Vec<trixdb_core::ColumnMeta>,
+        cancel: crate::cancel::Cancel,
+    ) -> Self {
+        Self {
+            scan,
+            schema,
+            cancel,
+            examined: 0,
+        }
     }
 }
 
@@ -1711,6 +1745,13 @@ impl crate::executor::Executor for ScanExec<'_> {
     }
 
     fn next_row(&mut self) -> Result<Option<trixdb_core::Row>, DbError> {
+        // Cancellation is polled at least every 256 examined rows, counting
+        // every consumed input row — including ones a parent filter will
+        // drop, since the scan itself does the examining here.
+        self.examined += 1;
+        if self.examined.is_multiple_of(256) {
+            self.cancel.check()?;
+        }
         Ok(self
             .scan
             .next_row()?

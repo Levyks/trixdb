@@ -50,6 +50,16 @@ pub enum DbError {
         "recovery required: close and reopen the database so startup recovery can complete: {0}"
     )]
     RecoveryRequired(String),
+    /// The statement was cancelled before completion. Maps to Oracle
+    /// ORA-01013 (user requested cancel of current operation). Partial
+    /// statement effects are rolled back by the statement boundary.
+    #[error("operation cancelled")]
+    Cancelled,
+    /// A blocking operator (sort, hash build, aggregate) exceeded its byte
+    /// budget. The statement fails explicitly rather than exhausting memory;
+    /// spilling is not implemented.
+    #[error("resource budget exceeded: {0}")]
+    ResourceExceeded(String),
 }
 
 impl From<std::io::Error> for DbError {

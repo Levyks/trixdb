@@ -149,6 +149,8 @@ pub fn error_category(error: &DbError) -> &'static str {
         DbError::Constraint(_) => "constraint",
         DbError::Internal(_) => "internal",
         DbError::CommitOutcomeUnknown { .. } => "commit_outcome_unknown",
+        DbError::Cancelled => "cancelled",
+        DbError::ResourceExceeded(_) => "resource_exceeded",
         DbError::RecoveryRequired(_) => "recovery_required",
     }
 }

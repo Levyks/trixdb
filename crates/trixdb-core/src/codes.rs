@@ -30,6 +30,11 @@ pub fn oracle(error: &DbError) -> u32 {
         // text; adapters must never expose storage details.
         DbError::CommitOutcomeUnknown { .. } => 600,
         DbError::RecoveryRequired(_) => 600,
+        // ORA-01013: user requested cancel of current operation — exact match.
+        DbError::Cancelled => 1013,
+        // ORA-04030: out of process memory when trying to allocate — the real
+        // Oracle code a too-large in-memory operation surfaces as.
+        DbError::ResourceExceeded(_) => 4030,
     }
 }
 
@@ -54,6 +59,10 @@ pub fn mysql(error: &DbError) -> u16 {
         DbError::Internal(_) => 1105,
         DbError::CommitOutcomeUnknown { .. } => 1105,
         DbError::RecoveryRequired(_) => 1105,
+        // ER_QUERY_INTERRUPTED (1317) for cancellation; ER_OUTOFMEMORY (1031)
+        // for operator budgets.
+        DbError::Cancelled => 1317,
+        DbError::ResourceExceeded(_) => 1031,
     }
 }
 
@@ -79,6 +88,8 @@ mod tests {
                 detail: "d".into(),
             },
             DbError::RecoveryRequired("r".into()),
+            DbError::Cancelled,
+            DbError::ResourceExceeded("b".into()),
             DbError::AuthenticationFailed,
             DbError::Unsupported("u".into()),
             DbError::Constraint("c".into()),

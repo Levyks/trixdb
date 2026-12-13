@@ -29,6 +29,78 @@ pub fn collect(
     Ok((schema, rows))
 }
 
+/// Cheap conservative byte estimate of one materialized row: fixed per-row
+/// container overhead plus payload sizes. Deliberately approximate — the
+/// budget is a resource bound, not an accounting exactness.
+pub(crate) fn estimate_row_bytes(row: &Row) -> u64 {
+    const ROW_OVERHEAD: u64 = 64;
+    ROW_OVERHEAD
+        + row
+            .values
+            .iter()
+            .map(|value| match value {
+                Value::Null => 8,
+                Value::Bool(_) => 8,
+                Value::Int64(_) => 16,
+                Value::Float64(_) => 16,
+                Value::Decimal(_) => 24,
+                Value::Timestamp(_) => 16,
+                Value::Varchar(text) => 24 + text.len() as u64,
+                Value::Bytes(bytes) => 24 + bytes.len() as u64,
+            })
+            .sum::<u64>()
+}
+
+/// Resource limits shared by blocking executors: cooperative cancellation
+/// polled at input rows, and a byte budget over materialized input.
+#[derive(Clone)]
+pub(crate) struct OperatorLimits {
+    pub cancel: crate::cancel::Cancel,
+    pub budget_bytes: u64,
+    charged: u64,
+}
+
+impl Default for OperatorLimits {
+    fn default() -> Self {
+        Self {
+            cancel: crate::cancel::Cancel::never(),
+            budget_bytes: u64::MAX,
+            charged: 0,
+        }
+    }
+}
+
+impl OperatorLimits {
+    pub(crate) fn new(cancel: crate::cancel::Cancel, budget_bytes: u64) -> Self {
+        Self {
+            cancel,
+            budget_bytes,
+            charged: 0,
+        }
+    }
+
+    /// Account one input row: poll cancellation every 256 rows, charge the
+    /// row's estimated bytes against the budget, fail explicitly on either.
+    pub(crate) fn account_row(
+        &mut self,
+        examined: u64,
+        row: &Row,
+        operator: &str,
+    ) -> Result<(), DbError> {
+        if examined.is_multiple_of(256) {
+            self.cancel.check()?;
+        }
+        self.charged += estimate_row_bytes(row);
+        if self.charged > self.budget_bytes {
+            return Err(DbError::ResourceExceeded(format!(
+                "{operator} materialization exceeds the operator budget of {} bytes",
+                self.budget_bytes
+            )));
+        }
+        Ok(())
+    }
+}
+
 pub struct VecExec {
     schema: Vec<ColumnMeta>,
     rows: VecExecRows,
@@ -404,6 +476,8 @@ pub struct DistinctExec<'a> {
     seen_keys: Vec<Vec<Value>>,
     key_domains: Vec<Option<NumericDomain>>,
     distinct_width: Option<usize>,
+    limits: OperatorLimits,
+    examined: u64,
 }
 
 impl<'a> DistinctExec<'a> {
@@ -415,6 +489,8 @@ impl<'a> DistinctExec<'a> {
             seen_keys: Vec::new(),
             key_domains,
             distinct_width: None,
+            limits: OperatorLimits::default(),
+            examined: 0,
         }
     }
 
@@ -426,7 +502,15 @@ impl<'a> DistinctExec<'a> {
             seen_keys: Vec::new(),
             key_domains,
             distinct_width: Some(width),
+            limits: OperatorLimits::default(),
+            examined: 0,
         }
+    }
+
+    /// Attach cancellation and a byte budget over the dedup workspace.
+    pub(crate) fn with_limits(mut self, limits: OperatorLimits) -> Self {
+        self.limits = limits;
+        self
     }
 }
 
@@ -437,6 +521,8 @@ impl<'a> Executor for DistinctExec<'a> {
 
     fn next_row(&mut self) -> Result<Option<Row>, DbError> {
         while let Some(row) = self.input.next_row()? {
+            self.examined += 1;
+            self.limits.account_row(self.examined, &row, "distinct")?;
             let width = self.distinct_width.unwrap_or(row.values.len());
             let domains = &self.key_domains[..width];
             let key = coerce_key_row(&row.values[..width], domains)?;
@@ -470,6 +556,8 @@ pub struct SortExec<'a> {
     rows: VecDeque<Row>,
     initialized: bool,
     carry_input_row: bool,
+    limits: OperatorLimits,
+    examined: u64,
 }
 
 impl<'a> SortExec<'a> {
@@ -482,11 +570,19 @@ impl<'a> SortExec<'a> {
             rows: VecDeque::new(),
             initialized: false,
             carry_input_row: false,
+            limits: OperatorLimits::default(),
+            examined: 0,
         }
     }
 
     pub fn with_input_carry(mut self) -> Self {
         self.carry_input_row = true;
+        self
+    }
+
+    /// Attach cancellation and a byte budget over the materialized input.
+    pub(crate) fn with_limits(mut self, limits: OperatorLimits) -> Self {
+        self.limits = limits;
         self
     }
 
@@ -497,6 +593,8 @@ impl<'a> SortExec<'a> {
         let mut rows = Vec::new();
         let mut input_sorted = true;
         while let Some(row) = input.next_row()? {
+            self.examined += 1;
+            self.limits.account_row(self.examined, &row, "sort")?;
             if input_sorted
                 && let Some(previous) = rows.last()
                 && compare_rows_for_sort(previous, &row, &self.keys)? == std::cmp::Ordering::Greater
@@ -611,6 +709,8 @@ pub struct JoinExec<'a> {
     unmatched_right: VecDeque<Row>,
     initialized_right: bool,
     emitted_unmatched_right: bool,
+    limits: OperatorLimits,
+    examined: u64,
 }
 
 impl<'a> JoinExec<'a> {
@@ -645,7 +745,15 @@ impl<'a> JoinExec<'a> {
             unmatched_right: VecDeque::new(),
             initialized_right: false,
             emitted_unmatched_right: false,
+            limits: OperatorLimits::default(),
+            examined: 0,
         }
+    }
+
+    /// Attach cancellation and a byte budget over the materialized right side.
+    pub(crate) fn with_limits(mut self, limits: OperatorLimits) -> Self {
+        self.limits = limits;
+        self
     }
 
     fn initialize_right(&mut self) -> Result<(), DbError> {
@@ -656,6 +764,9 @@ impl<'a> JoinExec<'a> {
             return Ok(());
         };
         while let Some(row) = right.next_row()? {
+            self.examined += 1;
+            self.limits
+                .account_row(self.examined, &row, "nested-loop right side")?;
             self.right_rows.push(row);
         }
         self.matched_right = vec![false; self.right_rows.len()];
@@ -779,6 +890,8 @@ pub struct HashJoinExec<'a> {
     unmatched_right: VecDeque<Row>,
     initialized_right: bool,
     emitted_unmatched_right: bool,
+    limits: OperatorLimits,
+    examined: u64,
 }
 
 impl<'a> HashJoinExec<'a> {
@@ -837,7 +950,15 @@ impl<'a> HashJoinExec<'a> {
             unmatched_right: VecDeque::new(),
             initialized_right: false,
             emitted_unmatched_right: false,
+            limits: OperatorLimits::default(),
+            examined: 0,
         }
+    }
+
+    /// Attach cancellation and a byte budget over the build side.
+    pub(crate) fn with_limits(mut self, limits: OperatorLimits) -> Self {
+        self.limits = limits;
+        self
     }
 
     fn initialize_right(&mut self) -> Result<(), DbError> {
@@ -848,6 +969,9 @@ impl<'a> HashJoinExec<'a> {
             return Ok(());
         };
         while let Some(row) = right.next_row()? {
+            self.examined += 1;
+            self.limits
+                .account_row(self.examined, &row, "hash join build")?;
             let row_index = self.right_rows.len();
             let key_values = self
                 .right_keys
@@ -1006,6 +1130,7 @@ pub struct HashAggregateExec<'a> {
     rows: VecDeque<Row>,
     initialized: bool,
     carry_input_row: bool,
+    limits: OperatorLimits,
 }
 
 impl<'a> HashAggregateExec<'a> {
@@ -1035,11 +1160,18 @@ impl<'a> HashAggregateExec<'a> {
             rows: VecDeque::new(),
             initialized: false,
             carry_input_row: false,
+            limits: OperatorLimits::default(),
         }
     }
 
     pub fn with_input_carry(mut self) -> Self {
         self.carry_input_row = true;
+        self
+    }
+
+    /// Attach cancellation and a byte budget over the grouping workspace.
+    pub(crate) fn with_limits(mut self, limits: OperatorLimits) -> Self {
+        self.limits = limits;
         self
     }
 
@@ -1052,6 +1184,8 @@ impl<'a> HashAggregateExec<'a> {
         let mut row_count = 0usize;
         while let Some(row) = input.next_row()? {
             row_count += 1;
+            self.limits
+                .account_row(row_count as u64, &row, "hash aggregate")?;
             let mut key = Vec::with_capacity(self.group_exprs.len());
             for expression in &self.group_exprs {
                 key.push(expression.eval(&row, None)?);

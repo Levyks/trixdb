@@ -40,6 +40,10 @@ pub struct WriteEnv<'a> {
     pub storage: &'a Storage,
     pub catalog: &'a crate::catalog::CatalogState,
     pub live_catalog: &'a crate::catalog::Catalog,
+    /// Cooperative cancellation token of the executing statement. DML source
+    /// scans (INSERT..SELECT, UPDATE/DELETE driving scans) poll it through
+    /// their executors.
+    pub cancel: crate::cancel::Cancel,
 }
 
 pub async fn insert(
@@ -99,6 +103,7 @@ pub async fn insert(
         insert,
         target_columns.len(),
         sequence_currval,
+        env.cancel.clone(),
     )
     .await?;
     // VALUES expressions evaluate here — once per row at the async boundary —
@@ -250,6 +255,7 @@ async fn insert_input_rows(
     insert: &Insert,
     width: usize,
     sequence_currval: &mut crate::seqproj::SequenceCurrval,
+    cancel: crate::cancel::Cancel,
 ) -> Result<InsertInputRows, DbError> {
     let Some(source) = &insert.source else {
         if width == 0 {
@@ -322,6 +328,7 @@ async fn insert_input_rows(
                 explain_only: false,
                 instr: None,
                 view_path: &[],
+                cancel,
             };
             let (schema, rows, deferred) = collect_planned_maybe_deferred(source, &ctx)?;
             if schema.len() != width {
@@ -546,7 +553,7 @@ pub async fn update(
         .all(|(column_idx, _)| !dependencies.contains(column_idx));
 
     let partitions = partitions_for_scan(txn, catalog, &table, predicate.as_ref())?;
-    let rows = scan_table_rows(txn, &table, &partitions, predicate.as_ref())?;
+    let rows = scan_table_rows(txn, &table, &partitions, predicate.as_ref(), &env.cancel)?;
     let mut affected = 0u64;
     for located in rows {
         let original = Row::new(located.values.clone());
@@ -598,6 +605,7 @@ pub fn delete(
     config: &SessionConfig,
     inputs: crate::params::BindInputs<'_>,
     delete: &Delete,
+    cancel: &crate::cancel::Cancel,
 ) -> Result<u64, DbError> {
     let binds = inputs.values;
     let layout = inputs.layout;
@@ -628,7 +636,7 @@ pub fn delete(
         .map(|expr| binder.bind(expr, &scope))
         .transpose()?;
     let partitions = partitions_for_scan(txn, catalog, &table, predicate.as_ref())?;
-    let rows = scan_table_rows(txn, &table, &partitions, predicate.as_ref())?;
+    let rows = scan_table_rows(txn, &table, &partitions, predicate.as_ref(), cancel)?;
     let mut affected = 0u64;
     for located in rows {
         let row = Row::new(located.values.clone());

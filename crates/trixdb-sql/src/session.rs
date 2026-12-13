@@ -243,6 +243,7 @@ impl Engine {
             txn_scope: TxnScope::Idle,
             invalidated: false,
             pinned_catalog: None,
+            cancel_handle: crate::cancel::CancelHandle::default(),
             sequence_currval: crate::seqproj::SequenceCurrval::new(),
             catalog_dirty: false,
             txn_generation: 0,
@@ -741,6 +742,9 @@ pub struct Session {
     /// Planning, access paths, virtual tables and transaction reads use this
     /// pin — never the live catalog — for the life of the transaction.
     pinned_catalog: Option<Arc<crate::catalog::CatalogState>>,
+    /// Session-stable cancellation slot: the wire layer holds a clone and
+    /// cancels whatever statement generation is in flight right now.
+    cancel_handle: crate::cancel::CancelHandle,
     /// Destructive schema generation captured when the current transaction
     /// began. A commit that finds the generation advanced must be rejected:
     /// the transaction's reads and writes were planned against object
@@ -763,11 +767,30 @@ struct StatementEnv<'a> {
     engine: &'a Engine,
     config: &'a SessionConfig,
     catalog: &'a crate::catalog::CatalogState,
+    /// Cooperative cancellation token of the executing statement, threaded
+    /// into scan and blocking operators.
+    cancel: crate::cancel::Cancel,
+}
+
+/// Clears the session's cancellation slot when the statement boundary exits
+/// by any path, so a later break can never cancel a finished generation.
+struct CancelSlotGuard(crate::cancel::CancelHandle);
+impl Drop for CancelSlotGuard {
+    fn drop(&mut self) {
+        self.0.clear();
+    }
 }
 
 impl Session {
     pub fn config(&self) -> &SessionConfig {
         &self.config
+    }
+
+    /// Cancellation handle for the in-flight statement. Cloning shares the
+    /// same generation slot; cancelling between statements is a no-op, and a
+    /// signal never reaches into a future statement.
+    pub fn cancellation(&self) -> crate::cancel::CancelHandle {
+        self.cancel_handle.clone()
     }
 
     /// Replace this session's execution-path controls. Test-support only:
@@ -959,6 +982,14 @@ impl Session {
         precompiled_usage: Option<Arc<QueryColumnUsage>>,
         precompiled_plan: Option<Arc<SimpleSelectPlan>>,
     ) -> Result<ExecResult, DbError> {
+        // One cancellation generation per statement. The signal half lives in
+        // the session slot for the wire layer; the token half threads into
+        // every executor this statement builds. The slot clears when the
+        // boundary exits by any path, so a break can never cancel the wrong
+        // generation.
+        let (cancel, signal) = crate::cancel::Cancel::new();
+        self.cancel_handle.install(signal);
+        let _slot_guard = CancelSlotGuard(self.cancel_handle.clone());
         // SQL transaction-control statements are session operations rather
         // than ordinary savepoint-wrapped work (D3.6). They dispatch before
         // ensure_txn: control flow must never open a storage snapshot just
@@ -1117,6 +1148,7 @@ impl Session {
                     engine: &self.engine,
                     config: &self.config,
                     catalog: &pinned,
+                    cancel: cancel.clone(),
                 },
                 txn,
                 sequence_currval,
@@ -1233,6 +1265,9 @@ impl Session {
                     explain_only: false,
                     view_path: &[],
                     instr: None,
+                    // Describe probes never pull a row; cancellation is
+                    // irrelevant and the token is inert.
+                    cancel: crate::cancel::Cancel::never(),
                 };
                 let planned = plan_query(query, &ctx)?;
                 let schema = match &planned.deferred {
@@ -1567,6 +1602,7 @@ impl Session {
                         config,
                         binds,
                         Some(instr),
+                        &env.cancel,
                     )?;
                     return Ok((ExecResult::Rows(QueryResult::new(schema, rows)), Vec::new()));
                 }
@@ -1581,6 +1617,7 @@ impl Session {
                     explain_only: false,
                     view_path: &[],
                     instr: Some(instr),
+                    cancel: env.cancel.clone(),
                 };
                 let planned = if let Some(usage) = prepared_query.column_usage {
                     plan_query_with_column_usage(query, &ctx, usage)?
@@ -1636,6 +1673,7 @@ impl Session {
                         explain_only: true,
                         view_path: &[],
                         instr: Some(prepared_query.instr),
+                        cancel: env.cancel.clone(),
                     };
                     // Build and validate the ordinary physical plan, including
                     // access-path selection and pruning, but do not pull rows.
@@ -1688,6 +1726,7 @@ impl Session {
                         storage: &engine.inner.storage,
                         catalog: catalog_state,
                         live_catalog: engine.inner.catalog.as_ref(),
+                        cancel: env.cancel.clone(),
                     },
                     config,
                     crate::params::BindInputs::new(binds, &parsed.bind_layout),
@@ -1704,6 +1743,7 @@ impl Session {
                         storage: &engine.inner.storage,
                         catalog: catalog_state,
                         live_catalog: engine.inner.catalog.as_ref(),
+                        cancel: env.cancel.clone(),
                     },
                     config,
                     crate::params::BindInputs::new(binds, &parsed.bind_layout),
@@ -1720,6 +1760,7 @@ impl Session {
                     config,
                     crate::params::BindInputs::new(binds, &parsed.bind_layout),
                     statement,
+                    &env.cancel,
                 )?;
                 Ok((ExecResult::Affected(affected), Vec::new()))
             }
@@ -1749,6 +1790,7 @@ impl Session {
                     config,
                     create,
                     engine.inner.unique_build_budget,
+                    &env.cancel,
                 )?;
                 Ok((ExecResult::Affected(0), Vec::new()))
             }

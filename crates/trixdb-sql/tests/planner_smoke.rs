@@ -31,6 +31,7 @@ fn config() -> SessionConfig {
         schema: "DEFAULT".into(),
         empty_string_as_null: true,
         autocommit: false,
+        operator_budget_bytes: 1 << 30,
     }
 }
 
@@ -105,6 +106,7 @@ fn query_rows(storage: &Storage, catalog: &Catalog, sql: &str) -> Vec<Row> {
         explain_only: false,
         view_path: &[],
         instr: None,
+        cancel: trixdb_sql::cancel::Cancel::never(),
     };
     let (_, rows) = collect(plan_query(&query, &ctx).unwrap().exec).unwrap();
     txn.rollback();

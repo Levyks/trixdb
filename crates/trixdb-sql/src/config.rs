@@ -59,6 +59,9 @@ impl CreationContext {
             schema: self.schema.clone(),
             empty_string_as_null: self.empty_string_as_null,
             autocommit: false,
+            // CreationContext is language-only; rebinding stored expressions
+            // uses the stock operator budget.
+            operator_budget_bytes: 1 << 30,
         }
     }
 }
@@ -73,6 +76,13 @@ pub struct SessionConfig {
     pub empty_string_as_null: bool,
     /// Whether each DML statement commits implicitly.
     pub autocommit: bool,
+    /// Byte budget for one blocking operator's materialization — sort input,
+    /// hash-join build side, hash aggregate or distinct workspace. Blocking
+    /// operators may need their full input; exceeding the budget fails the
+    /// statement with an explicit resource error rather than exhausting
+    /// memory, until spilling is implemented. The estimate counts value
+    /// payload bytes plus per-row overhead and is deliberately conservative.
+    pub operator_budget_bytes: u64,
 }
 
 impl SessionConfig {
@@ -82,6 +92,7 @@ impl SessionConfig {
             schema: "DEFAULT".to_string(),
             empty_string_as_null: true,
             autocommit: false,
+            operator_budget_bytes: 1 << 30,
         }
     }
 
@@ -91,6 +102,7 @@ impl SessionConfig {
             schema: "DEFAULT".to_string(),
             empty_string_as_null: false,
             autocommit: true,
+            operator_budget_bytes: 1 << 30,
         }
     }
 }
