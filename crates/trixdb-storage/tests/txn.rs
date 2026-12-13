@@ -80,6 +80,7 @@ async fn coordinator_rejects_same_batch_write_conflict() {
         conflict_keys: Vec::new(),
         reply: reply1,
         lease: None,
+        completion: None,
     })
     .await
     .unwrap();
@@ -89,6 +90,7 @@ async fn coordinator_rejects_same_batch_write_conflict() {
         conflict_keys: Vec::new(),
         reply: reply2,
         lease: None,
+        completion: None,
     })
     .await
     .unwrap();
@@ -131,6 +133,7 @@ async fn coordinator_lock_only_keys_do_not_poison_same_batch() {
             conflict_keys,
             reply,
             lease: None,
+            completion: None,
         })
         .await
         .unwrap();
@@ -158,6 +161,7 @@ async fn coordinator_rejects_same_batch_write_then_lock_conflict() {
         conflict_keys: Vec::new(),
         reply: reply1,
         lease: None,
+        completion: None,
     })
     .await
     .unwrap();
@@ -167,6 +171,7 @@ async fn coordinator_rejects_same_batch_write_then_lock_conflict() {
         conflict_keys: vec![(0, b"same".to_vec())],
         reply: reply2,
         lease: None,
+        completion: None,
     })
     .await
     .unwrap();
@@ -235,6 +240,7 @@ async fn coordinator_applies_partition_zero_after_data_partitions() {
         conflict_keys: Vec::new(),
         reply: reply1,
         lease: None,
+        completion: None,
     })
     .await
     .unwrap();
@@ -244,6 +250,7 @@ async fn coordinator_applies_partition_zero_after_data_partitions() {
         conflict_keys: Vec::new(),
         reply: reply2,
         lease: None,
+        completion: None,
     })
     .await
     .unwrap();

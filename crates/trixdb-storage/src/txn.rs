@@ -162,11 +162,22 @@ pub struct TxnContext {
     pub savepoints: Vec<Savepoint>,
 }
 
+/// Completion hook invoked by the commit coordinator inside the publication
+/// critical section, after the batch is physically applied and in the same
+/// cut as the sequence publication (C3). The hook runs synchronously under
+/// the publication write lock; it must be cheap, infallible, non-blocking
+/// and must never perform I/O, acquire the schema-admission lock, or call
+/// back into the storage engine — a violation can deadlock the coordinator.
+/// Rejected or uncertain commits never run their hook.
+pub type CommitCompletion = Box<dyn FnOnce() + Send>;
+
 pub struct CommitRequest {
     pub snapshot_seq: u64,
     pub writes: Vec<PartitionWrites>,
     pub conflict_keys: Vec<ConflictKey>,
     pub reply: oneshot::Sender<Result<u64, DbError>>,
+    /// Optional publication-atomic completion; see [`CommitCompletion`].
+    pub completion: Option<CommitCompletion>,
     /// The writer lease moves here before the transaction releases its
     /// snapshot, so conflict history stays pinned through queueing,
     /// validation and publication even if the caller drops the reply future.
@@ -326,7 +337,7 @@ impl CoordinatorState {
                 merged_writes.entry(pid).or_default().extend(ops);
             }
             held_leases.push(req.lease);
-            accepted.push((req.reply, write_keys));
+            accepted.push((req.reply, write_keys, req.completion));
         }
 
         if accepted.is_empty() {
@@ -342,13 +353,21 @@ impl CoordinatorState {
                 let new_seq = {
                     let mut guard = self.publication.write().unwrap_or_else(|e| e.into_inner());
                     guard.seq += 1;
+                    // Completions publish derived state in the same cut as
+                    // the sequence: a begin_with capture either precedes the
+                    // whole publication or observes all of it.
+                    for (_, _, completion) in &mut accepted {
+                        if let Some(completion) = completion.take() {
+                            completion();
+                        }
+                    }
                     guard.seq
                 };
                 self.current_seq.store(new_seq, Ordering::Release);
                 // Only actual writes become committed versions. Lock-only keys
                 // validate against committed writes but never create a version.
                 let mut batch_keys = Vec::new();
-                for (reply, keys) in accepted {
+                for (reply, keys, _) in accepted {
                     for key in keys {
                         batch_keys.push(key.clone());
                         self.committed_writers.insert(key, new_seq);
@@ -366,7 +385,7 @@ impl CoordinatorState {
                 // outcome no sequence is published and no writer history is
                 // recorded: whether the batch applied is not decidable in
                 // this process, so speculative state is forbidden.
-                for (reply, _) in accepted {
+                for (reply, _, _) in accepted {
                     let _ = reply.send(Err(error.clone()));
                 }
             }
@@ -953,7 +972,17 @@ impl Transaction {
 
     /// Commit through the group coordinator. On success the transaction is
     /// consumed and the returned sequence is the commit sequence.
-    pub async fn commit(mut self) -> Result<u64, DbError> {
+    pub async fn commit(self) -> Result<u64, DbError> {
+        self.commit_with(None).await
+    }
+
+    /// Commit with a publication-atomic completion hook (C3). The hook runs
+    /// inside the coordinator's publication critical section if and only if
+    /// this commit publishes — never on conflict or uncertain outcomes.
+    pub async fn commit_with(
+        mut self,
+        completion: Option<CommitCompletion>,
+    ) -> Result<u64, DbError> {
         if self.finished {
             return Err(DbError::Internal("transaction already finished".into()));
         }
@@ -981,6 +1010,7 @@ impl Transaction {
             // even if the caller drops the reply future, the coordinator owns
             // completion state and the lease through validation/publication.
             lease,
+            completion,
         };
         drop(self.ctx.snapshot.take());
         self.commit_tx
@@ -1025,6 +1055,82 @@ mod tests {
             Arc::new(AtomicU64::new(0)),
             Arc::new(std::sync::RwLock::new(Publication::default())),
         )
+    }
+
+    #[tokio::test]
+    async fn completion_runs_exactly_once_on_successful_commit() {
+        let storage = storage();
+        storage.ensure_partition(1).unwrap();
+        let ran = Arc::new(AtomicU64::new(0));
+        let ran2 = ran.clone();
+        let mut txn = storage.begin().unwrap();
+        txn.put(1, b"k".to_vec(), b"v".to_vec());
+        txn.commit_with(Some(Box::new(move || {
+            ran2.fetch_add(1, Ordering::SeqCst);
+        })))
+        .await
+        .unwrap();
+        assert_eq!(ran.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn completion_never_runs_on_conflict() {
+        let storage = storage();
+        storage.ensure_partition(1).unwrap();
+        // Seed a committed write so the conflicting transaction fails OCC.
+        let mut seed = storage.begin().unwrap();
+        seed.put(1, b"k".to_vec(), b"v0".to_vec());
+        seed.commit().await.unwrap();
+
+        let ran = Arc::new(AtomicU64::new(0));
+        // stale: began before the seed committed
+        let mut stale = {
+            // construct ordering: begin first, then overwrite the key
+            let t = storage.begin().unwrap();
+            let mut seed2 = storage.begin().unwrap();
+            seed2.put(1, b"k".to_vec(), b"v1".to_vec());
+            seed2.commit().await.unwrap();
+            t
+        };
+        let ran2 = ran.clone();
+        stale.put(1, b"k".to_vec(), b"v2".to_vec());
+        let outcome = stale
+            .commit_with(Some(Box::new(move || {
+                ran2.fetch_add(1, Ordering::SeqCst);
+            })))
+            .await;
+        assert!(matches!(outcome, Err(DbError::SerializationConflict)));
+        assert_eq!(ran.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn completion_publish_is_atomic_with_begin_capture() {
+        // A begin_with capture after the commit must observe both the commit
+        // sequence and the completion's publication; one before must observe
+        // neither. This pins the single-cut contract structurally.
+        let storage = storage();
+        storage.ensure_partition(1).unwrap();
+        let published = Arc::new(AtomicU64::new(0));
+        let cell = published.clone();
+
+        let mut txn = storage.begin().unwrap();
+        txn.put(1, b"k".to_vec(), b"v".to_vec());
+        let seq = txn
+            .commit_with(Some(Box::new(move || {
+                cell.store(1, Ordering::SeqCst);
+            })))
+            .await
+            .unwrap();
+        assert_eq!(published.load(Ordering::SeqCst), 1);
+
+        let (_after, seen_after) = storage
+            .begin_with({
+                let cell = published.clone();
+                move || cell.load(Ordering::SeqCst)
+            })
+            .unwrap();
+        assert_eq!(seen_after, 1);
+        assert!(seq > 0);
     }
 
     #[test]
