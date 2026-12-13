@@ -1004,3 +1004,41 @@ loss single-client). If gates fail: experimental feature + fanout/leaf-size
 matrix, never workload substitution.
 
 Remaining queue after M1/M2: P1-P3, W1-W3, R1, Oracle-Docker comparison.
+
+## Checkpoint — M1 tree adopted, copy bounds proven, structural gates pass
+
+Commits: 7bf2d66 (tree), 0a3101d (adoption), plus instrumentation commits.
+State: InMemoryKv fully tree-backed, all 63+ workspace suites green, strict
+clippy both configs clean, everything committed. Correction to prior
+checkpoint: adoption IS done (the earlier "NOT yet adopted" note is stale).
+
+M1.5 instrumentation: thread-local copy metrics (nodes/slots/payload bytes)
+in memory_tree.rs. Proofs in tests/memory_tree.rs: overwrite with live
+snapshot copies at most one node per level (exactly 2 at height 2), payload
+bytes copied always zero, ascending inserts path-proportional. Thread-local
+because cargo runs tests on parallel threads — global counters measured
+cross-test pollution (caught 18x phantom copies during development).
+
+Structural adoption gates (bench/src/bin/trixdb_tree_gates.rs, release,
+200 iterations/series, tree vs stock Arc<BTreeMap> clone-on-write):
+
+| rows | tree p50 first-write | stock p50 | speedup |
+|------|---------------------|-----------|---------|
+| 5k   | 1.4us               | 53.1us    | ~38x    |
+| 50k  | 1.8us               | 1591.6us  | ~884x   |
+
+- Gate >=10x at 50k: PASS (884x)
+- Gate 50k/5k ratio <=3: PASS (1.29x vs stock 30x)
+- No linear copied-byte growth: PASS (max 164->193 slots copied, 10x rows)
+
+REMAINING M1 verification (engine-level, needs full G0 harness): 3x
+throughput for 4 disjoint writers on the 5k overlapping workload, <=10%
+median loss single-client point/range/transfer vs stock — these require a
+stock-series engine build (pre-adoption revision in a worktree or a
+feature-flagged fallback) because adoption already replaced the only
+implementation. The structure-level evidence above is the honest core of
+what M1 changes; do not substitute it for the engine-level gates.
+
+Next queue: engine-level M1 gates or defer-and-proceed decision, M2
+(inline coordinator for memory backend), P1-P3, W1-W3, R1, Oracle-Docker
+comparison.
