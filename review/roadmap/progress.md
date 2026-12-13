@@ -1894,3 +1894,85 @@ verification against driver captures, oracle-rs lenient end-of-call rowid
 region (10-byte) fix — needs live capture evidence. Assess EncodedRow
 priority vs R1 evidence pack: R1 may be higher value since EncodedRow is
 internal-ergonomics while R1 gates the Oracle-Docker endgame.
+
+## Checkpoint — R1 substantially complete: evidence pack + acceptance + verdict
+
+### R1.1 verification battery — all gates run through check.py (watchdog)
+
+| Gate | Result |
+|---|---|
+| root embedded/concurrency/storage suites | green |
+| root workspace tests (`--locked --workspace`) | green, 0 failures |
+| root clippy workspace + trixdb `--features tns` strict | clean |
+| root fmt | clean |
+| bench check `--locked --all-targets` | green after fixing EngineOptions breakage (44a1458) — the bench workspace had rotted outside the cargo check path; battery caught it |
+| wire tests `--all-targets` | 70 lib + 11 e2e + 3 typed + doctest green |
+| wire tests `--no-default-features` | green (minimal plaintext build) |
+| wire doc tests | green |
+| sybil lib + translate_golden | 76 + 2 green |
+| sybil corpus POSTGRES lane | 719 passed / 10 failed — identities EXACTLY match expected-failures.postgres (zero unexpected, zero unexpected-pass) |
+| sybil corpus MARIADB lane | 715 passed / 14 failed — identities EXACTLY match expected-failures.mariadb |
+| trixdb `--features tns` full suite | 0 failures |
+
+Unverified gates (explicit, per R1.4): Linux CI leg (this evidence pack is
+Windows-produced); oracle-rs multi-fetch streaming (pre-existing lenient
+end-of-call rowid region gap — documented, not a regression); describe-only
+client path (structural support, no driver in the matrix exercises it).
+
+### R1.2 acceptance scenario — crates/trixdb/tests/acceptance.rs (6110c05)
+
+Full narrative green: frozen schema (NUMBER PK, index, nullable default,
+sequence, view, interval-partitioned events) forked into TNS-served +
+embedded siblings sharing SCOTT schema; conflicting IDs commit across
+siblings, duplicates rejected within one child; DDL ordering; both dialects
+in one embedded sibling; abrupt mid-fetch client disconnect with listener
+surviving + shutdown accounting every session; fresh-fork seed exactness;
+same fixture in redb with reopen verifying physical state; file-template
+rejection. Documented behavior surfaced: sessions pin catalog snapshots —
+a session predating a DDL does not see the object (correct by design).
+
+### R1.3 docs — README.md published
+
+Embedded quickstart, memory-template fixture guide with measured costs,
+listener lifecycle, isolation/durability/commit-certainty/cancellation
+sections, performance methodology with revisioned numbers, failed
+experiments (P1.2 clone optimization rejected on measurement, batching
+analysis, oracle-rs streaming gap), open risks, reproduction commands.
+Support matrix already checked in (D3.7).
+
+### Oracle-Docker endgame — bench/ENDGAME.md (the goal's final comparison)
+
+trixdb in-process FILE MODE (redb, immediate durability — fsync per commit
+verified) vs real Oracle 23.4 in Docker via python-oracledb thin, same
+schema/seeds/workload mix, harness permanent in bench/:
+
+| op | trixdb | oracle | reading |
+|---|---|---|---|
+| point select | 4µs | 523µs | transport asymmetry, documented |
+| point insert+commit | 1.19ms | 2.96ms | **trixdb 2.5× faster** (durable commits) |
+| point update+commit | 1.22ms | 4.45ms | **trixdb 3.7× faster** |
+| bulk insert | 122k rows/s | 104k rows/s | trixdb 1.18× faster |
+| full-scan COUNT | 42.1ms | 2.0ms | **oracle 21× faster** |
+| SUM aggregate | 46.6ms | 3.1ms | **oracle 15× faster** |
+| ORDER BY DESC first page | 75.2ms | 0.6ms | **oracle 124× faster** |
+
+Honest verdict: embedded OLTP point-transaction workloads COMPETITIVE OR
+BETTER (durable single-row txns 2.5-3.7× faster than oracle-over-wire, bulk
+on par). Scan/analytical workloads NOT competitive — scan decode ~420ns/row,
+descending-order scans don't claim ordering for sort elimination (P3
+documented remainder), oracle reads indexes backwards. The scan/aggregate
+performance goal stays EXPLICITLY OPEN per roadmap instructions.
+
+### R1.4 independent readiness verdict
+
+- **Disposable embedded fixtures (memory templates)**: READY — fork cost
+  flat/sub-microsecond, isolation proven, acceptance narrative green.
+- **Persistent storage**: READY for the documented type/semantic matrix —
+  recovery/reopen/fencing suites green, commits synchronous and certain.
+- **TNS server**: READY for the proven driver matrix (oracle-rs,
+  python-oracledb thin; JDBC/ODP.NET personas wire-tested) — lifecycle
+  ownership, budgets, cancellation and event hooks all regression-pinned.
+- **Standalone tnswire**: READY — typed contract only, both feature configs
+  green, downstream-crate proof, documented surface.
+- **DbSaci consumers**: corpus ledgers EXACT on both backends post-migration.
+- Scan-heavy workloads: performance goal explicitly open (endgame evidence).
