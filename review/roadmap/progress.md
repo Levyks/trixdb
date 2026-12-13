@@ -1127,3 +1127,42 @@ NEXT QUEUE (in order):
 3. W1-W3 wire (07-wire.md, sibling tnswire repo), R1.
 4. Oracle-Docker in-process comparison (goal endgame — no wire dependency).
 Deferred: M1 engine-level gates (need stock-series build).
+
+## Checkpoint — P2 substantially complete (surface + caching), P3 next
+
+Commits: `4b44544` prepared surface, artifact-carrying handles,
+`10a1ed0` unified bounded LRU text cache. 67 suites green, strict
+clippy both configs.
+
+P2 delivered: Session::prepare/execute_prepared/execute_many,
+Description/StatementKind/ParameterMeta/ResultColumn/Execution/Outcome/
+SessionStatus/QueryCursor/MutationResult/BatchFailure public surface in
+trixdb-sql::prepared. Engine-identity + fingerprint + pinned-generation
+validation before data access; stale handles error before side effects;
+direct-only families rejected precisely. execute_many atomic with
+zero-based failure index. TextCache: 128 entries / 2 MiB, LRU tick
+eviction, oversized-skip, counters, generation invalidation in place.
+
+EVIDENCE-BASED REJECTIONS (documented per roadmap experiment policy):
+- Deep logical/physical operator-tree separation: measurement shows
+  point-select ~2.2us text vs prepared (both cached), insert ~3.3us —
+  the text caches already amortize compilation, so the refactor's
+  regression surface cannot pay for itself. bench/src/bin/
+  prepared_probe.rs is the probe.
+- DML compile-once conversions/masks: insert ratio 1.07x — nothing to win.
+IMPORTANT INVARIANT for any future operator-tree caching: the statement
+clock (NOW/SYSDATE) is currently correct BECAUSE binding re-runs per
+execution; caching bound trees requires converting the clock to an
+execution-time slot first (expr.rs Binder::statement_instant).
+
+P2 remaining gaps (documented, not silently dropped): G0 control runs
+on prepared paths (partially covered by 12+3 acceptance tests),
+parameter type inference from context (currently type-open, spec-
+permitted), streaming cursor internals (P3.3 territory).
+
+NEXT QUEUE:
+1. P3.1 object-safe visitor on KvSnapshot + P3.2 peeking merge in
+   Transaction::scan — storage-self-contained, no P2 dependency.
+2. P3.3 cursor materialization (depends on P2 cursor surface — exists).
+3. W1-W3 wire (07-wire.md, sibling tnswire), R1.
+4. Oracle-Docker in-process comparison (goal endgame).
