@@ -70,6 +70,18 @@ struct EngineInner {
     storage: Storage,
     catalog: Arc<Catalog>,
     retention_lock: Arc<tokio::sync::Mutex<()>>,
+    /// Schema admission gate. Destructive DDL takes it exclusive for the
+    /// whole statement — pre-snapshot, backfill and commit — so no row write
+    /// can commit between the backfill snapshot and publication. DML commits
+    /// take it shared across generation recheck and commit publication, so a
+    /// DDL cannot slip a destructive change between validation and apply.
+    /// The coordinator never touches this gate.
+    schema_admission: Arc<tokio::sync::RwLock<()>>,
+    /// Monotonic destructive schema generation. In-memory by design:
+    /// staleness is an intra-instance interleaving property, and no
+    /// transaction can span a reopen. Bumped only while exclusive admission
+    /// is held, never decremented or reused.
+    schema_generation: Arc<std::sync::atomic::AtomicU64>,
     janitor: StdMutex<Option<tokio::task::JoinHandle<()>>>,
 }
 
@@ -128,6 +140,8 @@ impl Engine {
             storage,
             catalog: Arc::new(catalog),
             retention_lock: Arc::new(tokio::sync::Mutex::new(())),
+            schema_admission: Arc::new(tokio::sync::RwLock::new(())),
+            schema_generation: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             janitor: StdMutex::new(None),
         });
         if let Some(period) = options.retention_janitor_interval
@@ -136,6 +150,8 @@ impl Engine {
             let storage = inner.storage.clone();
             let catalog = inner.catalog.clone();
             let retention_lock = inner.retention_lock.clone();
+            let schema_admission = inner.schema_admission.clone();
+            let schema_generation = inner.schema_generation.clone();
             let handle = runtime.spawn(async move {
                 let mut ticks = tokio::time::interval(period);
                 // `interval` fires immediately the first time. Consume that
@@ -148,6 +164,8 @@ impl Engine {
                         &storage,
                         catalog.as_ref(),
                         retention_lock.as_ref(),
+                        schema_admission.as_ref(),
+                        schema_generation.as_ref(),
                         crate::datetime::now_micros(),
                     )
                     .await
@@ -173,6 +191,7 @@ impl Engine {
             poisoned: false,
             sequence_currval: HashMap::new(),
             catalog_dirty: false,
+            txn_generation: 0,
             statement_cache: HashMap::new(),
             query_usage_cache: HashMap::new(),
             simple_plan_cache: HashMap::new(),
@@ -196,6 +215,8 @@ impl Engine {
             &self.inner.storage,
             self.inner.catalog.as_ref(),
             self.inner.retention_lock.as_ref(),
+            self.inner.schema_admission.as_ref(),
+            self.inner.schema_generation.as_ref(),
             now_utc_micros,
         )
         .await
@@ -221,9 +242,17 @@ async fn run_retention_pass(
     storage: &Storage,
     catalog: &Catalog,
     retention_lock: &tokio::sync::Mutex<()>,
+    schema_admission: &tokio::sync::RwLock<()>,
+    schema_generation: &std::sync::atomic::AtomicU64,
     now: i64,
 ) -> Result<u64, DbError> {
     let _guard = retention_lock.lock().await;
+    // Retention is destructive schema change: it retires partitions out from
+    // under open writers. It takes exclusive admission like any DDL, and its
+    // commits bump the destructive generation so overlapping writers are
+    // rejected rather than silently writing into dropped partitions.
+    let _schema_write = schema_admission.write().await;
+    let mut any_committed = false;
     let mut dropped = 0u64;
     for table in catalog.tables() {
         let Some(spec) = &table.partition else {
@@ -254,6 +283,7 @@ async fn run_retention_pass(
             delete_partition_bucket_guard(&mut txn, table.id, partition);
         }
         txn.commit().await?;
+        any_committed = true;
         catalog.reload_from(storage)?;
         for partition in expired {
             if partition.id != 0 {
@@ -261,6 +291,9 @@ async fn run_retention_pass(
                 dropped += 1;
             }
         }
+    }
+    if any_committed {
+        schema_generation.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
     }
     Ok(dropped)
 }
@@ -278,6 +311,12 @@ pub struct Session {
     poisoned: bool,
     sequence_currval: HashMap<(String, String), i64>,
     catalog_dirty: bool,
+    /// Destructive schema generation captured when the current transaction
+    /// began. A commit that finds the generation advanced must be rejected:
+    /// the transaction's reads and writes were planned against object
+    /// definitions — especially index coverage — that no longer describe the
+    /// committed schema.
+    txn_generation: u64,
     statement_cache: HashMap<String, Arc<ParsedStatement>>,
     query_usage_cache: HashMap<String, Arc<QueryColumnUsage>>,
     simple_plan_cache: HashMap<String, Arc<SimpleSelectPlan>>,
@@ -397,6 +436,11 @@ impl Session {
     fn ensure_txn(&mut self) -> Result<(), DbError> {
         if self.txn.is_none() {
             self.txn = Some(self.engine.inner.storage.begin()?);
+            self.txn_generation = self
+                .engine
+                .inner
+                .schema_generation
+                .load(std::sync::atomic::Ordering::Acquire);
         }
         Ok(())
     }
@@ -494,7 +538,22 @@ impl Session {
                 | Statement::Truncate(_)
         );
         if is_ddl {
+            // Oracle implicit pre-commit of preceding user work. This is a
+            // normal DML commit: shared admission and staleness validation
+            // apply to it.
             self.commit().await?;
+        }
+        // Destructive DDL holds exclusive schema admission across the fresh
+        // snapshot, the whole build/backfill and the publishing commit. No
+        // row write can commit in that window, so the backfill snapshot is
+        // complete at publication time; no second DDL can interleave either.
+        let schema_admission = self.engine.inner.schema_admission.clone();
+        let _schema_write = if is_ddl {
+            Some(schema_admission.write().await)
+        } else {
+            None
+        };
+        if is_ddl {
             self.ensure_txn()?;
             self.catalog_dirty = true;
         }
@@ -519,6 +578,22 @@ impl Session {
         // at the entry of the next session operation: partial writes of a
         // cancelled statement must never become usable.
         self.pending_statement_frame = Some(frame_token);
+        // A transaction older than the current destructive schema generation
+        // can never commit, but its reads must still be correct: index entries
+        // written by the DDL are invisible in its snapshot, so probing those
+        // indexes would silently miss rows. Force base-table scans — which
+        // read only snapshot-visible base rows — for the rest of the
+        // transaction. The commit-time validation rejects it regardless.
+        let stale_txn = self.txn_generation
+            != self
+                .engine
+                .inner
+                .schema_generation
+                .load(std::sync::atomic::Ordering::Acquire);
+        let saved_controls = self.instrumentation.controls;
+        if stale_txn {
+            self.instrumentation.controls.force_base_scan = true;
+        }
         let result = {
             let txn = self.txn.as_mut().expect("transaction ensured");
             let sequence_currval = &mut self.sequence_currval;
@@ -537,6 +612,7 @@ impl Session {
             )
             .await
         };
+        self.instrumentation.controls = saved_controls;
         self.pending_statement_frame = None;
         let txn = self.txn.as_mut().expect("transaction ensured");
         match result {
@@ -881,22 +957,60 @@ impl Session {
     pub async fn commit(&mut self) -> Result<(), DbError> {
         self.repair_pending_statement()?;
         let catalog_dirty = self.catalog_dirty;
-        if let Some(txn) = self.txn.take() {
-            txn.commit().await?;
-        }
-        self.catalog_dirty = false;
+        let Some(txn) = self.txn.take() else {
+            self.catalog_dirty = false;
+            return Ok(());
+        };
+        let has_work =
+            !txn.context().write_buf.is_empty() || !txn.context().conflict_keys.is_empty();
         if catalog_dirty {
+            // This commit publishes DDL. The caller already holds exclusive
+            // schema admission for the whole statement, so no generation
+            // recheck is needed; the generation advances only after a
+            // successful commit, still under that admission.
+            txn.commit().await?;
+            self.catalog_dirty = false;
             self.engine
                 .inner
                 .catalog
                 .reload_from(&self.engine.inner.storage)?;
+            self.engine
+                .inner
+                .schema_generation
+                .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+            return Ok(());
         }
+        if !has_work {
+            // Read-only transactions carry nothing a schema change could
+            // invalidate; their commit is a no-op at the coordinator.
+            txn.commit().await?;
+            return Ok(());
+        }
+        // Shared admission across recheck and publication: DDL cannot slip a
+        // destructive schema change between the validation and the apply.
+        let _admission = self.engine.inner.schema_admission.read().await;
+        let current = self
+            .engine
+            .inner
+            .schema_generation
+            .load(std::sync::atomic::Ordering::Acquire);
+        if current != self.txn_generation {
+            // Stale writer: reads and writes were shaped by object definitions
+            // a destructive DDL replaced. Discard the buffer; a fresh
+            // transaction replays against the live schema.
+            txn.rollback();
+            return Err(DbError::SerializationConflict);
+        }
+        txn.commit().await?;
         Ok(())
     }
 
     pub async fn rollback(&mut self) -> Result<(), DbError> {
         self.pending_statement_frame = None;
         self.poisoned = false;
+        // Clear the DDL marker too: it must never leak into a later
+        // transaction and skip its staleness validation.
+        self.catalog_dirty = false;
         if let Some(txn) = self.txn.take() {
             txn.rollback();
         }

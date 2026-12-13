@@ -439,3 +439,54 @@ the next large item: immutable `Arc<CatalogState>` publication, DDL/DML
 admission gate, `Storage::begin_with` — read `review/roadmap/04-transactions.md`
 C3 fully before starting; the reproduction script in the chapter must
 become a test FIRST (both directions of the DDL-vs-DML race).
+
+
+## Session continuation — C3 slice A (admission gate + staleness) complete
+
+**Reproduction first (per spec):** `crates/trixdb-sql/tests/ddl_dml_race.rs`
+confirmed live corruption before the fix — a transaction open during CREATE
+INDEX got EMPTY results probing the new index (index entries invisible in
+its snapshot but the live cache's definitions used for planning), and its
+commit succeeded leaving the index permanently incomplete.
+
+**Schema admission gate (slice A):**
+- `EngineInner.schema_admission` (tokio RwLock) + `schema_generation`
+  (in-memory monotonic; staleness is intra-instance by nature, no
+  transaction spans a reopen).
+- Destructive DDL holds EXCLUSIVE admission across the implicit pre-commit,
+  fresh snapshot, backfill and publishing commit — no row write can commit
+  between snapshot and publication, so backfills are complete by
+  construction. Generation bumps after successful DDL commit, still under
+  admission; never decremented/reused.
+- DML commits hold SHARED admission across generation recheck and
+  publication; stale writers (generation advanced under them) are rejected
+  with SerializationConflict and rolled back. Read-only commits skip
+  validation. The coordinator never touches the gate — no deadlock cycle.
+- Retention janitor passes take exclusive admission and bump generation —
+  retention is destructive schema change.
+- Stale transactions force base-table scans per statement (the planner
+  control path is reused as the mechanism, driven by a correctness
+  condition): reads stay snapshot-correct because secondary index entries
+  written after the snapshot are never probed. This substitutes for pinned
+  catalog state ONLY for index-coverage correctness; the full pinned-state
+  rework (slice B) is still required for drop/recreate identity, virtual
+  tables and plan-cache correctness.
+- Fixed hole: catalog_dirty could leak past rollback and skip a later
+  commit's validation.
+
+**Verification:** both race directions deterministic — stale writer
+rejected, nothing survives, retry succeeds once, duplicates fail; index
+built after committed insert covers both rows; duplicate-content build
+fails atomically with no residue; 8-writer concurrent stress (every
+committed row index-reachable, exactly the committed writers' rows exist);
+concurrent DDL pairs serialize cleanly. 39 workspace suites + 18
+test-support suites green; clippy clean.
+
+**C3 remainder:** slice B — immutable `Arc<CatalogState>` pinned per
+transaction through `Storage::begin_with`, catalog reload removal from
+rollback, virtual tables/views/plan caches on pinned state (spec items
+1-2, 7); C3.5 partition creation routing; C3.6 retention visibility
+pinning; the pause-point/cancel exit matrix. Deviation note: the spec's
+CommitCompletion trait plumbing was not needed for the correctness
+outcomes — the admission gate + OCC achieve them; revisit if the exit
+matrix exposes ordering holes.
