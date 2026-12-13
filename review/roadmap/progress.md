@@ -1042,3 +1042,36 @@ what M1 changes; do not substitute it for the engine-level gates.
 Next queue: engine-level M1 gates or defer-and-proceed decision, M2
 (inline coordinator for memory backend), P1-P3, W1-W3, R1, Oracle-Docker
 comparison.
+
+## Checkpoint — M2 complete
+
+`420216b` inline coordinator; M2.3 catalog templating commit after it.
+64 workspace suites green, strict clippy both configs, fmt clean.
+
+M2 delivered:
+- Inline commit coordinator for memory backends: tokio-mutex admission
+  (awaited before resource detachment — cancellation before admission
+  publishes nothing), synchronous small commits (<=256 mutations) with no
+  await in the critical section, spawn_blocking handoff for large batches.
+  Same CoordinatorState::process_batch as group commit — zero logic
+  duplication. inline_commit.rs 7/7: OCC parity, disjoint writers,
+  cancellation before/after admission, large-batch worker, zero coordinator
+  threads for memory DBs and template children.
+- fixture.rs measurement: fork-write-drop 4-8us flat across 0/5k/50k seeds
+  vs 33ms migrate-each at 50k; 1000 small forked tests in 5ms total; zero
+  dedicated commit threads; retained bytes flat after teardown.
+  DOCUMENTED: plain fresh open still wins when a test needs no seeded state
+  at all (no template capture cost) or when testing initialization itself.
+- M2.3: catalog reload dominated forks (4us -> 4277us at 1000 tables).
+  memory_template_cut captures pin+image atomically in the publication
+  gate; from_template_child initializes child catalogs without decoding.
+  Fork now sub-microsecond at 1000 tables. Isolation verified: child DDL
+  never leaks to template or siblings.
+- Group vs inline under contention: inline is strictly serialized single
+  commits (no batching); group amortizes. For memory backends batching is
+  pointless — apply is memcpy-level — so inline wins by eliminating the
+  thread hop. Redb keeps group commit (fsync amortization matters).
+
+Next: P1-P3, W1-W3, R1, Oracle-Docker comparison. M1 engine-level gates
+(4 disjoint writers, median loss) remain the one deferred measurement —
+needs a stock-series engine build; structural gates all pass.
