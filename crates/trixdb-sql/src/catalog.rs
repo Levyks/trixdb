@@ -59,12 +59,39 @@ pub struct IndexColumnDef {
     pub desc: bool,
 }
 
+/// Logical kind of an index definition (K3). A `PrimaryAlias` is the catalog
+/// representation of a user-defined primary key: it preserves constraint
+/// naming, dictionary visibility and optimizer point/range eligibility, but
+/// it is backed by the row key itself rather than physical secondary entries —
+/// unpartitioned row-key existence and write conflict already enforce PK
+/// uniqueness, and partitioned tables use the global PK guard. Aliases never
+/// produce secondary writes, backfills or secondary lookups.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum IndexKind {
+    PrimaryAlias,
+    Secondary,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct IndexDef {
     pub id: u32,
     pub name: String,
     pub columns: Vec<IndexColumnDef>,
     pub unique: bool,
+    pub kind: IndexKind,
+}
+
+impl IndexDef {
+    pub fn is_primary_alias(&self) -> bool {
+        self.kind == IndexKind::PrimaryAlias
+    }
+
+    /// Whether this index produces physical secondary entries. Only
+    /// secondaries write `t|02|i` keys, participate in unique-index guards
+    /// and are eligible for secondary scan paths.
+    pub fn is_physical_secondary(&self) -> bool {
+        self.kind == IndexKind::Secondary
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -94,6 +121,16 @@ impl TableDef {
             .iter()
             .map(|index| row[*index].clone())
             .collect()
+    }
+
+    /// Iterate only the indexes that produce physical secondary entries.
+    /// Primary-key aliases are logical catalog objects backed by the row key;
+    /// they never write `t|02|i` entries, unique guards or backfill rows and
+    /// are never targets of secondary scan paths.
+    pub fn physical_indexes(&self) -> impl Iterator<Item = &IndexDef> {
+        self.indexes
+            .iter()
+            .filter(|index| index.is_physical_secondary())
     }
 
     /// Declared types of the primary-key columns in key order, for

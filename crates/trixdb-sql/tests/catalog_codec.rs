@@ -35,6 +35,7 @@ fn fixture_table() -> TableDef {
                 desc: false,
             }],
             unique: true,
+            kind: trixdb_sql::catalog::IndexKind::PrimaryAlias,
         }],
         partition: None,
     }

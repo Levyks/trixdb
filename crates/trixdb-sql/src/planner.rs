@@ -911,7 +911,7 @@ fn lookup_types_exactly_compatible(left: &DataType, right: &DataType) -> bool {
 
 fn ordered_lookup_access(table: &crate::catalog::TableDef, column_idx: usize) -> bool {
     table.primary_key.first().copied() == Some(column_idx)
-        || table.indexes.iter().any(|index| {
+        || table.physical_indexes().any(|index| {
             index
                 .columns
                 .first()

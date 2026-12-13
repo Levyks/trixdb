@@ -327,7 +327,7 @@ pub(crate) fn predicate_exactly_enforced(predicate: &BoundExpr, table: &TableDef
     }
     stats.total == 1
         && stats.equalities == 1
-        && table.indexes.iter().any(|index| {
+        && table.physical_indexes().any(|index| {
             index
                 .columns
                 .first()
@@ -750,7 +750,7 @@ fn index_scan_range<'a>(
     table: &'a TableDef,
     analysis: &PredicateAnalysis,
 ) -> Option<(&'a crate::catalog::IndexDef, Vec<u8>, Vec<u8>)> {
-    for index in &table.indexes {
+    for index in table.physical_indexes() {
         let Some(first_column) = index.columns.first() else {
             continue;
         };
@@ -966,8 +966,7 @@ pub(crate) fn scan_covering_index_values(
         return Ok(None);
     }
     let Some(index) = table
-        .indexes
-        .iter()
+        .physical_indexes()
         .find(|index| index.columns.len() == 1 && index.columns[0].column_idx == column_idx)
     else {
         return Ok(None);
@@ -1029,7 +1028,7 @@ pub fn row_and_index_keys(table: &TableDef, row: &[Value]) -> Result<RowAndIndex
     let pk_values = key_codec::canonical_key_tuple(&table.pk_types(), &pk_values)?;
     let row_key = key_codec::row_key(table.id, &pk_values);
     let mut indexes = Vec::new();
-    for index in &table.indexes {
+    for index in table.physical_indexes() {
         let index_values = table.index_values(index, row);
         let index_values =
             key_codec::canonical_key_tuple(&table.index_types(index), &index_values)?;
@@ -1121,8 +1120,7 @@ fn unique_index_guards<'a>(
     row: &[Value],
 ) -> Result<Vec<(Vec<u8>, &'a IndexDef)>, DbError> {
     table
-        .indexes
-        .iter()
+        .physical_indexes()
         .filter(|index| index.unique)
         .filter_map(|index| {
             let values = table.index_values(index, row);
@@ -1198,7 +1196,7 @@ fn enforce_unique_indexes_impl(
         partition_ids.extend(metadata_partitions.into_iter().map(|part| part.id));
     }
     let partitions: Vec<_> = partition_ids.into_iter().collect();
-    for index in table.indexes.iter().filter(|index| index.unique) {
+    for index in table.physical_indexes().filter(|index| index.unique) {
         let index_values = table.index_values(index, row);
         // Oracle permits multiple rows when any component of a nullable unique
         // key is NULL. The engine follows that practical behavior for all

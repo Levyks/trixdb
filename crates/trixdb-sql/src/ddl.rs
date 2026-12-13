@@ -231,6 +231,9 @@ pub async fn create_table(
     let mut indexes = Vec::new();
     let mut next_index_id = 1u32;
     if has_user_pk {
+        // Logical primary-key alias (K3): catalog-visible and optimizer
+        // relevant, but backed by the row key itself — no physical secondary
+        // entries, backfills or secondary lookups.
         indexes.push(IndexDef {
             id: next_index_id,
             name: format!("SYS_C{table_id}_PK"),
@@ -242,6 +245,7 @@ pub async fn create_table(
                 })
                 .collect(),
             unique: true,
+            kind: crate::catalog::IndexKind::PrimaryAlias,
         });
         next_index_id += 1;
     }
@@ -257,6 +261,7 @@ pub async fn create_table(
                 })
                 .collect(),
             unique: true,
+            kind: crate::catalog::IndexKind::Secondary,
         });
         next_index_id += 1;
     }
@@ -543,6 +548,7 @@ pub fn create_index(
         name: index_name,
         columns,
         unique: create.unique,
+        kind: crate::catalog::IndexKind::Secondary,
     };
     table.indexes.push(index.clone());
 
@@ -842,6 +848,17 @@ pub fn drop_object(
                         "index {schema}.{object_name}"
                     )));
                 };
+                // A primary-key alias is the constraint's catalog identity,
+                // not a droppable physical index — Oracle rejects dropping it
+                // with ORA-02429 (cannot drop index used for enforcement of
+                // primary/unique key); the constraint must be dropped instead.
+                if index.is_primary_alias() {
+                    return Err(DbError::Constraint(format!(
+                        "cannot drop index {} used for enforcement of the primary key on {}",
+                        index.name,
+                        table.qualified_name()
+                    )));
+                }
                 drop_index(txn, &table, &index)?;
                 dropped.push(DroppedObject {
                     schema,

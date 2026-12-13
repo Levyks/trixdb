@@ -405,6 +405,9 @@ fn decode_index_column(data: &[u8]) -> Result<IndexColumnDef, DbError> {
     })
 }
 
+const INDEX_KIND_PRIMARY_ALIAS: u8 = 1;
+const INDEX_KIND_SECONDARY: u8 = 2;
+
 fn encode_index(index: &IndexDef) -> Vec<u8> {
     let mut w = TlvWriter::default();
     w.u32f(1, index.id);
@@ -412,21 +415,39 @@ fn encode_index(index: &IndexDef) -> Vec<u8> {
     let columns: Vec<Vec<u8>> = index.columns.iter().map(encode_index_column).collect();
     w.raw(3, &encode_nested_list(&columns));
     w.boolf(4, index.unique);
+    w.u8f(
+        5,
+        match index.kind {
+            crate::catalog::IndexKind::PrimaryAlias => INDEX_KIND_PRIMARY_ALIAS,
+            crate::catalog::IndexKind::Secondary => INDEX_KIND_SECONDARY,
+        },
+    );
     w.out
 }
 
 fn decode_index(data: &[u8]) -> Result<IndexDef, DbError> {
     let r = TlvReader::parse(data)?;
-    r.reject_unknown(&[1, 2, 3, 4])?;
+    r.reject_unknown(&[1, 2, 3, 4, 5])?;
     let columns = decode_nested_list(r.required(3)?)?
         .iter()
         .map(|item| decode_index_column(item))
         .collect::<Result<Vec<_>, _>>()?;
+    // The kind tag is required in new writes; absent means Secondary only
+    // because the format has never been deployed and nothing older exists.
+    let kind = match r.fields.get(&5) {
+        None => crate::catalog::IndexKind::Secondary,
+        Some(_) => match r.u8f(5)? {
+            INDEX_KIND_PRIMARY_ALIAS => crate::catalog::IndexKind::PrimaryAlias,
+            INDEX_KIND_SECONDARY => crate::catalog::IndexKind::Secondary,
+            other => return Err(corrupt(format!("unknown index kind tag {other}"))),
+        },
+    };
     Ok(IndexDef {
         id: r.u32f(1)?,
         name: r.strf(2)?,
         columns,
         unique: r.boolf(4)?,
+        kind,
     })
 }
 
