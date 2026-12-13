@@ -669,3 +669,50 @@ D3.3 (builtin function registry per dialect) → D3.4 (ORDER BY NULL placement)
 → D3.5 (persisted creation context) → D3.6 (transaction control state machine)
 → D3.7 (dialect matrix tests) → C3 slice B → K3.6 → C4 → M1/M2 → P1-P3 →
 W1-W3 → R1 → Oracle-Docker comparison.
+
+## Checkpoint — D3.2 through D3.5 complete (commits 22b0ddf, 1e1941c, 11d3113, b479f7f)
+
+**D3.2** dialect parser dispatch + scan-selection split (detail in prior
+checkpoint above). **Real bug fixed**: extraction-fed access paths lost
+non-extracted conjuncts.
+
+**D3.3 builtin registry** (`1e1941c`): per-dialect typed registry in expr.rs
+(`builtin_def`). Oracle: NVL/SYSDATE/SYSTIMESTAMP/TO_DATE/CONCAT. MySQL:
+IFNULL (same primitive as NVL), NOW(), CONCAT. Common: COALESCE/UPPER/LOWER/
+LENGTH. Wrong-dialect spellings fail at bind. **Statement clock**: binder
+captures one instant at construction (`statement_instant` field) and
+rewrites NOW/SYSDATE/SYSTIMESTAMP into timestamp literals — per-row wall-
+clock reads eliminated; ScalarFunc::Sysdate/Systimestamp variants deleted.
+CONCAT carries a bind-time-fixed `ConcatMode` (Oracle null-as-empty vs
+MySQL propagate). MySQL `||` rejected at bind. Tests builtin_registry.rs
+8/8. **Deferred**: "centralize implicit conversion decisions" (compare_sql_values
+string-guessing) — overlaps Q1.2 comparison-domain work, needs its own item.
+**P2 invariant**: binder-instant capture is correct for one-shot plans;
+prepared-plan caching MUST re-capture per execution.
+
+**D3.4 ORDER BY NULL placement** (`11d3113`): resolved once at plan time —
+`Dialect::default_nulls_first(desc)` (Oracle: desc; MySQL: !desc), explicit
+NULLS FIRST/LAST wins. SortKey.nulls_first is now a resolved bool in both
+executors; comparator applies placement before direction, never reversed.
+Tests order_by_nulls.rs 6/6.
+
+**D3.5 creation context** (`b479f7f`): `CreationContext{dialect, schema,
+empty_string_as_null}` in config.rs, persisted on TableDef/ViewDef as codec
+tag 8/6 (nested TLV: dialect u8, schema str, empty-policy byte). View text
+re-parses/re-plans under `creation.binding_config()` in planner.rs; column
+defaults re-bind under table creation context in dml.rs
+(`prepare_insert_row` lost its now-unused config param). Cross-dialect
+views/defaults verified both directions including reopen; empty strings
+stored via MySQL read back unmutated from Oracle sessions. Tests
+creation_context.rs 6/6.
+
+54 workspace suites green, strict clippy clean both feature configs.
+
+### Remaining queue
+
+**D3.6 next** (transaction control state machine — spec digested: dispatch
+before ensure_txn, Idle/Implicit/Explicit scope machine, SET TRANSACTION
+must fail loudly, MySQL START TRANSACTION, keep Oracle implicit DDL commits,
+observer-visibility tests) → D3.7 (dialect matrix tests — partially covered
+by dialect_dispatch/builtin_registry/order_by_nulls/creation_context already)
+→ C3 slice B → K3.6 → C4 → M1/M2 → P1-P3 → W1-W3 → R1 → Oracle-Docker.
