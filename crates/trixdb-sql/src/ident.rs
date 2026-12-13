@@ -5,29 +5,25 @@ use trixdb_core::DbError;
 
 use crate::config::Dialect;
 
-/// Normalize one parsed identifier using SQL dialect folding rules.
-///
-/// Oracle folds unquoted identifiers to uppercase and preserves quoted
-/// identifiers exactly. MySQL mode currently uses lower-case folding for
-/// unquoted names as a reserved, incomplete mode.
-pub fn normalize_ident(ident: &Ident, dialect: Dialect) -> String {
-    if ident.quote_style.is_some() {
-        ident.value.clone()
-    } else {
-        match dialect {
-            Dialect::Oracle => ident.value.to_uppercase(),
-            Dialect::MySql => ident.value.to_lowercase(),
-        }
+/// Normalize one parsed identifier using the project's single deterministic
+/// embedded policy (D3.1): ordinary identifiers fold to the Oracle uppercase
+/// canonical spelling in BOTH dialects, double-quoted identifiers preserve
+/// their exact spelling, and MySQL backtick identifiers fold like ordinary
+/// names. Reaching an exact mixed-case object requires explicit double-quote
+/// syntax. Uppercase folding is idempotent, so already-canonical catalog
+/// names pass through unchanged even if folded again.
+pub fn normalize_ident(ident: &Ident, _dialect: Dialect) -> String {
+    match ident.quote_style {
+        Some('"') => ident.value.clone(),
+        _ => ident.value.to_uppercase(),
     }
 }
 
 /// Normalize an already available identifier string. Use this only for names
-/// synthesized internally or supplied through session configuration.
-pub fn fold_unquoted(name: &str, dialect: Dialect) -> String {
-    match dialect {
-        Dialect::Oracle => name.to_uppercase(),
-        Dialect::MySql => name.to_lowercase(),
-    }
+/// synthesized internally or supplied through session configuration; these
+/// are always treated as ordinary unquoted spellings.
+pub fn fold_unquoted(name: &str, _dialect: Dialect) -> String {
+    name.to_uppercase()
 }
 
 /// Convert a possibly qualified object name to `(schema, object)`.
