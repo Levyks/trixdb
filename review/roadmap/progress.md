@@ -2121,3 +2121,49 @@ Layer 5 — adversarial tests: DESC correctness vs sort baseline across
   (instrument scan stats, not just timing).
 
 Layer 6 — re-run endgame ordered_first_page; update ENDGAME.md + ledger.
+
+## Checkpoint — P3.2 partial: scan zero-copy + DISTINCT buckets done (resume here)
+
+### Completed this session (all committed, all gates green)
+- e36fab3 scan microslice: dead-copy elimination, decode bypass,
+  single-group fast path (COUNT 419->219ns)
+- 2f189f8+26ffb00 reverse scans end-to-end (ordered_first_page
+  75ms->25us, beats oracle 20x)
+- zero-copy scan rows: scratch resume keys + zero-width empty projections
+  (COUNT 219->122ns file, 91ns memory; raw storage floor is 51-60ns)
+- DISTINCT hash buckets replacing quadratic membership scan
+  (tests/p3_distinct.rs: all-unique/all-equal/skew/NULL/decimal matrix)
+
+### Measured state (scan_probe.rs, 100k rows)
+- layer1 raw redb scan: ~51ns/row — the floor
+- COUNT(*): 122ns file / 91ns memory (was 419/320 at session start)
+- SUM(amount): ~289ns/row — residual is value byte copy + decode +
+  eval/dispatch per row
+- oracle comparison: ~20ns/row on full scans — still ~5-6x ahead on scan
+
+### P3.2 analysis for the next session (do not re-derive)
+1. SUM integer specialization ANALYZED BUT DEFERRED: generic semantics are
+   left-fold i64 checked addition with overflow ERROR at the exact partial
+   sum where it happens. i128 accumulation is observably different
+   (transient overflow). Only same-semantics specialization allowed:
+   i64 checked accumulate skipping dispatch — est. saving small (~10-20ns
+   of 289). NOT worth it alone.
+2. The real remaining cost is architectural: per-row byte copies in scan
+   chunks (values needed for SUM), postcard decode walk, per-row Vec/Row
+   materialization, 3x virtual dispatch per row. Eliminating it requires
+   the batching redesign: scan operators pulling row BATCHES through the
+   pipeline instead of single rows, decode-once-per-batch into columnar
+   scratch. That is the big P3.2 redesign — budget a full session.
+3. DISTINCT deliberately-colliding-hashes coverage: structural (bucket
+   recheck) — no unit test forces DefaultHasher collisions through SQL;
+   acceptable per design since collisions degrade only probe speed.
+4. Covering index scans: scan_index_covering exists ONLY for batch
+   equality (rowstore.rs ~950). Generalizing is spec P3.2 but lower value
+   than batching.
+
+### Remaining P3 queue (unchanged priority)
+1. P3.2 batching/vectorized pipeline redesign (the scan gap closer)
+2. P3.1.3 cursor-owned snapshots for wire streaming
+3. P3.3 join cliff batched indexed nested loop (spec algorithm in
+   06-performance.md line ~119; sweep 1/32/64/127/128/129/130/256/512/1024)
+4. P3.1.5 fetch-concatenation verification matrix (wire cursor path)
