@@ -4,7 +4,7 @@
 //! rows may survive, while the DDL's own effects must be complete.
 
 use trixdb_core::Value;
-use trixdb_sql::{Engine, ExecResult, SessionConfig};
+use trixdb_sql::{Engine, prepared::Outcome as Outcome, SessionConfig};
 
 fn engine() -> Engine {
     Engine::in_memory().unwrap()
@@ -15,7 +15,7 @@ fn oracle() -> SessionConfig {
 }
 
 async fn query_ids(session: &mut trixdb_sql::Session, sql: &str) -> Vec<i64> {
-    let ExecResult::Rows(mut rows) = session.execute(sql, &[]).await.unwrap() else {
+    let Outcome::Rows(mut rows) = session.execute(sql, &[]).await.unwrap().outcome else {
         panic!("not rows: {sql}");
     };
     let mut out = Vec::new();
@@ -254,7 +254,7 @@ async fn interval_create_versus_drop_table() {
         (false, Ok(result)) => {
             // Insert won: table lives; rows must exactly match the commit
             // outcome.
-            let ExecResult::Rows(mut rows) = result else {
+            let Outcome::Rows(mut rows) = result.outcome else {
                 panic!("not rows")
             };
             let mut count = 0;

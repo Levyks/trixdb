@@ -90,12 +90,19 @@ async fn lossy_decimal_literal_is_rejected() {
 async fn lossy_decimal_string_cast_is_rejected() {
     let fixture = Fixture::new(Backend::Memory).await;
     let mut s = fixture.engine.session(SessionConfig::oracle());
-    let outcome = s
+    // Lazy execution (E4): cast evaluation happens at row production, so
+    // the rejection surfaces from the cursor — never swallowed.
+    let execution = s
         .execute(
             "SELECT CAST('1.00000000000000000000000000001' AS NUMBER) FROM dual",
             &[],
         )
-        .await;
+        .await
+        .unwrap();
+    let trixdb_sql::prepared::Outcome::Rows(rows) = execution.outcome else {
+        panic!("expected rows")
+    };
+    let outcome = rows.into_rows();
     assert!(
         outcome.is_err(),
         "lossy decimal cast input must be rejected, got {outcome:?}"

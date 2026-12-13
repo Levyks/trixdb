@@ -17,7 +17,7 @@ disposable fixtures and redb for persistent files.
 ## Embedded quickstart
 
 ```rust
-use trixdb::{Database, ExecResult, Value};
+use trixdb::{Database, Outcome, Value};
 
 #[tokio::main]
 async fn main() {
@@ -34,14 +34,18 @@ async fn main() {
         .unwrap();
     session.commit().await.unwrap();
 
-    let ExecResult::Rows(rows) = session
+    let Outcome::Rows(rows) = session
         .execute("SELECT name FROM people WHERE id = :1", &[Value::Int64(1)])
         .await
         .unwrap()
+        .outcome
     else {
         panic!("expected rows");
     };
-    assert_eq!(rows.into_rows()[0].values[0], Value::Varchar("ada".into()));
+    assert_eq!(
+        rows.into_rows().unwrap()[0].values[0],
+        Value::Varchar("ada".into())
+    );
 }
 ```
 

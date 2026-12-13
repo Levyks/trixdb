@@ -2,7 +2,7 @@
 #![cfg(feature = "test-support")]
 
 use trixdb_core::Value;
-use trixdb_sql::{Engine, ExecResult, SessionConfig};
+use trixdb_sql::{Execution, Engine, prepared::Outcome as Outcome, SessionConfig};
 
 async fn fixture() -> trixdb_sql::Session {
     let engine = Engine::in_memory().unwrap();
@@ -30,8 +30,8 @@ async fn fixture() -> trixdb_sql::Session {
     session
 }
 
-fn scalar(result: ExecResult) -> Value {
-    let ExecResult::Rows(mut rows) = result else {
+fn scalar(result: Execution) -> Value {
+    let Outcome::Rows(mut rows) = result.outcome else {
         panic!("rows expected")
     };
     rows.next_row().unwrap().expect("one row").values[0].clone()
@@ -186,7 +186,7 @@ async fn decimal_output_column_forbids_covering() {
         .await
         .unwrap();
     let mut values = Vec::new();
-    if let ExecResult::Rows(mut rows) = result {
+    if let Outcome::Rows(mut rows) = result.outcome {
         while let Some(row) = rows.next_row().unwrap() {
             values.push(row.values[0].clone());
         }
@@ -397,7 +397,7 @@ async fn covering_scan_composite_index_and_pk_suffix() {
         .await
         .unwrap();
     let mut pairs = Vec::new();
-    if let ExecResult::Rows(mut rows) = result {
+    if let Outcome::Rows(mut rows) = result.outcome {
         while let Some(row) = rows.next_row().unwrap() {
             pairs.push((row.values[0].clone(), row.values[1].clone()));
         }

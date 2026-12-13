@@ -4,7 +4,7 @@
 //! operator actually engages and that outer joins never take this path.
 
 use trixdb_core::Value;
-use trixdb_sql::{Engine, ExecResult, SessionConfig};
+use trixdb_sql::{Execution, Engine, prepared::Outcome as Outcome, SessionConfig};
 
 async fn fixture() -> trixdb_sql::Session {
     let engine = Engine::in_memory().unwrap();
@@ -33,11 +33,11 @@ async fn insert_batch(session: &mut trixdb_sql::Session, sql: &str, batch: Vec<V
     session.execute("COMMIT", &[]).await.unwrap();
 }
 
-fn rows_of(result: ExecResult) -> Vec<Vec<Value>> {
-    let ExecResult::Rows(rows) = result else {
+fn rows_of(result: Execution) -> Vec<Vec<Value>> {
+    let Outcome::Rows(rows) = result.outcome else {
         panic!("expected rows")
     };
-    let mut out: Vec<Vec<Value>> = rows.into_rows().into_iter().map(|r| r.values).collect();
+    let mut out: Vec<Vec<Value>> = rows.into_rows().unwrap().into_iter().map(|r| r.values).collect();
     out.sort_by_key(|row| format!("{row:?}"));
     out
 }
@@ -581,10 +581,12 @@ async fn operator_engages_only_when_eligible() {
         let before = session.plan_stats().join_lookup_scans;
         let probes_before = session.plan_stats().point_scans;
         let scans_before = session.plan_stats().full_scans;
-        session
-            .execute("SELECT COUNT(*) FROM l JOIN r ON r.id = l.k", &[])
+        // Lazy execution: the counters only move when rows are pulled.
+        let mut cursor = session
+            .query("SELECT COUNT(*) FROM l JOIN r ON r.id = l.k", &[])
             .await
             .unwrap();
+        while cursor.next_row().unwrap().is_some() {}
         let after = session.plan_stats().join_lookup_scans;
         assert_eq!(after > before, expect_used, "disable={disable}");
         if expect_used {

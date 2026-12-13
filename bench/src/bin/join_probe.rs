@@ -64,8 +64,8 @@ fn main() {
                 let elapsed = start.elapsed();
                 if round >= 1 {
                     times.push(elapsed);
-                    let rows = match result {
-                        trixdb_sql::ExecResult::Rows(rows) => rows.into_rows(),
+                    let rows = match result.outcome {
+                        trixdb_sql::Outcome::Rows(rows) => rows.into_rows().unwrap(),
                         _ => panic!(),
                     };
                     assert_eq!(rows[0].values[0], Value::Int64(distinct.min(100_000)));

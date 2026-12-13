@@ -6,14 +6,14 @@
 
 use trixdb_core::{DbError, Value};
 use trixdb_sql::consistency::check_table_consistency;
-use trixdb_sql::{Engine, ExecResult, SessionConfig};
+use trixdb_sql::{Engine, prepared::Outcome as Outcome, SessionConfig};
 
 fn engine() -> Engine {
     Engine::in_memory().unwrap()
 }
 
 async fn ids(session: &mut trixdb_sql::Session, sql: &str) -> Vec<i64> {
-    let ExecResult::Rows(mut rows) = session.execute(sql, &[]).await.unwrap() else {
+    let Outcome::Rows(mut rows) = session.execute(sql, &[]).await.unwrap().outcome else {
         panic!("not rows: {sql}");
     };
     let mut out = Vec::new();

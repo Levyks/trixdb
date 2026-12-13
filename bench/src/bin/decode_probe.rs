@@ -9,8 +9,8 @@ async fn scan_us(sql: &str, session: &mut trixdb::Session, rows_expect: usize) -
     // Warm once, then measure best-of-5 full scans.
     for _ in 0..2 {
         let result = session.execute(sql, &[]).await.unwrap();
-        let rows = match result {
-            trixdb::ExecResult::Rows(rows) => rows.into_rows(),
+        let rows = match result.outcome {
+            trixdb::Outcome::Rows(rows) => rows.into_rows().unwrap(),
             other => panic!("expected rows: {other:?}"),
         };
         assert_eq!(rows.len(), rows_expect, "{sql}");
@@ -19,8 +19,8 @@ async fn scan_us(sql: &str, session: &mut trixdb::Session, rows_expect: usize) -
     for _ in 0..5 {
         let start = Instant::now();
         let result = session.execute(sql, &[]).await.unwrap();
-        let trixdb::ExecResult::Rows(rows) = result else { panic!() };
-        let count = rows.into_rows().len();
+        let trixdb::Outcome::Rows(rows) = result.outcome else { panic!() };
+        let count = rows.into_rows().unwrap().len();
         let elapsed = start.elapsed().as_nanos() as f64;
         best = best.min(elapsed / count as f64);
     }

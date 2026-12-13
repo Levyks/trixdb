@@ -4,7 +4,7 @@
 //! Assertions count physical entries, not just visible rows.
 
 use trixdb_core::Value;
-use trixdb_sql::{Engine, ExecResult, SessionConfig};
+use trixdb_sql::{Engine, prepared::Outcome as Outcome, SessionConfig};
 
 /// Count physical row+index entries across partition zero (guards) and the
 /// data partition for a table, split by key kind. Returns (rows, secondary,
@@ -52,8 +52,8 @@ async fn setup() -> Engine {
 }
 
 async fn exec(session: &mut trixdb_sql::Session, sql: &str) -> u64 {
-    match session.execute(sql, &[]).await.unwrap() {
-        ExecResult::Affected(count) => count,
+    match session.execute(sql, &[]).await.unwrap().outcome {
+        trixdb_sql::Outcome::Mutation(mutation) => mutation.affected,
         other => panic!("unexpected result: {other:?}"),
     }
 }
@@ -90,7 +90,7 @@ async fn balance_only_update_is_one_base_write() {
         .execute("SELECT balance FROM up WHERE id = 1", &[])
         .await
         .unwrap();
-    let ExecResult::Rows(mut rows) = result else {
+    let Outcome::Rows(mut rows) = result.outcome else {
         panic!("not rows");
     };
     assert_eq!(
@@ -119,7 +119,7 @@ async fn indexed_column_update_replaces_entries_correctly() {
         .execute("SELECT id FROM up WHERE email = 'b@x'", &[])
         .await
         .unwrap();
-    let ExecResult::Rows(mut rows) = result else {
+    let Outcome::Rows(mut rows) = result.outcome else {
         panic!("not rows");
     };
     assert!(rows.next_row().unwrap().is_some());
@@ -144,7 +144,7 @@ async fn failed_unique_update_preserves_old_value() {
         .execute("SELECT email FROM up WHERE id = 2", &[])
         .await
         .unwrap();
-    let ExecResult::Rows(mut rows) = result else {
+    let Outcome::Rows(mut rows) = result.outcome else {
         panic!("not rows");
     };
     let row = rows.next_row().unwrap().unwrap();
@@ -205,7 +205,7 @@ async fn repeated_updates_and_rollback_preserve_shape() {
         .execute("SELECT balance FROM up WHERE id = 1", &[])
         .await
         .unwrap();
-    let ExecResult::Rows(mut rows) = result else {
+    let Outcome::Rows(mut rows) = result.outcome else {
         panic!("not rows");
     };
     assert_eq!(

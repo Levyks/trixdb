@@ -33,8 +33,8 @@ fn main() {
             let mut merge_session = engine.session(SessionConfig::oracle());
             merge_session.set_plan_controls(controls);
             let merged = merge_session.execute(sql, &[]).await.unwrap();
-            let extract = |r: trixdb_sql::ExecResult| match r {
-                trixdb_sql::ExecResult::Rows(rows) => rows.into_rows()[0].values[0].clone(),
+            let extract = |r: trixdb_sql::Execution| match r.outcome {
+                trixdb_sql::Outcome::Rows(rows) => rows.into_rows().unwrap()[0].values[0].clone(),
                 other => panic!("{other:?}"),
             };
             let (stock_count, merge_count) = (extract(stock), extract(merged));

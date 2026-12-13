@@ -2,7 +2,7 @@
 //! pipelines, chunk-boundary correctness, index scan streaming.
 
 use trixdb_core::Value;
-use trixdb_sql::{Engine, ExecResult, SessionConfig};
+use trixdb_sql::{Execution, Engine, prepared::Outcome as Outcome, SessionConfig};
 
 async fn fixture(rows: i64) -> (Engine, trixdb_sql::Session) {
     let engine = Engine::in_memory().unwrap();
@@ -26,8 +26,8 @@ async fn fixture(rows: i64) -> (Engine, trixdb_sql::Session) {
     (engine, session)
 }
 
-fn scalar(result: ExecResult) -> Value {
-    let ExecResult::Rows(mut rows) = result else {
+fn scalar(result: Execution) -> Value {
+    let Outcome::Rows(mut rows) = result.outcome else {
         panic!("expected rows")
     };
     rows.next_row().unwrap().unwrap().values.remove(0)
@@ -50,11 +50,20 @@ async fn limit_one_reads_bounded_prefix() {
             )
             .await;
         // FETCH FIRST may be unsupported; LIMIT is the portable shape.
+        // Lazy execution: rows must be pulled or the loop measures only
+        // planning — exactly the work this test exists to time.
         if result.is_err() {
-            small
-                .execute("SELECT v FROM items ORDER BY id LIMIT 1", &[])
+            let mut cursor = small
+                .query("SELECT v FROM items ORDER BY id LIMIT 1", &[])
                 .await
                 .unwrap();
+            while cursor.next_row().unwrap().is_some() {}
+        } else {
+            let mut outcome = result.unwrap().outcome;
+            let trixdb_sql::Outcome::Rows(mut cursor) = outcome else {
+                panic!("expected rows");
+            };
+            while cursor.next_row().unwrap().is_some() {}
         }
     }
     let small_time = start.elapsed();
@@ -63,10 +72,11 @@ async fn limit_one_reads_bounded_prefix() {
     let _ = large_engine;
     let start = std::time::Instant::now();
     for _ in 0..50 {
-        large
-            .execute("SELECT v FROM items ORDER BY id LIMIT 1", &[])
+        let mut cursor = large
+            .query("SELECT v FROM items ORDER BY id LIMIT 1", &[])
             .await
             .unwrap();
+        while cursor.next_row().unwrap().is_some() {}
     }
     let large_time = start.elapsed();
     // 64x more rows must not cost anywhere near 64x more time. Generous
@@ -86,10 +96,10 @@ async fn chunked_scan_ordering_is_exact() {
         .execute("SELECT id, v FROM items ORDER BY id", &[])
         .await
         .unwrap();
-    let ExecResult::Rows(rows) = result else {
+    let Outcome::Rows(rows) = result.outcome else {
         panic!()
     };
-    let rows = rows.into_rows();
+    let rows = rows.into_rows().unwrap();
     assert_eq!(rows.len(), 1000);
     for (index, row) in rows.iter().enumerate() {
         assert_eq!(row.values[0], Value::Int64(index as i64), "row {index}");
@@ -102,11 +112,11 @@ async fn unfiltered_scan_ordering_is_exact() {
     // Without ORDER BY the scan arrives in physical key order — still exact.
     let (_engine, mut session) = fixture(300).await;
     let result = session.execute("SELECT id FROM items", &[]).await.unwrap();
-    let ExecResult::Rows(rows) = result else {
+    let Outcome::Rows(rows) = result.outcome else {
         panic!()
     };
     let ids: Vec<i64> = rows
-        .into_rows()
+        .into_rows().unwrap()
         .iter()
         .map(|row| match row.values[0] {
             Value::Int64(id) => id,
@@ -171,10 +181,10 @@ async fn limit_independent_of_table_size_correctness() {
             )
             .await
             .unwrap();
-        let ExecResult::Rows(rows) = result else {
+        let Outcome::Rows(rows) = result.outcome else {
             panic!()
         };
-        let rows = rows.into_rows();
+        let rows = rows.into_rows().unwrap();
         assert_eq!(rows.len() as i64, limit, "limit {limit}");
         assert_eq!(rows.last().unwrap().values[0], Value::Int64(expect_last));
     }

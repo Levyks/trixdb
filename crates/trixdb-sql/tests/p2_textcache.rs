@@ -2,7 +2,7 @@
 //! oversized statements bypass caching without failing.
 
 use trixdb_core::Value;
-use trixdb_sql::{Engine, ExecResult, SessionConfig};
+use trixdb_sql::{Engine, prepared::Outcome as Outcome, SessionConfig};
 
 #[tokio::test]
 async fn eviction_beyond_capacity_stays_correct() {
@@ -22,7 +22,7 @@ async fn eviction_beyond_capacity_stays_correct() {
     for round in 0..200 {
         let sql = format!("SELECT v FROM items WHERE id = 1 AND v + {round} >= 0");
         let result = session.execute(&sql, &[]).await.unwrap();
-        let ExecResult::Rows(mut rows) = result else {
+        let Outcome::Rows(mut rows) = result.outcome else {
             panic!()
         };
         assert_eq!(
@@ -34,7 +34,7 @@ async fn eviction_beyond_capacity_stays_correct() {
                 .execute("SELECT v FROM items WHERE id = 1", &[])
                 .await
                 .unwrap();
-            let ExecResult::Rows(mut rows) = again else {
+            let Outcome::Rows(mut rows) = again.outcome else {
                 panic!()
             };
             assert_eq!(
@@ -66,7 +66,7 @@ async fn oversized_statements_bypass_cache() {
     sql.push_str(" */");
     assert!(sql.len() > 2 * 1024 * 1024);
     let result = session.execute(&sql, &[]).await.unwrap();
-    let ExecResult::Rows(mut rows) = result else {
+    let Outcome::Rows(mut rows) = result.outcome else {
         panic!()
     };
     assert_eq!(
@@ -92,8 +92,8 @@ async fn generation_invalidation_recompiles() {
         .await
         .unwrap();
     let result = session.execute(sql, &[]).await.unwrap();
-    let ExecResult::Rows(rows) = result else {
+    let Outcome::Rows(rows) = result.outcome else {
         panic!()
     };
-    assert_eq!(rows.into_rows().len(), 0);
+    assert_eq!(rows.into_rows().unwrap().len(), 0);
 }

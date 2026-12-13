@@ -1,5 +1,5 @@
 use trixdb_core::{DbError, Value};
-use trixdb_sql::{Engine, ExecResult, SessionConfig};
+use trixdb_sql::{Execution, Engine, prepared::Outcome as Outcome, SessionConfig};
 
 fn engine_session() -> (Engine, trixdb_sql::Session) {
     let engine = Engine::in_memory().unwrap();
@@ -7,8 +7,8 @@ fn engine_session() -> (Engine, trixdb_sql::Session) {
     (engine, session)
 }
 
-fn rows_and_width(result: ExecResult) -> (usize, Vec<Vec<Value>>) {
-    let ExecResult::Rows(mut rows) = result else {
+fn rows_and_width(result: Execution) -> (usize, Vec<Vec<Value>>) {
+    let Outcome::Rows(mut rows) = result.outcome else {
         panic!("expected rows")
     };
     let width = rows.columns().len();
@@ -19,7 +19,7 @@ fn rows_and_width(result: ExecResult) -> (usize, Vec<Vec<Value>>) {
     (width, out)
 }
 
-fn rows(result: ExecResult) -> Vec<Vec<Value>> {
+fn rows(result: Execution) -> Vec<Vec<Value>> {
     rows_and_width(result).1
 }
 

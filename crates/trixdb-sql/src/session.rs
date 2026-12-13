@@ -1,6 +1,6 @@
 //! Public embedded engine, session, transaction, and result API.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex as StdMutex};
 
 use sqlparser::ast::Statement;
@@ -24,77 +24,24 @@ use crate::planner::{
 };
 use crate::simple_plan::{SimpleSelectPlan, compile_simple_select, execute_simple_select};
 
-#[derive(Debug)]
-pub enum ExecResult {
-    Rows(QueryResult),
+/// Completed non-streaming statement output: either materialized rows
+/// (the simple fast path and sequence-deferred projections) or a mutation
+/// count. Crate-private — the public surface is `prepared::Outcome`.
+pub(crate) enum DoneOutput {
+    Rows {
+        schema: Vec<ColumnMeta>,
+        rows: Vec<Row>,
+    },
     Affected(u64),
-}
-
-/// Internal execution output: either the ordinary completed result or a
-/// streaming query cursor whose operator tree owns its read position
-/// (P3.3 cursor work — the tree is 'static because every scan reads
-/// through an Arc-shared frozen view, never a borrowed transaction).
-/// The outcome of [`Session::execute_streaming`]: either a row cursor —
-/// streaming when the plan supports it — or a row-count completion for
-/// non-query statements.
-pub enum StreamingOutcome {
-    Affected(u64),
-    Rows(crate::prepared::QueryCursor),
 }
 
 pub(crate) enum StatementOutput {
-    Done(ExecResult),
+    Done(DoneOutput),
     Stream {
         cancel: Option<crate::prepared::CursorCancelGuard>,
         exec: Box<dyn crate::executor::Executor>,
         schema: Vec<trixdb_core::ColumnMeta>,
     },
-}
-
-impl StatementOutput {
-    /// Drain whatever the statement produced into the ordinary materialized
-    /// shape — the one-shot embedded execution semantics.
-    fn materialize(self) -> Result<ExecResult, DbError> {
-        match self {
-            Self::Done(result) => Ok(result),
-            Self::Stream { exec, schema, .. } => {
-                let (_, rows) = crate::executor::collect(exec)?;
-                Ok(ExecResult::Rows(QueryResult::new(schema, rows)))
-            }
-        }
-    }
-}
-
-#[derive(Debug)]
-pub struct QueryResult {
-    schema: Vec<ColumnMeta>,
-    rows: VecDeque<Row>,
-}
-
-impl QueryResult {
-    pub fn new(schema: Vec<ColumnMeta>, rows: Vec<Row>) -> Self {
-        Self {
-            schema,
-            rows: rows.into(),
-        }
-    }
-
-    pub fn schema(&self) -> &[ColumnMeta] {
-        &self.schema
-    }
-
-    /// Alias for embedded clients that think in terms of result columns.
-    pub fn columns(&self) -> &[ColumnMeta] {
-        self.schema()
-    }
-
-    pub fn next_row(&mut self) -> Result<Option<Row>, DbError> {
-        Ok(self.rows.pop_front())
-    }
-
-    pub fn into_rows(self) -> Vec<Row> {
-        self.rows.into()
-    }
 }
 
 /// Cloneable embedded database engine. Clones share the same storage,
@@ -861,13 +808,6 @@ struct StatementEnv<'a> {
     /// Cooperative cancellation token of the executing statement, threaded
     /// into scan and blocking operators.
     cancel: crate::cancel::Cancel,
-    /// The result will be consumed as a cursor rather than materialized
-    /// inside execute (P3.1.3). Simple-eligible queries must then plan
-    /// through the generic streaming pipeline: the simple executor
-    /// materializes its scan, and simple-eligible shapes include unbounded
-    /// full-table scans (`SELECT * FROM t ORDER BY pk`) — exactly the
-    /// memory hole cursor ownership exists to close.
-    streaming: bool,
 }
 
 /// Clears the session's cancellation slot when the statement boundary exits
@@ -1026,41 +966,88 @@ impl Session {
         Ok(())
     }
 
-    pub async fn execute(&mut self, sql: &str, binds: &[Value]) -> Result<ExecResult, DbError> {
-        let (text, parsed) = self.prepare_execution(sql, binds).await?;
-        self.execute_parsed_core(&text, parsed, binds).await
-    }
-
-    /// Execute one statement and return row production as a cursor instead
-    /// of materializing it (P3.1.3 wire exploitation). Generic planned
-    /// queries stream — the cursor owns its frozen read position, escapes
-    /// the session borrow and pulls rows lazily across fetches; execution
-    /// shapes that cannot stream (simple-path fast executions,
-    /// sequence-deferred projections) arrive as materialized cursors with
-    /// identical fetch semantics. Non-query statements complete inside
-    /// execute and report their row count.
-    pub async fn execute_streaming(
+    /// Execute one statement through the single execution pipeline (E4):
+    /// text shares the prepared outcome shape exactly. Row production is a
+    /// cursor — streaming for generic planned queries, materialized for the
+    /// simple fast path and sequence-deferred projections — and mutations
+    /// report typed counts. Session status rides alongside the outcome.
+    pub async fn execute(
         &mut self,
         sql: &str,
         binds: &[Value],
-    ) -> Result<StreamingOutcome, DbError> {
+    ) -> Result<crate::prepared::Execution, DbError> {
         let (text, parsed) = self.prepare_execution(sql, binds).await?;
-        let output = self
-            .execute_parsed_core_with(&text, parsed, binds, None, None, true)
+        let result = self
+            .execute_parsed_core_with(&text, parsed.clone(), binds, None, None)
             .await?;
-        Ok(match output {
-            StatementOutput::Done(ExecResult::Affected(n)) => StreamingOutcome::Affected(n),
-            StatementOutput::Done(ExecResult::Rows(rows)) => StreamingOutcome::Rows(
-                crate::prepared::QueryCursor::from_parts(rows.schema().to_vec(), rows.into_rows()),
-            ),
+        let status = crate::prepared::SessionStatus {
+            in_transaction: self.txn.is_some(),
+            autocommit: self.effective_autocommit(),
+            warning_count: 0,
+        };
+        let outcome = match result {
             StatementOutput::Stream {
                 exec,
                 schema,
                 cancel,
-            } => StreamingOutcome::Rows(crate::prepared::QueryCursor::streaming(
+            } => crate::prepared::Outcome::Rows(crate::prepared::QueryCursor::streaming(
                 schema, exec, cancel,
             )),
-        })
+            StatementOutput::Done(DoneOutput::Rows { schema, rows }) => {
+                crate::prepared::Outcome::Rows(crate::prepared::QueryCursor::from_parts(schema, rows))
+            }
+            StatementOutput::Done(DoneOutput::Affected(affected)) => {
+                match parsed.statement {
+                    Statement::Insert(_) | Statement::Update(_) | Statement::Delete(_) => {
+                        crate::prepared::Outcome::Mutation(crate::prepared::MutationResult {
+                            affected,
+                            matched: None,
+                            changed: None,
+                            generated_id: None,
+                            outputs: Vec::new(),
+                        })
+                    }
+                    _ => crate::prepared::Outcome::Command,
+                }
+            }
+        };
+        Ok(crate::prepared::Execution { outcome, status })
+    }
+
+    /// Execute one row-producing statement and return its cursor directly
+    /// (E4): the convenience surface for the dominant embedded case. Kinds
+    /// are validated against the parsed statement BEFORE any execution —
+    /// a mutation or command passed here fails without touching data,
+    /// consuming sequences or opening transaction state beyond the parse
+    /// preamble. The cursor is lazy exactly as `execute` cursors are.
+    pub async fn query(
+        &mut self,
+        sql: &str,
+        binds: &[Value],
+    ) -> Result<crate::prepared::QueryCursor, DbError> {
+        let (text, parsed) = self.prepare_execution(sql, binds).await?;
+        if !matches!(parsed.statement, Statement::Query(_)) {
+            return Err(DbError::Unsupported(format!(
+                "query() requires a row-producing SELECT; {} statements must use execute()",
+                statement_kind_name(&parsed.statement),
+            )));
+        }
+        let result = self
+            .execute_parsed_core_with(&text, parsed, binds, None, None)
+            .await?;
+        match result {
+            StatementOutput::Stream {
+                exec,
+                schema,
+                cancel,
+            } => Ok(crate::prepared::QueryCursor::streaming(schema, exec, cancel)),
+            StatementOutput::Done(DoneOutput::Rows { schema, rows }) => {
+                Ok(crate::prepared::QueryCursor::from_parts(schema, rows))
+            }
+            StatementOutput::Done(DoneOutput::Affected(_)) => Err(DbError::Internal(
+                "SELECT execution produced a mutation completion".into(),
+            )),
+        }
     }
 
     /// The shared preamble of text execution: single-statement validation,
@@ -1153,17 +1140,6 @@ impl Session {
     /// (P2): everything after parsing and bind validation — transaction
     /// control dispatch, DDL admission, planning, execution, statement
     /// frames and autocommit. `sql` keys the per-session plan caches.
-    async fn execute_parsed_core(
-        &mut self,
-        sql: &str,
-        parsed: Arc<ParsedStatement>,
-        binds: &[Value],
-    ) -> Result<ExecResult, DbError> {
-        self.execute_parsed_core_with(sql, parsed, binds, None, None, false)
-            .await?
-            .materialize()
-    }
-
     /// The core with optional precompiled query artifacts from a prepared
     /// handle. When present they replace the text-keyed cache lookups; the
     /// caller has already validated generation equivalence.
@@ -1174,7 +1150,6 @@ impl Session {
         binds: &[Value],
         precompiled_usage: Option<Arc<QueryColumnUsage>>,
         precompiled_plan: Option<Arc<SimpleSelectPlan>>,
-        streaming: bool,
     ) -> Result<StatementOutput, DbError> {
         // One cancellation generation per statement. The signal half lives in
         // the session slot for the wire layer; the token half threads into
@@ -1192,7 +1167,7 @@ impl Session {
         match &parsed.statement {
             Statement::Commit { .. } => {
                 self.commit().await?;
-                return Ok(StatementOutput::Done(ExecResult::Affected(0)));
+                return Ok(StatementOutput::Done(DoneOutput::Affected(0)));
             }
             Statement::Rollback { savepoint, .. } => {
                 if let Some(name) = savepoint {
@@ -1200,22 +1175,22 @@ impl Session {
                 } else {
                     self.rollback().await?;
                 }
-                return Ok(StatementOutput::Done(ExecResult::Affected(0)));
+                return Ok(StatementOutput::Done(DoneOutput::Affected(0)));
             }
             Statement::Savepoint { name } => {
                 self.savepoint(&name.value).await?;
-                return Ok(StatementOutput::Done(ExecResult::Affected(0)));
+                return Ok(StatementOutput::Done(DoneOutput::Affected(0)));
             }
             Statement::ReleaseSavepoint { name } => {
                 let txn = self.txn.as_mut().ok_or_else(|| {
                     DbError::Constraint(format!("savepoint {} does not exist", name.value))
                 })?;
                 txn.release_savepoint(&name.value)?;
-                return Ok(StatementOutput::Done(ExecResult::Affected(0)));
+                return Ok(StatementOutput::Done(DoneOutput::Affected(0)));
             }
             Statement::StartTransaction { modes, .. } => {
                 self.start_transaction(modes).await?;
-                return Ok(StatementOutput::Done(ExecResult::Affected(0)));
+                return Ok(StatementOutput::Done(DoneOutput::Affected(0)));
             }
             Statement::Set(sqlparser::ast::Set::SetTransaction { modes, .. }) => {
                 // The engine has exactly one transaction behavior, so the
@@ -1235,7 +1210,7 @@ impl Session {
                         "SET TRANSACTION characteristics are not supported; the engine provides one read-write snapshot transaction model".into(),
                     ));
                 }
-                return Ok(StatementOutput::Done(ExecResult::Affected(0)));
+                return Ok(StatementOutput::Done(DoneOutput::Affected(0)));
             }
             Statement::Set(sqlparser::ast::Set::SingleAssignment {
                 variable, values, ..
@@ -1246,7 +1221,7 @@ impl Session {
                 .is_some_and(|ident| ident.value.eq_ignore_ascii_case("autocommit")) =>
             {
                 self.set_autocommit(values).await?;
-                return Ok(StatementOutput::Done(ExecResult::Affected(0)));
+                return Ok(StatementOutput::Done(DoneOutput::Affected(0)));
             }
             _ => {}
         }
@@ -1346,7 +1321,6 @@ impl Session {
                     config: &self.config,
                     catalog: &pinned,
                     cancel: cancel.clone(),
-                    streaming,
                 },
                 txn,
                 sequence_currval,
@@ -1668,7 +1642,6 @@ impl Session {
                 args,
                 compiled.column_usage.clone(),
                 compiled.simple_plan.clone(),
-                true,
             )
             .await?;
         let status = crate::prepared::SessionStatus {
@@ -1684,10 +1657,10 @@ impl Session {
             } => crate::prepared::Outcome::Rows(crate::prepared::QueryCursor::streaming(
                 schema, exec, cancel,
             )),
-            StatementOutput::Done(ExecResult::Rows(rows)) => crate::prepared::Outcome::Rows(
-                crate::prepared::QueryCursor::from_parts(rows.schema().to_vec(), rows.into_rows()),
-            ),
-            StatementOutput::Done(ExecResult::Affected(affected)) => match stmt.describe().kind {
+            StatementOutput::Done(DoneOutput::Rows { schema, rows }) => {
+                crate::prepared::Outcome::Rows(crate::prepared::QueryCursor::from_parts(schema, rows))
+            }
+            StatementOutput::Done(DoneOutput::Affected(affected)) => match stmt.describe().kind {
                 crate::prepared::StatementKind::Mutation
                 | crate::prepared::StatementKind::MutationReturning => {
                     crate::prepared::Outcome::Mutation(crate::prepared::MutationResult {
@@ -2156,9 +2129,9 @@ impl Session {
         match &parsed.statement {
             Statement::Query(query) => {
                 let instr = prepared_query.instr;
-                if !env.streaming
-                    && let Some(plan) = prepared_query.simple_plan
+                if let Some(plan) = prepared_query.simple_plan
                     && plan.catalog_generation == catalog_state.generation()
+                    && plan.uniquely_bounded
                 {
                     instr.stats.count(&instr.stats.simple_selects, 1);
                     let (schema, rows) = execute_simple_select(
@@ -2171,7 +2144,7 @@ impl Session {
                         &env.cancel,
                     )?;
                     return Ok((
-                        StatementOutput::Done(ExecResult::Rows(QueryResult::new(schema, rows))),
+                        StatementOutput::Done(DoneOutput::Rows { schema, rows }),
                         Vec::new(),
                     ));
                 }
@@ -2209,10 +2182,10 @@ impl Session {
                     )
                     .await?;
                     return Ok((
-                        StatementOutput::Done(ExecResult::Rows(QueryResult::new(
-                            deferred.schema.clone(),
+                        StatementOutput::Done(DoneOutput::Rows {
+                            schema: deferred.schema.clone(),
                             rows,
-                        ))),
+                        }),
                         Vec::new(),
                     ));
                 }
@@ -2295,8 +2268,8 @@ impl Session {
                     .map(|line| Row::new(vec![Value::Varchar(line)]))
                     .collect();
                 Ok((
-                    StatementOutput::Done(ExecResult::Rows(QueryResult::new(
-                        vec![ColumnMeta::new(
+                    StatementOutput::Done(DoneOutput::Rows {
+                        schema: vec![ColumnMeta::new(
                             "PLAN_OUTPUT",
                             DataType::Varchar {
                                 max_len: Some(4000),
@@ -2304,7 +2277,7 @@ impl Session {
                             false,
                         )],
                         rows,
-                    ))),
+                    }),
                     Vec::new(),
                 ))
             }
@@ -2324,7 +2297,7 @@ impl Session {
                 )
                 .await?;
                 Ok((
-                    StatementOutput::Done(ExecResult::Affected(affected)),
+                    StatementOutput::Done(DoneOutput::Affected(affected)),
                     Vec::new(),
                 ))
             }
@@ -2344,7 +2317,7 @@ impl Session {
                 )
                 .await?;
                 Ok((
-                    StatementOutput::Done(ExecResult::Affected(affected)),
+                    StatementOutput::Done(DoneOutput::Affected(affected)),
                     Vec::new(),
                 ))
             }
@@ -2358,7 +2331,7 @@ impl Session {
                     &env.cancel,
                 )?;
                 Ok((
-                    StatementOutput::Done(ExecResult::Affected(affected)),
+                    StatementOutput::Done(DoneOutput::Affected(affected)),
                     Vec::new(),
                 ))
             }
@@ -2375,11 +2348,11 @@ impl Session {
                 // The cache is rebuilt from committed catalog state after the
                 // implicit DDL commit. Installing objects here would expose
                 // them before commit and risk phantoms if commit failed.
-                Ok((StatementOutput::Done(ExecResult::Affected(0)), Vec::new()))
+                Ok((StatementOutput::Done(DoneOutput::Affected(0)), Vec::new()))
             }
             Statement::CreateView(create) => {
                 create_view(txn, &engine.inner.storage, catalog_state, config, create).await?;
-                Ok((StatementOutput::Done(ExecResult::Affected(0)), Vec::new()))
+                Ok((StatementOutput::Done(DoneOutput::Affected(0)), Vec::new()))
             }
             Statement::CreateIndex(create) => {
                 create_index(
@@ -2390,7 +2363,7 @@ impl Session {
                     engine.inner.unique_build_budget,
                     &env.cancel,
                 )?;
-                Ok((StatementOutput::Done(ExecResult::Affected(0)), Vec::new()))
+                Ok((StatementOutput::Done(DoneOutput::Affected(0)), Vec::new()))
             }
             Statement::CreateSequence {
                 temporary,
@@ -2413,7 +2386,7 @@ impl Session {
                     owned_by.as_ref(),
                 )
                 .await?;
-                Ok((StatementOutput::Done(ExecResult::Affected(0)), Vec::new()))
+                Ok((StatementOutput::Done(DoneOutput::Affected(0)), Vec::new()))
             }
             Statement::Drop {
                 object_type,
@@ -2428,7 +2401,7 @@ impl Session {
                     .flat_map(|object| object.physical_partitions.iter().copied())
                     .collect();
                 Ok((
-                    StatementOutput::Done(ExecResult::Affected(0)),
+                    StatementOutput::Done(DoneOutput::Affected(0)),
                     physical_partitions,
                 ))
             }
@@ -2452,7 +2425,7 @@ impl Session {
                             *if_exists,
                         )?;
                         Ok((
-                            StatementOutput::Done(ExecResult::Affected(0)),
+                            StatementOutput::Done(DoneOutput::Affected(0)),
                             physical_partitions,
                         ))
                     }
@@ -2478,7 +2451,7 @@ impl Session {
                     truncate.partitions.as_deref(),
                 )?;
                 Ok((
-                    StatementOutput::Done(ExecResult::Affected(affected)),
+                    StatementOutput::Done(DoneOutput::Affected(affected)),
                     Vec::new(),
                 ))
             }

@@ -5,10 +5,10 @@
 //! requests.
 
 use trixdb_core::Value;
-use trixdb_sql::{Engine, ExecResult, IsolationLevel, SessionConfig};
+use trixdb_sql::{Engine, prepared::Outcome as Outcome, IsolationLevel, SessionConfig};
 
 async fn count(session: &mut trixdb_sql::Session, sql: &str) -> i64 {
-    let ExecResult::Rows(mut rows) = session.execute(sql, &[]).await.unwrap() else {
+    let Outcome::Rows(mut rows) = session.execute(sql, &[]).await.unwrap().outcome else {
         panic!("not rows: {sql}");
     };
     let row = rows.next_row().unwrap().unwrap();

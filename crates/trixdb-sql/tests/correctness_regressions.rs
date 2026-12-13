@@ -1,5 +1,5 @@
 use trixdb_core::{DataType, DbError, Value};
-use trixdb_sql::{Engine, EngineOptions, ExecResult, SessionConfig};
+use trixdb_sql::{Execution, Engine, EngineOptions, prepared::Outcome as Outcome, SessionConfig};
 
 fn engine() -> Engine {
     Engine::in_memory().unwrap()
@@ -9,14 +9,14 @@ fn session(engine: &Engine) -> trixdb_sql::Session {
     engine.session(SessionConfig::oracle())
 }
 
-fn rows(result: ExecResult) -> Vec<Vec<Value>> {
-    let ExecResult::Rows(rows) = result else {
+fn rows(result: Execution) -> Vec<Vec<Value>> {
+    let Outcome::Rows(rows) = result.outcome else {
         panic!("expected rows")
     };
-    rows.into_rows().into_iter().map(|row| row.values).collect()
+    rows.into_rows().unwrap().into_iter().map(|row| row.values).collect()
 }
 
-fn int_rows(result: ExecResult) -> Vec<i64> {
+fn int_rows(result: Execution) -> Vec<i64> {
     rows(result)
         .into_iter()
         .map(|row| match row.first() {
@@ -937,7 +937,7 @@ async fn update_partition_key_moves_row_to_target_interval_partition() {
         )
         .await
         .unwrap();
-    assert!(matches!(result, ExecResult::Affected(1)));
+    assert!(matches!(result.outcome, Outcome::Mutation(m) if m.affected == 1 as u64));
     session.commit().await.unwrap();
 
     assert_eq!(

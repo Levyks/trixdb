@@ -6,8 +6,7 @@ use std::time::Instant;
 
 use anyhow::Result;
 use trixdb_core::Value;
-use trixdb_sql::prepared::Outcome;
-use trixdb_sql::{Engine, ExecResult, SessionConfig};
+use trixdb_sql::{Engine, SessionConfig, prepared::Outcome};
 
 fn main() -> Result<()> {
     let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -42,7 +41,7 @@ async fn run() -> Result<()> {
         let result = session
             .execute("SELECT v FROM items WHERE id = ?", &[Value::Int64(key)])
             .await?;
-        debug_assert!(matches!(result, ExecResult::Rows(_)));
+        debug_assert!(matches!(result.outcome, Outcome::Rows(_)));
     }
     let text_select = start.elapsed().as_micros() as f64 / ROUNDS as f64;
 

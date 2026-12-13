@@ -5,7 +5,7 @@
 #![cfg(feature = "test-support")]
 
 use trixdb_core::Value;
-use trixdb_sql::{Engine, SessionConfig};
+use trixdb_sql::{Execution, Engine, SessionConfig};
 
 async fn fixture() -> trixdb_sql::Session {
     let engine = Engine::in_memory().unwrap();
@@ -52,9 +52,9 @@ async fn fixture() -> trixdb_sql::Session {
     session
 }
 
-fn scalar(rows: trixdb_sql::ExecResult) -> Value {
-    match rows {
-        trixdb_sql::ExecResult::Rows(rows) => rows.into_rows()[0].values[0].clone(),
+fn scalar(execution: trixdb_sql::Execution) -> Value {
+    match execution.outcome {
+        trixdb_sql::Outcome::Rows(rows) => rows.into_rows().unwrap()[0].values[0].clone(),
         other => panic!("expected rows, got {other:?}"),
     }
 }
@@ -125,10 +125,10 @@ async fn eliminated_filter_still_correct_under_projection() {
         )
         .await
         .unwrap();
-    let trixdb_sql::ExecResult::Rows(rows) = result else {
+    let trixdb_sql::Outcome::Rows(rows) = result.outcome else {
         panic!()
     };
-    let ids: Vec<Value> = rows.into_rows().iter().map(|row| row.values[0].clone()).collect();
+    let ids: Vec<Value> = rows.into_rows().unwrap().iter().map(|row| row.values[0].clone()).collect();
     assert_eq!(
         ids,
         vec![

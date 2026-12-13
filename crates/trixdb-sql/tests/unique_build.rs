@@ -43,7 +43,7 @@ async fn unique_build_budget_exceeded_fails_without_publishing() {
             )
             .await
             .unwrap();
-        let trixdb_sql::ExecResult::Rows(mut rows) = result else {
+        let trixdb_sql::Outcome::Rows(mut rows) = result.outcome else {
             panic!("expected rows");
         };
         rows.next_row().unwrap().unwrap().values[0].clone()

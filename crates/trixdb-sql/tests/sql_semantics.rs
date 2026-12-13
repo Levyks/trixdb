@@ -1,13 +1,13 @@
 use trixdb_core::Value;
-use trixdb_sql::{Engine, ExecResult, SessionConfig};
+use trixdb_sql::{Execution, Engine, prepared::Outcome as Outcome, SessionConfig};
 
 fn engine_session() -> (Engine, trixdb_sql::Session) {
     let engine = Engine::in_memory().unwrap();
     (engine.clone(), engine.session(SessionConfig::oracle()))
 }
 
-async fn values(result: ExecResult) -> Vec<Vec<Value>> {
-    let ExecResult::Rows(mut rows) = result else {
+async fn values(result: Execution) -> Vec<Vec<Value>> {
+    let Outcome::Rows(mut rows) = result.outcome else {
         panic!("expected rows")
     };
     let mut out = Vec::new();

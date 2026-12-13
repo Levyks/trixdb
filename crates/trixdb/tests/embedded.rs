@@ -1,7 +1,7 @@
-use trixdb::{Database, DbError, ExecResult, Row, Session, Value};
+use trixdb::{prepared::Outcome as Outcome, Database, DbError, Execution, Row, Session, Value};
 
-fn collect_rows(result: ExecResult) -> Result<Vec<Row>, DbError> {
-    let ExecResult::Rows(mut rows) = result else {
+fn collect_rows(result: Execution) -> Result<Vec<Row>, DbError> {
+    let Outcome::Rows(mut rows) = result.outcome else {
         panic!("expected rows, got {result:?}");
     };
     let mut out = Vec::new();
@@ -11,9 +11,9 @@ fn collect_rows(result: ExecResult) -> Result<Vec<Row>, DbError> {
     Ok(out)
 }
 
-fn affected(result: ExecResult) -> u64 {
-    match result {
-        ExecResult::Affected(n) => n,
+fn affected(result: Execution) -> u64 {
+    match result.outcome {
+        Outcome::Mutation(mutation) => mutation.affected,
         other => panic!("expected affected count, got {other:?}"),
     }
 }
@@ -30,14 +30,16 @@ async fn embedded_crud_and_constraints() {
     let db = Database::in_memory().unwrap();
     let mut s = db.session();
 
-    affected(
+    assert!(matches!(
         s.execute(
             "CREATE TABLE people (id NUMBER PRIMARY KEY, name VARCHAR2(100) NOT NULL, age NUMBER)",
             &[],
         )
         .await
-        .unwrap(),
-    );
+        .unwrap()
+        .outcome,
+        Outcome::Command
+    ));
     assert_eq!(
         affected(
             s.execute(

@@ -5,10 +5,10 @@
 //! empty results or unused defaults.
 
 use trixdb_core::Value;
-use trixdb_sql::{Engine, ExecResult, SessionConfig};
+use trixdb_sql::{Engine, prepared::Outcome as Outcome, SessionConfig};
 
 async fn rows(session: &mut trixdb_sql::Session, sql: &str) -> Vec<Vec<Value>> {
-    let ExecResult::Rows(mut rows) = session.execute(sql, &[]).await.unwrap() else {
+    let Outcome::Rows(mut rows) = session.execute(sql, &[]).await.unwrap().outcome else {
         panic!("expected rows for {sql}");
     };
     let mut out = Vec::new();

@@ -6,7 +6,7 @@
 #![cfg(feature = "tns")]
 
 use std::time::Duration;
-use trixdb::{Database, DbError, ExecResult, MemoryTemplate, SessionConfig, Value};
+use trixdb::{Database, DbError, prepared::Outcome as Outcome, MemoryTemplate, SessionConfig, Value};
 
 fn scott_oracle() -> SessionConfig {
     SessionConfig {
@@ -50,10 +50,10 @@ async fn frozen_seed() -> MemoryTemplate {
 }
 
 async fn scalar(session: &mut trixdb::Session, sql: &str) -> Value {
-    let ExecResult::Rows(rows) = session.execute(sql, &[]).await.unwrap() else {
+    let Outcome::Rows(rows) = session.execute(sql, &[]).await.unwrap().outcome else {
         panic!("query returned no rows: {sql}");
     };
-    let mut all = rows.into_rows();
+    let mut all = rows.into_rows().unwrap();
     assert_eq!(all.len(), 1, "{sql}");
     let mut row = all.remove(0);
     row.values.remove(0)

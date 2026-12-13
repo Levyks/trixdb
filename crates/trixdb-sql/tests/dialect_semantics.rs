@@ -1,5 +1,5 @@
 use trixdb_core::Value;
-use trixdb_sql::{Engine, ExecResult, SessionConfig};
+use trixdb_sql::{Execution, Engine, prepared::Outcome as Outcome, SessionConfig};
 
 fn engine_session() -> (Engine, trixdb_sql::Session) {
     let engine = Engine::in_memory().unwrap();
@@ -7,11 +7,11 @@ fn engine_session() -> (Engine, trixdb_sql::Session) {
     (engine, session)
 }
 
-fn rows(result: ExecResult) -> Vec<Vec<Value>> {
-    let ExecResult::Rows(rows) = result else {
+fn rows(result: Execution) -> Vec<Vec<Value>> {
+    let Outcome::Rows(rows) = result.outcome else {
         panic!("expected rows")
     };
-    rows.into_rows().into_iter().map(|row| row.values).collect()
+    rows.into_rows().unwrap().into_iter().map(|row| row.values).collect()
 }
 
 #[tokio::test]

@@ -1,7 +1,7 @@
 //! F1 memory template integration tests.
 use std::sync::Arc;
 use tokio::sync::Barrier;
-use trixdb::{Database, DbError, EngineOptions, ExecResult, MemoryTemplate, Value};
+use trixdb::{Database, DbError, EngineOptions, prepared::Outcome as Outcome, MemoryTemplate, Value};
 
 fn empty_db() -> Result<Database, DbError> {
     Database::in_memory_with_options(EngineOptions {
@@ -30,10 +30,10 @@ async fn seed_image() -> Result<(Database, MemoryTemplate), DbError> {
 }
 
 async fn scalar(db: &Database, sql: &str) -> Result<Value, DbError> {
-    let ExecResult::Rows(r) = db.session().execute(sql, &[]).await? else {
+    let Outcome::Rows(r) = db.session().execute(sql, &[]).await?.outcome else {
         panic!("query returned no result set: {sql}");
     };
-    let mut rows = r.into_rows();
+    let mut rows = r.into_rows().unwrap();
     assert_eq!(rows.len(), 1, "{sql}");
     let mut row = rows.remove(0);
     assert_eq!(row.values.len(), 1, "{sql}");
@@ -289,14 +289,15 @@ async fn atomic_image_never_shows_partial_commits() -> Result<(), DbError> {
         // In each captured child, every group must have an even row count:
         // pairs commit atomically, so a group of two rows is either fully
         // visible or invisible at the captured instant.
-        let ExecResult::Rows(r) = child
+        let Outcome::Rows(r) = child
             .session()
             .execute("SELECT grp, COUNT(*) FROM pairs GROUP BY grp", &[])
             .await?
+            .outcome
         else {
             panic!("expected rows");
         };
-        for row in r.into_rows() {
+        for row in r.into_rows().unwrap() {
             if let [Value::Int64(grp), Value::Int64(count)] = row.values.as_slice() {
                 assert_eq!(
                     count % 2,
@@ -438,7 +439,7 @@ async fn templated_catalog_matches_reload_and_isolates_children() {
         .execute("SELECT v FROM m23_t7 WHERE id = 1", &[])
         .await
         .unwrap();
-    let ExecResult::Rows(mut rows) = result else {
+    let Outcome::Rows(mut rows) = result.outcome else {
         panic!("not rows");
     };
     assert_eq!(
@@ -477,7 +478,7 @@ async fn templated_catalog_matches_reload_and_isolates_children() {
         .execute("SELECT v FROM m23_t7 WHERE id = 1", &[])
         .await
         .unwrap();
-    let ExecResult::Rows(mut rows) = result else {
+    let Outcome::Rows(mut rows) = result.outcome else {
         panic!("not rows");
     };
     assert!(rows.next_row().unwrap().is_some());

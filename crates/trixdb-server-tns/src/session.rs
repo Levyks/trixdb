@@ -1,6 +1,6 @@
 //! The typed W2 backend contract implementation over the embedded engine.
 //!
-//! Execution kinds come from the engine's typed `ExecResult` — no statement
+//! Execution kinds come from the engine's typed `Outcome` — no statement
 //! text is ever sniffed here. Bind values arrive indexed by logical slot;
 //! the layout renders occurrences as dense numeric placeholders exactly once
 //! per input shape, replacing the legacy textual re-normalization.
@@ -9,7 +9,7 @@ use tnswire::backend::{DescribeCaps, OracleCursor};
 use tnswire::contract::{BackendSession, Input, Reply, Request};
 use tnswire::error::Error;
 use tnswire::wire::ColumnMeta;
-use trixdb_sql::StreamingOutcome;
+use trixdb_sql::prepared::Outcome;
 
 use crate::Result;
 use crate::backend::TrixdbBackend;
@@ -21,10 +21,11 @@ impl TrixdbBackend {
     /// streaming cursor as client fetches arrive, so an unbounded result
     /// never materializes in the server. Execution kinds are the engine's
     /// own typed outcome — nothing is re-sniffed here.
-    fn typed_reply(&self, outcome: StreamingOutcome, caps: DescribeCaps) -> Result<Reply> {
+    fn typed_reply(&self, outcome: Outcome, caps: DescribeCaps) -> Result<Reply> {
         match outcome {
-            StreamingOutcome::Affected(n) => Ok(Reply::Affected(n)),
-            StreamingOutcome::Rows(cursor) => {
+            Outcome::Mutation(mutation) => Ok(Reply::Affected(mutation.affected)),
+            Outcome::Command => Ok(Reply::Affected(0)),
+            Outcome::Rows(cursor) => {
                 let columns: Vec<ColumnMeta> = cursor
                     .schema()
                     .iter()
@@ -151,12 +152,8 @@ impl BackendSession for TrixdbBackend {
                     .map(bind_to_value)
                     .collect::<Result<Vec<_>>>()?;
                 let mut session = self.lock_session().await;
-                let reply = match session
-                    .execute_streaming(&sql, &values)
-                    .await
-                    .map_err(db_error)
-                {
-                    Ok(outcome) => self.typed_reply(outcome, request.describe),
+                let reply = match session.execute(&sql, &values).await.map_err(db_error) {
+                    Ok(execution) => self.typed_reply(execution.outcome, request.describe),
                     Err(e) => Err(e),
                 };
                 // Exactly-once autocommit inside the session-critical path:

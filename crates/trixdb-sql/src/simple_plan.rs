@@ -26,6 +26,14 @@ use crate::rowstore::scan_table_rows_projected;
 #[derive(Debug, Clone)]
 pub(crate) struct SimpleSelectPlan {
     pub(crate) catalog_generation: u64,
+    /// True when the predicate equality-constrains every column of a unique
+    /// key, capping the result at one row regardless of bind values. The
+    /// materializing fast path may only fire then (E4): unbounded scans and
+    /// sorts must flow through the streaming pipeline, where memory budgets,
+    /// cancellation and lazy consumption apply — the fast path has no
+    /// incremental production and an unbounded result would materialize in
+    /// full inside execute.
+    pub(crate) uniquely_bounded: bool,
     table: Arc<TableDef>,
     projection: Vec<SimpleProjection>,
     projection_unique: bool,
@@ -58,11 +66,55 @@ struct SimpleSortKey {
 enum SimpleOperand {
     Column { index: usize, data_type: DataType },
     Bind { index: usize, text: String },
+    /// Compile-time constant. Literals convert exactly once at compilation
+    /// through the same exact-numeric and string-normalization rules the
+    /// generic binder applies — cached plans stay bind-independent.
+    Literal(Value),
 }
 
 /// Compile `query` into the conservative simple-select shape, or return `None`
 /// so the caller uses the fully general planner. Compilation deliberately
 /// rejects ambiguous constructs rather than duplicating all binder behavior.
+
+/// Cardinality proof for the fast-path gate: every column of the primary key
+/// or of one unique index carries an equality comparison, so at most one row
+/// can match no matter what values the binds take. Oracle partial-NULL
+/// composite-key duplication does not weaken this — a fully
+/// equality-constrained key either matches nothing (any NULL constant never
+/// compares equal) or one exact key value, which uniqueness stores once.
+fn uniquely_bounded_by_equality(table: &TableDef, predicate: &[SimpleComparison]) -> bool {
+    let mut equality_columns = std::collections::BTreeSet::new();
+    for comparison in predicate {
+        if comparison.op != BinaryOperator::Eq {
+            continue;
+        }
+        for operand in [&comparison.left, &comparison.right] {
+            if let SimpleOperand::Column { index, .. } = operand {
+                equality_columns.insert(*index);
+            }
+        }
+    }
+    if equality_columns.is_empty() {
+        return false;
+    }
+    let covers = |columns: &[usize]| {
+        !columns.is_empty() && columns.iter().all(|c| equality_columns.contains(c))
+    };
+    if covers(&table.primary_key) {
+        return true;
+    }
+    table.indexes.iter().any(|index| {
+        index.unique
+            && covers(
+                &index
+                    .columns
+                    .iter()
+                    .map(|column| column.column_idx)
+                    .collect::<Vec<_>>(),
+            )
+    })
+}
+
 pub(crate) fn compile_simple_select(
     query: &Query,
     catalog: &crate::catalog::CatalogState,
@@ -234,8 +286,11 @@ pub(crate) fn compile_simple_select(
         }
     }
 
+    let uniquely_bounded = uniquely_bounded_by_equality(&table, &predicate);
+
     Some(SimpleSelectPlan {
         catalog_generation,
+        uniquely_bounded,
         table,
         projection,
         projection_unique,
@@ -331,6 +386,42 @@ fn simple_operand(
     let Expr::Value(value) = expr else {
         return None;
     };
+    // Literal operands compile as constants — the exact same conversions the
+    // generic binder performs (D exactness: integer-or-decimal, never a
+    // rounding parse; empty-string normalization per dialect).
+    let literal = match &value.value {
+        AstValue::Number(text, _) => {
+            if !text.contains(['.', 'e', 'E']) {
+                if let Ok(v) = text.parse::<i64>() {
+                    Some(Value::Int64(v))
+                } else {
+                    crate::numeric::parse_exact_decimal(text).ok().map(Value::Decimal)
+                }
+            } else {
+                crate::numeric::parse_exact_decimal(text).ok().map(Value::Decimal)
+            }
+        }
+        AstValue::SingleQuotedString(s)
+        | AstValue::DoubleQuotedString(s)
+        | AstValue::EscapedStringLiteral(s)
+        | AstValue::UnicodeStringLiteral(s)
+        | AstValue::NationalStringLiteral(s) => Some(if config.empty_string_as_null && s.is_empty() {
+            Value::Null
+        } else {
+            Value::Varchar(s.clone())
+        }),
+        AstValue::QuoteDelimitedStringLiteral(s) | AstValue::NationalQuoteDelimitedStringLiteral(s) => {
+            Some(if config.empty_string_as_null && s.value.is_empty() {
+                Value::Null
+            } else {
+                Value::Varchar(s.value.clone())
+            })
+        }
+        _ => None,
+    };
+    if let Some(value) = literal {
+        return Some(SimpleOperand::Literal(value));
+    }
     let AstValue::Placeholder(text) = &value.value else {
         return None;
     };
@@ -387,6 +478,7 @@ fn operand_bound(
             };
             Ok(BoundExpr::Literal(value))
         }
+        SimpleOperand::Literal(value) => Ok(BoundExpr::Literal(value.clone())),
     }
 }
 

@@ -254,6 +254,38 @@ impl QueryCursor {
         &self.schema
     }
 
+    /// Alias for embedded clients that think in terms of result columns.
+    pub fn columns(&self) -> &[ColumnMeta] {
+        self.schema()
+    }
+
+    /// Pull the next row, or `None` at EOF. Streaming cursors produce rows
+    /// one at a time off the operator tree; materialized cursors pop their
+    /// buffer. Mid-stream errors surface here exactly as fetch errors do.
+    pub fn next_row(&mut self) -> Result<Option<Row>, DbError> {
+        match &mut self.source {
+            CursorSource::Materialized(rows) => Ok(rows.pop_front()),
+            CursorSource::Streaming { exec, pending, .. } => {
+                match pending.take() {
+                    Some(row) => Ok(Some(row)),
+                    None => exec.next_row(),
+                }
+            }
+        }
+    }
+
+    /// Drain every remaining row, consuming the cursor (E4): the explicit
+    /// collection for callers that intentionally want the whole result.
+    /// Mid-stream errors fail the collection — partial rows are never
+    /// silently returned as if complete.
+    pub fn into_rows(mut self) -> Result<Vec<Row>, DbError> {
+        let mut out = Vec::new();
+        while let Some(row) = self.next_row()? {
+            out.push(row);
+        }
+        Ok(out)
+    }
+
     /// Fetch up to `max_rows` rows within `max_bytes` of encoded value
     /// bytes. `max_bytes` is a soft batch limit, not a hard cap: a row that
     /// exceeds it on its own is emitted as a one-row batch so the stream
@@ -318,8 +350,29 @@ impl QueryCursor {
         Ok(out)
     }
 
+    /// Drain every remaining row up to `max_rows`, consuming the cursor.
+    /// When the stream holds MORE rows than the limit the collection fails
+    /// with `ResourceExceeded` rather than silently truncating — callers
+    /// choosing this method want the whole result within a memory budget,
+    /// and a truncated answer would be a wrong answer. `into_rows` remains
+    /// the deliberate unbounded escape.
+    pub fn into_rows_limited(mut self, max_rows: usize) -> Result<Vec<Row>, DbError> {
+        let mut out = Vec::new();
+        while let Some(row) = self.next_row()? {
+            if out.len() >= max_rows {
+                return Err(DbError::ResourceExceeded(format!(
+                    "result exceeds the {max_rows}-row collection limit"
+                )));
+            }
+            out.push(row);
+        }
+        Ok(out)
+    }
+
     /// Drain the cursor without fetching. Cursors hold no external resources
-    /// in this slice, so closing is infallible.
+    /// in this slice, so closing is infallible and idempotent by
+    /// construction — close consumes the handle, and dropping without close
+    /// releases the same way.
     pub fn close(self) -> Result<(), DbError> {
         Ok(())
     }

@@ -4,10 +4,10 @@
 //! duplicate objects.
 
 use trixdb_core::Value;
-use trixdb_sql::{Engine, ExecResult, SessionConfig};
+use trixdb_sql::{Engine, prepared::Outcome as Outcome, SessionConfig};
 
 async fn rows(session: &mut trixdb_sql::Session, sql: &str) -> Vec<Vec<Value>> {
-    let ExecResult::Rows(mut rows) = session.execute(sql, &[]).await.unwrap() else {
+    let Outcome::Rows(mut rows) = session.execute(sql, &[]).await.unwrap().outcome else {
         panic!("expected rows for {sql}");
     };
     let mut out = Vec::new();
@@ -144,7 +144,7 @@ async fn output_labels_use_canonical_spelling() {
         )
         .await
         .unwrap();
-    let ExecResult::Rows(result) = session.execute("SELECT mycol FROM lbl", &[]).await.unwrap()
+    let Outcome::Rows(result) = session.execute("SELECT mycol FROM lbl", &[]).await.unwrap().outcome
     else {
         panic!("expected rows");
     };
@@ -154,10 +154,11 @@ async fn output_labels_use_canonical_spelling() {
         "unquoted column labels are canonical"
     );
     // Explicit aliases keep their written quoting semantics.
-    let ExecResult::Rows(aliased) = session
+    let Outcome::Rows(aliased) = session
         .execute(r#"SELECT mycol AS "MyLabel" FROM lbl"#, &[])
         .await
         .unwrap()
+        .outcome
     else {
         panic!("expected rows");
     };

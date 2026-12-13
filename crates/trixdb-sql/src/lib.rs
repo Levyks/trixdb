@@ -28,6 +28,7 @@ mod simple_plan;
 pub mod values;
 pub mod virtual_tables;
 
+pub use prepared::{Execution, MutationResult, Outcome, QueryCursor, StatementKind};
 pub use config::{Dialect, EngineOptions, SessionConfig};
 pub use controls::{PlanControls, PlanStats, PlanStatsSnapshot};
-pub use session::{Engine, ExecResult, IsolationLevel, QueryResult, Session, StreamingOutcome};
+pub use session::{Engine, IsolationLevel, Session};

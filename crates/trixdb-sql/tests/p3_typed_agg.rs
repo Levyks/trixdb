@@ -3,7 +3,7 @@
 //! positions, same mixed-type coercion order, same NULL handling.
 
 use trixdb_core::Value;
-use trixdb_sql::{Engine, ExecResult, SessionConfig};
+use trixdb_sql::{Execution, Engine, prepared::Outcome as Outcome, SessionConfig};
 
 async fn fixture() -> trixdb_sql::Session {
     let engine = Engine::in_memory().unwrap();
@@ -29,21 +29,21 @@ async fn insert_rows(session: &mut trixdb_sql::Session, rows: &[(i64, Value)]) {
     session.execute("COMMIT", &[]).await.unwrap();
 }
 
-fn scalar(result: ExecResult) -> Value {
-    let ExecResult::Rows(rows) = result else {
+/// Extract a single-value result, propagating mid-stream errors honestly
+/// (E4 laziness): evaluation errors surface during collection, so the
+/// error must propagate rather than panic inside a map closure.
+fn scalar(result: Execution) -> Result<Value, trixdb_core::DbError> {
+    let Outcome::Rows(rows) = result.outcome else {
         panic!("expected rows")
     };
-    rows.into_rows()[0].values[0].clone()
+    Ok(rows.into_rows()?[0].values[0].clone())
 }
 
 async fn sum_of(
     session: &mut trixdb_sql::Session,
     expr: &str,
 ) -> Result<Value, trixdb_core::DbError> {
-    session
-        .execute(&format!("SELECT SUM({expr}) FROM t"), &[])
-        .await
-        .map(scalar)
+    scalar(session.execute(&format!("SELECT SUM({expr}) FROM t"), &[]).await?)
 }
 
 #[tokio::test]
@@ -104,11 +104,7 @@ async fn nulls_are_skipped_in_sum_and_count() {
     )
     .await;
     assert_eq!(sum_of(&mut session, "v").await.unwrap(), Value::Int64(12));
-    let count = session
-        .execute("SELECT COUNT(v) FROM t", &[])
-        .await
-        .map(scalar)
-        .unwrap();
+    let count = scalar(session.execute("SELECT COUNT(v) FROM t", &[]).await.unwrap()).unwrap();
     assert_eq!(count, Value::Int64(2));
 }
 
@@ -116,11 +112,7 @@ async fn nulls_are_skipped_in_sum_and_count() {
 async fn empty_set_sum_is_null_count_zero() {
     let mut session = fixture().await;
     assert_eq!(sum_of(&mut session, "v").await.unwrap(), Value::Null);
-    let count = session
-        .execute("SELECT COUNT(*) FROM t", &[])
-        .await
-        .map(scalar)
-        .unwrap();
+    let count = scalar(session.execute("SELECT COUNT(*) FROM t", &[]).await.unwrap()).unwrap();
     assert_eq!(count, Value::Int64(0));
 }
 
@@ -136,11 +128,7 @@ async fn expression_input_uses_generic_path() {
 async fn avg_of_integers_is_decimal_division() {
     let mut session = fixture().await;
     insert_rows(&mut session, &[(1, Value::Int64(10)), (2, Value::Int64(7))]).await;
-    let result = session
-        .execute("SELECT AVG(v) FROM t", &[])
-        .await
-        .map(scalar)
-        .unwrap();
+    let result = scalar(session.execute("SELECT AVG(v) FROM t", &[]).await.unwrap()).unwrap();
     // 17/2 = 8.5 in decimal arithmetic.
     let Value::Decimal(d) = result else {
         panic!("avg must be decimal, got {result:?}")
@@ -169,11 +157,7 @@ async fn single_row_sum_and_avg() {
     let mut session = fixture().await;
     insert_rows(&mut session, &[(1, Value::Int64(42))]).await;
     assert_eq!(sum_of(&mut session, "v").await.unwrap(), Value::Int64(42));
-    let avg = session
-        .execute("SELECT AVG(v) FROM t", &[])
-        .await
-        .map(scalar)
-        .unwrap();
+    let avg = scalar(session.execute("SELECT AVG(v) FROM t", &[]).await.unwrap()).unwrap();
     let Value::Decimal(d) = avg else {
         panic!("avg must be decimal, got {avg:?}")
     };
@@ -200,14 +184,14 @@ async fn grouped_aggregation_still_correct() {
         .collect();
     session.execute_many(&insert, &batch).await.unwrap();
     session.execute("COMMIT", &[]).await.unwrap();
-    let ExecResult::Rows(rows) = session
+    let Outcome::Rows(rows) = session
         .execute("SELECT k, SUM(v) FROM g GROUP BY k ORDER BY k", &[])
         .await
-        .unwrap()
+        .unwrap().outcome
     else {
         panic!()
     };
-    let rows = rows.into_rows();
+    let rows = rows.into_rows().unwrap();
     assert_eq!(rows.len(), 3);
     for row in &rows {
         let Value::Int64(k) = row.values[0] else {

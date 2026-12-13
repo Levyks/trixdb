@@ -36,8 +36,8 @@ fn main() {
             let start = Instant::now();
             let result = session.execute(sql, &[]).await.unwrap();
             times.push(start.elapsed().as_secs_f64() * 1e6);
-            if let trixdb_sql::ExecResult::Rows(rows) = result {
-                row_len = rows.into_rows().len();
+            if let trixdb_sql::Outcome::Rows(rows) = result.outcome {
+                row_len = rows.into_rows().unwrap().len();
             }
         }
         times.sort_by(|a, b| a.partial_cmp(b).unwrap());
@@ -58,8 +58,8 @@ fn main() {
             let start = Instant::now();
             let result = session.execute(sql, &[]).await.unwrap();
             times.push(start.elapsed().as_secs_f64() * 1e6);
-            if let trixdb_sql::ExecResult::Rows(rows) = result {
-                row_len = rows.into_rows().len();
+            if let trixdb_sql::Outcome::Rows(rows) = result.outcome {
+                row_len = rows.into_rows().unwrap().len();
             }
         }
         times.sort_by(|a, b| a.partial_cmp(b).unwrap());

@@ -4,7 +4,7 @@
 //! the debt keys transactionally without ever decoding a row payload.
 
 use trixdb_core::Value;
-use trixdb_sql::{Engine, ExecResult, SessionConfig};
+use trixdb_sql::{Engine, prepared::Outcome as Outcome, SessionConfig};
 
 fn count_guard_keys(engine: &Engine) -> usize {
     let txn = engine.storage().begin().unwrap();
@@ -179,7 +179,7 @@ async fn reinsert_before_sweep_uses_membership_not_bytes() {
     .await;
     session.commit().await.unwrap();
 
-    let ExecResult::Rows(mut rows) = session.execute("SELECT id FROM mp", &[]).await.unwrap()
+    let Outcome::Rows(mut rows) = session.execute("SELECT id FROM mp", &[]).await.unwrap().outcome
     else {
         panic!("not rows");
     };
@@ -295,7 +295,7 @@ async fn replacement_inside_sweep_window_never_deleted() {
     // The replacement owns the guard now: its row is present exactly once and
     // a duplicate of the value still violates.
     let mut check = engine.session(SessionConfig::oracle());
-    let ExecResult::Rows(mut rows) = check.execute("SELECT id FROM rw", &[]).await.unwrap() else {
+    let Outcome::Rows(mut rows) = check.execute("SELECT id FROM rw", &[]).await.unwrap().outcome else {
         panic!("not rows");
     };
     let row = rows.next_row().unwrap().unwrap();

@@ -12,7 +12,7 @@ mod support;
 use support::rows;
 use trixdb_core::Value;
 use trixdb_sql::controls::PlanControls;
-use trixdb_sql::{Dialect, Engine, ExecResult, SessionConfig};
+use trixdb_sql::{Dialect, Engine, prepared::Outcome as Outcome, SessionConfig};
 use trixdb_storage::Storage;
 
 async fn engine_with_items() -> Engine {
@@ -122,7 +122,7 @@ async fn update_bind_order_and_reread() {
             )
             .await
             .unwrap();
-        assert!(matches!(result, ExecResult::Affected(1)));
+        assert!(matches!(result.outcome, Outcome::Mutation(m) if m.affected == 1 as u64));
         session.commit().await.unwrap();
         let mut check = engine.session(SessionConfig::oracle());
         let result = check
@@ -305,7 +305,7 @@ async fn missing_binds_error_before_execution_and_session_survives() {
         )
         .await
         .unwrap();
-    assert!(matches!(rows, ExecResult::Rows(_)));
+    assert!(matches!(rows.outcome, Outcome::Rows(_)));
 }
 
 #[tokio::test]
@@ -319,7 +319,7 @@ async fn extra_binds_are_tolerated() {
         )
         .await
         .unwrap();
-    assert!(matches!(result, ExecResult::Rows(_)));
+    assert!(matches!(result.outcome, Outcome::Rows(_)));
 }
 
 #[tokio::test]

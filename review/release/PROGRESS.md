@@ -605,3 +605,66 @@ Candidate order per spec: borrowed base-value decode for covered probes,
 eliminating the intermediate Vec copies, then demand-driven column decode.
 These controls must reproduce any claimed win; noise discipline per the
 measurement section applies.
+
+### E4 unified execution API — COMPLETED (this session)
+
+The single-pipeline migration landed in one slice:
+
+- Text `execute()` returns `prepared::Execution` (typed `Outcome` + session
+  status), sharing the prepared-path machinery exactly. Row production is a
+  lazy `QueryCursor` — streaming for generic planned queries, materialized
+  for the simple fast path and sequence-deferred projections (documented
+  limitation, spec-sanctioned).
+- `query()` validates the parsed statement kind BEFORE any execution —
+  mutations/DDL/transaction control fail without touching data, consuming
+  sequences or opening execution state (spec-required, regression-tested).
+- Legacy surface DELETED: `ExecResult`, `QueryResult`, `StreamingOutcome`,
+  `execute_streaming`, the non-streaming `execute_parsed_core` wrapper and
+  the `streaming` env flag (the pipeline is unconditionally cursor-shaped
+  now). Internal completion is the crate-private `DoneOutput`.
+- Wire adapter migrated: `Outcome::Mutation` → exact affected counts,
+  `Outcome::Command` → completion (same wire semantics as before).
+- Migration blast radius absorbed: ~60 test files, support helpers take
+  `Execution`, bench harness + 12 probe binaries, facade re-exports,
+  README quickstart and examples updated.
+- `e4_unified_api.rs` pins the spec surface: outcome typing per statement
+  kind, query() rejection-before-effects (insert writes nothing, DDL object
+  never exists), positive-size fetch empty only at EOF + EOF stability,
+  zero-row fetch misuse error, prepared/text content equivalence.
+
+Resume queue after commit: E5 bounded execution/memory, remaining G wire
+work (execute-path worker pool for DML/batches, driver break tests), E9c
+implementation, E10a residue, J3 key-streaming endgame.
+
+
+## Session continuation 10 — E4 unified execution API (landed, validation pending at write time)
+
+### What E4 delivered (spec review/release/EXECUTE.md §E4)
+
+- **One execution shape**: text `Session::execute(sql, binds)` now returns `prepared::Execution` — the same type as prepared-statement execution. `Execution` = `SessionStatus` + typed `Outcome` (`Rows(QueryCursor)` | `Mutation` | `Command`).
+- **Lazy row production**: rows stream through `QueryCursor` (`next_row`, bounded `fetch(max_rows, max_bytes)`, `schema`/`columns`, `close`, consuming `into_rows`, spec-required bounded `collect`). Evaluation/cancellation/resource errors surface at pull time, not execute time — documented semantics, tests migrated honestly.
+- **Simple fast path unified**: text and prepared execution share one path; the cardinality gate (`uniquely_bounded` — equality on PK/unique key) decides materializing-simple vs streaming. Unbounded scans can no longer materialize unboundedly (memory-hole regression test `simple_eligible_scans_stream` restored green).
+- **Literal operand compilation closed**: pre-existing gap — `WHERE id = 1` (literal) never compiled simple even pre-E4 (verified at detached HEAD 72094cb). `SimpleOperand::Literal` added with exact binder-identical conversion (exact decimal parsing, Oracle empty-string-null). Literal point lookups now hit the fast path AND the parse/plan caches — strictly better than pre-E4.
+- **Legacy deleted**: `execute_streaming`, `StreamingOutcome`, public `ExecResult`, `QueryResult`, `StatementOutput::materialize`, the streaming env field — all gone, zero references workspace-wide.
+- **DDL honesty**: DDL yields `Outcome::Command`, not fake `Affected(0)`.
+- **`Session::query()`**: kind-validated query entry point.
+- **R1 doctest**: facade public-API doctest covers prepare/bind-reuse/empty-results/mutations/rollback/early-close/template-fork.
+
+### Migration hazard discovered and audited (important for future work)
+
+Lazy execution makes **dropped cursors vacuous**: `execute(SELECT)` without pulling runs nothing. Positive row-content assertions cannot vacuously pass (no rows = failure), but three classes can:
+1. counter/stats no-movement assertions — audited all plan_stats files; real bug found+fixed in `p3_joins::operator_engages_only_when_eligible` (never pulled).
+2. timing assertions — real bug found+fixed in `p3_scan::limit_one_reads_bounded_prefix` (was measuring planning only; now pulls and still passes — bounded-prefix property re-proven honestly).
+3. error-absence smoke checks — `dialect_matrix` session-usability fixed; residual risk documented: compile-time errors still surface at execute; runtime errors need pulls. No other bare-statement SELECT executions exist in the suite (exhaustive scan, 5 sites audited, 2 false positives).
+
+### Validation evidence
+
+- Full workspace: 587 passed / 0 failed (default features)
+- Feature-gated trixdb-sql lane: green after the two honest test fixes above
+- clippy workspace --all-targets: 0 errors, both with and without tns feature
+- Facade doctest: passes
+
+### Remaining E4 residue (exact)
+
+- **Exact arity at the embedded boundary**: currently extra binds are tolerated for wire-client compatibility. Spec wants exactness at the engine with normalization in the adapter. Not yet done — adapter normalization semantics for driver-extras needs care (ODP.NET sends trailing extras). NEXT slice.
+- E4 spec verification matrix rows beyond the above: mostly covered by e4_unified_api.rs (5 tests) + cursor streaming suites.

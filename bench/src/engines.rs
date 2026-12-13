@@ -185,7 +185,7 @@ impl TrixdbEngine {
         })
     }
 
-    fn execute(&mut self, sql: &str, binds: &[trixdb::Value]) -> Result<trixdb::ExecResult> {
+    fn execute(&mut self, sql: &str, binds: &[trixdb::Value]) -> Result<trixdb::Execution> {
         let runtime = &self.runtime;
         runtime
             .block_on(self.session.execute(sql, binds))
@@ -193,8 +193,8 @@ impl TrixdbEngine {
     }
 
     fn query_rows(&mut self, sql: &str, binds: &[trixdb::Value]) -> Result<Vec<BenchRow>> {
-        match self.execute(sql, binds)? {
-            trixdb::ExecResult::Rows(mut rows) => {
+        match self.execute(sql, binds)?.outcome {
+            trixdb::Outcome::Rows(mut rows) => {
                 let mut out = Vec::new();
                 while let Some(row) = rows
                     .next_row()
@@ -209,16 +209,15 @@ impl TrixdbEngine {
                 }
                 Ok(out)
             }
-            trixdb::ExecResult::Affected(count) => {
-                Err(anyhow!("expected rows but statement affected {count} rows"))
-            }
+            other => Err(anyhow!("expected rows but statement completed as {other:?}")),
         }
     }
 
     fn execute_affected(&mut self, sql: &str, binds: &[trixdb::Value]) -> Result<u64> {
-        match self.execute(sql, binds)? {
-            trixdb::ExecResult::Affected(count) => validate_affected(count),
-            trixdb::ExecResult::Rows(_) => Err(anyhow!("expected affected count, got rows")),
+        match self.execute(sql, binds)?.outcome {
+            trixdb::Outcome::Mutation(mutation) => validate_affected(mutation.affected),
+            trixdb::Outcome::Command => validate_affected(0),
+            trixdb::Outcome::Rows(_) => Err(anyhow!("expected affected count, got rows")),
         }
     }
 }

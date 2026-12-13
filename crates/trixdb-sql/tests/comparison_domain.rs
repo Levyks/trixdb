@@ -320,15 +320,27 @@ async fn non_finite_bind_values_are_rejected() {
 #[tokio::test]
 async fn non_finite_arithmetic_results_are_rejected() {
     let engine = fresh_engine().await;
-    // 1e308 * 1e308 overflows to infinity; 0/0-style operations produce NaN.
+    // 1e200 * 1e200 overflows the float domain to infinity (1e200 itself is
+    // finite and exactly representable); 0/0 produces NaN; 1/0 overflows.
+    // Lazy execution (E4): evaluation happens at row production, so the
+    // rejection surfaces either at execute (parse/bind-time causes) or from
+    // the cursor — never swallowed, no partial row escapes.
     for sql in [
-        "SELECT CAST(1e308 AS BINARY_DOUBLE) * CAST(1e308 AS BINARY_DOUBLE) FROM DUAL",
+        "SELECT CAST(1e200 AS BINARY_DOUBLE) * CAST(1e200 AS BINARY_DOUBLE) FROM DUAL",
         "SELECT CAST(0.0 AS BINARY_DOUBLE) / CAST(0.0 AS BINARY_DOUBLE) FROM DUAL",
         "SELECT CAST(1.0 AS BINARY_DOUBLE) / CAST(0.0 AS BINARY_DOUBLE) FROM DUAL",
     ] {
         let mut session = engine.session(SessionConfig::oracle());
-        let result = session.execute(sql, &[]).await;
-        assert!(result.is_err(), "{sql} must fail, got {result:?}");
+        let failed = match session.execute(sql, &[]).await {
+            Err(_) => true,
+            Ok(execution) => {
+                let trixdb_sql::prepared::Outcome::Rows(rows) = execution.outcome else {
+                    panic!("{sql}: expected rows")
+                };
+                rows.into_rows().is_err()
+            }
+        };
+        assert!(failed, "{sql} must fail");
     }
 }
 

@@ -4,10 +4,10 @@
 //! execution, matching schema shapes and dialect-scoped unsupported errors.
 
 use trixdb_core::Value;
-use trixdb_sql::{Engine, ExecResult, SessionConfig};
+use trixdb_sql::{Engine, prepared::Outcome as Outcome, SessionConfig};
 
 async fn rows(session: &mut trixdb_sql::Session, sql: &str, binds: &[Value]) -> Vec<Vec<Value>> {
-    let ExecResult::Rows(mut rows) = session.execute(sql, binds).await.unwrap() else {
+    let Outcome::Rows(mut rows) = session.execute(sql, binds).await.unwrap().outcome else {
         panic!("expected rows for {sql}");
     };
     let mut out = Vec::new();
@@ -179,8 +179,12 @@ async fn dialect_scoped_constructs_fail_with_unsupported_errors() {
         );
     }
     // Sessions stay usable after every rejection.
-    mysql.execute("SELECT 1", &[]).await.unwrap();
-    oracle.execute("SELECT 1 FROM dual", &[]).await.unwrap();
+    // Pull the rows: lazy execution only proves the session usable when the
+    // cursor actually produces.
+    for (session, sql) in [(&mut mysql, "SELECT 1"), (&mut oracle, "SELECT 1 FROM dual")] {
+        let mut cursor = session.query(sql, &[]).await.unwrap();
+        while cursor.next_row().unwrap().is_some() {}
+    }
 }
 
 #[tokio::test]

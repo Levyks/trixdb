@@ -2,10 +2,10 @@
 //! defaults; supplied NULL stays NULL even when a default exists.
 
 use trixdb_core::Value;
-use trixdb_sql::{Engine, ExecResult, SessionConfig};
+use trixdb_sql::{Engine, prepared::Outcome as Outcome, SessionConfig};
 
 async fn scalar(session: &mut trixdb_sql::Session, sql: &str) -> Value {
-    let ExecResult::Rows(mut rows) = session.execute(sql, &[]).await.unwrap() else {
+    let Outcome::Rows(mut rows) = session.execute(sql, &[]).await.unwrap().outcome else {
         panic!("expected rows for {sql}");
     };
     rows.next_row().unwrap().unwrap().values[0].clone()

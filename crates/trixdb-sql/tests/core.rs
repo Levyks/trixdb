@@ -1,8 +1,8 @@
 use trixdb_core::Value;
-use trixdb_sql::{Engine, ExecResult, SessionConfig};
+use trixdb_sql::{Execution, Engine, prepared::Outcome as Outcome, SessionConfig};
 
-async fn row_values(result: ExecResult) -> Vec<Vec<Value>> {
-    let ExecResult::Rows(mut rows) = result else {
+async fn row_values(result: Execution) -> Vec<Vec<Value>> {
+    let Outcome::Rows(mut rows) = result.outcome else {
         panic!("expected rows")
     };
     let mut out = Vec::new();
@@ -12,11 +12,11 @@ async fn row_values(result: ExecResult) -> Vec<Vec<Value>> {
     out
 }
 
-fn affected(result: ExecResult) -> u64 {
-    let ExecResult::Affected(n) = result else {
+fn affected(result: Execution) -> u64 {
+    let Outcome::Mutation(m) = result.outcome else {
         panic!("expected affected")
     };
-    n
+    m.affected
 }
 
 fn engine_session() -> (Engine, trixdb_sql::Session) {
@@ -39,7 +39,7 @@ async fn create_insert_select() {
         .execute("INSERT INTO users (id, name) VALUES (1, 'alice')", &[])
         .await
         .unwrap();
-    assert!(matches!(r, ExecResult::Affected(1)));
+    assert!(matches!(r.outcome, Outcome::Mutation(m) if m.affected == 1 as u64));
     let rows = row_values(
         session
             .execute("SELECT id, name FROM users", &[])
@@ -853,12 +853,16 @@ async fn create_select_replace_and_drop_view() {
         )
         .await
         .unwrap();
-    let ExecResult::Rows(rows_result) = result else {
+    let Outcome::Rows(rows_result) = result.outcome else {
         panic!("expected rows")
     };
     assert_eq!(rows_result.schema()[0].name, "USER_ID");
     assert_eq!(rows_result.schema()[1].name, "DISPLAY_NAME");
-    let rows = row_values(ExecResult::Rows(rows_result)).await;
+    let mut rows_result = rows_result;
+    let mut rows = Vec::new();
+    while let Some(row) = rows_result.next_row().unwrap() {
+        rows.push(row.values);
+    }
     assert_eq!(
         rows,
         vec![

@@ -281,10 +281,10 @@ async fn cursor_close_and_drop_release_without_error() {
         .execute("SELECT COUNT(*) FROM s", &[])
         .await
         .unwrap();
-    let trixdb_sql::ExecResult::Rows(rows) = result else {
+    let trixdb_sql::Outcome::Rows(rows) = result.outcome else {
         panic!()
     };
-    assert_eq!(rows.into_rows()[0].values[0], Value::Int64(200));
+    assert_eq!(rows.into_rows().unwrap()[0].values[0], Value::Int64(200));
 }
 
 #[tokio::test]
@@ -292,14 +292,14 @@ async fn streaming_matches_one_shot_execution_content() {
     let mut session = fixture().await;
     // One-shot embedded execution materializes internally — the content must
     // be identical to the streaming cursor's.
-    let trixdb_sql::ExecResult::Rows(rows) = session
+    let trixdb_sql::Outcome::Rows(rows) = session
         .execute("SELECT id, v FROM s ORDER BY id", &[])
         .await
-        .unwrap()
+        .unwrap().outcome
     else {
         panic!()
     };
-    let one_shot = int_rows(rows.into_rows());
+    let one_shot = int_rows(rows.into_rows().unwrap());
     assert_eq!(one_shot, expected_rows());
 }
 
@@ -325,14 +325,14 @@ async fn cursor_survives_rollback_of_later_work() {
     }
     assert_eq!(rest, expected_rows()[10..]);
     // The table itself must be intact after the rollback too.
-    let trixdb_sql::ExecResult::Rows(rows) = session
+    let trixdb_sql::Outcome::Rows(rows) = session
         .execute("SELECT COUNT(*) FROM s", &[])
         .await
-        .unwrap()
+        .unwrap().outcome
     else {
         panic!()
     };
-    assert_eq!(rows.into_rows()[0].values[0], Value::Int64(200));
+    assert_eq!(rows.into_rows().unwrap()[0].values[0], Value::Int64(200));
 }
 
 #[tokio::test]
@@ -540,10 +540,10 @@ async fn simple_eligible_unbounded_scan_streams_too() {
     session.execute("COMMIT", &[]).await.unwrap();
 
     let outcome = session
-        .execute_streaming("SELECT id, v FROM s ORDER BY id", &[])
+        .execute("SELECT id, v FROM s ORDER BY id", &[])
         .await
         .unwrap();
-    let trixdb_sql::StreamingOutcome::Rows(mut cursor) = outcome else {
+    let trixdb_sql::prepared::Outcome::Rows(mut cursor) = outcome.outcome else {
         panic!("expected rows")
     };
     let first = cursor.fetch(5, 1 << 20).unwrap();
@@ -569,10 +569,10 @@ async fn simple_eligible_unbounded_scan_streams_too() {
     // cursor, proving streaming engagement.
     drop(cursor);
     let outcome = session
-        .execute_streaming("SELECT id, v FROM s ORDER BY id", &[])
+        .execute("SELECT id, v FROM s ORDER BY id", &[])
         .await
         .unwrap();
-    let trixdb_sql::StreamingOutcome::Rows(mut cursor) = outcome else {
+    let trixdb_sql::prepared::Outcome::Rows(mut cursor) = outcome.outcome else {
         panic!()
     };
     let _ = cursor.fetch(5, 1 << 20).unwrap();
@@ -581,13 +581,13 @@ async fn simple_eligible_unbounded_scan_streams_too() {
 }
 
 #[tokio::test]
-async fn execute_streaming_small_scan_content_exact() {
+async fn streaming_small_scan_content_exact() {
     let mut session = fixture().await;
     let outcome = session
-        .execute_streaming("SELECT id, v FROM s ORDER BY id", &[])
+        .execute("SELECT id, v FROM s ORDER BY id", &[])
         .await
         .unwrap();
-    let trixdb_sql::StreamingOutcome::Rows(mut cursor) = outcome else {
+    let trixdb_sql::prepared::Outcome::Rows(mut cursor) = outcome.outcome else {
         panic!()
     };
     let mut all = Vec::new();

@@ -79,8 +79,8 @@ fn main() {
             if round >= 1 {
                 times.push(elapsed);
             }
-            let rows = match result {
-                trixdb_sql::ExecResult::Rows(rows) => rows.into_rows(),
+            let rows = match result.outcome {
+                trixdb_sql::Outcome::Rows(rows) => rows.into_rows().unwrap(),
                 _ => panic!(),
             };
             if round == 0 {

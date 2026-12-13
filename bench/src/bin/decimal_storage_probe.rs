@@ -8,7 +8,7 @@ fn main() {
         session.execute("INSERT INTO d VALUES(2, 1.0)", &[]).await.unwrap();
         session.execute("INSERT INTO d VALUES(3, 1)", &[]).await.unwrap();
         let result = session.execute("SELECT v FROM d ORDER BY id", &[]).await.unwrap();
-        if let trixdb_sql::ExecResult::Rows(mut rows) = result {
+        if let trixdb_sql::Outcome::Rows(mut rows) = result.outcome {
             while let Some(row) = rows.next_row().unwrap() {
                 println!("{:?}", row);
             }

@@ -62,8 +62,8 @@ async fn join_probe_scan_visits_are_exactly_bounded() {
     let result = session.execute(sql, &[]).await.unwrap();
     let after = session.plan_stats();
     let scans = after.scan_visit_calls - before.scan_visit_calls;
-    if let trixdb_sql::ExecResult::Rows(rows) = result {
-        let rows = rows.into_rows();
+    if let trixdb_sql::Outcome::Rows(rows) = result.outcome {
+        let rows = rows.into_rows().unwrap();
         assert_eq!(rows[0].values[0], Value::Int64(5), "join count correct");
     } else {
         panic!("rows expected");

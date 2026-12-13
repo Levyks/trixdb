@@ -2,7 +2,7 @@
 
 use std::time::Instant;
 use trixdb_core::Value;
-use trixdb_sql::{Engine, ExecResult, SessionConfig};
+use trixdb_sql::{Engine, prepared::Outcome as Outcome, SessionConfig};
 
 fn main() {
     #[allow(unused_variables)]
@@ -35,14 +35,14 @@ fn main() {
             "SELECT SUM(amount) FROM t WHERE account_id = 42",
         ] {
             let result = session.execute(sql, &[]).await.unwrap();
-            if let ExecResult::Rows(mut rows) = result {
+            if let Outcome::Rows(mut rows) = result.outcome {
                 let row = rows.next_row().unwrap().expect("one row");
                 println!("  {sql} -> {:?}", row);
             }
         }
         // Output correctness: select actual values through the index.
         let result = session.execute("SELECT id, amount FROM t WHERE account_id = 42 ORDER BY id", &[]).await.unwrap();
-        if let ExecResult::Rows(mut rows) = result {
+        if let Outcome::Rows(mut rows) = result.outcome {
             let mut count = 0;
             while let Some(row) = rows.next_row().unwrap() {
                 count += 1;

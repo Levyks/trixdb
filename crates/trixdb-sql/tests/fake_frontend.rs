@@ -8,7 +8,7 @@
 //! nothing else.
 
 use trixdb_core::DbError;
-use trixdb_sql::{Dialect, Engine, ExecResult, SessionConfig};
+use trixdb_sql::{Dialect, Engine, prepared::Outcome as Outcome, SessionConfig};
 use trixdb_storage::Storage;
 
 async fn new_session() -> trixdb_sql::Session {
@@ -35,33 +35,33 @@ async fn frontend_query_zero_rows_and_affected_counts() {
     let rows = match session
         .execute("SELECT id, name FROM items", &[])
         .await
-        .unwrap()
+        .unwrap().outcome
     {
-        ExecResult::Rows(rows) => rows,
+        Outcome::Rows(rows) => rows,
         other => panic!("expected rows, got {other:?}"),
     };
     assert_eq!(rows.columns().len(), 2);
-    assert_eq!(rows.into_rows().len(), 1);
+    assert_eq!(rows.into_rows().unwrap().len(), 1);
 
     // Query over an empty relation: well-formed metadata, zero rows.
     let empty = match session
         .execute("SELECT id, name FROM items WHERE id = 999", &[])
         .await
-        .unwrap()
+        .unwrap().outcome
     {
-        ExecResult::Rows(rows) => rows,
+        Outcome::Rows(rows) => rows,
         other => panic!("expected rows, got {other:?}"),
     };
     assert_eq!(empty.columns().len(), 2);
-    assert_eq!(empty.into_rows().len(), 0);
+    assert_eq!(empty.into_rows().unwrap().len(), 0);
 
     // Mutations report exact affected counts, including zero rows matched.
     let updated = match session
         .execute("UPDATE items SET name = 'beta' WHERE id = 999", &[])
         .await
-        .unwrap()
+        .unwrap().outcome
     {
-        ExecResult::Affected(n) => n,
+        trixdb_sql::Outcome::Mutation(m) => m.affected,
         other => panic!("expected affected, got {other:?}"),
     };
     assert_eq!(updated, 0);
@@ -83,12 +83,12 @@ async fn frontend_rollback_discards_uncommitted_mutation() {
         .unwrap();
     session.rollback().await.unwrap();
 
-    let empty = match session.execute("SELECT id FROM ledger", &[]).await.unwrap() {
-        ExecResult::Rows(rows) => rows,
+    let empty = match session.execute("SELECT id FROM ledger", &[]).await.unwrap().outcome {
+        Outcome::Rows(rows) => rows,
         other => panic!("expected rows, got {other:?}"),
     };
     assert_eq!(
-        empty.into_rows().len(),
+        empty.into_rows().unwrap().len(),
         0,
         "rollback must discard the insert"
     );
@@ -154,9 +154,9 @@ async fn frontend_mysql_profile_session_drives_same_contract() {
         .execute("INSERT INTO t VALUES (1)", &[])
         .await
         .unwrap();
-    let rows = match session.execute("SELECT id FROM t", &[]).await.unwrap() {
-        ExecResult::Rows(rows) => rows,
+    let rows = match session.execute("SELECT id FROM t", &[]).await.unwrap().outcome {
+        Outcome::Rows(rows) => rows,
         other => panic!("expected rows, got {other:?}"),
     };
-    assert_eq!(rows.into_rows().len(), 1);
+    assert_eq!(rows.into_rows().unwrap().len(), 1);
 }

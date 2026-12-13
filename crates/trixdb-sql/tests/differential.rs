@@ -53,8 +53,8 @@ fn canonical_row(row: &[Value]) -> String {
 
 async fn run_statement(session: &mut Session, sql: &str, ordered: bool) -> Outcome {
     match session.execute(sql, &[]).await {
-        Ok(result) => match result {
-            trixdb_sql::ExecResult::Rows(_) => {
+        Ok(result) => match result.outcome {
+            trixdb_sql::Outcome::Rows(_) => {
                 let (schema, rows) = rows_and_schema(result).await;
                 let mut encoded: Vec<String> = rows.iter().map(|row| canonical_row(row)).collect();
                 if !ordered {
@@ -65,7 +65,11 @@ async fn run_statement(session: &mut Session, sql: &str, ordered: bool) -> Outco
                     rows: encoded,
                 }
             }
-            other => Outcome::Affected(affected(other)),
+            other => Outcome::Affected(match other {
+                trixdb_sql::prepared::Outcome::Mutation(mutation) => mutation.affected,
+                trixdb_sql::prepared::Outcome::Command => 0,
+                trixdb_sql::prepared::Outcome::Rows(_) => unreachable!("rows handled above"),
+            }),
         },
         Err(error) => Outcome::Error(error_category(&error)),
     }

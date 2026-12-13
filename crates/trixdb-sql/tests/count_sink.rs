@@ -3,11 +3,11 @@
 //! deletes and rollback — and must never engage when a residual filters.
 
 use trixdb_core::Value;
-use trixdb_sql::{Engine, ExecResult, SessionConfig};
+use trixdb_sql::{Execution, Engine, prepared::Outcome as Outcome, SessionConfig};
 
-fn row_list(result: ExecResult) -> Vec<trixdb_core::Row> {
-    match result {
-        ExecResult::Rows(rows) => rows.into_rows(),
+fn row_list(result: Execution) -> Vec<trixdb_core::Row> {
+    match result.outcome {
+        Outcome::Rows(rows) => rows.into_rows().unwrap(),
         other => panic!("expected rows, got {other:?}"),
     }
 }

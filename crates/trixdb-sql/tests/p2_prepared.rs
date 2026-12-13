@@ -2,7 +2,7 @@
 //! staleness validation, per-execution semantics, batch atomicity.
 
 use trixdb_core::Value;
-use trixdb_sql::Engine;
+use trixdb_sql::{Engine, Execution};
 use trixdb_sql::prepared::{Outcome, StatementKind};
 
 async fn fixture() -> Engine {
@@ -238,7 +238,7 @@ async fn execute_many_atomic_success() {
         .execute("SELECT COUNT(*) FROM items", &[])
         .await
         .unwrap();
-    let trixdb_sql::ExecResult::Rows(mut rows_result) = check else {
+    let trixdb_sql::Outcome::Rows(mut rows_result) = check.outcome else {
         panic!("expected rows");
     };
     assert_eq!(
@@ -280,7 +280,7 @@ async fn execute_many_failure_undoes_everything() {
         .execute("SELECT COUNT(*) FROM items", &[])
         .await
         .unwrap();
-    let trixdb_sql::ExecResult::Rows(mut rows_result) = check else {
+    let trixdb_sql::Outcome::Rows(mut rows_result) = check.outcome else {
         panic!("expected rows");
     };
     assert_eq!(

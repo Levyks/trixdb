@@ -5,7 +5,7 @@
 //! never leaked, and subsequent work proceeds normally.
 
 use trixdb_core::Value;
-use trixdb_sql::{Engine, ExecResult, SessionConfig};
+use trixdb_sql::{Engine, prepared::Outcome as Outcome, SessionConfig};
 
 fn engine() -> Engine {
     Engine::in_memory().unwrap()
@@ -16,7 +16,10 @@ fn oracle() -> SessionConfig {
 }
 
 async fn count(session: &mut trixdb_sql::Session, sql: &str) -> Option<i64> {
-    let Ok(ExecResult::Rows(mut rows)) = session.execute(sql, &[]).await else {
+    let Ok(execution) = session.execute(sql, &[]).await else {
+        return None;
+    };
+    let Outcome::Rows(mut rows) = execution.outcome else {
         return None;
     };
     let row = rows.next_row().unwrap()?;

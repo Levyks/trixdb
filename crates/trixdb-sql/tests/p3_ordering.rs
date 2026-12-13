@@ -2,7 +2,7 @@
 //! order. Every case compares against the semantically required order.
 
 use trixdb_core::Value;
-use trixdb_sql::{Engine, ExecResult, SessionConfig};
+use trixdb_sql::{Execution, Engine, prepared::Outcome as Outcome, SessionConfig};
 
 async fn fixture() -> trixdb_sql::Session {
     let engine = Engine::in_memory().unwrap();
@@ -35,11 +35,11 @@ async fn fixture() -> trixdb_sql::Session {
     session
 }
 
-fn ids(result: ExecResult) -> Vec<i64> {
-    let ExecResult::Rows(rows) = result else {
+fn ids(result: Execution) -> Vec<i64> {
+    let Outcome::Rows(rows) = result.outcome else {
         panic!()
     };
-    rows.into_rows()
+    rows.into_rows().unwrap()
         .iter()
         .map(|row| match row.values[0] {
             Value::Int64(v) => v,
@@ -78,10 +78,10 @@ async fn non_pk_ordering_correct() {
         .execute("SELECT id, v FROM items ORDER BY v", &[])
         .await
         .unwrap();
-    let ExecResult::Rows(rows) = result else {
+    let Outcome::Rows(rows) = result.outcome else {
         panic!()
     };
-    let rows = rows.into_rows();
+    let rows = rows.into_rows().unwrap();
     let vs: Vec<i64> = rows
         .iter()
         .map(|row| match row.values[1] {
@@ -139,11 +139,11 @@ async fn composite_pk_prefix_and_suffix() {
         .execute("SELECT a, b FROM pairs ORDER BY a, b", &[])
         .await
         .unwrap();
-    let ExecResult::Rows(rows) = result else {
+    let Outcome::Rows(rows) = result.outcome else {
         panic!()
     };
     let pairs: Vec<(i64, i64)> = rows
-        .into_rows()
+        .into_rows().unwrap()
         .iter()
         .map(|row| match (&row.values[0], &row.values[1]) {
             (Value::Int64(a), Value::Int64(b)) => (*a, *b),
@@ -157,10 +157,10 @@ async fn composite_pk_prefix_and_suffix() {
         .execute("SELECT a, b FROM pairs ORDER BY a", &[])
         .await
         .unwrap();
-    let ExecResult::Rows(rows) = result else {
+    let Outcome::Rows(rows) = result.outcome else {
         panic!()
     };
-    let rows = rows.into_rows();
+    let rows = rows.into_rows().unwrap();
     // Within each a-group, scan order gives ascending b — verify grouping.
     let as_: Vec<i64> = rows
         .iter()
@@ -176,11 +176,11 @@ async fn composite_pk_prefix_and_suffix() {
         .execute("SELECT a, b FROM pairs ORDER BY b, a", &[])
         .await
         .unwrap();
-    let ExecResult::Rows(rows) = result else {
+    let Outcome::Rows(rows) = result.outcome else {
         panic!()
     };
     let bs: Vec<i64> = rows
-        .into_rows()
+        .into_rows().unwrap()
         .iter()
         .map(|row| match row.values[1] {
             Value::Int64(v) => v,
@@ -252,10 +252,10 @@ async fn non_projected_pk_ordering_correct() {
         .execute("SELECT v FROM items ORDER BY id", &[])
         .await
         .unwrap();
-    let ExecResult::Rows(rows) = result else {
+    let Outcome::Rows(rows) = result.outcome else {
         panic!()
     };
-    let rows = rows.into_rows();
+    let rows = rows.into_rows().unwrap();
     assert_eq!(rows.len(), 10);
     // v = (id * 37) % 100 — verify the id sequence implied by v ordering is
     // ascending ids by spot-checking the first rows against the ascending
@@ -364,11 +364,11 @@ async fn rownum_numbering_unaffected_by_desc_order() {
         )
         .await
         .unwrap();
-    let ExecResult::Rows(rows_out) = result else {
+    let Outcome::Rows(rows_out) = result.outcome else {
         panic!()
     };
     let pairs: Vec<(i64, i64)> = rows_out
-        .into_rows()
+        .into_rows().unwrap()
         .iter()
         .map(|row| match (&row.values[0], &row.values[1]) {
             (Value::Int64(id), Value::Int64(rn)) => (*id, *rn),
@@ -394,11 +394,11 @@ async fn mixed_direction_keys_keep_correct_order() {
         .execute("SELECT id, v FROM big ORDER BY id DESC, v ASC", &[])
         .await
         .unwrap();
-    let ExecResult::Rows(rows_out) = result else {
+    let Outcome::Rows(rows_out) = result.outcome else {
         panic!()
     };
     let got: Vec<i64> = rows_out
-        .into_rows()
+        .into_rows().unwrap()
         .iter()
         .map(|row| match row.values[0] {
             Value::Int64(v) => v,

@@ -3,7 +3,7 @@
 //! collisions, NULL handling and exact decimal sums.
 
 use trixdb_core::Value;
-use trixdb_sql::{Engine, ExecResult, SessionConfig};
+use trixdb_sql::{Execution, Engine, prepared::Outcome as Outcome, SessionConfig};
 
 async fn fixture() -> trixdb_sql::Session {
     let engine = Engine::in_memory().unwrap();
@@ -34,11 +34,11 @@ async fn insert_batch(session: &mut trixdb_sql::Session, rows: &[(i64, Option<i6
     session.execute("COMMIT", &[]).await.unwrap();
 }
 
-fn scalar(result: ExecResult) -> Value {
-    let ExecResult::Rows(rows) = result else {
+fn scalar(result: Execution) -> Value {
+    let Outcome::Rows(rows) = result.outcome else {
         panic!()
     };
-    rows.into_rows()[0].values[0].clone()
+    rows.into_rows().unwrap()[0].values[0].clone()
 }
 
 #[tokio::test]
@@ -132,10 +132,10 @@ async fn distinct_exact_decimal_sum() {
         .execute("SELECT COUNT(DISTINCT v), SUM(DISTINCT v) FROM dd", &[])
         .await
         .unwrap();
-    let ExecResult::Rows(rows) = result else {
+    let Outcome::Rows(rows) = result.outcome else {
         panic!()
     };
-    let row = &rows.into_rows()[0];
+    let row = &rows.into_rows().unwrap()[0];
     assert_eq!(row.values[0], Value::Int64(100));
     // Sum of 1..100 with scale 2 arithmetic must equal 5050 exactly.
     match &row.values[1] {

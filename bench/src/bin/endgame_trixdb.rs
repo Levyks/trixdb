@@ -17,7 +17,7 @@
 use std::time::Instant;
 
 use anyhow::Result;
-use trixdb::{Database, ExecResult, Value};
+use trixdb::{Database, prepared::Outcome as Outcome, Value};
 
 fn iters() -> usize {
     std::env::var("ENDGAME_ITERS")
@@ -165,10 +165,10 @@ async fn run() -> Result<()> {
         if i >= 200 {
             stats.record(started);
         }
-        let ExecResult::Rows(rows) = outcome else {
+        let Outcome::Rows(rows) = outcome.outcome else {
             panic!("point select returned no rows")
         };
-        assert_eq!(rows.into_rows().len(), 1, "point select missed key {key}");
+        assert_eq!(rows.into_rows().unwrap().len(), 1, "point select missed key {key}");
     }
     results.push(stats.json("point_select"));
 
@@ -255,10 +255,10 @@ async fn run() -> Result<()> {
         if i >= 3 {
             stats.record(started);
         }
-        let ExecResult::Rows(rows) = outcome else {
+        let Outcome::Rows(rows) = outcome.outcome else {
             panic!("count returned no rows")
         };
-        let rows = rows.into_rows();
+        let rows = rows.into_rows().unwrap();
         assert_eq!(
             rows[0].values[0],
             Value::Int64(rows_total),
@@ -277,10 +277,10 @@ async fn run() -> Result<()> {
         if i >= 3 {
             stats.record(started);
         }
-        let ExecResult::Rows(rows) = outcome else {
+        let Outcome::Rows(rows) = outcome.outcome else {
             panic!("sum returned no rows")
         };
-        assert_eq!(rows.into_rows().len(), 1);
+        assert_eq!(rows.into_rows().unwrap().len(), 1);
     }
     results.push(stats.json("sum_aggregate"));
 
@@ -297,10 +297,10 @@ async fn run() -> Result<()> {
         if i >= 3 {
             stats.record(started);
         }
-        let ExecResult::Rows(rows) = outcome else {
+        let Outcome::Rows(rows) = outcome.outcome else {
             panic!("ordered scan returned no rows")
         };
-        assert_eq!(rows.into_rows().len(), 10);
+        assert_eq!(rows.into_rows().unwrap().len(), 10);
     }
     results.push(stats.json("ordered_first_page"));
 

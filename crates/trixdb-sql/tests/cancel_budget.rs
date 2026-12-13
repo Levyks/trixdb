@@ -5,7 +5,7 @@
 //! with `DbError::ResourceExceeded` instead of exhausting memory.
 
 use trixdb_core::{DbError, Value};
-use trixdb_sql::{Engine, ExecResult, SessionConfig};
+use trixdb_sql::{Engine, prepared::Outcome as Outcome, SessionConfig};
 
 async fn fixture(rows: i64) -> (trixdb_sql::Session, trixdb_sql::Engine) {
     let engine = Engine::in_memory().unwrap();
@@ -40,10 +40,10 @@ async fn cancellation_handle_stops_scan() {
         .execute("SELECT COUNT(*) FROM items", &[])
         .await
         .unwrap();
-    let ExecResult::Rows(rows) = result else {
+    let Outcome::Rows(rows) = result.outcome else {
         panic!()
     };
-    assert_eq!(rows.into_rows().len(), 1);
+    assert_eq!(rows.into_rows().unwrap().len(), 1);
 
     // Signal cancellation during execution from a sibling task.
     let (tx, rx) = tokio::sync::oneshot::channel();
@@ -64,10 +64,10 @@ async fn cancellation_handle_stops_scan() {
         .execute("SELECT COUNT(*) FROM items", &[])
         .await
         .unwrap();
-    let ExecResult::Rows(rows) = result else {
+    let Outcome::Rows(rows) = result.outcome else {
         panic!()
     };
-    assert_eq!(rows.into_rows().len(), 1);
+    assert_eq!(rows.into_rows().unwrap().len(), 1);
 }
 
 #[tokio::test]
@@ -117,11 +117,17 @@ async fn sort_budget_rejects_oversized_input() {
     session.execute_many(&insert, &batch).await.unwrap();
     session.execute("COMMIT", &[]).await.unwrap();
 
-    // A sort over the table must exceed the 512-byte budget quickly.
-    let err = session
+    // A sort over the table must exceed the 512-byte budget quickly. Lazy
+    // execution (E4): the sort buffer fills as rows are pulled, so the
+    // resource error surfaces from the cursor — never swallowed.
+    let execution = session
         .execute("SELECT v FROM items ORDER BY v", &[])
         .await
-        .unwrap_err();
+        .unwrap();
+    let Outcome::Rows(rows) = execution.outcome else {
+        panic!("expected rows")
+    };
+    let err = rows.into_rows().unwrap_err();
     assert!(
         matches!(err, DbError::ResourceExceeded(_)),
         "expected resource error, got {err:?}"
@@ -131,10 +137,10 @@ async fn sort_budget_rejects_oversized_input() {
 
     // Without the sort the same rows stream fine under the budget.
     let result = session.execute("SELECT v FROM items", &[]).await.unwrap();
-    let ExecResult::Rows(rows) = result else {
+    let Outcome::Rows(rows) = result.outcome else {
         panic!()
     };
-    assert_eq!(rows.into_rows().len(), 64);
+    assert_eq!(rows.into_rows().unwrap().len(), 64);
 }
 
 #[tokio::test]
@@ -160,10 +166,17 @@ async fn hash_aggregate_budget_rejects_oversized_workspace() {
     session.execute_many(&insert, &batch).await.unwrap();
     session.execute("COMMIT", &[]).await.unwrap();
 
-    let err = session
+    // Lazy execution (E4): the aggregate workspace is consumed when rows
+    // are pulled, so the budget error surfaces from the cursor — never
+    // swallowed, never silently partial.
+    let execution = session
         .execute("SELECT grp, COUNT(*) FROM items GROUP BY grp", &[])
         .await
-        .unwrap_err();
+        .unwrap();
+    let Outcome::Rows(rows) = execution.outcome else {
+        panic!("expected rows")
+    };
+    let err = rows.into_rows().unwrap_err();
     assert!(
         matches!(err, DbError::ResourceExceeded(_)),
         "expected resource error, got {err:?}"
@@ -178,18 +191,18 @@ async fn default_budget_allows_ordinary_work() {
         .execute("SELECT COUNT(DISTINCT v) FROM items", &[])
         .await
         .unwrap();
-    let ExecResult::Rows(rows) = result else {
+    let Outcome::Rows(rows) = result.outcome else {
         panic!()
     };
-    assert_eq!(rows.into_rows().len(), 1);
+    assert_eq!(rows.into_rows().unwrap().len(), 1);
     let sorted = session
         .execute("SELECT id FROM items ORDER BY id DESC", &[])
         .await
         .unwrap();
-    let ExecResult::Rows(rows) = sorted else {
+    let Outcome::Rows(rows) = sorted.outcome else {
         panic!()
     };
-    assert_eq!(rows.into_rows().len(), 5000);
+    assert_eq!(rows.into_rows().unwrap().len(), 5000);
 }
 
 #[tokio::test]
@@ -211,13 +224,20 @@ async fn concurrent_cancel_interrupts_running_scan() {
     let (mut session, _engine) = fixture(200_000).await;
     let handle = session.cancellation();
     let runner = tokio::spawn(async move {
-        // A cross join forces far more than 256 examined rows.
-        session
+        // A cross join forces far more than 256 examined rows. Lazy
+        // execution (E4): the scan runs inside cursor production, and the
+        // cursor inherits the statement's cancellation generation — a break
+        // mid-stream reaches it exactly as it reached inline execution.
+        let execution = session
             .execute(
                 "SELECT COUNT(*) FROM items a, items b WHERE a.id = b.id",
                 &[],
             )
-            .await
+            .await?;
+        let Outcome::Rows(rows) = execution.outcome else {
+            panic!("expected rows")
+        };
+        rows.into_rows().map(|_| ())
     });
     tokio::time::sleep(std::time::Duration::from_millis(30)).await;
     handle.cancel();
@@ -239,8 +259,8 @@ async fn cancel_between_statements_is_noop() {
         .execute("SELECT COUNT(*) FROM items", &[])
         .await
         .unwrap();
-    let ExecResult::Rows(rows) = result else {
+    let Outcome::Rows(rows) = result.outcome else {
         panic!()
     };
-    assert_eq!(rows.into_rows().len(), 1);
+    assert_eq!(rows.into_rows().unwrap().len(), 1);
 }

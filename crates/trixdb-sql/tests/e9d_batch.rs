@@ -3,11 +3,11 @@
 //! batch inputs, defaults, sequences and generated rowids.
 
 use trixdb_core::Value;
-use trixdb_sql::{Engine, ExecResult, SessionConfig};
+use trixdb_sql::{Execution, Engine, prepared::Outcome as Outcome, SessionConfig};
 
-fn rows_of(result: ExecResult) -> Vec<trixdb_core::Row> {
-    match result {
-        ExecResult::Rows(rows) => rows.into_rows(),
+fn rows_of(result: Execution) -> Vec<trixdb_core::Row> {
+    match result.outcome {
+        Outcome::Rows(rows) => rows.into_rows().unwrap(),
         other => panic!("expected rows, got {other:?}"),
     }
 }

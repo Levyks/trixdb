@@ -1,6 +1,6 @@
 //! Memory template fixture example: seed once, fork an isolated database per
 //! test. Run with `cargo run --example memory_template_fixture`.
-use trixdb::{Database, DbError, EngineOptions, ExecResult, MemoryTemplate, Value};
+use trixdb::{Database, DbError, EngineOptions, prepared::Outcome as Outcome, MemoryTemplate, Value};
 
 async fn seed() -> Result<MemoryTemplate, DbError> {
     let db = Database::in_memory_with_options(EngineOptions {
@@ -21,10 +21,10 @@ async fn seed() -> Result<MemoryTemplate, DbError> {
 
 async fn count_items(db: &Database) -> Result<i64, DbError> {
     let mut session = db.session();
-    let ExecResult::Rows(rows) = session.execute("SELECT COUNT(*) FROM items", &[]).await? else {
+    let Outcome::Rows(rows) = session.execute("SELECT COUNT(*) FROM items", &[]).await?.outcome else {
         panic!("expected rows");
     };
-    match rows.into_rows().remove(0).values.remove(0) {
+    match rows.into_rows()?.remove(0).values.remove(0) {
         Value::Int64(count) => Ok(count),
         other => panic!("unexpected count value {other:?}"),
     }

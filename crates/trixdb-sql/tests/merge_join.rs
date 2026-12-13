@@ -5,12 +5,12 @@
 #![cfg(feature = "test-support")]
 
 use trixdb_core::Value;
-use trixdb_sql::{Engine, ExecResult, SessionConfig};
+use trixdb_sql::{Execution, Engine, prepared::Outcome as Outcome, SessionConfig};
 use trixdb_sql::controls::PlanControls;
 
-fn rows_of(result: ExecResult) -> Vec<trixdb_core::Row> {
-    match result {
-        ExecResult::Rows(rows) => rows.into_rows(),
+fn rows_of(result: Execution) -> Vec<trixdb_core::Row> {
+    match result.outcome {
+        Outcome::Rows(rows) => rows.into_rows().unwrap(),
         other => panic!("expected rows, got {other:?}"),
     }
 }
@@ -97,7 +97,7 @@ const JOIN_SQL: &str =
 const COUNT_SQL: &str =
     "SELECT COUNT(*) FROM mj_accounts a JOIN mj_audit t ON t.account_id = a.id WHERE a.branch = 7";
 
-fn sorted_rows(result: ExecResult) -> Vec<Vec<Value>> {
+fn sorted_rows(result: Execution) -> Vec<Vec<Value>> {
     let mut rows: Vec<Vec<Value>> = rows_of(result)
         .into_iter()
         .map(|row| row.values)

@@ -12,7 +12,7 @@
 use std::path::PathBuf;
 
 use trixdb_core::{ColumnMeta, DbError, Value};
-use trixdb_sql::{Engine, EngineOptions, ExecResult, Session, SessionConfig};
+use trixdb_sql::{Engine, EngineOptions, Execution, Outcome, Session, SessionConfig};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Backend {
@@ -97,8 +97,8 @@ impl Fixture {
 
 /// Typed row values in arrival order. Comparison is by `Value` equality,
 /// preserving NULL versus empty bytes/varchar distinctions.
-pub async fn rows(result: ExecResult) -> Vec<Vec<Value>> {
-    let ExecResult::Rows(mut rows) = result else {
+pub async fn rows(result: Execution) -> Vec<Vec<Value>> {
+    let Outcome::Rows(mut rows) = result.outcome else {
         panic!("expected rows, got {result:?}")
     };
     let mut out = Vec::new();
@@ -109,8 +109,8 @@ pub async fn rows(result: ExecResult) -> Vec<Vec<Value>> {
 }
 
 /// Full result: schema metadata plus typed rows.
-pub async fn rows_and_schema(result: ExecResult) -> (Vec<ColumnMeta>, Vec<Vec<Value>>) {
-    let ExecResult::Rows(mut rows) = result else {
+pub async fn rows_and_schema(result: Execution) -> (Vec<ColumnMeta>, Vec<Vec<Value>>) {
+    let Outcome::Rows(mut rows) = result.outcome else {
         panic!("expected rows, got {result:?}")
     };
     let schema = rows.schema().to_vec();
@@ -121,11 +121,11 @@ pub async fn rows_and_schema(result: ExecResult) -> (Vec<ColumnMeta>, Vec<Vec<Va
     (schema, out)
 }
 
-pub fn affected(result: ExecResult) -> u64 {
-    let ExecResult::Affected(n) = result else {
-        panic!("expected affected count, got {result:?}")
-    };
-    n
+pub fn affected(result: Execution) -> u64 {
+    match result.outcome {
+        Outcome::Mutation(mutation) => mutation.affected,
+        other => panic!("expected mutation count, got {other:?}"),
+    }
 }
 
 /// Stable error category name independent of message text. The differential

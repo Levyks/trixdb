@@ -6,7 +6,7 @@
 //! corruption: unique violations can never fire for rows the backfill skipped.
 
 use trixdb_core::{DbError, Value};
-use trixdb_sql::{Engine, ExecResult, SessionConfig};
+use trixdb_sql::{Engine, prepared::Outcome as Outcome, SessionConfig};
 
 fn engine() -> Engine {
     Engine::in_memory().unwrap()
@@ -17,7 +17,7 @@ fn oracle() -> SessionConfig {
 }
 
 async fn query_ids(session: &mut trixdb_sql::Session, sql: &str) -> Vec<i64> {
-    let ExecResult::Rows(mut rows) = session.execute(sql, &[]).await.unwrap() else {
+    let Outcome::Rows(mut rows) = session.execute(sql, &[]).await.unwrap().outcome else {
         panic!("expected rows for {sql}")
     };
     let mut out = Vec::new();

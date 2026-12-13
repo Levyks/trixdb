@@ -10,7 +10,7 @@
 use std::time::Instant;
 
 use anyhow::Result;
-use trixdb::{Database, ExecResult, Value};
+use trixdb::{Database, prepared::Outcome as Outcome, Value};
 use trixdb_storage::{Storage, Visit};
 
 fn batch_rows(start: i64, count: i64) -> Vec<Vec<Value>> {
@@ -126,10 +126,10 @@ async fn run() -> Result<()> {
         let outcome = session
             .execute("SELECT COUNT(*) FROM probe_big", &[])
             .await?;
-        let ExecResult::Rows(rows) = outcome else {
+        let Outcome::Rows(rows) = outcome.outcome else {
             panic!()
         };
-        std::hint::black_box(rows.into_rows());
+        std::hint::black_box(rows.into_rows().unwrap());
     });
     println!("layer2 SELECT COUNT(*): {ns} ns/row (min)");
 
@@ -138,10 +138,10 @@ async fn run() -> Result<()> {
         let outcome = session
             .execute("SELECT SUM(amount) FROM probe_big", &[])
             .await?;
-        let ExecResult::Rows(rows) = outcome else {
+        let Outcome::Rows(rows) = outcome.outcome else {
             panic!()
         };
-        std::hint::black_box(rows.into_rows());
+        std::hint::black_box(rows.into_rows().unwrap());
     });
     println!("layer3 SELECT SUM(amount): {ns} ns/row (min)");
 
@@ -150,10 +150,10 @@ async fn run() -> Result<()> {
         let outcome = session
             .execute("SELECT amount, label FROM probe_big", &[])
             .await?;
-        let ExecResult::Rows(rows) = outcome else {
+        let Outcome::Rows(rows) = outcome.outcome else {
             panic!()
         };
-        std::hint::black_box(rows.into_rows().len());
+        std::hint::black_box(rows.into_rows().unwrap().len());
     });
     println!("layer4 SELECT amount,label materialized: {ns} ns/row (min)");
 
@@ -185,20 +185,20 @@ async fn run() -> Result<()> {
         let outcome = msession
             .execute("SELECT COUNT(*) FROM probe_big", &[])
             .await?;
-        let ExecResult::Rows(rows) = outcome else {
+        let Outcome::Rows(rows) = outcome.outcome else {
             panic!()
         };
-        std::hint::black_box(rows.into_rows());
+        std::hint::black_box(rows.into_rows().unwrap());
     });
     println!("layer5 COUNT(*) memory backend: {ns} ns/row (min)");
     let ns = measure_min!(ITERS, {
         let outcome = msession
             .execute("SELECT SUM(amount) FROM probe_big", &[])
             .await?;
-        let ExecResult::Rows(rows) = outcome else {
+        let Outcome::Rows(rows) = outcome.outcome else {
             panic!()
         };
-        std::hint::black_box(rows.into_rows());
+        std::hint::black_box(rows.into_rows().unwrap());
     });
     println!("layer5 SUM(amount) memory backend: {ns} ns/row (min)");
     Ok(())

@@ -2,11 +2,11 @@
 //! alias backed by the row key, never a physical secondary.
 
 use trixdb_core::Value;
-use trixdb_sql::{Engine, ExecResult, SessionConfig};
+use trixdb_sql::{Engine, prepared::Outcome as Outcome, SessionConfig};
 
 async fn scalar(session: &mut trixdb_sql::Session, sql: &str) -> Value {
     let result = session.execute(sql, &[]).await.unwrap();
-    let ExecResult::Rows(mut rows) = result else {
+    let Outcome::Rows(mut rows) = result.outcome else {
         panic!("{sql}: expected rows");
     };
     match rows.next_row().unwrap() {
@@ -88,7 +88,7 @@ async fn drop_index_on_primary_alias_is_rejected() {
             )
             .await
             .unwrap();
-        let ExecResult::Rows(mut rows) = result else {
+        let Outcome::Rows(mut rows) = result.outcome else {
             panic!("expected rows");
         };
         match rows.next_row().unwrap() {

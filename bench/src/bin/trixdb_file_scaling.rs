@@ -8,7 +8,7 @@ use std::hint::black_box;
 use std::time::Instant;
 
 use anyhow::Result;
-use trixdb_sql::{ExecResult, SessionConfig};
+use trixdb_sql::{prepared::Outcome as Outcome, SessionConfig};
 
 fn main() -> Result<()> {
     let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -94,7 +94,7 @@ async fn measure(files: usize) -> Result<()> {
             )
             .await?;
         pruned_total += start.elapsed().as_micros();
-        if let ExecResult::Rows(mut rows) = result {
+        if let Outcome::Rows(mut rows) = result.outcome {
             black_box(rows.next_row()?);
         }
         pruned_session.rollback().await?;

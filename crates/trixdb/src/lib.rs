@@ -3,13 +3,74 @@
 //! The facade is intentionally thin: all durable state and execution logic live
 //! in [`trixdb_sql::Engine`], while this crate provides the ergonomic embedding
 //! surface and re-exports the public types applications need.
+//!
+//! The embedded surface end to end — text execution with typed outcomes,
+//! explicit prepare with changing bind sets, lazy cursors, bounded
+//! collection, rollback, early close and a template child outliving its
+//! parent:
+//!
+//! ```rust
+//! use trixdb::{Database, DbError, Outcome, Value};
+//!
+//! # fn main() -> Result<(), DbError> {
+//! # let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+//! # rt.block_on(async {
+//! # scenario().await
+//! # })
+//! # }
+//! # async fn scenario() -> Result<(), DbError> {
+//! let db = Database::in_memory()?;
+//! let mut s = db.session();
+//! s.execute("CREATE TABLE items (id NUMBER PRIMARY KEY, v NUMBER)", &[]).await?;
+//!
+//! // One prepared handle, changing bind sets, mutation counts per execution.
+//! let insert = s.prepare("INSERT INTO items VALUES (:1, :2)").await?;
+//! for (id, v) in [(1i64, 10i64), (2, 20), (3, 30)] {
+//!     let execution = s
+//!         .execute_prepared(&insert, &[Value::Int64(id), Value::Int64(v)])
+//!         .await?;
+//!     let Outcome::Mutation(mutation) = execution.outcome else {
+//!         panic!("inserts are mutations")
+//!     };
+//!     assert_eq!(mutation.affected, 1);
+//! }
+//!
+//! // DML pends until commit: rolling back here undoes all three inserts
+//! // (the CREATE TABLE implicit-committed itself, Oracle-style).
+//! s.rollback().await?;
+//! let empty = s.query("SELECT id FROM items", &[]).await?;
+//! assert_eq!(empty.into_rows()?.len(), 0, "rollback undid the inserts");
+//!
+//! // Reinsert and commit; lazy cursor streams rows on demand.
+//! for (id, v) in [(1i64, 10i64), (2, 20)] {
+//!     s.execute_prepared(&insert, &[Value::Int64(id), Value::Int64(v)]).await?;
+//! }
+//! s.commit().await?;
+//! let mut cursor = s.query("SELECT id FROM items ORDER BY id", &[]).await?;
+//! assert_eq!(cursor.fetch(1, 4096)?.len(), 1);
+//! cursor.close()?; // early close: remaining rows are never produced
+//!
+//! // A frozen template forks independent children that outlive the parent.
+//! let template = db.memory_template()?;
+//! drop(db);
+//! let child = template.fork()?;
+//! let mut check = child.session();
+//! let rows = check.query("SELECT COUNT(*) FROM items", &[]).await?;
+//! assert_eq!(rows.into_rows()?[0].values[0], Value::Int64(2));
+//! # Ok(())
+//! # }
+//! ```
 
 use std::path::Path;
 
 pub use trixdb_core::{ColumnMeta, DataType, DbError, Row, Value};
 #[cfg(feature = "tns")]
 pub use trixdb_server_tns::{TnsError, TnsHandle, TnsOptions};
-pub use trixdb_sql::{Dialect, EngineOptions, ExecResult, QueryResult, Session, SessionConfig};
+pub use trixdb_sql::{
+    Dialect, EngineOptions, Execution, MutationResult, Outcome, QueryCursor, Session,
+    SessionConfig, StatementKind,
+};
+pub use trixdb_sql::prepared;
 pub use trixdb_storage::RedbDurability;
 
 use trixdb_sql::Engine;
