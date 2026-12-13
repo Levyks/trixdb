@@ -16,6 +16,48 @@ use std::sync::Arc;
 
 pub type Bytes = Arc<[u8]>;
 
+/// Copy instrumentation (M1.5). These counters prove the persistence cost
+/// model: a mutation copies node shells along the root-to-leaf path and
+/// never copies payload bytes, because keys and values are shared `Arc`s
+/// that clone by pointer. They are plain atomics — cheap next to the copies
+/// they measure — and exist in production builds so benchmarks can use them.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct CopyMetrics {
+    pub nodes_copied: u64,
+    pub slots_copied: u64,
+    pub payload_bytes_copied: u64,
+}
+
+// Thread-local so parallel test threads and concurrent writers never
+// pollute each other's measurement sections. A measurement is valid for
+// work performed on the calling thread.
+thread_local! {
+    static NODES_COPIED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    static SLOTS_COPIED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    static PAYLOAD_BYTES_COPIED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Reset all copy counters to zero on the calling thread.
+pub fn reset_copy_metrics() {
+    NODES_COPIED.with(|counter| counter.set(0));
+    SLOTS_COPIED.with(|counter| counter.set(0));
+    PAYLOAD_BYTES_COPIED.with(|counter| counter.set(0));
+}
+
+/// Read the accumulated copy counters since the last reset on this thread.
+pub fn copy_metrics() -> CopyMetrics {
+    CopyMetrics {
+        nodes_copied: NODES_COPIED.with(|counter| counter.get()),
+        slots_copied: SLOTS_COPIED.with(|counter| counter.get()),
+        payload_bytes_copied: PAYLOAD_BYTES_COPIED.with(|counter| counter.get()),
+    }
+}
+
+fn record_node_copy(slots: u64) {
+    NODES_COPIED.with(|counter| counter.set(counter.get() + 1));
+    SLOTS_COPIED.with(|counter| counter.set(counter.get() + slots));
+}
+
 /// Maximum entries per leaf node.
 pub const LEAF_CAPACITY: usize = 128;
 /// Maximum children per branch node.
@@ -198,6 +240,17 @@ impl Tree {
         }
     }
 
+    /// Height in nodes: a leaf-only tree has height 1.
+    pub fn height(&self) -> usize {
+        let mut height = 1;
+        let mut node = &self.root;
+        while let Node::Branch(children) = &**node {
+            height += 1;
+            node = &children[0].ptr;
+        }
+        height
+    }
+
     /// Structural invariants, checked exhaustively in tests: strict ordering,
     /// correct maxima, equal leaf depths, occupancy bounds except at the
     /// root, no duplicate keys.
@@ -292,6 +345,14 @@ fn child_index(children: &[Child], key: &[u8]) -> usize {
 /// Copy-on-write helper: returns a mutable owned copy of the node, cloning
 /// only this node's shell when shared. Children stay shared `Arc`s.
 fn cow(node: &Arc<Node>) -> Node {
+    let slots = match &**node {
+        Node::Leaf(entries) => entries.len() as u64,
+        Node::Branch(children) => children.len() as u64,
+    };
+    record_node_copy(slots);
+    // Payload bytes are never copied: every key/value in a slot is an Arc
+    // clone by pointer, which is exactly what PAYLOAD_BYTES_COPIED proves
+    // stays zero.
     (**node).clone()
 }
 

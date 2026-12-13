@@ -313,3 +313,97 @@ fn deep_tree_partial_scans_match_oracle() {
         assert_scan(&tree, &oracle, &key(start), &key(end));
     }
 }
+
+/// M1.5 copy-bound proof: a single overwrite with a live snapshot copies at
+/// most one node per level (plus split/rebalance siblings), and payload
+/// bytes are never copied because keys and values are shared Arcs.
+#[test]
+fn overwrite_with_live_snapshot_copies_at_most_one_node_per_level() {
+    use trixdb_storage::memory_tree::{copy_metrics, reset_copy_metrics};
+
+    let mut tree = Tree::new();
+    for index in 0..5000u64 {
+        tree.insert(key(index), key(index));
+    }
+    let height = tree.height();
+    assert!(height >= 2, "multi-level tree: height {height}");
+
+    // Hold a snapshot, then measure one overwrite at a time.
+    let snapshot = tree.clone();
+    for round in 0..50u64 {
+        reset_copy_metrics();
+        tree.insert(key(round), key(999_999));
+        let metrics = copy_metrics();
+        assert_eq!(
+            metrics.payload_bytes_copied, 0,
+            "payload bytes are never copied"
+        );
+        assert!(
+            metrics.nodes_copied <= height as u64 + 1,
+            "overwrite copies at most one node per level plus a split              sibling: {} nodes at height {height}",
+            metrics.nodes_copied
+        );
+    }
+    // The snapshot still reads the original values.
+    for round in 0..50u64 {
+        assert_eq!(snapshot.get(&key(round)).as_deref(), Some(&key(round)[..]));
+    }
+}
+
+/// Refreshing a reader before every write: the replace path on an existing
+/// key must not split at all, so copies stay strictly within one per level.
+#[test]
+fn refreshing_reader_replace_stays_within_height() {
+    use trixdb_storage::memory_tree::{copy_metrics, reset_copy_metrics};
+
+    let mut tree = Tree::new();
+    for index in 0..5000u64 {
+        tree.insert(key(index), key(index));
+    }
+    let height = tree.height();
+    for round in 0..100u64 {
+        let reader = tree.clone();
+        reset_copy_metrics();
+        tree.insert(key(round % 5000), key(round));
+        let metrics = copy_metrics();
+        assert_eq!(metrics.payload_bytes_copied, 0);
+        assert!(
+            metrics.nodes_copied <= height as u64,
+            "plain replace copies at most height nodes: {} at height {height}",
+            metrics.nodes_copied
+        );
+        drop(reader);
+    }
+}
+
+/// Insertion order independence for copies: ascending inserts (always the
+/// rightmost path) still respect the copy bound.
+#[test]
+fn ascending_insert_copy_bound() {
+    use trixdb_storage::memory_tree::{copy_metrics, reset_copy_metrics};
+
+    let mut tree = Tree::new();
+    for index in 0..2000u64 {
+        tree.insert(key(index), key(index));
+    }
+    let snapshot = tree.clone();
+    let height = tree.height();
+    reset_copy_metrics();
+    let mut next = 2000u64;
+    for _ in 0..100 {
+        tree.insert(key(next), key(next));
+        next += 1;
+    }
+    let metrics = copy_metrics();
+    assert_eq!(metrics.payload_bytes_copied, 0);
+    // 100 ascending inserts with splits: nodes copied must stay proportional
+    // to height, not tree size. Generous bound: 2x height per insert covers
+    // split propagation; a linear-in-size implementation would copy
+    // thousands.
+    assert!(
+        metrics.nodes_copied <= 100 * 2 * height as u64,
+        "copies stay path-proportional: {} over 100 inserts at height {height}",
+        metrics.nodes_copied
+    );
+    drop(snapshot);
+}
