@@ -1464,13 +1464,7 @@ impl IndexedNestedLoopExec {
                             // new equality range in place — no construction,
                             // no allocation, no coverage re-analysis.
                             scan.reset_index_range(start, end)?;
-                            if std::env::var("PROBE_DEBUG").is_ok() {
-                                eprintln!("probe reused");
-                            }
                             return Ok(scan);
-                        }
-                        if std::env::var("PROBE_DEBUG").is_ok() {
-                            eprintln!("probe constructed fresh");
                         }
                         return Ok(crate::rowstore::LazyScan::with_covering_layout(
                             std::sync::Arc::clone(&self.read),
