@@ -559,9 +559,7 @@ async fn simple_eligible_unbounded_scan_streams_too() {
     assert_eq!(
         batch.iter().map(|r| &r.values[1]).collect::<Vec<_>>(),
         (6..=15i64)
-            .map(|i| {
-                Box::leak(Box::new(Value::Int64(i * 10))) as &Value
-            })
+            .map(|i| { Box::leak(Box::new(Value::Int64(i * 10))) as &Value })
             .collect::<Vec<_>>()
             .as_slice(),
         "frozen values survive the update"
