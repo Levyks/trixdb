@@ -1075,3 +1075,28 @@ M2 delivered:
 Next: P1-P3, W1-W3, R1, Oracle-Docker comparison. M1 engine-level gates
 (4 disjoint writers, median loss) remain the one deferred measurement —
 needs a stock-series engine build; structural gates all pass.
+
+## Checkpoint — P1.1 done, P1.2/P2/P3 next
+
+`d63c0b3` in-place update mutation. 65 workspace suites green, strict
+clippy both configs, fmt clean. p1_update.rs 7/7 pins physical counts and
+conflict semantics.
+
+P1.1 implementation notes: dependency slots computed once per statement
+(pk slots + partition key slot + every physical index column). Disjoint
+assignments encode_row + put in place — one write, zero index/guard churn,
+OCC preserved (concurrent-update one-winner test). Dependency hits route
+through the existing generic replacement (spec-sanctioned initial form);
+per-index mask narrowing is optional refinement, not done.
+
+NEXT QUEUE (in order):
+1. P1.2 commit-cost counters + buffer-clone reduction in txn.rs/kv.rs
+   (spec in 06-performance.md: counters at enqueue/dequeue/validation/
+   grouping/apply/publication/awake, payload bytes cloned, redb file
+   writes/WAL/sync phases; measure instrumented vs clean separately).
+2. P2 (read path — check spec; remember the prepared-plan statement-clock
+   invariant documented in earlier checkpoint: plan caching must re-capture
+   statement instants).
+3. P3 (128 vs 129 outer join keys — discontinuous work for adjacent inputs).
+4. W1-W3 wire work (07-wire.md), R1, then Oracle-Docker comparison.
+Deferred measurement: M1 engine-level gates (need stock-series build).
