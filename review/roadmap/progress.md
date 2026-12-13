@@ -716,3 +716,73 @@ must fail loudly, MySQL START TRANSACTION, keep Oracle implicit DDL commits,
 observer-visibility tests) → D3.7 (dialect matrix tests — partially covered
 by dialect_dispatch/builtin_registry/order_by_nulls/creation_context already)
 → C3 slice B → K3.6 → C4 → M1/M2 → P1-P3 → W1-W3 → R1 → Oracle-Docker.
+
+## Checkpoint — D3 complete (D3.6/D3.7) + C3 slice B1 structural core
+
+**D3.6 transaction state machine** (`161f464`): TxnScope Idle/Implicit/Explicit
+in session.rs; control dispatch BEFORE ensure_txn (no manufactured snapshots);
+START TRANSACTION (MySQL-only) commits-then-enters-Explicit; SET autocommit
+1-commits-first-flips-on-success / 0-no-eager-txn, Oracle rejects both;
+SET TRANSACTION accepts only empty/READ WRITE (no-op describing the model),
+everything else explicit error no state change; failed autocommit statement =
+full txn rollback (rollback() subsumes frame undo — safe even if undo fails);
+unknown commit outcome (CommitOutcomeUnknown/RecoveryRequired) sets
+`invalidated` — terminal, even rollback rejected. TNS blanket SET TRANSACTION
+success removed (backend.rs session_statement). `effective_autocommit()` helper
+is the ONLY autocommit consult. Tests txn_state_machine.rs 11/11.
+**Notable**: `commit()` splinters into commit() (scope/invalidation wrapper)
++ commit_txn_inner(). DDL in explicit scope: implicit commits return scope to
+Idle (documented conservative choice — autocommit suspension ends with the txn).
+
+**D3.7** (`0c92994`): dialect_matrix.rs 6/6 (both directions, reopen, cached
+plans, unsupported errors, lossy input rejection) + review/roadmap/
+support-matrix.md checked in with exact type limits.
+
+**C3 slice B1** (`fd088a3`): immutable catalog STRUCTURE in place.
+`CatalogState` (tables/views/sequences/partitions/generation, all immutable)
+behind `Catalog{state: RwLock<Arc<CatalogState>>, next_generation: AtomicU64}`.
+`pin()` is the cheap Arc clone. Mutators deleted except doc-hidden
+`insert_table_cache` test fixture injection. Publication only via reload_from
+(builds complete state then swaps). Readers pin per call — SAME live
+visibility semantics as before; 56 suites green unchanged.
+
+### C3 remaining slices — detailed execution plan
+
+**B2 next (the wide one, ~190 catalog refs across 8 files)**: transaction-
+pinned catalog visibility.
+1. `Storage::begin_with(capture)` in trixdb-storage: closure runs inside the
+   C2 publication-read critical section alongside sequence+lease capture;
+   returns (Transaction, T). SQL passes a closure pinning the catalog.
+2. Session::ensure_txn uses begin_with; Session stores `pinned_catalog:
+   Option<Arc<CatalogState>>` alongside txn; cleared with txn on every
+   terminal path.
+3. ReadContext.catalog: change type `&Catalog` -> the pinned `&CatalogState`
+   (or add field). Migrate planner/rowstore/dml/virtual_tables/simple_plan/
+   consistency (~190 refs — mostly mechanical: same method names exist on
+   CatalogState; note tables()/views()/sequences() now yield Arc iterators).
+   `Catalog::find_index` delegate returns owned clones; CatalogState version
+   returns Arcs — prefer the Arc version.
+4. DDL write paths: they stage changes then commit then reload — reload
+   produces the new pinned state for the NEXT transaction. Key invariant:
+   never mix old pinned data with live index definitions.
+5. Remove catalog reload from rollback (spec item: pinned state makes it
+   unnecessary — rollback just drops the pin).
+6. simple_plan cache keys: validate against pinned generation, reject stale.
+7. VERIFY: schema_race tests (slice A) still pass — the staleness scan
+   fallback may become partially redundant but keep it as defense-in-depth
+   until C3 exit proves otherwise.
+
+**B3**: CommitCompletion trait in storage (publish under C2 publication.write,
+no async/IO/user code); DDL prebuilds next immutable CatalogState, completion
+swaps on success; eliminate reload_from for the DDL commit path (retain for
+startup/rollback recovery). Guard: never acquire schema admission from
+coordinator; nested helpers get internal permit refs.
+
+**B4**: find_or_create_partition through exclusive short metadata op; winner/
+loser recheck; local routing overlay in txn. **B5**: retention visibility
+pinning (scan_partitions_visible pinned membership). **B6**: counter/sequence
+revalidation under admission.
+
+### Queue after C3
+
+K3.6 → C4 → M1/M2 → P1-P3 → W1-W3 → R1 → Oracle-Docker comparison.
