@@ -1095,6 +1095,58 @@ fn plan_table_with_joins<'t>(
                 )));
             }
         };
+        // Batched indexed nested loop (P3.3): eligible inner equalities
+        // probe the right table per distinct left key in bounded chunks —
+        // no scan restriction cutoff, no right-side scan at all.
+        if let Some(plan) =
+            compile_indexed_nested_loop(&left, &join.relation, constraint, join_type, ctx, binder)
+        {
+            if let Some(instr) = ctx.instr {
+                instr.stats.count(&instr.stats.join_lookup_scans, 1);
+            }
+            let partitions = crate::rowstore::partitions_for_scan_controlled(
+                ctx.txn,
+                ctx.catalog,
+                &plan.table,
+                None,
+                ctx.instr,
+            )?;
+            let needed_columns =
+                needed_columns_for_table(&plan.table, &plan.qualifier, column_usage);
+            let left_key_types: Vec<DataType> = plan
+                .left_keys
+                .iter()
+                .map(|index| left.scope.columns[*index].data_type.clone())
+                .collect();
+            let schema = plan.merged_scope.column_meta(true);
+            let exec: Box<dyn Executor> = Box::new(
+                crate::executor::IndexedNestedLoopExec::new(
+                    left.exec,
+                    ctx.txn,
+                    plan.table,
+                    partitions,
+                    plan.left_keys,
+                    plan.right_keys,
+                    plan.residual,
+                    schema,
+                    needed_columns,
+                    ctx.instr,
+                    &left_key_types,
+                )
+                .with_limits(crate::executor::OperatorLimits::new(
+                    ctx.cancel.clone(),
+                    ctx.config.operator_budget_bytes,
+                )),
+            );
+            left = PlannedRelation {
+                exec,
+                scope: plan.merged_scope,
+                filter: None,
+                materialized_rows: None,
+                scan_ordering: None,
+            };
+            continue;
+        }
         let lookup = compile_join_lookup(&left, &join.relation, constraint, join_type, ctx, binder);
         let right = plan_table_factor(
             &join.relation,
@@ -1221,6 +1273,112 @@ fn plan_table_with_joins<'t>(
 }
 
 const JOIN_LOOKUP_KEY_LIMIT: usize = 128;
+
+/// Analysis result for the batched indexed nested loop operator (P3.3).
+struct NestedLoopPlan {
+    table: std::sync::Arc<crate::catalog::TableDef>,
+    qualifier: String,
+    left_keys: Vec<usize>,
+    right_keys: Vec<usize>,
+    residual: Option<BoundExpr>,
+    merged_scope: Scope,
+}
+
+/// Decide whether an INNER join can run as a batched indexed nested loop.
+/// Eligibility per spec: compatible equality, a right base-table index on
+/// at least one leading equality slot, unpartitioned right table. The
+/// operator re-verifies every key in domain space, so correctness never
+/// depends on which conjuncts the probe access path can use — the probe
+/// is a narrowing restriction exactly like the hash join's key match.
+fn compile_indexed_nested_loop(
+    left: &PlannedRelation,
+    factor: &TableFactor,
+    constraint: &JoinConstraint,
+    join_type: JoinType,
+    ctx: &ReadContext<'_, '_>,
+    binder: &Binder<'_>,
+) -> Option<NestedLoopPlan> {
+    if join_type != JoinType::Inner || ctx.explain_only {
+        return None;
+    }
+    if ctx
+        .instr
+        .is_some_and(|instr| instr.controls.disable_join_lookup)
+    {
+        return None;
+    }
+    let JoinConstraint::On(expr) = constraint else {
+        return None;
+    };
+    let TableFactor::Table {
+        name,
+        alias,
+        args,
+        with_hints,
+        partitions,
+        index_hints,
+        ..
+    } = factor
+    else {
+        return None;
+    };
+    if args.is_some()
+        || !with_hints.is_empty()
+        || !partitions.is_empty()
+        || !index_hints.is_empty()
+        || alias
+            .as_ref()
+            .is_some_and(|alias| !alias.columns.is_empty())
+    {
+        return None;
+    }
+    let parts = object_name_parts(name, ctx.config).ok()?;
+    let (schema, table_name) = resolve_schema_name(&parts, ctx.config);
+    let table = ctx.catalog.table(&schema, &table_name)?;
+    if table.partition.is_some() {
+        return None;
+    }
+    let qualifier = alias
+        .as_ref()
+        .map(|alias| normalize_ident(&alias.name, ctx.config.dialect))
+        .unwrap_or_else(|| table.name.clone());
+    let right_scope = table.scope(Some(qualifier.clone()));
+    let merged_scope = left.scope.merge(&right_scope);
+    let left_width = left.scope.columns.len();
+    let bound = binder.clone().bind(expr, &merged_scope).ok()?;
+    let (left_keys, right_keys, residual) = extract_hash_join(&bound, left_width)?;
+    if left_keys.is_empty() {
+        return None;
+    }
+    let mut any_indexed = false;
+    for (left_key, right_key) in left_keys.iter().zip(&right_keys) {
+        if !hash_join_types_compatible(
+            &left.scope.columns[*left_key].data_type,
+            &table.columns[*right_key].data_type,
+        ) {
+            return None;
+        }
+        if ordered_lookup_access(&table, *right_key)
+            && lookup_types_exactly_compatible(
+                &left.scope.columns[*left_key].data_type,
+                &table.columns[*right_key].data_type,
+            )
+        {
+            any_indexed = true;
+        }
+    }
+    if !any_indexed {
+        return None;
+    }
+    Some(NestedLoopPlan {
+        table,
+        qualifier,
+        left_keys,
+        right_keys,
+        residual,
+        merged_scope,
+    })
+}
 
 /// Compile a conservative inner-join lookup restriction for a base-table
 /// right input. The ordinary planner materializes base scans eagerly, so the

@@ -1511,6 +1511,15 @@ impl<'a> LazyScan<'a> {
         instr: Option<&'a PlanInstrumentation>,
         desc: bool,
     ) -> Self {
+        // Full-decode control: ignore the projection mask so scan rows
+        // decode every column — the same representation-only override the
+        // eager scan path applies. The lazy path is the dominant scan path;
+        // without this the control is silently inert almost everywhere.
+        let needed_columns = if instr.is_some_and(|instr| instr.controls.full_decode) {
+            None
+        } else {
+            needed_columns
+        };
         let force_base = instr.is_some_and(|instr| instr.controls.force_base_scan);
         let access = decide_access(table, predicate, force_base);
         match &access {

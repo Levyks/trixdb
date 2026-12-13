@@ -866,6 +866,294 @@ impl<'a> Executor for JoinExec<'a> {
 /// rows from the left input. SQL NULL keys never match. Residual non-equality
 /// predicates are evaluated against the combined row exactly as in the
 /// nested-loop operator.
+/// Batched indexed nested loop join (P3.3): replaces the fixed-cutoff
+/// scan restriction with a streaming operator. Each chunk pulls at most
+/// 256 left rows or 256 KiB, groups the eligible non-NULL key values by
+/// hash with equality recheck, probes the right table once per distinct
+/// key through the ordinary access-path analyzer, and emits every
+/// qualifying pair exactly once — original left order inside each probe
+/// group. Fanout is streamed: right rows arrive one at a time from the
+/// probe scan and pair against the bounded positions list, so memory
+/// stays proportional to the chunk, never the fanout. There is no fixed
+/// cutoff on total key count; chunks are independent and never restart.
+///
+/// Correctness contract (identical to the hash join): keys coerce into
+/// the LEFT key types' domains for grouping; key equality is the
+/// domain-aware key-space equality — exact for SQL equality because
+/// planner eligibility restricts probe types
+/// (`lookup_types_exactly_compatible`); the residual evaluates over every
+/// combined row. NULL keys never match under inner-join equality.
+pub struct IndexedNestedLoopExec<'a> {
+    left: Box<dyn Executor + 'a>,
+    txn: &'a trixdb_storage::Transaction,
+    table: std::sync::Arc<crate::catalog::TableDef>,
+    partitions: Vec<trixdb_core::PartitionMeta>,
+    left_keys: Vec<usize>,
+    right_keys: Vec<usize>,
+    residual: Option<BoundExpr>,
+    key_domains: Vec<Option<NumericDomain>>,
+    schema: Vec<ColumnMeta>,
+    needed_columns: Option<Vec<bool>>,
+    instr: Option<&'a crate::controls::PlanInstrumentation>,
+    limits: OperatorLimits,
+    left_exhausted: bool,
+    /// Buffered left rows of the current chunk; group positions index into
+    /// this vector, which is retained until the chunk drains.
+    chunk_rows: Vec<Row>,
+    /// Distinct key groups of the current chunk in first-seen order:
+    /// (raw key values for probe literals, coerced keys for the recheck,
+    /// ordered left positions).
+    groups: VecDeque<(Vec<Value>, Vec<Value>, Vec<usize>)>,
+    active_scan: Option<crate::rowstore::LazyScan<'a>>,
+    active_positions: Vec<usize>,
+    active_coerced: Vec<Value>,
+    active_right: Option<Row>,
+    active_pos_index: usize,
+    examined: u64,
+}
+
+const JOIN_CHUNK_ROWS: usize = 256;
+const JOIN_CHUNK_BYTES: usize = 256 * 1024;
+
+impl<'a> IndexedNestedLoopExec<'a> {
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn new(
+        left: Box<dyn Executor + 'a>,
+        txn: &'a trixdb_storage::Transaction,
+        table: std::sync::Arc<crate::catalog::TableDef>,
+        partitions: Vec<trixdb_core::PartitionMeta>,
+        left_keys: Vec<usize>,
+        right_keys: Vec<usize>,
+        residual: Option<BoundExpr>,
+        schema: Vec<ColumnMeta>,
+        needed_columns: Option<Vec<bool>>,
+        instr: Option<&'a crate::controls::PlanInstrumentation>,
+        left_key_types: &[DataType],
+    ) -> Self {
+        // Domains mirror the hash join exactly: keys group in the LEFT key
+        // types' numeric domains on both sides of the comparison.
+        let key_domains = key_domains_for_types(left_key_types.iter());
+        Self {
+            left,
+            txn,
+            table,
+            partitions,
+            left_keys,
+            right_keys,
+            residual,
+            key_domains,
+            schema,
+            needed_columns,
+            instr,
+            limits: OperatorLimits::default(),
+            left_exhausted: false,
+            chunk_rows: Vec::new(),
+            groups: VecDeque::new(),
+            active_scan: None,
+            active_positions: Vec::new(),
+            active_coerced: Vec::new(),
+            active_right: None,
+            active_pos_index: 0,
+            examined: 0,
+        }
+    }
+
+    pub(crate) fn with_limits(mut self, limits: OperatorLimits) -> Self {
+        self.limits = limits;
+        self
+    }
+
+    /// Pull the next chunk of left rows and group their keys, looping
+    /// until at least one probe group exists or the input exhausts — a
+    /// chunk of nothing but NULL keys is consumed without producing work.
+    fn refill_chunk(&mut self) -> Result<bool, DbError> {
+        loop {
+            if self.left_exhausted {
+                return Ok(false);
+            }
+            self.chunk_rows.clear();
+            self.groups.clear();
+            let mut bytes = 0usize;
+            while self.chunk_rows.len() < JOIN_CHUNK_ROWS && bytes < JOIN_CHUNK_BYTES {
+                let Some(row) = self.left.next_row()? else {
+                    self.left_exhausted = true;
+                    break;
+                };
+                self.examined += 1;
+                if self.examined.is_multiple_of(256) {
+                    self.limits.cancel.check()?;
+                }
+                self.limits
+                    .account_row(self.examined, &row, "indexed nested loop")?;
+                bytes += row.values.len() * 16;
+                self.chunk_rows.push(row);
+            }
+            if self.chunk_rows.is_empty() {
+                return Ok(false);
+            }
+            let mut hash_table: HashMap<u64, Vec<usize>> = HashMap::new();
+            // Coerced key forms per group, parallel to the insertion order
+            // — grouping compares in domain space, never raw bytes.
+            let mut group_coerced: Vec<Vec<Value>> = Vec::new();
+            let mut ordered: Vec<(Vec<Value>, Vec<Value>, Vec<usize>)> = Vec::new();
+            for (position, row) in self.chunk_rows.iter().enumerate() {
+                let key_values: Vec<Value> = self
+                    .left_keys
+                    .iter()
+                    .map(|index| row.values[*index].clone())
+                    .collect();
+                if key_values.iter().any(|value| value.is_null()) {
+                    continue;
+                }
+                let coerced = coerce_key_row(&key_values, &self.key_domains)?;
+                let hash = hash_key_row(&coerced, &self.key_domains);
+                let bucket = hash_table.entry(hash).or_default();
+                let existing = bucket.iter().copied().find(|group_index| {
+                    key_rows_equal(&coerced, &group_coerced[*group_index], &self.key_domains)
+                });
+                match existing {
+                    Some(group_index) => ordered[group_index].2.push(position),
+                    None => {
+                        bucket.push(ordered.len());
+                        group_coerced.push(coerced.clone());
+                        ordered.push((key_values, coerced, vec![position]));
+                    }
+                }
+            }
+            self.groups = ordered.into();
+            if !self.groups.is_empty() {
+                return Ok(true);
+            }
+        }
+    }
+
+    /// Build the probe scan for one distinct key group: equality literals
+    /// over the raw left key values, analyzed by the ordinary access-path
+    /// decision exactly like a point or range query — key encoding and
+    /// cross-type exactness are the scan machinery's own rules.
+    fn build_probe(
+        &mut self,
+        key_values: &[Value],
+    ) -> Result<crate::rowstore::LazyScan<'a>, DbError> {
+        let mut predicate: Option<BoundExpr> = None;
+        for (right_key, value) in self.right_keys.iter().zip(key_values) {
+            let equality = BoundExpr::Binary {
+                left: Box::new(BoundExpr::Column {
+                    index: *right_key,
+                    data_type: self.table.columns[*right_key].data_type.clone(),
+                }),
+                op: sqlparser::ast::BinaryOperator::Eq,
+                right: Box::new(BoundExpr::Literal(value.clone())),
+            };
+            predicate = match predicate {
+                None => Some(equality),
+                Some(existing) => Some(BoundExpr::Binary {
+                    left: Box::new(existing),
+                    op: sqlparser::ast::BinaryOperator::And,
+                    right: Box::new(equality),
+                }),
+            };
+        }
+        Ok(crate::rowstore::LazyScan::with_direction(
+            self.txn,
+            &self.table,
+            self.partitions.clone(),
+            predicate.as_ref(),
+            self.needed_columns.clone(),
+            self.instr,
+            false,
+        ))
+    }
+
+    /// Re-verify the probed right row's keys in domain space, exactly like
+    /// the hash join's key match. The probe predicate is only an access
+    /// restriction — conjuncts the chosen access path cannot use (say an
+    /// equality on an unindexed column beside a primary-key point probe)
+    /// silently drop out of enforcement unless the operator rechecks them.
+    /// Positional pairing alone is therefore unsound; this recheck is what
+    /// makes correctness independent of access internals.
+    fn key_matches(&self, right: &Row, coerced_left: &[Value]) -> Result<bool, DbError> {
+        let right_key_values: Vec<Value> = self
+            .right_keys
+            .iter()
+            .map(|index| right.values.get(*index).cloned().unwrap_or(Value::Null))
+            .collect();
+        if right_key_values.iter().any(|value| value.is_null()) {
+            return Ok(false);
+        }
+        let coerced_right = coerce_key_row(&right_key_values, &self.key_domains)?;
+        Ok(key_rows_equal(
+            coerced_left,
+            &coerced_right,
+            &self.key_domains,
+        ))
+    }
+
+    fn residual_matches(&self, combined: &Row) -> Result<bool, DbError> {
+        match &self.residual {
+            None => Ok(true),
+            Some(residual) => Ok(residual.eval(combined, None)?.truthy() == Some(true)),
+        }
+    }
+}
+
+impl<'a> Executor for IndexedNestedLoopExec<'a> {
+    fn schema(&self) -> &[ColumnMeta] {
+        &self.schema
+    }
+
+    fn next_row(&mut self) -> Result<Option<Row>, DbError> {
+        loop {
+            if self.active_scan.is_none() {
+                let Some((key_values, coerced, positions)) = self.groups.pop_front() else {
+                    if !self.refill_chunk()? {
+                        return Ok(None);
+                    }
+                    continue;
+                };
+                self.active_positions = positions;
+                self.active_coerced = coerced;
+                self.active_scan = Some(self.build_probe(&key_values)?);
+                self.active_right = None;
+                self.active_pos_index = 0;
+            }
+            loop {
+                if self.active_right.is_none() {
+                    match self.active_scan.as_mut().expect("active scan").next_row()? {
+                        Some(located) => {
+                            self.active_right = Some(Row::new(located.values));
+                            self.active_pos_index = 0;
+                        }
+                        None => break,
+                    }
+                }
+                let right = self.active_right.clone().expect("right row present");
+                if !self.key_matches(&right, &self.active_coerced)? {
+                    // Access-path superset row: the probe narrowed but could
+                    // not enforce every equality conjunct — discard.
+                    self.active_right = None;
+                    continue;
+                }
+                while self.active_pos_index < self.active_positions.len() {
+                    let position = self.active_positions[self.active_pos_index];
+                    self.active_pos_index += 1;
+                    let left = &self.chunk_rows[position];
+                    let mut values = Vec::with_capacity(left.values.len() + right.values.len());
+                    values.extend(left.values.iter().cloned());
+                    values.extend(right.values.iter().cloned());
+                    let combined = Row::new(values);
+                    if self.residual_matches(&combined)? {
+                        return Ok(Some(combined));
+                    }
+                }
+                // Positions exhausted for this right row — advance the scan.
+                self.active_right = None;
+            }
+            self.active_scan = None;
+        }
+    }
+}
+
 pub struct HashJoinExec<'a> {
     left: Box<dyn Executor + 'a>,
     right: Option<Box<dyn Executor + 'a>>,
@@ -1352,7 +1640,7 @@ impl AggState {
                 .as_ref()
                 .and_then(|arg| NumericDomain::for_type(&arg.data_type()));
             let identity = coerce_key_value(value.clone(), domain)?;
-            use std::hash::{Hash, Hasher};
+            use std::hash::Hasher;
             let mut hasher = std::collections::hash_map::DefaultHasher::new();
             hash_key_position(&identity, domain, &mut hasher);
             let hash = hasher.finish();
