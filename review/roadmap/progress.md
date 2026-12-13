@@ -951,3 +951,36 @@ Design resolution notes:
 
 Next queue: C4.4 measurement, then M1/M2, P1-P3, W1-W3, R1, Oracle-Docker
 comparison.
+
+## Checkpoint — C4.4 read-handle scaling measured
+
+`bench/src/bin/trixdb_file_scaling.rs` measures transaction-begin cost and
+read latency at 1/10/100/1000 active partition files (release build, one row
+per monthly interval partition, 20 iterations per measurement):
+
+| files | begin_us | point_us | pruned_us | redb read handles |
+|-------|----------|----------|-----------|-------------------|
+|     1 |        0 |       35 |        20 |                 2 |
+|    10 |        1 |       36 |        25 |                11 |
+|   100 |       26 |      154 |        76 |               101 |
+|  1000 |      395 |     3198 |      1981 |              1001 |
+
+Findings:
+- Begin cost is linear in active files (~0.4us per file) because the eager
+  snapshot opens one redb read transaction per partition file — exactly as
+  the spec predicts. Handles == files + 1 (partition zero).
+- SQL point reads degrade superlinearly (35us -> 3.2ms): every fresh
+  transaction pays the eager snapshot, and the access path additionally
+  iterates partition metadata. At 1000 files the snapshot dominates total
+  statement latency even for single-partition pruned reads.
+- Eager snapshots are CORRECTNESS-LOAD-BEARING and stay: lazy per-file reads
+  after intervening commits would break snapshot isolation. The only
+  sanctioned optimizations are (a) a versioned snapshot strategy pinning one
+  logical cut across files without per-file transactions, or (b) a proven
+  single-statement pruned read under the publication gate. Both are
+  performance work belonging to the P-series, not correctness gaps.
+
+C4 complete: debt/sweeping (1e1a0e2), isolation exposure (94b68fc), scaling
+measured and documented. Deferred with no correctness impact: debt-age
+measurement (needs retirement-evidence timestamps), read-committed isolation
+(per-statement snapshots — explicitly separate work per spec).
