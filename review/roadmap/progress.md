@@ -1277,3 +1277,42 @@ ENGINE-SIDE P3 remainder (feeds W1.2): cancellation checks every 256
 scanned entries in scan/filter/sort operators; byte budgets on blocking
 operators with explicit resource errors. Can be done independently of
 wire work — good next slice since W1.2 depends on it.
+
+## Checkpoint — engine cancellation + byte budgets done (`86b666d`)
+
+P3 resource gaps closed; W1.2 engine prerequisites in place.
+- DbError::Cancelled (ORA-01013/1317), DbError::ResourceExceeded
+  (ORA-04030/1031) — exhaustively mapped.
+- cancel.rs: Cancel token per statement generation, CancelHandle slot in
+  Session (pub fn cancellation()), drop-guard slot clearing, generation
+  semantics proven (between-statement cancel is a no-op).
+- Poll points every 256 examined rows: scan_row_range, scan_index_range
+  (eager machinery), ScanExec streaming, sort/aggregate drains, join
+  right-side materialization, distinct workspace, simple-plan filter loop.
+- Budgets: SessionConfig.operator_budget_bytes (1 GiB default) enforced in
+  SortExec/HashJoin/HashAggregate/Distinct/JoinExec/simple-plan sort via
+  OperatorLimits::account_row; estimate_row_bytes conservative estimator.
+- simple_plan bespoke ORDER BY bypass discovered and closed (its scan now
+  cancel-threaded, sort input charged).
+- PROOF: cross join 200k rows cancelled mid-scan ~30ms by concurrent
+  signal; atomic poll needs no yield point. 71 suites, clippy x2, fmt.
+- ScanRead struct now carries cancel (the scan-context bundle).
+
+W1 REMAINING (in order):
+1. W1.2 wire side: persistent per-connection decoder replacing race_break
+   local partial-header state (split-at-every-header-byte tests); wire
+   break -> session.cancellation().cancel(); bounded compute pool;
+   post-enqueue commit finalization accurate reporting.
+   NOTE for wire wiring: TrixdbBackend needs a way to expose the session's
+   CancelHandle through the tnswire OracleBackend trait — check how
+   backend.rs holds trixdb_sql::Session.
+2. W1.1 budgets: per-session 64 cursors / 128 cached statements / 4MiB
+   pending output caps; Windows drop-handles-reopen-file test.
+3. W1.3 transaction contract table (clean logoff commit, forced-stop
+   rollback, cursor survival on commit/rollback, autocommit exactly-once).
+4. W1.4 DbSaci admin kill -> cancel_session.
+5. W2+W3 coordinated change (07-wire.md), then R1, then Oracle-Docker.
+
+ENGINE P3 REMAINING (lower priority): cursor-owned snapshots for
+fetch-across-calls streaming; merge heap for multi-partition ordered
+scans; join fanout tracking.
