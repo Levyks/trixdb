@@ -782,6 +782,104 @@ pub enum JoinType {
 /// Correctness-first nested-loop join. The right input is buffered once, while
 /// the left input is consumed incrementally; output rows always use
 /// left-columns-then-right-columns order.
+/// Inserted common-column projection for JOIN USING/NATURAL semantics
+/// (finding E). Oracle exposes each common key exactly once — unqualified,
+/// at the left input's position — while qualified references still reach
+/// the physical input copies. Those can genuinely differ: a right-only row
+/// of a FULL join has NULL in `a.id` but the key value in unqualified `id`.
+/// One slot cannot hold both, so this wrapper materializes the common key
+/// as an inserted computed column and leaves every physical slot intact:
+///
+/// ```text
+/// physical:  [left.., right..]            (unchanged, all hidden copies)
+/// output:    [.., COALESCE(l,r), left_l, .., right_r, ..]
+///                  inserted at the left key's position
+/// ```
+///
+/// The coalesce is correct uniformly: LEFT join keys already carry the left
+/// value on every row; RIGHT/FULL lift the right copy exactly when the left
+/// slot is null-extended; INNER rows are equal-keyed so it never fires.
+/// Null keys never join, so a genuine NULL input can only meet a NULL or
+/// absent copy — value-preserving.
+pub struct UsingCoalesceExec {
+    inner: Box<dyn Executor>,
+    /// Output row layout: which physical slot each position reads, with the
+    /// inserted coalesce positions carrying their input pair instead.
+    layout: Vec<UsingSlot>,
+    schema: Vec<ColumnMeta>,
+}
+
+#[derive(Clone, Copy)]
+enum UsingSlot {
+    Physical(usize),
+    Coalesce { left: usize, right: usize },
+}
+
+impl UsingCoalesceExec {
+    /// Build the wrapper from the USING key positions in the physical merged
+    /// layout. `keys` is `(left_index, right_index)` per common key; each
+    /// inserts its coalesced column immediately before the left physical
+    /// position in the output.
+    pub fn new(
+        inner: Box<dyn Executor>,
+        keys: &[(usize, usize)],
+        physical_width: usize,
+    ) -> Self {
+        let insert_before: std::collections::BTreeMap<usize, (usize, usize)> = keys
+            .iter()
+            .map(|(left, right)| (*left, (*left, *right)))
+            .collect();
+        let mut layout = Vec::with_capacity(physical_width + keys.len());
+        let mut schema = Vec::with_capacity(physical_width + keys.len());
+        let inner_schema = inner.schema().to_vec();
+        for index in 0..physical_width {
+            if let Some((left, right)) = insert_before.get(&index) {
+                layout.push(UsingSlot::Coalesce {
+                    left: *left,
+                    right: *right,
+                });
+                // Positional alignment is all this schema needs; the planner
+                // presents names and types through its own scope.
+                schema.push(inner_schema[*left].clone());
+            }
+            layout.push(UsingSlot::Physical(index));
+            schema.push(inner_schema[index].clone());
+        }
+        Self {
+            inner,
+            layout,
+            schema,
+        }
+    }
+}
+
+impl Executor for UsingCoalesceExec {
+    fn schema(&self) -> &[ColumnMeta] {
+        &self.schema
+    }
+
+    fn next_row(&mut self) -> Result<Option<Row>, DbError> {
+        let Some(row) = self.inner.next_row()? else {
+            return Ok(None);
+        };
+        let mut values = Vec::with_capacity(self.layout.len());
+        for slot in &self.layout {
+            match slot {
+                UsingSlot::Physical(index) => values.push(row.values[*index].clone()),
+                UsingSlot::Coalesce { left, right } => {
+                    let value = if row.values[*left] == Value::Null {
+                        row.values[*right].clone()
+                    } else {
+                        row.values[*left].clone()
+                    };
+                    values.push(value);
+                }
+            }
+        }
+        Ok(Some(Row::new(values)))
+    }
+}
+
 pub struct JoinExec {
     left: Box<dyn Executor>,
     right: Option<Box<dyn Executor>>,

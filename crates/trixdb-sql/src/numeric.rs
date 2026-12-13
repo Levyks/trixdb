@@ -19,6 +19,78 @@ use std::hash::{Hash, Hasher};
 use rust_decimal::Decimal;
 use trixdb_core::{DataType, DbError, Value};
 
+/// Parse a decimal input exactly, including scientific notation.
+///
+/// `Decimal::from_str_exact` rejects any input whose nonzero digits do not
+/// fit the exact 96-bit domain — but it does not understand exponents, and
+/// the plain parser silently rounds both high-precision input and exponent
+/// shifts. Exactness is structural here: the exponent is applied by moving
+/// the decimal point within the digit string itself, so no arithmetic can
+/// ever round, and any nonzero digit that would fall outside the exact
+/// domain fails in `from_str_exact` afterwards (finding D).
+pub fn parse_exact_decimal(text: &str) -> Result<Decimal, DbError> {
+    let text = text.trim();
+    let (mantissa, exponent) = match text.find(['e', 'E']) {
+        Some(at) => {
+            let (mantissa, exp_text) = text.split_at(at);
+            let exp_text = &exp_text[1..];
+            let exponent: i64 = exp_text.parse().map_err(|_| {
+                DbError::Syntax(format!("invalid decimal exponent in `{text}`"))
+            })?;
+            if exponent.abs() > 10_000 {
+                return Err(DbError::Syntax(format!(
+                    "decimal exponent in `{text}` is outside the supported range"
+                )));
+            }
+            (mantissa, exponent)
+        }
+        None => (text, 0),
+    };
+    if exponent == 0 {
+        return Decimal::from_str_exact(mantissa).map_err(|_| {
+            DbError::Syntax(format!(
+                "decimal input `{text}` has nonzero digits outside the exact domain"
+            ))
+        });
+    }
+    // Split the mantissa into sign, integer digits and fraction digits with
+    // strict validation — no arithmetic happens on the value itself.
+    let (sign, unsigned) = match mantissa.strip_prefix('-') {
+        Some(rest) => ("-", rest),
+        None => ("", mantissa.strip_prefix('+').unwrap_or(mantissa)),
+    };
+    let (int_part, frac_part) = match unsigned.split_once('.') {
+        Some((int_part, frac_part)) => (int_part, frac_part),
+        None => (unsigned, ""),
+    };
+    if int_part.len() + frac_part.len() == 0
+        || !int_part.bytes().all(|b| b.is_ascii_digit())
+        || !frac_part.bytes().all(|b| b.is_ascii_digit())
+    {
+        return Err(DbError::Syntax(format!("invalid decimal input `{text}`")));
+    }
+    let digits: String = format!("{int_part}{frac_part}");
+    // Decimal point sits after `int_part.len()` digits; shifting it by the
+    // exponent is exact digit movement.
+    let point = int_part.len() as i64 + exponent;
+    let plain = if point <= 0 {
+        format!("0.{}{}", "0".repeat((-point) as usize), digits)
+    } else if point as usize >= digits.len() {
+        format!("{}{}", digits, "0".repeat(point as usize - digits.len()))
+    } else {
+        format!(
+            "{}.{}",
+            &digits[..point as usize],
+            &digits[point as usize..]
+        )
+    };
+    Decimal::from_str_exact(&format!("{sign}{plain}")).map_err(|_| {
+        DbError::Syntax(format!(
+            "decimal input `{text}` has nonzero digits outside the exact domain"
+        ))
+    })
+}
+
 /// Numeric comparison domain for one operation key position.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum NumericDomain {

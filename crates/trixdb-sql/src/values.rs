@@ -99,8 +99,15 @@ pub fn coerce_value(value: Value, target: &DataType) -> Result<Value, DbError> {
                 .map(Value::Int64)
                 .map_err(|_| DbError::TypeMismatch("decimal is outside Int64 range".into()))?,
             Value::Float64(v)
-                if v.fract() == 0.0 && v >= i64::MIN as f64 && v <= i64::MAX as f64 =>
+                if v.is_finite()
+                    && v.fract() == 0.0
+                    && (-9223372036854775808.0..9223372036854775808.0).contains(&v) =>
             {
+                // Half-open bounds: `i64::MAX as f64` rounds up to exactly
+                // 2^63, so an inclusive comparison would admit 2^63 itself
+                // and the saturating cast would silently produce i64::MAX —
+                // a wrong key. -2^63 is exactly representable and included;
+                // +2^63 is excluded.
                 Value::Int64(v as i64)
             }
             Value::Varchar(s) => s
@@ -121,10 +128,11 @@ pub fn coerce_value(value: Value, target: &DataType) -> Result<Value, DbError> {
                 Value::Float64(v) => Decimal::try_from(v).map_err(|_| {
                     DbError::TypeMismatch(format!("cannot cast float `{v}` to DECIMAL"))
                 })?,
-                Value::Varchar(s) => s
-                    .trim()
-                    .parse::<Decimal>()
-                    .map_err(|_| DbError::TypeMismatch(format!("cannot cast `{s}` to DECIMAL")))?,
+                Value::Varchar(s) => crate::numeric::parse_exact_decimal(s.trim()).map_err(|_| {
+                    DbError::TypeMismatch(format!(
+                        "cannot cast `{s}` to DECIMAL without losing nonzero digits"
+                    ))
+                })?,
                 other => return type_err(&other, target),
             };
             // In Oracle, `NUMBER(p)` is `NUMBER(p,0)` while unconstrained

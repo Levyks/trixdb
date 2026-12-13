@@ -668,14 +668,16 @@ impl<'a> Binder<'a> {
                     if let Ok(v) = text.parse::<i64>() {
                         Value::Int64(v)
                     } else {
-                        Value::Decimal(text.parse::<Decimal>().map_err(|_| {
-                            DbError::Syntax(format!("invalid numeric literal `{text}`"))
-                        })?)
+                        Value::Decimal(crate::numeric::parse_exact_decimal(text)?)
                     }
                 } else {
-                    Value::Decimal(text.parse::<Decimal>().map_err(|_| {
-                        DbError::Syntax(format!("invalid numeric literal `{text}`"))
-                    })?)
+                    // Exact conversion only: plain parsing rounds input with
+                    // too many significant digits, which can silently make
+                    // unequal literals compare equal — including in keys and
+                    // index bounds (finding D). Scientific notation is
+                    // normalized by exact decimal-point movement, never by
+                    // arithmetic that could round.
+                    Value::Decimal(crate::numeric::parse_exact_decimal(text)?)
                 }
             }
             AstValue::SingleQuotedString(s)

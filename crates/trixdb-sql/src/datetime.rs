@@ -14,6 +14,22 @@ pub fn timestamp_to_string(micros: i64) -> String {
     )
 }
 
+/// Convert a parsed datetime to epoch microseconds, rejecting nonzero
+/// sub-microsecond input. The engine domain is microseconds; chrono parses
+/// fractional digits beyond the sixth into nanoseconds that plain
+/// `timestamp_micros()` would silently truncate — a lossy conversion that
+/// can change keys and equality (finding D). Zero excess digits (trailing
+/// zeros) are exact and accepted.
+fn micros_exact(dt: chrono::NaiveDateTime, original: &str) -> Result<i64, DbError> {
+    let utc = dt.and_utc();
+    if utc.timestamp_subsec_nanos() % 1000 != 0 {
+        return Err(DbError::TypeMismatch(format!(
+            "timestamp `{original}` has nonzero fractional digits beyond microsecond precision"
+        )));
+    }
+    Ok(utc.timestamp_micros())
+}
+
 /// Parse the ISO-ish timestamp forms accepted implicitly by the engine.
 pub fn parse_timestamp(text: &str) -> Result<i64, DbError> {
     parse_timestamp_with_format(text, None)
@@ -35,7 +51,7 @@ pub fn parse_timestamp_with_format(text: &str, format: Option<&str>) -> Result<i
     if let Some(format) = format {
         let chrono_format = oracle_format_to_chrono(format);
         if let Ok(dt) = NaiveDateTime::parse_from_str(text, &chrono_format) {
-            return Ok(dt.and_utc().timestamp_micros());
+            return micros_exact(dt, text);
         }
         if let Ok(date) = NaiveDate::parse_from_str(text, &chrono_format) {
             return Ok(date.and_time(NaiveTime::MIN).and_utc().timestamp_micros());
@@ -55,7 +71,7 @@ pub fn parse_timestamp_with_format(text: &str, format: Option<&str>) -> Result<i
         "%Y/%m/%d",
     ] {
         if let Ok(dt) = NaiveDateTime::parse_from_str(text, fmt) {
-            return Ok(dt.and_utc().timestamp_micros());
+            return micros_exact(dt, text);
         }
         if let Ok(date) = NaiveDate::parse_from_str(text, fmt) {
             return Ok(date.and_time(NaiveTime::MIN).and_utc().timestamp_micros());

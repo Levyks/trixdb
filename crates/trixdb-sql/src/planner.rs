@@ -1217,24 +1217,62 @@ fn plan_table_with_joins<'t>(
                 }
             }
         };
-        // Oracle exposes the common key once in unqualified `*` expansion for
-        // inner joins. Marking the right copy hidden achieves exactly that:
-        // qualified references still resolve because resolution ignores the
-        // hidden flag. Outer joins deliberately keep both copies visible
-        // until the logical-join rewrite (Q1 step 2) can represent the
-        // correct coalesced outer-join value; fabricating it from one side
-        // would be wrong for unmatched rows.
-        if join_type == JoinType::Inner {
-            for name in &using_columns {
-                if let Ok(right_index) = right.scope.resolve(None, name) {
-                    let merged_index = left_width + right_index;
-                    if let Some(column) = merged_scope.columns.get_mut(merged_index) {
-                        column.hidden = true;
-                    }
-                }
+        // Oracle exposes the common key once: the right copy is hidden for
+        // every join type, so star expansion and unqualified resolution see
+        // exactly one output column while qualified references still reach
+        // both physical copies. For outer joins the visible left slot only
+        // carries the correct common value because the executor coalesces
+        // the hidden right copy into it on null-extended rows — see
+        // UsingCoalesceExec (finding E).
+        let mut coalesce_pairs: Vec<(usize, usize)> = Vec::new();
+        for name in &using_columns {
+            let right_index = right
+                .scope
+                .columns
+                .iter()
+                .position(|column| column.name == *name);
+            let left_index = left
+                .scope
+                .columns
+                .iter()
+                .position(|column| column.name == *name);
+            if let (Some(left_index), Some(right_index)) = (left_index, right_index) {
+                let merged_index = left_width + right_index;
+                coalesce_pairs.push((left_index, merged_index));
             }
         }
-        debug_assert_eq!(merged_scope.columns.len(), left_width + right_width);
+        if !coalesce_pairs.is_empty() {
+            // Oracle exposes each common key once — unqualified, at the left
+            // input's position — while qualified references keep reaching the
+            // physical copies. The values genuinely differ on unmatched
+            // outer rows, so the common column is an inserted computed slot
+            // (UsingCoalesceExec mirrors this exact layout in row space) and
+            // BOTH physical copies are hidden: star expansion and unqualified
+            // resolution see only the common column.
+            let insert_before: std::collections::BTreeMap<usize, (usize, usize)> =
+                coalesce_pairs.iter().map(|(l, r)| (*l, (*l, *r))).collect();
+            let mut columns = Vec::with_capacity(merged_scope.columns.len() + coalesce_pairs.len());
+            for index in 0..merged_scope.columns.len() {
+                if let Some((left_index, _)) = insert_before.get(&index) {
+                    let mut common = merged_scope.columns[*left_index].clone();
+                    common.qualifier = None;
+                    common.hidden = false;
+                    columns.push(common);
+                }
+                let mut physical = merged_scope.columns[index].clone();
+                if insert_before.contains_key(&index)
+                    || coalesce_pairs.iter().any(|(_, r)| *r == index)
+                {
+                    physical.hidden = true;
+                }
+                columns.push(physical);
+            }
+            merged_scope.columns = columns;
+        }
+        debug_assert_eq!(
+            merged_scope.columns.len(),
+            left_width + right_width + coalesce_pairs.len()
+        );
         let hash_join = if join_type == JoinType::Cross {
             None
         } else {
@@ -1261,6 +1299,15 @@ fn plan_table_with_joins<'t>(
                     ),
                 ),
             )
+        };
+        let exec = if coalesce_pairs.is_empty() {
+            exec
+        } else {
+            Box::new(crate::executor::UsingCoalesceExec::new(
+                exec,
+                &coalesce_pairs,
+                left_width + right_width,
+            )) as Box<dyn Executor>
         };
         left = PlannedRelation {
             exec,
