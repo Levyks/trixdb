@@ -471,9 +471,7 @@ fn number_join_script() -> Script {
             Step::ordered(
                 "SELECT a.id, a.v, b.w FROM diff_na a JOIN diff_nb b ON a.id = b.id ORDER BY a.id",
             ),
-            Step::ordered(
-                "SELECT COUNT(*) FROM diff_na a JOIN diff_nb b ON a.id = b.id",
-            ),
+            Step::ordered("SELECT COUNT(*) FROM diff_na a JOIN diff_nb b ON a.id = b.id"),
         ],
         export_tables: vec!["diff_na".into(), "diff_nb".into()],
     }
