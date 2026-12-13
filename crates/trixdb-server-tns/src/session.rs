@@ -5,53 +5,52 @@
 //! the layout renders occurrences as dense numeric placeholders exactly once
 //! per input shape, replacing the legacy textual re-normalization.
 
-use std::collections::VecDeque;
-
 use tnswire::backend::{DescribeCaps, OracleCursor};
 use tnswire::contract::{BackendSession, Input, Reply, Request};
 use tnswire::error::Error;
 use tnswire::wire::ColumnMeta;
-use trixdb_sql::ExecResult;
+use trixdb_sql::StreamingOutcome;
 
 use crate::Result;
 use crate::backend::TrixdbBackend;
 use crate::convert::{bind_to_value, column_meta, db_error, encode_value};
 
 impl TrixdbBackend {
-    /// Convert one engine outcome into the typed reply, materializing row
-    /// results into the cursor shape the wire streams from. Execution kinds
-    /// are the engine's own typed outcome — nothing is re-sniffed here.
-    async fn typed_reply(&self, outcome: ExecResult, caps: DescribeCaps) -> Result<Reply> {
+    /// Convert one engine outcome into the typed reply. Row results stay
+    /// lazy (P3.1.3): the wire cursor pulls batches out of the engine's
+    /// streaming cursor as client fetches arrive, so an unbounded result
+    /// never materializes in the server. Execution kinds are the engine's
+    /// own typed outcome — nothing is re-sniffed here.
+    fn typed_reply(&self, outcome: StreamingOutcome, caps: DescribeCaps) -> Result<Reply> {
         match outcome {
-            ExecResult::Affected(n) => Ok(Reply::Affected(n)),
-            ExecResult::Rows(mut query) => {
-                let source_columns = query.columns().to_vec();
-                let columns: Vec<ColumnMeta> = source_columns
+            StreamingOutcome::Affected(n) => Ok(Reply::Affected(n)),
+            StreamingOutcome::Rows(cursor) => {
+                let columns: Vec<ColumnMeta> = cursor
+                    .schema()
                     .iter()
                     .enumerate()
                     .map(|(i, c)| column_meta(c, i + 1, caps))
                     .collect();
-                let mut rows = VecDeque::new();
-                while let Some(row) = query.next_row().map_err(db_error)? {
-                    let mut encoded = Vec::with_capacity(columns.len());
-                    for (i, value) in row.values.iter().enumerate() {
-                        let oracle_type = columns.get(i).map(|c| c.oracle_type).unwrap_or(1);
-                        encoded.push(encode_value(value, oracle_type, caps.oci)?);
-                    }
-                    rows.push_back(encoded);
-                }
-                Ok(Reply::Rows(Box::new(TypedCursor { columns, rows })))
+                Ok(Reply::Rows(Box::new(TypedCursor {
+                    columns,
+                    cursor,
+                    caps,
+                    exhausted: false,
+                })))
             }
         }
     }
 }
 
-/// Buffered cursor over an eagerly materialized embedded result. P2's
-/// contract sanctions the buffered shape until P3's cursor-owned snapshots
-/// remove the eagerness; close is idempotent at the resource level.
+/// Lazy wire cursor over the engine's streaming query cursor (P3.1.3). The
+/// engine cursor owns its frozen read position and is 'static, so it
+/// escapes the session lock for the whole fetch lifetime; rows are encoded
+/// per batch as the client fetches, never ahead of demand.
 struct TypedCursor {
     columns: Vec<ColumnMeta>,
-    rows: VecDeque<Vec<Option<Vec<u8>>>>,
+    cursor: trixdb_sql::prepared::QueryCursor,
+    caps: DescribeCaps,
+    exhausted: bool,
 }
 
 #[async_trait::async_trait]
@@ -61,21 +60,34 @@ impl OracleCursor for TypedCursor {
     }
 
     fn is_exhausted(&self) -> bool {
-        self.rows.is_empty()
+        self.exhausted
     }
 
     async fn next_batch(&mut self, n: usize) -> Result<Vec<Vec<Option<Vec<u8>>>>> {
-        let mut out = Vec::with_capacity(n.min(self.rows.len()));
-        while out.len() < n
-            && let Some(row) = self.rows.pop_front()
-        {
-            out.push(row);
+        if self.exhausted || n == 0 {
+            return Ok(Vec::new());
+        }
+        // No byte budget: the batch row count alone bounds memory, which
+        // makes a short batch unambiguous EOF evidence (a byte budget could
+        // cut a batch short mid-stream and look identical).
+        let rows = self.cursor.fetch(n, usize::MAX).map_err(db_error)?;
+        if rows.len() < n {
+            self.exhausted = true;
+        }
+        let mut out = Vec::with_capacity(rows.len());
+        for row in rows {
+            let mut encoded = Vec::with_capacity(self.columns.len());
+            for (i, value) in row.values.iter().enumerate() {
+                let oracle_type = self.columns.get(i).map(|c| c.oracle_type).unwrap_or(1);
+                encoded.push(encode_value(value, oracle_type, self.caps.oci)?);
+            }
+            out.push(encoded);
         }
         Ok(out)
     }
 
     async fn finish(&mut self) {
-        self.rows.clear();
+        self.exhausted = true;
     }
 }
 
@@ -120,8 +132,12 @@ impl BackendSession for TrixdbBackend {
                     .map(bind_to_value)
                     .collect::<Result<Vec<_>>>()?;
                 let mut session = self.lock_session().await;
-                let reply = match session.execute(&sql, &values).await.map_err(db_error) {
-                    Ok(outcome) => self.typed_reply(outcome, request.describe).await,
+                let reply = match session
+                    .execute_streaming(&sql, &values)
+                    .await
+                    .map_err(db_error)
+                {
+                    Ok(outcome) => self.typed_reply(outcome, request.describe),
                     Err(e) => Err(e),
                 };
                 // Exactly-once autocommit inside the session-critical path:

@@ -189,3 +189,144 @@ async fn dropped_handle_stops_listener() {
     .await;
     assert!(outcome.is_err(), "connect after handle drop must fail");
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn oracle_rs_many_rows_stream_across_fetch_batches() {
+    // P3.1.3 wire exploitation: a result far larger than one fetch batch
+    // streams through protocol round-trips without server-side
+    // materialization. Content correctness across batch boundaries is the
+    // observable proof.
+    let db = Database::in_memory().unwrap();
+    let listener = db.serve_tns("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().port();
+    let conn = connect(port).await;
+
+    conn.execute(
+        "CREATE TABLE big_fetch (id NUMBER PRIMARY KEY, v NUMBER)",
+        &[],
+    )
+    .await
+    .unwrap();
+    conn.execute("CREATE TABLE digits (x NUMBER)", &[])
+        .await
+        .unwrap();
+    for x in 0..10 {
+        conn.execute(&format!("INSERT INTO digits VALUES ({x})"), &[])
+            .await
+            .unwrap();
+    }
+    // Cross-join generator: 10×10×30 = 3000 rows in one insert-select.
+    conn.execute(
+        "INSERT INTO big_fetch SELECT a.x + b.x * 10 + c.x * 100, (a.x + b.x * 10 + c.x * 100) * 3 FROM digits a, digits b, digits c",
+        &[],
+    )
+    .await
+    .unwrap();
+    conn.execute(
+        "INSERT INTO big_fetch SELECT a.x + b.x * 10 + c.x * 100 + 1000, (a.x + b.x * 10 + c.x * 100 + 1000) * 3 FROM digits a, digits b, digits c",
+        &[],
+    )
+    .await
+    .unwrap();
+    conn.execute(
+        "INSERT INTO big_fetch SELECT a.x + b.x * 10 + c.x * 100 + 2000, (a.x + b.x * 10 + c.x * 100 + 2000) * 3 FROM digits a, digits b, digits c",
+        &[],
+    )
+    .await
+    .unwrap();
+    conn.commit().await.unwrap();
+
+    // Drain the cursor through explicit fetch round-trips: the first batch
+    // arrives with the execute, each fetch_more is another protocol
+    // round-trip into the same server-side streaming cursor.
+    // oracle-rs 0.1.7 does not surface the continuation flag from its
+    // execute-response parse (client limitation; the server framing is
+    // proven byte-correct by the python-oracledb reference driver), so the
+    // loop drives fetch_more manually and terminates on the empty final
+    // batch instead of `has_more_rows`.
+    let mut result = conn
+        .query("SELECT id, v FROM big_fetch ORDER BY id", &[])
+        .await
+        .unwrap();
+    let cursor_id = result.cursor_id;
+    let columns = result.columns.clone();
+    let mut all_rows = std::mem::take(&mut result.rows);
+    let mut round_trips = 0usize;
+    loop {
+        result = conn.fetch_more(cursor_id, &columns, 100).await.unwrap();
+        round_trips += 1;
+        if result.rows.is_empty() {
+            break;
+        }
+        all_rows.extend(result.rows.iter().cloned());
+        assert!(round_trips < 100, "fetch loop must terminate");
+    }
+    assert!(
+        round_trips >= 20,
+        "3000 rows at 100 per fetch must span many round-trips, got {round_trips}"
+    );
+    assert_eq!(all_rows.len(), 3000, "every row streams exactly once");
+    for (index, row) in all_rows.iter().enumerate() {
+        let i = index as i64;
+        assert_eq!(row_i64(row, 0), Some(i), "row {index} id");
+        assert_eq!(row_i64(row, 1), Some(i * 3), "row {index} v");
+    }
+
+    conn.close().await.unwrap();
+    listener.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn oracle_rs_abandoned_cursor_then_successful_query() {
+    // A cursor abandoned mid-stream (client drops the result early) must
+    // release server resources without poisoning the session: a subsequent
+    // query on the same connection succeeds.
+    let db = Database::in_memory().unwrap();
+    let listener = db.serve_tns("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().port();
+    let conn = connect(port).await;
+
+    conn.execute("CREATE TABLE abandon_t (id NUMBER PRIMARY KEY)", &[])
+        .await
+        .unwrap();
+    conn.execute("CREATE TABLE digits (x NUMBER)", &[])
+        .await
+        .unwrap();
+    for x in 0..10 {
+        conn.execute(&format!("INSERT INTO digits VALUES ({x})"), &[])
+            .await
+            .unwrap();
+    }
+    // 10×10×10 = 1000 rows via one insert-select; the test only needs a
+    // result larger than one fetch batch.
+    conn.execute(
+        "INSERT INTO abandon_t SELECT a.x + b.x * 10 + c.x * 100 FROM digits a, digits b, digits c",
+        &[],
+    )
+    .await
+    .unwrap();
+    conn.commit().await.unwrap();
+
+    // Open a streaming query and consume only part of it — the cursor
+    // drops with rows outstanding.
+    {
+        let result = conn
+            .query("SELECT id FROM abandon_t ORDER BY id", &[])
+            .await
+            .unwrap();
+        assert!(!result.rows.is_empty());
+        // `result` drops here mid-stream, abandoning the server cursor.
+    }
+
+    // The session must remain fully usable.
+    let result = conn
+        .query("SELECT COUNT(*) FROM abandon_t", &[])
+        .await
+        .unwrap();
+    assert_eq!(row_i64(&result.rows[0], 0), Some(1000));
+    let result = conn.query("SELECT 1 FROM DUAL", &[]).await.unwrap();
+    assert_eq!(row_i64(&result.rows[0], 0), Some(1));
+
+    conn.close().await.unwrap();
+    listener.stop().await;
+}

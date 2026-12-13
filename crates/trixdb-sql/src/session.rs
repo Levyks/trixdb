@@ -34,6 +34,14 @@ pub enum ExecResult {
 /// streaming query cursor whose operator tree owns its read position
 /// (P3.3 cursor work — the tree is 'static because every scan reads
 /// through an Arc-shared frozen view, never a borrowed transaction).
+/// The outcome of [`Session::execute_streaming`]: either a row cursor —
+/// streaming when the plan supports it — or a row-count completion for
+/// non-query statements.
+pub enum StreamingOutcome {
+    Affected(u64),
+    Rows(crate::prepared::QueryCursor),
+}
+
 pub(crate) enum StatementOutput {
     Done(ExecResult),
     Stream {
@@ -971,6 +979,50 @@ impl Session {
     }
 
     pub async fn execute(&mut self, sql: &str, binds: &[Value]) -> Result<ExecResult, DbError> {
+        let (text, parsed) = self.prepare_execution(sql, binds)?;
+        self.execute_parsed_core(&text, parsed, binds).await
+    }
+
+    /// Execute one statement and return row production as a cursor instead
+    /// of materializing it (P3.1.3 wire exploitation). Generic planned
+    /// queries stream — the cursor owns its frozen read position, escapes
+    /// the session borrow and pulls rows lazily across fetches; execution
+    /// shapes that cannot stream (simple-path fast executions,
+    /// sequence-deferred projections) arrive as materialized cursors with
+    /// identical fetch semantics. Non-query statements complete inside
+    /// execute and report their row count.
+    pub async fn execute_streaming(
+        &mut self,
+        sql: &str,
+        binds: &[Value],
+    ) -> Result<StreamingOutcome, DbError> {
+        let (text, parsed) = self.prepare_execution(sql, binds)?;
+        let output = self
+            .execute_parsed_core_with(&text, parsed, binds, None, None)
+            .await?;
+        Ok(match output {
+            StatementOutput::Done(ExecResult::Affected(n)) => StreamingOutcome::Affected(n),
+            StatementOutput::Done(ExecResult::Rows(rows)) => StreamingOutcome::Rows(
+                crate::prepared::QueryCursor::from_parts(rows.schema().to_vec(), rows.into_rows()),
+            ),
+            StatementOutput::Stream {
+                exec,
+                schema,
+                cancel,
+            } => StreamingOutcome::Rows(crate::prepared::QueryCursor::streaming(
+                schema, exec, cancel,
+            )),
+        })
+    }
+
+    /// The shared preamble of text execution: single-statement validation,
+    /// pending-statement repair, parse caching and bind validation.
+    /// Returns the single statement text and its cached parse.
+    fn prepare_execution(
+        &mut self,
+        sql: &str,
+        binds: &[Value],
+    ) -> Result<(String, Arc<ParsedStatement>), DbError> {
         let statements = split_statements(sql)?;
         if statements.len() != 1 {
             return Err(DbError::Syntax(format!(
@@ -1017,8 +1069,7 @@ impl Session {
         // statement boundary (Q2.2).
         let parsed = initially_parsed;
 
-        self.execute_parsed_core(&statements[0], parsed, binds)
-            .await
+        Ok((statements[0].clone(), parsed))
     }
 
     /// The execution core shared by text execution and prepared handles

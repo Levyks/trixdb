@@ -2559,3 +2559,32 @@ Remaining open increments, none blocking:
   streaming exploitation item (trixdb-server-tns still materializes
   through session.execute; the protocol-level fetch path is the open
   end-to-end piece).
+
+### Wire streaming exploitation — 2026-01-31 — implemented, verified end-to-end
+
+The last end-to-end piece of P3.1.3: `trixdb-server-tns` no longer
+materializes query results. `Session::execute_streaming` returns
+`StreamingOutcome::Rows(QueryCursor)` — the 'static cursor escapes the
+session lock; `TypedCursor` pulls batches lazily as protocol fetches
+arrive and encodes row-by-row. An unbounded result never materializes
+server-side. Exhaustion is signaled by a short batch — the byte budget is
+usize::MAX so a short batch is unambiguous EOF (a byte cap could truncate
+mid-stream identically).
+
+**Verification — two independent drivers:**
+- python-oracledb thin (the reference implementation tnswire's framing
+  was reverse-engineered against): 1000-row result in exactly 10×100-row
+  round-trips, content byte-exact, abandoned-cursor-then-reuse clean.
+- oracle-rs: 3000 rows through manual fetch_more round-trips, exact
+  content. NOTE: oracle-rs 0.1.7's `query()` does not surface the
+  continuation flag from its own execute-response parse — a client-side
+  limitation of the partial implementation, NOT a server bug (the
+  reference driver's byte-identical framing parse proves the server).
+  The test drives fetch_more manually and terminates on the empty final
+  batch, documented in-place.
+- In-process scaling probe of the exact geometric-ramp fetch pattern the
+  wire uses (1,2,4,...,32 pieces): all 3000 rows drain exactly once.
+
+**R1's "oracle-rs streaming" unverified gate is now closed with the
+client-limitation caveat recorded.** This was the last open verification
+gate from the R1 evidence pack.

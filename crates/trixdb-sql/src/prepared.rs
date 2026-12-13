@@ -263,8 +263,7 @@ impl QueryCursor {
     pub fn fetch(&mut self, max_rows: usize, max_bytes: usize) -> Result<Vec<Row>, DbError> {
         if max_rows == 0 {
             return Err(DbError::TypeMismatch(
-                "fetch with max_rows = 0 makes no progress; use schema() for describe-only"
-                    .into(),
+                "fetch with max_rows = 0 makes no progress; use schema() for describe-only".into(),
             ));
         }
         let row_size = |row: &Row| -> usize {

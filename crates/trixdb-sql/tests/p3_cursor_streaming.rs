@@ -215,13 +215,20 @@ async fn oversized_wide_row_emits_alone_mid_stream() {
     let engine = Engine::in_memory().unwrap();
     let mut session = engine.session(SessionConfig::oracle());
     session
-        .execute("CREATE TABLE w (id NUMBER PRIMARY KEY, blob VARCHAR2(4000))", &[])
+        .execute(
+            "CREATE TABLE w (id NUMBER PRIMARY KEY, blob VARCHAR2(4000))",
+            &[],
+        )
         .await
         .unwrap();
     session.execute("COMMIT", &[]).await.unwrap();
     let wide = "x".repeat(2000);
     for i in 1..=5i64 {
-        let blob = if i == 3 { wide.clone() } else { "ab".to_string() };
+        let blob = if i == 3 {
+            wide.clone()
+        } else {
+            "ab".to_string()
+        };
         session
             .execute(
                 &format!("INSERT INTO w (id, blob) VALUES ({i}, '{blob}')"),
@@ -248,12 +255,11 @@ async fn oversized_wide_row_emits_alone_mid_stream() {
         if batch.is_empty() {
             break;
         }
-        if batch.len() == 1 {
-            if let Value::Varchar(text) = &batch[0].values[1] {
-                if text.len() == 2000 {
-                    saw_lone_wide = true;
-                }
-            }
+        if batch.len() == 1
+            && let Value::Varchar(text) = &batch[0].values[1]
+            && text.len() == 2000
+        {
+            saw_lone_wide = true;
         }
         all.extend(batch);
     }
