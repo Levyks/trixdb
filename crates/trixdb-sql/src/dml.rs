@@ -5,6 +5,7 @@ use sqlparser::ast::{
     TableObject, TableWithJoins, Update,
 };
 use trixdb_core::{DbError, Row, Value};
+use trixdb_storage::key_codec;
 use trixdb_storage::{Storage, Transaction};
 
 use crate::catalog::{TableDef, allocate_table_rowids};
@@ -522,6 +523,28 @@ pub async fn update(
         })
         .collect::<Result<Vec<_>, DbError>>()?;
 
+    // P1.1 planned mutation: dependency slots are the columns whose change
+    // would invalidate physical entries beyond the base row payload —
+    // primary-key slots (row key + every secondary suffix), the partition
+    // key slot (placement), and every physical index's columns (secondary
+    // keys and unique guards). Assignments disjoint from all of these
+    // rewrite the base payload in place: one write, no index or guard churn.
+    let mut dependencies = std::collections::HashSet::new();
+    dependencies.extend(table.primary_key.iter().copied());
+    if let Some(partition_column) = table.partition_column_name()
+        && let Some(slot) = table.column_index(partition_column)
+    {
+        dependencies.insert(slot);
+    }
+    for index in table.physical_indexes() {
+        for column in &index.columns {
+            dependencies.insert(column.column_idx);
+        }
+    }
+    let in_place = assignments
+        .iter()
+        .all(|(column_idx, _)| !dependencies.contains(column_idx));
+
     let partitions = partitions_for_scan(txn, catalog, &table, predicate.as_ref())?;
     let rows = scan_table_rows(txn, &table, &partitions, predicate.as_ref())?;
     let mut affected = 0u64;
@@ -543,17 +566,27 @@ pub async fn update(
             new_values[*column_idx] = coerce_value(value, &table.columns[*column_idx].data_type)?;
         }
         validate_not_null(&table, &new_values)?;
-        let target_partition =
-            find_or_create_partition(txn, storage, catalog, live_catalog, &table, &new_values)
-                .await?;
-        delete_row_and_indexes(
-            txn,
-            &table,
-            located.partition,
-            located.key.clone(),
-            &located.values,
-        )?;
-        write_row_and_indexes_visible(txn, catalog, &table, target_partition.id, &new_values)?;
+        if in_place {
+            // Dependency-disjoint assignment: row key, partition placement,
+            // secondary keys and guard keys are all byte-identical, so the
+            // mutation is exactly one base payload write. The put still
+            // writes the physical row key even when the payload is unchanged,
+            // preserving write-write OCC conflict semantics.
+            let encoded = key_codec::encode_row(&new_values)?;
+            txn.put(located.partition, located.key.clone(), encoded);
+        } else {
+            let target_partition =
+                find_or_create_partition(txn, storage, catalog, live_catalog, &table, &new_values)
+                    .await?;
+            delete_row_and_indexes(
+                txn,
+                &table,
+                located.partition,
+                located.key.clone(),
+                &located.values,
+            )?;
+            write_row_and_indexes_visible(txn, catalog, &table, target_partition.id, &new_values)?;
+        }
         affected += 1;
     }
     Ok(affected)
