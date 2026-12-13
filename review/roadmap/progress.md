@@ -515,3 +515,31 @@ Immutable Arc<CatalogState> publication cell; pinned catalog+storage cut; Storag
 ## Standard gates
 python -B review/roadmap/check.py root 600 test --workspace ; clippy -D warnings (default + test-support + storage/fault-injection) ; cargo fmt.
 Workspace state at 077bee5: 39 suites green, all gates clean.
+
+<!-- RESUME-CHECKPOINT -->
+# Resume checkpoint — after K1 core (commit dda7217)
+
+## Canon queue position
+Done: D1, D2, Q1.1 step1, Q1.2, Q1.3-statement-undo+probe-exactness, C1, C2, C3 slice A, K2, **K1 core (format marker + id bounds + tagged catalog codec)**.
+Next per canonical order: **K3** (constraints module, IndexKind::PrimaryAlias, owner-bearing guards) → C3 slice B → Q2 → D3 → C4 → M1/M2 → P1-P3 → W1-W3 → R1, then Oracle-Docker comparison.
+
+## K1 — done this session
+- K1.1 format marker (720c380): `[0x1a]` = `TRIXDB` in partition zero; bootstrap on genuinely-new store, validated before replay/catalog/orphan cleanup; never create meta over partition files; 8 tests in crates/trixdb-storage/tests/format_marker.rs.
+- K1.2 table-id bounds (720c380): ids constrained to 1..=0x0fff_ffff (guard keys share partition zero with metadata keyspace 0x10..0x1a, first BE byte must stay below 0x10); exhaustion errors explicitly; tests seed the counter key `[0x15]+"TABLE_ID"` directly (crates/trixdb-sql/tests/table_id_bounds.rs).
+- K1.3 tagged catalog codec (dda7217): crates/trixdb-sql/src/catalog_codec.rs — versioned envelope `[1][kind][TLV]`; explicit tags for DataType/IntervalUnit/fields; checked decode rejects unknown tags/truncation/trailing/duplicates/missing; optional fields omit tags entirely (empty-payload encoding would make boundary truncations ambiguous — DO NOT reintroduce); reopen validation (id range, slot ranges, dup index ids, partition bounds); 12 tests in crates/trixdb-sql/tests/catalog_codec.rs. postcard is gone from trixdb-sql catalog paths (row values still use key_codec encode_row, not postcard).
+
+## K1 REMAINING (defer to the C3-coupled slice)
+- Full DTO decomposition from the K-chapter: ObjectIdentity (id + creation generation), DefinitionContext (semantics version + dialect tag + default schema + empty-string mode + collation tag) persisted per object; GuardOwner encoding (version byte + u64 partition + generation + PK suffix) — blocked on K3 owner-bearing guards, which actually create guard payloads. next_index_id / table incarnation generations belong to C3 slice B's immutable-catalog refactor. The TLV format is forward-compatible: new fields are new tags, and old decoders reject unknown tags — when adding fields, decide reject-vs-tolerate explicitly per field.
+- serde derives on catalog types are now vestigial for persistence (kept, harmless); do not reintroduce postcard for catalog values.
+
+## K3 preview (next task, spec in review/roadmap/05-format.md)
+1. IndexKind::PrimaryAlias | Secondary in catalog.rs; replace implicit SYS_C{table_id}_PK physical secondary in ddl.rs with a logical alias backed by the row key; prevent DROP INDEX from removing PK constraint; exclude aliases from secondary writes/backfills/lookups; no alias for hidden-only PK; preserve partitioned user-PK global guard.
+2. One constraints module for insert/update/delete/backfill/validation; UniqueNulls persisted per constraint (Oracle: multiple all-NULL keys ok, repeated partially-NULL composite rejected; MySQL: any-NULL exempt) — guard_required() logic in spec.
+3. RowEntries { partition, row_key, payload, secondaries, guards } with owner-bearing guards validated against merged snapshot+pending before writes; reclaim of retired owners; fail closed on malformed owner.
+4. CREATE UNIQUE INDEX build: hash set of guard bytes not growing vector; bounded workspace with explicit resource error; atomic publish-or-discard.
+5. Test-only consistency checker (rebuild expected entries from payloads, compare both directions).
+6. Test matrix in spec §K3.6.
+
+## Standard gates
+python -B review/roadmap/check.py root 600 test --workspace ; cargo clippy --workspace --all-targets -- -D warnings (also --features test-support) ; cargo fmt.
+Workspace at dda7217: 42 suites green, all gates clean.
