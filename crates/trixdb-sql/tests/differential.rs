@@ -419,6 +419,66 @@ fn pruning_script() -> Script {
     }
 }
 
+/// NUMBER-keyed fixture: K2 canonical keys make every representation of one
+/// numeric value share key bytes, so the differential matrix (forced scans vs
+/// every access path) must agree exactly across mixed integer/decimal input,
+/// probes in either representation, joins and ranges.
+fn number_key_script() -> Script {
+    Script {
+        name: "number_keys",
+        steps: vec![
+            Step::unordered(
+                "CREATE TABLE diff_num (id NUMBER PRIMARY KEY, tag VARCHAR2(10), amount NUMBER(12,2))",
+            ),
+            Step::unordered("CREATE INDEX diff_num_amount ON diff_num (amount)"),
+            // Mixed representations: integer input keeps the Int64 fast path,
+            // decimal input stores Decimal — same NUMBER values either way.
+            Step::unordered("INSERT INTO diff_num VALUES (1, 'one', 10.5)"),
+            Step::unordered("INSERT INTO diff_num VALUES (2.0, 'two', 20)"),
+            Step::unordered("INSERT INTO diff_num VALUES (3, 'three', 30.25)"),
+            Step::unordered("INSERT INTO diff_num VALUES (5.00, 'five', 10.5)"),
+            // Equality probes in both representations must find the same rows.
+            Step::ordered("SELECT id, tag FROM diff_num WHERE id = 1"),
+            Step::ordered("SELECT id, tag FROM diff_num WHERE id = 1.0"),
+            Step::ordered("SELECT id, tag FROM diff_num WHERE id = 2"),
+            Step::ordered("SELECT id, tag FROM diff_num WHERE id = 2.00"),
+            // Secondary-index probe on mixed-representation amounts.
+            Step::ordered("SELECT id FROM diff_num WHERE amount = 10.5 ORDER BY id"),
+            Step::ordered("SELECT id FROM diff_num WHERE amount = 10.50 ORDER BY id"),
+            // Range crossing several representations.
+            Step::ordered("SELECT id FROM diff_num WHERE id >= 1.5 AND id < 5 ORDER BY id"),
+            Step::ordered("SELECT id FROM diff_num WHERE id BETWEEN 2 AND 5.0 ORDER BY id"),
+        ],
+        export_tables: vec!["diff_num".into()],
+    }
+}
+
+/// NUMBER-keyed join: probes canonicalize exactly like stored keys, so joins
+/// across representations match every row regardless of which access path
+/// the plan controls select.
+fn number_join_script() -> Script {
+    Script {
+        name: "number_join",
+        steps: vec![
+            Step::unordered("CREATE TABLE diff_na (id NUMBER PRIMARY KEY, v INTEGER)"),
+            Step::unordered("CREATE TABLE diff_nb (id NUMBER PRIMARY KEY, w INTEGER)"),
+            Step::unordered("INSERT INTO diff_na VALUES (1, 10)"),
+            Step::unordered("INSERT INTO diff_na VALUES (2.0, 20)"),
+            Step::unordered("INSERT INTO diff_na VALUES (3, 30)"),
+            Step::unordered("INSERT INTO diff_nb VALUES (1.0, 100)"),
+            Step::unordered("INSERT INTO diff_nb VALUES (2, 200)"),
+            Step::unordered("INSERT INTO diff_nb VALUES (4.00, 400)"),
+            Step::ordered(
+                "SELECT a.id, a.v, b.w FROM diff_na a JOIN diff_nb b ON a.id = b.id ORDER BY a.id",
+            ),
+            Step::ordered(
+                "SELECT COUNT(*) FROM diff_na a JOIN diff_nb b ON a.id = b.id",
+            ),
+        ],
+        export_tables: vec!["diff_na".into(), "diff_nb".into()],
+    }
+}
+
 #[tokio::test]
 async fn differential_simple_select_memory() {
     differential_fixture(Backend::Memory, &simple_select_script()).await;
@@ -437,6 +497,26 @@ async fn differential_join_memory() {
 #[tokio::test]
 async fn differential_join_file() {
     differential_fixture(Backend::File, &join_script()).await;
+}
+
+#[tokio::test]
+async fn differential_number_keys_memory() {
+    differential_fixture(Backend::Memory, &number_key_script()).await;
+}
+
+#[tokio::test]
+async fn differential_number_keys_file() {
+    differential_fixture(Backend::File, &number_key_script()).await;
+}
+
+#[tokio::test]
+async fn differential_number_join_memory() {
+    differential_fixture(Backend::Memory, &number_join_script()).await;
+}
+
+#[tokio::test]
+async fn differential_number_join_file() {
+    differential_fixture(Backend::File, &number_join_script()).await;
 }
 
 #[tokio::test]
