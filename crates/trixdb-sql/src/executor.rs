@@ -37,6 +37,17 @@ pub trait Executor: Send {
         }
         Ok(())
     }
+
+    /// Exact output row count shortcut (J2 count sink): when the operator
+    /// can compute the exact number of rows it would emit from this point —
+    /// with all filtering applied, under the same visibility rules as row
+    /// production — without materializing them, it consumes itself fully
+    /// and returns `Some(count)`. Returning `None` must consume nothing:
+    /// the caller falls back to ordinary draining either way. The count is
+    /// exactly what iterating the rows would yield, never an estimate.
+    fn count_output_exact(&mut self) -> Result<Option<u64>, DbError> {
+        Ok(None)
+    }
 }
 
 /// Drain an executor into the materialized public result representation.
@@ -282,6 +293,12 @@ impl Executor for ProjectExec {
         &self.schema
     }
 
+    /// Projection is cardinality-preserving: one output row per input row,
+    /// so the exact input count is the exact output count.
+    fn count_output_exact(&mut self) -> Result<Option<u64>, DbError> {
+        self.input.count_output_exact()
+    }
+
     fn next_row(&mut self) -> Result<Option<Row>, DbError> {
         let Some(row) = self.input.next_row()? else {
             return Ok(None);
@@ -416,6 +433,12 @@ impl RownumExec {
 impl Executor for RownumExec {
     fn schema(&self) -> &[ColumnMeta] {
         &self.schema
+    }
+
+    /// ROWNUM numbering is cardinality-preserving: the count of numbered
+    /// rows is exactly the count of input rows.
+    fn count_output_exact(&mut self) -> Result<Option<u64>, DbError> {
+        self.input.count_output_exact()
     }
 
     fn next_row(&mut self) -> Result<Option<Row>, DbError> {
@@ -1441,7 +1464,13 @@ impl IndexedNestedLoopExec {
                             // new equality range in place — no construction,
                             // no allocation, no coverage re-analysis.
                             scan.reset_index_range(start, end)?;
+                            if std::env::var("PROBE_DEBUG").is_ok() {
+                                eprintln!("probe reused");
+                            }
                             return Ok(scan);
+                        }
+                        if std::env::var("PROBE_DEBUG").is_ok() {
+                            eprintln!("probe constructed fresh");
                         }
                         return Ok(crate::rowstore::LazyScan::with_covering_layout(
                             std::sync::Arc::clone(&self.read),
@@ -1659,6 +1688,59 @@ impl Executor for IndexedNestedLoopExec {
             // by the next probe group instead of dropping every allocation.
             self.spare_scan = self.active_scan.take();
         }
+    }
+
+    /// J2 count sink: count matched rows per probe group without building
+    /// joined rows. Eligibility is structural — the INL only ever plans
+    /// inner equalities — so the one exclusion is a residual, which filters
+    /// joined rows on values the count never materializes. Visibility is
+    /// unchanged: probes read through the same frozen merged view as row
+    /// production, and key rechecks still run per decoded right row because
+    /// an access-path superset must not count. What disappears is only the
+    /// per-match pair construction COUNT(*) would discard.
+    fn count_output_exact(&mut self) -> Result<Option<u64>, DbError> {
+        if self.residual.is_some() {
+            return Ok(None);
+        }
+        let mut total: u64 = 0;
+        loop {
+            if self.active_scan.is_none() {
+                let Some((key_values, coerced, positions)) = self.groups.pop_front() else {
+                    if !self.refill_chunk()? {
+                        break;
+                    }
+                    continue;
+                };
+                self.active_positions = positions;
+                self.active_coerced = coerced;
+                self.active_scan = Some(self.build_probe(&key_values)?);
+            }
+            let mut right_count: u64 = 0;
+            while let Some(located) = self
+                .active_scan
+                .as_mut()
+                .expect("active scan")
+                .next_row()?
+            {
+                self.examined += 1;
+                if self.examined.is_multiple_of(256) {
+                    self.limits.cancel.check()?;
+                }
+                let right = Row::new(located.values);
+                if self.key_matches(&right, &self.active_coerced)? {
+                    right_count += 1;
+                }
+            }
+            let multiplicity = self.active_positions.len() as u64;
+            let delta = multiplicity.checked_mul(right_count).ok_or_else(|| {
+                DbError::TypeMismatch("integer arithmetic overflow".into())
+            })?;
+            total = total.checked_add(delta).ok_or_else(|| {
+                DbError::TypeMismatch("integer arithmetic overflow".into())
+            })?;
+            self.spare_scan = self.active_scan.take();
+        }
+        Ok(Some(total))
     }
 }
 
@@ -1978,6 +2060,34 @@ impl HashAggregateExec {
         // Fast path: aggregation without GROUP BY has exactly one group, so
         // no key construction, coercion, hashing or lookup happens per row.
         if self.group_exprs.is_empty() {
+            // J2 count sink: exactly one global COUNT(*) with no input-column
+            // references anywhere downstream can take the operator's exact
+            // count when it can prove one. The count replaces the drain
+            // bit-for-bit — same visibility, same value, same empty-input
+            // zero — only the discarded per-row work is skipped.
+            let pure_count_star = self.aggregates.len() == 1
+                && self.aggregates[0].func == AggregateFunc::Count
+                && self.aggregates[0].arg.is_none()
+                && !self.aggregates[0].distinct
+                && self.having.is_none()
+                && !self.carry_input_row
+                && self
+                    .output_exprs
+                    .iter()
+                    .all(|expr| matches!(expr, BoundExpr::AggregateRef(_)));
+            if pure_count_star
+                && let Some(count) = input.count_output_exact()?
+            {
+                let aggregate_values = vec![Value::Int64(count as i64)];
+                let base_row = Row::new(vec![Value::Null; self.input_width]);
+                let mut values = Vec::with_capacity(self.output_exprs.len());
+                for expression in &self.output_exprs {
+                    values.push(expression.eval(&base_row, Some(&aggregate_values))?);
+                }
+                self.rows.push_back(Row::new(values));
+                self.initialized = true;
+                return Ok(());
+            }
             let mut row_count = 0usize;
             let mut states: Vec<AggState> = self.aggregates.iter().map(AggState::new).collect();
             let mut base_row = Row::new(vec![Value::Null; self.input_width]);
