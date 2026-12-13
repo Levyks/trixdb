@@ -140,7 +140,7 @@ async fn scan_ablation() {
         let frozen = std::sync::Arc::new(trixdb_storage::FrozenReadView::capture(&txn));
         let mut scan = LazyScan::with_direction(
             frozen,
-            &big,
+            std::sync::Arc::new(big.clone()),
             partitions.clone(),
             None,
             Some(vec![false, false, false]),
@@ -165,7 +165,7 @@ async fn scan_ablation() {
         let frozen = std::sync::Arc::new(trixdb_storage::FrozenReadView::capture(&txn));
         let mut scan = LazyScan::with_direction(
             frozen,
-            &big,
+            std::sync::Arc::new(big.clone()),
             partitions.clone(),
             None,
             Some(vec![false, false, false]),
@@ -192,7 +192,7 @@ async fn scan_ablation() {
         let frozen = std::sync::Arc::new(trixdb_storage::FrozenReadView::capture(&txn));
         let mut scan = LazyScan::with_direction(
             frozen,
-            &big,
+            std::sync::Arc::new(big.clone()),
             partitions.clone(),
             None,
             Some(vec![false, true, false]),
@@ -219,7 +219,7 @@ async fn scan_ablation() {
         let frozen = std::sync::Arc::new(trixdb_storage::FrozenReadView::capture(&txn));
         let mut scan = LazyScan::with_direction(
             frozen,
-            &big,
+            std::sync::Arc::new(big.clone()),
             partitions.clone(),
             None,
             Some(vec![false, true, false]),
@@ -251,7 +251,7 @@ async fn scan_ablation() {
         let frozen = std::sync::Arc::new(trixdb_storage::FrozenReadView::capture(&txn));
         let mut scan = LazyScan::with_direction(
             frozen,
-            &big,
+            std::sync::Arc::new(big.clone()),
             partitions.clone(),
             None,
             Some(vec![false, true, false]),
@@ -346,7 +346,7 @@ async fn scan_ablation() {
         let txn = storage.begin().unwrap();
         let mut scan = LazyScan::with_direction(
             std::sync::Arc::new(trixdb_storage::FrozenReadView::capture(&txn)),
-            &big,
+            std::sync::Arc::new(big.clone()),
             partitions.clone(),
             None,
             None,

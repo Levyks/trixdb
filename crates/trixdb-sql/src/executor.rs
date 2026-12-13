@@ -1283,7 +1283,7 @@ impl IndexedNestedLoopExec {
                         let key = trixdb_storage::key_codec::row_key(self.table.id, &ordered);
                         return Ok(crate::rowstore::LazyScan::with_access_decision(
                             std::sync::Arc::clone(&self.read),
-                            &self.table,
+                            std::sync::Arc::clone(&self.table),
                             self.partitions.clone(),
                             crate::rowstore::AccessDecision::Point { key },
                             self.needed_columns.clone(),
@@ -1322,7 +1322,7 @@ impl IndexedNestedLoopExec {
                             });
                         return Ok(crate::rowstore::LazyScan::with_access_decision(
                             std::sync::Arc::clone(&self.read),
-                            &self.table,
+                            std::sync::Arc::clone(&self.table),
                             self.partitions.clone(),
                             crate::rowstore::AccessDecision::IndexRange {
                                 index: index.clone(),
@@ -1424,7 +1424,7 @@ impl IndexedNestedLoopExec {
         }
         crate::rowstore::LazyScan::with_access_decision(
             std::sync::Arc::clone(&self.read),
-            &self.table,
+            std::sync::Arc::clone(&self.table),
             self.partitions.clone(),
             access,
             self.needed_columns.clone(),

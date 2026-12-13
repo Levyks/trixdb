@@ -1498,7 +1498,11 @@ enum ScanPhase {
 #[doc(hidden)]
 pub struct LazyScan {
     read: std::sync::Arc<FrozenReadView>,
-    table: TableDef,
+    /// Shared immutable table metadata (J2): scans never mutate it, and the
+    /// indexed nested loop builds one scan per probe — cloning the definition
+    /// (columns, defaults, index metadata) per probe was a measurable share
+    /// of per-probe cost.
+    table: std::sync::Arc<TableDef>,
     partitions: std::vec::IntoIter<PartitionMeta>,
     current_partition: Option<PartitionMeta>,
     access: AccessDecision,
@@ -1541,7 +1545,7 @@ impl LazyScan {
     #[doc(hidden)]
     pub fn with_direction(
         read: std::sync::Arc<FrozenReadView>,
-        table: &TableDef,
+        table: std::sync::Arc<TableDef>,
         partitions: Vec<PartitionMeta>,
         predicate: Option<&BoundExpr>,
         needed_columns: Option<Vec<bool>>,
@@ -1559,7 +1563,7 @@ impl LazyScan {
             needed_columns
         };
         let force_base = instr_ref.is_some_and(|instr| instr.controls.force_base_scan);
-        let access = decide_access(table, predicate, force_base);
+        let access = decide_access(&table, predicate, force_base);
         match &access {
             AccessDecision::Point { .. } => {
                 if let Some(instr) = instr_ref {
@@ -1589,7 +1593,7 @@ impl LazyScan {
         let desc = desc && matches!(access, AccessDecision::RowRange { .. });
         Self {
             read,
-            table: table.clone(),
+            table,
             partitions: partitions.into_iter(),
             current_partition: None,
             access,
@@ -1618,7 +1622,7 @@ impl LazyScan {
     #[allow(clippy::too_many_arguments)]
     pub fn with_access_decision(
         read: std::sync::Arc<FrozenReadView>,
-        table: &TableDef,
+        table: std::sync::Arc<TableDef>,
         partitions: Vec<PartitionMeta>,
         access: AccessDecision,
         needed_columns: Option<Vec<bool>>,
@@ -1652,7 +1656,7 @@ impl LazyScan {
             .is_none_or(|needed| needed.iter().any(|needed| *needed));
         Self {
             read,
-            table: table.clone(),
+            table,
             partitions: partitions.into_iter(),
             current_partition: None,
             access,

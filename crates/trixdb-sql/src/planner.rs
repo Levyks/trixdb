@@ -2195,7 +2195,7 @@ fn plan_table_factor<'t>(
                 let reverse = mode.desc_order_hint;
                 lazy_scan = Some(crate::rowstore::LazyScan::with_direction(
                     std::sync::Arc::clone(ctx.frozen),
-                    &table,
+                    std::sync::Arc::clone(&table),
                     partition_list.clone(),
                     scan_predicate,
                     needed_columns.clone(),
