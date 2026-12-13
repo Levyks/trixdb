@@ -140,3 +140,38 @@ This Windows host shows ±50% run-to-run variance on µs-scale SQL benches
 binary). Use min-of-runs and medians of many rounds; treat <20% deltas as
 inconclusive without alternating-pair measurement (E11 requires these
 controls anyway).
+
+## Session continuation 3 (E9d + E7c, committed)
+
+- **E9d committed** (`4e24ded`): InsertProgram compiles table resolution,
+  target columns and default expressions once per statement/batch;
+  execute_many fast path for single-row VALUES inserts. Alternating-pair
+  (3 pairs, batch=1000): 3.14→2.16µs/row (~1.45×). 6 regression tests in
+  e9d_batch.rs pin Oracle partial-NULL unique semantics (partial NULLs
+  conflict, all-NULL doesn't — matches Oracle), failure positions,
+  per-row defaults/sequences, rollback.
+- **E7c committed** (`d63b743`+`8fa96fd`): snapshot-local lazily-opened
+  redb table handles replace per-access open_table. File point select
+  4 alternating pairs: faster in every pair (2.05-3.18→1.64-2.88µs).
+- **Measurement methodology hardened**: this host shows ±50% noise on
+  single runs; all retained optimizations now require alternating-pair
+  evidence (A/B/A/B, same binary builds). bulk_insert_probe and
+  file_point_probe committed for this purpose.
+
+## Resumption state 3 (exact)
+
+Committed program state: E0-E3 cores, E7a, E7c, E9a, E9b, E9d, J1
+covering + drain covering, J2 probe templates + scan reuse. 520+ tests
+green at every commit boundary.
+
+NEXT in priority order:
+1. End-to-end v2 harness rerun for cumulative before/after evidence.
+2. E9c scan/codec (materialized rows still 424ns/row vs 52ns raw scan);
+   decode-from-borrowed-bytes, avoid Vec copies.
+3. Join structural work: J3 ordered merge or per-probe refill decode
+   copies (0.3-0.5µs/probe est); join remains the biggest gap.
+4. E10a commit pipeline clones; E10b scaling decomposition.
+5. E7b memory tree borrowed visitors (tree_change.py direction).
+6. E7d startup/control overheads.
+7. E4 execution-API unification (architectural, multi-session).
+8. E11 proof/packaging — required for any ship decision.

@@ -56,6 +56,9 @@ pub struct PlanStats {
     pub parse_cache_hits: AtomicU64,
     pub simple_plan_cache_hits: AtomicU64,
     pub partitions_pruned: AtomicU64,
+    /// Storage scan_visit invocations across all scan refills of this
+    /// session's operators — the deterministic per-probe cost proof (E8).
+    pub scan_visit_calls: AtomicU64,
 }
 
 impl PlanStats {
@@ -84,7 +87,8 @@ impl PlanStats {
             full_row_decodes,
             parse_cache_hits,
             simple_plan_cache_hits,
-            partitions_pruned
+            partitions_pruned,
+            scan_visit_calls
         )
     }
 
@@ -102,6 +106,7 @@ impl PlanStats {
             &self.parse_cache_hits,
             &self.simple_plan_cache_hits,
             &self.partitions_pruned,
+            &self.scan_visit_calls,
         ] {
             counter.store(0, Ordering::Relaxed);
         }
@@ -123,6 +128,7 @@ pub struct PlanStatsSnapshot {
     pub parse_cache_hits: u64,
     pub simple_plan_cache_hits: u64,
     pub partitions_pruned: u64,
+    pub scan_visit_calls: u64,
 }
 
 /// Session-owned instrumentation bundle threaded through planning and scan

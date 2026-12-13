@@ -1638,6 +1638,11 @@ pub struct LazyScan {
     row_chunk: std::collections::VecDeque<(Vec<u8>, Vec<u8>)>,
     /// Buffered index keys of the current chunk awaiting row probes.
     index_chunk: std::collections::VecDeque<Vec<u8>>,
+    /// Set when the last index scan returned fewer entries than the chunk
+    /// size, proving the range is exhausted: the next refill must finish the
+    /// partition instead of scanning an empty tail (one full storage scan
+    /// per probe saved on point/range probes, E9c/J2).
+    index_range_done: bool,
     /// Covering decode plan when every needed column reconstructs from the
     /// index key (J1) — probe rows never visit the base row at all. Shared
     /// by Arc because the indexed nested loop builds one scan per probe
@@ -1753,6 +1758,7 @@ impl LazyScan {
             key_scratch: Vec::new(),
             row_chunk: std::collections::VecDeque::new(),
             index_chunk: std::collections::VecDeque::new(),
+            index_range_done: false,
             resume: None,
             range_start: None,
             range_end: Vec::new(),
@@ -1894,6 +1900,7 @@ impl LazyScan {
             key_scratch: Vec::new(),
             row_chunk: std::collections::VecDeque::new(),
             index_chunk: std::collections::VecDeque::new(),
+            index_range_done: false,
             resume: None,
             range_start: None,
             range_end: Vec::new(),
@@ -1969,6 +1976,9 @@ impl LazyScan {
         self.current_partition = Some(partition);
         self.resume = None;
         self.point_done = false;
+        // Index range exhaustion is per-partition state: a partial chunk in
+        // one partition says nothing about the next.
+        self.index_range_done = false;
         match &self.access {
             AccessDecision::Point { key } => {
                 let key = key.clone();
@@ -2026,6 +2036,7 @@ impl LazyScan {
         self.current_partition = None;
         self.row_chunk.clear();
         self.index_chunk.clear();
+        self.index_range_done = false;
         self.covering_rows.clear();
         self.resume = None;
         self.range_end = Vec::new();
@@ -2118,6 +2129,9 @@ impl LazyScan {
                         sink(row)?;
                         Ok(trixdb_storage::Visit::Continue)
                     };
+                    if let Some(instr) = instr_ref {
+                        instr.stats.count(&instr.stats.scan_visit_calls, 1);
+                    }
                     if desc {
                         self.read
                             .scan_visit_reverse(partition_id, start, end, &mut visitor)?;
@@ -2132,6 +2146,9 @@ impl LazyScan {
                     // index order, probe the row by its primary key, skip
                     // entries whose row is gone.
                     let mut probe_error: Option<DbError> = None;
+                    if let Some(instr) = instr_ref {
+                        instr.stats.count(&instr.stats.scan_visit_calls, 1);
+                    }
                     self.read
                         .scan_visit(partition_id, start, end, &mut |index_key, _value| {
                             if probe_error.is_some() {
@@ -2273,6 +2290,9 @@ impl LazyScan {
         // Keys arrive descending; the chunk drains in that same order. The
         // smallest key of the chunk is the LAST one visited — the scratch
         // therefore ends holding exactly the exclusive resume bound.
+        if let Some(instr) = &self.instr {
+            instr.stats.count(&instr.stats.scan_visit_calls, 1);
+        }
         self.read
             .scan_visit_reverse(partition, &start, &end, &mut |key, value| {
                 key_scratch.clear();
@@ -2442,7 +2462,13 @@ impl LazyScan {
                 }
                 continue;
             }
-            // Refill the index entry chunk.
+            // Refill the index entry chunk — unless the previous scan
+            // already proved the range exhausted by returning a partial
+            // chunk, in which case no empty tail scan is needed.
+            if self.index_range_done {
+                self.phase = ScanPhase::PartitionDone;
+                return Ok(());
+            }
             let partition = self.current_partition.as_ref().expect("partition").id;
             let start = self.resume.clone().expect("resume position");
             let end = self.range_end.clone();
@@ -2451,13 +2477,14 @@ impl LazyScan {
                 return Ok(());
             }
             let mut count = 0usize;
-            let mut last_key: Option<Vec<u8>> = None;
             let mut entries: std::collections::VecDeque<Vec<u8>> =
                 std::collections::VecDeque::new();
+            if let Some(instr) = &self.instr {
+                instr.stats.count(&instr.stats.scan_visit_calls, 1);
+            }
             self.read
                 .scan_visit(partition, &start, &end, &mut |key, _value| {
                     entries.push_back(key.to_vec());
-                    last_key = Some(key.to_vec());
                     count += 1;
                     if count >= SCAN_CHUNK {
                         Ok(trixdb_storage::Visit::Stop)
@@ -2465,16 +2492,18 @@ impl LazyScan {
                         Ok(trixdb_storage::Visit::Continue)
                     }
                 })?;
+            if count < SCAN_CHUNK {
+                self.index_range_done = true;
+            }
             if entries.is_empty() {
                 self.phase = ScanPhase::PartitionDone;
                 return Ok(());
             }
             self.index_chunk = entries;
-            // Termination needs no special casing: consumed entries advance
-            // the resume position past themselves, so once the final entry
-            // is consumed the next refill scans an empty tail and ends the
-            // partition.
-            let _ = last_key;
+            // Termination: consumed entries advance the resume position past
+            // themselves; a partial chunk means the range is exhausted, so
+            // the next refill finishes the partition without scanning.
+            let _ = count;
         }
     }
 

@@ -203,6 +203,12 @@ async fn decimal_output_column_forbids_covering() {
         has_scale2 && has_scale1,
         "scale-preserving output corrupted: {values:?}"
     );
+    let after = session.plan_stats();
+    let delta = after.covering_index_scans - before.covering_index_scans;
+    assert_eq!(
+        delta, 0,
+        "output-reachable decimal column must not cover-reconstruct"
+    );
 }
 
 #[tokio::test]
