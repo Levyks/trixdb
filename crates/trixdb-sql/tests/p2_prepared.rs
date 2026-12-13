@@ -135,7 +135,7 @@ async fn arity_validation_before_execution() {
         .await
         .unwrap_err();
     assert!(
-        format!("{error}").contains("requires 2"),
+        format!("{error}").contains("requires exactly 2"),
         "unexpected: {error}"
     );
 }

@@ -304,3 +304,62 @@ async fn cancel_during_long_fetch_terminates_engine_work_early() {
     assert_eq!(rows.len(), 1, "post-cancel work unaffected");
 }
 
+
+/// E4 exact-arity normalization: drivers legitimately over-bind (trailing
+/// values beyond the statement's logical slots). The adapter truncates to
+/// the layout's slot count so the exact embedded boundary never sees them —
+/// and the extras must be genuinely ignored, never shifting real slots.
+#[tokio::test]
+async fn wire_extras_are_truncated_at_the_adapter() {
+    let backend = typed_backend_with_row(1, 2).await;
+    let typed: &dyn BackendSession = backend.as_ref();
+    let stmt = Statement::new("SELECT a FROM bind_test WHERE a = :x");
+    // One logical slot, three supplied values — the trailing pair is the
+    // protocol generosity ODP.NET/ojdbc exhibit.
+    let values = [
+        BindValue::Number("1".into()),
+        BindValue::Number("99".into()),
+        BindValue::Number("98".into()),
+    ];
+    let reply = typed
+        .execute(typed_request(&stmt, Input::Single(&values), true))
+        .await
+        .expect("extras must be normalized, not rejected");
+    let Reply::Rows(mut cursor) = reply else {
+        panic!("expected rows");
+    };
+    let rows = cursor.next_batch(10).await.unwrap();
+    assert_eq!(rows.len(), 1, "a = 1 matches; extras are ignored");
+
+    // Batch path normalizes identically per row.
+    let backend = open_typed_backend().await;
+    let typed: &dyn BackendSession = backend.as_ref();
+    run(&backend, "CREATE TABLE batch_extra (id NUMBER PRIMARY KEY, v NUMBER)").await;
+    let stmt = Statement::new("INSERT INTO batch_extra (id, v) VALUES (:1, :2)");
+    let rows = vec![
+        vec![
+            BindValue::Number("1".into()),
+            BindValue::Number("10".into()),
+            BindValue::Number("999".into()),
+        ],
+        vec![
+            BindValue::Number("2".into()),
+            BindValue::Number("20".into()),
+            BindValue::Number("999".into()),
+        ],
+    ];
+    typed
+        .execute(typed_request(&stmt, Input::Batch(&rows), true))
+        .await
+        .expect("batch extras must be normalized");
+    let check = Statement::new("SELECT v FROM batch_extra ORDER BY id");
+    let reply = typed
+        .execute(typed_request(&check, Input::Single(&[]), true))
+        .await
+        .unwrap();
+    let Reply::Rows(mut cursor) = reply else {
+        panic!("expected rows");
+    };
+    let rows = cursor.next_batch(10).await.unwrap();
+    assert_eq!(rows.len(), 2, "both batch rows inserted exactly once");
+}

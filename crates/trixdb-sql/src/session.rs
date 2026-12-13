@@ -1105,14 +1105,15 @@ impl Session {
         // transaction-control statements are session operations dispatched
         // without opening a storage snapshot first.
         let initially_parsed = self.parse_statement_cached(sql, &statements[0])?;
-        // Verify bind arity before any engine side effect — including sequence
-        // number consumption and the implicit DDL commit. Extra values are
-        // tolerated for wire-client compatibility; missing values are not.
-        // The initial parse's layout is authoritative because the sequence
+        // Verify exact bind arity before any engine side effect — including
+        // sequence number consumption and the implicit DDL commit. The
+        // embedded boundary is exact (E4): wire-protocol extras are
+        // normalized away in the TNS adapter, never tolerated here. The
+        // initial parse's layout is authoritative because the sequence
         // rewrite only substitutes literals and cannot add occurrences.
-        if binds.len() < initially_parsed.bind_layout.arity {
+        if binds.len() != initially_parsed.bind_layout.arity {
             return Err(DbError::TypeMismatch(format!(
-                "statement requires {} bind values, but only {} were supplied",
+                "statement requires exactly {} bind values, but {} were supplied",
                 initially_parsed.bind_layout.arity,
                 binds.len()
             )));
@@ -1620,9 +1621,9 @@ impl Session {
             )));
         }
         let layout = &compiled.parsed.bind_layout;
-        if args.len() < layout.arity {
+        if args.len() != layout.arity {
             return Err(DbError::TypeMismatch(format!(
-                "statement requires {} bind values, but only {} were supplied",
+                "statement requires exactly {} bind values, but {} were supplied",
                 layout.arity,
                 args.len()
             )));
@@ -1710,11 +1711,11 @@ impl Session {
         // before any row executes.
         let arity = stmt.inner.parsed.bind_layout.arity;
         for (index, args) in rows.iter().enumerate() {
-            if args.len() < arity {
+            if args.len() != arity {
                 return Err(crate::prepared::BatchFailure {
                     row: index,
                     error: DbError::TypeMismatch(format!(
-                        "statement requires {} bind values, but row {} supplies {}",
+                        "statement requires exactly {} bind values, but row {} supplies {}",
                         arity,
                         index,
                         args.len()

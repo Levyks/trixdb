@@ -10,7 +10,7 @@
 mod support;
 
 use support::rows;
-use trixdb_core::Value;
+use trixdb_core::{DbError, Value};
 use trixdb_sql::controls::PlanControls;
 use trixdb_sql::{Dialect, Engine, prepared::Outcome as Outcome, SessionConfig};
 use trixdb_storage::Storage;
@@ -294,7 +294,7 @@ async fn missing_binds_error_before_execution_and_session_survives() {
         .await
         .unwrap_err();
     assert!(
-        err.to_string().contains("requires 2 bind values"),
+        err.to_string().contains("requires exactly 2 bind values"),
         "expected arity error, got {err}"
     );
     // The session must remain fully usable after the rejection.
@@ -309,17 +309,26 @@ async fn missing_binds_error_before_execution_and_session_survives() {
 }
 
 #[tokio::test]
-async fn extra_binds_are_tolerated() {
+async fn extra_binds_are_rejected_at_the_embedded_boundary() {
+    // E4 exact arity: the engine tolerates no extras. Legitimate wire-protocol
+    // extras (drivers binding generously) are truncated in the TNS adapter
+    // before reaching this boundary — see the adapter normalization tests.
     let engine = engine_with_items().await;
     let mut session = engine.session(SessionConfig::oracle());
-    let result = session
+    let err = session
         .execute(
             "SELECT ? FROM dual",
             &[Value::Int64(1), Value::Int64(2), Value::Int64(3)],
         )
         .await
-        .unwrap();
-    assert!(matches!(result.outcome, Outcome::Rows(_)));
+        .unwrap_err();
+    assert!(
+        matches!(err, DbError::TypeMismatch(_)),
+        "extras must be a structured arity error, got {err:?}"
+    );
+    // The session stays usable after the rejection.
+    let mut cursor = session.query("SELECT ? FROM dual", &[Value::Int64(1)]).await.unwrap();
+    assert!(cursor.next_row().unwrap().is_some());
 }
 
 #[tokio::test]

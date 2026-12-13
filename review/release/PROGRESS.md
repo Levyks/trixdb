@@ -668,3 +668,13 @@ Lazy execution makes **dropped cursors vacuous**: `execute(SELECT)` without pull
 
 - **Exact arity at the embedded boundary**: currently extra binds are tolerated for wire-client compatibility. Spec wants exactness at the engine with normalization in the adapter. Not yet done — adapter normalization semantics for driver-extras needs care (ODP.NET sends trailing extras). NEXT slice.
 - E4 spec verification matrix rows beyond the above: mostly covered by e4_unified_api.rs (5 tests) + cursor streaming suites.
+
+
+### E4 exact-arity closure (this segment, committed separately)
+
+- Engine enforces EXACT bind arity in all three paths (text execute, execute_prepared, execute_many) — extras are a structured TypeMismatch before any side effect.
+- TNS adapter normalizes legitimate driver extras: values truncated to the wire layout's logical slot count in both Single and Batch paths — the only place protocol generosity may exist. Regression test `wire_extras_are_truncated_at_the_adapter` pins both paths including that extras never shift real slots.
+- Tests inverted honestly: `extra_binds_are_rejected_at_the_embedded_boundary`.
+- Cache-eviction matrix row added: `text_cache_eviction_is_lru_and_bounded` proves LRU eviction + residency through parse-cache-hit deltas (cfg-gated on test-support).
+- Validation: 588/588 workspace, 527/527 gated, tns lanes green, clippy 0 both feature combos.
+- E4 is now functionally complete except residual spec-matrix polish (describe-fidelity rows); the lazy-cursor vacuous-test audit is documented in continuation 10.

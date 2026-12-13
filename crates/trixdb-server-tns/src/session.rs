@@ -147,7 +147,13 @@ impl BackendSession for TrixdbBackend {
 
         match request.input {
             Input::Single(values) => {
-                let values = values
+                // Exact-arity normalization (E4): the embedded boundary
+                // tolerates no extras, but Oracle drivers legitimately bind
+                // more values than the statement's logical slots. The wire
+                // layout resolves occurrences against the client value count,
+                // so `slots` is the exact engine arity and trailing extras
+                // drop here — the only place protocol generosity may exist.
+                let values = values[..values.len().min(layout.slots)]
                     .iter()
                     .map(bind_to_value)
                     .collect::<Result<Vec<_>>>()?;
@@ -171,7 +177,13 @@ impl BackendSession for TrixdbBackend {
                 // one atomic execute_many, zero-based failing row index.
                 let mut values = Vec::with_capacity(rows.len());
                 for row in rows {
-                    values.push(row.iter().map(bind_to_value).collect::<Result<Vec<_>>>()?);
+                    // Same exact-arity normalization as the single-row path.
+                    values.push(
+                        row[..row.len().min(layout.slots)]
+                            .iter()
+                            .map(bind_to_value)
+                            .collect::<Result<Vec<_>>>()?,
+                    );
                 }
                 let mut session = self.lock_session().await;
                 let prepared = session.prepare(&sql).await.map_err(db_error)?;

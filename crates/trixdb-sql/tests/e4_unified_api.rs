@@ -182,3 +182,45 @@ async fn bounded_collection_rejects_overflow_without_truncating() {
         "overflow must be a resource error, got {err:?}"
     );
 }
+
+/// E4 matrix row: the text cache is bounded and evicts least-recently-used —
+/// a statement pushed out by 130 distinct successors re-parses, while a
+/// still-resident one hits. Proof uses the parse-cache-hit counter deltas.
+#[cfg(feature = "test-support")]
+#[tokio::test]
+async fn text_cache_eviction_is_lru_and_bounded() {
+    let mut session = fixture().await;
+    let first_sql = "SELECT id FROM items WHERE id = 77001";
+    let mut cursor = session.query(first_sql, &[]).await.unwrap();
+    while cursor.next_row().unwrap().is_some() {}
+
+    // Evict with more distinct statements than the 128-entry capacity.
+    for i in 0..140 {
+        let sql = format!("SELECT id FROM items WHERE id = {}", 88000 + i);
+        let mut cursor = session.query(&sql, &[]).await.unwrap();
+        while cursor.next_row().unwrap().is_some() {}
+    }
+
+    // The most recent statement is still resident — re-execution hits.
+    let before = session.plan_stats().parse_cache_hits;
+    let mut cursor = session
+        .query("SELECT id FROM items WHERE id = 88139", &[])
+        .await
+        .unwrap();
+    while cursor.next_row().unwrap().is_some() {}
+    assert_eq!(
+        session.plan_stats().parse_cache_hits - before,
+        1,
+        "resident statement must hit the parse cache"
+    );
+
+    // The first statement was evicted — re-execution parses again.
+    let before = session.plan_stats().parse_cache_hits;
+    let mut cursor = session.query(first_sql, &[]).await.unwrap();
+    while cursor.next_row().unwrap().is_some() {}
+    assert_eq!(
+        session.plan_stats().parse_cache_hits - before,
+        0,
+        "evicted statement must re-parse"
+    );
+}
