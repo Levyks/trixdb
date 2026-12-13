@@ -491,11 +491,11 @@ CommitCompletion trait plumbing was not needed for the correctness
 outcomes — the admission gate + OCC achieve them; revisit if the exit
 matrix exposes ordering holes.
 <!-- RESUME-CHECKPOINT -->
-# Resume checkpoint — updated after K2 slice A (commit 077bee5)
+# Resume checkpoint — updated after K2 completion (commit 36de067)
 
 ## Canon queue position
-Done: D1, D2, Q1.1 step1, Q1.2, Q1.3-statement-undo+probe-exactness, C1, C2, C3 slice A, K2 slice A.
-Next per canonical order: **K2 remainder** (KeySpec consolidation, golden-byte/corruption tests) → K1 → K3 → then C3 slice B OR Q2/D3 (see below).
+Done: D1, D2, Q1.1 step1, Q1.2, Q1.3-statement-undo+probe-exactness, C1, C2, C3 slice A, K2.
+Next per canonical order: **K1** (on-disk format chapter — includes the lossy-key/covering-index format decision) → K3 → then C3 slice B OR Q2/D3.
 
 ## K2 slice A — DONE (077bee5)
 - `canonical_key_value`/`canonical_key_tuple` in key_codec.rs: schema-directed canonical forms, decimal columns always encode decimal form (Int64 fast-path payloads lifted exactly at the key boundary); tuple arity enforced; domain mismatch = TypeMismatch error.
@@ -504,12 +504,10 @@ Next per canonical order: **K2 remainder** (KeySpec consolidation, golden-byte/c
 - Decimal JOIN lookups still conservatively disabled in planner.rs `lookup_types_exactly_compatible` — re-enable only after verifying the nested-loop probe path canonicalizes row-derived values (covering path at rowstore.rs:991 uses coerce_value and is type-restricted; non-covering goes through scan analysis probes). Performance item, not correctness.
 - Regression tests in comparison_domain.rs: mixed_representation_{probes_are_safe, uniqueness_is_logical, range_probes_cover_all_representations}.
 
-## K2 REMAINING
-1. Golden-byte tests: pin exact key bytes for canonical forms (decimal zero vs nonzero payload sizes per K-chapter spec, signed zeros, composite ordering).
-2. Corruption/truncation decode tests (decode_exact_key_component error paths).
-3. Optional KeySpec consolidation in keyutil.rs (slot+type+desc compiled spec) — architectural cleanup, encoding already correct.
-4. Re-enable decimal join lookups (see above).
-5. SQL differential spot-check: NUMBER-keyed evidence fixtures were repointed to INTEGER in Q1.1 — can now add decimal-keyed fixtures back.
+## K2 — COMPLETE except optional consolidation (36de067)
+Done in 36de067: golden-byte tests pin canonical decimal key format (representation independence, zero special case byte 0x80, numeric ordering, signed-zero floats); decimal join lookups re-enabled for exact numeric pairs (FLOAT still excluded — SQL float equality vs key ordering differ deliberately); lossy-decode contract pinned (decimal keys normalize scale, cannot reconstruct — covering indexes correctly exclude decimal/float, pinned with truncation matrix).
+Remaining OPTIONAL: KeySpec consolidation in keyutil.rs (slot+type+desc compiled spec — pure architectural cleanup, encoding already correct and verified); decimal-keyed evidence fixtures in the differential harness (NUMBER fixtures were repointed to INTEGER in Q1.1, can be restored now).
+IMPORTANT DESIGN FACT: decimal/float keys are deliberately lossy (scale-normalized) — decode_exact_key_component errors on them BY DESIGN. If exact reconstruction is ever needed (true covering indexes over numerics), keys need a lossless payload suffix — that is a K1 format decision, not a bug.
 
 ## C3 slice B — the big deferrable refactor (NOT started)
 Immutable Arc<CatalogState> publication cell; pinned catalog+storage cut; Storage::begin_with; stage DDL publish-after-apply; remove catalog reload from rollback. ~19 catalog access sites concentrated in planner/dml/ddl/rowstore/session/simple_plan. Slice A (b9c2bb7) already fences commit correctness; slice B is structural cleanup + read-path cut consistency.
