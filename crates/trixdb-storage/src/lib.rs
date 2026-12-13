@@ -15,7 +15,7 @@ pub use kv::FaultMode;
 pub use kv::FaultPoint;
 pub use kv::{
     FORMAT_MARKER_KEY, FORMAT_MARKER_VALUE, InMemoryKv, KvPair, KvSnapshot, MemoryImage, OrderedKv,
-    PartitionHandle, PartitionWrites, RedbDurability, RedbKv, WriteOp,
+    PartitionHandle, PartitionWrites, RedbDurability, RedbKv, Visit, Visitor, WriteOp,
 };
 pub use txn::{
     CommitCompletion, CommitMetrics, CommitRequest, ConflictKey, Publication, Savepoint,

@@ -22,8 +22,40 @@ pub enum WriteOp {
     Delete,
 }
 
+/// Continuation control for borrowed scan visitors (P3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Visit {
+    Continue,
+    Stop,
+}
+
+/// Borrowed scan visitor: receives key/value slices valid only for the
+/// callback duration. Implementations must not await, run SQL recursively,
+/// send network data or retain the slices after returning.
+pub type Visitor<'a> = dyn FnMut(&[u8], &[u8]) -> Result<Visit, DbError> + 'a;
+
 pub trait KvSnapshot: Send + Sync {
     fn get(&self, partition: PartitionId, key: &[u8]) -> Result<Option<Vec<u8>>, DbError>;
+
+    /// Walk the ordered range invoking the visitor on each pair without
+    /// materializing the range. The default implementation drives the eager
+    /// iterator for transition only; backends override with native borrowed
+    /// walking that honors `Visit::Stop` immediately.
+    fn visit(
+        &self,
+        partition: PartitionId,
+        start: &[u8],
+        end: &[u8],
+        visitor: &mut Visitor<'_>,
+    ) -> Result<(), DbError> {
+        for pair in self.scan(partition, start, end)? {
+            let (key, value) = pair?;
+            if visitor(&key, &value)? == Visit::Stop {
+                break;
+            }
+        }
+        Ok(())
+    }
 
     /// Returns keys in `[start, end)` in ascending byte order. Implementations
     /// may collect eagerly; the iterator still preserves snapshot isolation
@@ -177,6 +209,29 @@ impl KvSnapshot for InMemorySnapshot {
             .map(|(key, value)| (key.to_vec(), value.to_vec()))
             .collect();
         Ok(Box::new(rows.into_iter().map(Ok)))
+    }
+
+    fn visit(
+        &self,
+        partition: PartitionId,
+        start: &[u8],
+        end: &[u8],
+        visitor: &mut Visitor<'_>,
+    ) -> Result<(), DbError> {
+        if start >= end {
+            return Ok(());
+        }
+        let Some(tree) = self.partitions.get(&partition) else {
+            return Ok(());
+        };
+        // Native borrowed walk: no per-pair allocation, and Stop terminates
+        // the descent without touching the remainder of the range.
+        for (key, value) in tree.scan(start, end) {
+            if visitor(key.as_ref(), value.as_ref())? == Visit::Stop {
+                break;
+            }
+        }
+        Ok(())
     }
 }
 
@@ -1182,6 +1237,28 @@ impl KvSnapshot for RedbSnapshot {
             rows.push((key.value().to_vec(), value.value().to_vec()));
         }
         Ok(Box::new(rows.into_iter().map(Ok)))
+    }
+
+    fn visit(
+        &self,
+        partition: PartitionId,
+        start: &[u8],
+        end: &[u8],
+        visitor: &mut Visitor<'_>,
+    ) -> Result<(), DbError> {
+        let Some(partition) = self.partitions.get(&partition) else {
+            return Ok(());
+        };
+        let table = partition.txn.open_table(KV_TABLE).map_err(storage_error)?;
+        // Native borrowed walk straight off the redb range cursor: rows are
+        // never collected, and Stop drops the cursor at once.
+        for item in table.range(start..end).map_err(storage_error)? {
+            let (key, value) = item.map_err(storage_error)?;
+            if visitor(key.value(), value.value())? == Visit::Stop {
+                break;
+            }
+        }
+        Ok(())
     }
 }
 
