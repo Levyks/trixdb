@@ -82,6 +82,21 @@ impl OracleCursor for TypedCursor {
 #[async_trait::async_trait]
 impl BackendSession for TrixdbBackend {
     async fn execute(&self, request: Request<'_>) -> Result<Reply> {
+        // Session-settings interception on the original text, before any
+        // rendering — the exact legacy hook semantics: Oracle-specific NLS
+        // settings are session-local no-ops (drivers issue them at login);
+        // CURRENT_SCHEMA is a semantic change the embedded engine cannot
+        // honor and is rejected explicitly. SET TRANSACTION deliberately
+        // receives no blanket success (D3.6): it reaches the engine.
+        if let Some(setting) = crate::backend::alter_session_setting(request.statement.sql.trim()) {
+            if setting == "CURRENT_SCHEMA" {
+                return Err(Error::ora(
+                    2097,
+                    "ALTER SESSION SET CURRENT_SCHEMA is not supported by this backend",
+                ));
+            }
+            return Ok(Reply::Affected(0));
+        }
         let value_count = match &request.input {
             Input::Single(values) => values.len(),
             Input::Batch(rows) => rows.first().map_or(0, |row| row.len()),
