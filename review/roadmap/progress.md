@@ -1841,3 +1841,31 @@ is_query/is_ddl sniffers, bridge tests), sybil (both legacy trait impls,
 dead backend helpers), trixdb (legacy backend.rs surface,
 normalize_pass_through_placeholders). Then W2 hardening assessment, R1,
 Oracle-Docker endgame.
+
+## Checkpoint — W3 legacy removal COMPLETE (tnswire 06c122c, sybil 77a7d0d, trixdb c8acb64)
+
+The coordinated removal landed across all three repos, deleting ~1970 lines:
+- **tnswire 06c122c** (-1094): OracleBackend trait, LegacyBridge, legacy
+  open_session, BindStyle/bind_parameters/bind_postgres_parameters/BoundSql,
+  bridge tests, legacy scanner tests. The typed contract is the ONLY
+  execution surface; factories vend typed sessions exclusively. The
+  end-to-end harness mock migrated to BackendSession as the reference
+  consumer. Wire-loop SQL inspection retained ONLY as decode-side OCI
+  framing metadata (frame shapes), never execution dispatch — spec-exact.
+- **sybil 77a7d0d** (-265): both legacy trait impls, differential render
+  tests against deleted tnswire machinery, OracleBackend re-export. CLI
+  script runner drives typed Request/Input directly.
+- **trixdb c8acb64** (-609): legacy TrixdbBackend impl, legacy cursor/batch/
+  DDL duplication, normalize_pass_through_placeholders. ALTER SESSION
+  interception ported into typed execute (ORA-2097 CURRENT_SCHEMA rejection
+  + NLS no-ops preserved — the typed migration had missed it, caught during
+  removal). RETURNING surfaces the engine's honest ORA-03001. Backend test
+  harness fully typed.
+
+**Verification:** tnswire 69 lib + 10 e2e + 3 typed + 1 doctest green;
+sybil 76 lib green; trixdb workspace 0 failures; strict clippy -D warnings
+clean in all three repos; rustfmt clean. Corpus lanes were verified exact
+BEFORE the removal (the removal deletes only dead code — the typed paths
+were already the live paths). NEXT: W2 hardening items (tcps feature
+gating, EncodedRow typed row writer, event hooks, describe-only client
+path verification), then R1 evidence pack, then Oracle-Docker endgame.
