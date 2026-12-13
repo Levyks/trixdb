@@ -1316,3 +1316,53 @@ W1 REMAINING (in order):
 ENGINE P3 REMAINING (lower priority): cursor-owned snapshots for
 fetch-across-calls streaming; merge heap for multi-partition ordered
 scans; join fanout tracking.
+
+## Checkpoint — W1.2 wire decoder + cancel wiring done
+
+tnswire `666f95a`, trixdb `ff4caed` + scratch-cleanup commit.
+
+**Persistent decoder (tnswire)**: `read_packet` futures dropped mid-frame
+previously lost every byte consumed into the future's stack — the classic
+`race_break` corruption. The decoder is now a per-connection `BytesMut`:
+bytes arrive in single cancellation-safe `read_buf` calls and leave only
+when `frame_requirement` — a pure function replicating the header,
+declared-length and oracle-rs Fetch completion-shortfall walk — proves a
+complete frame. Dropping a read at any point consumes nothing; subsequent
+messages wait in the buffer. `pushback` became a `VecDeque` with
+`unread_packet` (push-front) for order-preserving replay.
+
+**race_break no longer drops pipelined packets**: non-marker packets read
+mid-statement are collected and returned to the stream on every exit path,
+dispatched in original order before any further socket read. Oracle clients
+rarely pipeline but the contract no longer corrupts them.
+
+**Backend cancel wiring (trixdb)**: `TrixdbBackend` captures the session's
+generation-scoped `CancelHandle` before the session enters its mutex — the
+wire break cancels the in-flight statement without needing the lock that
+`execute` holds for the statement's whole duration. Operators poll the
+token every 256 rows; the statement fails with `DbError::Cancelled` through
+the ordinary undo path. Statement cleanup completes before race_break
+exits, satisfying "cleanup before acknowledging the next statement".
+
+**Proofs**: cancellation polled-and-dropped at every split offset 0..20 of
+a frame preserves it byte-for-byte; concatenated pipelined frames decode
+exactly; byte-at-a-time fragmentation assembles correctly; cancel-then-
+complete sequences exact. 56 tnswire tests green, 71 trixdb suites green,
+strict clippy both configs clean.
+
+**W1.2 remaining gaps**: post-enqueue commit outcome reporting (the wire
+must surface commit failure vs success accurately for statements already
+queued when a break arrives — verify current behavior); wire-level
+end-to-end break test with a real client driver (oracle-rs does not expose
+break; may need raw-socket test crafting a Marker mid-statement).
+
+**Remaining queue** (unchanged):
+1. W1.1 budgets: pending encoded bytes (4 MiB/session), outstanding cursors
+   (64), cached descriptions (128), handshake/idle timeouts.
+2. W1.3 transaction/wire contract: clean-logoff commit, rollback on lost
+   connection/forced stop/cancelled login, cursor survival semantics,
+   autocommit exactly-once, statement failure undo + vendor errors,
+   atomic array/batch failure.
+3. W2+W3 coordinated wire/API migration across trixdb/tnswire/sybil.
+4. R1 evidence pack.
+5. Final endgame: in-process TrixDB file-mode vs real Oracle in Docker.
