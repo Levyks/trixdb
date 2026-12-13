@@ -3,12 +3,12 @@
   "big_rows": 100000,
   "small_rows": 5000,
   "ops": {
-    "point_select": {"iterations": 2000, "mean_us": 2, "p50_us": 2, "p95_us": 4, "ops_per_sec": 451875.3},
-    "point_insert_commit": {"iterations": 2000, "mean_us": 1159, "p50_us": 1182, "p95_us": 1348, "ops_per_sec": 862.7},
-    "point_update_commit": {"iterations": 2000, "mean_us": 1159, "p50_us": 1188, "p95_us": 1349, "ops_per_sec": 862.8},
-    "bulk_insert": {"iterations": 30, "batch_rows": 1000, "rows_per_sec": 141895.6, "mean_us": 7047},
-    "full_scan_count": {"iterations": 30, "mean_us": 21393, "p50_us": 21313, "p95_us": 23620, "ops_per_sec": 46.7},
-    "sum_aggregate": {"iterations": 30, "mean_us": 37607, "p50_us": 37368, "p95_us": 40022, "ops_per_sec": 26.6},
-    "ordered_first_page": {"iterations": 30, "mean_us": 26, "p50_us": 24, "p95_us": 35, "ops_per_sec": 37220.8}
+    "point_select": {"iterations": 2000, "mean_us": 2, "p50_us": 2, "p95_us": 4, "ops_per_sec": 411268.8},
+    "point_insert_commit": {"iterations": 2000, "mean_us": 1157, "p50_us": 1191, "p95_us": 1353, "ops_per_sec": 863.6},
+    "point_update_commit": {"iterations": 2000, "mean_us": 1156, "p50_us": 1188, "p95_us": 1358, "ops_per_sec": 864.7},
+    "bulk_insert": {"iterations": 30, "batch_rows": 1000, "rows_per_sec": 136833.8, "mean_us": 7308},
+    "full_scan_count": {"iterations": 30, "mean_us": 12884, "p50_us": 12733, "p95_us": 14576, "ops_per_sec": 77.6},
+    "sum_aggregate": {"iterations": 30, "mean_us": 26444, "p50_us": 25501, "p95_us": 30934, "ops_per_sec": 37.8},
+    "ordered_first_page": {"iterations": 30, "mean_us": 22, "p50_us": 21, "p95_us": 31, "ops_per_sec": 43923.9}
   }
 }

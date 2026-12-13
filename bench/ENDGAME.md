@@ -60,9 +60,21 @@ Re-measured on the same host (the workload harness is unchanged —
 
 | op | before | after | oracle | reading |
 |---|---:|---:|---:|---|
-| full-scan COUNT(*) | 42,122 µs | **21,393 µs** | 2,046 µs | 2× better; oracle still ~10× ahead — vectorized decode is the P3.2 redesign |
-| SUM(amount) | 46,584 µs | **29–37,000 µs** | 3,140 µs | noisy host; steady-state probe 304 ns/row |
-| ORDER BY id DESC first page | 75,166 µs | **23–37 µs** | 604 µs | **~3,000× better — trixdb now ~20× faster than oracle** here: the reverse scan touches ~10 rows instead of materializing and sorting 100,000 |
+| full-scan COUNT(*) | 42,122 µs | **12,884 µs** | 2,046 µs | 3.3× better after the zero-copy scan slice; oracle still ~6× ahead — batching is the P3.2 redesign |
+| SUM(amount) | 46,584 µs | **26,444 µs** | 3,140 µs | 1.8× better; residual is per-row value copy + decode |
+| ORDER BY id DESC first page | 75,166 µs | **22 µs** | 604 µs | **~3,400× better — trixdb now 27× faster than oracle** here: the reverse scan touches ~10 rows instead of materializing and sorting 100,000 |
+
+Final state after all P3 scan slices (same harness, same host):
+
+| op | trixdb | oracle | winner |
+|---|---:|---:|---|
+| point select by PK | 2 µs | 523 µs | trixdb (in-process advantage — see below) |
+| point insert + commit | 1,157 µs | 2,962 µs | **trixdb 2.6×** |
+| point update + commit | 1,156 µs | 4,454 µs | **trixdb 3.9×** |
+| bulk insert | 7,308 µs | 9,656 µs | **trixdb 1.3×** |
+| full-scan COUNT(*) | 12,884 µs | 2,046 µs | oracle 6.3× |
+| SUM(amount) | 26,444 µs | 3,140 µs | oracle 8.4× |
+| ORDER BY id DESC first page | 22 µs | 604 µs | **trixdb 27.5×** |
 
 Point-transaction results are unchanged (1.2ms durable commits, 4µs point
 selects). The remaining scan/aggregate gap is volcano row-at-a-time pipeline
