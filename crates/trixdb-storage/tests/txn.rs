@@ -4,7 +4,7 @@ use std::sync::{Arc, Mutex};
 use tokio::sync::{mpsc, oneshot};
 use trixdb_core::{DbError, PartitionId};
 use trixdb_storage::{
-    CommitRequest, InMemoryKv, KvSnapshot, OrderedKv, PartitionWrites, Storage, WriteOp,
+    Publication, CommitRequest, InMemoryKv, KvSnapshot, OrderedKv, PartitionWrites, Storage, WriteOp,
     run_commit_coordinator,
 };
 
@@ -68,6 +68,7 @@ async fn savepoint_rollback_removes_derived_conflict_key() {
 async fn coordinator_rejects_same_batch_write_conflict() {
     let kv: Arc<dyn OrderedKv> = Arc::new(InMemoryKv::new());
     let sequence = Arc::new(AtomicU64::new(0));
+    let publication = Arc::new(std::sync::RwLock::new(Publication::default()));
     let (tx, rx) = mpsc::channel(8);
 
     let writes = || vec![(0, vec![(b"same".to_vec(), WriteOp::Put(b"v".to_vec()))])];
@@ -78,6 +79,7 @@ async fn coordinator_rejects_same_batch_write_conflict() {
         writes: writes(),
         conflict_keys: Vec::new(),
         reply: reply1,
+        lease: None,
     })
     .await
     .unwrap();
@@ -86,12 +88,13 @@ async fn coordinator_rejects_same_batch_write_conflict() {
         writes: writes(),
         conflict_keys: Vec::new(),
         reply: reply2,
+        lease: None,
     })
     .await
     .unwrap();
     drop(tx);
 
-    run_commit_coordinator(kv, rx, sequence).await;
+    run_commit_coordinator(kv, rx, sequence, publication).await;
     assert!(matches!(response1.await.unwrap(), Ok(1)));
     assert!(matches!(
         response2.await.unwrap(),
@@ -103,6 +106,7 @@ async fn coordinator_rejects_same_batch_write_conflict() {
 async fn coordinator_lock_only_keys_do_not_poison_same_batch() {
     let kv: Arc<dyn OrderedKv> = Arc::new(InMemoryKv::new());
     let sequence = Arc::new(AtomicU64::new(0));
+    let publication = Arc::new(std::sync::RwLock::new(Publication::default()));
     let (tx, rx) = mpsc::channel(8);
     let mut responses = Vec::new();
 
@@ -126,13 +130,14 @@ async fn coordinator_lock_only_keys_do_not_poison_same_batch() {
             writes,
             conflict_keys,
             reply,
+            lease: None,
         })
         .await
         .unwrap();
     }
     drop(tx);
 
-    run_commit_coordinator(kv, rx, sequence).await;
+    run_commit_coordinator(kv, rx, sequence, publication).await;
     for response in responses {
         assert!(matches!(response.await.unwrap(), Ok(1)));
     }
@@ -142,6 +147,7 @@ async fn coordinator_lock_only_keys_do_not_poison_same_batch() {
 async fn coordinator_rejects_same_batch_write_then_lock_conflict() {
     let kv: Arc<dyn OrderedKv> = Arc::new(InMemoryKv::new());
     let sequence = Arc::new(AtomicU64::new(0));
+    let publication = Arc::new(std::sync::RwLock::new(Publication::default()));
     let (tx, rx) = mpsc::channel(8);
     let (reply1, response1) = oneshot::channel();
     let (reply2, response2) = oneshot::channel();
@@ -151,6 +157,7 @@ async fn coordinator_rejects_same_batch_write_then_lock_conflict() {
         writes: vec![(0, vec![(b"same".to_vec(), WriteOp::Put(b"v".to_vec()))])],
         conflict_keys: Vec::new(),
         reply: reply1,
+        lease: None,
     })
     .await
     .unwrap();
@@ -159,12 +166,13 @@ async fn coordinator_rejects_same_batch_write_then_lock_conflict() {
         writes: Vec::new(),
         conflict_keys: vec![(0, b"same".to_vec())],
         reply: reply2,
+        lease: None,
     })
     .await
     .unwrap();
     drop(tx);
 
-    run_commit_coordinator(kv, rx, sequence).await;
+    run_commit_coordinator(kv, rx, sequence, publication).await;
     assert!(matches!(response1.await.unwrap(), Ok(1)));
     assert!(matches!(
         response2.await.unwrap(),
@@ -216,6 +224,7 @@ async fn coordinator_applies_partition_zero_after_data_partitions() {
     recording.ensure_partition(7).unwrap();
     let kv: Arc<dyn OrderedKv> = recording.clone();
     let sequence = Arc::new(AtomicU64::new(0));
+    let publication = Arc::new(std::sync::RwLock::new(Publication::default()));
     let (tx, rx) = mpsc::channel(8);
     let (reply1, response1) = oneshot::channel();
     let (reply2, response2) = oneshot::channel();
@@ -225,6 +234,7 @@ async fn coordinator_applies_partition_zero_after_data_partitions() {
         writes: vec![(0, vec![(b"meta".to_vec(), WriteOp::Put(b"m".to_vec()))])],
         conflict_keys: Vec::new(),
         reply: reply1,
+        lease: None,
     })
     .await
     .unwrap();
@@ -233,12 +243,13 @@ async fn coordinator_applies_partition_zero_after_data_partitions() {
         writes: vec![(7, vec![(b"data".to_vec(), WriteOp::Put(b"d".to_vec()))])],
         conflict_keys: Vec::new(),
         reply: reply2,
+        lease: None,
     })
     .await
     .unwrap();
     drop(tx);
 
-    run_commit_coordinator(kv, rx, sequence).await;
+    run_commit_coordinator(kv, rx, sequence, publication).await;
     assert!(matches!(response1.await.unwrap(), Ok(1)));
     assert!(matches!(response2.await.unwrap(), Ok(1)));
     assert_eq!(
@@ -262,4 +273,46 @@ async fn release_savepoint_releases_nested_savepoints_and_preserves_writes() {
     assert_eq!(txn.get(0, b"a").unwrap(), Some(b"outer".to_vec()));
     assert_eq!(txn.get(0, b"b").unwrap(), Some(b"inner".to_vec()));
     txn.commit().await.unwrap();
+}
+
+/// C2 behavioral stake: a long-held transaction must still conflict correctly
+/// after the key it targets was overwritten, deleted and recreated thousands
+/// of times — the lease pins exactly the history needed and no more.
+#[tokio::test]
+async fn stale_writer_conflicts_after_ten_thousand_commits() {
+    let storage = Storage::new(Arc::new(InMemoryKv::default())).unwrap();
+
+    // Seed the target key before the long-lived transaction begins.
+    let mut seed = storage.begin().unwrap();
+    seed.put(0, b"target".to_vec(), b"0".to_vec());
+    seed.commit().await.unwrap();
+
+    let mut long_lived = storage.begin().unwrap();
+
+    // 10,000 commits churning the target: overwrite, delete, recreate.
+    for round in 0u32..10_000 {
+        let mut churn = storage.begin().unwrap();
+        match round % 3 {
+            0 => churn.put(0, b"target".to_vec(), round.to_string().into_bytes()),
+            1 => churn.delete(0, b"target".to_vec()),
+            _ => churn.put(0, b"target".to_vec(), b"recreated".to_vec()),
+        }
+        churn.commit().await.unwrap();
+    }
+
+    // The stale write to the churned key must conflict.
+    long_lived.put(0, b"target".to_vec(), b"stale".to_vec());
+    let result = long_lived.commit().await;
+    assert!(
+        matches!(result, Err(DbError::SerializationConflict)),
+        "stale write must conflict after 10k overwriting commits, got {result:?}"
+    );
+
+    // A transaction of the same age writing a disjoint key still commits.
+    let mut disjoint = storage.begin().unwrap();
+    let mut churn = storage.begin().unwrap();
+    churn.put(0, b"other".to_vec(), b"x".to_vec());
+    churn.commit().await.unwrap();
+    disjoint.put(0, b"disjoint".to_vec(), b"fine".to_vec());
+    disjoint.commit().await.unwrap();
 }

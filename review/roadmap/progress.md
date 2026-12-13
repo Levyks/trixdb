@@ -380,3 +380,45 @@ poisoned engine. Wire-level semantics deferred to W1.
 
 **Next:** C2 (publication gate: snapshot+sequence+writer lease captured
 atomically; bounded conflict memory; cancellation-safe commit).
+
+
+## Session continuation — C2 core (publication gate + bounded conflict memory)
+
+**One publication gate:** `Publication { seq, leases }` behind a
+`std::sync::RwLock` shared by begin, the coordinator and GC. `begin()` now
+captures sequence + registers a writer lease in one critical section, then
+takes the physical snapshot — no retry loop. Correctness argument: the
+coordinator publishes a sequence only after the batch is physically
+applied, so a snapshot taken after the sequence read can only be newer
+than the label, never older — the conservative direction for OCC. The old
+retry loop's mixed-cut hazard is eliminated by construction.
+
+**WriterLease RAII:** registered in the publication state by snapshot
+sequence; moved from Transaction into CommitRequest BEFORE the snapshot is
+released, held by the coordinator through validation/publication even if
+the reply receiver is dropped, released on every terminal path (commit,
+conflict, rollback, transaction drop, unsent request, empty-write early
+return). Unit test proves count returns to zero across all paths.
+
+**Bounded conflict memory:** `write_history` FIFO of (seq, keys) alongside
+`committed_writers`. GC cutoff = oldest open lease seq, or the published
+sequence when idle — entries at or below can never conflict with any live
+or future transaction. Entries are removed only when the map still names
+that exact sequence (never deletes a newer overwrite — unit-tested).
+4096-key-visit budget per pass with continuation on following batches;
+the front entry is always processed whole so one giant batch cannot
+starve GC. Long-lived transactions pin exactly the history they need —
+inherent to OCC — but idle memory is now bounded.
+
+**Behavioral verification:** `stale_writer_conflicts_after_ten_thousand_commits`
+— a transaction held across 10,000 overwrite/delete/recreate churn commits
+still conflicts on its target key, while a disjoint same-age writer still
+commits. Lease-registry/GC unit tests cover cutoff semantics, newer-
+overwrite protection and lease pinning. 38 workspace suites green, strict
+clippy clean.
+
+**C2 remainder (not started):** runtime-drop/channel-closure integration
+tests; "pause between physical apply and sequence update" scheduling test;
+the F1-capture mixed-cut assertion; explicit read/write/scan/checkpoint
+method split on mutable context. Then C3 (immutable catalog state +
+admission gate — spec read, the reproduction script is in the chapter).

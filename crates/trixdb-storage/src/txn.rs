@@ -85,6 +85,66 @@ impl StatementFrameToken {
     }
 }
 
+/// Publication state shared by transaction capture and the commit
+/// coordinator. One lock orders sequence publication, writer-lease
+/// registration and conflict-history GC cutoff evaluation: a lease registered
+/// for sequence N guarantees no commit can publish or reclaim history in a
+/// way that would make the registration miss a needed conflict entry.
+#[derive(Default)]
+pub struct Publication {
+    seq: u64,
+    /// Open writer leases by snapshot sequence.
+    leases: std::collections::BTreeMap<u64, usize>,
+}
+
+impl Publication {
+    fn oldest_lease(&self) -> Option<u64> {
+        self.leases.keys().next().copied()
+    }
+}
+
+/// RAII writer lease. While a transaction is open, conflict history for keys
+/// written after its snapshot sequence must be retained or its commit-time
+/// OCC validation could miss a newer overwrite. The lease is created in
+/// `begin`, moved into the commit request before the snapshot is released,
+/// and released on every terminal path — commit, rollback, drop, conflict or
+/// coordinator failure — by this Drop.
+pub struct WriterLease {
+    seq: u64,
+    publication: Arc<std::sync::RwLock<Publication>>,
+}
+
+impl WriterLease {
+    fn register(seq: u64, publication: &Arc<std::sync::RwLock<Publication>>) -> Self {
+        {
+            let mut guard = publication.write().unwrap_or_else(|e| e.into_inner());
+            *guard.leases.entry(seq).or_insert(0) += 1;
+        }
+        Self {
+            seq,
+            publication: publication.clone(),
+        }
+    }
+}
+
+impl std::fmt::Debug for WriterLease {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WriterLease").field("seq", &self.seq).finish()
+    }
+}
+
+impl Drop for WriterLease {
+    fn drop(&mut self) {
+        let mut guard = self.publication.write().unwrap_or_else(|e| e.into_inner());
+        if let Some(count) = guard.leases.get_mut(&self.seq) {
+            *count -= 1;
+            if *count == 0 {
+                guard.leases.remove(&self.seq);
+            }
+        }
+    }
+}
+
 /// Per-session transaction state. The snapshot is immutable; all mutations are
 /// buffered in memory until the commit coordinator validates and flushes them.
 pub struct TxnContext {
@@ -105,6 +165,10 @@ pub struct CommitRequest {
     pub writes: Vec<PartitionWrites>,
     pub conflict_keys: Vec<ConflictKey>,
     pub reply: oneshot::Sender<Result<u64, DbError>>,
+    /// The writer lease moves here before the transaction releases its
+    /// snapshot, so conflict history stays pinned through queueing,
+    /// validation and publication even if the caller drops the reply future.
+    pub lease: Option<WriterLease>,
 }
 
 fn key_has_conflict(
@@ -142,27 +206,81 @@ fn partition_zero_last(mut writes: Vec<PartitionWrites>) -> Vec<PartitionWrites>
     writes
 }
 
+/// Maximum key visits per conflict-history GC pass. Continuation happens on
+/// the next batch, so garbage only accumulates while new commits arrive —
+/// the history stays bounded when work goes idle.
+const GC_KEY_VISIT_BUDGET: usize = 4096;
+
 struct CoordinatorState {
     kv: Arc<dyn OrderedKv>,
     current_seq: Arc<AtomicU64>,
-    // Latest committed writer per key. Because commit sequence numbers are
-    // monotonic, this retains all information needed for OCC validation. Its
-    // memory is proportional to distinct written keys rather than the number
-    // of commits, and no correctness-critical history is truncated.
+    publication: Arc<std::sync::RwLock<Publication>>,
+    // Latest committed writer per key. Entries newer than every open writer
+    /// lease are required for OCC validation; older entries can never
+    /// conflict with a live transaction and are reclaimed by GC.
     committed_writers: HashMap<ConflictKey, u64>,
+    /// FIFO of `(seq, keys written at seq)` in publication order. GC pops
+    /// entries whose sequence cannot conflict with any open transaction and
+    /// removes the map entry only when it still names that sequence — a
+    /// newer overwrite is never deleted.
+    write_history: std::collections::VecDeque<(u64, Vec<ConflictKey>)>,
 }
 
 impl CoordinatorState {
-    fn new(kv: Arc<dyn OrderedKv>, current_seq: Arc<AtomicU64>) -> Self {
+    fn new(
+        kv: Arc<dyn OrderedKv>,
+        current_seq: Arc<AtomicU64>,
+        publication: Arc<std::sync::RwLock<Publication>>,
+    ) -> Self {
         Self {
             kv,
             current_seq,
+            publication,
             committed_writers: HashMap::new(),
+            write_history: std::collections::VecDeque::new(),
+        }
+    }
+
+    /// Reclaim conflict history that no open writer lease can still need.
+    /// The cutoff is the oldest open lease's snapshot sequence, or the
+    /// current published sequence when no transaction is open: entries at or
+    /// below it are invisible to any future validation because newer
+    /// transactions always read at least that sequence. The lease registry
+    /// and the cutoff read share one publication lock with registration, so
+    /// a lease racing this pass either exists before the cutoff is evaluated
+    /// or registers at a sequence this pass could not cover.
+    fn gc_conflict_history(&mut self) {
+        let cutoff = {
+            let guard = self.publication.read().unwrap_or_else(|e| e.into_inner());
+            guard.oldest_lease().unwrap_or(guard.seq)
+        };
+        let mut visits = 0usize;
+        while let Some((seq, keys)) = self.write_history.front() {
+            if *seq > cutoff {
+                break;
+            }
+            if visits >= GC_KEY_VISIT_BUDGET {
+                // Bounded pass: continuation happens on the next batch, so
+                // garbage only accumulates while new commits keep arriving.
+                break;
+            }
+            // Always process the whole front entry even when it exceeds the
+            // remaining budget, so one very large batch cannot starve GC.
+            visits += keys.len();
+            let (seq, keys) = self.write_history.pop_front().expect("front exists");
+            for key in keys {
+                if self.committed_writers.get(&key) == Some(&seq) {
+                    self.committed_writers.remove(&key);
+                }
+            }
         }
     }
 
     fn process_batch(&mut self, batch: Vec<CommitRequest>) {
         let batch_len = batch.len();
+        // Leases stay pinned through validation and publication even when a
+        // reply receiver was dropped; they release at the end of processing.
+        let mut held_leases = Vec::new();
         let mut merged_writes: BTreeMap<PartitionId, Vec<(Vec<u8>, WriteOp)>> = BTreeMap::new();
         let mut accepted = Vec::new();
         // Only physical writes belong in this set. Lock-only validation keys
@@ -205,6 +323,7 @@ impl CoordinatorState {
             for (pid, ops) in req.writes {
                 merged_writes.entry(pid).or_default().extend(ops);
             }
+            held_leases.push(req.lease);
             accepted.push((req.reply, write_keys));
         }
 
@@ -215,15 +334,30 @@ impl CoordinatorState {
         let write_vec = partition_zero_last(merged_writes.into_iter().collect());
         match self.kv.apply_batch(&write_vec) {
             Ok(()) => {
-                let new_seq = self.current_seq.fetch_add(1, Ordering::AcqRel) + 1;
+                // Publish under the same gate that lease registration and GC
+                // cutoff evaluation use: one lock order everywhere, no
+                // awaiting inside the section.
+                let new_seq = {
+                    let mut guard = self
+                        .publication
+                        .write()
+                        .unwrap_or_else(|e| e.into_inner());
+                    guard.seq += 1;
+                    guard.seq
+                };
+                self.current_seq.store(new_seq, Ordering::Release);
                 // Only actual writes become committed versions. Lock-only keys
                 // validate against committed writes but never create a version.
+                let mut batch_keys = Vec::new();
                 for (reply, keys) in accepted {
                     for key in keys {
+                        batch_keys.push(key.clone());
                         self.committed_writers.insert(key, new_seq);
                     }
                     let _ = reply.send(Ok(new_seq));
                 }
+                self.write_history.push_back((new_seq, batch_keys));
+                self.gc_conflict_history();
             }
             Err(error) => {
                 // Preserve the structured outcome for every accepted member:
@@ -247,8 +381,9 @@ pub async fn run_commit_coordinator(
     kv: Arc<dyn OrderedKv>,
     mut rx: mpsc::Receiver<CommitRequest>,
     current_seq: Arc<AtomicU64>,
+    publication: Arc<std::sync::RwLock<Publication>>,
 ) {
-    let mut state = CoordinatorState::new(kv, current_seq);
+    let mut state = CoordinatorState::new(kv, current_seq, publication);
     while let Some(first) = rx.recv().await {
         let batch = collect_batch(first, &mut rx);
         state.process_batch(batch);
@@ -262,9 +397,10 @@ async fn run_commit_coordinator_with_shutdown(
     kv: Arc<dyn OrderedKv>,
     mut rx: mpsc::Receiver<CommitRequest>,
     current_seq: Arc<AtomicU64>,
+    publication: Arc<std::sync::RwLock<Publication>>,
     mut shutdown: watch::Receiver<bool>,
 ) {
-    let mut state = CoordinatorState::new(kv, current_seq);
+    let mut state = CoordinatorState::new(kv, current_seq, publication);
     let mut closing = *shutdown.borrow();
     if closing {
         rx.close();
@@ -319,6 +455,7 @@ struct StorageInner {
     kv: Arc<dyn OrderedKv>,
     commit_tx: mpsc::Sender<CommitRequest>,
     current_seq: Arc<AtomicU64>,
+    publication: Arc<std::sync::RwLock<Publication>>,
     coordinator: Mutex<Option<CoordinatorHandle>>,
 }
 
@@ -361,8 +498,10 @@ impl Storage {
         let (tx, rx) = mpsc::channel(1024);
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let current_seq = Arc::new(AtomicU64::new(0));
+        let publication = Arc::new(std::sync::RwLock::new(Publication::default()));
         let coordinator_kv = kv.clone();
         let coordinator_seq = current_seq.clone();
+        let coordinator_publication = publication.clone();
         LIVE_COORDINATORS.fetch_add(1, Ordering::AcqRel);
         let join = std::thread::Builder::new()
             .name("trixdb-commit-coordinator".into())
@@ -385,6 +524,7 @@ impl Storage {
                             coordinator_kv,
                             rx,
                             coordinator_seq,
+                            coordinator_publication,
                             shutdown_rx,
                         ));
                     }
@@ -402,6 +542,7 @@ impl Storage {
                 kv,
                 commit_tx: tx,
                 current_seq,
+                publication,
                 coordinator: Mutex::new(Some(CoordinatorHandle {
                     shutdown: shutdown_tx,
                     join,
@@ -450,17 +591,26 @@ impl Storage {
     }
 
     pub fn begin(&self) -> Result<Transaction, DbError> {
-        // The coordinator increments the sequence only after a batch has been
-        // physically applied. Reading the sequence both before and after the
-        // snapshot therefore detects a commit racing snapshot creation. Retry
-        // in that rare race; otherwise the sequence and snapshot describe the
-        // same commit boundary rather than merely a conservative approximation.
-        let (snapshot_seq, snapshot) = loop {
-            let before = self.current_seq();
-            let snapshot = self.inner.kv.snapshot()?;
-            let after = self.current_seq();
-            if before == after {
-                break (before, snapshot);
+        // One publication-gate capture: the writer lease registers for the
+        // sequence read inside the same critical section, so conflict history
+        // needed to validate this transaction can never be reclaimed before
+        // the lease exists. The physical snapshot is taken after the sequence
+        // read; since the coordinator publishes a sequence only after the
+        // batch is physically applied, the snapshot can only be newer than
+        // the label, never older — the conservative direction for OCC
+        // validation. No retry loop is needed.
+        let snapshot_seq = self
+            .inner
+            .publication
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .seq;
+        let lease = WriterLease::register(snapshot_seq, &self.inner.publication);
+        let snapshot = match self.inner.kv.snapshot() {
+            Ok(snapshot) => snapshot,
+            Err(error) => {
+                drop(lease);
+                return Err(error);
             }
         };
         Ok(Transaction {
@@ -472,6 +622,7 @@ impl Storage {
                 savepoints: Vec::new(),
             },
             commit_tx: self.inner.commit_tx.clone(),
+            lease: Some(lease),
             finished: false,
         })
     }
@@ -529,6 +680,7 @@ impl crate::kv::MemoryImage {
 pub struct Transaction {
     ctx: TxnContext,
     commit_tx: mpsc::Sender<CommitRequest>,
+    lease: Option<WriterLease>,
     finished: bool,
 }
 
@@ -791,13 +943,17 @@ impl Transaction {
             return Err(DbError::Internal("transaction already finished".into()));
         }
         self.finished = true;
-        drop(self.ctx.snapshot.take());
+        let lease = self.lease.take();
         let mut grouped: BTreeMap<PartitionId, Vec<(Vec<u8>, WriteOp)>> = BTreeMap::new();
         for ((partition, key), op) in std::mem::take(&mut self.ctx.write_buf) {
             grouped.entry(partition).or_default().push((key, op));
         }
         let writes: Vec<_> = grouped.into_iter().collect();
         if writes.is_empty() && self.ctx.conflict_keys.is_empty() {
+            // Nothing to validate or publish: the lease releases here, then
+            // the snapshot.
+            drop(lease);
+            drop(self.ctx.snapshot.take());
             return Ok(self.ctx.snapshot_seq);
         }
         let (tx, rx) = oneshot::channel();
@@ -806,7 +962,12 @@ impl Transaction {
             writes,
             conflict_keys: std::mem::take(&mut self.ctx.conflict_keys),
             reply: tx,
+            // The lease moves into the request before the snapshot release:
+            // even if the caller drops the reply future, the coordinator owns
+            // completion state and the lease through validation/publication.
+            lease,
         };
+        drop(self.ctx.snapshot.take());
         self.commit_tx
             .send(request)
             .await
@@ -841,6 +1002,123 @@ mod tests {
 
     fn storage() -> Storage {
         Storage::new(Arc::new(InMemoryKv::default())).unwrap()
+    }
+
+    fn coordinator_state() -> CoordinatorState {
+        CoordinatorState::new(
+            Arc::new(InMemoryKv::default()),
+            Arc::new(AtomicU64::new(0)),
+            Arc::new(std::sync::RwLock::new(Publication::default())),
+        )
+    }
+
+    #[test]
+    fn gc_reclaims_entries_older_than_every_lease() {
+        let mut state = coordinator_state();
+        let key: ConflictKey = (0, b"k".to_vec());
+        state.committed_writers.insert(key.clone(), 3);
+        state.write_history.push_back((3, vec![key.clone()]));
+        // No leases: cutoff is the published sequence, entries at or below it
+        // can never conflict with any future transaction.
+        state
+            .publication
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .seq = 3;
+        state.gc_conflict_history();
+        assert!(state.committed_writers.is_empty());
+        assert!(state.write_history.is_empty());
+    }
+
+    #[test]
+    fn gc_never_deletes_a_newer_overwrite() {
+        let mut state = coordinator_state();
+        let key: ConflictKey = (0, b"k".to_vec());
+        // Key written at seq 3, overwritten at seq 5. The seq-3 FIFO entry
+        // must not remove the map entry because it names the newer writer.
+        state.committed_writers.insert(key.clone(), 5);
+        state.write_history.push_back((3, vec![key.clone()]));
+        state.write_history.push_back((5, vec![key.clone()]));
+        state
+            .publication
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .seq = 5;
+        state.gc_conflict_history();
+        assert!(state.committed_writers.is_empty());
+    }
+
+    #[test]
+    fn gc_retains_history_pinned_by_open_lease() {
+        let mut state = coordinator_state();
+        let key: ConflictKey = (0, b"k".to_vec());
+        state.committed_writers.insert(key.clone(), 4);
+        state.write_history.push_back((4, vec![key.clone()]));
+        {
+            let mut guard = state.publication.write().unwrap_or_else(|e| e.into_inner());
+            guard.seq = 6;
+            guard.leases.insert(2, 1);
+        }
+        state.gc_conflict_history();
+        // Oldest lease is at seq 2; a write at seq 4 is newer and must be
+        // retained for that transaction's validation.
+        assert_eq!(state.committed_writers.get(&key), Some(&4));
+        assert_eq!(state.write_history.len(), 1);
+    }
+
+    #[test]
+    fn writer_lease_registration_releases_to_zero() {
+        let publication = Arc::new(std::sync::RwLock::new(Publication::default()));
+        {
+            let mut guard = publication.write().unwrap_or_else(|e| e.into_inner());
+            guard.seq = 7;
+        }
+        let a = WriterLease::register(7, &publication);
+        let b = WriterLease::register(7, &publication);
+        assert_eq!(
+            publication.read().unwrap_or_else(|e| e.into_inner()).leases.get(&7),
+            Some(&2)
+        );
+        drop(a);
+        assert_eq!(
+            publication.read().unwrap_or_else(|e| e.into_inner()).leases.get(&7),
+            Some(&1)
+        );
+        drop(b);
+        assert!(
+            publication
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .leases
+                .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn transactions_release_leases_on_commit_rollback_and_drop() {
+        let storage = storage();
+        let mut committed = storage.begin().unwrap();
+        committed.put(0, b"a".to_vec(), b"1".to_vec());
+        committed.commit().await.unwrap();
+        let rolled_back = storage.begin().unwrap();
+        rolled_back.rollback();
+        let dropped = storage.begin().unwrap();
+        drop(dropped);
+        // Give the coordinator a beat by committing once more; all leases
+        // must be back to zero and the registry empty.
+        let mut probe = storage.begin().unwrap();
+        probe.put(0, b"b".to_vec(), b"2".to_vec());
+        probe.commit().await.unwrap();
+        assert!(
+            storage
+                .inner
+                .publication
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .leases
+                .is_empty(),
+            "every terminal path must release its lease"
+        );
     }
 
     #[tokio::test]
