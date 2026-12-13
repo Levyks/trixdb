@@ -137,8 +137,9 @@ async fn scan_ablation() {
     // Layer C: LazyScan pull loop, no projection (empty needed columns).
     let best = time_min!({
         let txn = storage.begin().unwrap();
+        let frozen = std::sync::Arc::new(trixdb_storage::FrozenReadView::capture(&txn));
         let mut scan = LazyScan::with_direction(
-            &txn,
+            frozen,
             &big,
             partitions.clone(),
             None,
@@ -161,8 +162,9 @@ async fn scan_ablation() {
     // Layer D: LazyScan scan_each push, empty projection.
     let best = time_min!({
         let txn = storage.begin().unwrap();
+        let frozen = std::sync::Arc::new(trixdb_storage::FrozenReadView::capture(&txn));
         let mut scan = LazyScan::with_direction(
-            &txn,
+            frozen,
             &big,
             partitions.clone(),
             None,
@@ -187,8 +189,9 @@ async fn scan_ablation() {
     // Layer E: LazyScan pull loop, amount column projected (SUM shape).
     let best = time_min!({
         let txn = storage.begin().unwrap();
+        let frozen = std::sync::Arc::new(trixdb_storage::FrozenReadView::capture(&txn));
         let mut scan = LazyScan::with_direction(
-            &txn,
+            frozen,
             &big,
             partitions.clone(),
             None,
@@ -213,8 +216,9 @@ async fn scan_ablation() {
     // Layer F: LazyScan scan_each push, amount column projected.
     let best = time_min!({
         let txn = storage.begin().unwrap();
+        let frozen = std::sync::Arc::new(trixdb_storage::FrozenReadView::capture(&txn));
         let mut scan = LazyScan::with_direction(
-            &txn,
+            frozen,
             &big,
             partitions.clone(),
             None,
@@ -244,8 +248,9 @@ async fn scan_ablation() {
     // Layer G: Row construction per row on top of scan_each (what pull adds).
     let best = time_min!({
         let txn = storage.begin().unwrap();
+        let frozen = std::sync::Arc::new(trixdb_storage::FrozenReadView::capture(&txn));
         let mut scan = LazyScan::with_direction(
-            &txn,
+            frozen,
             &big,
             partitions.clone(),
             None,
@@ -339,8 +344,15 @@ async fn scan_ablation() {
     // columns — how much of H/I is decode width?
     let best = time_min!({
         let txn = storage.begin().unwrap();
-        let mut scan =
-            LazyScan::with_direction(&txn, &big, partitions.clone(), None, None, None, false);
+        let mut scan = LazyScan::with_direction(
+            std::sync::Arc::new(trixdb_storage::FrozenReadView::capture(&txn)),
+            &big,
+            partitions.clone(),
+            None,
+            None,
+            None,
+            false,
+        );
         let mut count = 0u64;
         scan.scan_each(&mut |_row| {
             count += 1;

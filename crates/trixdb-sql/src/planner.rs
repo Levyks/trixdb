@@ -32,6 +32,13 @@ use crate::virtual_tables::{scan_virtual_table, virtual_schema, virtual_table_fo
 
 pub struct ReadContext<'a, 't> {
     pub txn: &'t Transaction,
+    /// Frozen scan read position for this statement (P3.1.3): the snapshot
+    /// Arc plus the statement-start overlay copy. Every scan operator in the
+    /// executor tree reads through this — never the live transaction — so a
+    /// cursor-held tree stays consistent no matter what the session does
+    /// after execution starts, and scans never observe writes made by their
+    /// own statement mid-execution (statement-level read consistency).
+    pub frozen: &'a std::sync::Arc<trixdb_storage::FrozenReadView>,
     /// Immutable catalog cut pinned at transaction begin (C3). Planning,
     /// access paths, virtual tables and reads resolve object definitions
     /// exclusively against this state — never the live catalog — so a
@@ -57,7 +64,7 @@ pub struct ReadContext<'a, 't> {
     /// Per-session plan controls and execution counters. `None` means stock
     /// behavior with no counting and is what internal DDL/DML read contexts
     /// use when no session instrumentation is available.
-    pub instr: Option<&'t crate::controls::PlanInstrumentation>,
+    pub instr: Option<std::sync::Arc<crate::controls::PlanInstrumentation>>,
     /// Cooperative cancellation token for the executing statement. Scan and
     /// blocking operators poll it at least every 256 examined rows.
     pub cancel: crate::cancel::Cancel,
@@ -73,8 +80,8 @@ pub struct PartitionScanTrace {
     pub total_partitions: usize,
 }
 
-struct PlannedRelation<'a> {
-    exec: Box<dyn Executor + 'a>,
+struct PlannedRelation {
+    exec: Box<dyn Executor>,
     scope: Scope,
     filter: Option<BoundExpr>,
     /// Scan column positions whose values arrive in physical key order,
@@ -101,8 +108,8 @@ struct JoinLookup {
     values: Vec<Value>,
 }
 
-struct PlannedSelect<'a> {
-    exec: Box<dyn Executor + 'a>,
+struct PlannedSelect {
+    exec: Box<dyn Executor>,
     /// User-visible projection schema, without internal ORDER BY carry columns.
     output_schema: Vec<ColumnMeta>,
     /// Projection expressions over input rows in the non-aggregate path —
@@ -137,8 +144,8 @@ pub struct DeferredProjection {
     pub schema: Vec<ColumnMeta>,
 }
 
-pub struct PlannedQuery<'a> {
-    pub exec: Box<dyn Executor + 'a>,
+pub struct PlannedQuery {
+    pub exec: Box<dyn Executor>,
     /// Present when the outermost projection contains sequence pseudocolumn
     /// references. `exec` then produces pre-projection input rows and the
     /// caller must perform allocation + projection per row; `exec` is fully
@@ -146,10 +153,7 @@ pub struct PlannedQuery<'a> {
     pub deferred: Option<DeferredProjection>,
 }
 
-pub fn plan_query<'t>(
-    query: &Query,
-    ctx: &ReadContext<'_, 't>,
-) -> Result<PlannedQuery<'t>, DbError> {
+pub fn plan_query<'t>(query: &Query, ctx: &ReadContext<'_, 't>) -> Result<PlannedQuery, DbError> {
     let column_usage = analyze_query_column_usage(query, ctx.config.dialect);
     plan_query_with_column_usage(query, ctx, &column_usage)
 }
@@ -158,7 +162,7 @@ pub(crate) fn plan_query_with_column_usage<'t>(
     query: &Query,
     ctx: &ReadContext<'_, 't>,
     column_usage: &QueryColumnUsage,
-) -> Result<PlannedQuery<'t>, DbError> {
+) -> Result<PlannedQuery, DbError> {
     if query.with.is_some() {
         return Err(DbError::Unsupported(
             "WITH queries are not supported".into(),
@@ -603,7 +607,7 @@ fn plan_select<'t>(
     column_usage: &QueryColumnUsage,
     allow_sequences: bool,
     desc_order_hint: bool,
-) -> Result<PlannedSelect<'t>, DbError> {
+) -> Result<PlannedSelect, DbError> {
     if select.into.is_some()
         || select.prewhere.is_some()
         || !select.lateral_views.is_empty()
@@ -1015,10 +1019,7 @@ fn append_rownum(mut relation: PlannedRelation) -> PlannedRelation {
     relation
 }
 
-fn cross_join<'t>(
-    left: PlannedRelation<'t>,
-    right: PlannedRelation<'t>,
-) -> Result<PlannedRelation<'t>, DbError> {
+fn cross_join(left: PlannedRelation, right: PlannedRelation) -> Result<PlannedRelation, DbError> {
     let scope = left.scope.merge(&right.scope);
     Ok(PlannedRelation {
         exec: Box::new(JoinExec::new(left.exec, right.exec, JoinType::Cross, None)),
@@ -1055,7 +1056,7 @@ fn plan_table_with_joins<'t>(
     selection: Option<&Expr>,
     mode: ScanSelectionMode,
     column_usage: &QueryColumnUsage,
-) -> Result<PlannedRelation<'t>, DbError> {
+) -> Result<PlannedRelation, DbError> {
     let scan_selection = selection.filter(|_| {
         table.joins.iter().all(|join| {
             matches!(
@@ -1101,7 +1102,7 @@ fn plan_table_with_joins<'t>(
         if let Some(plan) =
             compile_indexed_nested_loop(&left, &join.relation, constraint, join_type, ctx, binder)
         {
-            if let Some(instr) = ctx.instr {
+            if let Some(instr) = &ctx.instr {
                 instr.stats.count(&instr.stats.join_lookup_scans, 1);
             }
             let partitions = crate::rowstore::partitions_for_scan_controlled(
@@ -1109,7 +1110,7 @@ fn plan_table_with_joins<'t>(
                 ctx.catalog,
                 &plan.table,
                 None,
-                ctx.instr,
+                ctx.instr.as_deref(),
             )?;
             let needed_columns =
                 needed_columns_for_table(&plan.table, &plan.qualifier, column_usage);
@@ -1122,7 +1123,7 @@ fn plan_table_with_joins<'t>(
             let exec: Box<dyn Executor> = Box::new(
                 crate::executor::IndexedNestedLoopExec::new(
                     left.exec,
-                    ctx.txn,
+                    std::sync::Arc::clone(ctx.frozen),
                     plan.table,
                     partitions,
                     plan.left_keys,
@@ -1130,7 +1131,7 @@ fn plan_table_with_joins<'t>(
                     plan.residual,
                     schema,
                     needed_columns,
-                    ctx.instr,
+                    ctx.instr.clone(),
                     &left_key_types,
                 )
                 .with_limits(crate::executor::OperatorLimits::new(
@@ -1303,6 +1304,7 @@ fn compile_indexed_nested_loop(
     }
     if ctx
         .instr
+        .as_ref()
         .is_some_and(|instr| instr.controls.disable_join_lookup)
     {
         return None;
@@ -1398,6 +1400,7 @@ fn compile_join_lookup(
     }
     if ctx
         .instr
+        .as_ref()
         .is_some_and(|instr| instr.controls.disable_join_lookup)
     {
         return None;
@@ -1945,7 +1948,7 @@ fn plan_table_factor<'t>(
     mode: ScanSelectionMode,
     column_usage: &QueryColumnUsage,
     scan_directives: TableScanDirectives,
-) -> Result<PlannedRelation<'t>, DbError> {
+) -> Result<PlannedRelation, DbError> {
     let TableFactor::Table {
         name,
         alias,
@@ -2023,7 +2026,7 @@ fn plan_table_factor<'t>(
             ctx.catalog,
             &table,
             scan_predicate,
-            ctx.instr,
+            ctx.instr.as_deref(),
         )?;
         if let Some(trace) = ctx.partition_trace {
             let total_partitions = if table.partition.is_some() {
@@ -2061,12 +2064,12 @@ fn plan_table_factor<'t>(
                 // post-join filter still applies the full WHERE, so skipping
                 // the cloned scan predicate here is a correctness-preserving
                 // superset scan.
-                let covering_disabled = ctx.instr.is_some_and(|instr| {
+                let covering_disabled = ctx.instr.as_ref().is_some_and(|instr| {
                     instr.controls.full_decode || instr.controls.force_base_scan
                 });
                 if !covering_disabled
                     && let Some(located) = scan_covering_index_values(
-                        ctx.txn,
+                        ctx.frozen,
                         &table,
                         &partition_list,
                         lookup.column_idx,
@@ -2074,7 +2077,7 @@ fn plan_table_factor<'t>(
                         needed_columns.as_deref(),
                     )?
                 {
-                    if let Some(instr) = ctx.instr {
+                    if let Some(instr) = &ctx.instr {
                         instr.stats.count(&instr.stats.covering_index_scans, 1);
                         instr.stats.count(&instr.stats.join_lookup_scans, 1);
                     }
@@ -2087,7 +2090,7 @@ fn plan_table_factor<'t>(
                     // point/range access-path analyzer, and row-key deduplication
                     // prevents overlapping coerced ranges from duplicating a right
                     // row in the join input.
-                    if let Some(instr) = ctx.instr {
+                    if let Some(instr) = &ctx.instr {
                         instr.stats.count(&instr.stats.join_lookup_scans, 1);
                     }
                     let mut rows = Vec::new();
@@ -2104,12 +2107,12 @@ fn plan_table_factor<'t>(
                         let access_predicate =
                             combine_and(scan_predicate.cloned(), Some(lookup_predicate));
                         for located in scan_table_rows_projected(
-                            ctx.txn,
+                            ctx.frozen,
                             &table,
                             &partition_list,
                             access_predicate.as_ref(),
                             needed_columns.as_deref(),
-                            ctx.instr,
+                            ctx.instr.as_deref(),
                             &ctx.cancel,
                         )? {
                             if seen_keys.insert(located.key) {
@@ -2123,12 +2126,12 @@ fn plan_table_factor<'t>(
                 // Join outer sides are explicitly materialized: the lookup
                 // planner reads the outer rows to extract key values.
                 scan_table_rows_projected(
-                    ctx.txn,
+                    ctx.frozen,
                     &table,
                     &partition_list,
                     scan_predicate,
                     needed_columns.as_deref(),
-                    ctx.instr,
+                    ctx.instr.as_deref(),
                     &ctx.cancel,
                 )?
                 .into_iter()
@@ -2144,12 +2147,12 @@ fn plan_table_factor<'t>(
                 // binding, so a wrong hint degrades to the ordinary sort.
                 let reverse = mode.desc_order_hint;
                 lazy_scan = Some(crate::rowstore::LazyScan::with_direction(
-                    ctx.txn,
+                    std::sync::Arc::clone(ctx.frozen),
                     &table,
                     partition_list.clone(),
                     scan_predicate,
                     needed_columns.clone(),
-                    ctx.instr,
+                    ctx.instr.clone(),
                     reverse,
                 ));
                 Vec::new()
@@ -2170,7 +2173,11 @@ fn plan_table_factor<'t>(
         let residual_filter = match bound_filter {
             Some(predicate)
                 if mode.owns_selection
-                    && crate::rowstore::scan_exactly_enforces(&predicate, &table, ctx.instr) =>
+                    && crate::rowstore::scan_exactly_enforces(
+                        &predicate,
+                        &table,
+                        ctx.instr.as_deref(),
+                    ) =>
             {
                 None
             }
@@ -2252,6 +2259,7 @@ fn plan_table_factor<'t>(
         view_path.push(key);
         let child_ctx = ReadContext {
             txn: ctx.txn,
+            frozen: ctx.frozen,
             catalog: ctx.catalog,
             config: &view_config,
             binds: ctx.binds,
@@ -2259,7 +2267,7 @@ fn plan_table_factor<'t>(
             partition_trace: ctx.partition_trace,
             explain_only: ctx.explain_only,
             view_path: &view_path,
-            instr: ctx.instr,
+            instr: ctx.instr.clone(),
             cancel: ctx.cancel.clone(),
         };
         let planned =

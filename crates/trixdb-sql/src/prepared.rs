@@ -157,20 +157,96 @@ pub struct Execution {
     pub status: SessionStatus,
 }
 
-/// A row cursor. This slice backs cursors with the eagerly produced rows of
-/// one execution while enforcing fetch budgets exactly; streaming internals
-/// that own the snapshot and resume by physical key are the P3 cursor work.
+/// A row cursor. Streaming cursors own the operator tree directly (P3.1.3):
+/// the tree is 'static because every scan reads through an Arc-shared frozen
+/// read position — the snapshot Arc plus the statement-start overlay copy —
+/// so a later session mutation cannot change rows the cursor has yet to
+/// produce, and dropping the cursor releases the pinned storage generation.
+/// Materialized cursors remain for execution shapes that cannot stream
+/// (simple-path fast executions, sequence-deferred projections).
 #[derive(Debug)]
 pub struct QueryCursor {
     schema: Vec<ColumnMeta>,
-    rows: VecDeque<Row>,
+    source: CursorSource,
+}
+
+enum CursorSource {
+    Materialized(VecDeque<Row>),
+    Streaming {
+        exec: Box<dyn crate::executor::Executor>,
+        /// One pulled row held back because it did not fit the byte budget
+        /// of the fetch that produced it — the row is never dropped and
+        /// never re-examined.
+        pending: Option<Row>,
+        /// The cursor owns its cancellation generation after the statement
+        /// boundary (P3.1.3): the session slot keeps the signal installed so
+        /// a client break during streaming reaches the cursor's executors.
+        /// Dropping the cursor clears the slot only when the generation is
+        /// still the installed one — never a newer statement's. Never read:
+        /// held purely for its Drop side effect.
+        #[allow(dead_code)]
+        cancel: Option<CursorCancelGuard>,
+    },
+}
+
+pub(crate) struct CursorCancelGuard {
+    handle: crate::cancel::CancelHandle,
+    flag: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl CursorCancelGuard {
+    pub(crate) fn new(
+        handle: crate::cancel::CancelHandle,
+        flag: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    ) -> Self {
+        Self { handle, flag }
+    }
+}
+
+impl Drop for CursorCancelGuard {
+    fn drop(&mut self) {
+        self.handle.clear_if(&self.flag);
+    }
+}
+
+impl std::fmt::Debug for CursorCancelGuard {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CursorCancelGuard").finish_non_exhaustive()
+    }
+}
+
+impl std::fmt::Debug for CursorSource {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Materialized(rows) => f.debug_tuple("Materialized").field(rows).finish(),
+            Self::Streaming { pending, .. } => f
+                .debug_struct("Streaming")
+                .field("pending", pending)
+                .finish_non_exhaustive(),
+        }
+    }
 }
 
 impl QueryCursor {
     pub(crate) fn from_parts(schema: Vec<ColumnMeta>, rows: Vec<Row>) -> Self {
         Self {
             schema,
-            rows: rows.into(),
+            source: CursorSource::Materialized(rows.into()),
+        }
+    }
+
+    pub(crate) fn streaming(
+        schema: Vec<ColumnMeta>,
+        exec: Box<dyn crate::executor::Executor>,
+        cancel: Option<CursorCancelGuard>,
+    ) -> Self {
+        Self {
+            schema,
+            source: CursorSource::Streaming {
+                exec,
+                pending: None,
+                cancel,
+            },
         }
     }
 
@@ -183,12 +259,8 @@ impl QueryCursor {
     /// stays queued otherwise, so a too-small budget yields an empty batch
     /// rather than a partial row.
     pub fn fetch(&mut self, max_rows: usize, max_bytes: usize) -> Result<Vec<Row>, DbError> {
-        let mut out = Vec::new();
-        let mut bytes = 0usize;
-        while out.len() < max_rows {
-            let Some(row) = self.rows.front() else { break };
-            let row_bytes: usize = row
-                .values
+        let row_size = |row: &Row| -> usize {
+            row.values
                 .iter()
                 .map(|value| match value {
                     Value::Null => 1,
@@ -198,18 +270,47 @@ impl QueryCursor {
                     Value::Varchar(text) => text.len(),
                     Value::Bytes(bytes) => bytes.len(),
                 })
-                .sum();
-            if !out.is_empty() && bytes + row_bytes > max_bytes {
-                break;
+                .sum()
+        };
+        let mut out = Vec::new();
+        let mut bytes = 0usize;
+        match &mut self.source {
+            CursorSource::Materialized(rows) => {
+                while out.len() < max_rows {
+                    let Some(row) = rows.front() else { break };
+                    let row_bytes = row_size(row);
+                    if !out.is_empty() && bytes + row_bytes > max_bytes {
+                        break;
+                    }
+                    if out.is_empty() && row_bytes > max_bytes && max_bytes > 0 {
+                        break;
+                    }
+                    bytes += row_bytes;
+                    out.push(rows.pop_front().expect("front row"));
+                }
             }
-            if out.is_empty() && row_bytes > max_bytes && max_bytes > 0 {
-                // Even the first row exceeds the budget: produce nothing so
-                // the caller can raise the budget rather than receive a
-                // truncated row stream.
-                break;
+            CursorSource::Streaming { exec, pending, .. } => {
+                while out.len() < max_rows {
+                    let next = match pending.take() {
+                        Some(row) => Some(row),
+                        None => exec.next_row()?,
+                    };
+                    let Some(row) = next else {
+                        break;
+                    };
+                    let row_bytes = row_size(&row);
+                    if !out.is_empty() && bytes + row_bytes > max_bytes {
+                        *pending = Some(row);
+                        break;
+                    }
+                    if out.is_empty() && row_bytes > max_bytes && max_bytes > 0 {
+                        *pending = Some(row);
+                        break;
+                    }
+                    bytes += row_bytes;
+                    out.push(row);
+                }
             }
-            bytes += row_bytes;
-            out.push(self.rows.pop_front().expect("front row"));
         }
         Ok(out)
     }

@@ -172,18 +172,18 @@ impl Executor for VecExec {
     }
 }
 
-pub struct FilterExec<'a> {
-    input: Box<dyn Executor + 'a>,
+pub struct FilterExec {
+    input: Box<dyn Executor>,
     predicate: BoundExpr,
 }
 
-impl<'a> FilterExec<'a> {
-    pub fn new(input: Box<dyn Executor + 'a>, predicate: BoundExpr) -> Self {
+impl FilterExec {
+    pub fn new(input: Box<dyn Executor>, predicate: BoundExpr) -> Self {
         Self { input, predicate }
     }
 }
 
-impl<'a> Executor for FilterExec<'a> {
+impl Executor for FilterExec {
     fn schema(&self) -> &[ColumnMeta] {
         self.input.schema()
     }
@@ -211,17 +211,17 @@ impl<'a> Executor for FilterExec<'a> {
     }
 }
 
-pub struct ProjectExec<'a> {
-    input: Box<dyn Executor + 'a>,
+pub struct ProjectExec {
+    input: Box<dyn Executor>,
     expressions: Vec<BoundExpr>,
     direct_projection: Option<Vec<usize>>,
     schema: Vec<ColumnMeta>,
     append_input_row: bool,
 }
 
-impl<'a> ProjectExec<'a> {
+impl ProjectExec {
     pub fn new(
-        input: Box<dyn Executor + 'a>,
+        input: Box<dyn Executor>,
         expressions: Vec<BoundExpr>,
         schema: Vec<ColumnMeta>,
     ) -> Self {
@@ -240,7 +240,7 @@ impl<'a> ProjectExec<'a> {
     /// to evaluate ORDER BY terms that are not themselves projected; the extra
     /// values are stripped before rows reach the public cursor.
     pub fn new_with_input_carry(
-        input: Box<dyn Executor + 'a>,
+        input: Box<dyn Executor>,
         expressions: Vec<BoundExpr>,
         schema: Vec<ColumnMeta>,
     ) -> Self {
@@ -254,7 +254,7 @@ impl<'a> ProjectExec<'a> {
     }
 }
 
-impl<'a> ProjectExec<'a> {
+impl ProjectExec {
     fn compute_direct_projection(
         expressions: &[BoundExpr],
         append_input_row: bool,
@@ -277,7 +277,7 @@ impl<'a> ProjectExec<'a> {
     }
 }
 
-impl<'a> Executor for ProjectExec<'a> {
+impl Executor for ProjectExec {
     fn schema(&self) -> &[ColumnMeta] {
         &self.schema
     }
@@ -348,14 +348,14 @@ impl<'a> Executor for ProjectExec<'a> {
     }
 }
 
-pub struct LimitExec<'a> {
-    input: Box<dyn Executor + 'a>,
+pub struct LimitExec {
+    input: Box<dyn Executor>,
     remaining: u64,
     offset: u64,
 }
 
-impl<'a> LimitExec<'a> {
-    pub fn new(input: Box<dyn Executor + 'a>, limit: u64, offset: u64) -> Self {
+impl LimitExec {
+    pub fn new(input: Box<dyn Executor>, limit: u64, offset: u64) -> Self {
         Self {
             input,
             remaining: limit,
@@ -364,7 +364,7 @@ impl<'a> LimitExec<'a> {
     }
 }
 
-impl<'a> Executor for LimitExec<'a> {
+impl Executor for LimitExec {
     fn schema(&self) -> &[ColumnMeta] {
         self.input.schema()
     }
@@ -391,14 +391,14 @@ impl<'a> Executor for LimitExec<'a> {
 /// Appends Oracle's hidden one-based ROWNUM pseudo-column. It is intentionally
 /// part of the internal row, not the public projection unless explicitly
 /// referenced.
-pub struct RownumExec<'a> {
-    input: Box<dyn Executor + 'a>,
+pub struct RownumExec {
+    input: Box<dyn Executor>,
     schema: Vec<ColumnMeta>,
     next: i64,
 }
 
-impl<'a> RownumExec<'a> {
-    pub fn new(input: Box<dyn Executor + 'a>) -> Self {
+impl RownumExec {
+    pub fn new(input: Box<dyn Executor>) -> Self {
         let mut schema = input.schema().to_vec();
         schema.push(ColumnMeta::new(
             "ROWNUM",
@@ -413,7 +413,7 @@ impl<'a> RownumExec<'a> {
     }
 }
 
-impl<'a> Executor for RownumExec<'a> {
+impl Executor for RownumExec {
     fn schema(&self) -> &[ColumnMeta] {
         &self.schema
     }
@@ -451,15 +451,15 @@ impl<'a> Executor for RownumExec<'a> {
 /// accepted row advances the next number. Consequently `WHERE ROWNUM = 2`
 /// (or any predicate whose first acceptable number is greater than one)
 /// correctly returns no rows.
-pub struct RownumFilterExec<'a> {
-    input: Box<dyn Executor + 'a>,
+pub struct RownumFilterExec {
+    input: Box<dyn Executor>,
     predicate: BoundExpr,
     schema: Vec<ColumnMeta>,
     next: i64,
 }
 
-impl<'a> RownumFilterExec<'a> {
-    pub fn new(input: Box<dyn Executor + 'a>, predicate: BoundExpr) -> Self {
+impl RownumFilterExec {
+    pub fn new(input: Box<dyn Executor>, predicate: BoundExpr) -> Self {
         let mut schema = input.schema().to_vec();
         schema.push(ColumnMeta::new(
             "ROWNUM",
@@ -475,7 +475,7 @@ impl<'a> RownumFilterExec<'a> {
     }
 }
 
-impl<'a> Executor for RownumFilterExec<'a> {
+impl Executor for RownumFilterExec {
     fn schema(&self) -> &[ColumnMeta] {
         &self.schema
     }
@@ -560,8 +560,8 @@ fn key_rows_equal(a: &[Value], b: &[Value], domains: &[Option<NumericDomain>]) -
             .all(|((a, b), domain)| key_position_eq(a, b, domain))
 }
 
-pub struct DistinctExec<'a> {
-    input: Box<dyn Executor + 'a>,
+pub struct DistinctExec {
+    input: Box<dyn Executor>,
     seen: Vec<Row>,
     seen_keys: Vec<Vec<Value>>,
     key_domains: Vec<Option<NumericDomain>>,
@@ -570,8 +570,8 @@ pub struct DistinctExec<'a> {
     examined: u64,
 }
 
-impl<'a> DistinctExec<'a> {
-    pub fn new(input: Box<dyn Executor + 'a>) -> Self {
+impl DistinctExec {
+    pub fn new(input: Box<dyn Executor>) -> Self {
         let key_domains = key_domains_for_types(input.schema().iter().map(|c| &c.data_type));
         Self {
             input,
@@ -584,7 +584,7 @@ impl<'a> DistinctExec<'a> {
         }
     }
 
-    pub fn new_with_width(input: Box<dyn Executor + 'a>, width: usize) -> Self {
+    pub fn new_with_width(input: Box<dyn Executor>, width: usize) -> Self {
         let key_domains = key_domains_for_types(input.schema().iter().map(|c| &c.data_type));
         Self {
             input,
@@ -604,7 +604,7 @@ impl<'a> DistinctExec<'a> {
     }
 }
 
-impl<'a> Executor for DistinctExec<'a> {
+impl Executor for DistinctExec {
     fn schema(&self) -> &[ColumnMeta] {
         self.input.schema()
     }
@@ -639,8 +639,8 @@ pub struct SortKey {
     pub nulls_first: bool,
 }
 
-pub struct SortExec<'a> {
-    input: Option<Box<dyn Executor + 'a>>,
+pub struct SortExec {
+    input: Option<Box<dyn Executor>>,
     keys: Vec<SortKey>,
     schema: Vec<ColumnMeta>,
     rows: VecDeque<Row>,
@@ -650,8 +650,8 @@ pub struct SortExec<'a> {
     examined: u64,
 }
 
-impl<'a> SortExec<'a> {
-    pub fn new(input: Box<dyn Executor + 'a>, keys: Vec<SortKey>) -> Self {
+impl SortExec {
+    pub fn new(input: Box<dyn Executor>, keys: Vec<SortKey>) -> Self {
         let schema = input.schema().to_vec();
         Self {
             input: Some(input),
@@ -718,7 +718,7 @@ impl<'a> SortExec<'a> {
     }
 }
 
-impl<'a> Executor for SortExec<'a> {
+impl Executor for SortExec {
     fn schema(&self) -> &[ColumnMeta] {
         &self.schema
     }
@@ -782,9 +782,9 @@ pub enum JoinType {
 /// Correctness-first nested-loop join. The right input is buffered once, while
 /// the left input is consumed incrementally; output rows always use
 /// left-columns-then-right-columns order.
-pub struct JoinExec<'a> {
-    left: Box<dyn Executor + 'a>,
-    right: Option<Box<dyn Executor + 'a>>,
+pub struct JoinExec {
+    left: Box<dyn Executor>,
+    right: Option<Box<dyn Executor>>,
     right_rows: Vec<Row>,
     right_index: usize,
     current_left: Option<Arc<Row>>,
@@ -803,10 +803,10 @@ pub struct JoinExec<'a> {
     examined: u64,
 }
 
-impl<'a> JoinExec<'a> {
+impl JoinExec {
     pub fn new(
-        left: Box<dyn Executor + 'a>,
-        right: Box<dyn Executor + 'a>,
+        left: Box<dyn Executor>,
+        right: Box<dyn Executor>,
         join_type: JoinType,
         predicate: Option<BoundExpr>,
     ) -> Self {
@@ -891,7 +891,7 @@ impl<'a> JoinExec<'a> {
     }
 }
 
-impl<'a> Executor for JoinExec<'a> {
+impl Executor for JoinExec {
     fn schema(&self) -> &[ColumnMeta] {
         &self.schema
     }
@@ -973,9 +973,9 @@ impl<'a> Executor for JoinExec<'a> {
 /// planner eligibility restricts probe types
 /// (`lookup_types_exactly_compatible`); the residual evaluates over every
 /// combined row. NULL keys never match under inner-join equality.
-pub struct IndexedNestedLoopExec<'a> {
-    left: Box<dyn Executor + 'a>,
-    txn: &'a trixdb_storage::Transaction,
+pub struct IndexedNestedLoopExec {
+    left: Box<dyn Executor + 'static>,
+    read: std::sync::Arc<trixdb_storage::FrozenReadView>,
     table: std::sync::Arc<crate::catalog::TableDef>,
     partitions: Vec<trixdb_core::PartitionMeta>,
     left_keys: Vec<usize>,
@@ -984,7 +984,7 @@ pub struct IndexedNestedLoopExec<'a> {
     key_domains: Vec<Option<NumericDomain>>,
     schema: Vec<ColumnMeta>,
     needed_columns: Option<Vec<bool>>,
-    instr: Option<&'a crate::controls::PlanInstrumentation>,
+    instr: Option<std::sync::Arc<crate::controls::PlanInstrumentation>>,
     limits: OperatorLimits,
     left_exhausted: bool,
     /// Buffered left rows of the current chunk; group positions index into
@@ -994,7 +994,7 @@ pub struct IndexedNestedLoopExec<'a> {
     /// (raw key values for probe literals, coerced keys for the recheck,
     /// ordered left positions).
     groups: VecDeque<(Vec<Value>, Vec<Value>, Vec<usize>)>,
-    active_scan: Option<crate::rowstore::LazyScan<'a>>,
+    active_scan: Option<crate::rowstore::LazyScan>,
     active_positions: Vec<usize>,
     active_coerced: Vec<Value>,
     active_right: Option<Row>,
@@ -1005,11 +1005,11 @@ pub struct IndexedNestedLoopExec<'a> {
 const JOIN_CHUNK_ROWS: usize = 256;
 const JOIN_CHUNK_BYTES: usize = 256 * 1024;
 
-impl<'a> IndexedNestedLoopExec<'a> {
+impl IndexedNestedLoopExec {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
-        left: Box<dyn Executor + 'a>,
-        txn: &'a trixdb_storage::Transaction,
+        left: Box<dyn Executor + 'static>,
+        read: std::sync::Arc<trixdb_storage::FrozenReadView>,
         table: std::sync::Arc<crate::catalog::TableDef>,
         partitions: Vec<trixdb_core::PartitionMeta>,
         left_keys: Vec<usize>,
@@ -1017,7 +1017,7 @@ impl<'a> IndexedNestedLoopExec<'a> {
         residual: Option<BoundExpr>,
         schema: Vec<ColumnMeta>,
         needed_columns: Option<Vec<bool>>,
-        instr: Option<&'a crate::controls::PlanInstrumentation>,
+        instr: Option<std::sync::Arc<crate::controls::PlanInstrumentation>>,
         left_key_types: &[DataType],
     ) -> Self {
         // Domains mirror the hash join exactly: keys group in the LEFT key
@@ -1025,7 +1025,7 @@ impl<'a> IndexedNestedLoopExec<'a> {
         let key_domains = key_domains_for_types(left_key_types.iter());
         Self {
             left,
-            txn,
+            read,
             table,
             partitions,
             left_keys,
@@ -1121,10 +1121,7 @@ impl<'a> IndexedNestedLoopExec<'a> {
     /// over the raw left key values, analyzed by the ordinary access-path
     /// decision exactly like a point or range query — key encoding and
     /// cross-type exactness are the scan machinery's own rules.
-    fn build_probe(
-        &mut self,
-        key_values: &[Value],
-    ) -> Result<crate::rowstore::LazyScan<'a>, DbError> {
+    fn build_probe(&mut self, key_values: &[Value]) -> Result<crate::rowstore::LazyScan, DbError> {
         let mut predicate: Option<BoundExpr> = None;
         for (right_key, value) in self.right_keys.iter().zip(key_values) {
             let equality = BoundExpr::Binary {
@@ -1145,12 +1142,12 @@ impl<'a> IndexedNestedLoopExec<'a> {
             };
         }
         Ok(crate::rowstore::LazyScan::with_direction(
-            self.txn,
+            std::sync::Arc::clone(&self.read),
             &self.table,
             self.partitions.clone(),
             predicate.as_ref(),
             self.needed_columns.clone(),
-            self.instr,
+            self.instr.clone(),
             false,
         ))
     }
@@ -1187,7 +1184,7 @@ impl<'a> IndexedNestedLoopExec<'a> {
     }
 }
 
-impl<'a> Executor for IndexedNestedLoopExec<'a> {
+impl Executor for IndexedNestedLoopExec {
     fn schema(&self) -> &[ColumnMeta] {
         &self.schema
     }
@@ -1244,9 +1241,9 @@ impl<'a> Executor for IndexedNestedLoopExec<'a> {
     }
 }
 
-pub struct HashJoinExec<'a> {
-    left: Box<dyn Executor + 'a>,
-    right: Option<Box<dyn Executor + 'a>>,
+pub struct HashJoinExec {
+    left: Box<dyn Executor>,
+    right: Option<Box<dyn Executor>>,
     right_rows: Vec<Row>,
     hash_table: HashMap<u64, Vec<usize>>,
     probe_candidates: Vec<usize>,
@@ -1272,11 +1269,11 @@ pub struct HashJoinExec<'a> {
     examined: u64,
 }
 
-impl<'a> HashJoinExec<'a> {
+impl HashJoinExec {
     #[allow(clippy::too_many_arguments)]
     pub fn new(
-        left: Box<dyn Executor + 'a>,
-        right: Box<dyn Executor + 'a>,
+        left: Box<dyn Executor>,
+        right: Box<dyn Executor>,
         join_type: JoinType,
         left_keys: Vec<usize>,
         right_keys: Vec<usize>,
@@ -1428,7 +1425,7 @@ impl<'a> HashJoinExec<'a> {
     }
 }
 
-impl<'a> Executor for HashJoinExec<'a> {
+impl Executor for HashJoinExec {
     fn schema(&self) -> &[ColumnMeta] {
         &self.schema
     }
@@ -1496,8 +1493,8 @@ impl<'a> Executor for HashJoinExec<'a> {
     }
 }
 
-pub struct HashAggregateExec<'a> {
-    input: Option<Box<dyn Executor + 'a>>,
+pub struct HashAggregateExec {
+    input: Option<Box<dyn Executor>>,
     input_width: usize,
     group_exprs: Vec<BoundExpr>,
     key_domains: Vec<Option<NumericDomain>>,
@@ -1511,10 +1508,10 @@ pub struct HashAggregateExec<'a> {
     limits: OperatorLimits,
 }
 
-impl<'a> HashAggregateExec<'a> {
+impl HashAggregateExec {
     #[allow(clippy::too_many_arguments)]
     pub fn new(
-        input: Box<dyn Executor + 'a>,
+        input: Box<dyn Executor>,
         input_width: usize,
         group_exprs: Vec<BoundExpr>,
         aggregates: Vec<AggregateSpec>,
@@ -1686,7 +1683,7 @@ impl<'a> HashAggregateExec<'a> {
     }
 }
 
-impl<'a> Executor for HashAggregateExec<'a> {
+impl Executor for HashAggregateExec {
     fn schema(&self) -> &[ColumnMeta] {
         &self.schema
     }

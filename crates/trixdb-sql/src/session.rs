@@ -30,6 +30,33 @@ pub enum ExecResult {
     Affected(u64),
 }
 
+/// Internal execution output: either the ordinary completed result or a
+/// streaming query cursor whose operator tree owns its read position
+/// (P3.3 cursor work — the tree is 'static because every scan reads
+/// through an Arc-shared frozen view, never a borrowed transaction).
+pub(crate) enum StatementOutput {
+    Done(ExecResult),
+    Stream {
+        cancel: Option<crate::prepared::CursorCancelGuard>,
+        exec: Box<dyn crate::executor::Executor>,
+        schema: Vec<trixdb_core::ColumnMeta>,
+    },
+}
+
+impl StatementOutput {
+    /// Drain whatever the statement produced into the ordinary materialized
+    /// shape — the one-shot embedded execution semantics.
+    fn materialize(self) -> Result<ExecResult, DbError> {
+        match self {
+            Self::Done(result) => Ok(result),
+            Self::Stream { exec, schema, .. } => {
+                let (_, rows) = crate::executor::collect(exec)?;
+                Ok(ExecResult::Rows(QueryResult::new(schema, rows)))
+            }
+        }
+    }
+}
+
 #[derive(Debug)]
 pub struct QueryResult {
     schema: Vec<ColumnMeta>,
@@ -264,7 +291,7 @@ impl Engine {
             catalog_dirty: false,
             txn_generation: 0,
             text_cache: TextCache::new(),
-            instrumentation: crate::controls::PlanInstrumentation::new(),
+            instrumentation: std::sync::Arc::new(crate::controls::PlanInstrumentation::new()),
         }
     }
 
@@ -774,13 +801,13 @@ pub struct Session {
     /// committed schema.
     txn_generation: u64,
     text_cache: TextCache,
-    instrumentation: crate::controls::PlanInstrumentation,
+    instrumentation: std::sync::Arc<crate::controls::PlanInstrumentation>,
 }
 
 struct PreparedQuery<'a> {
     column_usage: Option<&'a QueryColumnUsage>,
     simple_plan: Option<Arc<SimpleSelectPlan>>,
-    instr: &'a crate::controls::PlanInstrumentation,
+    instr: &'a std::sync::Arc<crate::controls::PlanInstrumentation>,
 }
 
 /// Immutable execution environment for one statement (C3): engine handle,
@@ -796,10 +823,20 @@ struct StatementEnv<'a> {
 
 /// Clears the session's cancellation slot when the statement boundary exits
 /// by any path, so a later break can never cancel a finished generation.
-struct CancelSlotGuard(crate::cancel::CancelHandle);
+struct CancelSlotGuard(Option<crate::cancel::CancelHandle>);
+impl CancelSlotGuard {
+    /// Transfer cancellation ownership out of the statement boundary: used
+    /// when a streaming cursor escapes execute — the cursor's own guard
+    /// clears the slot (generation-matched) when IT drops instead.
+    fn disarm(mut self) {
+        self.0 = None;
+    }
+}
 impl Drop for CancelSlotGuard {
     fn drop(&mut self) {
-        self.0.clear();
+        if let Some(handle) = self.0.take() {
+            handle.clear();
+        }
     }
 }
 
@@ -820,7 +857,12 @@ impl Session {
     /// identical; they are diagnostics, not tuning knobs.
     #[cfg(feature = "test-support")]
     pub fn set_plan_controls(&mut self, controls: crate::controls::PlanControls) {
-        self.instrumentation.controls = controls;
+        let Some(instr) = std::sync::Arc::get_mut(&mut self.instrumentation) else {
+            panic!(
+                "cannot replace plan controls while a streaming cursor shares the instrumentation; drop the cursor first"
+            );
+        };
+        instr.controls = controls;
     }
 
     /// Current execution-path controls.
@@ -990,7 +1032,8 @@ impl Session {
         binds: &[Value],
     ) -> Result<ExecResult, DbError> {
         self.execute_parsed_core_with(sql, parsed, binds, None, None)
-            .await
+            .await?
+            .materialize()
     }
 
     /// The core with optional precompiled query artifacts from a prepared
@@ -1003,7 +1046,7 @@ impl Session {
         binds: &[Value],
         precompiled_usage: Option<Arc<QueryColumnUsage>>,
         precompiled_plan: Option<Arc<SimpleSelectPlan>>,
-    ) -> Result<ExecResult, DbError> {
+    ) -> Result<StatementOutput, DbError> {
         // One cancellation generation per statement. The signal half lives in
         // the session slot for the wire layer; the token half threads into
         // every executor this statement builds. The slot clears when the
@@ -1011,7 +1054,7 @@ impl Session {
         // generation.
         let (cancel, signal) = crate::cancel::Cancel::new();
         self.cancel_handle.install(signal);
-        let _slot_guard = CancelSlotGuard(self.cancel_handle.clone());
+        let slot_guard = CancelSlotGuard(Some(self.cancel_handle.clone()));
         // SQL transaction-control statements are session operations rather
         // than ordinary savepoint-wrapped work (D3.6). They dispatch before
         // ensure_txn: control flow must never open a storage snapshot just
@@ -1020,7 +1063,7 @@ impl Session {
         match &parsed.statement {
             Statement::Commit { .. } => {
                 self.commit().await?;
-                return Ok(ExecResult::Affected(0));
+                return Ok(StatementOutput::Done(ExecResult::Affected(0)));
             }
             Statement::Rollback { savepoint, .. } => {
                 if let Some(name) = savepoint {
@@ -1028,22 +1071,22 @@ impl Session {
                 } else {
                     self.rollback().await?;
                 }
-                return Ok(ExecResult::Affected(0));
+                return Ok(StatementOutput::Done(ExecResult::Affected(0)));
             }
             Statement::Savepoint { name } => {
                 self.savepoint(&name.value).await?;
-                return Ok(ExecResult::Affected(0));
+                return Ok(StatementOutput::Done(ExecResult::Affected(0)));
             }
             Statement::ReleaseSavepoint { name } => {
                 let txn = self.txn.as_mut().ok_or_else(|| {
                     DbError::Constraint(format!("savepoint {} does not exist", name.value))
                 })?;
                 txn.release_savepoint(&name.value)?;
-                return Ok(ExecResult::Affected(0));
+                return Ok(StatementOutput::Done(ExecResult::Affected(0)));
             }
             Statement::StartTransaction { modes, .. } => {
                 self.start_transaction(modes).await?;
-                return Ok(ExecResult::Affected(0));
+                return Ok(StatementOutput::Done(ExecResult::Affected(0)));
             }
             Statement::Set(sqlparser::ast::Set::SetTransaction { modes, .. }) => {
                 // The engine has exactly one transaction behavior, so the
@@ -1063,7 +1106,7 @@ impl Session {
                         "SET TRANSACTION characteristics are not supported; the engine provides one read-write snapshot transaction model".into(),
                     ));
                 }
-                return Ok(ExecResult::Affected(0));
+                return Ok(StatementOutput::Done(ExecResult::Affected(0)));
             }
             Statement::Set(sqlparser::ast::Set::SingleAssignment {
                 variable, values, ..
@@ -1074,7 +1117,7 @@ impl Session {
                 .is_some_and(|ident| ident.value.eq_ignore_ascii_case("autocommit")) =>
             {
                 self.set_autocommit(values).await?;
-                return Ok(ExecResult::Affected(0));
+                return Ok(StatementOutput::Done(ExecResult::Affected(0)));
             }
             _ => {}
         }
@@ -1155,8 +1198,8 @@ impl Session {
                 .schema_generation
                 .load(std::sync::atomic::Ordering::Acquire);
         let saved_controls = self.instrumentation.controls;
-        if stale_txn {
-            self.instrumentation.controls.force_base_scan = true;
+        if stale_txn && let Some(instr) = std::sync::Arc::get_mut(&mut self.instrumentation) {
+            instr.controls.force_base_scan = true;
         }
         let pinned = self
             .pinned_catalog
@@ -1190,12 +1233,16 @@ impl Session {
             // additions into this transaction's pin before the next read.
             self.merge_additive_partitions();
         }
-        self.instrumentation.controls = saved_controls;
+        if self.instrumentation.controls.force_base_scan != saved_controls.force_base_scan
+            && let Some(instr) = std::sync::Arc::get_mut(&mut self.instrumentation)
+        {
+            instr.controls = saved_controls;
+        }
         self.pending_statement_frame = None;
         let autocommit_active = self.effective_autocommit();
         let txn = self.txn.as_mut().expect("transaction ensured");
         match result {
-            Ok((result, physical_partitions)) => {
+            Ok((mut result, physical_partitions)) => {
                 if let Err(error) = txn.commit_statement_frame(frame_token) {
                     self.poisoned = true;
                     return Err(error);
@@ -1216,6 +1263,20 @@ impl Session {
                             );
                         }
                     }
+                }
+                // A streaming cursor inherits the statement's cancellation
+                // generation (P3.1.3): the session slot keeps the signal
+                // installed so a client break mid-stream reaches the cursor's
+                // executors; ownership of clearing the slot transfers to the
+                // cursor guard, which clears generation-matched on drop.
+                if let StatementOutput::Stream { cancel: slot, .. } = &mut result
+                    && let Some(flag) = cancel.flag_arc()
+                {
+                    *slot = Some(crate::prepared::CursorCancelGuard::new(
+                        self.cancel_handle.clone(),
+                        flag,
+                    ));
+                    slot_guard.disarm();
                 }
                 Ok(result)
             }
@@ -1277,8 +1338,11 @@ impl Session {
                 // and no partition is created.
                 let mut probe = self.engine.inner.storage.begin()?;
                 let nulls: Vec<Value> = vec![Value::Null; parsed.bind_layout.arity];
+                let probe_frozen =
+                    std::sync::Arc::new(trixdb_storage::FrozenReadView::capture(&probe));
                 let ctx = ReadContext {
                     txn: &mut probe,
+                    frozen: &probe_frozen,
                     catalog: &pin,
                     config: &self.config,
                     binds: &nulls,
@@ -1436,10 +1500,17 @@ impl Session {
             warning_count: 0,
         };
         let outcome = match result {
-            ExecResult::Rows(rows) => crate::prepared::Outcome::Rows(
+            StatementOutput::Stream {
+                exec,
+                schema,
+                cancel,
+            } => crate::prepared::Outcome::Rows(crate::prepared::QueryCursor::streaming(
+                schema, exec, cancel,
+            )),
+            StatementOutput::Done(ExecResult::Rows(rows)) => crate::prepared::Outcome::Rows(
                 crate::prepared::QueryCursor::from_parts(rows.schema().to_vec(), rows.into_rows()),
             ),
-            ExecResult::Affected(affected) => match stmt.describe().kind {
+            StatementOutput::Done(ExecResult::Affected(affected)) => match stmt.describe().kind {
                 crate::prepared::StatementKind::Mutation
                 | crate::prepared::StatementKind::MutationReturning => {
                     crate::prepared::Outcome::Mutation(crate::prepared::MutationResult {
@@ -1606,10 +1677,15 @@ impl Session {
         parsed: &ParsedStatement,
         binds: &[Value],
         prepared_query: PreparedQuery<'_>,
-    ) -> Result<(ExecResult, Vec<u64>), DbError> {
+    ) -> Result<(StatementOutput, Vec<u64>), DbError> {
         let engine = env.engine;
         let config = env.config;
         let catalog_state = env.catalog;
+        // Statement-level read consistency (P3.1.3): scan operators read one
+        // frozen position captured at statement start; the capture is lazy per
+        // branch so the simple OLTP fast path (which scans directly) does not
+        // pay for it. Writes the statement itself performs never feed back
+        // into its scans.
         match &parsed.statement {
             Statement::Query(query) => {
                 let instr = prepared_query.instr;
@@ -1626,11 +1702,16 @@ impl Session {
                         Some(instr),
                         &env.cancel,
                     )?;
-                    return Ok((ExecResult::Rows(QueryResult::new(schema, rows)), Vec::new()));
+                    return Ok((
+                        StatementOutput::Done(ExecResult::Rows(QueryResult::new(schema, rows))),
+                        Vec::new(),
+                    ));
                 }
                 instr.stats.count(&instr.stats.generic_selects, 1);
+                let frozen = std::sync::Arc::new(trixdb_storage::FrozenReadView::capture(txn));
                 let ctx = ReadContext {
                     txn,
+                    frozen: &frozen,
                     catalog: catalog_state,
                     config,
                     binds,
@@ -1638,7 +1719,7 @@ impl Session {
                     partition_trace: None,
                     explain_only: false,
                     view_path: &[],
-                    instr: Some(instr),
+                    instr: Some(std::sync::Arc::clone(instr)),
                     cancel: env.cancel.clone(),
                 };
                 let planned = if let Some(usage) = prepared_query.column_usage {
@@ -1647,7 +1728,9 @@ impl Session {
                     plan_query(query, &ctx)?
                 };
                 let crate::planner::PlannedQuery { exec, deferred } = planned;
-                let (schema, rows) = if let Some(deferred) = deferred {
+                if let Some(deferred) = deferred {
+                    // Sequence-projection queries allocate values across the
+                    // whole input before projecting; they stay materialized.
                     let (_, input_rows) = collect(exec)?;
                     let rows = crate::seqproj::evaluate_deferred_projection(
                         &engine.inner.storage,
@@ -1657,11 +1740,25 @@ impl Session {
                         sequence_currval,
                     )
                     .await?;
-                    (deferred.schema.clone(), rows)
-                } else {
-                    collect(exec)?
-                };
-                Ok((ExecResult::Rows(QueryResult::new(schema, rows)), Vec::new()))
+                    return Ok((
+                        StatementOutput::Done(ExecResult::Rows(QueryResult::new(
+                            deferred.schema.clone(),
+                            rows,
+                        ))),
+                        Vec::new(),
+                    ));
+                }
+                // Plain planned queries stream (P3.1.3): the operator tree
+                // owns its frozen read position and escapes into the cursor.
+                let schema = exec.schema().to_vec();
+                Ok((
+                    StatementOutput::Stream {
+                        exec,
+                        schema,
+                        cancel: None,
+                    },
+                    Vec::new(),
+                ))
             }
             Statement::Explain {
                 analyze,
@@ -1685,8 +1782,10 @@ impl Session {
                 };
                 let trace = std::sync::Mutex::new(Vec::new());
                 {
+                    let frozen = std::sync::Arc::new(trixdb_storage::FrozenReadView::capture(txn));
                     let ctx = ReadContext {
                         txn,
+                        frozen: &frozen,
                         catalog: catalog_state,
                         config,
                         binds,
@@ -1694,7 +1793,7 @@ impl Session {
                         partition_trace: Some(&trace),
                         explain_only: true,
                         view_path: &[],
-                        instr: Some(prepared_query.instr),
+                        instr: Some(std::sync::Arc::clone(prepared_query.instr)),
                         cancel: env.cancel.clone(),
                     };
                     // Build and validate the ordinary physical plan, including
@@ -1728,7 +1827,7 @@ impl Session {
                     .map(|line| Row::new(vec![Value::Varchar(line)]))
                     .collect();
                 Ok((
-                    ExecResult::Rows(QueryResult::new(
+                    StatementOutput::Done(ExecResult::Rows(QueryResult::new(
                         vec![ColumnMeta::new(
                             "PLAN_OUTPUT",
                             DataType::Varchar {
@@ -1737,7 +1836,7 @@ impl Session {
                             false,
                         )],
                         rows,
-                    )),
+                    ))),
                     Vec::new(),
                 ))
             }
@@ -1756,7 +1855,10 @@ impl Session {
                     sequence_currval,
                 )
                 .await?;
-                Ok((ExecResult::Affected(affected), Vec::new()))
+                Ok((
+                    StatementOutput::Done(ExecResult::Affected(affected)),
+                    Vec::new(),
+                ))
             }
             Statement::Update(statement) => {
                 let affected = update(
@@ -1773,7 +1875,10 @@ impl Session {
                     sequence_currval,
                 )
                 .await?;
-                Ok((ExecResult::Affected(affected), Vec::new()))
+                Ok((
+                    StatementOutput::Done(ExecResult::Affected(affected)),
+                    Vec::new(),
+                ))
             }
             Statement::Delete(statement) => {
                 let affected = delete(
@@ -1784,7 +1889,10 @@ impl Session {
                     statement,
                     &env.cancel,
                 )?;
-                Ok((ExecResult::Affected(affected), Vec::new()))
+                Ok((
+                    StatementOutput::Done(ExecResult::Affected(affected)),
+                    Vec::new(),
+                ))
             }
             Statement::CreateTable(create) => {
                 create_table(
@@ -1799,11 +1907,11 @@ impl Session {
                 // The cache is rebuilt from committed catalog state after the
                 // implicit DDL commit. Installing objects here would expose
                 // them before commit and risk phantoms if commit failed.
-                Ok((ExecResult::Affected(0), Vec::new()))
+                Ok((StatementOutput::Done(ExecResult::Affected(0)), Vec::new()))
             }
             Statement::CreateView(create) => {
                 create_view(txn, &engine.inner.storage, catalog_state, config, create).await?;
-                Ok((ExecResult::Affected(0), Vec::new()))
+                Ok((StatementOutput::Done(ExecResult::Affected(0)), Vec::new()))
             }
             Statement::CreateIndex(create) => {
                 create_index(
@@ -1814,7 +1922,7 @@ impl Session {
                     engine.inner.unique_build_budget,
                     &env.cancel,
                 )?;
-                Ok((ExecResult::Affected(0), Vec::new()))
+                Ok((StatementOutput::Done(ExecResult::Affected(0)), Vec::new()))
             }
             Statement::CreateSequence {
                 temporary,
@@ -1837,7 +1945,7 @@ impl Session {
                     owned_by.as_ref(),
                 )
                 .await?;
-                Ok((ExecResult::Affected(0), Vec::new()))
+                Ok((StatementOutput::Done(ExecResult::Affected(0)), Vec::new()))
             }
             Statement::Drop {
                 object_type,
@@ -1851,7 +1959,10 @@ impl Session {
                     .iter()
                     .flat_map(|object| object.physical_partitions.iter().copied())
                     .collect();
-                Ok((ExecResult::Affected(0), physical_partitions))
+                Ok((
+                    StatementOutput::Done(ExecResult::Affected(0)),
+                    physical_partitions,
+                ))
             }
             Statement::AlterTable(alter) => {
                 if alter.operations.len() != 1 {
@@ -1872,7 +1983,10 @@ impl Session {
                             partitions,
                             *if_exists,
                         )?;
-                        Ok((ExecResult::Affected(0), physical_partitions))
+                        Ok((
+                            StatementOutput::Done(ExecResult::Affected(0)),
+                            physical_partitions,
+                        ))
                     }
                     other => Err(DbError::Unsupported(format!(
                         "unsupported ALTER TABLE operation `{other}`"
@@ -1895,7 +2009,10 @@ impl Session {
                     &truncate.table_names[0].name,
                     truncate.partitions.as_deref(),
                 )?;
-                Ok((ExecResult::Affected(affected), Vec::new()))
+                Ok((
+                    StatementOutput::Done(ExecResult::Affected(affected)),
+                    Vec::new(),
+                ))
             }
             other => Err(DbError::Unsupported(format!(
                 "unsupported SQL statement `{other}`"

@@ -2450,3 +2450,72 @@ the owned-Arc design exists precisely to satisfy it.
   machinery floor scan_each empty-projection ~30, scan+decode ~67.
   Decode itself is now the dominant cost — the pipeline overhead era is
   over for scan-shaped queries.
+
+### P3.1.3 streaming cursors — 2026-01-31 — implemented, validating
+
+- **FrozenReadView** (trixdb-storage): owns the snapshot Arc plus an owned
+  clone of the transaction overlay — the spec's "one bounded snapshot copy
+  at cursor open". All four scan operations (get/scan/scan_visit/
+  scan_visit_reverse) implemented by extracting the merge logic into free
+  functions shared with Transaction, so behavioral identity is structural,
+  not coincidental. `tests/frozen_read_view.rs` 5/5: scan equality at
+  capture, own-mutation immunity, cross-transaction commit immunity,
+  post-commit survival, empty/boundary semantics.
+- **Statement-level read consistency, unified**: every scan operator reads
+  the frozen position captured once per statement — never the live
+  transaction. For pure SELECTs this is observably identical to the old
+  behavior (a SELECT has no side effects). For DML target scans it means a
+  statement never re-reads its own writes mid-scan — the Halloween-safe
+  semantics Oracle implements; write-path reads (conflict enforcement,
+  guard claims) deliberately still use the live transaction.
+- **Executor trees are 'static**: LazyScan/ScanExec/IndexedNestedLoopExec
+  own Arc<FrozenReadView> + Arc<PlanInstrumentation>; all lifetime
+  parameters eliminated across executor.rs/planner.rs. Instrumentation
+  became Arc-shared per session (controls mutate only when exclusive —
+  mutating controls while a streaming cursor lives panics, documented).
+- **QueryCursor streams**: generic planned SELECTs no longer collect at
+  execute time — the tree escapes into the cursor; fetch() pulls rows under
+  the exact same row/byte budget contract with a one-row pending buffer so
+  a starved fetch never drops or duplicates. Materialized shapes remain for:
+  simple-path fast executions (small OLTP reads — the eager fast path) and
+  sequence-deferred projections (allocate across the whole input).
+- `tests/p3_cursor_streaming.rs` 7/7: content/order equality, same-session
+  mutation immunity, other-session commit immunity, row-budget
+  concatenation at 1/2/127/128/129/1000, byte-budget starvation survival,
+  close/drop release, streaming==one-shot content.
+- **Deliberate deviations/increments remaining**:
+  1. Simple-path SELECTs still materialize inside execute (they are the
+     small-read OLTP fast path); converting them means either routing them
+     through the generic streaming tree (costs the fast path) or building a
+     streaming variant of the simple executor — open increment.
+  2. The wire layer compiles unchanged against the cursor API; whether
+     oracle-rs streaming fetches now exploit lazy production end-to-end is
+     unverified — the R1 unverified-gate note stands.
+  3. Error timing changes for streaming queries: mid-scan errors (e.g.
+     cancellation) surface at fetch time rather than execute time — the
+     normal SQL cursor semantics Oracle clients expect.
+- **Cancellation ownership transferred to the cursor**: statement-scoped
+  cancellation was wrong for streaming — a client break during fetch must
+  reach the cursor's executors, and the old slot guard cleared at the
+  execute boundary. Now the streaming output inherits the generation: the
+  execute-path slot guard disarms and a `CursorCancelGuard` in the cursor
+  clears the session slot generation-matched (Arc ptr equality) on drop —
+  a stale cursor can never clear a newer statement's generation. Cancelling
+  mid-stream errors the next fetch poll with `DbError::Cancelled`, exactly
+  Oracle's OCI-break-during-fetch shape.
+- **Test-validity trap found and fixed**: `SELECT cols FROM t ORDER BY pk`
+  is simple-path eligible, which materializes — the first version of the
+  cursor battery silently tested materialized cursors, which pass every
+  isolation assertion by construction. The battery now forces the generic
+  pipeline with an always-true non-simple conjunct, and the cancellation
+  test is the streaming-proof canary: a materialized cursor can never error
+  at fetch time, so its passing proves the streaming path engaged. Lesson
+  for future cursor tests: isolation assertions alone cannot distinguish
+  streaming from materialization.
+- Simple-path capture cost avoided: the per-statement FrozenReadView
+  capture is lazy per branch — the simple OLTP fast path does not pay it.
+- Validation: p3_cursor_streaming 12/12 (mutation/rollback/cross-session
+  immunity, DESC reversal streaming, join streaming through mutation,
+  budget concatenation 1/2/127/128/129/1000, byte-budget starvation,
+  cancellation at fetch, concurrent independent cursors), workspace +
+  test-support + clippy gates below.

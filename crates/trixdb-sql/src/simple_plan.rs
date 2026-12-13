@@ -440,8 +440,9 @@ pub(crate) fn execute_simple_select(
         predicate.as_ref(),
         instr,
     )?;
+    let frozen = trixdb_storage::FrozenReadView::capture(txn);
     let rows = scan_table_rows_projected(
-        txn,
+        &frozen,
         &plan.table,
         &partition_list,
         predicate.as_ref(),

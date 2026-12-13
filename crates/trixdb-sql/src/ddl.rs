@@ -380,8 +380,10 @@ pub async fn create_view(
     // definition of `v`.
     let self_path = [(schema.clone(), name.clone())];
     let inferred = {
+        let frozen = std::sync::Arc::new(trixdb_storage::FrozenReadView::capture(txn));
         let ctx = ReadContext {
             txn,
+            frozen: &frozen,
             catalog,
             config,
             binds: &[],
@@ -582,7 +584,13 @@ pub fn create_index(
     // the new index is always last, so write only that final key. Uniqueness is
     // checked against rows already present in all table partitions.
     let partitions = partitions_for_scan(txn, catalog, &table, None)?;
-    let rows = scan_table_rows(txn, &table, &partitions, None, cancel)?;
+    let rows = scan_table_rows(
+        &trixdb_storage::FrozenReadView::capture(txn),
+        &table,
+        &partitions,
+        None,
+        cancel,
+    )?;
     let desc = index
         .columns
         .iter()

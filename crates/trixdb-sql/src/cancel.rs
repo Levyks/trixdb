@@ -45,6 +45,10 @@ impl Cancel {
             .is_some_and(|flag| flag.load(Ordering::Relaxed))
     }
 
+    pub(crate) fn flag_arc(&self) -> Option<Arc<AtomicBool>> {
+        self.flag.clone()
+    }
+
     /// Error-out when cancelled. Operators call this at least every 256
     /// examined rows and at batch boundaries.
     #[inline]
@@ -91,5 +95,19 @@ impl CancelHandle {
 
     pub(crate) fn clear(&self) {
         *self.slot.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+
+    /// Clear only when the installed signal is the exact generation `flag`
+    /// belongs to. Streaming cursors own their generation after the
+    /// statement boundary; a cursor dropped after a newer statement took
+    /// the slot must never clear the newer work.
+    pub(crate) fn clear_if(&self, flag: &Arc<AtomicBool>) {
+        let mut slot = self.slot.lock().unwrap_or_else(|e| e.into_inner());
+        if slot
+            .as_ref()
+            .is_some_and(|signal| Arc::ptr_eq(&signal.flag, flag))
+        {
+            *slot = None;
+        }
     }
 }

@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use trixdb_core::{DataType, DbError, PartitionId, PartitionMeta, Value};
 use trixdb_storage::key_codec;
-use trixdb_storage::{Storage, Transaction};
+use trixdb_storage::{FrozenReadView, Storage, Transaction};
 
 use crate::catalog::{
     Catalog, IndexDef, TableDef, allocate_counter_range, commit_metadata_mutation,
@@ -545,20 +545,20 @@ async fn create_interval_partition_committed(
 /// row-order sequential scan. Rows returned may be a superset of the predicate;
 /// the executor always evaluates the residual SQL filter.
 pub fn scan_table_rows(
-    txn: &Transaction,
+    view: &FrozenReadView,
     table: &TableDef,
     partitions: &[PartitionMeta],
     predicate: Option<&BoundExpr>,
     cancel: &crate::cancel::Cancel,
 ) -> Result<Vec<LocatedRow>, DbError> {
-    scan_table_rows_projected(txn, table, partitions, predicate, None, None, cancel)
+    scan_table_rows_projected(view, table, partitions, predicate, None, None, cancel)
 }
 
 /// Scan a table while decoding only columns proven needed by the query. The
 /// row shape remains full-width; unused positions are SQL NULL placeholders.
 /// Passing `None` retains full decoding and is used by mutation/catalog paths.
 pub fn scan_table_rows_projected(
-    txn: &Transaction,
+    view: &FrozenReadView,
     table: &TableDef,
     partitions: &[PartitionMeta],
     predicate: Option<&BoundExpr>,
@@ -598,7 +598,7 @@ pub fn scan_table_rows_projected(
             if let Some(instr) = instr {
                 instr.stats.count(&instr.stats.point_scans, 1);
             }
-            if let Some(bytes) = txn.get(partition.id, &key)? {
+            if let Some(bytes) = view.get(partition.id, &key)? {
                 out.push(LocatedRow {
                     partition: partition.id,
                     key,
@@ -613,7 +613,7 @@ pub fn scan_table_rows_projected(
                 instr.stats.count(&instr.stats.index_scans, 1);
             }
             scan_row_range(
-                txn,
+                view,
                 partition.id,
                 &start,
                 &end,
@@ -632,7 +632,7 @@ pub fn scan_table_rows_projected(
                 instr.stats.count(&instr.stats.index_scans, 1);
             }
             scan_index_range(
-                txn,
+                view,
                 table,
                 partition.id,
                 index,
@@ -651,7 +651,7 @@ pub fn scan_table_rows_projected(
             instr.stats.count(&instr.stats.full_scans, 1);
         }
         scan_row_range(
-            txn,
+            view,
             partition.id,
             &key_codec::row_prefix(table.id),
             &key_codec::row_prefix_end(table.id),
@@ -931,7 +931,7 @@ struct ScanRead<'a> {
 }
 
 fn scan_row_range(
-    txn: &Transaction,
+    view: &FrozenReadView,
     partition: PartitionId,
     start: &[u8],
     end: &[u8],
@@ -939,7 +939,7 @@ fn scan_row_range(
     out: &mut Vec<LocatedRow>,
 ) -> Result<(), DbError> {
     let mut examined = 0u64;
-    for (key, bytes) in txn.scan(partition, start, end)? {
+    for (key, bytes) in view.scan(partition, start, end)? {
         examined += 1;
         if examined.is_multiple_of(256) {
             read.cancel.check()?;
@@ -954,7 +954,7 @@ fn scan_row_range(
 }
 
 fn scan_index_range(
-    txn: &Transaction,
+    view: &FrozenReadView,
     table: &TableDef,
     partition: PartitionId,
     index: &crate::catalog::IndexDef,
@@ -973,14 +973,14 @@ fn scan_index_range(
         })
         .collect::<Vec<_>>();
     let mut examined = 0u64;
-    for (key, _) in txn.scan(partition, range.0, range.1)? {
+    for (key, _) in view.scan(partition, range.0, range.1)? {
         examined += 1;
         if examined.is_multiple_of(256) {
             read.cancel.check()?;
         }
         let suffix = index_key_pk_suffix(&key, table.id, index.id, &index_columns)?;
         let row_key = row_key_for_pk_suffix(table.id, &suffix);
-        if let Some(bytes) = txn.get(partition, &row_key)? {
+        if let Some(bytes) = view.get(partition, &row_key)? {
             out.push(LocatedRow {
                 partition,
                 key: row_key,
@@ -1001,7 +1001,7 @@ fn scan_index_range(
 /// float keys canonicalize signed zero, so reconstructing those from the key
 /// would lose SQL-visible representation details.
 pub(crate) fn scan_covering_index_values(
-    txn: &Transaction,
+    view: &FrozenReadView,
     table: &TableDef,
     partitions: &[PartitionMeta],
     column_idx: usize,
@@ -1056,7 +1056,7 @@ pub(crate) fn scan_covering_index_values(
             let Some(end) = key_codec::prefix_successor(&start) else {
                 continue;
             };
-            for (key, _) in txn.scan(partition.id, &start, &end)? {
+            for (key, _) in view.scan(partition.id, &start, &end)? {
                 let (decoded, pos) =
                     decode_exact_key_component(&key, prefix_len, &column.data_type, desc)?;
                 let row_key = row_key_for_pk_suffix(table.id, &key[pos..]);
@@ -1496,14 +1496,14 @@ enum ScanPhase {
 /// first partition regardless of table size. State is plain data — no
 /// self-referential iterators, no borrowed KV slices retained.
 #[doc(hidden)]
-pub struct LazyScan<'a> {
-    txn: &'a Transaction,
+pub struct LazyScan {
+    read: std::sync::Arc<FrozenReadView>,
     table: TableDef,
     partitions: std::vec::IntoIter<PartitionMeta>,
     current_partition: Option<PartitionMeta>,
     access: AccessDecision,
     needed_columns: Option<Vec<bool>>,
-    instr: Option<&'a PlanInstrumentation>,
+    instr: Option<std::sync::Arc<PlanInstrumentation>>,
     /// Whether any consumer reads a column value. When false (COUNT(*)
     /// shape) chunk rows store no value bytes at all.
     copy_values: bool,
@@ -1534,39 +1534,40 @@ pub struct LazyScan<'a> {
     point_done: bool,
 }
 
-impl<'a> LazyScan<'a> {
+impl LazyScan {
     /// Constructor with explicit scan direction. `desc` reverses only
     /// row-range scans — point lookups are direction-neutral and index
     /// scans never reverse (their order is index order either way).
     #[doc(hidden)]
     pub fn with_direction(
-        txn: &'a Transaction,
+        read: std::sync::Arc<FrozenReadView>,
         table: &TableDef,
         partitions: Vec<PartitionMeta>,
         predicate: Option<&BoundExpr>,
         needed_columns: Option<Vec<bool>>,
-        instr: Option<&'a PlanInstrumentation>,
+        instr: Option<std::sync::Arc<PlanInstrumentation>>,
         desc: bool,
     ) -> Self {
         // Full-decode control: ignore the projection mask so scan rows
         // decode every column — the same representation-only override the
         // eager scan path applies. The lazy path is the dominant scan path;
         // without this the control is silently inert almost everywhere.
-        let needed_columns = if instr.is_some_and(|instr| instr.controls.full_decode) {
+        let instr_ref = instr.as_deref();
+        let needed_columns = if instr_ref.is_some_and(|instr| instr.controls.full_decode) {
             None
         } else {
             needed_columns
         };
-        let force_base = instr.is_some_and(|instr| instr.controls.force_base_scan);
+        let force_base = instr_ref.is_some_and(|instr| instr.controls.force_base_scan);
         let access = decide_access(table, predicate, force_base);
         match &access {
             AccessDecision::Point { .. } => {
-                if let Some(instr) = instr {
+                if let Some(instr) = instr_ref {
                     instr.stats.count(&instr.stats.point_scans, 1);
                 }
             }
             AccessDecision::RowRange { start, end } => {
-                if let Some(instr) = instr {
+                if let Some(instr) = instr_ref {
                     let is_full = *start == key_codec::row_prefix(table.id)
                         && *end == key_codec::row_prefix_end(table.id);
                     if is_full {
@@ -1577,7 +1578,7 @@ impl<'a> LazyScan<'a> {
                 }
             }
             AccessDecision::IndexRange { .. } => {
-                if let Some(instr) = instr {
+                if let Some(instr) = instr_ref {
                     instr.stats.count(&instr.stats.index_scans, 1);
                 }
             }
@@ -1587,7 +1588,7 @@ impl<'a> LazyScan<'a> {
             .is_none_or(|needed| needed.iter().any(|needed| *needed));
         let desc = desc && matches!(access, AccessDecision::RowRange { .. });
         Self {
-            txn,
+            read,
             table: table.clone(),
             partitions: partitions.into_iter(),
             current_partition: None,
@@ -1624,8 +1625,11 @@ impl<'a> LazyScan<'a> {
                     .as_ref()
                     .expect("active partition")
                     .id;
-                let values =
-                    decode_scanned_row(&bytes, self.needed_columns.as_deref(), self.instr)?;
+                let values = decode_scanned_row(
+                    &bytes,
+                    self.needed_columns.as_deref(),
+                    self.instr.as_deref(),
+                )?;
                 return Ok(Some(LocatedRow {
                     partition,
                     key,
@@ -1657,7 +1661,7 @@ impl<'a> LazyScan<'a> {
             AccessDecision::Point { key } => {
                 let key = key.clone();
                 let partition_id = self.current_partition.as_ref().expect("partition").id;
-                if let Some(bytes) = self.txn.get(partition_id, &key)? {
+                if let Some(bytes) = self.read.get(partition_id, &key)? {
                     self.row_chunk.push_back((key, bytes));
                 }
                 self.phase = ScanPhase::PartitionDone;
@@ -1729,30 +1733,41 @@ impl<'a> LazyScan<'a> {
             } => AccessShape::IndexRange(start.clone(), end.clone(), index_columns.clone()),
         };
         let needed = self.needed_columns.clone();
-        let instr = self.instr;
+        let instr = self.instr.clone();
+        let instr_ref = instr.as_deref();
         let table_id = self.table.id;
         let desc = self.desc;
         while let Some(partition) = self.partitions.next() {
             let partition_id = partition.id;
             match &shape {
                 AccessShape::Point(key) => {
-                    if let Some(bytes) = self.txn.get(partition_id, key)? {
-                        decode_scanned_row_into(&bytes, needed.as_deref(), instr, &mut row.values)?;
+                    if let Some(bytes) = self.read.get(partition_id, key)? {
+                        decode_scanned_row_into(
+                            &bytes,
+                            needed.as_deref(),
+                            instr_ref,
+                            &mut row.values,
+                        )?;
                         sink(row)?;
                     }
                 }
                 AccessShape::RowRange(start, end) => {
                     let mut visitor = |key: &[u8], value: &[u8]| {
                         let _ = key;
-                        decode_scanned_row_into(value, needed.as_deref(), instr, &mut row.values)?;
+                        decode_scanned_row_into(
+                            value,
+                            needed.as_deref(),
+                            instr_ref,
+                            &mut row.values,
+                        )?;
                         sink(row)?;
                         Ok(trixdb_storage::Visit::Continue)
                     };
                     if desc {
-                        self.txn
+                        self.read
                             .scan_visit_reverse(partition_id, start, end, &mut visitor)?;
                     } else {
-                        self.txn
+                        self.read
                             .scan_visit(partition_id, start, end, &mut visitor)?;
                     }
                 }
@@ -1762,7 +1777,7 @@ impl<'a> LazyScan<'a> {
                     // index order, probe the row by its primary key, skip
                     // entries whose row is gone.
                     let mut probe_error: Option<DbError> = None;
-                    self.txn
+                    self.read
                         .scan_visit(partition_id, start, end, &mut |index_key, _value| {
                             if probe_error.is_some() {
                                 return Ok(trixdb_storage::Visit::Stop);
@@ -1775,11 +1790,11 @@ impl<'a> LazyScan<'a> {
                                     index_columns,
                                 )?;
                                 let row_key = row_key_for_pk_suffix(table_id, &suffix);
-                                if let Some(bytes) = self.txn.get(partition_id, &row_key)? {
+                                if let Some(bytes) = self.read.get(partition_id, &row_key)? {
                                     decode_scanned_row_into(
                                         &bytes,
                                         needed.as_deref(),
-                                        instr,
+                                        instr_ref,
                                         &mut row.values,
                                     )?;
                                     sink(row)?;
@@ -1822,7 +1837,7 @@ impl<'a> LazyScan<'a> {
         key_scratch.clear();
         let mut chunk: std::collections::VecDeque<(Vec<u8>, Vec<u8>)> =
             std::collections::VecDeque::new();
-        self.txn
+        self.read
             .scan_visit(partition, &start, &end, &mut |key, value| {
                 key_scratch.clear();
                 key_scratch.extend_from_slice(key);
@@ -1887,7 +1902,7 @@ impl<'a> LazyScan<'a> {
         // Keys arrive descending; the chunk drains in that same order. The
         // smallest key of the chunk is the LAST one visited — the scratch
         // therefore ends holding exactly the exclusive resume bound.
-        self.txn
+        self.read
             .scan_visit_reverse(partition, &start, &end, &mut |key, value| {
                 key_scratch.clear();
                 key_scratch.extend_from_slice(key);
@@ -1952,7 +1967,7 @@ impl<'a> LazyScan<'a> {
                 )?;
                 let row_key = row_key_for_pk_suffix(self.table.id, &suffix);
                 let partition = self.current_partition.as_ref().expect("partition").id;
-                if let Some(bytes) = self.txn.get(partition, &row_key)? {
+                if let Some(bytes) = self.read.get(partition, &row_key)? {
                     self.row_chunk.push_back((row_key, bytes));
                     return Ok(());
                 }
@@ -1970,7 +1985,7 @@ impl<'a> LazyScan<'a> {
             let mut last_key: Option<Vec<u8>> = None;
             let mut entries: std::collections::VecDeque<Vec<u8>> =
                 std::collections::VecDeque::new();
-            self.txn
+            self.read
                 .scan_visit(partition, &start, &end, &mut |key, _value| {
                     entries.push_back(key.to_vec());
                     last_key = Some(key.to_vec());
@@ -2015,16 +2030,16 @@ impl<'a> LazyScan<'a> {
 /// Executor adapter over [`LazyScan`] (P3.3): yields decoded rows in scan
 /// order with the table's schema. Pulling one row never materializes more
 /// than a bounded chunk of the range behind it.
-pub(crate) struct ScanExec<'a> {
-    scan: LazyScan<'a>,
+pub(crate) struct ScanExec {
+    scan: LazyScan,
     schema: Vec<trixdb_core::ColumnMeta>,
     cancel: crate::cancel::Cancel,
     examined: u64,
 }
 
-impl<'a> ScanExec<'a> {
+impl ScanExec {
     pub(crate) fn new(
-        scan: LazyScan<'a>,
+        scan: LazyScan,
         schema: Vec<trixdb_core::ColumnMeta>,
         cancel: crate::cancel::Cancel,
     ) -> Self {
@@ -2037,7 +2052,7 @@ impl<'a> ScanExec<'a> {
     }
 }
 
-impl crate::executor::Executor for ScanExec<'_> {
+impl crate::executor::Executor for ScanExec {
     fn schema(&self) -> &[trixdb_core::ColumnMeta] {
         &self.schema
     }

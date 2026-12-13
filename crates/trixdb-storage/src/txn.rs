@@ -913,17 +913,7 @@ impl Transaction {
     }
 
     pub fn get(&self, partition: PartitionId, key: &[u8]) -> Result<Option<Vec<u8>>, DbError> {
-        if let Some(op) = self.ctx.write_buf.get(&(partition, key.to_vec())) {
-            return Ok(match op {
-                WriteOp::Put(value) => Some(value.clone()),
-                WriteOp::Delete => None,
-            });
-        }
-        self.ctx
-            .snapshot
-            .as_ref()
-            .expect("transaction snapshot is present before commit")
-            .get(partition, key)
+        merged_get(&self.ctx.snapshot, &self.ctx.write_buf, partition, key)
     }
 
     /// Two-way merged ordered scan over `[start, end)`. Buffered writes shadow
@@ -934,64 +924,13 @@ impl Transaction {
         start: &[u8],
         end: &[u8],
     ) -> Result<Vec<KvPair>, DbError> {
-        if start >= end {
-            return Ok(Vec::new());
-        }
-        let mut snapshot_rows: std::collections::VecDeque<KvPair> = self
-            .ctx
-            .snapshot
-            .as_ref()
-            .expect("transaction snapshot is present before commit")
-            .scan(partition, start, end)?
-            .collect::<Result<_, _>>()?;
-        let start_key = (partition, start.to_vec());
-        let end_key = (partition, end.to_vec());
-        let mut buffered: std::collections::VecDeque<_> = self
-            .ctx
-            .write_buf
-            .range((
-                std::ops::Bound::Included(start_key),
-                std::ops::Bound::Excluded(end_key),
-            ))
-            .collect();
-
-        let mut out = Vec::new();
-        while !snapshot_rows.is_empty() || !buffered.is_empty() {
-            let Some(((_, buf_key), op)) = buffered.front().copied() else {
-                while let Some(row) = snapshot_rows.pop_front() {
-                    out.push(row);
-                }
-                break;
-            };
-            let Some((snap_key, _)) = snapshot_rows.front() else {
-                while let Some(((_, buf_key), op)) = buffered.pop_front() {
-                    if let WriteOp::Put(value) = op {
-                        out.push((buf_key.clone(), value.clone()));
-                    }
-                }
-                break;
-            };
-            match buf_key.cmp(snap_key) {
-                std::cmp::Ordering::Less => {
-                    if let WriteOp::Put(value) = op {
-                        out.push((buf_key.clone(), value.clone()));
-                    }
-                    buffered.pop_front();
-                }
-                std::cmp::Ordering::Equal => {
-                    if let WriteOp::Put(value) = op {
-                        out.push((buf_key.clone(), value.clone()));
-                    }
-                    buffered.pop_front();
-                    snapshot_rows.pop_front();
-                }
-                std::cmp::Ordering::Greater => {
-                    let row = snapshot_rows.pop_front().expect("front checked");
-                    out.push(row);
-                }
-            }
-        }
-        Ok(out)
+        merged_scan(
+            &self.ctx.snapshot,
+            &self.ctx.write_buf,
+            partition,
+            start,
+            end,
+        )
     }
 
     /// Streaming merged scan over the snapshot and the transaction overlay
@@ -1007,109 +946,14 @@ impl Transaction {
         end: &[u8],
         visitor: &mut crate::kv::Visitor<'_>,
     ) -> Result<(), DbError> {
-        if start >= end {
-            return Ok(());
-        }
-        let start_key = (partition, start.to_vec());
-        let end_key = (partition, end.to_vec());
-        let mut buffered = self
-            .ctx
-            .write_buf
-            .range((
-                std::ops::Bound::Included(start_key),
-                std::ops::Bound::Excluded(end_key),
-            ))
-            .peekable();
-
-        // Empty overlay fast path: pure snapshot streaming.
-        if buffered.peek().is_none() {
-            return self
-                .ctx
-                .snapshot
-                .as_ref()
-                .expect("transaction snapshot is present before commit")
-                .visit(partition, start, end, visitor);
-        }
-
-        // Peeking merge: at each base row, drain overlay entries sorting
-        // before it, replace on equality, and suppress tombstones. Overlay
-        // entries remaining after the base stream ends drain in order.
-        let mut stopped = false;
-        let mut pending_error: Option<DbError> = None;
-        let emit = |key: &[u8],
-                    value: &[u8],
-                    visitor: &mut crate::kv::Visitor<'_>,
-                    stopped: &mut bool,
-                    pending_error: &mut Option<DbError>| {
-            if *stopped || pending_error.is_some() {
-                return;
-            }
-            match visitor(key, value) {
-                Ok(crate::kv::Visit::Continue) => {}
-                Ok(crate::kv::Visit::Stop) => *stopped = true,
-                Err(error) => *pending_error = Some(error),
-            }
-        };
-
-        let mut base_visitor =
-            |base_key: &[u8], base_value: &[u8]| -> Result<crate::kv::Visit, DbError> {
-                // Drain overlay entries sorting strictly before this base key.
-                while let Some(((_, buf_key), op)) = buffered.peek().copied() {
-                    if buf_key.as_slice() < base_key {
-                        if let WriteOp::Put(value) = op {
-                            emit(buf_key, value, visitor, &mut stopped, &mut pending_error);
-                        }
-                        buffered.next();
-                    } else {
-                        break;
-                    }
-                }
-                // Equal key: overlay wins; a tombstone suppresses both.
-                let mut suppress_base = false;
-                if let Some(((_, buf_key), op)) = buffered.peek().copied()
-                    && buf_key.as_slice() == base_key
-                {
-                    if let WriteOp::Put(value) = op {
-                        emit(buf_key, value, visitor, &mut stopped, &mut pending_error);
-                    }
-                    buffered.next();
-                    suppress_base = true;
-                }
-                if !suppress_base {
-                    emit(
-                        base_key,
-                        base_value,
-                        visitor,
-                        &mut stopped,
-                        &mut pending_error,
-                    );
-                }
-                if stopped || pending_error.is_some() {
-                    Ok(crate::kv::Visit::Stop)
-                } else {
-                    Ok(crate::kv::Visit::Continue)
-                }
-            };
-
-        self.ctx
-            .snapshot
-            .as_ref()
-            .expect("transaction snapshot is present before commit")
-            .visit(partition, start, end, &mut base_visitor)?;
-
-        // Drain overlay entries beyond the last base key.
-        while !stopped && pending_error.is_none() {
-            let Some(((_, buf_key), op)) = buffered.next() else {
-                break;
-            };
-            if let WriteOp::Put(value) = op {
-                emit(buf_key, value, visitor, &mut stopped, &mut pending_error);
-            }
-        }
-        if let Some(error) = pending_error {
-            return Err(error);
-        }
-        Ok(())
+        merged_scan_visit(
+            &self.ctx.snapshot,
+            &self.ctx.write_buf,
+            partition,
+            start,
+            end,
+            visitor,
+        )
     }
 
     /// Reverse counterpart of [`Transaction::scan_visit`]: the same overlay
@@ -1123,104 +967,14 @@ impl Transaction {
         end: &[u8],
         visitor: &mut crate::kv::Visitor<'_>,
     ) -> Result<(), DbError> {
-        if start >= end {
-            return Ok(());
-        }
-        let start_key = (partition, start.to_vec());
-        let end_key = (partition, end.to_vec());
-        let mut buffered = self
-            .ctx
-            .write_buf
-            .range((
-                std::ops::Bound::Included(start_key),
-                std::ops::Bound::Excluded(end_key),
-            ))
-            .rev()
-            .peekable();
-
-        if buffered.peek().is_none() {
-            return self
-                .ctx
-                .snapshot
-                .as_ref()
-                .expect("transaction snapshot is present before commit")
-                .visit_reverse(partition, start, end, visitor);
-        }
-
-        let mut stopped = false;
-        let mut pending_error: Option<DbError> = None;
-        let emit = |key: &[u8],
-                    value: &[u8],
-                    visitor: &mut crate::kv::Visitor<'_>,
-                    stopped: &mut bool,
-                    pending_error: &mut Option<DbError>| {
-            if *stopped || pending_error.is_some() {
-                return;
-            }
-            match visitor(key, value) {
-                Ok(crate::kv::Visit::Continue) => {}
-                Ok(crate::kv::Visit::Stop) => *stopped = true,
-                Err(error) => *pending_error = Some(error),
-            }
-        };
-
-        // Descending merge: at each base row, overlay entries sorting after
-        // it (strictly greater keys) emit first; equality and tombstones
-        // resolve exactly as the forward merge resolves them.
-        let mut base_visitor =
-            |base_key: &[u8], base_value: &[u8]| -> Result<crate::kv::Visit, DbError> {
-                while let Some(((_, buf_key), op)) = buffered.peek().copied() {
-                    if buf_key.as_slice() > base_key {
-                        if let WriteOp::Put(value) = op {
-                            emit(buf_key, value, visitor, &mut stopped, &mut pending_error);
-                        }
-                        buffered.next();
-                    } else {
-                        break;
-                    }
-                }
-                let mut suppress_base = false;
-                if let Some(((_, buf_key), op)) = buffered.peek().copied()
-                    && buf_key.as_slice() == base_key
-                {
-                    if let WriteOp::Put(value) = op {
-                        emit(buf_key, value, visitor, &mut stopped, &mut pending_error);
-                    }
-                    buffered.next();
-                    suppress_base = true;
-                }
-                if !suppress_base {
-                    emit(
-                        base_key,
-                        base_value,
-                        visitor,
-                        &mut stopped,
-                        &mut pending_error,
-                    );
-                }
-                if stopped || pending_error.is_some() {
-                    Ok(crate::kv::Visit::Stop)
-                } else {
-                    Ok(crate::kv::Visit::Continue)
-                }
-            };
-        self.ctx
-            .snapshot
-            .as_ref()
-            .expect("transaction snapshot is present before commit")
-            .visit_reverse(partition, start, end, &mut base_visitor)?;
-        for ((_, buf_key), op) in buffered {
-            if stopped || pending_error.is_some() {
-                break;
-            }
-            if let WriteOp::Put(value) = op {
-                emit(buf_key, value, visitor, &mut stopped, &mut pending_error);
-            }
-        }
-        if let Some(error) = pending_error {
-            return Err(error);
-        }
-        Ok(())
+        merged_scan_visit_reverse(
+            &self.ctx.snapshot,
+            &self.ctx.write_buf,
+            partition,
+            start,
+            end,
+            visitor,
+        )
     }
 
     pub fn put(&mut self, partition: PartitionId, key: Vec<u8>, value: Vec<u8>) {
@@ -1875,5 +1629,384 @@ mod tests {
         for i in 0..32u8 {
             assert_eq!(snapshot.get(0, &[i]).unwrap(), Some(vec![i]));
         }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Merged scan machinery shared by live transactions and frozen read views
+// (P3.1.3). The merge logic depends on exactly two inputs — the snapshot Arc
+// and the ordered overlay map — so it lives in free functions both sides
+// delegate to. Behavioral identity is required: a frozen view captured at a
+// transaction's position must scan exactly the rows the transaction would.
+// ---------------------------------------------------------------------------
+
+/// Point read through the overlay-then-snapshot resolution order.
+pub(crate) fn merged_get(
+    snapshot: &Option<Arc<dyn KvSnapshot>>,
+    write_buf: &BTreeMap<ConflictKey, WriteOp>,
+    partition: PartitionId,
+    key: &[u8],
+) -> Result<Option<Vec<u8>>, DbError> {
+    if let Some(op) = write_buf.get(&(partition, key.to_vec())) {
+        return Ok(match op {
+            WriteOp::Put(value) => Some(value.clone()),
+            WriteOp::Delete => None,
+        });
+    }
+    snapshot
+        .as_ref()
+        .expect("transaction snapshot is present before commit")
+        .get(partition, key)
+}
+
+/// Collecting merged ordered scan over `[start, end)`.
+pub(crate) fn merged_scan(
+    snapshot: &Option<Arc<dyn KvSnapshot>>,
+    write_buf: &BTreeMap<ConflictKey, WriteOp>,
+    partition: PartitionId,
+    start: &[u8],
+    end: &[u8],
+) -> Result<Vec<KvPair>, DbError> {
+    if start >= end {
+        return Ok(Vec::new());
+    }
+    let mut snapshot_rows: std::collections::VecDeque<KvPair> = snapshot
+        .as_ref()
+        .expect("transaction snapshot is present before commit")
+        .scan(partition, start, end)?
+        .collect::<Result<_, _>>()?;
+    let start_key = (partition, start.to_vec());
+    let end_key = (partition, end.to_vec());
+    let mut buffered: std::collections::VecDeque<_> = write_buf
+        .range((
+            std::ops::Bound::Included(start_key),
+            std::ops::Bound::Excluded(end_key),
+        ))
+        .collect();
+
+    let mut out = Vec::new();
+    while !snapshot_rows.is_empty() || !buffered.is_empty() {
+        let Some(((_, buf_key), op)) = buffered.front().copied() else {
+            while let Some(row) = snapshot_rows.pop_front() {
+                out.push(row);
+            }
+            break;
+        };
+        let Some((snap_key, _)) = snapshot_rows.front() else {
+            while let Some(((_, buf_key), op)) = buffered.pop_front() {
+                if let WriteOp::Put(value) = op {
+                    out.push((buf_key.clone(), value.clone()));
+                }
+            }
+            break;
+        };
+        match buf_key.cmp(snap_key) {
+            std::cmp::Ordering::Less => {
+                if let WriteOp::Put(value) = op {
+                    out.push((buf_key.clone(), value.clone()));
+                }
+                buffered.pop_front();
+            }
+            std::cmp::Ordering::Equal => {
+                if let WriteOp::Put(value) = op {
+                    out.push((buf_key.clone(), value.clone()));
+                }
+                buffered.pop_front();
+                snapshot_rows.pop_front();
+            }
+            std::cmp::Ordering::Greater => {
+                let row = snapshot_rows.pop_front().expect("front checked");
+                out.push(row);
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Streaming merged scan over the snapshot and the overlay: a peeking sorted
+/// merge that emits pairs in order without any temporary result queue.
+pub(crate) fn merged_scan_visit(
+    snapshot: &Option<Arc<dyn KvSnapshot>>,
+    write_buf: &BTreeMap<ConflictKey, WriteOp>,
+    partition: PartitionId,
+    start: &[u8],
+    end: &[u8],
+    visitor: &mut crate::kv::Visitor<'_>,
+) -> Result<(), DbError> {
+    if start >= end {
+        return Ok(());
+    }
+    let start_key = (partition, start.to_vec());
+    let end_key = (partition, end.to_vec());
+    let mut buffered = write_buf
+        .range((
+            std::ops::Bound::Included(start_key),
+            std::ops::Bound::Excluded(end_key),
+        ))
+        .peekable();
+
+    // Empty overlay fast path: pure snapshot streaming.
+    if buffered.peek().is_none() {
+        return snapshot
+            .as_ref()
+            .expect("transaction snapshot is present before commit")
+            .visit(partition, start, end, visitor);
+    }
+
+    let mut stopped = false;
+    let mut pending_error: Option<DbError> = None;
+    let emit = |key: &[u8],
+                value: &[u8],
+                visitor: &mut crate::kv::Visitor<'_>,
+                stopped: &mut bool,
+                pending_error: &mut Option<DbError>| {
+        if *stopped || pending_error.is_some() {
+            return;
+        }
+        match visitor(key, value) {
+            Ok(crate::kv::Visit::Continue) => {}
+            Ok(crate::kv::Visit::Stop) => *stopped = true,
+            Err(error) => *pending_error = Some(error),
+        }
+    };
+
+    // Peeking merge: at each base row, drain overlay entries sorting
+    // before it, replace on equality, and suppress tombstones. Overlay
+    // entries remaining after the base stream ends drain in order.
+    let mut base_visitor =
+        |base_key: &[u8], base_value: &[u8]| -> Result<crate::kv::Visit, DbError> {
+            while let Some(((_, buf_key), op)) = buffered.peek().copied() {
+                if buf_key.as_slice() < base_key {
+                    if let WriteOp::Put(value) = op {
+                        emit(buf_key, value, visitor, &mut stopped, &mut pending_error);
+                    }
+                    buffered.next();
+                } else {
+                    break;
+                }
+            }
+            let mut suppress_base = false;
+            if let Some(((_, buf_key), op)) = buffered.peek().copied()
+                && buf_key.as_slice() == base_key
+            {
+                if let WriteOp::Put(value) = op {
+                    emit(buf_key, value, visitor, &mut stopped, &mut pending_error);
+                }
+                buffered.next();
+                suppress_base = true;
+            }
+            if !suppress_base {
+                emit(
+                    base_key,
+                    base_value,
+                    visitor,
+                    &mut stopped,
+                    &mut pending_error,
+                );
+            }
+            if stopped || pending_error.is_some() {
+                Ok(crate::kv::Visit::Stop)
+            } else {
+                Ok(crate::kv::Visit::Continue)
+            }
+        };
+
+    snapshot
+        .as_ref()
+        .expect("transaction snapshot is present before commit")
+        .visit(partition, start, end, &mut base_visitor)?;
+
+    while !stopped && pending_error.is_none() {
+        let Some(((_, buf_key), op)) = buffered.next() else {
+            break;
+        };
+        if let WriteOp::Put(value) = op {
+            emit(buf_key, value, visitor, &mut stopped, &mut pending_error);
+        }
+    }
+    if let Some(error) = pending_error {
+        return Err(error);
+    }
+    Ok(())
+}
+
+/// Reverse counterpart of [`merged_scan_visit`].
+pub(crate) fn merged_scan_visit_reverse(
+    snapshot: &Option<Arc<dyn KvSnapshot>>,
+    write_buf: &BTreeMap<ConflictKey, WriteOp>,
+    partition: PartitionId,
+    start: &[u8],
+    end: &[u8],
+    visitor: &mut crate::kv::Visitor<'_>,
+) -> Result<(), DbError> {
+    if start >= end {
+        return Ok(());
+    }
+    let start_key = (partition, start.to_vec());
+    let end_key = (partition, end.to_vec());
+    let mut buffered = write_buf
+        .range((
+            std::ops::Bound::Included(start_key),
+            std::ops::Bound::Excluded(end_key),
+        ))
+        .rev()
+        .peekable();
+
+    if buffered.peek().is_none() {
+        return snapshot
+            .as_ref()
+            .expect("transaction snapshot is present before commit")
+            .visit_reverse(partition, start, end, visitor);
+    }
+
+    let mut stopped = false;
+    let mut pending_error: Option<DbError> = None;
+    let emit = |key: &[u8],
+                value: &[u8],
+                visitor: &mut crate::kv::Visitor<'_>,
+                stopped: &mut bool,
+                pending_error: &mut Option<DbError>| {
+        if *stopped || pending_error.is_some() {
+            return;
+        }
+        match visitor(key, value) {
+            Ok(crate::kv::Visit::Continue) => {}
+            Ok(crate::kv::Visit::Stop) => *stopped = true,
+            Err(error) => *pending_error = Some(error),
+        }
+    };
+
+    // Descending merge: at each base row, overlay entries sorting after
+    // it (strictly greater keys) emit first; equality and tombstones
+    // resolve exactly as the forward merge resolves them.
+    let mut base_visitor =
+        |base_key: &[u8], base_value: &[u8]| -> Result<crate::kv::Visit, DbError> {
+            while let Some(((_, buf_key), op)) = buffered.peek().copied() {
+                if buf_key.as_slice() > base_key {
+                    if let WriteOp::Put(value) = op {
+                        emit(buf_key, value, visitor, &mut stopped, &mut pending_error);
+                    }
+                    buffered.next();
+                } else {
+                    break;
+                }
+            }
+            let mut suppress_base = false;
+            if let Some(((_, buf_key), op)) = buffered.peek().copied()
+                && buf_key.as_slice() == base_key
+            {
+                if let WriteOp::Put(value) = op {
+                    emit(buf_key, value, visitor, &mut stopped, &mut pending_error);
+                }
+                buffered.next();
+                suppress_base = true;
+            }
+            if !suppress_base {
+                emit(
+                    base_key,
+                    base_value,
+                    visitor,
+                    &mut stopped,
+                    &mut pending_error,
+                );
+            }
+            if stopped || pending_error.is_some() {
+                Ok(crate::kv::Visit::Stop)
+            } else {
+                Ok(crate::kv::Visit::Continue)
+            }
+        };
+    snapshot
+        .as_ref()
+        .expect("transaction snapshot is present before commit")
+        .visit_reverse(partition, start, end, &mut base_visitor)?;
+    for ((_, buf_key), op) in buffered {
+        if stopped || pending_error.is_some() {
+            break;
+        }
+        if let WriteOp::Put(value) = op {
+            emit(buf_key, value, visitor, &mut stopped, &mut pending_error);
+        }
+    }
+    if let Some(error) = pending_error {
+        return Err(error);
+    }
+    Ok(())
+}
+
+/// An owned, frozen read position: the snapshot Arc plus a copy of the
+/// transaction overlay captured at one point in time (P3.1.3). Cursors hold
+/// this so a later session mutation cannot change rows they have yet to
+/// produce; the overlay copy is the spec's "one bounded snapshot copy at
+/// cursor open", bounded by the transaction's write volume. The snapshot
+/// keeps the underlying storage generation alive for as long as the view
+/// exists, exactly as it does for a live transaction.
+#[derive(Clone)]
+pub struct FrozenReadView {
+    snapshot: Option<Arc<dyn KvSnapshot>>,
+    overlay: BTreeMap<ConflictKey, WriteOp>,
+    snapshot_seq: u64,
+}
+
+impl FrozenReadView {
+    /// Freeze a transaction's read position: the same snapshot Arc (no copy)
+    /// and an owned clone of the overlay.
+    pub fn capture(txn: &Transaction) -> Self {
+        Self {
+            snapshot: txn.ctx.snapshot.clone(),
+            overlay: txn.ctx.write_buf.clone(),
+            snapshot_seq: txn.ctx.snapshot_seq,
+        }
+    }
+
+    pub fn snapshot_seq(&self) -> u64 {
+        self.snapshot_seq
+    }
+
+    pub fn get(&self, partition: PartitionId, key: &[u8]) -> Result<Option<Vec<u8>>, DbError> {
+        merged_get(&self.snapshot, &self.overlay, partition, key)
+    }
+
+    pub fn scan(
+        &self,
+        partition: PartitionId,
+        start: &[u8],
+        end: &[u8],
+    ) -> Result<Vec<KvPair>, DbError> {
+        merged_scan(&self.snapshot, &self.overlay, partition, start, end)
+    }
+
+    pub fn scan_visit(
+        &self,
+        partition: PartitionId,
+        start: &[u8],
+        end: &[u8],
+        visitor: &mut crate::kv::Visitor<'_>,
+    ) -> Result<(), DbError> {
+        merged_scan_visit(
+            &self.snapshot,
+            &self.overlay,
+            partition,
+            start,
+            end,
+            visitor,
+        )
+    }
+
+    pub fn scan_visit_reverse(
+        &self,
+        partition: PartitionId,
+        start: &[u8],
+        end: &[u8],
+        visitor: &mut crate::kv::Visitor<'_>,
+    ) -> Result<(), DbError> {
+        merged_scan_visit_reverse(
+            &self.snapshot,
+            &self.overlay,
+            partition,
+            start,
+            end,
+            visitor,
+        )
     }
 }

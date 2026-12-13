@@ -96,8 +96,10 @@ fn query_rows(storage: &Storage, catalog: &Catalog, sql: &str) -> Vec<Row> {
     let Statement::Query(query) = parsed.statement else {
         panic!("not a query");
     };
+    let frozen = std::sync::Arc::new(trixdb_storage::FrozenReadView::capture(&txn));
     let ctx = ReadContext {
         txn: &txn,
+        frozen: &frozen,
         catalog: &state,
         config: &cfg,
         binds: &[],

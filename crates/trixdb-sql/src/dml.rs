@@ -5,6 +5,7 @@ use sqlparser::ast::{
     TableObject, TableWithJoins, Update,
 };
 use trixdb_core::{DbError, Row, Value};
+use trixdb_storage::FrozenReadView;
 use trixdb_storage::key_codec;
 use trixdb_storage::{Storage, Transaction};
 
@@ -318,8 +319,10 @@ async fn insert_input_rows(
             Ok(InsertInputRows::Exprs(rows))
         }
         _ => {
+            let frozen = std::sync::Arc::new(trixdb_storage::FrozenReadView::capture(txn));
             let ctx = ReadContext {
                 txn,
+                frozen: &frozen,
                 catalog,
                 config,
                 binds,
@@ -553,7 +556,13 @@ pub async fn update(
         .all(|(column_idx, _)| !dependencies.contains(column_idx));
 
     let partitions = partitions_for_scan(txn, catalog, &table, predicate.as_ref())?;
-    let rows = scan_table_rows(txn, &table, &partitions, predicate.as_ref(), &env.cancel)?;
+    let rows = scan_table_rows(
+        &FrozenReadView::capture(txn),
+        &table,
+        &partitions,
+        predicate.as_ref(),
+        &env.cancel,
+    )?;
     let mut affected = 0u64;
     for located in rows {
         let original = Row::new(located.values.clone());
@@ -636,7 +645,13 @@ pub fn delete(
         .map(|expr| binder.bind(expr, &scope))
         .transpose()?;
     let partitions = partitions_for_scan(txn, catalog, &table, predicate.as_ref())?;
-    let rows = scan_table_rows(txn, &table, &partitions, predicate.as_ref(), cancel)?;
+    let rows = scan_table_rows(
+        &FrozenReadView::capture(txn),
+        &table,
+        &partitions,
+        predicate.as_ref(),
+        cancel,
+    )?;
     let mut affected = 0u64;
     for located in rows {
         let row = Row::new(located.values.clone());
