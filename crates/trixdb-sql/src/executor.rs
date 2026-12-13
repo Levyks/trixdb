@@ -1321,6 +1321,12 @@ struct AggState {
     sum: Value,
     extreme: Value,
     distinct_seen: Vec<Value>,
+    /// Hash buckets over `distinct_seen` indices (P3.2): membership probes
+    /// recheck equality only inside one bucket instead of scanning every
+    /// seen value, so DISTINCT aggregation is no longer quadratic in the
+    /// distinct count. Equality semantics are exactly the linear scan's —
+    /// the bucket is a lookup hint, never the decision.
+    distinct_buckets: HashMap<u64, Vec<usize>>,
 }
 
 impl AggState {
@@ -1331,6 +1337,7 @@ impl AggState {
             sum: Value::Null,
             extreme: Value::Null,
             distinct_seen: Vec::new(),
+            distinct_buckets: HashMap::new(),
         }
     }
 
@@ -1345,13 +1352,18 @@ impl AggState {
                 .as_ref()
                 .and_then(|arg| NumericDomain::for_type(&arg.data_type()));
             let identity = coerce_key_value(value.clone(), domain)?;
-            if self
-                .distinct_seen
+            use std::hash::{Hash, Hasher};
+            let mut hasher = std::collections::hash_map::DefaultHasher::new();
+            hash_key_position(&identity, domain, &mut hasher);
+            let hash = hasher.finish();
+            let bucket = self.distinct_buckets.entry(hash).or_default();
+            if bucket
                 .iter()
-                .any(|seen| key_position_eq(seen, &identity, domain))
+                .any(|index| key_position_eq(&self.distinct_seen[*index], &identity, domain))
             {
                 return Ok(());
             }
+            bucket.push(self.distinct_seen.len());
             self.distinct_seen.push(identity);
         }
         match self.func {
