@@ -719,3 +719,22 @@ Key discovery enabling clean excision: the legacy restriction was **inner-join-o
 ### MEASUREMENT-DISCIPLINE INCIDENT (important for all future work)
 
 Lazy execution invalidated bench timing loops that don't pull rows. Found+fixed: `merge_probe.rs` (reported 10µs artifact numbers — real numbers 10-35× higher), `endgame_trixdb.rs` (recorded before pull in every scan workload). Verified clean: **the v2 comparison harness** (`query_rows` drains inside the timed engine call; checksums consume every row) — all v2 ledger positions stand; `scan_probe.rs` pulls inside measure_min. Other diagnostic probes (join_decompose, floor_probe etc.) are suspect until individually audited — audit before trusting any probe output. Rule: **no timing without a pull inside the timed region, ever**.
+
+
+### v2 harness position after E5 lazy-scan slice (measured, checksums clean)
+
+`--quick` run, trixdb-memory vs sqlite-memory, post E4+E5:
+
+| workload | trixdb | sqlite | ratio | prior position |
+|---|---:|---:|---:|---|
+| join_audit_count | 69493 ops/s | 72150 | **0.96x — PARITY** | ~0.1x (10x behind) |
+| aggregate_group_by | 6220 | 7630 | 0.82x | beats sqlite earlier (noise variance) |
+| range_scan_100 | 25113 | 45504 | 0.55x | was parity — NEEDS INVESTIGATION, possible regression or noise |
+| index_branch_scan | 85499 | 167673 | 0.51x | was parity — same caveat |
+| point_select | 613874 | 1410437 | 0.44x | was 0.7x |
+| transfer_txn | 56016 | 140805 | 0.40x | was ahead of turso |
+| bulk_insert | 112088 | 1414027 | 0.08x | the biggest remaining gap (write path, E10) |
+
+Caveats: quick-mode noise on this host is documented ±50%; scan ratios need alternating-pair verification before conclusions. The join parity is structural (INL + count sink + lazy inputs + scan cost collapse) and consistent with the merge_probe measurements.
+
+**The remaining performance frontier is the WRITE path** (bulk 12x gap) — E10 territory — plus decode elimination (E9c) for scan-heavy shapes.
