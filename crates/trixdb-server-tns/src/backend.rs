@@ -47,6 +47,16 @@ impl OracleBackendFactory for TrixdbBackendFactory {
     async fn open_session(&self, login: LoginContext) -> Result<Arc<dyn OracleBackend>> {
         Ok(self.open_typed(login).await?)
     }
+
+    /// W3.2: the native typed session — the loop drives this surface
+    /// directly, with no transitional bridging, no rescanning and no
+    /// textual re-normalization.
+    async fn open_typed_session(
+        &self,
+        login: LoginContext,
+    ) -> Result<Arc<dyn tnswire::contract::BackendSession>> {
+        Ok(self.open_typed(login).await?)
+    }
 }
 
 /// OracleBackend implementation over an embedded [`Session`].
