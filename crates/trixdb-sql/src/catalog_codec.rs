@@ -422,12 +422,19 @@ fn encode_index(index: &IndexDef) -> Vec<u8> {
             crate::catalog::IndexKind::Secondary => INDEX_KIND_SECONDARY,
         },
     );
+    w.u8f(
+        6,
+        match index.nulls {
+            crate::catalog::UniqueNulls::ExemptAllNull => 1,
+            crate::catalog::UniqueNulls::ExemptAnyNull => 2,
+        },
+    );
     w.out
 }
 
 fn decode_index(data: &[u8]) -> Result<IndexDef, DbError> {
     let r = TlvReader::parse(data)?;
-    r.reject_unknown(&[1, 2, 3, 4, 5])?;
+    r.reject_unknown(&[1, 2, 3, 4, 5, 6])?;
     let columns = decode_nested_list(r.required(3)?)?
         .iter()
         .map(|item| decode_index_column(item))
@@ -442,12 +449,23 @@ fn decode_index(data: &[u8]) -> Result<IndexDef, DbError> {
             other => return Err(corrupt(format!("unknown index kind tag {other}"))),
         },
     };
+    let nulls = match r.fields.get(&6) {
+        // Absent means pre-policy encoding; the conservative legacy behavior
+        // was any-NULL exemption. No deployed stores exist either way.
+        None => crate::catalog::UniqueNulls::ExemptAnyNull,
+        Some(_) => match r.u8f(6)? {
+            1 => crate::catalog::UniqueNulls::ExemptAllNull,
+            2 => crate::catalog::UniqueNulls::ExemptAnyNull,
+            other => return Err(corrupt(format!("unknown unique-nulls tag {other}"))),
+        },
+    };
     Ok(IndexDef {
         id: r.u32f(1)?,
         name: r.strf(2)?,
         columns,
         unique: r.boolf(4)?,
         kind,
+        nulls,
     })
 }
 

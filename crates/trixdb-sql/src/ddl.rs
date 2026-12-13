@@ -30,6 +30,17 @@ use crate::rowstore::{
 };
 use crate::values::convert_data_type;
 
+/// Unique-constraint NULL policy for newly created constraints follows the
+/// creation-time dialect (K3.2): Oracle exempts only all-NULL keys while
+/// MySQL exempts any key containing NULL. The policy persists with the
+/// constraint definition; writers never consult the session dialect.
+fn creation_null_policy(config: &SessionConfig) -> crate::catalog::UniqueNulls {
+    match config.dialect {
+        crate::config::Dialect::Oracle => crate::catalog::UniqueNulls::ExemptAllNull,
+        crate::config::Dialect::MySql => crate::catalog::UniqueNulls::ExemptAnyNull,
+    }
+}
+
 pub async fn create_table(
     txn: &mut Transaction,
     storage: &Storage,
@@ -246,6 +257,9 @@ pub async fn create_table(
                 .collect(),
             unique: true,
             kind: crate::catalog::IndexKind::PrimaryAlias,
+            // PK components are non-null by definition; the policy is
+            // recorded for uniformity and never affects enforcement.
+            nulls: creation_null_policy(config),
         });
         next_index_id += 1;
     }
@@ -262,6 +276,7 @@ pub async fn create_table(
                 .collect(),
             unique: true,
             kind: crate::catalog::IndexKind::Secondary,
+            nulls: creation_null_policy(config),
         });
         next_index_id += 1;
     }
@@ -549,6 +564,7 @@ pub fn create_index(
         columns,
         unique: create.unique,
         kind: crate::catalog::IndexKind::Secondary,
+        nulls: creation_null_policy(config),
     };
     table.indexes.push(index.clone());
 
@@ -566,7 +582,7 @@ pub fn create_index(
     for row in rows {
         let values = table.index_values(&index, &row.values);
         if create.unique
-            && !values.iter().any(trixdb_core::Value::is_null)
+            && index.nulls.guard_required(&values)
             && seen.iter().any(|existing| {
                 existing.len() == values.len()
                     && existing
@@ -582,7 +598,7 @@ pub fn create_index(
         }
         seen.push(values.clone());
         let key_values = key_codec::canonical_key_tuple(&table.index_types(&index), &values)?;
-        if create.unique && !values.iter().any(trixdb_core::Value::is_null) {
+        if create.unique && index.nulls.guard_required(&values) {
             txn.put(
                 0,
                 unique_index_guard_key(table.id, index.id, &key_values),

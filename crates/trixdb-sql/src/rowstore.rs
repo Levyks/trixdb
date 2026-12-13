@@ -1124,9 +1124,10 @@ fn unique_index_guards<'a>(
         .filter(|index| index.unique)
         .filter_map(|index| {
             let values = table.index_values(index, row);
-            // SQL unique constraints permit multiple rows when any key
-            // component is NULL, so those rows intentionally have no guard.
-            if values.iter().any(Value::is_null) {
+            // The persisted constraint policy decides when NULL keys need a
+            // guard: Oracle exempts only all-NULL keys, MySQL exempts any key
+            // containing NULL. Writers always follow the definition.
+            if !index.nulls.guard_required(&values) {
                 return None;
             }
             // Canonicalize for the same reason as row keys: the guard
@@ -1198,10 +1199,9 @@ fn enforce_unique_indexes_impl(
     let partitions: Vec<_> = partition_ids.into_iter().collect();
     for index in table.physical_indexes().filter(|index| index.unique) {
         let index_values = table.index_values(index, row);
-        // Oracle permits multiple rows when any component of a nullable unique
-        // key is NULL. The engine follows that practical behavior for all
-        // unique keys containing NULL.
-        if index_values.iter().any(Value::is_null) {
+        // The persisted NULL policy decides when a key participates in
+        // uniqueness validation at all.
+        if !index.nulls.guard_required(&index_values) {
             continue;
         }
         let desc = index
