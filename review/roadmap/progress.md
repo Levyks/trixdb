@@ -2035,3 +2035,18 @@ oracle container may need restarting: docker start trixdb-bench-oracle).
 Roadmap queue G0-R1: COMPLETE. Endgame comparison: COMPLETE (permanent
 harness). Performance goal for scan/analytical workloads: EXPLICITLY OPEN
 per roadmap instructions — the remaining work is the P3 list above.
+
+### Scan-cost analysis (concrete, from code reading — verify by profiling)
+
+`Transaction::scan` (txn.rs:931) EAGERLY collects the entire merged range
+into a Vec<KvPair>: snapshot rows are collected with per-row key+value
+CLONES, then merge-copied again into the output vec. For a 100k-row COUNT(*)
+that is ~200k small allocations + full row-byte copies before any executor
+work — the prime suspect for the 420ns/row. `scan_visit` (streaming peeking
+merge, zero-copy-ish) EXISTS at txn.rs:1003 and LazyScan uses it — but the
+endgame COUNT(*) evidently does not benefit fully. Next session: (1) probe
+whether aggregate scans route through LazyScan/ScanExec or the eager path
+and why; (2) check whether snapshot.scan for the memory backend clones
+pairs per row even inside scan_visit — a borrowing visitor variant may be
+needed in the memory tree itself; (3) only then optimize. Do NOT optimize
+before the probe pins the cost center.
