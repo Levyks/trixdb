@@ -678,3 +678,31 @@ Lazy execution makes **dropped cursors vacuous**: `execute(SELECT)` without pull
 - Cache-eviction matrix row added: `text_cache_eviction_is_lru_and_bounded` proves LRU eviction + residency through parse-cache-hit deltas (cfg-gated on test-support).
 - Validation: 588/588 workspace, 527/527 gated, tns lanes green, clippy 0 both feature combos.
 - E4 is now functionally complete except residual spec-matrix polish (describe-fidelity rows); the lazy-cursor vacuous-test audit is documented in continuation 10.
+
+
+## Session continuation 11 — E5 workspace-memory separation (slice 1, committed)
+
+### What landed
+
+`OperatorLimits` split into honest primitives: `poll_cancel` (work cadence, no memory), `charge_workspace`/`release_workspace` (retained memory only), `account_row` retained solely where input rows ARE the retention (sort buffer, hash-join build, cross-join right side).
+
+Per-operator conversion:
+- **Global aggregate**: constant-space — states + one representative row charged once; a billion streamed rows cost only cancellation polls.
+- **Grouped aggregate**: charged per NEW GROUP (key + masked representative + state vector); rows hitting existing groups cost nothing but polling.
+- **Distinct**: charged per retained distinct key; duplicate rows uncharged.
+- **Sort**: charged per buffered row (as before) but now RELEASES per emitted row.
+- **INL chunks**: charge at fill, release at refill — chunk memory cycles instead of accumulating over the join's life (previously any long join eventually exceeded budget).
+
+### Acceptance evidence (e5_workspace.rs, 6 tests, all passing)
+
+- streaming COUNT/SUM over 20k rows completes in an 8 KiB workspace (~2 MB input) — impossible before this slice
+- 7-group aggregation fits 16 KiB; 20k distinct groups stop with structured ResourceExceeded
+- 20k-row sort stops at 16 KiB cap; DISTINCT charges keys not rows (7 distinct keys fit, 20k don't)
+- 20k×20k join completes in 64 KiB — chunk memory cycles
+
+Validation: 588/588 workspace + gated green at commit time.
+
+### E5 remaining (exact, in order)
+
+1. **Planning-time row production removal** — `compile_join_lookup` reads materialized outer rows at PLAN time (`distinct_lookup_values`) to parameterize the legacy scan-restriction path. This is the spec's "remove planning-time row production and preserve_rows for join inputs". Analysis: the modern INL already streams left rows through the executor interface and needs no materialization; the legacy JoinLookup restriction is the ONLY consumer of plan-time rows. `preserve_rows: !table.joins.is_empty()` (planner.rs:1119) materializes EVERY join outer scan eagerly even when INL handles it lazily. Next slice decides: excise the legacy restriction path (behavior change for non-INL-eligible joins — they fall to hash/nested loop, which never needed it) vs restructure scan planning to defer materialization.
+2. Bounded-decode schema caps, zero-budget/early-close/stuck-midfetch inventory rows, lazy sequence projection boundary, partial-output continuation.

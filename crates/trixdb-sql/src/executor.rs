@@ -112,25 +112,49 @@ impl OperatorLimits {
         }
     }
 
-    /// Account one input row: poll cancellation every 256 rows, charge the
-    /// row's estimated bytes against the budget, fail explicitly on either.
+    /// Poll cancellation at the input-row cadence. This is control-flow
+    /// only — no memory is charged here (E5): rows examined are work, not
+    /// retained workspace, and a constant-space streaming operator must not
+    /// hit a memory cap for scanning many rows.
+    pub(crate) fn poll_cancel(&mut self, examined: u64) -> Result<(), DbError> {
+        if examined.is_multiple_of(256) {
+            self.cancel.check()?;
+        }
+        Ok(())
+    }
+
+    /// Charge retained workspace bytes against the operator budget. Only
+    /// memory the operator actually keeps — group state, distinct keys,
+    /// sort buffers, join build rows, pending chunk rows — is charged here,
+    /// at the moment it is retained.
+    pub(crate) fn charge_workspace(&mut self, bytes: u64, operator: &str) -> Result<(), DbError> {
+        self.charged += bytes;
+        if self.charged > self.budget_bytes {
+            return Err(DbError::ResourceExceeded(format!(
+                "{operator} retained workspace exceeds the operator budget of {} bytes",
+                self.budget_bytes
+            )));
+        }
+        Ok(())
+    }
+
+    /// Release retained workspace when state is freed, so later operators in
+    /// the same pipeline can use the capacity.
+    pub(crate) fn release_workspace(&mut self, bytes: u64) {
+        self.charged = self.charged.saturating_sub(bytes);
+    }
+
+    /// Account one input row that IS the retention — build-side hash join
+    /// rows and sort buffer rows are kept whole, so their estimated bytes
+    /// are the workspace charge. Cancellation polls at the same cadence.
     pub(crate) fn account_row(
         &mut self,
         examined: u64,
         row: &Row,
         operator: &str,
     ) -> Result<(), DbError> {
-        if examined.is_multiple_of(256) {
-            self.cancel.check()?;
-        }
-        self.charged += estimate_row_bytes(row);
-        if self.charged > self.budget_bytes {
-            return Err(DbError::ResourceExceeded(format!(
-                "{operator} materialization exceeds the operator budget of {} bytes",
-                self.budget_bytes
-            )));
-        }
-        Ok(())
+        self.poll_cancel(examined)?;
+        self.charge_workspace(estimate_row_bytes(row), operator)
     }
 }
 
@@ -739,7 +763,10 @@ impl Executor for DistinctExec {
     fn next_row(&mut self) -> Result<Option<Row>, DbError> {
         while let Some(row) = self.input.next_row()? {
             self.examined += 1;
-            self.limits.account_row(self.examined, &row, "distinct")?;
+            // E5: input rows are work, not workspace — poll cancellation per
+            // row but charge memory only when a previously-unseen key is
+            // retained. Duplicate rows cost nothing but the probe.
+            self.limits.poll_cancel(self.examined)?;
             let width = self.distinct_width.unwrap_or(row.values.len());
             let domains = &self.key_domains[..width];
             let key = coerce_key_row(&row.values[..width], domains)?;
@@ -748,6 +775,9 @@ impl Executor for DistinctExec {
                 .iter()
                 .any(|seen| key_rows_equal(seen, &key, domains));
             if !duplicate {
+                let retained = estimate_row_bytes(&row)
+                    + key.iter().map(|v| estimate_row_bytes(&Row::new(vec![v.clone()]))).sum::<u64>();
+                self.limits.charge_workspace(retained, "distinct")?;
                 self.seen.push(row.clone());
                 self.seen_keys.push(key);
                 return Ok(Some(row));
@@ -854,7 +884,13 @@ impl Executor for SortExec {
         if !self.initialized {
             self.initialize()?;
         }
-        Ok(self.rows.pop_front())
+        let row = self.rows.pop_front();
+        if let Some(ref emitted) = row {
+            // E5 release discipline: emitted rows leave the operator's
+            // workspace — downstream retention is the consumer's charge.
+            self.limits.release_workspace(estimate_row_bytes(emitted));
+        }
+        Ok(row)
     }
 }
 
@@ -1348,6 +1384,12 @@ impl IndexedNestedLoopExec {
             if self.left_exhausted {
                 return Ok(false);
             }
+            // E5 release discipline: the previous chunk's retention returns
+            // to the budget before the refill — chunk memory is transient,
+            // not cumulative over the join's life.
+            for row in &self.chunk_rows {
+                self.limits.release_workspace(estimate_row_bytes(row));
+            }
             self.chunk_rows.clear();
             self.groups.clear();
             let mut bytes = 0usize;
@@ -1357,11 +1399,9 @@ impl IndexedNestedLoopExec {
                     break;
                 };
                 self.examined += 1;
-                if self.examined.is_multiple_of(256) {
-                    self.limits.cancel.check()?;
-                }
+                self.limits.poll_cancel(self.examined)?;
                 self.limits
-                    .account_row(self.examined, &row, "indexed nested loop")?;
+                    .charge_workspace(estimate_row_bytes(&row), "indexed nested loop")?;
                 bytes += row.values.len() * 16;
                 self.chunk_rows.push(row);
             }
@@ -2377,14 +2417,23 @@ impl HashAggregateExec {
             // exactly once, states see rows in the same scan order (P3.2).
             let aggregates = &self.aggregates;
             let limits = &mut self.limits;
+            // Constant-space accounting (E5): the states vector and one
+            // representative row are the entire retention — charged once —
+            // while a billion streamed rows cost only cancellation polls.
+            limits.charge_workspace((states.len() as u64) * 128, "hash aggregate")?;
+            let mut representative_charged = false;
             input.drain(&mut |row| {
                 row_count += 1;
-                limits.account_row(row_count as u64, row, "hash aggregate")?;
+                limits.poll_cancel(row_count as u64)?;
                 if !saw_row {
                     // The single group's representative row is the first input
                     // row, exactly as the grouped path materializes it. The
                     // drain borrow ends with the callback, so this must clone.
                     base_row = row.clone();
+                    if !representative_charged {
+                        limits.charge_workspace(estimate_row_bytes(&base_row), "hash aggregate")?;
+                        representative_charged = true;
+                    }
                 }
                 saw_row = true;
                 for (state, spec) in states.iter_mut().zip(aggregates) {
@@ -2476,9 +2525,25 @@ impl HashAggregateExec {
         let aggregates = &self.aggregates;
         let limits = &mut self.limits;
         let mut key_scratch: Vec<Value> = Vec::with_capacity(group_exprs.len());
+        // Per-group retention accounting (E5): rows streaming into existing
+        // groups cost only a cancellation poll; memory charges happen exactly
+        // when a new group's key + representative row + state vector is
+        // retained. `charge_group` centralizes the estimate so every group
+        // creation site below stays consistent.
+        let charge_group = |limits: &mut OperatorLimits,
+                            key: &[Value],
+                            representative: &Row,
+                            state_count: usize|
+         -> Result<(), DbError> {
+            let key_bytes = key.iter().map(|v| estimate_row_bytes(&Row::new(vec![v.clone()]))).sum::<u64>();
+            limits.charge_workspace(
+                key_bytes + estimate_row_bytes(representative) + (state_count as u64) * 128,
+                "hash aggregate",
+            )
+        };
         input.drain(&mut |row| {
             row_count += 1;
-            limits.account_row(row_count as u64, row, "hash aggregate")?;
+            limits.poll_cancel(row_count as u64)?;
             let index = if single_int_key {
                 let value = group_exprs[0].eval(row, None)?;
                 let int_key = match value {
@@ -2495,9 +2560,11 @@ impl HashAggregateExec {
                         Some(index) => *index,
                         None => {
                             let index = groups.len();
+                            let representative = mask_row(row);
+                            charge_group(limits, &[Value::Int64(key)], &representative, aggregates.len())?;
                             groups.push((
                                 vec![Value::Int64(key)],
-                                mask_row(row),
+                                representative,
                                 aggregates.iter().map(AggState::new).collect(),
                             ));
                             int_map.insert(key, index);
@@ -2508,9 +2575,11 @@ impl HashAggregateExec {
                         Some(index) => index,
                         None => {
                             let index = groups.len();
+                            let representative = mask_row(row);
+                            charge_group(limits, &[Value::Null], &representative, aggregates.len())?;
                             groups.push((
                                 vec![Value::Null],
-                                mask_row(row),
+                                representative,
                                 aggregates.iter().map(AggState::new).collect(),
                             ));
                             int_null_group = Some(index);
@@ -2536,9 +2605,11 @@ impl HashAggregateExec {
                     Some(index) => index,
                     None => {
                         let index = groups.len();
+                        let representative = mask_row(row);
+                        charge_group(limits, &key, &representative, aggregates.len())?;
                         groups.push((
                             key,
-                            mask_row(row),
+                            representative,
                             aggregates.iter().map(AggState::new).collect(),
                         ));
                         hash_table.entry(hash).or_default().push(index);
