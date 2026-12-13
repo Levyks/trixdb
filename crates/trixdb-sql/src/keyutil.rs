@@ -312,6 +312,36 @@ mod tests {
         assert_eq!(decoded, value);
     }
 
+    /// Truncated canonical decimal keys must error at every prefix length —
+    /// covering-index decode reads storage bytes directly and must never
+    /// panic or silently misread corruption.
+    #[test]
+    fn truncated_decimal_keys_error_at_every_prefix() {
+        use rust_decimal::Decimal;
+        use trixdb_core::Value;
+        let ty = DataType::Decimal {
+            precision: None,
+            scale: None,
+        };
+        let encoded = key_codec::encode_key_component(&Value::Decimal(Decimal::from(5)), false);
+        assert!(encoded.len() > 2);
+        for len in 0..encoded.len() {
+            assert!(
+                decode_exact_key_component(&encoded[..len], 0, &ty, false).is_err(),
+                "truncated decimal key of len {len} must error"
+            );
+        }
+        // Even a complete decimal key must refuse reconstruction: canonical
+        // keys normalize scale (5, 5.0 and 5.00 share bytes), so the original
+        // SQL value is unrecoverable and decode must error rather than
+        // misread. This is why covering indexes exclude decimal/float columns.
+        let err = decode_exact_key_component(&encoded, 0, &ty, false).unwrap_err();
+        assert!(
+            err.to_string().contains("lossy key representation"),
+            "decimal keys are deliberately lossy, got: {err}"
+        );
+    }
+
     #[test]
     fn exact_key_components_roundtrip_in_both_directions() {
         for desc in [false, true] {

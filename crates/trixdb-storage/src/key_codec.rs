@@ -557,6 +557,73 @@ mod tests {
     use super::*;
     use std::cmp::Ordering;
 
+    /// Golden bytes: canonical decimal key forms. NUMBER keys must be
+    /// representation-independent — Int64 fast-path payloads, integral
+    /// decimals and scaled decimals of the same numeric value encode
+    /// identically. These bytes are the on-disk format; changing them is a
+    /// format break and must be deliberate.
+    #[test]
+    fn golden_canonical_decimal_key_bytes() {
+        let decimal_ty = DataType::Decimal {
+            precision: None,
+            scale: None,
+        };
+        let five = canonical_key_value(&decimal_ty, &Value::Int64(5)).unwrap();
+        assert_eq!(five, Value::Decimal(Decimal::from(5)));
+        // All representations of numeric 5 share one key encoding.
+        let lifted = encode_key_component(&five, false);
+        let integral = encode_key_component(&Value::Decimal("5".parse().unwrap()), false);
+        let scaled = encode_key_component(&Value::Decimal("5.0".parse().unwrap()), false);
+        let scaled2 = encode_key_component(&Value::Decimal("5.00".parse().unwrap()), false);
+        assert_eq!(lifted, integral);
+        assert_eq!(integral, scaled);
+        assert_eq!(scaled, scaled2);
+        // Decimal zero is the single-byte special case 0x80 after the tags;
+        // nonzero values carry sign/exponent/digit payloads and must be
+        // longer — probes rely on this ordering shape.
+        let zero = encode_key_component(&Value::Decimal(Decimal::ZERO), false);
+        assert_eq!(zero, vec![KEY_TAG_NON_NULL, 0x80]);
+        assert!(lifted.len() > zero.len());
+    }
+
+    /// Golden ordering: canonical numeric keys sort numerically across
+    /// signs, magnitudes and scales — the property every range probe assumes.
+    #[test]
+    fn golden_numeric_key_ordering() {
+        use std::str::FromStr;
+        let ordered = [
+            "-1000000", "-5.5", "-5", "-0.001", "0", "0.001", "4.999", "5", "5.001", "1000000",
+        ];
+        let keys: Vec<Vec<u8>> = ordered
+            .iter()
+            .map(|text| {
+                encode_key_component(&Value::Decimal(Decimal::from_str(text).unwrap()), false)
+            })
+            .collect();
+        for pair in keys.windows(2) {
+            assert!(pair[0] < pair[1], "key ordering must be numeric: {pair:?}");
+        }
+        // And the Int64 fast path interleaves correctly once canonicalized.
+        let decimal_ty = DataType::Decimal {
+            precision: None,
+            scale: None,
+        };
+        let minus_five = canonical_key_value(&decimal_ty, &Value::Int64(-5)).unwrap();
+        assert_eq!(
+            encode_key_component(&minus_five, false),
+            keys[2],
+            "canonicalized Int64(-5) must share the decimal key bytes"
+        );
+    }
+
+    /// Signed float zero encodes canonically: -0.0 and 0.0 are the same key.
+    #[test]
+    fn golden_signed_zero_float_keys() {
+        let pos = encode_key_component(&Value::Float64(0.0), false);
+        let neg = encode_key_component(&Value::Float64(-0.0), false);
+        assert_eq!(pos, neg, "signed zeros must share key bytes");
+    }
+
     #[test]
     fn row_round_trip() {
         let values = vec![

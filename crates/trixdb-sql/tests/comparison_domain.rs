@@ -773,3 +773,44 @@ async fn mixed_representation_range_probes_cover_all_representations() {
         "range probe must cover both representations (2,3,4,5,6,7)"
     );
 }
+
+/// K2: join lookups across mixed-representation NUMBER keys must find every
+/// match — the lookup probe canonicalizes exactly like stored keys, so a
+/// decimal join cannot lose rows across the Int64/Decimal boundary.
+#[tokio::test]
+async fn mixed_representation_join_lookup_finds_all_representations() {
+    let engine = fresh_engine().await;
+    let mut session = engine.session(SessionConfig::oracle());
+    session
+        .execute("CREATE TABLE jl_a(id NUMBER, v INTEGER)", &[])
+        .await
+        .unwrap();
+    session
+        .execute("CREATE TABLE jl_b(id NUMBER PRIMARY KEY, w INTEGER)", &[])
+        .await
+        .unwrap();
+    // Left side integer input, right side decimal input — same numeric keys.
+    for n in 1..=5 {
+        session
+            .execute(&format!("INSERT INTO jl_a VALUES ({n}, {n})"), &[])
+            .await
+            .unwrap();
+        session
+            .execute(&format!("INSERT INTO jl_b VALUES ({n}.0, {n}0)"), &[])
+            .await
+            .unwrap();
+    }
+    session.commit().await.unwrap();
+    let result = session
+        .execute(
+            "SELECT COUNT(*) FROM jl_a a JOIN jl_b b ON a.id = b.id",
+            &[],
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        rows(result).await[0][0],
+        Value::Int64(5),
+        "join across representations must match all five keys"
+    );
+}

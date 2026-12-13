@@ -889,13 +889,14 @@ fn compile_join_lookup(
 /// but cross-FLOAT lookup coercion can be narrower than SQL equality. Keep the
 /// rewrite to representations whose key ordering is exact for SQL equality.
 fn lookup_types_exactly_compatible(left: &DataType, right: &DataType) -> bool {
-    // Decimal-typed columns may physically mix Int64 fast-path and Decimal
-    // representations whose key encodings differ; until K2 canonicalizes
-    // numeric keys, no decimal-involving lookup can prove coverage.
-    if matches!(left, DataType::Decimal { .. }) || matches!(right, DataType::Decimal { .. }) {
-        return false;
-    }
-    if matches!(left, DataType::Int64) && matches!(right, DataType::Int64) {
+    // Exact numeric pairs: K2 canonical keys make every representation of one
+    // numeric value share key bytes, and convert_probe_value enforces exact
+    // cross-type probe conversion (fractional decimal probing an integer
+    // column yields no probe at all), so integer/decimal join keys in any
+    // combination prove coverage. FLOAT involvement stays excluded: SQL
+    // floating-point equality and key ordering deliberately differ.
+    let exact_numeric = |ty: &DataType| matches!(ty, DataType::Int64 | DataType::Decimal { .. });
+    if exact_numeric(left) && exact_numeric(right) {
         return true;
     }
     matches!(
