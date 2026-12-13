@@ -322,6 +322,17 @@ pub fn decode_row_into(bytes: &[u8], out: &mut Vec<Value>) -> Result<(), DbError
         pos: 0,
     };
     let len = cursor.varint_usize()?;
+    // Bounded decode (E5): the column count is persisted data and must never
+    // drive an unvalidated allocation. Every encoded value occupies at least
+    // one payload byte (the variant varint), so a count exceeding the payload
+    // size is impossible for valid rows — corruption is rejected before the
+    // reserve, never after a multi-gigabyte allocation attempt.
+    if len > payload.len() {
+        return Err(DbError::Storage(format!(
+            "row value claims {len} columns in {} payload bytes",
+            payload.len()
+        )));
+    }
     out.clear();
     out.reserve(len);
     for _ in 0..len {
@@ -373,6 +384,22 @@ pub fn decode_row_projected_into(
         pos: 0,
     };
     let len = cursor.varint_usize()?;
+    // Bounded decode (E5): schema-exact validation before any allocation —
+    // rows encode exactly the schema width, so a mismatch is corruption, and
+    // the count can never exceed the payload size (one byte minimum per
+    // value). Both checks precede the reserve.
+    if len != needed.len() {
+        return Err(DbError::Storage(format!(
+            "row value has {len} columns, expected {}",
+            needed.len()
+        )));
+    }
+    if len > payload.len() {
+        return Err(DbError::Storage(format!(
+            "row value claims {len} columns in {} payload bytes",
+            payload.len()
+        )));
+    }
     out.clear();
     out.reserve(len);
     for index in 0..len {
@@ -383,12 +410,6 @@ pub fn decode_row_projected_into(
         return Err(DbError::Storage(format!(
             "row value has {} trailing bytes",
             payload.len() - cursor.pos
-        )));
-    }
-    if len != needed.len() {
-        return Err(DbError::Storage(format!(
-            "row value has {len} columns, expected {}",
-            needed.len()
         )));
     }
     Ok(())
@@ -802,4 +823,67 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn corrupt_column_count_is_structured_error_not_huge_allocation() {
+        // E5 bounded decode: a row claiming billions of columns in a handful
+        // of payload bytes must fail with a structured storage error BEFORE
+        // any reserve — never an allocation abort.
+        let mut row = vec![ROW_FORMAT_V1];
+        let mut n: u64 = 1 << 32;
+        loop {
+            let mut byte = (n & 0x7f) as u8;
+            n >>= 7;
+            if n != 0 {
+                byte |= 0x80;
+            }
+            row.push(byte);
+            if n == 0 {
+                break;
+            }
+        }
+        row.extend_from_slice(&[0, 0, 0]);
+        let mut out = Vec::new();
+        let err = decode_row_into(&row, &mut out).expect_err("corrupt count must error");
+        assert!(
+            matches!(err, DbError::Storage(_)),
+            "structured storage error, got {err:?}"
+        );
+        assert!(out.is_empty(), "no partial allocation survives");
+
+        let needed = [true, true];
+        let err = decode_row_projected_into(&row, &needed, &mut out)
+            .expect_err("schema mismatch must error before decode");
+        assert!(matches!(err, DbError::Storage(_)));
+    }
+
+    #[test]
+    fn corrupt_truncated_and_versioned_rows_are_structured_errors() {
+        let mut out = Vec::new();
+        let err = decode_row_into(&[0xEE, 1, 0], &mut out).expect_err("bad version");
+        assert!(matches!(err, DbError::Storage(_)));
+        let err = decode_row_into(&[], &mut out).expect_err("empty row");
+        assert!(matches!(err, DbError::Storage(_)));
+        let err = decode_row_into(&[ROW_FORMAT_V1, 3, 0], &mut out).expect_err("truncated");
+        assert!(matches!(err, DbError::Storage(_)));
+    }
+
+    #[test]
+    fn valid_rows_still_decode_exactly() {
+        let values = vec![
+            Value::Int64(42),
+            Value::Varchar("hello".into()),
+            Value::Null,
+        ];
+        let encoded = encode_row(&values).unwrap();
+        let mut out = Vec::new();
+        decode_row_into(&encoded, &mut out).expect("valid row decodes");
+        assert_eq!(out, values);
+        let needed = [true, false, true];
+        let mut projected = Vec::new();
+        decode_row_projected_into(&encoded, &needed, &mut projected).expect("projected decode");
+        assert_eq!(projected[0], Value::Int64(42));
+        assert_eq!(projected[2], Value::Null);
+    }
+
 }
