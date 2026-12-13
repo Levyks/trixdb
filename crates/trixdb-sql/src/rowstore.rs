@@ -1469,13 +1469,21 @@ pub(crate) struct LazyScan<'a> {
     /// Whether any consumer reads a column value. When false (COUNT(*)
     /// shape) chunk rows store no value bytes at all.
     copy_values: bool,
+    /// Reverse row-range scans walk each partition descending, resuming by
+    /// exclusive upper bound (P3.1.3). Only the planner's ordering analysis
+    /// may set this; scan order is otherwise the forward physical order.
+    desc: bool,
     /// Buffered raw row (key, bytes) pairs of the current chunk.
     row_chunk: std::collections::VecDeque<(Vec<u8>, Vec<u8>)>,
     /// Buffered index keys of the current chunk awaiting row probes.
     index_chunk: std::collections::VecDeque<Vec<u8>>,
-    /// Exclusive resume position: inclusive scan start for the next chunk
-    /// within the current partition range.
+    /// Exclusive resume position: for forward scans the inclusive scan
+    /// start of the next chunk, for reverse scans the exclusive upper
+    /// bound of the next chunk.
     resume: Option<Vec<u8>>,
+    /// Range start of the current partition scan (reverse iteration needs
+    /// both bounds; forward scans rebuild it into `resume` anyway).
+    range_start: Option<Vec<u8>>,
     /// Range end of the current partition scan.
     range_end: Vec<u8>,
     phase: ScanPhase,
@@ -1483,13 +1491,17 @@ pub(crate) struct LazyScan<'a> {
 }
 
 impl<'a> LazyScan<'a> {
-    pub(crate) fn new(
+    /// Constructor with explicit scan direction. `desc` reverses only
+    /// row-range scans — point lookups are direction-neutral and index
+    /// scans never reverse (their order is index order either way).
+    pub(crate) fn with_direction(
         txn: &'a Transaction,
         table: &TableDef,
         partitions: Vec<PartitionMeta>,
         predicate: Option<&BoundExpr>,
         needed_columns: Option<Vec<bool>>,
         instr: Option<&'a PlanInstrumentation>,
+        desc: bool,
     ) -> Self {
         let force_base = instr.is_some_and(|instr| instr.controls.force_base_scan);
         let access = decide_access(table, predicate, force_base);
@@ -1519,6 +1531,7 @@ impl<'a> LazyScan<'a> {
         let copy_values = needed_columns
             .as_ref()
             .is_none_or(|needed| needed.iter().any(|needed| *needed));
+        let desc = desc && matches!(access, AccessDecision::RowRange { .. });
         Self {
             txn,
             table: table.clone(),
@@ -1527,14 +1540,21 @@ impl<'a> LazyScan<'a> {
             access,
             needed_columns,
             copy_values,
+            desc,
             instr,
             row_chunk: std::collections::VecDeque::new(),
             index_chunk: std::collections::VecDeque::new(),
             resume: None,
+            range_start: None,
             range_end: Vec::new(),
             phase: ScanPhase::PartitionDone,
             point_done: false,
         }
+    }
+
+    /// Whether this scan yields rows in descending physical key order.
+    pub(crate) fn is_desc(&self) -> bool {
+        self.desc
     }
 
     /// Pull the next row in scan order, or `None` at end of the last
@@ -1587,7 +1607,13 @@ impl<'a> LazyScan<'a> {
                 self.phase = ScanPhase::PartitionDone;
             }
             AccessDecision::RowRange { start, end } => {
-                self.resume = Some(start.clone());
+                if self.desc {
+                    // Reverse chunks resume downward from the range end.
+                    self.resume = Some(end.clone());
+                } else {
+                    self.resume = Some(start.clone());
+                }
+                self.range_start = Some(start.clone());
                 self.range_end = end.clone();
                 self.phase = ScanPhase::Rows;
             }
@@ -1603,6 +1629,9 @@ impl<'a> LazyScan<'a> {
     /// Pull one chunk of row bytes for the current row-range scan. Fewer
     /// than a full chunk means the range is exhausted.
     fn refill_rows(&mut self) -> Result<(), DbError> {
+        if self.desc {
+            return self.refill_rows_reverse();
+        }
         let partition = self.current_partition.as_ref().expect("partition").id;
         let start = self.resume.clone().expect("resume position");
         let end = self.range_end.clone();
@@ -1639,6 +1668,61 @@ impl<'a> LazyScan<'a> {
                 let mut next = key;
                 next.push(0);
                 self.resume = Some(next);
+            }
+            _ => {
+                self.phase = ScanPhase::PartitionDone;
+            }
+        }
+        if self.row_chunk.is_empty() {
+            self.phase = ScanPhase::PartitionDone;
+        }
+        Ok(())
+    }
+
+    /// Reverse counterpart of [`LazyScan::refill_rows`]: pulls one chunk in
+    /// descending key order. The resume position is an EXCLUSIVE upper
+    /// bound — after a chunk stops at its smallest yielded key K the next
+    /// chunk scans `[start, K)`, so K is never re-emitted and no valid key
+    /// is skipped (P3.1.3).
+    fn refill_rows_reverse(&mut self) -> Result<(), DbError> {
+        let partition = self.current_partition.as_ref().expect("partition").id;
+        let start = self.range_start.clone().expect("range start");
+        let end = self.resume.clone().expect("resume position");
+        if start >= end {
+            self.phase = ScanPhase::PartitionDone;
+            return Ok(());
+        }
+        let mut count = 0usize;
+        let copy_values = self.copy_values;
+        let mut chunk: std::collections::VecDeque<(Vec<u8>, Vec<u8>)> =
+            std::collections::VecDeque::new();
+        // Keys arrive descending; the chunk drains in that same order. The
+        // smallest key of the chunk is the LAST one visited, so it is the
+        // chunk tail — no per-row tracking copy needed.
+        self.txn
+            .scan_visit_reverse(partition, &start, &end, &mut |key, value| {
+                chunk.push_back((
+                    key.to_vec(),
+                    if copy_values {
+                        value.to_vec()
+                    } else {
+                        Vec::new()
+                    },
+                ));
+                count += 1;
+                if count >= SCAN_CHUNK {
+                    Ok(trixdb_storage::Visit::Stop)
+                } else {
+                    Ok(trixdb_storage::Visit::Continue)
+                }
+            })?;
+        let last_key = chunk.back().map(|(key, _)| key.clone());
+        self.row_chunk = chunk;
+        match last_key {
+            Some(key) if count >= SCAN_CHUNK => {
+                // Exclusive upper bound resume: [start, key) never re-emits
+                // this key and never skips a valid one.
+                self.resume = Some(key);
             }
             _ => {
                 self.phase = ScanPhase::PartitionDone;

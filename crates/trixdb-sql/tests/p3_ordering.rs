@@ -274,3 +274,158 @@ async fn non_projected_pk_ordering_correct() {
         "carry-resolution must order by non-projected id"
     );
 }
+
+// ---- P3.1.3 reverse-scan adversarial battery ----
+
+async fn big_fixture(rows: i64) -> trixdb_sql::Session {
+    let engine = Engine::in_memory().unwrap();
+    let mut session = engine.session(SessionConfig::oracle());
+    session
+        .execute("CREATE TABLE big (id NUMBER PRIMARY KEY, v NUMBER)", &[])
+        .await
+        .unwrap();
+    let insert = session
+        .prepare("INSERT INTO big (id, v) VALUES (?, ?)")
+        .await
+        .unwrap();
+    // Insert in scrambled order so physical write order never coincides
+    // with key order.
+    let mut order: Vec<i64> = (1..=rows).collect();
+    order.rotate_left((97 % rows) as usize);
+    order.reverse();
+    let batch: Vec<Vec<Value>> = order
+        .iter()
+        .map(|id| vec![Value::Int64(*id), Value::Int64(id * 7 % 1000)])
+        .collect();
+    session.execute_many(&insert, &batch).await.unwrap();
+    session.execute("COMMIT", &[]).await.unwrap();
+    session
+}
+
+#[tokio::test]
+async fn descending_scan_exact_across_chunk_boundaries() {
+    // 300 rows straddle the 128-row scan chunk twice. Every key must arrive
+    // exactly once, strictly descending — validating the exclusive upper
+    // bound resume skips nothing and re-emits nothing.
+    let rows = 300i64;
+    let mut session = big_fixture(rows).await;
+    let result = session
+        .execute("SELECT id FROM big ORDER BY id DESC", &[])
+        .await
+        .unwrap();
+    let got = ids(result);
+    let expected: Vec<i64> = (1..=rows).rev().collect();
+    assert_eq!(got, expected);
+}
+
+#[tokio::test]
+async fn descending_with_predicate_range_exact() {
+    // A bounded range scan in reverse: only keys inside the predicate range,
+    // descending, exactly once.
+    let rows = 300i64;
+    let mut session = big_fixture(rows).await;
+    let result = session
+        .execute(
+            "SELECT id FROM big WHERE id >= 50 AND id < 250 ORDER BY id DESC",
+            &[],
+        )
+        .await
+        .unwrap();
+    let got = ids(result);
+    let expected: Vec<i64> = (50..250).rev().collect();
+    assert_eq!(got, expected);
+}
+
+#[tokio::test]
+async fn descending_fetch_first_returns_top_keys() {
+    let rows = 300i64;
+    let mut session = big_fixture(rows).await;
+    let result = session
+        .execute(
+            "SELECT id FROM big ORDER BY id DESC FETCH FIRST 10 ROWS ONLY",
+            &[],
+        )
+        .await
+        .unwrap();
+    assert_eq!(ids(result), (291..=300).rev().collect::<Vec<_>>());
+}
+
+#[tokio::test]
+async fn rownum_numbering_unaffected_by_desc_order() {
+    // ROWNUM numbers rows in scan production order BEFORE the sort. With
+    // reversal forbidden under needs_rownum, rownum 1 must be the smallest
+    // key (forward scan), even though final output is descending.
+    let rows = 50i64;
+    let mut session = big_fixture(rows).await;
+    let result = session
+        .execute(
+            "SELECT id, ROWNUM FROM big WHERE ROWNUM <= 5 ORDER BY id DESC",
+            &[],
+        )
+        .await
+        .unwrap();
+    let ExecResult::Rows(rows_out) = result else {
+        panic!()
+    };
+    let pairs: Vec<(i64, i64)> = rows_out
+        .into_rows()
+        .iter()
+        .map(|row| match (&row.values[0], &row.values[1]) {
+            (Value::Int64(id), Value::Int64(rn)) => (*id, *rn),
+            other => panic!("unexpected {other:?}"),
+        })
+        .collect();
+    // The first five rows of the FORWARD scan numbered 1..5, output
+    // descending: ids 5,4,3,2,1 carrying rownums 5,4,3,2,1 respectively.
+    assert_eq!(
+        pairs,
+        vec![(5, 5), (4, 4), (3, 3), (2, 2), (1, 1)],
+        "ROWNUM must follow forward scan production order"
+    );
+}
+
+#[tokio::test]
+async fn mixed_direction_keys_keep_correct_order() {
+    // ORDER BY id DESC, v ASC can never match a single scan direction: the
+    // sort must remain — and produce correct results.
+    let rows = 60i64;
+    let mut session = big_fixture(rows).await;
+    let result = session
+        .execute("SELECT id, v FROM big ORDER BY id DESC, v ASC", &[])
+        .await
+        .unwrap();
+    let ExecResult::Rows(rows_out) = result else {
+        panic!()
+    };
+    let got: Vec<i64> = rows_out
+        .into_rows()
+        .iter()
+        .map(|row| match row.values[0] {
+            Value::Int64(v) => v,
+            ref other => panic!("unexpected {other:?}"),
+        })
+        .collect();
+    let expected: Vec<i64> = (1..=rows).rev().collect();
+    assert_eq!(got, expected, "id DESC dominates; v ties impossible here");
+}
+
+#[tokio::test]
+async fn descending_scan_sees_uncommitted_overlay() {
+    // The reverse overlay merge: rows written in the same transaction must
+    // appear in reverse scans before commit.
+    let rows = 140i64;
+    let mut session = big_fixture(rows).await;
+    session
+        .execute("INSERT INTO big (id, v) VALUES (500, 1)", &[])
+        .await
+        .unwrap();
+    let result = session
+        .execute(
+            "SELECT id FROM big ORDER BY id DESC FETCH FIRST 3 ROWS ONLY",
+            &[],
+        )
+        .await
+        .unwrap();
+    assert_eq!(ids(result), vec![500, rows, rows - 1]);
+    session.execute("ROLLBACK", &[]).await.unwrap();
+}

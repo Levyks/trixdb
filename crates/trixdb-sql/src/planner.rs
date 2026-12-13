@@ -77,11 +77,12 @@ struct PlannedRelation<'a> {
     exec: Box<dyn Executor + 'a>,
     scope: Scope,
     filter: Option<BoundExpr>,
-    /// Scan column positions whose values arrive in ascending physical key
-    /// order — present only for a single-partition row-order scan of a table
-    /// whose primary-key columns are all non-nullable. Joins, aggregation,
-    /// DISTINCT and any reordering operator drop the claim.
-    scan_ordering: Option<Vec<usize>>,
+    /// Scan column positions whose values arrive in physical key order,
+    /// with the scan direction — present only for a single-partition
+    /// row-order scan of a table whose primary-key columns are all
+    /// non-nullable. Joins, aggregation, DISTINCT and any reordering
+    /// operator drop the claim.
+    scan_ordering: Option<(Vec<usize>, bool)>,
     /// Rows retained only for the first base scan in a join chain. Join
     /// planning can use them as the outer side of a selective indexed lookup
     /// without changing the executor's public pull model.
@@ -109,10 +110,10 @@ struct PlannedSelect<'a> {
     /// positions for sort elimination. Empty when aggregates or deferred
     /// sequence projections reshape rows.
     projection: Vec<BoundExpr>,
-    /// Scan column positions arriving in ascending physical key order,
-    /// propagated only while every operator in the pipeline preserves row
-    /// order. See PlannedRelation::scan_ordering.
-    scan_ordering: Option<Vec<usize>>,
+    /// Scan column positions arriving in physical key order, propagated
+    /// only while every operator in the pipeline preserves row order. See
+    /// PlannedRelation::scan_ordering.
+    scan_ordering: Option<(Vec<usize>, bool)>,
     /// Pre-projection input row scope. In carried rows these values are
     /// positioned after all user-visible projection values.
     input_scope: Scope,
@@ -182,6 +183,32 @@ pub(crate) fn plan_query_with_column_usage<'t>(
                 OrderByKind::Expressions(expressions) => !expressions.is_empty(),
                 OrderByKind::All(_) => false,
             });
+    // Reverse-scan hint (P3.1.3): every ORDER BY key explicitly DESC. The
+    // scan reversal itself is validated structurally at scan-planning time
+    // and the elimination check re-validates positions and directions after
+    // binding — the hint alone never changes results.
+    // ROWNUM numbering observes scan production order, so reversal is
+    // forbidden when the query references ROWNUM at all. Scope presence
+    // alone is NOT a blocker: the numbering operator passes rows through
+    // without reordering them, and unreferenced numbers are invisible.
+    let references_rownum = column_usage.unqualified.contains("ROWNUM")
+        || column_usage
+            .qualified
+            .iter()
+            .any(|(_, column)| column == "ROWNUM");
+    let desc_order_hint = !references_rownum
+        && query
+            .order_by
+            .as_ref()
+            .is_some_and(|order_by| match &order_by.kind {
+                OrderByKind::Expressions(expressions) => {
+                    !expressions.is_empty()
+                        && expressions
+                            .iter()
+                            .all(|order| order.options.asc == Some(false))
+                }
+                OrderByKind::All(_) => false,
+            });
     let planned = plan_select(
         select,
         ctx,
@@ -189,6 +216,7 @@ pub(crate) fn plan_query_with_column_usage<'t>(
         carry_input_for_order,
         column_usage,
         true,
+        desc_order_hint,
     )?;
     let output_width = planned.output_schema.len();
     let mut exec = planned.exec;
@@ -237,14 +265,20 @@ pub(crate) fn plan_query_with_column_usage<'t>(
             // order-preserving key encoding, primary-key columns are
             // non-nullable under the claim so NULL placement is irrelevant,
             // and unmatched keys or directions keep the sort.
-            let eliminate = planned.scan_ordering.as_ref().is_some_and(|ordering| {
-                keys.len() <= ordering.len()
-                    && keys.iter().enumerate().all(|(position, key)| {
-                        !key.desc
-                            && resolve_scan_position(&key.expr, &planned.projection, output_width)
-                                == Some(ordering[position])
-                    })
-            });
+            let eliminate = planned
+                .scan_ordering
+                .as_ref()
+                .is_some_and(|(ordering, scan_desc)| {
+                    keys.len() <= ordering.len()
+                        && keys.iter().enumerate().all(|(position, key)| {
+                            key.desc == *scan_desc
+                                && resolve_scan_position(
+                                    &key.expr,
+                                    &planned.projection,
+                                    output_width,
+                                ) == Some(ordering[position])
+                        })
+                });
             if !eliminate {
                 exec = Box::new(SortExec::new(exec, keys).with_limits(
                     crate::executor::OperatorLimits::new(
@@ -568,6 +602,7 @@ fn plan_select<'t>(
     carry_input_for_order: bool,
     column_usage: &QueryColumnUsage,
     allow_sequences: bool,
+    desc_order_hint: bool,
 ) -> Result<PlannedSelect<'t>, DbError> {
     if select.into.is_some()
         || select.prewhere.is_some()
@@ -624,6 +659,7 @@ fn plan_select<'t>(
                     whole_selection_in_scope: simple_table,
                     owns_selection: simple_owns_selection,
                     needs_rownum: simple_needs_rownum,
+                    desc_order_hint: desc_order_hint && simple_table,
                 },
                 column_usage,
             )?;
@@ -1006,6 +1042,10 @@ struct ScanSelectionMode {
     owns_selection: bool,
     /// Oracle ROWNUM numbering is visible in this scan's scope.
     needs_rownum: bool,
+    /// The query's ORDER BY is all-DESC and never references ROWNUM, so a
+    /// reverse scan may eliminate the sort entirely. ROWNUM observability
+    /// is decided syntactically before this mode is built.
+    desc_order_hint: bool,
 }
 
 fn plan_table_with_joins<'t>(
@@ -1065,6 +1105,9 @@ fn plan_table_with_joins<'t>(
                 whole_selection_in_scope: false,
                 owns_selection: false,
                 needs_rownum: false,
+                // Joined scans never reverse: the ordering claim cannot
+                // survive the join anyway, and reversal would be pure noise.
+                desc_order_hint: false,
             },
             column_usage,
             TableScanDirectives {
@@ -1937,14 +1980,19 @@ fn plan_table_factor<'t>(
                 // Lazy streaming scan (P3.3): rows pull through the storage
                 // visitor in bounded chunks, so a short-circuiting downstream
                 // operator (LIMIT, ROWNUM) never touches the remainder of
-                // the range.
-                lazy_scan = Some(crate::rowstore::LazyScan::new(
+                // the range. The scan reverses only when the query's ORDER BY
+                // is all-DESC and ROWNUM numbering cannot observe production
+                // order (P3.1.3) — elimination re-validates the match after
+                // binding, so a wrong hint degrades to the ordinary sort.
+                let reverse = mode.desc_order_hint;
+                lazy_scan = Some(crate::rowstore::LazyScan::with_direction(
                     ctx.txn,
                     &table,
                     partition_list.clone(),
                     scan_predicate,
                     needed_columns.clone(),
                     ctx.instr,
+                    reverse,
                 ));
                 Vec::new()
             }
@@ -1974,6 +2022,7 @@ fn plan_table_factor<'t>(
         let row_order_access = lazy_scan
             .as_ref()
             .is_some_and(|scan| scan.produces_row_order());
+        let scan_desc = lazy_scan.as_ref().is_some_and(|scan| scan.is_desc());
         let mut materialized_rows = None;
         let exec: Box<dyn Executor + '_> = if let Some(scan) = lazy_scan {
             Box::new(crate::rowstore::ScanExec::new(
@@ -2007,7 +2056,7 @@ fn plan_table_factor<'t>(
                 .iter()
                 .all(|position| !table.columns[*position].nullable)
         {
-            Some(table.primary_key.clone())
+            Some((table.primary_key.clone(), scan_desc))
         } else {
             None
         };

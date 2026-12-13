@@ -1209,7 +1209,7 @@ impl Transaction {
             .as_ref()
             .expect("transaction snapshot is present before commit")
             .visit_reverse(partition, start, end, &mut base_visitor)?;
-        while let Some(((_, buf_key), op)) = buffered.next() {
+        for ((_, buf_key), op) in buffered {
             if stopped || pending_error.is_some() {
                 break;
             }

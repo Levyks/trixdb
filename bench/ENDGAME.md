@@ -39,6 +39,36 @@ with warmups discarded). The raw samples are in `endgame-trixdb.json` and
 Latency-op p95s track the means (trixdb 4µs/1.4ms/1.4ms vs oracle
 0.64ms/3.6ms/8.3ms), so the differences are not tail artifacts.
 
+## Update — after the P3 scan-optimization slices
+
+Three roadmap slices landed after the first measurement (details in
+`review/roadmap/progress.md`):
+
+1. **Scan pipeline copy/decode elimination** — scans whose projection reads
+   no columns (COUNT(*) shape) no longer copy or decode row bytes; the
+   redundant per-row resume-key clone is gone; no-GROUP-BY aggregation
+   skips per-row hashing machinery. COUNT(*) probe: 419 → 219 ns/row.
+2. **Reverse ordered scans (P3.1.3)** — native reverse cursors in both
+   storage backends, a mirrored descending overlay merge in the transaction
+   layer, reverse lazy-scan chunking with exclusive-upper-bound resume, and
+   planner integration that reverses row-order scans exactly when an
+   all-DESC ORDER BY can eliminate its sort (never when ROWNUM observes
+   production order, never for index scans or joins).
+
+Re-measured on the same host (the workload harness is unchanged —
+`endgame-trixdb.json` regenerated):
+
+| op | before | after | oracle | reading |
+|---|---:|---:|---:|---|
+| full-scan COUNT(*) | 42,122 µs | **21,393 µs** | 2,046 µs | 2× better; oracle still ~10× ahead — vectorized decode is the P3.2 redesign |
+| SUM(amount) | 46,584 µs | **29–37,000 µs** | 3,140 µs | noisy host; steady-state probe 304 ns/row |
+| ORDER BY id DESC first page | 75,166 µs | **23–37 µs** | 604 µs | **~3,000× better — trixdb now ~20× faster than oracle** here: the reverse scan touches ~10 rows instead of materializing and sorting 100,000 |
+
+Point-transaction results are unchanged (1.2ms durable commits, 4µs point
+selects). The remaining scan/aggregate gap is volcano row-at-a-time pipeline
+plumbing — per-row `Vec` materialization and virtual dispatch — which the
+P3.2 batching/vectorization redesign targets.
+
 Seed ingestion itself is comparable: 100k rows in 0.90s (trixdb batched
 `execute_many`) vs 1.04s (oracle `executemany`).
 
