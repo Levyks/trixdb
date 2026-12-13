@@ -1416,3 +1416,26 @@ clean; sybil 67 lib tests green, clippy clean; trixdb check clean.
    standalone example crate, both consumers migrated).
 4. R1 evidence pack.
 5. Final endgame: in-process TrixDB file-mode vs real Oracle in Docker.
+
+## Checkpoint — W1.1 fully complete (all budgets)
+
+tnswire pending-output commit (after `87c2052`).
+
+**`max_pending_output_bytes` (4 MiB)**: `pull_batch_capped` in server.rs
+segments every execute/fetch batch at exact row boundaries — rows pulled
+are always encoded whole, rows never pulled stay in the cursor. Geometric
+chunk ramp (1,2,4…32): first pull is a single row so oversized rows are
+delivered whole and alone; small rows reach full chunks within ~5 pulls
+preserving streaming-backend roundtrip economy. Proofs: byte-conservation
+across follow-up pulls (no row lost/duplicated), oversized-row delivery.
+W1.1 (listener ownership + all four budgets) is now DONE per spec.
+
+**Queue (unchanged)**:
+1. W1.2 remainder: post-enqueue commit outcome audit; raw-socket break
+   test (Marker mid-statement — oracle-rs can't send breaks).
+2. W1.3 transaction/wire contract per the behavior table in 07-wire.md
+   + LoginContext/Credentials Debug redaction + dev-credential refusal
+   on non-loopback binds.
+3. W2+W3 coordinated migration.
+4. R1 evidence pack.
+5. Final: in-process TrixDB file-mode vs real Oracle Docker comparison.
