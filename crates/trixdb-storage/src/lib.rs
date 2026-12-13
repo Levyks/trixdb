@@ -18,7 +18,7 @@ pub use kv::{
     PartitionHandle, PartitionWrites, RedbDurability, RedbKv, Visit, Visitor, WriteOp,
 };
 pub use txn::{
-    CommitCompletion, CommitMetrics, CommitRequest, ConflictKey, FrozenReadView, Publication,
+    CommitCompletion, CommitMetrics, CommitRequest, CommitWaiter, LeaseRegistry, ConflictKey, FrozenReadView, Publication,
     Savepoint, SavepointKind, SavepointUndo, SequenceNumber, StatementFrameToken, Storage,
     Transaction, TxnContext, commit_metrics, live_commit_coordinators, reset_commit_metrics,
     run_commit_coordinator,

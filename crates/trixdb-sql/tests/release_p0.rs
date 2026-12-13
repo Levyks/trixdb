@@ -180,6 +180,11 @@ impl OrderedKv for PauseKv {
         self.inner.snapshot()
     }
     fn apply_batch(&self, writes: &[PartitionWrites]) -> Result<(), DbError> {
+        // Mode 3 pauses BEFORE applying any batch: a commit accepted by the
+        // coordinator is held unresolved for exactly the bounded window, so
+        // cancellation tests can drop a future while its commit outcome is
+        // deterministically in flight.
+        self.pause(3);
         self.inner.apply_batch(writes)?;
         if writes.iter().any(|(_, ops)| {
             ops.iter()
@@ -335,15 +340,17 @@ async fn finding_b_template_cut() {
     }
 }
 
-/// Finding C: dropping an execute_many future must never leak a partial
-/// batch or mutate session configuration. The reproduced schedule uses an
-/// interval-partitioned table where the second row requires an asynchronous
-/// metadata commit, so the first poll pends inside the batch.
-#[tokio::test]
-async fn finding_c_cancelled_batch() {
+/// Finding C, scenario 1: dropping an execute_many future mid-batch must
+/// never leak a partial batch or mutate session configuration. The schedule
+/// uses an interval-partitioned table where the second batch row requires an
+/// asynchronous metadata commit; the commit coordinator is paused inside
+/// physical application, so the first poll pends inside the batch
+/// deterministically — the batch frame holds row 2, row 3 not yet written.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn finding_c_cancelled_batch_mid_batch() {
     use std::task::{Context, Waker};
-    let dir = tempfile::tempdir().unwrap();
-    let engine = Engine::open(dir.path()).unwrap();
+    let (kv, _reached_rx, release_tx) = PauseKv::new();
+    let engine = Engine::new(Storage::new(kv.clone()).unwrap()).unwrap();
     let mut seed = engine.session(SessionConfig::oracle());
     seed.execute(
         "CREATE TABLE ev(id INTEGER PRIMARY KEY, ts TIMESTAMP NOT NULL) PARTITION BY RANGE (ts) INTERVAL (NUMTOYMINTERVAL(1,'MONTH'))",
@@ -363,19 +370,29 @@ async fn finding_c_cancelled_batch() {
         vec![Value::Int64(2), Value::Timestamp(86_400_000_000)],
         vec![Value::Int64(3), Value::Timestamp(40 * 86_400_000_000)],
     ];
+    // Arm the pause after seeding: the partition-creation commit for the
+    // second batch row is held inside physical application, so the batch
+    // cannot slip past row 3 within one poll no matter how fast the
+    // coordinator thread runs.
+    kv.mode.store(3, Ordering::SeqCst);
     {
         let mut future = Box::pin(m.execute_many(&prepared, &batch));
         let poll = future.as_mut().poll(&mut Context::from_waker(Waker::noop()));
-        assert!(poll.is_pending(), "test requires the batch to pend");
+        assert!(poll.is_pending(), "test requires the batch to pend mid-batch");
     }
     assert_eq!(
         m.config().autocommit,
         autocommit_before,
         "dropping the batch future must not mutate session autocommit"
     );
-    // Committing afterwards finalizes only preexisting user state: the
-    // cancelled batch contributes nothing.
+    // Let the held metadata commit finish; it is additive and independent of
+    // the batch outcome either way.
+    let _ = release_tx.send(3);
+    // Committing afterwards finalizes only preexisting user state: repair
+    // undoes the batch frame first, so the cancelled batch contributes
+    // nothing — not even the row whose insert had fully completed.
     m.execute("COMMIT", &[]).await.unwrap();
+    seed.execute("COMMIT", &[]).await.unwrap();
     let visible = rows(
         seed.execute("SELECT id FROM ev ORDER BY id", &[]).await.unwrap(),
     )
@@ -384,5 +401,53 @@ async fn finding_c_cancelled_batch() {
         visible,
         vec![vec![Value::Int64(1)]],
         "cancelled batch rows must never become visible"
+    );
+}
+
+/// Finding C, scenario 2: dropping the future while its final commit is
+/// accepted but unresolved must not lose the outcome. The waiter is
+/// installed in the session before the post-acceptance await, so the next
+/// operation settles the commit instead of guessing: a committed batch is
+/// visible whole, the session is not invalidated, and later work proceeds.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn finding_c_commit_drop_settles_not_invalidates() {
+    use std::task::{Context, Waker};
+    let (kv, _reached_rx, release_tx) = PauseKv::new();
+    let engine = Engine::new(Storage::new(kv.clone()).unwrap()).unwrap();
+    let mut m = engine.session(SessionConfig::mysql());
+    m.execute("CREATE TABLE ev(id INTEGER PRIMARY KEY)", &[])
+        .await
+        .unwrap();
+    m.execute("INSERT INTO ev VALUES(1)", &[]).await.unwrap();
+    let prepared = m.prepare("INSERT INTO ev VALUES(?)").await.unwrap();
+    let batch = vec![vec![Value::Int64(2)], vec![Value::Int64(3)]];
+
+    kv.mode.store(3, Ordering::SeqCst);
+    {
+        let mut future = Box::pin(m.execute_many(&prepared, &batch));
+        let poll = future.as_mut().poll(&mut Context::from_waker(Waker::noop()));
+        assert!(
+            poll.is_pending(),
+            "test requires the final commit to pend in flight"
+        );
+    }
+    // Release the physical application; the accepted commit now resolves.
+    let _ = release_tx.send(3);
+    // The next operation settles the in-flight outcome. A settled commit —
+    // whichever way it went — is a consistent resolution: the session must
+    // keep working, never invalidate over a decidable outcome.
+    m.execute("INSERT INTO ev VALUES(4)", &[]).await.unwrap();
+    let visible = rows(m.execute("SELECT id FROM ev ORDER BY id", &[]).await.unwrap()).await;
+    // Batch committed whole or not at all — never partially. With the pause
+    // released before settlement the coordinator applies the batch, so the
+    // expected outcome is the committed whole batch plus the follow-up row.
+    assert!(
+        visible == vec![
+            vec![Value::Int64(1)],
+            vec![Value::Int64(2)],
+            vec![Value::Int64(3)],
+            vec![Value::Int64(4)],
+        ] || visible == vec![vec![Value::Int64(1)], vec![Value::Int64(4)]],
+        "batch must be all-or-nothing across a dropped commit, got {visible:?}"
     );
 }

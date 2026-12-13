@@ -34,6 +34,48 @@ pub enum SavepointKind {
     Statement,
 }
 
+/// Handle to an accepted commit whose outcome is still in flight (E2).
+/// Once `Transaction::submit_commit` returns this, the commit has been
+/// accepted by the coordinator: it will publish or reject exactly once, and
+/// the outcome always arrives here — even if the caller's original future
+/// was dropped. The waiter is deliberately independent of the submitting
+/// future so a session can install it before the first post-acceptance
+/// await and settle it on a later operation after a cancellation.
+pub struct CommitWaiter {
+    rx: tokio::sync::oneshot::Receiver<Result<u64, DbError>>,
+}
+
+impl CommitWaiter {
+    /// Await the commit outcome. Cancellation-safe in the other direction:
+    /// dropping this future never loses the outcome — the waiter still owns
+    /// the receiver and a later `wait`/`try_settle` observes the same reply.
+    pub async fn wait(&mut self) -> Result<u64, DbError> {
+        (&mut self.rx)
+            .await
+            .map_err(|_| DbError::CommitOutcomeUnknown {
+                batch_id: None,
+                detail: "commit coordinator dropped the outcome reply".into(),
+            })?
+    }
+
+    /// Non-blocking outcome check for the settle path. `Some` means the
+    /// coordinator has resolved the commit definitively — either outcome —
+    /// and the waiter is consumed by the caller. `None` means the outcome
+    /// is still in flight.
+    pub fn try_settle(&mut self) -> Option<Result<u64, DbError>> {
+        match self.rx.try_recv() {
+            Ok(outcome) => Some(outcome),
+            Err(tokio::sync::oneshot::error::TryRecvError::Empty) => None,
+            Err(tokio::sync::oneshot::error::TryRecvError::Closed) => {
+                Some(Err(DbError::CommitOutcomeUnknown {
+                    batch_id: None,
+                    detail: "commit coordinator dropped the outcome reply".into(),
+                }))
+            }
+        }
+    }
+}
+
 /// One savepoint frame: undo records for writes made after the frame was
 /// pushed, plus the conflict-key depth at push time so a rolled-back frame
 /// can also retract its optimistic-concurrency footprint.
@@ -1185,10 +1227,41 @@ impl Transaction {
     /// Commit with a publication-atomic completion hook (C3). The hook runs
     /// inside the coordinator's publication critical section if and only if
     /// this commit publishes — never on conflict or uncertain outcomes.
+    ///
+    /// This is the one-shot convenience form of the two-phase commit API:
+    /// `submit_commit` + `CommitWaiter::wait`. Callers that must survive
+    /// cancellation of their own future — sessions, per E2 — use the
+    /// two-phase form so the outcome receiver outlives a dropped await.
     pub async fn commit_with(
-        mut self,
+        self,
         completion: Option<CommitCompletion>,
     ) -> Result<u64, DbError> {
+        let mut waiter = self.submit_commit(completion).await?;
+        waiter.wait().await
+    }
+
+    /// Phase one of the commit protocol (E2): move the transaction's writes,
+    /// conflict keys, lease and completion into a coordinator request and
+    /// get it accepted — or fail before acceptance.
+    ///
+    /// Cancellation contract, exact:
+    ///
+    /// * Dropped before this future returns: **definite non-commit**. No
+    ///   request was accepted; the transaction's resources drop with the
+    ///   future and nothing can ever publish these writes. The group path
+    ///   reserves channel capacity before moving anything, so acceptance is
+    ///   the synchronous permit send with no cancellation point inside; the
+    ///   inline path admits before detaching resources exactly as before.
+    /// * Once this returns `Ok(waiter)`: **accepted**. The coordinator owns
+    ///   the request and will publish or reject it exactly once, and the
+    ///   outcome always arrives on the waiter — dropping the waiter only
+    ///   loses the answer, never the commit. Losing the answer after
+    ///   acceptance is an unknown outcome, which is why the session installs
+    ///   the waiter before the first post-acceptance await.
+    pub async fn submit_commit(
+        mut self,
+        completion: Option<CommitCompletion>,
+    ) -> Result<CommitWaiter, DbError> {
         if self.finished {
             return Err(DbError::Internal("transaction already finished".into()));
         }
@@ -1201,14 +1274,25 @@ impl Transaction {
         let writes: Vec<_> = grouped.into_iter().collect();
         if writes.is_empty() && self.ctx.conflict_keys.is_empty() {
             // Nothing to validate or publish: the lease releases here, then
-            // the snapshot.
+            // the snapshot. The waiter resolves immediately — there is no
+            // acceptance boundary because there is nothing to accept.
             drop(lease);
             drop(self.ctx.snapshot.take());
-            return Ok(self.ctx.snapshot_seq);
+            let (tx, rx) = oneshot::channel();
+            let _ = tx.send(Ok(self.ctx.snapshot_seq));
+            return Ok(CommitWaiter { rx });
         }
         let submit = self.submit.clone();
         match submit {
             CommitSubmit::Group(commit_tx) => {
+                // Reserve capacity BEFORE any resource detaches. A
+                // cancellation here leaves the whole request — lease,
+                // conflict keys, writes — inside the dropping future, so a
+                // dropped submit can never half-submit (E2).
+                let permit = commit_tx
+                    .reserve()
+                    .await
+                    .map_err(|_| DbError::Storage("commit coordinator stopped".into()))?;
                 let (tx, rx) = oneshot::channel();
                 let request = CommitRequest {
                     snapshot_seq: self.ctx.snapshot_seq,
@@ -1223,12 +1307,12 @@ impl Transaction {
                 };
                 drop(self.ctx.snapshot.take());
                 bump(&CM_ENQUEUED, 1);
-                commit_tx
-                    .send(request)
-                    .await
-                    .map_err(|_| DbError::Storage("commit coordinator stopped".into()))?;
-                rx.await
-                    .map_err(|_| DbError::Storage("commit coordinator dropped reply".into()))?
+                // Synchronous and infallible with a reserved permit: this is
+                // the exact acceptance boundary. Everything before it is a
+                // definite non-commit on cancellation; everything after it
+                // settles through the waiter.
+                permit.send(request);
+                Ok(CommitWaiter { rx })
             }
             CommitSubmit::Inline(inline) => {
                 // M2.2: admission is awaited BEFORE any transaction resources
@@ -1250,34 +1334,30 @@ impl Transaction {
                 if mutations <= INLINE_SMALL_BATCH_LIMIT {
                     // Small commit: validate, apply and publish synchronously
                     // on the caller's task budget. No `.await` occurs while
-                    // the state mutex or the permit is held.
+                    // the state mutex or the permit is held, and the outcome
+                    // is already queued when this function returns — the
+                    // waiter can never observe an in-flight state.
                     {
                         let mut state = inline.state.lock().unwrap_or_else(|e| e.into_inner());
                         state.process_batch(vec![request]);
                     }
                     drop(permit);
-                    rx.await
-                        .map_err(|_| DbError::Storage("inline commit dropped reply".into()))?
+                    Ok(CommitWaiter { rx })
                 } else {
                     // Large batch: hand the owned admission permit and request
-                    // to the bounded blocking worker pool. Awaiting the join
-                    // handle yields the executor thread rather than blocking
-                    // it, and a dropped reply future never cancels the
-                    // already-admitted work — process_batch tolerates closed
-                    // reply receivers on every path.
+                    // to the bounded blocking worker pool. The reply receiver
+                    // stays with the caller's waiter from the start — the
+                    // worker only carries the request — so the outcome never
+                    // depends on the join handle outliving anything.
                     let worker = move || {
                         let _permit = permit;
                         {
                             let mut state = inline.state.lock().unwrap_or_else(|e| e.into_inner());
                             state.process_batch(vec![request]);
                         }
-                        rx
                     };
-                    let rx = tokio::task::spawn_blocking(worker).await.map_err(|error| {
-                        DbError::Storage(format!("inline commit worker failed: {error}"))
-                    })?;
-                    rx.await
-                        .map_err(|_| DbError::Storage("inline commit dropped reply".into()))?
+                    tokio::task::spawn_blocking(worker);
+                    Ok(CommitWaiter { rx })
                 }
             }
         }
@@ -1316,6 +1396,7 @@ mod tests {
             Arc::new(InMemoryKv::default()),
             Arc::new(AtomicU64::new(0)),
             Arc::new(std::sync::RwLock::new(Publication::default())),
+            Arc::new(std::sync::Mutex::new(LeaseRegistry::default())),
         )
     }
 
@@ -1440,8 +1521,8 @@ mod tests {
         {
             let mut guard = state.publication.write().unwrap_or_else(|e| e.into_inner());
             guard.seq = 6;
-            guard.leases.insert(2, 1);
         }
+        let _lease = WriterLease::register_locked(2, &state.leases);
         state.gc_conflict_history();
         // Oldest lease is at seq 2; a write at seq 4 is newer and must be
         // retained for that transaction's validation.
@@ -1451,16 +1532,12 @@ mod tests {
 
     #[test]
     fn writer_lease_registration_releases_to_zero() {
-        let publication = Arc::new(std::sync::RwLock::new(Publication::default()));
-        {
-            let mut guard = publication.write().unwrap_or_else(|e| e.into_inner());
-            guard.seq = 7;
-        }
-        let a = WriterLease::register(7, &publication);
-        let b = WriterLease::register(7, &publication);
+        let leases: SharedLeases = Arc::new(std::sync::Mutex::new(LeaseRegistry::default()));
+        let a = WriterLease::register_locked(7, &leases);
+        let b = WriterLease::register_locked(7, &leases);
         assert_eq!(
-            publication
-                .read()
+            leases
+                .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .leases
                 .get(&7),
@@ -1468,8 +1545,8 @@ mod tests {
         );
         drop(a);
         assert_eq!(
-            publication
-                .read()
+            leases
+                .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .leases
                 .get(&7),
@@ -1477,8 +1554,8 @@ mod tests {
         );
         drop(b);
         assert!(
-            publication
-                .read()
+            leases
+                .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .leases
                 .is_empty()
@@ -1503,8 +1580,8 @@ mod tests {
         assert!(
             storage
                 .inner
-                .publication
-                .read()
+                .leases
+                .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .leases
                 .is_empty(),

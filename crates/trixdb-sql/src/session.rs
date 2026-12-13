@@ -297,6 +297,8 @@ impl Engine {
             cancel_handle: crate::cancel::CancelHandle::default(),
             sequence_currval: crate::seqproj::SequenceCurrval::new(),
             ddl_private_txn: false,
+            pending_commit: None,
+            batch_scope: None,
             txn_generation: 0,
             text_cache: TextCache::new(),
             instrumentation: std::sync::Arc::new(crate::controls::PlanInstrumentation::new()),
@@ -798,6 +800,20 @@ pub struct Session {
     /// whole at the next operation instead of leaking half-staged catalog
     /// writes into an ordinary user commit.
     ddl_private_txn: bool,
+    /// Outcome receiver of an accepted commit whose driving future was
+    /// dropped mid-flight (E2). Installed before the first post-acceptance
+    /// await, so cancellation can never lose the answer: the next session
+    /// operation settles it — committed and rejected are both consistent
+    /// resolutions — or invalidates when the outcome is undecidable.
+    pending_commit: Option<trixdb_storage::CommitWaiter>,
+    /// Outer undo scope of an in-flight `execute_many` batch (E2). While
+    /// present, autocommit is suppressed for inner statements through an
+    /// explicit execution mode — never through configuration mutation — and
+    /// the token lets the synchronous repair path undo the whole batch (inner
+    /// frame first, then this outer frame) when the driving future is
+    /// dropped. Earlier explicit-transaction work sits below the frame and
+    /// is never touched by batch undo.
+    batch_scope: Option<trixdb_storage::StatementFrameToken>,
     /// Immutable catalog cut pinned when the current transaction began (C3).
     /// Captured inside the same publication critical section as the storage
     /// snapshot, so object definitions and row visibility can never skew.
@@ -997,7 +1013,7 @@ impl Session {
     }
 
     pub async fn execute(&mut self, sql: &str, binds: &[Value]) -> Result<ExecResult, DbError> {
-        let (text, parsed) = self.prepare_execution(sql, binds)?;
+        let (text, parsed) = self.prepare_execution(sql, binds).await?;
         self.execute_parsed_core(&text, parsed, binds).await
     }
 
@@ -1014,7 +1030,7 @@ impl Session {
         sql: &str,
         binds: &[Value],
     ) -> Result<StreamingOutcome, DbError> {
-        let (text, parsed) = self.prepare_execution(sql, binds)?;
+        let (text, parsed) = self.prepare_execution(sql, binds).await?;
         let output = self
             .execute_parsed_core_with(&text, parsed, binds, None, None, true)
             .await?;
@@ -1036,7 +1052,7 @@ impl Session {
     /// The shared preamble of text execution: single-statement validation,
     /// pending-statement repair, parse caching and bind validation.
     /// Returns the single statement text and its cached parse.
-    fn prepare_execution(
+    async fn prepare_execution(
         &mut self,
         sql: &str,
         binds: &[Value],
@@ -1048,7 +1064,7 @@ impl Session {
                 statements.len()
             )));
         }
-        self.repair_pending_statement()?;
+        self.repair_pending_statement().await?;
         // Parse once before sequence substitution so syntax errors do not
         // consume sequence values. CREATE TABLE is the important exception:
         // column defaults are stored as expression text and must remain
@@ -1547,7 +1563,20 @@ impl Session {
         stmt: &crate::prepared::Prepared,
         args: &[Value],
     ) -> Result<crate::prepared::Execution, DbError> {
-        self.repair_pending_statement()?;
+        self.repair_pending_statement().await?;
+        self.execute_prepared_inner(stmt, args).await
+    }
+
+    /// The repair-free interior of execute_prepared. `execute_many` drives
+    /// its rows through this path: repair exists for futures DROPPED between
+    /// operations, and a live batch driving its own statements is precisely
+    /// not that — re-entering repair here would destroy the batch's own
+    /// undo scope while the batch is still running (E2).
+    async fn execute_prepared_inner(
+        &mut self,
+        stmt: &crate::prepared::Prepared,
+        args: &[Value],
+    ) -> Result<crate::prepared::Execution, DbError> {
         let compiled = &stmt.inner;
         if !Arc::ptr_eq(&compiled.engine, &self.engine.inner) {
             return Err(DbError::Internal(
@@ -1678,6 +1707,7 @@ impl Session {
             }
         }
         self.repair_pending_statement()
+            .await
             .map_err(|error| crate::prepared::BatchFailure { row: 0, error })?;
         // Batch undo scope: one statement frame spanning all rows. Autocommit
         // is suppressed for the inner statements so nothing commits
@@ -1695,12 +1725,11 @@ impl Session {
             .expect("transaction ensured")
             .push_statement_frame();
         self.pending_statement_frame = None;
-        let saved_autocommit = self.config.autocommit;
-        self.config.autocommit = false;
+        self.batch_scope = Some(batch_frame);
         let mut affected_total = 0u64;
         let mut failure: Option<crate::prepared::BatchFailure> = None;
         for (index, args) in rows.iter().enumerate() {
-            match self.execute_prepared(stmt, args).await {
+            match self.execute_prepared_inner(stmt, args).await {
                 Ok(execution) => {
                     if let crate::prepared::Outcome::Mutation(mutation) = execution.outcome {
                         affected_total = affected_total.saturating_add(mutation.affected);
@@ -1712,7 +1741,7 @@ impl Session {
                 }
             }
         }
-        self.config.autocommit = saved_autocommit;
+        self.batch_scope = None;
         let txn = self.txn.as_mut().expect("transaction ensured");
         match failure {
             Some(failure) => {
@@ -1753,7 +1782,7 @@ impl Session {
     /// enforce the poisoned-session contract. Runs synchronously at the entry
     /// of every session operation so no partial write can be observed or
     /// committed, regardless of how the previous future was dropped.
-    fn repair_pending_statement(&mut self) -> Result<(), DbError> {
+    async fn repair_pending_statement(&mut self) -> Result<(), DbError> {
         if self.invalidated {
             return Err(DbError::Internal(
                 "session is invalidated because a commit outcome is unknown; close it instead of retrying".into(),
@@ -1764,6 +1793,36 @@ impl Session {
                 "session is poisoned because statement atomicity could not be proved;                  roll back the transaction before continuing"
                     .into(),
             ));
+        }
+        // A commit accepted before its driving future dropped has its
+        // outcome receiver installed here (E2). Settle it before anything
+        // else: a committed or rejected outcome is a consistent resolution
+        // either way — the transaction was consumed at commit entry — while
+        // an undecidable outcome invalidates the session instead of letting
+        // anyone guess. When the outcome is still in flight, settle by
+        // waiting: the coordinator resolves every accepted commit exactly
+        // once, so this cannot hang outside coordinator shutdown, which
+        // itself surfaces as an unknown outcome.
+        if self.pending_commit.is_some() {
+            let settled = match self.pending_commit.as_mut() {
+                Some(waiter) => match waiter.try_settle() {
+                    Some(outcome) => Some(outcome),
+                    None => Some(waiter.wait().await),
+                },
+                None => None,
+            };
+            self.pending_commit = None;
+            if let Some(Err(error)) = settled
+                && matches!(
+                    error,
+                    DbError::CommitOutcomeUnknown { .. } | DbError::RecoveryRequired(_)
+                )
+            {
+                self.invalidated = true;
+                return Err(DbError::Internal(
+                    "session is invalidated because a commit outcome is unknown; close it instead of retrying".into(),
+                ));
+            }
         }
         // A dropped DDL execute leaves its private transaction behind; the
         // admission guard dropped with the future, so the staged catalog
@@ -1776,6 +1835,21 @@ impl Session {
         if let Some(token) = self.pending_statement_frame.take()
             && let Some(txn) = self.txn.as_mut()
             && let Err(error) = txn.rollback_statement_frame(token)
+        {
+            self.poisoned = true;
+            return Err(error);
+        }
+        // A dropped execute_many leaves its outer batch scope behind
+        // together with the autocommit suppression mode. The inner frame —
+        // if any — is already undone above; the batch frame sits below it in
+        // the savepoint stack and undoes every row effect of the batch while
+        // preserving work the user committed to the transaction before the
+        // batch started. Both undos run here, synchronously, before any
+        // subsequent operation — including COMMIT and SAVEPOINT — can
+        // observe or finalize partial batch writes (C).
+        if let Some(batch_frame) = self.batch_scope.take()
+            && let Some(txn) = self.txn.as_mut()
+            && let Err(error) = txn.rollback_statement_frame(batch_frame)
         {
             self.poisoned = true;
             return Err(error);
@@ -2161,7 +2235,7 @@ impl Session {
                 "transaction characteristics are not supported; the engine provides one read-write snapshot transaction model".into(),
             ));
         }
-        self.repair_pending_statement()?;
+        self.repair_pending_statement().await?;
         // MySQL semantics: START TRANSACTION implicitly commits any active
         // transaction. The commit finishing the transaction returns the
         // scope to Idle; the explicit scope begins only if that succeeds.
@@ -2193,7 +2267,7 @@ impl Session {
                 ));
             }
         };
-        self.repair_pending_statement()?;
+        self.repair_pending_statement().await?;
         if enabled {
             // Commit first; the flag flips only if the commit succeeds.
             self.commit().await?;
@@ -2207,7 +2281,13 @@ impl Session {
     /// Effective autocommit (D3.6): the configured flag suspended by an
     /// explicit START TRANSACTION scope.
     fn effective_autocommit(&self) -> bool {
-        self.config.autocommit && self.txn_scope != TxnScope::Explicit
+        // The batch scope is an execution mode, not configuration: inner
+        // statements of execute_many must never commit mid-batch (C). The
+        // mode is repaired away with the batch frame itself if the driving
+        // future is dropped, so no operation can observe stale suppression.
+        self.config.autocommit
+            && self.txn_scope != TxnScope::Explicit
+            && self.batch_scope.is_none()
     }
 
     /// The isolation level every transaction on this session runs under
@@ -2218,7 +2298,7 @@ impl Session {
     }
 
     pub async fn commit(&mut self) -> Result<(), DbError> {
-        self.repair_pending_statement()?;
+        self.repair_pending_statement().await?;
         let Some(txn) = self.txn.take() else {
             // COMMIT with no active transaction still ends any explicit
             // scope: the transaction is over either way (D3.6).
@@ -2249,6 +2329,7 @@ impl Session {
     fn discard_ddl_private_txn(&mut self) {
         self.ddl_private_txn = false;
         self.pending_statement_frame = None;
+        self.batch_scope = None;
         self.pinned_catalog = None;
         self.txn_scope = TxnScope::Idle;
         if let Some(txn) = self.txn.take() {
@@ -2271,7 +2352,7 @@ impl Session {
         let diff = crate::catalog::CatalogDiff::from_write_buf(&txn.context().write_buf)?;
         let catalog = self.engine.inner.catalog.as_ref().clone();
         let schema_generation = self.engine.inner.schema_generation.clone();
-        txn.commit_with(Some(Box::new(move || {
+        let completion: trixdb_storage::CommitCompletion = Box::new(move || {
             if let Some(diff) = diff {
                 catalog.publish_diff(diff);
             }
@@ -2279,8 +2360,19 @@ impl Session {
             // The admission guard drops here — inside the publication cut —
             // so exclusion covers the entire publish, never just the call.
             drop(admission);
-        })))
-        .await?;
+        });
+        let waiter = txn.submit_commit(Some(completion)).await?;
+        // Same ownership transfer as the ordinary path: the outcome survives
+        // a dropped DDL future in the session, never in the wind (E2).
+        self.pending_commit = Some(waiter);
+        let result = self
+            .pending_commit
+            .as_mut()
+            .expect("waiter installed")
+            .wait()
+            .await;
+        self.pending_commit = None;
+        result?;
         Ok(())
     }
 
@@ -2329,14 +2421,25 @@ impl Session {
                 "catalog writes reached the ordinary commit path; transaction discarded".into(),
             ));
         }
-        txn.commit_with(Some(Box::new(move || {
+        let completion: trixdb_storage::CommitCompletion = Box::new(move || {
             // No catalog state to publish for an ordinary write commit; the
             // hook exists to carry the admission guard into the publication
             // cut so exclusion holds validation-through-publication even if
             // the caller's future is dropped after enqueue.
             drop(read_admission);
-        })))
-        .await?;
+        });
+        let waiter = txn.submit_commit(Some(completion)).await?;
+        // Installed before the first post-acceptance await: dropping this
+        // future now can never lose the outcome — repair settles it (E2).
+        self.pending_commit = Some(waiter);
+        let result = self
+            .pending_commit
+            .as_mut()
+            .expect("waiter installed")
+            .wait()
+            .await;
+        self.pending_commit = None;
+        result?;
         Ok(())
     }
 
@@ -2351,6 +2454,7 @@ impl Session {
         self.txn_scope = TxnScope::Idle;
         self.pinned_catalog = None;
         self.ddl_private_txn = false;
+        self.batch_scope = None;
         if let Some(txn) = self.txn.take() {
             txn.rollback();
         }
@@ -2363,7 +2467,7 @@ impl Session {
     }
 
     pub async fn savepoint(&mut self, name: &str) -> Result<(), DbError> {
-        self.repair_pending_statement()?;
+        self.repair_pending_statement().await?;
         self.ensure_txn()?;
         self.txn
             .as_mut()
@@ -2373,7 +2477,7 @@ impl Session {
     }
 
     pub async fn rollback_to_savepoint(&mut self, name: &str) -> Result<(), DbError> {
-        self.repair_pending_statement()?;
+        self.repair_pending_statement().await?;
         self.ensure_txn()?;
         self.txn
             .as_mut()

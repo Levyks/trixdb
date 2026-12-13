@@ -96,7 +96,16 @@ async fn coordinator_rejects_same_batch_write_conflict() {
     .unwrap();
     drop(tx);
 
-    run_commit_coordinator(kv, rx, sequence, publication).await;
+    run_commit_coordinator(
+        kv,
+        rx,
+        sequence,
+        publication,
+        std::sync::Arc::new(std::sync::Mutex::new(
+            trixdb_storage::LeaseRegistry::default(),
+        )),
+    )
+    .await;
     assert!(matches!(response1.await.unwrap(), Ok(1)));
     assert!(matches!(
         response2.await.unwrap(),
@@ -140,7 +149,16 @@ async fn coordinator_lock_only_keys_do_not_poison_same_batch() {
     }
     drop(tx);
 
-    run_commit_coordinator(kv, rx, sequence, publication).await;
+    run_commit_coordinator(
+        kv,
+        rx,
+        sequence,
+        publication,
+        std::sync::Arc::new(std::sync::Mutex::new(
+            trixdb_storage::LeaseRegistry::default(),
+        )),
+    )
+    .await;
     for response in responses {
         assert!(matches!(response.await.unwrap(), Ok(1)));
     }
@@ -177,7 +195,16 @@ async fn coordinator_rejects_same_batch_write_then_lock_conflict() {
     .unwrap();
     drop(tx);
 
-    run_commit_coordinator(kv, rx, sequence, publication).await;
+    run_commit_coordinator(
+        kv,
+        rx,
+        sequence,
+        publication,
+        std::sync::Arc::new(std::sync::Mutex::new(
+            trixdb_storage::LeaseRegistry::default(),
+        )),
+    )
+    .await;
     assert!(matches!(response1.await.unwrap(), Ok(1)));
     assert!(matches!(
         response2.await.unwrap(),
@@ -256,7 +283,16 @@ async fn coordinator_applies_partition_zero_after_data_partitions() {
     .unwrap();
     drop(tx);
 
-    run_commit_coordinator(kv, rx, sequence, publication).await;
+    run_commit_coordinator(
+        kv,
+        rx,
+        sequence,
+        publication,
+        std::sync::Arc::new(std::sync::Mutex::new(
+            trixdb_storage::LeaseRegistry::default(),
+        )),
+    )
+    .await;
     assert!(matches!(response1.await.unwrap(), Ok(1)));
     assert!(matches!(response2.await.unwrap(), Ok(1)));
     assert_eq!(
