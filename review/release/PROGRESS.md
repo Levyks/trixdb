@@ -588,3 +588,20 @@ commit copies. The only justified remaining copy target: payload moves in
 for memory-backend large values — small win, bounded scope; exact design is
 to take PartitionWrites by value and thread moves. Not yet implemented —
 prioritized below correctness and the larger hot-path items.
+
+### E9c decode baseline (bench decode_probe, release, memory backend)
+
+ns/row, best-of-5 full scans over 2000 rows:
+
+| shape | SELECT * | pk-only | evidence |
+|---|---:|---:|---|
+| narrow (3 int cols) | 226 | 227 | projection saves literally nothing |
+| wide (12 mixed cols) | 692 | 464 | dropping 11 of 12 columns saves only 33% |
+
+The scan path fully decodes every row regardless of consumption — exactly
+the E9c target quantified. COUNT(*) scans run at the storage floor
+(~12ns/row), so the decode machinery is the entire remaining scan cost.
+Candidate order per spec: borrowed base-value decode for covered probes,
+eliminating the intermediate Vec copies, then demand-driven column decode.
+These controls must reproduce any claimed win; noise discipline per the
+measurement section applies.

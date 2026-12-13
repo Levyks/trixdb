@@ -34,3 +34,7 @@ turso = "0.8.4"
 [[bin]]
 name = "payload_probe"
 path = "src/bin/payload_probe.rs"
+
+[[bin]]
+name = "decode_probe"
+path = "src/bin/decode_probe.rs"
