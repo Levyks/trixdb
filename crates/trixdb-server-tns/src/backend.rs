@@ -23,9 +23,11 @@ impl TrixdbBackendFactory {
     }
 }
 
-#[async_trait::async_trait]
-impl OracleBackendFactory for TrixdbBackendFactory {
-    async fn open_session(&self, login: LoginContext) -> Result<Arc<dyn OracleBackend>> {
+impl TrixdbBackendFactory {
+    /// Open one backend session as the concrete type, exposing both the
+    /// legacy `OracleBackend` surface and the typed W2 `BackendSession`
+    /// contract on the same object.
+    pub async fn open_typed(&self, login: LoginContext) -> Result<Arc<TrixdbBackend>> {
         let mut config = SessionConfig::oracle();
         // Oracle's USER and default SCHEMA are the same namespace. Preserve
         // quoted/mixed-case usernames only insofar as the wire client sends
@@ -40,6 +42,13 @@ impl OracleBackendFactory for TrixdbBackendFactory {
     }
 }
 
+#[async_trait::async_trait]
+impl OracleBackendFactory for TrixdbBackendFactory {
+    async fn open_session(&self, login: LoginContext) -> Result<Arc<dyn OracleBackend>> {
+        Ok(self.open_typed(login).await?)
+    }
+}
+
 /// OracleBackend implementation over an embedded [`Session`].
 pub struct TrixdbBackend {
     session: Mutex<Session>,
@@ -50,6 +59,16 @@ pub struct TrixdbBackend {
 }
 
 impl TrixdbBackend {
+    /// Shared session lock access for the typed contract implementation.
+    pub(crate) async fn lock_session(&self) -> tokio::sync::MutexGuard<'_, Session> {
+        self.session.lock().await
+    }
+
+    /// The generation-scoped cancellation handle (W1.2).
+    pub(crate) fn cancel_handle(&self) -> trixdb_sql::cancel::CancelHandle {
+        self.cancellation.clone()
+    }
+
     async fn execute(&self, sql: &str, binds: &[BindValue]) -> Result<ExecResult> {
         // `tnswire` leaves PassThrough placeholder text untouched but supplies
         // values in order of first appearance. The embedded binder expects

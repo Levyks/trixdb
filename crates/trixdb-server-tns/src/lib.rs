@@ -7,6 +7,7 @@
 
 mod backend;
 mod convert;
+mod session;
 
 use std::net::SocketAddr;
 use std::sync::Arc;

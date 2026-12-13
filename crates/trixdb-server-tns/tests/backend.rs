@@ -244,3 +244,166 @@ async fn batch_success_applies_all_rows() {
     // Oracle NUMBER wire encoding of 5.
     assert_eq!(count.as_deref(), Some(&[0xC1, 6][..]));
 }
+
+async fn fetch_single_number_typed(
+    backend: &Arc<trixdb_server_tns::TrixdbBackend>,
+    sql: &str,
+) -> Option<Vec<u8>> {
+    let mut cursor = backend
+        .open_cursor(sql, &[], DescribeCaps::LENIENT)
+        .await
+        .unwrap();
+    let rows = cursor.next_batch(10).await.unwrap();
+    assert_eq!(rows.len(), 1);
+    rows[0][0].clone()
+}
+
+async fn open_typed_backend() -> Arc<trixdb_server_tns::TrixdbBackend> {
+    let engine = Engine::in_memory().unwrap();
+    TrixdbBackendFactory::new(engine)
+        .open_typed(login())
+        .await
+        .unwrap()
+}
+
+async fn typed_backend_with_row(
+    initial_a: i64,
+    initial_b: i64,
+) -> Arc<trixdb_server_tns::TrixdbBackend> {
+    let backend = open_typed_backend().await;
+    backend
+        .execute_ddl("CREATE TABLE bind_test (a NUMBER, b NUMBER)", &[])
+        .await
+        .unwrap();
+    backend
+        .execute_simple(
+            &format!("INSERT INTO bind_test VALUES ({initial_a}, {initial_b})"),
+            &[],
+        )
+        .await
+        .unwrap();
+    backend
+}
+
+// ---- W2 typed contract parity ----
+
+use tnswire::contract::{BackendSession, CancelToken, Input, Reply, Request, Statement};
+
+fn typed_request<'a>(statement: &'a Statement, input: Input<'a>, auto_commit: bool) -> Request<'a> {
+    Request {
+        statement,
+        input,
+        describe: DescribeCaps::LENIENT,
+        cancel: CancelToken::new(),
+        auto_commit,
+    }
+}
+
+/// Dense rendering: repeated named binds share one slot, and the embedded
+/// binder receives exactly the dense numeric contract.
+#[tokio::test]
+async fn typed_execute_binds_by_logical_slot() {
+    let backend = typed_backend_with_row(1, 2).await;
+    let typed: &dyn BackendSession = backend.as_ref();
+    let stmt = Statement::new("SELECT a, b FROM bind_test WHERE a = :x OR b = :x");
+    let values = [BindValue::Number("2".into())];
+    let reply = typed
+        .execute(typed_request(&stmt, Input::Single(&values), true))
+        .await
+        .unwrap();
+    let Reply::Rows(mut cursor) = reply else {
+        panic!("expected rows");
+    };
+    let rows = cursor.next_batch(10).await.unwrap();
+    assert_eq!(rows.len(), 1, "b = 2 matches the shared slot");
+}
+
+/// Numeric appearance-mode labels (`:2` / `:4` with two values) bind exactly
+/// as the legacy path did.
+#[tokio::test]
+async fn typed_execute_appearance_numerics() {
+    let backend = typed_backend_with_row(7, 9).await;
+    let typed: &dyn BackendSession = backend.as_ref();
+    let stmt = Statement::new("SELECT a FROM bind_test WHERE a = :2 AND b = :4");
+    let values = [BindValue::Number("7".into()), BindValue::Number("9".into())];
+    let reply = typed
+        .execute(typed_request(&stmt, Input::Single(&values), true))
+        .await
+        .unwrap();
+    let Reply::Rows(mut cursor) = reply else {
+        panic!("expected rows");
+    };
+    let rows = cursor.next_batch(10).await.unwrap();
+    assert_eq!(rows.len(), 1, "appearance numerics resolve in order");
+}
+
+/// Mutations report typed affected counts; a row-producing statement never
+/// misreports as a count.
+#[tokio::test]
+async fn typed_execute_kinds_are_typed() {
+    let backend = typed_backend_with_row(1, 2).await;
+    let typed: &dyn BackendSession = backend.as_ref();
+    let stmt = Statement::new("UPDATE bind_test SET b = b + 1");
+    let reply = typed
+        .execute(typed_request(&stmt, Input::Single(&[]), true))
+        .await
+        .unwrap();
+    assert!(matches!(reply, Reply::Affected(1)));
+}
+
+/// Typed batch is atomic with the failing row index, same as the legacy
+/// override — one prepare, one atomic execute_many.
+#[tokio::test]
+async fn typed_batch_is_atomic_with_row_index() {
+    let backend = open_typed_backend().await;
+    backend
+        .execute_ddl("CREATE TABLE typed_batch (id NUMBER PRIMARY KEY)", &[])
+        .await
+        .unwrap();
+    backend.execute_simple("COMMIT", &[]).await.ok();
+    let typed: &dyn BackendSession = backend.as_ref();
+    let stmt = Statement::new("INSERT INTO typed_batch VALUES (:1)");
+    let rows = vec![
+        vec![BindValue::Number("1".into())],
+        vec![BindValue::Number("2".into())],
+        vec![BindValue::Number("1".into())],
+    ];
+    let outcome = typed
+        .execute(typed_request(&stmt, Input::Batch(&rows), true))
+        .await;
+    let error = outcome.expect_err("duplicate key must fail the batch");
+    assert!(
+        error.to_string().contains("batch row 2"),
+        "failing row index carried: {error}"
+    );
+    let count = fetch_single_number_typed(&backend, "SELECT COUNT(*) FROM typed_batch").await;
+    assert_eq!(
+        count.as_deref(),
+        Some(&[0x80][..]),
+        "typed batch undoes rows before the failure"
+    );
+}
+
+/// Autocommit applies exactly once inside the typed path: after a commit
+/// and rollback, committed rows survive and uncommitted ones never appear.
+#[tokio::test]
+async fn typed_autocommit_is_exactly_once() {
+    let backend = typed_backend_with_row(1, 2).await;
+    let typed: &dyn BackendSession = backend.as_ref();
+    backend.execute_simple("COMMIT", &[]).await.ok();
+    let stmt = Statement::new("INSERT INTO bind_test VALUES (:1, :2)");
+    let values = [BindValue::Number("5".into()), BindValue::Number("6".into())];
+    typed
+        .execute(typed_request(&stmt, Input::Single(&values), true))
+        .await
+        .unwrap();
+    // Rolling back must NOT undo the autocommitted row.
+    typed.rollback().await.unwrap();
+    let count =
+        fetch_single_number_typed(&backend, "SELECT COUNT(*) FROM bind_test WHERE a = 5").await;
+    assert_eq!(
+        count.as_deref(),
+        Some(&[0xC1, 2][..]),
+        "autocommitted row survives rollback"
+    );
+}
