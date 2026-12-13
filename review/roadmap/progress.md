@@ -890,3 +890,31 @@ K3.6 → C4 → M1/M2 → P1-P3 → W1-W3 → R1 → Oracle-Docker comparison.
 ### Queue after C3
 
 K3.6 → C4 → M1/M2 → P1-P3 → W1-W3 → R1 → Oracle-Docker comparison.
+
+## Checkpoint — C3 complete + K3.6 matrix verified
+
+`e4f334c` C3 exit: B6 sequence identity revalidation (decode+id compare+
+lock-only conflict key on catalog key — drop/recreate can never hand out
+values through stale refs); catalog_dirty cleared on ALL terminal paths;
+ddl_exit_matrix.rs 5/5 (drop-index+recreate/table-drop-recreate/TRUNCATE/
+retention/interval-vs-DROP vs open writers); ddl_cancellation.rs 3/3
+(abort-based true cancellation — all-or-nothing, no permit leak).
+Post-snapshot partition semantics verified structurally correct: redb
+snapshot lacks the file → scans empty, txn merges own writes — exactly the
+spec requirement. K3 COMPLETE: k3_matrix.rs 8/8 with checker verification
+per scenario. Reopen guard reclaim proven correct end-to-end.
+
+### Queue — next is C4
+
+C4 spec digested (04-transactions.md lines 65+): 1. retention guard-free
+sweep with owner-bearing guard reclaim (no row decodes for guard-free
+tables — currently retention DOES decode rows to delete guards!);
+2. incremental sweeping resumable ≤1024 guards/txn idempotent across reopen;
+3. IsolationLevel::Snapshot explicit exposure + docs, reject unsupported;
+4. file-handle sweep measurement. Then M1/M2 → P1-P3 → W1-W3 → R1 → Oracle
+comparison. NOTE C4.1 design implication: retention currently scans expired
+partition rows to delete guards BEFORE dropping — the C4 model makes guards
+owned-by-retired-generation reclaimable instead, requiring partition
+incarnation generation in owner identity (currently hardcoded 0 in
+encode_guard_owner calls — see rowstore.rs write path). This is the real C4
+core work.
