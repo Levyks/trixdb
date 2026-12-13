@@ -521,3 +521,84 @@ async fn concurrent_streaming_cursors_independent() {
     }
     assert_eq!(rest_b, expected_rows()[50..]);
 }
+
+#[tokio::test]
+async fn simple_eligible_unbounded_scan_streams_too() {
+    // `SELECT bare cols ORDER BY pk` is simple-path eligible — and unbounded.
+    // Streaming execution must not materialize it (the memory hole): the
+    // cancellation-at-fetch canary proves the generic streaming pipeline
+    // engaged, and mutation immunity proves cursor ownership.
+    let mut session = fixture().await;
+    let insert = session
+        .prepare("INSERT INTO s (id, v) VALUES (?, ?)")
+        .await
+        .unwrap();
+    let batch: Vec<Vec<Value>> = (201..=3000)
+        .map(|i| vec![Value::Int64(i), Value::Int64(i * 10)])
+        .collect();
+    session.execute_many(&insert, &batch).await.unwrap();
+    session.execute("COMMIT", &[]).await.unwrap();
+
+    let outcome = session
+        .execute_streaming("SELECT id, v FROM s ORDER BY id", &[])
+        .await
+        .unwrap();
+    let trixdb_sql::StreamingOutcome::Rows(mut cursor) = outcome else {
+        panic!("expected rows")
+    };
+    let first = cursor.fetch(5, 1 << 20).unwrap();
+    assert_eq!(first.len(), 5);
+
+    // Mutation immunity: rows not yet produced freeze at execute.
+    session
+        .execute("UPDATE s SET v = 0 WHERE id > 5", &[])
+        .await
+        .unwrap();
+    session.execute("COMMIT", &[]).await.unwrap();
+    let batch = cursor.fetch(10, 1 << 20).unwrap();
+    assert_eq!(
+        batch.iter().map(|r| &r.values[1]).collect::<Vec<_>>(),
+        (6..=15i64)
+            .map(|i| {
+                Box::leak(Box::new(Value::Int64(i * 10))) as &Value
+            })
+            .collect::<Vec<_>>()
+            .as_slice(),
+        "frozen values survive the update"
+    );
+
+    // Cancellation reaches the stream — impossible for a materialized
+    // cursor, proving streaming engagement.
+    drop(cursor);
+    let outcome = session
+        .execute_streaming("SELECT id, v FROM s ORDER BY id", &[])
+        .await
+        .unwrap();
+    let trixdb_sql::StreamingOutcome::Rows(mut cursor) = outcome else {
+        panic!()
+    };
+    let _ = cursor.fetch(5, 1 << 20).unwrap();
+    session.cancellation().cancel();
+    assert!(cursor.fetch(1000, 1 << 20).is_err());
+}
+
+#[tokio::test]
+async fn execute_streaming_small_scan_content_exact() {
+    let mut session = fixture().await;
+    let outcome = session
+        .execute_streaming("SELECT id, v FROM s ORDER BY id", &[])
+        .await
+        .unwrap();
+    let trixdb_sql::StreamingOutcome::Rows(mut cursor) = outcome else {
+        panic!()
+    };
+    let mut all = Vec::new();
+    loop {
+        let batch = cursor.fetch(64, 1 << 20).unwrap();
+        if batch.is_empty() {
+            break;
+        }
+        all.extend(int_rows(batch));
+    }
+    assert_eq!(all, expected_rows());
+}

@@ -2588,3 +2588,30 @@ mid-stream identically).
 **R1's "oracle-rs streaming" unverified gate is now closed with the
 client-limitation caveat recorded.** This was the last open verification
 gate from the R1 evidence pack.
+
+### Simple-path streaming hole closed — 2026-01-31
+
+The ledger's earlier "low value" assessment was WRONG: simple-eligible
+shapes include unbounded full-table scans (`SELECT bare_cols FROM t
+ORDER BY pk` — the commonest large scan shape), and the simple executor
+always materializes. Cursor execution (`execute_streaming`,
+`execute_prepared` — the wire feeds on both) now routes simple-eligible
+queries through the generic streaming pipeline; `execute()` keeps the
+simple fast path because its contract is materialization anyway.
+Cancellation-canary proof: a simple-eligible unbounded scan now errors
+at fetch under cancellation — impossible for a materialized cursor.
+
+**Measured cost**: in-memory point select 1.95µs (simple, embedded
+execute) vs 5.0µs (execute_streaming) / 4.6µs (prepared) — ~3µs per
+point query through cursor-consuming paths. Correctness-first accepted:
+unbounded scans cannot materialize. Over the wire the delta is noise
+against network round-trips.
+
+**Refinement design (open increment, not started)**: recover the fast
+path for provably point-bounded simple plans — conjunct equality
+covering every column of the primary key or a unique index, re-verified
+at instantiation against exact bind/column domain compatibility (the
+`lookup_types_exactly_compatible` rule): only then is the probe
+guaranteed unique-point and the result bounded ≤1 row. Anything less
+strict is unsound because access selection silently degrades to
+scan-with-filter under type coercion, and coerced equality can match.

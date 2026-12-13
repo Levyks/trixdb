@@ -827,6 +827,13 @@ struct StatementEnv<'a> {
     /// Cooperative cancellation token of the executing statement, threaded
     /// into scan and blocking operators.
     cancel: crate::cancel::Cancel,
+    /// The result will be consumed as a cursor rather than materialized
+    /// inside execute (P3.1.3). Simple-eligible queries must then plan
+    /// through the generic streaming pipeline: the simple executor
+    /// materializes its scan, and simple-eligible shapes include unbounded
+    /// full-table scans (`SELECT * FROM t ORDER BY pk`) — exactly the
+    /// memory hole cursor ownership exists to close.
+    streaming: bool,
 }
 
 /// Clears the session's cancellation slot when the statement boundary exits
@@ -998,7 +1005,7 @@ impl Session {
     ) -> Result<StreamingOutcome, DbError> {
         let (text, parsed) = self.prepare_execution(sql, binds)?;
         let output = self
-            .execute_parsed_core_with(&text, parsed, binds, None, None)
+            .execute_parsed_core_with(&text, parsed, binds, None, None, true)
             .await?;
         Ok(match output {
             StatementOutput::Done(ExecResult::Affected(n)) => StreamingOutcome::Affected(n),
@@ -1082,7 +1089,7 @@ impl Session {
         parsed: Arc<ParsedStatement>,
         binds: &[Value],
     ) -> Result<ExecResult, DbError> {
-        self.execute_parsed_core_with(sql, parsed, binds, None, None)
+        self.execute_parsed_core_with(sql, parsed, binds, None, None, false)
             .await?
             .materialize()
     }
@@ -1097,6 +1104,7 @@ impl Session {
         binds: &[Value],
         precompiled_usage: Option<Arc<QueryColumnUsage>>,
         precompiled_plan: Option<Arc<SimpleSelectPlan>>,
+        streaming: bool,
     ) -> Result<StatementOutput, DbError> {
         // One cancellation generation per statement. The signal half lives in
         // the session slot for the wire layer; the token half threads into
@@ -1265,6 +1273,7 @@ impl Session {
                     config: &self.config,
                     catalog: &pinned,
                     cancel: cancel.clone(),
+                    streaming,
                 },
                 txn,
                 sequence_currval,
@@ -1543,6 +1552,7 @@ impl Session {
                 args,
                 compiled.column_usage.clone(),
                 compiled.simple_plan.clone(),
+                true,
             )
             .await?;
         let status = crate::prepared::SessionStatus {
@@ -1740,7 +1750,8 @@ impl Session {
         match &parsed.statement {
             Statement::Query(query) => {
                 let instr = prepared_query.instr;
-                if let Some(plan) = prepared_query.simple_plan
+                if !env.streaming
+                    && let Some(plan) = prepared_query.simple_plan
                     && plan.catalog_generation == catalog_state.generation()
                 {
                     instr.stats.count(&instr.stats.simple_selects, 1);
