@@ -1666,3 +1666,32 @@ need it — verify against driver captures), EncodedRow/Batch/typed row
 writer surface, descriptor+encoder pairing per column, event hooks,
 tcps feature gating. These are hardening items — assess priority against
 R1/endgame when reached.
+
+## Checkpoint — W3.1 done; sybil (W3.3) is the last consumer
+
+tnswire: mock example migrated natively (typed-only factory), lifecycle
+test file tests/typed_session.rs proves many-row multi-fetch streaming +
+abandoned cursor + subsequent query through python-oracledb thin.
+`OracleBackend` import is now entirely gone from server.rs — the loop is
+typed-only. Legacy open_session is a default that errors; typed-only
+factories are complete implementations.
+
+**Known pre-existing wire gap discovered (NOT a regression)**: oracle-rs
+lenient-dialect end-of-call parsing does not recover the more-rows flag
+— oracle-rs skips 10 raw bytes for the rowid region where the wire
+writes 6 compact zeros, shifting error_num/row_count reads; its
+QueryResult also hardcodes cursor_id=0. Multi-fetch streaming is
+proven for strict thin (python-oracledb) but not oracle-rs. Fix belongs
+in wire hardening: align the lenient end-of-call rowid region with the
+10-byte expectation and verify against a live capture. Pin: encoding
+byte-identical before/after conversion; encoding functions untouched.
+
+**Next**: W3.3 sybil migration (detailed spec in 07-wire.md W3.3):
+- implement native BackendSession for DbSaci backends (postgres +
+  mariadb), moving placeholder rendering/type-cast/error rules into
+  backend modules; bind values arrive slot-indexed — use the layout for
+  rendering, replacing bind_parameters consumption;
+- verify with corpus ledger in Docker per environment;
+- then legacy removal (OracleBackend, LegacyBridge, bind_parameters,
+  is_query/is_ddl sniffing) — coordinated deletion;
+- then R1 evidence pack, then Oracle-Docker endgame.
