@@ -1604,3 +1604,65 @@ loop conversion lands; then the factory trait switches to typed
 sessions (trixdb ready via open_typed; mock + DbSaci migrate after).
 
 **After W2/W3**: R1 evidence pack, Oracle-Docker endgame.
+
+## Checkpoint — W2/W3 loop conversion COMPLETE; consumers migrating
+
+tnswire HEAD: session loop fully converted to typed dispatch (commit
+"Convert the session loop to typed BackendSession dispatch", -523/+242).
+What landed:
+
+1. **Loop surgery done in one validated conversion.** handle_connection
+   decodes execute frames into `Statement` + typed `Input` (Single/Batch
+   by num_iters>1 && bind_rows>1), dispatches via `BackendSession::execute`
+   through race_break, and encodes exactly one typed `Reply`. ALL 10
+   end-to-end tests + 79 lib tests passed on first full run.
+2. **Decode-side framing preserved exactly** (documented in code):
+   RETURNING driver-capability gate, reject_unsupported_sql, OCI
+   DDL/DML/reexecute-compact-ack frame shapes, prefetch sizing, cursor
+   budget. is_ddl_statement/DmlKind are now framing metadata over
+   ORIGINAL oracle text, never execution dispatch.
+3. **Query autocommit stays wire-side** — only the wire can sequence
+   commit with cursor state (legacy condition: `!more ||
+   cursors_survive_commit`). Mutation autocommit is backend-owned inside
+   typed execute. Documented contract split.
+4. **Statement cache**: per-session FifoCache<String, Arc<Statement>>
+   bounded by max_cached_statements; scans once per distinct text.
+5. **Factory conversion**: `OracleBackendFactory::open_typed_session`
+   with default bridging legacy `open_session`. Loop calls it directly.
+   **TrixDB overrides it natively (committed e4d0175)** — oracle-rs AND
+   python-oracledb thin integration tests pass with zero bridging.
+6. **LegacyBridge** replicates full legacy routing: session_statement
+   interception on original text, RETURNING INTO stripping, DDL routing,
+   per-row batch DDL, batch-query-template edge, non-NULL batch template,
+   ORA-01008 bind errors. 7 routing tests pin it. Bind input passes
+   through unchanged because slot order == client order for all
+   well-formed driver shapes (documented in bridge).
+7. Deleted: autocommit_after, log_sql_translation, bind_style loop var.
+
+**Behavioral deltas pinned**: batch bind-failure no longer partially
+applies rows (cleaner; edge case); DDL now cancellable via race_break
+(improvement); ALTER SESSION gets DDL-shaped OCI response when routed
+through the unified Affected path (watch client tests).
+
+**REMAINING W3 work, in order**:
+1. W3.1: migrate examples/mock_server.rs to typed contract natively;
+   standalone many-row example; disposable downstream crate compile test;
+   README doctest snippet.
+2. W3.3: sybil DbSaci migration — BIG. Move PostgreSQL placeholder/type
+   cast/error rules into backend modules; MariaDB renderers/types/errors
+   into src/mariadb; implement native BackendSession for both backends
+   (streaming cursors, translation goldens, RETURNING, PL/SQL policy,
+   session emulation). Verify with corpus ledger per environment:
+   `python -B review/roadmap/check.py sybil 1800 test --locked --test
+   corpus -- --test-threads=1` — Docker available and required.
+3. Legacy removal: delete OracleBackend, LegacyBridge, open_session,
+   bind_parameters, is_query/is_ddl sniffing + WITH-substring heuristic
+   when ALL consumers migrated. The spec's "Done" criteria in 07-wire.md.
+4. Then R1 evidence pack, then Oracle-Docker endgame.
+
+**Spec items still open within W2 proper** (check 07-wire.md section):
+describe-only typed path (contract has default rejection; clients may
+need it — verify against driver captures), EncodedRow/Batch/typed row
+writer surface, descriptor+encoder pairing per column, event hooks,
+tcps feature gating. These are hardening items — assess priority against
+R1/endgame when reached.
