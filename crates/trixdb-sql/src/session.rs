@@ -87,6 +87,12 @@ pub(crate) struct EngineInner {
     schema_generation: Arc<std::sync::atomic::AtomicU64>,
     janitor: StdMutex<Option<tokio::task::JoinHandle<()>>>,
     unique_build_budget: usize,
+    /// Pre-commit sweep barrier slot. Test-support installs are scoped to
+    /// the owning engine so parallel tests never consume each other's
+    /// one-shot barrier — the process-global predecessor made the C4.2
+    /// race tests flaky exactly in proportion to how fast unrelated sweep
+    /// tests ran.
+    sweep_barrier: std::sync::Arc<SweepBarrierSlot>,
 }
 
 impl Drop for EngineInner {
@@ -189,6 +195,7 @@ impl Engine {
             schema_generation: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             janitor: StdMutex::new(None),
             unique_build_budget: options.unique_build_budget,
+            sweep_barrier: std::sync::Arc::new(StdMutex::new(None)),
         });
         if let Some(period) = options.retention_janitor_interval
             && let Ok(runtime) = tokio::runtime::Handle::try_current()
@@ -198,6 +205,10 @@ impl Engine {
             let retention_lock = inner.retention_lock.clone();
             let schema_admission = inner.schema_admission.clone();
             let schema_generation = inner.schema_generation.clone();
+            // The janitor sweeps this engine's debt, so it shares the
+            // engine barrier slot — test scenarios never install one on a
+            // janitor engine, but scoping stays uniform.
+            let sweep_barrier = inner.sweep_barrier.clone();
             let handle = runtime.spawn(async move {
                 let mut ticks = tokio::time::interval(period);
                 // `interval` fires immediately the first time. Consume that
@@ -218,8 +229,13 @@ impl Engine {
                     {
                         tracing::warn!(%error, "background retention pass failed");
                     }
-                    if let Err(error) =
-                        sweep_guard_debt(&storage, catalog.as_ref(), SWEEP_BATCH_LIMIT).await
+                    if let Err(error) = sweep_guard_debt(
+                        &storage,
+                        catalog.as_ref(),
+                        SWEEP_BATCH_LIMIT,
+                        &sweep_barrier,
+                    )
+                    .await
                     {
                         tracing::warn!(%error, "background guard-debt sweep failed");
                     }
@@ -275,11 +291,40 @@ impl Engine {
         .await
     }
 
+    /// Install a one-shot pre-commit barrier for this engine's guard
+    /// sweeper (test-support only). The barrier fires at most once, inside
+    /// this engine's next sweep batch commit, and never inside another
+    /// engine's sweep.
+    #[cfg(feature = "test-support")]
+    pub fn install_sweep_pre_commit_barrier(&self, barrier: impl Fn() + Send + 'static) {
+        *self
+            .inner
+            .sweep_barrier
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = Some(Box::new(barrier));
+    }
+
+    /// Clear any installed sweep barrier on this engine (test-support only).
+    #[cfg(feature = "test-support")]
+    pub fn clear_sweep_pre_commit_barrier(&self) {
+        *self
+            .inner
+            .sweep_barrier
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = None;
+    }
+
     /// Run one incremental guard-debt sweep with the production batch limit
     /// (C4.2). Returns inspection and reclamation counts; rows decoded is
     /// always zero because sweeping never enumerates row payloads.
     pub async fn sweep_guards_now(&self) -> Result<SweepReport, DbError> {
-        sweep_guard_debt(&self.inner.storage, &self.inner.catalog, SWEEP_BATCH_LIMIT).await
+        sweep_guard_debt(
+            &self.inner.storage,
+            &self.inner.catalog,
+            SWEEP_BATCH_LIMIT,
+            &self.inner.sweep_barrier,
+        )
+        .await
     }
 
     pub fn storage(&self) -> &Storage {
@@ -313,31 +358,8 @@ pub struct SweepReport {
 /// Maximum guard keys inspected per sweeper transaction (C4.2).
 const SWEEP_BATCH_LIMIT: usize = 1024;
 
-/// Test-only hook invoked after the first sweeper batch has scanned and
-/// staged its deletes but before the batch commits. The C4.2 replacement
-/// race test uses it to insert a live replacement exactly inside the
-/// read-delete window.
-#[cfg(feature = "test-support")]
-static SWEEP_PRE_COMMIT_BARRIER: std::sync::Mutex<Option<Box<dyn Fn() + Send>>> =
-    std::sync::Mutex::new(None);
-
-/// Install a one-shot pre-commit barrier for the guard sweeper
-/// (test-support only). The barrier fires at most once and is cleared when
-/// it fires or when the sweep ends.
-#[cfg(feature = "test-support")]
-pub fn install_sweep_pre_commit_barrier(barrier: impl Fn() + Send + 'static) {
-    *SWEEP_PRE_COMMIT_BARRIER
-        .lock()
-        .unwrap_or_else(|error| error.into_inner()) = Some(Box::new(barrier));
-}
-
-/// Clear any installed sweep barrier (test-support only).
-#[cfg(feature = "test-support")]
-pub fn clear_sweep_pre_commit_barrier() {
-    *SWEEP_PRE_COMMIT_BARRIER
-        .lock()
-        .unwrap_or_else(|error| error.into_inner()) = None;
-}
+/// One-shot pre-commit sweep barrier slot, scoped to one engine.
+type SweepBarrierSlot = StdMutex<Option<Box<dyn Fn() + Send>>>;
 
 /// Incrementally reclaim retired-owner uniqueness guard debt (C4.2). Scans
 /// the partition-zero guard namespace in key order with a resumable cursor,
@@ -353,6 +375,7 @@ async fn sweep_guard_debt(
     storage: &Storage,
     catalog: &Catalog,
     batch_limit: usize,
+    barrier_slot: &SweepBarrierSlot,
 ) -> Result<SweepReport, DbError> {
     let mut report = SweepReport::default();
     let scan_end = vec![key_codec::META_TABLE_CATALOG];
@@ -416,9 +439,8 @@ async fn sweep_guard_debt(
         for key in &debt {
             txn.delete(0, key.clone());
         }
-        #[cfg(feature = "test-support")]
         {
-            let barrier = SWEEP_PRE_COMMIT_BARRIER
+            let barrier = barrier_slot
                 .lock()
                 .unwrap_or_else(|error| error.into_inner())
                 .take();

@@ -251,7 +251,6 @@ async fn sweep_reclaims_across_reopen() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn replacement_inside_sweep_window_never_deleted() {
     use std::sync::mpsc;
-    use trixdb_sql::session::{clear_sweep_pre_commit_barrier, install_sweep_pre_commit_barrier};
 
     let engine = Engine::in_memory().unwrap();
     let mut session = engine.session(SessionConfig::oracle());
@@ -271,7 +270,7 @@ async fn replacement_inside_sweep_window_never_deleted() {
     // commit. It signals the test and waits for the replacement to land.
     let (signal_tx, signal_rx) = mpsc::channel::<()>();
     let (done_tx, done_rx) = mpsc::channel::<()>();
-    install_sweep_pre_commit_barrier(move || {
+    engine.install_sweep_pre_commit_barrier(move || {
         signal_tx.send(()).unwrap();
         done_rx.recv().unwrap();
     });
@@ -291,7 +290,7 @@ async fn replacement_inside_sweep_window_never_deleted() {
     done_tx.send(()).unwrap();
 
     let report = sweep.await.unwrap().unwrap();
-    clear_sweep_pre_commit_barrier();
+    engine.clear_sweep_pre_commit_barrier();
 
     // The replacement owns the guard now: its row is present exactly once and
     // a duplicate of the value still violates.

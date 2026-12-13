@@ -2211,3 +2211,53 @@ spec's batched indexed nested loop operator (06-performance.md lines
    (instr.controls.disable_join_lookup exists). Correctness = bag equality
    vs hash join. Measure continuity: no >20% median throughput drop
    128->129 under matched conditions.
+
+## P3.3 complete — batched indexed nested loop (this session)
+
+- `IndexedNestedLoopExec` (executor.rs) implements the spec chunk loop
+  exactly: pull ≤256 left rows or ≤256 KiB, group distinct non-NULL keys by
+  hash with domain-space equality recheck, probe right once per distinct
+  key through ordinary `decide_access`+`LazyScan`, stream right matches
+  against left positions (bounded fanout), full residual per pair.
+- KEY CORRECTNESS DESIGN: emission re-verifies every probed right row's
+  keys against the group's coerced keys in domain space before pairing —
+  positional pairing alone is unsound because conjuncts the chosen access
+  path cannot use silently drop out of enforcement (caught by the
+  adversarial non-indexed-equality test during development).
+- Planner: eligible INNER equality joins (right base table, unpartitioned,
+  ≥1 leading-index equality key with exact-compatible types, all keys
+  hash-join-compatible) bypass `compile_join_lookup` entirely — no scan
+  restriction, no cutoff, no right-side scan planned at all. USING/NATURAL
+  and outer joins fall through to existing paths unchanged.
+- Measured: flat ~6µs/probe-key at 128/129/1024/10000 distinct keys vs a
+  100k-row right table — the 128→129 cliff is gone (spec demanded <20%
+  median drop; there is none). Probe evidence: exactly 1 point probe per
+  distinct key, zero right-table full scans.
+- Tests (p3_joins.rs, 18 total): key sweep 1..1024 across both boundaries,
+  skew/duplicates/NULLs/unmatched, residual predicates, composite pk,
+  non-unique index fanout (30 right rows per key × 2 left rows = 60 pairs),
+  varchar keys, empty inputs, join chains, large outer scale (12,800/12,900
+  × 5k), forced-hash bag parity + engagement proof (test-support).
+- NOT YET DONE from spec: cost-based choice vs hash join needs statistics
+  (spec: "once statistics exist") — currently always indexed lookup when
+  eligible per spec's "unknown small outer" rule. EXPLAIN logging of the
+  choice likewise pending statistics.
+
+## full_decode control regression fixed (found by differential suite)
+
+- When scans went lazy, the full_decode override stayed in the eager path
+  only — the control was silently inert on the dominant scan path. 8
+  differential evidence tests were red; nobody noticed because the
+  test-support suite is a SEPARATE command. PROCESS FIX: validation must
+  always include `cargo test -p trixdb-sql --features test-support` — it
+  is NOT part of `cargo test --workspace` default features. Fixed in
+  LazyScan::with_direction; all 19 differential + 416 test-support green.
+
+## c4_sweep parallel-test flake fixed
+
+- The sweep pre-commit barrier was a process-global one-shot; cargo runs
+  test fns in parallel threads, so any concurrent sweep test could consume
+  the barrier — flakiness frequency tracked scan-speed timing shifts, but
+  the structural race predates P3. Now scoped per-engine (Arc slot on
+  EngineInner, engine methods replace free functions). 8/8 parallel runs
+  green (was failing ~2/3). Remaining risk: none known in this mechanism.

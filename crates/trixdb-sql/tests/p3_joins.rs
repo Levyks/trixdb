@@ -579,11 +579,70 @@ async fn operator_engages_only_when_eligible() {
         )
         .await;
         let before = session.plan_stats().join_lookup_scans;
+        let probes_before = session.plan_stats().point_scans;
+        let scans_before = session.plan_stats().full_scans;
         session
             .execute("SELECT COUNT(*) FROM l JOIN r ON r.id = l.k", &[])
             .await
             .unwrap();
         let after = session.plan_stats().join_lookup_scans;
         assert_eq!(after > before, expect_used, "disable={disable}");
+        if expect_used {
+            // Spec evidence: exactly one probe per distinct non-NULL key
+            // (300), and the right table is never full-scanned for the join.
+            let probes = session.plan_stats().point_scans - probes_before;
+            assert_eq!(probes, 300, "one probe per distinct key");
+            assert_eq!(session.plan_stats().full_scans - scans_before, 1,
+                "only the left input scans fully");
+        }
+    }
+}
+
+/// Spec scale case: 12,800 and 12,900 distinct keys against 5k right rows
+/// with an identical trace — correct bags at sizes where the outer dwarfs
+/// the inner and hash-build would historically win.
+#[tokio::test]
+async fn large_outer_scale_correct_bags() {
+    for (outer_rows, right_rows) in [(12_800i64, 5_000i64), (12_900, 5_000)] {
+        let engine = Engine::in_memory().unwrap();
+        let mut session = engine.session(SessionConfig::oracle());
+        session
+            .execute("CREATE TABLE big_r (id NUMBER PRIMARY KEY, v NUMBER)", &[])
+            .await
+            .unwrap();
+        session
+            .execute("CREATE TABLE big_l (id NUMBER PRIMARY KEY, k NUMBER)", &[])
+            .await
+            .unwrap();
+        insert_batch(
+            &mut session,
+            "INSERT INTO big_r (id, v) VALUES (?, ?)",
+            (1..=right_rows)
+                .map(|i| vec![Value::Int64(i), Value::Int64(i * 3)])
+                .collect(),
+        )
+        .await;
+        insert_batch(
+            &mut session,
+            "INSERT INTO big_l (id, k) VALUES (?, ?)",
+            (1..=outer_rows)
+                .map(|i| vec![Value::Int64(i), Value::Int64((i * 7) % right_rows + 1)])
+                .collect(),
+        )
+        .await;
+        let rows = rows_of(
+            session
+                .execute(
+                    "SELECT COUNT(*) FROM big_l JOIN big_r ON big_r.id = big_l.k",
+                    &[],
+                )
+                .await
+                .unwrap(),
+        );
+        assert_eq!(
+            rows,
+            vec![vec![Value::Int64(outer_rows)]],
+            "outer={outer_rows}: every left row matches exactly one right row"
+        );
     }
 }
