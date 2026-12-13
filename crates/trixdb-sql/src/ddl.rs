@@ -519,6 +519,7 @@ pub fn create_index(
     catalog: &Catalog,
     config: &SessionConfig,
     create: &CreateIndex,
+    unique_build_budget: usize,
 ) -> Result<Option<(TableDef, IndexDef)>, DbError> {
     if create.concurrently
         || !create.include.is_empty()
@@ -578,26 +579,31 @@ pub fn create_index(
         .iter()
         .map(|column| column.desc)
         .collect::<Vec<_>>();
-    let mut seen: Vec<Vec<trixdb_core::Value>> = Vec::new();
+    // Duplicate detection uses exact canonical guard bytes in a hash set
+    // (K3.4) — byte-identical guards are exactly what live validation would
+    // conflict on, detection is O(1) per row, and nonunique builds track
+    // nothing. The workspace is bounded by the configured budget: exceeding
+    // it fails the whole build with an explicit resource error and publishes
+    // nothing, rather than chunking the index into visible fragments.
+    let mut seen: std::collections::HashSet<Vec<u8>> = std::collections::HashSet::new();
     for row in rows {
         let values = table.index_values(&index, &row.values);
-        if create.unique
-            && index.nulls.guard_required(&values)
-            && seen.iter().any(|existing| {
-                existing.len() == values.len()
-                    && existing
-                        .iter()
-                        .zip(&values)
-                        .all(|(a, b)| a.cmp_sort(b, true) == std::cmp::Ordering::Equal)
-            })
-        {
-            return Err(DbError::UniqueViolation(format!(
-                "existing rows violate unique index {}",
-                index.name
-            )));
-        }
-        seen.push(values.clone());
         let key_values = key_codec::canonical_key_tuple(&table.index_types(&index), &values)?;
+        if create.unique && index.nulls.guard_required(&values) {
+            let guard_key = unique_index_guard_key(table.id, index.id, &key_values);
+            if seen.len() >= unique_build_budget {
+                return Err(DbError::Unsupported(format!(
+                    "unique index {} build exceeds the workspace budget of {unique_build_budget} guards",
+                    index.name
+                )));
+            }
+            if !seen.insert(guard_key) {
+                return Err(DbError::UniqueViolation(format!(
+                    "existing rows violate unique index {}",
+                    index.name
+                )));
+            }
+        }
         let pk_values = table.pk_values(&row.values);
         let pk_values = key_codec::canonical_key_tuple(&table.pk_types(), &pk_values)?;
         if create.unique && index.nulls.guard_required(&values) {

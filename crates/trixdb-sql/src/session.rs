@@ -83,6 +83,7 @@ struct EngineInner {
     /// is held, never decremented or reused.
     schema_generation: Arc<std::sync::atomic::AtomicU64>,
     janitor: StdMutex<Option<tokio::task::JoinHandle<()>>>,
+    unique_build_budget: usize,
 }
 
 impl Drop for EngineInner {
@@ -143,6 +144,7 @@ impl Engine {
             schema_admission: Arc::new(tokio::sync::RwLock::new(())),
             schema_generation: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             janitor: StdMutex::new(None),
+            unique_build_budget: options.unique_build_budget,
         });
         if let Some(period) = options.retention_janitor_interval
             && let Ok(runtime) = tokio::runtime::Handle::try_current()
@@ -858,7 +860,13 @@ impl Session {
                 Ok((ExecResult::Affected(0), Vec::new()))
             }
             Statement::CreateIndex(create) => {
-                create_index(txn, engine.inner.catalog.as_ref(), config, create)?;
+                create_index(
+                    txn,
+                    engine.inner.catalog.as_ref(),
+                    config,
+                    create,
+                    engine.inner.unique_build_budget,
+                )?;
                 Ok((ExecResult::Affected(0), Vec::new()))
             }
             Statement::CreateSequence {

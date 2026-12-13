@@ -58,6 +58,12 @@ pub struct EngineOptions {
     /// Caller-constructed storage passed to `Engine::new_with_options` keeps
     /// the durability selected when that storage was opened.
     pub redb_durability: trixdb_storage::RedbDurability,
+    /// Maximum guard entries tracked while building a unique index (K3.4).
+    /// The duplicate-detection workspace is exact guard bytes in a hash set;
+    /// exceeding the budget fails the build with an explicit resource error
+    /// rather than exhausting memory or chunking the index into independently
+    /// visible fragments.
+    pub unique_build_budget: usize,
 }
 
 impl Default for EngineOptions {
@@ -65,6 +71,7 @@ impl Default for EngineOptions {
         Self {
             retention_janitor_interval: Some(std::time::Duration::from_secs(60)),
             redb_durability: trixdb_storage::RedbDurability::Immediate,
+            unique_build_budget: 1_000_000,
         }
     }
 }
