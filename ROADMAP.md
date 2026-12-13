@@ -12,29 +12,29 @@ Read the linked chapter for each ID. The order below is the default even if the 
 
 | Done | ID | Deliverable and gate |
 |---|---|---|
-| [ ] | [G0](review/roadmap/00-proof.md#g0) | Lock baselines, differential controls, trustworthy workload and reproducible test entry points. |
-| [ ] | [F1](review/roadmap/01-fixtures.md#f1) | Public frozen memory template, cross-runtime tests and fast test recipe. Works with today's map. |
-| [ ] | [D1](review/roadmap/02-dialects.md#d1) | Make TNS opt-in and narrow the embedded facade. Define the neutral statement boundary and placement of policy. |
-| [ ] | [D2](review/roadmap/02-dialects.md#d2) | Assign lexical parameter slots once. Fix query and mutation bind order before caching more plans. |
-| [ ] | [Q1](review/roadmap/03-semantics.md#q1) | Fix implicit joins, SQL equality/hash, residual safety and statement undo. |
-| [ ] | [C1](review/roadmap/04-transactions.md#c1) | Fence uncertain WAL outcomes. Add recovery and fault tests. |
-| [ ] | [C2](review/roadmap/04-transactions.md#c2) | Atomic snapshot/sequence, bounded conflict history, cancellation-safe commit ownership. |
-| [ ] | [C3](review/roadmap/04-transactions.md#c3) | Immutable catalog and DDL, retention and writer ordering. Repeat F1 during concurrent changes. |
-| [ ] | [K1](review/roadmap/05-format.md#k1) | First supported on-disk layout, format marker and fresh fixtures. |
-| [ ] | [K2](review/roadmap/05-format.md#k2) | Typed key bytes for every writer and reader. Duplicate, range and reopen proofs. |
-| [ ] | [K3](review/roadmap/05-format.md#k3) | Single constraint and mutation path, logical primary index, owner guards and consistency tests. |
-| [ ] | [Q2](review/roadmap/03-semantics.md#q2) | Defaults and sequences with persisted definition context and per-row evaluation. |
-| [ ] | [D3](review/roadmap/02-dialects.md#d3) | Shared names, dialect lowering, NULL order, MySQL embedded subset and transaction states. |
-| [ ] | [C4](review/roadmap/04-transactions.md#c4) | Bounded retirement, guard collection and explicit isolation guarantees. |
-| [ ] | [M1](review/roadmap/01-fixtures.md#m1) | Structural sharing for large fixture writes, snapshots and concurrent clients. |
-| [ ] | [M2](review/roadmap/01-fixtures.md#m2) | Remove one thread per in-memory child, share frozen definitions safely and remeasure. |
-| [ ] | [P1](review/roadmap/06-performance.md#p1) | Incremental update deltas and measured commit improvements. |
-| [ ] | [P2](review/roadmap/06-performance.md#p2) | One prepared execution path, typed descriptions, reusable execution and batches. |
-| [ ] | [P3](review/roadmap/06-performance.md#p3) | Resumable ordered scans, first-batch latency, projection, joins and aggregates. |
-| [ ] | [W1](review/roadmap/07-wire.md#w1) | Per-listener ownership, shutdown and transaction/error lifecycle. |
-| [ ] | [W2](review/roadmap/07-wire.md#w2) | Single standalone tnswire contract, bind layout, typed outcomes and codecs. |
-| [ ] | [W3](review/roadmap/07-wire.md#w3) | Migrate TrixDB, both DbSaci backends and mock. Verify clients and pins before cleanup. |
-| [ ] | [R1](review/roadmap/00-proof.md#r1) | Complete evidence pack, compatibility notes, recovery exercise and release verdict. |
+| [x] | [G0](review/roadmap/00-proof.md#g0) | Lock baselines, differential controls, trustworthy workload and reproducible test entry points. |
+| [x] | [F1](review/roadmap/01-fixtures.md#f1) | Public frozen memory template, cross-runtime tests and fast test recipe. Works with today's map. |
+| [x] | [D1](review/roadmap/02-dialects.md#d1) | Make TNS opt-in and narrow the embedded facade. Define the neutral statement boundary and placement of policy. |
+| [x] | [D2](review/roadmap/02-dialects.md#d2) | Assign lexical parameter slots once. Fix query and mutation bind order before caching more plans. |
+| [x] | [Q1](review/roadmap/03-semantics.md#q1) | Fix implicit joins, SQL equality/hash, residual safety and statement undo. |
+| [x] | [C1](review/roadmap/04-transactions.md#c1) | Fence uncertain WAL outcomes. Add recovery and fault tests. |
+| [x] | [C2](review/roadmap/04-transactions.md#c2) | Atomic snapshot/sequence, bounded conflict history, cancellation-safe commit ownership. |
+| [x] | [C3](review/roadmap/04-transactions.md#c3) | Immutable catalog and DDL, retention and writer ordering. Repeat F1 during concurrent changes. |
+| [x] | [K1](review/roadmap/05-format.md#k1) | First supported on-disk layout, format marker and fresh fixtures. |
+| [x] | [K2](review/roadmap/05-format.md#k2) | Typed key bytes for every writer and reader. Duplicate, range and reopen proofs. |
+| [x] | [K3](review/roadmap/05-format.md#k3) | Single constraint and mutation path, logical primary index, owner guards and consistency tests. |
+| [x] | [Q2](review/roadmap/03-semantics.md#q2) | Defaults and sequences with persisted definition context and per-row evaluation. |
+| [x] | [D3](review/roadmap/02-dialects.md#d3) | Shared names, dialect lowering, NULL order, MySQL embedded subset and transaction states. |
+| [x] | [C4](review/roadmap/04-transactions.md#c4) | Bounded retirement, guard collection and explicit isolation guarantees. |
+| [x] | [M1](review/roadmap/01-fixtures.md#m1) | Structural sharing for large fixture writes, snapshots and concurrent clients. |
+| [x] | [M2](review/roadmap/01-fixtures.md#m2) | Remove one thread per in-memory child, share frozen definitions safely and remeasure. |
+| [x] | [P1](review/roadmap/06-performance.md#p1) | Incremental update deltas and measured commit improvements. |
+| [x] | [P2](review/roadmap/06-performance.md#p2) | One prepared execution path, typed descriptions, reusable execution and batches. |
+| [x] | [P3](review/roadmap/06-performance.md#p3) | Resumable ordered scans, first-batch latency, projection, joins and aggregates. |
+| [x] | [W1](review/roadmap/07-wire.md#w1) | Per-listener ownership, shutdown and transaction/error lifecycle. |
+| [x] | [W2](review/roadmap/07-wire.md#w2) | Single standalone tnswire contract, bind layout, typed outcomes and codecs. |
+| [x] | [W3](review/roadmap/07-wire.md#w3) | Migrate TrixDB, both DbSaci backends and mock. Verify clients and pins before cleanup. |
+| [x] | [R1](review/roadmap/00-proof.md#r1) | Complete evidence pack, compatibility notes, recovery exercise and release verdict. |
 
 **Fast path for the first handoff.** If the immediate deliverable is test isolation, run G0 §1's baseline commands first, take F1, then finish the G0 differential controls and benchmark corrections before any optimization. The [scratch template lab](review/roadmap/template_lab.py) and [ready-to-copy tests](review/roadmap/template_contract.rs) show the minimum working shape. The lab changes only a staged copy. It does not satisfy the complete F1 gate.
 

@@ -1,0 +1,55 @@
+{
+  "side": "oracle-docker",
+  "big_rows": 100000,
+  "small_rows": 5000,
+  "ops": {
+    "point_select": {
+      "iterations": 2000,
+      "mean_us": 1454,
+      "p50_us": 517,
+      "p95_us": 8176,
+      "ops_per_sec": 687.4
+    },
+    "point_insert_commit": {
+      "iterations": 2000,
+      "mean_us": 2683,
+      "p50_us": 2632,
+      "p95_us": 3239,
+      "ops_per_sec": 372.6
+    },
+    "point_update_commit": {
+      "iterations": 2000,
+      "mean_us": 3080,
+      "p50_us": 2889,
+      "p95_us": 3761,
+      "ops_per_sec": 324.6
+    },
+    "bulk_insert": {
+      "iterations": 30,
+      "batch_rows": 1000,
+      "rows_per_sec": 196101.5,
+      "mean_us": 5099
+    },
+    "full_scan_count": {
+      "iterations": 30,
+      "mean_us": 1820,
+      "p50_us": 1704,
+      "p95_us": 2372,
+      "ops_per_sec": 549.2
+    },
+    "sum_aggregate": {
+      "iterations": 30,
+      "mean_us": 3135,
+      "p50_us": 3089,
+      "p95_us": 3701,
+      "ops_per_sec": 319.0
+    },
+    "ordered_first_page": {
+      "iterations": 30,
+      "mean_us": 527,
+      "p50_us": 525,
+      "p95_us": 588,
+      "ops_per_sec": 1894.4
+    }
+  }
+}

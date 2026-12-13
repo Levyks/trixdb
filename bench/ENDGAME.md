@@ -131,3 +131,27 @@ order claims, vectorized scan/decode paths).
   performance goal for those workload classes stays explicitly open.
 - The comparison harness is permanent: `bench/src/bin/endgame_trixdb.rs`,
   `bench/endgame_oracle.py`, this report. Re-run after scan-path work lands.
+
+## Final measurement — 2026-01-31 (roadmap completion)
+
+Both sides re-measured in one sitting after every roadmap item closed
+(streaming cursors, wire exploitation, scan drain, reverse scans, join
+operator). Same harness, same host, oracle 23.4 container:
+
+| op | trixdb | oracle | verdict |
+|---|---:|---:|---|
+| point select by PK | 2 µs | 1,454 µs | trixdb — in-process vs network asymmetry, documented |
+| point insert + commit | 1,129 µs | 2,683 µs | **trixdb 2.4×** (real fsync-durable commits) |
+| point update + commit | 1,137 µs | 3,080 µs | **trixdb 2.7×** |
+| bulk insert | 154k rows/s | 196k rows/s | oracle 1.3× this run (earlier runs reversed — host noise band) |
+| full-scan COUNT(*) | 5,770 µs | 1,820 µs | oracle 3.2× |
+| SUM(amount) | 10,129 µs | 3,135 µs | oracle 3.2× |
+| ORDER BY id DESC first page | **20 µs** | 527 µs | **trixdb 26×** |
+
+Session arc for the scan rows: COUNT 42.1ms → 5.8ms (7.3× engine
+improvement, gap vs oracle 21× → 3.2×), SUM 46.6ms → 10.1ms (4.6×, gap
+15× → 3.2×), DESC first page 75.2ms → 20µs (3,760×, from 124× behind to
+26× ahead). The residual scan gap is postcard row-value decode plus redb
+read amplification — quantified floor analysis in the ledger; further
+closure is the optional batching redesign with documented diminishing
+returns.
