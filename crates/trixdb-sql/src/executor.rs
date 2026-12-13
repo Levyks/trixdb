@@ -1294,32 +1294,63 @@ impl IndexedNestedLoopExec {
             if self.chunk_rows.is_empty() {
                 return Ok(false);
             }
-            let mut hash_table: HashMap<u64, Vec<usize>> = HashMap::new();
             // Coerced key forms per group, parallel to the insertion order
             // — grouping compares in domain space, never raw bytes.
             let mut group_coerced: Vec<Vec<Value>> = Vec::new();
             let mut ordered: Vec<(Vec<Value>, Vec<Value>, Vec<usize>)> = Vec::new();
-            for (position, row) in self.chunk_rows.iter().enumerate() {
-                let key_values: Vec<Value> = self
-                    .left_keys
-                    .iter()
-                    .map(|index| row.values[*index].clone())
-                    .collect();
-                if key_values.iter().any(|value| value.is_null()) {
-                    continue;
+            // Single exact-integer key specialization (same shape as the
+            // grouped aggregate): a typed map replaces per-row key vectors,
+            // coercion passes and Value hashing — grouping cost collapses to
+            // one integer lookup per outer row.
+            let single_int_key = self.left_keys.len() == 1
+                && self.key_domains[0] == Some(NumericDomain::Int);
+            if single_int_key {
+                let key_index = self.left_keys[0];
+                let mut int_map: HashMap<i64, usize> = HashMap::new();
+                for (position, row) in self.chunk_rows.iter().enumerate() {
+                    let key = match &row.values[key_index] {
+                        Value::Int64(key) => *key,
+                        Value::Null => continue,
+                        other => {
+                            return Err(DbError::TypeMismatch(format!(
+                                "comparison domain integer input got {other:?}"
+                            )))
+                        }
+                    };
+                    match int_map.get(&key) {
+                        Some(group_index) => ordered[*group_index].2.push(position),
+                        None => {
+                            int_map.insert(key, ordered.len());
+                            let key_values = vec![Value::Int64(key)];
+                            group_coerced.push(key_values.clone());
+                            ordered.push((key_values.clone(), key_values, vec![position]));
+                        }
+                    }
                 }
-                let coerced = coerce_key_row(&key_values, &self.key_domains)?;
-                let hash = hash_key_row(&coerced, &self.key_domains);
-                let bucket = hash_table.entry(hash).or_default();
-                let existing = bucket.iter().copied().find(|group_index| {
-                    key_rows_equal(&coerced, &group_coerced[*group_index], &self.key_domains)
-                });
-                match existing {
-                    Some(group_index) => ordered[group_index].2.push(position),
-                    None => {
-                        bucket.push(ordered.len());
-                        group_coerced.push(coerced.clone());
-                        ordered.push((key_values, coerced, vec![position]));
+            } else {
+                let mut hash_table: HashMap<u64, Vec<usize>> = HashMap::new();
+                for (position, row) in self.chunk_rows.iter().enumerate() {
+                    let key_values: Vec<Value> = self
+                        .left_keys
+                        .iter()
+                        .map(|index| row.values[*index].clone())
+                        .collect();
+                    if key_values.iter().any(|value| value.is_null()) {
+                        continue;
+                    }
+                    let coerced = coerce_key_row(&key_values, &self.key_domains)?;
+                    let hash = hash_key_row(&coerced, &self.key_domains);
+                    let bucket = hash_table.entry(hash).or_default();
+                    let existing = bucket.iter().copied().find(|group_index| {
+                        key_rows_equal(&coerced, &group_coerced[*group_index], &self.key_domains)
+                    });
+                    match existing {
+                        Some(group_index) => ordered[group_index].2.push(position),
+                        None => {
+                            bucket.push(ordered.len());
+                            group_coerced.push(coerced.clone());
+                            ordered.push((key_values, coerced, vec![position]));
+                        }
                     }
                 }
             }
@@ -1597,11 +1628,13 @@ impl Executor for IndexedNestedLoopExec {
                         None => break,
                     }
                 }
-                let right = self.active_right.clone().expect("right row present");
+                // Take the row out instead of cloning: it moves back into
+                // the state machine only when a yield suspends mid-positions,
+                // so matched rows never pay a deep clone per probe.
+                let right = self.active_right.take().expect("right row present");
                 if !self.key_matches(&right, &self.active_coerced)? {
                     // Access-path superset row: the probe narrowed but could
                     // not enforce every equality conjunct — discard.
-                    self.active_right = None;
                     continue;
                 }
                 while self.active_pos_index < self.active_positions.len() {
@@ -1613,11 +1646,14 @@ impl Executor for IndexedNestedLoopExec {
                     values.extend(right.values.iter().cloned());
                     let combined = Row::new(values);
                     if self.residual_matches(&combined)? {
+                        // Suspending mid-positions: the right row must
+                        // survive in the state machine for the next pull.
+                        self.active_right = Some(right);
                         return Ok(Some(combined));
                     }
                 }
                 // Positions exhausted for this right row — advance the scan.
-                self.active_right = None;
+                // `right` drops here without ever having been cloned.
             }
             // The scan is fully exhausted — retain it for range-reset reuse
             // by the next probe group instead of dropping every allocation.
