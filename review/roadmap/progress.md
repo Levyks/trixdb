@@ -1462,3 +1462,23 @@ outcome accuracy; raw-socket break test).
 sybil compiles clean.
 
 **Queue**: W1.3 table → W2+W3 → R1 → Oracle-Docker endgame.
+
+## Checkpoint — logoff commit-outcome propagation
+
+tnswire latest: clean-logoff commit failure now reaches the client as the
+proper Oracle error frame (previously warn-only, client believed commit
+succeeded). Audit finding: most of the W1.3 behavior table already
+matches — abrupt disconnect drops the backend (implicit rollback for
+trixdb since transactions only apply at commit); commit/rollback TTC
+functions respect cursors_survive_commit with closed_by_commit ORA-01002
+invalidation; autocommit_after is single-site.
+
+**W1.3 audit still open**: verify autocommit exactly-once for batch
+executions (no double commit between session and wire); statement failure
+undo positions end-to-end; atomic array failure row index on the wire;
+unknown-outcome (C1 error) handling; raw-socket break test (W1.2).
+
+**Session budget note**: this session is very deep — remaining large
+pieces (W1.3 audit completion, W2+W3 coordinated migration, R1, Oracle
+endgame) are best continued in a fresh session. All state is in this
+ledger; repos are all committed and green.
