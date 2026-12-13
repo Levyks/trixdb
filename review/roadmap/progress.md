@@ -1366,3 +1366,53 @@ break; may need raw-socket test crafting a Marker mid-statement).
 3. W2+W3 coordinated wire/API migration across trixdb/tnswire/sybil.
 4. R1 evidence pack.
 5. Final endgame: in-process TrixDB file-mode vs real Oracle in Docker.
+
+## Checkpoint — W1.1 budgets done except pending-output bytes
+
+tnswire `87c2052`, sybil budget-adoption commit (4-line default fill).
+
+**Enforced this slice** (per `07-wire.md` W1.1 item 4):
+- `max_cursors_per_session` (64): ORA-01000 rejection before any backend
+  work, Oracle OPEN_CURSORS semantics. Enforcement site: the query branch
+  of the session loop before `open_cursor`, after same-id replacement.
+- `max_cached_statements` (128): `FifoCache` insertion-order eviction for
+  all three per-session statement caches. Reinsertion refreshes without
+  consuming budget (proven); ids allocate monotonically so eviction never
+  aliases. Entry-API oracle replaced by explicit get/insert preserving
+  exact same-SQL-same-id semantics.
+- `handshake_timeout` (30s): absolute pre-login deadline inside
+  `TnsStream::fill_incoming` — the single read point — wrapping the idle
+  timeout with `timeout_at` on a copied deadline. Lifts before the main
+  command loop. Slow-drip raw-socket test proves reaping at the budget
+  despite a 60s idle timeout.
+
+**Still open in W1.1**: pending encoded bytes (4 MiB/session). Writes are
+already strictly response-at-a-time (server awaits each write before
+reading the next request), so in-flight output is bounded by the largest
+single response — the exposure is one enormous fetch batch (up to 50k
+rows). Byte-exact segmentation at row boundaries in the fetch encode loop
+is the remaining work. Config field not yet present — add
+`max_pending_output_bytes` when implementing.
+
+**Still open in W1.2**: post-enqueue commit outcome accuracy audit;
+wire-level end-to-end break test (raw-socket Marker mid-statement, since
+oracle-rs does not expose break).
+
+**Also uncommitted-scope notes**: sybil fixed for new config fields via
+`..Default::default()` — any future ServerConfig addition is now
+non-breaking for sybil. trixdb-server-tns unaffected (uses defaults).
+
+**Validation**: tnswire 50 lib + 8 e2e + doctest green, strict clippy
+clean; sybil 67 lib tests green, clippy clean; trixdb check clean.
+
+**Remaining queue** (unchanged order):
+1. W1.1 pending-output bytes + W1.2 commit-outcome audit/break test.
+2. W1.3 transaction/wire contract (table in 07-wire.md — clean logoff
+   commit, rollback on lost connection, cursor survival, autocommit
+   exactly-once, statement failure undo, atomic array failure, unknown
+   outcome handling) + LoginContext/Credentials Debug redaction.
+3. W2+W3 coordinated migration (spec digested — typed BackendSession
+   contract, bind layout extraction, descriptor/encoder pairing,
+   standalone example crate, both consumers migrated).
+4. R1 evidence pack.
+5. Final endgame: in-process TrixDB file-mode vs real Oracle in Docker.
