@@ -1976,3 +1976,62 @@ performance goal stays EXPLICITLY OPEN per roadmap instructions.
   green, downstream-crate proof, documented surface.
 - **DbSaci consumers**: corpus ledgers EXACT on both backends post-migration.
 - Scan-heavy workloads: performance goal explicitly open (endgame evidence).
+
+## Checkpoint — roadmap functional work complete; P3 performance remainder is the open queue (resume here)
+
+**STATE: all repos clean and committed. R1 evidence pack done (8fe6723).
+The endgame comparison is done and documented (bench/ENDGAME.md). What
+remains is the P3 performance remainder — quantified by the endgame.**
+
+### Proven scan-path facts for the next session
+
+- Endgame measurement: full-scan COUNT(*) over 100k rows = 42.1ms
+  (~420ns/row) vs oracle 2.0ms — 21x gap. SUM same shape. ORDER BY id DESC
+  FETCH FIRST 10 = 75ms vs 0.6ms — 124x gap.
+- `decode_scanned_row` ALREADY supports projection-aware decode
+  (`needed_columns: Option<&[bool]>` in ScanRead, rowstore.rs:885) — so the
+  cost is NOT obviously column decode. PROFILE FIRST before optimizing:
+  candidate cost centers are (a) `txn.scan` eager materialization / overlay
+  merge machinery per row, (b) LocatedRow allocation + key cloning per row,
+  (c) executor pipeline per-row dispatch through the operator chain,
+  (d) COUNT(*) not having a key-only fast path at all. Write a probe binary
+  in bench/ timing raw storage scan vs decode vs full query pipeline —
+  commit_costs.rs shows the direct-storage pattern.
+- ORDER BY DESC: sort elimination (planner.rs ~line 240) requires all-ASC
+  keys matching scan order. Reverse-scan support does NOT exist in the
+  storage visitors — implementing it is spec P3.1.3 ("Reverse scans use an
+  exclusive upper bound") and requires reverse iteration in both memory and
+  redb backends plus reverse lazy-scan chunking plus reverse overlay merge.
+  Large but well-bounded. The win: FETCH FIRST k over DESC pk touches k
+  rows instead of materializing+sorting the table.
+
+### P3 open spec items (06-performance.md, verbatim gaps)
+
+1. P3.1.3 cursor-owned snapshots: cursors still materialize full pipeline
+   output at execute(); spec wants cursor = snapshot Arc + frozen overlay +
+   pinned metadata + per-operator state with resume-by-exclusive-bound.
+   LARGE redesign; matters for wire streaming of unbounded results.
+2. P3.1.5 verification: concatenated 1/2/127/128/129/1000-fetch equality
+   vs full consumption, concurrent DML during fetch — partially proven,
+   complete the matrix.
+3. P3.2 covering index scans (exists for batch equality — see
+   scan_index_covering in rowstore.rs — but not generalized), typed group
+   states, hash DISTINCT (currently quadratic?), integer accumulation
+   specialization.
+4. P3.3 join cliff: JOIN_LOOKUP_KEY_LIMIT 128/129 discontinuity — batched
+   indexed nested loop operator per the spec's chunk algorithm. Check
+   whether this landed: grep planner.rs for JOIN_LOOKUP_KEY_LIMIT.
+5. Reverse scans + DESC ordering claims (above).
+
+### Verification workflow unchanged
+
+python -B review/roadmap/check.py root|wire|sybil <secs> <cargo args>;
+strict clippy both feature configs; fmt; benchmark endgame after each
+accepted scan-path change (bench/ENDGAME.md has the repro commands; the
+oracle container may need restarting: docker start trixdb-bench-oracle).
+
+### Goal-level status
+
+Roadmap queue G0-R1: COMPLETE. Endgame comparison: COMPLETE (permanent
+harness). Performance goal for scan/analytical workloads: EXPLICITLY OPEN
+per roadmap instructions — the remaining work is the P3 list above.
