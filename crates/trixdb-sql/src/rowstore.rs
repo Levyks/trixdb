@@ -397,7 +397,7 @@ fn record_column_comparison(
 /// constant-predicate pruning. Partition zero represents an unpartitioned table.
 pub fn partitions_for_scan(
     txn: &Transaction,
-    catalog: &Catalog,
+    catalog: &crate::catalog::CatalogState,
     table: &TableDef,
     predicate: Option<&BoundExpr>,
 ) -> Result<Vec<PartitionMeta>, DbError> {
@@ -409,7 +409,7 @@ pub fn partitions_for_scan(
 /// the number of pruned partitions is counted.
 pub(crate) fn partitions_for_scan_controlled(
     txn: &Transaction,
-    catalog: &Catalog,
+    catalog: &crate::catalog::CatalogState,
     table: &TableDef,
     predicate: Option<&BoundExpr>,
     instr: Option<&PlanInstrumentation>,
@@ -442,7 +442,8 @@ pub(crate) fn partitions_for_scan_controlled(
 pub async fn find_or_create_partition(
     txn: &Transaction,
     storage: &Storage,
-    catalog: &Catalog,
+    catalog: &crate::catalog::CatalogState,
+    live_catalog: &crate::catalog::Catalog,
     table: &TableDef,
     row: &[Value],
 ) -> Result<PartitionMeta, DbError> {
@@ -482,7 +483,7 @@ pub async fn find_or_create_partition(
     {
         return Ok(part.clone());
     }
-    create_interval_partition_committed(storage, catalog, table, spec, *ts, low, high).await
+    create_interval_partition_committed(storage, live_catalog, table, spec, *ts, low, high).await
 }
 
 /// Create an interval partition in a committed metadata mini-transaction.
@@ -492,7 +493,7 @@ pub async fn find_or_create_partition(
 /// losers retry internally and then use the winner's metadata.
 async fn create_interval_partition_committed(
     storage: &Storage,
-    catalog: &Catalog,
+    live_catalog: &Catalog,
     table: &TableDef,
     spec: &trixdb_core::PartitionSpec,
     ts: i64,
@@ -536,7 +537,7 @@ async fn create_interval_partition_committed(
     }
     // Partition namespace membership is committed-current rather than part of
     // a reader's row snapshot. Reload only after the metadata commit succeeded.
-    catalog.reload_from(storage)?;
+    live_catalog.reload_from(storage)?;
     Ok(partition)
 }
 
@@ -1059,7 +1060,7 @@ pub fn write_row_and_indexes(
 /// low-level planner smoke tests and unpartitioned manual construction.
 pub(crate) fn write_row_and_indexes_visible(
     txn: &mut Transaction,
-    catalog: &Catalog,
+    catalog: &crate::catalog::CatalogState,
     table: &TableDef,
     partition: PartitionId,
     row: &[Value],
@@ -1096,7 +1097,7 @@ fn validate_guard_claim(
 
 fn write_row_and_indexes_impl(
     txn: &mut Transaction,
-    catalog: Option<&Catalog>,
+    catalog: Option<&crate::catalog::CatalogState>,
     table: &TableDef,
     partition: PartitionId,
     row: &[Value],
@@ -1216,7 +1217,7 @@ pub fn enforce_unique_indexes(
 
 fn enforce_unique_indexes_impl(
     txn: &Transaction,
-    catalog: Option<&Catalog>,
+    catalog: Option<&crate::catalog::CatalogState>,
     table: &TableDef,
     partition: PartitionId,
     row: &[Value],

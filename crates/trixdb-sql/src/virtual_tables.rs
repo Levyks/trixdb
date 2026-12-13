@@ -3,7 +3,7 @@
 use trixdb_core::{ColumnMeta, DataType, DbError, Row, Value};
 use trixdb_storage::Transaction;
 
-use crate::catalog::{Catalog, scan_partitions_visible};
+use crate::catalog::scan_partitions_visible;
 use crate::datetime::timestamp_to_string;
 use crate::values::type_name;
 
@@ -119,7 +119,7 @@ pub fn virtual_schema(table: VirtualTable) -> Vec<ColumnMeta> {
 
 pub fn scan_virtual_table(
     table: VirtualTable,
-    catalog: &Catalog,
+    catalog: &crate::catalog::CatalogState,
     session_schema: &str,
     txn: &Transaction,
 ) -> Result<Vec<Row>, DbError> {

@@ -15,7 +15,7 @@ use sqlparser::ast::{
 use trixdb_core::{ColumnMeta, DataType, DbError, Row, Value};
 use trixdb_storage::Transaction;
 
-use crate::catalog::{Catalog, TableDef};
+use crate::catalog::TableDef;
 use crate::config::SessionConfig;
 use crate::executor::compare_values_for_sort;
 use crate::expr::BoundExpr;
@@ -65,7 +65,7 @@ enum SimpleOperand {
 /// rejects ambiguous constructs rather than duplicating all binder behavior.
 pub(crate) fn compile_simple_select(
     query: &Query,
-    catalog: &Catalog,
+    catalog: &crate::catalog::CatalogState,
     config: &SessionConfig,
     layout: &crate::params::BindLayout,
 ) -> Option<SimpleSelectPlan> {
@@ -421,7 +421,7 @@ fn instantiate_predicate(
 pub(crate) fn execute_simple_select(
     plan: &SimpleSelectPlan,
     txn: &Transaction,
-    catalog: &Catalog,
+    catalog: &crate::catalog::CatalogState,
     config: &SessionConfig,
     binds: &[Value],
     instr: Option<&crate::controls::PlanInstrumentation>,

@@ -7,7 +7,7 @@ use sqlparser::ast::{
 use trixdb_core::{DbError, Row, Value};
 use trixdb_storage::{Storage, Transaction};
 
-use crate::catalog::{Catalog, TableDef, allocate_table_rowids};
+use crate::catalog::{TableDef, allocate_table_rowids};
 use crate::config::SessionConfig;
 use crate::expr::Binder;
 use crate::ident::normalize_ident;
@@ -31,15 +31,27 @@ pub enum InputCell {
     Supplied(Value),
 }
 
+/// Execution environment shared by DML write paths (C3): the storage
+/// engine, the transaction-pinned immutable catalog state used to shape all
+/// reads and writes, and the live catalog handle used only for post-commit
+/// publication of lazily created interval partitions.
+pub struct WriteEnv<'a> {
+    pub storage: &'a Storage,
+    pub catalog: &'a crate::catalog::CatalogState,
+    pub live_catalog: &'a crate::catalog::Catalog,
+}
+
 pub async fn insert(
     txn: &mut Transaction,
-    storage: &Storage,
-    catalog: &Catalog,
+    env: &WriteEnv<'_>,
     config: &SessionConfig,
     inputs: crate::params::BindInputs<'_>,
     insert: &Insert,
     sequence_currval: &mut crate::seqproj::SequenceCurrval,
 ) -> Result<u64, DbError> {
+    let storage = env.storage;
+    let catalog = env.catalog;
+    let live_catalog = env.live_catalog;
     let binds = inputs.values;
     let layout = inputs.layout;
     if insert.ignore
@@ -171,7 +183,8 @@ pub async fn insert(
             sequence_currval,
         )
         .await?;
-        let partition = find_or_create_partition(txn, storage, catalog, &table, &row).await?;
+        let partition =
+            find_or_create_partition(txn, storage, catalog, live_catalog, &table, &row).await?;
         write_row_and_indexes_visible(txn, catalog, &table, partition.id, &row)?;
         affected += 1;
     }
@@ -229,7 +242,7 @@ pub enum InsertInputRows {
 async fn insert_input_rows(
     txn: &Transaction,
     storage: &Storage,
-    catalog: &Catalog,
+    catalog: &crate::catalog::CatalogState,
     config: &SessionConfig,
     binds: &[Value],
     layout: &crate::params::BindLayout,
@@ -341,7 +354,7 @@ async fn insert_input_rows(
 #[allow(clippy::too_many_arguments)]
 async fn prepare_insert_row(
     storage: &Storage,
-    catalog: &Catalog,
+    catalog: &crate::catalog::CatalogState,
     table: &TableDef,
     target_columns: &[usize],
     input: &[InputCell],
@@ -448,13 +461,15 @@ fn validate_not_null(table: &TableDef, row: &[Value]) -> Result<(), DbError> {
 
 pub async fn update(
     txn: &mut Transaction,
-    storage: &Storage,
-    catalog: &Catalog,
+    env: &WriteEnv<'_>,
     config: &SessionConfig,
     inputs: crate::params::BindInputs<'_>,
     update: &Update,
     sequence_currval: &mut crate::seqproj::SequenceCurrval,
 ) -> Result<u64, DbError> {
+    let storage = env.storage;
+    let catalog = env.catalog;
+    let live_catalog = env.live_catalog;
     let binds = inputs.values;
     let layout = inputs.layout;
     if update.from.is_some()
@@ -529,7 +544,8 @@ pub async fn update(
         }
         validate_not_null(&table, &new_values)?;
         let target_partition =
-            find_or_create_partition(txn, storage, catalog, &table, &new_values).await?;
+            find_or_create_partition(txn, storage, catalog, live_catalog, &table, &new_values)
+                .await?;
         delete_row_and_indexes(
             txn,
             &table,
@@ -545,7 +561,7 @@ pub async fn update(
 
 pub fn delete(
     txn: &mut Transaction,
-    catalog: &Catalog,
+    catalog: &crate::catalog::CatalogState,
     config: &SessionConfig,
     inputs: crate::params::BindInputs<'_>,
     delete: &Delete,
@@ -596,7 +612,7 @@ pub fn delete(
 
 fn single_write_table(
     table: &TableWithJoins,
-    catalog: &Catalog,
+    catalog: &crate::catalog::CatalogState,
     config: &SessionConfig,
 ) -> Result<(TableDef, crate::expr::Scope), DbError> {
     if !table.joins.is_empty() {

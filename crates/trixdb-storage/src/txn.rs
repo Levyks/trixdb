@@ -590,6 +590,17 @@ impl Storage {
     }
 
     pub fn begin(&self) -> Result<Transaction, DbError> {
+        let (txn, ()) = self.begin_with(|| ())?;
+        Ok(txn)
+    }
+
+    /// Begin a transaction while capturing caller-chosen state inside the
+    /// same publication critical section (C3). The closure runs synchronously
+    /// under the publication read gate — it must be cheap, infallible and
+    /// free of I/O — so whatever it captures (for SQL: the immutable catalog
+    /// state) is one consistent cut with the transaction's snapshot sequence.
+    /// No nested begin is possible because the closure receives nothing.
+    pub fn begin_with<T>(&self, capture: impl FnOnce() -> T) -> Result<(Transaction, T), DbError> {
         // One publication-gate capture: the writer lease registers for the
         // sequence read inside the same critical section, so conflict history
         // needed to validate this transaction can never be reclaimed before
@@ -598,12 +609,14 @@ impl Storage {
         // batch is physically applied, the snapshot can only be newer than
         // the label, never older — the conservative direction for OCC
         // validation. No retry loop is needed.
-        let snapshot_seq = self
-            .inner
-            .publication
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .seq;
+        let (snapshot_seq, captured) = {
+            let guard = self
+                .inner
+                .publication
+                .read()
+                .unwrap_or_else(|e| e.into_inner());
+            (guard.seq, capture())
+        };
         let lease = WriterLease::register(snapshot_seq, &self.inner.publication);
         let snapshot = match self.inner.kv.snapshot() {
             Ok(snapshot) => snapshot,
@@ -612,18 +625,21 @@ impl Storage {
                 return Err(error);
             }
         };
-        Ok(Transaction {
-            ctx: TxnContext {
-                snapshot_seq,
-                snapshot: Some(snapshot),
-                write_buf: BTreeMap::new(),
-                conflict_keys: Vec::new(),
-                savepoints: Vec::new(),
+        Ok((
+            Transaction {
+                ctx: TxnContext {
+                    snapshot_seq,
+                    snapshot: Some(snapshot),
+                    write_buf: BTreeMap::new(),
+                    conflict_keys: Vec::new(),
+                    savepoints: Vec::new(),
+                },
+                commit_tx: self.inner.commit_tx.clone(),
+                lease: Some(lease),
+                finished: false,
             },
-            commit_tx: self.inner.commit_tx.clone(),
-            lease: Some(lease),
-            finished: false,
-        })
+            captured,
+        ))
     }
 
     /// Ensure a partition exists. Concurrent creation is synchronized by the

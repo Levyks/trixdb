@@ -9,11 +9,10 @@ use trixdb_storage::key_codec;
 use trixdb_storage::{Storage, Transaction};
 
 use crate::catalog::{
-    Catalog, ColumnDef, IndexColumnDef, IndexDef, SequenceDef, TableDef, ViewDef,
-    allocate_counter_range, delete_partition_bucket_guard, delete_partition_metadata,
-    delete_sequence_catalog_entry, delete_table_catalog_entry, delete_view_catalog_entry,
-    persist_partition, persist_sequence, persist_table, persist_view, scan_partitions,
-    write_partition_bucket_guard,
+    ColumnDef, IndexColumnDef, IndexDef, SequenceDef, TableDef, ViewDef, allocate_counter_range,
+    delete_partition_bucket_guard, delete_partition_metadata, delete_sequence_catalog_entry,
+    delete_table_catalog_entry, delete_view_catalog_entry, persist_partition, persist_sequence,
+    persist_table, persist_view, scan_partitions, write_partition_bucket_guard,
 };
 use crate::config::SessionConfig;
 use crate::expr::{Binder, Scope};
@@ -44,7 +43,7 @@ fn creation_null_policy(config: &SessionConfig) -> crate::catalog::UniqueNulls {
 pub async fn create_table(
     txn: &mut Transaction,
     storage: &Storage,
-    catalog: &Catalog,
+    catalog: &crate::catalog::CatalogState,
     config: &SessionConfig,
     create: &CreateTable,
     partition_clause: Option<&PartitionClause>,
@@ -327,7 +326,7 @@ pub async fn create_table(
 pub async fn create_view(
     txn: &mut Transaction,
     storage: &Storage,
-    catalog: &Catalog,
+    catalog: &crate::catalog::CatalogState,
     config: &SessionConfig,
     create: &CreateView,
 ) -> Result<Option<ViewDef>, DbError> {
@@ -523,7 +522,7 @@ fn resolve_index_columns(
 
 pub fn create_index(
     txn: &mut Transaction,
-    catalog: &Catalog,
+    catalog: &crate::catalog::CatalogState,
     config: &SessionConfig,
     create: &CreateIndex,
     unique_build_budget: usize,
@@ -681,7 +680,7 @@ fn maintenance_partition_name(expr: &Expr, config: &SessionConfig) -> Result<Str
 }
 
 fn partitioned_maintenance_table(
-    catalog: &Catalog,
+    catalog: &crate::catalog::CatalogState,
     config: &SessionConfig,
     table_name: &sqlparser::ast::ObjectName,
 ) -> Result<TableDef, DbError> {
@@ -716,7 +715,7 @@ fn delete_partition_guard_rows(
 /// catalog-removal transaction commits.
 pub fn drop_table_partitions(
     txn: &mut Transaction,
-    catalog: &Catalog,
+    catalog: &crate::catalog::CatalogState,
     config: &SessionConfig,
     table_name: &sqlparser::ast::ObjectName,
     partition_exprs: &[Expr],
@@ -760,7 +759,7 @@ pub fn drop_table_partitions(
 /// row and secondary-index entries while preserving partition metadata.
 pub fn truncate_table_partitions(
     txn: &mut Transaction,
-    catalog: &Catalog,
+    catalog: &crate::catalog::CatalogState,
     config: &SessionConfig,
     table_name: &sqlparser::ast::ObjectName,
     partition_exprs: Option<&[Expr]>,
@@ -834,7 +833,7 @@ pub struct DroppedObject {
 
 pub fn drop_object(
     txn: &mut Transaction,
-    catalog: &Catalog,
+    catalog: &crate::catalog::CatalogState,
     config: &SessionConfig,
     object_type: &ObjectType,
     if_exists: bool,
@@ -1018,7 +1017,7 @@ fn drop_index(txn: &mut Transaction, table: &TableDef, index: &IndexDef) -> Resu
 pub async fn create_sequence(
     txn: &mut Transaction,
     storage: &Storage,
-    catalog: &Catalog,
+    catalog: &crate::catalog::CatalogState,
     config: &SessionConfig,
     temporary: bool,
     if_not_exists: bool,

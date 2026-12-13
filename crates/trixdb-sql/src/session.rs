@@ -191,6 +191,7 @@ impl Engine {
             poisoned: false,
             txn_scope: TxnScope::Idle,
             invalidated: false,
+            pinned_catalog: None,
             sequence_currval: crate::seqproj::SequenceCurrval::new(),
             catalog_dirty: false,
             txn_generation: 0,
@@ -342,6 +343,12 @@ pub struct Session {
     invalidated: bool,
     sequence_currval: crate::seqproj::SequenceCurrval,
     catalog_dirty: bool,
+    /// Immutable catalog cut pinned when the current transaction began (C3).
+    /// Captured inside the same publication critical section as the storage
+    /// snapshot, so object definitions and row visibility can never skew.
+    /// Planning, access paths, virtual tables and transaction reads use this
+    /// pin — never the live catalog — for the life of the transaction.
+    pinned_catalog: Option<Arc<crate::catalog::CatalogState>>,
     /// Destructive schema generation captured when the current transaction
     /// began. A commit that finds the generation advanced must be rejected:
     /// the transaction's reads and writes were planned against object
@@ -358,6 +365,14 @@ struct PreparedQuery<'a> {
     column_usage: Option<&'a QueryColumnUsage>,
     simple_plan: Option<Arc<SimpleSelectPlan>>,
     instr: &'a crate::controls::PlanInstrumentation,
+}
+
+/// Immutable execution environment for one statement (C3): engine handle,
+/// session configuration and the transaction-pinned catalog cut.
+struct StatementEnv<'a> {
+    engine: &'a Engine,
+    config: &'a SessionConfig,
+    catalog: &'a crate::catalog::CatalogState,
 }
 
 impl Session {
@@ -450,12 +465,11 @@ impl Session {
             }
             self.simple_plan_cache.remove(sql);
         }
-        let plan = Arc::new(compile_simple_select(
-            query,
-            &self.engine.inner.catalog,
-            &self.config,
-            layout,
-        )?);
+        let pinned = self
+            .pinned_catalog
+            .clone()
+            .unwrap_or_else(|| self.engine.inner.catalog.pin());
+        let plan = Arc::new(compile_simple_select(query, &pinned, &self.config, layout)?);
         if self.simple_plan_cache.len() >= 256 {
             self.simple_plan_cache.clear();
         }
@@ -464,9 +478,32 @@ impl Session {
         Some(plan)
     }
 
+    /// Fold additively created interval partitions into the transaction pin
+    /// (C3) — see CatalogState::merge_additive_partitions.
+    fn merge_additive_partitions(&mut self) {
+        let Some(pinned) = self.pinned_catalog.clone() else {
+            return;
+        };
+        let live = self.engine.inner.catalog.pin();
+        if let Some(merged) = pinned.merge_additive_partitions(&live) {
+            self.pinned_catalog = Some(Arc::new(merged));
+        }
+    }
+
     fn ensure_txn(&mut self) -> Result<(), DbError> {
         if self.txn.is_none() {
-            self.txn = Some(self.engine.inner.storage.begin()?);
+            // Storage snapshot and catalog pin are one publication-gate cut
+            // (C3): the transaction can never observe rows from a commit
+            // whose catalog publication it did not also see, nor the
+            // reverse.
+            let catalog = self.engine.inner.catalog.clone();
+            let (txn, pinned) = self
+                .engine
+                .inner
+                .storage
+                .begin_with(move || catalog.pin())?;
+            self.txn = Some(txn);
+            self.pinned_catalog = Some(pinned);
             self.txn_generation = self
                 .engine
                 .inner
@@ -668,12 +705,19 @@ impl Session {
         if stale_txn {
             self.instrumentation.controls.force_base_scan = true;
         }
+        let pinned = self
+            .pinned_catalog
+            .clone()
+            .unwrap_or_else(|| self.engine.inner.catalog.pin());
         let result = {
             let txn = self.txn.as_mut().expect("transaction ensured");
             let sequence_currval = &mut self.sequence_currval;
             Self::execute_statement(
-                &self.engine,
-                &self.config,
+                &StatementEnv {
+                    engine: &self.engine,
+                    config: &self.config,
+                    catalog: &pinned,
+                },
                 txn,
                 sequence_currval,
                 &parsed,
@@ -686,6 +730,12 @@ impl Session {
             )
             .await
         };
+        if result.is_ok() {
+            // A successful statement may have lazily created interval
+            // partitions in committed mini-transactions; fold those additive
+            // additions into this transaction's pin before the next read.
+            self.merge_additive_partitions();
+        }
         self.instrumentation.controls = saved_controls;
         self.pending_statement_frame = None;
         let autocommit_active = self.effective_autocommit();
@@ -765,25 +815,27 @@ impl Session {
     }
 
     async fn execute_statement(
-        engine: &Engine,
-        config: &SessionConfig,
+        env: &StatementEnv<'_>,
         txn: &mut Transaction,
         sequence_currval: &mut crate::seqproj::SequenceCurrval,
         parsed: &ParsedStatement,
         binds: &[Value],
         prepared_query: PreparedQuery<'_>,
     ) -> Result<(ExecResult, Vec<u64>), DbError> {
+        let engine = env.engine;
+        let config = env.config;
+        let catalog_state = env.catalog;
         match &parsed.statement {
             Statement::Query(query) => {
                 let instr = prepared_query.instr;
                 if let Some(plan) = prepared_query.simple_plan
-                    && plan.catalog_generation == engine.inner.catalog.generation()
+                    && plan.catalog_generation == catalog_state.generation()
                 {
                     instr.stats.count(&instr.stats.simple_selects, 1);
                     let (schema, rows) = execute_simple_select(
                         &plan,
                         txn,
-                        engine.inner.catalog.as_ref(),
+                        catalog_state,
                         config,
                         binds,
                         Some(instr),
@@ -793,7 +845,7 @@ impl Session {
                 instr.stats.count(&instr.stats.generic_selects, 1);
                 let ctx = ReadContext {
                     txn,
-                    catalog: engine.inner.catalog.as_ref(),
+                    catalog: catalog_state,
                     config,
                     binds,
                     layout: &parsed.bind_layout,
@@ -812,7 +864,7 @@ impl Session {
                     let (_, input_rows) = collect(exec)?;
                     let rows = crate::seqproj::evaluate_deferred_projection(
                         &engine.inner.storage,
-                        engine.inner.catalog.as_ref(),
+                        catalog_state,
                         &deferred,
                         input_rows,
                         sequence_currval,
@@ -848,7 +900,7 @@ impl Session {
                 {
                     let ctx = ReadContext {
                         txn,
-                        catalog: engine.inner.catalog.as_ref(),
+                        catalog: catalog_state,
                         config,
                         binds,
                         layout: &parsed.bind_layout,
@@ -904,8 +956,11 @@ impl Session {
             Statement::Insert(statement) => {
                 let affected = insert(
                     txn,
-                    &engine.inner.storage,
-                    engine.inner.catalog.as_ref(),
+                    &crate::dml::WriteEnv {
+                        storage: &engine.inner.storage,
+                        catalog: catalog_state,
+                        live_catalog: engine.inner.catalog.as_ref(),
+                    },
                     config,
                     crate::params::BindInputs::new(binds, &parsed.bind_layout),
                     statement,
@@ -917,8 +972,11 @@ impl Session {
             Statement::Update(statement) => {
                 let affected = update(
                     txn,
-                    &engine.inner.storage,
-                    engine.inner.catalog.as_ref(),
+                    &crate::dml::WriteEnv {
+                        storage: &engine.inner.storage,
+                        catalog: catalog_state,
+                        live_catalog: engine.inner.catalog.as_ref(),
+                    },
                     config,
                     crate::params::BindInputs::new(binds, &parsed.bind_layout),
                     statement,
@@ -930,7 +988,7 @@ impl Session {
             Statement::Delete(statement) => {
                 let affected = delete(
                     txn,
-                    engine.inner.catalog.as_ref(),
+                    catalog_state,
                     config,
                     crate::params::BindInputs::new(binds, &parsed.bind_layout),
                     statement,
@@ -941,7 +999,7 @@ impl Session {
                 create_table(
                     txn,
                     &engine.inner.storage,
-                    engine.inner.catalog.as_ref(),
+                    catalog_state,
                     config,
                     create,
                     parsed.partition_clause.as_ref(),
@@ -953,20 +1011,13 @@ impl Session {
                 Ok((ExecResult::Affected(0), Vec::new()))
             }
             Statement::CreateView(create) => {
-                create_view(
-                    txn,
-                    &engine.inner.storage,
-                    engine.inner.catalog.as_ref(),
-                    config,
-                    create,
-                )
-                .await?;
+                create_view(txn, &engine.inner.storage, catalog_state, config, create).await?;
                 Ok((ExecResult::Affected(0), Vec::new()))
             }
             Statement::CreateIndex(create) => {
                 create_index(
                     txn,
-                    engine.inner.catalog.as_ref(),
+                    catalog_state,
                     config,
                     create,
                     engine.inner.unique_build_budget,
@@ -984,7 +1035,7 @@ impl Session {
                 create_sequence(
                     txn,
                     &engine.inner.storage,
-                    engine.inner.catalog.as_ref(),
+                    catalog_state,
                     config,
                     *temporary,
                     *if_not_exists,
@@ -1002,14 +1053,8 @@ impl Session {
                 names,
                 ..
             } => {
-                let dropped = drop_object(
-                    txn,
-                    engine.inner.catalog.as_ref(),
-                    config,
-                    object_type,
-                    *if_exists,
-                    names,
-                )?;
+                let dropped =
+                    drop_object(txn, catalog_state, config, object_type, *if_exists, names)?;
                 let physical_partitions = dropped
                     .iter()
                     .flat_map(|object| object.physical_partitions.iter().copied())
@@ -1029,7 +1074,7 @@ impl Session {
                     } => {
                         let physical_partitions = drop_table_partitions(
                             txn,
-                            engine.inner.catalog.as_ref(),
+                            catalog_state,
                             config,
                             &alter.name,
                             partitions,
@@ -1053,7 +1098,7 @@ impl Session {
                 }
                 let affected = truncate_table_partitions(
                     txn,
-                    engine.inner.catalog.as_ref(),
+                    catalog_state,
                     config,
                     &truncate.table_names[0].name,
                     truncate.partitions.as_deref(),
@@ -1150,8 +1195,10 @@ impl Session {
             // COMMIT with no active transaction still ends any explicit
             // scope: the transaction is over either way (D3.6).
             self.txn_scope = TxnScope::Idle;
+            self.pinned_catalog = None;
             return Ok(());
         };
+        self.pinned_catalog = None;
         // The transaction is finished by this commit in every outcome:
         // success publishes, failure either discards (ordinary error) or
         // invalidates the session (unknown outcome — no retry is safe).
@@ -1226,16 +1273,18 @@ impl Session {
         self.pending_statement_frame = None;
         self.poisoned = false;
         self.txn_scope = TxnScope::Idle;
+        self.pinned_catalog = None;
         // Clear the DDL marker too: it must never leak into a later
         // transaction and skip its staleness validation.
         self.catalog_dirty = false;
         if let Some(txn) = self.txn.take() {
             txn.rollback();
         }
-        self.engine
-            .inner
-            .catalog
-            .reload_from(&self.engine.inner.storage)?;
+        // No catalog reload here (C3): rollback discards only uncommitted
+        // write-buffer contents, which were never published, so committed
+        // catalog state cannot have changed. Committed DDL and lazy
+        // partition creation publish through their own reload paths, and
+        // read consistency inside a transaction comes from the pin.
         Ok(())
     }
 

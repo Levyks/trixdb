@@ -16,7 +16,7 @@ use sqlparser::ast::{
 use trixdb_core::{ColumnMeta, DataType, DbError, Row, Value};
 use trixdb_storage::Transaction;
 
-use crate::catalog::{Catalog, ViewDef, scan_partitions_visible};
+use crate::catalog::{ViewDef, scan_partitions_visible};
 use crate::config::SessionConfig;
 use crate::executor::{
     DistinctExec, Executor, FilterExec, HashAggregateExec, HashJoinExec, JoinExec, JoinType,
@@ -32,7 +32,12 @@ use crate::virtual_tables::{scan_virtual_table, virtual_schema, virtual_table_fo
 
 pub struct ReadContext<'a> {
     pub txn: &'a Transaction,
-    pub catalog: &'a Catalog,
+    /// Immutable catalog cut pinned at transaction begin (C3). Planning,
+    /// access paths, virtual tables and reads resolve object definitions
+    /// exclusively against this state — never the live catalog — so a
+    /// transaction can never mix rows of one schema generation with index
+    /// definitions of another.
+    pub catalog: &'a crate::catalog::CatalogState,
     pub config: &'a SessionConfig,
     pub binds: &'a [Value],
     /// Lexical bind layout fixed at parse time for the executing statement.
@@ -373,9 +378,12 @@ pub fn map_bound_children_pub(
 /// through a stale reference.
 fn resolve_sequence_identities(
     exprs: Vec<BoundExpr>,
-    catalog: &Catalog,
+    catalog: &crate::catalog::CatalogState,
 ) -> Result<Vec<BoundExpr>, DbError> {
-    fn resolve(expr: BoundExpr, catalog: &Catalog) -> Result<BoundExpr, DbError> {
+    fn resolve(
+        expr: BoundExpr,
+        catalog: &crate::catalog::CatalogState,
+    ) -> Result<BoundExpr, DbError> {
         match expr {
             BoundExpr::SequenceRef {
                 sequence_id: None,

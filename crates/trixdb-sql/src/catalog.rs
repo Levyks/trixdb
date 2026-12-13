@@ -297,6 +297,41 @@ pub struct CatalogState {
 }
 
 impl CatalogState {
+    /// Fold additively created interval partitions from a newer committed
+    /// state into this one (C3). Lazy partition creation commits outside the
+    /// user transaction by design, so a transaction pin cannot include
+    /// partitions it caused to exist. Partition ids are never reused and
+    /// creation is additive-only, which makes merging entries present in
+    /// `live` but absent here sound: it can never import a destructive
+    /// change, and dropped partitions remain visible in the pin for the
+    /// transaction's lifetime. Returns None when nothing changed.
+    pub fn merge_additive_partitions(&self, live: &CatalogState) -> Option<CatalogState> {
+        let mut merged = self.partitions.clone();
+        let mut changed = false;
+        for (table_id, parts) in &live.partitions {
+            let entry = merged.entry(*table_id).or_default();
+            for part in parts {
+                if !entry.iter().any(|p| p.id == part.id) {
+                    entry.push(part.clone());
+                    changed = true;
+                }
+            }
+        }
+        if !changed {
+            return None;
+        }
+        for parts in merged.values_mut() {
+            parts.sort_by_key(|part| part.low_bound);
+        }
+        Some(CatalogState {
+            tables: self.tables.clone(),
+            views: self.views.clone(),
+            sequences: self.sequences.clone(),
+            partitions: merged,
+            generation: self.generation,
+        })
+    }
+
     pub fn generation(&self) -> u64 {
         self.generation
     }
@@ -810,12 +845,13 @@ pub fn scan_partitions(txn: &Transaction, table_id: u32) -> Result<Vec<Partition
 /// visible to subsequent statements even in an older row snapshot.
 pub fn scan_partitions_visible(
     txn: &Transaction,
-    catalog: &Catalog,
+    catalog: &CatalogState,
     table_id: u32,
 ) -> Result<Vec<PartitionMeta>, DbError> {
     let mut by_id: BTreeMap<u64, PartitionMeta> = catalog
         .partitions(table_id)
-        .into_iter()
+        .iter()
+        .cloned()
         .map(|part| (part.id, part))
         .collect();
     for part in scan_partitions(txn, table_id)? {

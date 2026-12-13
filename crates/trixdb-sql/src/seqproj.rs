@@ -11,7 +11,7 @@ use std::collections::HashMap;
 use trixdb_core::{DbError, Row};
 use trixdb_storage::Storage;
 
-use crate::catalog::{Catalog, next_sequence_value_committed};
+use crate::catalog::next_sequence_value_committed;
 use crate::expr::{materialize_sequence_refs, nextval_sequences_in_order};
 use crate::planner::DeferredProjection;
 
@@ -30,7 +30,7 @@ pub type SequenceCurrval = HashMap<u32, i64>;
 /// like Oracle.
 pub async fn evaluate_deferred_projection(
     storage: &Storage,
-    catalog: &Catalog,
+    catalog: &crate::catalog::CatalogState,
     deferred: &DeferredProjection,
     rows: Vec<Row>,
     currval: &mut SequenceCurrval,
@@ -75,7 +75,7 @@ pub async fn evaluate_deferred_projection(
 /// and nothing is allocated.
 pub async fn allocate_for_row_exprs(
     storage: &Storage,
-    catalog: &Catalog,
+    catalog: &crate::catalog::CatalogState,
     exprs: &[crate::expr::BoundExpr],
     currval: &mut SequenceCurrval,
 ) -> Result<Vec<crate::expr::BoundExpr>, DbError> {
@@ -109,11 +109,11 @@ pub async fn allocate_for_row_exprs(
 /// planner's resolution: ids are captured once; allocation revalidates.
 pub fn resolve_dml_sequence_refs(
     exprs: Vec<crate::expr::BoundExpr>,
-    catalog: &Catalog,
+    catalog: &crate::catalog::CatalogState,
 ) -> Result<Vec<crate::expr::BoundExpr>, DbError> {
     fn resolve(
         expr: crate::expr::BoundExpr,
-        catalog: &Catalog,
+        catalog: &crate::catalog::CatalogState,
     ) -> Result<crate::expr::BoundExpr, DbError> {
         use crate::expr::BoundExpr;
         match expr {
