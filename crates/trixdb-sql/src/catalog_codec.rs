@@ -565,6 +565,45 @@ fn open_envelope(data: &[u8], expected_kind: u8) -> Result<&[u8], DbError> {
     Ok(&data[2..])
 }
 
+fn encode_creation(creation: &crate::config::CreationContext) -> Vec<u8> {
+    let mut w = TlvWriter::default();
+    w.raw(
+        1,
+        &[match creation.dialect {
+            crate::config::Dialect::Oracle => 1u8,
+            crate::config::Dialect::MySql => 2u8,
+        }],
+    );
+    w.strf(2, &creation.schema);
+    w.raw(3, &[u8::from(creation.empty_string_as_null)]);
+    w.out
+}
+
+fn decode_creation(data: &[u8]) -> Result<crate::config::CreationContext, DbError> {
+    let r = TlvReader::parse(data)?;
+    r.reject_unknown(&[1, 2, 3])?;
+    let dialect = match r.required(1)? {
+        [1] => crate::config::Dialect::Oracle,
+        [2] => crate::config::Dialect::MySql,
+        other => {
+            return Err(corrupt(format!(
+                "unknown creation dialect tag {}",
+                other.first().copied().unwrap_or(0)
+            )));
+        }
+    };
+    let empty_string_as_null = match r.required(3)? {
+        [0] => false,
+        [1] => true,
+        _ => return Err(corrupt("malformed empty-string policy byte")),
+    };
+    Ok(crate::config::CreationContext {
+        dialect,
+        schema: r.strf(2)?,
+        empty_string_as_null,
+    })
+}
+
 pub fn encode_table(table: &TableDef) -> Vec<u8> {
     let mut w = TlvWriter::default();
     w.u32f(1, table.id);
@@ -580,13 +619,14 @@ pub fn encode_table(table: &TableDef) -> Vec<u8> {
     let indexes: Vec<Vec<u8>> = table.indexes.iter().map(encode_index).collect();
     w.raw(6, &encode_nested_list(&indexes));
     w.opt_nested(7, table.partition.as_ref().map(encode_partition_spec));
+    w.raw(8, &encode_creation(&table.creation));
     envelope(KIND_TABLE, w.out)
 }
 
 pub fn decode_table(data: &[u8]) -> Result<TableDef, DbError> {
     let body = open_envelope(data, KIND_TABLE)?;
     let r = TlvReader::parse(body)?;
-    r.reject_unknown(&[1, 2, 3, 4, 5, 6, 7])?;
+    r.reject_unknown(&[1, 2, 3, 4, 5, 6, 7, 8])?;
     let columns = decode_nested_list(r.required(4)?)?
         .iter()
         .map(|item| decode_column(item))
@@ -622,6 +662,7 @@ pub fn decode_table(data: &[u8]) -> Result<TableDef, DbError> {
         primary_key,
         indexes,
         partition,
+        creation: decode_creation(r.required(8)?)?,
     };
     validate_table(&table)?;
     Ok(table)
@@ -681,13 +722,14 @@ pub fn encode_view(view: &ViewDef) -> Vec<u8> {
     w.strf(4, &view.query_sql);
     let columns: Vec<Vec<u8>> = view.columns.iter().map(encode_column).collect();
     w.raw(5, &encode_nested_list(&columns));
+    w.raw(6, &encode_creation(&view.creation));
     envelope(KIND_VIEW, w.out)
 }
 
 pub fn decode_view(data: &[u8]) -> Result<ViewDef, DbError> {
     let body = open_envelope(data, KIND_VIEW)?;
     let r = TlvReader::parse(body)?;
-    r.reject_unknown(&[1, 2, 3, 4, 5])?;
+    r.reject_unknown(&[1, 2, 3, 4, 5, 6])?;
     let columns = decode_nested_list(r.required(5)?)?
         .iter()
         .map(|item| decode_column(item))
@@ -697,6 +739,7 @@ pub fn decode_view(data: &[u8]) -> Result<ViewDef, DbError> {
         schema: r.strf(2)?,
         name: r.strf(3)?,
         query_sql: r.strf(4)?,
+        creation: decode_creation(r.required(6)?)?,
         columns,
     })
 }

@@ -5,7 +5,7 @@
 /// Oracle is the fully supported mode. `MySql` is reserved for the future
 /// network adapter and currently only selects parser/identifier defaults; it
 /// does not imply MySQL wire-protocol support.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub enum Dialect {
     Oracle,
     MySql,
@@ -22,6 +22,43 @@ impl Dialect {
         match self {
             Dialect::Oracle => desc,
             Dialect::MySql => !desc,
+        }
+    }
+}
+
+/// The language context under which a stored object was created (D3.5).
+/// Persisted with views and tables so stored expressions — view query text
+/// and column defaults — always re-parse and re-bind under their definition
+/// context rather than silently adopting the caller's dialect, schema or
+/// empty-string policy. Collation and conversion policy are not separate
+/// knobs in the current subset; the dialect field carries the whole
+/// language decision, and extending this struct is a catalog-format
+/// version decision owned by K1.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct CreationContext {
+    pub dialect: Dialect,
+    pub schema: String,
+    pub empty_string_as_null: bool,
+}
+
+impl CreationContext {
+    pub fn capture(config: &SessionConfig) -> Self {
+        Self {
+            dialect: config.dialect,
+            schema: config.schema.clone(),
+            empty_string_as_null: config.empty_string_as_null,
+        }
+    }
+
+    /// Rebuild the session-equivalent configuration for re-binding stored
+    /// expressions. Caller authorization and transaction behavior stay with
+    /// the calling session; only the language context comes from here.
+    pub fn binding_config(&self) -> SessionConfig {
+        SessionConfig {
+            dialect: self.dialect,
+            schema: self.schema.clone(),
+            empty_string_as_null: self.empty_string_as_null,
+            autocommit: false,
         }
     }
 }

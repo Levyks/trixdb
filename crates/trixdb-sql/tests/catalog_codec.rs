@@ -39,6 +39,7 @@ fn fixture_table() -> TableDef {
             nulls: trixdb_sql::catalog::UniqueNulls::ExemptAllNull,
         }],
         partition: None,
+        creation: trixdb_sql::config::CreationContext::capture(&trixdb_sql::SessionConfig::oracle()),
     }
 }
 
@@ -145,6 +146,7 @@ fn sequence_and_view_roundtrips() {
         schema: "S".into(),
         name: "V".into(),
         query_sql: "SELECT 1 FROM DUAL".into(),
+        creation: trixdb_sql::config::CreationContext::capture(&trixdb_sql::SessionConfig::oracle()),
         columns: vec![ColumnDef::visible("X", DataType::Bool, true)],
     };
     assert_eq!(decode_view(&encode_view(&view)).unwrap(), view);

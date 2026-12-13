@@ -1871,7 +1871,12 @@ fn plan_table_factor(
                 view.qualified_name()
             )));
         }
-        let parsed = crate::parser::parse_statement(&view.query_sql, ctx.config.dialect)
+        // The stored query text re-parses under the view's own creation
+        // context (D3.5): dialect preprocessing, builtin resolution and
+        // schema resolution inside the view never depend on the caller's
+        // session language.
+        let view_config = view.creation.binding_config();
+        let parsed = crate::parser::parse_statement(&view.query_sql, view_config.dialect)
             .map_err(|error| invalid_view_error(&view, error))?;
         let sqlparser::ast::Statement::Query(query) = parsed.statement else {
             return Err(DbError::InvalidObject(format!(
@@ -1884,7 +1889,7 @@ fn plan_table_factor(
         let child_ctx = ReadContext {
             txn: ctx.txn,
             catalog: ctx.catalog,
-            config: ctx.config,
+            config: &view_config,
             binds: ctx.binds,
             layout: &parsed.bind_layout,
             partition_trace: ctx.partition_trace,

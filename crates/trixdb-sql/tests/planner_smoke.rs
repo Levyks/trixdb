@@ -17,6 +17,7 @@ fn table(id: u32, name: &str, columns: Vec<ColumnDef>, primary_key: Vec<usize>) 
         primary_key,
         indexes: Vec::new(),
         partition: None,
+        creation: trixdb_sql::config::CreationContext::capture(&SessionConfig::oracle()),
     }
 }
 

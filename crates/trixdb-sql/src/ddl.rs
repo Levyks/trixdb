@@ -290,6 +290,7 @@ pub async fn create_table(
         primary_key,
         indexes,
         partition,
+        creation: crate::config::CreationContext::capture(config),
     };
     persist_table(txn, &table)?;
 
@@ -454,6 +455,7 @@ pub async fn create_view(
         name,
         query_sql: view_query_sql,
         columns,
+        creation: crate::config::CreationContext::capture(config),
     };
     persist_view(txn, &view)?;
     Ok(Some(view))

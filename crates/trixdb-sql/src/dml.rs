@@ -167,7 +167,6 @@ pub async fn insert(
             &table,
             &target_columns,
             &input,
-            config,
             rowid,
             sequence_currval,
         )
@@ -346,7 +345,6 @@ async fn prepare_insert_row(
     table: &TableDef,
     target_columns: &[usize],
     input: &[InputCell],
-    config: &SessionConfig,
     rowid: Option<i64>,
     sequence_currval: &mut crate::seqproj::SequenceCurrval,
 ) -> Result<Vec<Value>, DbError> {
@@ -375,8 +373,13 @@ async fn prepare_insert_row(
             }
             InputCell::Omitted | InputCell::DefaultKeyword => {
                 if let Some(default_sql) = &column.default_sql {
-                    let expr = parse_default_expr(default_sql, config)?;
-                    let mut binder = Binder::new(&[], config, crate::params::BindLayout::empty());
+                    // Column defaults are stored expressions: they re-parse
+                    // and re-bind under the table's creation context (D3.5),
+                    // never the caller's session language.
+                    let creation_config = table.creation.binding_config();
+                    let expr = parse_default_expr(default_sql, &creation_config)?;
+                    let mut binder =
+                        Binder::new(&[], &creation_config, crate::params::BindLayout::empty());
                     binder.allow_sequence_refs = true;
                     let bound = binder.bind(&expr, &crate::expr::Scope::default())?;
                     let bound = crate::seqproj::resolve_dml_sequence_refs(vec![bound], catalog)?;

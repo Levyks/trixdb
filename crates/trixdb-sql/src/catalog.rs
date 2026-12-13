@@ -135,6 +135,9 @@ pub struct TableDef {
     pub primary_key: Vec<usize>,
     pub indexes: Vec<IndexDef>,
     pub partition: Option<PartitionSpec>,
+    /// Language context the table was created under (D3.5). Column defaults
+    /// re-bind against this context, never the caller's dialect.
+    pub creation: crate::config::CreationContext,
 }
 
 impl TableDef {
@@ -230,6 +233,10 @@ pub struct ViewDef {
     pub name: String,
     pub query_sql: String,
     pub columns: Vec<ColumnDef>,
+    /// Language context the view was created under (D3.5). The stored query
+    /// text re-parses and re-binds against this context at every use, never
+    /// the caller's dialect.
+    pub creation: crate::config::CreationContext,
 }
 
 impl ViewDef {
