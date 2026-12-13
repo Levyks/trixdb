@@ -1439,3 +1439,26 @@ W1.1 (listener ownership + all four budgets) is now DONE per spec.
 3. W2+W3 coordinated migration.
 4. R1 evidence pack.
 5. Final: in-process TrixDB file-mode vs real Oracle Docker comparison.
+
+## Checkpoint — W1.3 hardening started (redaction + loopback refusal)
+
+tnswire latest commit: LoginContext/Credentials Debug redaction (never
+print secrets; unit test asserts user names present, secrets absent) and
+development-fallback refusal on non-loopback/wildcard binds. NOTE: this
+is a deliberate spec-driven breaking change — sybil's DbSaci CLI uses
+`set_fallback` with a wildcard-capable listen addr; its corpus/unit tests
+bind loopback so they pass, but production wildcard fallback deployments
+are now refused by design. sybil lib compiles clean, no migration needed
+in-repo.
+
+**W1.3 remaining**: the transaction/wire behavior table — clean-logoff
+commit-once, rollback on lost connection/forced stop/cancelled login,
+cursor survival per backend capability, autocommit exactly-once audit,
+statement failure undo + vendor error positions, atomic array failure,
+unknown-outcome handling. Plus W1.2 remainder (post-enqueue commit
+outcome accuracy; raw-socket break test).
+
+**Validation**: tnswire 52 lib + 10 e2e green, clippy clean, fmt clean;
+sybil compiles clean.
+
+**Queue**: W1.3 table → W2+W3 → R1 → Oracle-Docker endgame.
