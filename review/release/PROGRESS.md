@@ -410,3 +410,27 @@ Retention justification despite negative performance: the merge is
 spec-mandated infrastructure (J3), force-gated so production plans never
 choose it, and correctness-complete. It is NOT a demonstrated
 optimization yet — steps 1-2 are required before it can be one.
+
+### Key-streaming design refinement (analysis complete, ready to implement)
+
+Critical architectural facts established this session:
+1. needed_columns semantics already produce rows with NULLs in unneeded
+   positions — a key-only decoded row IS the correct row shape for
+   count-style consumption. No interface change needed.
+2. The per-entry cost is NOT decode complexity — needed decode is one
+   value. It is the chunked pull machinery: resume key clone, suffix
+   decode, row_key construction, chunk copies per entry (~460-870ns
+   measured vs ~50ns raw scan floor). The scan_each drain path avoids
+   most of it but the merge cannot drain (interleaved two-input pull).
+3. Correct implementation shape: a merge-specific right-input executor
+   driving scan_visit directly (one visit per partition, no chunk
+   staging), decoding the key component canonically per entry
+   (~30-50ns), materializing the full row only per emission. Open the
+   scan at the first left key (span bound provable without statistics —
+   keys arrive ordered); stop at left EOF (already correct).
+4. Expected result at audit-500: ~500 entries × ~50ns + match cost ≈
+   25-30µs + outer cost — competitive with the lab kernel evidence.
+
+Everything committed at 7a7f5fa; validation 536/0 + 40/40 gated;
+clippy clean. Exact next action: implement (3) as MergeRightScan or a
+LazyScan streaming mode, measure with merge_probe, then statistics/cost.
