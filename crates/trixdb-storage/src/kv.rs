@@ -71,9 +71,10 @@ pub trait OrderedKv: Send + Sync + 'static {
     }
 }
 
-type MemoryPartition = BTreeMap<Vec<u8>, Vec<u8>>;
-type SharedMemoryPartition = Arc<MemoryPartition>;
-type MemoryPartitions = BTreeMap<PartitionId, SharedMemoryPartition>;
+/// One in-memory partition: a persistent copy-on-write B+ tree (M1).
+/// Snapshots and forks share historical roots as one `Arc` clone; mutation
+/// copies only the root-to-leaf path instead of the whole partition map.
+type MemoryPartitions = BTreeMap<PartitionId, crate::memory_tree::Tree>;
 
 /// Frozen committed in-memory database image. Cloning is cheap: the partition
 /// directory and every partition map inside it are immutable shared `Arc`s, so
@@ -118,7 +119,7 @@ impl Default for InMemoryKv {
         // Partition zero is the catalog/default unpartitioned store and always
         // exists, matching the persistent redb layout.
         let mut partitions = BTreeMap::new();
-        partitions.insert(0, Arc::new(BTreeMap::new()));
+        partitions.insert(0, crate::memory_tree::Tree::new());
         Self {
             partitions: Arc::new(RwLock::new(partitions)),
         }
@@ -153,7 +154,7 @@ impl KvSnapshot for InMemorySnapshot {
         Ok(self
             .partitions
             .get(&partition)
-            .and_then(|map| map.get(key).cloned()))
+            .and_then(|tree| tree.get(key).map(|value| value.to_vec())))
     }
 
     fn scan(
@@ -165,12 +166,15 @@ impl KvSnapshot for InMemorySnapshot {
         if start >= end {
             return Ok(Box::new(Vec::new().into_iter()));
         }
-        let Some(map) = self.partitions.get(&partition) else {
+        let Some(tree) = self.partitions.get(&partition) else {
             return Ok(Box::new(Vec::new().into_iter()));
         };
-        let rows: Vec<KvPair> = map
-            .range(start.to_vec()..end.to_vec())
-            .map(|(k, v)| (k.clone(), v.clone()))
+        // The tree iterator owns cloned Arc handles for its descent path, so
+        // it streams directly without materializing the range and stays a
+        // stable view independent of later writes.
+        let rows: Vec<KvPair> = tree
+            .scan(start, end)
+            .map(|(key, value)| (key.to_vec(), value.to_vec()))
             .collect();
         Ok(Box::new(rows.into_iter().map(Ok)))
     }
@@ -197,17 +201,16 @@ impl OrderedKv for InMemoryKv {
             }
         }
         for (partition, ops) in writes {
-            let Some(map) = guard.get_mut(partition) else {
+            let Some(tree) = guard.get_mut(partition) else {
                 continue;
             };
-            let map = Arc::make_mut(map);
             for (key, op) in ops {
                 match op {
                     WriteOp::Put(value) => {
-                        map.insert(key.clone(), value.clone());
+                        tree.insert(key.as_slice().into(), value.as_slice().into());
                     }
                     WriteOp::Delete => {
-                        map.remove(key);
+                        tree.remove(key);
                     }
                 }
             }
