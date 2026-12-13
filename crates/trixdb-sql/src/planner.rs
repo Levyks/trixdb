@@ -6,7 +6,6 @@
 
 use std::collections::HashSet;
 use std::ops::ControlFlow;
-use std::sync::Arc;
 
 use sqlparser::ast::{
     BinaryOperator, Distinct, Expr, GroupByExpr, JoinConstraint, JoinOperator, LimitClause,
@@ -27,7 +26,6 @@ use crate::expr::{
     contains_aggregate,
 };
 use crate::ident::{fold_unquoted, normalize_ident};
-use crate::rowstore::{scan_covering_index_values, scan_table_rows_projected};
 use crate::virtual_tables::{scan_virtual_table, virtual_schema, virtual_table_for_name};
 
 pub struct ReadContext<'a, 't> {
@@ -96,22 +94,6 @@ struct PlannedRelation {
     /// non-nullable. Joins, aggregation, DISTINCT and any reordering
     /// operator drop the claim.
     scan_ordering: Option<(Vec<usize>, bool)>,
-    /// Rows retained only for the first base scan in a join chain. Join
-    /// planning can use them as the outer side of a selective indexed lookup
-    /// without changing the executor's public pull model.
-    materialized_rows: Option<Arc<Vec<Row>>>,
-}
-
-#[derive(Debug, Default)]
-struct TableScanDirectives {
-    preserve_rows: bool,
-    lookup: Option<JoinLookup>,
-}
-
-#[derive(Debug)]
-struct JoinLookup {
-    column_idx: usize,
-    values: Vec<Value>,
 }
 
 struct PlannedSelect {
@@ -655,7 +637,6 @@ fn plan_select<'t>(
             scope,
             filter: None,
             enforced_conjuncts: Vec::new(),
-            materialized_rows: None,
             scan_ordering: None,
         }
     } else {
@@ -1068,8 +1049,7 @@ fn cross_join(
         scope,
         filter: None,
         enforced_conjuncts,
-        materialized_rows: None,
-        scan_ordering: None,
+            scan_ordering: None,
     })
 }
 
@@ -1115,10 +1095,6 @@ fn plan_table_with_joins<'t>(
         scan_selection,
         mode,
         column_usage,
-        TableScanDirectives {
-            preserve_rows: !table.joins.is_empty(),
-            lookup: None,
-        },
     )?;
     for join in &table.joins {
         let (join_type, constraint) = match &join.join_operator {
@@ -1245,8 +1221,7 @@ fn plan_table_with_joins<'t>(
                 scope: plan.merged_scope,
                 filter: None,
                 enforced_conjuncts,
-                materialized_rows: None,
-                scan_ordering: None,
+                    scan_ordering: None,
             };
             continue;
         }
@@ -1302,12 +1277,10 @@ fn plan_table_with_joins<'t>(
                 scope: plan.merged_scope,
                 filter: None,
                 enforced_conjuncts,
-                materialized_rows: None,
-                scan_ordering: None,
+                    scan_ordering: None,
             };
             continue;
         }
-        let lookup = compile_join_lookup(&left, &join.relation, constraint, join_type, ctx, binder);
         let right = plan_table_factor(
             &join.relation,
             ctx,
@@ -1322,10 +1295,6 @@ fn plan_table_with_joins<'t>(
                 desc_order_hint: false,
             },
             column_usage,
-            TableScanDirectives {
-                preserve_rows: false,
-                lookup,
-            },
         )?;
         let left_width = left.scope.columns.len();
         let right_width = right.scope.columns.len();
@@ -1474,14 +1443,11 @@ fn plan_table_with_joins<'t>(
             scope: merged_scope,
             filter: None,
             enforced_conjuncts,
-            materialized_rows: None,
             scan_ordering: None,
         };
     }
     Ok(left)
 }
-
-const JOIN_LOOKUP_KEY_LIMIT: usize = 128;
 
 /// Analysis result for the batched indexed nested loop operator (P3.3).
 struct NestedLoopPlan {
@@ -1718,102 +1684,6 @@ fn compile_indexed_nested_loop(
     })
 }
 
-/// Compile a conservative inner-join lookup restriction for a base-table
-/// right input. The ordinary planner materializes base scans eagerly, so the
-/// already-scanned left rows can be used as outer keys without introducing a
-/// lifetime-bound streaming executor. The lookup is only a scan restriction:
-/// the original join predicate still runs unchanged in the join operator.
-fn compile_join_lookup(
-    left: &PlannedRelation,
-    factor: &TableFactor,
-    constraint: &JoinConstraint,
-    join_type: JoinType,
-    ctx: &ReadContext<'_, '_>,
-    binder: &Binder<'_>,
-) -> Option<JoinLookup> {
-    if join_type != JoinType::Inner || ctx.explain_only {
-        return None;
-    }
-    if ctx
-        .instr
-        .as_ref()
-        .is_some_and(|instr| instr.controls.disable_join_lookup)
-    {
-        return None;
-    }
-    let JoinConstraint::On(expr) = constraint else {
-        return None;
-    };
-    let TableFactor::Table {
-        name,
-        alias,
-        args,
-        with_hints,
-        partitions,
-        index_hints,
-        ..
-    } = factor
-    else {
-        return None;
-    };
-    if args.is_some()
-        || !with_hints.is_empty()
-        || !partitions.is_empty()
-        || !index_hints.is_empty()
-        || alias
-            .as_ref()
-            .is_some_and(|alias| !alias.columns.is_empty())
-    {
-        return None;
-    }
-    let parts = object_name_parts(name, ctx.config).ok()?;
-    let (schema, table_name) = resolve_schema_name(&parts, ctx.config);
-    let table = ctx.catalog.table(&schema, &table_name)?;
-    // Partition pruning is computed once per scan today. Restrict the eager
-    // lookup rewrite to unpartitioned tables rather than weakening pruning or
-    // duplicating partition-trace semantics per outer key.
-    if table.partition.is_some() {
-        return None;
-    }
-    let qualifier = alias
-        .as_ref()
-        .map(|alias| normalize_ident(&alias.name, ctx.config.dialect))
-        .unwrap_or_else(|| table.name.clone());
-    let right_scope = table.scope(Some(qualifier));
-    let merged_scope = left.scope.merge(&right_scope);
-    let left_width = left.scope.columns.len();
-    // Use a trial binder exactly as the real join binding will. If binding
-    // fails, the ordinary path must report that error unchanged.
-    let bound = binder.clone().bind(expr, &merged_scope).ok()?;
-    let (left_keys, right_keys, _) = extract_hash_join(&bound, left_width)?;
-    let rows = left.materialized_rows.as_ref()?;
-
-    for (left_key, right_key) in left_keys.iter().zip(&right_keys) {
-        if !ordered_lookup_access(&table, *right_key)
-            || !lookup_types_exactly_compatible(
-                &left.scope.columns[*left_key].data_type,
-                &table.columns[*right_key].data_type,
-            )
-        {
-            continue;
-        }
-        if let Some(values) =
-            distinct_lookup_values(rows.as_slice(), *left_key, JOIN_LOOKUP_KEY_LIMIT)
-        {
-            return Some(JoinLookup {
-                column_idx: *right_key,
-                values,
-            });
-        }
-    }
-    None
-}
-
-/// Numeric FLOAT equality in the SQL layer deliberately follows the values'
-/// floating-point domain, while ordered-key lookup coercion is type-directed.
-/// Those agree for same-type FLOAT keys and for exact integer/decimal pairs,
-/// but cross-FLOAT lookup coercion can be narrower than SQL equality. Keep the
-/// rewrite to representations whose key ordering is exact for SQL equality.
 fn lookup_types_exactly_compatible(left: &DataType, right: &DataType) -> bool {
     // Exact numeric pairs: K2 canonical keys make every representation of one
     // numeric value share key bytes, and convert_probe_value enforces exact
@@ -1843,26 +1713,6 @@ fn ordered_lookup_access(table: &crate::catalog::TableDef, column_idx: usize) ->
                 .first()
                 .is_some_and(|column| column.column_idx == column_idx)
         })
-}
-
-fn distinct_lookup_values(rows: &[Row], column_idx: usize, limit: usize) -> Option<Vec<Value>> {
-    let mut values = Vec::new();
-    for row in rows {
-        let value = row.values.get(column_idx)?.clone();
-        if value.is_null() {
-            continue;
-        }
-        if !values
-            .iter()
-            .any(|existing: &Value| existing.cmp_sort(&value, true) == std::cmp::Ordering::Equal)
-        {
-            values.push(value);
-            if values.len() > limit {
-                return None;
-            }
-        }
-    }
-    Some(values)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2422,7 +2272,6 @@ fn plan_table_factor<'t>(
     selection: Option<&Expr>,
     mode: ScanSelectionMode,
     column_usage: &QueryColumnUsage,
-    scan_directives: TableScanDirectives,
 ) -> Result<PlannedRelation, DbError> {
     let TableFactor::Table {
         name,
@@ -2529,116 +2378,26 @@ fn plan_table_factor<'t>(
         }
         let needed_columns = needed_columns_for_table(&table, &qualifier, column_usage);
         let mut lazy_scan = None;
-        let rows = if ctx.explain_only {
-            Vec::new()
-        } else {
-            if let Some(lookup) = &scan_directives.lookup {
-                // Covering batch lookup: when the join key is the only needed
-                // column of a single-column indexed exact type, rows are
-                // reconstructed from index keys with no base-row probes. The
-                // post-join filter still applies the full WHERE, so skipping
-                // the cloned scan predicate here is a correctness-preserving
-                // superset scan.
-                let covering_disabled = ctx.instr.as_ref().is_some_and(|instr| {
-                    instr.controls.full_decode || instr.controls.force_base_scan
-                });
-                if !covering_disabled
-                    && let Some(located) = scan_covering_index_values(
-                        ctx.frozen,
-                        &table,
-                        &partition_list,
-                        lookup.column_idx,
-                        &lookup.values,
-                        needed_columns.as_deref(),
-                    )?
-                {
-                    if let Some(instr) = &ctx.instr {
-                        instr.stats.count(&instr.stats.covering_index_scans, 1);
-                        instr.stats.count(&instr.stats.join_lookup_scans, 1);
-                    }
-                    located
-                        .into_iter()
-                        .map(|located| Row::new(located.values))
-                        .collect()
-                } else {
-                    // Eager nested-loop lookup: each outer key uses the normal
-                    // point/range access-path analyzer, and row-key deduplication
-                    // prevents overlapping coerced ranges from duplicating a right
-                    // row in the join input.
-                    if let Some(instr) = &ctx.instr {
-                        instr.stats.count(&instr.stats.join_lookup_scans, 1);
-                    }
-                    let mut rows = Vec::new();
-                    let mut seen_keys = std::collections::BTreeSet::new();
-                    for value in &lookup.values {
-                        let lookup_predicate = BoundExpr::Binary {
-                            left: Box::new(BoundExpr::Column {
-                                index: lookup.column_idx,
-                                data_type: table.columns[lookup.column_idx].data_type.clone(),
-                            }),
-                            op: BinaryOperator::Eq,
-                            right: Box::new(BoundExpr::Literal(value.clone())),
-                        };
-                        let access_predicate =
-                            combine_and(scan_predicate.cloned(), Some(lookup_predicate));
-                        for located in scan_table_rows_projected(
-                            ctx.frozen,
-                            &table,
-                            &partition_list,
-                            access_predicate.as_ref(),
-                            needed_columns.as_deref(),
-                            ctx.instr.as_deref(),
-                            &ctx.cancel,
-                        )? {
-                            if seen_keys.insert(located.key) {
-                                rows.push(Row::new(located.values));
-                            }
-                        }
-                    }
-                    rows
-                }
-            } else if scan_directives.preserve_rows {
-                // Join outer sides are explicitly materialized: the lookup
-                // planner reads the outer rows to extract key values. The
-                // output-reachability mask unlocks covering reconstruction
-                // for join-key-only decimal columns — their canonical values
-                // are comparison-sound and never representation-observed.
-                let reachable =
-                    output_reachability_for_table(&table, &qualifier, column_usage);
-                crate::rowstore::scan_table_rows_reachable(
-                    ctx.frozen,
-                    &table,
-                    &partition_list,
-                    scan_predicate,
-                    needed_columns.as_deref(),
-                    ctx.instr.as_deref(),
-                    &ctx.cancel,
-                    Some(&reachable),
-                )?
-                .into_iter()
-                .map(|located| Row::new(located.values))
-                .collect()
-            } else {
-                // Lazy streaming scan (P3.3): rows pull through the storage
-                // visitor in bounded chunks, so a short-circuiting downstream
-                // operator (LIMIT, ROWNUM) never touches the remainder of
-                // the range. The scan reverses only when the query's ORDER BY
-                // is all-DESC and ROWNUM numbering cannot observe production
-                // order (P3.1.3) — elimination re-validates the match after
-                // binding, so a wrong hint degrades to the ordinary sort.
-                let reverse = mode.desc_order_hint;
-                lazy_scan = Some(crate::rowstore::LazyScan::with_direction(
-                    std::sync::Arc::clone(ctx.frozen),
-                    std::sync::Arc::clone(&table),
-                    partition_list.clone(),
-                    scan_predicate,
-                    needed_columns.clone(),
-                    ctx.instr.clone(),
-                    reverse,
-                ));
-                Vec::new()
-            }
-        };
+        // Lazy streaming scan (P3.3/E5): rows pull through the storage
+        // visitor in bounded chunks for EVERY table input — join outer sides
+        // included. Planning never produces user rows; short-circuiting
+        // downstream operators (LIMIT, ROWNUM, early cursor close) never
+        // touch the remainder of the range. The scan reverses only when the
+        // query's ORDER BY is all-DESC and ROWNUM numbering cannot observe
+        // production order (P3.1.3) — elimination re-validates the match
+        // after binding, so a wrong hint degrades to the ordinary sort.
+        if !ctx.explain_only {
+            let reverse = mode.desc_order_hint;
+            lazy_scan = Some(crate::rowstore::LazyScan::with_direction(
+                std::sync::Arc::clone(ctx.frozen),
+                std::sync::Arc::clone(&table),
+                partition_list.clone(),
+                scan_predicate,
+                needed_columns.clone(),
+                ctx.instr.clone(),
+                reverse,
+            ));
+        }
         let mut scan_schema = scope.column_meta(true);
         if mode.needs_rownum {
             // ROWNUM is a logical scope entry at this stage; the numbering
@@ -2687,19 +2446,15 @@ fn plan_table_factor<'t>(
                     crate::rowstore::decide_access(&table, scan_predicate, force_base);
                 crate::rowstore::equality_pk_ordering_of(&access, &table)
             });
-        let mut materialized_rows = None;
         let exec: Box<dyn Executor + '_> = if let Some(scan) = lazy_scan {
             Box::new(crate::rowstore::ScanExec::new(
                 scan,
                 scan_schema,
                 ctx.cancel.clone(),
             ))
-        } else if scan_directives.preserve_rows {
-            let rows = Arc::new(rows);
-            materialized_rows = Some(Arc::clone(&rows));
-            Box::new(VecExec::shared(scan_schema, rows))
         } else {
-            Box::new(VecExec::new(scan_schema, rows))
+            // explain_only: planning produces no rows, ever.
+            Box::new(VecExec::new(scan_schema, Vec::new()))
         };
         // Ordering claim (P3.3): a lazy scan over exactly one partition in
         // row order yields rows ascending by physical key — the primary-key
@@ -2723,11 +2478,7 @@ fn plan_table_factor<'t>(
         // gather rows per outer key and never claim. Row-order lazy scans
         // keep the historical claim path; the pk-suffix equality proof
         // extends it to both lazy and eager index scans.
-        let arrives_in_access_order = if scan_directives.lookup.is_some() {
-            false
-        } else {
-            has_lazy_scan || pk_order_proof.is_some()
-        };
+        let arrives_in_access_order = has_lazy_scan || pk_order_proof.is_some();
         let scan_ordering = if arrives_in_access_order
             && (row_order_access || pk_order_proof.is_some())
             && partition_list.len() == 1
@@ -2772,7 +2523,6 @@ fn plan_table_factor<'t>(
             scope,
             filter: residual_filter,
             enforced_conjuncts,
-            materialized_rows,
             scan_ordering,
         });
     }
@@ -2849,7 +2599,6 @@ fn plan_table_factor<'t>(
             scope,
             filter: bound_filter,
             enforced_conjuncts: Vec::new(),
-            materialized_rows: None,
             scan_ordering: None,
         });
     }
@@ -2900,7 +2649,6 @@ fn plan_table_factor<'t>(
             scope,
             filter: bound_filter,
             enforced_conjuncts: Vec::new(),
-            materialized_rows: None,
             scan_ordering: None,
         });
     }

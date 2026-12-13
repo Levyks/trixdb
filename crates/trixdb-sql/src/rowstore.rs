@@ -14,14 +14,13 @@ use crate::catalog::{
 use crate::controls::PlanInstrumentation;
 use crate::expr::BoundExpr;
 use crate::keyutil::{
-    decode_exact_key_component, index_key_pk_suffix, partitioned_primary_key_guard_key,
+    index_key_pk_suffix, partitioned_primary_key_guard_key,
     row_key_for_pk_suffix, unique_index_guard_key,
 };
 use crate::partition::{
     CompareOp, TimestampComparison, anchored_bucket_bounds, bounds_from_comparisons,
     partition_name, prune_partitions,
 };
-use crate::values::coerce_value;
 
 #[derive(Debug, Clone)]
 pub struct LocatedRow {
@@ -1072,91 +1071,6 @@ fn scan_index_range(
         return Err(error);
     }
     Ok(())
-}
-
-/// Batch equality lookup through one single-column secondary index whose key
-/// columns cover every column the caller needs. Rows are reconstructed from
-/// the index keys alone, so no base-row probes happen at all. Returns `None`
-/// when the covering rewrite does not apply and the caller should fall back
-/// to row-probing scans.
-///
-/// Only exact-representation types qualify: decimal keys normalize scale and
-/// float keys canonicalize signed zero, so reconstructing those from the key
-/// would lose SQL-visible representation details.
-pub(crate) fn scan_covering_index_values(
-    view: &FrozenReadView,
-    table: &TableDef,
-    partitions: &[PartitionMeta],
-    column_idx: usize,
-    values: &[Value],
-    needed_columns: Option<&[bool]>,
-) -> Result<Option<Vec<LocatedRow>>, DbError> {
-    let Some(needed) = needed_columns else {
-        return Ok(None);
-    };
-    if needed.len() != table.columns.len()
-        || needed
-            .iter()
-            .enumerate()
-            .any(|(idx, needed)| *needed && idx != column_idx)
-    {
-        return Ok(None);
-    }
-    let column = &table.columns[column_idx];
-    if !matches!(
-        column.data_type,
-        trixdb_core::DataType::Int64
-            | trixdb_core::DataType::Timestamp
-            | trixdb_core::DataType::Bool
-            | trixdb_core::DataType::Varchar { .. }
-            | trixdb_core::DataType::Bytes
-    ) {
-        return Ok(None);
-    }
-    let Some(index) = table
-        .physical_indexes()
-        .find(|index| index.columns.len() == 1 && index.columns[0].column_idx == column_idx)
-    else {
-        return Ok(None);
-    };
-    let desc = index.columns[0].desc;
-    let prefix_len = key_codec::index_prefix(table.id, index.id).len();
-    let mut out = Vec::new();
-    let mut seen = BTreeSet::new();
-    for partition in partitions {
-        for value in values {
-            // A coercion failure means no exact-type stored value can equal
-            // this lookup key (for example a fractional decimal compared to an
-            // integer column), so skipping it preserves join semantics.
-            let Ok(coerced) = coerce_value(value.clone(), &column.data_type) else {
-                continue;
-            };
-            if coerced.is_null() {
-                continue;
-            }
-            let mut start = key_codec::index_prefix(table.id, index.id);
-            start.extend_from_slice(&key_codec::encode_key_component(&coerced, desc));
-            let Some(end) = key_codec::prefix_successor(&start) else {
-                continue;
-            };
-            for (key, _) in view.scan(partition.id, &start, &end)? {
-                let (decoded, pos) =
-                    decode_exact_key_component(&key, prefix_len, &column.data_type, desc)?;
-                let row_key = row_key_for_pk_suffix(table.id, &key[pos..]);
-                if !seen.insert(row_key.clone()) {
-                    continue;
-                }
-                let mut row_values = vec![Value::Null; table.columns.len()];
-                row_values[column_idx] = decoded;
-                out.push(LocatedRow {
-                    partition: partition.id,
-                    key: row_key,
-                    values: row_values,
-                });
-            }
-        }
-    }
-    Ok(Some(out))
 }
 
 pub type RowAndIndexKeys = (Vec<u8>, Vec<(Vec<u8>, bool)>);

@@ -44,12 +44,18 @@ fn main() {
                 stats.index_scans, stats.covering_index_scans, stats.full_scans,
                 stats.projected_row_decodes, stats.full_row_decodes);
 
+            // Lazy execution: timings MUST pull the cursor or they measure
+            // compilation only — a vacuous measurement.
             for (name, sess) in [("inl", &mut session), ("merge", &mut merge_session)] {
-                for _ in 0..5 { let _ = sess.execute(sql, &[]).await.unwrap(); }
+                for _ in 0..5 {
+                    let mut cursor = sess.query(sql, &[]).await.unwrap();
+                    while cursor.next_row().unwrap().is_some() {}
+                }
                 let mut times = Vec::new();
                 for _ in 0..25 {
                     let start = Instant::now();
-                    let _ = sess.execute(sql, &[]).await.unwrap();
+                    let mut cursor = sess.query(sql, &[]).await.unwrap();
+                    while cursor.next_row().unwrap().is_some() {}
                     times.push(start.elapsed().as_secs_f64() * 1e6);
                 }
                 times.sort_by(|x, y| x.partial_cmp(y).unwrap());

@@ -162,13 +162,14 @@ async fn run() -> Result<()> {
                 &[Value::Int64(key)],
             )
             .await?;
-        if i >= 200 {
-            stats.record(started);
-        }
         let Outcome::Rows(rows) = outcome.outcome else {
             panic!("point select returned no rows")
         };
+        // Lazy execution: the pull is the work — it must be inside the timing.
         assert_eq!(rows.into_rows().unwrap().len(), 1, "point select missed key {key}");
+        if i >= 200 {
+            stats.record(started);
+        }
     }
     results.push(stats.json("point_select"));
 
@@ -252,9 +253,6 @@ async fn run() -> Result<()> {
         let outcome = session
             .execute("SELECT COUNT(*) FROM bench_big", &[])
             .await?;
-        if i >= 3 {
-            stats.record(started);
-        }
         let Outcome::Rows(rows) = outcome.outcome else {
             panic!("count returned no rows")
         };
@@ -264,6 +262,9 @@ async fn run() -> Result<()> {
             Value::Int64(rows_total),
             "row count drifted"
         );
+        if i >= 3 {
+            stats.record(started);
+        }
     }
     results.push(stats.json("full_scan_count"));
 
@@ -274,13 +275,13 @@ async fn run() -> Result<()> {
         let outcome = session
             .execute("SELECT SUM(amount) FROM bench_big", &[])
             .await?;
-        if i >= 3 {
-            stats.record(started);
-        }
         let Outcome::Rows(rows) = outcome.outcome else {
             panic!("sum returned no rows")
         };
         assert_eq!(rows.into_rows().unwrap().len(), 1);
+        if i >= 3 {
+            stats.record(started);
+        }
     }
     results.push(stats.json("sum_aggregate"));
 
@@ -294,13 +295,13 @@ async fn run() -> Result<()> {
                 &[],
             )
             .await?;
-        if i >= 3 {
-            stats.record(started);
-        }
         let Outcome::Rows(rows) = outcome.outcome else {
             panic!("ordered scan returned no rows")
         };
         assert_eq!(rows.into_rows().unwrap().len(), 10);
+        if i >= 3 {
+            stats.record(started);
+        }
     }
     results.push(stats.json("ordered_first_page"));
 

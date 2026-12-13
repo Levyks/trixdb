@@ -241,9 +241,11 @@ async fn cancel_during_long_fetch_terminates_engine_work_early() {
     let backend = open_typed_backend().await;
     run(&backend, "CREATE TABLE cancel_a (a NUMBER)").await;
     run(&backend, "CREATE TABLE cancel_b (b NUMBER)").await;
-    // 700 + 700 rows — the unindexed join examines ~490k row pairs for a
-    // handful of matches, so one fetch batch is seconds-scale CPU work.
-    for i in 1..=700i64 {
+    // 1500 + 1500 rows — the unindexed join examines ~2.25M row pairs for a
+    // handful of matches, so one fetch batch is seconds-scale CPU work. The
+    // large ratio matters: cancel propagation is constant-time, so more work
+    // widens the evidence margin against parallel-test CPU contention.
+    for i in 1..=1500i64 {
         run(&backend, &format!("INSERT INTO cancel_a VALUES ({i})")).await;
         run(&backend, &format!("INSERT INTO cancel_b VALUES ({i})")).await;
     }

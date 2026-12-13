@@ -706,3 +706,16 @@ Validation: 588/588 workspace + gated green at commit time.
 
 1. **Planning-time row production removal** — `compile_join_lookup` reads materialized outer rows at PLAN time (`distinct_lookup_values`) to parameterize the legacy scan-restriction path. This is the spec's "remove planning-time row production and preserve_rows for join inputs". Analysis: the modern INL already streams left rows through the executor interface and needs no materialization; the legacy JoinLookup restriction is the ONLY consumer of plan-time rows. `preserve_rows: !table.joins.is_empty()` (planner.rs:1119) materializes EVERY join outer scan eagerly even when INL handles it lazily. Next slice decides: excise the legacy restriction path (behavior change for non-INL-eligible joins — they fall to hash/nested loop, which never needed it) vs restructure scan planning to defer materialization.
 2. Bounded-decode schema caps, zero-budget/early-close/stuck-midfetch inventory rows, lazy sequence projection boundary, partial-output continuation.
+
+
+### E5 slice 2 — universal lazy scans, planning-time row production eliminated (validated)
+
+**Excised completely**: `compile_join_lookup`, `distinct_lookup_values`, `JoinLookup`, `JOIN_LOOKUP_KEY_LIMIT`, `preserve_rows`, `materialized_rows`, `VecExec::shared` usage, `scan_covering_index_values` (dead with the path), the `TableScanDirectives` threading. Scan planning is now unconditionally lazy for every table input including join outer sides; planning NEVER produces user rows.
+
+Key discovery enabling clean excision: the legacy restriction was **inner-join-only and effectively dead** — the modern INL covers its entire eligible shape space; measurement proved `join_lookup_scans +0` on outer joins (it never engaged there despite being designed for them). Excision is behaviorally neutral for correctness and near-neutral for performance.
+
+**MEASURED effect (honest, pulls inside timing)**: join+count audit-500 193µs → **92.4µs** (2.1×), audit-5000 377µs → **128.2µs** (2.9×). Merge unchanged (361µs/3510µs — still scan-bound, key-streaming work stands). Outer joins unchanged (~32ms — full hash scan; the honest outer-join gap is a cost-based-optimization target, NOT a regression).
+
+### MEASUREMENT-DISCIPLINE INCIDENT (important for all future work)
+
+Lazy execution invalidated bench timing loops that don't pull rows. Found+fixed: `merge_probe.rs` (reported 10µs artifact numbers — real numbers 10-35× higher), `endgame_trixdb.rs` (recorded before pull in every scan workload). Verified clean: **the v2 comparison harness** (`query_rows` drains inside the timed engine call; checksums consume every row) — all v2 ledger positions stand; `scan_probe.rs` pulls inside measure_min. Other diagnostic probes (join_decompose, floor_probe etc.) are suspect until individually audited — audit before trusting any probe output. Rule: **no timing without a pull inside the timed region, ever**.
