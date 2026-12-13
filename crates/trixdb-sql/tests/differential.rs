@@ -131,6 +131,7 @@ const ALL_OFF: PlanControls = PlanControls {
     disable_cache: false,
     disable_pruning: false,
     poison_decode: true,
+    force_merge_join: false,
 };
 
 fn single_switch(index: usize) -> PlanControls {
@@ -155,6 +156,7 @@ const ALL_ON: PlanControls = PlanControls {
     disable_cache: true,
     disable_pruning: true,
     poison_decode: true,
+    force_merge_join: false,
 };
 
 fn combination(bits: u32) -> PlanControls {
@@ -166,6 +168,7 @@ fn combination(bits: u32) -> PlanControls {
         disable_cache: bits & 16 != 0,
         disable_pruning: bits & 32 != 0,
         poison_decode: true,
+        force_merge_join: false,
     }
 }
 

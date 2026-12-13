@@ -7,8 +7,8 @@ use trixdb_core::{ColumnMeta, DataType, DbError, Row, Value};
 
 use crate::expr::{AggregateFunc, AggregateSpec, BoundExpr};
 use crate::numeric::{
-    NumericDomain, coerce_key_value, domain_value_eq, domain_value_hash, opaque_key_eq,
-    opaque_key_hash,
+    NumericDomain, coerce_key_value, domain_value_cmp, domain_value_eq, domain_value_hash,
+    opaque_key_eq, opaque_key_hash,
 };
 use crate::values::{NumericOp, numeric_binary};
 
@@ -1748,11 +1748,12 @@ impl Executor for IndexedNestedLoopExec {
 /// skipped on either side. Correctness never depends on the ordering proof
 /// being exploited for anything beyond emission order: the key comparison
 /// itself decides every match.
-pub struct MergeJoinExec {
+pub(crate) struct MergeJoinExec {
     left: Box<dyn Executor>,
     right: Box<dyn Executor>,
     left_key: usize,
     right_key: usize,
+    key_domain: NumericDomain,
     residual: Option<BoundExpr>,
     schema: Vec<ColumnMeta>,
     limits: OperatorLimits,
@@ -1766,11 +1767,12 @@ pub struct MergeJoinExec {
 }
 
 impl MergeJoinExec {
-    pub fn new(
+    pub(crate) fn new(
         left: Box<dyn Executor>,
         right: Box<dyn Executor>,
         left_key: usize,
         right_key: usize,
+        key_domain: NumericDomain,
         residual: Option<BoundExpr>,
         schema: Vec<ColumnMeta>,
     ) -> Self {
@@ -1779,6 +1781,7 @@ impl MergeJoinExec {
             right,
             left_key,
             right_key,
+            key_domain,
             residual,
             schema,
             limits: OperatorLimits::default(),
@@ -1792,25 +1795,19 @@ impl MergeJoinExec {
         }
     }
 
-    pub fn with_limits(mut self, limits: OperatorLimits) -> Self {
+    pub(crate) fn with_limits(mut self, limits: OperatorLimits) -> Self {
         self.limits = limits;
         self
     }
 
-    /// Key ordering comparison for the merge. v1 is exact-integer only —
-    /// the planner restricts engagement — so ordering is the i64 order and
-    /// any other type is an internal error rather than a silent wrong
-    /// answer. NULLs are filtered before comparison, never ordered here.
-    fn key_ordering(left: &Value, right: &Value) -> Result<std::cmp::Ordering, DbError> {
-        match (left, right) {
-            (Value::Int64(a), Value::Int64(b)) => Ok(a.cmp(b)),
-            (Value::Null, _) | (_, Value::Null) => Err(DbError::Internal(
-                "merge join compares only non-null keys".into(),
-            )),
-            (a, b) => Err(DbError::Internal(format!(
-                "merge join key type drift: {a:?} vs {b:?}"
-            ))),
-        }
+    /// Key ordering comparison for the merge in the join's numeric domain:
+    /// values coerce to canonical domain form so a NUMBER column holding a
+    /// Decimal compares exactly against one holding the same integer. The
+    /// order must agree with the order-preserving encoded key order the
+    /// scans physically arrive in — canonical encoding is value-ordered —
+    /// and NULLs are filtered before comparison, never ordered here.
+    fn key_ordering(&self, left: &Value, right: &Value) -> Result<std::cmp::Ordering, DbError> {
+        domain_value_cmp(left, right, self.key_domain)
     }
 
     /// Advance the left input past NULL keys; NULL equality never matches.
@@ -1832,8 +1829,8 @@ impl MergeJoinExec {
             }
             if !row.values[self.left_key].is_null() {
                 if let Some(previous) = self.last_left_key.replace(row.values[self.left_key].clone())
-                    && let (Value::Int64(prev), Value::Int64(now)) = (&previous, &row.values[self.left_key])
-                    && now <= prev
+                    && self.key_ordering(&row.values[self.left_key], &previous)?
+                        != std::cmp::Ordering::Greater
                 {
                     // Strictly increasing: the unique-left proof means a
                     // duplicate key is as much a proof violation as a
@@ -1857,8 +1854,8 @@ impl MergeJoinExec {
         while let Some(row) = self.right.next_row()? {
             if !row.values[self.right_key].is_null() {
                 if let Some(previous) = self.last_right_key.replace(row.values[self.right_key].clone())
-                    && let (Value::Int64(prev), Value::Int64(now)) = (&previous, &row.values[self.right_key])
-                    && now < prev
+                    && self.key_ordering(&row.values[self.right_key], &previous)?
+                        == std::cmp::Ordering::Less
                 {
                     return Err(DbError::Internal(
                         "merge join right input violated its ascending ordering proof".into(),
@@ -1911,7 +1908,7 @@ impl Executor for MergeJoinExec {
             let ordering = {
                 let left = self.current_left.as_ref().expect("left");
                 let right = self.current_right.as_ref().expect("right");
-                Self::key_ordering(&left.values[self.left_key], &right.values[self.right_key])?
+                self.key_ordering(&left.values[self.left_key], &right.values[self.right_key])?
             };
             match ordering {
                 std::cmp::Ordering::Less => {
@@ -1951,7 +1948,7 @@ impl Executor for MergeJoinExec {
         let mut left = self.next_valid_left()?;
         let mut right = self.next_valid_right()?;
         while let (Some(left_row), Some(right_row)) = (left.as_ref(), right.as_ref()) {
-            match Self::key_ordering(
+            match self.key_ordering(
                 &left_row.values[self.left_key],
                 &right_row.values[self.right_key],
             )? {
@@ -2748,7 +2745,7 @@ mod merge_join_tests {
     ) -> MergeJoinExec {
         let left: Box<dyn Executor> = Box::new(VecExec::new(schema(), left_rows));
         let right: Box<dyn Executor> = Box::new(VecExec::new(schema(), right_rows));
-        MergeJoinExec::new(left, right, 0, 0, None, schema())
+        MergeJoinExec::new(left, right, 0, 0, NumericDomain::Int, None, schema())
     }
 
     fn collect(mut exec: MergeJoinExec) -> Vec<(i64, i64)> {

@@ -297,3 +297,116 @@ the prioritized remainder are in this ledger — resume at the
 2. Implement MergeJoinExec kernel + direct correctness tests.
 3. Extend planner ordering proofs; wire force controls.
 4. Statistics infrastructure (analyze) + cost selection — multi-session.
+
+## Session continuation 7 — merge kernel + ordering proof (partial J3)
+
+Committed increments:
+- **MergeJoinExec kernel** (executor.rs): streaming forward-only merge,
+  unique-left streaming of right duplicates, NULL skipping both sides,
+  count_output_exact specialization. 8 kernel unit tests green. Runtime
+  verification: strictly-increasing left keys (uniqueness is
+  load-bearing), non-decreasing right — violations are internal errors,
+  never silent wrong merges. NOT yet planner-wired.
+- **Structural ordering proof** `LazyScan::equality_pk_ordering`
+  (rowstore.rs): single-column ascending index whose encoded bounds are
+  exactly one equality class (start = base+enc(v), end =
+  prefix_successor(start)) yields rows in ascending pk-suffix order —
+  which is also a uniqueness proof. Verified sound against
+  index_scan_range construction: ranges built any other way fail the
+  envelope check conservatively.
+
+### Critical facts discovered (must read before wiring)
+
+1. **Physical value shapes in NUMBER columns** (measured): `NUMBER` and
+   `NUMBER(10)` store `Value::Int64` for integer input; `NUMBER(10,2)`
+   stores scale-preserving `Decimal`. But unconstrained NUMBER also
+   accepts Decimal values — the column type does NOT guarantee Int64
+   payloads. Static NumericDomain of all Decimal types is Decimal.
+2. The merge kernel currently compares Int64-only and ERRORS on Decimal
+   — correct for the unit tests, but planner wiring MUST first give the
+   kernel domain-aware ordering comparison (no `domain_value_cmp` exists
+   yet — only `domain_value_eq`; numeric.rs has the coercion machinery
+   to build it from). Comparison must agree with the encoded key order
+   (K2 canonical encoding) or the merge order is wrong.
+3. scan_ordering claims (planner.rs:2379) are consumable for sort
+   elimination already; the same claim shape serves merge ordering:
+   columns = table.primary_key + asc. Claim len==1 implies single-column
+   pk, which IS the uniqueness proof when the join key is that column.
+4. scan_ordering positions are table column positions; scope positions
+   match for plain table scans (verify alias handling before relying).
+
+### Exact merge wiring steps (in order)
+
+1. Add `domain_value_cmp(a, b, domain)` to numeric.rs using
+   coerce_numeric + type-aware ordering; must agree with encoded key
+   order for canonical int/decimal values. Extend kernel key_ordering to
+   use it with the join domain; keep monotonicity verification.
+2. Extend the scan_ordering claim site (planner.rs:2379) to fire
+   equality_pk_ordering for index scans, same nullability/partition
+   restrictions.
+3. In join planning (near compile_indexed_nested_loop, planner.rs:1344):
+   merge eligibility — inner join, single equality key, left
+   scan_ordering len==1 == join key position, exact compatible types
+   (lookup_types_exactly_compatible), right table has index whose first
+   column is the right key. Construct the right side as an
+   AccessDecision::IndexRange full scan over that index (ordered by
+   construction); v1 range = full index (spec: tighter bounds only when
+   provable).
+4. Force control `force_merge_join` in controls.rs (test-only) +
+   default OFF per J3 (probes default until statistics exist). EXPLAIN
+   annotation of chosen algorithm.
+5. Correctness matrix through SQL with forced merge: duplicates right,
+   NULLs, unmatched, empty, multiplicity count, own-writes, rollback,
+   file+memory, cancellation. Then statistics/cost selection (J3 rest).
+
+## Session continuation 8 — merge wired end-to-end, performance honestly negative so far
+
+Implemented and validated:
+- `domain_value_cmp` (numeric.rs): cross-representation ordering in one
+  numeric domain; merge kernel now compares in domain space.
+- Merge kernel runtime verification hardened: strictly-increasing unique
+  left, non-decreasing right — violations are internal errors.
+- **Ordering proof end-to-end**: `equality_pk_ordering_of` (structural
+  encoded-envelope proof) + scan_ordering claim extended to eager scans —
+  critical discovery: join outer scans are EAGERLY materialized
+  (preserve_rows), so the claim recomputes the deterministic access
+  decision at the claim site. Keyed lookup probes never claim.
+- **Planner wiring with force control**: `force_merge_join` (test-only);
+  forced-but-ineligible shapes error with the rejection reason. Right
+  side is a full-index scan constructed ordered-by-first-column.
+- 8 SQL-level correctness tests green: forced/unforced result equality,
+  NULL keys, empty inputs, own-writes/tombstones/rollback, rejection
+  reporting, outer-join rejection, exact projected values, large
+  interleave. 536/0 full validation.
+
+### MEASURED (merge_probe.rs, memory): merge LOSES to INL today
+
+| audit rows | INL | forced merge |
+|---:|---:|---:|
+| 500 | 193µs | **434µs** |
+| 5000 | 377µs | **4337µs** |
+
+Decomposition evidence: right scan pays covering-row decode per entry
+(~460ns/row materialization cost) for EVERY index entry — even when the
+merge only needs keys. needed=[account_id] and reachable all-false are
+correctly computed (verified); the cost is inherent to row-yielding scan
+machinery. At audit-5000 the full-span scan is also algorithmically wrong
+per the J3 cost model (probes win sparse — matches lab data: merge
+33.77 vs seeks 11.14 at 5000; merge wins only dense-small).
+
+### Exact remaining work for merge to win (in order)
+
+1. **Key-only streaming scans** — the big one: a scan mode yielding only
+   decoded keys (borrowed where possible) instead of materialized rows.
+   The count-merge then costs key-decode only per entry; the row-merge
+   fetches base rows only for matched entries. This is the lab kernel's
+   advantage (raw key slices, 4.64µs at audit-500).
+2. Right-span bounding: open at first eligible key, close at last —
+   spec-allowed when provable (outer keys are ordered, so first/last
+   outer key bound the span — provable WITHOUT statistics!).
+3. Statistics + cost selection for production engagement (J3 rest).
+
+Retention justification despite negative performance: the merge is
+spec-mandated infrastructure (J3), force-gated so production plans never
+choose it, and correctness-complete. It is NOT a demonstrated
+optimization yet — steps 1-2 are required before it can be one.

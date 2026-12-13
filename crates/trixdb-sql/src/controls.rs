@@ -32,6 +32,12 @@ pub struct PlanControls {
     pub disable_cache: bool,
     /// Disable interval-partition pruning so scans visit every partition.
     pub disable_pruning: bool,
+    /// Force the ordered merge join whenever the shape is eligible (J3
+    /// test control). A forced but ineligible join reports the rejection
+    /// reason as an error instead of silently falling back, so tests pin
+    /// exactly when the merge engages. Cost-based selection does not exist
+    /// yet — production plans never choose merge without statistics.
+    pub force_merge_join: bool,
     /// Decode omitted projection slots as an impossible sentinel payload
     /// instead of NULL placeholders. Any read of an omitted slot then leaks a
     /// distinctive value into comparisons or output rows, which the

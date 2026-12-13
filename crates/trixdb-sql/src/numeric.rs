@@ -263,6 +263,29 @@ pub fn domain_value_eq(a: &Value, b: &Value, domain: NumericDomain) -> bool {
     }
 }
 
+/// Ordering inside one domain: both values coerce into canonical domain
+/// form first, so mixed representations (an Int64 against a Decimal in one
+/// NUMBER-column comparison) order exactly as their values do. The order
+/// must agree with the order-preserving key encoding — canonical integers
+/// and decimals encode in value order — because merge joins compare scan
+/// outputs whose physical arrival order the encoding defined.
+pub fn domain_value_cmp(
+    a: &Value,
+    b: &Value,
+    domain: NumericDomain,
+) -> Result<std::cmp::Ordering, DbError> {
+    let a = coerce_numeric(a, domain)?;
+    let b = coerce_numeric(b, domain)?;
+    match (&a, &b) {
+        (Value::Int64(x), Value::Int64(y)) => Ok(x.cmp(y)),
+        (Value::Decimal(x), Value::Decimal(y)) => Ok(x.cmp(y)),
+        (Value::Float64(x), Value::Float64(y)) => Ok(float_domain_cmp(*x, *y)),
+        (a, b) => Err(DbError::TypeMismatch(format!(
+            "comparison domain {domain:?} inputs coerced to incomparable {a:?} vs {b:?}"
+        ))),
+    }
+}
+
 /// Coerce one key position if it is numeric-domain-bound; non-numeric and
 /// NULL values pass through untouched.
 pub fn coerce_key_value(value: Value, domain: Option<NumericDomain>) -> Result<Value, DbError> {

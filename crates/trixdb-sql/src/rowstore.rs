@@ -1435,6 +1435,41 @@ pub enum AccessDecision {
     },
 }
 
+/// Structural ordering proof shared by lazy and eager scans (J3): when an
+/// access decision is a single-column secondary-index range whose bounds
+/// are exactly one equality class — the start encodes the value and the
+/// end is its prefix successor — every entry in the range shares that
+/// first-column value, so rows physically arrive in ascending primary-key
+/// suffix order. The proof inspects only the encoded bounds, never the
+/// predicate shape, so range constructions that do not match the exact
+/// equality envelope are conservatively rejected. The pk suffix is unique
+/// by definition, making the returned ordering a uniqueness proof as well.
+pub(crate) fn equality_pk_ordering_of(
+    access: &AccessDecision,
+    table: &TableDef,
+) -> Option<Vec<usize>> {
+    let AccessDecision::IndexRange {
+        index, start, end, ..
+    } = access
+    else {
+        return None;
+    };
+    if index.columns.len() != 1 || index.columns[0].desc {
+        return None;
+    }
+    let base = key_codec::index_prefix(table.id, index.id);
+    if start.len() <= base.len() {
+        return None;
+    }
+    if key_codec::prefix_successor(start).as_ref() != Some(end) {
+        return None;
+    }
+    if table.primary_key.is_empty() {
+        return None;
+    }
+    Some(table.primary_key.clone())
+}
+
 /// Decide the access path exactly as the eager scan does. Ordering matches:
 /// point lookup beats PK range beats secondary index beats sequential rows.
 pub(crate) fn decide_access(
@@ -2603,6 +2638,21 @@ impl LazyScan {
             }
         }
         Ok(total)
+    }
+
+    /// Ordering proof for merge joins (J3): when this scan is a
+    /// single-column secondary-index range whose bounds are exactly one
+    /// equality class — the start encodes the value and the end is its
+    /// prefix successor — every entry in the range shares that first-column
+    /// value, so the scan physically yields rows in ascending primary-key
+    /// suffix order. The proof is structural over the encoded bounds, never
+    /// inferred from predicate shape: range constructions that do not match
+    /// the exact equality envelope are conservatively rejected. The pk
+    /// suffix is unique by definition, so the returned ordering is a
+    /// uniqueness proof as well. Multi-column and DESC-leading indexes are
+    /// out of scope for v1 and return None.
+    pub(crate) fn equality_pk_ordering(&self) -> Option<Vec<usize>> {
+        equality_pk_ordering_of(&self.access, &self.table)
     }
 
     /// Whether this scan physically yields rows in ascending row-key order.

@@ -1096,6 +1096,115 @@ fn plan_table_with_joins<'t>(
                 )));
             }
         };
+        // Ordered merge join (J3): when forced and eligible, both inputs
+        // stream in proven key order — no probes, no grouping, no outer
+        // materialization. A forced-but-ineligible shape is an error inside
+        // compile_merge_join, never a silent fallback.
+        if let Some(plan) =
+            compile_merge_join(&left, &join.relation, constraint, join_type, ctx, binder)?
+        {
+            let partitions = crate::rowstore::partitions_for_scan_controlled(
+                ctx.txn,
+                ctx.catalog,
+                &plan.table,
+                None,
+                ctx.instr.as_deref(),
+            )?;
+            if partitions.len() != 1 {
+                return Err(DbError::Unsupported(
+                    "forced merge join rejected: right table scan spans partitions".into(),
+                ));
+            }
+            let right_key = plan.right_keys[0];
+            let left_key = plan.left_keys[0];
+            let index = plan
+                .table
+                .physical_indexes()
+                .find(|index| {
+                    index
+                        .columns
+                        .first()
+                        .is_some_and(|column| column.column_idx == right_key && !column.desc)
+                })
+                .expect("merge eligibility proved the key index")
+                .clone();
+            let index_columns = index
+                .columns
+                .iter()
+                .map(|column| {
+                    (
+                        plan.table.columns[column.column_idx].data_type.clone(),
+                        column.desc,
+                    )
+                })
+                .collect::<Vec<_>>();
+            // Full-index scan: the merge opens the right side at the first
+            // entry and streams forward; tighter bounds need statistics the
+            // planner does not have yet, and correctness never depends on
+            // them — unmatched right keys simply advance past.
+            let start = trixdb_storage::key_codec::index_prefix(plan.table.id, index.id);
+            let end = trixdb_storage::key_codec::prefix_successor(&start)
+                .unwrap_or_else(|| trixdb_storage::key_codec::row_prefix_end(plan.table.id));
+            let needed_columns =
+                needed_columns_for_table(&plan.table, &plan.qualifier, column_usage);
+            let output_reachable =
+                output_reachability_for_table(&plan.table, &plan.qualifier, column_usage);
+            let scan = crate::rowstore::LazyScan::with_covering_layout(
+                std::sync::Arc::clone(ctx.frozen),
+                std::sync::Arc::clone(&plan.table),
+                partitions,
+                crate::rowstore::AccessDecision::IndexRange {
+                    index,
+                    start,
+                    end,
+                    index_columns,
+                },
+                needed_columns,
+                ctx.instr.clone(),
+                Some(output_reachable),
+                None,
+            );
+            let right_scope = plan.table.scope(Some(plan.qualifier.clone()));
+            let right_schema = right_scope.column_meta(true);
+            let right_exec: Box<dyn Executor> = Box::new(crate::rowstore::ScanExec::new(
+                scan,
+                right_schema,
+                ctx.cancel.clone(),
+            ));
+            let domain = crate::numeric::NumericDomain::join(
+                crate::numeric::NumericDomain::for_type(
+                    &left.scope.columns[left_key].data_type,
+                ),
+                crate::numeric::NumericDomain::for_type(
+                    &plan.table.columns[right_key].data_type,
+                ),
+            )
+            .expect("merge eligibility proved a numeric domain");
+            let schema = plan.merged_scope.column_meta(true);
+            let exec: Box<dyn Executor> = Box::new(
+                crate::executor::MergeJoinExec::new(
+                    left.exec,
+                    right_exec,
+                    left_key,
+                    right_key,
+                    domain,
+                    plan.residual,
+                    schema,
+                )
+                .with_limits(crate::executor::OperatorLimits::new(
+                    ctx.cancel.clone(),
+                    ctx.config.operator_budget_bytes,
+                )),
+            );
+            left = PlannedRelation {
+                exec,
+                scope: plan.merged_scope,
+                filter: None,
+                materialized_rows: None,
+                scan_ordering: None,
+            };
+            continue;
+        }
         // Batched indexed nested loop (P3.3): eligible inner equalities
         // probe the right table per distinct left key in bounded chunks —
         // no scan restriction cutoff, no right-side scan at all.
@@ -1341,6 +1450,134 @@ struct NestedLoopPlan {
 /// operator re-verifies every key in domain space, so correctness never
 /// depends on which conjuncts the probe access path can use — the probe
 /// is a narrowing restriction exactly like the hash join's key match.
+/// Ordered-merge eligibility analysis (J3). The merge requires everything
+/// the indexed loop does plus ordering proofs on both inputs: the left
+/// scan must arrive ascending by the join key with the key unique (the
+/// single-column-pk ordering claim is both proofs at once), and the right
+/// table needs an ascending index whose first column is the join key so a
+/// full index scan arrives in key order by construction. v1 restricts to
+/// one exact-integer-or-decimal equality pair and single-partition inputs;
+/// anything else returns None and the ordinary planners take over.
+fn compile_merge_join(
+    left: &PlannedRelation,
+    factor: &TableFactor,
+    constraint: &JoinConstraint,
+    join_type: JoinType,
+    ctx: &ReadContext<'_, '_>,
+    binder: &Binder<'_>,
+) -> Result<Option<NestedLoopPlan>, DbError> {
+    let forced = ctx
+        .instr
+        .as_ref()
+        .is_some_and(|instr| instr.controls.force_merge_join);
+    if !forced {
+        return Ok(None);
+    }
+    let reject = |reason: &str| -> Result<Option<NestedLoopPlan>, DbError> {
+        Err(DbError::Unsupported(format!(
+            "forced merge join rejected: {reason}"
+        )))
+    };
+    if join_type != JoinType::Inner || ctx.explain_only {
+        return reject("merge join supports inner joins only");
+    }
+    let JoinConstraint::On(expr) = constraint else {
+        return reject("merge join requires an ON equality constraint");
+    };
+    let TableFactor::Table {
+        name,
+        alias,
+        args,
+        with_hints,
+        partitions,
+        index_hints,
+        ..
+    } = factor
+    else {
+        return reject("merge right input must be a base table");
+    };
+    if args.is_some()
+        || !with_hints.is_empty()
+        || !partitions.is_empty()
+        || !index_hints.is_empty()
+        || alias
+            .as_ref()
+            .is_some_and(|alias| !alias.columns.is_empty())
+    {
+        return reject("merge right input uses unsupported table syntax");
+    }
+    let parts = object_name_parts(name, ctx.config)?;
+    let (schema, table_name) = resolve_schema_name(&parts, ctx.config);
+    let Some(table) = ctx.catalog.table(&schema, &table_name) else {
+        return reject("merge right table not found");
+    };
+    if table.partition.is_some() {
+        return reject("merge right table is partitioned");
+    }
+    let qualifier = alias
+        .as_ref()
+        .map(|alias| normalize_ident(&alias.name, ctx.config.dialect))
+        .unwrap_or_else(|| table.name.clone());
+    let right_scope = table.scope(Some(qualifier.clone()));
+    let merged_scope = left.scope.merge(&right_scope);
+    let left_width = left.scope.columns.len();
+    let bound = binder.clone().bind(expr, &merged_scope)?;
+    let Some((left_keys, right_keys, residual)) = extract_hash_join(&bound, left_width) else {
+        return reject("no equality join keys");
+    };
+    if left_keys.len() != 1 {
+        return reject("merge v1 requires exactly one equality key pair");
+    }
+    let left_key = left_keys[0];
+    let right_key = right_keys[0];
+    // Left ordering proof: the scan ordering claim must be exactly the join
+    // key column — a single-column primary-key ordering, which is also the
+    // uniqueness proof. Anything broader says nothing about this key.
+    let ordered_unique = left
+        .scan_ordering
+        .as_ref()
+        .is_some_and(|(ordering, desc)| !desc && ordering.len() == 1 && ordering[0] == left_key);
+    if !ordered_unique {
+        return reject("left input is not proven ascending-unique by the join key");
+    }
+    // Numeric domain: the merge compares keys in one shared domain whose
+    // order must agree with the encoded scan order.
+    let left_type = &left.scope.columns[left_key].data_type;
+    let right_type = &table.columns[right_key].data_type;
+    if !lookup_types_exactly_compatible(left_type, right_type) {
+        return reject("join key types are not exactly compatible");
+    }
+    let domain = crate::numeric::NumericDomain::join(
+        crate::numeric::NumericDomain::for_type(left_type),
+        crate::numeric::NumericDomain::for_type(right_type),
+    );
+    if !matches!(
+        domain,
+        Some(crate::numeric::NumericDomain::Int | crate::numeric::NumericDomain::Decimal)
+    ) {
+        return reject("merge v1 requires exact integer or decimal key domains");
+    }
+    // Right ordering by construction: an ascending index whose first
+    // column is the join key. A full scan over it arrives in key order.
+    let has_key_index = table.physical_indexes().any(|index| {
+        index
+            .columns
+            .first()
+            .is_some_and(|column| column.column_idx == right_key && !column.desc)
+    });
+    if !has_key_index {
+        return reject("right table has no ascending index led by the join key");
+    }
+    Ok(Some(NestedLoopPlan {
+        table,
+        qualifier,
+        left_keys,
+        right_keys,
+        residual,
+        merged_scope,
+    }))
+}
+
 fn compile_indexed_nested_loop(
     left: &PlannedRelation,
     factor: &TableFactor,
@@ -2352,6 +2589,24 @@ fn plan_table_factor<'t>(
             .as_ref()
             .is_some_and(|scan| scan.produces_row_order());
         let scan_desc = lazy_scan.as_ref().is_some_and(|scan| scan.is_desc());
+        // The ordering proof is about physical row arrival order, which is
+        // identical whether the scan streams lazily or materialized eagerly
+        // — join outer sides are eager by design, so the proof recomputes
+        // the same deterministic access decision here when no lazy scan
+        // exists. force_base controls alter the decision, so they feed the
+        // recomputation exactly as the scan consumed them.
+        let pk_order_proof = lazy_scan
+            .as_ref()
+            .and_then(|scan| scan.equality_pk_ordering())
+            .or_else(|| {
+                let force_base = ctx
+                    .instr
+                    .as_ref()
+                    .is_some_and(|instr| instr.controls.force_base_scan);
+                let access =
+                    crate::rowstore::decide_access(&table, scan_predicate, force_base);
+                crate::rowstore::equality_pk_ordering_of(&access, &table)
+            });
         let mut materialized_rows = None;
         let exec: Box<dyn Executor + '_> = if let Some(scan) = lazy_scan {
             Box::new(crate::rowstore::ScanExec::new(
@@ -2376,9 +2631,27 @@ fn plan_table_factor<'t>(
         // row-range and point scans do; secondary-index scans produce index
         // order (key columns major, pk suffix minor), which coincides with
         // row order only by accident and must never eliminate a sort.
-        let scan_ordering = if has_lazy_scan
-            && row_order_access
+        // Merge/sort ordering claim sources: a row-order scan physically
+        // yields ascending pk order, and a single-column index scan over
+        // exactly one equality class yields ascending pk-suffix order
+        // (J3 proof in rowstore). Both are unique orderings over the same
+        // primary-key columns, so the same claim shape serves sort
+        // elimination and merge ordering proofs. Reverse scans never claim.
+        // The claim needs a scan whose rows physically arrive in access
+        // order: lazy scans stream in order, eager full-range scans
+        // materialize in the same order — but keyed join-lookup probes
+        // gather rows per outer key and never claim. Row-order lazy scans
+        // keep the historical claim path; the pk-suffix equality proof
+        // extends it to both lazy and eager index scans.
+        let arrives_in_access_order = if scan_directives.lookup.is_some() {
+            false
+        } else {
+            has_lazy_scan || pk_order_proof.is_some()
+        };
+        let scan_ordering = if arrives_in_access_order
+            && (row_order_access || pk_order_proof.is_some())
             && partition_list.len() == 1
+            && !scan_desc
             && !table.primary_key.is_empty()
             && table
                 .primary_key

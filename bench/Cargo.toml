@@ -15,7 +15,7 @@ trixdb = { path = "../crates/trixdb" }
 # Explicit benchmark dependencies on the lower-level crates: the embedded
 # facade intentionally does not re-export engine internals, and the harness
 # needs durability modes, the parser and the key codec for microbenchmarks.
-trixdb-sql = { path = "../crates/trixdb-sql" }
+trixdb-sql = { path = "../crates/trixdb-sql", features = ["test-support"] }
 trixdb-core = { path = "../crates/trixdb-core" }
 trixdb-storage = { path = "../crates/trixdb-storage" }
 anyhow = "1"
