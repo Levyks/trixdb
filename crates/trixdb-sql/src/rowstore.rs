@@ -1513,7 +1513,7 @@ enum CoveringSource {
 /// normalized scale) and are only covered when the planner proved the
 /// column is never consumed in a representation-sensitive position.
 #[derive(Debug)]
-pub(crate) struct CoveringLayout {
+pub struct CoveringLayout {
     /// `(table column index, source)` pairs in arbitrary order — decode
     /// iterates the key in physical order and dispatches through this map.
     #[allow(dead_code)]
@@ -2347,10 +2347,10 @@ impl LazyScan {
         instr: Option<&PlanInstrumentation>,
         index_key: &[u8],
     ) -> Result<Vec<Value>, DbError> {
-        if let Some(needed) = needed_columns {
-            if !needed.iter().any(|needed| *needed) {
-                return Ok(Vec::new());
-            }
+        if let Some(needed) = needed_columns
+            && !needed.iter().any(|needed| *needed)
+        {
+            return Ok(Vec::new());
         }
         let mut values = vec![Value::Null; column_count];
         let mut pos = layout.prefix_len;

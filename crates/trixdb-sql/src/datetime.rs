@@ -22,7 +22,7 @@ pub fn timestamp_to_string(micros: i64) -> String {
 /// zeros) are exact and accepted.
 fn micros_exact(dt: chrono::NaiveDateTime, original: &str) -> Result<i64, DbError> {
     let utc = dt.and_utc();
-    if utc.timestamp_subsec_nanos() % 1000 != 0 {
+    if !utc.timestamp_subsec_nanos().is_multiple_of(1000) {
         return Err(DbError::TypeMismatch(format!(
             "timestamp `{original}` has nonzero fractional digits beyond microsecond precision"
         )));
