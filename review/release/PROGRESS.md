@@ -13,8 +13,8 @@ Ryzen 7 8700F. All cargo invocations via `python -B review/roadmap/check.py`.
 | ID | Requirement | Status | Evidence/next action |
 |---|---|---|---|
 | E0 | controls: baseline + probe ports + harness durability | in-progress | baseline verification running; next: port A–C probes to red tests |
-| A | failed DDL grants next writer the DDL commit path | open | reproducer review/release/probe.rs sections A; fix: private DDL txn + owned admission guard |
-| B | snapshots combine incompatible versions (2 schedules) + commit ownership | open | probe.rs split_snapshot; fix: one publication gate protocol |
+| A | failed DDL grants next writer the DDL commit path | in-progress | CORE FIXED: private DDL txn + catalog_dirty bypass removed + owned admission in completion + drop fence in repair. finding_a_memory/file GREEN. Remaining: full matrix tests (drop futures, both autocommit, backfill failure, generation-count) |
+| B | snapshots combine incompatible versions (2 schedules) + commit ownership | in-progress | CORE FIXED: publication gate protocol — apply+completions+seq inside write gate; capture triple inside read gate; leaf lease registry. B1+B2 red tests now GREEN. Remaining: drop-during-submit outcome state machine (E2) |
 | C | dropping execute_many leaks partial batch + autocommit flip | open | probe.rs cancelled_batch on redb |
 | D | silent numeric changes alter keys/equality (3 boundary behaviors) | open | probe.txt; float→int inclusive cast, decimal rounding, timestamp fraction truncation |
 | E | outer JOIN USING wrong shape + prepared describe lies | open | probe.rs extra; planner.rs:1221 defers |
@@ -65,3 +65,5 @@ Ryzen 7 8700F. All cargo invocations via `python -B review/roadmap/check.py`.
   Next: implement E1.
 - Red tests committed. Confirmed failure signatures match review exactly.
 - E1 design analysis: publication tear is structural — `begin_with` releases read gate before lease+snapshot; coordinator `apply_batch` runs BEFORE publication write gate. Capture triple (pin/snapshot/generation) at three distinct times. Fix per spec: whole capture inside one gate; apply+completion+seq under write gate; DDL private txn + owned admission moved into completion.
+- E1 CORE IMPLEMENTED (uncommitted): storage gate protocol redesign (LeaseRegistry leaf lock, documented lock order, apply inside write gate, capture inside read gate) + session generation-in-gate capture + DDL private txn redesign (catalog_dirty eliminated, OwnedRwLockWriteGuard moved into completion, discard fence in repair_pending_statement). Test findings: 4/5 green (A mem+file, B both) — C awaits E2. NOTE for E2: drop-during-DDL-commit-submission outcome is untracked (session never learns) — must invalidate per unknown-outcome rules. NOTE: gate now spans redb fsync — reader stall measurement (spec E1) still owed. One test-validity catch: snapshot isolation legitimately hides concurrent commits from open read txns — tests must refresh snapshots (fixed in finding_a).
+- NEXT: validate wider suite, commit E1 core, write extended E1 matrix tests, then E2 (C fix + commit outcome states).

@@ -296,7 +296,7 @@ impl Engine {
             pinned_catalog: None,
             cancel_handle: crate::cancel::CancelHandle::default(),
             sequence_currval: crate::seqproj::SequenceCurrval::new(),
-            catalog_dirty: false,
+            ddl_private_txn: false,
             txn_generation: 0,
             text_cache: TextCache::new(),
             instrumentation: std::sync::Arc::new(crate::controls::PlanInstrumentation::new()),
@@ -792,7 +792,12 @@ pub struct Session {
     /// because retrying could double-apply the uncertain writes.
     invalidated: bool,
     sequence_currval: crate::seqproj::SequenceCurrval,
-    catalog_dirty: bool,
+    /// The current transaction is a private DDL transaction started after
+    /// the Oracle implicit precommit (E1). This marker never grants any
+    /// exemption — it exists purely so a dropped DDL execute is rolled back
+    /// whole at the next operation instead of leaking half-staged catalog
+    /// writes into an ordinary user commit.
+    ddl_private_txn: bool,
     /// Immutable catalog cut pinned when the current transaction began (C3).
     /// Captured inside the same publication critical section as the storage
     /// snapshot, so object definitions and row visibility can never skew.
@@ -964,23 +969,29 @@ impl Session {
 
     fn ensure_txn(&mut self) -> Result<(), DbError> {
         if self.txn.is_none() {
-            // Storage snapshot and catalog pin are one publication-gate cut
-            // (C3): the transaction can never observe rows from a commit
-            // whose catalog publication it did not also see, nor the
-            // reverse.
+            // Storage snapshot, catalog pin and destructive schema generation
+            // are one publication-gate cut (E1): the generation bump is part
+            // of the commit completion inside the write section, so reading
+            // it inside the same capture means this transaction's snapshot,
+            // object definitions and staleness label can never come from
+            // different logical moments. A transaction either precedes a DDL
+            // publication entirely — and is rejected as stale at commit — or
+            // follows it entirely, writing correct index entries.
             let catalog = self.engine.inner.catalog.clone();
-            let (txn, pinned) = self
+            let generation = self.engine.inner.schema_generation.clone();
+            let (txn, (pinned, captured_generation)) = self
                 .engine
                 .inner
                 .storage
-                .begin_with(move || catalog.pin())?;
+                .begin_with(move || {
+                    (
+                        catalog.pin(),
+                        generation.load(std::sync::atomic::Ordering::Acquire),
+                    )
+                })?;
             self.txn = Some(txn);
             self.pinned_catalog = Some(pinned);
-            self.txn_generation = self
-                .engine
-                .inner
-                .schema_generation
-                .load(std::sync::atomic::Ordering::Acquire);
+            self.txn_generation = captured_generation;
         }
         Ok(())
     }
@@ -1213,14 +1224,17 @@ impl Session {
         // row write can commit in that window, so the backfill snapshot is
         // complete at publication time; no second DDL can interleave either.
         let schema_admission = self.engine.inner.schema_admission.clone();
-        let _schema_write = if is_ddl {
-            Some(schema_admission.write().await)
+        let mut schema_write = if is_ddl {
+            Some(schema_admission.write_owned().await)
         } else {
             None
         };
         if is_ddl {
             self.ensure_txn()?;
-            self.catalog_dirty = true;
+            // The transaction opened here is private to this DDL statement:
+            // the implicit precommit already finished all user work, so the
+            // buffer can only ever hold this statement's own writes.
+            self.ddl_private_txn = true;
         }
 
         let query_usage = match &parsed.statement {
@@ -1307,8 +1321,27 @@ impl Session {
                     self.poisoned = true;
                     return Err(error);
                 }
-                if is_ddl || self.effective_autocommit() {
-                    self.commit().await?;
+                if is_ddl {
+                    // The private DDL transaction commits through the owned
+                    // exclusive admission — never the ordinary path — and the
+                    // guard rides the completion hook into the publication
+                    // cut (E1). After this point the session is idle: the
+                    // precommit and this commit finished everything.
+                    let ddl_txn = self.txn.take().expect("DDL transaction ensured");
+                    self.ddl_private_txn = false;
+                    self.pinned_catalog = None;
+                    self.txn_scope = TxnScope::Idle;
+                    let admission = schema_write.take().expect("DDL admission held");
+                    let ddl_commit = self.commit_ddl_private(ddl_txn, admission).await;
+                    if let Err(error) = &ddl_commit {
+                        if matches!(
+                            error,
+                            DbError::CommitOutcomeUnknown { .. } | DbError::RecoveryRequired(_)
+                        ) {
+                            self.invalidated = true;
+                        }
+                        return Err(ddl_commit.expect_err("error branch"));
+                    }
                     // Physical unlinking is deliberately post-commit. If the
                     // catalog-removal commit fails, these files still belong to
                     // the surviving catalog object and must not be touched.
@@ -1323,6 +1356,8 @@ impl Session {
                             );
                         }
                     }
+                } else if self.effective_autocommit() {
+                    self.commit().await?;
                 }
                 // A streaming cursor inherits the statement's cancellation
                 // generation (P3.1.3): the session slot keeps the signal
@@ -1341,6 +1376,15 @@ impl Session {
                 Ok(result)
             }
             Err(error) => {
+                if is_ddl {
+                    // Failed DDL discards its whole private transaction in
+                    // every autocommit mode (E1): frame, pin, scope and
+                    // generation state all die here, and no boolean or
+                    // half-staged catalog write can leak into a later commit.
+                    // The completed precommit is deliberately untouched.
+                    self.discard_ddl_private_txn();
+                    return Err(error);
+                }
                 if autocommit_active {
                     // A failed autocommit statement rolls its whole transaction
                     // back (D3.6): the transaction only ever contained this
@@ -1720,6 +1764,14 @@ impl Session {
                 "session is poisoned because statement atomicity could not be proved;                  roll back the transaction before continuing"
                     .into(),
             ));
+        }
+        // A dropped DDL execute leaves its private transaction behind; the
+        // admission guard dropped with the future, so the staged catalog
+        // writes can never legitimately publish. Discard the transaction
+        // wholesale before any operation — including COMMIT — can consume it.
+        // The completed Oracle precommit is deliberately untouched.
+        if self.ddl_private_txn {
+            self.discard_ddl_private_txn();
         }
         if let Some(token) = self.pending_statement_frame.take()
             && let Some(txn) = self.txn.as_mut()
@@ -2167,11 +2219,6 @@ impl Session {
 
     pub async fn commit(&mut self) -> Result<(), DbError> {
         self.repair_pending_statement()?;
-        let catalog_dirty = self.catalog_dirty;
-        // Clear on every terminal path: the transaction is finished by this
-        // commit in every outcome, so the marker must never leak into a later
-        // transaction even when the commit itself fails.
-        self.catalog_dirty = false;
         let Some(txn) = self.txn.take() else {
             // COMMIT with no active transaction still ends any explicit
             // scope: the transaction is over either way (D3.6).
@@ -2184,7 +2231,7 @@ impl Session {
         // success publishes, failure either discards (ordinary error) or
         // invalidates the session (unknown outcome — no retry is safe).
         self.txn_scope = TxnScope::Idle;
-        let commit_result = self.commit_txn_inner(txn, catalog_dirty).await;
+        let commit_result = self.commit_txn_inner(txn).await;
         if let Err(error) = &commit_result
             && matches!(
                 error,
@@ -2196,40 +2243,50 @@ impl Session {
         commit_result
     }
 
-    async fn commit_txn_inner(
+    /// Discard a live private DDL transaction wholesale. Used both by the
+    /// DDL failure path and by the drop fence at the next operation entry:
+    /// the transaction only ever contains one incomplete statement's writes.
+    fn discard_ddl_private_txn(&mut self) {
+        self.ddl_private_txn = false;
+        self.pending_statement_frame = None;
+        self.pinned_catalog = None;
+        self.txn_scope = TxnScope::Idle;
+        if let Some(txn) = self.txn.take() {
+            txn.rollback();
+        }
+    }
+
+    /// Commit a private DDL transaction with its owned exclusive schema
+    /// admission (E1). The guard is the only proof of exclusion — there is
+    /// no session boolean — and it moves into the completion hook, so even
+    /// if the caller's future is dropped after enqueue the exclusion covers
+    /// validation through publication exactly. The catalog diff decodes
+    /// fallibly before submission, and the generation bump rides the same
+    /// publication cut as the diff.
+    async fn commit_ddl_private(
         &mut self,
         txn: trixdb_storage::Transaction,
-        catalog_dirty: bool,
+        admission: tokio::sync::OwnedRwLockWriteGuard<()>,
     ) -> Result<(), DbError> {
+        let diff = crate::catalog::CatalogDiff::from_write_buf(&txn.context().write_buf)?;
+        let catalog = self.engine.inner.catalog.as_ref().clone();
+        let schema_generation = self.engine.inner.schema_generation.clone();
+        txn.commit_with(Some(Box::new(move || {
+            if let Some(diff) = diff {
+                catalog.publish_diff(diff);
+            }
+            schema_generation.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+            // The admission guard drops here — inside the publication cut —
+            // so exclusion covers the entire publish, never just the call.
+            drop(admission);
+        })))
+        .await?;
+        Ok(())
+    }
+
+    async fn commit_txn_inner(&mut self, txn: trixdb_storage::Transaction) -> Result<(), DbError> {
         let has_work =
             !txn.context().write_buf.is_empty() || !txn.context().conflict_keys.is_empty();
-        if catalog_dirty {
-            // This commit publishes DDL. The catalog diff is decoded from the
-            // staged write buffer BEFORE commit — fallibly, so a corrupt
-            // staging can never reach the coordinator — and published by the
-            // completion hook inside the same publication cut as the commit
-            // sequence (C3): a concurrent begin captures either everything or
-            // nothing of this DDL. The destructive generation bump is part of
-            // the same atomic publication, so staleness detection can never
-            // observe committed rows without the generation that invalidates
-            // them. The caller already holds exclusive schema admission for
-            // the whole statement, so no generation recheck is needed.
-            // The destructive generation bumps for every DDL commit — even
-            // no-write ones like TRUNCATE or no-op IF NOT EXISTS — exactly as
-            // before, but now in the same atomic cut as the publication.
-            let diff = crate::catalog::CatalogDiff::from_write_buf(&txn.context().write_buf)?;
-            let catalog = self.engine.inner.catalog.as_ref().clone();
-            let schema_generation = self.engine.inner.schema_generation.clone();
-            txn.commit_with(Some(Box::new(move || {
-                if let Some(diff) = diff {
-                    catalog.publish_diff(diff);
-                }
-                schema_generation.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
-            })))
-            .await?;
-            self.catalog_dirty = false;
-            return Ok(());
-        }
         if !has_work {
             // Read-only transactions carry nothing a schema change could
             // invalidate; their commit is a no-op at the coordinator.
@@ -2238,7 +2295,17 @@ impl Session {
         }
         // Shared admission across recheck and publication: DDL cannot slip a
         // destructive schema change between the validation and the apply.
-        let _admission = self.engine.inner.schema_admission.read().await;
+        // The guard moves into the completion hook so cancellation of the
+        // caller's future can never shorten the exclusion window (E1
+        // ownership rule) — it is held by the coordinator until the commit
+        // publishes or terminally fails.
+        let read_admission = self
+            .engine
+            .inner
+            .schema_admission
+            .clone()
+            .read_owned()
+            .await;
         let current = self
             .engine
             .inner
@@ -2251,7 +2318,25 @@ impl Session {
             txn.rollback();
             return Err(DbError::SerializationConflict);
         }
-        txn.commit().await?;
+        let diff = crate::catalog::CatalogDiff::from_write_buf(&txn.context().write_buf)?;
+        if diff.is_some() {
+            // Ordinary commits never carry catalog writes: DDL publishes only
+            // through the owned-guard path. Reaching this arm means the write
+            // buffer escaped the DDL flow — refuse rather than publish
+            // without exclusion.
+            txn.rollback();
+            return Err(DbError::Internal(
+                "catalog writes reached the ordinary commit path; transaction discarded".into(),
+            ));
+        }
+        txn.commit_with(Some(Box::new(move || {
+            // No catalog state to publish for an ordinary write commit; the
+            // hook exists to carry the admission guard into the publication
+            // cut so exclusion holds validation-through-publication even if
+            // the caller's future is dropped after enqueue.
+            drop(read_admission);
+        })))
+        .await?;
         Ok(())
     }
 
@@ -2265,9 +2350,7 @@ impl Session {
         self.poisoned = false;
         self.txn_scope = TxnScope::Idle;
         self.pinned_catalog = None;
-        // Clear the DDL marker too: it must never leak into a later
-        // transaction and skip its staleness validation.
-        self.catalog_dirty = false;
+        self.ddl_private_txn = false;
         if let Some(txn) = self.txn.take() {
             txn.rollback();
         }

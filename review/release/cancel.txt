@@ -1,0 +1,27 @@
+python-oracledb 4.0.2 thin True
+execute delay None
+result (0,) 0.8392
+reuse (2,)
+execute delay 0.05
+calling cancel 0.0638
+cancel returned 0.064
+query error user requested cancel of current operation 0.8338
+reuse (2,)
+execute delay 0.05
+calling cancel 0.0554
+cancel returned 0.0556
+query error user requested cancel of current operation 0.8421
+reuse (2,)
+fetch delay None
+result (2500,) 0.9816
+reuse (2,)
+fetch delay 0.05
+calling cancel 0.0503
+cancel returned 0.0504
+query error user requested cancel of current operation 0.9401
+reuse (2,)
+fetch delay 0.05
+calling cancel 0.0649
+cancel returned 0.0651
+query error user requested cancel of current operation 0.9292
+reuse (2,)

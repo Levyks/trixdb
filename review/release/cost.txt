@@ -1,0 +1,66 @@
+memory
+default branch0 count=10 counters PlanStatsSnapshot { simple_selects: 0, generic_selects: 1, point_scans: 0, index_scans: 51, covering_index_scans: 0, full_scans: 0, join_lookup_scans: 1, projected_row_decodes: 60, full_row_decodes: 0, parse_cache_hits: 0, simple_plan_cache_hits: 0, partitions_pruned: 0 }
+disabled branch0 count=10 counters PlanStatsSnapshot { simple_selects: 0, generic_selects: 1, point_scans: 0, index_scans: 1, covering_index_scans: 0, full_scans: 1, join_lookup_scans: 0, projected_row_decodes: 550, full_row_decodes: 0, parse_cache_hits: 0, simple_plan_cache_hits: 0, partitions_pruned: 0 }
+before FETCH PlanStatsSnapshot { simple_selects: 0, generic_selects: 1, point_scans: 0, index_scans: 0, covering_index_scans: 0, full_scans: 1, join_lookup_scans: 1, projected_row_decodes: 5000, full_row_decodes: 0, parse_cache_hits: 0, simple_plan_cache_hits: 0, partitions_pruned: 0 }
+after FETCH PlanStatsSnapshot { simple_selects: 0, generic_selects: 1, point_scans: 0, index_scans: 19, covering_index_scans: 0, full_scans: 1, join_lookup_scans: 1, projected_row_decodes: 5001, full_row_decodes: 0, parse_cache_hits: 0, simple_plan_cache_hits: 0, partitions_pruned: 0 }
+round=0 default us/query 220.159
+round=0 disabled us/query 256.314
+round=0 covering-KV us/query 68.324
+round=1 disabled us/query 254.896
+round=1 covering-KV us/query 70.127
+round=1 default us/query 227.586
+round=2 covering-KV us/query 70.283
+round=2 default us/query 227.522
+round=2 disabled us/query 257.191
+round=3 default us/query 225.926
+round=3 disabled us/query 253.694
+round=3 covering-KV us/query 69.188
+round=4 disabled us/query 256.320
+round=4 covering-KV us/query 67.641
+round=4 default us/query 220.348
+round=5 covering-KV us/query 67.222
+round=5 default us/query 217.077
+round=5 disabled us/query 250.039
+round=6 default us/query 220.035
+round=6 disabled us/query 260.737
+round=6 covering-KV us/query 67.956
+round=7 disabled us/query 262.002
+round=7 covering-KV us/query 67.815
+round=7 default us/query 225.606
+uncommitted inserts 0 point UPDATE median us 4.30
+uncommitted inserts 100 point UPDATE median us 14.80
+uncommitted inserts 1000 point UPDATE median us 104.40
+uncommitted inserts 5000 point UPDATE median us 555.90
+file
+default branch0 count=10 counters PlanStatsSnapshot { simple_selects: 0, generic_selects: 1, point_scans: 0, index_scans: 51, covering_index_scans: 0, full_scans: 0, join_lookup_scans: 1, projected_row_decodes: 60, full_row_decodes: 0, parse_cache_hits: 0, simple_plan_cache_hits: 0, partitions_pruned: 0 }
+disabled branch0 count=10 counters PlanStatsSnapshot { simple_selects: 0, generic_selects: 1, point_scans: 0, index_scans: 1, covering_index_scans: 0, full_scans: 1, join_lookup_scans: 0, projected_row_decodes: 550, full_row_decodes: 0, parse_cache_hits: 0, simple_plan_cache_hits: 0, partitions_pruned: 0 }
+before FETCH PlanStatsSnapshot { simple_selects: 0, generic_selects: 1, point_scans: 0, index_scans: 0, covering_index_scans: 0, full_scans: 1, join_lookup_scans: 1, projected_row_decodes: 5000, full_row_decodes: 0, parse_cache_hits: 0, simple_plan_cache_hits: 0, partitions_pruned: 0 }
+after FETCH PlanStatsSnapshot { simple_selects: 0, generic_selects: 1, point_scans: 0, index_scans: 19, covering_index_scans: 0, full_scans: 1, join_lookup_scans: 1, projected_row_decodes: 5001, full_row_decodes: 0, parse_cache_hits: 0, simple_plan_cache_hits: 0, partitions_pruned: 0 }
+round=0 default us/query 225.858
+round=0 disabled us/query 286.177
+round=0 covering-KV us/query 52.034
+round=1 disabled us/query 291.334
+round=1 covering-KV us/query 51.697
+round=1 default us/query 225.292
+round=2 covering-KV us/query 51.618
+round=2 default us/query 225.535
+round=2 disabled us/query 284.138
+round=3 default us/query 225.046
+round=3 disabled us/query 287.829
+round=3 covering-KV us/query 51.885
+round=4 disabled us/query 285.508
+round=4 covering-KV us/query 52.158
+round=4 default us/query 226.934
+round=5 covering-KV us/query 51.657
+round=5 default us/query 225.726
+round=5 disabled us/query 284.537
+round=6 default us/query 226.104
+round=6 disabled us/query 283.138
+round=6 covering-KV us/query 51.634
+round=7 disabled us/query 284.165
+round=7 covering-KV us/query 51.780
+round=7 default us/query 226.536
+uncommitted inserts 0 point UPDATE median us 4.20
+uncommitted inserts 100 point UPDATE median us 16.00
+uncommitted inserts 1000 point UPDATE median us 112.40
+uncommitted inserts 5000 point UPDATE median us 568.40

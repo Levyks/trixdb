@@ -1,0 +1,3 @@
+rows=0 seed_once=820.8µs median_ns_per_test=25309 sorted_ns=[24454, 24671, 24813, 25309, 25511, 25533, 25967]
+rows=5000 seed_once=46.574ms median_ns_per_test=31680 sorted_ns=[31485, 31547, 31553, 31680, 31773, 31860, 32447]
+rows=50000 seed_once=532.1885ms median_ns_per_test=36541 sorted_ns=[35708, 36062, 36490, 36541, 36833, 40424, 43083]

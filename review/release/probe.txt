@@ -1,0 +1,80 @@
+CREATE TABLE items(id INTEGER PRIMARY KEY,k INTEGER) => 0 affected
+A pauses during snapshot after taking catalog pin
+CREATE UNIQUE INDEX item_k ON items(k) => 0 affected
+INSERT INTO items VALUES(1,11) => 1 affected
+COMMIT => 0 affected
+SELECT id FROM items WHERE k=11 => []
+SELECT id FROM items WHERE k+0=11 => [[Int64(1)]]
+B pauses after KV apply before catalog publication
+template child:
+SELECT COUNT(*) FROM late => ERROR TableNotFound("DEFAULT.LATE")
+reloaded same image:
+SELECT COUNT(*) FROM late => [[Int64(0)]]
+CREATE TABLE nums(id INTEGER PRIMARY KEY, n NUMBER, s VARCHAR2(8)) => 0 affected
+INSERT INTO nums VALUES(1,1,'a'),(2,2,'b'),(3,3,'c') => 3 affected
+COMMIT => 0 affected
+SELECT id FROM nums WHERE id BETWEEN 2 AND 2 => [[Int64(2)]]
+SELECT id FROM nums WHERE id=1.3 => []
+SELECT id FROM nums WHERE id > 1.5 => [[Int64(2)], [Int64(3)]]
+SELECT id FROM nums WHERE ROWNUM <= 2 ORDER BY id DESC => [[Int64(2)], [Int64(1)]]
+SELECT id FROM nums ORDER BY id DESC FETCH FIRST 1 ROWS WITH TIES => ERROR Unsupported("FETCH WITH TIES/PERCENT is not supported")
+SELECT id FROM nums FOR UPDATE => ERROR Unsupported("locking, FOR XML/JSON, and pipe operators are not supported")
+SELECT COUNT(DISTINCT s) FROM nums => [[Int64(3)]]
+SELECT id, COUNT(*) FROM nums => ERROR TypeMismatch("column reference must appear in GROUP BY or inside an aggregate")
+SELECT id FROM nums UNION SELECT id FROM nums => ERROR Unsupported("only plain SELECT query bodies are supported")
+SELECT id FROM nums WHERE id NOT IN (1,NULL) => []
+CREATE TABLE r(id INTEGER PRIMARY KEY, val INTEGER) => 0 affected
+INSERT INTO r VALUES(1,5),(4,7) => 2 affected
+SELECT * FROM nums FULL OUTER JOIN r USING(id) => [[Int64(1), Int64(1), Varchar("a"), Int64(1), Int64(5)], [Int64(2), Int64(2), Varchar("b"), Null, Null], [Int64(3), Int64(3), Varchar("c"), Null, Null], [Null, Null, Null, Int64(4), Int64(7)]]
+SELECT id FROM nums LEFT JOIN r USING(id) => ERROR ColumnNotFound("ambiguous column reference `ID`")
+SELECT * FROM nums JOIN r USING(id) => [[Int64(1), Int64(1), Varchar("a"), Int64(5)]]
+CREATE TABLE fk(id INTEGER PRIMARY KEY, k INTEGER REFERENCES r(id)) => ERROR Unsupported("column option `REFERENCES r (id)` is not supported")
+SELECT 0.12345678901234567890123456789 FROM dual => [[Decimal(0.1234567890123456789012345679)]]
+SELECT 1.00000000000000000000000000001 FROM dual => [[Decimal(1.0000000000000000000000000000)]]
+SELECT 1 FROM dual WHERE 1.00000000000000000000000000001 = 1 => [[Int64(1)]]
+CREATE TABLE tm(t TIMESTAMP) => 0 affected
+INSERT INTO tm VALUES(TIMESTAMP '2020-01-01 12:00:00.1234567') => 1 affected
+SELECT t FROM tm => [[Timestamp(1577880000123456)]]
+COMMIT => 0 affected
+insert 2^63 Ok(Affected(1))
+SELECT id FROM nums ORDER BY id => [[Int64(1)], [Int64(2)], [Int64(3)], [Int64(9223372036854775807)]]
+description Description { parameters: [ParameterMeta { position: 0, data_type: None }], columns: [ResultColumn { meta: ColumnMeta { name: "P", data_type: Varchar { max_len: None }, nullable: true } }], kind: Query }
+bind Ok(Execution { outcome: Rows(QueryCursor { schema: [ColumnMeta { name: "P", data_type: Int64, nullable: true }], source: Streaming { pending: None, .. } }), status: SessionStatus { in_transaction: true, autocommit: false, warning_count: 0 } })
+SELECT id FROM nums WHERE 1=0 => []
+SELECT id FROM nums WHERE id=2 OR id=3 => [[Int64(2)], [Int64(3)]]
+SELECT id FROM nums ORDER BY id LIMIT 1 OFFSET 1 => [[Int64(2)]]
+SELECT id FROM nums ORDER BY id LIMIT 1,2 => [[Int64(2)], [Int64(3)]]
+SELECT id FROM nums WHERE id=1 AND 1=0 => []
+SELECT id FROM nums WHERE id NOT IN (1,NULL) => []
+batch first poll Pending
+after drop autocommit=false
+COMMIT => 0 affected
+SELECT id FROM ev ORDER BY id => [[Int64(1)], [Int64(2)]]
+in memory
+CREATE TABLE t (id INTEGER PRIMARY KEY,k INTEGER) => 0 affected
+INSERT INTO t VALUES (1,10) => 1 affected
+COMMIT => 0 affected
+CREATE TABLE t(id INTEGER) => ERROR TableAlreadyExists("table DEFAULT.T")
+INSERT INTO t VALUES(2,20) => 1 affected
+CREATE UNIQUE INDEX uk ON t(k) => 0 affected
+COMMIT => 0 affected
+SELECT id FROM t WHERE k=20 => []
+SELECT id FROM t WHERE k+0=20 => [[Int64(2)]]
+INSERT INTO t VALUES(3,20) => 1 affected
+COMMIT => 0 affected
+SELECT id,k FROM t ORDER BY id => [[Int64(1), Int64(10)], [Int64(2), Int64(20)], [Int64(3), Int64(20)]]
+file
+CREATE TABLE t (id INTEGER PRIMARY KEY,k INTEGER) => 0 affected
+INSERT INTO t VALUES (1,10) => 1 affected
+COMMIT => 0 affected
+CREATE TABLE t(id INTEGER) => ERROR TableAlreadyExists("table DEFAULT.T")
+INSERT INTO t VALUES(2,20) => 1 affected
+CREATE UNIQUE INDEX uk ON t(k) => 0 affected
+COMMIT => 0 affected
+SELECT id FROM t WHERE k=20 => []
+SELECT id FROM t WHERE k+0=20 => [[Int64(2)]]
+INSERT INTO t VALUES(3,20) => 1 affected
+COMMIT => 0 affected
+SELECT id,k FROM t ORDER BY id => [[Int64(1), Int64(10)], [Int64(2), Int64(20)], [Int64(3), Int64(20)]]
+SELECT id FROM t WHERE k=20 => [[Int64(3)]]
+SELECT id FROM t WHERE k+0=20 => [[Int64(2)], [Int64(3)]]

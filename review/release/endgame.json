@@ -1,0 +1,14 @@
+{
+  "side": "trixdb-in-process-file",
+  "big_rows": 100000,
+  "small_rows": 5000,
+  "ops": {
+    "point_select": {"iterations": 2000, "mean_us": 2, "p50_us": 2, "p95_us": 3, "ops_per_sec": 469924.8},
+    "point_insert_commit": {"iterations": 2000, "mean_us": 1099, "p50_us": 1058, "p95_us": 1227, "ops_per_sec": 909.3},
+    "point_update_commit": {"iterations": 2000, "mean_us": 1103, "p50_us": 1060, "p95_us": 1229, "ops_per_sec": 906.2},
+    "bulk_insert": {"iterations": 30, "batch_rows": 1000, "rows_per_sec": 144225.9, "mean_us": 6933},
+    "full_scan_count": {"iterations": 30, "mean_us": 5813, "p50_us": 5818, "p95_us": 5889, "ops_per_sec": 172.0},
+    "sum_aggregate": {"iterations": 30, "mean_us": 10210, "p50_us": 10204, "p95_us": 10341, "ops_per_sec": 97.9},
+    "ordered_first_page": {"iterations": 30, "mean_us": 20, "p50_us": 20, "p95_us": 21, "ops_per_sec": 49099.8}
+  }
+}

@@ -69,6 +69,9 @@ async fn finding_a(backend: Backend) {
     // shaped by the live schema and commits with correct index entries.
     a.execute("INSERT INTO t VALUES(2,20)", &[]).await.unwrap();
     a.execute("COMMIT", &[]).await.unwrap();
+    // B's reads above ran inside one snapshot-isolated transaction (Oracle
+    // autocommit is off): end it so the retry commit becomes visible.
+    b.execute("COMMIT", &[]).await.unwrap();
     let indexed = rows(
         b.execute("SELECT id FROM t WHERE k=20", &[]).await.unwrap(),
     )
@@ -161,8 +164,11 @@ impl PauseKv {
             let _ = self.reached.send(point);
             let receiver = self.release.lock().unwrap().take();
             if let Some(receiver) = receiver {
-                // Bounded: even a hung harness releases within 10 seconds.
-                let _ = receiver.recv_timeout(Duration::from_secs(10));
+                // Bounded: even a hung harness releases within 2 seconds.
+                // After the repair the pause can hold the publication write
+                // gate against a correctly excluded template capture — the
+                // bound is what lets that capture proceed without deadlock.
+                let _ = receiver.recv_timeout(Duration::from_secs(2));
             }
         }
     }
@@ -244,7 +250,8 @@ async fn finding_b_split_snapshot() {
     // publication: then B simply does not finish in time and the release
     // below still happens — the test never waits for B before releasing A.
     let _ = b_done_rx.recv_timeout(Duration::from_secs(5));
-    release_tx.send(1).expect("release A");
+    // A moot release is fine: the pause may already have timed out.
+    let _ = release_tx.send(1);
     let a_conflict = a_thread.join().expect("A thread finishes");
     let mut b = b_thread.join().expect("B thread finishes");
 
@@ -300,7 +307,7 @@ async fn finding_b_template_cut() {
         .recv_timeout(Duration::from_secs(10))
         .expect("B reaches the post-apply pause");
     let (image, pin) = engine.memory_template_cut().unwrap();
-    release_tx.send(2).expect("release B");
+    let _ = release_tx.send(2);
     b_thread.join().expect("B thread finishes");
 
     let mut child = Engine::from_template_child(
