@@ -477,6 +477,11 @@ impl<'a> Binder<'a> {
                     .into(),
             ));
         }
+        if matches!(self.config.dialect, crate::config::Dialect::MySql) {
+            return Err(DbError::Unsupported(
+                "sequence pseudocolumns are Oracle-only syntax".into(),
+            ));
+        }
         let terminal = normalized.last().expect("terminal checked").as_str();
         let sequence_parts = &normalized[..normalized.len() - 1];
         let (schema, name) = match sequence_parts {

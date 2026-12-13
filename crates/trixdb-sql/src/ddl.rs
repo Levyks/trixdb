@@ -1025,6 +1025,11 @@ pub async fn create_sequence(
     sequence_options: &[SequenceOptions],
     owned_by: Option<&sqlparser::ast::ObjectName>,
 ) -> Result<Option<SequenceDef>, DbError> {
+    if matches!(config.dialect, crate::config::Dialect::MySql) {
+        return Err(DbError::Unsupported(
+            "sequences are Oracle-only syntax in this project subset".into(),
+        ));
+    }
     if temporary || owned_by.is_some() || data_type.is_some() {
         return Err(DbError::Unsupported(
             "temporary/typed/owned sequences are not supported".into(),

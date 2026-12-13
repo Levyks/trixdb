@@ -531,14 +531,24 @@ fn plan_select(
     let simple_table = select.from.len() == 1
         && select.from[0].joins.is_empty()
         && matches!(select.from[0].relation, TableFactor::Table { .. });
+    // ROWNUM is Oracle-only syntax (D3.2): numbering exists only for Oracle
+    // simple-table scans and multi-table Oracle queries. Scan ownership of the
+    // selection is the coupled Oracle behavior; MySQL always uses ordinary
+    // pushdown, which applies WHERE exactly once through extraction plus the
+    // residual filter.
+    let oracle = matches!(ctx.config.dialect, crate::config::Dialect::Oracle);
+    let simple_needs_rownum = simple_table && oracle;
+    let simple_owns_selection = simple_table && oracle;
 
     let mut relation = if select.from.is_empty() {
         let exec: Box<dyn Executor> =
             Box::new(VecExec::new(Vec::new(), vec![Row::new(Vec::new())]));
         let mut scope = Scope::default();
-        scope
-            .columns
-            .push(ScopeColumn::new("ROWNUM", None, DataType::Int64, true));
+        if oracle {
+            scope
+                .columns
+                .push(ScopeColumn::new("ROWNUM", None, DataType::Int64, true));
+        }
         PlannedRelation {
             exec,
             scope,
@@ -553,7 +563,11 @@ fn plan_select(
                 ctx,
                 binder,
                 select.selection.as_ref(),
-                simple_table,
+                ScanSelectionMode {
+                    whole_selection_in_scope: simple_table,
+                    owns_selection: simple_owns_selection,
+                    needs_rownum: simple_needs_rownum,
+                },
                 column_usage,
             )?;
             planned = Some(match planned {
@@ -562,7 +576,7 @@ fn plan_select(
             });
         }
         let mut relation = planned.expect("from list checked non-empty");
-        if !simple_table {
+        if !simple_table && oracle {
             relation = append_rownum(relation);
         }
         relation
@@ -885,12 +899,27 @@ fn cross_join(left: PlannedRelation, right: PlannedRelation) -> Result<PlannedRe
     })
 }
 
+/// How a table factor participates in the query's selection semantics
+/// (D3.2): scan ownership of the whole selection, ROWNUM visibility, and
+/// whether this factor's scope covers every column of the query are
+/// independent concerns that were previously conflated in one boolean.
+#[derive(Clone, Copy)]
+struct ScanSelectionMode {
+    /// The factor is the query's only table, so its scope resolves every
+    /// column reference in the selection.
+    whole_selection_in_scope: bool,
+    /// The scan owns the whole selection physically (Oracle ROWNUM coupling).
+    owns_selection: bool,
+    /// Oracle ROWNUM numbering is visible in this scan's scope.
+    needs_rownum: bool,
+}
+
 fn plan_table_with_joins(
     table: &sqlparser::ast::TableWithJoins,
     ctx: &ReadContext<'_>,
     binder: &mut Binder<'_>,
     selection: Option<&Expr>,
-    simple_with_rownum: bool,
+    mode: ScanSelectionMode,
     column_usage: &QueryColumnUsage,
 ) -> Result<PlannedRelation, DbError> {
     let scan_selection = selection.filter(|_| {
@@ -906,7 +935,7 @@ fn plan_table_with_joins(
         ctx,
         binder,
         scan_selection,
-        simple_with_rownum,
+        mode,
         column_usage,
         TableScanDirectives {
             preserve_rows: !table.joins.is_empty(),
@@ -938,7 +967,11 @@ fn plan_table_with_joins(
             ctx,
             binder,
             scan_selection,
-            false,
+            ScanSelectionMode {
+                whole_selection_in_scope: false,
+                owns_selection: false,
+                needs_rownum: false,
+            },
             column_usage,
             TableScanDirectives {
                 preserve_rows: false,
@@ -1600,7 +1633,7 @@ fn plan_table_factor(
     ctx: &ReadContext<'_>,
     binder: &mut Binder<'_>,
     selection: Option<&Expr>,
-    with_rownum: bool,
+    mode: ScanSelectionMode,
     column_usage: &QueryColumnUsage,
     scan_directives: TableScanDirectives,
 ) -> Result<PlannedRelation, DbError> {
@@ -1630,12 +1663,17 @@ fn plan_table_factor(
         .as_ref()
         .map(|alias| normalize_ident(&alias.name, ctx.config.dialect))
         .unwrap_or_else(|| table_name.clone());
-    let extracted_selection = if with_rownum {
+    // `owns_selection` and `needs_rownum` are independent concerns (D3.2):
+    // scan ownership of the whole selection exists because ROWNUM numbering
+    // must observe rows before any filter, while ROWNUM itself is Oracle-only
+    // syntax. MySQL scans therefore use ordinary pushdown even for simple
+    // tables, and WHERE still applies exactly once either way.
+    let extracted_selection = if mode.owns_selection {
         None
     } else {
         selection.and_then(|expr| extract_scan_pushdown(expr, &qualifier, ctx.config.dialect))
     };
-    let scan_selection = if with_rownum {
+    let scan_selection = if mode.owns_selection {
         selection
     } else {
         extracted_selection.as_ref()
@@ -1643,21 +1681,34 @@ fn plan_table_factor(
 
     if let Some(table) = ctx.catalog.table(&schema, &table_name) {
         let mut scope = table.scope(Some(qualifier.clone()));
-        if with_rownum {
+        if mode.needs_rownum {
             scope
                 .columns
                 .push(ScopeColumn::new("ROWNUM", None, DataType::Int64, true));
         }
-        let bound_filter = scan_selection
-            .map(|expr| {
-                if with_rownum {
-                    binder.bind(expr, &scope)
-                } else {
-                    binder.clone().bind(expr, &scope)
-                }
-            })
+        let scan_bound = scan_selection
+            .map(|expr| binder.clone().bind(expr, &scope))
             .transpose()?;
-        let scan_predicate = bound_filter.as_ref();
+        // Correctness rule (D3.2): extraction splits the selection for
+        // physical access only. The logical filter is always the whole
+        // original selection, dropped only when the scan provably enforces
+        // every row visibility decision in it — otherwise rows filtering
+        // depends on which conjuncts extraction happened to understand.
+        // The whole logical selection can only bind in this per-table scope
+        // when the query is a single-table scan — joined queries reference
+        // columns of sibling factors, which this scope cannot resolve. Join
+        // mode therefore keeps the extraction piece as the scan-local filter
+        // and lets the post-join filter apply the whole selection (D3.2).
+        let bound_filter = if mode.owns_selection {
+            scan_bound.clone()
+        } else if mode.whole_selection_in_scope {
+            selection
+                .map(|expr| binder.clone().bind(expr, &scope))
+                .transpose()?
+        } else {
+            scan_bound.clone()
+        };
+        let scan_predicate = scan_bound.as_ref();
         let partition_list = crate::rowstore::partitions_for_scan_controlled(
             ctx.txn,
             ctx.catalog,
@@ -1772,14 +1823,21 @@ fn plan_table_factor(
             }
         };
         let mut scan_schema = scope.column_meta(true);
-        if with_rownum {
+        if mode.needs_rownum {
             // ROWNUM is a logical scope entry at this stage; the numbering
             // operator is inserted only after non-ROWNUM filters have run.
             scan_schema.pop();
         }
+        // The residual may be dropped only when the scan provably enforces
+        // the whole logical filter — which requires the scan to own that
+        // entire selection physically. In the extraction path the scan uses
+        // only the pushed conjuncts for access decisions, so non-extracted
+        // conjuncts would silently lose row visibility if the remainder were
+        // dropped: correctness requires re-evaluation (D3.2).
         let residual_filter = match bound_filter {
             Some(predicate)
-                if crate::rowstore::scan_exactly_enforces(&predicate, &table, ctx.instr) =>
+                if mode.owns_selection
+                    && crate::rowstore::scan_exactly_enforces(&predicate, &table, ctx.instr) =>
             {
                 None
             }
@@ -1841,20 +1899,26 @@ fn plan_table_factor(
         validate_view_runtime_shape(&view, exec.schema())?;
 
         let mut scope = view.scope(Some(qualifier));
-        if with_rownum {
+        if mode.needs_rownum {
             scope
                 .columns
                 .push(ScopeColumn::new("ROWNUM", None, DataType::Int64, true));
         }
-        let bound_filter = scan_selection
-            .map(|expr| {
-                if with_rownum {
-                    binder.bind(expr, &scope)
-                } else {
-                    binder.clone().bind(expr, &scope)
-                }
-            })
-            .transpose()?;
+        let bound_filter = if mode.owns_selection {
+            scan_selection
+                .map(|expr| binder.bind(expr, &scope))
+                .transpose()?
+        } else if mode.whole_selection_in_scope {
+            // Logical filter is the whole selection; extraction-fed scan
+            // pieces are physical-only here too.
+            selection
+                .map(|expr| binder.clone().bind(expr, &scope))
+                .transpose()?
+        } else {
+            scan_selection
+                .map(|expr| binder.clone().bind(expr, &scope))
+                .transpose()?
+        };
         return Ok(PlannedRelation {
             exec,
             scope,
@@ -1863,7 +1927,11 @@ fn plan_table_factor(
         });
     }
 
-    if schema == ctx.config.schema
+    // Oracle dictionary virtual tables resolve only in the Oracle dialect
+    // (D3.2): the provider is chosen by session dialect, and the MySQL subset
+    // exposes no Oracle spellings even when names coincide.
+    if matches!(ctx.config.dialect, crate::config::Dialect::Oracle)
+        && schema == ctx.config.schema
         && let Some(virtual_table) = virtual_table_for_name(&table_name)
     {
         let columns = virtual_schema(virtual_table);
@@ -1880,20 +1948,24 @@ fn plan_table_factor(
                 })
                 .collect(),
         };
-        if with_rownum {
+        if mode.needs_rownum {
             scope
                 .columns
                 .push(ScopeColumn::new("ROWNUM", None, DataType::Int64, true));
         }
-        let bound_filter = scan_selection
-            .map(|expr| {
-                if with_rownum {
-                    binder.bind(expr, &scope)
-                } else {
-                    binder.clone().bind(expr, &scope)
-                }
-            })
-            .transpose()?;
+        let bound_filter = if mode.owns_selection {
+            scan_selection
+                .map(|expr| binder.bind(expr, &scope))
+                .transpose()?
+        } else if mode.whole_selection_in_scope {
+            selection
+                .map(|expr| binder.clone().bind(expr, &scope))
+                .transpose()?
+        } else {
+            scan_selection
+                .map(|expr| binder.clone().bind(expr, &scope))
+                .transpose()?
+        };
         let rows = scan_virtual_table(virtual_table, ctx.catalog, &ctx.config.schema, ctx.txn)?;
         let exec: Box<dyn Executor> = Box::new(VecExec::new(columns, rows));
         return Ok(PlannedRelation {

@@ -264,9 +264,25 @@ fn normalize_explain_plan_for(sql: &str) -> String {
 }
 
 pub fn parse_statement(sql: &str, dialect: Dialect) -> Result<ParsedStatement, DbError> {
-    let sql = normalize_explain_plan_for(sql);
-    let sql = preprocess_hidden_rowid(&sql);
-    let (base_sql, partition_clause) = extract_partition_clause(&sql, dialect)?;
+    // Oracle-only preprocessing is dispatched before any transformation runs
+    // (D3.2): EXPLAIN PLAN normalization, hidden ROWID rewriting, interval
+    // partition extraction, partition-DDL fallback and sequence clause
+    // reordering are Oracle syntax and must never shape MySQL statements,
+    // even when sqlparser's MySQL dialect would accept pieces of them.
+    let (sql, partition_clause) = match dialect {
+        Dialect::Oracle => {
+            let sql = normalize_explain_plan_for(sql);
+            let sql = preprocess_hidden_rowid(&sql);
+            let (base_sql, partition_clause) = extract_partition_clause(&sql, dialect)?;
+            (base_sql, partition_clause)
+        }
+        Dialect::MySql => {
+            // No Oracle transforms; the partition extension does not exist in
+            // this dialect at all.
+            (sql.to_string(), None)
+        }
+    };
+    let base_sql = &sql;
     // Tokenize once per text variant, rewriting every placeholder occurrence
     // into an internal occurrence token and fixing its slot lexically before
     // the planner ever visits an expression.
@@ -284,13 +300,15 @@ pub fn parse_statement(sql: &str, dialect: Dialect) -> Result<ParsedStatement, D
             .map(|statements| (statements, scanned.layout))
             .map_err(|error| DbError::Syntax(error.to_string()))
     };
-    let (mut statements, bind_layout) = match parse_with(&base_sql) {
+    let (mut statements, bind_layout) = match parse_with(base_sql) {
         Ok(pair) => pair,
         Err(first_error) => {
-            if let Some(statement) = parse_oracle_partition_ddl(&base_sql) {
+            if dialect == Dialect::Oracle
+                && let Some(statement) = parse_oracle_partition_ddl(base_sql)
+            {
                 // The fallback parser bypasses sqlparser but the layout still
                 // comes from the same token scan of the same text.
-                let scanned = crate::params::scan_statement(&base_sql, dialect)?;
+                let scanned = crate::params::scan_statement(base_sql, dialect)?;
                 (vec![statement], scanned.layout)
             } else {
                 // sqlparser 0.62 accepts `INCREMENT n` but not Oracle's canonical
@@ -299,7 +317,7 @@ pub fn parse_statement(sql: &str, dialect: Dialect) -> Result<ParsedStatement, D
                 // in execution.
                 let upper = base_sql.to_uppercase();
                 if upper.trim_start().starts_with("CREATE SEQUENCE") {
-                    if let Some(normalized) = reorder_start_before_increment(&base_sql) {
+                    if let Some(normalized) = reorder_start_before_increment(base_sql) {
                         parse_with(&normalized)?
                     } else {
                         return Err(first_error);
