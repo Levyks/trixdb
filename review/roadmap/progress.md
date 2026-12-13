@@ -1695,3 +1695,65 @@ byte-identical before/after conversion; encoding functions untouched.
 - then legacy removal (OracleBackend, LegacyBridge, bind_parameters,
   is_query/is_ddl sniffing) — coordinated deletion;
 - then R1 evidence pack, then Oracle-Docker endgame.
+
+## Checkpoint — W3.1 complete; sybil migration design recorded
+
+W3.1 done: mock example typed-native, lifecycle tests, standalone
+downstream crate compiles+links+runs, README + lib.rs doctest typed.
+
+**SYBIL MIGRATION DESIGN (W3.3) — analysis complete, implement next:**
+
+Structure: two backend impls — `PostgresOracleBackend` (src/backend.rs:1069)
+wrapping `PostgresBackend` inner machinery; `MariaDbBackend`
+(src/mariadb/mod.rs:403) as an actor command loop (Cmd::Query/Exec/
+Returning/Batch). `ObservedBackend` (src/server.rs:475) wraps for metrics.
+Factory at src/server.rs:328.
+
+Key facts for the typed implementation:
+1. Bind styles carry TYPE CASTS: BindStyle::Postgres rewrites to `$n`
+   with `::text`/`::bytea` cast suffixes per value type; BindStyle::MariaDb
+   rewrites to `?` positional with CAST wrappers. W2.2.4 requires moving
+   this rendering INTO sybil backend modules. The typed path: use
+   `statement.layout(count)` + `render_with(|slot,label| ...)` producing
+   the same casts — port the cast-decision logic from tnswire
+   wire.rs::bind_parameters (lines ~2693+) into sybil src/backend.rs /
+   src/mariadb (per spec) BEFORE legacy removal, since bind_parameters
+   gets deleted.
+2. Input values arrive slot-indexed. For repeated named binds the layout
+   dedups (slot count < value count impossible — slots==values for
+   well-formed input). Postgres `$n` numbered by slot+1 dense — matches
+   legacy unique-name parameter allocation. MariaDB `?` positional needs
+   values repeated PER OCCURRENCE — expand slots back through occurrence
+   order (occurrence i → value[slot_i]).
+3. Kind decision: spec wants backend-typed outcomes, not text sniffing.
+   Pragmatic correct path for postgres: `client.prepare()` yields column
+   metadata — columns non-empty means row-producing. MariaDB actor
+   already distinguishes Query/Exec commands — decide inside the backend
+   (MariaDB 11.8 ORACLE mode: use the same prepare-and-inspect or the
+   existing classification, backend-owned either way is spec-compliant
+   since the WIRE no longer sniffs).
+4. session_statement/PLSQL rejection/SET time zone/savepoint machinery
+   all move inside the typed execute — they're already backend-internal
+   hooks, just call them first like the bridge does.
+5. Batch template typing (first-non-NULL per column) moves into the
+   backend batch path.
+6. ObservedBackend wraps the typed session instead — or migrate metrics
+   to event hooks per spec W3.3 ("Use hooks to shrink ObservedBackend
+   only after comparing metric counts") — event hooks don't exist yet;
+   keep ObservedBackend wrapping typed for now.
+7. Verification per environment: `python -B review/roadmap/check.py sybil
+   1800 test --locked --test corpus -- --test-threads=1` with
+   DBSACI_CORPUS_LEDGER=1 — Docker required, several minutes per run.
+   Also `clients/run.sh` python/java/dotnet probes where possible.
+
+**After sybil**: coordinated legacy removal across repos:
+- tnswire: delete OracleBackend, LegacyBridge, open_session default,
+  bind_parameters + BindStyle, is_query_statement/is_ddl_statement
+  (keep is_ddl framing? — DDL framing metadata stays, it's decode-side),
+  autocommit remnants; retain bind.rs layout machinery.
+- trixdb: delete normalize_pass_through_placeholders + legacy backend.rs
+  surface (session.rs typed path remains).
+- sybil: delete legacy impls.
+- W2 hardening items to assess then: tcps feature gating, EncodedRow/
+  typed row writer, event hooks, describe-only client path verification.
+- Then R1 evidence pack, then Oracle-Docker endgame.
