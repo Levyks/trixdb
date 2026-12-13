@@ -1541,3 +1541,34 @@ doubled quotes / UTF-8 / `:=`.
 9. Verification matrix: clients × personas per ci.yml.
 
 **Unchanged queue after W2/W3**: R1 evidence pack, Oracle-Docker endgame.
+
+## Checkpoint — W2 typed contract implemented + first consumer proven
+
+tnswire contract commit + trixdb `bb70491`.
+
+**Landed**: `src/contract.rs` (Statement/Input/Request/Reply/CancelToken/
+BackendSession) with generation-scoped cancellation proven; bind.rs split
+scan-once/resolve-per-shape; TrixdbBackend implements BackendSession with
+dense-slot rendering replacing textual normalization, atomic typed batch,
+exactly-once autocommit inside the session critical path. 5 parity tests
+prove slot-accurate binding, typed kinds, atomic failure index, autocommit
+surviving rollback. Factory exposes open_typed for concrete access.
+
+**W2/W3 remaining** (the mega-slice): migrate the wire session loop in
+tnswire server.rs to drive BackendSession instead of OracleBackend — this
+is the coordinated breaking change requiring simultaneous migration of
+mock_server, TrixDB serve path and both DbSaci backends. Key design
+decisions recorded:
+- Wire decode produces values indexed by logical slot using BindLayout;
+  reexecute reuses Statement metadata, re-resolving only slot layout.
+- auto_commit moves INTO the backend (already in the typed contract) —
+  the wire's autocommit_after call sites disappear for typed sessions.
+- open_cursor/execute_simple/execute_ddl/execute_returning legacy surface
+  is replaced by typed Reply; cursor survival/lost-session capability
+  methods carry over.
+- DbSaci translation layer must move behind the typed boundary — its
+  translate() hook doesn't exist in the typed contract; translation
+  becomes part of DbSaci's BackendSession implementation.
+- Validation matrix needs Docker client harnesses (available here).
+
+**After W2/W3**: R1 evidence pack, Oracle-Docker endgame.
