@@ -224,3 +224,21 @@ cannot resolve the difference (±50% variance).
 6. E4/E5/E6 architectural (multi-session); E11 proof/packaging.
 7. E2 extended fault matrix (orphan cleanup, read-during-recovery exist
    partially — audit coverage vs spec list).
+
+## Session continuation 5 (INL specialization + E7d)
+
+- **INL committed** (`2e9360d`): integer-key grouping specialization in
+  the outer loop (typed map, no per-row key vectors/coercion/hashing) +
+  clone-free probe emit (take/put-back instead of deep clone per matched
+  row). 520/0.
+- **E7d partial committed**: format-marker validation no longer scans
+  partition zero on open; missing-marker path inspects at most the first
+  entry. The controls/txn unconditional-atomics half of 7d remains open.
+
+## End-of-session exact state
+
+HEAD: INL commit + E7d commit. Everything validated: 520 passed / 0
+failed sql+storage, feature-gated scan_budget/covering suites green,
+clippy clean including --features test-support. All measurements and
+the prioritized remainder are in this ledger — resume at the
+"Remaining program" list above.
