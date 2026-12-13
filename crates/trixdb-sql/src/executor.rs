@@ -1738,6 +1738,212 @@ impl Executor for IndexedNestedLoopExec {
     }
 }
 
+/// Streaming forward-only merge join (J3): two inputs physically ordered
+/// ascending by their join key merge in one pass — no grouping, no per-key
+/// probes, no input materialization. The planner may only construct this
+/// operator when both orderings are proven (index or row-order scans over
+/// compatible ascending exact-integer keys) and the left keys are provably
+/// unique, so a right-side duplicate run streams against one held left row
+/// and no equal-key run ever needs buffering. NULL keys never match and are
+/// skipped on either side. Correctness never depends on the ordering proof
+/// being exploited for anything beyond emission order: the key comparison
+/// itself decides every match.
+pub struct MergeJoinExec {
+    left: Box<dyn Executor>,
+    right: Box<dyn Executor>,
+    left_key: usize,
+    right_key: usize,
+    residual: Option<BoundExpr>,
+    schema: Vec<ColumnMeta>,
+    limits: OperatorLimits,
+    current_left: Option<Row>,
+    current_right: Option<Row>,
+    left_exhausted: bool,
+    right_exhausted: bool,
+    examined: u64,
+}
+
+impl MergeJoinExec {
+    pub fn new(
+        left: Box<dyn Executor>,
+        right: Box<dyn Executor>,
+        left_key: usize,
+        right_key: usize,
+        residual: Option<BoundExpr>,
+        schema: Vec<ColumnMeta>,
+    ) -> Self {
+        Self {
+            left,
+            right,
+            left_key,
+            right_key,
+            residual,
+            schema,
+            limits: OperatorLimits::default(),
+            current_left: None,
+            current_right: None,
+            left_exhausted: false,
+            right_exhausted: false,
+            examined: 0,
+        }
+    }
+
+    pub fn with_limits(mut self, limits: OperatorLimits) -> Self {
+        self.limits = limits;
+        self
+    }
+
+    /// Key ordering comparison for the merge. v1 is exact-integer only —
+    /// the planner restricts engagement — so ordering is the i64 order and
+    /// any other type is an internal error rather than a silent wrong
+    /// answer. NULLs are filtered before comparison, never ordered here.
+    fn key_ordering(left: &Value, right: &Value) -> Result<std::cmp::Ordering, DbError> {
+        match (left, right) {
+            (Value::Int64(a), Value::Int64(b)) => Ok(a.cmp(b)),
+            (Value::Null, _) | (_, Value::Null) => Err(DbError::Internal(
+                "merge join compares only non-null keys".into(),
+            )),
+            (a, b) => Err(DbError::Internal(format!(
+                "merge join key type drift: {a:?} vs {b:?}"
+            ))),
+        }
+    }
+
+    /// Advance the left input past NULL keys; NULL equality never matches.
+    fn next_valid_left(&mut self) -> Result<Option<Row>, DbError> {
+        if self.left_exhausted {
+            return Ok(None);
+        }
+        while let Some(row) = self.left.next_row()? {
+            self.examined += 1;
+            if self.examined.is_multiple_of(256) {
+                self.limits.cancel.check()?;
+            }
+            if !row.values[self.left_key].is_null() {
+                return Ok(Some(row));
+            }
+        }
+        self.left_exhausted = true;
+        Ok(None)
+    }
+
+    fn next_valid_right(&mut self) -> Result<Option<Row>, DbError> {
+        if self.right_exhausted {
+            return Ok(None);
+        }
+        while let Some(row) = self.right.next_row()? {
+            if !row.values[self.right_key].is_null() {
+                return Ok(Some(row));
+            }
+        }
+        self.right_exhausted = true;
+        Ok(None)
+    }
+
+    fn combine(left: &Row, right: &Row) -> Row {
+        let mut values = Vec::with_capacity(left.values.len() + right.values.len());
+        values.extend(left.values.iter().cloned());
+        values.extend(right.values.iter().cloned());
+        Row::new(values)
+    }
+
+    fn residual_matches(&self, combined: &Row) -> Result<bool, DbError> {
+        match &self.residual {
+            None => Ok(true),
+            Some(residual) => Ok(residual.eval(combined, None)?.truthy() == Some(true)),
+        }
+    }
+}
+
+impl Executor for MergeJoinExec {
+    fn schema(&self) -> &[ColumnMeta] {
+        &self.schema
+    }
+
+    fn next_row(&mut self) -> Result<Option<Row>, DbError> {
+        loop {
+            // Invariant: neither held row is ever re-emitted. After a
+            // suspension the right side has already advanced past the
+            // emitted row, so every comparison involves fresh pairs only.
+            if self.current_left.is_none() {
+                self.current_left = self.next_valid_left()?;
+                if self.current_left.is_none() {
+                    return Ok(None);
+                }
+            }
+            if self.current_right.is_none() {
+                self.current_right = self.next_valid_right()?;
+                if self.current_right.is_none() {
+                    return Ok(None);
+                }
+            }
+            let ordering = {
+                let left = self.current_left.as_ref().expect("left");
+                let right = self.current_right.as_ref().expect("right");
+                Self::key_ordering(&left.values[self.left_key], &right.values[self.right_key])?
+            };
+            match ordering {
+                std::cmp::Ordering::Less => {
+                    // Left key unmatched (unique-left proof: no later right
+                    // row can match it once the right key passed it).
+                    self.current_left = None;
+                }
+                std::cmp::Ordering::Greater => {
+                    self.current_right = None;
+                }
+                std::cmp::Ordering::Equal => {
+                    let left = self.current_left.as_ref().expect("left");
+                    let right = self.current_right.as_ref().expect("right");
+                    let combined = Self::combine(left, right);
+                    // Whether emitted or residual-rejected, this right row
+                    // never pairs with the current left again — advance
+                    // past it before the next decision. Duplicate right
+                    // keys then stream against the same unique left row.
+                    self.current_right = self.next_valid_right()?;
+                    if self.residual_matches(&combined)? {
+                        return Ok(Some(combined));
+                    }
+                }
+            }
+        }
+    }
+
+    /// J3 count merge: counting emissions without pair construction.
+    /// Unique-left multiplicity is one, so the count is exactly the number
+    /// of right rows whose key some left row equals. Keys compare in the
+    /// same integer order as row production; visibility is the inputs' own.
+    fn count_output_exact(&mut self) -> Result<Option<u64>, DbError> {
+        if self.residual.is_some() {
+            return Ok(None);
+        }
+        let mut total: u64 = 0;
+        let mut left = self.next_valid_left()?;
+        let mut right = self.next_valid_right()?;
+        while let (Some(left_row), Some(right_row)) = (left.as_ref(), right.as_ref()) {
+            match Self::key_ordering(
+                &left_row.values[self.left_key],
+                &right_row.values[self.right_key],
+            )? {
+                std::cmp::Ordering::Less => {
+                    left = self.next_valid_left()?;
+                }
+                std::cmp::Ordering::Greater => {
+                    right = self.next_valid_right()?;
+                }
+                std::cmp::Ordering::Equal => {
+                    total = total.checked_add(1).ok_or_else(|| {
+                        DbError::TypeMismatch("integer arithmetic overflow".into())
+                    })?;
+                    right = self.next_valid_right()?;
+                }
+            }
+        }
+        self.left_exhausted = true;
+        self.right_exhausted = true;
+        Ok(Some(total))
+    }
+}
+
 pub struct HashJoinExec {
     left: Box<dyn Executor>,
     right: Option<Box<dyn Executor>>,
@@ -2485,3 +2691,140 @@ impl AggState {
         })
     }
 }
+
+#[cfg(test)]
+mod merge_join_tests {
+    use super::*;
+
+    fn int_row(id: i64, payload: i64) -> Row {
+        Row::new(vec![Value::Int64(id), Value::Int64(payload)])
+    }
+
+    fn null_key_row(payload: i64) -> Row {
+        Row::new(vec![Value::Null, Value::Int64(payload)])
+    }
+
+    fn schema() -> Vec<ColumnMeta> {
+        vec![
+            ColumnMeta::new("k".to_string(), trixdb_core::DataType::Int64, true),
+            ColumnMeta::new("v".to_string(), trixdb_core::DataType::Int64, true),
+        ]
+    }
+
+    fn merge_exec(
+        left_rows: Vec<Row>,
+        right_rows: Vec<Row>,
+    ) -> MergeJoinExec {
+        let left: Box<dyn Executor> = Box::new(VecExec::new(schema(), left_rows));
+        let right: Box<dyn Executor> = Box::new(VecExec::new(schema(), right_rows));
+        MergeJoinExec::new(left, right, 0, 0, None, schema())
+    }
+
+    fn collect(mut exec: MergeJoinExec) -> Vec<(i64, i64)> {
+        let mut out = Vec::new();
+        while let Some(row) = exec.next_row().unwrap() {
+            // combined: left k, left v, right k, right v — keys at 0 and 2.
+            let left_key = match &row.values[0] {
+                Value::Int64(v) => *v,
+                other => panic!("left key {other:?}"),
+            };
+            let right_key = match &row.values[2] {
+                Value::Int64(v) => *v,
+                other => panic!("right key {other:?}"),
+            };
+            out.push((left_key, right_key));
+        }
+        out
+    }
+
+    #[test]
+    fn merge_matches_exactly_the_intersection() {
+        let left = vec![int_row(1, 10), int_row(3, 30), int_row(5, 50), int_row(7, 70)];
+        let right = vec![int_row(2, 20), int_row(3, 31), int_row(5, 51), int_row(9, 90)];
+        let pairs = collect(merge_exec(left, right));
+        assert_eq!(pairs, vec![(3, 3), (5, 5)]);
+    }
+
+    #[test]
+    fn merge_streams_right_duplicates_against_unique_left() {
+        let left = vec![int_row(1, 10), int_row(3, 30)];
+        let right = vec![
+            int_row(1, 100),
+            int_row(1, 101),
+            int_row(1, 102),
+            int_row(3, 300),
+        ];
+        let pairs = collect(merge_exec(left, right));
+        assert_eq!(pairs, vec![(1, 1), (1, 1), (1, 1), (3, 3)]);
+    }
+
+    #[test]
+    fn merge_skips_null_keys_on_both_sides() {
+        let left = vec![null_key_row(1), int_row(2, 20), int_row(4, 40)];
+        let right = vec![null_key_row(9), int_row(2, 21), int_row(3, 30)];
+        let pairs = collect(merge_exec(left, right));
+        assert_eq!(pairs, vec![(2, 2)]);
+    }
+
+    #[test]
+    fn merge_empty_inputs_emit_nothing() {
+        assert!(collect(merge_exec(vec![], vec![int_row(1, 1)])).is_empty());
+        assert!(collect(merge_exec(vec![int_row(1, 1)], vec![])).is_empty());
+        assert!(collect(merge_exec(vec![], vec![])).is_empty());
+    }
+
+    #[test]
+    fn merge_disjoint_ranges_no_cross_emit() {
+        let left = vec![int_row(1, 10), int_row(2, 20)];
+        let right = vec![int_row(5, 50), int_row(6, 60)];
+        assert!(collect(merge_exec(left, right)).is_empty());
+        let left = vec![int_row(5, 50), int_row(6, 60)];
+        let right = vec![int_row(1, 10), int_row(2, 20)];
+        assert!(collect(merge_exec(left, right)).is_empty());
+    }
+
+    #[test]
+    fn merge_count_matches_row_production() {
+        let build = || {
+            let left = vec![int_row(1, 10), int_row(3, 30), int_row(5, 50)];
+            let right = vec![
+                int_row(1, 100),
+                int_row(1, 101),
+                int_row(2, 200),
+                int_row(3, 300),
+                int_row(5, 500),
+                int_row(5, 501),
+                int_row(5, 502),
+                int_row(7, 700),
+            ];
+            (left, right)
+        };
+        let (left, right) = build();
+        let row_count = collect(merge_exec(left, right)).len() as u64;
+        let (left, right) = build();
+        let mut exec = merge_exec(left, right);
+        let counted = exec.count_output_exact().unwrap();
+        assert_eq!(counted, Some(row_count));
+        assert_eq!(row_count, 6);
+    }
+
+    #[test]
+    fn merge_count_empty_is_zero() {
+        let mut exec = merge_exec(vec![int_row(1, 1)], vec![]);
+        assert_eq!(exec.count_output_exact().unwrap(), Some(0));
+    }
+
+    #[test]
+    fn merge_left_keys_must_advance_monotonically() {
+        // Large interleaved gap walk: the smaller side advances each step.
+        let left: Vec<Row> = (0..100i64).step_by(2).map(|k| int_row(k, k)).collect();
+        let right: Vec<Row> = (0..100i64).step_by(3).map(|k| int_row(k, k)).collect();
+        let pairs = collect(merge_exec(left, right));
+        let expected: Vec<(i64, i64)> = (0..100i64)
+            .filter(|k| k % 2 == 0 && k % 3 == 0)
+            .map(|k| (k, k))
+            .collect();
+        assert_eq!(pairs, expected);
+    }
+}
+
