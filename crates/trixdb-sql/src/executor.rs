@@ -456,7 +456,9 @@ impl Executor for DistinctExec {
 pub struct SortKey {
     pub expr: BoundExpr,
     pub desc: bool,
-    pub nulls_first: Option<bool>,
+    /// NULL placement resolved once at plan time: explicit NULLS FIRST/LAST
+    /// wins, otherwise the session dialect default applies (D3.4).
+    pub nulls_first: bool,
 }
 
 pub struct SortExec {
@@ -539,16 +541,16 @@ impl Executor for SortExec {
     }
 }
 
+/// Compare two key values for sorting. NULL placement is positional and
+/// already resolved by the planner — explicit syntax first, otherwise the
+/// dialect default — so it is applied before, and never reversed by, the
+/// direction of the non-null comparison (D3.4).
 pub(crate) fn compare_values_for_sort(
     av: &Value,
     bv: &Value,
     desc: bool,
-    explicit_nulls_first: Option<bool>,
+    nulls_first: bool,
 ) -> std::cmp::Ordering {
-    // SQL/Oracle default: NULLS LAST for ASC, NULLS FIRST for DESC. Unlike the
-    // value comparison, NULL placement is a positional rule and must not
-    // itself be reversed for DESC.
-    let nulls_first = explicit_nulls_first.unwrap_or(desc);
     match (av.is_null(), bv.is_null()) {
         (true, true) => std::cmp::Ordering::Equal,
         (true, false) if nulls_first => std::cmp::Ordering::Less,

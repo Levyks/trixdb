@@ -51,7 +51,7 @@ struct SimpleComparison {
 struct SimpleSortKey {
     source_idx: usize,
     desc: bool,
-    nulls_first: Option<bool>,
+    nulls_first: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -222,10 +222,14 @@ pub(crate) fn compile_simple_select(
                 column_reference(&order.expr, &table, &qualifier, config)?
             };
             needed_columns[source_idx] = true;
+            let desc = order.options.asc == Some(false);
             sort_keys.push(SimpleSortKey {
                 source_idx,
-                desc: order.options.asc == Some(false),
-                nulls_first: order.options.nulls_first,
+                desc,
+                nulls_first: order
+                    .options
+                    .nulls_first
+                    .unwrap_or_else(|| config.dialect.default_nulls_first(desc)),
             });
         }
     }

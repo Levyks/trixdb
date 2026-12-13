@@ -193,10 +193,14 @@ pub(crate) fn plan_query_with_column_usage(
                 } else {
                     bound
                 };
+                let desc = order.options.asc == Some(false);
                 keys.push(SortKey {
                     expr,
-                    desc: order.options.asc == Some(false),
-                    nulls_first: order.options.nulls_first,
+                    desc,
+                    nulls_first: order
+                        .options
+                        .nulls_first
+                        .unwrap_or_else(|| ctx.config.dialect.default_nulls_first(desc)),
                 });
             }
             exec = Box::new(SortExec::new(exec, keys));
