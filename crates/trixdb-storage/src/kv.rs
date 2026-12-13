@@ -1244,7 +1244,29 @@ struct RedbSnapshotPartition {
     // Field order matters for drop order: the read transaction is released
     // before the partition handle that may unlink a dropped file.
     txn: redb::ReadTransaction,
+    /// Snapshot-local table handle opened lazily on first access and retained
+    /// for the snapshot's life (E7c): redb's `open_table` re-resolves the
+    /// table root on every call, which dominated short point reads. The table
+    /// is pinned against THIS snapshot's read transaction — visibility never
+    /// changes — and initialization is fallible exactly where the first
+    /// access previously failed. Errors are permanent per snapshot (the table
+    /// set of a read transaction cannot change), so caching them is sound.
+    table: std::sync::OnceLock<
+        Result<redb::ReadOnlyTable<&'static [u8], &'static [u8]>, String>,
+    >,
     _handle: Arc<PartitionHandle>,
+}
+
+impl RedbSnapshotPartition {
+    fn table(&self) -> Result<&redb::ReadOnlyTable<&'static [u8], &'static [u8]>, DbError> {
+        let result = self
+            .table
+            .get_or_init(|| self.txn.open_table(KV_TABLE).map_err(|error| error.to_string()));
+        match result {
+            Ok(table) => Ok(table),
+            Err(message) => Err(DbError::Storage(message.clone())),
+        }
+    }
 }
 
 struct RedbSnapshot {
@@ -1256,7 +1278,7 @@ impl KvSnapshot for RedbSnapshot {
         let Some(partition) = self.partitions.get(&partition) else {
             return Ok(None);
         };
-        let table = partition.txn.open_table(KV_TABLE).map_err(storage_error)?;
+        let table = partition.table()?;
         table
             .get(key)
             .map_err(storage_error)?
@@ -1273,7 +1295,7 @@ impl KvSnapshot for RedbSnapshot {
         let Some(partition) = self.partitions.get(&partition) else {
             return Ok(Box::new(Vec::new().into_iter()));
         };
-        let table = partition.txn.open_table(KV_TABLE).map_err(storage_error)?;
+        let table = partition.table()?;
         let iter = table.range(start..end).map_err(storage_error)?;
         let mut rows = Vec::new();
         for item in iter {
@@ -1293,7 +1315,7 @@ impl KvSnapshot for RedbSnapshot {
         let Some(partition) = self.partitions.get(&partition) else {
             return Ok(());
         };
-        let table = partition.txn.open_table(KV_TABLE).map_err(storage_error)?;
+        let table = partition.table()?;
         // Native borrowed walk straight off the redb range cursor: rows are
         // never collected, and Stop drops the cursor at once.
         for item in table.range(start..end).map_err(storage_error)? {
@@ -1315,7 +1337,7 @@ impl KvSnapshot for RedbSnapshot {
         let Some(partition) = self.partitions.get(&partition) else {
             return Ok(());
         };
-        let table = partition.txn.open_table(KV_TABLE).map_err(storage_error)?;
+        let table = partition.table()?;
         for item in table.range(start..end).map_err(storage_error)?.rev() {
             let (key, value) = item.map_err(storage_error)?;
             if visitor(key.value(), value.value())? == Visit::Stop {
@@ -1400,6 +1422,7 @@ impl OrderedKv for RedbKv {
                 handle.id,
                 RedbSnapshotPartition {
                     txn,
+                    table: std::sync::OnceLock::new(),
                     _handle: handle,
                 },
             );
