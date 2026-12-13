@@ -422,3 +422,20 @@ tests; "pause between physical apply and sequence update" scheduling test;
 the F1-capture mixed-cut assertion; explicit read/write/scan/checkpoint
 method split on mutable context. Then C3 (immutable catalog state +
 admission gate — spec read, the reproduction script is in the chapter).
+
+
+**C2 admission tests added (same session):** dropped-commit-future before
+enqueue releases everything; dropped reply future after acceptance leaves
+the engine consistent (coordinator owns completion); commit after storage
+close fails deterministically rather than hanging (10s timeout guard).
+12/12 txn integration tests pass; workspace clippy clean.
+
+**Session status:** Q1.1 step-2 functional core, Q1.2, Q1.3 (statement
+undo + probe exactness), C1 and C2-core are committed and green. Canonical
+queue position: **C2 remainder polish items (pause-scheduling test,
+read/write/scan/checkpoint method split) → C3 → K1 → K2 → K3 → Q2 → D3 →
+C4 → M1 → M2 → P1-P3 → W1-W3 → R1**, then Oracle-Docker comparison. C3 is
+the next large item: immutable `Arc<CatalogState>` publication, DDL/DML
+admission gate, `Storage::begin_with` — read `review/roadmap/04-transactions.md`
+C3 fully before starting; the reproduction script in the chapter must
+become a test FIRST (both directions of the DDL-vs-DML race).

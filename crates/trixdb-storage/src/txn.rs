@@ -129,7 +129,9 @@ impl WriterLease {
 
 impl std::fmt::Debug for WriterLease {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("WriterLease").field("seq", &self.seq).finish()
+        f.debug_struct("WriterLease")
+            .field("seq", &self.seq)
+            .finish()
     }
 }
 
@@ -338,10 +340,7 @@ impl CoordinatorState {
                 // cutoff evaluation use: one lock order everywhere, no
                 // awaiting inside the section.
                 let new_seq = {
-                    let mut guard = self
-                        .publication
-                        .write()
-                        .unwrap_or_else(|e| e.into_inner());
+                    let mut guard = self.publication.write().unwrap_or_else(|e| e.into_inner());
                     guard.seq += 1;
                     guard.seq
                 };
@@ -1076,12 +1075,20 @@ mod tests {
         let a = WriterLease::register(7, &publication);
         let b = WriterLease::register(7, &publication);
         assert_eq!(
-            publication.read().unwrap_or_else(|e| e.into_inner()).leases.get(&7),
+            publication
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .leases
+                .get(&7),
             Some(&2)
         );
         drop(a);
         assert_eq!(
-            publication.read().unwrap_or_else(|e| e.into_inner()).leases.get(&7),
+            publication
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .leases
+                .get(&7),
             Some(&1)
         );
         drop(b);
