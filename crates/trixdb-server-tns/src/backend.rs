@@ -264,7 +264,6 @@ impl OracleBackend for TrixdbBackend {
 
     async fn session_statement(&self, oracle_sql: &str) -> Option<Result<u64>> {
         let normalized = oracle_sql.trim().trim_end_matches(';').trim_start();
-        let upper = normalized.to_ascii_uppercase();
         if let Some(setting) = alter_session_setting(normalized) {
             if setting == "CURRENT_SCHEMA" {
                 // `Session` exposes no schema-switching API and reconstructing
@@ -280,9 +279,10 @@ impl OracleBackend for TrixdbBackend {
             // Accept those as session-local no-ops instead of rejecting login.
             return Some(Ok(0));
         }
-        if upper.starts_with("SET TRANSACTION") {
-            return Some(Ok(0));
-        }
+        // SET TRANSACTION deliberately receives no blanket success here
+        // (D3.6): the statement reaches the engine, which accepts only the
+        // characteristics of its one transaction model and fails everything
+        // else explicitly without changing active state.
         None
     }
 

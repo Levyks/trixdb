@@ -189,6 +189,8 @@ impl Engine {
             txn: None,
             pending_statement_frame: None,
             poisoned: false,
+            txn_scope: TxnScope::Idle,
+            invalidated: false,
             sequence_currval: crate::seqproj::SequenceCurrval::new(),
             catalog_dirty: false,
             txn_generation: 0,
@@ -298,9 +300,33 @@ async fn run_retention_pass(
     Ok(dropped)
 }
 
+/// Transaction scope of a session (D3.6). This is the explicit state machine
+/// the spec requires: autocommit behavior is derived, never a loose flag
+/// consulted at random points.
+///
+/// ```text
+/// effective autocommit = configured_autocommit && scope != Explicit
+/// START TRANSACTION (MySQL) -> finish active transaction first, enter Explicit
+/// COMMIT or ROLLBACK        -> finish, return Idle, configured flag preserved
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TxnScope {
+    /// No transaction is active. The next ordinary statement starts one
+    /// lazily, and with effective autocommit every statement finishes its
+    /// own transaction — including SELECT, whose cursor pins its own cut.
+    Idle,
+    /// An ordinary implicit transaction is active (Oracle-style multi-
+    /// statement transactions and MySQL with autocommit=0).
+    Implicit,
+    /// MySQL START TRANSACTION scope: autocommit is suspended until the
+    /// transaction ends by COMMIT or ROLLBACK.
+    Explicit,
+}
+
 pub struct Session {
     engine: Engine,
     config: SessionConfig,
+    txn_scope: TxnScope,
     txn: Option<Transaction>,
     /// Proof token of a statement frame left behind when an execute future is
     /// dropped mid-statement. Repaired synchronously at the entry of the next
@@ -309,6 +335,11 @@ pub struct Session {
     /// Set when statement atomicity could not be proved. A poisoned session
     /// only accepts full rollback; everything else fails.
     poisoned: bool,
+    /// Set when a commit outcome is unknown (C1 fencing): the writes may or
+    /// may not be durable, so no statement state can be trusted. An
+    /// invalidated session rejects everything — there is no automatic retry,
+    /// because retrying could double-apply the uncertain writes.
+    invalidated: bool,
     sequence_currval: crate::seqproj::SequenceCurrval,
     catalog_dirty: bool,
     /// Destructive schema generation captured when the current transaction
@@ -454,12 +485,15 @@ impl Session {
             )));
         }
         self.repair_pending_statement()?;
-        self.ensure_txn()?;
         // Parse once before sequence substitution so syntax errors do not
         // consume sequence values. CREATE TABLE is the important exception:
         // column defaults are stored as expression text and must remain
         // symbolic (`seq.NEXTVAL`) rather than being baked into a literal at
         // DDL time. Defaults are evaluated per inserted row by DML.
+        //
+        // Parsing deliberately happens BEFORE any transaction work (D3.6):
+        // transaction-control statements are session operations dispatched
+        // without opening a storage snapshot first.
         let initially_parsed = self.parse_statement_cached(&statements[0])?;
         // Verify bind arity before any engine side effect — including sequence
         // number consumption and the implicit DDL commit. Extra values are
@@ -490,7 +524,10 @@ impl Session {
         let parsed = initially_parsed;
 
         // SQL transaction-control statements are session operations rather
-        // than ordinary savepoint-wrapped work.
+        // than ordinary savepoint-wrapped work (D3.6). They dispatch before
+        // ensure_txn: control flow must never open a storage snapshot just
+        // to close or observe one, and an unsupported clause fails without
+        // changing any active state.
         match &parsed.statement {
             Statement::Commit { .. } => {
                 self.commit().await?;
@@ -515,7 +552,50 @@ impl Session {
                 txn.release_savepoint(&name.value)?;
                 return Ok(ExecResult::Affected(0));
             }
+            Statement::StartTransaction { modes, .. } => {
+                self.start_transaction(modes).await?;
+                return Ok(ExecResult::Affected(0));
+            }
+            Statement::Set(sqlparser::ast::Set::SetTransaction { modes, .. }) => {
+                // The engine has exactly one transaction behavior, so the
+                // only acceptable SET TRANSACTION is one that describes it:
+                // no characteristics, or the default READ WRITE access mode.
+                // Everything else is an explicit error and changes nothing.
+                let supported = modes.iter().all(|mode| {
+                    matches!(
+                        mode,
+                        sqlparser::ast::TransactionMode::AccessMode(
+                            sqlparser::ast::TransactionAccessMode::ReadWrite
+                        )
+                    )
+                });
+                if !supported {
+                    return Err(DbError::Unsupported(
+                        "SET TRANSACTION characteristics are not supported; the engine provides one read-write snapshot transaction model".into(),
+                    ));
+                }
+                return Ok(ExecResult::Affected(0));
+            }
+            Statement::Set(sqlparser::ast::Set::SingleAssignment {
+                variable, values, ..
+            }) if variable
+                .0
+                .last()
+                .and_then(|part| part.as_ident())
+                .is_some_and(|ident| ident.value.eq_ignore_ascii_case("autocommit")) =>
+            {
+                self.set_autocommit(values).await?;
+                return Ok(ExecResult::Affected(0));
+            }
             _ => {}
+        }
+
+        // Ordinary statements open the storage snapshot lazily here. A fresh
+        // snapshot in Idle scope is an implicit transaction (D3.6).
+        let scope_was_idle = self.txn.is_none();
+        self.ensure_txn()?;
+        if scope_was_idle && self.txn_scope == TxnScope::Idle {
+            self.txn_scope = TxnScope::Implicit;
         }
 
         // Oracle DDL performs an implicit commit before and after the DDL
@@ -608,6 +688,7 @@ impl Session {
         };
         self.instrumentation.controls = saved_controls;
         self.pending_statement_frame = None;
+        let autocommit_active = self.effective_autocommit();
         let txn = self.txn.as_mut().expect("transaction ensured");
         match result {
             Ok((result, physical_partitions)) => {
@@ -615,7 +696,7 @@ impl Session {
                     self.poisoned = true;
                     return Err(error);
                 }
-                if is_ddl || self.config.autocommit {
+                if is_ddl || self.effective_autocommit() {
                     self.commit().await?;
                     // Physical unlinking is deliberately post-commit. If the
                     // catalog-removal commit fails, these files still belong to
@@ -634,15 +715,26 @@ impl Session {
                 }
                 Ok(result)
             }
-            Err(error) => match txn.rollback_statement_frame(frame_token) {
-                Ok(()) => Err(error),
-                Err(undo_error) => {
-                    // Statement atomicity cannot be proved; the session must
-                    // not continue applying writes on top of unknown state.
-                    self.poisoned = true;
-                    Err(undo_error)
+            Err(error) => {
+                if autocommit_active {
+                    // A failed autocommit statement rolls its whole transaction
+                    // back (D3.6): the transaction only ever contained this
+                    // statement, and discarding everything is the strongest
+                    // atomicity guarantee available — even an undo failure is
+                    // irrelevant because nothing in the buffer can survive.
+                    self.rollback().await?;
+                    return Err(error);
                 }
-            },
+                match txn.rollback_statement_frame(frame_token) {
+                    Ok(()) => Err(error),
+                    Err(undo_error) => {
+                        // Statement atomicity cannot be proved; the session must
+                        // not continue applying writes on top of unknown state.
+                        self.poisoned = true;
+                        Err(undo_error)
+                    }
+                }
+            }
         }
     }
 
@@ -651,6 +743,11 @@ impl Session {
     /// of every session operation so no partial write can be observed or
     /// committed, regardless of how the previous future was dropped.
     fn repair_pending_statement(&mut self) -> Result<(), DbError> {
+        if self.invalidated {
+            return Err(DbError::Internal(
+                "session is invalidated because a commit outcome is unknown; close it instead of retrying".into(),
+            ));
+        }
         if self.poisoned {
             return Err(DbError::Internal(
                 "session is poisoned because statement atomicity could not be proved;                  roll back the transaction before continuing"
@@ -969,13 +1066,113 @@ impl Session {
         }
     }
 
+    /// MySQL START TRANSACTION (D3.6): finish the active transaction first,
+    /// then enter Explicit scope where autocommit is suspended. The storage
+    /// snapshot itself still opens lazily at the first ordinary statement.
+    /// Oracle has no such statement; transaction characteristics outside
+    /// the one supported model are explicit errors that change nothing.
+    async fn start_transaction(
+        &mut self,
+        modes: &[sqlparser::ast::TransactionMode],
+    ) -> Result<(), DbError> {
+        if matches!(self.config.dialect, crate::Dialect::Oracle) {
+            return Err(DbError::Unsupported(
+                "START TRANSACTION is MySQL syntax; Oracle transactions begin implicitly".into(),
+            ));
+        }
+        let supported = modes.iter().all(|mode| {
+            matches!(
+                mode,
+                sqlparser::ast::TransactionMode::AccessMode(
+                    sqlparser::ast::TransactionAccessMode::ReadWrite
+                )
+            )
+        });
+        if !supported {
+            return Err(DbError::Unsupported(
+                "transaction characteristics are not supported; the engine provides one read-write snapshot transaction model".into(),
+            ));
+        }
+        self.repair_pending_statement()?;
+        // MySQL semantics: START TRANSACTION implicitly commits any active
+        // transaction. The commit finishing the transaction returns the
+        // scope to Idle; the explicit scope begins only if that succeeds.
+        self.commit().await?;
+        self.txn_scope = TxnScope::Explicit;
+        Ok(())
+    }
+
+    /// MySQL `SET autocommit = 0|1` (D3.6). Switching to 1 commits the
+    /// active transaction first and flips the configured flag only when the
+    /// commit succeeds; switching to 0 changes the session setting without
+    /// opening an eager transaction.
+    async fn set_autocommit(&mut self, values: &[sqlparser::ast::Expr]) -> Result<(), DbError> {
+        if matches!(self.config.dialect, crate::Dialect::Oracle) {
+            return Err(DbError::Unsupported(
+                "SET autocommit is MySQL syntax".into(),
+            ));
+        }
+        let enabled = match values {
+            [sqlparser::ast::Expr::Value(v)] => match &v.value {
+                sqlparser::ast::Value::Number(n, _) if n == "1" => true,
+                sqlparser::ast::Value::Number(n, _) if n == "0" => false,
+                sqlparser::ast::Value::Boolean(b) => *b,
+                _ => return Err(DbError::Unsupported("autocommit accepts only 0/1".into())),
+            },
+            _ => {
+                return Err(DbError::Unsupported(
+                    "autocommit accepts a single 0/1 value".into(),
+                ));
+            }
+        };
+        self.repair_pending_statement()?;
+        if enabled {
+            // Commit first; the flag flips only if the commit succeeds.
+            self.commit().await?;
+            self.config.autocommit = true;
+        } else {
+            self.config.autocommit = false;
+        }
+        Ok(())
+    }
+
+    /// Effective autocommit (D3.6): the configured flag suspended by an
+    /// explicit START TRANSACTION scope.
+    fn effective_autocommit(&self) -> bool {
+        self.config.autocommit && self.txn_scope != TxnScope::Explicit
+    }
+
     pub async fn commit(&mut self) -> Result<(), DbError> {
         self.repair_pending_statement()?;
         let catalog_dirty = self.catalog_dirty;
         let Some(txn) = self.txn.take() else {
             self.catalog_dirty = false;
+            // COMMIT with no active transaction still ends any explicit
+            // scope: the transaction is over either way (D3.6).
+            self.txn_scope = TxnScope::Idle;
             return Ok(());
         };
+        // The transaction is finished by this commit in every outcome:
+        // success publishes, failure either discards (ordinary error) or
+        // invalidates the session (unknown outcome — no retry is safe).
+        self.txn_scope = TxnScope::Idle;
+        let commit_result = self.commit_txn_inner(txn, catalog_dirty).await;
+        if let Err(error) = &commit_result
+            && matches!(
+                error,
+                DbError::CommitOutcomeUnknown { .. } | DbError::RecoveryRequired(_)
+            )
+        {
+            self.invalidated = true;
+        }
+        commit_result
+    }
+
+    async fn commit_txn_inner(
+        &mut self,
+        txn: trixdb_storage::Transaction,
+        catalog_dirty: bool,
+    ) -> Result<(), DbError> {
         let has_work =
             !txn.context().write_buf.is_empty() || !txn.context().conflict_keys.is_empty();
         if catalog_dirty {
@@ -1021,8 +1218,14 @@ impl Session {
     }
 
     pub async fn rollback(&mut self) -> Result<(), DbError> {
+        if self.invalidated {
+            return Err(DbError::Internal(
+                "session is invalidated because a commit outcome is unknown; close it instead of retrying".into(),
+            ));
+        }
         self.pending_statement_frame = None;
         self.poisoned = false;
+        self.txn_scope = TxnScope::Idle;
         // Clear the DDL marker too: it must never leak into a later
         // transaction and skip its staleness validation.
         self.catalog_dirty = false;
