@@ -304,6 +304,27 @@ async fn scan_ablation() {
     });
     println!("H SQL COUNT(*) end-to-end: {} ns/row", per_row(best));
 
+    // Layer K: filtered COUNT — exercises the FilterExec drain pass-through
+    // when the residual predicate wraps the scan.
+    let best = time_min!({
+        let outcome = session
+            .execute("SELECT COUNT(*) FROM big2 WHERE amount > 0", &[])
+            .await
+            .unwrap();
+        std::hint::black_box(&outcome);
+    });
+    println!("K SQL COUNT(*) WHERE amount>0: {} ns/row", per_row(best));
+
+    // Layer L: filtered SUM — filter + typed aggregate over the drain chain.
+    let best = time_min!({
+        let outcome = session
+            .execute("SELECT SUM(amount) FROM big2 WHERE amount > 0", &[])
+            .await
+            .unwrap();
+        std::hint::black_box(&outcome);
+    });
+    println!("L SQL SUM(amount) WHERE amount>0: {} ns/row", per_row(best));
+
     // Layer I: full SQL SUM(amount) end-to-end.
     let best = time_min!({
         let outcome = session

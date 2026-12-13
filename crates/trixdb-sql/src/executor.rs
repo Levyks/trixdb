@@ -196,6 +196,19 @@ impl<'a> Executor for FilterExec<'a> {
         }
         Ok(None)
     }
+
+    fn drain(
+        &mut self,
+        sink: &mut dyn FnMut(&mut Row) -> Result<(), DbError>,
+    ) -> Result<(), DbError> {
+        let predicate = &self.predicate;
+        self.input.drain(&mut |row| {
+            if predicate.eval(row, None)?.truthy() == Some(true) {
+                sink(row)?;
+            }
+            Ok(())
+        })
+    }
 }
 
 pub struct ProjectExec<'a> {
@@ -294,6 +307,44 @@ impl<'a> Executor for ProjectExec<'a> {
             values.extend(row.values);
         }
         Ok(Some(Row::new(values)))
+    }
+
+    fn drain(
+        &mut self,
+        sink: &mut dyn FnMut(&mut Row) -> Result<(), DbError>,
+    ) -> Result<(), DbError> {
+        // Projection builds an owned output row per input regardless of the
+        // consumption mode, but draining still skips every per-row cost
+        // below this operator (scan copies, intermediate dispatch). Values
+        // are cloned rather than moved out of the drained row: a projection
+        // may reference one input position more than once.
+        let direct = self.direct_projection.clone();
+        let expressions = &self.expressions;
+        let append_input_row = self.append_input_row;
+        self.input.drain(&mut |row| {
+            let mut projected = if let Some(indexes) = &direct {
+                let mut values = Vec::with_capacity(indexes.len());
+                for index in indexes {
+                    let Some(value) = row.values.get(*index) else {
+                        return Err(DbError::Internal(format!(
+                            "row column index {index} out of bounds"
+                        )));
+                    };
+                    values.push(value.clone());
+                }
+                Row::new(values)
+            } else {
+                let mut values = Vec::with_capacity(expressions.len());
+                for expression in expressions {
+                    values.push(expression.eval(row, None)?);
+                }
+                if append_input_row {
+                    values.extend(row.values.iter().cloned());
+                }
+                Row::new(values)
+            };
+            sink(&mut projected)
+        })
     }
 }
 

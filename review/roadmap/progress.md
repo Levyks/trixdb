@@ -2365,3 +2365,88 @@ covering COUNT/SUM/AVG/MIN/MAX endgame shapes. Key elements:
   columnar/covering encodings — but diminishing returns vs remaining
   roadmap items (P3.1.3 cursor-owned snapshots, join cost-based selection).
 - Decision: accepted. Next: commit, then reassess queue priorities.
+
+### P3.1.3 streaming-cursor design authority (analysis complete — do not re-derive)
+
+**Current state**: `QueryCursor` is `VecDeque<Row>` — the full pipeline runs
+to completion inside `execute_statement` and `collect(exec)` materializes
+everything before the first fetch. The doc comment on QueryCursor already
+names this the P3 cursor work. Isolation/budgets/resource-release are
+already CORRECT (materialization is the extreme form of freezing); the gap
+is memory and latency-to-first-row for unbounded results, worst over the
+wire.
+
+**Why the operator tree cannot outlive execute_statement today** — the
+borrow chain, verified by reading the code:
+1. `LazyScan<'a>` holds `txn: &'a Transaction` and
+   `instr: Option<&'a PlanInstrumentation>` (rowstore.rs:1499).
+2. The tree is `Box<dyn Executor + 'a>` everywhere; `PlannedQuery<'t>`
+   carries the lifetime; ~126 lifetime mentions across
+   executor/planner/rowstore.
+3. Transaction internals are ALREADY Arc-friendly: `TxnContext.snapshot` is
+   `Option<Arc<dyn KvSnapshot>>`; only `write_buf` (the overlay) is owned
+   per-transaction (txn.rs:152).
+4. The scan read surface is exactly four methods: `scan`, `scan_visit`,
+   `scan_visit_reverse`, `get` (verified by grep) — all read-only merges
+   over (snapshot, write_buf). `scan_visit`'s merge logic operates purely
+   on ctx fields and already has the empty-overlay fast path.
+5. Expression evaluation is self-contained: `BoundExpr::eval(row,
+   aggregate_values)` takes no session/context arguments. CONFIRMED:
+   placeholders resolve at bind time into `BoundExpr::Literal` (expr.rs
+   `bind_value_for_placeholder` — the binder owns `binds` and substitutes
+   values during planning), so executors hold no bind references at all.
+   The borrow-chain conversion therefore touches ONLY the transaction
+   borrow (LazyScan) and instrumentation references — no binds plumbing.
+
+**Conversion plan (slices, each compiling and validated)**:
+1. Extract the scan merge logic from `Transaction` into shared form:
+   either free functions over `(Option<Arc<dyn KvSnapshot>>, &BTreeMap<
+   ConflictKey, WriteOp>)` or methods on a borrowed-parts struct, with
+   `Transaction::{scan,scan_visit,scan_visit_reverse,get}` delegating.
+   Pure refactor, zero behavior change, full validation gate.
+2. `FrozenReadView` owning `{ snapshot: Option<Arc<dyn KvSnapshot>>,
+   overlay: BTreeMap<ConflictKey, WriteOp>, snapshot_seq: u64 }` — the
+   overlay CLONED once at cursor open (spec: "one bounded snapshot copy";
+   bounded by transaction write volume). Implements the same four-method
+   surface by delegating to the shared merge logic.
+3. LazyScan/ScanExec conversion: replace `&'a Transaction` with
+   `Arc<FrozenReadView>` (or a trait object if the DML paths need the live
+   transaction view — CHECK: scans inside INSERT..SELECT/UPDATE/DELETE
+   execute against the LIVE transaction including the session's own
+   in-flight writes and MUST keep doing so; the frozen view is only for
+   cursor-held queries. If both shapes share LazyScan, parametrize over a
+   read-source trait object rather than duplicating the scan machinery.)
+   Instrumentation becomes Arc-shared or is dropped for streaming cursors
+   (test-support only — decide explicitly).
+4. Executor tree 'static-ification: mechanical lifetime elimination once
+   nothing borrows; binds cloned into the cursor at open if runtime eval
+   needs them.
+5. QueryCursor becomes an enum: Streaming { exec, read_view, schema }
+   or keep one shape holding the boxed executor directly. `fetch()` pulls
+   rows under the existing byte/row budget logic. `close()`/drop releases
+   — verify no redb read-txn or memory-snapshot leaks via the lifetime
+   test pattern in memory_template_lifetime.rs.
+6. Isolation proof tests: open cursor, mutate+commit in the same session,
+   verify cursor rows unchanged (frozen overlay); second session commits
+   invisible (snapshot seq pinned). Concurrent-DML-during-fetch matrix
+   rows of P3.1.5 become meaningful end-to-end only after this lands.
+7. Deferred-projection (sequence) queries and any shape that cannot
+   stream keep the materialized path EXPLICITLY — document which.
+
+**Do not**: change scan order/resume semantics (already correct — reverse
+scans resume by exclusive upper bound, forward by inclusive-successor);
+touch the budget logic; weaken the "no self-referential iterators" rule —
+the owned-Arc design exists precisely to satisfy it.
+
+### Drain chain completed for filter/project — same session as P3.2 drain
+
+- FilterExec and ProjectExec gained drain pass-throughs after the ablation
+  proved the chain's value: filtered aggregates (`COUNT(*) WHERE amount>0`)
+  run at 99 ns/row vs the ~150+ the pull chain would cost (decode floor 67
+  + predicate eval). ProjectExec clones rather than moves out of drained
+  rows because one input position may be referenced twice.
+- Ablation final state (memory backend, 100k rows, min-of-30):
+  COUNT(*) 35, SUM 75, COUNT+filter 99, SUM+filter 101 ns/row end-to-end;
+  machinery floor scan_each empty-projection ~30, scan+decode ~67.
+  Decode itself is now the dominant cost — the pipeline overhead era is
+  over for scan-shaped queries.
