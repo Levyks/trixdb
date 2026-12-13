@@ -123,24 +123,36 @@ async fn run() -> Result<()> {
 
     // Layer 2: COUNT(*).
     let ns = measure_min!(ITERS, {
-        let outcome = session.execute("SELECT COUNT(*) FROM probe_big", &[]).await?;
-        let ExecResult::Rows(rows) = outcome else { panic!() };
+        let outcome = session
+            .execute("SELECT COUNT(*) FROM probe_big", &[])
+            .await?;
+        let ExecResult::Rows(rows) = outcome else {
+            panic!()
+        };
         std::hint::black_box(rows.into_rows());
     });
     println!("layer2 SELECT COUNT(*): {ns} ns/row (min)");
 
     // Layer 3: SUM(amount).
     let ns = measure_min!(ITERS, {
-        let outcome = session.execute("SELECT SUM(amount) FROM probe_big", &[]).await?;
-        let ExecResult::Rows(rows) = outcome else { panic!() };
+        let outcome = session
+            .execute("SELECT SUM(amount) FROM probe_big", &[])
+            .await?;
+        let ExecResult::Rows(rows) = outcome else {
+            panic!()
+        };
         std::hint::black_box(rows.into_rows());
     });
     println!("layer3 SELECT SUM(amount): {ns} ns/row (min)");
 
     // Layer 4: full materialization.
     let ns = measure_min!(ITERS, {
-        let outcome = session.execute("SELECT amount, label FROM probe_big", &[]).await?;
-        let ExecResult::Rows(rows) = outcome else { panic!() };
+        let outcome = session
+            .execute("SELECT amount, label FROM probe_big", &[])
+            .await?;
+        let ExecResult::Rows(rows) = outcome else {
+            panic!()
+        };
         std::hint::black_box(rows.into_rows().len());
     });
     println!("layer4 SELECT amount,label materialized: {ns} ns/row (min)");
@@ -170,14 +182,22 @@ async fn run() -> Result<()> {
         base += 1000;
     }
     let ns = measure_min!(ITERS, {
-        let outcome = msession.execute("SELECT COUNT(*) FROM probe_big", &[]).await?;
-        let ExecResult::Rows(rows) = outcome else { panic!() };
+        let outcome = msession
+            .execute("SELECT COUNT(*) FROM probe_big", &[])
+            .await?;
+        let ExecResult::Rows(rows) = outcome else {
+            panic!()
+        };
         std::hint::black_box(rows.into_rows());
     });
     println!("layer5 COUNT(*) memory backend: {ns} ns/row (min)");
     let ns = measure_min!(ITERS, {
-        let outcome = msession.execute("SELECT SUM(amount) FROM probe_big", &[]).await?;
-        let ExecResult::Rows(rows) = outcome else { panic!() };
+        let outcome = msession
+            .execute("SELECT SUM(amount) FROM probe_big", &[])
+            .await?;
+        let ExecResult::Rows(rows) = outcome else {
+            panic!()
+        };
         std::hint::black_box(rows.into_rows());
     });
     println!("layer5 SUM(amount) memory backend: {ns} ns/row (min)");

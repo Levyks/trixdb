@@ -117,7 +117,10 @@ async fn run() -> Result<()> {
     let mut base = 1i64;
     while base <= SMALL_ROWS {
         let rows = batch_rows(base, 500.min(SMALL_ROWS - base + 1), "label");
-        session.execute_many(&insert_small, &rows).await.map_err(|e| anyhow::anyhow!(e.error.to_string()))?;
+        session
+            .execute_many(&insert_small, &rows)
+            .await
+            .map_err(|e| anyhow::anyhow!(e.error.to_string()))?;
         session.commit().await?;
         base += 500;
     }
@@ -132,11 +135,17 @@ async fn run() -> Result<()> {
     let mut base = 1i64;
     while base <= rows_total {
         let rows = batch_rows(base, 1000.min(rows_total - base + 1), "big-label");
-        session.execute_many(&insert_big, &rows).await.map_err(|e| anyhow::anyhow!(e.error.to_string()))?;
+        session
+            .execute_many(&insert_big, &rows)
+            .await
+            .map_err(|e| anyhow::anyhow!(e.error.to_string()))?;
         session.commit().await?;
         base += 1000;
     }
-    println!("seeded bench_big ({rows_total} rows) in {:?}", seed.elapsed());
+    println!(
+        "seeded bench_big ({rows_total} rows) in {:?}",
+        seed.elapsed()
+    );
 
     let mut results: Vec<String> = Vec::new();
     let light = iters();
@@ -240,7 +249,9 @@ async fn run() -> Result<()> {
     let mut stats = Stats::new();
     for i in 0..heavy + 3 {
         let started = Instant::now();
-        let outcome = session.execute("SELECT COUNT(*) FROM bench_big", &[]).await?;
+        let outcome = session
+            .execute("SELECT COUNT(*) FROM bench_big", &[])
+            .await?;
         if i >= 3 {
             stats.record(started);
         }
@@ -248,7 +259,11 @@ async fn run() -> Result<()> {
             panic!("count returned no rows")
         };
         let rows = rows.into_rows();
-        assert_eq!(rows[0].values[0], Value::Int64(rows_total), "row count drifted");
+        assert_eq!(
+            rows[0].values[0],
+            Value::Int64(rows_total),
+            "row count drifted"
+        );
     }
     results.push(stats.json("full_scan_count"));
 
@@ -256,7 +271,9 @@ async fn run() -> Result<()> {
     let mut stats = Stats::new();
     for i in 0..heavy + 3 {
         let started = Instant::now();
-        let outcome = session.execute("SELECT SUM(amount) FROM bench_big", &[]).await?;
+        let outcome = session
+            .execute("SELECT SUM(amount) FROM bench_big", &[])
+            .await?;
         if i >= 3 {
             stats.record(started);
         }

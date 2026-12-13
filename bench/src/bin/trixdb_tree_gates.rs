@@ -13,7 +13,7 @@ use std::hint::black_box;
 use std::sync::Arc;
 use std::time::Instant;
 
-use trixdb_storage::memory_tree::{copy_metrics, reset_copy_metrics, Tree};
+use trixdb_storage::memory_tree::{Tree, copy_metrics, reset_copy_metrics};
 
 fn key(index: u64) -> Arc<[u8]> {
     index.to_be_bytes().into()

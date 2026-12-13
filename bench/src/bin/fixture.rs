@@ -91,7 +91,9 @@ async fn measure_n(workload: &'static str, seed_rows: u64, concurrency: usize, t
     let mut test_indices: Vec<usize> = (0..tests).collect();
     let mut completed = 0usize;
     while !test_indices.is_empty() {
-        let batch: Vec<usize> = test_indices.drain(..concurrency.min(test_indices.len())).collect();
+        let batch: Vec<usize> = test_indices
+            .drain(..concurrency.min(test_indices.len()))
+            .collect();
         let mut handles = Vec::new();
         for test_index in batch {
             let image = image.clone();

@@ -339,6 +339,48 @@ commit and pays 7.8× for it on the transfer workload (1,183µs vs 153µs).
 trixdb's default is the safe one; sqlite's numbers in this harness are not
 power-loss-durable.
 
+## Turso comparison (schema v2, added 2026-02-01)
+
+`results-v2-current.json` now includes `turso-file`/`turso-memory` (turso
+0.8.4, the pure-Rust SQLite rewrite). Zero checksum mismatches across all
+11 engines — every engine returned byte-identical results on every
+workload. Head-to-head (5,000-account workload):
+
+| workload | trixdb-mem | turso-mem | trixdb-file | turso-file | reading |
+|---|---:|---:|---:|---:|---|
+| point select | 1.9µs | 11.4µs | 2.0µs | 10.6µs | **trixdb 5-6× faster** |
+| range scan 100 rows | 33µs | 61µs | 24µs | 35µs | trixdb 1.5-1.9× faster |
+| index branch scan | 35µs | 37µs | 35µs | 34µs | parity |
+| grouped aggregate | 1,322µs | 1,109µs | 1,485µs | 938µs | turso 1.2-1.6× faster |
+| join+count | 137µs | 32µs | 153µs | 31µs | **turso 4-5× faster — trixdb's biggest gap** |
+| bulk insert rows/s | 144k | 337k | 51k | 83k | turso 1.6-2.4× faster |
+| transfer txn | 19µs | 17µs | 1,153µs | 949µs | parity (both durable) |
+
+Durability note that makes the file-mode write comparison meaningful:
+turso's default is `synchronous=FULL` — fsync per commit, the same
+durability contract as trixdb-file's immediate mode. The file-mode
+transfer-txn parity (949µs vs 1,153µs) is therefore a genuine
+apples-to-apples durable-commit comparison, unlike sqlite-file's 47µs
+WAL/NORMAL number, which can lose commits on power failure. Turso's
+write cost is its fsync; so is trixdb's.
+
+Interpretation:
+
+- **trixdb wins the read path against turso.** Turso pays 10µs+ even for
+  a primary-key point select (sqlite-c does it in 0.6µs) — per-operation
+  async/statement-machinery overhead in a young engine. trixdb's direct
+  index probe is 5-6× cheaper.
+- **turso wins joins, bulk insert, and grouped aggregation** — it
+  inherits sqlite-grade query planning (the join gap is now confirmed
+  against TWO independent sqlite-family implementations, so it is
+  unambiguously a trixdb planner/execution gap, not an artifact).
+- Against sqlite-c itself, turso is uniformly slower (2-18× depending on
+  workload) — the rewrite has not yet caught the original. Since trixdb
+  beats turso on reads and loses to sqlite on reads, the engine-maturity
+  ordering on this workload is consistent: sqlite-c > turso ≈ trixdb
+  overall, with trixdb ahead on point/range reads and behind on
+  joins/aggregation/bulk writes.
+
 Same-technology reference point: against `gluesql-redb` — the other
 pure-Rust redb-backed SQL engine — trixdb wins every workload by 5-25×
 (e.g. join 218µs vs 3,855µs). The gap to SQLite is engine maturity, not

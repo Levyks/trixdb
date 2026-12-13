@@ -21,7 +21,10 @@ async fn run() -> Result<()> {
         let mut session = db.session();
         for index in 0..tables {
             session
-                .execute(&format!("CREATE TABLE t{index} (id INTEGER PRIMARY KEY, v INTEGER)"), &[])
+                .execute(
+                    &format!("CREATE TABLE t{index} (id INTEGER PRIMARY KEY, v INTEGER)"),
+                    &[],
+                )
                 .await
                 .map_err(|e| anyhow::anyhow!("{e}"))?;
         }

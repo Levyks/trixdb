@@ -6,8 +6,8 @@ use std::time::Instant;
 
 use anyhow::Result;
 use trixdb_core::Value;
-use trixdb_sql::{Engine, ExecResult, SessionConfig};
 use trixdb_sql::prepared::Outcome;
+use trixdb_sql::{Engine, ExecResult, SessionConfig};
 
 fn main() -> Result<()> {
     let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -51,7 +51,9 @@ async fn run() -> Result<()> {
     let start = Instant::now();
     for index in 0..ROUNDS {
         let key = (index % 1000) as i64;
-        let execution = session.execute_prepared(&stmt, &[Value::Int64(key)]).await?;
+        let execution = session
+            .execute_prepared(&stmt, &[Value::Int64(key)])
+            .await?;
         let Outcome::Rows(mut cursor) = execution.outcome else {
             panic!()
         };
@@ -90,7 +92,13 @@ async fn run() -> Result<()> {
     let prepared_insert = start.elapsed().as_micros() as f64 / ROUNDS as f64;
 
     println!("workload,text_us,prepared_us,ratio");
-    println!("point-select,{text_select:.1},{prepared_select:.1},{:.2}", text_select / prepared_select);
-    println!("point-insert,{text_insert:.1},{prepared_insert:.1},{:.2}", text_insert / prepared_insert);
+    println!(
+        "point-select,{text_select:.1},{prepared_select:.1},{:.2}",
+        text_select / prepared_select
+    );
+    println!(
+        "point-insert,{text_insert:.1},{prepared_insert:.1},{:.2}",
+        text_insert / prepared_insert
+    );
     Ok(())
 }

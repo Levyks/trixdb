@@ -21,7 +21,9 @@ fn main() -> Result<()> {
 }
 
 async fn run() -> Result<()> {
-    println!("backend,commits,batch_txns,validation_ns_per_commit,apply_ns_per_commit,publication_ns_per_commit,payload_bytes_per_commit,history_keys_per_commit,wall_us_per_commit");
+    println!(
+        "backend,commits,batch_txns,validation_ns_per_commit,apply_ns_per_commit,publication_ns_per_commit,payload_bytes_per_commit,history_keys_per_commit,wall_us_per_commit"
+    );
 
     // Memory inline.
     let memory = Storage::in_memory()?;

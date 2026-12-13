@@ -944,6 +944,220 @@ impl BenchEngine for DuckdbEngine {
     }
 }
 
+// ---------- Turso ----------
+
+/// Turso (pure-Rust SQLite rewrite) is async-native; the harness trait is
+/// synchronous, so the adapter owns a dedicated current-thread runtime and
+/// blocks on each operation. Prepared statements go through turso's
+/// `prepare_cached` for parity with the rusqlite adapter.
+struct TursoEngine {
+    rt: tokio::runtime::Runtime,
+    conn: turso::Connection,
+    memory: bool,
+}
+
+impl TursoEngine {
+    fn new(memory: bool, path: Option<&Path>) -> Result<Self> {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .context("build turso runtime")?;
+        let db = rt
+            .block_on(async {
+                if memory {
+                    turso::Builder::new_local(":memory:").build().await
+                } else {
+                    let raw = path.expect("turso path").to_string_lossy().into_owned();
+                    turso::Builder::new_local(&raw).build().await
+                }
+            })
+            .map_err(|error| anyhow!("open turso benchmark database: {error}"))?;
+        let conn = db
+            .connect()
+            .map_err(|error| anyhow!("connect turso benchmark database: {error}"))?;
+        Ok(Self { rt, conn, memory })
+    }
+
+    fn query_rows(
+        &mut self,
+        sql: &str,
+        params: impl turso::IntoParams + Send,
+    ) -> Result<Vec<BenchRow>> {
+        self.rt.block_on(async {
+            let mut rows = self
+                .conn
+                .query(sql, params)
+                .await
+                .map_err(|error| anyhow!("turso query: {error}"))?;
+            let mut out = Vec::new();
+            while let Some(row) = rows
+                .next()
+                .await
+                .map_err(|error| anyhow!("turso row iteration: {error}"))?
+            {
+                let width = row.column_count();
+                let mut bench_row = Vec::with_capacity(width);
+                for index in 0..width {
+                    let value = row
+                        .get_value(index)
+                        .map_err(|error| anyhow!("turso value decode: {error}"))?;
+                    bench_row.push(bench_value_from_turso(&value)?);
+                }
+                out.push(bench_row);
+            }
+            Ok(out)
+        })
+    }
+
+    fn execute_cached(&mut self, sql: &str, params: impl turso::IntoParams + Send) -> Result<u64> {
+        self.rt.block_on(async {
+            let mut stmt = self
+                .conn
+                .prepare_cached(sql)
+                .await
+                .map_err(|error| anyhow!("turso prepare: {error}"))?;
+            let affected = stmt
+                .execute(params)
+                .await
+                .map_err(|error| anyhow!("turso execute: {error}"))?;
+            validate_affected(affected)
+        })
+    }
+}
+
+fn bench_value_from_turso(value: &turso::Value) -> Result<BenchValue> {
+    Ok(match value {
+        turso::Value::Null => BenchValue::Null,
+        turso::Value::Integer(v) => BenchValue::Int(*v),
+        turso::Value::Text(v) => BenchValue::Text(v.clone()),
+        other => return Err(anyhow!("unsupported turso value in benchmark: {other:?}")),
+    })
+}
+
+impl BenchEngine for TursoEngine {
+    fn name(&self) -> &'static str {
+        if self.memory {
+            "turso-memory"
+        } else {
+            "turso-file"
+        }
+    }
+
+    fn notes(&self) -> &'static str {
+        if self.memory {
+            "in-memory turso; cached prepared statements"
+        } else {
+            "file turso; engine defaults (native MVCC); cached prepared statements"
+        }
+    }
+
+    fn setup(&mut self) -> Result<()> {
+        self.rt.block_on(async {
+            for sql in setup_sql() {
+                self.conn
+                    .execute_batch(sql)
+                    .await
+                    .map_err(|error| anyhow!("turso setup: {error}"))?;
+            }
+            Ok(())
+        })
+    }
+
+    fn begin(&mut self) -> Result<()> {
+        self.rt.block_on(async {
+            self.conn
+                .execute_batch("BEGIN")
+                .await
+                .map_err(|error| anyhow!("turso begin: {error}"))?;
+            Ok(())
+        })
+    }
+
+    fn commit(&mut self) -> Result<()> {
+        self.rt.block_on(async {
+            self.conn
+                .execute_batch("COMMIT")
+                .await
+                .map_err(|error| anyhow!("turso commit: {error}"))?;
+            Ok(())
+        })
+    }
+
+    fn rollback(&mut self) -> Result<()> {
+        self.rt.block_on(async {
+            self.conn
+                .execute_batch("ROLLBACK")
+                .await
+                .map_err(|error| anyhow!("turso rollback: {error}"))?;
+            Ok(())
+        })
+    }
+
+    fn insert_account(&mut self, row: &AccountRow) -> Result<u64> {
+        self.execute_cached(
+            "INSERT INTO bench_accounts(id, branch, balance_cents, name) VALUES ($1, $2, $3, $4)",
+            (row.id, row.branch, row.balance_cents, row.name.clone()),
+        )
+    }
+
+    fn insert_audit(&mut self, id: i64, account_id: i64, amount_cents: i64) -> Result<u64> {
+        self.execute_cached(
+            "INSERT INTO bench_audit(id, account_id, amount_cents) VALUES ($1, $2, $3)",
+            (id, account_id, amount_cents),
+        )
+    }
+
+    fn update_balance(&mut self, id: i64, delta_cents: i64) -> Result<u64> {
+        self.execute_cached(
+            "UPDATE bench_accounts SET balance_cents = balance_cents + $1 WHERE id = $2",
+            (delta_cents, id),
+        )
+    }
+
+    fn point_select(&mut self, id: i64) -> Result<Vec<BenchRow>> {
+        self.query_rows(
+            "SELECT id, branch, balance_cents, name FROM bench_accounts WHERE id = $1",
+            [id],
+        )
+    }
+
+    fn range_scan(&mut self, start_id: i64, end_id: i64) -> Result<Vec<BenchRow>> {
+        self.query_rows(
+            "SELECT id, branch, balance_cents, name FROM bench_accounts WHERE id >= $1 AND id < $2 ORDER BY id",
+            [start_id, end_id],
+        )
+    }
+
+    fn branch_scan(&mut self, branch: i64) -> Result<Vec<BenchRow>> {
+        self.query_rows(
+            "SELECT id, branch, balance_cents, name FROM bench_accounts WHERE branch = $1",
+            [branch],
+        )
+    }
+
+    fn aggregate_accounts(&mut self) -> Result<Vec<BenchRow>> {
+        self.query_rows(
+            "SELECT branch, COUNT(*), SUM(balance_cents) FROM bench_accounts GROUP BY branch ORDER BY branch",
+            (),
+        )
+    }
+
+    fn join_audit_count(&mut self, branch: i64) -> Result<Vec<BenchRow>> {
+        self.query_rows(
+            "SELECT COUNT(*) FROM bench_accounts a JOIN bench_audit t ON t.account_id = a.id WHERE a.branch = $1",
+            [branch],
+        )
+    }
+
+    fn export_accounts(&mut self) -> Result<Vec<AccountRow>> {
+        accounts_from_rows(&self.query_rows(EXPORT_ACCOUNTS_SQL, ())?)
+    }
+
+    fn export_audit(&mut self) -> Result<Vec<AuditRow>> {
+        audit_from_rows(&self.query_rows(EXPORT_AUDIT_SQL, ())?)
+    }
+}
+
 // ---------- construction ----------
 
 pub fn available_engines() -> &'static [&'static str] {
@@ -957,6 +1171,8 @@ pub fn available_engines() -> &'static [&'static str] {
         "gluesql-memory",
         "duckdb-file",
         "duckdb-memory",
+        "turso-file",
+        "turso-memory",
     ]
 }
 
@@ -1008,6 +1224,11 @@ pub fn create_engine(kind: &str, root: &Path) -> Result<Box<dyn BenchEngine>> {
             Some(&root.join("duckdb.db")),
         )?)),
         "duckdb-memory" => Ok(Box::new(DuckdbEngine::new(true, None)?)),
+        "turso-file" => Ok(Box::new(TursoEngine::new(
+            false,
+            Some(&root.join("turso.db")),
+        )?)),
+        "turso-memory" => Ok(Box::new(TursoEngine::new(true, None)?)),
         other => Err(anyhow!(
             "unknown engine `{other}`; available: {}",
             available_engines().join(",")
