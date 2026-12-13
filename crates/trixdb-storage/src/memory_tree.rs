@@ -204,36 +204,36 @@ impl Tree {
         if start >= end {
             return Scan {
                 frames: Vec::new(),
-                leaf_entries: Vec::new(),
+                leaf: self.root.clone(),
                 leaf_index: 0,
                 end: end.into(),
                 done: true,
             };
         }
         let mut frames = Vec::new();
-        let mut node = &self.root;
-        let leaf_entries;
+        let mut node = self.root.clone();
         let leaf_index;
         loop {
-            match &**node {
+            match &*node {
                 Node::Leaf(entries) => {
                     leaf_index = entries.partition_point(|(probe, _)| probe.as_ref() < start);
-                    // Safety-free lifetime juggling: entries are borrowed
-                    // from `self` through the root chain. The Scan iterator
-                    // instead owns cloned Arc handles; fill below.
-                    leaf_entries = entries.clone();
                     break;
                 }
                 Node::Branch(children) => {
                     let index = child_index(children, start);
-                    frames.push((children.clone(), index));
-                    node = &children[index].ptr;
+                    let child = children[index].ptr.clone();
+                    // The frame holds the branch node itself — nodes are
+                    // immutable once published, so one Arc clone per level
+                    // keeps the descent path alive without copying a single
+                    // child slot (E7b).
+                    frames.push((node.clone(), index));
+                    node = child;
                 }
             }
         }
         Scan {
             frames,
-            leaf_entries,
+            leaf: node,
             leaf_index,
             end: end.into(),
             done: false,
@@ -248,35 +248,34 @@ impl Tree {
         if start >= end {
             return ReverseScan {
                 frames: Vec::new(),
-                leaf_entries: Vec::new(),
+                leaf: self.root.clone(),
                 leaf_index: 0,
                 start: start.into(),
                 done: true,
             };
         }
         let mut frames = Vec::new();
-        let mut node = &self.root;
-        let leaf_entries;
+        let mut node = self.root.clone();
         let leaf_index;
         loop {
-            match &**node {
+            match &*node {
                 Node::Leaf(entries) => {
                     // Entries strictly below `end` are candidates; iteration
                     // begins at the greatest of them.
                     leaf_index = entries.partition_point(|(probe, _)| probe.as_ref() < end);
-                    leaf_entries = entries.clone();
                     break;
                 }
                 Node::Branch(children) => {
                     let index = child_index(children, end);
-                    frames.push((children.clone(), index));
-                    node = &children[index].ptr;
+                    let child = children[index].ptr.clone();
+                    frames.push((node.clone(), index));
+                    node = child;
                 }
             }
         }
         ReverseScan {
             frames,
-            leaf_entries,
+            leaf: node,
             leaf_index,
             start: start.into(),
             done: false,
@@ -645,12 +644,29 @@ fn merge_nodes(into: &mut Node, other: Node) {
 /// captured at construction; since nodes are immutable the iterator is a
 /// stable view even across later mutations of the source tree.
 pub struct Scan {
-    /// (children, current index) per branch level, leaf at the bottom.
-    frames: Vec<(Vec<Child>, usize)>,
-    leaf_entries: Vec<(Bytes, Bytes)>,
+    /// (branch node, current child index) per level above the leaf. Nodes
+    /// are immutable once published, so holding the node `Arc` — not a copy
+    /// of its children — keeps the path alive at zero per-scan copy cost
+    /// (E7b): construction clones one `Arc` per tree level, never a vector
+    /// of slots.
+    frames: Vec<(Arc<Node>, usize)>,
+    /// The current leaf node, held alive by its `Arc`; entries are read
+    /// through it by index instead of copied out per leaf visit.
+    leaf: Arc<Node>,
     leaf_index: usize,
     end: Box<[u8]>,
     done: bool,
+}
+
+impl Scan {
+    /// Entries of the current leaf node. The leaf frame invariant makes
+    /// this unconditional: scans never hold a branch in `leaf`.
+    fn leaf_entries(&self) -> &[(Bytes, Bytes)] {
+        match &*self.leaf {
+            Node::Leaf(entries) => entries,
+            Node::Branch(_) => unreachable!("scan leaf frame holds a branch"),
+        }
+    }
 }
 
 impl Iterator for Scan {
@@ -661,8 +677,9 @@ impl Iterator for Scan {
             if self.done {
                 return None;
             }
-            if self.leaf_index < self.leaf_entries.len() {
-                let (key, value) = self.leaf_entries[self.leaf_index].clone();
+            let entries = self.leaf_entries();
+            if self.leaf_index < entries.len() {
+                let (key, value) = entries[self.leaf_index].clone();
                 if key.as_ref() >= self.end.as_ref() {
                     self.done = true;
                     return None;
@@ -681,14 +698,24 @@ impl Iterator for Scan {
 
 /// Reverse cursor over the persistent tree; see [`MemoryTree::scan_reverse`].
 pub struct ReverseScan {
-    /// (children, current index) per branch level, leaf at the bottom.
-    frames: Vec<(Vec<Child>, usize)>,
-    leaf_entries: Vec<(Bytes, Bytes)>,
+    /// (branch node, current child index) per level — see [`Scan`].
+    frames: Vec<(Arc<Node>, usize)>,
+    /// Current leaf node held by `Arc`; entries read through it by index.
+    leaf: Arc<Node>,
     /// Invariant: entries at indices `< leaf_index` are still candidates;
     /// iteration yields `leaf_index - 1` next.
     leaf_index: usize,
     start: Box<[u8]>,
     done: bool,
+}
+
+impl ReverseScan {
+    fn leaf_entries(&self) -> &[(Bytes, Bytes)] {
+        match &*self.leaf {
+            Node::Leaf(entries) => entries,
+            Node::Branch(_) => unreachable!("scan leaf frame holds a branch"),
+        }
+    }
 }
 
 impl Iterator for ReverseScan {
@@ -700,7 +727,7 @@ impl Iterator for ReverseScan {
                 return None;
             }
             if self.leaf_index > 0 {
-                let (key, value) = self.leaf_entries[self.leaf_index - 1].clone();
+                let (key, value) = self.leaf_entries()[self.leaf_index - 1].clone();
                 if key.as_ref() < self.start.as_ref() {
                     self.done = true;
                     return None;
@@ -720,22 +747,26 @@ impl ReverseScan {
     fn descend_prev_leaf(&mut self) -> bool {
         // Pop up until a frame can step to a lower sibling, then descend
         // rightmost to the previous leaf.
-        while let Some((children, index)) = self.frames.pop() {
+        while let Some((node, index)) = self.frames.pop() {
+            let children = match &*node {
+                Node::Branch(children) => children,
+                Node::Leaf(_) => unreachable!("scan frames hold branches"),
+            };
             if index > 0 {
                 let prev_index = index - 1;
                 let mut child_ptr = children[prev_index].ptr.clone();
-                self.frames.push((children, prev_index));
+                self.frames.push((node.clone(), prev_index));
                 loop {
                     match &*child_ptr {
                         Node::Leaf(entries) => {
-                            self.leaf_entries = entries.clone();
                             self.leaf_index = entries.len();
+                            self.leaf = child_ptr;
                             return true;
                         }
                         Node::Branch(grandchildren) => {
                             let last = grandchildren.len() - 1;
                             let next = grandchildren[last].ptr.clone();
-                            self.frames.push((grandchildren.clone(), last));
+                            self.frames.push((child_ptr.clone(), last));
                             child_ptr = next;
                         }
                     }
@@ -750,21 +781,25 @@ impl Scan {
     fn descend_next_leaf(&mut self) -> bool {
         // Pop up until a frame can advance to a sibling, then descend
         // leftmost to the next leaf.
-        while let Some((children, index)) = self.frames.pop() {
+        while let Some((node, index)) = self.frames.pop() {
+            let children = match &*node {
+                Node::Branch(children) => children,
+                Node::Leaf(_) => unreachable!("scan frames hold branches"),
+            };
             if index + 1 < children.len() {
                 let next_index = index + 1;
                 let mut child_ptr = children[next_index].ptr.clone();
-                self.frames.push((children, next_index));
+                self.frames.push((node.clone(), next_index));
                 loop {
                     match &*child_ptr {
-                        Node::Leaf(entries) => {
-                            self.leaf_entries = entries.clone();
+                        Node::Leaf(_) => {
                             self.leaf_index = 0;
+                            self.leaf = child_ptr;
                             return true;
                         }
                         Node::Branch(grandchildren) => {
                             let next = grandchildren[0].ptr.clone();
-                            self.frames.push((grandchildren.clone(), 0));
+                            self.frames.push((child_ptr.clone(), 0));
                             child_ptr = next;
                         }
                     }
