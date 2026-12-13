@@ -550,3 +550,20 @@ Two halves of the wire-ownership finding landed:
    batches) still runs inline on the connection task — same worker-pool
    treatment is the follow-up; driver-level break tests (oracle-rs cancel
    end-to-end) and disconnect-during-cancel scenarios not yet added.
+
+### H consumer alignment (sybil 5d34ec8) — push gate documented
+
+Finding H's source-mismatch half: sybil's CI/Dockerfile pinned tnswire
+`c5aa1d6`, which predates the typed contract module every consumer builds
+against — a clean checkout could not compile. Pins updated to the verified
+revision `4b6080d` (G EOF-protocol commit): fresh clone at the pin contains
+contract.rs and compiles clean; sybil lib (76) + translate_golden (2)
+suites green against it.
+
+**Exact remaining gate (requires user action)**: tnswire is 18 commits
+ahead of origin/master, sybil 7 — the pinned revision is unreachable until
+both remotes are pushed. Pushing is withheld pending explicit user
+approval. After pushing, CI/Docker materialization becomes reproducible;
+crates.io publication remains forbidden/documented as the release-time
+gate alongside the local-registry verification residue in the packaging
+section above.
