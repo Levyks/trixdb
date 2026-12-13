@@ -55,6 +55,53 @@ pub fn unique_index_guard_prefix(table_id: u32, index_id: u32) -> Vec<u8> {
     out
 }
 
+/// Owner payload of a uniqueness guard (K3.3). Guards are no longer empty
+/// markers: each carries the identity of the row that owns the constraint
+/// slot, so validation can distinguish a live conflicting row from retired
+/// owner debt (reclaimable) or corruption (fail closed) with point reads.
+///
+/// Layout: `[version u8 = 1][partition u64 BE][generation u64 BE][canonical
+/// encoded PK suffix]`. The generation is the table-incarnation generation
+/// reserved by the K1 format — always zero until incarnations land with the
+/// C3-coupled slice; the field exists so the encoding never changes again.
+pub const GUARD_OWNER_VERSION: u8 = 1;
+const GUARD_OWNER_HEADER_LEN: usize = 1 + 8 + 8;
+
+pub fn encode_guard_owner(partition: u64, generation: u64, canonical_pk_key: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(GUARD_OWNER_HEADER_LEN + canonical_pk_key.len());
+    out.push(GUARD_OWNER_VERSION);
+    out.extend_from_slice(&partition.to_be_bytes());
+    out.extend_from_slice(&generation.to_be_bytes());
+    out.extend_from_slice(canonical_pk_key);
+    out
+}
+
+/// Decode a guard owner with checked bounds. Malformed owners are corruption:
+/// callers must fail closed rather than treat the guard as absent or foreign.
+pub fn decode_guard_owner(bytes: &[u8]) -> Result<(u64, u64, &[u8]), DbError> {
+    if bytes.len() <= GUARD_OWNER_HEADER_LEN {
+        return Err(DbError::Storage(format!(
+            "malformed guard owner: {} bytes, need more than {GUARD_OWNER_HEADER_LEN}",
+            bytes.len()
+        )));
+    }
+    if bytes[0] != GUARD_OWNER_VERSION {
+        return Err(DbError::Storage(format!(
+            "unsupported guard owner version {}",
+            bytes[0]
+        )));
+    }
+    let mut partition_bytes = [0u8; 8];
+    partition_bytes.copy_from_slice(&bytes[1..9]);
+    let mut generation_bytes = [0u8; 8];
+    generation_bytes.copy_from_slice(&bytes[9..17]);
+    Ok((
+        u64::from_be_bytes(partition_bytes),
+        u64::from_be_bytes(generation_bytes),
+        &bytes[GUARD_OWNER_HEADER_LEN..],
+    ))
+}
+
 /// Half-open range containing every unique-index guard of one index.
 pub fn unique_index_guard_range(table_id: u32, index_id: u32) -> (Vec<u8>, Vec<u8>) {
     let start = unique_index_guard_prefix(table_id, index_id);

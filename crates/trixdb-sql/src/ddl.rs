@@ -598,15 +598,22 @@ pub fn create_index(
         }
         seen.push(values.clone());
         let key_values = key_codec::canonical_key_tuple(&table.index_types(&index), &values)?;
+        let pk_values = table.pk_values(&row.values);
+        let pk_values = key_codec::canonical_key_tuple(&table.pk_types(), &pk_values)?;
         if create.unique && index.nulls.guard_required(&values) {
+            // Backfilled guards are owner-bearing exactly like live writes:
+            // validation of later claims depends on the owner identity.
+            let owner = crate::keyutil::encode_guard_owner(
+                row.partition,
+                0,
+                &key_codec::encode_composite_key(&pk_values, &[]),
+            );
             txn.put(
                 0,
                 unique_index_guard_key(table.id, index.id, &key_values),
-                Vec::new(),
+                owner,
             );
         }
-        let pk_values = table.pk_values(&row.values);
-        let pk_values = key_codec::canonical_key_tuple(&table.pk_types(), &pk_values)?;
         let key = key_codec::index_key(table.id, index.id, &key_values, &desc, &pk_values);
         txn.put(row.partition, key, Vec::new());
     }

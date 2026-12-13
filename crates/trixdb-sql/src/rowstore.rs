@@ -1067,6 +1067,33 @@ pub(crate) fn write_row_and_indexes_visible(
     write_row_and_indexes_impl(txn, Some(catalog), table, partition, row)
 }
 
+/// Validate one guard claim before writing (K3.3). The guard key is read
+/// from the merged snapshot plus pending writes — never the raw snapshot —
+/// and every outcome is explicit:
+/// - absent: the claim is free;
+/// - owned by a row still live in this cut: UniqueViolation;
+/// - owned by a retired row (no live row at the owner identity): reclaimable
+///   debt, the new claim overwrites it;
+/// - malformed owner bytes: corruption — fail closed, never treat as free.
+fn validate_guard_claim(
+    txn: &Transaction,
+    table: &TableDef,
+    guard_key: &[u8],
+    what: &str,
+) -> Result<(), DbError> {
+    let Some(bytes) = txn.get(0, guard_key)? else {
+        return Ok(());
+    };
+    let (owner_partition, _generation, pk_suffix) = crate::keyutil::decode_guard_owner(&bytes)?;
+    let owner_row_key = row_key_for_pk_suffix(table.id, pk_suffix);
+    if txn.get(owner_partition, &owner_row_key)?.is_some() {
+        return Err(DbError::UniqueViolation(what.to_string()));
+    }
+    // Retired-owner debt: the owning row is gone in this cut, so the claim is
+    // reclaimable. The overwrite below is a real OCC write either way.
+    Ok(())
+}
+
 fn write_row_and_indexes_impl(
     txn: &mut Transaction,
     catalog: Option<&Catalog>,
@@ -1081,32 +1108,40 @@ fn write_row_and_indexes_impl(
             table.qualified_name()
         )));
     }
+    // Owner-bearing guards (K3.3): every guard this row writes carries its
+    // identity — partition, incarnation generation (zero until incarnations
+    // exist) and canonical PK key bytes — so conflicts distinguish a live
+    // owner row from retired owner debt, and corruption fails closed.
+    let owner_value = crate::keyutil::encode_guard_owner(
+        partition,
+        0,
+        &row_key[key_codec::row_prefix(table.id).len()..],
+    );
     let pk_guard = partitioned_user_primary_key_guard(table, row)?;
-    if let Some(guard_key) = &pk_guard
-        && txn.get(0, guard_key)?.is_some()
-    {
-        return Err(DbError::UniqueViolation(format!(
-            "primary key on {}",
-            table.qualified_name()
-        )));
+    if let Some(guard_key) = &pk_guard {
+        validate_guard_claim(
+            txn,
+            table,
+            guard_key,
+            &format!("primary key on {}", table.qualified_name()),
+        )?;
     }
     let unique_guards = unique_index_guards(table, row)?;
     for (guard_key, index) in &unique_guards {
-        if txn.get(0, guard_key)?.is_some() {
-            return Err(DbError::UniqueViolation(format!(
-                "unique index {} on {}",
-                index.name,
-                table.qualified_name()
-            )));
-        }
+        validate_guard_claim(
+            txn,
+            table,
+            guard_key,
+            &format!("unique index {} on {}", index.name, table.qualified_name()),
+        )?;
     }
     enforce_unique_indexes_impl(txn, catalog, table, partition, row, None)?;
     let encoded_row = key_codec::encode_row(row)?;
     if let Some(guard_key) = pk_guard {
-        txn.put(0, guard_key, Vec::new());
+        txn.put(0, guard_key, owner_value.clone());
     }
     for (guard_key, _) in &unique_guards {
-        txn.put(0, guard_key.clone(), Vec::new());
+        txn.put(0, guard_key.clone(), owner_value.clone());
     }
     txn.put(partition, row_key, encoded_row);
     for (index_key, _) in index_keys {
