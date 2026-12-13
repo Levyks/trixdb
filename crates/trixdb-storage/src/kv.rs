@@ -718,39 +718,52 @@ impl RedbKv {
             .get(&FORMAT_MARKER_KEY[..])
             .map_err(storage_error)?
             .map(|value| value.value().to_vec());
-        let mut key_count = 0usize;
-        {
-            let rows = table.range::<&[u8]>(..).map_err(storage_error)?;
-            for item in rows {
-                item.map_err(storage_error)?;
-                key_count += 1;
-            }
+        // A valid marker settles validation with no further I/O (E7d): the
+        // store format is known-good, so the freshness scan is pointless.
+        // Only a MISSING marker needs the populated-vs-fresh distinction,
+        // and the first key in the partition answers it — at most one entry
+        // is ever inspected, never a full count of partition zero.
+        if let Some(bytes) = marker {
+            drop(table);
+            drop(read);
+            return if bytes == FORMAT_MARKER_VALUE {
+                Ok(())
+            } else {
+                Err(DbError::Storage(format!(
+                    "unsupported store format marker {bytes:?} in {};                  this build supports only the first supported format",
+                    self.root.display()
+                )))
+            };
         }
+        let populated = {
+            let mut rows = table.range::<&[u8]>(..).map_err(storage_error)?;
+            match rows.next() {
+                Some(item) => {
+                    item.map_err(storage_error)?;
+                    true
+                }
+                None => false,
+            }
+        };
         drop(table);
         drop(read);
-        match marker {
-            Some(bytes) if bytes == FORMAT_MARKER_VALUE => Ok(()),
-            Some(bytes) => Err(DbError::Storage(format!(
-                "unsupported store format marker {bytes:?} in {};                  this build supports only the first supported format",
-                self.root.display()
-            ))),
-            None if key_count == 0 => {
-                // Fresh or interrupted initialization: write the marker in one
-                // atomic transaction before admitting SQL writes.
-                let write = meta.begin_write()?;
-                {
-                    let mut table = write.open_table(KV_TABLE).map_err(storage_error)?;
-                    table
-                        .insert(&FORMAT_MARKER_KEY[..], FORMAT_MARKER_VALUE)
-                        .map_err(storage_error)?;
-                }
-                write.commit().map_err(storage_error)?;
-                Ok(())
-            }
-            None => Err(DbError::Storage(format!(
+        if populated {
+            Err(DbError::Storage(format!(
                 "store at {} is populated but carries no format marker;                  refusing to interpret unknown bytes",
                 self.root.display()
-            ))),
+            )))
+        } else {
+            // Fresh or interrupted initialization: write the marker in one
+            // atomic transaction before admitting SQL writes.
+            let write = meta.begin_write()?;
+            {
+                let mut table = write.open_table(KV_TABLE).map_err(storage_error)?;
+                table
+                    .insert(&FORMAT_MARKER_KEY[..], FORMAT_MARKER_VALUE)
+                    .map_err(storage_error)?;
+            }
+            write.commit().map_err(storage_error)?;
+            Ok(())
         }
     }
 
