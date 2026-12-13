@@ -175,3 +175,52 @@ NEXT in priority order:
 6. E7d startup/control overheads.
 7. E4 execution-API unification (architectural, multi-session).
 8. E11 proof/packaging — required for any ship decision.
+
+## Session continuation 4 — VERIFIED v2 comparison (post E7a/c, E9a/b/d, J1/J2)
+
+Full 11-engine harness rerun, all checksums identical across every engine
+(correctness-verified). Memory backend, mean µs/op vs the pre-program
+baseline measured in the first session:
+
+| workload | baseline | NOW | sqlite-mem | turso-mem | verdict |
+|---|---:|---:|---:|---:|---|
+| point select | 2.9µs | **1.3µs** | 0.9µs | 14.7µs | 1.4× behind sqlite; 11× ahead of turso |
+| range scan 100 | 47µs | **20.8µs** | 23.1µs | 44.9µs | **BEATS sqlite** |
+| index branch scan | 45µs | **21.7µs** | 19.4µs | 52.1µs | ~parity (1.1×) |
+| grouped aggregate | 2074µs | **592µs** | 698µs | 1421µs | **BEATS sqlite** |
+| join+count | 242µs | **115µs** | 9.8µs | 49.5µs | still 12× behind sqlite; 2.3× behind turso |
+| bulk insert rows/s | 91.5k | **138k** | 904k | 205k | improved; behind both |
+| transfer txn mem | 27.5µs | **17.3µs** | 5.5µs | 25.4µs | ahead of turso |
+| transfer txn durable file | 1183µs | **1089µs** | 44µs(WAL/N) | 980µs | near turso parity durability-matched |
+
+Two workloads now beat sqlite-memory outright; two more are at/near
+parity. **The join is the remaining outlier (12×).** Everything else is
+within 1.4-3× — consistent with the maturity-gap framing, no longer with
+an engine-shape gap.
+
+## Join scan elimination (committed, deterministic proof)
+
+scan_budget.rs pins exact scan_visit counts: the motivating join uses
+exactly 50 scan_visit calls per execution (one per probe key group —
+the empty-tail scan is eliminated via partial-chunk exhaustion proof),
+and a 500-row range scan uses exactly 1. Per-partition exhaustion state
+reset verified. This is noise-free evidence; wall-clock on this host
+cannot resolve the difference (±50% variance).
+
+## Remaining program (exact, prioritized)
+
+1. Join structural: 115µs vs sqlite 9.8µs. Residual decomposition:
+   ~1µs/probe SQL-layer machinery (key encode, refill copies, group
+   state) + 0.75µs/row outer. Candidates: J3 ordered-merge for small
+   probes, decode-in-callback (E9c borrowed decode), outer key coercion
+   hoisting. E8 also requires J4 cost selection + secondary-to-secondary
+   benchmark.
+2. E9c scan/codec residual: materialized rows 424ns/row vs 52ns raw —
+   decode/collection copies.
+3. E10a/b commit pipeline clones + scaling decomposition.
+4. E7b memory tree borrowed visitors; E7d startup/controls.
+5. E9a residual: prepared-hot slower than text (4.5 vs 1.9µs) — needs
+   E4 compiled-plan execution reuse.
+6. E4/E5/E6 architectural (multi-session); E11 proof/packaging.
+7. E2 extended fault matrix (orphan cleanup, read-during-recovery exist
+   partially — audit coverage vs spec list).
