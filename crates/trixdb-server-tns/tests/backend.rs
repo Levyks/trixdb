@@ -161,3 +161,86 @@ async fn returning_into_is_explicitly_deferred_to_dml_support() {
         "unexpected error: {error}"
     );
 }
+
+/// W1.3 array contract: the TrixDB batch is atomic — a failing row undoes
+/// the rows before it — and the error names the zero-based failing row.
+#[tokio::test]
+async fn batch_failure_is_atomic_with_row_index() {
+    let backend = open_backend().await;
+    backend
+        .execute_ddl(
+            "CREATE TABLE atomic_batch (id NUMBER PRIMARY KEY, v NUMBER)",
+            &[],
+        )
+        .await
+        .unwrap();
+    backend.execute_simple("COMMIT", &[]).await.ok();
+
+    // Three rows: rows 0 and 2 insert id 1 twice — row 2 violates the
+    // primary key. The batch must undo rows 0 and 1 as well.
+    let rows = vec![
+        vec![
+            BindValue::Number("1".into()),
+            BindValue::Number("10".into()),
+        ],
+        vec![
+            BindValue::Number("2".into()),
+            BindValue::Number("20".into()),
+        ],
+        vec![
+            BindValue::Number("1".into()),
+            BindValue::Number("30".into()),
+        ],
+    ];
+    let outcome = backend
+        .execute_batch("INSERT INTO atomic_batch VALUES (:1, :2)", &rows)
+        .await;
+    let error = outcome.expect_err("duplicate key in row 2 must fail the batch");
+    let rendered = error.to_string();
+    assert!(
+        rendered.contains("batch row 2"),
+        "error must carry the zero-based failing row index: {rendered}"
+    );
+
+    // Atomicity: NOTHING applied — not even rows 0 and 1. Commit first so
+    // the count reflects final state regardless of transaction visibility.
+    backend.execute_simple("COMMIT", &[]).await.ok();
+    let count = fetch_single_number(&backend, "SELECT COUNT(*) FROM atomic_batch").await;
+    // Oracle NUMBER wire encoding: 0x80 is zero.
+    assert_eq!(
+        count.as_deref(),
+        Some(&[0x80][..]),
+        "atomic batch must undo rows before the failure"
+    );
+}
+
+/// A clean batch applies every row in one statement contract.
+#[tokio::test]
+async fn batch_success_applies_all_rows() {
+    let backend = open_backend().await;
+    backend
+        .execute_ddl(
+            "CREATE TABLE clean_batch (id NUMBER PRIMARY KEY, v NUMBER)",
+            &[],
+        )
+        .await
+        .unwrap();
+    backend.execute_simple("COMMIT", &[]).await.ok();
+    let rows: Vec<Vec<BindValue>> = (1..=5)
+        .map(|i| {
+            vec![
+                BindValue::Number(i.to_string()),
+                BindValue::Number((i * 10).to_string()),
+            ]
+        })
+        .collect();
+    let affected = backend
+        .execute_batch("INSERT INTO clean_batch VALUES (:1, :2)", &rows)
+        .await
+        .unwrap();
+    assert_eq!(affected, 5);
+    backend.execute_simple("COMMIT", &[]).await.ok();
+    let count = fetch_single_number(&backend, "SELECT COUNT(*) FROM clean_batch").await;
+    // Oracle NUMBER wire encoding of 5.
+    assert_eq!(count.as_deref(), Some(&[0xC1, 6][..]));
+}

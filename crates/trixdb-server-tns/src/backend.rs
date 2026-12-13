@@ -238,6 +238,43 @@ impl OracleBackend for TrixdbBackend {
         self.execute_simple(sql, binds).await
     }
 
+    /// W1.3 array contract: the TrixDB batch is ATOMIC — a failing row undoes
+    /// the whole batch — and the error carries the zero-based failing row
+    /// index, backed by the engine's atomic `execute_many` (P2) rather than
+    /// the wire default's row-at-a-time partial application.
+    async fn execute_batch(&self, sql: &str, rows: &[Vec<BindValue>]) -> Result<u64> {
+        let sql = normalize_pass_through_placeholders(sql)?;
+        let mut values = Vec::with_capacity(rows.len());
+        for row in rows {
+            values.push(row.iter().map(bind_to_value).collect::<Result<Vec<_>>>()?);
+        }
+        let mut session = self.session.lock().await;
+        let prepared = session.prepare(&sql).await.map_err(db_error)?;
+        match session.execute_many(&prepared, &values).await {
+            Ok(result) => Ok(result.affected),
+            Err(failure) => {
+                let mut error = db_error(failure.error);
+                // Oracle reports the failing array element; carry it in the
+                // message so the client can identify the row.
+                match &mut error {
+                    Error::Ora { message, .. } => {
+                        *message = format!("{message} (batch row {})", failure.row);
+                    }
+                    Error::Backend { detail, .. } => {
+                        *detail = format!("{detail} (batch row {})", failure.row);
+                    }
+                    other => {
+                        return Err(Error::Backend {
+                            detail: format!("{other} (batch row {})", failure.row),
+                            position: None,
+                        });
+                    }
+                }
+                Err(error)
+            }
+        }
+    }
+
     async fn execute_returning(
         &self,
         _sql: &str,
