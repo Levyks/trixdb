@@ -1348,3 +1348,372 @@ pub fn drop_partition_data_and_metadata(
     delete_partition_metadata(txn, table.id, partition);
     Ok(())
 }
+
+// ---------------------------------------------------------------------------
+// Lazy streaming scans (P3.3)
+// ---------------------------------------------------------------------------
+
+/// Access-path decision for one lazy scan, shared across partitions. The
+/// decision uses only catalog and predicate metadata, never row data, and is
+/// identical to what the eager scan paths choose.
+pub(crate) enum AccessDecision {
+    /// Full-PK equality: one point lookup per partition.
+    Point { key: Vec<u8> },
+    /// PK-prefix or full row-order range scan.
+    RowRange { start: Vec<u8>, end: Vec<u8> },
+    /// Secondary-index range scan with row probes per entry.
+    IndexRange {
+        index: crate::catalog::IndexDef,
+        start: Vec<u8>,
+        end: Vec<u8>,
+        index_columns: Vec<(trixdb_core::DataType, bool)>,
+    },
+}
+
+/// Decide the access path exactly as the eager scan does. Ordering matches:
+/// point lookup beats PK range beats secondary index beats sequential rows.
+pub(crate) fn decide_access(
+    table: &TableDef,
+    predicate: Option<&BoundExpr>,
+    force_base: bool,
+) -> AccessDecision {
+    let analysis = analyze_predicate(predicate, table);
+    if !force_base {
+        if let Some(key) = full_pk_lookup_key(table, &analysis) {
+            return AccessDecision::Point { key };
+        }
+        if let Some((start, end)) = pk_scan_range(table, &analysis) {
+            return AccessDecision::RowRange { start, end };
+        }
+        if let Some((index, start, end)) = index_scan_range(table, &analysis) {
+            let index_columns = index
+                .columns
+                .iter()
+                .map(|column| {
+                    (
+                        table.columns[column.column_idx].data_type.clone(),
+                        column.desc,
+                    )
+                })
+                .collect::<Vec<_>>();
+            return AccessDecision::IndexRange {
+                index: index.clone(),
+                start,
+                end,
+                index_columns,
+            };
+        }
+    }
+    AccessDecision::RowRange {
+        start: key_codec::row_prefix(table.id),
+        end: key_codec::row_prefix_end(table.id),
+    }
+}
+
+/// Rows pulled per resume cycle. Bounded memory with amortized seek cost:
+/// a scan re-enters the ordered store at the exclusive successor of the last
+/// consumed physical key, never materializing more than one chunk.
+const SCAN_CHUNK: usize = 128;
+
+enum ScanPhase {
+    /// Currently draining buffered row bytes.
+    Rows,
+    /// Draining buffered index entries, probing one row per entry.
+    IndexEntries,
+    /// This partition is exhausted; advance to the next.
+    PartitionDone,
+}
+
+/// A lazily streaming table scan (P3.3): rows are pulled through the storage
+/// visitor in chunks of at most [`SCAN_CHUNK`], resumed by exclusive physical
+/// key bounds, and decoded one at a time as downstream operators pull. A
+/// `FETCH FIRST 1` pipeline therefore touches only a bounded prefix of the
+/// first partition regardless of table size. State is plain data — no
+/// self-referential iterators, no borrowed KV slices retained.
+pub(crate) struct LazyScan<'a> {
+    txn: &'a Transaction,
+    table: TableDef,
+    partitions: std::vec::IntoIter<PartitionMeta>,
+    current_partition: Option<PartitionMeta>,
+    access: AccessDecision,
+    needed_columns: Option<Vec<bool>>,
+    instr: Option<&'a PlanInstrumentation>,
+    /// Buffered raw row (key, bytes) pairs of the current chunk.
+    row_chunk: std::collections::VecDeque<(Vec<u8>, Vec<u8>)>,
+    /// Buffered index keys of the current chunk awaiting row probes.
+    index_chunk: std::collections::VecDeque<Vec<u8>>,
+    /// Exclusive resume position: inclusive scan start for the next chunk
+    /// within the current partition range.
+    resume: Option<Vec<u8>>,
+    /// Range end of the current partition scan.
+    range_end: Vec<u8>,
+    phase: ScanPhase,
+    point_done: bool,
+}
+
+impl<'a> LazyScan<'a> {
+    pub(crate) fn new(
+        txn: &'a Transaction,
+        table: &TableDef,
+        partitions: Vec<PartitionMeta>,
+        predicate: Option<&BoundExpr>,
+        needed_columns: Option<Vec<bool>>,
+        instr: Option<&'a PlanInstrumentation>,
+    ) -> Self {
+        let force_base = instr.is_some_and(|instr| instr.controls.force_base_scan);
+        let access = decide_access(table, predicate, force_base);
+        match &access {
+            AccessDecision::Point { .. } => {
+                if let Some(instr) = instr {
+                    instr.stats.count(&instr.stats.point_scans, 1);
+                }
+            }
+            AccessDecision::RowRange { start, end } => {
+                if let Some(instr) = instr {
+                    let is_full = *start == key_codec::row_prefix(table.id)
+                        && *end == key_codec::row_prefix_end(table.id);
+                    if is_full {
+                        instr.stats.count(&instr.stats.full_scans, 1);
+                    } else {
+                        instr.stats.count(&instr.stats.index_scans, 1);
+                    }
+                }
+            }
+            AccessDecision::IndexRange { .. } => {
+                if let Some(instr) = instr {
+                    instr.stats.count(&instr.stats.index_scans, 1);
+                }
+            }
+        }
+        Self {
+            txn,
+            table: table.clone(),
+            partitions: partitions.into_iter(),
+            current_partition: None,
+            access,
+            needed_columns,
+            instr,
+            row_chunk: std::collections::VecDeque::new(),
+            index_chunk: std::collections::VecDeque::new(),
+            resume: None,
+            range_end: Vec::new(),
+            phase: ScanPhase::PartitionDone,
+            point_done: false,
+        }
+    }
+
+    /// Pull the next row in scan order, or `None` at end of the last
+    /// partition. All storage access is chunked and resumable.
+    pub(crate) fn next_row(&mut self) -> Result<Option<LocatedRow>, DbError> {
+        loop {
+            // Drain buffered row bytes first.
+            if let Some((key, bytes)) = self.row_chunk.pop_front() {
+                let partition = self
+                    .current_partition
+                    .as_ref()
+                    .expect("active partition")
+                    .id;
+                let values =
+                    decode_scanned_row(&bytes, self.needed_columns.as_deref(), self.instr)?;
+                return Ok(Some(LocatedRow {
+                    partition,
+                    key,
+                    values,
+                }));
+            }
+            match self.phase {
+                ScanPhase::PartitionDone => {
+                    let Some(partition) = self.partitions.next() else {
+                        return Ok(None);
+                    };
+                    self.begin_partition(partition)?;
+                }
+                ScanPhase::Rows => {
+                    self.refill_rows()?;
+                }
+                ScanPhase::IndexEntries => {
+                    self.refill_index_probe()?;
+                }
+            }
+        }
+    }
+
+    fn begin_partition(&mut self, partition: PartitionMeta) -> Result<(), DbError> {
+        self.current_partition = Some(partition);
+        self.resume = None;
+        self.point_done = false;
+        match &self.access {
+            AccessDecision::Point { key } => {
+                let key = key.clone();
+                let partition_id = self.current_partition.as_ref().expect("partition").id;
+                if let Some(bytes) = self.txn.get(partition_id, &key)? {
+                    self.row_chunk.push_back((key, bytes));
+                }
+                self.phase = ScanPhase::PartitionDone;
+            }
+            AccessDecision::RowRange { start, end } => {
+                self.resume = Some(start.clone());
+                self.range_end = end.clone();
+                self.phase = ScanPhase::Rows;
+            }
+            AccessDecision::IndexRange { start, end, .. } => {
+                self.resume = Some(start.clone());
+                self.range_end = end.clone();
+                self.phase = ScanPhase::IndexEntries;
+            }
+        }
+        Ok(())
+    }
+
+    /// Pull one chunk of row bytes for the current row-range scan. Fewer
+    /// than a full chunk means the range is exhausted.
+    fn refill_rows(&mut self) -> Result<(), DbError> {
+        let partition = self.current_partition.as_ref().expect("partition").id;
+        let start = self.resume.clone().expect("resume position");
+        let end = self.range_end.clone();
+        if start >= end {
+            self.phase = ScanPhase::PartitionDone;
+            return Ok(());
+        }
+        let mut count = 0usize;
+        let mut last_key: Option<Vec<u8>> = None;
+        let mut chunk: std::collections::VecDeque<(Vec<u8>, Vec<u8>)> =
+            std::collections::VecDeque::new();
+        self.txn
+            .scan_visit(partition, &start, &end, &mut |key, value| {
+                chunk.push_back((key.to_vec(), value.to_vec()));
+                last_key = Some(key.to_vec());
+                count += 1;
+                if count >= SCAN_CHUNK {
+                    Ok(trixdb_storage::Visit::Stop)
+                } else {
+                    Ok(trixdb_storage::Visit::Continue)
+                }
+            })?;
+        self.row_chunk = chunk;
+        match last_key {
+            Some(key) if count >= SCAN_CHUNK => {
+                // Exclusive resume: key + zero byte skips exactly this key.
+                let mut next = key;
+                next.push(0);
+                self.resume = Some(next);
+            }
+            _ => {
+                self.phase = ScanPhase::PartitionDone;
+            }
+        }
+        if self.row_chunk.is_empty() {
+            self.phase = ScanPhase::PartitionDone;
+        }
+        Ok(())
+    }
+
+    /// Probe rows for buffered index entries, refilling the entry chunk when
+    /// it runs dry. Each entry maps to at most one base row; missing rows
+    /// are skipped exactly as the eager scan skips them.
+    fn refill_index_probe(&mut self) -> Result<(), DbError> {
+        loop {
+            if let Some(index_key) = self.index_chunk.pop_front() {
+                // Record resume progress by the consumed index key.
+                let mut next = index_key.clone();
+                next.push(0);
+                self.resume = Some(next);
+                let AccessDecision::IndexRange { index_columns, .. } = &self.access else {
+                    return Err(DbError::Internal(
+                        "index scan phase without index access".into(),
+                    ));
+                };
+                let suffix = index_key_pk_suffix(
+                    &index_key,
+                    self.table.id,
+                    self.index_id()?,
+                    index_columns,
+                )?;
+                let row_key = row_key_for_pk_suffix(self.table.id, &suffix);
+                let partition = self.current_partition.as_ref().expect("partition").id;
+                if let Some(bytes) = self.txn.get(partition, &row_key)? {
+                    self.row_chunk.push_back((row_key, bytes));
+                    return Ok(());
+                }
+                continue;
+            }
+            // Refill the index entry chunk.
+            let partition = self.current_partition.as_ref().expect("partition").id;
+            let start = self.resume.clone().expect("resume position");
+            let end = self.range_end.clone();
+            if start >= end {
+                self.phase = ScanPhase::PartitionDone;
+                return Ok(());
+            }
+            let mut count = 0usize;
+            let mut last_key: Option<Vec<u8>> = None;
+            let mut entries: std::collections::VecDeque<Vec<u8>> =
+                std::collections::VecDeque::new();
+            self.txn
+                .scan_visit(partition, &start, &end, &mut |key, _value| {
+                    entries.push_back(key.to_vec());
+                    last_key = Some(key.to_vec());
+                    count += 1;
+                    if count >= SCAN_CHUNK {
+                        Ok(trixdb_storage::Visit::Stop)
+                    } else {
+                        Ok(trixdb_storage::Visit::Continue)
+                    }
+                })?;
+            if entries.is_empty() {
+                self.phase = ScanPhase::PartitionDone;
+                return Ok(());
+            }
+            self.index_chunk = entries;
+            // Termination needs no special casing: consumed entries advance
+            // the resume position past themselves, so once the final entry
+            // is consumed the next refill scans an empty tail and ends the
+            // partition.
+            let _ = last_key;
+        }
+    }
+
+    /// Whether this scan physically yields rows in ascending row-key order.
+    /// Row-range and point scans do; secondary-index scans yield index order
+    /// and must never back a sort-elimination claim.
+    pub(crate) fn produces_row_order(&self) -> bool {
+        matches!(
+            self.access,
+            AccessDecision::RowRange { .. } | AccessDecision::Point { .. }
+        )
+    }
+
+    fn index_id(&self) -> Result<u32, DbError> {
+        match &self.access {
+            AccessDecision::IndexRange { index, .. } => Ok(index.id),
+            _ => Err(DbError::Internal("not an index scan".into())),
+        }
+    }
+}
+
+/// Executor adapter over [`LazyScan`] (P3.3): yields decoded rows in scan
+/// order with the table's schema. Pulling one row never materializes more
+/// than a bounded chunk of the range behind it.
+pub(crate) struct ScanExec<'a> {
+    scan: LazyScan<'a>,
+    schema: Vec<trixdb_core::ColumnMeta>,
+}
+
+impl<'a> ScanExec<'a> {
+    pub(crate) fn new(scan: LazyScan<'a>, schema: Vec<trixdb_core::ColumnMeta>) -> Self {
+        Self { scan, schema }
+    }
+}
+
+impl crate::executor::Executor for ScanExec<'_> {
+    fn schema(&self) -> &[trixdb_core::ColumnMeta] {
+        &self.schema
+    }
+
+    fn next_row(&mut self) -> Result<Option<trixdb_core::Row>, DbError> {
+        Ok(self
+            .scan
+            .next_row()?
+            .map(|located| trixdb_core::Row::new(located.values)))
+    }
+}

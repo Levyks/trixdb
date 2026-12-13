@@ -30,8 +30,8 @@ use crate::ident::{fold_unquoted, normalize_ident};
 use crate::rowstore::{scan_covering_index_values, scan_table_rows_projected};
 use crate::virtual_tables::{scan_virtual_table, virtual_schema, virtual_table_for_name};
 
-pub struct ReadContext<'a> {
-    pub txn: &'a Transaction,
+pub struct ReadContext<'a, 't> {
+    pub txn: &'t Transaction,
     /// Immutable catalog cut pinned at transaction begin (C3). Planning,
     /// access paths, virtual tables and reads resolve object definitions
     /// exclusively against this state — never the live catalog — so a
@@ -57,7 +57,7 @@ pub struct ReadContext<'a> {
     /// Per-session plan controls and execution counters. `None` means stock
     /// behavior with no counting and is what internal DDL/DML read contexts
     /// use when no session instrumentation is available.
-    pub instr: Option<&'a crate::controls::PlanInstrumentation>,
+    pub instr: Option<&'t crate::controls::PlanInstrumentation>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -70,10 +70,15 @@ pub struct PartitionScanTrace {
     pub total_partitions: usize,
 }
 
-struct PlannedRelation {
-    exec: Box<dyn Executor>,
+struct PlannedRelation<'a> {
+    exec: Box<dyn Executor + 'a>,
     scope: Scope,
     filter: Option<BoundExpr>,
+    /// Scan column positions whose values arrive in ascending physical key
+    /// order — present only for a single-partition row-order scan of a table
+    /// whose primary-key columns are all non-nullable. Joins, aggregation,
+    /// DISTINCT and any reordering operator drop the claim.
+    scan_ordering: Option<Vec<usize>>,
     /// Rows retained only for the first base scan in a join chain. Join
     /// planning can use them as the outer side of a selective indexed lookup
     /// without changing the executor's public pull model.
@@ -92,10 +97,19 @@ struct JoinLookup {
     values: Vec<Value>,
 }
 
-struct PlannedSelect {
-    exec: Box<dyn Executor>,
+struct PlannedSelect<'a> {
+    exec: Box<dyn Executor + 'a>,
     /// User-visible projection schema, without internal ORDER BY carry columns.
     output_schema: Vec<ColumnMeta>,
+    /// Projection expressions over input rows in the non-aggregate path —
+    /// used to resolve ORDER BY output-column references back to scan column
+    /// positions for sort elimination. Empty when aggregates or deferred
+    /// sequence projections reshape rows.
+    projection: Vec<BoundExpr>,
+    /// Scan column positions arriving in ascending physical key order,
+    /// propagated only while every operator in the pipeline preserves row
+    /// order. See PlannedRelation::scan_ordering.
+    scan_ordering: Option<Vec<usize>>,
     /// Pre-projection input row scope. In carried rows these values are
     /// positioned after all user-visible projection values.
     input_scope: Scope,
@@ -119,8 +133,8 @@ pub struct DeferredProjection {
     pub schema: Vec<ColumnMeta>,
 }
 
-pub struct PlannedQuery {
-    pub exec: Box<dyn Executor>,
+pub struct PlannedQuery<'a> {
+    pub exec: Box<dyn Executor + 'a>,
     /// Present when the outermost projection contains sequence pseudocolumn
     /// references. `exec` then produces pre-projection input rows and the
     /// caller must perform allocation + projection per row; `exec` is fully
@@ -128,16 +142,19 @@ pub struct PlannedQuery {
     pub deferred: Option<DeferredProjection>,
 }
 
-pub fn plan_query(query: &Query, ctx: &ReadContext<'_>) -> Result<PlannedQuery, DbError> {
+pub fn plan_query<'t>(
+    query: &Query,
+    ctx: &ReadContext<'_, 't>,
+) -> Result<PlannedQuery<'t>, DbError> {
     let column_usage = analyze_query_column_usage(query, ctx.config.dialect);
     plan_query_with_column_usage(query, ctx, &column_usage)
 }
 
-pub(crate) fn plan_query_with_column_usage(
+pub(crate) fn plan_query_with_column_usage<'t>(
     query: &Query,
-    ctx: &ReadContext<'_>,
+    ctx: &ReadContext<'_, 't>,
     column_usage: &QueryColumnUsage,
-) -> Result<PlannedQuery, DbError> {
+) -> Result<PlannedQuery<'t>, DbError> {
     if query.with.is_some() {
         return Err(DbError::Unsupported(
             "WITH queries are not supported".into(),
@@ -208,7 +225,26 @@ pub(crate) fn plan_query_with_column_usage(
                         .unwrap_or_else(|| ctx.config.dialect.default_nulls_first(desc)),
                 });
             }
-            exec = Box::new(SortExec::new(exec, keys));
+            // Sort elimination (P3.3): when the scan delivers rows in
+            // ascending physical key order and every ORDER BY key resolves
+            // — through the projection or the input carry — to the next
+            // primary-key column in scan order, all ascending, the blocking
+            // sort is observably redundant. Elimination never changes
+            // results: the scan order IS the SQL ascending order for the
+            // order-preserving key encoding, primary-key columns are
+            // non-nullable under the claim so NULL placement is irrelevant,
+            // and unmatched keys or directions keep the sort.
+            let eliminate = planned.scan_ordering.as_ref().is_some_and(|ordering| {
+                keys.len() <= ordering.len()
+                    && keys.iter().enumerate().all(|(position, key)| {
+                        !key.desc
+                            && resolve_scan_position(&key.expr, &planned.projection, output_width)
+                                == Some(ordering[position])
+                    })
+            });
+            if !eliminate {
+                exec = Box::new(SortExec::new(exec, keys));
+            }
         }
     }
 
@@ -517,14 +553,14 @@ fn eval_u64_constant(expr: &Expr, binder: &mut Binder<'_>, context: &str) -> Res
     }
 }
 
-fn plan_select(
+fn plan_select<'t>(
     select: &Select,
-    ctx: &ReadContext<'_>,
+    ctx: &ReadContext<'_, 't>,
     binder: &mut Binder<'_>,
     carry_input_for_order: bool,
     column_usage: &QueryColumnUsage,
     allow_sequences: bool,
-) -> Result<PlannedSelect, DbError> {
+) -> Result<PlannedSelect<'t>, DbError> {
     if select.into.is_some()
         || select.prewhere.is_some()
         || !select.lateral_views.is_empty()
@@ -566,6 +602,7 @@ fn plan_select(
             scope,
             filter: None,
             materialized_rows: None,
+            scan_ordering: None,
         }
     } else {
         let mut planned: Option<PlannedRelation> = None;
@@ -695,10 +732,28 @@ fn plan_select(
             exec: relation.exec,
             output_schema,
             input_scope,
+            projection: Vec::new(),
+            scan_ordering: None,
             distinct: false,
             deferred_projection: Some(output_exprs),
         });
     }
+    // The projection snapshot for ORDER BY resolution is captured before
+    // the expressions move into the executor.
+    let projection_snapshot = output_exprs.clone();
+    // Ordering propagation (P3.3): filters, ROWNUM numbering and plain
+    // projections never reorder rows, so the scan claim survives them.
+    // Aggregation reorders through the hash table and DISTINCT is treated
+    // conservatively, so both drop it.
+    let ordering_claim = if has_aggregates
+        || matches!(
+            select.distinct,
+            Some(Distinct::Distinct) | Some(Distinct::On(_))
+        ) {
+        None
+    } else {
+        relation.scan_ordering.clone()
+    };
     if has_aggregates {
         validate_grouped_references(&output_exprs, raw_having.as_ref(), &group_exprs)?;
         let mut specs: Vec<AggregateSpec> = Vec::new();
@@ -761,10 +816,17 @@ fn plan_select(
     } else if matches!(select.distinct, Some(Distinct::On(_))) {
         return Err(DbError::Unsupported("DISTINCT ON is not supported".into()));
     }
+    let projection = if has_aggregates {
+        Vec::new()
+    } else {
+        projection_snapshot
+    };
     Ok(PlannedSelect {
         exec: relation.exec,
         output_schema,
         input_scope,
+        projection,
+        scan_ordering: ordering_claim,
         distinct: matches!(select.distinct, Some(Distinct::Distinct)),
         deferred_projection: None,
     })
@@ -901,13 +963,17 @@ fn append_rownum(mut relation: PlannedRelation) -> PlannedRelation {
     relation
 }
 
-fn cross_join(left: PlannedRelation, right: PlannedRelation) -> Result<PlannedRelation, DbError> {
+fn cross_join<'t>(
+    left: PlannedRelation<'t>,
+    right: PlannedRelation<'t>,
+) -> Result<PlannedRelation<'t>, DbError> {
     let scope = left.scope.merge(&right.scope);
     Ok(PlannedRelation {
         exec: Box::new(JoinExec::new(left.exec, right.exec, JoinType::Cross, None)),
         scope,
         filter: None,
         materialized_rows: None,
+        scan_ordering: None,
     })
 }
 
@@ -926,14 +992,14 @@ struct ScanSelectionMode {
     needs_rownum: bool,
 }
 
-fn plan_table_with_joins(
+fn plan_table_with_joins<'t>(
     table: &sqlparser::ast::TableWithJoins,
-    ctx: &ReadContext<'_>,
+    ctx: &ReadContext<'_, 't>,
     binder: &mut Binder<'_>,
     selection: Option<&Expr>,
     mode: ScanSelectionMode,
     column_usage: &QueryColumnUsage,
-) -> Result<PlannedRelation, DbError> {
+) -> Result<PlannedRelation<'t>, DbError> {
     let scan_selection = selection.filter(|_| {
         table.joins.iter().all(|join| {
             matches!(
@@ -1076,6 +1142,7 @@ fn plan_table_with_joins(
             scope: merged_scope,
             filter: None,
             materialized_rows: None,
+            scan_ordering: None,
         };
     }
     Ok(left)
@@ -1093,7 +1160,7 @@ fn compile_join_lookup(
     factor: &TableFactor,
     constraint: &JoinConstraint,
     join_type: JoinType,
-    ctx: &ReadContext<'_>,
+    ctx: &ReadContext<'_, '_>,
     binder: &Binder<'_>,
 ) -> Option<JoinLookup> {
     if join_type != JoinType::Inner || ctx.explain_only {
@@ -1640,15 +1707,15 @@ fn extract_scan_pushdown(
     extracted
 }
 
-fn plan_table_factor(
+fn plan_table_factor<'t>(
     factor: &TableFactor,
-    ctx: &ReadContext<'_>,
+    ctx: &ReadContext<'_, 't>,
     binder: &mut Binder<'_>,
     selection: Option<&Expr>,
     mode: ScanSelectionMode,
     column_usage: &QueryColumnUsage,
     scan_directives: TableScanDirectives,
-) -> Result<PlannedRelation, DbError> {
+) -> Result<PlannedRelation<'t>, DbError> {
     let TableFactor::Table {
         name,
         alias,
@@ -1752,10 +1819,11 @@ fn plan_table_factor(
                     total_partitions,
                 });
         }
+        let needed_columns = needed_columns_for_table(&table, &qualifier, column_usage);
+        let mut lazy_scan = None;
         let rows = if ctx.explain_only {
             Vec::new()
         } else {
-            let needed_columns = needed_columns_for_table(&table, &qualifier, column_usage);
             if let Some(lookup) = &scan_directives.lookup {
                 // Covering batch lookup: when the join key is the only needed
                 // column of a single-column indexed exact type, rows are
@@ -1820,7 +1888,9 @@ fn plan_table_factor(
                     }
                     rows
                 }
-            } else {
+            } else if scan_directives.preserve_rows {
+                // Join outer sides are explicitly materialized: the lookup
+                // planner reads the outer rows to extract key values.
                 scan_table_rows_projected(
                     ctx.txn,
                     &table,
@@ -1832,6 +1902,20 @@ fn plan_table_factor(
                 .into_iter()
                 .map(|located| Row::new(located.values))
                 .collect()
+            } else {
+                // Lazy streaming scan (P3.3): rows pull through the storage
+                // visitor in bounded chunks, so a short-circuiting downstream
+                // operator (LIMIT, ROWNUM) never touches the remainder of
+                // the range.
+                lazy_scan = Some(crate::rowstore::LazyScan::new(
+                    ctx.txn,
+                    &table,
+                    partition_list.clone(),
+                    scan_predicate,
+                    needed_columns.clone(),
+                    ctx.instr,
+                ));
+                Vec::new()
             }
         };
         let mut scan_schema = scope.column_meta(true);
@@ -1855,19 +1939,49 @@ fn plan_table_factor(
             }
             other => other,
         };
+        let has_lazy_scan = lazy_scan.is_some();
+        let row_order_access = lazy_scan
+            .as_ref()
+            .is_some_and(|scan| scan.produces_row_order());
         let mut materialized_rows = None;
-        let exec: Box<dyn Executor> = if scan_directives.preserve_rows {
+        let exec: Box<dyn Executor + '_> = if let Some(scan) = lazy_scan {
+            Box::new(crate::rowstore::ScanExec::new(scan, scan_schema))
+        } else if scan_directives.preserve_rows {
             let rows = Arc::new(rows);
             materialized_rows = Some(Arc::clone(&rows));
             Box::new(VecExec::shared(scan_schema, rows))
         } else {
             Box::new(VecExec::new(scan_schema, rows))
         };
+        // Ordering claim (P3.3): a lazy scan over exactly one partition in
+        // row order yields rows ascending by physical key — the primary-key
+        // columns in key order — so a matching ORDER BY needs no blocking
+        // sort. Index scans produce index order, not row order, and point
+        // lookups are trivially ordered; multi-partition scans concatenate
+        // independent orderings and cannot claim one.
+        // The claim requires the scan to physically produce row-key order:
+        // row-range and point scans do; secondary-index scans produce index
+        // order (key columns major, pk suffix minor), which coincides with
+        // row order only by accident and must never eliminate a sort.
+        let scan_ordering = if has_lazy_scan
+            && row_order_access
+            && partition_list.len() == 1
+            && !table.primary_key.is_empty()
+            && table
+                .primary_key
+                .iter()
+                .all(|position| !table.columns[*position].nullable)
+        {
+            Some(table.primary_key.clone())
+        } else {
+            None
+        };
         return Ok(PlannedRelation {
             exec,
             scope,
             filter: residual_filter,
             materialized_rows,
+            scan_ordering,
         });
     }
 
@@ -1941,6 +2055,7 @@ fn plan_table_factor(
             scope,
             filter: bound_filter,
             materialized_rows: None,
+            scan_ordering: None,
         });
     }
 
@@ -1990,6 +2105,7 @@ fn plan_table_factor(
             scope,
             filter: bound_filter,
             materialized_rows: None,
+            scan_ordering: None,
         });
     }
 
@@ -2131,7 +2247,7 @@ fn scope_from_meta(meta: &[ColumnMeta]) -> Scope {
 
 pub fn collect_planned(
     query: &Query,
-    ctx: &ReadContext<'_>,
+    ctx: &ReadContext<'_, '_>,
 ) -> Result<(Vec<ColumnMeta>, Vec<Row>), DbError> {
     let planned = plan_query(query, ctx)?;
     if planned.deferred.is_some() {
@@ -2149,7 +2265,7 @@ pub type MaybeDeferredRows = (Vec<ColumnMeta>, Vec<Row>, Option<DeferredProjecti
 
 pub fn collect_planned_maybe_deferred(
     query: &Query,
-    ctx: &ReadContext<'_>,
+    ctx: &ReadContext<'_, '_>,
 ) -> Result<MaybeDeferredRows, DbError> {
     let planned = plan_query(query, ctx)?;
     let schema = match &planned.deferred {
@@ -2158,4 +2274,35 @@ pub fn collect_planned_maybe_deferred(
     };
     let (_, rows) = collect(planned.exec)?;
     Ok((schema, rows, planned.deferred))
+}
+
+/// Resolve an ORDER BY key expression to the scan column position it reads,
+/// or `None` when it is not a bare column reference. Output-scope positions
+/// resolve through the projection when the projection entry is itself a bare
+/// input column; positions in the input-carry region map back by subtracting
+/// the output width.
+fn resolve_scan_position(
+    expr: &BoundExpr,
+    projection: &[BoundExpr],
+    output_width: usize,
+) -> Option<usize> {
+    let BoundExpr::Column { index, .. } = expr else {
+        return None;
+    };
+    if *index < output_width {
+        if index < &projection.len() {
+            let BoundExpr::Column {
+                index: scan_position,
+                ..
+            } = projection[*index]
+            else {
+                return None;
+            };
+            return Some(scan_position);
+        }
+        return None;
+    }
+    // Input-carry region: positions after the user-visible projection are
+    // input columns in scope order.
+    Some(index - output_width)
 }
