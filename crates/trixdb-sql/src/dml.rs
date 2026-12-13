@@ -21,6 +21,16 @@ use crate::rowstore::{
 };
 use crate::values::coerce_value;
 
+/// Distinguishes how an INSERT input cell was supplied (Q2.1). The states
+/// matter even when the evaluated value is NULL: only omitted columns and the
+/// DEFAULT keyword receive the column default; a supplied NULL stays NULL.
+#[derive(Debug, Clone)]
+pub enum InputCell {
+    Omitted,
+    DefaultKeyword,
+    Supplied(Value),
+}
+
 pub async fn insert(
     txn: &mut Transaction,
     storage: &Storage,
@@ -168,7 +178,7 @@ fn insert_input_rows(
     layout: &crate::params::BindLayout,
     insert: &Insert,
     width: usize,
-) -> Result<Vec<Vec<Value>>, DbError> {
+) -> Result<Vec<Vec<InputCell>>, DbError> {
     let Some(source) = &insert.source else {
         if width == 0 {
             return Ok(vec![Vec::new()]);
@@ -192,11 +202,24 @@ fn insert_input_rows(
                         row.content.len()
                     )));
                 }
-                let mut values = Vec::with_capacity(width);
+                let mut cells = Vec::with_capacity(width);
                 for expr in &row.content {
-                    values.push(binder.bind(expr, &empty_scope)?.eval(&empty_row, None)?);
+                    // sqlparser surfaces the DEFAULT keyword as a bare
+                    // identifier; in Oracle `DEFAULT` is reserved and can
+                    // never be a column reference, so the keyword meaning is
+                    // unambiguous in this scope-free position.
+                    if let Expr::Identifier(ident) = expr
+                        && ident.quote_style.is_none()
+                        && ident.value.eq_ignore_ascii_case("DEFAULT")
+                    {
+                        cells.push(InputCell::DefaultKeyword);
+                        continue;
+                    }
+                    cells.push(InputCell::Supplied(
+                        binder.bind(expr, &empty_scope)?.eval(&empty_row, None)?,
+                    ));
                 }
-                rows.push(values);
+                rows.push(cells);
             }
             Ok(rows)
         }
@@ -219,7 +242,10 @@ fn insert_input_rows(
                     schema.len()
                 )));
             }
-            Ok(rows.into_iter().map(|row| row.values).collect())
+            Ok(rows
+                .into_iter()
+                .map(|row| row.values.into_iter().map(InputCell::Supplied).collect())
+                .collect())
         }
     }
 }
@@ -230,7 +256,7 @@ async fn prepare_insert_row(
     catalog: &Catalog,
     table: &TableDef,
     target_columns: &[usize],
-    input: &[Value],
+    input: &[InputCell],
     config: &SessionConfig,
     rowid: Option<i64>,
     sequence_currval: &mut HashMap<(String, String), i64>,
@@ -242,30 +268,45 @@ async fn prepare_insert_row(
             target_columns.len()
         )));
     }
-    let mut row = vec![Value::Null; table.columns.len()];
-    for (column_idx, value) in target_columns.iter().zip(input) {
-        row[*column_idx] = coerce_value(value.clone(), &table.columns[*column_idx].data_type)?;
+    // Build the assignment map once: every non-hidden column is either
+    // supplied or omitted. Defaults apply only to omitted columns and the
+    // DEFAULT keyword — never to a supplied NULL (Q2.1).
+    let mut assignments: Vec<InputCell> = vec![InputCell::Omitted; table.columns.len()];
+    for (column_idx, cell) in target_columns.iter().zip(input) {
+        assignments[*column_idx] = cell.clone();
     }
+    let mut row = vec![Value::Null; table.columns.len()];
     for (index, column) in table.columns.iter().enumerate() {
         if column.hidden {
             continue;
         }
-        if row[index].is_null()
-            && let Some(default_sql) = &column.default_sql
-        {
-            let expr = parse_default_expr(default_sql, config)?;
-            let value = if let Some(value) =
-                evaluate_direct_sequence_default(storage, catalog, config, &expr, sequence_currval)
+        match &assignments[index] {
+            InputCell::Supplied(value) => {
+                row[index] = coerce_value(value.clone(), &column.data_type)?;
+            }
+            InputCell::Omitted | InputCell::DefaultKeyword => {
+                if let Some(default_sql) = &column.default_sql {
+                    let expr = parse_default_expr(default_sql, config)?;
+                    let value = if let Some(value) = evaluate_direct_sequence_default(
+                        storage,
+                        catalog,
+                        config,
+                        &expr,
+                        sequence_currval,
+                    )
                     .await?
-            {
-                value
-            } else {
-                let mut binder = Binder::new(&[], config, crate::params::BindLayout::empty());
-                binder
-                    .bind(&expr, &crate::expr::Scope::default())?
-                    .eval(&Row::new(Vec::new()), None)?
-            };
-            row[index] = coerce_value(value, &column.data_type)?;
+                    {
+                        value
+                    } else {
+                        let mut binder =
+                            Binder::new(&[], config, crate::params::BindLayout::empty());
+                        binder
+                            .bind(&expr, &crate::expr::Scope::default())?
+                            .eval(&Row::new(Vec::new()), None)?
+                    };
+                    row[index] = coerce_value(value, &column.data_type)?;
+                }
+            }
         }
     }
     for (index, column) in table.columns.iter().enumerate() {
