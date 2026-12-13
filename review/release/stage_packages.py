@@ -1,0 +1,233 @@
+#!/usr/bin/env python3
+"""E11/H packaging verification (staged-consumer form).
+
+Publication is forbidden and the internal crates are not on crates.io, so
+`cargo package` cannot resolve rewritten manifests offline — that residue is
+the documented publish-time gate. What CAN be verified today, and what this
+script proves, is the substantive risk behind finding H: that every crate
+builds standalone, outside the workspace, with concrete dependency versions,
+and that a clean consumer depending only on released-style coordinates can
+use the library with default features and with `tns`.
+
+Method: copy each crate's sources into a staging dir, rewrite the manifest
+exactly as `cargo package` does (workspace inheritance resolved to concrete
+values, workspace deps resolved to versions, internal paths dropped), then
+build and run a consumer binary that depends on `trixdb = "0.1.0"` with
+`[patch.crates-io]` aimed at the staged copies.
+
+Usage: python -B review/release/stage_packages.py
+"""
+
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import tomllib
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent.parent
+TNSWIRE = ROOT.parent / "tnswire"
+WORKSPACE_CRATES = ["trixdb-core", "trixdb-storage", "trixdb-sql", "trixdb-server-tns", "trixdb"]
+VERSION = "0.1.0"
+
+
+def run(cmd, cwd, check=True):
+    proc = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True)
+    if check and proc.returncode != 0:
+        print(proc.stdout[-1500:])
+        print(proc.stderr[-3000:], file=sys.stderr)
+        raise SystemExit(f"FAILED: {' '.join(cmd)}")
+    return proc
+
+
+def load_workspace():
+    root = tomllib.loads((ROOT / "Cargo.toml").read_text(encoding="utf-8"))
+    package = root["workspace"]["package"]
+    deps = root["workspace"]["dependencies"]
+    return package, deps
+
+
+def render_dep(spec, internal_names):
+    """Render a workspace dependency spec as a concrete published-style one."""
+    if isinstance(spec, str):
+        return f'{{ version = "{spec}" }}'
+    parts = []
+    name = spec.get("path", "")
+    if spec.get("path") and any(seg in spec["path"] for seg in ["crates/", "../tnswire"]):
+        # Internal path dep: published form keeps only the version.
+        parts.append(f'version = "{spec.get("version", VERSION)}"')
+    else:
+        if "version" in spec:
+            parts.append(f'version = "{spec["version"]}"')
+    if spec.get("features"):
+        feats = ", ".join(f'"{f}"' for f in spec["features"])
+        parts.append(f"features = [{feats}]")
+    if spec.get("optional"):
+        parts.append("optional = true")
+    if spec.get("default-features") is False or spec.get("default_features") is False:
+        parts.append("default-features = false")
+    del name
+    return "{ " + ", ".join(parts) + " }"
+
+
+def rewrite_manifest(crate_dir, out_dir, ws_package, ws_deps, internal_names):
+    text = (crate_dir / "Cargo.toml").read_text(encoding="utf-8")
+    manifest = tomllib.loads(text)
+    lines = []
+    lines.append("[package]")
+    lines.append(f'name = "{manifest["package"]["name"]}"')
+    lines.append(f'version = "{ws_package["version"]}"')
+    lines.append(f'edition = "{ws_package["edition"]}"')
+    lines.append(f'license = "{ws_package["license"]}"')
+    lines.append(f'repository = "{ws_package["repository"]}"')
+    lines.append("")
+
+    def emit_deps(section, deps):
+        if not deps:
+            return
+        lines.append(f"[{section}]")
+        for name, spec in deps.items():
+            if isinstance(spec, dict) and spec.get("workspace"):
+                base = ws_deps.get(name)
+                if base is None:
+                    raise SystemExit(f"{crate_dir}: workspace dep {name} missing from workspace table")
+                # Member-level extras (optional, features) merge over the
+                # workspace spec, mirroring cargo's inheritance rules.
+                if isinstance(base, str):
+                    merged = {"version": base}
+                else:
+                    merged = dict(base)
+                for key, value in spec.items():
+                    if key == "workspace":
+                        continue
+                    if key == "features":
+                        merged["features"] = list(dict.fromkeys(merged.get("features", []) + list(value)))
+                    else:
+                        merged[key] = value
+                lines.append(f"{name} = {render_dep(merged, internal_names)}")
+            elif isinstance(spec, str):
+                lines.append(f'{name} = {{ version = "{spec}" }}')
+            elif isinstance(spec, dict):
+                rendered = render_dep(spec, internal_names)
+                lines.append(f"{name} = {rendered}")
+            else:
+                raise SystemExit(f"unsupported dep form for {name}: {spec!r}")
+        lines.append("")
+
+    emit_deps("dependencies", manifest.get("dependencies"))
+    emit_deps("dev-dependencies", manifest.get("dev-dependencies"))
+    emit_deps("build-dependencies", manifest.get("build-dependencies"))
+    if manifest.get("features"):
+        lines.append("[features]")
+        for name, values in manifest["features"].items():
+            rendered = ", ".join(f'"{v}"' for v in values)
+            lines.append(f"{name} = [{rendered}]")
+        lines.append("")
+    out_dir.mkdir(parents=True, exist_ok=True)
+    (out_dir / "Cargo.toml").write_text("\n".join(lines), encoding="utf-8")
+
+
+def copy_sources(crate_dir, out_dir):
+    """Copy package-relevant sources, mirroring cargo's default inclusion."""
+    for item in crate_dir.rglob("*"):
+        rel = item.relative_to(crate_dir)
+        if any(part in {"target", ".git"} for part in rel.parts):
+            continue
+        if item.is_dir():
+            continue
+        if item.name in {"Cargo.toml", "Cargo.lock"}:
+            continue
+        dest = out_dir / rel
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(item, dest)
+
+
+def stage():
+    ws_package, ws_deps = load_workspace()
+    internal = set(WORKSPACE_CRATES) | {"tnswire"}
+    staged = ROOT / "target" / "staged-packages"
+    if staged.exists():
+        shutil.rmtree(staged)
+    staged.mkdir(parents=True)
+    paths = {}
+    for crate in WORKSPACE_CRATES:
+        crate_dir = ROOT / "crates" / crate
+        out = staged / crate
+        copy_sources(crate_dir, out)
+        rewrite_manifest(crate_dir, out, ws_package, ws_deps, internal)
+        paths[crate] = out
+    # tnswire has no workspace inheritance — copy as-is.
+    out = staged / "tnswire"
+    copy_sources(TNSWIRE, out)
+    shutil.copy2(TNSWIRE / "Cargo.toml", out / "Cargo.toml")
+    paths["tnswire"] = out
+    return paths
+
+
+def build_consumer(paths, features):
+    consumer = Path(tempfile.mkdtemp(prefix="trixdb-consumer-")) / "consumer"
+    consumer.mkdir(parents=True)
+    feature_spec = f', features = ["{features}"]' if features else ""
+    patch = "\n".join(
+        '{} = {{ path = "{}" }}'.format(name, str(path).replace("\\", "/"))
+        for name, path in sorted(paths.items())
+    )
+    (consumer / "Cargo.toml").write_text(
+        f"""[package]
+name = "consumer"
+version = "0.0.0"
+edition = "2021"
+
+[dependencies]
+trixdb = {{ version = "{VERSION}"{feature_spec} }}
+tokio = {{ version = "1", features = ["full"] }}
+
+[workspace]
+
+[patch.crates-io]
+{patch}
+""",
+        encoding="utf-8",
+    )
+    src = consumer / "src"
+    src.mkdir()
+    (src / "main.rs").write_text(
+        """#[tokio::main]
+async fn main() {
+    let db = trixdb::Database::in_memory().expect("open");
+    let mut session = db.session();
+    session
+        .execute("CREATE TABLE smoke(id NUMBER PRIMARY KEY, v VARCHAR(10))", &[])
+        .await
+        .expect("ddl");
+    session
+        .execute("INSERT INTO smoke VALUES(1, 'a')", &[])
+        .await
+        .expect("dml");
+    let result = session.execute("SELECT v FROM smoke WHERE id = 1", &[]).await.expect("select");
+    println!("consumer ok: {result:?}");
+}
+""",
+        encoding="utf-8",
+    )
+    label = features or "default"
+    proc = run(["cargo", "run", "--offline"], cwd=consumer, check=False)
+    if proc.returncode != 0 or "consumer ok" not in proc.stdout:
+        print(proc.stdout[-1500:])
+        print(proc.stderr[-3000:], file=sys.stderr)
+        raise SystemExit(f"consumer build/run FAILED ({label})")
+    print(f"consumer verified ({label})")
+    shutil.rmtree(consumer.parent, ignore_errors=True)
+
+
+def main():
+    paths = stage()
+    print(f"staged {len(paths)} crates")
+    build_consumer(paths, "")
+    build_consumer(paths, "tns")
+    print("PACKAGING GATE PASS")
+
+
+if __name__ == "__main__":
+    main()

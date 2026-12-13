@@ -498,3 +498,23 @@ filter and cross-table conjuncts never drop. Honest assessment: counts
 as infrastructure, not a demonstrated optimization — the join's cost is
 probe machinery (~1us/probe: construction + scan setup), which is the
 documented remaining lever together with outer-side streaming.
+
+### H/E11 packaging verification (committed)
+
+Finding H's reproducible failure fixed: every workspace dependency now
+carries a version requirement, so manifests are publishable-shaped.
+`cargo package` itself still cannot resolve rewritten manifests offline —
+the internal crates are not on crates.io and publication is forbidden;
+that residue is the documented publish-time gate (verify with a real or
+local registry at release time).
+
+The substantive risk behind H is verified today by
+`review/release/stage_packages.py`: it stages every crate standalone
+(sources copied, manifests rewritten exactly as packaging resolves them —
+workspace inheritance concrete, internal paths dropped), then builds and
+runs a clean consumer depending on `trixdb = "0.1.0"` with patches aimed
+at the staged copies — both default and `tns` features. Gate passes:
+PACKAGING GATE PASS. tnswire needed no rewrite (no workspace
+inheritance). The verification already caught one real rewriting hazard
+(member-level `optional` merging), demonstrating it exercises the
+manifest transformations that actually break releases.

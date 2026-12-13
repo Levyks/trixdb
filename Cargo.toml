@@ -15,11 +15,11 @@ license = "Apache-2.0"
 repository = "https://github.com/Levyks/trixdb"
 
 [workspace.dependencies]
-trixdb-core = { path = "crates/trixdb-core" }
-trixdb-storage = { path = "crates/trixdb-storage" }
-trixdb-sql = { path = "crates/trixdb-sql" }
-trixdb-server-tns = { path = "crates/trixdb-server-tns" }
-tnswire = { path = "../tnswire" }
+trixdb-core = { version = "0.1.0", path = "crates/trixdb-core" }
+trixdb-storage = { version = "0.1.0", path = "crates/trixdb-storage" }
+trixdb-sql = { version = "0.1.0", path = "crates/trixdb-sql" }
+trixdb-server-tns = { version = "0.1.0", path = "crates/trixdb-server-tns" }
+tnswire = { version = "0.1.0", path = "../tnswire" }
 async-trait = "0.1"
 bytes = "1"
 chrono = "0.4"
