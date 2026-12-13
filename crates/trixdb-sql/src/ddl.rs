@@ -392,8 +392,13 @@ pub async fn create_view(
             instr: None,
             view_path: &self_path,
         };
-        let executor = plan_query(&create.query, &ctx)?;
-        executor.schema().to_vec()
+        let planned = plan_query(&create.query, &ctx)?;
+        if planned.deferred.is_some() {
+            return Err(DbError::Unsupported(
+                "sequence references are not supported in CREATE TABLE AS".into(),
+            ));
+        }
+        planned.exec.schema().to_vec()
     };
 
     let explicit_names = create

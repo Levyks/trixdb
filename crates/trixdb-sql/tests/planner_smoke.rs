@@ -104,7 +104,7 @@ fn query_rows(storage: &Storage, catalog: &Catalog, sql: &str) -> Vec<Row> {
         view_path: &[],
         instr: None,
     };
-    let (_, rows) = collect(plan_query(&query, &ctx).unwrap()).unwrap();
+    let (_, rows) = collect(plan_query(&query, &ctx).unwrap().exec).unwrap();
     txn.rollback();
     rows
 }

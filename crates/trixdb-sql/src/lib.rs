@@ -20,6 +20,7 @@ pub mod parser;
 pub mod partition;
 pub mod planner;
 pub mod rowstore;
+pub mod seqproj;
 pub mod session;
 mod simple_plan;
 pub mod values;

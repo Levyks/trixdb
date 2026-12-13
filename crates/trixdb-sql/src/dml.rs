@@ -1,7 +1,5 @@
 //! INSERT, UPDATE, and DELETE execution.
 
-use std::collections::HashMap;
-
 use sqlparser::ast::{
     AssignmentTarget, Delete, Expr, FromTable, Insert, SelectItem, SetExpr, Statement, TableFactor,
     TableObject, TableWithJoins, Update,
@@ -9,12 +7,14 @@ use sqlparser::ast::{
 use trixdb_core::{DbError, Row, Value};
 use trixdb_storage::{Storage, Transaction};
 
-use crate::catalog::{Catalog, TableDef, allocate_table_rowids, next_sequence_value_committed};
+use crate::catalog::{Catalog, TableDef, allocate_table_rowids};
 use crate::config::SessionConfig;
 use crate::expr::Binder;
-use crate::ident::{compound_object_name, normalize_ident};
+use crate::ident::normalize_ident;
 use crate::parser::parse_statement;
-use crate::planner::{ReadContext, collect_planned, object_name_parts, resolve_schema_name};
+use crate::planner::{
+    ReadContext, collect_planned_maybe_deferred, object_name_parts, resolve_schema_name,
+};
 use crate::rowstore::{
     delete_row_and_indexes, find_or_create_partition, partitions_for_scan, scan_table_rows,
     write_row_and_indexes_visible,
@@ -38,7 +38,7 @@ pub async fn insert(
     config: &SessionConfig,
     inputs: crate::params::BindInputs<'_>,
     insert: &Insert,
-    sequence_currval: &mut HashMap<(String, String), i64>,
+    sequence_currval: &mut crate::seqproj::SequenceCurrval,
 ) -> Result<u64, DbError> {
     let binds = inputs.values;
     let layout = inputs.layout;
@@ -76,15 +76,58 @@ pub async fn insert(
         .table(&schema, &name)
         .ok_or_else(|| DbError::TableNotFound(format!("{schema}.{name}")))?;
     let target_columns = insert_target_columns(&table, insert, config)?;
-    let rows = insert_input_rows(
+    let input_rows = insert_input_rows(
         txn,
+        storage,
         catalog,
         config,
         binds,
         layout,
         insert,
         target_columns.len(),
-    )?;
+        sequence_currval,
+    )
+    .await?;
+    // VALUES expressions evaluate here — once per row at the async boundary —
+    // so sequence references allocate exactly once per inserted row in
+    // first-use order (Q2.2). INSERT SELECT rows arrive already evaluated by
+    // the deferred projection of their source query.
+    let rows: Vec<Vec<InputCell>> = match input_rows {
+        InsertInputRows::Values(rows) => rows,
+        InsertInputRows::Exprs(rows) => {
+            let empty_row = Row::new(Vec::new());
+            let mut out = Vec::with_capacity(rows.len());
+            for row in rows {
+                let exprs: Vec<crate::expr::BoundExpr> = row
+                    .iter()
+                    .filter_map(|cell| match cell {
+                        ValuesCell::Expr(expr) => Some(expr.clone()),
+                        ValuesCell::Default => None,
+                    })
+                    .collect();
+                let materialized = crate::seqproj::allocate_for_row_exprs(
+                    storage,
+                    catalog,
+                    &exprs,
+                    sequence_currval,
+                )
+                .await?;
+                let mut expr_iter = materialized.iter();
+                let mut cells = Vec::with_capacity(row.len());
+                for cell in &row {
+                    match cell {
+                        ValuesCell::Default => cells.push(InputCell::DefaultKeyword),
+                        ValuesCell::Expr(_) => {
+                            let expr = expr_iter.next().expect("one materialized per expr");
+                            cells.push(InputCell::Supplied(expr.eval(&empty_row, None)?));
+                        }
+                    }
+                }
+                out.push(cells);
+            }
+            out
+        }
+    };
 
     let needs_rowid = table
         .columns
@@ -170,18 +213,34 @@ fn insert_target_columns(
     Ok(out)
 }
 
-fn insert_input_rows(
+/// One cell of an INSERT VALUES row: either the DEFAULT keyword or a bound
+/// value expression. Expressions stay unevaluated until the per-row async
+/// boundary so sequence references allocate exactly once per row (Q2.2).
+pub enum ValuesCell {
+    Default,
+    Expr(crate::expr::BoundExpr),
+}
+
+pub enum InsertInputRows {
+    Exprs(Vec<Vec<ValuesCell>>),
+    Values(Vec<Vec<InputCell>>),
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn insert_input_rows(
     txn: &Transaction,
+    storage: &Storage,
     catalog: &Catalog,
     config: &SessionConfig,
     binds: &[Value],
     layout: &crate::params::BindLayout,
     insert: &Insert,
     width: usize,
-) -> Result<Vec<Vec<InputCell>>, DbError> {
+    sequence_currval: &mut crate::seqproj::SequenceCurrval,
+) -> Result<InsertInputRows, DbError> {
     let Some(source) = &insert.source else {
         if width == 0 {
-            return Ok(vec![Vec::new()]);
+            return Ok(InsertInputRows::Values(vec![Vec::new()]));
         }
         return Err(DbError::Syntax("INSERT requires a source query".into()));
     };
@@ -192,8 +251,8 @@ fn insert_input_rows(
                 && source.fetch.is_none() =>
         {
             let mut binder = Binder::new(binds, config, layout);
+            binder.allow_sequence_refs = true;
             let empty_scope = crate::expr::Scope::default();
-            let empty_row = Row::new(Vec::new());
             let mut rows = Vec::with_capacity(values.rows.len());
             for row in &values.rows {
                 if row.content.len() != width {
@@ -212,16 +271,32 @@ fn insert_input_rows(
                         && ident.quote_style.is_none()
                         && ident.value.eq_ignore_ascii_case("DEFAULT")
                     {
-                        cells.push(InputCell::DefaultKeyword);
+                        cells.push(ValuesCell::Default);
                         continue;
                     }
-                    cells.push(InputCell::Supplied(
-                        binder.bind(expr, &empty_scope)?.eval(&empty_row, None)?,
-                    ));
+                    cells.push(ValuesCell::Expr(binder.bind(expr, &empty_scope)?));
                 }
                 rows.push(cells);
             }
-            Ok(rows)
+            // Resolve sequence catalog identities once per statement, not per
+            // row.
+            let rows = rows
+                .into_iter()
+                .map(|row| {
+                    row.into_iter()
+                        .map(|cell| match cell {
+                            ValuesCell::Default => Ok(ValuesCell::Default),
+                            ValuesCell::Expr(expr) => Ok(ValuesCell::Expr(
+                                crate::seqproj::resolve_dml_sequence_refs(vec![expr], catalog)?
+                                    .into_iter()
+                                    .next()
+                                    .expect("one in one out"),
+                            )),
+                        })
+                        .collect::<Result<Vec<_>, DbError>>()
+                })
+                .collect::<Result<Vec<_>, DbError>>()?;
+            Ok(InsertInputRows::Exprs(rows))
         }
         _ => {
             let ctx = ReadContext {
@@ -235,17 +310,31 @@ fn insert_input_rows(
                 instr: None,
                 view_path: &[],
             };
-            let (schema, rows) = collect_planned(source, &ctx)?;
+            let (schema, rows, deferred) = collect_planned_maybe_deferred(source, &ctx)?;
             if schema.len() != width {
                 return Err(DbError::TypeMismatch(format!(
                     "INSERT source has {} columns but target expects {width}",
                     schema.len()
                 )));
             }
-            Ok(rows
-                .into_iter()
-                .map(|row| row.values.into_iter().map(InputCell::Supplied).collect())
-                .collect())
+            let rows = match deferred {
+                Some(deferred) => {
+                    crate::seqproj::evaluate_deferred_projection(
+                        storage,
+                        catalog,
+                        &deferred,
+                        rows,
+                        sequence_currval,
+                    )
+                    .await?
+                }
+                None => rows,
+            };
+            Ok(InsertInputRows::Values(
+                rows.into_iter()
+                    .map(|row| row.values.into_iter().map(InputCell::Supplied).collect())
+                    .collect(),
+            ))
         }
     }
 }
@@ -259,7 +348,7 @@ async fn prepare_insert_row(
     input: &[InputCell],
     config: &SessionConfig,
     rowid: Option<i64>,
-    sequence_currval: &mut HashMap<(String, String), i64>,
+    sequence_currval: &mut crate::seqproj::SequenceCurrval,
 ) -> Result<Vec<Value>, DbError> {
     if input.len() != target_columns.len() {
         return Err(DbError::TypeMismatch(format!(
@@ -287,23 +376,22 @@ async fn prepare_insert_row(
             InputCell::Omitted | InputCell::DefaultKeyword => {
                 if let Some(default_sql) = &column.default_sql {
                     let expr = parse_default_expr(default_sql, config)?;
-                    let value = if let Some(value) = evaluate_direct_sequence_default(
+                    let mut binder = Binder::new(&[], config, crate::params::BindLayout::empty());
+                    binder.allow_sequence_refs = true;
+                    let bound = binder.bind(&expr, &crate::expr::Scope::default())?;
+                    let bound = crate::seqproj::resolve_dml_sequence_refs(vec![bound], catalog)?;
+                    let materialized = crate::seqproj::allocate_for_row_exprs(
                         storage,
                         catalog,
-                        config,
-                        &expr,
+                        &bound,
                         sequence_currval,
                     )
-                    .await?
-                    {
-                        value
-                    } else {
-                        let mut binder =
-                            Binder::new(&[], config, crate::params::BindLayout::empty());
-                        binder
-                            .bind(&expr, &crate::expr::Scope::default())?
-                            .eval(&Row::new(Vec::new()), None)?
-                    };
+                    .await?;
+                    let value = materialized
+                        .into_iter()
+                        .next()
+                        .expect("one in one out")
+                        .eval(&Row::new(Vec::new()), None)?;
                     row[index] = coerce_value(value, &column.data_type)?;
                 }
             }
@@ -319,50 +407,6 @@ async fn prepare_insert_row(
     }
     validate_not_null(table, &row)?;
     Ok(row)
-}
-
-/// Evaluate a DDL-captured default that is exactly `seq.NEXTVAL` or
-/// `seq.CURRVAL`. Keeping the expression textual in the catalog avoids baking
-/// a sequence value at CREATE TABLE time; allocation happens once per inserted
-/// row here, in the same non-transactional sequence mini-transaction used for
-/// explicit SQL references.
-async fn evaluate_direct_sequence_default(
-    storage: &Storage,
-    catalog: &Catalog,
-    config: &SessionConfig,
-    expr: &Expr,
-    sequence_currval: &mut HashMap<(String, String), i64>,
-) -> Result<Option<Value>, DbError> {
-    let Expr::CompoundIdentifier(parts) = expr else {
-        return Ok(None);
-    };
-    if parts.len() < 2 {
-        return Ok(None);
-    }
-    let terminal = normalize_ident(parts.last().expect("len checked"), config.dialect);
-    if terminal != "NEXTVAL" && terminal != "CURRVAL" {
-        return Ok(None);
-    }
-    let (schema, name) =
-        compound_object_name(&parts[..parts.len() - 1], &config.schema, config.dialect)?;
-    let sequence = catalog
-        .sequence(&schema, &name)
-        .ok_or_else(|| DbError::TableNotFound(format!("sequence {schema}.{name}")))?;
-    if terminal == "CURRVAL" {
-        return sequence_currval
-            .get(&(schema, name))
-            .copied()
-            .map(|value| Some(Value::Int64(value)))
-            .ok_or_else(|| {
-                DbError::Constraint(format!(
-                    "CURRVAL before NEXTVAL for sequence {}",
-                    sequence.name
-                ))
-            });
-    }
-    let value = next_sequence_value_committed(storage, &sequence).await?;
-    sequence_currval.insert((schema, name), value);
-    Ok(Some(Value::Int64(value)))
 }
 
 fn parse_default_expr(sql: &str, config: &SessionConfig) -> Result<Expr, DbError> {
@@ -406,6 +450,7 @@ pub async fn update(
     config: &SessionConfig,
     inputs: crate::params::BindInputs<'_>,
     update: &Update,
+    sequence_currval: &mut crate::seqproj::SequenceCurrval,
 ) -> Result<u64, DbError> {
     let binds = inputs.values;
     let layout = inputs.layout;
@@ -422,6 +467,7 @@ pub async fn update(
     }
     let (table, scope) = single_write_table(&update.table, catalog, config)?;
     let mut binder = Binder::new(binds, config, layout);
+    binder.allow_sequence_refs = true;
     let mut assignments = Vec::with_capacity(update.assignments.len());
     for assignment in &update.assignments {
         let AssignmentTarget::ColumnName(object) = &assignment.target else {
@@ -438,11 +484,25 @@ pub async fn update(
         let expr = binder.bind(&assignment.value, &scope)?;
         assignments.push((column_idx, expr));
     }
+    binder.allow_sequence_refs = false;
     let predicate = update
         .selection
         .as_ref()
         .map(|expr| binder.bind(expr, &scope))
         .transpose()?;
+    // Resolve sequence identities in assignment values once per statement.
+    let assignments = assignments
+        .into_iter()
+        .map(|(column_idx, expr)| {
+            Ok::<(usize, crate::expr::BoundExpr), DbError>((
+                column_idx,
+                crate::seqproj::resolve_dml_sequence_refs(vec![expr], catalog)?
+                    .into_iter()
+                    .next()
+                    .expect("one in one out"),
+            ))
+        })
+        .collect::<Result<Vec<_>, DbError>>()?;
 
     let partitions = partitions_for_scan(txn, catalog, &table, predicate.as_ref())?;
     let rows = scan_table_rows(txn, &table, &partitions, predicate.as_ref())?;
@@ -455,7 +515,12 @@ pub async fn update(
             continue;
         }
         let mut new_values = located.values.clone();
-        for (column_idx, expr) in &assignments {
+        let exprs: Vec<crate::expr::BoundExpr> =
+            assignments.iter().map(|(_, expr)| expr.clone()).collect();
+        let materialized =
+            crate::seqproj::allocate_for_row_exprs(storage, catalog, &exprs, sequence_currval)
+                .await?;
+        for ((column_idx, _), expr) in assignments.iter().zip(&materialized) {
             let value = expr.eval(&original, None)?;
             new_values[*column_idx] = coerce_value(value, &table.columns[*column_idx].data_type)?;
         }

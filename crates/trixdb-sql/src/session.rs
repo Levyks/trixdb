@@ -7,10 +7,8 @@ use sqlparser::ast::Statement;
 use trixdb_core::{ColumnMeta, DataType, DbError, Row, Value};
 use trixdb_storage::{Storage, Transaction};
 
-use crate::catalog::{
-    Catalog, delete_partition_bucket_guard, next_sequence_value_committed, scan_partitions,
-};
-use crate::config::{Dialect, EngineOptions, SessionConfig};
+use crate::catalog::{Catalog, delete_partition_bucket_guard, scan_partitions};
+use crate::config::{EngineOptions, SessionConfig};
 use crate::ddl::{
     create_index, create_sequence, create_table, create_view, drop_object, drop_table_partitions,
     truncate_table_partitions,
@@ -191,7 +189,7 @@ impl Engine {
             txn: None,
             pending_statement_frame: None,
             poisoned: false,
-            sequence_currval: HashMap::new(),
+            sequence_currval: crate::seqproj::SequenceCurrval::new(),
             catalog_dirty: false,
             txn_generation: 0,
             statement_cache: HashMap::new(),
@@ -311,7 +309,7 @@ pub struct Session {
     /// Set when statement atomicity could not be proved. A poisoned session
     /// only accepts full rollback; everything else fails.
     poisoned: bool,
-    sequence_currval: HashMap<(String, String), i64>,
+    sequence_currval: crate::seqproj::SequenceCurrval,
     catalog_dirty: bool,
     /// Destructive schema generation captured when the current transaction
     /// began. A commit that finds the generation advanced must be rejected:
@@ -486,16 +484,10 @@ impl Session {
                 "non-finite FLOAT bind values are not supported".to_string(),
             ));
         }
-        let is_create_table = matches!(initially_parsed.statement, Statement::CreateTable(_));
-        let is_create_view = matches!(initially_parsed.statement, Statement::CreateView(_));
-        let is_explain = matches!(initially_parsed.statement, Statement::Explain { .. });
-        let parsed = if is_create_table || is_create_view || is_explain {
-            initially_parsed
-        } else if let Some(rewritten) = self.rewrite_sequence_references(&statements[0]).await? {
-            Arc::new(parse_statement(&rewritten, self.config.dialect)?)
-        } else {
-            initially_parsed
-        };
+        // Sequence pseudocolumn references no longer rewrite the SQL text:
+        // they bind as typed references and allocate per row at the async
+        // statement boundary (Q2.2).
+        let parsed = initially_parsed;
 
         // SQL transaction-control statements are session operations rather
         // than ordinary savepoint-wrapped work.
@@ -679,7 +671,7 @@ impl Session {
         engine: &Engine,
         config: &SessionConfig,
         txn: &mut Transaction,
-        sequence_currval: &mut HashMap<(String, String), i64>,
+        sequence_currval: &mut crate::seqproj::SequenceCurrval,
         parsed: &ParsedStatement,
         binds: &[Value],
         prepared_query: PreparedQuery<'_>,
@@ -713,12 +705,26 @@ impl Session {
                     view_path: &[],
                     instr: Some(instr),
                 };
-                let plan = if let Some(usage) = prepared_query.column_usage {
+                let planned = if let Some(usage) = prepared_query.column_usage {
                     plan_query_with_column_usage(query, &ctx, usage)?
                 } else {
                     plan_query(query, &ctx)?
                 };
-                let (schema, rows) = collect(plan)?;
+                let crate::planner::PlannedQuery { exec, deferred } = planned;
+                let (schema, rows) = if let Some(deferred) = deferred {
+                    let (_, input_rows) = collect(exec)?;
+                    let rows = crate::seqproj::evaluate_deferred_projection(
+                        &engine.inner.storage,
+                        engine.inner.catalog.as_ref(),
+                        &deferred,
+                        input_rows,
+                        sequence_currval,
+                    )
+                    .await?;
+                    (deferred.schema.clone(), rows)
+                } else {
+                    collect(exec)?
+                };
                 Ok((ExecResult::Rows(QueryResult::new(schema, rows)), Vec::new()))
             }
             Statement::Explain {
@@ -819,6 +825,7 @@ impl Session {
                     config,
                     crate::params::BindInputs::new(binds, &parsed.bind_layout),
                     statement,
+                    sequence_currval,
                 )
                 .await?;
                 Ok((ExecResult::Affected(affected), Vec::new()))
@@ -1051,243 +1058,4 @@ impl Session {
         // is intentionally conservative; statement-level use never performs DDL.
         Ok(())
     }
-
-    /// Substitute sequence pseudocolumns visible in the SQL text.
-    ///
-    /// Architectural limitation: `expr.rs`/`planner.rs` do not yet have a
-    /// row-evaluated sequence expression node, so one lexical reference is
-    /// substituted once per statement. Consequently `SELECT seq.NEXTVAL FROM
-    /// multi_row_table` produces one value for the whole projection rather
-    /// than incrementing per row. Fixing that requires planner/expression
-    /// ownership outside this module; per-row sequence *defaults* are already
-    /// handled in DML because defaults are evaluated while materializing each
-    /// inserted row.
-    async fn rewrite_sequence_references(&mut self, sql: &str) -> Result<Option<String>, DbError> {
-        if !contains_ascii_case_insensitive(sql.as_bytes(), b"nextval")
-            && !contains_ascii_case_insensitive(sql.as_bytes(), b"currval")
-        {
-            return Ok(None);
-        }
-        let bytes = sql.as_bytes();
-        let mut out = String::with_capacity(sql.len());
-        let mut i = 0usize;
-        let mut single = false;
-        let mut line_comment = false;
-        let mut block_comment = false;
-        while i < bytes.len() {
-            let byte = bytes[i];
-            if line_comment {
-                let width = push_sql_char_at(&mut out, sql, i);
-                if byte == b'\n' {
-                    line_comment = false;
-                }
-                i += width;
-                continue;
-            }
-            if block_comment {
-                if byte == b'*' && bytes.get(i + 1) == Some(&b'/') {
-                    out.push('*');
-                    out.push('/');
-                    i += 2;
-                    block_comment = false;
-                } else {
-                    i += push_sql_char_at(&mut out, sql, i);
-                }
-                continue;
-            }
-            if single {
-                if byte == b'\'' {
-                    out.push('\'');
-                    if bytes.get(i + 1) == Some(&b'\'') {
-                        out.push('\'');
-                        i += 2;
-                    } else {
-                        i += 1;
-                        single = false;
-                    }
-                } else {
-                    i += push_sql_char_at(&mut out, sql, i);
-                }
-                continue;
-            }
-            if byte == b'\''
-                || (byte == b'N' && bytes.get(i + 1) == Some(&b'\''))
-                || (byte == b'n' && bytes.get(i + 1) == Some(&b'\''))
-            {
-                single = true;
-                out.push(byte as char);
-                i += 1;
-                continue;
-            }
-            if byte == b'-' && bytes.get(i + 1) == Some(&b'-') {
-                line_comment = true;
-                out.push('-');
-                out.push('-');
-                i += 2;
-                continue;
-            }
-            if byte == b'/' && bytes.get(i + 1) == Some(&b'*') {
-                block_comment = true;
-                out.push('/');
-                out.push('*');
-                i += 2;
-                continue;
-            }
-            if (is_ident_start(byte) || byte == b'"')
-                && let Some((end, parts)) = parse_identifier_chain(sql, i, self.config.dialect)
-            {
-                if parts.len() >= 2
-                    && matches!(
-                        parts.last().map(String::as_str),
-                        Some("NEXTVAL" | "CURRVAL")
-                    )
-                {
-                    let terminal = parts.last().expect("len checked").as_str();
-                    let sequence_parts = &parts[..parts.len() - 1];
-                    let value = self
-                        .evaluate_sequence_reference(sequence_parts, terminal)
-                        .await?;
-                    out.push_str(&value.to_string());
-                } else {
-                    out.push_str(&sql[i..end]);
-                }
-                i = end;
-                continue;
-            }
-            i += push_sql_char_at(&mut out, sql, i);
-        }
-        Ok(Some(out))
-    }
-
-    async fn evaluate_sequence_reference(
-        &mut self,
-        parts: &[String],
-        terminal: &str,
-    ) -> Result<i64, DbError> {
-        let (schema, name) = match parts {
-            [name] => (self.config.schema.clone(), name.clone()),
-            [schema, name] => (schema.clone(), name.clone()),
-            _ => {
-                return Err(DbError::Unsupported(
-                    "sequence references support at most schema.sequence".into(),
-                ));
-            }
-        };
-        let sequence = self
-            .engine
-            .inner
-            .catalog
-            .sequence(&schema, &name)
-            .ok_or_else(|| DbError::TableNotFound(format!("sequence {schema}.{name}")))?;
-        if terminal == "CURRVAL" {
-            return self
-                .sequence_currval
-                .get(&(schema, name))
-                .copied()
-                .ok_or_else(|| {
-                    DbError::Constraint(format!(
-                        "CURRVAL before NEXTVAL for sequence {}",
-                        sequence.name
-                    ))
-                });
-        }
-        // Sequence state is intentionally not touched through `self.txn`. The
-        // allocation commits independently before the SQL statement runs, so
-        // rollback/savepoint rollback/statement failure cannot return values
-        // to the sequence and user transactions never carry the sequence key
-        // in their OCC write sets.
-        let value = next_sequence_value_committed(&self.engine.inner.storage, &sequence).await?;
-        self.sequence_currval.insert((schema, name), value);
-        Ok(value)
-    }
-}
-
-fn contains_ascii_case_insensitive(haystack: &[u8], needle: &[u8]) -> bool {
-    needle.len() <= haystack.len()
-        && haystack
-            .windows(needle.len())
-            .any(|window| window.eq_ignore_ascii_case(needle))
-}
-
-fn is_ident_start(byte: u8) -> bool {
-    byte.is_ascii_alphabetic() || matches!(byte, b'_' | b'$' | b'#')
-}
-
-fn is_ident_continue(byte: u8) -> bool {
-    byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'$' | b'#')
-}
-
-fn parse_identifier_chain(
-    sql: &str,
-    start: usize,
-    dialect: Dialect,
-) -> Option<(usize, Vec<String>)> {
-    let bytes = sql.as_bytes();
-    let mut pos = start;
-    let mut parts = Vec::new();
-    loop {
-        pos = skip_ascii_ws(bytes, pos);
-        let (next, part) = parse_one_identifier(sql, pos, dialect)?;
-        parts.push(part);
-        pos = skip_ascii_ws(bytes, next);
-        if bytes.get(pos) == Some(&b'.') {
-            pos += 1;
-            continue;
-        }
-        return Some((pos, parts));
-    }
-}
-
-fn parse_one_identifier(sql: &str, pos: usize, dialect: Dialect) -> Option<(usize, String)> {
-    let bytes = sql.as_bytes();
-    if bytes.get(pos) == Some(&b'"') {
-        let mut cursor = pos + 1;
-        let mut value = String::new();
-        while cursor < bytes.len() {
-            if bytes[cursor] == b'"' {
-                if bytes.get(cursor + 1) == Some(&b'"') {
-                    value.push('"');
-                    cursor += 2;
-                } else {
-                    return Some((cursor + 1, value));
-                }
-            } else {
-                cursor += push_sql_char_at(&mut value, sql, cursor);
-            }
-        }
-        return None;
-    }
-    if !bytes.get(pos).copied().is_some_and(is_ident_start) {
-        return None;
-    }
-    let mut end = pos + 1;
-    while bytes.get(end).copied().is_some_and(is_ident_continue) {
-        end += 1;
-    }
-    let raw = &sql[pos..end];
-    let normalized = match dialect {
-        Dialect::Oracle => raw.to_uppercase(),
-        Dialect::MySql => raw.to_lowercase(),
-    };
-    Some((end, normalized))
-}
-
-/// Copy one UTF-8 scalar at a byte position and return its byte width. The
-/// scanner only inspects ASCII syntax bytes, but SQL text and quoted
-/// identifiers may contain arbitrary Unicode; copying raw bytes through
-/// `byte as char` would mojibake every non-ASCII sequence.
-fn push_sql_char_at(out: &mut String, sql: &str, pos: usize) -> usize {
-    let ch = sql[pos..]
-        .chars()
-        .next()
-        .expect("byte position is within valid UTF-8 SQL");
-    out.push(ch);
-    ch.len_utf8()
-}
-
-fn skip_ascii_ws(bytes: &[u8], mut pos: usize) -> usize {
-    while bytes.get(pos).is_some_and(u8::is_ascii_whitespace) {
-        pos += 1;
-    }
-    pos
 }

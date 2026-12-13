@@ -86,6 +86,10 @@ pub(crate) fn compile_simple_select(
     if !simple_select_shape(select) {
         return None;
     }
+    // Projections are compiled from direct column references only, so any
+    // sequence pseudocolumn — never a plain column — fails compilation here
+    // and falls back to the generic planner, whose deferred projection owns
+    // per-row allocation (Q2.2).
 
     let table_with_joins = select.from.first()?;
     if !table_with_joins.joins.is_empty() {

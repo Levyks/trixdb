@@ -109,9 +109,29 @@ impl Scope {
     }
 }
 
+/// Whether a sequence reference allocates (`NEXTVAL`) or reads the current
+/// session value (`CURRVAL`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SequenceOp {
+    Next,
+    Current,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum BoundExpr {
     Literal(Value),
+    /// Unresolved-at-eval sequence pseudocolumn reference. Binding produces
+    /// these only in legal positions; the execution pipeline resolves the
+    /// catalog identity and materializes per-row values into literals before
+    /// synchronous evaluation (Q2.2). Evaluating one directly is an internal
+    /// error.
+    SequenceRef {
+        /// Catalog identity filled in by resolution; `None` until then.
+        sequence_id: Option<u32>,
+        schema: String,
+        name: String,
+        op: SequenceOp,
+    },
     Column {
         index: usize,
         data_type: DataType,
@@ -235,6 +255,11 @@ pub struct Binder<'a> {
     /// allocates positions: every placeholder already carries an internal
     /// occurrence id, and this map is the only way to resolve it.
     layout: &'a crate::params::BindLayout,
+    /// Sequence pseudocolumn references (`seq.NEXTVAL`/`seq.CURRVAL`) are
+    /// legal only in a final projection or DML value position (Q2.2). Every
+    /// other binding context — predicates, grouping, ordering, joins —
+    /// leaves this false so references are rejected at bind time.
+    pub allow_sequence_refs: bool,
 }
 
 impl<'a> Binder<'a> {
@@ -244,6 +269,7 @@ impl<'a> Binder<'a> {
         layout: &'a crate::params::BindLayout,
     ) -> Self {
         Self {
+            allow_sequence_refs: false,
             binds,
             config,
             layout,
@@ -440,6 +466,43 @@ impl<'a> Binder<'a> {
         })
     }
 
+    /// Bind `seq.NEXTVAL`/`seq.CURRVAL` against the catalog. The reference
+    /// captures the sequence identity (id + schema + name) at bind time;
+    /// allocation happens per qualifying row at the final projection or DML
+    /// point, never during binding (Q2.2).
+    fn bind_sequence_reference(&mut self, normalized: &[String]) -> Result<BoundExpr, DbError> {
+        if !self.allow_sequence_refs {
+            return Err(DbError::Unsupported(
+                "sequence references are only supported in a final projection or DML value position"
+                    .into(),
+            ));
+        }
+        let terminal = normalized.last().expect("terminal checked").as_str();
+        let sequence_parts = &normalized[..normalized.len() - 1];
+        let (schema, name) = match sequence_parts {
+            [name] => (self.config.schema.clone(), name.clone()),
+            [schema, name] => (schema.clone(), name.clone()),
+            _ => {
+                return Err(DbError::Unsupported(
+                    "sequence references support at most schema.sequence".into(),
+                ));
+            }
+        };
+        // The catalog lookup requires planner context the binder does not
+        // carry; resolution happens in a dedicated pass over the bound tree
+        // (resolve_sequence_refs) before execution.
+        Ok(BoundExpr::SequenceRef {
+            sequence_id: None,
+            schema,
+            name,
+            op: if terminal == "NEXTVAL" {
+                SequenceOp::Next
+            } else {
+                SequenceOp::Current
+            },
+        })
+    }
+
     fn bind_compound_identifier(
         &mut self,
         parts: &[Ident],
@@ -456,9 +519,7 @@ impl<'a> Binder<'a> {
             .last()
             .is_some_and(|part| part == "NEXTVAL" || part == "CURRVAL")
         {
-            return Err(DbError::Internal(
-                "sequence reference escaped statement preprocessing".into(),
-            ));
+            return self.bind_sequence_reference(&normalized);
         }
         let (qualifier, column) = match normalized.as_slice() {
             [qualifier, column] => (qualifier.clone(), column.clone()),
@@ -690,6 +751,9 @@ impl BoundExpr {
     pub fn eval(&self, row: &Row, aggregate_values: Option<&[Value]>) -> Result<Value, DbError> {
         match self {
             Self::Literal(value) => Ok(value.clone()),
+            Self::SequenceRef { schema, name, .. } => Err(DbError::Internal(format!(
+                "sequence reference {schema}.{name} reached scalar evaluation unresolved"
+            ))),
             Self::Column { index, .. } => row.values.get(*index).cloned().ok_or_else(|| {
                 DbError::Internal(format!("row column index {index} out of bounds"))
             }),
@@ -837,6 +901,7 @@ impl BoundExpr {
 
     pub fn data_type(&self) -> DataType {
         match self {
+            Self::SequenceRef { .. } => DataType::Int64,
             Self::Literal(value) => match value {
                 Value::Null => DataType::Varchar { max_len: None },
                 Value::Bool(_) => DataType::Bool,
@@ -1196,6 +1261,7 @@ fn like_match(
 /// callers can decide whether to cross aggregate boundaries themselves.
 pub fn child_exprs(expr: &BoundExpr) -> Vec<&BoundExpr> {
     match expr {
+        BoundExpr::SequenceRef { .. } => vec![],
         BoundExpr::Unary { expr, .. }
         | BoundExpr::IsNull { expr, .. }
         | BoundExpr::IsBool { expr, .. }
@@ -1378,4 +1444,178 @@ pub fn collect_aggregates(expr: &BoundExpr, specs: &mut Vec<AggregateSpec>) -> B
         },
         other => other.clone(),
     }
+}
+
+/// True when the expression tree contains any sequence pseudocolumn reference.
+pub fn contains_sequence_ref(expr: &BoundExpr) -> bool {
+    if matches!(expr, BoundExpr::SequenceRef { .. }) {
+        return true;
+    }
+    child_exprs(expr).into_iter().any(contains_sequence_ref)
+}
+
+/// Distinct sequence identities referenced with `NEXTVAL`, in first-use
+/// (lexical evaluation) order. Per-row allocation follows this order exactly
+/// so duplicate references in one row share a single allocated value (Q2.2).
+pub fn nextval_sequences_in_order(exprs: &[BoundExpr]) -> Vec<(Option<u32>, String, String)> {
+    fn walk(expr: &BoundExpr, out: &mut Vec<(Option<u32>, String, String)>) {
+        if let BoundExpr::SequenceRef {
+            sequence_id,
+            schema,
+            name,
+            op,
+        } = expr
+        {
+            if *op == SequenceOp::Next {
+                let key = (*sequence_id, schema.clone(), name.clone());
+                if !out.contains(&key) {
+                    out.push(key);
+                }
+            }
+            return;
+        }
+        for child in child_exprs(expr) {
+            walk(child, out);
+        }
+    }
+    let mut out = Vec::new();
+    for expr in exprs {
+        walk(expr, &mut out);
+    }
+    out
+}
+
+/// Rewrite every sequence reference in the tree to an Int64 literal using
+/// first the row-local allocation map, then session CURRVAL state. `currval`
+/// is keyed by resolved sequence id; unresolved ids or missing CURRVAL state
+/// are structured errors, exactly as Oracle raises ORA-08002. Aggregates are
+/// never rewritten across: a reference inside one is a binding-time bug.
+pub fn materialize_sequence_refs(
+    expr: &BoundExpr,
+    row_values: &std::collections::HashMap<u32, i64>,
+    currval: &std::collections::HashMap<u32, i64>,
+) -> Result<BoundExpr, DbError> {
+    let m = |inner: &BoundExpr| materialize_sequence_refs(inner, row_values, currval);
+    let b = |inner: &BoundExpr| -> Result<Box<BoundExpr>, DbError> { Ok(Box::new(m(inner)?)) };
+    Ok(match expr {
+        BoundExpr::SequenceRef {
+            sequence_id,
+            schema,
+            name,
+            op,
+        } => {
+            let id = sequence_id.ok_or_else(|| {
+                DbError::Internal(format!("sequence reference {schema}.{name} never resolved"))
+            })?;
+            let value = match op {
+                SequenceOp::Next => row_values.get(&id).copied().ok_or_else(|| {
+                    DbError::Internal(format!(
+                        "row-local NEXTVAL allocation missing for sequence {schema}.{name}"
+                    ))
+                })?,
+                SequenceOp::Current => row_values
+                    .get(&id)
+                    .or_else(|| currval.get(&id))
+                    .copied()
+                    .ok_or_else(|| {
+                        DbError::Constraint(format!(
+                            "CURRVAL before NEXTVAL for sequence {schema}.{name}"
+                        ))
+                    })?,
+            };
+            BoundExpr::Literal(Value::Int64(value))
+        }
+        BoundExpr::Literal(_) | BoundExpr::Column { .. } | BoundExpr::AggregateRef(_) => {
+            expr.clone()
+        }
+        BoundExpr::Unary { op, expr: inner } => BoundExpr::Unary {
+            op: *op,
+            expr: b(inner)?,
+        },
+        BoundExpr::Binary { left, op, right } => BoundExpr::Binary {
+            left: b(left)?,
+            op: op.clone(),
+            right: b(right)?,
+        },
+        BoundExpr::IsNull {
+            expr: inner,
+            negated,
+        } => BoundExpr::IsNull {
+            expr: b(inner)?,
+            negated: *negated,
+        },
+        BoundExpr::IsBool {
+            expr: inner,
+            value,
+            negated,
+        } => BoundExpr::IsBool {
+            expr: b(inner)?,
+            value: *value,
+            negated: *negated,
+        },
+        BoundExpr::Between {
+            expr: inner,
+            negated,
+            low,
+            high,
+        } => BoundExpr::Between {
+            expr: b(inner)?,
+            negated: *negated,
+            low: b(low)?,
+            high: b(high)?,
+        },
+        BoundExpr::InList {
+            expr: inner,
+            list,
+            negated,
+        } => BoundExpr::InList {
+            expr: b(inner)?,
+            list: list.iter().map(&m).collect::<Result<Vec<_>, _>>()?,
+            negated: *negated,
+        },
+        BoundExpr::Like {
+            expr: inner,
+            negated,
+            pattern,
+            case_insensitive,
+            escape_char,
+        } => BoundExpr::Like {
+            expr: b(inner)?,
+            negated: *negated,
+            pattern: b(pattern)?,
+            case_insensitive: *case_insensitive,
+            escape_char: *escape_char,
+        },
+        BoundExpr::Scalar { func, args } => BoundExpr::Scalar {
+            func: *func,
+            args: args.iter().map(&m).collect::<Result<Vec<_>, _>>()?,
+        },
+        BoundExpr::Cast {
+            expr: inner,
+            data_type,
+        } => BoundExpr::Cast {
+            expr: b(inner)?,
+            data_type: data_type.clone(),
+        },
+        BoundExpr::Case {
+            operand,
+            conditions,
+            else_result,
+        } => BoundExpr::Case {
+            operand: operand.as_deref().map(m).transpose()?.map(Box::new),
+            conditions: conditions
+                .iter()
+                .map(|(condition, result)| Ok((m(condition)?, m(result)?)))
+                .collect::<Result<Vec<(BoundExpr, BoundExpr)>, DbError>>()?,
+            else_result: else_result.as_deref().map(m).transpose()?.map(Box::new),
+        },
+        BoundExpr::Aggregate(spec) => {
+            if spec.arg.as_deref().is_some_and(contains_sequence_ref) {
+                return Err(DbError::Internal(
+                    "sequence reference reached materialization inside an aggregate".into(),
+                ));
+            }
+            BoundExpr::Aggregate(spec.clone())
+        }
+    })
 }

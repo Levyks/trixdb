@@ -95,9 +95,35 @@ struct PlannedSelect {
     /// positioned after all user-visible projection values.
     input_scope: Scope,
     distinct: bool,
+    /// Sequence-carrying projection expressions over input-layout rows, when
+    /// the outermost projection uses pseudocolumns. `exec` then yields input
+    /// rows and no physical projection has been applied.
+    deferred_projection: Option<Vec<BoundExpr>>,
 }
 
-pub fn plan_query(query: &Query, ctx: &ReadContext<'_>) -> Result<Box<dyn Executor>, DbError> {
+/// A sequence-carrying final projection evaluated after the synchronous
+/// pipeline drains (Q2.2). Rows flow through scan/filter/sort/limit in input
+/// layout; allocation happens per materialized row at the async statement
+/// boundary, then references materialize to literals and the projection
+/// evaluates. ORDER BY keys are rebound against the input scope at plan time,
+/// so no operator below ever observes a sequence reference.
+pub struct DeferredProjection {
+    /// Projection expressions over executor output rows, with sequence
+    /// identities resolved against the catalog.
+    pub exprs: Vec<BoundExpr>,
+    pub schema: Vec<ColumnMeta>,
+}
+
+pub struct PlannedQuery {
+    pub exec: Box<dyn Executor>,
+    /// Present when the outermost projection contains sequence pseudocolumn
+    /// references. `exec` then produces pre-projection input rows and the
+    /// caller must perform allocation + projection per row; `exec` is fully
+    /// drained in memory either way, so the two-phase shape costs nothing.
+    pub deferred: Option<DeferredProjection>,
+}
+
+pub fn plan_query(query: &Query, ctx: &ReadContext<'_>) -> Result<PlannedQuery, DbError> {
     let column_usage = analyze_query_column_usage(query, ctx.config.dialect);
     plan_query_with_column_usage(query, ctx, &column_usage)
 }
@@ -106,7 +132,7 @@ pub(crate) fn plan_query_with_column_usage(
     query: &Query,
     ctx: &ReadContext<'_>,
     column_usage: &QueryColumnUsage,
-) -> Result<Box<dyn Executor>, DbError> {
+) -> Result<PlannedQuery, DbError> {
     if query.with.is_some() {
         return Err(DbError::Unsupported(
             "WITH queries are not supported".into(),
@@ -137,9 +163,11 @@ pub(crate) fn plan_query_with_column_usage(
         &mut binder,
         carry_input_for_order,
         column_usage,
+        true,
     )?;
     let output_width = planned.output_schema.len();
     let mut exec = planned.exec;
+    let deferred_exprs = planned.deferred_projection.as_ref();
 
     if let Some(order_by) = &query.order_by {
         let OrderByKind::Expressions(expressions) = &order_by.kind else {
@@ -149,13 +177,22 @@ pub(crate) fn plan_query_with_column_usage(
             let output_scope = scope_from_meta(&planned.output_schema);
             let mut keys = Vec::with_capacity(expressions.len());
             for order in expressions {
-                let expr = bind_order_expr(
+                let bound = bind_order_expr(
                     order_expr_as_usize(&order.expr, output_width),
                     &order.expr,
                     &mut binder,
                     &output_scope,
                     (carry_input_for_order && !planned.distinct).then_some(&planned.input_scope),
                 )?;
+                let expr = if let Some(projection) = deferred_exprs {
+                    // Deferred rows are pre-projection input rows. Rebase
+                    // output-column references onto the projection expressions
+                    // (rejecting any that would sort on a sequence value) and
+                    // input-carry positions onto their natural layout.
+                    rebase_order_key(bound, projection, output_width)?
+                } else {
+                    bound
+                };
                 keys.push(SortKey {
                     expr,
                     desc: order.options.asc == Some(false),
@@ -166,7 +203,7 @@ pub(crate) fn plan_query_with_column_usage(
         }
     }
 
-    if carry_input_for_order {
+    if carry_input_for_order && deferred_exprs.is_none() {
         // Remove internal input-row carry values after sorting. Output aliases
         // and ordinals see only the public projection; the carried tail exists
         // solely while ORDER BY keys are evaluated.
@@ -190,7 +227,175 @@ pub(crate) fn plan_query_with_column_usage(
     if limit.is_some() || offset > 0 {
         exec = Box::new(LimitExec::new(exec, limit.unwrap_or(u64::MAX), offset));
     }
-    Ok(exec)
+    let deferred = match planned.deferred_projection {
+        Some(exprs) => Some(DeferredProjection {
+            exprs: resolve_sequence_identities(exprs, ctx.catalog)?,
+            schema: planned.output_schema,
+        }),
+        None => None,
+    };
+    Ok(PlannedQuery { exec, deferred })
+}
+
+/// Rebase an ORDER BY key bound against the output scope onto the deferred
+/// pre-projection row layout. Output positions map to their projection
+/// expression — rejecting any that would sort by a sequence value, which is a
+/// context Oracle itself does not define — and input-carry positions shift
+/// back to their natural input layout.
+fn rebase_order_key(
+    expr: BoundExpr,
+    projection: &[BoundExpr],
+    output_width: usize,
+) -> Result<BoundExpr, DbError> {
+    match expr {
+        BoundExpr::Column { index, .. } if index < output_width => {
+            let target = projection
+                .get(index)
+                .ok_or_else(|| DbError::Internal("ORDER BY output index out of range".into()))?;
+            if crate::expr::contains_sequence_ref(target) {
+                return Err(DbError::Unsupported(
+                    "ORDER BY over a sequence-valued projection column is not supported".into(),
+                ));
+            }
+            Ok(target.clone())
+        }
+        // Input-carry positions live after the projection in carried rows but
+        // at natural positions in the deferred layout.
+        BoundExpr::Column { index, data_type } if index >= output_width => Ok(BoundExpr::Column {
+            index: index - output_width,
+            data_type,
+        }),
+        other => map_bound_children_pub(other, |child| {
+            rebase_order_key(child, projection, output_width)
+        }),
+    }
+}
+
+/// Rewrite children of a bound expression with a recursive transform,
+/// preserving node structure. Shared by ORDER BY rebasing; sequence
+/// references have no children and pass through unchanged.
+pub fn map_bound_children_pub(
+    expr: BoundExpr,
+    transform: impl Fn(BoundExpr) -> Result<BoundExpr, DbError> + Copy,
+) -> Result<BoundExpr, DbError> {
+    let t = transform;
+    Ok(match expr {
+        BoundExpr::Literal(_)
+        | BoundExpr::Column { .. }
+        | BoundExpr::SequenceRef { .. }
+        | BoundExpr::AggregateRef(_) => expr,
+        BoundExpr::Unary { op, expr } => BoundExpr::Unary {
+            op,
+            expr: Box::new(t(*expr)?),
+        },
+        BoundExpr::Binary { left, op, right } => BoundExpr::Binary {
+            left: Box::new(t(*left)?),
+            op,
+            right: Box::new(t(*right)?),
+        },
+        BoundExpr::IsNull { expr, negated } => BoundExpr::IsNull {
+            expr: Box::new(t(*expr)?),
+            negated,
+        },
+        BoundExpr::IsBool {
+            expr,
+            value,
+            negated,
+        } => BoundExpr::IsBool {
+            expr: Box::new(t(*expr)?),
+            value,
+            negated,
+        },
+        BoundExpr::Between {
+            expr,
+            negated,
+            low,
+            high,
+        } => BoundExpr::Between {
+            expr: Box::new(t(*expr)?),
+            negated,
+            low: Box::new(t(*low)?),
+            high: Box::new(t(*high)?),
+        },
+        BoundExpr::InList {
+            expr,
+            list,
+            negated,
+        } => BoundExpr::InList {
+            expr: Box::new(t(*expr)?),
+            list: list.into_iter().map(t).collect::<Result<Vec<_>, _>>()?,
+            negated,
+        },
+        BoundExpr::Like {
+            expr,
+            negated,
+            pattern,
+            case_insensitive,
+            escape_char,
+        } => BoundExpr::Like {
+            expr: Box::new(t(*expr)?),
+            negated,
+            pattern: Box::new(t(*pattern)?),
+            case_insensitive,
+            escape_char,
+        },
+        BoundExpr::Scalar { func, args } => BoundExpr::Scalar {
+            func,
+            args: args.into_iter().map(t).collect::<Result<Vec<_>, _>>()?,
+        },
+        BoundExpr::Cast { expr, data_type } => BoundExpr::Cast {
+            expr: Box::new(t(*expr)?),
+            data_type,
+        },
+        BoundExpr::Case {
+            operand,
+            conditions,
+            else_result,
+        } => BoundExpr::Case {
+            operand: operand.map(|o| t(*o).map(Box::new)).transpose()?,
+            conditions: conditions
+                .into_iter()
+                .map(|(condition, result)| Ok((t(condition)?, t(result)?)))
+                .collect::<Result<Vec<(BoundExpr, BoundExpr)>, DbError>>()?,
+            else_result: else_result.map(|e| t(*e).map(Box::new)).transpose()?,
+        },
+        BoundExpr::Aggregate(spec) => BoundExpr::Aggregate(spec),
+    })
+}
+
+/// Fill sequence catalog identities in a projection tree. Identity is
+/// captured once at plan time; allocation revalidates the same id against the
+/// live catalog so a dropped/recreated sequence can never hand out values
+/// through a stale reference.
+fn resolve_sequence_identities(
+    exprs: Vec<BoundExpr>,
+    catalog: &Catalog,
+) -> Result<Vec<BoundExpr>, DbError> {
+    fn resolve(expr: BoundExpr, catalog: &Catalog) -> Result<BoundExpr, DbError> {
+        match expr {
+            BoundExpr::SequenceRef {
+                sequence_id: None,
+                schema,
+                name,
+                op,
+            } => {
+                let sequence = catalog
+                    .sequence(&schema, &name)
+                    .ok_or_else(|| DbError::TableNotFound(format!("sequence {schema}.{name}")))?;
+                Ok(BoundExpr::SequenceRef {
+                    sequence_id: Some(sequence.id),
+                    schema,
+                    name,
+                    op,
+                })
+            }
+            other => map_bound_children_pub(other, |child| resolve(child, catalog)),
+        }
+    }
+    exprs
+        .into_iter()
+        .map(|expr| resolve(expr, catalog))
+        .collect()
 }
 
 fn order_expr_as_usize(expr: &Expr, width: usize) -> Option<usize> {
@@ -306,6 +511,7 @@ fn plan_select(
     binder: &mut Binder<'_>,
     carry_input_for_order: bool,
     column_usage: &QueryColumnUsage,
+    allow_sequences: bool,
 ) -> Result<PlannedSelect, DbError> {
     if select.into.is_some()
         || select.prewhere.is_some()
@@ -411,13 +617,21 @@ fn plan_select(
         }
     };
 
-    let raw_projection = expand_projection(&select.projection, &input_scope, binder)?;
+    // Sequence pseudocolumn references may bind only in the outermost
+    // projection of a top-level query (Q2.2). The flag is scoped exactly to
+    // this expansion: predicates, grouping, ordering, joins and every nested
+    // context keep rejecting them at bind time.
+    binder.allow_sequence_refs = allow_sequences;
+    let raw_projection = expand_projection(&select.projection, &input_scope, binder);
+    binder.allow_sequence_refs = false;
+    let raw_projection = raw_projection?;
     let mut output_exprs = Vec::with_capacity(raw_projection.len());
     let mut output_names = Vec::with_capacity(raw_projection.len());
     for (expr, name) in raw_projection {
         output_exprs.push(expr);
         output_names.push(name);
     }
+    let projection_has_sequences = output_exprs.iter().any(crate::expr::contains_sequence_ref);
 
     let mut raw_having = select
         .having
@@ -428,7 +642,37 @@ fn plan_select(
         || raw_having.as_ref().is_some_and(contains_aggregate)
         || !group_exprs.is_empty();
 
+    if projection_has_sequences
+        && (has_aggregates
+            || !group_exprs.is_empty()
+            || raw_having.is_some()
+            || matches!(select.distinct, Some(Distinct::Distinct)))
+    {
+        return Err(DbError::Unsupported(
+            "sequence references are not supported in grouped, aggregate or DISTINCT queries"
+                .into(),
+        ));
+    }
+
     let output_schema: Vec<ColumnMeta>;
+    if projection_has_sequences {
+        // Deferred final projection (Q2.2): the pipeline continues to produce
+        // pre-projection input rows. The projection expressions and output
+        // schema travel in PlannedSelect::deferred_projection and are applied
+        // row-by-row at the async statement boundary after sort/limit.
+        output_schema = output_exprs
+            .iter()
+            .zip(&output_names)
+            .map(|(expr, name)| ColumnMeta::new(name.clone(), expr.data_type(), true))
+            .collect();
+        return Ok(PlannedSelect {
+            exec: relation.exec,
+            output_schema,
+            input_scope,
+            distinct: false,
+            deferred_projection: Some(output_exprs),
+        });
+    }
     if has_aggregates {
         validate_grouped_references(&output_exprs, raw_having.as_ref(), &group_exprs)?;
         let mut specs: Vec<AggregateSpec> = Vec::new();
@@ -496,6 +740,7 @@ fn plan_select(
         output_schema,
         input_scope,
         distinct: matches!(select.distinct, Some(Distinct::Distinct)),
+        deferred_projection: None,
     })
 }
 
@@ -1585,8 +1830,14 @@ fn plan_table_factor(
             view_path: &view_path,
             instr: ctx.instr,
         };
-        let exec =
+        let planned =
             plan_query(&query, &child_ctx).map_err(|error| invalid_view_error(&view, error))?;
+        if planned.deferred.is_some() {
+            return Err(DbError::Unsupported(
+                "sequence references are not supported in view definitions".into(),
+            ));
+        }
+        let exec = planned.exec;
         validate_view_runtime_shape(&view, exec.schema())?;
 
         let mut scope = view.scope(Some(qualifier));
@@ -1793,5 +2044,29 @@ pub fn collect_planned(
     query: &Query,
     ctx: &ReadContext<'_>,
 ) -> Result<(Vec<ColumnMeta>, Vec<Row>), DbError> {
-    collect(plan_query(query, ctx)?)
+    let planned = plan_query(query, ctx)?;
+    if planned.deferred.is_some() {
+        return Err(DbError::Internal(
+            "sequence-carrying query reached the synchronous collector".into(),
+        ));
+    }
+    collect(planned.exec)
+}
+
+/// Plan `query` and drain the pipeline. Sequence-carrying projections return
+/// the pre-projection rows plus the deferred projection for the async caller;
+/// ordinary queries return final rows and no deferred work.
+pub type MaybeDeferredRows = (Vec<ColumnMeta>, Vec<Row>, Option<DeferredProjection>);
+
+pub fn collect_planned_maybe_deferred(
+    query: &Query,
+    ctx: &ReadContext<'_>,
+) -> Result<MaybeDeferredRows, DbError> {
+    let planned = plan_query(query, ctx)?;
+    let schema = match &planned.deferred {
+        Some(deferred) => deferred.schema.clone(),
+        None => planned.exec.schema().to_vec(),
+    };
+    let (_, rows) = collect(planned.exec)?;
+    Ok((schema, rows, planned.deferred))
 }
