@@ -219,6 +219,12 @@ pub async fn create_table(
     // allocation cannot be rolled back (ids may have gaps), but independent
     // concurrent DDL no longer conflicts on the shared counter key.
     let table_id_u64 = allocate_counter_range(storage, "TABLE_ID", 1, 1).await?;
+    if table_id_u64 > u64::from(crate::catalog::MAX_TABLE_ID) {
+        return Err(DbError::Unsupported(format!(
+            "table id space exhausted: maximum {} reached",
+            crate::catalog::MAX_TABLE_ID
+        )));
+    }
     let table_id =
         u32::try_from(table_id_u64).map_err(|_| DbError::Internal("table id overflow".into()))?;
 

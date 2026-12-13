@@ -266,6 +266,15 @@ fn commit_wal_range() -> ([u8; 1], [u8; 1]) {
 }
 
 const STORAGE_PARTITION_LIFECYCLE: u8 = 0x17;
+
+/// First supported format marker: a fixed key in partition zero carrying the
+/// exact bytes `TRIXDB`. It is written once when a genuinely new store is
+/// initialized and validated before any replay, catalog decoding or orphan
+/// cleanup on reopen. A missing marker on a populated store, unknown version
+/// or malformed bytes are explicit errors — never a reason to delete or
+/// convert anything.
+pub const FORMAT_MARKER_KEY: [u8; 1] = [0x1a];
+pub const FORMAT_MARKER_VALUE: &[u8] = b"TRIXDB";
 const LIFECYCLE_PENDING: u8 = b'P';
 const LIFECYCLE_LIVE: u8 = b'L';
 const LIFECYCLE_DROPPED: u8 = b'D';
@@ -539,6 +548,32 @@ impl RedbKv {
         durability: RedbDurability,
         #[cfg(feature = "fault-injection")] armed: Option<ArmedFault>,
     ) -> Result<Self, DbError> {
+        // Never silently create a new meta file when partition files exist
+        // without one: that layout is corruption or a partial copy, and
+        // bootstrapping over it would orphan real data.
+        let meta_path = root.join("meta.redb");
+        if !meta_path.exists() {
+            let chunks = root.join("chunks");
+            let has_partition_files = chunks
+                .exists()
+                .then(|| std::fs::read_dir(&chunks).ok())
+                .flatten()
+                .into_iter()
+                .flatten()
+                .filter_map(Result::ok)
+                .any(|entry| {
+                    entry
+                        .file_name()
+                        .to_str()
+                        .is_some_and(|name| name.starts_with("part_") && name.ends_with(".redb"))
+                });
+            if has_partition_files {
+                return Err(DbError::Storage(format!(
+                    "store at {} contains partition files but no meta.redb;                      refusing to initialize over a damaged store",
+                    root.display()
+                )));
+            }
+        }
         std::fs::create_dir_all(root.join("chunks"))?;
         let kv = Self {
             root,
@@ -554,6 +589,10 @@ impl RedbKv {
             snapshot_pre_lock_barrier: RwLock::new(None),
         };
         kv.open_partition(0, true)?;
+        // The format marker is validated before any replay, catalog decoding
+        // or orphan cleanup: those steps interpret bytes that are only
+        // meaningful within the supported format.
+        kv.bootstrap_or_validate_format_marker()?;
         // Roll forward every durable commit-WAL record before classifying or
         // cleaning partition files. A lazy partition referenced only by an
         // incomplete committed batch is authoritative WAL data, not an orphan.
@@ -561,6 +600,56 @@ impl RedbKv {
         kv.load_partition_lifecycle()?;
         kv.cleanup_orphaned_partition_files()?;
         Ok(kv)
+    }
+
+    /// Write the format marker on a genuinely new store, or validate it on
+    /// an existing one. The marker write is a single redb transaction on
+    /// partition zero — atomic either way — so an interrupted initialization
+    /// simply retries on the next open. A store is "populated" when partition
+    /// zero carries any key at all; populated-without-marker is corruption,
+    /// while empty-without-marker is a fresh or interrupted initialization.
+    fn bootstrap_or_validate_format_marker(&self) -> Result<(), DbError> {
+        let meta = self.handle(0)?;
+        let read = meta.begin_read()?;
+        let table = read.open_table(KV_TABLE).map_err(storage_error)?;
+        let marker = table
+            .get(&FORMAT_MARKER_KEY[..])
+            .map_err(storage_error)?
+            .map(|value| value.value().to_vec());
+        let mut key_count = 0usize;
+        {
+            let rows = table.range::<&[u8]>(..).map_err(storage_error)?;
+            for item in rows {
+                item.map_err(storage_error)?;
+                key_count += 1;
+            }
+        }
+        drop(table);
+        drop(read);
+        match marker {
+            Some(bytes) if bytes == FORMAT_MARKER_VALUE => Ok(()),
+            Some(bytes) => Err(DbError::Storage(format!(
+                "unsupported store format marker {bytes:?} in {};                  this build supports only the first supported format",
+                self.root.display()
+            ))),
+            None if key_count == 0 => {
+                // Fresh or interrupted initialization: write the marker in one
+                // atomic transaction before admitting SQL writes.
+                let write = meta.begin_write()?;
+                {
+                    let mut table = write.open_table(KV_TABLE).map_err(storage_error)?;
+                    table
+                        .insert(&FORMAT_MARKER_KEY[..], FORMAT_MARKER_VALUE)
+                        .map_err(storage_error)?;
+                }
+                write.commit().map_err(storage_error)?;
+                Ok(())
+            }
+            None => Err(DbError::Storage(format!(
+                "store at {} is populated but carries no format marker;                  refusing to interpret unknown bytes",
+                self.root.display()
+            ))),
+        }
     }
 
     /// Load storage-private lifecycle state and open only committed live

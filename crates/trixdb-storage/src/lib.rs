@@ -13,8 +13,8 @@ mod txn;
 pub use kv::FaultMode;
 pub use kv::FaultPoint;
 pub use kv::{
-    InMemoryKv, KvPair, KvSnapshot, MemoryImage, OrderedKv, PartitionHandle, PartitionWrites,
-    RedbDurability, RedbKv, WriteOp,
+    FORMAT_MARKER_KEY, FORMAT_MARKER_VALUE, InMemoryKv, KvPair, KvSnapshot, MemoryImage, OrderedKv,
+    PartitionHandle, PartitionWrites, RedbDurability, RedbKv, WriteOp,
 };
 pub use txn::{
     CommitRequest, ConflictKey, Publication, Savepoint, SavepointKind, SavepointUndo,

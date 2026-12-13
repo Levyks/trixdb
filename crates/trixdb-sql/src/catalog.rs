@@ -520,6 +520,13 @@ pub(crate) async fn commit_metadata_mutation<T>(
     }
 }
 
+/// Maximum allocatable table id. Table-prefixed keys begin with a big-endian
+/// u32 table id, and guard keys share partition zero with the metadata
+/// keyspace (0x10..=0x1a); constraining ids to `1..=0x0fff_ffff` guarantees
+/// the first key byte never collides with metadata tags. Allocation must
+/// reject exhaustion explicitly — counters never wrap.
+pub const MAX_TABLE_ID: u32 = 0x0fff_ffff;
+
 /// Atomically reserve `count` values from a persistent counter and return the
 /// first reserved value. The counter write is committed in its own retried
 /// mini-transaction, so independent user transactions never inherit an OCC
