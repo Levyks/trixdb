@@ -144,7 +144,7 @@ async fn output_labels_use_canonical_spelling() {
         )
         .await
         .unwrap();
-    let ExecResult::Rows(mut result) = session.execute("SELECT mycol FROM lbl", &[]).await.unwrap()
+    let ExecResult::Rows(result) = session.execute("SELECT mycol FROM lbl", &[]).await.unwrap()
     else {
         panic!("expected rows");
     };
@@ -154,7 +154,7 @@ async fn output_labels_use_canonical_spelling() {
         "unquoted column labels are canonical"
     );
     // Explicit aliases keep their written quoting semantics.
-    let ExecResult::Rows(mut aliased) = session
+    let ExecResult::Rows(aliased) = session
         .execute(r#"SELECT mycol AS "MyLabel" FROM lbl"#, &[])
         .await
         .unwrap()
