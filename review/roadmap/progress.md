@@ -1166,3 +1166,29 @@ NEXT QUEUE:
 2. P3.3 cursor materialization (depends on P2 cursor surface — exists).
 3. W1-W3 wire (07-wire.md, sibling tnswire), R1.
 4. Oracle-Docker in-process comparison (goal endgame).
+
+## Checkpoint — P3.1/P3.2 done (streaming visitor scans)
+
+`bf5e40e`: KvSnapshot::visit object-safe borrowed visitor, native memory
++ redb implementations (neither materializes anymore), Transaction::
+scan_visit peeking merge with no temporary queue. 68 suites green,
+strict clippy both configs. tests/scan_visit.rs: full permutation matrix
+vs eager oracle + stop/error/snapshot-stability/redb coverage.
+
+IMPORTANT: both backends previously materialized entire ranges into Vec
+even though memory-scan comments claimed streaming — the visitor
+replaces both. P3.3 call-site migration NOT started: SQL scan operators
+still use eager Transaction::scan — the machinery is additive-only.
+
+NEXT QUEUE:
+1. P3.3 cursor materialization out of planner.rs — cursors own snapshot
+   Arc + frozen overlay + resume-by-exclusive-key; migrate scan call
+   sites to scan_visit. Executor vector is ~10 types in executor.rs
+   (1234 lines) + planner.rs (2161 lines). Spec details in 06-performance
+   .md P3 items 3-5: exclusive-bound resume (last_key + zero byte, NOT
+   prefix_successor), LIMIT/OFFSET/ROWNUM counting order, cancellation
+   every 256 rows, byte budgets with explicit resource errors.
+2. W1-W3 (07-wire.md, tnswire sibling repo) — large; W2+W3 one
+   coordinated change after P3.
+3. R1 evidence pack.
+4. Oracle-Docker in-process comparison (endgame — no wire dependency).
