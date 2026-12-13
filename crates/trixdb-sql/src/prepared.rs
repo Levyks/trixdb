@@ -1,0 +1,244 @@
+//! Prepared statement handles and the execution surface (P2).
+//!
+//! A `Prepared` captures everything about a statement that is independent of
+//! parameter values and execution-time state: the parsed statement, the
+//! context fingerprint it was compiled under, the catalog generation it was
+//! validated against, and its result metadata. It holds no snapshot, no
+//! rows, no bind values, no mutable buffers and no sequence values — those
+//! belong to each execution. Because the operator tree is re-bound per
+//! execution in this slice, the statement clock (NOW()/SYSDATE) and sequence
+//! allocations are naturally per execution; when the operator tree becomes
+//! cacheable the clock must become an execution-time slot rather than a
+//! bind-time literal (documented in the roadmap ledger).
+
+use std::collections::VecDeque;
+use std::sync::Arc;
+
+use trixdb_core::{ColumnMeta, DbError, Row, Value};
+
+use crate::config::Dialect;
+use crate::parser::ParsedStatement;
+
+/// What kind of statement a prepared handle represents.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StatementKind {
+    Query,
+    Mutation,
+    MutationReturning,
+    Command,
+}
+
+/// Metadata for one parameter placeholder.
+#[derive(Debug, Clone)]
+pub struct ParameterMeta {
+    /// Zero-based slot in the argument array.
+    pub position: usize,
+    /// Type when the statement context determines it; open otherwise.
+    pub data_type: Option<trixdb_core::DataType>,
+}
+
+/// Metadata for one result column.
+#[derive(Debug, Clone)]
+pub struct ResultColumn {
+    pub meta: ColumnMeta,
+}
+
+/// Static statement metadata available without executing.
+#[derive(Debug, Clone)]
+pub struct Description {
+    pub parameters: Vec<ParameterMeta>,
+    pub columns: Vec<ResultColumn>,
+    pub kind: StatementKind,
+}
+
+/// The compilation context a handle is valid in. Sessions must match on
+/// every field: dialect determines parsing and builtin semantics, schema
+/// resolves unqualified names, and the empty-string policy changes literal
+/// semantics.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ContextFingerprint {
+    pub dialect: Dialect,
+    pub schema: String,
+    pub empty_string_as_null: bool,
+}
+
+pub(crate) struct Compiled {
+    pub(crate) sql: String,
+    pub(crate) parsed: Arc<ParsedStatement>,
+    /// Identity token of the engine this handle was compiled against. The
+    /// strong reference keeps the comparison unambiguous for the handle's
+    /// lifetime; sessions holding the engine anyway make this free.
+    pub(crate) engine: Arc<crate::session::EngineInnerToken>,
+    /// Catalog generation the statement was validated against. Execution
+    /// compares this against the transaction-pinned generation.
+    pub(crate) generation: u64,
+    pub(crate) fingerprint: ContextFingerprint,
+    pub(crate) description: Description,
+}
+
+/// A prepared statement handle. Cheap to clone; clones share the compiled
+/// artifact. Independent of any text cache eviction.
+#[derive(Clone)]
+pub struct Prepared {
+    pub(crate) inner: Arc<Compiled>,
+}
+
+impl Prepared {
+    pub fn describe(&self) -> &Description {
+        &self.inner.description
+    }
+
+    pub(crate) fn new(
+        sql: String,
+        parsed: Arc<ParsedStatement>,
+        engine: Arc<crate::session::EngineInnerToken>,
+        generation: u64,
+        fingerprint: ContextFingerprint,
+        description: Description,
+    ) -> Self {
+        Self {
+            inner: Arc::new(Compiled {
+                sql,
+                parsed,
+                engine,
+                generation,
+                fingerprint,
+                description,
+            }),
+        }
+    }
+}
+
+/// The outcome of one mutation.
+#[derive(Debug, Clone)]
+pub struct MutationResult {
+    pub affected: u64,
+    pub matched: Option<u64>,
+    pub changed: Option<u64>,
+    pub generated_id: Option<u64>,
+    pub outputs: Vec<Value>,
+}
+
+/// Session state reported alongside every execution.
+#[derive(Debug, Clone, Copy)]
+pub struct SessionStatus {
+    pub in_transaction: bool,
+    pub autocommit: bool,
+    pub warning_count: u32,
+}
+
+/// What an execution produced.
+#[derive(Debug)]
+pub enum Outcome {
+    Rows(QueryCursor),
+    Mutation(MutationResult),
+    Command,
+}
+
+/// An execution result plus the session state after it.
+#[derive(Debug)]
+pub struct Execution {
+    pub outcome: Outcome,
+    pub status: SessionStatus,
+}
+
+/// A row cursor. This slice backs cursors with the eagerly produced rows of
+/// one execution while enforcing fetch budgets exactly; streaming internals
+/// that own the snapshot and resume by physical key are the P3 cursor work.
+#[derive(Debug)]
+pub struct QueryCursor {
+    schema: Vec<ColumnMeta>,
+    rows: VecDeque<Row>,
+}
+
+impl QueryCursor {
+    pub(crate) fn from_parts(schema: Vec<ColumnMeta>, rows: Vec<Row>) -> Self {
+        Self {
+            schema,
+            rows: rows.into(),
+        }
+    }
+
+    pub fn schema(&self) -> &[ColumnMeta] {
+        &self.schema
+    }
+
+    /// Fetch up to `max_rows` rows within `max_bytes` of encoded value
+    /// bytes. A row is only produced when it fits the byte budget; the row
+    /// stays queued otherwise, so a too-small budget yields an empty batch
+    /// rather than a partial row.
+    pub fn fetch(&mut self, max_rows: usize, max_bytes: usize) -> Result<Vec<Row>, DbError> {
+        let mut out = Vec::new();
+        let mut bytes = 0usize;
+        while out.len() < max_rows {
+            let Some(row) = self.rows.front() else { break };
+            let row_bytes: usize = row
+                .values
+                .iter()
+                .map(|value| match value {
+                    Value::Null => 1,
+                    Value::Bool(_) => 1,
+                    Value::Int64(_) | Value::Float64(_) | Value::Timestamp(_) => 8,
+                    Value::Decimal(_) => 16,
+                    Value::Varchar(text) => text.len(),
+                    Value::Bytes(bytes) => bytes.len(),
+                })
+                .sum();
+            if !out.is_empty() && bytes + row_bytes > max_bytes {
+                break;
+            }
+            if out.is_empty() && row_bytes > max_bytes && max_bytes > 0 {
+                // Even the first row exceeds the budget: produce nothing so
+                // the caller can raise the budget rather than receive a
+                // truncated row stream.
+                break;
+            }
+            bytes += row_bytes;
+            out.push(self.rows.pop_front().expect("front row"));
+        }
+        Ok(out)
+    }
+
+    /// Drain the cursor without fetching. Cursors hold no external resources
+    /// in this slice, so closing is infallible.
+    pub fn close(self) -> Result<(), DbError> {
+        Ok(())
+    }
+}
+
+/// A batch execution failure: the original error plus the zero-based row
+/// whose execution raised it. All batch effects are undone before this is
+/// returned; independent sequence allocations are not rolled back, matching
+/// ordinary statement atomicity.
+#[derive(Debug)]
+pub struct BatchFailure {
+    pub row: usize,
+    pub error: DbError,
+}
+
+impl std::fmt::Display for BatchFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "batch row {} failed: {}", self.row, self.error)
+    }
+}
+
+impl std::error::Error for BatchFailure {}
+
+impl std::fmt::Debug for Compiled {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Compiled")
+            .field("sql", &self.sql)
+            .field("generation", &self.generation)
+            .field("fingerprint", &self.fingerprint)
+            .field("description", &self.description)
+            .finish_non_exhaustive()
+    }
+}
+
+impl std::fmt::Debug for Prepared {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Prepared")
+            .field("inner", &self.inner)
+            .finish()
+    }
+}

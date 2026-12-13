@@ -18,8 +18,8 @@ pub use kv::{
     PartitionHandle, PartitionWrites, RedbDurability, RedbKv, WriteOp,
 };
 pub use txn::{
-    CommitCompletion, CommitRequest, ConflictKey, Publication, Savepoint, SavepointKind,
-    SavepointUndo, SequenceNumber, StatementFrameToken, Storage, Transaction, TxnContext,
-    live_commit_coordinators, run_commit_coordinator,
-    CommitMetrics, commit_metrics, reset_commit_metrics,
+    CommitCompletion, CommitMetrics, CommitRequest, ConflictKey, Publication, Savepoint,
+    SavepointKind, SavepointUndo, SequenceNumber, StatementFrameToken, Storage, Transaction,
+    TxnContext, commit_metrics, live_commit_coordinators, reset_commit_metrics,
+    run_commit_coordinator,
 };

@@ -64,7 +64,12 @@ impl QueryResult {
 
 /// Cloneable embedded database engine. Clones share the same storage,
 /// committed catalog cache, and commit coordinator.
-struct EngineInner {
+/// Crate-internal identity token for prepared-handle engine validation
+/// (P2): handles compare `Arc` allocation identity, so a forked template
+/// child or unrelated engine can never satisfy the check.
+pub(crate) type EngineInnerToken = EngineInner;
+
+pub(crate) struct EngineInner {
     storage: Storage,
     catalog: Arc<Catalog>,
     retention_lock: Arc<tokio::sync::Mutex<()>>,
@@ -795,6 +800,20 @@ impl Session {
         // statement boundary (Q2.2).
         let parsed = initially_parsed;
 
+        self.execute_parsed_core(&statements[0], parsed, binds)
+            .await
+    }
+
+    /// The execution core shared by text execution and prepared handles
+    /// (P2): everything after parsing and bind validation — transaction
+    /// control dispatch, DDL admission, planning, execution, statement
+    /// frames and autocommit. `sql` keys the per-session plan caches.
+    async fn execute_parsed_core(
+        &mut self,
+        sql: &str,
+        parsed: Arc<ParsedStatement>,
+        binds: &[Value],
+    ) -> Result<ExecResult, DbError> {
         // SQL transaction-control statements are session operations rather
         // than ordinary savepoint-wrapped work (D3.6). They dispatch before
         // ensure_txn: control flow must never open a storage snapshot just
@@ -905,13 +924,11 @@ impl Session {
         }
 
         let query_usage = match &parsed.statement {
-            Statement::Query(query) => Some(self.query_usage_cached(&statements[0], query)),
+            Statement::Query(query) => Some(self.query_usage_cached(sql, query)),
             _ => None,
         };
         let simple_plan = match &parsed.statement {
-            Statement::Query(query) => {
-                self.simple_plan_cached(&statements[0], query, &parsed.bind_layout)
-            }
+            Statement::Query(query) => self.simple_plan_cached(sql, query, &parsed.bind_layout),
             _ => None,
         };
 
@@ -1019,6 +1036,314 @@ impl Session {
                         Err(undo_error)
                     }
                 }
+            }
+        }
+    }
+
+    /// Compile a statement into a reusable prepared handle (P2). Preparation
+    /// parses and validates once against the current catalog without reading
+    /// user rows, evaluating defaults or sequences, writing anything or
+    /// creating partitions: query output metadata comes from binding the
+    /// plan and reading the executor schema without pulling a single row.
+    /// DDL, transaction control and unsupported shapes are direct-only.
+    pub async fn prepare(&mut self, sql: &str) -> Result<crate::prepared::Prepared, DbError> {
+        use crate::prepared::{
+            ContextFingerprint, ParameterMeta, Prepared, ResultColumn, StatementKind,
+        };
+
+        let statements = split_statements(sql)?;
+        if statements.len() != 1 {
+            return Err(DbError::Syntax(format!(
+                "expected one SQL statement, got {}",
+                statements.len()
+            )));
+        }
+        let parsed = self.parse_statement_cached(&statements[0])?;
+        let parameters = (0..parsed.bind_layout.arity)
+            .map(|position| ParameterMeta {
+                position,
+                data_type: None,
+            })
+            .collect();
+        let pin = self.engine.inner.catalog.pin();
+        let generation = pin.generation();
+        let (kind, columns) = match &parsed.statement {
+            Statement::Query(query) => {
+                // Bind the physical plan once against a throwaway snapshot
+                // purely for result metadata. The executor is dropped without
+                // pulling a row, so no user data is read, nothing is written
+                // and no partition is created.
+                let mut probe = self.engine.inner.storage.begin()?;
+                let nulls: Vec<Value> = vec![Value::Null; parsed.bind_layout.arity];
+                let ctx = ReadContext {
+                    txn: &mut probe,
+                    catalog: &pin,
+                    config: &self.config,
+                    binds: &nulls,
+                    layout: &parsed.bind_layout,
+                    partition_trace: None,
+                    explain_only: false,
+                    view_path: &[],
+                    instr: None,
+                };
+                let planned = plan_query(query, &ctx)?;
+                let schema = match &planned.deferred {
+                    Some(deferred) => deferred.schema.clone(),
+                    None => planned.exec.schema().to_vec(),
+                };
+                drop(planned);
+                drop(probe);
+                (
+                    StatementKind::Query,
+                    schema
+                        .into_iter()
+                        .map(|meta| ResultColumn { meta })
+                        .collect::<Vec<_>>(),
+                )
+            }
+            Statement::Insert(insert) => {
+                let kind = if insert.returning.is_some() {
+                    StatementKind::MutationReturning
+                } else {
+                    StatementKind::Mutation
+                };
+                (kind, Vec::new())
+            }
+            Statement::Update(update) => {
+                let kind = if update.returning.is_some() {
+                    StatementKind::MutationReturning
+                } else {
+                    StatementKind::Mutation
+                };
+                (kind, Vec::new())
+            }
+            Statement::Delete(delete) => {
+                let kind = if delete.returning.is_some() {
+                    StatementKind::MutationReturning
+                } else {
+                    StatementKind::Mutation
+                };
+                (kind, Vec::new())
+            }
+            other => {
+                return Err(DbError::Unsupported(format!(
+                    "{} statements are direct-only and cannot be prepared; execute them as text",
+                    statement_kind_name(other)
+                )));
+            }
+        };
+        let fingerprint = ContextFingerprint {
+            dialect: self.config.dialect,
+            schema: self.config.schema.clone(),
+            empty_string_as_null: self.config.empty_string_as_null,
+        };
+        Ok(Prepared::new(
+            statements[0].clone(),
+            parsed,
+            Arc::clone(&self.engine.inner),
+            generation,
+            fingerprint,
+            crate::prepared::Description {
+                parameters,
+                columns,
+                kind,
+            },
+        ))
+    }
+
+    /// Execute a prepared handle with argument values (P2). Engine identity,
+    /// context fingerprint and schema generation are validated before any
+    /// data access; a stale handle fails before any side effect and must be
+    /// re-prepared and re-described.
+    pub async fn execute_prepared(
+        &mut self,
+        stmt: &crate::prepared::Prepared,
+        args: &[Value],
+    ) -> Result<crate::prepared::Execution, DbError> {
+        self.repair_pending_statement()?;
+        let compiled = &stmt.inner;
+        if !Arc::ptr_eq(&compiled.engine, &self.engine.inner) {
+            return Err(DbError::Internal(
+                "prepared statement belongs to a different engine; forked template children and other databases must prepare their own handles".into(),
+            ));
+        }
+        if compiled.fingerprint.dialect != self.config.dialect
+            || compiled.fingerprint.schema != self.config.schema
+            || compiled.fingerprint.empty_string_as_null != self.config.empty_string_as_null
+        {
+            return Err(DbError::Unsupported(
+                "prepared statement was compiled under a different session context (dialect, schema or empty-string policy); re-prepare it".into(),
+            ));
+        }
+        let pinned_generation = self
+            .pinned_catalog
+            .as_ref()
+            .map(|pin| pin.generation())
+            .unwrap_or_else(|| self.engine.inner.catalog.generation());
+        if compiled.generation != pinned_generation {
+            return Err(DbError::Internal(format!(
+                "stale prepared statement: compiled at catalog generation {} but the transaction pins {}; re-prepare and re-describe",
+                compiled.generation, pinned_generation
+            )));
+        }
+        let layout = &compiled.parsed.bind_layout;
+        if args.len() < layout.arity {
+            return Err(DbError::TypeMismatch(format!(
+                "statement requires {} bind values, but only {} were supplied",
+                layout.arity,
+                args.len()
+            )));
+        }
+        if args
+            .iter()
+            .any(|value| matches!(value, Value::Float64(v) if !v.is_finite()))
+        {
+            return Err(DbError::TypeMismatch(
+                "non-finite FLOAT bind values are not supported".to_string(),
+            ));
+        }
+        let result = self
+            .execute_parsed_core(&compiled.sql, Arc::clone(&compiled.parsed), args)
+            .await?;
+        let status = crate::prepared::SessionStatus {
+            in_transaction: self.txn.is_some(),
+            autocommit: self.effective_autocommit(),
+            warning_count: 0,
+        };
+        let outcome = match result {
+            ExecResult::Rows(rows) => crate::prepared::Outcome::Rows(
+                crate::prepared::QueryCursor::from_parts(rows.schema().to_vec(), rows.into_rows()),
+            ),
+            ExecResult::Affected(affected) => match stmt.describe().kind {
+                crate::prepared::StatementKind::Mutation
+                | crate::prepared::StatementKind::MutationReturning => {
+                    crate::prepared::Outcome::Mutation(crate::prepared::MutationResult {
+                        affected,
+                        matched: None,
+                        changed: None,
+                        generated_id: None,
+                        outputs: Vec::new(),
+                    })
+                }
+                _ => crate::prepared::Outcome::Command,
+            },
+        };
+        Ok(crate::prepared::Execution { outcome, status })
+    }
+
+    /// Execute one mutation shape for many argument rows atomically (P2):
+    /// one statement undo scope across the batch, one commit on complete
+    /// success in autocommit mode, no partial application. On the first
+    /// failure the original error is returned with the zero-based row index
+    /// and every batch effect is undone; independent sequence allocations
+    /// persist, matching ordinary statement atomicity.
+    pub async fn execute_many(
+        &mut self,
+        stmt: &crate::prepared::Prepared,
+        rows: &[Vec<Value>],
+    ) -> Result<crate::prepared::MutationResult, crate::prepared::BatchFailure> {
+        use crate::prepared::StatementKind;
+        if !matches!(stmt.describe().kind, StatementKind::Mutation) {
+            return Err(crate::prepared::BatchFailure {
+                row: 0,
+                error: DbError::Unsupported(
+                    "execute_many supports one mutation without RETURNING".into(),
+                ),
+            });
+        }
+        if rows.is_empty() {
+            return Ok(crate::prepared::MutationResult {
+                affected: 0,
+                matched: None,
+                changed: None,
+                generated_id: None,
+                outputs: Vec::new(),
+            });
+        }
+        // Validate shape up front: every row must satisfy the arity contract
+        // before any row executes.
+        let arity = stmt.inner.parsed.bind_layout.arity;
+        for (index, args) in rows.iter().enumerate() {
+            if args.len() < arity {
+                return Err(crate::prepared::BatchFailure {
+                    row: index,
+                    error: DbError::TypeMismatch(format!(
+                        "statement requires {} bind values, but row {} supplies {}",
+                        arity,
+                        index,
+                        args.len()
+                    )),
+                });
+            }
+        }
+        self.repair_pending_statement()
+            .map_err(|error| crate::prepared::BatchFailure { row: 0, error })?;
+        // Batch undo scope: one statement frame spanning all rows. Autocommit
+        // is suppressed for the inner statements so nothing commits
+        // mid-batch; the batch commits once at the end when autocommit is
+        // effective.
+        let autocommit = self.effective_autocommit();
+        self.ensure_txn()
+            .map_err(|error| crate::prepared::BatchFailure { row: 0, error })?;
+        if self.txn_scope == TxnScope::Idle {
+            self.txn_scope = TxnScope::Implicit;
+        }
+        let batch_frame = self
+            .txn
+            .as_mut()
+            .expect("transaction ensured")
+            .push_statement_frame();
+        self.pending_statement_frame = None;
+        let saved_autocommit = self.config.autocommit;
+        self.config.autocommit = false;
+        let mut affected_total = 0u64;
+        let mut failure: Option<crate::prepared::BatchFailure> = None;
+        for (index, args) in rows.iter().enumerate() {
+            match self.execute_prepared(stmt, args).await {
+                Ok(execution) => {
+                    if let crate::prepared::Outcome::Mutation(mutation) = execution.outcome {
+                        affected_total = affected_total.saturating_add(mutation.affected);
+                    }
+                }
+                Err(error) => {
+                    failure = Some(crate::prepared::BatchFailure { row: index, error });
+                    break;
+                }
+            }
+        }
+        self.config.autocommit = saved_autocommit;
+        let txn = self.txn.as_mut().expect("transaction ensured");
+        match failure {
+            Some(failure) => {
+                if let Err(undo_error) = txn.rollback_statement_frame(batch_frame) {
+                    self.poisoned = true;
+                    return Err(crate::prepared::BatchFailure {
+                        row: failure.row,
+                        error: undo_error,
+                    });
+                }
+                // Rolling back the batch frame leaves the transaction empty;
+                // an implicit autocommit transaction has no reason to exist.
+                if autocommit {
+                    let _ = self.rollback().await;
+                }
+                Err(failure)
+            }
+            None => {
+                if let Err(error) = txn.commit_statement_frame(batch_frame) {
+                    self.poisoned = true;
+                    return Err(crate::prepared::BatchFailure { row: 0, error });
+                }
+                if autocommit && let Err(error) = self.commit().await {
+                    return Err(crate::prepared::BatchFailure { row: 0, error });
+                }
+                Ok(crate::prepared::MutationResult {
+                    affected: affected_total,
+                    matched: None,
+                    changed: None,
+                    generated_id: None,
+                    outputs: Vec::new(),
+                })
             }
         }
     }
@@ -1564,5 +1889,23 @@ impl Session {
         // Rebuilding the committed cache and then re-adding cache-only objects
         // is intentionally conservative; statement-level use never performs DDL.
         Ok(())
+    }
+}
+
+/// Human-readable statement family for precise direct-only prepare errors.
+fn statement_kind_name(statement: &Statement) -> &'static str {
+    match statement {
+        Statement::CreateTable(_) => "CREATE TABLE",
+        Statement::CreateView(_) => "CREATE VIEW",
+        Statement::CreateIndex(_) => "CREATE INDEX",
+        Statement::CreateSequence { .. } => "CREATE SEQUENCE",
+        Statement::Drop { .. } => "DROP",
+        Statement::AlterTable(_) => "ALTER TABLE",
+        Statement::Truncate(_) => "TRUNCATE",
+        Statement::Commit { .. } | Statement::Rollback { .. } => "transaction control",
+        Statement::Savepoint { .. } | Statement::ReleaseSavepoint { .. } => "savepoint control",
+        Statement::StartTransaction { .. } | Statement::Set(_) => "transaction control",
+        Statement::Explain { .. } => "EXPLAIN",
+        _ => "this",
     }
 }
