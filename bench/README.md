@@ -315,3 +315,36 @@ Final phase-probe numbers for memory mode:
   join lookup duplicate/NULL semantics, covering index reconstruction (integer
   and multi-byte/embedded-NUL varchar keys, ascending and descending), and
   volatile-durability flush-on-close behavior.
+
+## Current results (schema v2, 2026-01-31, post-roadmap engine)
+
+`results-v2-current.json` — all checksums identical across every engine
+(hard verification passed). 5,000-account workload, Windows/Ryzen 8700F:
+
+| workload | trixdb-mem | trixdb-file | sqlite-mem | sqlite-file | reading |
+|---|---:|---:|---:|---:|---|
+| point select | 2.9µs | 3.0µs | 0.7µs | 2.4µs | sqlite ahead 1.2-4× |
+| range scan 100 rows | 47µs | 42µs | 22µs | 23µs | sqlite ~2× |
+| index branch scan | 45µs | 61µs | 17µs | 18µs | sqlite ~3× |
+| grouped aggregate | 2,074µs | 1,981µs | 698µs | 668µs | sqlite ~3× |
+| join+count | 242µs | 218µs | 10µs | 12µs | **sqlite 18-24× — biggest genuine gap** |
+| transfer txn (durability-matched*) | — | 153µs | — | 46µs | sqlite 3.3× |
+| bulk insert rows/s (durability-matched*) | — | 77k | — | 195k | sqlite 2.5× |
+
+\* Write comparisons must be durability-matched: `sqlite-file` here runs
+WAL + `synchronous=NORMAL` (no per-commit fsync — commits can be lost on
+power failure), so the honest comparator is `trixdb-file-volatile`
+(redb durability None), not the default `trixdb-file`, which fsyncs every
+commit and pays 7.8× for it on the transfer workload (1,183µs vs 153µs).
+trixdb's default is the safe one; sqlite's numbers in this harness are not
+power-loss-durable.
+
+Same-technology reference point: against `gluesql-redb` — the other
+pure-Rust redb-backed SQL engine — trixdb wins every workload by 5-25×
+(e.g. join 218µs vs 3,855µs). The gap to SQLite is engine maturity, not
+the Rust/redb substrate: sqlite is 25 years of C optimization with no
+MVCC overlay merge, no ordering-preserving key codec, and a
+byte-comparable key format trixdb deliberately trades away for type
+correctness. DuckDB's OLAP vectorized shape is worst-in-class at this
+OLTP small-scale workload (300µs+ point selects) — engine-shape mismatch,
+not a slowness bug.
