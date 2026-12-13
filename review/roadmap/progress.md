@@ -1757,3 +1757,22 @@ Key facts for the typed implementation:
 - W2 hardening items to assess then: tcps feature gating, EncodedRow/
   typed row writer, event hooks, describe-only client path verification.
 - Then R1 evidence pack, then Oracle-Docker endgame.
+
+## Checkpoint — sybil W3.3 slice 1 committed
+
+sybil src/render.rs: backend-owned placeholder rendering with
+differential equivalence proofs vs legacy bind_parameters (postgres +
+mariadb). IMPORTANT correction caught during the port: mariadb casts
+are `CAST(? AS BINARY)` always, `CAST(? AS CHAR(32767))` for
+null/string in QUERY contexts only — not mutation contexts.
+
+**Next slices**:
+1. Typed BackendSession impl for PostgresOracleBackend + MariaDbBackend
+   using render.rs; kind decision backend-owned (postgres: prepare-and-
+   inspect columns; mariadb: actor already splits Query/Exec).
+   Batch template typing moves into backend batch path. Wire the factory
+   open_typed_session through ObservedBackend.
+2. Verify: sybil lib + translate_golden fast gates, then corpus ledger
+   in Docker per environment (long).
+3. Coordinated legacy removal (see prior checkpoint inventory).
+4. W2 hardening assessment, R1, Oracle-Docker endgame.
