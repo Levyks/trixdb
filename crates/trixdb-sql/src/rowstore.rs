@@ -566,6 +566,32 @@ pub fn scan_table_rows_projected(
     instr: Option<&PlanInstrumentation>,
     cancel: &crate::cancel::Cancel,
 ) -> Result<Vec<LocatedRow>, DbError> {
+    scan_table_rows_reachable(
+        view,
+        table,
+        partitions,
+        predicate,
+        needed_columns,
+        instr,
+        cancel,
+        None,
+    )
+}
+
+/// [`scan_table_rows_projected`] with the planner's output-reachability
+/// mask: columns the query never consumes outside comparison positions may
+/// reconstruct canonically, which is what allows covering decimal keys.
+#[allow(clippy::too_many_arguments)]
+pub fn scan_table_rows_reachable(
+    view: &FrozenReadView,
+    table: &TableDef,
+    partitions: &[PartitionMeta],
+    predicate: Option<&BoundExpr>,
+    needed_columns: Option<&[bool]>,
+    instr: Option<&PlanInstrumentation>,
+    cancel: &crate::cancel::Cancel,
+    output_reachable: Option<&[bool]>,
+) -> Result<Vec<LocatedRow>, DbError> {
     if needed_columns.is_some_and(|needed| needed.len() != table.columns.len()) {
         return Err(DbError::Internal(format!(
             "projection mask width does not match table {}",
@@ -621,6 +647,7 @@ pub fn scan_table_rows_projected(
                     needed_columns,
                     instr,
                     cancel,
+                    output_reachable,
                 },
                 &mut out,
             )?;
@@ -641,6 +668,7 @@ pub fn scan_table_rows_projected(
                     needed_columns,
                     instr,
                     cancel,
+                    output_reachable,
                 },
                 &mut out,
             )?;
@@ -659,6 +687,7 @@ pub fn scan_table_rows_projected(
                 needed_columns,
                 instr,
                 cancel,
+                output_reachable,
             },
             &mut out,
         )?;
@@ -928,6 +957,7 @@ struct ScanRead<'a> {
     needed_columns: Option<&'a [bool]>,
     instr: Option<&'a PlanInstrumentation>,
     cancel: &'a crate::cancel::Cancel,
+    output_reachable: Option<&'a [bool]>,
 }
 
 fn scan_row_range(
@@ -972,21 +1002,74 @@ fn scan_index_range(
             )
         })
         .collect::<Vec<_>>();
+    // Covering reconstruction in the eager path exactly as in the streaming
+    // scan (J1): when every needed column decodes from the index key the
+    // base-row probe disappears — this path materializes join outer sides,
+    // where the probe-per-entry cost dominated the whole join.
+    let covering = analyze_covering(
+        table,
+        index,
+        &index_columns,
+        read.needed_columns,
+        read.output_reachable,
+    );
+    let column_count = table.columns.len();
+    let table_id = table.id;
+    let index_id = index.id;
+    let needed = read.needed_columns;
+    let instr = read.instr;
+    let cancel = read.cancel;
     let mut examined = 0u64;
-    for (key, _) in view.scan(partition, range.0, range.1)? {
-        examined += 1;
-        if examined.is_multiple_of(256) {
-            read.cancel.check()?;
+    let mut walk_error: Option<DbError> = None;
+    let mut visitor = |key: &[u8], _value: &[u8]| {
+        if walk_error.is_some() {
+            return Ok(trixdb_storage::Visit::Stop);
         }
-        let suffix = index_key_pk_suffix(&key, table.id, index.id, &index_columns)?;
-        let row_key = row_key_for_pk_suffix(table.id, &suffix);
-        if let Some(bytes) = view.get(partition, &row_key)? {
-            out.push(LocatedRow {
-                partition,
-                key: row_key,
-                values: decode_scanned_row(&bytes, read.needed_columns, read.instr)?,
-            });
+        let outcome = (|| -> Result<(), DbError> {
+            examined += 1;
+            if examined.is_multiple_of(256) {
+                cancel.check()?;
+            }
+            if let Some(layout) = &covering {
+                let values = LazyScan::decode_covering_row_impl(
+                    layout,
+                    column_count,
+                    needed,
+                    instr,
+                    key,
+                )?;
+                // The row key is derivable but unused by every covering
+                // consumer; carrying an empty key matches the row-range
+                // scan's treatment of unread keys.
+                out.push(LocatedRow {
+                    partition,
+                    key: Vec::new(),
+                    values,
+                });
+                return Ok(());
+            }
+            let suffix = index_key_pk_suffix(key, table_id, index_id, &index_columns)?;
+            let row_key = row_key_for_pk_suffix(table_id, &suffix);
+            if let Some(bytes) = view.get(partition, &row_key)? {
+                out.push(LocatedRow {
+                    partition,
+                    key: row_key,
+                    values: decode_scanned_row(&bytes, needed, instr)?,
+                });
+            }
+            Ok(())
+        })();
+        match outcome {
+            Ok(()) => Ok(trixdb_storage::Visit::Continue),
+            Err(error) => {
+                walk_error = Some(error);
+                Ok(trixdb_storage::Visit::Stop)
+            }
         }
+    };
+    view.scan_visit(partition, range.0, range.1, &mut visitor)?;
+    if let Some(error) = walk_error {
+        return Err(error);
     }
     Ok(())
 }
@@ -1549,10 +1632,13 @@ enum CoveringSource {
 /// column is never consumed in a representation-sensitive position.
 #[derive(Debug)]
 pub struct CoveringLayout {
-    /// `(table column index, source)` pairs in arbitrary order — decode
-    /// iterates the key in physical order and dispatches through this map.
-    #[allow(dead_code)]
-    entries: Vec<(usize, CoveringSource)>,
+    /// Per index-key position (in key order), the table column that position
+    /// decodes into — precomputed so row decode never builds a lookup map
+    /// per row (E9c). `None` positions are key components no needed column
+    /// uses; they are skipped without decoding.
+    index_slot_column: Vec<Option<usize>>,
+    /// Per primary-key suffix position (in suffix order), the table column.
+    pk_slot_column: Vec<Option<usize>>,
     /// Index column types/directions in key order, copied for decode.
     index_columns: Vec<(trixdb_core::DataType, bool)>,
     /// Primary-key column types in suffix order.
@@ -1632,8 +1718,17 @@ pub(crate) fn analyze_covering(
         .iter()
         .map(|position| table.columns[*position].data_type.clone())
         .collect();
+    let mut index_slot_column = vec![None; index_columns.len()];
+    let mut pk_slot_column = vec![None; table.primary_key.len()];
+    for (column, source) in entries {
+        match source {
+            CoveringSource::Index(position) => index_slot_column[position] = Some(column),
+            CoveringSource::Pk(position) => pk_slot_column[position] = Some(column),
+        }
+    }
     Some(CoveringLayout {
-        entries,
+        index_slot_column,
+        pk_slot_column,
         index_columns: index_columns.to_vec(),
         pk_types,
         prefix_len: key_codec::index_prefix(table.id, index.id).len(),
@@ -2065,8 +2160,13 @@ impl LazyScan {
                 "probe reuse requires an index-range scan".into(),
             ));
         };
-        *access_start = start;
-        *access_end = end;
+        // Buffer reuse across probes: the scan is reset per probe group, so
+        // writing the new bounds into the existing allocations keeps the
+        // per-probe reset allocation-free (J2).
+        access_start.clear();
+        access_start.extend_from_slice(&start);
+        access_end.clear();
+        access_end.extend_from_slice(&end);
         self.partition_pos = 0;
         self.current_partition = None;
         self.row_chunk.clear();
@@ -2411,49 +2511,27 @@ impl LazyScan {
         let mut pos = layout.prefix_len;
         // Walk the key in physical order once: index columns in key order,
         // then the primary-key suffix columns in their order. Positions the
-        // layout does not need are skipped without decoding.
-        let mut wanted: std::collections::HashMap<usize, usize> = std::collections::HashMap::new();
-        let mut pk_wanted: std::collections::HashMap<usize, usize> =
-            std::collections::HashMap::new();
-        for (column, source) in &layout.entries {
-            match source {
-                CoveringSource::Index(position) => {
-                    wanted.insert(*position, *column);
-                }
-                CoveringSource::Pk(position) => {
-                    pk_wanted.insert(*position, *column);
-                }
-            }
-        }
+        // layout does not need are skipped without decoding; dispatch is the
+        // precomputed flat slot maps — no per-row lookup construction.
         for (position, (data_type, desc)) in layout.index_columns.iter().enumerate() {
-            if let Some(column) = wanted.get(&position) {
-                let (value, next) = crate::keyutil::decode_canonical_key_component(
-                    index_key, pos, data_type, *desc,
-                )?;
-                values[*column] = value;
-                pos = next;
-            } else {
-                pos = crate::keyutil::decode_canonical_key_component(
-                    index_key, pos, data_type, *desc,
-                )
-                .map(|(_, next)| next)?;
+            let (value, next) = crate::keyutil::decode_canonical_key_component(
+                index_key, pos, data_type, *desc,
+            )?;
+            if let Some(column) = layout.index_slot_column[position] {
+                values[column] = value;
             }
+            pos = next;
         }
         for (position, data_type) in layout.pk_types.iter().enumerate() {
             // The suffix encodes ascending regardless of index column
             // directions — the pk key order is the row key order.
-            if let Some(column) = pk_wanted.get(&position) {
-                let (value, next) = crate::keyutil::decode_canonical_key_component(
-                    index_key, pos, data_type, false,
-                )?;
-                values[*column] = value;
-                pos = next;
-            } else {
-                pos = crate::keyutil::decode_canonical_key_component(
-                    index_key, pos, data_type, false,
-                )
-                .map(|(_, next)| next)?;
+            let (value, next) = crate::keyutil::decode_canonical_key_component(
+                index_key, pos, data_type, false,
+            )?;
+            if let Some(column) = layout.pk_slot_column[position] {
+                values[column] = value;
             }
+            pos = next;
         }
         if let Some(instr) = instr {
             instr.stats.count(&instr.stats.projected_row_decodes, 1);
@@ -2464,10 +2542,17 @@ impl LazyScan {
     fn refill_index_probe(&mut self) -> Result<(), DbError> {
         loop {
             if let Some(index_key) = self.index_chunk.pop_front() {
-                // Record resume progress by the consumed index key.
-                let mut next = index_key.clone();
-                next.push(0);
-                self.resume = Some(next);
+                // Record resume progress by the consumed index key. The
+                // popped key's own allocation becomes the resume position —
+                // every decode use of it finishes in the statements below
+                // before the move, so tracking never clones (J2).
+                macro_rules! track_resume {
+                    ($key:expr) => {{
+                        let mut next = $key;
+                        next.push(0);
+                        self.resume = Some(next);
+                    }};
+                }
                 let AccessDecision::IndexRange { index_columns, .. } = &self.access else {
                     return Err(DbError::Internal(
                         "index scan phase without index access".into(),
@@ -2487,11 +2572,14 @@ impl LazyScan {
                     // the same commit as their base rows, so snapshot
                     // visibility is identical either way.
                     let values = self.decode_covering_row(&index_key)?;
+                    track_resume!(index_key);
                     self.covering_rows.push_back((row_key, values));
                     return Ok(());
                 }
                 let partition = self.current_partition.as_ref().expect("partition").id;
-                if let Some(bytes) = self.read.get(partition, &row_key)? {
+                let probe_bytes = self.read.get(partition, &row_key)?;
+                track_resume!(index_key);
+                if let Some(bytes) = probe_bytes {
                     self.row_chunk.push_back((row_key, bytes));
                     return Ok(());
                 }
@@ -2505,9 +2593,14 @@ impl LazyScan {
                 return Ok(());
             }
             let partition = self.current_partition.as_ref().expect("partition").id;
-            let start = self.resume.clone().expect("resume position");
-            let end = self.range_end.clone();
+            // Take the resume buffer rather than cloning it: the scan only
+            // borrows the bounds for the duration of the visit, and the
+            // per-entry progress update reassigns `resume` anyway — so the
+            // clone was one allocation per probe for no benefit (J2).
+            let start = self.resume.take().expect("resume position");
+            let end = std::mem::take(&mut self.range_end);
             if start >= end {
+                self.range_end = end;
                 self.phase = ScanPhase::PartitionDone;
                 return Ok(());
             }
@@ -2517,7 +2610,7 @@ impl LazyScan {
             if let Some(instr) = &self.instr {
                 instr.stats.count(&instr.stats.scan_visit_calls, 1);
             }
-            self.read
+            let scan_outcome = self.read
                 .scan_visit(partition, &start, &end, &mut |key, _value| {
                     entries.push_back(key.to_vec());
                     count += 1;
@@ -2526,7 +2619,9 @@ impl LazyScan {
                     } else {
                         Ok(trixdb_storage::Visit::Continue)
                     }
-                })?;
+                });
+            self.range_end = end;
+            scan_outcome?;
             if count < SCAN_CHUNK {
                 self.index_range_done = true;
             }
@@ -2568,8 +2663,6 @@ impl LazyScan {
             } => AccessShape::IndexRange(start.clone(), end.clone(), index_columns.clone()),
         };
         let instr = self.instr.clone();
-        let covering = self.covering.clone();
-        let table_id = self.table.id;
         let desc = self.desc;
         let mut total: u64 = 0;
         while let Some(partition) = self.partition_list.get(self.partition_pos).cloned() {
@@ -2597,43 +2690,22 @@ impl LazyScan {
                             .scan_visit(partition_id, start, end, &mut visitor)?;
                     }
                 }
-                AccessShape::IndexRange(start, end, index_columns) => {
-                    let index_id = self.index_id()?;
-                    let mut probe_error: Option<DbError> = None;
+                AccessShape::IndexRange(start, end, _index_columns) => {
+                    // Counting needs neither values nor existence probes:
+                    // index entries commit atomically with their base rows
+                    // (the same invariant covering reconstruction depends
+                    // on), so an entry inside the scanned range exists in
+                    // this snapshot exactly when its row does. The base-row
+                    // probe this replaces cost ~250ns per entry — several
+                    // times the scan iteration itself.
                     if let Some(instr) = instr.as_deref() {
                         instr.stats.count(&instr.stats.scan_visit_calls, 1);
                     }
                     self.read
-                        .scan_visit(partition_id, start, end, &mut |index_key, _value| {
-                            if probe_error.is_some() {
-                                return Ok(trixdb_storage::Visit::Stop);
-                            }
-                            if covering.is_some() {
-                                total += 1;
-                                return Ok(trixdb_storage::Visit::Continue);
-                            }
-                            let outcome = (|| -> Result<(), DbError> {
-                                let suffix = index_key_pk_suffix(
-                                    index_key,
-                                    table_id,
-                                    index_id,
-                                    index_columns,
-                                )?;
-                                let row_key = row_key_for_pk_suffix(table_id, &suffix);
-                                if self.read.get(partition_id, &row_key)?.is_some() {
-                                    total += 1;
-                                }
-                                Ok(())
-                            })();
-                            if let Err(error) = outcome {
-                                probe_error = Some(error);
-                                return Ok(trixdb_storage::Visit::Stop);
-                            }
+                        .scan_visit(partition_id, start, end, &mut |_index_key, _value| {
+                            total += 1;
                             Ok(trixdb_storage::Visit::Continue)
                         })?;
-                    if let Some(error) = probe_error {
-                        return Err(error);
-                    }
                 }
             }
         }

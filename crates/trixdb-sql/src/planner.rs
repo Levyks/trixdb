@@ -2525,8 +2525,13 @@ fn plan_table_factor<'t>(
                 }
             } else if scan_directives.preserve_rows {
                 // Join outer sides are explicitly materialized: the lookup
-                // planner reads the outer rows to extract key values.
-                scan_table_rows_projected(
+                // planner reads the outer rows to extract key values. The
+                // output-reachability mask unlocks covering reconstruction
+                // for join-key-only decimal columns — their canonical values
+                // are comparison-sound and never representation-observed.
+                let reachable =
+                    output_reachability_for_table(&table, &qualifier, column_usage);
+                crate::rowstore::scan_table_rows_reachable(
                     ctx.frozen,
                     &table,
                     &partition_list,
@@ -2534,6 +2539,7 @@ fn plan_table_factor<'t>(
                     needed_columns.as_deref(),
                     ctx.instr.as_deref(),
                     &ctx.cancel,
+                    Some(&reachable),
                 )?
                 .into_iter()
                 .map(|located| Row::new(located.values))

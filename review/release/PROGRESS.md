@@ -434,3 +434,50 @@ Critical architectural facts established this session:
 Everything committed at 7a7f5fa; validation 536/0 + 40/40 gated;
 clippy clean. Exact next action: implement (3) as MergeRightScan or a
 LazyScan streaming mode, measure with merge_probe, then statistics/cost.
+
+## Session continuation 9 — storage scan cost collapse + exact join decomposition
+
+### Committed/measured wins this session
+
+1. **E7b memory tree cursors** (commit a044674): scan construction cloned
+   entire leaf vectors (128 slots, 256 atomic refcounts, 4KB memcpy) per
+   scan. Cursors now hold node Arcs. scan_visit per probe 2.1us -> 218ns;
+   join median 197 -> 108us. 536/0 validated.
+2. **Invariant-based index counting**: count_rows_exact no longer probes
+   base rows per entry — the atomic index/base commit invariant (already
+   load-bearing for covering reconstruction) makes entry count exactly row
+   count. `SELECT COUNT(*) WHERE branch = 7`: 20.1 -> 6.6us (3x).
+3. **Eager-scan covering + streaming** (scan_index_range): join outer
+   materialization no longer copies the whole range into a Vec nor probes
+   base rows when covering; output-reachability threaded through the new
+   scan_table_rows_reachable. Verified engaging (proj_dec=55 shape).
+4. **Flat covering decode plan**: per-row HashMap construction eliminated;
+   decode dispatches through precomputed slot vectors.
+5. Probe-path allocation reuse (reset writes in place, resume allocation
+   rotation): no measurable join win — allocations were not the cost.
+
+### Exact join decomposition evidence (audit=500, memory, COUNT(*) join)
+
+- total ~98-108us; outer scan count alone 6.6us; fixed pipeline floor
+  (SELECT 1) 2.2us; pk-range count of same 50 rows 7.5us.
+- Per-phase (instrumentation, since removed): build 25.7us / scan 22.9us
+  / other ~60us across 50 probes. After E7b scan is ~460ns/probe of
+  which visit ~218ns.
+- covering engages everywhere relevant; decodes are not the residual.
+- **The count sink never engages on the benchmark shape**: the post-join
+  FilterExec re-applies `a.branch = 7` even though the outer scan exactly
+  enforces it. Filter forwards nothing, so rows materialize per match.
+  Fixing conjunct-level enforcement elimination is the next join lever
+  (J4 plumbing) — the count path costs scan-machinery only (~25-50% total
+  reduction expected).
+- probe build+scan ~1us/probe remains the deep cost: scan construction,
+  begin_partition clones, chunk machinery. SQLite-shape probes cost
+  ~150ns. The structural answers per JOIN.md: multi-probe visitor over
+  sorted outer keys, or allocation-free cursor repositioning.
+
+### Correctness notes for the counting invariant
+
+Index entries and base rows commit atomically; rollback/savepoint undo
+removes both; crash recovery is commit-atomic. Covering reconstruction
+already depends on the same invariant for values — counting depending on
+it for existence is strictly weaker. 536/0 + 48/48 feature-gated green.
