@@ -631,6 +631,9 @@ pub enum IsolationLevel {
 /// hits update the tick in O(1) and only eviction scans.
 struct TextCacheEntry {
     parsed: Arc<ParsedStatement>,
+    /// The validated single-statement text of the cached form, shared
+    /// allocation-free on hits so hot text execution never copies the SQL.
+    text: Arc<str>,
     usage: Option<Arc<QueryColumnUsage>>,
     simple_plan: Option<(u64, Arc<SimpleSelectPlan>)>,
     tick: u64,
@@ -671,16 +674,24 @@ impl TextCache {
     }
 
     fn parsed(&mut self, sql: &str) -> Option<Arc<ParsedStatement>> {
-        if self.entries.contains_key(sql) {
+        self.probe(sql).map(|(parsed, _)| parsed)
+    }
+
+    /// One hash lookup per probe: parse output and validated statement text
+    /// ride the same entry, recency updates through the same mutable visit.
+    fn probe(&mut self, sql: &str) -> Option<(Arc<ParsedStatement>, Arc<str>)> {
+        self.tick += 1;
+        let tick = self.tick;
+        if let Some(entry) = self.entries.get_mut(sql) {
             self.hits += 1;
-            self.touch(sql);
-            return self.entries.get(sql).map(|entry| Arc::clone(&entry.parsed));
+            entry.tick = tick;
+            return Some((Arc::clone(&entry.parsed), Arc::clone(&entry.text)));
         }
         self.misses += 1;
         None
     }
 
-    fn insert(&mut self, sql: &str, parsed: &Arc<ParsedStatement>) {
+    fn insert(&mut self, sql: &str, text: Arc<str>, parsed: &Arc<ParsedStatement>) {
         let estimated = Self::estimate(sql);
         if estimated > Self::MAX_BYTES {
             return; // oversized keys are never cached
@@ -690,6 +701,7 @@ impl TextCache {
         let tick = self.tick;
         if let Some(existing) = self.entries.get_mut(sql) {
             existing.parsed = Arc::clone(parsed);
+            existing.text = text;
             existing.tick = tick;
             return;
         }
@@ -698,6 +710,7 @@ impl TextCache {
             sql.to_string(),
             TextCacheEntry {
                 parsed: Arc::clone(parsed),
+                text,
                 usage: None,
                 simple_plan: None,
                 tick,
@@ -919,18 +932,22 @@ impl Session {
         self.instrumentation.stats.reset();
     }
 
-    fn parse_statement_cached(&mut self, sql: &str) -> Result<Arc<ParsedStatement>, DbError> {
+    fn parse_statement_cached(
+        &mut self,
+        key: &str,
+        sql: &str,
+    ) -> Result<Arc<ParsedStatement>, DbError> {
         if self.instrumentation.controls.disable_cache {
             return Ok(Arc::new(parse_statement(sql, self.config.dialect)?));
         }
-        if let Some(parsed) = self.text_cache.parsed(sql) {
+        if let Some(parsed) = self.text_cache.parsed(key) {
             self.instrumentation
                 .stats
                 .count(&self.instrumentation.stats.parse_cache_hits, 1);
             return Ok(parsed);
         }
         let parsed = Arc::new(parse_statement(sql, self.config.dialect)?);
-        self.text_cache.insert(sql, &parsed);
+        self.text_cache.insert(key, Arc::from(sql), &parsed);
         Ok(parsed)
     }
 
@@ -1053,7 +1070,36 @@ impl Session {
         &mut self,
         sql: &str,
         binds: &[Value],
-    ) -> Result<(String, Arc<ParsedStatement>), DbError> {
+    ) -> Result<(Arc<str>, Arc<ParsedStatement>), DbError> {
+        // Probe the exact original text before allocating anything (P2/E9a):
+        // a hit means this identical text already passed single-statement
+        // validation and parsing, so the hot path performs one hash lookup
+        // and no string copies. Repair and bind validation below run
+        // regardless of hits.
+        if !self.instrumentation.controls.disable_cache
+            && let Some((parsed, text)) = self.text_cache.probe(sql)
+        {
+            self.instrumentation
+                .stats
+                .count(&self.instrumentation.stats.parse_cache_hits, 1);
+            if binds.len() < parsed.bind_layout.arity {
+                return Err(DbError::TypeMismatch(format!(
+                    "statement requires {} bind values, but only {} were supplied",
+                    parsed.bind_layout.arity,
+                    binds.len()
+                )));
+            }
+            if binds
+                .iter()
+                .any(|value| matches!(value, Value::Float64(v) if !v.is_finite()))
+            {
+                return Err(DbError::TypeMismatch(
+                    "non-finite FLOAT bind values are not supported".to_string(),
+                ));
+            }
+            self.repair_pending_statement().await?;
+            return Ok((text, parsed));
+        }
         let statements = split_statements(sql)?;
         if statements.len() != 1 {
             return Err(DbError::Syntax(format!(
@@ -1071,7 +1117,7 @@ impl Session {
         // Parsing deliberately happens BEFORE any transaction work (D3.6):
         // transaction-control statements are session operations dispatched
         // without opening a storage snapshot first.
-        let initially_parsed = self.parse_statement_cached(&statements[0])?;
+        let initially_parsed = self.parse_statement_cached(sql, &statements[0])?;
         // Verify bind arity before any engine side effect — including sequence
         // number consumption and the implicit DDL commit. Extra values are
         // tolerated for wire-client compatibility; missing values are not.
@@ -1100,7 +1146,7 @@ impl Session {
         // statement boundary (Q2.2).
         let parsed = initially_parsed;
 
-        Ok((statements[0].clone(), parsed))
+        Ok((Arc::from(statements[0].as_str()), parsed))
     }
 
     /// The execution core shared by text execution and prepared handles
@@ -1438,7 +1484,7 @@ impl Session {
                 statements.len()
             )));
         }
-        let parsed = self.parse_statement_cached(&statements[0])?;
+        let parsed = self.parse_statement_cached(&statements[0], &statements[0])?;
         let parameters = (0..parsed.bind_layout.arity)
             .map(|position| ParameterMeta {
                 position,

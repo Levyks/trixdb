@@ -111,3 +111,32 @@ Join status: 285→178µs (audit=500 memory) vs SQLite ~10-32µs. Covering index
 NEXT ACTIONS in priority order:
 1. E7/E9/E10 breadth items (independent, well-scoped) — see program list below. The join micro-optimization has diminishing returns per hour; broader program items unblock ship-readiness.
 2. If returning to joins: the highest-value remaining item is eliminating per-row byte copies in refill_index_probe (decode directly from snapshot visit callbacks) — est. 0.3-0.5µs/probe.
+
+## Session continuation 2 (E7a + E9b + E9a partial)
+
+- **E7a committed** (`c73023f`): empty-overlay fast path in all four merge
+  directions before allocating range keys. Scan floor 378→296ns.
+- **E9b committed** (`9150781`): grouped hash aggregate ported to drain,
+  integer-key specialization (typed map + NULL slot), masked representative
+  retention, key scratch reuse. group_probe 5k rows: 25 groups
+  4135.8→1869.1µs (2.2×); high-cardinality 5000 groups 16055→4802µs (3.3×).
+  7 regression tests in e9b_grouping.rs (skew, all-distinct, decimal scale
+  normalization, empty input, HAVING+NULL slot, composite, aggregate
+  correctness). 514 passed / 0 failed. Also fixed 3 clippy errors.
+- **E9a partial (uncommitted at first)**: text cache probe redesign —
+  exact-text probe BEFORE split_statements allocation, single hash lookup
+  per hit, Arc<str> validated statement text shared per hit. Text
+  point-select 2.6→1.9µs, text insert 4.5→3.7µs.
+- **Key decomposition finding**: prepared point-select (4.5µs) is SLOWER
+  than text (1.9µs) because prepared uses the streaming cursor path while
+  text materializes eagerly. The streaming/lazy unification is E4 — the
+  prepared overhead is per-execution executor+cursor construction. This is
+  the central evidence for prioritizing E4's compiled-plan reuse.
+
+## Machine noise warning
+
+This Windows host shows ±50% run-to-run variance on µs-scale SQL benches
+(join_motivating ranged 213-352µs across consecutive runs of the same
+binary). Use min-of-runs and medians of many rounds; treat <20% deltas as
+inconclusive without alternating-pair measurement (E11 requires these
+controls anyway).
