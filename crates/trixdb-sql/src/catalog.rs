@@ -457,6 +457,21 @@ impl Catalog {
         })
     }
 
+    /// Initialize a catalog whose first published state is an existing
+    /// immutable cut rather than a storage decode walk (M2.3). Used for
+    /// memory-template children: the shared `Arc<CatalogState>` is immutable,
+    /// so the child's own publication cell and generation counter are
+    /// independent — a child DDL can never publish back into the template
+    /// or any sibling. Only the state is shared; allocator state, dirty
+    /// flags and session caches stay private to each child engine.
+    pub fn from_pinned_state(state: Arc<CatalogState>) -> Self {
+        let generation = state.generation;
+        Self {
+            state: Arc::new(RwLock::new(state)),
+            next_generation: Arc::new(AtomicU64::new(generation + 1)),
+        }
+    }
+
     /// Pin the current immutable catalog state. This is the cheap Arc clone
     /// every planning, description and read path uses (C3): the pinned cut
     /// can never change underneath the reader, so object definitions and

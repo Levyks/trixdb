@@ -41,6 +41,11 @@ pub struct Database {
 #[derive(Clone)]
 pub struct MemoryTemplate {
     image: trixdb_storage::MemoryImage,
+    /// Immutable committed catalog cut captured atomically with the storage
+    /// image (M2.3). Children initialize their own publication cell from
+    /// this shared immutable state instead of re-decoding every catalog
+    /// entry from storage — fork cost stays flat in table count.
+    catalog_state: std::sync::Arc<trixdb_sql::catalog::CatalogState>,
 }
 
 impl MemoryTemplate {
@@ -56,7 +61,13 @@ impl MemoryTemplate {
     /// Open an independent in-memory child database with explicit engine
     /// maintenance options.
     pub fn fork_with_options(&self, options: EngineOptions) -> Result<Database, DbError> {
-        Database::from_storage_with_options(self.image.open_storage()?, options)
+        Ok(Database {
+            engine: trixdb_sql::Engine::from_template_child(
+                self.image.open_storage()?,
+                options,
+                self.catalog_state.clone(),
+            )?,
+        })
     }
 }
 
@@ -102,8 +113,10 @@ impl Database {
     /// need their own seeding writes must wait for the seeding commit to
     /// return first. Persistent backends are rejected.
     pub fn memory_template(&self) -> Result<MemoryTemplate, DbError> {
+        let (image, catalog_state) = self.engine.memory_template_cut()?;
         Ok(MemoryTemplate {
-            image: self.engine.storage().memory_image()?,
+            image,
+            catalog_state,
         })
     }
 
@@ -111,19 +124,6 @@ impl Database {
     /// independent in-memory child forked from the current committed state.
     pub fn fork_in_memory(&self) -> Result<Self, DbError> {
         self.memory_template()?.fork()
-    }
-
-    /// Build a database around caller-provided storage. Private: custom
-    /// engine construction belongs to the lower-level `trixdb-sql` crate;
-    /// the application facade intentionally exposes only file and memory
-    /// opening plus memory-template forks.
-    fn from_storage_with_options(
-        storage: trixdb_storage::Storage,
-        options: EngineOptions,
-    ) -> Result<Self, DbError> {
-        Ok(Self {
-            engine: Engine::new_with_options(storage, options)?,
-        })
     }
 
     /// Start a session with the default Oracle profile. One session owns one

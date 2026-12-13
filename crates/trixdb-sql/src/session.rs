@@ -135,6 +135,47 @@ impl Engine {
 
     pub fn new_with_options(storage: Storage, options: EngineOptions) -> Result<Self, DbError> {
         let catalog = Catalog::load(&storage)?;
+        Ok(Self::with_catalog(storage, options, catalog))
+    }
+
+    /// Capture the committed catalog pin and the storage memory image as one
+    /// consistent cut (M2.3): both are captured inside the C3 publication
+    /// gate, so a concurrent commit is either wholly before or wholly after
+    /// the pair. Only valid for in-memory backends — the storage image
+    /// capture is the backend's own check.
+    pub fn memory_template_cut(
+        &self,
+    ) -> Result<
+        (
+            trixdb_storage::MemoryImage,
+            Arc<crate::catalog::CatalogState>,
+        ),
+        DbError,
+    > {
+        let catalog = self.inner.catalog.clone();
+        let kv = self.inner.storage.kv();
+        let (_, (image, pin)) = self.inner.storage.begin_with(|| {
+            let image = kv.memory_image();
+            let pin = catalog.pin();
+            (image, pin)
+        })?;
+        Ok((image?, pin))
+    }
+
+    /// Build an engine around caller-provided storage with a prebuilt
+    /// catalog, skipping the storage decode walk (M2.3). The catalog must
+    /// be initialized from the template's pinned state; storage contents and
+    /// catalog definitions are the same committed cut by construction.
+    pub fn from_template_child(
+        storage: Storage,
+        options: EngineOptions,
+        catalog_state: Arc<crate::catalog::CatalogState>,
+    ) -> Result<Self, DbError> {
+        let catalog = Catalog::from_pinned_state(catalog_state);
+        Ok(Self::with_catalog(storage, options, catalog))
+    }
+
+    fn with_catalog(storage: Storage, options: EngineOptions, catalog: Catalog) -> Self {
         let inner = Arc::new(EngineInner {
             storage,
             catalog: Arc::new(catalog),
@@ -184,7 +225,7 @@ impl Engine {
                 .lock()
                 .unwrap_or_else(|error| error.into_inner()) = Some(handle);
         }
-        Ok(Self { inner })
+        Self { inner }
     }
 
     pub fn session(&self, config: SessionConfig) -> Session {
