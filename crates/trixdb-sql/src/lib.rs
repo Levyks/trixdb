@@ -28,4 +28,4 @@ pub mod virtual_tables;
 
 pub use config::{Dialect, EngineOptions, SessionConfig};
 pub use controls::{PlanControls, PlanStats, PlanStatsSnapshot};
-pub use session::{Engine, ExecResult, QueryResult, Session};
+pub use session::{Engine, ExecResult, IsolationLevel, QueryResult, Session};
