@@ -1776,3 +1776,68 @@ null/string in QUERY contexts only — not mutation contexts.
    in Docker per environment (long).
 3. Coordinated legacy removal (see prior checkpoint inventory).
 4. W2 hardening assessment, R1, Oracle-Docker endgame.
+
+## Checkpoint — sybil W3.3 slice 2: typed BackendSession implementations (uncommitted, verifying)
+
+Postgres + MariaDB typed implementations done; ObservedBackend reshaped onto
+the typed surface (deferral sentinel GONE — translation errors return
+directly with exact identity; counting uniform — one per execute, no more
+RETURNING bypass; DBMS_LOB rejection + kill switch preserved).
+
+**KEY ARCHITECTURAL FINDING — kind decisions for translating backends:**
+outcome-based kind inspection (prepare-and-inspect / server probes) is
+WRONG for a translating proxy: the translation can change the
+row-producing shape of the backend text. Proven by INSERT ALL → postgres
+data-modifying CTE `WITH … SELECT count(*)` — row-producing in postgres,
+but DML for the Oracle client. The client-visible execution kind is an
+ORACLE-GRAMMAR property: `render::oracle_statement_class` scans the first
+keyword skipping whitespace/comments/hints/parens (nested block comments
+included). Oracle's grammar is unambiguous — WITH is ALWAYS a query (no
+data-modifying CTEs exist in Oracle) — so no substring heuristics anywhere;
+the spec's adversarial tests (WITH containing DML words in strings/comments)
+pass by construction. This is backend-internal parsing exactly as a real
+Oracle engine parses, not wire-layer dispatch — the wire remains sniff-free.
+
+**Regression findings during corpus verification (all fixed):**
+1. PL/SQL bypass must live in backend rendering: CREATE TRIGGER/anon blocks
+   carry :NEW/:OLD non-client placeholders — legacy bind_parameters bypassed
+   them entirely. Ported into render.rs::is_plsql_bypass.
+2. Oracle tolerates SURPLUS bind values (ojdbc sends extras; placeholders in
+   string literals consume nothing) — only a deficit is ORA-01008.
+3. DDL commit-semantics routing must classify the TRANSLATED text, not the
+   oracle text — exact legacy sequencing: ALTER SESSION translates to
+   non-DDL (SET TIME ZONE) and must reach the execute intercepts. Naive
+   oracle-text classification broke session timezone state (timestamptz
+   regressions) — caught by corpus.
+4. DDL keyword list kept exact-legacy (CREATE/ALTER/DROP/TRUNCATE/RENAME/
+   COMMENT/REFRESH) — no GRANT/REVOKE/ANALYZE additions, parity-first.
+
+## Checkpoint — sybil W3.3 slice 2 committed (448dd4d), postgres lane verified
+
+Postgres corpus ledger EXACT MATCH post-migration: 719 passed / 10 failed,
+all 10 in expected-failures.postgres, zero unexpected, zero unexpected-pass.
+Two more parity fixes landed during verification: RETURNING body renders
+with mutation cast flavor (legacy exact), clippy trim-split cleanup.
+
+Remaining verification: MariaDB lane corpus ledger (running), client
+probes where feasible. Then coordinated legacy removal — inventory:
+- tnswire: OracleBackend/LegacyBridge/bind_parameters/BindStyle/
+  is_query/is_ddl sniffers; wire.rs:2521-2700 region; bind.rs test
+  import of legacy bind_parameters (needs fixture conversion).
+- sybil: impl OracleBackend for PostgresOracleBackend (backend.rs:1069)
+  + MariaDbBackend (mariadb/mod.rs:403) — delete after typed impls proven
+  on both lanes; OracleCursor stays (typed Reply uses it).
+- trixdb: crates/trixdb-server-tns/src/backend.rs legacy impl +
+  normalize_pass_through_placeholders (line 111); factory open_session.
+
+## Checkpoint — BOTH corpus lanes exact: sybil migration verified
+
+MariaDB corpus ledger EXACT MATCH: 715 passed / 14 failed, all 14 in
+expected-failures.mariadb, zero unexpected. Combined with the postgres
+exact match, the typed-contract migration is behaviorally invisible to
+the entire corpus on both backends. NEXT: coordinated legacy removal —
+tnswire (OracleBackend, LegacyBridge, bind_parameters/BindStyle,
+is_query/is_ddl sniffers, bridge tests), sybil (both legacy trait impls,
+dead backend helpers), trixdb (legacy backend.rs surface,
+normalize_pass_through_placeholders). Then W2 hardening assessment, R1,
+Oracle-Docker endgame.
