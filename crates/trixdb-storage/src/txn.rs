@@ -290,6 +290,10 @@ impl CoordinatorState {
     }
 
     fn process_batch(&mut self, batch: Vec<CommitRequest>) {
+        bump(&CM_BATCHES, 1);
+        bump(&CM_BATCH_TRANSACTIONS, batch.len() as u64);
+        bump(&CM_DEQUEUED, batch.len() as u64);
+        let validation_start = std::time::Instant::now();
         let batch_len = batch.len();
         // Leases stay pinned through validation and publication even when a
         // reply receiver was dropped; they release at the end of processing.
@@ -302,10 +306,12 @@ impl CoordinatorState {
         let mut batch_written: HashSet<ConflictKey> = HashSet::new();
 
         for req in batch {
+            bump(&CM_VALIDATIONS, 1);
             let mut write_keys = Vec::new();
             for (pid, ops) in &req.writes {
                 write_keys.reserve(ops.len());
                 for (key, _) in ops {
+                    bump(&CM_PAYLOAD_BYTES_CLONED, key.len() as u64);
                     write_keys.push((*pid, key.clone()));
                 }
             }
@@ -344,12 +350,21 @@ impl CoordinatorState {
             return;
         }
 
+        bump(
+            &CM_VALIDATION_NANOS,
+            validation_start.elapsed().as_nanos() as u64,
+        );
         let write_vec = partition_zero_last(merged_writes.into_iter().collect());
+        let apply_start = std::time::Instant::now();
+        bump(&CM_APPLIES, 1);
         match self.kv.apply_batch(&write_vec) {
             Ok(()) => {
+                bump(&CM_APPLY_NANOS, apply_start.elapsed().as_nanos() as u64);
                 // Publish under the same gate that lease registration and GC
                 // cutoff evaluation use: one lock order everywhere, no
                 // awaiting inside the section.
+                let publication_start = std::time::Instant::now();
+                bump(&CM_PUBLICATIONS, 1);
                 let new_seq = {
                     let mut guard = self.publication.write().unwrap_or_else(|e| e.into_inner());
                     guard.seq += 1;
@@ -363,6 +378,10 @@ impl CoordinatorState {
                     }
                     guard.seq
                 };
+                bump(
+                    &CM_PUBLICATION_NANOS,
+                    publication_start.elapsed().as_nanos() as u64,
+                );
                 self.current_seq.store(new_seq, Ordering::Release);
                 // Only actual writes become committed versions. Lock-only keys
                 // validate against committed writes but never create a version.
@@ -372,8 +391,10 @@ impl CoordinatorState {
                         batch_keys.push(key.clone());
                         self.committed_writers.insert(key, new_seq);
                     }
+                    bump(&CM_REPLIES, 1);
                     let _ = reply.send(Ok(new_seq));
                 }
+                bump(&CM_HISTORY_KEYS_RETAINED, batch_keys.len() as u64);
                 self.write_history.push_back((new_seq, batch_keys));
                 self.gc_conflict_history();
             }
@@ -510,6 +531,93 @@ impl Drop for StorageInner {
             let _ = handle.shutdown_and_join();
         }
         let _ = self.kv.close();
+    }
+}
+
+/// Commit pipeline cost counters (P1.2). Each stage counts events and
+/// nanoseconds so instrumented runs can attribute cost to enqueue, dequeue,
+/// validation, grouping, apply, publication and reply delivery without
+/// external tracing. All counters are process-wide atomics; read deltas
+/// around measured sections and compare against a clean build only for
+/// absolute overhead, never for attribution ratios.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct CommitMetrics {
+    pub enqueued: u64,
+    pub dequeued: u64,
+    pub validations: u64,
+    pub validation_nanos: u64,
+    pub batches: u64,
+    pub batch_transactions: u64,
+    pub applies: u64,
+    pub apply_nanos: u64,
+    pub publications: u64,
+    pub publication_nanos: u64,
+    pub replies: u64,
+    pub payload_bytes_cloned: u64,
+    pub history_keys_retained: u64,
+}
+
+macro_rules! commit_counter {
+    ($name:ident) => {
+        static $name: AtomicU64 = AtomicU64::new(0);
+    };
+}
+
+commit_counter!(CM_ENQUEUED);
+commit_counter!(CM_DEQUEUED);
+commit_counter!(CM_VALIDATIONS);
+commit_counter!(CM_VALIDATION_NANOS);
+commit_counter!(CM_BATCHES);
+commit_counter!(CM_BATCH_TRANSACTIONS);
+commit_counter!(CM_APPLIES);
+commit_counter!(CM_APPLY_NANOS);
+commit_counter!(CM_PUBLICATIONS);
+commit_counter!(CM_PUBLICATION_NANOS);
+commit_counter!(CM_REPLIES);
+commit_counter!(CM_PAYLOAD_BYTES_CLONED);
+commit_counter!(CM_HISTORY_KEYS_RETAINED);
+
+fn bump(counter: &AtomicU64, amount: u64) {
+    counter.fetch_add(amount, Ordering::Relaxed);
+}
+
+/// Reset all commit pipeline counters.
+pub fn reset_commit_metrics() {
+    for counter in [
+        &CM_ENQUEUED,
+        &CM_DEQUEUED,
+        &CM_VALIDATIONS,
+        &CM_VALIDATION_NANOS,
+        &CM_BATCHES,
+        &CM_BATCH_TRANSACTIONS,
+        &CM_APPLIES,
+        &CM_APPLY_NANOS,
+        &CM_PUBLICATIONS,
+        &CM_PUBLICATION_NANOS,
+        &CM_REPLIES,
+        &CM_PAYLOAD_BYTES_CLONED,
+        &CM_HISTORY_KEYS_RETAINED,
+    ] {
+        counter.store(0, Ordering::Relaxed);
+    }
+}
+
+/// Snapshot the commit pipeline counters.
+pub fn commit_metrics() -> CommitMetrics {
+    CommitMetrics {
+        enqueued: CM_ENQUEUED.load(Ordering::Relaxed),
+        dequeued: CM_DEQUEUED.load(Ordering::Relaxed),
+        validations: CM_VALIDATIONS.load(Ordering::Relaxed),
+        validation_nanos: CM_VALIDATION_NANOS.load(Ordering::Relaxed),
+        batches: CM_BATCHES.load(Ordering::Relaxed),
+        batch_transactions: CM_BATCH_TRANSACTIONS.load(Ordering::Relaxed),
+        applies: CM_APPLIES.load(Ordering::Relaxed),
+        apply_nanos: CM_APPLY_NANOS.load(Ordering::Relaxed),
+        publications: CM_PUBLICATIONS.load(Ordering::Relaxed),
+        publication_nanos: CM_PUBLICATION_NANOS.load(Ordering::Relaxed),
+        replies: CM_REPLIES.load(Ordering::Relaxed),
+        payload_bytes_cloned: CM_PAYLOAD_BYTES_CLONED.load(Ordering::Relaxed),
+        history_keys_retained: CM_HISTORY_KEYS_RETAINED.load(Ordering::Relaxed),
     }
 }
 
@@ -1081,6 +1189,7 @@ impl Transaction {
                     completion,
                 };
                 drop(self.ctx.snapshot.take());
+                bump(&CM_ENQUEUED, 1);
                 commit_tx
                     .send(request)
                     .await

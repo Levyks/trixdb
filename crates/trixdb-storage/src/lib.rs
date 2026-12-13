@@ -21,4 +21,5 @@ pub use txn::{
     CommitCompletion, CommitRequest, ConflictKey, Publication, Savepoint, SavepointKind,
     SavepointUndo, SequenceNumber, StatementFrameToken, Storage, Transaction, TxnContext,
     live_commit_coordinators, run_commit_coordinator,
+    CommitMetrics, commit_metrics, reset_commit_metrics,
 };
