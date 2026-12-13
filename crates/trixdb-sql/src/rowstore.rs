@@ -170,7 +170,7 @@ struct ExactPredicateStats {
 /// key encoding is scale-normalized, so range and equality boundaries stay
 /// correct across scales). Returns `None` when the probe cannot be represented
 /// exactly, in which case the scan must fall back to residual evaluation.
-fn convert_probe_value(probe: &Value, column_type: &DataType) -> Option<Value> {
+pub(crate) fn convert_probe_value(probe: &Value, column_type: &DataType) -> Option<Value> {
     if probe.is_null() || !probe_exactly_comparable(column_type, probe) {
         return None;
     }
@@ -1421,7 +1421,7 @@ pub fn drop_partition_data_and_metadata(
 /// Access-path decision for one lazy scan, shared across partitions. The
 /// decision uses only catalog and predicate metadata, never row data, and is
 /// identical to what the eager scan paths choose.
-pub(crate) enum AccessDecision {
+pub enum AccessDecision {
     /// Full-PK equality: one point lookup per partition.
     Point { key: Vec<u8> },
     /// PK-prefix or full row-order range scan.
@@ -1596,6 +1596,69 @@ impl LazyScan {
             needed_columns,
             copy_values,
             desc,
+            instr,
+            key_scratch: Vec::new(),
+            row_chunk: std::collections::VecDeque::new(),
+            index_chunk: std::collections::VecDeque::new(),
+            resume: None,
+            range_start: None,
+            range_end: Vec::new(),
+            phase: ScanPhase::PartitionDone,
+            point_done: false,
+        }
+    }
+
+    /// Constructor with a pre-decided access path (J2): callers that probe
+    /// the same predicate shape repeatedly — the indexed nested loop above
+    /// all — pay the analysis once and re-encode only the value-dependent
+    /// key bytes per probe. The decision must be exactly what
+    /// `decide_access` would produce for the probe's predicate; encoding
+    /// parity is the caller's contract.
+    #[doc(hidden)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn with_access_decision(
+        read: std::sync::Arc<FrozenReadView>,
+        table: &TableDef,
+        partitions: Vec<PartitionMeta>,
+        access: AccessDecision,
+        needed_columns: Option<Vec<bool>>,
+        instr: Option<std::sync::Arc<PlanInstrumentation>>,
+    ) -> Self {
+        let instr_ref = instr.as_deref();
+        let needed_columns = if instr_ref.is_some_and(|instr| instr.controls.full_decode) {
+            None
+        } else {
+            needed_columns
+        };
+        if let Some(instr) = instr_ref {
+            match &access {
+                AccessDecision::Point { .. } => instr.stats.count(&instr.stats.point_scans, 1),
+                AccessDecision::RowRange { start, end } => {
+                    let is_full = *start == key_codec::row_prefix(table.id)
+                        && *end == key_codec::row_prefix_end(table.id);
+                    if is_full {
+                        instr.stats.count(&instr.stats.full_scans, 1);
+                    } else {
+                        instr.stats.count(&instr.stats.index_scans, 1);
+                    }
+                }
+                AccessDecision::IndexRange { .. } => {
+                    instr.stats.count(&instr.stats.index_scans, 1);
+                }
+            }
+        }
+        let copy_values = needed_columns
+            .as_ref()
+            .is_none_or(|needed| needed.iter().any(|needed| *needed));
+        Self {
+            read,
+            table: table.clone(),
+            partitions: partitions.into_iter(),
+            current_partition: None,
+            access,
+            needed_columns,
+            copy_values,
+            desc: false,
             instr,
             key_scratch: Vec::new(),
             row_chunk: std::collections::VecDeque::new(),

@@ -1232,10 +1232,7 @@ impl Transaction {
     /// `submit_commit` + `CommitWaiter::wait`. Callers that must survive
     /// cancellation of their own future — sessions, per E2 — use the
     /// two-phase form so the outcome receiver outlives a dropped await.
-    pub async fn commit_with(
-        self,
-        completion: Option<CommitCompletion>,
-    ) -> Result<u64, DbError> {
+    pub async fn commit_with(self, completion: Option<CommitCompletion>) -> Result<u64, DbError> {
         let mut waiter = self.submit_commit(completion).await?;
         waiter.wait().await
     }

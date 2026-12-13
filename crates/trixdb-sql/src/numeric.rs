@@ -34,9 +34,9 @@ pub fn parse_exact_decimal(text: &str) -> Result<Decimal, DbError> {
         Some(at) => {
             let (mantissa, exp_text) = text.split_at(at);
             let exp_text = &exp_text[1..];
-            let exponent: i64 = exp_text.parse().map_err(|_| {
-                DbError::Syntax(format!("invalid decimal exponent in `{text}`"))
-            })?;
+            let exponent: i64 = exp_text
+                .parse()
+                .map_err(|_| DbError::Syntax(format!("invalid decimal exponent in `{text}`")))?;
             if exponent.abs() > 10_000 {
                 return Err(DbError::Syntax(format!(
                     "decimal exponent in `{text}` is outside the supported range"

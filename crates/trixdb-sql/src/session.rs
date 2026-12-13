@@ -995,11 +995,8 @@ impl Session {
             // follows it entirely, writing correct index entries.
             let catalog = self.engine.inner.catalog.clone();
             let generation = self.engine.inner.schema_generation.clone();
-            let (txn, (pinned, captured_generation)) = self
-                .engine
-                .inner
-                .storage
-                .begin_with(move || {
+            let (txn, (pinned, captured_generation)) =
+                self.engine.inner.storage.begin_with(move || {
                     (
                         catalog.pin(),
                         generation.load(std::sync::atomic::Ordering::Acquire),
@@ -2285,9 +2282,7 @@ impl Session {
         // statements of execute_many must never commit mid-batch (C). The
         // mode is repaired away with the batch frame itself if the driving
         // future is dropped, so no operation can observe stale suppression.
-        self.config.autocommit
-            && self.txn_scope != TxnScope::Explicit
-            && self.batch_scope.is_none()
+        self.config.autocommit && self.txn_scope != TxnScope::Explicit && self.batch_scope.is_none()
     }
 
     /// The isolation level every transaction on this session runs under

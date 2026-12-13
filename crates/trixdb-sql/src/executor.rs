@@ -820,11 +820,7 @@ impl UsingCoalesceExec {
     /// layout. `keys` is `(left_index, right_index)` per common key; each
     /// inserts its coalesced column immediately before the left physical
     /// position in the output.
-    pub fn new(
-        inner: Box<dyn Executor>,
-        keys: &[(usize, usize)],
-        physical_width: usize,
-    ) -> Self {
+    pub fn new(inner: Box<dyn Executor>, keys: &[(usize, usize)], physical_width: usize) -> Self {
         let insert_before: std::collections::BTreeMap<usize, (usize, usize)> = keys
             .iter()
             .map(|(left, right)| (*left, (*left, *right)))
@@ -1071,6 +1067,37 @@ impl Executor for JoinExec {
 /// planner eligibility restricts probe types
 /// (`lookup_types_exactly_compatible`); the residual evaluates over every
 /// combined row. NULL keys never match under inner-join equality.
+/// Cached access-shape analysis for the probe side of the indexed nested
+/// loop (J2). The probe predicate is structurally identical for every key
+/// group — equality conjuncts over fixed columns — so the access decision
+/// is value-independent and only the encoded key bytes change. Binding the
+/// template once per operator removes per-probe `BoundExpr` construction,
+/// predicate analysis and access selection, which the join review measured
+/// as the dominant cost of the ordinary loop. Re-encoding replicates the
+/// exact bytes `decide_access` would produce; a probe whose value types
+/// differ from the analyzed probe falls back to the full path because type
+/// can change exactness.
+enum ProbeTemplate {
+    /// Full-primary-key point lookup: per-probe key encoding only.
+    Point {
+        /// Position in the probe value row of each primary-key column, in
+        /// primary-key order.
+        positions: Vec<usize>,
+    },
+    /// First-column equality on a secondary index: per-probe start/end
+    /// re-encoding from the cached prefix.
+    IndexEq {
+        index: crate::catalog::IndexDef,
+        prefix: Vec<u8>,
+        first_desc: bool,
+        value_position: usize,
+        index_columns: Vec<(trixdb_core::DataType, bool)>,
+    },
+    /// Shape the template does not cover: full per-probe analysis forever.
+    /// Correct, just not cheaper.
+    Generic,
+}
+
 pub struct IndexedNestedLoopExec {
     left: Box<dyn Executor + 'static>,
     read: std::sync::Arc<trixdb_storage::FrozenReadView>,
@@ -1092,6 +1119,10 @@ pub struct IndexedNestedLoopExec {
     /// (raw key values for probe literals, coerced keys for the recheck,
     /// ordered left positions).
     groups: VecDeque<(Vec<Value>, Vec<Value>, Vec<usize>)>,
+    /// `None` until the first probe analyzes the shape; the type tags of
+    /// the analyzed probe's raw key values guard the cache — a group whose
+    /// raw types differ re-analyzes instead of risking exactness drift.
+    probe_template: Option<(ProbeTemplate, Vec<std::mem::Discriminant<Value>>)>,
     active_scan: Option<crate::rowstore::LazyScan>,
     active_positions: Vec<usize>,
     active_coerced: Vec<Value>,
@@ -1137,6 +1168,7 @@ impl IndexedNestedLoopExec {
             left_exhausted: false,
             chunk_rows: Vec::new(),
             groups: VecDeque::new(),
+            probe_template: None,
             active_scan: None,
             active_positions: Vec::new(),
             active_coerced: Vec::new(),
@@ -1215,11 +1247,113 @@ impl IndexedNestedLoopExec {
         }
     }
 
-    /// Build the probe scan for one distinct key group: equality literals
-    /// over the raw left key values, analyzed by the ordinary access-path
-    /// decision exactly like a point or range query — key encoding and
-    /// cross-type exactness are the scan machinery's own rules.
+    /// Build the probe scan for one distinct key group. The first probe
+    /// pays the ordinary analysis and caches the resulting access shape;
+    /// every later group with the same value types re-encodes only the
+    /// key bytes (J2). Encoding parity with `decide_access` is exact by
+    /// construction — see the template arms.
     fn build_probe(&mut self, key_values: &[Value]) -> Result<crate::rowstore::LazyScan, DbError> {
+        if let Some((template, tags)) = &self.probe_template {
+            let types_match = tags.len() == key_values.len()
+                && tags
+                    .iter()
+                    .zip(key_values)
+                    .all(|(tag, value)| *tag == std::mem::discriminant(value));
+            if types_match {
+                match template {
+                    ProbeTemplate::Point { positions } => {
+                        // Exactness parity: the access machinery encodes the
+                        // type-directed conversion of the probe, never the
+                        // raw value — an Int64 probing a NUMBER column encodes
+                        // in decimal form. Conversion failure is value-
+                        // dependent, so it falls back to full analysis.
+                        let mut ordered = Vec::with_capacity(positions.len());
+                        for (pk_column, position) in
+                            self.table.primary_key.iter().zip(positions.iter())
+                        {
+                            let raw = &key_values[*position];
+                            let column_type = &self.table.columns[*pk_column].data_type;
+                            let Some(converted) =
+                                crate::rowstore::convert_probe_value(raw, column_type)
+                            else {
+                                return Ok(self.build_probe_analyzed(key_values, false));
+                            };
+                            ordered.push(converted);
+                        }
+                        let key = trixdb_storage::key_codec::row_key(self.table.id, &ordered);
+                        return Ok(crate::rowstore::LazyScan::with_access_decision(
+                            std::sync::Arc::clone(&self.read),
+                            &self.table,
+                            self.partitions.clone(),
+                            crate::rowstore::AccessDecision::Point { key },
+                            self.needed_columns.clone(),
+                            self.instr.clone(),
+                        ));
+                    }
+                    ProbeTemplate::IndexEq {
+                        index,
+                        prefix,
+                        first_desc,
+                        value_position,
+                        index_columns,
+                    } => {
+                        // Exact parity with index_scan_range for an inclusive
+                        // first-column equality: start is the prefix plus the
+                        // encoded component, end is its prefix successor. The
+                        // component is the type-directed conversion of the
+                        // probe — never the raw value — exactly like the
+                        // analyzed path.
+                        let column_idx = index.columns.first().expect("indexed column").column_idx;
+                        let column_type = &self.table.columns[column_idx].data_type;
+                        let raw = &key_values[*value_position];
+                        let Some(converted) =
+                            crate::rowstore::convert_probe_value(raw, column_type)
+                        else {
+                            return Ok(self.build_probe_analyzed(key_values, false));
+                        };
+                        let mut start = prefix.clone();
+                        start.extend_from_slice(&trixdb_storage::key_codec::encode_key_component(
+                            &converted,
+                            *first_desc,
+                        ));
+                        let end = trixdb_storage::key_codec::prefix_successor(&start)
+                            .unwrap_or_else(|| {
+                                trixdb_storage::key_codec::row_prefix_end(self.table.id)
+                            });
+                        return Ok(crate::rowstore::LazyScan::with_access_decision(
+                            std::sync::Arc::clone(&self.read),
+                            &self.table,
+                            self.partitions.clone(),
+                            crate::rowstore::AccessDecision::IndexRange {
+                                index: index.clone(),
+                                start,
+                                end,
+                                index_columns: index_columns.clone(),
+                            },
+                            self.needed_columns.clone(),
+                            self.instr.clone(),
+                        ));
+                    }
+                    ProbeTemplate::Generic => {}
+                }
+            }
+            // Type drift or an unshaped access: full analysis without
+            // re-caching — correctness always beats template hits.
+            return Ok(self.build_probe_analyzed(key_values, false));
+        }
+        Ok(self.build_probe_analyzed(key_values, true))
+    }
+
+    /// The ordinary per-probe path: construct the equality predicate, run
+    /// the access decision exactly like a point or range query and — on the
+    /// first probe — cache the shape. Key encoding and cross-type exactness
+    /// are the scan machinery's own rules; the template never replaces them,
+    /// it only memoizes their value-independent outcome.
+    fn build_probe_analyzed(
+        &mut self,
+        key_values: &[Value],
+        cache: bool,
+    ) -> crate::rowstore::LazyScan {
         let mut predicate: Option<BoundExpr> = None;
         for (right_key, value) in self.right_keys.iter().zip(key_values) {
             let equality = BoundExpr::Binary {
@@ -1239,15 +1373,63 @@ impl IndexedNestedLoopExec {
                 }),
             };
         }
-        Ok(crate::rowstore::LazyScan::with_direction(
+        let force_base = self
+            .instr
+            .as_deref()
+            .is_some_and(|instr| instr.controls.force_base_scan);
+        let access = crate::rowstore::decide_access(&self.table, predicate.as_ref(), force_base);
+        if cache {
+            let tags: Vec<std::mem::Discriminant<Value>> =
+                key_values.iter().map(std::mem::discriminant).collect();
+            let template = match &access {
+                crate::rowstore::AccessDecision::Point { .. } => {
+                    // Every primary-key column must be constrained — the
+                    // point decision proves it — so each pk column has a
+                    // probe position.
+                    let positions: Option<Vec<usize>> = self
+                        .table
+                        .primary_key
+                        .iter()
+                        .map(|column| self.right_keys.iter().position(|key| key == column))
+                        .collect();
+                    positions.map_or(ProbeTemplate::Generic, |positions| ProbeTemplate::Point {
+                        positions,
+                    })
+                }
+                crate::rowstore::AccessDecision::IndexRange {
+                    index,
+                    index_columns,
+                    ..
+                } => {
+                    let first_column = index.columns.first().map(|column| column.column_idx);
+                    let value_position = first_column
+                        .and_then(|column| self.right_keys.iter().position(|key| *key == column));
+                    match (first_column, value_position) {
+                        (Some(_), Some(value_position)) => ProbeTemplate::IndexEq {
+                            index: index.clone(),
+                            prefix: trixdb_storage::key_codec::index_prefix(
+                                self.table.id,
+                                index.id,
+                            ),
+                            first_desc: index.columns.first().is_some_and(|column| column.desc),
+                            value_position,
+                            index_columns: index_columns.clone(),
+                        },
+                        _ => ProbeTemplate::Generic,
+                    }
+                }
+                crate::rowstore::AccessDecision::RowRange { .. } => ProbeTemplate::Generic,
+            };
+            self.probe_template = Some((template, tags));
+        }
+        crate::rowstore::LazyScan::with_access_decision(
             std::sync::Arc::clone(&self.read),
             &self.table,
             self.partitions.clone(),
-            predicate.as_ref(),
+            access,
             self.needed_columns.clone(),
             self.instr.clone(),
-            false,
-        ))
+        )
     }
 
     /// Re-verify the probed right row's keys in domain space, exactly like

@@ -39,7 +39,9 @@ async fn finding_a(backend: Backend) {
         .unwrap_err();
     assert_eq!(error_category(&error), "table_already_exists");
     a.execute("INSERT INTO t VALUES(2,20)", &[]).await.unwrap();
-    b.execute("CREATE UNIQUE INDEX uk ON t(k)", &[]).await.unwrap();
+    b.execute("CREATE UNIQUE INDEX uk ON t(k)", &[])
+        .await
+        .unwrap();
 
     // A's transaction started before the destructive index build: the writer
     // is stale and the commit must be rejected. If it is not rejected, row 2
@@ -54,16 +56,23 @@ async fn finding_a(backend: Backend) {
     );
 
     // Row 2 never committed: both access paths must agree it is absent.
-    let indexed = rows(
-        b.execute("SELECT id FROM t WHERE k=20", &[]).await.unwrap(),
-    )
-    .await;
+    let indexed = rows(b.execute("SELECT id FROM t WHERE k=20", &[]).await.unwrap()).await;
     let forced_base = rows(
-        b.execute("SELECT id FROM t WHERE k+0=20", &[]).await.unwrap(),
+        b.execute("SELECT id FROM t WHERE k+0=20", &[])
+            .await
+            .unwrap(),
     )
     .await;
-    assert_eq!(indexed, Vec::<Vec<Value>>::new(), "indexed read after reject");
-    assert_eq!(forced_base, Vec::<Vec<Value>>::new(), "base read after reject");
+    assert_eq!(
+        indexed,
+        Vec::<Vec<Value>>::new(),
+        "indexed read after reject"
+    );
+    assert_eq!(
+        forced_base,
+        Vec::<Vec<Value>>::new(),
+        "base read after reject"
+    );
 
     // Retry the insert from scratch in a fresh transaction: this one is
     // shaped by the live schema and commits with correct index entries.
@@ -72,12 +81,11 @@ async fn finding_a(backend: Backend) {
     // B's reads above ran inside one snapshot-isolated transaction (Oracle
     // autocommit is off): end it so the retry commit becomes visible.
     b.execute("COMMIT", &[]).await.unwrap();
-    let indexed = rows(
-        b.execute("SELECT id FROM t WHERE k=20", &[]).await.unwrap(),
-    )
-    .await;
+    let indexed = rows(b.execute("SELECT id FROM t WHERE k=20", &[]).await.unwrap()).await;
     let forced_base = rows(
-        b.execute("SELECT id FROM t WHERE k+0=20", &[]).await.unwrap(),
+        b.execute("SELECT id FROM t WHERE k+0=20", &[])
+            .await
+            .unwrap(),
     )
     .await;
     assert_eq!(indexed, vec![vec![Value::Int64(2)]]);
@@ -228,7 +236,9 @@ async fn finding_b_split_snapshot() {
             // savepoint forces the transaction open: pin, snapshot and
             // generation capture happen here.
             a.savepoint("start").await.unwrap();
-            a.execute("INSERT INTO items VALUES(1,11)", &[]).await.unwrap();
+            a.execute("INSERT INTO items VALUES(1,11)", &[])
+                .await
+                .unwrap();
             let outcome = a.execute("COMMIT", &[]).await;
             outcome.err().map(|e| error_category(&e).to_string())
         })
@@ -262,11 +272,15 @@ async fn finding_b_split_snapshot() {
 
     // Exactly one of two consistent outcomes is acceptable.
     let indexed = rows(
-        b.execute("SELECT id FROM items WHERE k=11", &[]).await.unwrap(),
+        b.execute("SELECT id FROM items WHERE k=11", &[])
+            .await
+            .unwrap(),
     )
     .await;
     let forced_base = rows(
-        b.execute("SELECT id FROM items WHERE k+0=11", &[]).await.unwrap(),
+        b.execute("SELECT id FROM items WHERE k+0=11", &[])
+            .await
+            .unwrap(),
     )
     .await;
     assert_eq!(
@@ -315,13 +329,10 @@ async fn finding_b_template_cut() {
     let _ = release_tx.send(2);
     b_thread.join().expect("B thread finishes");
 
-    let mut child = Engine::from_template_child(
-        image.open_storage().unwrap(),
-        Default::default(),
-        pin,
-    )
-    .unwrap()
-    .session(SessionConfig::oracle());
+    let mut child =
+        Engine::from_template_child(image.open_storage().unwrap(), Default::default(), pin)
+            .unwrap()
+            .session(SessionConfig::oracle());
     let mut reloaded = Engine::new(image.open_storage().unwrap())
         .unwrap()
         .session(SessionConfig::oracle());
@@ -334,9 +345,7 @@ async fn finding_b_template_cut() {
             error_category(r),
             "child and reload disagree on error: {c:?} vs {r:?}"
         ),
-        _ => panic!(
-            "torn template cut: child {child_outcome:?} vs reload {reloaded_outcome:?}"
-        ),
+        _ => panic!("torn template cut: child {child_outcome:?} vs reload {reloaded_outcome:?}"),
     }
 }
 
@@ -358,9 +367,12 @@ async fn finding_c_cancelled_batch_mid_batch() {
     )
     .await
     .unwrap();
-    seed.execute("INSERT INTO ev VALUES(1,TIMESTAMP '1970-01-02 00:00:00')", &[])
-        .await
-        .unwrap();
+    seed.execute(
+        "INSERT INTO ev VALUES(1,TIMESTAMP '1970-01-02 00:00:00')",
+        &[],
+    )
+    .await
+    .unwrap();
     seed.execute("COMMIT", &[]).await.unwrap();
 
     let mut m = engine.session(SessionConfig::mysql());
@@ -377,8 +389,13 @@ async fn finding_c_cancelled_batch_mid_batch() {
     kv.mode.store(3, Ordering::SeqCst);
     {
         let mut future = Box::pin(m.execute_many(&prepared, &batch));
-        let poll = future.as_mut().poll(&mut Context::from_waker(Waker::noop()));
-        assert!(poll.is_pending(), "test requires the batch to pend mid-batch");
+        let poll = future
+            .as_mut()
+            .poll(&mut Context::from_waker(Waker::noop()));
+        assert!(
+            poll.is_pending(),
+            "test requires the batch to pend mid-batch"
+        );
     }
     assert_eq!(
         m.config().autocommit,
@@ -394,7 +411,9 @@ async fn finding_c_cancelled_batch_mid_batch() {
     m.execute("COMMIT", &[]).await.unwrap();
     seed.execute("COMMIT", &[]).await.unwrap();
     let visible = rows(
-        seed.execute("SELECT id FROM ev ORDER BY id", &[]).await.unwrap(),
+        seed.execute("SELECT id FROM ev ORDER BY id", &[])
+            .await
+            .unwrap(),
     )
     .await;
     assert_eq!(
@@ -425,7 +444,9 @@ async fn finding_c_commit_drop_settles_not_invalidates() {
     kv.mode.store(3, Ordering::SeqCst);
     {
         let mut future = Box::pin(m.execute_many(&prepared, &batch));
-        let poll = future.as_mut().poll(&mut Context::from_waker(Waker::noop()));
+        let poll = future
+            .as_mut()
+            .poll(&mut Context::from_waker(Waker::noop()));
         assert!(
             poll.is_pending(),
             "test requires the final commit to pend in flight"
@@ -437,17 +458,24 @@ async fn finding_c_commit_drop_settles_not_invalidates() {
     // whichever way it went — is a consistent resolution: the session must
     // keep working, never invalidate over a decidable outcome.
     m.execute("INSERT INTO ev VALUES(4)", &[]).await.unwrap();
-    let visible = rows(m.execute("SELECT id FROM ev ORDER BY id", &[]).await.unwrap()).await;
+    let visible = rows(
+        m.execute("SELECT id FROM ev ORDER BY id", &[])
+            .await
+            .unwrap(),
+    )
+    .await;
     // Batch committed whole or not at all — never partially. With the pause
     // released before settlement the coordinator applies the batch, so the
     // expected outcome is the committed whole batch plus the follow-up row.
     assert!(
-        visible == vec![
-            vec![Value::Int64(1)],
-            vec![Value::Int64(2)],
-            vec![Value::Int64(3)],
-            vec![Value::Int64(4)],
-        ] || visible == vec![vec![Value::Int64(1)], vec![Value::Int64(4)]],
+        visible
+            == vec![
+                vec![Value::Int64(1)],
+                vec![Value::Int64(2)],
+                vec![Value::Int64(3)],
+                vec![Value::Int64(4)],
+            ]
+            || visible == vec![vec![Value::Int64(1)], vec![Value::Int64(4)]],
         "batch must be all-or-nothing across a dropped commit, got {visible:?}"
     );
 }

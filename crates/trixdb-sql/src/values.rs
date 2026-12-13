@@ -128,11 +128,13 @@ pub fn coerce_value(value: Value, target: &DataType) -> Result<Value, DbError> {
                 Value::Float64(v) => Decimal::try_from(v).map_err(|_| {
                     DbError::TypeMismatch(format!("cannot cast float `{v}` to DECIMAL"))
                 })?,
-                Value::Varchar(s) => crate::numeric::parse_exact_decimal(s.trim()).map_err(|_| {
-                    DbError::TypeMismatch(format!(
-                        "cannot cast `{s}` to DECIMAL without losing nonzero digits"
-                    ))
-                })?,
+                Value::Varchar(s) => {
+                    crate::numeric::parse_exact_decimal(s.trim()).map_err(|_| {
+                        DbError::TypeMismatch(format!(
+                            "cannot cast `{s}` to DECIMAL without losing nonzero digits"
+                        ))
+                    })?
+                }
                 other => return type_err(&other, target),
             };
             // In Oracle, `NUMBER(p)` is `NUMBER(p,0)` while unconstrained

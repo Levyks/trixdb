@@ -21,7 +21,10 @@ async fn float_two_pow_63_is_rejected_everywhere() {
             .unwrap();
         let two_pow_63 = Value::Float64(9223372036854775808.0);
         let outcome = s
-            .execute("INSERT INTO t VALUES(:1, :2)", &[two_pow_63.clone(), Value::Int64(1)])
+            .execute(
+                "INSERT INTO t VALUES(:1, :2)",
+                &[two_pow_63.clone(), Value::Int64(1)],
+            )
             .await;
         assert!(
             outcome.is_err(),
@@ -31,12 +34,18 @@ async fn float_two_pow_63_is_rejected_everywhere() {
         let valid = s
             .execute(
                 "INSERT INTO t VALUES(:1, :2)",
-                &[Value::Float64(9223372036854775807.0 - 1024.0), Value::Int64(1)],
+                &[
+                    Value::Float64(9223372036854775807.0 - 1024.0),
+                    Value::Int64(1),
+                ],
             )
             .await;
         // 2^63-1024 is the largest representable float below 2^63; it must
         // be accepted exactly.
-        assert!(valid.is_ok(), "{backend:?}: adjacent representable float must be accepted: {valid:?}");
+        assert!(
+            valid.is_ok(),
+            "{backend:?}: adjacent representable float must be accepted: {valid:?}"
+        );
         s.execute("ROLLBACK", &[]).await.unwrap();
     }
 }
@@ -59,13 +68,20 @@ async fn lossy_decimal_literal_is_rejected() {
     );
     // Exact decimals still compare correctly.
     let exact = rows(
-        s.execute("SELECT 1 FROM dual WHERE 1.0000000000000000000000000000 = 1", &[])
-            .await
-            .unwrap(),
+        s.execute(
+            "SELECT 1 FROM dual WHERE 1.0000000000000000000000000000 = 1",
+            &[],
+        )
+        .await
+        .unwrap(),
     )
     .await;
     // Trailing zeros are exact — this must return the row.
-    assert_eq!(exact.len(), 1, "exact decimal with trailing zeros compares equal");
+    assert_eq!(
+        exact.len(),
+        1,
+        "exact decimal with trailing zeros compares equal"
+    );
 }
 
 /// Decimal input with nonzero digits outside the exact domain must be
@@ -91,10 +107,7 @@ async fn lossy_decimal_string_cast_is_rejected() {
 async fn scientific_notation_is_exact() {
     let fixture = Fixture::new(Backend::Memory).await;
     let mut s = fixture.engine.session(SessionConfig::oracle());
-    let result = rows(
-        s.execute("SELECT 1.5e3 FROM dual", &[]).await.unwrap(),
-    )
-    .await;
+    let result = rows(s.execute("SELECT 1.5e3 FROM dual", &[]).await.unwrap()).await;
     assert_eq!(
         result,
         vec![vec![Value::Decimal("1500".parse().unwrap())]],
@@ -108,7 +121,9 @@ async fn scientific_notation_is_exact() {
 async fn timestamp_excess_fraction_is_rejected() {
     let fixture = Fixture::new(Backend::Memory).await;
     let mut s = fixture.engine.session(SessionConfig::oracle());
-    s.execute("CREATE TABLE ts(v TIMESTAMP)", &[]).await.unwrap();
+    s.execute("CREATE TABLE ts(v TIMESTAMP)", &[])
+        .await
+        .unwrap();
     let outcome = s
         .execute(
             "INSERT INTO ts VALUES(TIMESTAMP '2024-01-01 00:00:00.1234567')",
@@ -134,6 +149,9 @@ async fn timestamp_excess_fraction_is_rejected() {
             &[],
         )
         .await;
-    assert!(negative.is_ok(), "negative epoch microseconds are exact: {negative:?}");
+    assert!(
+        negative.is_ok(),
+        "negative epoch microseconds are exact: {negative:?}"
+    );
     s.execute("ROLLBACK", &[]).await.unwrap();
 }
