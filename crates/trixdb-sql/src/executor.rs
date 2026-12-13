@@ -1760,6 +1760,8 @@ pub struct MergeJoinExec {
     current_right: Option<Row>,
     left_exhausted: bool,
     right_exhausted: bool,
+    last_left_key: Option<Value>,
+    last_right_key: Option<Value>,
     examined: u64,
 }
 
@@ -1784,6 +1786,8 @@ impl MergeJoinExec {
             current_right: None,
             left_exhausted: false,
             right_exhausted: false,
+            last_left_key: None,
+            last_right_key: None,
             examined: 0,
         }
     }
@@ -1810,6 +1814,13 @@ impl MergeJoinExec {
     }
 
     /// Advance the left input past NULL keys; NULL equality never matches.
+    /// Every non-null key must be greater than or equal to its predecessor
+    /// — the planner's ordering proof is load-bearing for correctness, so
+    /// the merge verifies it row by row and fails loudly rather than
+    /// completing a wrong merge. (Emission order in the proof-violating
+    /// case is already wrong before detection, which is why the proof must
+    /// be sound — this check exists to catch planner bugs in testing, not
+    /// to excuse them.)
     fn next_valid_left(&mut self) -> Result<Option<Row>, DbError> {
         if self.left_exhausted {
             return Ok(None);
@@ -1820,6 +1831,18 @@ impl MergeJoinExec {
                 self.limits.cancel.check()?;
             }
             if !row.values[self.left_key].is_null() {
+                if let Some(previous) = self.last_left_key.replace(row.values[self.left_key].clone())
+                    && let (Value::Int64(prev), Value::Int64(now)) = (&previous, &row.values[self.left_key])
+                    && now <= prev
+                {
+                    // Strictly increasing: the unique-left proof means a
+                    // duplicate key is as much a proof violation as a
+                    // decreasing one — a repeated key would silently lose
+                    // matches because its right run was already consumed.
+                    return Err(DbError::Internal(
+                        "merge join left input violated its ascending uniqueness proof".into(),
+                    ));
+                }
                 return Ok(Some(row));
             }
         }
@@ -1833,6 +1856,14 @@ impl MergeJoinExec {
         }
         while let Some(row) = self.right.next_row()? {
             if !row.values[self.right_key].is_null() {
+                if let Some(previous) = self.last_right_key.replace(row.values[self.right_key].clone())
+                    && let (Value::Int64(prev), Value::Int64(now)) = (&previous, &row.values[self.right_key])
+                    && now < prev
+                {
+                    return Err(DbError::Internal(
+                        "merge join right input violated its ascending ordering proof".into(),
+                    ));
+                }
                 return Ok(Some(row));
             }
         }
