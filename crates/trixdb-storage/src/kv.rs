@@ -57,6 +57,29 @@ pub trait KvSnapshot: Send + Sync {
         Ok(())
     }
 
+    /// Reverse counterpart of [`KvSnapshot::visit`]: walks `[start, end)` in
+    /// descending key order. Backends override with native reverse cursors;
+    /// the default collects the forward iterator - correct but not lazy, so
+    /// it must never be the steady-state path of a real backend.
+    fn visit_reverse(
+        &self,
+        partition: PartitionId,
+        start: &[u8],
+        end: &[u8],
+        visitor: &mut Visitor<'_>,
+    ) -> Result<(), DbError> {
+        let mut pairs = Vec::new();
+        for pair in self.scan(partition, start, end)? {
+            pairs.push(pair?);
+        }
+        for (key, value) in pairs.into_iter().rev() {
+            if visitor(&key, &value)? == Visit::Stop {
+                break;
+            }
+        }
+        Ok(())
+    }
+
     /// Returns keys in `[start, end)` in ascending byte order. Implementations
     /// may collect eagerly; the iterator still preserves snapshot isolation
     /// because all reads are resolved before it is returned.
@@ -227,6 +250,27 @@ impl KvSnapshot for InMemorySnapshot {
         // Native borrowed walk: no per-pair allocation, and Stop terminates
         // the descent without touching the remainder of the range.
         for (key, value) in tree.scan(start, end) {
+            if visitor(key.as_ref(), value.as_ref())? == Visit::Stop {
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    fn visit_reverse(
+        &self,
+        partition: PartitionId,
+        start: &[u8],
+        end: &[u8],
+        visitor: &mut Visitor<'_>,
+    ) -> Result<(), DbError> {
+        if start >= end {
+            return Ok(());
+        }
+        let Some(tree) = self.partitions.get(&partition) else {
+            return Ok(());
+        };
+        for (key, value) in tree.scan_reverse(start, end) {
             if visitor(key.as_ref(), value.as_ref())? == Visit::Stop {
                 break;
             }
@@ -1253,6 +1297,26 @@ impl KvSnapshot for RedbSnapshot {
         // Native borrowed walk straight off the redb range cursor: rows are
         // never collected, and Stop drops the cursor at once.
         for item in table.range(start..end).map_err(storage_error)? {
+            let (key, value) = item.map_err(storage_error)?;
+            if visitor(key.value(), value.value())? == Visit::Stop {
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    fn visit_reverse(
+        &self,
+        partition: PartitionId,
+        start: &[u8],
+        end: &[u8],
+        visitor: &mut Visitor<'_>,
+    ) -> Result<(), DbError> {
+        let Some(partition) = self.partitions.get(&partition) else {
+            return Ok(());
+        };
+        let table = partition.txn.open_table(KV_TABLE).map_err(storage_error)?;
+        for item in table.range(start..end).map_err(storage_error)?.rev() {
             let (key, value) = item.map_err(storage_error)?;
             if visitor(key.value(), value.value())? == Visit::Stop {
                 break;

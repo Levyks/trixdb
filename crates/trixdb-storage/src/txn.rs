@@ -1112,6 +1112,117 @@ impl Transaction {
         Ok(())
     }
 
+    /// Reverse counterpart of [`Transaction::scan_visit`]: the same overlay
+    /// merge walking `[start, end)` in descending key order. Overlay puts
+    /// still replace or suppress base rows; `Stop` ends the walk without
+    /// touching the remainder of either source.
+    pub fn scan_visit_reverse(
+        &self,
+        partition: PartitionId,
+        start: &[u8],
+        end: &[u8],
+        visitor: &mut crate::kv::Visitor<'_>,
+    ) -> Result<(), DbError> {
+        if start >= end {
+            return Ok(());
+        }
+        let start_key = (partition, start.to_vec());
+        let end_key = (partition, end.to_vec());
+        let mut buffered = self
+            .ctx
+            .write_buf
+            .range((
+                std::ops::Bound::Included(start_key),
+                std::ops::Bound::Excluded(end_key),
+            ))
+            .rev()
+            .peekable();
+
+        if buffered.peek().is_none() {
+            return self
+                .ctx
+                .snapshot
+                .as_ref()
+                .expect("transaction snapshot is present before commit")
+                .visit_reverse(partition, start, end, visitor);
+        }
+
+        let mut stopped = false;
+        let mut pending_error: Option<DbError> = None;
+        let emit = |key: &[u8],
+                    value: &[u8],
+                    visitor: &mut crate::kv::Visitor<'_>,
+                    stopped: &mut bool,
+                    pending_error: &mut Option<DbError>| {
+            if *stopped || pending_error.is_some() {
+                return;
+            }
+            match visitor(key, value) {
+                Ok(crate::kv::Visit::Continue) => {}
+                Ok(crate::kv::Visit::Stop) => *stopped = true,
+                Err(error) => *pending_error = Some(error),
+            }
+        };
+
+        // Descending merge: at each base row, overlay entries sorting after
+        // it (strictly greater keys) emit first; equality and tombstones
+        // resolve exactly as the forward merge resolves them.
+        let mut base_visitor =
+            |base_key: &[u8], base_value: &[u8]| -> Result<crate::kv::Visit, DbError> {
+                while let Some(((_, buf_key), op)) = buffered.peek().copied() {
+                    if buf_key.as_slice() > base_key {
+                        if let WriteOp::Put(value) = op {
+                            emit(buf_key, value, visitor, &mut stopped, &mut pending_error);
+                        }
+                        buffered.next();
+                    } else {
+                        break;
+                    }
+                }
+                let mut suppress_base = false;
+                if let Some(((_, buf_key), op)) = buffered.peek().copied()
+                    && buf_key.as_slice() == base_key
+                {
+                    if let WriteOp::Put(value) = op {
+                        emit(buf_key, value, visitor, &mut stopped, &mut pending_error);
+                    }
+                    buffered.next();
+                    suppress_base = true;
+                }
+                if !suppress_base {
+                    emit(
+                        base_key,
+                        base_value,
+                        visitor,
+                        &mut stopped,
+                        &mut pending_error,
+                    );
+                }
+                if stopped || pending_error.is_some() {
+                    Ok(crate::kv::Visit::Stop)
+                } else {
+                    Ok(crate::kv::Visit::Continue)
+                }
+            };
+        self.ctx
+            .snapshot
+            .as_ref()
+            .expect("transaction snapshot is present before commit")
+            .visit_reverse(partition, start, end, &mut base_visitor)?;
+        while let Some(((_, buf_key), op)) = buffered.next() {
+            if stopped || pending_error.is_some() {
+                break;
+            }
+            if let WriteOp::Put(value) = op {
+                emit(buf_key, value, visitor, &mut stopped, &mut pending_error);
+            }
+        }
+        if let Some(error) = pending_error {
+            return Err(error);
+        }
+        Ok(())
+    }
+
     pub fn put(&mut self, partition: PartitionId, key: Vec<u8>, value: Vec<u8>) {
         self.record_undo(partition, &key);
         self.ctx

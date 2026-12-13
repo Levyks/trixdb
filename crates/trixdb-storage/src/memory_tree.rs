@@ -240,6 +240,49 @@ impl Tree {
         }
     }
 
+    /// Reverse ordered scan over `[start, end)`: yields key/value pairs in
+    /// descending key order. Shares the forward cursor's persistent-tree
+    /// design — cloned `Arc` handles keep every visited node alive without
+    /// copying — and terminates as soon as keys drop below `start`.
+    pub fn scan_reverse(&self, start: &[u8], end: &[u8]) -> ReverseScan {
+        if start >= end {
+            return ReverseScan {
+                frames: Vec::new(),
+                leaf_entries: Vec::new(),
+                leaf_index: 0,
+                start: start.into(),
+                done: true,
+            };
+        }
+        let mut frames = Vec::new();
+        let mut node = &self.root;
+        let leaf_entries;
+        let leaf_index;
+        loop {
+            match &**node {
+                Node::Leaf(entries) => {
+                    // Entries strictly below `end` are candidates; iteration
+                    // begins at the greatest of them.
+                    leaf_index = entries.partition_point(|(probe, _)| probe.as_ref() < end);
+                    leaf_entries = entries.clone();
+                    break;
+                }
+                Node::Branch(children) => {
+                    let index = child_index(children, end);
+                    frames.push((children.clone(), index));
+                    node = &children[index].ptr;
+                }
+            }
+        }
+        ReverseScan {
+            frames,
+            leaf_entries,
+            leaf_index,
+            start: start.into(),
+            done: false,
+        }
+    }
+
     /// Height in nodes: a leaf-only tree has height 1.
     pub fn height(&self) -> usize {
         let mut height = 1;
@@ -633,6 +676,73 @@ impl Iterator for Scan {
                 return None;
             }
         }
+    }
+}
+
+/// Reverse cursor over the persistent tree; see [`MemoryTree::scan_reverse`].
+pub struct ReverseScan {
+    /// (children, current index) per branch level, leaf at the bottom.
+    frames: Vec<(Vec<Child>, usize)>,
+    leaf_entries: Vec<(Bytes, Bytes)>,
+    /// Invariant: entries at indices `< leaf_index` are still candidates;
+    /// iteration yields `leaf_index - 1` next.
+    leaf_index: usize,
+    start: Box<[u8]>,
+    done: bool,
+}
+
+impl Iterator for ReverseScan {
+    type Item = (Bytes, Bytes);
+
+    fn next(&mut self) -> Option<Self::Item> {
+        loop {
+            if self.done {
+                return None;
+            }
+            if self.leaf_index > 0 {
+                let (key, value) = self.leaf_entries[self.leaf_index - 1].clone();
+                if key.as_ref() < self.start.as_ref() {
+                    self.done = true;
+                    return None;
+                }
+                self.leaf_index -= 1;
+                return Some((key, value));
+            }
+            if !self.descend_prev_leaf() {
+                self.done = true;
+                return None;
+            }
+        }
+    }
+}
+
+impl ReverseScan {
+    fn descend_prev_leaf(&mut self) -> bool {
+        // Pop up until a frame can step to a lower sibling, then descend
+        // rightmost to the previous leaf.
+        while let Some((children, index)) = self.frames.pop() {
+            if index > 0 {
+                let prev_index = index - 1;
+                let mut child_ptr = children[prev_index].ptr.clone();
+                self.frames.push((children, prev_index));
+                loop {
+                    match &*child_ptr {
+                        Node::Leaf(entries) => {
+                            self.leaf_entries = entries.clone();
+                            self.leaf_index = entries.len();
+                            return true;
+                        }
+                        Node::Branch(grandchildren) => {
+                            let last = grandchildren.len() - 1;
+                            let next = grandchildren[last].ptr.clone();
+                            self.frames.push((grandchildren.clone(), last));
+                            child_ptr = next;
+                        }
+                    }
+                }
+            }
+        }
+        false
     }
 }
 

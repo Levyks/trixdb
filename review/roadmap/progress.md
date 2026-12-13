@@ -2050,3 +2050,58 @@ and why; (2) check whether snapshot.scan for the memory backend clones
 pairs per row even inside scan_visit — a borrowing visitor variant may be
 needed in the memory tree itself; (3) only then optimize. Do NOT optimize
 before the probe pins the cost center.
+
+## Checkpoint — reverse-scan slice IN PROGRESS (design authority; resume here if interrupted)
+
+Goal: ORDER BY pk DESC (+ FETCH FIRST) must scan k rows in reverse instead
+of materializing+sorting the table. Endgame gap: 75ms vs oracle 0.6ms.
+
+### Committed foundation (e36fab3): scan-cost microslice
+COUNT(*) 419->219ns/row; probe = bench/src/bin/scan_probe.rs.
+
+### Reverse-scan design (spec P3.1.3: exclusive upper bound; no correctness weakening)
+
+Layer 1 — storage: add reverse borrowed iteration.
+  redb: table.range(start..end)?.rev() exists natively.
+  memory tree: needs reverse walk — inspect MemoryTree scan internals
+    (crates/trixdb-storage/src/memory_tree.rs or kv.rs tree.scan); if it is
+    a custom persistent tree, implement reverse descent or fall back to a
+    correct-but-copying reverse collect FOR MEMORY ONLY (never redb).
+  API shape: mirror visit() with visit_reverse() or add a direction param
+  to Visitor flow. Prefer explicit scan_visit_reverse on Transaction.
+
+Layer 2 — txn reverse overlay merge: write_buf BTreeMap .range().rev()
+  peekable + snapshot reverse stream; compare GREATEST remaining keys;
+  overlay still wins on equality; tombstones suppress; visitor Stop ends
+  the walk. Mirror tests of scan_visit.rs permutations.
+
+Layer 3 — LazyScan reverse chunking: AccessDecision variants carry a
+  direction or scan gets desc flag; refill uses scan_visit_reverse over
+  (start, resume_upper) where resume_upper is EXCLUSIVE: after a chunk
+  stops at smallest-yielded key K, next chunk is [start, K) — K itself is
+  never re-emitted. Resume must not skip valid keys: K is the SMALLEST
+  key of the drained chunk — track it during refill (keys arrive
+  descending, so the last one visited is the smallest).
+
+Layer 4 — planner integration:
+  - scan_ordering claim gains a direction: desc scan claims desc order.
+  - sort elimination accepts keys whose directions ALL match the scan
+    direction per position (all-asc with forward, all-desc with reverse);
+    mixed ASC/DESC never eliminates (single physical order can't match).
+  - reversal chosen ONLY when the ORDER BY is fully eliminable by reverse
+    order — never reverse speculatively (scan order is observable through
+    ROWNUM numbering and unsorted output!). HARD RULE: reversal forbidden
+    when mode.needs_rownum — ROWNUM numbering follows scan production
+    order, reversing would renumber rows.
+  - index scans never claim row order either direction (existing rule).
+  - multi-partition scans never reverse-claim (concatenation).
+  - pk non-nullability precondition unchanged (NULL placement n/a).
+
+Layer 5 — adversarial tests: DESC correctness vs sort baseline across
+  SCAN_CHUNK boundaries (e.g. 300 rows, chunk 128); resume exactness —
+  every key exactly once; keys straddling chunk edges; concurrent overlay
+  writes in reverse merge; ROWNUM + DESC keeps ascending scan + sort;
+  ORDER BY a DESC, b ASC keeps sort; FETCH FIRST k DESC reads ~k rows
+  (instrument scan stats, not just timing).
+
+Layer 6 — re-run endgame ordered_first_page; update ENDGAME.md + ledger.
