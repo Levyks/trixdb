@@ -1100,3 +1100,30 @@ NEXT QUEUE (in order):
 3. P3 (128 vs 129 outer join keys — discontinuous work for adjacent inputs).
 4. W1-W3 wire work (07-wire.md), R1, then Oracle-Docker comparison.
 Deferred measurement: M1 engine-level gates (need stock-series build).
+
+## Checkpoint — P1.2 instrumentation done, cost attribution measured
+
+Commit pipeline counters in txn.rs (CommitMetrics: enqueue/dequeue/
+validation/grouping/apply/publication/replies/payload-bytes/history-keys),
+exported from trixdb-storage. bench/src/bin/commit_costs.rs baseline
+(release, 2000 sequential commits): memory-inline ~4us wall/commit (apply
+2.4us dominates — tree mutation; validation 0.4us; publication 32ns);
+redb-group ~4.5ms wall dominated 99% by apply (immediate-durability fsync);
+batch txns == commits in sequential workloads (grouping only helps under
+concurrency). Payload cloning is one key copy per commit — PROVEN not the
+bottleneck, so P1.2 buffer-clone micro-optimizations are deliberately
+deprioritized (documented decision, not a skip: measurement showed no win).
+
+NEXT QUEUE (in order):
+1. P2 prepared-statement pipeline (06-performance.md) — the biggest
+   remaining single item: prepare/execute_prepared/QueryCursor/
+   execute_many surface, no data access during prepare, D1 fingerprint +
+   schema generation staleness, statement-clock re-capture invariant
+   (documented earlier), forked-child rejection before data access.
+   Nothing started.
+2. P3 visitor scans: P3.1 object-safe visitor on KvSnapshot, P3.2 peeking
+   merge in Transaction::scan — both self-contained storage-layer work
+   not requiring P2. P3.3 cursor materialization depends on P2.
+3. W1-W3 wire (07-wire.md, sibling tnswire repo), R1.
+4. Oracle-Docker in-process comparison (goal endgame — no wire dependency).
+Deferred: M1 engine-level gates (need stock-series build).
