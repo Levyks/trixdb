@@ -174,17 +174,15 @@ fn convert_probe_value(probe: &Value, column_type: &DataType) -> Option<Value> {
     if probe.is_null() || !probe_exactly_comparable(column_type, probe) {
         return None;
     }
-    // NUMBER columns may physically mix Int64 fast-path and Decimal
-    // representations (integer input keeps the fast path, decimal input does
-    // not). The two representations encode to different key bytes, so no
-    // probe can prove it covers every matching row until K2 canonicalizes
-    // numeric keys. All decimal-column probes fall back to scan+residual.
-    if matches!(column_type, DataType::Decimal { .. }) {
-        return None;
-    }
     match (column_type, probe) {
+        // K2 canonical key encoding: probes must encode in the same canonical
+        // representation as stored keys — decimal columns always encode the
+        // decimal form regardless of the row payload's representation. The
+        // Int64→Decimal lift is exact.
         (DataType::Decimal { .. }, Value::Decimal(v)) => Some(Value::Decimal(*v)),
-        (DataType::Decimal { .. }, Value::Int64(v)) => Some(Value::Int64(*v)),
+        (DataType::Decimal { .. }, Value::Int64(v)) => {
+            Some(Value::Decimal(rust_decimal::Decimal::from(*v)))
+        }
         (DataType::Int64, Value::Int64(v)) => Some(Value::Int64(*v)),
         (DataType::Int64, Value::Decimal(v)) => {
             if !v.fract().is_zero() {
@@ -1023,10 +1021,18 @@ pub fn row_and_index_keys(table: &TableDef, row: &[Value]) -> Result<RowAndIndex
             "primary key columns cannot contain NULL".into(),
         ));
     }
+    // Keys are schema-directed canonical forms: a NUMBER column physically
+    // mixing Int64 fast-path and Decimal row payloads must still produce one
+    // key per numeric value, or probes, guards and ordering could each cover
+    // only one representation. Payloads keep their representation; keys
+    // canonicalize.
+    let pk_values = key_codec::canonical_key_tuple(&table.pk_types(), &pk_values)?;
     let row_key = key_codec::row_key(table.id, &pk_values);
     let mut indexes = Vec::new();
     for index in &table.indexes {
         let index_values = table.index_values(index, row);
+        let index_values =
+            key_codec::canonical_key_tuple(&table.index_types(index), &index_values)?;
         let desc = index
             .columns
             .iter()
@@ -1076,7 +1082,7 @@ fn write_row_and_indexes_impl(
             table.qualified_name()
         )));
     }
-    let pk_guard = partitioned_user_primary_key_guard(table, row);
+    let pk_guard = partitioned_user_primary_key_guard(table, row)?;
     if let Some(guard_key) = &pk_guard
         && txn.get(0, guard_key)?.is_some()
     {
@@ -1085,7 +1091,7 @@ fn write_row_and_indexes_impl(
             table.qualified_name()
         )));
     }
-    let unique_guards = unique_index_guards(table, row);
+    let unique_guards = unique_index_guards(table, row)?;
     for (guard_key, index) in &unique_guards {
         if txn.get(0, guard_key)?.is_some() {
             return Err(DbError::UniqueViolation(format!(
@@ -1110,7 +1116,10 @@ fn write_row_and_indexes_impl(
     Ok(())
 }
 
-fn unique_index_guards<'a>(table: &'a TableDef, row: &[Value]) -> Vec<(Vec<u8>, &'a IndexDef)> {
+fn unique_index_guards<'a>(
+    table: &'a TableDef,
+    row: &[Value],
+) -> Result<Vec<(Vec<u8>, &'a IndexDef)>, DbError> {
     table
         .indexes
         .iter()
@@ -1119,13 +1128,26 @@ fn unique_index_guards<'a>(table: &'a TableDef, row: &[Value]) -> Vec<(Vec<u8>, 
             let values = table.index_values(index, row);
             // SQL unique constraints permit multiple rows when any key
             // component is NULL, so those rows intentionally have no guard.
-            (!values.iter().any(Value::is_null))
-                .then(|| (unique_index_guard_key(table.id, index.id, &values), index))
+            if values.iter().any(Value::is_null) {
+                return None;
+            }
+            // Canonicalize for the same reason as row keys: the guard
+            // represents logical equality, so all representations of one
+            // numeric value must share it. Post-coercion values are always
+            // in-domain; a mismatch here is a coercion bug and must surface
+            // rather than write or omit a wrong guard.
+            Some(
+                key_codec::canonical_key_tuple(&table.index_types(index), &values)
+                    .map(|values| (unique_index_guard_key(table.id, index.id, &values), index)),
+            )
         })
         .collect()
 }
 
-fn partitioned_user_primary_key_guard(table: &TableDef, row: &[Value]) -> Option<Vec<u8>> {
+fn partitioned_user_primary_key_guard(
+    table: &TableDef,
+    row: &[Value],
+) -> Result<Option<Vec<u8>>, DbError> {
     if table.partition.is_none()
         || table.primary_key.is_empty()
         || table
@@ -1133,13 +1155,16 @@ fn partitioned_user_primary_key_guard(table: &TableDef, row: &[Value]) -> Option
             .iter()
             .any(|index| table.columns.get(*index).is_none_or(|column| column.hidden))
     {
-        return None;
+        return Ok(None);
     }
     let pk_values = table.pk_values(row);
     if pk_values.iter().any(Value::is_null) {
-        return None;
+        return Ok(None);
     }
-    Some(partitioned_primary_key_guard_key(table.id, &pk_values))
+    let pk_values = key_codec::canonical_key_tuple(&table.pk_types(), &pk_values)?;
+    Ok(Some(partitioned_primary_key_guard_key(
+        table.id, &pk_values,
+    )))
 }
 
 /// Enforce unique secondary indexes by scanning the exact indexed-value
@@ -1186,6 +1211,8 @@ fn enforce_unique_indexes_impl(
             .iter()
             .map(|column| column.desc)
             .collect::<Vec<_>>();
+        let index_values =
+            key_codec::canonical_key_tuple(&table.index_types(index), &index_values)?;
         let mut start = key_codec::index_prefix(table.id, index.id);
         start.extend_from_slice(&key_codec::encode_composite_key(&index_values, &desc));
         let end = crate::catalog::prefix_successor(&start)
@@ -1225,7 +1252,7 @@ pub fn delete_row_and_indexes(
     row: &[Value],
 ) -> Result<(), DbError> {
     let (_, index_keys) = row_and_index_keys(table, row)?;
-    delete_constraint_guards(txn, table, row);
+    delete_constraint_guards(txn, table, row)?;
     for (index_key, _) in index_keys {
         txn.delete(partition, index_key);
     }
@@ -1236,13 +1263,18 @@ pub fn delete_row_and_indexes(
 /// Remove partition-zero uniqueness guards belonging to one row. Whole-partition
 /// retention/drop operations must call this before physically discarding the
 /// partition because these guard keys intentionally live outside it.
-pub(crate) fn delete_constraint_guards(txn: &mut Transaction, table: &TableDef, row: &[Value]) {
-    if let Some(guard_key) = partitioned_user_primary_key_guard(table, row) {
+pub(crate) fn delete_constraint_guards(
+    txn: &mut Transaction,
+    table: &TableDef,
+    row: &[Value],
+) -> Result<(), DbError> {
+    if let Some(guard_key) = partitioned_user_primary_key_guard(table, row)? {
         txn.delete(0, guard_key);
     }
-    for (guard_key, _) in unique_index_guards(table, row) {
+    for (guard_key, _) in unique_index_guards(table, row)? {
         txn.delete(0, guard_key);
     }
+    Ok(())
 }
 
 /// Delete all row/index data and metadata for a partition. Physical redb

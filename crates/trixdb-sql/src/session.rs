@@ -277,7 +277,7 @@ async fn run_retention_pass(
             let (row_start, row_end) = trixdb_storage::key_codec::table_range(table.id);
             for (_, encoded) in txn.scan(partition.id, &row_start, &row_end)? {
                 let row = trixdb_storage::key_codec::decode_row(&encoded)?;
-                delete_constraint_guards(&mut txn, &table, &row);
+                delete_constraint_guards(&mut txn, &table, &row)?;
             }
             crate::catalog::delete_partition_metadata(&mut txn, table.id, partition.id);
             delete_partition_bucket_guard(&mut txn, table.id, partition);

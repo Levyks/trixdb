@@ -96,6 +96,24 @@ impl TableDef {
             .collect()
     }
 
+    /// Declared types of the primary-key columns in key order, for
+    /// schema-directed canonical key encoding.
+    pub fn pk_types(&self) -> Vec<DataType> {
+        self.primary_key
+            .iter()
+            .map(|index| self.columns[*index].data_type.clone())
+            .collect()
+    }
+
+    /// Declared types of one index's columns in key order.
+    pub fn index_types(&self, index: &IndexDef) -> Vec<DataType> {
+        index
+            .columns
+            .iter()
+            .map(|column| self.columns[column.column_idx].data_type.clone())
+            .collect()
+    }
+
     pub fn index_values(
         &self,
         index: &IndexDef,

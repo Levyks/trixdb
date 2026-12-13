@@ -658,10 +658,10 @@ async fn composite_prefix_matrix_matches_unindexed_scan() {
     }
 }
 
-/// Until K2 canonicalizes numeric keys, NUMBER columns physically mix Int64
-/// fast-path and Decimal representations. Index probes must not lose rows
-/// across representations: both rows below are numerically 5 and equality
-/// must find both, even though that currently costs a scan.
+/// K2 schema-directed canonical keys: NUMBER columns physically mix Int64
+/// fast-path and Decimal representations, but keys canonicalize to the
+/// decimal form, so one equality probe covers every representation. Both rows
+/// below are numerically 5 and equality must find both through the index.
 #[tokio::test]
 async fn mixed_representation_number_column_probes_are_safe() {
     let engine = fresh_engine().await;
@@ -697,4 +697,79 @@ async fn mixed_representation_number_column_probes_are_safe() {
             "{sql}: mixed representations must both match"
         );
     }
+}
+
+/// K2 canonical keys make uniqueness logical, not representational: 5 and
+/// 5.0 are the same NUMBER value and must conflict in a primary key or unique
+/// index regardless of which physical representation each insert used.
+#[tokio::test]
+async fn mixed_representation_uniqueness_is_logical() {
+    let engine = fresh_engine().await;
+    let mut session = engine.session(SessionConfig::oracle());
+    session
+        .execute("CREATE TABLE mru(v NUMBER PRIMARY KEY)", &[])
+        .await
+        .unwrap();
+    session
+        .execute("INSERT INTO mru VALUES (7)", &[])
+        .await
+        .unwrap();
+    // Same numeric value in the other representation must violate the key.
+    let duplicate = session.execute("INSERT INTO mru VALUES (7.0)", &[]).await;
+    assert!(
+        duplicate.is_err(),
+        "7.0 must conflict with existing 7 under canonical keys"
+    );
+    session.rollback().await.unwrap();
+    // A genuinely distinct value still inserts fine.
+    session
+        .execute("INSERT INTO mru VALUES (7.5)", &[])
+        .await
+        .unwrap();
+    session.commit().await.unwrap();
+    // The rollback erased the original INSERT 7 as well; only 7.5 committed.
+    let result = session
+        .execute("SELECT COUNT(*) FROM mru WHERE v = 7.5", &[])
+        .await
+        .unwrap();
+    assert_eq!(rows(result).await[0][0], Value::Int64(1));
+}
+
+/// Range probes over mixed-representation indexed NUMBER columns must cover
+/// both representations: canonical decimal keys order numerically, so a range
+/// scan cannot straddle the old Int64/Decimal key-form boundary.
+#[tokio::test]
+async fn mixed_representation_range_probes_cover_all_representations() {
+    let engine = fresh_engine().await;
+    let mut session = engine.session(SessionConfig::oracle());
+    session
+        .execute("CREATE TABLE mrr(v NUMBER, tag INTEGER)", &[])
+        .await
+        .unwrap();
+    // Half the rows integer-input (Int64 fast path), half decimal-input.
+    for tag in 0..10 {
+        let literal = if tag % 2 == 0 {
+            format!("{}", tag)
+        } else {
+            format!("{}.0", tag)
+        };
+        session
+            .execute(&format!("INSERT INTO mrr VALUES ({literal}, {tag})"), &[])
+            .await
+            .unwrap();
+    }
+    session
+        .execute("CREATE INDEX mrr_v ON mrr(v)", &[])
+        .await
+        .unwrap();
+    session.commit().await.unwrap();
+    let result = session
+        .execute("SELECT COUNT(*) FROM mrr WHERE v >= 2 AND v <= 7", &[])
+        .await
+        .unwrap();
+    assert_eq!(
+        rows(result).await[0][0],
+        Value::Int64(6),
+        "range probe must cover both representations (2,3,4,5,6,7)"
+    );
 }

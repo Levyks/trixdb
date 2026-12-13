@@ -569,15 +569,17 @@ pub fn create_index(
             )));
         }
         seen.push(values.clone());
+        let key_values = key_codec::canonical_key_tuple(&table.index_types(&index), &values)?;
         if create.unique && !values.iter().any(trixdb_core::Value::is_null) {
             txn.put(
                 0,
-                unique_index_guard_key(table.id, index.id, &values),
+                unique_index_guard_key(table.id, index.id, &key_values),
                 Vec::new(),
             );
         }
         let pk_values = table.pk_values(&row.values);
-        let key = key_codec::index_key(table.id, index.id, &values, &desc, &pk_values);
+        let pk_values = key_codec::canonical_key_tuple(&table.pk_types(), &pk_values)?;
+        let key = key_codec::index_key(table.id, index.id, &key_values, &desc, &pk_values);
         txn.put(row.partition, key, Vec::new());
     }
     persist_table(txn, &table)?;
@@ -656,7 +658,7 @@ fn delete_partition_guard_rows(
     let (row_start, row_end) = key_codec::table_range(table.id);
     for (_, encoded) in txn.scan(partition, &row_start, &row_end)? {
         let row = key_codec::decode_row(&encoded)?;
-        delete_constraint_guards(txn, table, &row);
+        delete_constraint_guards(txn, table, &row)?;
     }
     Ok(())
 }

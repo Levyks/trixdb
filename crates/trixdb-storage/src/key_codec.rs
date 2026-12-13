@@ -24,6 +24,7 @@
 //! the SQL catalog key namespace.
 
 use rust_decimal::Decimal;
+use trixdb_core::DataType;
 use trixdb_core::{DbError, Row, Value};
 
 pub const ROW_FORMAT_V1: u8 = 0x01;
@@ -99,6 +100,51 @@ pub fn encode_composite_key(values: &[Value], desc: &[bool]) -> Vec<u8> {
         ));
     }
     out
+}
+
+/// Canonicalize one value for key encoding under its declared column type.
+///
+/// NUMBER columns physically store either the Int64 fast-path representation
+/// or Decimal in row payloads, but their keys must be one canonical form or
+/// no probe, uniqueness guard or index ordering could cover both. Keys
+/// therefore always encode the Decimal representation for decimal columns.
+/// This conversion is exact — integer-to-decimal never rounds — and must
+/// never be applied to unvalidated search values; probe exactness is proven
+/// upstream in the scan analysis.
+pub fn canonical_key_value(ty: &DataType, value: &Value) -> Result<Value, DbError> {
+    use rust_decimal::Decimal;
+    match (ty, value) {
+        (_, Value::Null) => Ok(value.clone()),
+        (DataType::Decimal { .. }, Value::Int64(n)) => Ok(Value::Decimal(Decimal::from(*n))),
+        (DataType::Decimal { .. }, Value::Decimal(_))
+        | (DataType::Int64, Value::Int64(_))
+        | (DataType::Bool, Value::Bool(_))
+        | (DataType::Varchar { .. }, Value::Varchar(_))
+        | (DataType::Bytes, Value::Bytes(_))
+        | (DataType::Timestamp, Value::Timestamp(_)) => Ok(value.clone()),
+        (DataType::Float64, Value::Float64(x)) if x.is_finite() => Ok(value.clone()),
+        _ => Err(DbError::TypeMismatch(format!(
+            "key domain mismatch: value {value:?} is not in the domain of {ty:?}"
+        ))),
+    }
+}
+
+/// Canonicalize a tuple of values against their declared types for key
+/// encoding. Arity is enforced: a missing or extra component is a bug in the
+/// key-construction path, not a partial key.
+pub fn canonical_key_tuple(types: &[DataType], values: &[Value]) -> Result<Vec<Value>, DbError> {
+    if types.len() != values.len() {
+        return Err(DbError::TypeMismatch(format!(
+            "key tuple arity mismatch: {} types for {} values",
+            types.len(),
+            values.len()
+        )));
+    }
+    types
+        .iter()
+        .zip(values)
+        .map(|(ty, value)| canonical_key_value(ty, value))
+        .collect()
 }
 
 pub fn row_key(table_id: u32, pk_values: &[Value]) -> Vec<u8> {
