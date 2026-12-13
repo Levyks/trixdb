@@ -862,9 +862,11 @@ fn decode_scanned_row(
             instr.stats.count(&instr.stats.projected_row_decodes, 1);
         }
         if !needed.iter().any(|needed| *needed) {
-            // No consumer reads any column of this row (COUNT(*) shape): the
-            // bytes never decode. The scan may not even have copied them.
-            return Ok(vec![Value::Null; needed.len()]);
+            // No consumer reads any column of this row (COUNT(*) shape):
+            // the bytes never decode and the row carries no values at all.
+            // Byte accounting is unaffected — the payload never entered
+            // memory, so there is nothing to account.
+            return Ok(Vec::new());
         }
         #[allow(unused_mut)]
         let mut row = key_codec::decode_row_projected(bytes, needed)?;
@@ -1473,7 +1475,13 @@ pub(crate) struct LazyScan<'a> {
     /// exclusive upper bound (P3.1.3). Only the planner's ordering analysis
     /// may set this; scan order is otherwise the forward physical order.
     desc: bool,
-    /// Buffered raw row (key, bytes) pairs of the current chunk.
+    /// Reusable scratch holding the last visited scan key — the resume
+    /// position source. Reused across chunks so resume tracking never
+    /// allocates per row (P3.2 scratch reuse).
+    key_scratch: Vec<u8>,
+    /// Buffered raw row (key, bytes) pairs of the current chunk. Row-range
+    /// scans store EMPTY keys: ScanExec is the only consumer of this scan
+    /// and never reads them, so copying them per row would be pure waste.
     row_chunk: std::collections::VecDeque<(Vec<u8>, Vec<u8>)>,
     /// Buffered index keys of the current chunk awaiting row probes.
     index_chunk: std::collections::VecDeque<Vec<u8>>,
@@ -1542,6 +1550,7 @@ impl<'a> LazyScan<'a> {
             copy_values,
             desc,
             instr,
+            key_scratch: Vec::new(),
             row_chunk: std::collections::VecDeque::new(),
             index_chunk: std::collections::VecDeque::new(),
             resume: None,
@@ -1641,12 +1650,16 @@ impl<'a> LazyScan<'a> {
         }
         let mut count = 0usize;
         let copy_values = self.copy_values;
+        let mut key_scratch = std::mem::take(&mut self.key_scratch);
+        key_scratch.clear();
         let mut chunk: std::collections::VecDeque<(Vec<u8>, Vec<u8>)> =
             std::collections::VecDeque::new();
         self.txn
             .scan_visit(partition, &start, &end, &mut |key, value| {
+                key_scratch.clear();
+                key_scratch.extend_from_slice(key);
                 chunk.push_back((
-                    key.to_vec(),
+                    Vec::new(),
                     if copy_values {
                         value.to_vec()
                     } else {
@@ -1660,7 +1673,12 @@ impl<'a> LazyScan<'a> {
                     Ok(trixdb_storage::Visit::Continue)
                 }
             })?;
-        let last_key = chunk.back().map(|(key, _)| key.clone());
+        let last_key = if count > 0 {
+            Some(key_scratch.clone())
+        } else {
+            None
+        };
+        self.key_scratch = key_scratch;
         self.row_chunk = chunk;
         match last_key {
             Some(key) if count >= SCAN_CHUNK => {
@@ -1694,15 +1712,19 @@ impl<'a> LazyScan<'a> {
         }
         let mut count = 0usize;
         let copy_values = self.copy_values;
+        let mut key_scratch = std::mem::take(&mut self.key_scratch);
+        key_scratch.clear();
         let mut chunk: std::collections::VecDeque<(Vec<u8>, Vec<u8>)> =
             std::collections::VecDeque::new();
         // Keys arrive descending; the chunk drains in that same order. The
-        // smallest key of the chunk is the LAST one visited, so it is the
-        // chunk tail — no per-row tracking copy needed.
+        // smallest key of the chunk is the LAST one visited — the scratch
+        // therefore ends holding exactly the exclusive resume bound.
         self.txn
             .scan_visit_reverse(partition, &start, &end, &mut |key, value| {
+                key_scratch.clear();
+                key_scratch.extend_from_slice(key);
                 chunk.push_back((
-                    key.to_vec(),
+                    Vec::new(),
                     if copy_values {
                         value.to_vec()
                     } else {
@@ -1716,7 +1738,12 @@ impl<'a> LazyScan<'a> {
                     Ok(trixdb_storage::Visit::Continue)
                 }
             })?;
-        let last_key = chunk.back().map(|(key, _)| key.clone());
+        let last_key = if count > 0 {
+            Some(key_scratch.clone())
+        } else {
+            None
+        };
+        self.key_scratch = key_scratch;
         self.row_chunk = chunk;
         match last_key {
             Some(key) if count >= SCAN_CHUNK => {
