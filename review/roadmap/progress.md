@@ -2167,3 +2167,47 @@ Layer 6 — re-run endgame ordered_first_page; update ENDGAME.md + ledger.
 3. P3.3 join cliff batched indexed nested loop (spec algorithm in
    06-performance.md line ~119; sweep 1/32/64/127/128/129/130/256/512/1024)
 4. P3.1.5 fetch-concatenation verification matrix (wire cursor path)
+
+## Checkpoint — P3.3 join cliff slice IN PROGRESS (design authority; resume here)
+
+Goal: replace the fixed JOIN_LOOKUP_KEY_LIMIT 128 scan-restriction with the
+spec's batched indexed nested loop operator (06-performance.md lines
+119-135). No fixed cutoff on total key count.
+
+### Current mechanism (do not re-analyze)
+- compile_join_lookup (planner.rs:1230): requires INNER + exact-type leading
+  pk/index equality (ordered_lookup_access) + materialized left rows;
+  distinct_lookup_values caps at 128 -> None -> full scan + hash join (THE
+  CLIFF). JoinLookup{column_idx, values} becomes TableScanDirectives.lookup.
+- Scan site (~planner.rs:1890): lookup drives either scan_covering_index_values
+  (single-column exact-type covering case) or per-key probing via
+  scan_table_rows_projected with synthesized equality predicates, dedup by
+  row key. The JOIN OPERATOR then applies the full original predicate —
+  lookup is only a restriction, never a correctness dependency.
+- decide_access(rowstore.rs:1405) synthesizes Point/IndexRange access from
+  an equality BoundExpr — reusable per probe key.
+- Left rows are MATERIALIZED today (preserve_rows for join outers) — the
+  existing eager nested loop is already a degenerate single-chunk version
+  of the spec operator.
+
+### Implementation plan (incremental green commits)
+1. IndexedNestedLoopExec in executor.rs implementing the spec chunk loop:
+   pull up to 256 left rows or 256 KiB; group non-NULL typed keys by hash
+   w/ equality recheck; keep original left order + positions per key;
+   probe right once per distinct key via decide_access+LazyScan equality;
+   emit each qualifying pair exactly once; apply full residual; retain
+   fanout position across fetches; bounded fanout (stream right matches
+   against left positions when fanout large). Executor borrows txn +
+   right TableDef — same lifetime pattern as ScanExec.
+2. Planner: replace compile_join_lookup path for eligible INNER equality —
+   the probe operator applies the residual itself, so the join predicate
+   decomposition (extract_hash_join) carries keys+residual into the exec.
+   Keep the scan-restriction path as fallback ONLY for shapes the operator
+   doesn't cover; keep hash join for non-indexed forms. preserve_rows no
+   longer needed when the operator owns the join.
+3. Sweep tests: 1/32/64/127/128/129/130/256/512/1024 distinct keys,
+   duplicate+NULL keys, no matches, skew, arbitrary order, non-key
+   residual, multiple matches, empty inputs, forced-hash control
+   (instr.controls.disable_join_lookup exists). Correctness = bag equality
+   vs hash join. Measure continuity: no >20% median throughput drop
+   128->129 under matched conditions.
