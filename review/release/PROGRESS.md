@@ -738,3 +738,19 @@ Lazy execution invalidated bench timing loops that don't pull rows. Found+fixed:
 Caveats: quick-mode noise on this host is documented ±50%; scan ratios need alternating-pair verification before conclusions. The join parity is structural (INL + count sink + lazy inputs + scan cost collapse) and consistent with the merge_probe measurements.
 
 **The remaining performance frontier is the WRITE path** (bulk 12x gap) — E10 territory — plus decode elimination (E9c) for scan-heavy shapes.
+
+
+### E5 resource inventory + memory-tree in-place mutation (committed)
+
+- `6b2605e` memory tree: uniquely-held nodes mutate in place (the documented
+  M1 design finally implemented); commit apply 1.92us -> 0.23us/row (8.3x).
+  v2 quick-mode position: bulk_insert 0.08x -> 0.24x, aggregate_group_by now
+  1.23x AHEAD of sqlite-memory, point_select 0.76x, scans 0.79-0.86x, join
+  0.78-0.96x (quick-mode noise documented). No checksum mismatches.
+- E5 test inventory added (`e5_resources.rs`): zero-budget streaming count
+  passes / zero-budget sort fails structured; exact-EOF fuse; early-close
+  bounded work vs same-table full-scan control; stuck-midfetch release with
+  stale-cancel isolation; writer-lease counting across commit/rollback/drop.
+  `Storage::live_writer_leases()` introspection added for leak detection.
+- E5 state: slices 1-3 committed, inventory largely closed. Remaining E5-
+  adjacent: wire-level stuck-midfetch evidence (belongs with E6 remainder).

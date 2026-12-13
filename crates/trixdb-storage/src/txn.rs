@@ -848,6 +848,21 @@ impl Storage {
         self.inner.current_seq.load(Ordering::Acquire)
     }
 
+    /// Live writer-lease count across the whole registry (E5 resource
+    /// counting). Every open transaction pins exactly one lease; the count
+    /// returns to zero only when every transaction has committed, rolled
+    /// back or been dropped. Introspection for leak detection — never a
+    /// correctness input.
+    pub fn live_writer_leases(&self) -> usize {
+        self.inner
+            .leases
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .leases
+            .values()
+            .sum()
+    }
+
     /// Long-form alias for [`Storage::current_seq`].
     pub fn current_sequence(&self) -> u64 {
         self.current_seq()
