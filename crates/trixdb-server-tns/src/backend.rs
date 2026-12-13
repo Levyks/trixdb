@@ -31,8 +31,11 @@ impl OracleBackendFactory for TrixdbBackendFactory {
         // quoted/mixed-case usernames only insofar as the wire client sends
         // them; unquoted Oracle usernames normally arrive uppercase already.
         config.schema = login.username.to_ascii_uppercase();
+        let session = self.engine.session(config);
+        let cancellation = session.cancellation();
         Ok(Arc::new(TrixdbBackend {
-            session: Mutex::new(self.engine.session(config)),
+            session: Mutex::new(session),
+            cancellation,
         }))
     }
 }
@@ -40,6 +43,10 @@ impl OracleBackendFactory for TrixdbBackendFactory {
 /// OracleBackend implementation over an embedded [`Session`].
 pub struct TrixdbBackend {
     session: Mutex<Session>,
+    /// Generation-scoped cancellation handle captured before the session
+    /// enters its mutex — backend cancellation never needs the session lock
+    /// that `execute` holds for the whole statement (W1.2).
+    cancellation: trixdb_sql::cancel::CancelHandle,
 }
 
 impl TrixdbBackend {
@@ -243,9 +250,12 @@ impl OracleBackend for TrixdbBackend {
     }
 
     async fn cancel(&self) {
-        // Embedded execution is in-process and currently not cancellable after
-        // dispatch. The wire layer's no-op cancel is preferable to killing the
-        // shared engine or the client session.
+        // Signal the in-flight statement generation cooperatively: scan and
+        // blocking operators poll the token at least every 256 examined rows
+        // and the statement fails with DbError::Cancelled, rolled back at the
+        // ordinary statement boundary. Crucially this never touches the
+        // session mutex, which execute holds for the statement's duration.
+        self.cancellation.cancel();
     }
 
     async fn commit(&self) -> Result<()> {
