@@ -1,0 +1,315 @@
+//! M1 oracle tests: the persistent B+ tree is verified against a `BTreeMap`
+//! oracle at every capacity boundary, with structural invariants checked
+//! after operations and historical roots pinned across later mutation.
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+use trixdb_storage::memory_tree::{BRANCH_CAPACITY, LEAF_CAPACITY, Tree};
+
+type Oracle = BTreeMap<Arc<[u8]>, Arc<[u8]>>;
+type Entries = Vec<(Arc<[u8]>, Arc<[u8]>)>;
+
+fn bytes(values: &[u8]) -> Arc<[u8]> {
+    values.iter().copied().collect()
+}
+
+fn key(index: u64) -> Arc<[u8]> {
+    index.to_be_bytes().into()
+}
+
+fn oracle_scan(oracle: &Oracle, start: &[u8], end: &[u8]) -> Entries {
+    oracle
+        .iter()
+        .filter(|(key, _)| key.as_ref() >= start && key.as_ref() < end)
+        .map(|(key, value)| (key.clone(), value.clone()))
+        .collect()
+}
+
+fn assert_scan(tree: &Tree, oracle: &Oracle, start: &[u8], end: &[u8]) {
+    let got: Vec<_> = tree.scan(start, end).collect();
+    let want = oracle_scan(oracle, start, end);
+    assert_eq!(got.len(), want.len(), "scan length {start:?}..{end:?}");
+    for (g, w) in got.iter().zip(want.iter()) {
+        assert_eq!(g.0, w.0);
+        assert_eq!(g.1, w.1);
+    }
+}
+
+fn assert_matches_oracle(tree: &Tree, oracle: &Oracle) {
+    assert_eq!(tree.len(), oracle.len());
+    tree.check_invariants().expect("invariants hold");
+    for (key, value) in oracle {
+        assert_eq!(
+            tree.get(key).as_deref(),
+            Some(value.as_ref()),
+            "get {key:?}"
+        );
+    }
+    let full: Vec<_> = tree.scan(&[], &[0xff; 512]).collect();
+    assert_eq!(full.len(), oracle.len(), "full scan covers everything");
+}
+
+/// Boundary-focused fill: exactly at, below and above leaf capacity, and
+/// deep enough to force branch splits.
+#[test]
+fn boundary_fills_match_oracle() {
+    for target in [
+        1usize,
+        LEAF_CAPACITY - 1,
+        LEAF_CAPACITY,
+        LEAF_CAPACITY + 1,
+        LEAF_CAPACITY * BRANCH_CAPACITY / 2,
+        LEAF_CAPACITY * 3,
+    ] {
+        let mut tree = Tree::new();
+        let mut oracle = BTreeMap::new();
+        for index in 0..target as u64 {
+            tree.insert(key(index), key(index * 7));
+            oracle.insert(key(index), key(index * 7));
+            tree.check_invariants().expect("invariants after insert");
+        }
+        assert_matches_oracle(&tree, &oracle);
+    }
+}
+
+#[test]
+fn reverse_and_random_writes_match_oracle() {
+    let mut tree = Tree::new();
+    let mut oracle = BTreeMap::new();
+    for index in (0..500u64).rev() {
+        tree.insert(key(index), key(index));
+        oracle.insert(key(index), key(index));
+    }
+    assert_matches_oracle(&tree, &oracle);
+
+    // Random overwrites: same key repeatedly replaced, no growth.
+    let mut xorshift = 0x1234_5678_9abc_def0u64;
+    for _ in 0..2000 {
+        xorshift ^= xorshift << 13;
+        xorshift ^= xorshift >> 7;
+        xorshift ^= xorshift << 17;
+        let index = xorshift % 500;
+        tree.insert(key(index), key(xorshift));
+        oracle.insert(key(index), key(xorshift));
+    }
+    assert_matches_oracle(&tree, &oracle);
+}
+
+#[test]
+fn deletion_to_empty_matches_oracle() {
+    let mut tree = Tree::new();
+    let mut oracle = BTreeMap::new();
+    for index in 0..800u64 {
+        tree.insert(key(index), key(index));
+        oracle.insert(key(index), key(index));
+    }
+    // Delete in a stride pattern that hits every leaf repeatedly, forcing
+    // borrows and merges at every level.
+    let mut remaining: Vec<u64> = (0..800).collect();
+    let mut stride = 1usize;
+    while !remaining.is_empty() {
+        let mut next = Vec::new();
+        for (position, index) in remaining.iter().enumerate() {
+            if position % stride == 0 {
+                tree.remove(&key(*index));
+                oracle.remove(&key(*index));
+                tree.check_invariants().expect("invariants after delete");
+            } else {
+                next.push(*index);
+            }
+        }
+        remaining = next;
+        stride += 1;
+    }
+    assert!(tree.is_empty());
+    assert_matches_oracle(&tree, &oracle);
+    // Missing deletes are no-ops.
+    tree.remove(&key(9999));
+    tree.check_invariants().unwrap();
+}
+
+#[test]
+fn embedded_zero_bytes_and_long_values() {
+    let mut tree = Tree::new();
+    let mut oracle = BTreeMap::new();
+    let awkward: Vec<Vec<u8>> = vec![
+        vec![0],
+        vec![0, 0],
+        vec![0, 0, 0],
+        vec![0, 1],
+        vec![0, 0, 1],
+        vec![1, 0],
+        vec![0xff; 64],
+        vec![0xff; 64]
+            .into_iter()
+            .chain(std::iter::once(0u8))
+            .collect(),
+    ];
+    for key_bytes in &awkward {
+        let long_value: Arc<[u8]> = (0..2048u32).map(|piece| (piece % 251) as u8).collect();
+        tree.insert(bytes(key_bytes), long_value.clone());
+        oracle.insert(bytes(key_bytes), long_value);
+    }
+    assert_matches_oracle(&tree, &oracle);
+    // Prefix end without overflow: scanning [0x00, 0x01) must include all
+    // the zero-prefixed keys but not [1, 0].
+    let scan: Vec<_> = tree.scan(&[0x00], &[0x01]).collect();
+    assert_eq!(scan.len(), 5, "zero-prefixed family: {scan:?}");
+}
+
+#[test]
+fn scans_match_oracle_for_partial_ranges() {
+    let mut tree = Tree::new();
+    let mut oracle = BTreeMap::new();
+    for index in 0..1000u64 {
+        tree.insert(key(index), key(index));
+        oracle.insert(key(index), key(index));
+    }
+    for (start, end) in [
+        (0u64, 1000u64),
+        (0, 1),
+        (999, 1000),
+        (250, 750),
+        (128, 129),
+        (500, 500),   // empty
+        (700, 300),   // inverted
+        (1000, 2000), // past the end
+    ] {
+        assert_scan(&tree, &oracle, &key(start), &key(end));
+    }
+}
+
+#[test]
+fn historical_roots_survive_later_mutation() {
+    let mut tree = Tree::new();
+    let mut versions = Vec::new();
+    let mut oracle = BTreeMap::new();
+    let mut snapshots = Vec::new();
+    for round in 0..20u64 {
+        for step in 0..50u64 {
+            let index = round * 50 + step;
+            tree.insert(key(index), key(index));
+            oracle.insert(key(index), key(index));
+        }
+        versions.push((tree.clone(), oracle.clone()));
+        snapshots.push(tree.clone());
+    }
+    // Mutate destructively: delete half of everything.
+    for index in (0..1000u64).step_by(2) {
+        tree.remove(&key(index));
+        oracle.remove(&key(index));
+    }
+    // Every retained version still matches its oracle exactly.
+    for (version, version_oracle) in &versions {
+        assert_matches_oracle(version, version_oracle);
+    }
+    // And the current tree matches the mutated oracle.
+    assert_matches_oracle(&tree, &oracle);
+    drop(snapshots);
+}
+
+/// Spec-required soak: at least 20 reproducible seeds of 10,000 mixed
+/// operations, invariants checked after operations, oracle-verified.
+#[test]
+fn randomized_soak_matches_oracle() {
+    for seed in 0..20u64 {
+        let mut tree = Tree::new();
+        let mut oracle = BTreeMap::new();
+        let mut state = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15).wrapping_add(1);
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        for operation in 0..10_000u32 {
+            let roll = next();
+            // Small key space keeps tree occupancy high so splits/merges
+            // fire constantly.
+            let index = roll % 400;
+            match roll % 5 {
+                0..=2 => {
+                    tree.insert(key(index), key(roll));
+                    oracle.insert(key(index), key(roll));
+                }
+                3 => {
+                    tree.remove(&key(index));
+                    oracle.remove(&key(index));
+                }
+                _ => {
+                    assert_eq!(
+                        tree.get(&key(index)).as_deref(),
+                        oracle.get(&key(index)).map(|value| value.as_ref())
+                    );
+                }
+            }
+            if operation.is_multiple_of(25) {
+                tree.check_invariants()
+                    .unwrap_or_else(|error| panic!("seed {seed} op {operation}: {error}"));
+            }
+        }
+        tree.check_invariants()
+            .unwrap_or_else(|error| panic!("seed {seed} final: {error}"));
+        assert_matches_oracle(&tree, &oracle);
+    }
+}
+
+/// Deep-tree structural coverage: leaf capacity is 128 and branch capacity
+/// 32, so crossing 128*32 = 4096 live entries is required before branches
+/// themselves split. Insert well past that boundary, then delete most keys
+/// in a branch-hostile order, verifying the oracle throughout.
+#[test]
+fn branch_splits_and_merges_match_oracle() {
+    let mut tree = Tree::new();
+    let mut oracle = BTreeMap::new();
+    let depth_target = (LEAF_CAPACITY * BRANCH_CAPACITY + 1500) as u64;
+    for index in 0..depth_target {
+        tree.insert(key(index), key(index));
+        oracle.insert(key(index), key(index));
+        if index.is_multiple_of(256) {
+            tree.check_invariants()
+                .expect("invariants during deep fill");
+        }
+    }
+    assert_matches_oracle(&tree, &oracle);
+
+    // Delete in reverse within interleaved strides so interior branches lose
+    // children non-uniformly, forcing borrow/merge at branch level.
+    let mut removed = 0u64;
+    for pass in 0..3u64 {
+        for index in (0..depth_target).filter(|index| index % 3 == pass) {
+            tree.remove(&key(index));
+            oracle.remove(&key(index));
+            removed += 1;
+            if removed.is_multiple_of(256) {
+                tree.check_invariants()
+                    .expect("invariants during deep delete");
+            }
+        }
+    }
+    assert!(tree.is_empty(), "all keys deleted");
+    assert_matches_oracle(&tree, &oracle);
+}
+
+/// Scan correctness across branch boundaries: ranges that start and end in
+/// the middle of different leaves, exercised on a multi-level tree.
+#[test]
+fn deep_tree_partial_scans_match_oracle() {
+    let mut tree = Tree::new();
+    let mut oracle = BTreeMap::new();
+    for index in 0..6000u64 {
+        tree.insert(key(index), key(index));
+        oracle.insert(key(index), key(index));
+    }
+    for (start, end) in [
+        (0u64, 6000u64),
+        (127, 129),
+        (128, 4097),
+        (4095, 4097),
+        (1, 5999),
+        (3000, 3001),
+    ] {
+        assert_scan(&tree, &oracle, &key(start), &key(end));
+    }
+}
