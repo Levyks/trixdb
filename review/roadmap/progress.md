@@ -1869,3 +1869,28 @@ BEFORE the removal (the removal deletes only dead code — the typed paths
 were already the live paths). NEXT: W2 hardening items (tcps feature
 gating, EncodedRow typed row writer, event hooks, describe-only client
 path verification), then R1 evidence pack, then Oracle-Docker endgame.
+
+## Checkpoint — W2 hardening: tcps gating + event hooks (tnswire 2ec57e8, bd024ce)
+
+- **tcps feature** (2ec57e8): rustls/tokio-rustls/rustls-pemfile optional
+  behind default-on `tcps`. Minimal plaintext build compiles dependency-free;
+  TLS config in that build rejected at construction naming the feature;
+  mismatched pairs rejected in every build. Both feature configs: tests +
+  strict clippy green. TnsStream::new_tls stays ungated — dependency-free
+  dyn dispatch, embedded TLS terminators outside the crate remain possible.
+- **Event hooks** (bd024ce): ServerConfig.event_sink — accept/login/execute/
+  first batch/fetch/error/cancel/close with connection id, per-connection
+  statement sequence (fetches correlate to opening execute), counts and
+  backend-call durations. Synchronous emission, documented never-block
+  contract, zero metrics deps. Error events central in write_error_response
+  (exactly-once per error frame); Close via drop guard — exact Accept/Close
+  pairing even pre-login. E2E proof drives real oracle-rs session asserting
+  ordering/correlation/counts. HookState uses atomics not Cells — connection
+  futures must stay Send (compile-caught).
+
+**W2 hardening remaining**: EncodedRow/Batch typed row writer + descriptor/
+encoder pairing (the large surface item), describe-only client path
+verification against driver captures, oracle-rs lenient end-of-call rowid
+region (10-byte) fix — needs live capture evidence. Assess EncodedRow
+priority vs R1 evidence pack: R1 may be higher value since EncodedRow is
+internal-ergonomics while R1 gates the Oracle-Docker endgame.
