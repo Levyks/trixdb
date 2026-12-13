@@ -778,18 +778,34 @@ pub async fn next_sequence_value_committed(
     sequence: &SequenceDef,
 ) -> Result<i64, DbError> {
     commit_metadata_mutation(storage, None, |txn| {
-        // A racing DROP SEQUENCE may win before a retried allocation. Do not
-        // resurrect the state key in that fresh snapshot merely because the
-        // caller is still holding the old committed SequenceDef.
-        if txn
-            .get(0, &sequence_catalog_key(&sequence.schema, &sequence.name))?
-            .is_none()
-        {
+        // Identity revalidation under the mini-transaction's own committed
+        // read (C3 B6): mere name existence is not enough — a DROP plus
+        // re-CREATE of the same name produces a new object id, and handing
+        // out values through the stale reference would duplicate the new
+        // sequence's sequence and resurrect the dropped one's state key.
+        // Decode the live definition and require exact object identity.
+        let catalog_key = sequence_catalog_key(&sequence.schema, &sequence.name);
+        let live = txn
+            .get(0, &catalog_key)?
+            .ok_or_else(|| {
+                DbError::TableNotFound(format!("sequence {}.{}", sequence.schema, sequence.name))
+            })
+            .and_then(|bytes| {
+                crate::catalog_codec::decode_sequence(&bytes)
+                    .map_err(|e| DbError::Storage(format!("corrupt sequence catalog entry: {e}")))
+            })?;
+        if live.id != sequence.id {
             return Err(DbError::TableNotFound(format!(
                 "sequence {}.{}",
                 sequence.schema, sequence.name
             )));
         }
+        // Validate the allocation against any concurrent write of the catalog
+        // definition itself: a DROP or REPLACE committing after this
+        // snapshot must conflict the allocation rather than let it publish
+        // state for a definition that no longer exists. The conflict key is
+        // lock-only — it never creates a version of its own.
+        txn.context_mut().conflict_keys.push((0, catalog_key));
         let next = advance_sequence_value(read_sequence_state(txn, sequence.id)?, sequence)?;
         write_sequence_state(txn, sequence.id, next);
         Ok(next)

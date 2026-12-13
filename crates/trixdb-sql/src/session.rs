@@ -1197,8 +1197,11 @@ impl Session {
     pub async fn commit(&mut self) -> Result<(), DbError> {
         self.repair_pending_statement()?;
         let catalog_dirty = self.catalog_dirty;
+        // Clear on every terminal path: the transaction is finished by this
+        // commit in every outcome, so the marker must never leak into a later
+        // transaction even when the commit itself fails.
+        self.catalog_dirty = false;
         let Some(txn) = self.txn.take() else {
-            self.catalog_dirty = false;
             // COMMIT with no active transaction still ends any explicit
             // scope: the transaction is over either way (D3.6).
             self.txn_scope = TxnScope::Idle;

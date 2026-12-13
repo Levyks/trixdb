@@ -299,3 +299,35 @@ async fn concurrent_allocation_never_duplicates() {
     numbers.dedup();
     assert_eq!(numbers.len(), 20, "no duplicate or lost allocations");
 }
+
+#[tokio::test]
+async fn stale_sequence_identity_cannot_allocate_after_recreate() {
+    let (engine, mut session) = setup().await;
+    rows(&mut session, "SELECT s.NEXTVAL FROM DUAL").await;
+    // Resolve the live definition of the original sequence.
+    let original = {
+        let catalog = engine.catalog();
+        let pin = catalog.pin();
+        pin.sequence("DEFAULT", "S")
+            .expect("sequence exists")
+            .as_ref()
+            .clone()
+    };
+    session.execute("DROP SEQUENCE s", &[]).await.unwrap();
+    session.execute("CREATE SEQUENCE s", &[]).await.unwrap();
+
+    // The recreated sequence is a new object. Allocation through the stale
+    // definition must fail rather than advance the dropped object's state or
+    // duplicate the new sequence's values (C3 B6).
+    let outcome =
+        trixdb_sql::catalog::next_sequence_value_committed(engine.storage(), &original).await;
+    assert!(
+        matches!(outcome, Err(trixdb_core::DbError::TableNotFound(_))),
+        "stale identity must not allocate: {outcome:?}"
+    );
+
+    // The live sequence restarts cleanly and never collides with the stale
+    // object's already-issued values.
+    let fresh = rows(&mut session, "SELECT s.NEXTVAL FROM DUAL").await;
+    assert_eq!(fresh, vec![vec![Value::Int64(1)]]);
+}
