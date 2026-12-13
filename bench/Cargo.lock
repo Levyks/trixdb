@@ -2017,6 +2017,7 @@ dependencies = [
  "tempfile",
  "tokio",
  "trixdb",
+ "trixdb-core",
  "trixdb-sql",
  "trixdb-storage",
 ]

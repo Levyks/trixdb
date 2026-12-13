@@ -814,6 +814,21 @@ impl Session {
         parsed: Arc<ParsedStatement>,
         binds: &[Value],
     ) -> Result<ExecResult, DbError> {
+        self.execute_parsed_core_with(sql, parsed, binds, None, None)
+            .await
+    }
+
+    /// The core with optional precompiled query artifacts from a prepared
+    /// handle. When present they replace the text-keyed cache lookups; the
+    /// caller has already validated generation equivalence.
+    async fn execute_parsed_core_with(
+        &mut self,
+        sql: &str,
+        parsed: Arc<ParsedStatement>,
+        binds: &[Value],
+        precompiled_usage: Option<Arc<QueryColumnUsage>>,
+        precompiled_plan: Option<Arc<SimpleSelectPlan>>,
+    ) -> Result<ExecResult, DbError> {
         // SQL transaction-control statements are session operations rather
         // than ordinary savepoint-wrapped work (D3.6). They dispatch before
         // ensure_txn: control flow must never open a storage snapshot just
@@ -924,11 +939,14 @@ impl Session {
         }
 
         let query_usage = match &parsed.statement {
-            Statement::Query(query) => Some(self.query_usage_cached(sql, query)),
+            Statement::Query(query) => {
+                Some(precompiled_usage.unwrap_or_else(|| self.query_usage_cached(sql, query)))
+            }
             _ => None,
         };
         let simple_plan = match &parsed.statement {
-            Statement::Query(query) => self.simple_plan_cached(sql, query, &parsed.bind_layout),
+            Statement::Query(query) => precompiled_plan
+                .or_else(|| self.simple_plan_cached(sql, query, &parsed.bind_layout)),
             _ => None,
         };
 
@@ -1137,18 +1155,32 @@ impl Session {
             schema: self.config.schema.clone(),
             empty_string_as_null: self.config.empty_string_as_null,
         };
-        Ok(Prepared::new(
-            statements[0].clone(),
+        // Compile the reusable artifacts once here: the handle validation
+        // (pinned generation equality) implies the simple plan's generation
+        // check, so prepared re-execution skips every text-keyed lookup.
+        let (simple_plan, column_usage) = match &parsed.statement {
+            Statement::Query(query) => {
+                let usage = Arc::new(analyze_query_column_usage(query, self.config.dialect));
+                let plan = compile_simple_select(query, &pin, &self.config, &parsed.bind_layout)
+                    .map(Arc::new);
+                (plan, Some(usage))
+            }
+            _ => (None, None),
+        };
+        Ok(Prepared::new(crate::prepared::CompiledParts {
+            sql: statements[0].clone(),
             parsed,
-            Arc::clone(&self.engine.inner),
+            simple_plan,
+            column_usage,
+            engine: Arc::clone(&self.engine.inner),
             generation,
             fingerprint,
-            crate::prepared::Description {
+            description: crate::prepared::Description {
                 parameters,
                 columns,
                 kind,
             },
-        ))
+        }))
     }
 
     /// Execute a prepared handle with argument values (P2). Engine identity,
@@ -1203,7 +1235,13 @@ impl Session {
             ));
         }
         let result = self
-            .execute_parsed_core(&compiled.sql, Arc::clone(&compiled.parsed), args)
+            .execute_parsed_core_with(
+                &compiled.sql,
+                Arc::clone(&compiled.parsed),
+                args,
+                compiled.column_usage.clone(),
+                compiled.simple_plan.clone(),
+            )
             .await?;
         let status = crate::prepared::SessionStatus {
             in_transaction: self.txn.is_some(),

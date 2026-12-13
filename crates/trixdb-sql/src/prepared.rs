@@ -65,12 +65,32 @@ pub struct ContextFingerprint {
 pub(crate) struct Compiled {
     pub(crate) sql: String,
     pub(crate) parsed: Arc<ParsedStatement>,
+    /// Pre-compiled simple-select artifact for queries that qualify, valid
+    /// exactly while the handle's generation matches (the handle validation
+    /// implies the plan's). Skips text-keyed cache lookups entirely on
+    /// prepared re-execution.
+    pub(crate) simple_plan: Option<Arc<crate::simple_plan::SimpleSelectPlan>>,
+    /// Column usage analysis computed once at prepare.
+    pub(crate) column_usage: Option<Arc<crate::planner::QueryColumnUsage>>,
     /// Identity token of the engine this handle was compiled against. The
     /// strong reference keeps the comparison unambiguous for the handle's
     /// lifetime; sessions holding the engine anyway make this free.
     pub(crate) engine: Arc<crate::session::EngineInnerToken>,
     /// Catalog generation the statement was validated against. Execution
     /// compares this against the transaction-pinned generation.
+    pub(crate) generation: u64,
+    pub(crate) fingerprint: ContextFingerprint,
+    pub(crate) description: Description,
+}
+
+/// Constructor bundle for a compiled artifact, grouped so the constructor
+/// stays within argument-count limits.
+pub(crate) struct CompiledParts {
+    pub(crate) sql: String,
+    pub(crate) parsed: Arc<ParsedStatement>,
+    pub(crate) simple_plan: Option<Arc<crate::simple_plan::SimpleSelectPlan>>,
+    pub(crate) column_usage: Option<Arc<crate::planner::QueryColumnUsage>>,
+    pub(crate) engine: Arc<crate::session::EngineInnerToken>,
     pub(crate) generation: u64,
     pub(crate) fingerprint: ContextFingerprint,
     pub(crate) description: Description,
@@ -88,22 +108,17 @@ impl Prepared {
         &self.inner.description
     }
 
-    pub(crate) fn new(
-        sql: String,
-        parsed: Arc<ParsedStatement>,
-        engine: Arc<crate::session::EngineInnerToken>,
-        generation: u64,
-        fingerprint: ContextFingerprint,
-        description: Description,
-    ) -> Self {
+    pub(crate) fn new(parts: CompiledParts) -> Self {
         Self {
             inner: Arc::new(Compiled {
-                sql,
-                parsed,
-                engine,
-                generation,
-                fingerprint,
-                description,
+                sql: parts.sql,
+                parsed: parts.parsed,
+                simple_plan: parts.simple_plan,
+                column_usage: parts.column_usage,
+                engine: parts.engine,
+                generation: parts.generation,
+                fingerprint: parts.fingerprint,
+                description: parts.description,
             }),
         }
     }
