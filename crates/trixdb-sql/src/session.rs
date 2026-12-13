@@ -246,9 +246,7 @@ impl Engine {
             sequence_currval: crate::seqproj::SequenceCurrval::new(),
             catalog_dirty: false,
             txn_generation: 0,
-            statement_cache: HashMap::new(),
-            query_usage_cache: HashMap::new(),
-            simple_plan_cache: HashMap::new(),
+            text_cache: TextCache::new(),
             instrumentation: crate::controls::PlanInstrumentation::new(),
         }
     }
@@ -564,6 +562,160 @@ pub enum IsolationLevel {
     Snapshot,
 }
 
+/// One bounded per-session text cache (P2): parse output, column usage and
+/// the compiled simple plan for one SQL text live in one entry, so a text
+/// statement pays at most one lookup per stage and eviction is least-
+/// recently-used rather than clear-all. Both the entry-count limit (128)
+/// and the estimated-byte limit (2 MiB) are enforced; oversized keys are
+/// skipped rather than cached. Entries carry a monotone tick for LRU order;
+/// hits update the tick in O(1) and only eviction scans.
+struct TextCacheEntry {
+    parsed: Arc<ParsedStatement>,
+    usage: Option<Arc<QueryColumnUsage>>,
+    simple_plan: Option<(u64, Arc<SimpleSelectPlan>)>,
+    tick: u64,
+    estimated_bytes: usize,
+}
+
+#[derive(Default)]
+struct TextCache {
+    entries: HashMap<String, TextCacheEntry>,
+    total_bytes: usize,
+    tick: u64,
+    hits: u64,
+    misses: u64,
+    invalidations: u64,
+    compilations: u64,
+}
+
+impl TextCache {
+    const MAX_ENTRIES: usize = 128;
+    const MAX_BYTES: usize = 2 * 1024 * 1024;
+
+    fn new() -> Self {
+        Self::default()
+    }
+
+    fn estimate(sql: &str) -> usize {
+        // Text plus a flat estimate for the parse tree and compiled
+        // artifacts associated with it.
+        sql.len() + 512
+    }
+
+    fn touch(&mut self, key: &str) {
+        self.tick += 1;
+        let tick = self.tick;
+        if let Some(entry) = self.entries.get_mut(key) {
+            entry.tick = tick;
+        }
+    }
+
+    fn parsed(&mut self, sql: &str) -> Option<Arc<ParsedStatement>> {
+        if self.entries.contains_key(sql) {
+            self.hits += 1;
+            self.touch(sql);
+            return self.entries.get(sql).map(|entry| Arc::clone(&entry.parsed));
+        }
+        self.misses += 1;
+        None
+    }
+
+    fn insert(&mut self, sql: &str, parsed: &Arc<ParsedStatement>) {
+        let estimated = Self::estimate(sql);
+        if estimated > Self::MAX_BYTES {
+            return; // oversized keys are never cached
+        }
+        self.compilations += 1;
+        self.tick += 1;
+        let tick = self.tick;
+        if let Some(existing) = self.entries.get_mut(sql) {
+            existing.parsed = Arc::clone(parsed);
+            existing.tick = tick;
+            return;
+        }
+        self.total_bytes += estimated;
+        self.entries.insert(
+            sql.to_string(),
+            TextCacheEntry {
+                parsed: Arc::clone(parsed),
+                usage: None,
+                simple_plan: None,
+                tick,
+                estimated_bytes: estimated,
+            },
+        );
+        self.evict_within_limits();
+    }
+
+    fn evict_within_limits(&mut self) {
+        while self.entries.len() > Self::MAX_ENTRIES || self.total_bytes > Self::MAX_BYTES {
+            // Evict the least recently used entry.
+            let Some((victim, bytes)) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, entry)| entry.tick)
+                .map(|(key, entry)| (key.clone(), entry.estimated_bytes))
+            else {
+                break;
+            };
+            self.entries.remove(&victim);
+            self.total_bytes = self.total_bytes.saturating_sub(bytes);
+        }
+    }
+
+    fn usage(
+        &mut self,
+        sql: &str,
+        query: &sqlparser::ast::Query,
+        config: &SessionConfig,
+    ) -> Arc<QueryColumnUsage> {
+        if let Some(entry) = self.entries.get(sql)
+            && let Some(usage) = &entry.usage
+        {
+            let usage = Arc::clone(usage);
+            self.touch(sql);
+            return usage;
+        }
+        let usage = Arc::new(analyze_query_column_usage(query, config.dialect));
+        self.compilations += 1;
+        if let Some(entry) = self.entries.get_mut(sql) {
+            entry.usage = Some(Arc::clone(&usage));
+        }
+        usage
+    }
+
+    fn simple_plan(
+        &mut self,
+        sql: &str,
+        query: &sqlparser::ast::Query,
+        layout: &crate::params::BindLayout,
+        config: &SessionConfig,
+        generation: u64,
+        catalog: &crate::catalog::Catalog,
+    ) -> Option<Arc<SimpleSelectPlan>> {
+        let cached = self
+            .entries
+            .get(sql)
+            .and_then(|entry| entry.simple_plan.clone());
+        if let Some((plan_generation, plan)) = cached {
+            if plan_generation == generation {
+                self.touch(sql);
+                return Some(plan);
+            }
+            self.invalidations += 1;
+            if let Some(entry) = self.entries.get_mut(sql) {
+                entry.simple_plan = None;
+            }
+        }
+        let plan = compile_simple_select(query, &catalog.pin(), config, layout).map(Arc::new)?;
+        self.compilations += 1;
+        if let Some(entry) = self.entries.get_mut(sql) {
+            entry.simple_plan = Some((generation, Arc::clone(&plan)));
+        }
+        Some(plan)
+    }
+}
+
 pub struct Session {
     engine: Engine,
     config: SessionConfig,
@@ -595,9 +747,7 @@ pub struct Session {
     /// definitions — especially index coverage — that no longer describe the
     /// committed schema.
     txn_generation: u64,
-    statement_cache: HashMap<String, Arc<ParsedStatement>>,
-    query_usage_cache: HashMap<String, Arc<QueryColumnUsage>>,
-    simple_plan_cache: HashMap<String, Arc<SimpleSelectPlan>>,
+    text_cache: TextCache,
     instrumentation: crate::controls::PlanInstrumentation,
 }
 
@@ -650,18 +800,14 @@ impl Session {
         if self.instrumentation.controls.disable_cache {
             return Ok(Arc::new(parse_statement(sql, self.config.dialect)?));
         }
-        if let Some(parsed) = self.statement_cache.get(sql) {
+        if let Some(parsed) = self.text_cache.parsed(sql) {
             self.instrumentation
                 .stats
                 .count(&self.instrumentation.stats.parse_cache_hits, 1);
-            return Ok(Arc::clone(parsed));
+            return Ok(parsed);
         }
         let parsed = Arc::new(parse_statement(sql, self.config.dialect)?);
-        if self.statement_cache.len() >= 256 {
-            self.statement_cache.clear();
-        }
-        self.statement_cache
-            .insert(sql.to_string(), Arc::clone(&parsed));
+        self.text_cache.insert(sql, &parsed);
         Ok(parsed)
     }
 
@@ -673,16 +819,7 @@ impl Session {
         if self.instrumentation.controls.disable_cache {
             return Arc::new(analyze_query_column_usage(query, self.config.dialect));
         }
-        if let Some(usage) = self.query_usage_cache.get(sql) {
-            return Arc::clone(usage);
-        }
-        let usage = Arc::new(analyze_query_column_usage(query, self.config.dialect));
-        if self.query_usage_cache.len() >= 256 {
-            self.query_usage_cache.clear();
-        }
-        self.query_usage_cache
-            .insert(sql.to_string(), Arc::clone(&usage));
-        usage
+        self.text_cache.usage(sql, query, &self.config)
     }
 
     fn simple_plan_cached(
@@ -696,26 +833,19 @@ impl Session {
             return None;
         }
         let generation = self.engine.inner.catalog.generation();
-        if let Some(plan) = self.simple_plan_cache.get(sql) {
-            if plan.catalog_generation == generation {
-                self.instrumentation
-                    .stats
-                    .count(&self.instrumentation.stats.simple_plan_cache_hits, 1);
-                return Some(Arc::clone(plan));
-            }
-            self.simple_plan_cache.remove(sql);
-        }
-        let pinned = self
-            .pinned_catalog
-            .clone()
-            .unwrap_or_else(|| self.engine.inner.catalog.pin());
-        let plan = Arc::new(compile_simple_select(query, &pinned, &self.config, layout)?);
-        if self.simple_plan_cache.len() >= 256 {
-            self.simple_plan_cache.clear();
-        }
-        self.simple_plan_cache
-            .insert(sql.to_string(), Arc::clone(&plan));
-        Some(plan)
+        let instr = &self.instrumentation;
+        self.text_cache
+            .simple_plan(
+                sql,
+                query,
+                layout,
+                &self.config,
+                generation,
+                &self.engine.inner.catalog,
+            )
+            .inspect(|_| {
+                instr.stats.count(&instr.stats.simple_plan_cache_hits, 1);
+            })
     }
 
     /// Fold additively created interval partitions into the transaction pin
