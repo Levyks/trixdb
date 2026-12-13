@@ -143,35 +143,34 @@ impl Tree {
         }
     }
 
-    /// Insert or replace. Returns the mutated tree; `self` is untouched when
-    /// shared because every write copy-on-writes.
+    /// Insert or replace. Nodes along the descent path that this tree holds
+    /// uniquely are mutated in place — no copy, no fresh `Arc` — while any
+    /// node shared with a snapshot or sibling tree is cloned exactly once
+    /// before mutation, preserving persistent-tree semantics (M1).
     pub fn insert(&mut self, key: Bytes, value: Bytes) {
-        let (root, split, inserted) = insert_recursive(&mut self.root, key, value);
+        let (split, inserted) = insert_recursive(&mut self.root, key, value);
         if inserted {
             self.len += 1;
         }
         if let Some((right_high, right)) = split {
-            let left_high = root
+            let left_high = self
+                .root
                 .maximum()
                 .expect("split implies non-empty left")
                 .clone();
-            let mut children = vec![
+            let children = vec![
                 Child {
                     high: left_high,
-                    ptr: Arc::new(root),
+                    ptr: self.root.clone(),
                 },
                 Child {
                     high: right_high,
                     ptr: Arc::new(right),
                 },
             ];
-            // Keep the root branch itself copy-on-write friendly: root
-            // replacement wholesale is fine because the old root handle
-            // either stays alive in snapshots or is dropped.
-            let root_branch = Node::Branch(std::mem::take(&mut children));
-            self.root = Arc::new(root_branch);
-        } else {
-            self.root = Arc::new(root);
+            // Root growth always allocates a fresh branch above the existing
+            // root so a shared old root stays intact for its holders.
+            self.root = Arc::new(Node::Branch(children));
         }
     }
 
@@ -403,39 +402,43 @@ fn insert_recursive(
     node: &mut Arc<Node>,
     key: Bytes,
     value: Bytes,
-) -> (Node, Option<(Bytes, Node)>, bool) {
-    match &**node {
-        Node::Leaf(_) => {
-            let mut leaf = match cow(node) {
-                Node::Leaf(entries) => entries,
-                Node::Branch(_) => unreachable!(),
-            };
-            let position = leaf.partition_point(|(probe, _)| probe.as_ref() < key.as_ref());
-            let inserted = if position < leaf.len() && leaf[position].0 == key {
-                leaf[position].1 = value;
+) -> (Option<(Bytes, Node)>, bool) {
+    // Copy-on-write boundary: a node shared with any snapshot or sibling
+    // tree version is cloned before mutation; a uniquely held node is
+    // mutated in place. Either way `node` is unique afterwards, so the
+    // mutation below can never perturb a historical version.
+    if Arc::strong_count(node) != 1 {
+        let slots = match &**node {
+            Node::Leaf(entries) => entries.len() as u64,
+            Node::Branch(children) => children.len() as u64,
+        };
+        record_node_copy(slots);
+        *node = Arc::new((**node).clone());
+    }
+    match Arc::get_mut(node).expect("node is unique after the copy-on-write check") {
+        Node::Leaf(entries) => {
+            let position = entries.partition_point(|(probe, _)| probe.as_ref() < key.as_ref());
+            let inserted = if position < entries.len() && entries[position].0 == key {
+                entries[position].1 = value;
                 false
             } else {
-                leaf.insert(position, (key, value));
+                entries.insert(position, (key, value));
                 true
             };
-            if leaf.len() <= LEAF_CAPACITY {
-                (Node::Leaf(leaf), None, inserted)
+            if entries.len() <= LEAF_CAPACITY {
+                (None, inserted)
             } else {
-                let right_entries = leaf.split_off(leaf.len() / 2);
+                let right_entries = entries.split_off(entries.len() / 2);
                 let right = Node::Leaf(right_entries);
                 let right_high = right.maximum().expect("split right is non-empty").clone();
-                (Node::Leaf(leaf), Some((right_high, right)), inserted)
+                (Some((right_high, right)), inserted)
             }
         }
-        Node::Branch(_) => {
-            let mut children = match cow(node) {
-                Node::Branch(children) => children,
-                Node::Leaf(_) => unreachable!(),
-            };
-            let index = child_index(&children, &key);
-            let mut child_ptr = children[index].ptr.clone();
-            let (new_child, split, inserted) = insert_recursive(&mut child_ptr, key, value);
-            children[index].ptr = Arc::new(new_child);
+        Node::Branch(children) => {
+            let index = child_index(children, &key);
+            let (split, inserted) = insert_recursive(&mut children[index].ptr, key, value);
+            // Only the descended child's maximum can have changed — every
+            // other subtree is untouched by construction.
             children[index].high = children[index]
                 .ptr
                 .maximum()
@@ -450,19 +453,13 @@ fn insert_recursive(
                     },
                 );
             }
-            // Refresh maximums up the path: the descent child may have grown.
-            for child in children.iter_mut() {
-                if let Some(maximum) = child.ptr.maximum() {
-                    child.high = maximum.clone();
-                }
-            }
             if children.len() <= BRANCH_CAPACITY {
-                (Node::Branch(children), None, inserted)
+                (None, inserted)
             } else {
                 let right_children = children.split_off(children.len() / 2);
                 let right = Node::Branch(right_children);
                 let right_high = right.maximum().expect("split right is non-empty").clone();
-                (Node::Branch(children), Some((right_high, right)), inserted)
+                (Some((right_high, right)), inserted)
             }
         }
     }
