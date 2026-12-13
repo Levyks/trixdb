@@ -786,3 +786,61 @@ revalidation under admission.
 ### Queue after C3
 
 K3.6 → C4 → M1/M2 → P1-P3 → W1-W3 → R1 → Oracle-Docker comparison.
+
+## Checkpoint — C3 slice B2 complete (transaction-pinned catalog)
+
+`869babf` — the wide migration is DONE. Key facts for B3+:
+
+- `Storage::begin_with(capture)` in txn.rs: closure runs inside publication
+  READ critical section, returns (Transaction, T). Lock ordering verified
+  safe: reload_from never holds catalog-write while acquiring publication
+  (storage.begin() inside reload completes+releases before the write swap).
+- Session fields: `pinned_catalog: Option<Arc<CatalogState>>` captured in
+  ensure_txn, cleared on ALL terminal paths (commit/rollback/empty-commit).
+- ReadContext.catalog is now `&CatalogState` — ALL read/write-shaping paths
+  migrated: planner, rowstore scan helpers, virtual_tables, seqproj, dml
+  (via new `WriteEnv{storage,catalog,live_catalog}` struct), ddl, simple_plan.
+- `StatementEnv{engine,config,catalog}` bundles execute_statement args.
+- scan_partitions_visible now reads PINNED membership (spec-required change).
+  `CatalogState::merge_additive_partitions(live)` folds live-not-in-pin
+  partition entries into the pin after every successful statement — sound
+  because ids never reused, creation additive-only. Dropped partitions stay
+  visible in-pin (catalog_pinning.rs proves: pinned reader still reads row
+  after retention drop; fresh txn sees 0).
+- Rollback no longer reloads catalog.
+- Simple-plan cache validates `plan.catalog_generation ==
+  catalog_state.generation()` (pinned generation).
+- DDL validates against pin — live-equivalent since exclusive admission +
+  implicit pre-commit guarantee fresh txn.
+- Tests: catalog_pinning.rs 4/4. 57 suites green.
+
+### Known remaining skew (B3 must fix)
+
+Pin-vs-snapshot race is PRE-EXISTING, not a regression: DDL commits storage
+at seq N, reloads catalog AFTER — a begin slotting between captures pre-DDL
+pin with post-DDL snapshot. Slice-A staleness detection covers it only if
+the schema_generation bump lands before the reader's NEXT statement. The
+real fix is B3 commit-completion publication: catalog state swaps atomically
+WITH the commit, making begin_with's cut truly atomic.
+
+Sequence allocation now revalidates identity against the PIN (was live).
+Conservative-correct within a txn; B6 owns proper admission-time
+revalidation.
+
+### B3 execution plan (next slice)
+
+1. `CommitCompletion` trait in trixdb-storage: coordinator invokes completion
+   under publication.write after apply, before seq publish. No async/IO.
+2. SQL Engine registers completion that swaps catalog state when the batch
+   is catalog-bearing (tag batches? or detect via write keys in meta
+   keyspace 0x10..0x1a — DDL writes catalog entries through the txn buffer).
+   Simpler: DDL prebuilds next CatalogState, completion closure carries it.
+   How does coordinator know? — commit request needs an optional completion
+   hook field threaded from SQL commit path.
+3. Then reload_from becomes startup-only; begin_with cut is truly atomic.
+4. Guard: completion must never acquire schema admission or call back into
+   coordinator.
+
+### Queue after C3 (B3-B6)
+
+K3.6 → C4 → M1/M2 → P1-P3 → W1-W3 → R1 → Oracle-Docker comparison.
