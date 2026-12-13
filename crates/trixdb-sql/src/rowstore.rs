@@ -1496,6 +1496,115 @@ enum ScanPhase {
 /// first partition regardless of table size. State is plain data — no
 /// self-referential iterators, no borrowed KV slices retained.
 #[doc(hidden)]
+/// Where a covered column's bytes live inside an index key (J1).
+#[derive(Debug, Clone, Copy)]
+enum CoveringSource {
+    /// Index column position in key order.
+    Index(usize),
+    /// Primary-key column position within the trailing pk suffix.
+    Pk(usize),
+}
+
+/// Decode plan for a covering index probe: every scan-needed column has a
+/// proven source inside the index key, so probe rows reconstruct without
+/// ever visiting the base row (J1). Construction proves exactness per
+/// column — exact-representation types reconstruct perfectly for any use;
+/// decimal/float columns reconstruct canonically (numerically exact,
+/// normalized scale) and are only covered when the planner proved the
+/// column is never consumed in a representation-sensitive position.
+#[derive(Debug)]
+pub(crate) struct CoveringLayout {
+    /// `(table column index, source)` pairs in arbitrary order — decode
+    /// iterates the key in physical order and dispatches through this map.
+    #[allow(dead_code)]
+    entries: Vec<(usize, CoveringSource)>,
+    /// Index column types/directions in key order, copied for decode.
+    index_columns: Vec<(trixdb_core::DataType, bool)>,
+    /// Primary-key column types in suffix order.
+    pk_types: Vec<trixdb_core::DataType>,
+    /// Byte length of the index prefix the components follow.
+    prefix_len: usize,
+}
+
+/// Column types whose key encoding round-trips representation-exactly.
+fn exact_reconstruction_type(data_type: &trixdb_core::DataType) -> bool {
+    matches!(
+        data_type,
+        trixdb_core::DataType::Int64
+            | trixdb_core::DataType::Timestamp
+            | trixdb_core::DataType::Bool
+            | trixdb_core::DataType::Varchar { .. }
+            | trixdb_core::DataType::Bytes
+    )
+}
+
+/// Coverage analysis for one index scan. Returns the decode layout when
+/// every scan-needed column is provably reconstructable from the index key:
+/// covered by the index columns or the trailing primary-key suffix, and
+/// either exact-representation or planner-cleared for canonical use.
+/// `output_reachable` mirrors the needed mask — `true` at a position means
+/// the query consumes the column outside the scan/join machinery, where a
+/// scale-shifted canonical decimal would be observable. `None` means
+/// unknown, which is conservative: only exact types cover.
+pub(crate) fn analyze_covering(
+    table: &TableDef,
+    index: &crate::catalog::IndexDef,
+    index_columns: &[(trixdb_core::DataType, bool)],
+    needed_columns: Option<&[bool]>,
+    output_reachable: Option<&[bool]>,
+) -> Option<CoveringLayout> {
+    let column_needed = |position: usize| -> bool {
+        match needed_columns {
+            None => true,
+            Some(mask) => mask.get(position).copied().unwrap_or(false),
+        }
+    };
+    let column_output_reachable = |position: usize| -> bool {
+        match output_reachable {
+            None => true,
+            Some(mask) => mask.get(position).copied().unwrap_or(true),
+        }
+    };
+    let mut entries = Vec::new();
+    for position in 0..table.columns.len() {
+        if !column_needed(position) {
+            continue;
+        }
+        // Locate the column in the index key: a leading position among the
+        // index columns, or a primary-key position in the suffix.
+        let source = index
+            .columns
+            .iter()
+            .position(|column| column.column_idx == position)
+            .map(CoveringSource::Index)
+            .or_else(|| {
+                table
+                    .primary_key
+                    .iter()
+                    .position(|pk| *pk == position)
+                    .map(CoveringSource::Pk)
+            })?;
+        let data_type = &table.columns[position].data_type;
+        if !exact_reconstruction_type(data_type) && column_output_reachable(position) {
+            // Canonical decimal/float reconstruction is scale-shifted;
+            // output-sensitive consumption forbids covering this column.
+            return None;
+        }
+        entries.push((position, source));
+    }
+    let pk_types = table
+        .primary_key
+        .iter()
+        .map(|position| table.columns[*position].data_type.clone())
+        .collect();
+    Some(CoveringLayout {
+        entries,
+        index_columns: index_columns.to_vec(),
+        pk_types,
+        prefix_len: key_codec::index_prefix(table.id, index.id).len(),
+    })
+}
+
 pub struct LazyScan {
     read: std::sync::Arc<FrozenReadView>,
     /// Shared immutable table metadata (J2): scans never mutate it, and the
@@ -1525,6 +1634,15 @@ pub struct LazyScan {
     row_chunk: std::collections::VecDeque<(Vec<u8>, Vec<u8>)>,
     /// Buffered index keys of the current chunk awaiting row probes.
     index_chunk: std::collections::VecDeque<Vec<u8>>,
+    /// Covering decode plan when every needed column reconstructs from the
+    /// index key (J1) — probe rows never visit the base row at all. Shared
+    /// by Arc because the indexed nested loop builds one scan per probe
+    /// against an operator-invariant layout.
+    covering: Option<std::sync::Arc<CoveringLayout>>,
+    /// Pre-decoded covering rows of the current chunk, in scan order. These
+    /// carry values directly instead of row bytes, so they drain ahead of
+    /// the byte-oriented row chunk (the phases never mix within a scan).
+    covering_rows: std::collections::VecDeque<(Vec<u8>, Vec<Value>)>,
     /// Exclusive resume position: for forward scans the inclusive scan
     /// start of the next chunk, for reverse scans the exclusive upper
     /// bound of the next chunk.
@@ -1591,7 +1709,32 @@ impl LazyScan {
             .as_ref()
             .is_none_or(|needed| needed.iter().any(|needed| *needed));
         let desc = desc && matches!(access, AccessDecision::RowRange { .. });
+        // Covering probes are exact-type-only here (J1): no planner
+        // permission means decimal/float columns conservatively count as
+        // representation-sensitive and fall back to base-row probes.
+        let covering = match &access {
+            AccessDecision::IndexRange {
+                index,
+                index_columns,
+                ..
+            } => analyze_covering(
+                &table,
+                index,
+                index_columns,
+                needed_columns.as_deref(),
+                None,
+            )
+            .map(std::sync::Arc::new),
+            _ => None,
+        };
+        if covering.is_some()
+            && let Some(instr) = instr_ref
+        {
+            instr.stats.count(&instr.stats.covering_index_scans, 1);
+        }
         Self {
+            covering_rows: std::collections::VecDeque::new(),
+            covering,
             read,
             table,
             partitions: partitions.into_iter(),
@@ -1628,6 +1771,60 @@ impl LazyScan {
         needed_columns: Option<Vec<bool>>,
         instr: Option<std::sync::Arc<PlanInstrumentation>>,
     ) -> Self {
+        Self::with_access_decision_covering(
+            read,
+            table,
+            partitions,
+            access,
+            needed_columns,
+            instr,
+            None,
+        )
+    }
+
+    /// Full constructor with covering permission (J1). `output_reachable`
+    /// mirrors the needed mask; see [`analyze_covering`] for the exactness
+    /// contract. `None` is conservative — only exact-representation columns
+    /// cover, which is always sound.
+    #[allow(clippy::too_many_arguments)]
+    pub fn with_access_decision_covering(
+        read: std::sync::Arc<FrozenReadView>,
+        table: std::sync::Arc<TableDef>,
+        partitions: Vec<PartitionMeta>,
+        access: AccessDecision,
+        needed_columns: Option<Vec<bool>>,
+        instr: Option<std::sync::Arc<PlanInstrumentation>>,
+        output_reachable: Option<Vec<bool>>,
+    ) -> Self {
+        Self::with_covering_layout(
+            read,
+            table,
+            partitions,
+            access,
+            needed_columns,
+            instr,
+            output_reachable,
+            None,
+        )
+    }
+
+    /// Constructor with a caller-supplied covering layout (J1/J2): the
+    /// indexed nested loop computes coverage once per operator and hands
+    /// the shared plan to every probe scan, so per-probe construction pays
+    /// an Arc clone instead of the analysis. `layout_override` must be
+    /// exactly what [`analyze_covering`] would compute for these arguments;
+    /// `None` runs the analysis here.
+    #[allow(clippy::too_many_arguments)]
+    pub fn with_covering_layout(
+        read: std::sync::Arc<FrozenReadView>,
+        table: std::sync::Arc<TableDef>,
+        partitions: Vec<PartitionMeta>,
+        access: AccessDecision,
+        needed_columns: Option<Vec<bool>>,
+        instr: Option<std::sync::Arc<PlanInstrumentation>>,
+        output_reachable: Option<Vec<bool>>,
+        layout_override: Option<std::sync::Arc<CoveringLayout>>,
+    ) -> Self {
         let instr_ref = instr.as_deref();
         let needed_columns = if instr_ref.is_some_and(|instr| instr.controls.full_decode) {
             None
@@ -1654,7 +1851,29 @@ impl LazyScan {
         let copy_values = needed_columns
             .as_ref()
             .is_none_or(|needed| needed.iter().any(|needed| *needed));
+        let covering = layout_override.or_else(|| match &access {
+            AccessDecision::IndexRange {
+                index,
+                index_columns,
+                ..
+            } => analyze_covering(
+                &table,
+                index,
+                index_columns,
+                needed_columns.as_deref(),
+                output_reachable.as_deref(),
+            )
+            .map(std::sync::Arc::new),
+            _ => None,
+        });
+        if covering.is_some()
+            && let Some(instr) = instr_ref
+        {
+            instr.stats.count(&instr.stats.covering_index_scans, 1);
+        }
         Self {
+            covering_rows: std::collections::VecDeque::new(),
+            covering,
             read,
             table,
             partitions: partitions.into_iter(),
@@ -1685,6 +1904,19 @@ impl LazyScan {
     #[doc(hidden)]
     pub fn next_row(&mut self) -> Result<Option<LocatedRow>, DbError> {
         loop {
+            // Drain covering rows first — they carry values directly (J1).
+            if let Some((key, values)) = self.covering_rows.pop_front() {
+                let partition = self
+                    .current_partition
+                    .as_ref()
+                    .expect("active partition")
+                    .id;
+                return Ok(Some(LocatedRow {
+                    partition,
+                    key,
+                    values,
+                }));
+            }
             // Drain buffered row bytes first.
             if let Some((key, bytes)) = self.row_chunk.pop_front() {
                 let partition = self
@@ -1804,6 +2036,8 @@ impl LazyScan {
         let instr_ref = instr.as_deref();
         let table_id = self.table.id;
         let desc = self.desc;
+        let covering = self.covering.clone();
+        let column_count = self.table.columns.len();
         while let Some(partition) = self.partitions.next() {
             let partition_id = partition.id;
             match &shape {
@@ -1850,6 +2084,22 @@ impl LazyScan {
                                 return Ok(trixdb_storage::Visit::Stop);
                             }
                             let outcome = (|| -> Result<bool, DbError> {
+                                if let Some(layout) = &covering {
+                                    // Covering drain (J1): the row
+                                    // reconstructs from the index key — no
+                                    // base-row probe in the hot aggregate
+                                    // path either.
+                                    let values = Self::decode_covering_row_impl(
+                                        layout,
+                                        column_count,
+                                        needed.as_deref(),
+                                        instr_ref,
+                                        index_key,
+                                    )?;
+                                    row.values = values;
+                                    sink(row)?;
+                                    return Ok(true);
+                                }
                                 let suffix = index_key_pk_suffix(
                                     index_key,
                                     table_id,
@@ -2014,6 +2264,94 @@ impl LazyScan {
     /// Probe rows for buffered index entries, refilling the entry chunk when
     /// it runs dry. Each entry maps to at most one base row; missing rows
     /// are skipped exactly as the eager scan skips them.
+    /// Reconstruct one probe row from its index key under the covering
+    /// layout. The row shape mirrors the projected base decode exactly:
+    /// every-needed-column-empty yields no values at all, otherwise a
+    /// full-length vector with `Null` in positions no consumer reads.
+    /// Decode failures are storage corruption and propagate — the base
+    /// probe path fails on the same malformed keys.
+    fn decode_covering_row(&mut self, index_key: &[u8]) -> Result<Vec<Value>, DbError> {
+        let Some(layout) = &self.covering else {
+            return Err(DbError::Internal("covering decode without layout".into()));
+        };
+        Self::decode_covering_row_impl(
+            layout,
+            self.table.columns.len(),
+            self.needed_columns.as_deref(),
+            self.instr.as_deref(),
+            index_key,
+        )
+    }
+
+    /// Free-form covering decode shared by the pull and drain paths: the
+    /// drain visitor cannot borrow the scan while storage holds it, so the
+    /// pieces it needs arrive as parameters.
+    fn decode_covering_row_impl(
+        layout: &CoveringLayout,
+        column_count: usize,
+        needed_columns: Option<&[bool]>,
+        instr: Option<&PlanInstrumentation>,
+        index_key: &[u8],
+    ) -> Result<Vec<Value>, DbError> {
+        if let Some(needed) = needed_columns {
+            if !needed.iter().any(|needed| *needed) {
+                return Ok(Vec::new());
+            }
+        }
+        let mut values = vec![Value::Null; column_count];
+        let mut pos = layout.prefix_len;
+        // Walk the key in physical order once: index columns in key order,
+        // then the primary-key suffix columns in their order. Positions the
+        // layout does not need are skipped without decoding.
+        let mut wanted: std::collections::HashMap<usize, usize> = std::collections::HashMap::new();
+        let mut pk_wanted: std::collections::HashMap<usize, usize> =
+            std::collections::HashMap::new();
+        for (column, source) in &layout.entries {
+            match source {
+                CoveringSource::Index(position) => {
+                    wanted.insert(*position, *column);
+                }
+                CoveringSource::Pk(position) => {
+                    pk_wanted.insert(*position, *column);
+                }
+            }
+        }
+        for (position, (data_type, desc)) in layout.index_columns.iter().enumerate() {
+            if let Some(column) = wanted.get(&position) {
+                let (value, next) = crate::keyutil::decode_canonical_key_component(
+                    index_key, pos, data_type, *desc,
+                )?;
+                values[*column] = value;
+                pos = next;
+            } else {
+                pos = crate::keyutil::decode_canonical_key_component(
+                    index_key, pos, data_type, *desc,
+                )
+                .map(|(_, next)| next)?;
+            }
+        }
+        for (position, data_type) in layout.pk_types.iter().enumerate() {
+            // The suffix encodes ascending regardless of index column
+            // directions — the pk key order is the row key order.
+            if let Some(column) = pk_wanted.get(&position) {
+                let (value, next) = crate::keyutil::decode_canonical_key_component(
+                    index_key, pos, data_type, false,
+                )?;
+                values[*column] = value;
+                pos = next;
+            } else {
+                pos = crate::keyutil::decode_canonical_key_component(
+                    index_key, pos, data_type, false,
+                )
+                .map(|(_, next)| next)?;
+            }
+        }
+        if let Some(instr) = instr {
+            instr.stats.count(&instr.stats.projected_row_decodes, 1);
+        }
+        Ok(values)
+    }
+
     fn refill_index_probe(&mut self) -> Result<(), DbError> {
         loop {
             if let Some(index_key) = self.index_chunk.pop_front() {
@@ -2033,6 +2371,16 @@ impl LazyScan {
                     index_columns,
                 )?;
                 let row_key = row_key_for_pk_suffix(self.table.id, &suffix);
+                if self.covering.is_some() {
+                    // Covering probe (J1): the row reconstructs from the
+                    // index key itself — no base-row visit, no row-bytes
+                    // copy, no payload decode. Index entries are written in
+                    // the same commit as their base rows, so snapshot
+                    // visibility is identical either way.
+                    let values = self.decode_covering_row(&index_key)?;
+                    self.covering_rows.push_back((row_key, values));
+                    return Ok(());
+                }
                 let partition = self.current_partition.as_ref().expect("partition").id;
                 if let Some(bytes) = self.read.get(partition, &row_key)? {
                     self.row_chunk.push_back((row_key, bytes));

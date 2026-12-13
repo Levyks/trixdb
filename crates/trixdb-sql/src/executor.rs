@@ -1092,6 +1092,10 @@ enum ProbeTemplate {
         first_desc: bool,
         value_position: usize,
         index_columns: Vec<(trixdb_core::DataType, bool)>,
+        /// Covering decode plan shared across every probe of this operator
+        /// (J1/J2) — coverage is invariant per access shape, so the
+        /// analysis runs once at template creation.
+        covering: Option<std::sync::Arc<crate::rowstore::CoveringLayout>>,
     },
     /// Shape the template does not cover: full per-probe analysis forever.
     /// Correct, just not cheaper.
@@ -1119,6 +1123,11 @@ pub struct IndexedNestedLoopExec {
     /// (raw key values for probe literals, coerced keys for the recheck,
     /// ordered left positions).
     groups: VecDeque<(Vec<Value>, Vec<Value>, Vec<usize>)>,
+    /// Output-reachability mask for the probe table (J1): positions the
+    /// query references outside join constraints. Covering probe scans use
+    /// it to permit canonical numeric reconstruction of columns that only
+    /// the key recheck consumes.
+    output_reachable: Option<Vec<bool>>,
     /// `None` until the first probe analyzes the shape; the type tags of
     /// the analyzed probe's raw key values guard the cache — a group whose
     /// raw types differ re-analyzes instead of risking exactness drift.
@@ -1148,6 +1157,7 @@ impl IndexedNestedLoopExec {
         needed_columns: Option<Vec<bool>>,
         instr: Option<std::sync::Arc<crate::controls::PlanInstrumentation>>,
         left_key_types: &[DataType],
+        output_reachable: Option<Vec<bool>>,
     ) -> Self {
         // Domains mirror the hash join exactly: keys group in the LEFT key
         // types' numeric domains on both sides of the comparison.
@@ -1168,6 +1178,7 @@ impl IndexedNestedLoopExec {
             left_exhausted: false,
             chunk_rows: Vec::new(),
             groups: VecDeque::new(),
+            output_reachable,
             probe_template: None,
             active_scan: None,
             active_positions: Vec::new(),
@@ -1281,13 +1292,14 @@ impl IndexedNestedLoopExec {
                             ordered.push(converted);
                         }
                         let key = trixdb_storage::key_codec::row_key(self.table.id, &ordered);
-                        return Ok(crate::rowstore::LazyScan::with_access_decision(
+                        return Ok(crate::rowstore::LazyScan::with_access_decision_covering(
                             std::sync::Arc::clone(&self.read),
                             std::sync::Arc::clone(&self.table),
                             self.partitions.clone(),
                             crate::rowstore::AccessDecision::Point { key },
                             self.needed_columns.clone(),
                             self.instr.clone(),
+                            self.output_reachable.clone(),
                         ));
                     }
                     ProbeTemplate::IndexEq {
@@ -1296,6 +1308,7 @@ impl IndexedNestedLoopExec {
                         first_desc,
                         value_position,
                         index_columns,
+                        covering,
                     } => {
                         // Exact parity with index_scan_range for an inclusive
                         // first-column equality: start is the prefix plus the
@@ -1320,7 +1333,7 @@ impl IndexedNestedLoopExec {
                             .unwrap_or_else(|| {
                                 trixdb_storage::key_codec::row_prefix_end(self.table.id)
                             });
-                        return Ok(crate::rowstore::LazyScan::with_access_decision(
+                        return Ok(crate::rowstore::LazyScan::with_covering_layout(
                             std::sync::Arc::clone(&self.read),
                             std::sync::Arc::clone(&self.table),
                             self.partitions.clone(),
@@ -1332,6 +1345,8 @@ impl IndexedNestedLoopExec {
                             },
                             self.needed_columns.clone(),
                             self.instr.clone(),
+                            self.output_reachable.clone(),
+                            covering.clone(),
                         ));
                     }
                     ProbeTemplate::Generic => {}
@@ -1414,6 +1429,14 @@ impl IndexedNestedLoopExec {
                             first_desc: index.columns.first().is_some_and(|column| column.desc),
                             value_position,
                             index_columns: index_columns.clone(),
+                            covering: crate::rowstore::analyze_covering(
+                                &self.table,
+                                index,
+                                index_columns,
+                                self.needed_columns.as_deref(),
+                                self.output_reachable.as_deref(),
+                            )
+                            .map(std::sync::Arc::new),
                         },
                         _ => ProbeTemplate::Generic,
                     }
@@ -1422,13 +1445,14 @@ impl IndexedNestedLoopExec {
             };
             self.probe_template = Some((template, tags));
         }
-        crate::rowstore::LazyScan::with_access_decision(
+        crate::rowstore::LazyScan::with_access_decision_covering(
             std::sync::Arc::clone(&self.read),
             std::sync::Arc::clone(&self.table),
             self.partitions.clone(),
             access,
             self.needed_columns.clone(),
             self.instr.clone(),
+            self.output_reachable.clone(),
         )
     }
 

@@ -1114,6 +1114,8 @@ fn plan_table_with_joins<'t>(
             )?;
             let needed_columns =
                 needed_columns_for_table(&plan.table, &plan.qualifier, column_usage);
+            let output_reachable =
+                output_reachability_for_table(&plan.table, &plan.qualifier, column_usage);
             let left_key_types: Vec<DataType> = plan
                 .left_keys
                 .iter()
@@ -1133,6 +1135,7 @@ fn plan_table_with_joins<'t>(
                     needed_columns,
                     ctx.instr.clone(),
                     &left_key_types,
+                    Some(output_reachable),
                 )
                 .with_limits(crate::executor::OperatorLimits::new(
                     ctx.cancel.clone(),
@@ -1754,6 +1757,14 @@ pub(crate) struct QueryColumnUsage {
     all_columns: bool,
     unqualified: HashSet<String>,
     qualified: HashSet<(String, String)>,
+    /// References outside every join constraint (J1). Join-constraint
+    /// consumption is comparison-only — equality/ordering in the comparison
+    /// domain — so a canonically decoded numeric key is sound there. A
+    /// column referenced nowhere else provably never reaches output or
+    /// scale-sensitive arithmetic, which is exactly the permission covering
+    /// index reconstruction needs for decimal/float columns.
+    output_unqualified: HashSet<String>,
+    output_qualified: HashSet<(String, String)>,
 }
 
 /// Collect every column reference in the query before binding. The scan uses
@@ -1860,7 +1871,113 @@ pub(crate) fn analyze_query_column_usage(
         }
         ControlFlow::<()>::Continue(())
     });
+    // Output-sensitive usage: the same analysis over a clone whose join
+    // constraints are blanked to `TRUE`. Any reference surviving there is
+    // outside join machinery — projection, selection, grouping, ordering,
+    // HAVING, subqueries — where representation details are observable.
+    // Join constraints themselves only ever compare, so blanking them never
+    // hides a representation-sensitive use. Blanked joins still constrain
+    // usage conservatively through the USING-key rule above applying to the
+    // full usage only; the output pass ignores USING keys entirely because
+    // coalescing is join machinery — a projected USING column references
+    // the name in the projection, which survives blanking.
+    let has_joins = matches!(query.body.as_ref(), SetExpr::Select(select) if select
+        .from
+        .iter()
+        .any(|table| !table.joins.is_empty()));
+    // The clone exists only to blank join constraints; a join-free query
+    // visits the original tree unchanged and pays no clone at all.
+    let mut blanked;
+    let output_tree = if has_joins {
+        blanked = query.clone();
+        if let SetExpr::Select(select) = blanked.body.as_mut() {
+            for table in &mut select.from {
+                for join in &mut table.joins {
+                    use sqlparser::ast::{JoinConstraint, JoinOperator};
+                    let blank = |operator: &mut JoinOperator| {
+                        if let JoinOperator::Join(constraint)
+                        | JoinOperator::Inner(constraint)
+                        | JoinOperator::Left(constraint)
+                        | JoinOperator::LeftOuter(constraint)
+                        | JoinOperator::Right(constraint)
+                        | JoinOperator::RightOuter(constraint)
+                        | JoinOperator::FullOuter(constraint) = operator
+                        {
+                            *constraint =
+                                JoinConstraint::On(Expr::Value(sqlparser::ast::ValueWithSpan {
+                                    value: sqlparser::ast::Value::Boolean(true),
+                                    span: sqlparser::tokenizer::Span::empty(),
+                                }));
+                        }
+                    };
+                    blank(&mut join.join_operator);
+                }
+            }
+        }
+        &blanked
+    } else {
+        query
+    };
+    let _ = visit_expressions(output_tree, |expr| {
+        match expr {
+            Expr::Identifier(ident) => {
+                usage
+                    .output_unqualified
+                    .insert(normalize_ident(ident, dialect));
+            }
+            Expr::CompoundIdentifier(parts) if parts.len() >= 2 => {
+                let column = normalize_ident(
+                    parts.last().expect("compound identifier len checked"),
+                    dialect,
+                );
+                let qualifier_parts = &parts[..parts.len() - 1];
+                let full = qualifier_parts
+                    .iter()
+                    .map(|part| normalize_ident(part, dialect))
+                    .collect::<Vec<_>>()
+                    .join(".");
+                let terminal = normalize_ident(
+                    qualifier_parts.last().expect("qualifier len checked"),
+                    dialect,
+                );
+                usage.output_qualified.insert((full, column.clone()));
+                usage.output_qualified.insert((terminal, column));
+            }
+            _ => {}
+        }
+        ControlFlow::<()>::Continue(())
+    });
     usage
+}
+
+/// Output-reachability mask for one table under the same qualifier rules as
+/// [`needed_columns_for_table`]: `true` at a position means the column is
+/// referenced outside join constraints, so a scale-shifted canonical
+/// reconstruction would be SQL-visible. The mask is conservative — any
+/// doubt marks reachable — because the covering decision fails closed to
+/// base-row probes.
+fn output_reachability_for_table(
+    table: &crate::catalog::TableDef,
+    qualifier: &str,
+    usage: &QueryColumnUsage,
+) -> Vec<bool> {
+    if usage.all_columns {
+        return vec![true; table.columns.len()];
+    }
+    let qualified_table = format!("{}.{}", table.schema, table.name);
+    let qualifiers = [qualifier, table.name.as_str(), qualified_table.as_str()];
+    table
+        .columns
+        .iter()
+        .map(|column| {
+            usage.output_unqualified.contains(&column.name)
+                || qualifiers.iter().any(|qualifier| {
+                    usage
+                        .output_qualified
+                        .contains(&((*qualifier).to_string(), column.name.clone()))
+                })
+        })
+        .collect::<Vec<_>>()
 }
 
 fn needed_columns_for_table(

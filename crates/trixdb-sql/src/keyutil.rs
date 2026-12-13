@@ -317,6 +317,144 @@ pub fn decode_exact_key_component(
     Ok((value, end))
 }
 
+/// Decode one key component in canonical comparison form (J1). Unlike
+/// [`decode_exact_key_component`] this supports every type: decimal keys
+/// decode to the normalized numeric value the encoder canonicalized — the
+/// numeric value is exact but scale is the normalized scale, so the result
+/// is sound for comparisons and domain coercion, never for representation-
+/// sensitive output. Float keys invert the order encoding bitwise, which is
+/// exact except that the encoder collapses -0.0 to +0.0. Covering scans use
+/// this only for columns the planner proved are never consumed in
+/// representation-sensitive positions.
+pub fn decode_canonical_key_component(
+    key: &[u8],
+    pos: usize,
+    data_type: &DataType,
+    desc: bool,
+) -> Result<(Value, usize), DbError> {
+    match data_type {
+        DataType::Decimal { .. } | DataType::Float64 => {
+            let end = skip_key_component(key, pos, data_type, desc)?;
+            let mut component = key[pos..end].to_vec();
+            if desc {
+                for byte in &mut component {
+                    *byte = !*byte;
+                }
+            }
+            let Some((&tag, payload)) = component.split_first() else {
+                return Err(DbError::Storage("empty key component".into()));
+            };
+            if tag == key_codec::KEY_TAG_NULL {
+                return Ok((Value::Null, end));
+            }
+            if tag != key_codec::KEY_TAG_NON_NULL {
+                return Err(DbError::Storage(format!(
+                    "invalid key component tag 0x{tag:02x}"
+                )));
+            }
+            let value = match data_type {
+                DataType::Float64 => {
+                    if payload.len() != 8 {
+                        return Err(DbError::Storage("invalid float key payload width".into()));
+                    }
+                    let mut bytes = [0u8; 8];
+                    bytes.copy_from_slice(payload);
+                    let encoded = u64::from_be_bytes(bytes);
+                    // Exact inverse of encode_f64_order: positive values have
+                    // the sign bit flipped on (top bit set in the encoding),
+                    // negative values are the bitwise inversion (top bit clear).
+                    let bits = if (encoded >> 63) == 1 {
+                        encoded ^ (1u64 << 63)
+                    } else {
+                        !encoded
+                    };
+                    Value::Float64(f64::from_bits(bits))
+                }
+                DataType::Decimal { .. } => Value::Decimal(decode_decimal_order(payload)?),
+                _ => unreachable!(),
+            };
+            Ok((value, end))
+        }
+        _ => decode_exact_key_component(key, pos, data_type, desc),
+    }
+}
+
+/// Inverse of `encode_decimal_order` for the positive payload shape:
+/// `0x80` zero sentinel, otherwise sign byte + order-encoded i16 exponent +
+/// fifteen base-100 digit bytes (each stored +1) + zero terminator. Negative
+/// values are the bitwise inversion of the positive magnitude encoding. The
+/// reconstruction strips the fixed-width zero padding exactly the way the
+/// encoder padded the normalized mantissa, so the result is the normalized
+/// decimal — numerically exact, canonically scaled.
+fn decode_decimal_order(payload: &[u8]) -> Result<rust_decimal::Decimal, DbError> {
+    use rust_decimal::Decimal;
+    if payload == [0x80] {
+        return Ok(Decimal::ZERO);
+    }
+    if payload.len() != 1 + 2 + 15 + 1 {
+        return Err(DbError::Storage("invalid decimal key payload width".into()));
+    }
+    let (negative, positive): (bool, Vec<u8>) = match payload[0] {
+        0xC0 => (false, payload.to_vec()),
+        0x3F => (true, payload.iter().map(|byte| !byte).collect()),
+        other => {
+            return Err(DbError::Storage(format!(
+                "invalid decimal key sign byte 0x{other:02x}"
+            )));
+        }
+    };
+    let exponent = {
+        let bytes = [positive[1], positive[2]];
+        ((u16::from_be_bytes(bytes) ^ 0x8000) as i16) as i32
+    };
+    // Fifteen base-100 digit bytes encode the 30-digit fixed-width mantissa
+    // of the normalized value, digit pairs most-significant first.
+    let mut digits = String::with_capacity(30);
+    for byte in &positive[3..18] {
+        if *byte == 0 || *byte > 100 {
+            return Err(DbError::Storage("invalid decimal key digit byte".into()));
+        }
+        let n = byte - 1;
+        digits.push((b'0' + n / 10) as char);
+        digits.push((b'0' + n % 10) as char);
+    }
+    if positive[18] != 0x00 {
+        return Err(DbError::Storage("missing decimal key terminator".into()));
+    }
+    // value = 0.<digits> * 10^exponent. Strip the right-side padding zeros
+    // the encoder added past the normalized mantissa, then reconstruct with
+    // exact integer arithmetic: mantissa * 10^(exponent - remaining_digits).
+    let trimmed = digits.trim_end_matches('0');
+    if trimmed.is_empty() {
+        return Ok(Decimal::ZERO);
+    }
+    let mantissa: i128 = trimmed
+        .parse()
+        .map_err(|_| DbError::Storage("decimal key mantissa overflow".into()))?;
+    let power = exponent - trimmed.len() as i32;
+    let magnitude = if power >= 0 {
+        let scale = 10i128
+            .checked_pow(power as u32)
+            .ok_or_else(|| DbError::Storage("decimal key exponent out of range".into()))?;
+        mantissa
+            .checked_mul(scale)
+            .map(|m| Decimal::from_i128_with_scale(m, 0))
+    } else {
+        let scale = (-power) as u32;
+        if scale > 28 {
+            // The encoder only ever writes values representable as decimals,
+            // so this is corruption, not a rounding decision — but the value
+            // space includes tiny denormal-like exponents only through keys
+            // written from valid decimals, so a rescale path is unreachable
+            // for honest data. Fail closed.
+            return Err(DbError::Storage("decimal key scale out of range".into()));
+        }
+        Some(Decimal::from_i128_with_scale(mantissa, scale))
+    }
+    .ok_or_else(|| DbError::Storage("decimal key mantissa overflow".into()))?;
+    Ok(if negative { -magnitude } else { magnitude })
+}
+
 fn decode_terminated_key_bytes(bytes: &[u8]) -> Result<Vec<u8>, DbError> {
     let mut out = Vec::new();
     let mut pos = 0usize;
@@ -427,5 +565,60 @@ mod tests {
             decode_exact_key_component(&encoded[..encoded.len() - 1], 0, &DataType::Int64, false)
                 .is_err()
         );
+    }
+
+    #[test]
+    fn decimal_canonical_key_roundtrip() {
+        use crate::keyutil::decode_canonical_key_component;
+        let ty = DataType::Decimal {
+            precision: None,
+            scale: None,
+        };
+        for text in [
+            "1",
+            "1.0",
+            "1.00",
+            "1.5",
+            "100",
+            "0.001",
+            "-42.75",
+            "0",
+            "123456789.987654321",
+            "-0.0001",
+            "9999999999999999999999999999",
+        ] {
+            let original: rust_decimal::Decimal = text.parse().unwrap();
+            let value = Value::Decimal(original);
+            for desc in [false, true] {
+                let key = trixdb_storage::key_codec::encode_key_component(&value, desc);
+                let (decoded, end) = decode_canonical_key_component(&key, 0, &ty, desc).unwrap();
+                assert_eq!(end, key.len());
+                let Value::Decimal(d) = decoded else {
+                    panic!("wrong variant")
+                };
+                assert_eq!(
+                    d,
+                    original.normalize(),
+                    "numeric mismatch for {text} desc={desc}"
+                );
+            }
+        }
+        let fty = DataType::Float64;
+        for f in [
+            0.0f64,
+            1.5,
+            -42.75,
+            1e300,
+            -1e-300,
+            f64::MAX,
+            f64::MIN_POSITIVE,
+        ] {
+            let key = trixdb_storage::key_codec::encode_key_component(&Value::Float64(f), false);
+            let (decoded, _) = decode_canonical_key_component(&key, 0, &fty, false).unwrap();
+            let Value::Float64(d) = decoded else {
+                panic!("wrong variant")
+            };
+            assert_eq!(d, f);
+        }
     }
 }
