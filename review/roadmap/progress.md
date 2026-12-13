@@ -592,3 +592,41 @@ Committed this session (all validated, workspace green, strict clippy clean):
 - The consistency checker derives generation as 0 — when table incarnations land
   (drop/recreate reuse), both encode and checker must read the real generation.
 - `unique_build_budget` is usize count of guards, not bytes.
+
+## Checkpoint — Q2 complete (Q2.1 + Q2.2)
+
+`3c75984` — **Q2.2 per-row sequence evaluation**: lexical rewrite machinery
+(rewrite_sequence_references + identifier-chain scanner + char-copy helpers)
+fully deleted. Sequence references bind as `BoundExpr::SequenceRef{sequence_id,
+schema, name, op}` — legal only in final projections and DML value positions
+(binder flag `allow_sequence_refs`, scoped exactly to outermost projection
+expansion / INSERT VALUES / UPDATE assignments / column defaults).
+
+Architecture invariants future work must respect:
+- **Deferred projection**: sequence-carrying queries produce pre-projection
+  rows through the whole sync pipeline; `PlannedQuery{exec, deferred}` is the
+  plan_query return type. `seqproj::evaluate_deferred_projection` allocates
+  per materialized row at the async boundary. ORDER BY keys are rebased onto
+  input scope via `rebase_order_key` (sequence-valued sort keys rejected).
+- **Allocation**: `next_sequence_value_committed` per distinct NEXTVAL in
+  first-use order per row; duplicates in one row share. CURRVAL: row-local
+  first, then `seqproj::SequenceCurrval` = HashMap<u32, i64> keyed by sequence
+  ID (not name) — drop/recreate cannot alias. Revalidation: allocation errors
+  if catalog id != planned id.
+- **DML**: INSERT VALUES rows carry bound exprs (`ValuesCell`), evaluated
+  once per row in insert(); INSERT SELECT uses `collect_planned_maybe_deferred`;
+  UPDATE assignments and defaults share `allocate_for_row_exprs`. Unused
+  defaults allocate nothing.
+- simple_plan needs no special casing: pseudocolumns fail column-reference
+  compilation and fall back naturally.
+- CTAS and views explicitly reject sequence refs.
+
+Tests: `crates/trixdb-sql/tests/sequence_pseudocolumns.rs` 12/12 — spec shape
+(11,11,11),(12,12,12), rollback→13, per-row defaults, CYCLE/negative/overflow,
+reopen, concurrency, literal/comment non-corruption, EXPLAIN/empty consume
+nothing. 49 workspace suites green, clippy strict clean both feature configs.
+
+### Remaining queue
+
+C3 slice B (immutable catalog) → K3.6 remainder → **D3** (7 sub-items, next) →
+C4 → M1/M2 → P1-P3 → W1-W3 → R1 → Oracle-Docker comparison.
