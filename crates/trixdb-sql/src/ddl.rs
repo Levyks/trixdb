@@ -24,8 +24,7 @@ use crate::keyutil::{
 use crate::parser::PartitionClause;
 use crate::planner::{ReadContext, object_name_parts, plan_query, resolve_schema_name};
 use crate::rowstore::{
-    delete_constraint_guards, delete_row_and_indexes, drop_partition_data_and_metadata,
-    partitions_for_scan, scan_table_rows,
+    delete_row_and_indexes, drop_partition_data_and_metadata, partitions_for_scan, scan_table_rows,
 };
 use crate::values::convert_data_type;
 
@@ -697,19 +696,6 @@ fn partitioned_maintenance_table(
     Ok(table.as_ref().clone())
 }
 
-fn delete_partition_guard_rows(
-    txn: &mut Transaction,
-    table: &TableDef,
-    partition: u64,
-) -> Result<(), DbError> {
-    let (row_start, row_end) = key_codec::table_range(table.id);
-    for (_, encoded) in txn.scan(partition, &row_start, &row_end)? {
-        let row = key_codec::decode_row(&encoded)?;
-        delete_constraint_guards(txn, table, &row)?;
-    }
-    Ok(())
-}
-
 /// Execute Oracle `ALTER TABLE ... DROP PARTITION ...` for one or more named
 /// partitions. Data files are only unlinked by the session layer after the
 /// catalog-removal transaction commits.
@@ -743,10 +729,13 @@ pub fn drop_table_partitions(
                 table.qualified_name()
             )));
         };
-        // Unique/PK guard keys deliberately live in metadata partition zero,
-        // so whole-partition removal must first remove the guards owned by
-        // rows in this partition.
-        delete_partition_guard_rows(txn, &table, partition.id)?;
+        // C4.1: no row enumeration. Whole-partition removal deletes the
+        // physical keyspace wholesale; the uniqueness guards rows in this
+        // partition owned become retired-owner debt the moment membership
+        // publishes. Guard validation resolves owner liveness in the
+        // reader's catalog cut, so a guard whose owner partition is no
+        // longer a live member is reclaimable without touching physical
+        // bytes; the incremental sweeper reclaims the debt keys.
         drop_partition_data_and_metadata(txn, &table, partition.id)?;
         if partition.id != 0 {
             physical_partitions.push(partition.id);

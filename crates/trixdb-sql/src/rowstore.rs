@@ -1077,6 +1077,7 @@ pub(crate) fn write_row_and_indexes_visible(
 /// - malformed owner bytes: corruption — fail closed, never treat as free.
 fn validate_guard_claim(
     txn: &Transaction,
+    catalog: Option<&crate::catalog::CatalogState>,
     table: &TableDef,
     guard_key: &[u8],
     what: &str,
@@ -1085,6 +1086,20 @@ fn validate_guard_claim(
         return Ok(());
     };
     let (owner_partition, _generation, pk_suffix) = crate::keyutil::decode_guard_owner(&bytes)?;
+    // Liveness is resolved in the reader's catalog cut (C4): when the owning
+    // partition is not a live member of this table in the pinned state, the
+    // owner is definitionally retired — reclaimable regardless of what
+    // physical bytes linger in a not-yet-unlinked file. Physical existence
+    // is only meaningful for partitions that are alive in this cut.
+    if table.partition.is_some()
+        && let Some(state) = catalog
+        && !state
+            .partitions(table.id)
+            .iter()
+            .any(|part| part.id == owner_partition)
+    {
+        return Ok(());
+    }
     let owner_row_key = row_key_for_pk_suffix(table.id, pk_suffix);
     if txn.get(owner_partition, &owner_row_key)?.is_some() {
         return Err(DbError::UniqueViolation(what.to_string()));
@@ -1121,6 +1136,7 @@ fn write_row_and_indexes_impl(
     if let Some(guard_key) = &pk_guard {
         validate_guard_claim(
             txn,
+            catalog,
             table,
             guard_key,
             &format!("primary key on {}", table.qualified_name()),
@@ -1130,6 +1146,7 @@ fn write_row_and_indexes_impl(
     for (guard_key, index) in &unique_guards {
         validate_guard_claim(
             txn,
+            catalog,
             table,
             guard_key,
             &format!("unique index {} on {}", index.name, table.qualified_name()),

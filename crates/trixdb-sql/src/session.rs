@@ -5,6 +5,7 @@ use std::sync::{Arc, Mutex as StdMutex};
 
 use sqlparser::ast::Statement;
 use trixdb_core::{ColumnMeta, DataType, DbError, Row, Value};
+use trixdb_storage::key_codec;
 use trixdb_storage::{Storage, Transaction};
 
 use crate::catalog::{Catalog, delete_partition_bucket_guard, scan_partitions};
@@ -21,7 +22,6 @@ use crate::planner::{
     QueryColumnUsage, ReadContext, analyze_query_column_usage, plan_query,
     plan_query_with_column_usage,
 };
-use crate::rowstore::delete_constraint_guards;
 use crate::simple_plan::{SimpleSelectPlan, compile_simple_select, execute_simple_select};
 
 #[derive(Debug)]
@@ -172,6 +172,11 @@ impl Engine {
                     {
                         tracing::warn!(%error, "background retention pass failed");
                     }
+                    if let Err(error) =
+                        sweep_guard_debt(&storage, catalog.as_ref(), SWEEP_BATCH_LIMIT).await
+                    {
+                        tracing::warn!(%error, "background guard-debt sweep failed");
+                    }
                 }
             });
             *inner
@@ -225,6 +230,13 @@ impl Engine {
         .await
     }
 
+    /// Run one incremental guard-debt sweep with the production batch limit
+    /// (C4.2). Returns inspection and reclamation counts; rows decoded is
+    /// always zero because sweeping never enumerates row payloads.
+    pub async fn sweep_guards_now(&self) -> Result<SweepReport, DbError> {
+        sweep_guard_debt(&self.inner.storage, &self.inner.catalog, SWEEP_BATCH_LIMIT).await
+    }
+
     pub fn storage(&self) -> &Storage {
         &self.inner.storage
     }
@@ -239,6 +251,156 @@ impl Engine {
     pub fn sync(&self) -> Result<(), DbError> {
         self.inner.storage.sync()
     }
+}
+
+/// Outcome of one guard-debt sweep invocation (C4.2). `rows_decoded` is
+/// always zero by construction: the sweeper never enumerates row payloads —
+/// it validates owner identity keys only.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct SweepReport {
+    pub inspected: usize,
+    pub reclaimed: usize,
+    /// Key + value bytes inspected while sweeping.
+    pub bytes_inspected: usize,
+    pub rows_decoded: usize,
+}
+
+/// Maximum guard keys inspected per sweeper transaction (C4.2).
+const SWEEP_BATCH_LIMIT: usize = 1024;
+
+/// Test-only hook invoked after the first sweeper batch has scanned and
+/// staged its deletes but before the batch commits. The C4.2 replacement
+/// race test uses it to insert a live replacement exactly inside the
+/// read-delete window.
+#[cfg(feature = "test-support")]
+static SWEEP_PRE_COMMIT_BARRIER: std::sync::Mutex<Option<Box<dyn Fn() + Send>>> =
+    std::sync::Mutex::new(None);
+
+/// Install a one-shot pre-commit barrier for the guard sweeper
+/// (test-support only). The barrier fires at most once and is cleared when
+/// it fires or when the sweep ends.
+#[cfg(feature = "test-support")]
+pub fn install_sweep_pre_commit_barrier(barrier: impl Fn() + Send + 'static) {
+    *SWEEP_PRE_COMMIT_BARRIER
+        .lock()
+        .unwrap_or_else(|error| error.into_inner()) = Some(Box::new(barrier));
+}
+
+/// Clear any installed sweep barrier (test-support only).
+#[cfg(feature = "test-support")]
+pub fn clear_sweep_pre_commit_barrier() {
+    *SWEEP_PRE_COMMIT_BARRIER
+        .lock()
+        .unwrap_or_else(|error| error.into_inner()) = None;
+}
+
+/// Incrementally reclaim retired-owner uniqueness guard debt (C4.2). Scans
+/// the partition-zero guard namespace in key order with a resumable cursor,
+/// revalidating every candidate inside the sweeper transaction's own
+/// snapshot: a guard is debt only when its owner row is unreachable because
+/// the table is gone, the owner partition is retired in the committed
+/// catalog, or the row is physically absent. Live replacements are never
+/// deleted — a replacement committing after the sweeper's snapshot conflicts
+/// the delete through ordinary physical-key OCC validation, aborting the
+/// batch into a fresh retry. Idempotent across reopen and safe to run
+/// concurrently with writers.
+async fn sweep_guard_debt(
+    storage: &Storage,
+    catalog: &Catalog,
+    batch_limit: usize,
+) -> Result<SweepReport, DbError> {
+    let mut report = SweepReport::default();
+    let scan_end = vec![key_codec::META_TABLE_CATALOG];
+    // Cursor resume position: the last processed key with one zero byte
+    // appended is the smallest key strictly after it.
+    let mut cursor = vec![0u8];
+    loop {
+        let state = catalog.pin();
+        let mut txn = storage.begin()?;
+        let scanned = txn.scan(0, &cursor, &scan_end)?;
+        if scanned.is_empty() {
+            txn.rollback();
+            break;
+        }
+        let mut last_key = cursor.clone();
+        let mut batch = 0usize;
+        let mut debt: Vec<Vec<u8>> = Vec::new();
+        for (key, value) in scanned {
+            last_key = key.clone();
+            // Guard keys are <table be32><kind><values> with kind 0x03/0x04;
+            // anything else in this range is not sweepable state.
+            if key.len() < 6 || !matches!(key[4], 0x03 | 0x04) {
+                batch += 1;
+                if batch >= batch_limit {
+                    break;
+                }
+                continue;
+            }
+            batch += 1;
+            report.inspected += 1;
+            report.bytes_inspected += key.len() + value.len();
+            let table_id = u32::from_be_bytes([key[0], key[1], key[2], key[3]]);
+            let (owner_partition, _generation, pk_suffix) =
+                crate::keyutil::decode_guard_owner(&value)?;
+            let table = state.tables().find(|table| table.id == table_id).cloned();
+            let is_debt = match table {
+                None => true,
+                Some(table) => {
+                    let retired_partition = table.partition.is_some()
+                        && !state
+                            .partitions(table_id)
+                            .iter()
+                            .any(|part| part.id == owner_partition);
+                    if retired_partition {
+                        true
+                    } else {
+                        let owner_row_key =
+                            crate::keyutil::row_key_for_pk_suffix(table_id, pk_suffix);
+                        txn.get(owner_partition, &owner_row_key)?.is_none()
+                    }
+                }
+            };
+            if is_debt {
+                debt.push(key.clone());
+            }
+            if batch >= batch_limit {
+                break;
+            }
+        }
+        let exhausted = batch < batch_limit;
+        for key in &debt {
+            txn.delete(0, key.clone());
+        }
+        #[cfg(feature = "test-support")]
+        {
+            let barrier = SWEEP_PRE_COMMIT_BARRIER
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .take();
+            if let Some(barrier) = barrier {
+                barrier();
+            }
+        }
+        match txn.commit().await {
+            Ok(_) => {
+                report.reclaimed += debt.len();
+            }
+            Err(DbError::SerializationConflict) => {
+                // A concurrent writer touched a key in this batch — possibly
+                // replacing a guard we meant to delete. Revalidate from the
+                // same cursor in a fresh snapshot; live replacements survive.
+                tokio::task::yield_now().await;
+                continue;
+            }
+            Err(error) => return Err(error),
+        }
+        if exhausted {
+            break;
+        }
+        cursor = last_key;
+        cursor.push(0);
+    }
+    Ok(report)
 }
 
 async fn run_retention_pass(
@@ -272,15 +434,13 @@ async fn run_retention_pass(
             continue;
         }
         for partition in &expired {
-            // Row and index entries are removed wholesale with the physical
-            // partition, but uniqueness guards deliberately live in metadata
-            // partition zero. Remove exactly the guards belonging to rows in
-            // the expired partition before publishing its metadata removal.
-            let (row_start, row_end) = trixdb_storage::key_codec::table_range(table.id);
-            for (_, encoded) in txn.scan(partition.id, &row_start, &row_end)? {
-                let row = trixdb_storage::key_codec::decode_row(&encoded)?;
-                delete_constraint_guards(&mut txn, &table, &row)?;
-            }
+            // C4: no row enumeration. Row and index entries die wholesale
+            // with the physical partition, and the uniqueness guards their
+            // rows owned become retired-owner debt the moment membership
+            // publishes: guard validation resolves liveness in the reader's
+            // catalog cut, so a guard whose owner partition is no longer a
+            // live member is reclaimable without touching physical bytes.
+            // The incremental sweeper reclaims the debt keys afterwards.
             crate::catalog::delete_partition_metadata(&mut txn, table.id, partition.id);
             delete_partition_bucket_guard(&mut txn, table.id, partition);
         }
@@ -329,6 +489,33 @@ enum TxnScope {
     /// MySQL START TRANSACTION scope: autocommit is suspended until the
     /// transaction ends by COMMIT or ROLLBACK.
     Explicit,
+}
+
+/// The engine's single transaction isolation model (C4.3).
+///
+/// `Snapshot` means every transaction reads one consistent catalog-and-data
+/// cut captured atomically at begin: reads are repeatable within the
+/// transaction, writers always read their own writes through the transaction
+/// overlay, and two transactions writing the same physical key conflict —
+/// the later commit aborts with `DbError::SerializationConflict` and must be
+/// retried by the caller.
+///
+/// Snapshot isolation admits write skew: two concurrent transactions may
+/// each read overlapping state, write disjoint keys, and both commit even
+/// when their combined writes violate an invariant that spans the keys they
+/// read. Uniqueness constraints are protected against this by owner-bearing
+/// guard keys that force equal logical values onto one shared physical
+/// conflict slot, but application-level invariants across rows are not.
+///
+/// Oracle `READ COMMITTED` semantics — a new snapshot per statement — are
+/// deliberately not offered: implementing them requires preserving the own
+/// overlay across snapshot refreshes, per-key validation from each original
+/// write, DML rechecks and cursor snapshot lifetimes. `SET TRANSACTION`
+/// requests for anything other than the default read-write access mode are
+/// rejected rather than acknowledged.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IsolationLevel {
+    Snapshot,
 }
 
 pub struct Session {
@@ -1192,6 +1379,13 @@ impl Session {
     /// explicit START TRANSACTION scope.
     fn effective_autocommit(&self) -> bool {
         self.config.autocommit && self.txn_scope != TxnScope::Explicit
+    }
+
+    /// The isolation level every transaction on this session runs under
+    /// (C4.3). Always `IsolationLevel::Snapshot` — see the type
+    /// documentation for the exact guarantees and the write-skew caveat.
+    pub fn isolation_level(&self) -> IsolationLevel {
+        IsolationLevel::Snapshot
     }
 
     pub async fn commit(&mut self) -> Result<(), DbError> {
