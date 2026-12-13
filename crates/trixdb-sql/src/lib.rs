@@ -1,6 +1,7 @@
 //! SQL parser, binder, planner, executor, catalog, and partitioning.
 
 pub mod catalog;
+pub mod catalog_codec;
 pub mod config;
 pub mod controls;
 pub mod datetime;

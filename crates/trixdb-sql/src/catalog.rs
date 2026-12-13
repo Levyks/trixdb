@@ -222,17 +222,17 @@ impl Catalog {
         let txn = storage.begin()?;
         let catalog = Self::default();
         for (_, value) in scan_prefix(&txn, 0, &key_codec::meta_table_catalog_prefix())? {
-            let table: TableDef = postcard::from_bytes(&value)
+            let table: TableDef = crate::catalog_codec::decode_table(&value)
                 .map_err(|e| DbError::Storage(format!("corrupt table catalog entry: {e}")))?;
             catalog.insert_table_cache(table);
         }
         for (_, value) in scan_prefix(&txn, 0, &[META_VIEW_CATALOG])? {
-            let view: ViewDef = postcard::from_bytes(&value)
+            let view: ViewDef = crate::catalog_codec::decode_view(&value)
                 .map_err(|e| DbError::Storage(format!("corrupt view catalog entry: {e}")))?;
             catalog.insert_view_cache(view);
         }
         for (_, value) in scan_prefix(&txn, 0, &[META_SEQUENCE_CATALOG])? {
-            let sequence: SequenceDef = postcard::from_bytes(&value)
+            let sequence: SequenceDef = crate::catalog_codec::decode_sequence(&value)
                 .map_err(|e| DbError::Storage(format!("corrupt sequence catalog entry: {e}")))?;
             catalog.insert_sequence_cache(sequence);
         }
@@ -404,8 +404,7 @@ impl Catalog {
 }
 
 pub fn persist_table(txn: &mut Transaction, table: &TableDef) -> Result<(), DbError> {
-    let payload = postcard::to_allocvec(table)
-        .map_err(|e| DbError::Storage(format!("table catalog encoding failed: {e}")))?;
+    let payload = crate::catalog_codec::encode_table(table);
     txn.put(0, key_codec::meta_table_catalog_key(table.id), payload);
     txn.put(
         0,
@@ -430,8 +429,7 @@ fn view_catalog_key(view_id: u32) -> Vec<u8> {
 }
 
 pub fn persist_view(txn: &mut Transaction, view: &ViewDef) -> Result<(), DbError> {
-    let payload = postcard::to_allocvec(view)
-        .map_err(|e| DbError::Storage(format!("view catalog encoding failed: {e}")))?;
+    let payload = crate::catalog_codec::encode_view(view);
     txn.put(0, view_catalog_key(view.id), payload);
     // Tables and views share Oracle's schema-object namespace. Writing the same
     // deterministic name key from either object type makes concurrent creation
@@ -458,8 +456,7 @@ fn sequence_catalog_key(schema: &str, name: &str) -> Vec<u8> {
 }
 
 pub fn persist_sequence(txn: &mut Transaction, sequence: &SequenceDef) -> Result<(), DbError> {
-    let payload = postcard::to_allocvec(sequence)
-        .map_err(|e| DbError::Storage(format!("sequence catalog encoding failed: {e}")))?;
+    let payload = crate::catalog_codec::encode_sequence(sequence);
     txn.put(
         0,
         sequence_catalog_key(&sequence.schema, &sequence.name),
@@ -687,10 +684,7 @@ pub fn scan_partitions(txn: &Transaction, table_id: u32) -> Result<Vec<Partition
     let rows = scan_prefix(txn, 0, &key_codec::meta_partition_prefix(table_id))?;
     let mut out: Vec<PartitionMeta> = Vec::with_capacity(rows.len());
     for (_, value) in rows {
-        out.push(
-            postcard::from_bytes(&value)
-                .map_err(|e| DbError::Storage(format!("corrupt partition metadata entry: {e}")))?,
-        );
+        out.push(crate::catalog_codec::decode_partition_meta(&value)?);
     }
     out.sort_by_key(|part| part.low_bound);
     Ok(out)
@@ -735,8 +729,7 @@ pub fn persist_partition(
     table_id: u32,
     partition: &PartitionMeta,
 ) -> Result<(), DbError> {
-    let payload = postcard::to_allocvec(partition)
-        .map_err(|e| DbError::Storage(format!("partition metadata encoding failed: {e}")))?;
+    let payload = crate::catalog_codec::encode_partition_meta(partition);
     txn.put(
         0,
         key_codec::meta_partition_key(table_id, partition.id),
