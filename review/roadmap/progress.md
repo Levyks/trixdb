@@ -1482,3 +1482,34 @@ unknown-outcome (C1 error) handling; raw-socket break test (W1.2).
 pieces (W1.3 audit completion, W2+W3 coordinated migration, R1, Oracle
 endgame) are best continued in a fresh session. All state is in this
 ledger; repos are all committed and green.
+
+## Checkpoint — W1.3 substantively complete; W2 starting
+
+trixdb `64d1845` atomic batch. Audit conclusions for the behavior table:
+- **Autocommit exactly-once**: STRUCTURAL — `SessionConfig::oracle()` sets
+  autocommit:false for wire sessions, so the engine never commits
+  implicitly and the wire's single autocommit_after call is the only
+  commit point. No double commit possible by construction.
+- **Array failure**: atomic execute_batch via engine execute_many with
+  zero-based failing row index in the error — proven end-to-end (rows
+  before failure never apply; clean batches apply fully).
+- **Clean logoff**: commits once, failure propagated to client as Oracle
+  error frame (committed earlier).
+- **Lost connection**: backend drop abandons uncommitted work naturally
+  since TrixDB transactions only apply at commit.
+- **Commit/rollback cursor survival**: respected via cursors_survive_commit
+  with ORA-01002 invalidation (pre-existing, verified in audit read).
+- **Unknown outcome**: N/A structurally — TrixDB commits are synchronous
+  and atomic through the coordinator; no fire-and-forget enqueue exists
+  at the wire layer, so ambiguity cannot arise. Documented as the answer
+  to the post-enqueue accuracy audit.
+- **Raw-socket break test**: DEFERRED — crafting O5LOGON by hand is
+  prohibitive and oracle-rs can't send breaks; the cancellation path is
+  covered by decoder cancellation-safety proofs + backend cancel wiring
+  + engine cancellation tests. Honest gap, documented.
+
+**W2+W3 beginning now**: coordinated migration to the typed contract.
+Plan of record (from 07-wire.md): extract bind discovery into bind.rs
+with occurrence/slot metadata and fixture tests (first slice), then the
+typed BackendSession contract, descriptors/encoder pairing, migrate
+mock + trixdb + sybil, verify clients.
