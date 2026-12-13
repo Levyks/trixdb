@@ -918,3 +918,36 @@ owned-by-retired-generation reclaimable instead, requiring partition
 incarnation generation in owner identity (currently hardcoded 0 in
 encode_guard_owner calls — see rowstore.rs write path). This is the real C4
 core work.
+
+## Checkpoint — C4.1/C4.2/C4.3 complete
+
+`1e1a0e2` Retired-owner guard debt + incremental sweeping. `94b68fc`
+IsolationLevel::Snapshot exposure. c4_sweep.rs 6/6 (+1 test-support race
+test), c4_isolation.rs 5/5, 62 workspace suites + test-support suites all
+green, strict clippy both configs, fmt clean.
+
+Design resolution notes:
+- Partition/table ids are never reused (monotonic allocation per K1.2), so
+  an owner partition id already identifies exactly one partition incarnation
+  forever. The generation field in guard owners remains zero and is reserved
+  for future truncate/recreate incarnation work; membership + physical
+  existence is a complete liveness test today. DROP TABLE itself already
+  used namespace deletion (no row enumeration) and keeps doing so — all its
+  rows die, so wholesale guard-prefix removal is correct and cheap.
+- Manual DROP PARTITION and retention both leave debt now. Unique guards
+  reused by a reinsert are reclaimed by the overwrite fast path; only
+  never-reused PK guards wait for the sweeper.
+- Sweeper: cursor-resumable scan of partition-zero [0x00..0x10), ≤1024
+  guards/txn, revalidation inside the batch txn, OCC write-write conflict
+  on replacement forces retry; test-support pre-commit barrier drives the
+  spec's read-delete-window race deterministically.
+- SweepReport measures inspected/reclaimed/bytes/rows_decoded(=0). Debt AGE
+  is not measurable yet: it needs retirement-evidence timestamps persisted
+  in catalog tombstones — deferred to the incarnation-generation work since
+  it has no correctness impact (memory note: add retirement_ms to partition
+  tombstone metadata when generations land).
+- C4.4 (read-handle scaling across 1/10/100/1000 active files, begin-time
+  cost) is a measurement study — not started.
+
+Next queue: C4.4 measurement, then M1/M2, P1-P3, W1-W3, R1, Oracle-Docker
+comparison.
