@@ -226,9 +226,15 @@ impl CoordinatorState {
                 }
             }
             Err(error) => {
-                let message = error.to_string();
+                // Preserve the structured outcome for every accepted member:
+                // a rejected conflict stays a conflict and an uncertain
+                // commit stays `CommitOutcomeUnknown` — stringifying here
+                // would force adapters to parse display text. On an unknown
+                // outcome no sequence is published and no writer history is
+                // recorded: whether the batch applied is not decidable in
+                // this process, so speculative state is forbidden.
                 for (reply, _) in accepted {
-                    let _ = reply.send(Err(DbError::Storage(message.clone())));
+                    let _ = reply.send(Err(error.clone()));
                 }
             }
         }

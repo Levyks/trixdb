@@ -420,6 +420,52 @@ impl RedbDurability {
     }
 }
 
+/// Commit-pipeline stop points where recovery-relevant failures are
+/// injected by the test harness. The points mirror the recovery matrix in
+/// the roadmap: every error after a durable WAL intent is an unknown
+/// outcome, every error before it is an ordinary failure.
+#[cfg_attr(not(feature = "fault-injection"), allow(dead_code))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FaultPoint {
+    /// Fail before the WAL record write begins: ordinary failure, nothing
+    /// can be durable, backend stays usable.
+    BeforeWalWrite,
+    /// Fail the WAL record commit itself: outcome uncertain.
+    WalCommit,
+    /// Fail the first data-file commit after a durable WAL intent.
+    FirstDataCommit,
+    /// Fail the second data-file commit (first already applied).
+    SecondDataCommit,
+    /// Fail the final metadata commit after all data files applied.
+    FinalMetadataCommit,
+    /// Exit the process immediately after the WAL record is durable.
+    ExitAfterWalDurable,
+    /// Exit the process after the first data file commit.
+    ExitAfterFirstDataCommit,
+    /// Exit the process after the final metadata commit, before the caller
+    /// is acknowledged.
+    ExitAfterFinalMetadata,
+    /// Exit the process while startup recovery replays the second data file.
+    ExitDuringReplay,
+}
+
+/// How an armed fault fires.
+#[cfg_attr(not(feature = "fault-injection"), allow(dead_code))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FaultMode {
+    /// Return a synthetic I/O error at the point.
+    Error,
+    /// Terminate the process (used only by the child-process crash harness).
+    ExitProcess,
+}
+
+#[cfg(feature = "fault-injection")]
+#[derive(Debug, Clone, Copy)]
+struct ArmedFault {
+    point: FaultPoint,
+    mode: FaultMode,
+}
+
 pub struct RedbKv {
     root: PathBuf,
     partitions: RwLock<BTreeMap<PartitionId, Arc<PartitionHandle>>>,
@@ -439,6 +485,14 @@ pub struct RedbKv {
     wal_in_doubt: AtomicBool,
     next_wal_id: AtomicU64,
     durability: RedbDurability,
+    /// Test-only fault arming. `None` in every production build.
+    #[cfg(feature = "fault-injection")]
+    fault: RwLock<Option<ArmedFault>>,
+    /// Test-only barrier tripped inside `snapshot` just before the
+    /// consistency lock is taken, used to schedule the reader/writer race
+    /// deterministically. One-shot: removed when the first waiter arrives.
+    #[cfg(feature = "fault-injection")]
+    snapshot_pre_lock_barrier: RwLock<Option<Arc<std::sync::Barrier>>>,
 }
 
 impl RedbKv {
@@ -457,7 +511,34 @@ impl RedbKv {
         root: impl AsRef<Path>,
         durability: RedbDurability,
     ) -> Result<Self, DbError> {
-        let root = root.as_ref().to_path_buf();
+        Self::open_impl(
+            root.as_ref().to_path_buf(),
+            durability,
+            #[cfg(feature = "fault-injection")]
+            None,
+        )
+    }
+
+    /// Test-only constructor: open with a fault already armed, so startup
+    /// recovery itself can be crashed or failed at a chosen point.
+    #[cfg(feature = "fault-injection")]
+    pub fn open_with_fault_armed(
+        root: impl AsRef<Path>,
+        point: FaultPoint,
+        mode: FaultMode,
+    ) -> Result<Self, DbError> {
+        Self::open_impl(
+            root.as_ref().to_path_buf(),
+            RedbDurability::Immediate,
+            Some(ArmedFault { point, mode }),
+        )
+    }
+
+    fn open_impl(
+        root: PathBuf,
+        durability: RedbDurability,
+        #[cfg(feature = "fault-injection")] armed: Option<ArmedFault>,
+    ) -> Result<Self, DbError> {
         std::fs::create_dir_all(root.join("chunks"))?;
         let kv = Self {
             root,
@@ -467,6 +548,10 @@ impl RedbKv {
             wal_in_doubt: AtomicBool::new(false),
             next_wal_id: AtomicU64::new(1),
             durability,
+            #[cfg(feature = "fault-injection")]
+            fault: RwLock::new(armed),
+            #[cfg(feature = "fault-injection")]
+            snapshot_pre_lock_barrier: RwLock::new(None),
         };
         kv.open_partition(0, true)?;
         // Roll forward every durable commit-WAL record before classifying or
@@ -639,10 +724,64 @@ impl RedbKv {
             .ok_or_else(|| DbError::Partition(format!("partition {partition} does not exist")))
     }
 
+    /// Arm a one-shot fault at a commit stop point. Test-only: compiled only
+    /// with the `fault-injection` feature, per-instance (never global state),
+    /// and disarmed automatically when it fires.
+    #[cfg(feature = "fault-injection")]
+    pub fn arm_fault(&self, point: FaultPoint, mode: FaultMode) {
+        *self.fault.write().unwrap_or_else(|e| e.into_inner()) = Some(ArmedFault { point, mode });
+    }
+
+    #[cfg(feature = "fault-injection")]
+    pub fn disarm_fault(&self) {
+        *self.fault.write().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+
+    /// Arm a one-shot barrier inside `snapshot` just before the consistency
+    /// lock. Test-only, per-instance.
+    #[cfg(feature = "fault-injection")]
+    pub fn arm_snapshot_pre_lock_barrier(&self, barrier: Arc<std::sync::Barrier>) {
+        *self
+            .snapshot_pre_lock_barrier
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = Some(barrier);
+    }
+
+    /// Fire the armed fault if it matches this point. Returns true when the
+    /// caller must synthesize an error; exits the process in ExitProcess mode.
+    #[cfg(feature = "fault-injection")]
+    fn fault_fires(&self, point: FaultPoint) -> bool {
+        let armed = self
+            .fault
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .map(|f| (f.point, f.mode));
+        match armed {
+            Some((p, FaultMode::Error)) if p == point => {
+                *self.fault.write().unwrap_or_else(|e| e.into_inner()) = None;
+                true
+            }
+            Some((p, FaultMode::ExitProcess)) if p == point => {
+                // Child-process crash harness only: flush stdout so the
+                // parent's pipe sees the marker, then die without cleanup.
+                use std::io::Write as _;
+                let _ = std::io::stdout().flush();
+                std::process::exit(2);
+            }
+            _ => false,
+        }
+    }
+
+    #[cfg(not(feature = "fault-injection"))]
+    #[inline(always)]
+    fn fault_fires(&self, _point: FaultPoint) -> bool {
+        false
+    }
+
     fn ensure_not_in_doubt(&self) -> Result<(), DbError> {
         if self.wal_in_doubt.load(Ordering::Acquire) {
-            Err(DbError::Storage(
-                "a multi-partition commit is in doubt after an I/O error; close and reopen the database so startup WAL recovery can complete it".into(),
+            Err(DbError::RecoveryRequired(
+                "a multi-partition commit is in doubt after an I/O error".into(),
             ))
         } else {
             Ok(())
@@ -783,9 +922,14 @@ impl RedbKv {
             // Data partitions are replayed before metadata, mirroring the
             // original protocol. Puts and deletes are exact final-state key
             // operations, so replay after a partial data commit is idempotent.
+            let mut replayed_data = 0usize;
             for (partition, ops) in &record.writes {
                 if *partition == 0 || ops.is_empty() {
                     continue;
+                }
+                replayed_data += 1;
+                if replayed_data == 2 && self.fault_fires(FaultPoint::ExitDuringReplay) {
+                    unreachable!("ExitProcess fault mode never returns");
                 }
                 let handle = match self.handle(*partition) {
                     Ok(handle) => handle,
@@ -951,7 +1095,9 @@ impl KvSnapshot for RedbSnapshot {
 
 impl OrderedKv for RedbKv {
     fn sync(&self) -> Result<(), DbError> {
+        self.ensure_not_in_doubt()?;
         let _consistency = self.consistency.write().unwrap_or_else(|e| e.into_inner());
+        self.ensure_not_in_doubt()?;
         let handles: Vec<Arc<PartitionHandle>> = self
             .partitions
             .read()
@@ -991,8 +1137,22 @@ impl OrderedKv for RedbKv {
     }
 
     fn snapshot(&self) -> Result<Arc<dyn KvSnapshot>, DbError> {
+        // Fast reject before locking; the decisive check is inside the guard
+        // so a commit failure cannot race the lock acquisition.
         self.ensure_not_in_doubt()?;
+        #[cfg(feature = "fault-injection")]
+        {
+            let barrier = self
+                .snapshot_pre_lock_barrier
+                .write()
+                .unwrap_or_else(|e| e.into_inner())
+                .take();
+            if let Some(barrier) = barrier {
+                barrier.wait();
+            }
+        }
         let _consistency = self.consistency.read().unwrap_or_else(|e| e.into_inner());
+        self.ensure_not_in_doubt()?;
         let handles: Vec<Arc<PartitionHandle>> = self
             .partitions
             .read()
@@ -1020,6 +1180,7 @@ impl OrderedKv for RedbKv {
     ) -> Result<(), DbError> {
         self.ensure_not_in_doubt()?;
         let _consistency = self.consistency.write().unwrap_or_else(|e| e.into_inner());
+        self.ensure_not_in_doubt()?;
         let normalized = Self::normalized_writes(writes);
         if normalized.is_empty() {
             return Ok(());
@@ -1051,14 +1212,26 @@ impl OrderedKv for RedbKv {
                 let handle = handles
                     .get(partition)
                     .expect("all batch partitions were resolved before writing");
-                Self::commit_ops_with_durability(handle, ops, &[], self.durability.redb())?;
-            } else {
-                Self::commit_ops_with_durability(
-                    &meta,
-                    &metadata_ops,
-                    &[],
-                    self.durability.redb(),
-                )?;
+                if let Err(error) =
+                    Self::commit_ops_with_durability(handle, ops, &[], self.durability.redb())
+                {
+                    // The redb commit may or may not be durable; redb keeps
+                    // the file consistent either way, but this process can no
+                    // longer tell which state it is in.
+                    self.mark_wal_in_doubt();
+                    return Err(DbError::CommitOutcomeUnknown {
+                        batch_id: None,
+                        detail: format!("single-file commit outcome uncertain: {error}"),
+                    });
+                }
+            } else if let Err(error) =
+                Self::commit_ops_with_durability(&meta, &metadata_ops, &[], self.durability.redb())
+            {
+                self.mark_wal_in_doubt();
+                return Err(DbError::CommitOutcomeUnknown {
+                    batch_id: None,
+                    detail: format!("single-file metadata commit outcome uncertain: {error}"),
+                });
             }
         } else {
             // Multi-file batch: make the roll-forward record durable before
@@ -1073,20 +1246,93 @@ impl OrderedKv for RedbKv {
                 writes: wal_writes,
             };
             let txn_id = self.next_wal_id.fetch_add(1, Ordering::AcqRel);
-            let wal_key = self.write_commit_wal_record(txn_id, &record)?;
+            if self.fault_fires(FaultPoint::BeforeWalWrite) {
+                // Injected pre-commit failure: nothing durable, ordinary
+                // error, backend stays usable.
+                return Err(DbError::Storage("injected fault before WAL write".into()));
+            }
+            let wal_key = match self.write_commit_wal_record(txn_id, &record) {
+                Ok(key) => key,
+                Err(error) => {
+                    // The WAL write is itself a redb commit: it may be durable
+                    // even though an error came back. If it is durable,
+                    // startup recovery will roll the batch forward, so no
+                    // rollback can be promised and no new work is safe in this
+                    // process.
+                    self.mark_wal_in_doubt();
+                    return Err(DbError::CommitOutcomeUnknown {
+                        batch_id: Some(txn_id),
+                        detail: format!("commit WAL record outcome uncertain: {error}"),
+                    });
+                }
+            };
 
-            for (partition, ops) in &data_writes {
+            // Test harness: the WAL write succeeded, but the caller cannot
+            // distinguish a durable commit whose acknowledgement was lost —
+            // the outcome is genuinely unknown, and reopening rolls forward.
+            if self.fault_fires(FaultPoint::WalCommit) {
+                self.mark_wal_in_doubt();
+                return Err(DbError::CommitOutcomeUnknown {
+                    batch_id: Some(txn_id),
+                    detail: "injected lost acknowledgement of durable WAL commit".into(),
+                });
+            }
+            if self.fault_fires(FaultPoint::ExitAfterWalDurable) {
+                unreachable!("ExitProcess fault mode never returns");
+            }
+
+            for (data_index, (partition, ops)) in data_writes.iter().enumerate() {
                 let handle = handles
                     .get(partition)
                     .expect("all batch partitions were resolved before writing");
-                if let Err(error) = Self::commit_ops(handle, ops, &[]) {
+                let data_point = match data_index {
+                    0 => FaultPoint::FirstDataCommit,
+                    _ => FaultPoint::SecondDataCommit,
+                };
+                if self.fault_fires(data_point) {
                     self.mark_wal_in_doubt();
-                    return Err(error);
+                    return Err(DbError::CommitOutcomeUnknown {
+                        batch_id: Some(txn_id),
+                        detail: format!(
+                            "injected data-file commit failure after durable WAL intent: {error}",
+                            error = "synthetic I/O error"
+                        ),
+                    });
                 }
+                if let Err(error) = Self::commit_ops(handle, ops, &[]) {
+                    // The roll-forward intent is durable; recovery completes
+                    // the batch. The outcome is unknown to this caller and no
+                    // rollback is possible.
+                    self.mark_wal_in_doubt();
+                    return Err(DbError::CommitOutcomeUnknown {
+                        batch_id: Some(txn_id),
+                        detail: format!(
+                            "data file commit failed after durable WAL intent; recovery will roll forward: {error}"
+                        ),
+                    });
+                }
+                if data_index == 0 && self.fault_fires(FaultPoint::ExitAfterFirstDataCommit) {
+                    unreachable!("ExitProcess fault mode never returns");
+                }
+            }
+            if self.fault_fires(FaultPoint::FinalMetadataCommit) {
+                self.mark_wal_in_doubt();
+                return Err(DbError::CommitOutcomeUnknown {
+                    batch_id: Some(txn_id),
+                    detail: "injected final metadata commit failure".into(),
+                });
             }
             if let Err(error) = Self::commit_ops(&meta, &metadata_ops, &[wal_key]) {
                 self.mark_wal_in_doubt();
-                return Err(error);
+                return Err(DbError::CommitOutcomeUnknown {
+                    batch_id: Some(txn_id),
+                    detail: format!(
+                        "final metadata commit failed after durable WAL intent; recovery will roll forward: {error}"
+                    ),
+                });
+            }
+            if self.fault_fires(FaultPoint::ExitAfterFinalMetadata) {
+                unreachable!("ExitProcess fault mode never returns");
             }
         }
 
@@ -1102,6 +1348,7 @@ impl OrderedKv for RedbKv {
     fn ensure_partition(&self, partition: PartitionId) -> Result<(), DbError> {
         self.ensure_not_in_doubt()?;
         let _consistency = self.consistency.write().unwrap_or_else(|e| e.into_inner());
+        self.ensure_not_in_doubt()?;
         if partition == 0 {
             self.open_partition(0, true)?;
             return Ok(());
@@ -1167,6 +1414,7 @@ impl OrderedKv for RedbKv {
             ));
         }
         let _consistency = self.consistency.write().unwrap_or_else(|e| e.into_inner());
+        self.ensure_not_in_doubt()?;
         let known = self
             .partitions
             .read()

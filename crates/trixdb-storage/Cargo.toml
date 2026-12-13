@@ -15,6 +15,11 @@ thiserror.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 
+[features]
+# Per-instance commit fault injection for the recovery matrix tests. Never
+# enabled in production builds; arming is per-instance, not global.
+fault-injection = []
+
 [dev-dependencies]
 tokio.workspace = true
 tempfile = "3"

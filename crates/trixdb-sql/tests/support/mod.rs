@@ -148,5 +148,7 @@ pub fn error_category(error: &DbError) -> &'static str {
         DbError::Unsupported(_) => "unsupported",
         DbError::Constraint(_) => "constraint",
         DbError::Internal(_) => "internal",
+        DbError::CommitOutcomeUnknown { .. } => "commit_outcome_unknown",
+        DbError::RecoveryRequired(_) => "recovery_required",
     }
 }

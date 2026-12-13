@@ -1,7 +1,7 @@
 /// Structured database error. Vendor numeric codes live in
 /// [`crate::codes`] at the protocol-adapter boundary; the semantic type
 /// deliberately carries no vendor methods.
-#[derive(Debug, thiserror::Error)]
+#[derive(Debug, Clone, thiserror::Error)]
 pub enum DbError {
     #[error("syntax error: {0}")]
     Syntax(String),
@@ -33,6 +33,23 @@ pub enum DbError {
     Constraint(String),
     #[error("internal error: {0}")]
     Internal(String),
+    /// A storage commit may or may not have become durable: the error was
+    /// raised during the commit pipeline at a point where persistence cannot
+    /// be ruled out. The caller must reconcile (for example by close/reopen
+    /// so WAL recovery completes or retracts the batch) before retrying; no
+    /// automatic retry is safe.
+    #[error("commit outcome unknown{}; reconcile before retry: {detail}", match batch_id { Some(id) => format!(" for batch {id}") , None => String::new() })]
+    CommitOutcomeUnknown {
+        batch_id: Option<u64>,
+        detail: String,
+    },
+    /// The backend requires close/reopen recovery before it can serve new
+    /// work. Raised to operations that arrive after a commit failure left a
+    /// multi-file batch in doubt.
+    #[error(
+        "recovery required: close and reopen the database so startup recovery can complete: {0}"
+    )]
+    RecoveryRequired(String),
 }
 
 impl From<std::io::Error> for DbError {

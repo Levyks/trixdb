@@ -26,6 +26,10 @@ pub fn oracle(error: &DbError) -> u32 {
         DbError::Unsupported(_) => 3001,
         DbError::Constraint(_) => 2290,
         DbError::Internal(_) => 600,
+        // Generic internal-error numbers with safe reconcile-before-retry
+        // text; adapters must never expose storage details.
+        DbError::CommitOutcomeUnknown { .. } => 600,
+        DbError::RecoveryRequired(_) => 600,
     }
 }
 
@@ -48,6 +52,8 @@ pub fn mysql(error: &DbError) -> u16 {
         DbError::Unsupported(_) => 1235,
         DbError::Constraint(_) => 3819,
         DbError::Internal(_) => 1105,
+        DbError::CommitOutcomeUnknown { .. } => 1105,
+        DbError::RecoveryRequired(_) => 1105,
     }
 }
 
@@ -68,6 +74,11 @@ mod tests {
             DbError::SerializationConflict,
             DbError::Partition("p".into()),
             DbError::Storage("s".into()),
+            DbError::CommitOutcomeUnknown {
+                batch_id: Some(7),
+                detail: "d".into(),
+            },
+            DbError::RecoveryRequired("r".into()),
             DbError::AuthenticationFailed,
             DbError::Unsupported("u".into()),
             DbError::Constraint("c".into()),

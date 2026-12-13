@@ -317,3 +317,66 @@ in the spec). Nothing from C1 has been started.
 all-or-nothing exact-cover analysis rather than per-conjunct consumption;
 composite range arithmetic is verified behaviorally by the matrix), then
 C1 (WAL outcome fencing — spec read, not started).
+
+
+## Session continuation — C1 (WAL outcome fencing) complete
+
+**Guard race fixed (C1.1):** the decisive `ensure_not_in_doubt` check moved
+INSIDE the consistency read/write guard in `snapshot`, `apply_batch`,
+`ensure_partition`, `mark_partition_dropped` and `sync` (sync previously
+lacked it entirely). Fast pre-lock reject retained. The old ordering had a
+real race: the in-doubt flag could be set between the check and lock
+acquisition, letting a reader observe torn multi-file state.
+
+**Structured outcomes (C1.2-4):**
+- New `DbError::CommitOutcomeUnknown { batch_id, detail }` and
+  `DbError::RecoveryRequired` in trixdb-core; vendor codes map to generic
+  internal numbers (ORA-600/1105) with reconcile-before-retry text;
+  `DbError` now derives Clone.
+- `apply_batch` distinguishes commit phases: pre-WAL validation/encoding
+  errors are ordinary (backend usable, nothing durable); failure of the
+  single-file commit, the WAL record commit, any data-file commit after a
+  durable intent, or the final metadata commit is CommitOutcomeUnknown and
+  poisons the backend (in-doubt set before the lock is dropped) until
+  close/reopen. Multi-file stages were already never downgraded under
+  Eventual/None durability — verified.
+- `CoordinatorState::process_batch` no longer stringifies errors into
+  DbError::Storage; every accepted member receives the structured clone.
+  On unknown outcome no sequence is published and no writer history
+  recorded — verified by the sequence remaining conservative.
+- In-doubt backend: new snapshots/commits/sync/partition operations return
+  RecoveryRequired; close is always permitted; old complete snapshots
+  finish pinned reads (tested).
+
+**Fault injection + recovery matrix (C1.5):** new `fault-injection` feature
+on trixdb-storage — per-instance armed faults (never global), compiled out
+of production. `crates/trixdb-storage/tests/recovery_matrix.rs` (13 tests):
+- error injection at every spec stop point: BeforeWalWrite (ordinary,
+  backend stays usable), WalCommit lost-ack, first/second data file, final
+  metadata — each asserts CommitOutcomeUnknown + RecoveryRequired on all
+  new work + full roll-forward on reopen + WAL residue consumed
+- child-process crash harness (re-execs the test binary): crash after
+  durable WAL, after first data file, after final metadata (no duplicate
+  application), and crash DURING replay on the second file — next reopen
+  completes. Parent validates all rows across two reopens.
+- malformed WAL record: startup fails closed with explicit error, evidence
+  preserved (no guessing/cleanup)
+- reader/writer race with deterministic scheduling: test-only barrier trips
+  inside snapshot() just before the consistency lock; channel handshake
+  guarantees the reader passes the fast check pre-poisoning and parks;
+  after the writer fails and releases, the reader must observe
+  RecoveryRequired. No sleeps anywhere.
+
+Validation: `cargo test -p trixdb-storage --features fault-injection` is a
+new required gate (documented here since default workspace runs compile the
+matrix empty). 38 workspace suites + all feature-gated suites green;
+strict clippy clean in all three configurations (default, test-support,
+fault-injection).
+
+**Documented partial:** "prevent successful logoff / stop the janitor" —
+the storage layer rejects everything so background retention fails closed
+naturally, but there is no explicit wire-level logoff refusal for a
+poisoned engine. Wire-level semantics deferred to W1.
+
+**Next:** C2 (publication gate: snapshot+sequence+writer lease captured
+atomically; bounded conflict memory; cancellation-safe commit).

@@ -9,6 +9,9 @@ pub mod key_codec;
 mod kv;
 mod txn;
 
+#[cfg(feature = "fault-injection")]
+pub use kv::FaultMode;
+pub use kv::FaultPoint;
 pub use kv::{
     InMemoryKv, KvPair, KvSnapshot, MemoryImage, OrderedKv, PartitionHandle, PartitionWrites,
     RedbDurability, RedbKv, WriteOp,
