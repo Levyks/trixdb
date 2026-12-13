@@ -630,3 +630,42 @@ nothing. 49 workspace suites green, clippy strict clean both feature configs.
 
 C3 slice B (immutable catalog) → K3.6 remainder → **D3** (7 sub-items, next) →
 C4 → M1/M2 → P1-P3 → W1-W3 → R1 → Oracle-Docker comparison.
+
+## Checkpoint — D3.1 + D3.2 complete (commits 1b859e4, 22b0ddf)
+
+**D3.1 identifier policy**: unquoted identifiers fold to Oracle uppercase in
+both dialects; quoted identifiers stay exact; MySQL backticks are ordinary
+names in the shared embedded subset. Duplicate canonical foldings rejected.
+Tests: identifier_policy.rs 7/7.
+
+**D3.2 dialect parser dispatch + scan selection split**:
+- Oracle-only preprocessing (EXPLAIN normalization, hidden ROWID, interval
+  partition extraction, partition-DDL fallback, sequence option reordering)
+  is dialect-dispatched; MySQL parses the shared subset directly.
+- Oracle dictionary virtual tables resolve only in Oracle; CREATE SEQUENCE
+  and sequence pseudocolumn binding rejected in MySQL; ROWNUM visibility
+  dialect-gated.
+- The with_rownum boolean split into `ScanSelectionMode{whole_selection_in_scope,
+  owns_selection, needs_rownum}`. Scan ownership exists only because Oracle
+  ROWNUM numbering must observe rows pre-filter; extraction pushdown is
+  physical-only in both dialects.
+- **Real bug fixed**: extraction-fed access paths silently dropped
+  non-extracted conjuncts — `SELECT id FROM items WHERE id=2` returned all
+  rows in MySQL mode. The logical filter is now always the whole original
+  selection; the scan-level residual drops only when the scan provably
+  enforces every row-visibility decision (owns mode + exact enforcement).
+- Per-table filter binding limited to single-table scopes: joined factors
+  cannot resolve sibling columns (ColumnNotFound regression caught by
+  indexed_inner_join_lookup test); join mode keeps the extraction piece as
+  scan-local filter with the post-join filter applying the whole selection.
+
+Tests: dialect_dispatch.rs 6/6 — SELECT 7 WHERE 1=0 returns no rows,
+WHERE id=2 filters exactly in both modes, sequence syntax rejected in MySQL.
+51 workspace suites green, strict clippy clean both feature configs, fmt clean.
+
+### Remaining queue
+
+D3.3 (builtin function registry per dialect) → D3.4 (ORDER BY NULL placement)
+→ D3.5 (persisted creation context) → D3.6 (transaction control state machine)
+→ D3.7 (dialect matrix tests) → C3 slice B → K3.6 → C4 → M1/M2 → P1-P3 →
+W1-W3 → R1 → Oracle-Docker comparison.
