@@ -657,3 +657,44 @@ async fn composite_prefix_matrix_matches_unindexed_scan() {
         );
     }
 }
+
+/// Until K2 canonicalizes numeric keys, NUMBER columns physically mix Int64
+/// fast-path and Decimal representations. Index probes must not lose rows
+/// across representations: both rows below are numerically 5 and equality
+/// must find both, even though that currently costs a scan.
+#[tokio::test]
+async fn mixed_representation_number_column_probes_are_safe() {
+    let engine = fresh_engine().await;
+    let mut session = engine.session(SessionConfig::oracle());
+    session
+        .execute("CREATE TABLE mr(v NUMBER)", &[])
+        .await
+        .unwrap();
+    // Integer input keeps the Int64 fast path; decimal input stores Decimal.
+    session
+        .execute("INSERT INTO mr VALUES (5)", &[])
+        .await
+        .unwrap();
+    session
+        .execute("INSERT INTO mr VALUES (5.0)", &[])
+        .await
+        .unwrap();
+    session
+        .execute("CREATE INDEX mr_v ON mr(v)", &[])
+        .await
+        .unwrap();
+    session.commit().await.unwrap();
+    for sql in [
+        "SELECT COUNT(*) FROM mr WHERE v = 5",
+        "SELECT COUNT(*) FROM mr WHERE v = 5.0",
+        "SELECT COUNT(*) FROM mr WHERE v >= 5 AND v <= 5",
+    ] {
+        let result = session.execute(sql, &[]).await.unwrap();
+        let rows = rows(result).await;
+        assert_eq!(
+            rows[0][0],
+            Value::Int64(2),
+            "{sql}: mixed representations must both match"
+        );
+    }
+}

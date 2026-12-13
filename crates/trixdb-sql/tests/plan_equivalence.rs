@@ -31,6 +31,21 @@ fn decode_modes() -> Vec<(&'static str, PlanControls)> {
                 ..PlanControls::default()
             },
         ),
+        (
+            "poison_decode",
+            PlanControls {
+                poison_decode: true,
+                ..PlanControls::default()
+            },
+        ),
+        (
+            "generic_poison",
+            PlanControls {
+                generic_only: true,
+                poison_decode: true,
+                ..PlanControls::default()
+            },
+        ),
     ]
 }
 
@@ -370,4 +385,237 @@ async fn file_backend_implicit_joins_agree_with_memory() {
     )
     .await;
     assert_modes(&engine, "SELECT x,y FROM lft NATURAL JOIN rgt", expected).await;
+}
+
+// ---------------------------------------------------------------------------
+// Q1.1 step 2: implicit-join decode dependency matrix. Every case runs under
+// native (projected), full-decode, poisoned-projection and generic modes; the
+// column labels and row multisets must be identical across all of them. The
+// poison mode turns any omitted-slot read into a visible sentinel, so a usage
+// analysis hole cannot hide behind NULL placeholders.
+// ---------------------------------------------------------------------------
+
+/// Compare full results (labels + bag of rows) across every decode mode.
+async fn assert_join_case(case: &str, fixture: &str, sql: &str) {
+    for backend in [support::Backend::Memory, support::Backend::File] {
+        let mut expected: Option<(Vec<String>, Vec<Vec<Value>>)> = None;
+        for (name, controls) in decode_modes() {
+            let mut fixture_sess = support::Fixture::new(backend).await;
+            if !fixture.is_empty() {
+                for statement in fixture.split(';').filter(|part| !part.trim().is_empty()) {
+                    fixture_sess
+                        .alice
+                        .execute(statement.trim(), &[])
+                        .await
+                        .unwrap_or_else(|error| panic!("{case}: fixture `{statement}`: {error}"));
+                }
+                fixture_sess.alice.commit().await.unwrap();
+            }
+            let mut session = fixture_sess.engine.session(SessionConfig::oracle());
+            session.set_plan_controls(controls);
+            let result = session
+                .execute(sql, &[])
+                .await
+                .unwrap_or_else(|error| panic!("{case} mode {name}: {sql} failed: {error}"));
+            let (schema, rows) = support::rows_and_schema(result).await;
+            let labels: Vec<String> = schema.iter().map(|column| column.name.clone()).collect();
+            let mut bag = rows.clone();
+            bag.sort_by(|a, b| format!("{a:?}").cmp(&format!("{b:?}")));
+            let current = (labels, bag);
+            match &expected {
+                Some((expected_labels, expected_bag)) => {
+                    assert_eq!(
+                        &current.0, expected_labels,
+                        "{case} mode {name}: column labels diverge"
+                    );
+                    assert_eq!(
+                        &current.1, expected_bag,
+                        "{case} mode {name}: row multiset diverges (poisoned read or usage hole)"
+                    );
+                }
+                None => expected = Some(current),
+            }
+        }
+    }
+}
+
+const LR: &str = "CREATE TABLE lft(k INTEGER, x INTEGER);
+CREATE TABLE rgt(k INTEGER, y INTEGER);
+INSERT INTO lft VALUES (1,10);
+INSERT INTO rgt VALUES (1,11)";
+
+#[tokio::test]
+async fn using_key_not_in_projection() {
+    // Filler columns force the projection mask to omit slots; the join key
+    // is needed for the equality but never appears in output — the central
+    // dependency the usage analysis must represent.
+    assert_join_case(
+        "using key absent from projection",
+        "CREATE TABLE lft(k INTEGER, x INTEGER, fill_l INTEGER);
+         CREATE TABLE rgt(k INTEGER, y INTEGER, fill_r INTEGER);
+         INSERT INTO lft VALUES (1,10,100);
+         INSERT INTO rgt VALUES (1,11,200)",
+        "SELECT x, y FROM lft JOIN rgt USING(k)",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn using_with_aliases() {
+    assert_join_case(
+        "using with aliases",
+        LR,
+        "SELECT a.x AS ax, b.y AS byy FROM lft a JOIN rgt b USING(k)",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn using_same_name_non_key_columns() {
+    assert_join_case(
+        "same-name non-key columns",
+        "CREATE TABLE lft(k INTEGER, x INTEGER);
+         CREATE TABLE rgt(k INTEGER, x INTEGER);
+         INSERT INTO lft VALUES (1,10);
+         INSERT INTO rgt VALUES (1,20)",
+        "SELECT lft.x, rgt.x FROM lft JOIN rgt USING(k)",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn using_repeated_keys_multiplicity() {
+    assert_join_case(
+        "repeated keys",
+        "CREATE TABLE lft(k INTEGER, x INTEGER, fill_l INTEGER);
+         CREATE TABLE rgt(k INTEGER, y INTEGER, fill_r INTEGER);
+         INSERT INTO lft VALUES (1,10,100);
+         INSERT INTO lft VALUES (1,11,101);
+         INSERT INTO rgt VALUES (1,20,200);
+         INSERT INTO rgt VALUES (1,21,201)",
+        "SELECT x, y FROM lft JOIN rgt USING(k)",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn using_null_keys_matrix() {
+    assert_join_case(
+        "null keys",
+        "CREATE TABLE lft(k INTEGER, x INTEGER);
+         CREATE TABLE rgt(k INTEGER, y INTEGER);
+         INSERT INTO lft VALUES (NULL,10);
+         INSERT INTO lft VALUES (1,11);
+         INSERT INTO rgt VALUES (NULL,20);
+         INSERT INTO rgt VALUES (1,21)",
+        "SELECT x, y FROM lft JOIN rgt USING(k)",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn using_empty_left_side() {
+    assert_join_case(
+        "empty left",
+        "CREATE TABLE lft(k INTEGER, x INTEGER);
+         CREATE TABLE rgt(k INTEGER, y INTEGER);
+         INSERT INTO rgt VALUES (1,21)",
+        "SELECT x, y FROM lft JOIN rgt USING(k)",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn using_chained_joins() {
+    assert_join_case(
+        "chained joins",
+        "CREATE TABLE t1(k INTEGER, a INTEGER, fill1 INTEGER);
+         CREATE TABLE t2(k INTEGER, b INTEGER, fill2 INTEGER);
+         CREATE TABLE t3(k INTEGER, c INTEGER, fill3 INTEGER);
+         INSERT INTO t1 VALUES (1,10,100);
+         INSERT INTO t2 VALUES (1,20,200);
+         INSERT INTO t3 VALUES (1,30,300)",
+        "SELECT a, b, c FROM t1 JOIN t2 USING(k) JOIN t3 USING(k)",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn left_join_using_unmatched() {
+    assert_join_case(
+        "left join using",
+        "CREATE TABLE lft(k INTEGER, x INTEGER, fill_l INTEGER);
+         CREATE TABLE rgt(k INTEGER, y INTEGER, fill_r INTEGER);
+         INSERT INTO lft VALUES (1,10,100);
+         INSERT INTO lft VALUES (2,11,101);
+         INSERT INTO rgt VALUES (1,20,200)",
+        "SELECT x, y FROM lft LEFT JOIN rgt USING(k)",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn left_join_using_wildcard_shape() {
+    assert_join_case(
+        "left join using wildcard",
+        "CREATE TABLE lft(k INTEGER, x INTEGER);
+         CREATE TABLE rgt(k INTEGER, y INTEGER);
+         INSERT INTO lft VALUES (1,10);
+         INSERT INTO lft VALUES (2,11);
+         INSERT INTO rgt VALUES (1,20)",
+        "SELECT * FROM lft LEFT JOIN rgt USING(k)",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn natural_join_shared_keys() {
+    assert_join_case(
+        "natural join",
+        "CREATE TABLE lft(k INTEGER, x INTEGER);
+         CREATE TABLE rgt(k INTEGER, y INTEGER);
+         INSERT INTO lft VALUES (1,10);
+         INSERT INTO rgt VALUES (1,20)",
+        "SELECT x, y FROM lft NATURAL JOIN rgt",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn natural_join_no_shared_columns() {
+    // NATURAL join with no shared columns degenerates to a cross product in
+    // SQL semantics; both modes must agree on the shape.
+    assert_join_case(
+        "natural no shared",
+        "CREATE TABLE lft(a INTEGER, x INTEGER);
+         CREATE TABLE rgt(b INTEGER, y INTEGER);
+         INSERT INTO lft VALUES (1,10);
+         INSERT INTO rgt VALUES (2,20)",
+        "SELECT x, y FROM lft NATURAL JOIN rgt",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn using_key_in_where_and_order_by() {
+    assert_join_case(
+        "using key in clauses",
+        LR,
+        "SELECT x, y FROM lft JOIN rgt USING(k) WHERE k >= 1 ORDER BY k",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn using_key_in_group_by() {
+    assert_join_case(
+        "using key grouped",
+        "CREATE TABLE lft(k INTEGER, x INTEGER, fill_l INTEGER);
+         CREATE TABLE rgt(k INTEGER, y INTEGER, fill_r INTEGER);
+         INSERT INTO lft VALUES (1,10,100);
+         INSERT INTO lft VALUES (1,11,101);
+         INSERT INTO rgt VALUES (1,20,200)",
+        "SELECT k, COUNT(*) FROM lft JOIN rgt USING(k) GROUP BY k",
+    )
+    .await;
 }

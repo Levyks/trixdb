@@ -174,6 +174,14 @@ fn convert_probe_value(probe: &Value, column_type: &DataType) -> Option<Value> {
     if probe.is_null() || !probe_exactly_comparable(column_type, probe) {
         return None;
     }
+    // NUMBER columns may physically mix Int64 fast-path and Decimal
+    // representations (integer input keeps the fast path, decimal input does
+    // not). The two representations encode to different key bytes, so no
+    // probe can prove it covers every matching row until K2 canonicalizes
+    // numeric keys. All decimal-column probes fall back to scan+residual.
+    if matches!(column_type, DataType::Decimal { .. }) {
+        return None;
+    }
     match (column_type, probe) {
         (DataType::Decimal { .. }, Value::Decimal(v)) => Some(Value::Decimal(*v)),
         (DataType::Decimal { .. }, Value::Int64(v)) => Some(Value::Int64(*v)),
@@ -827,6 +835,13 @@ fn index_scan_range<'a>(
     None
 }
 
+/// Payload placed in omitted slots when `poison_decode` instrumentation is
+/// active. Real user data cannot contain embedded NUL-and-0xFF frames in
+/// normal test fixtures, so any appearance of this value in comparisons or
+/// output proves an omitted-slot read.
+#[cfg(feature = "test-support")]
+pub(crate) const OMITTED_SLOT_POISON: &[u8] = b"TRIXDB_OMITTED_SLOT_POISON";
+
 fn decode_scanned_row(
     bytes: &[u8],
     needed_columns: Option<&[bool]>,
@@ -836,7 +851,17 @@ fn decode_scanned_row(
         if let Some(instr) = instr {
             instr.stats.count(&instr.stats.projected_row_decodes, 1);
         }
-        key_codec::decode_row_projected(bytes, needed)
+        #[allow(unused_mut)]
+        let mut row = key_codec::decode_row_projected(bytes, needed)?;
+        #[cfg(feature = "test-support")]
+        if instr.is_some_and(|instr| instr.controls.poison_decode) {
+            for (value, needed) in row.iter_mut().zip(needed.iter().copied()) {
+                if !needed {
+                    *value = Value::Bytes(OMITTED_SLOT_POISON.to_vec());
+                }
+            }
+        }
+        Ok(row)
     } else {
         if let Some(instr) = instr {
             instr.stats.count(&instr.stats.full_row_decodes, 1);

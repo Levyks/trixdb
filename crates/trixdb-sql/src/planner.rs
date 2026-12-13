@@ -889,10 +889,13 @@ fn compile_join_lookup(
 /// but cross-FLOAT lookup coercion can be narrower than SQL equality. Keep the
 /// rewrite to representations whose key ordering is exact for SQL equality.
 fn lookup_types_exactly_compatible(left: &DataType, right: &DataType) -> bool {
-    fn integer_or_decimal(data_type: &DataType) -> bool {
-        matches!(data_type, DataType::Int64 | DataType::Decimal { .. })
+    // Decimal-typed columns may physically mix Int64 fast-path and Decimal
+    // representations whose key encodings differ; until K2 canonicalizes
+    // numeric keys, no decimal-involving lookup can prove coverage.
+    if matches!(left, DataType::Decimal { .. }) || matches!(right, DataType::Decimal { .. }) {
+        return false;
     }
-    if integer_or_decimal(left) && integer_or_decimal(right) {
+    if matches!(left, DataType::Int64) && matches!(right, DataType::Int64) {
         return true;
     }
     matches!(
@@ -1130,36 +1133,66 @@ pub(crate) fn analyze_query_column_usage(
                 SelectItem::Wildcard(_) | SelectItem::QualifiedWildcard(_, _)
             )
         });
-        // USING/NATURAL equate columns that never appear as expressions in
-        // the AST, so the usage visitor cannot see them. Until the planner
-        // represents the synthetic equality's dependencies explicitly
-        // (roadmap Q1 step 2), conservatively require full decoding for any
-        // query containing an implicit join, including nested joins. This is
-        // deliberately an overapproximation: the decode contract permits
-        // marking more columns, never fewer.
-        let has_implicit_join = select.from.iter().any(|table| {
+        // NATURAL join keys are the shared column names of the inputs, which
+        // are not computable without catalog access at this analysis stage.
+        // Keep conservative full decoding for NATURAL shapes (roadmap Q1
+        // explicitly permits full decode for unsupported shapes). USING keys
+        // are different: the constraint lists them explicitly in the AST, so
+        // the visitor below registers them precisely and projected decoding
+        // stays enabled for USING joins.
+        let has_natural_join = select.from.iter().any(|table| {
             table.joins.iter().any(|join| {
                 matches!(
                     join.join_operator,
-                    JoinOperator::Join(JoinConstraint::Using(_))
-                        | JoinOperator::Join(JoinConstraint::Natural)
-                        | JoinOperator::Inner(JoinConstraint::Using(_))
+                    JoinOperator::Join(JoinConstraint::Natural)
                         | JoinOperator::Inner(JoinConstraint::Natural)
-                        | JoinOperator::Left(JoinConstraint::Using(_))
                         | JoinOperator::Left(JoinConstraint::Natural)
-                        | JoinOperator::LeftOuter(JoinConstraint::Using(_))
                         | JoinOperator::LeftOuter(JoinConstraint::Natural)
-                        | JoinOperator::Right(JoinConstraint::Using(_))
                         | JoinOperator::Right(JoinConstraint::Natural)
-                        | JoinOperator::RightOuter(JoinConstraint::Using(_))
                         | JoinOperator::RightOuter(JoinConstraint::Natural)
-                        | JoinOperator::FullOuter(JoinConstraint::Using(_))
                         | JoinOperator::FullOuter(JoinConstraint::Natural)
                 )
             })
         });
-        if has_implicit_join {
+        if has_natural_join {
             usage.all_columns = true;
+        }
+        // USING equated columns never appear as expressions in the AST, so
+        // the usage visitor cannot see them through ordinary identifier
+        // collection. Register them as unqualified uses — conservative across
+        // tables sharing the column name, exact for the join dependency.
+        for table in &select.from {
+            for join in &table.joins {
+                let using = match &join.join_operator {
+                    JoinOperator::Join(JoinConstraint::Using(columns))
+                    | JoinOperator::Inner(JoinConstraint::Using(columns))
+                    | JoinOperator::Left(JoinConstraint::Using(columns))
+                    | JoinOperator::LeftOuter(JoinConstraint::Using(columns))
+                    | JoinOperator::Right(JoinConstraint::Using(columns))
+                    | JoinOperator::RightOuter(JoinConstraint::Using(columns))
+                    | JoinOperator::FullOuter(JoinConstraint::Using(columns)) => columns.as_slice(),
+                    _ => &[],
+                };
+                for column in using {
+                    // USING entries are object names; the join key is the
+                    // terminal identifier part.
+                    if let Some(part) = column.0.last() {
+                        let text = match part {
+                            sqlparser::ast::ObjectNamePart::Identifier(ident) => {
+                                Some(normalize_ident(ident, dialect))
+                            }
+                            _ => None,
+                        };
+                        if let Some(text) = text {
+                            usage.unqualified.insert(text);
+                        } else {
+                            usage.all_columns = true;
+                        }
+                    } else {
+                        usage.all_columns = true;
+                    }
+                }
+            }
         }
     }
     let _ = visit_expressions(query, |expr| {

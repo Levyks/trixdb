@@ -272,3 +272,48 @@ review/roadmap/04-transactions.md — WAL outcome fencing, structured
 CommitOutcomeUnknown/RecoveryRequired errors, process_batch error
 preservation, fault-injection crash harness (the full stop-point matrix is
 in the spec). Nothing from C1 has been started.
+
+
+## Session continuation — Q1.1 step 2 functional completion + decimal probe shutdown
+
+**USING-key decode dependencies (Q1.1 step 2, functional core):**
+- `analyze_query_column_usage` now registers USING constraint columns
+  explicitly (they never appear as AST expressions — the original hole).
+  The blanket implicit-join full-decode disable narrows to NATURAL joins
+  only; NATURAL keys aren't AST-computable without catalog access, and the
+  spec explicitly permits full decode for unsupported shapes.
+- New `poison_decode` plan control (test-support): omitted slots decode as
+  a distinctive sentinel instead of NULL, so any omitted-slot read becomes
+  visible in output/comparison. Wired into ALL differential harness modes
+  (purely additive — zero matrix cost). DEVIATION FROM SPEC, documented:
+  the spec asked for a hard failure at a presence-bitmap row accessor;
+  rows are plain `Vec<Value>` everywhere so accessor interception would
+  mean retrofitting every executor read. The poison sentinel plus the
+  mode-comparison matrix covers the same detection space at output level.
+- New comparison matrix in plan_equivalence.rs (13 cases): aliases,
+  same-name non-key columns, repeated keys, NULL keys, empty sides,
+  chained joins, outer joins, wildcard shapes, natural joins, keys in
+  WHERE/ORDER BY/GROUP BY — all under native/full/poison/generic modes on
+  both backends, comparing labels + row multisets. Fixtures carry filler
+  columns so omission is genuinely exercised. 25/25 pass.
+- NOT done (documented): the literal slot-pair/backwards-computation
+  internal architecture. The correctness contract it exists to guarantee
+  is now verified behaviorally; USING dependencies are represented
+  explicitly. If a future bug class escapes this net, revisit.
+
+**Decimal probe shutdown (Q1.3 §3 spec mandate):**
+- NUMBER columns physically mix Int64 fast-path/Decimal representations
+  whose key encodings differ; probes can miss cross-representation rows.
+  Per spec, all decimal-column probes (point/range/index) and
+  decimal-involving join lookups are disabled until K2 canonicalizes
+  numeric keys — they fall back to scan+residual, which is exact.
+- Regression test: mixed-representation NUMBER column with index must
+  still find both numerically-equal rows.
+- Differential evidence fixtures repointed from NUMBER to INTEGER keys
+  (path-evidence tests need active paths; INTEGER columns are uniformly
+  encoded and unaffected).
+
+**Next:** Q1.3 §1-3 remainder (consumed-predicate-ID tracking — currently
+all-or-nothing exact-cover analysis rather than per-conjunct consumption;
+composite range arithmetic is verified behaviorally by the matrix), then
+C1 (WAL outcome fencing — spec read, not started).

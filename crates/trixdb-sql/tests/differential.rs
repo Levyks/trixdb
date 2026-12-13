@@ -119,6 +119,10 @@ async fn run_script(
     (trace, stats)
 }
 
+// poison_decode is enabled in every mode of this harness: it is purely
+// additive instrumentation that turns omitted-slot reads into visible
+// sentinel values, so correct executions are unaffected while any usage
+// analysis hole produces immediate divergence evidence.
 const ALL_OFF: PlanControls = PlanControls {
     generic_only: false,
     full_decode: false,
@@ -126,6 +130,7 @@ const ALL_OFF: PlanControls = PlanControls {
     disable_join_lookup: false,
     disable_cache: false,
     disable_pruning: false,
+    poison_decode: true,
 };
 
 fn single_switch(index: usize) -> PlanControls {
@@ -149,6 +154,7 @@ const ALL_ON: PlanControls = PlanControls {
     disable_join_lookup: true,
     disable_cache: true,
     disable_pruning: true,
+    poison_decode: true,
 };
 
 fn combination(bits: u32) -> PlanControls {
@@ -159,6 +165,7 @@ fn combination(bits: u32) -> PlanControls {
         disable_join_lookup: bits & 8 != 0,
         disable_cache: bits & 16 != 0,
         disable_pruning: bits & 32 != 0,
+        poison_decode: true,
     }
 }
 
@@ -298,7 +305,7 @@ fn simple_select_script() -> Script {
         name: "simple_select",
         steps: vec![
             Step::unordered(
-                "CREATE TABLE diff_users (id NUMBER PRIMARY KEY, name VARCHAR2(50), balance NUMBER(10,2))",
+                "CREATE TABLE diff_users (id INTEGER PRIMARY KEY, name VARCHAR2(50), balance NUMBER(10,2))",
             ),
             Step::unordered("INSERT INTO diff_users VALUES (1, 'alice', 100.50)"),
             Step::unordered("INSERT INTO diff_users VALUES (2, 'bob', 200.25)"),
@@ -326,10 +333,10 @@ fn join_script() -> Script {
         name: "join_lookup",
         steps: vec![
             Step::unordered(
-                "CREATE TABLE diff_accounts (id NUMBER PRIMARY KEY, holder VARCHAR2(30))",
+                "CREATE TABLE diff_accounts (id INTEGER PRIMARY KEY, holder VARCHAR2(30))",
             ),
             Step::unordered(
-                "CREATE TABLE diff_audit (account_id NUMBER, seq NUMBER, action VARCHAR2(10), PRIMARY KEY (account_id, seq))",
+                "CREATE TABLE diff_audit (account_id INTEGER, seq INTEGER, action VARCHAR2(10), PRIMARY KEY (account_id, seq))",
             ),
             Step::unordered("CREATE INDEX diff_audit_account ON diff_audit (account_id)"),
             Step::unordered("INSERT INTO diff_accounts VALUES (1, 'a')"),

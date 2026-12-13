@@ -32,6 +32,12 @@ pub struct PlanControls {
     pub disable_cache: bool,
     /// Disable interval-partition pruning so scans visit every partition.
     pub disable_pruning: bool,
+    /// Decode omitted projection slots as an impossible sentinel payload
+    /// instead of NULL placeholders. Any read of an omitted slot then leaks a
+    /// distinctive value into comparisons or output rows, which the
+    /// full/projected equivalence harnesses detect. Test-only instrumentation
+    /// for the decode-omission contract (roadmap Q1 presence proof).
+    pub poison_decode: bool,
 }
 
 /// Which access path a scan actually took. Counted per scan operation, so a
