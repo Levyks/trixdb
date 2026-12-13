@@ -1513,3 +1513,31 @@ Plan of record (from 07-wire.md): extract bind discovery into bind.rs
 with occurrence/slot metadata and fixture tests (first slice), then the
 typed BackendSession contract, descriptors/encoder pairing, migrate
 mock + trixdb + sybil, verify clients.
+
+## Checkpoint — W2 started: bind layout foundation landed
+
+tnswire `965afef` — `src/bind.rs`: occurrence discovery over original SQL
+(byte ranges UTF-8-checked, labels, ordinals, slots), Oracle alternative
+quoting, assignment-operator exclusion, exact legacy slot-resolution
+semantics proven by differential test vs legacy bind_parameters. Fixture
+battery per spec pins `:1,:1` / `:x,:X` / numeric gaps / out-of-order /
+mixed / q-quoting / comments / quoted idents / timestamp colons /
+doubled quotes / UTF-8 / `:=`.
+
+**W2 remaining slices** (ordered):
+1. Typed contract module: Statement { sql, layout }, Request/Reply,
+   BackendSession trait per 07-wire.md shapes (skeleton alongside legacy,
+   no migration).
+2. Batch mapping: array shape validation, OUT-only descriptors, null
+   first row + populated array row fixture, reexecute shape validation.
+3. render_with adoption: TrixDB maps layout directly to D2 params (W3.2);
+   dense rendering transitional only.
+4. Descriptors/encoder pairing per column + typed row writer + EncodedRow
+   / Batch / buffered cursor constructor (W2.3).
+5. Migrate mock_server example + standalone downstream crate (W3.1).
+6. Migrate TrixDB consumer (W3.2) — kill normalize_pass_through_placeholders.
+7. Migrate DbSaci postgres + mariadb consumers (W3.3).
+8. Cleanup: remove first-word dispatch, WITH heuristics, legacy scanners.
+9. Verification matrix: clients × personas per ci.yml.
+
+**Unchanged queue after W2/W3**: R1 evidence pack, Oracle-Docker endgame.
