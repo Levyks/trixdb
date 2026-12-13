@@ -84,6 +84,12 @@ struct PlannedRelation {
     exec: Box<dyn Executor>,
     scope: Scope,
     filter: Option<BoundExpr>,
+    /// Selection conjuncts (AST clones) this relation's scans provably
+    /// enforce exactly through their access paths (J4): every row the
+    /// relation yields satisfies them, so the post-join filter may drop
+    /// them. Only single-conjunct exact enforcements are tracked —
+    /// multi-conjunct interactions stay conservatively filtered.
+    enforced_conjuncts: Vec<Expr>,
     /// Scan column positions whose values arrive in physical key order,
     /// with the scan direction — present only for a single-partition
     /// row-order scan of a table whose primary-key columns are all
@@ -648,6 +654,7 @@ fn plan_select<'t>(
             exec,
             scope,
             filter: None,
+            enforced_conjuncts: Vec::new(),
             materialized_rows: None,
             scan_ordering: None,
         }
@@ -687,8 +694,14 @@ fn plan_select<'t>(
         select
             .selection
             .as_ref()
-            .map(|expr| binder.bind(expr, &relation.scope))
+            .map(|expr| drop_enforced_conjuncts(expr, &relation.enforced_conjuncts))
+            .map(|stripped| {
+                stripped
+                    .map(|expr| binder.bind(&expr, &relation.scope))
+                    .transpose()
+            })
             .transpose()?
+            .flatten()
     };
     let (ordinary_predicate, rownum_predicate) = predicate
         .map(|predicate| split_rownum_predicate(predicate, &relation.scope))
@@ -1021,10 +1034,13 @@ fn append_rownum(mut relation: PlannedRelation) -> PlannedRelation {
 
 fn cross_join(left: PlannedRelation, right: PlannedRelation) -> Result<PlannedRelation, DbError> {
     let scope = left.scope.merge(&right.scope);
+    let mut enforced_conjuncts = left.enforced_conjuncts.clone();
+    enforced_conjuncts.extend(right.enforced_conjuncts.iter().cloned());
     Ok(PlannedRelation {
         exec: Box::new(JoinExec::new(left.exec, right.exec, JoinType::Cross, None)),
         scope,
         filter: None,
+        enforced_conjuncts,
         materialized_rows: None,
         scan_ordering: None,
     })
@@ -1196,10 +1212,12 @@ fn plan_table_with_joins<'t>(
                     ctx.config.operator_budget_bytes,
                 )),
             );
+            let enforced_conjuncts = left.enforced_conjuncts.clone();
             left = PlannedRelation {
                 exec,
                 scope: plan.merged_scope,
                 filter: None,
+                enforced_conjuncts,
                 materialized_rows: None,
                 scan_ordering: None,
             };
@@ -1251,10 +1269,12 @@ fn plan_table_with_joins<'t>(
                     ctx.config.operator_budget_bytes,
                 )),
             );
+            let enforced_conjuncts = left.enforced_conjuncts.clone();
             left = PlannedRelation {
                 exec,
                 scope: plan.merged_scope,
                 filter: None,
+                enforced_conjuncts,
                 materialized_rows: None,
                 scan_ordering: None,
             };
@@ -1421,10 +1441,12 @@ fn plan_table_with_joins<'t>(
                 left_width + right_width,
             )) as Box<dyn Executor>
         };
+        let enforced_conjuncts = left.enforced_conjuncts.clone();
         left = PlannedRelation {
             exec,
             scope: merged_scope,
             filter: None,
+            enforced_conjuncts,
             materialized_rows: None,
             scan_ordering: None,
         };
@@ -2256,6 +2278,31 @@ fn collect_ast_conjuncts<'a>(expr: &'a Expr, out: &mut Vec<&'a Expr>) {
     }
 }
 
+/// Rebuild a selection minus the conjuncts scans provably enforce exactly
+/// (J4). Enforcement is a per-scan fact: every row the scan yields satisfies
+/// the conjunct, so every joined row does too and re-evaluating it above the
+/// join is pure cost — including blocking exact count propagation. Matching
+/// is structural within one query's scope, where identical AST expressions
+/// bind identically; multiset semantics consume one enforcement fact per
+/// dropped copy so duplicated conjuncts never over-drop.
+fn drop_enforced_conjuncts(selection: &Expr, enforced: &[Expr]) -> Option<Expr> {
+    if enforced.is_empty() {
+        return Some(selection.clone());
+    }
+    let mut conjuncts = Vec::new();
+    collect_ast_conjuncts(selection, &mut conjuncts);
+    let mut remaining: Vec<&Expr> = enforced.iter().collect();
+    let mut kept: Option<Expr> = None;
+    for conjunct in conjuncts {
+        if let Some(position) = remaining.iter().position(|candidate| **candidate == *conjunct) {
+            remaining.remove(position);
+            continue;
+        }
+        kept = combine_ast_conjunct(kept, conjunct.clone());
+    }
+    kept
+}
+
 fn ast_column_belongs_to_qualifier(expr: &Expr, qualifier: &str, dialect: crate::Dialect) -> bool {
     let Expr::CompoundIdentifier(parts) = expr else {
         return false;
@@ -2668,10 +2715,36 @@ fn plan_table_factor<'t>(
         } else {
             None
         };
+        // Enforcement facts (J4): when the extraction pushed exactly one
+        // conjunct into this scan and the scan's access path enforces it
+        // exactly, every row the scan yields satisfies it — the post-join
+        // filter may drop it. Only the single-conjunct exact shape is
+        // tracked; anything richer stays conservatively filtered above.
+        let enforced_conjuncts = match extracted_selection.as_ref() {
+            Some(extracted) if !mode.owns_selection => {
+                let mut conjuncts = Vec::new();
+                collect_ast_conjuncts(extracted, &mut conjuncts);
+                let exactly_enforced = conjuncts.len() == 1
+                    && scan_predicate.is_some_and(|predicate| {
+                        crate::rowstore::scan_exactly_enforces(
+                            predicate,
+                            &table,
+                            ctx.instr.as_deref(),
+                        )
+                    });
+                if exactly_enforced {
+                    conjuncts.into_iter().cloned().collect()
+                } else {
+                    Vec::new()
+                }
+            }
+            _ => Vec::new(),
+        };
         return Ok(PlannedRelation {
             exec,
             scope,
             filter: residual_filter,
+            enforced_conjuncts,
             materialized_rows,
             scan_ordering,
         });
@@ -2748,6 +2821,7 @@ fn plan_table_factor<'t>(
             exec,
             scope,
             filter: bound_filter,
+            enforced_conjuncts: Vec::new(),
             materialized_rows: None,
             scan_ordering: None,
         });
@@ -2798,6 +2872,7 @@ fn plan_table_factor<'t>(
             exec,
             scope,
             filter: bound_filter,
+            enforced_conjuncts: Vec::new(),
             materialized_rows: None,
             scan_ordering: None,
         });

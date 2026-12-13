@@ -481,3 +481,20 @@ Index entries and base rows commit atomically; rollback/savepoint undo
 removes both; crash recovery is commit-atomic. Covering reconstruction
 already depends on the same invariant for values — counting depending on
 it for existence is strictly weaker. 536/0 + 48/48 feature-gated green.
+
+### J4 enforcement elimination (committed with this slice)
+
+Conjunct-level enforcement elimination implemented: scans record
+single-conjunct exact enforcements (`enforced_conjuncts` on
+PlannedRelation, propagated through join composition), and the post-join
+filter drops them with multiset semantics. Measured result on the
+motivating shape: the FilterExec disappears entirely (verified by
+instrumentation) — **but no performance change** because matches are few
+and probe machinery dominates either way. The plumbing is J4-required
+architecture (exact counts now reach the sink on scan-filtered join
+shapes) and a correctness-neutral elimination, validated by 4 new
+enforcement_elimination tests pinning that non-enforced conjuncts still
+filter and cross-table conjuncts never drop. Honest assessment: counts
+as infrastructure, not a demonstrated optimization — the join's cost is
+probe machinery (~1us/probe: construction + scan setup), which is the
+documented remaining lever together with outer-side streaming.
