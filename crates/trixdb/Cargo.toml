@@ -23,3 +23,7 @@ oracle-rs = "0.1"
 default = []
 # Oracle TNS/TTI listener. Default builds are embedded-only.
 tns = ["dep:trixdb-server-tns"]
+
+[[example]]
+name = "serve"
+required-features = ["tns"]
