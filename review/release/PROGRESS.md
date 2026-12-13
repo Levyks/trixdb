@@ -567,3 +567,24 @@ approval. After pushing, CI/Docker materialization becomes reproducible;
 crates.io publication remains forbidden/documented as the release-time
 gate alongside the local-registry verification residue in the packaging
 section above.
+
+### E10a commit pipeline — baseline established, copy work scoped by measurement
+
+Baselines (bench commit_costs + payload_probe, release):
+
+| backend | validation | apply | wall/commit (storage-level) |
+|---|---:|---:|---:|
+| memory-inline | 285ns | 2282ns | 3us |
+| redb-group | 1002ns | **1035us** | 1058us |
+
+redb commit cost is 99.9% apply, and apply is dominated by the deliberate
+`Immediate` durability contract (fsync per commit) — NOT copies. Key/payload
+clone elimination in validation cannot move redb commits; measured rejection
+for the small-key case is evidence-backed. SQL-level payload scaling: 4KB
+values cost ~28us more than 16B values on BOTH backends end-to-end, but that
+delta includes SQL text parsing of the literal and bind conversion, not just
+commit copies. The only justified remaining copy target: payload moves in
+`apply_batch` (normalized_writes + data_writes.clone() + walWrites chains)
+for memory-backend large values — small win, bounded scope; exact design is
+to take PartitionWrites by value and thread moves. Not yet implemented —
+prioritized below correctness and the larger hot-path items.
