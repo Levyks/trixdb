@@ -134,6 +134,16 @@ pub async fn insert(
 
     let mut affected = 0u64;
     for (row_number, input) in rows.into_iter().enumerate() {
+        // Cooperative cancellation + executor fairness in long batches (G):
+        // the loop body is effectively synchronous — its awaits resolve
+        // immediately — so without an explicit yield a large batch starves
+        // the wire task racing a client break on the same connection.
+        if row_number % 256 == 0 {
+            env.cancel.check()?;
+            if row_number != 0 {
+                tokio::task::yield_now().await;
+            }
+        }
         let rowid = match first_rowid {
             Some(first) => {
                 let offset = i64::try_from(row_number)
@@ -601,7 +611,17 @@ pub async fn update(
         &env.cancel,
     )?;
     let mut affected = 0u64;
+    let mut visited = 0u64;
     for located in rows {
+        // Same cooperative contract as the insert loop (G): long updates
+        // must observe client breaks and must not starve the wire task.
+        if visited % 256 == 0 {
+            env.cancel.check()?;
+            if visited != 0 {
+                tokio::task::yield_now().await;
+            }
+        }
+        visited += 1;
         let original = Row::new(located.values.clone());
         if let Some(predicate) = &predicate
             && predicate.eval(&original, None)?.truthy() != Some(true)
@@ -690,7 +710,15 @@ pub fn delete(
         cancel,
     )?;
     let mut affected = 0u64;
+    let mut visited = 0u64;
     for located in rows {
+        // Cancellation polling at the write cadence; this function is
+        // synchronous so executor fairness comes from the driving scan —
+        // the loop itself can still abort promptly on a break.
+        if visited % 256 == 0 {
+            cancel.check()?;
+        }
+        visited += 1;
         let row = Row::new(located.values.clone());
         if let Some(predicate) = &predicate
             && predicate.eval(&row, None)?.truthy() != Some(true)

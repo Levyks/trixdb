@@ -264,3 +264,63 @@ async fn cancel_between_statements_is_noop() {
     };
     assert_eq!(rows.into_rows().unwrap().len(), 1);
 }
+
+/// DML write loops poll cancellation too (G): a bulk UPDATE aborted after
+/// its driving scan — deep in the per-row write loop — fails with
+/// DbError::Cancelled instead of running to completion. The scan alone
+/// would not exercise this: with a selective-enough predicate the scan
+/// phase ends quickly and only the write loop remains.
+#[tokio::test]
+async fn concurrent_cancel_interrupts_update_write_loop() {
+    let (mut session, _engine) = fixture(100_000).await;
+    // Wide-open update: every row re-written.
+    let handle = session.cancellation();
+    let runner = tokio::spawn(async move {
+        session
+            .execute("UPDATE items SET v = v + 1", &[])
+            .await
+            .map(|_| ())
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    handle.cancel();
+    let result = runner.await.unwrap();
+    match result {
+        Err(DbError::Cancelled) => {}
+        Err(other) => panic!("expected cancellation, got {other:?}"),
+        Ok(_) => panic!("update completed despite cancellation"),
+    }
+}
+
+/// Batch inserts poll cancellation inside the row loop: execute_many over
+/// many rows aborts with DbError::Cancelled when the handle fires mid-batch.
+#[tokio::test]
+async fn concurrent_cancel_interrupts_insert_batch() {
+    let engine = trixdb_sql::Engine::in_memory().unwrap();
+    let mut session = engine.session(trixdb_sql::SessionConfig::oracle());
+    session
+        .execute("CREATE TABLE bi (id NUMBER PRIMARY KEY, v NUMBER)", &[])
+        .await
+        .unwrap();
+    session.commit().await.unwrap();
+    let stmt = session
+        .prepare("INSERT INTO bi (id, v) VALUES (?, ?)")
+        .await
+        .unwrap();
+    let rows: Vec<Vec<Value>> = (1..=200_000i64)
+        .map(|i| vec![Value::Int64(i), Value::Int64(i)])
+        .collect();
+    let handle = session.cancellation();
+    let runner = tokio::spawn(async move {
+        session.execute_many(&stmt, &rows).await.map(|_| ())
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    handle.cancel();
+    match runner.await.unwrap() {
+        Err(failure) => assert!(
+            matches!(failure.error, DbError::Cancelled),
+            "expected cancellation inside the batch, got {:?}",
+            failure.error
+        ),
+        Ok(_) => panic!("batch completed despite cancellation"),
+    }
+}

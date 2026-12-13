@@ -1763,6 +1763,14 @@ impl Session {
             }
         } else {
             for (index, args) in rows.iter().enumerate() {
+                // Executor fairness across long batches (G): each row is one
+                // statement generation, so cancellation is observed inside
+                // the row in flight when the break lands — but the loop
+                // itself must yield or the wire task never gets to read the
+                // break packet off the socket in the first place.
+                if index % 256 == 0 && index != 0 {
+                    tokio::task::yield_now().await;
+                }
                 match self.execute_prepared_inner(stmt, args).await {
                     Ok(execution) => {
                         if let crate::prepared::Outcome::Mutation(mutation) = execution.outcome {
@@ -1888,6 +1896,19 @@ impl Session {
         let has_sequence = insert_values_has_sequence(insert);
         let mut affected = 0u64;
         for (index, args) in rows.iter().enumerate() {
+            // Cancellation + executor fairness at the batch level (G): the
+            // batch is one cancellation scope — a client break mid-batch
+            // aborts the batch, and long batches yield so the wire task
+            // racing the break can observe it at all. The token was always
+            // installed for this purpose; wiring it is the fix.
+            if index % 256 == 0 {
+                cancel
+                    .check()
+                    .map_err(|error| crate::prepared::BatchFailure { row: index, error })?;
+                if index != 0 {
+                    tokio::task::yield_now().await;
+                }
+            }
             let row_result = self
                 .drive_insert_batch_row(
                     insert,
@@ -1910,7 +1931,6 @@ impl Session {
             // transaction pin before the next row resolves its target.
             self.merge_additive_partitions();
         }
-        let _ = cancel;
         Ok(affected)
     }
 
