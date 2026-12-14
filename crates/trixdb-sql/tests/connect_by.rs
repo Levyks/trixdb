@@ -222,3 +222,76 @@ async fn multiple_roots_traverse_independently() {
         "row 2 appears once per independent traversal"
     );
 }
+
+#[tokio::test]
+async fn budget_bounded_level_generator_streams_first_row() {
+    // audit-b10419b regression: `SELECT LEVEL FROM dual CONNECT BY LEVEL <=
+    // 1000 FETCH FIRST 1 ROW ONLY` with a 4096-byte workspace budget failed
+    // under the eager implementation, which materialized and charged all
+    // 1000 output rows before the first emission. The incremental operator
+    // emits the root after examining one base row — total live state is a
+    // handful of frames.
+    let engine = Engine::in_memory().unwrap();
+    let mut config = SessionConfig::oracle();
+    config.operator_budget_bytes = 4096;
+    let mut session = engine.session(config);
+    let result = session
+        .execute(
+            "SELECT LEVEL FROM dual CONNECT BY LEVEL <= 1000 FETCH FIRST 1 ROW ONLY",
+            &[],
+        )
+        .await
+        .expect("budget-bounded level query must succeed");
+    let got = rows(result);
+    assert_eq!(got, vec![vec![Value::Int64(1)]]);
+}
+
+#[tokio::test]
+async fn budget_bounded_level_generator_streams_all_rows() {
+    // Even without FETCH FIRST the streaming operator must complete at
+    // honest depths: output rows are handed off and dropped — only the
+    // O(depth) frame stack is retained workspace (24 bytes per ancestor).
+    // Depth 100 needs ~2.4KiB of frames, inside the 4KiB budget; the eager
+    // implementation additionally charged every output row and blew it.
+    // Depth 1000 legitimately exceeds the budget — retained state really
+    // does grow with depth — and fails honestly with ResourceExceeded.
+    let engine = Engine::in_memory().unwrap();
+    let mut config = SessionConfig::oracle();
+    config.operator_budget_bytes = 4096;
+    let mut session = engine.session(config);
+    let result = session
+        .execute("SELECT COUNT(*) FROM (SELECT LEVEL AS l FROM dual CONNECT BY LEVEL <= 100)", &[])
+        .await;
+    match result {
+        Ok(execution) => {
+            let got = rows(execution);
+            assert_eq!(got, vec![vec![Value::Int64(100)]]);
+        }
+        Err(e) => panic!("streaming traversal at depth 100 must fit the budget: {e}"),
+    }
+
+    let engine = Engine::in_memory().unwrap();
+    let mut config = SessionConfig::oracle();
+    config.operator_budget_bytes = 4096;
+    let mut session = engine.session(config);
+    let result = session
+        .execute("SELECT COUNT(*) FROM (SELECT LEVEL AS l FROM dual CONNECT BY LEVEL <= 1000)", &[])
+        .await;
+    // Honest accounting: depth 1000 retains ~24KiB of frame state — over
+    // the budget. The failure must surface as resource exhaustion either at
+    // execute time or row-materialization time, never as a wrong result.
+    match result {
+        Ok(execution) => {
+            let outcome = execution.outcome;
+            let trixdb_sql::prepared::Outcome::Rows(cursor) = outcome else {
+                panic!("rows expected");
+            };
+            match cursor.into_rows() {
+                Err(trixdb_core::DbError::ResourceExceeded(_)) => {}
+                other => panic!("depth-1000 under 4KiB must exhaust the budget, got {other:?}"),
+            }
+        }
+        Err(trixdb_core::DbError::ResourceExceeded(_)) => {}
+        Err(e) => panic!("unexpected error class: {e}"),
+    }
+}
