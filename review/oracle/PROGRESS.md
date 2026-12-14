@@ -169,6 +169,22 @@ relations it surfaces (P4). Ordering decision for next sessions: dictionary
 first (P4.1/P4.2 minimal core) since even a perfectly executed refcursor
 query dies on missing ALL_TAB_COLUMNS; then the block execution itself.
 
+## Checkpoint — end of session 1 (context exhausted)
+
+Committed across all repos, all lanes green:
+- trixdb: probes/evidence/ledger/convert (HEAD: oracle ledger closeout)
+- tnswire `fba2d61`: REFCURSOR parse fix + req_seq echo, 89/89 tests
+- sybil `121ef99`: RefCursor arms, 76/76 lib + clippy
+
+P2.1 SCOPING FACTS for next session: sqlparser 0.62 (stock, workspace-pinned)
+has NO Oracle constraint-state syntax support — `NOT NULL ENABLE`,
+`ENABLE/DISABLE [NO]VALIDATE` on column or table constraints all fail at
+parse. Fix options: (a) Oracle preprocessing in parser.rs following the
+existing EXPLAIN/ROWID/interval-partition pattern (positions for error
+reporting need care), or (b) fork/upgrade sqlparser (big bang, not justified
+yet). scoping probe: `CREATE TABLE nne (id NUMBER NOT NULL ENABLE)` ->
+"Expected: ',' or ')' after column definition, found: ENABLE".
+
 - NEXT ACTIONS (exact):
   1. P4.1/P4.2: dictionary provider core — ALL_USERS, ALL_TABLES,
      ALL_TAB_COLUMNS, ALL_CONSTRAINTS/CONS_COLUMNS as real catalog-backed
