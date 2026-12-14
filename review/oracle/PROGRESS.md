@@ -551,3 +551,63 @@ UNION/UNION ALL/INTERSECT/EXCEPT/MINUS through the ordinary planner/executor:
    path).
 5. P7-gap-1: python-oracledb refcursor framing iteration.
 6. Full MetaProbe pass + P5 metadata acceptance shaping.
+
+### Scalar subquery design (in progress, session 4 — resumable spec)
+Driver getColumns needs `(SELECT a.typecode FROM ALL_TYPES a WHERE
+a.type_name = t.data_type AND ...)` — correlated scalar subquery in a
+projection. Engine reality: bind values bake as literals at plan time
+(one-shot plans), executors are 'static with Arc<FrozenReadView> +
+Arc<CatalogState> available. DECIDED DESIGN (architecture-consistent):
+1. Binder captures Expr::Subquery raw AST + outer-scope snapshot into a
+   side table; BoundExpr::ScalarSubquery{slot, data_type} is a placeholder.
+2. Planner post-pass per capture: correlation analysis by binding with
+   outer-scope chaining; correlated refs in the AST are replaced once by
+   unique placeholder markers; probe-plan with NULL literals validates the
+   shape statically and discovers the output type (honest early errors).
+3. Execution: projection-level wrapper executor re-plans the marked AST
+   per row with correlation values substituted as literals (consistent
+   with the engine's literal-baking architecture), pulls at most 2 rows:
+   0 rows -> NULL, 1 -> value, 2+ -> ORA-01427 single-row subquery error.
+   Uncorrelated subqueries execute once and cache. Re-plan cost per row is
+   documented; dictionary-scale queries are tiny.
+4. BoundExpr tree rewrite per row substitutes slot values as Literals
+   before synchronous eval — no eval-signature changes anywhere.
+Scope: any expression position inside projections first (the driver
+shape); WHERE-clause scalar subqueries share the machinery if the
+predicate evaluation path supports the same rewrite.
+
+### Scalar subqueries — COMPLETE, getColumns driver-verified (5/6 MetaProbe)
+Implemented per the design above with one architectural simplification:
+correlation needs no AST marking at all — outer references substitute as
+literals during per-row re-planning through the binder's outer-scope chain
+(resolve_outer), and the evaluation operator appends one column per capture
+to each row, so rewritten projection expressions are ordinary column reads.
+- Binder: ScalarSubqueryCapture side table gated to projection positions
+  (honest unsupported elsewhere); outer-scope cascading resolution with
+  literal substitution; probe-planning validates shape/types statically.
+- SubqueryEvalExec: per-row re-plan+execute (documented cost, consistent
+  with the engine's literal-baking architecture), 0 rows -> NULL, 2+ ->
+  ORA-01427, multi-column -> ORA-00913 at plan time. Uncorrelated captures
+  execute once and cache (correlation detected at probe time).
+- Consistency: scans read the outer statement's frozen view and pinned
+  catalog exactly; a dedicated side transaction exists only because the
+  planner's read context requires one for partition metadata visibility —
+  documented approximation for interval-partitioned tables inside subqueries.
+- KEY BUG FIXED in scan binding: speculative binder clones silently dropped
+  correlation observations (and would have dropped captures) — merged-back
+  through bind_preserving at all scan-binding sites.
+- Nested scalar subqueries and aggregate-projection positions are honest
+  unsupported errors, not silent deviations.
+- 6 engine tests incl. exact driver DECODE shape; 487/487 package green;
+  workspace clippy -D warnings clean.
+DRIVER-VERIFIED ojdbc8 21.1.0.0 MetaProbe: **getColumns ok rows=4** with
+correct DATA_TYPE mapping (NUMBER -> jdbc 2). Now green: getSchemas,
+getTables, getColumns, getPrimaryKeys, getTypeInfo. Sole remaining:
+getIndexInfo blocked on ANALYZE TABLE COMPUTE STATISTICS (decision owed —
+noop-accept vs honest unsupported; Hibernate usage analysis needed).
+
+### Exact next actions
+1. ANALYZE TABLE handling decision + implementation -> getIndexInfo.
+2. P5 metadata acceptance: full MetaProbe matrix + Hibernate startup probe.
+3. P7-gap-1: python-oracledb refcursor framing iteration.
+4. Continue P2 surface as application probes demand.

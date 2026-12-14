@@ -110,6 +110,10 @@ fn query_rows(storage: &Storage, catalog: &Catalog, sql: &str) -> Vec<Row> {
         view_path: &[],
         instr: None,
         cancel: trixdb_sql::cancel::Cancel::never(),
+        subquery_outer: None,
+        outer_used_out: None,
+        storage: None,
+        catalog_pin: None,
     };
     let (_, rows) = collect(plan_query(&query, &ctx).unwrap().exec).unwrap();
     txn.rollback();

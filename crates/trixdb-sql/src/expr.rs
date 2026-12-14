@@ -136,6 +136,16 @@ pub enum BoundExpr {
         index: usize,
         data_type: DataType,
     },
+    /// Scalar subquery placeholder. Binding captures the subquery AST into
+    /// the binder's side table and emits this marker; the planner probe-plans
+    /// the capture, rewrites every marker into an ordinary column reference
+    /// against the subquery-eval operator's appended values, and only then
+    /// is the expression evaluable. Evaluating one directly is an internal
+    /// error — exactly like SequenceRef.
+    ScalarSubquery {
+        slot: usize,
+        data_type: DataType,
+    },
     Unary {
         op: UnaryOperator,
         expr: Box<BoundExpr>,
@@ -258,6 +268,16 @@ fn bind_like_escape_char(
     }
 }
 
+/// A scalar subquery captured during binding: the raw query AST plus the
+/// column scope visible at the capture position. Correlated references
+/// inside the subquery resolve against this scope when the subquery is
+/// planned; per-row evaluation substitutes the row's own values.
+#[derive(Debug, Clone)]
+pub struct ScalarSubqueryCapture {
+    pub query: Box<sqlparser::ast::Query>,
+    pub outer_scope: Scope,
+}
+
 #[derive(Clone)]
 pub struct Binder<'a> {
     binds: &'a [Value],
@@ -266,6 +286,22 @@ pub struct Binder<'a> {
     /// allocates positions: every placeholder already carries an internal
     /// occurrence id, and this map is the only way to resolve it.
     layout: &'a crate::params::BindLayout,
+    /// Scalar subqueries captured during binding, in slot order. The planner
+    /// drains this table after binding projection expressions.
+    pub scalar_subqueries: Vec<ScalarSubqueryCapture>,
+    /// Position gate: scalar subquery evaluation machinery exists only in
+    /// the projection pipeline, so the planner enables capture strictly
+    /// while binding projection expressions. Everywhere else the honest
+    /// unsupported error fires at bind time.
+    pub allow_scalar_subqueries: bool,
+    /// Outer scope chain for binding a subquery body: when a column
+    /// reference misses the inner scope, resolution cascades here and the
+    /// hit substitutes a literal — the row value when evaluating, NULL when
+    /// probe-planning. `used_outer` records whether any correlation fired,
+    /// which decides caching.
+    pub outer_scope: Option<Scope>,
+    pub outer_values: Option<std::sync::Arc<Vec<Value>>>,
+    pub used_outer: bool,
     /// Sequence pseudocolumn references (`seq.NEXTVAL`/`seq.CURRVAL`) are
     /// legal only in a final projection or DML value position (Q2.2). Every
     /// other binding context — predicates, grouping, ordering, joins —
@@ -375,6 +411,11 @@ impl<'a> Binder<'a> {
             binds,
             config,
             layout,
+            scalar_subqueries: Vec::new(),
+            allow_scalar_subqueries: false,
+            outer_scope: None,
+            outer_values: None,
+            used_outer: false,
             statement_instant: now_micros(),
         }
     }
@@ -395,6 +436,24 @@ impl<'a> Binder<'a> {
             Expr::Identifier(ident) => self.bind_identifier(ident, scope),
             Expr::CompoundIdentifier(parts) => self.bind_compound_identifier(parts, scope),
             Expr::Nested(inner) => self.bind(inner, scope),
+            Expr::Subquery(query) => {
+                if !self.allow_scalar_subqueries {
+                    return Err(DbError::Unsupported(
+                        "scalar subqueries are only supported in projection positions".into(),
+                    ));
+                }
+                let slot = self.scalar_subqueries.len();
+                self.scalar_subqueries.push(ScalarSubqueryCapture {
+                    query: query.clone(),
+                    outer_scope: scope.clone(),
+                });
+                // Type is refined by the planner's probe-plan rewrite before
+                // any consumer can observe it.
+                Ok(BoundExpr::ScalarSubquery {
+                    slot,
+                    data_type: DataType::Varchar { max_len: None },
+                })
+            }
             Expr::OuterJoin(_) => Err(DbError::Unsupported(
                 "Oracle (+) outer-join syntax is not supported; use ANSI OUTER JOIN".into(),
             )),
@@ -609,6 +668,33 @@ impl<'a> Binder<'a> {
         })
     }
 
+    /// Correlate a reference against the outer scope chain when binding a
+    /// subquery body. The hit substitutes the row value as a literal — the
+    /// engine's literal-baking architecture makes per-row re-planning the
+    /// evaluation mechanism, so correlation is exactly value substitution.
+    /// Probe planning passes no values and substitutes NULL purely for
+    /// shape validation; `used_outer` records that correlation exists.
+    fn resolve_outer(
+        &mut self,
+        qualifier: Option<&str>,
+        name: &str,
+    ) -> Result<Option<BoundExpr>, DbError> {
+        let Some(outer) = self.outer_scope.clone() else {
+            return Ok(None);
+        };
+
+        let Ok(index) = outer.resolve(qualifier, name) else {
+            return Ok(None);
+        };
+        self.used_outer = true;
+        let value = self
+            .outer_values
+            .as_ref()
+            .and_then(|values| values.get(index).cloned())
+            .unwrap_or(Value::Null);
+        Ok(Some(BoundExpr::Literal(value)))
+    }
+
     /// Bind `seq.NEXTVAL`/`seq.CURRVAL` against the catalog. The reference
     /// captures the sequence identity (id + schema + name) at bind time;
     /// allocation happens per qualifying row at the final projection or DML
@@ -679,18 +765,31 @@ impl<'a> Binder<'a> {
             }
         };
         // Prefer exact alias qualification, but accept schema.table qualification.
-        let index = scope.resolve(Some(&qualifier), &column).or_else(|_| {
+        let resolved = scope.resolve(Some(&qualifier), &column).or_else(|_| {
             let alias = qualifier
                 .rsplit('.')
                 .next()
                 .unwrap_or(&qualifier)
                 .to_string();
             scope.resolve(Some(&alias), &column)
-        })?;
-        Ok(BoundExpr::Column {
-            index,
-            data_type: scope.columns[index].data_type.clone(),
-        })
+        });
+        match resolved {
+            Ok(index) => Ok(BoundExpr::Column {
+                index,
+                data_type: scope.columns[index].data_type.clone(),
+            }),
+            Err(err) => {
+                let alias = qualifier
+                    .rsplit('.')
+                    .next()
+                    .unwrap_or(&qualifier)
+                    .to_string();
+                if let Some(bound) = self.resolve_outer(Some(&alias), &column)? {
+                    return Ok(bound);
+                }
+                Err(err)
+            }
+        }
     }
 
     fn bind_literal(
@@ -889,6 +988,9 @@ impl BoundExpr {
             Self::Literal(value) => Ok(value.clone()),
             Self::SequenceRef { schema, name, .. } => Err(DbError::Internal(format!(
                 "sequence reference {schema}.{name} reached scalar evaluation unresolved"
+            ))),
+            Self::ScalarSubquery { slot, .. } => Err(DbError::Internal(format!(
+                "scalar subquery slot {slot} reached scalar evaluation without planner rewrite"
             ))),
             Self::Column { index, .. } => row.values.get(*index).cloned().ok_or_else(|| {
                 DbError::Internal(format!("row column index {index} out of bounds"))
@@ -1110,6 +1212,7 @@ impl BoundExpr {
                 ScalarFunc::Length => DataType::Int64,
                 ScalarFunc::ToDate => DataType::Timestamp,
             },
+            Self::ScalarSubquery { data_type, .. } => data_type.clone(),
             Self::Cast { data_type, .. } => data_type.clone(),
             Self::Case {
                 conditions,
@@ -1509,9 +1612,32 @@ fn like_match(
 /// Return direct child expressions in deterministic evaluation order. This is
 /// a binder/planner utility; it deliberately includes aggregate arguments so
 /// callers can decide whether to cross aggregate boundaries themselves.
+/// Rewrite scalar-subquery placeholders into ordinary column references
+/// against the evaluation operator's appended slots. Runs once at plan time
+/// after probe-planning fixes each slot's output type; any placeholder left
+/// after this rewrite is a planner bug, not a runtime state.
+pub fn rewrite_scalar_subqueries(
+    expr: BoundExpr,
+    input_width: usize,
+    slot_types: &[DataType],
+) -> Result<BoundExpr, DbError> {
+    if let BoundExpr::ScalarSubquery { slot, .. } = expr {
+        let data_type = slot_types.get(slot).cloned().ok_or_else(|| {
+            DbError::Internal(format!("scalar subquery slot {slot} has no probed type"))
+        })?;
+        return Ok(BoundExpr::Column {
+            index: input_width + slot,
+            data_type,
+        });
+    }
+    crate::planner::map_bound_children_pub(expr, |child| {
+        rewrite_scalar_subqueries(child, input_width, slot_types)
+    })
+}
+
 pub fn child_exprs(expr: &BoundExpr) -> Vec<&BoundExpr> {
     match expr {
-        BoundExpr::SequenceRef { .. } => vec![],
+        BoundExpr::SequenceRef { .. } | BoundExpr::ScalarSubquery { .. } => vec![],
         BoundExpr::Unary { expr, .. }
         | BoundExpr::IsNull { expr, .. }
         | BoundExpr::IsBool { expr, .. }
@@ -1748,6 +1874,7 @@ pub fn materialize_sequence_refs(
     let m = |inner: &BoundExpr| materialize_sequence_refs(inner, row_values, currval);
     let b = |inner: &BoundExpr| -> Result<Box<BoundExpr>, DbError> { Ok(Box::new(m(inner)?)) };
     Ok(match expr {
+        BoundExpr::ScalarSubquery { .. } => expr.clone(),
         BoundExpr::SequenceRef {
             sequence_id,
             schema,

@@ -452,6 +452,10 @@ async fn insert_input_rows(
                 instr: None,
                 view_path: &[],
                 cancel,
+                subquery_outer: None,
+                outer_used_out: None,
+                storage: None,
+                catalog_pin: None,
             };
             let (schema, rows, deferred) = collect_planned_maybe_deferred(source, &ctx)?;
             if schema.len() != width {

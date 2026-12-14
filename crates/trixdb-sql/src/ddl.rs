@@ -414,6 +414,10 @@ pub async fn create_view(
             // Validation is explain-only: no row is ever pulled, so an inert
             // token is correct here.
             cancel: crate::cancel::Cancel::never(),
+            subquery_outer: None,
+            outer_used_out: None,
+            storage: None,
+            catalog_pin: None,
         };
         let planned = plan_query(&create.query, &ctx)?;
         if planned.deferred.is_some() {

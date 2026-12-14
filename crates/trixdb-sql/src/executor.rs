@@ -415,6 +415,150 @@ impl Executor for ProjectExec {
     }
 }
 
+/// Runtime materials a scalar-subquery evaluation needs to re-plan its
+/// captured query per row. Everything is Arc-shared or cheap-cloned from the
+/// outer statement's planning context: row scans read through the SAME
+/// frozen view (exact statement-level read consistency), the catalog is the
+/// SAME pinned cut, and the side transaction exists purely because the
+/// planner's read context requires one for partition metadata visibility —
+/// never for row data.
+pub struct ScalarSubqueryRuntime {
+    pub storage: trixdb_storage::Storage,
+    pub catalog: std::sync::Arc<crate::catalog::CatalogState>,
+    pub frozen: std::sync::Arc<trixdb_storage::FrozenReadView>,
+    pub config: crate::SessionConfig,
+    pub binds: Vec<Value>,
+    pub layout: crate::params::BindLayout,
+    pub cancel: crate::cancel::Cancel,
+}
+
+/// One scalar subquery captured in a projection: the original query AST
+/// (correlation is resolved at bind time inside re-planning, never by text
+/// rewriting), the input-row scope it correlates against, the probed output
+/// type, and whether probe binding observed any outer reference — the
+/// uncorrelated case evaluates once and caches.
+pub struct ScalarSubquerySpec {
+    pub query: sqlparser::ast::Query,
+    pub outer_scope: crate::expr::Scope,
+    pub data_type: DataType,
+    pub correlated: bool,
+}
+
+/// Appends scalar-subquery values to every input row (one column per spec,
+/// in slot order). Per row the captured query re-plans with correlated
+/// references substituted as literals from the row itself — the engine's
+/// literal-baking architecture makes this the natural evaluation mechanism,
+/// at documented re-plan cost. Zero rows yield NULL, two or more raise the
+/// ORA-01427 analogue.
+pub struct SubqueryEvalExec {
+    input: Box<dyn Executor>,
+    specs: Vec<ScalarSubquerySpec>,
+    schema: Vec<ColumnMeta>,
+    runtime: std::sync::Arc<ScalarSubqueryRuntime>,
+    txn: Option<trixdb_storage::Transaction>,
+    cache: Vec<Option<Value>>,
+    limits: OperatorLimits,
+    evaluated: u64,
+}
+
+impl SubqueryEvalExec {
+    pub fn new(
+        input: Box<dyn Executor>,
+        specs: Vec<ScalarSubquerySpec>,
+        schema: Vec<ColumnMeta>,
+        runtime: std::sync::Arc<ScalarSubqueryRuntime>,
+    ) -> Self {
+        let cache = vec![None; specs.len()];
+        Self {
+            input,
+            specs,
+            schema,
+            runtime,
+            txn: None,
+            cache,
+            limits: OperatorLimits::default(),
+            evaluated: 0,
+        }
+    }
+
+    pub(crate) fn with_limits(mut self, limits: OperatorLimits) -> Self {
+        self.limits = limits;
+        self
+    }
+
+    fn eval_subquery(&mut self, slot: usize, row: &Row) -> Result<Value, DbError> {
+        let spec = &self.specs[slot];
+        if !spec.correlated
+            && let Some(value) = &self.cache[slot]
+        {
+            return Ok(value.clone());
+        }
+        if self.txn.is_none() {
+            self.txn = Some(self.runtime.storage.begin()?);
+        }
+        let outer_values = std::sync::Arc::new(
+            row.values[..spec.outer_scope.columns.len().min(row.values.len())].to_vec(),
+        );
+        let used_outer = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let ctx = crate::planner::ReadContext {
+            txn: self.txn.as_ref().unwrap(),
+            frozen: &self.runtime.frozen,
+            catalog: &self.runtime.catalog,
+            config: &self.runtime.config,
+            binds: &self.runtime.binds,
+            layout: &self.runtime.layout,
+            partition_trace: None,
+            explain_only: false,
+            view_path: &[],
+            instr: None,
+            cancel: self.runtime.cancel.clone(),
+            subquery_outer: Some((spec.outer_scope.clone(), Some(outer_values))),
+            outer_used_out: Some(used_outer.clone()),
+            storage: Some(self.runtime.storage.clone()),
+            catalog_pin: Some(self.runtime.catalog.clone()),
+        };
+        let usage = crate::planner::analyze_query_column_usage(&spec.query, self.runtime.config.dialect);
+        let planned = crate::planner::plan_query_with_column_usage(&spec.query, &ctx, &usage)?;
+        let mut exec = planned.exec;
+        let first = exec.next_row()?;
+        let value = match first {
+            None => Value::Null,
+            Some(first_row) => {
+                if exec.next_row()?.is_some() {
+                    return Err(DbError::TypeMismatch(
+                        "single-row subquery returns more than one row (ORA-01427)".into(),
+                    ));
+                }
+                first_row.values.into_iter().next().unwrap_or(Value::Null)
+            }
+        };
+        self.evaluated += 1;
+        if !spec.correlated {
+            self.cache[slot] = Some(value.clone());
+        }
+        Ok(value)
+    }
+}
+
+impl Executor for SubqueryEvalExec {
+    fn schema(&self) -> &[ColumnMeta] {
+        &self.schema
+    }
+
+    fn next_row(&mut self) -> Result<Option<Row>, DbError> {
+        self.limits.poll_cancel(self.evaluated)?;
+        let Some(mut row) = self.input.next_row()? else {
+            return Ok(None);
+        };
+        for slot in 0..self.specs.len() {
+            let value = self.eval_subquery(slot, &row)?;
+            row.values.push(value);
+        }
+        self.evaluated += 1;
+        Ok(Some(row))
+    }
+}
+
 pub struct LimitExec {
     input: Box<dyn Executor>,
     remaining: u64,
@@ -644,6 +788,9 @@ fn key_position_eq(a: &Value, b: &Value, domain: Option<NumericDomain>) -> bool 
 pub(crate) fn collect_expr_columns(expr: &BoundExpr, out: &mut Vec<usize>) {
     match expr {
         BoundExpr::Column { index, .. } => out.push(*index),
+        // Plan-time placeholder rewritten into ordinary column references
+        // before execution; no input columns of its own.
+        BoundExpr::ScalarSubquery { .. } => {}
         BoundExpr::Unary { expr, .. } => collect_expr_columns(expr, out),
         BoundExpr::Binary { left, right, .. } => {
             collect_expr_columns(left, out);

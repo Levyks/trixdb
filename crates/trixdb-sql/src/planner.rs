@@ -65,6 +65,25 @@ pub struct ReadContext<'a, 't> {
     /// Cooperative cancellation token for the executing statement. Scan and
     /// blocking operators poll it at least every 256 examined rows.
     pub cancel: crate::cancel::Cancel,
+    /// Correlation context for planning a scalar subquery body: the outer
+    /// scope references cascade into, plus the row values to substitute as
+    /// literals (None = probe planning, which substitutes NULL purely for
+    /// shape validation). `None` for ordinary statement planning.
+    pub subquery_outer: Option<(Scope, Option<std::sync::Arc<Vec<Value>>>)>,
+    /// Correlation observation channel: when planning a subquery body, the
+    /// binder's outer-resolution hits are mirrored here so the caller can
+    /// distinguish correlated from uncorrelated captures (cache eligibility).
+    pub outer_used_out: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    /// Storage handle for scalar-subquery runtime construction: the
+    /// evaluation operator owns a dedicated read transaction because the
+    /// planner's read context requires one for partition metadata
+    /// visibility. Row data never flows through it — scans read the shared
+    /// frozen view. Absent in probe/describe contexts, where scalar
+    /// subqueries in projections fail honestly if captured.
+    pub storage: Option<trixdb_storage::Storage>,
+    /// Pinned catalog as an Arc for the same runtime: executor trees are
+    /// 'static and cannot borrow the planning frame.
+    pub catalog_pin: Option<std::sync::Arc<crate::catalog::CatalogState>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -140,6 +159,27 @@ pub struct PlannedQuery {
     pub deferred: Option<DeferredProjection>,
 }
 
+/// Bind through a trial clone but merge binder-state mutations back on
+/// success: outer-scope correlation hits and scalar-subquery captures are
+/// semantic observations that must survive the speculative-binding pattern
+/// scan planning uses. On error nothing merges — the statement fails or the
+/// fallback path rebinds cleanly.
+fn bind_preserving(
+    binder: &mut Binder<'_>,
+    expr: &Expr,
+    scope: &Scope,
+) -> Result<BoundExpr, DbError> {
+    let mut trial = binder.clone();
+    let bound = trial.bind(expr, scope)?;
+    binder.used_outer |= trial.used_outer;
+    binder.scalar_subqueries.append(&mut trial.scalar_subqueries);
+    Ok(bound)
+}
+
+fn used_outer_store(cell: &std::sync::atomic::AtomicBool, value: bool) {
+    cell.store(value, std::sync::atomic::Ordering::Relaxed);
+}
+
 pub fn plan_query<'t>(query: &Query, ctx: &ReadContext<'_, 't>) -> Result<PlannedQuery, DbError> {
     let column_usage = analyze_query_column_usage(query, ctx.config.dialect);
     plan_query_with_column_usage(query, ctx, &column_usage)
@@ -167,6 +207,10 @@ pub(crate) fn plan_query_with_column_usage<'t>(
         ));
     }
     let mut binder = Binder::new(ctx.binds, ctx.config, ctx.layout);
+    if let Some((outer_scope, outer_values)) = &ctx.subquery_outer {
+        binder.outer_scope = Some(outer_scope.clone());
+        binder.outer_values = outer_values.clone();
+    }
     let carry_input_for_order =
         query
             .order_by
@@ -323,6 +367,9 @@ pub(crate) fn plan_query_with_column_usage<'t>(
         }),
         None => None,
     };
+    if let Some(used_out) = &ctx.outer_used_out {
+        used_outer_store(used_out, binder.used_outer);
+    }
     Ok(PlannedQuery { exec, deferred })
 }
 
@@ -372,6 +419,7 @@ pub fn map_bound_children_pub(
         BoundExpr::Literal(_)
         | BoundExpr::Column { .. }
         | BoundExpr::SequenceRef { .. }
+        | BoundExpr::ScalarSubquery { .. }
         | BoundExpr::AggregateRef(_) => expr,
         BoundExpr::Unary { op, expr } => BoundExpr::Unary {
             op,
@@ -961,8 +1009,10 @@ fn plan_select<'t>(
     // this expansion: predicates, grouping, ordering, joins and every nested
     // context keep rejecting them at bind time.
     binder.allow_sequence_refs = allow_sequences;
+    binder.allow_scalar_subqueries = true;
     let raw_projection = expand_projection(&select.projection, &input_scope, binder);
     binder.allow_sequence_refs = false;
+    binder.allow_scalar_subqueries = false;
     let raw_projection = raw_projection?;
     let mut output_exprs = Vec::with_capacity(raw_projection.len());
     let mut output_names = Vec::with_capacity(raw_projection.len());
@@ -971,6 +1021,117 @@ fn plan_select<'t>(
         output_names.push(name);
     }
     let projection_has_sequences = output_exprs.iter().any(crate::expr::contains_sequence_ref);
+
+    // Scalar subqueries captured during projection binding (P-sql): each
+    // capture probe-plans once for shape validation and output typing, the
+    // placeholder expressions rewrite into appended-column references, and
+    // the input pipeline gains the evaluation operator below the projection.
+    if !binder.scalar_subqueries.is_empty() {
+        if ctx.subquery_outer.is_some() {
+            return Err(DbError::Unsupported(
+                "nested scalar subqueries are not supported".into(),
+            ));
+        }
+        let captures = std::mem::take(&mut binder.scalar_subqueries);
+        if output_exprs.iter().any(contains_aggregate) {
+            return Err(DbError::Unsupported(
+                "scalar subqueries in aggregate projections are not supported".into(),
+            ));
+        }
+        let storage = ctx.storage.clone().ok_or_else(|| {
+            DbError::Unsupported(
+                "scalar subqueries are not supported in this execution context".into(),
+            )
+        })?;
+        let catalog_pin = ctx.catalog_pin.clone().ok_or_else(|| {
+            DbError::Unsupported(
+                "scalar subqueries are not supported in this execution context".into(),
+            )
+        })?;
+        let mut specs = Vec::with_capacity(captures.len());
+        let mut slot_types = Vec::with_capacity(captures.len());
+        for capture in &captures {
+            if capture.query.body.as_ref().to_string().is_empty() {
+                return Err(DbError::Internal("empty scalar subquery".into()));
+            }
+            // Probe-plan with NULL correlation purely for shape validation
+            // and output typing. Row data is never pulled here.
+            let used_outer = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let probe_ctx = ReadContext {
+                txn: ctx.txn,
+                frozen: ctx.frozen,
+                catalog: ctx.catalog,
+                config: ctx.config,
+                binds: ctx.binds,
+                layout: ctx.layout,
+                partition_trace: None,
+                explain_only: true,
+                view_path: ctx.view_path,
+                instr: None,
+                cancel: ctx.cancel.clone(),
+                subquery_outer: Some((capture.outer_scope.clone(), None)),
+                outer_used_out: Some(used_outer.clone()),
+                storage: Some(storage.clone()),
+                catalog_pin: Some(catalog_pin.clone()),
+            };
+            let probe_usage = analyze_query_column_usage(&capture.query, ctx.config.dialect);
+            let probe = plan_query_with_column_usage(&capture.query, &probe_ctx, &probe_usage)?;
+            let probe_schema = probe.exec.schema().to_vec();
+            drop(probe);
+            if probe_schema.len() != 1 {
+                return Err(DbError::TypeMismatch(format!(
+                    "scalar subquery must return exactly one column, found {} (ORA-00913)",
+                    probe_schema.len()
+                )));
+            }
+            let data_type = probe_schema[0].data_type.clone();
+            let correlated = used_outer.load(std::sync::atomic::Ordering::Relaxed);
+            slot_types.push(data_type.clone());
+            specs.push(crate::executor::ScalarSubquerySpec {
+                query: (*capture.query).clone(),
+                outer_scope: capture.outer_scope.clone(),
+                data_type,
+                correlated,
+            });
+        }
+        // Rewrite placeholders into appended-column references. Slots append
+        // in capture order after the input width.
+        let input_width = input_scope.columns.len();
+        let rewrite = |expr: BoundExpr| -> Result<BoundExpr, DbError> {
+            crate::expr::rewrite_scalar_subqueries(expr, input_width, &slot_types)
+        };
+        output_exprs = output_exprs
+            .iter()
+            .map(|expr| rewrite(expr.clone()))
+            .collect::<Result<Vec<_>, _>>()?;
+        // Wrap the pre-projection pipeline: rows gain one appended value per
+        // slot, evaluated against the row itself.
+        let runtime = std::sync::Arc::new(crate::executor::ScalarSubqueryRuntime {
+            storage,
+            catalog: catalog_pin,
+            frozen: std::sync::Arc::clone(ctx.frozen),
+            config: ctx.config.clone(),
+            binds: ctx.binds.to_vec(),
+            layout: ctx.layout.clone(),
+            cancel: ctx.cancel.clone(),
+        });
+        let mut appended_schema = input_scope.column_meta(true);
+        for (slot, spec) in specs.iter().enumerate() {
+            appended_schema.push(ColumnMeta::new(
+                format!("__subquery_{slot}"),
+                spec.data_type.clone(),
+                true,
+            ));
+        }
+        let limits = crate::executor::OperatorLimits::new(
+            ctx.cancel.clone(),
+            ctx.config.operator_budget_bytes,
+        );
+        relation.exec = Box::new(
+            crate::executor::SubqueryEvalExec::new(relation.exec, specs, appended_schema, runtime)
+                .with_limits(limits),
+        );
+    }
 
     let mut raw_having = select
         .having
@@ -2536,7 +2697,7 @@ fn plan_table_factor<'t>(
                 .push(ScopeColumn::new("ROWNUM", None, DataType::Int64, true));
         }
         let scan_bound = scan_selection
-            .map(|expr| binder.clone().bind(expr, &scope))
+            .map(|expr| bind_preserving(binder, expr, &scope))
             .transpose()?;
         // Correctness rule (D3.2): extraction splits the selection for
         // physical access only. The logical filter is always the whole
@@ -2552,7 +2713,7 @@ fn plan_table_factor<'t>(
             scan_bound.clone()
         } else if mode.whole_selection_in_scope {
             selection
-                .map(|expr| binder.clone().bind(expr, &scope))
+                .map(|expr| bind_preserving(binder, expr, &scope))
                 .transpose()?
         } else {
             scan_bound.clone()
@@ -2777,6 +2938,10 @@ fn plan_table_factor<'t>(
             view_path: &view_path,
             instr: ctx.instr.clone(),
             cancel: ctx.cancel.clone(),
+            subquery_outer: None,
+            outer_used_out: None,
+            storage: ctx.storage.clone(),
+            catalog_pin: ctx.catalog_pin.clone(),
         };
         let planned =
             plan_query(&query, &child_ctx).map_err(|error| invalid_view_error(&view, error))?;
@@ -2802,7 +2967,7 @@ fn plan_table_factor<'t>(
             // Logical filter is the whole selection; extraction-fed scan
             // pieces are physical-only here too.
             selection
-                .map(|expr| binder.clone().bind(expr, &scope))
+                .map(|expr| bind_preserving(binder, expr, &scope))
                 .transpose()?
         } else {
             scan_selection
@@ -2851,7 +3016,7 @@ fn plan_table_factor<'t>(
                 .transpose()?
         } else if mode.whole_selection_in_scope {
             selection
-                .map(|expr| binder.clone().bind(expr, &scope))
+                .map(|expr| bind_preserving(binder, expr, &scope))
                 .transpose()?
         } else {
             scan_selection

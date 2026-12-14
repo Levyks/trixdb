@@ -879,6 +879,9 @@ struct StatementEnv<'a> {
     engine: &'a Engine,
     config: &'a SessionConfig,
     catalog: &'a crate::catalog::CatalogState,
+    /// The pinned catalog cut as an Arc: scalar-subquery evaluation operators
+    /// are 'static and capture this for runtime re-planning.
+    catalog_pin: &'a std::sync::Arc<crate::catalog::CatalogState>,
     /// Cooperative cancellation token of the executing statement, threaded
     /// into scan and blocking operators.
     cancel: crate::cancel::Cancel,
@@ -1503,6 +1506,7 @@ impl Session {
                     engine: &self.engine,
                     config: &self.config,
                     catalog: &pinned,
+                    catalog_pin: &pinned,
                     cancel: cancel.clone(),
                 },
                 txn,
@@ -1677,6 +1681,10 @@ impl Session {
                     // Describe probes never pull a row; cancellation is
                     // irrelevant and the token is inert.
                     cancel: crate::cancel::Cancel::never(),
+                    subquery_outer: None,
+                    outer_used_out: None,
+                    storage: None,
+                    catalog_pin: None,
                 };
                 let planned = plan_query(query, &ctx)?;
                 let schema = match &planned.deferred {
@@ -2386,6 +2394,10 @@ impl Session {
                     view_path: &[],
                     instr: Some(std::sync::Arc::clone(instr)),
                     cancel: env.cancel.clone(),
+                    subquery_outer: None,
+                    outer_used_out: None,
+                    storage: Some(env.engine.inner.storage.clone()),
+                    catalog_pin: Some(env.catalog_pin.clone()),
                 };
                 let planned = if let Some(usage) = prepared_query.column_usage {
                     plan_query_with_column_usage(query, &ctx, usage)?
@@ -2460,6 +2472,10 @@ impl Session {
                         view_path: &[],
                         instr: Some(std::sync::Arc::clone(prepared_query.instr)),
                         cancel: env.cancel.clone(),
+                        subquery_outer: None,
+                        outer_used_out: None,
+                        storage: Some(env.engine.inner.storage.clone()),
+                        catalog_pin: Some(env.catalog_pin.clone()),
                     };
                     // Build and validate the ordinary physical plan, including
                     // access-path selection and pruning, but do not pull rows.
