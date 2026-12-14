@@ -6,6 +6,7 @@ members = [
     "crates/trixdb-sql",
     "crates/trixdb-server-tns",
     "crates/trixdb",
+    "crates/trixdb-difftest",
 ]
 
 [workspace.package]

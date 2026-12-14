@@ -159,5 +159,6 @@ pub fn error_category(error: &DbError) -> &'static str {
         DbError::SetOperationTypeMismatch { .. } => "set_operation_type_mismatch",
         DbError::DistinctOrderByNotSelected(_) => "distinct_order_by_not_selected",
         DbError::PlsqlCompile(_) => "plsql_compile",
+        DbError::Oracle { .. } => "oracle",
     }
 }

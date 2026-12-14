@@ -10,7 +10,7 @@ use trixdb_core::{ColumnMeta, DataType};
 
 use crate::catalog::{TableDef, ViewDef};
 use crate::executor::JoinType;
-use crate::expr::{AggregateSpec, BoundExpr, ScalarSubqueryCapture, Scope};
+use crate::expr::{AggregateSpec, BoundExpr, ScalarSubqueryCapture, Scope, WindowSpec};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum LogicalSetOpKind {
@@ -171,6 +171,12 @@ pub(crate) enum LogicalPlan {
         physical_schema: Vec<ColumnMeta>,
         carry_input_for_order: bool,
     },
+    /// Appends one column per analytic call to every input row.
+    Window {
+        input: Box<LogicalPlan>,
+        specs: Vec<WindowSpec>,
+        output_schema: Vec<ColumnMeta>,
+    },
     Distinct {
         input: Box<LogicalPlan>,
         width: Option<usize>,
@@ -194,6 +200,7 @@ impl LogicalPlan {
             | Self::ConnectBy { output_schema, .. }
             | Self::Join { output_schema, .. }
             | Self::Distinct { output_schema, .. }
+            | Self::Window { output_schema, .. }
             | Self::SetOp { output_schema, .. } => output_schema,
             Self::TableScan(scan) => &scan.scan_schema,
             Self::SysRelScan(sys) => &sys.columns,

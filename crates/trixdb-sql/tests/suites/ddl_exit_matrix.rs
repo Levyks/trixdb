@@ -134,15 +134,17 @@ fn truncate_rejects_open_writer() {
     setup.commit().unwrap();
 
     let engine_w = engine.clone();
+    let (inserted, wait_for_insert) = std::sync::mpsc::channel();
     let writer = std::thread::spawn(move || {
         let mut session = engine_w.session(oracle());
         session
             .execute("INSERT INTO tr VALUES (2, 2)", &[])
             .unwrap();
+        inserted.send(()).unwrap();
         std::thread::sleep(std::time::Duration::from_millis(30));
         session.commit().is_ok()
     });
-    std::thread::sleep(std::time::Duration::from_millis(5));
+    wait_for_insert.recv().unwrap();
 
     let mut ddl = engine.session(oracle());
     ddl.execute("TRUNCATE TABLE tr", &[]).unwrap();

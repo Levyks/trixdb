@@ -96,6 +96,36 @@ impl BoundExpr {
                     Ok(Value::Bool(*negated))
                 }
             }
+            Self::InSubquery {
+                expr,
+                list,
+                negated,
+            } => {
+                let Self::ScalarSubqueryEval {
+                    slot, evaluator, ..
+                } = list.as_ref()
+                else {
+                    return Err(DbError::Internal("IN subquery was not planned".into()));
+                };
+                let candidates = evaluator.eval_list(*slot, row)?;
+                if candidates.is_empty() {
+                    return Ok(Value::Bool(*negated));
+                }
+                let needle = expr.eval(row, aggregate_values)?;
+                let mut saw_null = needle.is_null();
+                for candidate in candidates.iter() {
+                    match compare_sql_values(&needle, candidate)? {
+                        Some(std::cmp::Ordering::Equal) => return Ok(Value::Bool(!*negated)),
+                        None => saw_null = true,
+                        _ => {}
+                    }
+                }
+                Ok(if saw_null {
+                    Value::Null
+                } else {
+                    Value::Bool(*negated)
+                })
+            }
             Self::Like {
                 expr,
                 negated,
@@ -215,6 +245,7 @@ impl BoundExpr {
             | Self::IsBool { .. }
             | Self::Between { .. }
             | Self::InList { .. }
+            | Self::InSubquery { .. }
             | Self::Like { .. } => DataType::Bool,
             Self::Scalar { func, args } => scalar_data_type(*func, args),
             Self::ScalarSubquery { data_type, .. } => data_type.clone(),
@@ -447,6 +478,7 @@ pub fn child_exprs(expr: &BoundExpr) -> Vec<&BoundExpr> {
             out
         }
         BoundExpr::Like { expr, pattern, .. } => vec![expr, pattern],
+        BoundExpr::InSubquery { expr, list, .. } => vec![expr, list],
         BoundExpr::Scalar { args, .. } => args.iter().collect(),
         BoundExpr::Case {
             operand,
@@ -490,6 +522,7 @@ pub fn contains_aggregate(expr: &BoundExpr) -> bool {
         BoundExpr::Like { expr, pattern, .. } => {
             contains_aggregate(expr) || contains_aggregate(pattern)
         }
+        BoundExpr::InSubquery { expr, .. } => contains_aggregate(expr),
         BoundExpr::Scalar { args, .. } => args.iter().any(contains_aggregate),
         BoundExpr::Case {
             operand,
@@ -670,6 +703,15 @@ pub fn materialize_sequence_refs(
     Ok(match expr {
         BoundExpr::ScalarSubquery { .. } => expr.clone(),
         BoundExpr::ScalarSubqueryEval { .. } => expr.clone(),
+        BoundExpr::InSubquery {
+            expr: needle,
+            list,
+            negated,
+        } => BoundExpr::InSubquery {
+            expr: b(needle)?,
+            list: list.clone(),
+            negated: *negated,
+        },
         BoundExpr::SequenceRef {
             sequence_id,
             schema,

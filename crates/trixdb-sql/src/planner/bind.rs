@@ -84,9 +84,7 @@ pub(crate) fn bind_query<'t>(
     ctx: &ReadContext<'_, 't>,
     column_usage: &QueryColumnUsage,
 ) -> Result<LogicalQuery, DbError> {
-    if query.with.is_some() {
-        return Err(DbError::Unsupported("WITH queries are not supported".into()));
-    }
+    let query = &*super::rewrite::lower_query(query, ctx)?;
     if !query.locks.is_empty() || query.for_clause.is_some() || !query.pipe_operators.is_empty() {
         return Err(DbError::Unsupported(
             "locking, FOR XML/JSON, and pipe operators are not supported".into(),
@@ -733,7 +731,9 @@ fn bind_select<'t>(
 
     binder.allow_sequence_refs = allow_sequences;
     binder.allow_scalar_subqueries = true;
+    binder.windows = Some((input_width, Vec::new()));
     let raw_projection = expand_projection(&select.projection, &input_scope, binder);
+    let windows = binder.windows.take().map_or_else(Vec::new, |(_, specs)| specs);
     binder.allow_sequence_refs = false;
     binder.allow_scalar_subqueries = false;
     let raw_projection = raw_projection?;
@@ -770,6 +770,32 @@ fn bind_select<'t>(
     let has_aggregates = output_exprs.iter().any(contains_aggregate)
         || raw_having.as_ref().is_some_and(contains_aggregate)
         || !group_exprs.is_empty();
+    let mut input_scope = input_scope;
+    if !windows.is_empty() {
+        if has_aggregates || projection_has_sequences || proj_subqueries.is_some() {
+            return Err(DbError::Unsupported(
+                "analytic functions cannot yet be combined with aggregation, sequences \
+                 or scalar subqueries in one query block"
+                    .into(),
+            ));
+        }
+        // The appended columns are real input positions for the projection
+        // and for ORDER BY, but invisible to name resolution.
+        for (i, spec) in windows.iter().enumerate() {
+            input_scope.columns.push(ScopeColumn::new(
+                format!("__WINDOW{i}"),
+                None,
+                spec.data_type.clone(),
+                true,
+            ));
+        }
+        let output_schema = input_scope.column_meta(true);
+        relation.plan = LogicalPlan::Window {
+            input: Box::new(relation.plan),
+            specs: windows,
+            output_schema,
+        };
+    }
 
     if projection_has_sequences
         && (has_aggregates
@@ -1512,23 +1538,29 @@ fn bind_table_factor<'t>(
                 "LATERAL derived tables are not supported".into(),
             ));
         }
-        let qualifier = match alias {
-            Some(alias) => {
-                if !alias.columns.is_empty() {
-                    return Err(DbError::Unsupported(
-                        "derived-table column aliases are not supported".into(),
-                    ));
-                }
-                Some(normalize_ident(&alias.name, ctx.config.dialect))
-            }
-            None => None,
-        };
+        let qualifier = alias
+            .as_ref()
+            .map(|alias| normalize_ident(&alias.name, ctx.config.dialect));
         let usage = analyze_query_column_usage(subquery, ctx.config.dialect);
         let inner = bind_query(subquery, ctx, &usage)?;
         if inner.deferred_projection.is_some() {
             return Err(DbError::Unsupported(
                 "sequence pseudocolumns in derived-table projections are not supported".into(),
             ));
+        }
+        let mut inner = inner;
+        if let Some(alias) = alias
+            && !alias.columns.is_empty()
+        {
+            if alias.columns.len() != inner.output_schema.len() {
+                return Err(DbError::Oracle {
+                    code: 32038,
+                    message: "number of column names does not match the query".into(),
+                });
+            }
+            for (column, name) in inner.output_schema.iter_mut().zip(&alias.columns) {
+                column.name = normalize_ident(&name.name, ctx.config.dialect);
+            }
         }
         let mut scope = Scope::default();
         for column in &inner.output_schema {

@@ -174,7 +174,7 @@ fn rownum_predicates_use_oracle_numbering_semantics() {
 }
 
 #[test]
-fn oracle_plus_outer_join_marker_is_rejected_not_inner_joined() {
+fn oracle_plus_outer_join_marker_keeps_the_preserved_row() {
     let (_engine, mut session) = engine_session();
     session
         .execute("CREATE TABLE plus_a (id INTEGER)", &[])
@@ -186,16 +186,19 @@ fn oracle_plus_outer_join_marker_is_rejected_not_inner_joined() {
         .execute("INSERT INTO plus_a VALUES (1)", &[])
         .unwrap();
 
-    let err = session
+    // The marked table is optional: the unmatched row of plus_a survives.
+    let execution = session
         .execute(
-            "SELECT a.id FROM plus_a a, plus_b b WHERE a.id = b.id(+)",
+            "SELECT a.id, b.id FROM plus_a a, plus_b b WHERE a.id = b.id(+)",
             &[],
         )
-        .unwrap_err();
-    assert!(
-        matches!(err, DbError::Unsupported(_)),
-        "expected Unsupported, got {err:?}"
-    );
+        .unwrap();
+    let Outcome::Rows(cursor) = execution.outcome else {
+        panic!("expected rows");
+    };
+    let rows = cursor.into_rows().unwrap();
+    assert_eq!(rows.len(), 1);
+    assert!(rows[0].values[1].is_null());
 }
 
 #[test]

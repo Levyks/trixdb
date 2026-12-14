@@ -379,7 +379,7 @@ impl Executor for HashAggregateExec {
 }
 
 #[derive(Debug)]
-struct AggState {
+pub(super) struct AggState {
     func: AggregateFunc,
     count: u64,
     sum: Value,
@@ -409,7 +409,7 @@ struct AggState {
 }
 
 impl AggState {
-    fn new(spec: &AggregateSpec) -> Self {
+    pub(super) fn new(spec: &AggregateSpec) -> Self {
         let input_column = spec.arg.as_ref().map(|arg| match arg.as_ref() {
             BoundExpr::Column { index, .. } => Some(*index),
             _ => None,
@@ -426,7 +426,7 @@ impl AggState {
         }
     }
 
-    fn update(&mut self, spec: &AggregateSpec, row: &Row) -> Result<(), DbError> {
+    pub(super) fn update(&mut self, spec: &AggregateSpec, row: &Row) -> Result<(), DbError> {
         // Bare-column inputs read the slot directly (P3.2) — same value the
         // evaluator would produce, without the dispatch. Small scalar clones
         // are memcpy-cheap; allocation-bearing values only clone where the
@@ -520,7 +520,7 @@ impl AggState {
         Ok(())
     }
 
-    fn finish(&self) -> Result<Value, DbError> {
+    pub(super) fn finish(&self) -> Result<Value, DbError> {
         Ok(match self.func {
             AggregateFunc::Count => Value::Int64(self.count as i64),
             AggregateFunc::Sum => match self.sum_int {

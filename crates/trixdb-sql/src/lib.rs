@@ -6,6 +6,7 @@ pub mod catalog_codec;
 pub mod config;
 #[cfg(feature = "test-support")]
 pub mod consistency;
+pub mod constraints;
 pub mod controls;
 pub mod datetime;
 pub mod ddl;

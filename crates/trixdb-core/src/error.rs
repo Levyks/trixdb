@@ -87,6 +87,10 @@ pub enum DbError {
     /// spilling is not implemented.
     #[error("resource budget exceeded: {0}")]
     ResourceExceeded(String),
+    /// An Oracle error identified by its own number, for conditions that have
+    /// no dialect-neutral variant.
+    #[error("ORA-{code:05}: {message}")]
+    Oracle { code: u32, message: String },
 }
 
 impl From<std::io::Error> for DbError {

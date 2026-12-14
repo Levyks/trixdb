@@ -66,28 +66,19 @@ fn to_char_null_format_yields_null() {
 }
 
 #[test]
-fn to_char_format_model_rejected_honestly() {
+fn to_char_fill_mode_number_and_unknown_element() {
     let mut s = session();
-    // The unsupported error may surface at row-pull time instead of execute
-    // time depending on the pipeline shape; both paths are checked below.
-    let err = s
-        .execute("SELECT TO_CHAR(5, 'FM999') FROM dual", &[])
-        .err();
-    // One of the two honest paths must fire; a silent wrong answer is the bug.
-    if err.is_none() {
-        let execution = s.execute("SELECT TO_CHAR(5, 'FM999') FROM dual", &[]);
-        match execution {
-            Err(e) => assert!(e.to_string().contains("TO_CHAR"), "got {e}"),
-            Ok(ex) => {
-                if let Outcome::Rows(cursor) = ex.outcome {
-                    assert!(
-                        cursor.into_rows().is_err(),
-                        "format models must not silently evaluate"
-                    );
-                }
-            }
-        }
-    }
+    let v = scalar(&mut s, "SELECT TO_CHAR(5, 'FM999') FROM dual");
+    assert_eq!(v, Value::Varchar("5".into()));
+    // Roman numerals are not implemented and must not evaluate to anything.
+    let failed = match s.execute("SELECT TO_CHAR(5, 'RN') FROM dual", &[]) {
+        Err(_) => true,
+        Ok(execution) => match execution.outcome {
+            Outcome::Rows(cursor) => cursor.into_rows().is_err(),
+            _ => false,
+        },
+    };
+    assert!(failed);
 }
 
 #[test]

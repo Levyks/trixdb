@@ -9,6 +9,7 @@ trixdb-core.workspace = true
 trixdb-storage.workspace = true
 bytes.workspace = true
 chrono.workspace = true
+regex = "1"
 postcard.workspace = true
 rust_decimal.workspace = true
 serde.workspace = true

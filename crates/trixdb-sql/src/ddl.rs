@@ -15,6 +15,7 @@ use crate::catalog::{
     persist_table, persist_view, scan_partitions, write_partition_bucket_guard,
 };
 use crate::config::SessionConfig;
+use crate::constraints::{Declared, referencing};
 use crate::expr::{Binder, Scope};
 use crate::ident::normalize_ident;
 use crate::keyutil::{
@@ -93,6 +94,7 @@ pub fn create_table(
     let mut unique_sets: Vec<(Option<String>, Vec<usize>)> = Vec::new();
     // Non-unique bare indexes declared inline (MySQL KEY/INDEX members).
     let mut plain_index_sets: Vec<(Option<String>, Vec<usize>)> = Vec::new();
+    let mut declared: Vec<Declared<'_>> = Vec::new();
 
     for ast_column in &create.columns {
         let column_name = normalize_ident(&ast_column.name, config.dialect);
@@ -140,6 +142,24 @@ pub fn create_table(
                         .map(|ident| normalize_ident(ident, config.dialect));
                     unique_sets.push((constraint_name, vec![column_idx]));
                 }
+                ColumnOption::Check(check) => declared.push(Declared::Check {
+                    name: option_def
+                        .name
+                        .as_ref()
+                        .or(check.name.as_ref())
+                        .map(|ident| normalize_ident(ident, config.dialect)),
+                    column: Some(column_idx),
+                    check,
+                }),
+                ColumnOption::ForeignKey(key) => declared.push(Declared::ForeignKey {
+                    name: option_def
+                        .name
+                        .as_ref()
+                        .or(key.name.as_ref())
+                        .map(|ident| normalize_ident(ident, config.dialect)),
+                    columns: vec![column_idx],
+                    key,
+                }),
                 ColumnOption::Comment(_) | ColumnOption::DialectSpecific(_) => {}
                 other => {
                     return Err(DbError::Unsupported(format!(
@@ -186,6 +206,32 @@ pub fn create_table(
                     resolve_index_columns(&columns, &index.columns, config)?,
                 ));
             }
+            TableConstraint::Check(check) => declared.push(Declared::Check {
+                name: check
+                    .name
+                    .as_ref()
+                    .map(|ident| normalize_ident(ident, config.dialect)),
+                column: None,
+                check,
+            }),
+            TableConstraint::ForeignKey(key) => declared.push(Declared::ForeignKey {
+                name: key
+                    .name
+                    .as_ref()
+                    .map(|ident| normalize_ident(ident, config.dialect)),
+                columns: key
+                    .columns
+                    .iter()
+                    .map(|ident| {
+                        let column = normalize_ident(ident, config.dialect);
+                        columns
+                            .iter()
+                            .position(|c| c.name == column)
+                            .ok_or(DbError::ColumnNotFound(column))
+                    })
+                    .collect::<Result<_, _>>()?,
+                key,
+            }),
             other => {
                 return Err(DbError::Unsupported(format!(
                     "table constraint `{other}` is not supported"
@@ -323,7 +369,7 @@ pub fn create_table(
     }
     let _ = next_index_id;
 
-    let table = TableDef {
+    let mut table = TableDef {
         id: table_id,
         schema,
         spelling: crate::ident::raw_object_spelling(&create.name).unwrap_or_default(),
@@ -333,7 +379,10 @@ pub fn create_table(
         indexes,
         partition,
         creation: crate::config::CreationContext::capture(config),
+        checks: Vec::new(),
+        foreign_keys: Vec::new(),
     };
+    crate::constraints::define(&mut table, declared, catalog, config)?;
     crate::catalog::ensure_namespace_in_txn(txn, &table.schema)?;
     persist_table(txn, &table)?;
 
@@ -867,6 +916,16 @@ pub fn truncate_table_partitions(
         None => available,
     };
 
+    if referencing(catalog, &table)
+        .iter()
+        .any(|(child, _)| child.id != table.id)
+    {
+        return Err(DbError::Oracle {
+            code: 2266,
+            message: "unique/primary keys in table referenced by enabled foreign keys".into(),
+        });
+    }
+
     let (row_start, row_end) = key_codec::table_range(table.id);
     let mut affected = 0u64;
     for partition in selected {
@@ -895,6 +954,7 @@ pub fn drop_object(
     object_type: &ObjectType,
     if_exists: bool,
     names: &[sqlparser::ast::ObjectName],
+    cascade_constraints: bool,
 ) -> Result<Vec<DroppedObject>, DbError> {
     let mut dropped = Vec::new();
     for name in names {
@@ -908,6 +968,23 @@ pub fn drop_object(
                     }
                     return Err(DbError::TableNotFound(format!("{schema}.{object_name}")));
                 };
+                for (child, _) in referencing(catalog, &table) {
+                    if child.id == table.id {
+                        continue;
+                    }
+                    if !cascade_constraints {
+                        return Err(DbError::Oracle {
+                            code: 2449,
+                            message: "unique/primary keys in table referenced by foreign keys"
+                                .into(),
+                        });
+                    }
+                    let mut child = child.as_ref().clone();
+                    child.foreign_keys.retain(|key| {
+                        key.parent_schema != table.schema || key.parent_table != table.name
+                    });
+                    persist_table(txn, &child)?;
+                }
                 let physical_partitions = drop_table(txn, &table)?;
                 dropped.push(DroppedObject {
                     schema,

@@ -155,6 +155,15 @@ fn optimize_plan(plan: LogicalPlan) -> LogicalPlan {
             physical_schema,
             carry_input_for_order,
         },
+        LogicalPlan::Window {
+            input,
+            specs,
+            output_schema,
+        } => LogicalPlan::Window {
+            input: Box::new(optimize_plan(*input)),
+            specs,
+            output_schema,
+        },
         LogicalPlan::Distinct {
             input,
             width,
@@ -193,6 +202,7 @@ pub(crate) fn fold_constants(expr: BoundExpr) -> BoundExpr {
         | BoundExpr::SequenceRef { .. }
         | BoundExpr::ScalarSubquery { .. }
         | BoundExpr::ScalarSubqueryEval { .. }
+        | BoundExpr::InSubquery { .. }
         | BoundExpr::Aggregate(_)
         | BoundExpr::AggregateRef(_)
         | BoundExpr::Case { .. } => return expr,

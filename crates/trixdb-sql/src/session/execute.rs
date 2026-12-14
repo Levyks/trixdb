@@ -989,6 +989,8 @@ impl Session {
         self.cancel_handle.install(signal);
         let _slot_guard = CancelSlotGuard(Some(self.cancel_handle.clone()));
         let has_sequence = insert_values_has_sequence(insert);
+        let mut constraints = crate::constraints::Statement::new(&pinned, &program.table)
+            .map_err(|error| crate::prepared::BatchFailure { row: 0, error })?;
         let mut affected = 0u64;
         for (index, args) in rows.iter().enumerate() {
             // Cancellation + executor fairness at the batch level (G): the
@@ -1014,7 +1016,13 @@ impl Session {
                     first_rowid,
                     index,
                     has_sequence,
-                );
+                    &mut constraints,
+                )
+                // Each row of an array insert is its own statement.
+                .and_then(|()| {
+                    let txn = self.txn.as_mut().expect("batch transaction ensured");
+                    constraints.finish(txn, &cancel)
+                });
             match row_result {
                 Ok(()) => affected += 1,
                 Err(error) => {
@@ -1039,6 +1047,7 @@ impl Session {
         first_rowid: Option<i64>,
         index: usize,
         has_sequence: bool,
+        constraints: &mut crate::constraints::Statement<'_>,
     ) -> Result<(), DbError> {
         use crate::dml::InputCell;
         let Some(source) = &insert.source else {
@@ -1133,6 +1142,7 @@ impl Session {
             &program.table,
             &row,
         )?;
+        constraints.row_written(&row)?;
         crate::rowstore::write_row_and_indexes_visible(
             txn,
             pinned,
@@ -1447,10 +1457,18 @@ impl Session {
                 object_type,
                 if_exists,
                 names,
+                cascade,
                 ..
             } => {
-                let dropped =
-                    drop_object(txn, catalog_state, config, object_type, *if_exists, names)?;
+                let dropped = drop_object(
+                    txn,
+                    catalog_state,
+                    config,
+                    object_type,
+                    *if_exists,
+                    names,
+                    *cascade,
+                )?;
                 let physical_partitions = dropped
                     .iter()
                     .flat_map(|object| object.physical_partitions.iter().copied())

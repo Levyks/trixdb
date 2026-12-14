@@ -45,6 +45,7 @@ pub fn oracle(error: &DbError) -> u32 {
         DbError::DistinctOrderByNotSelected(_) => 1791,
         // ORA-06550: the PL/SQL compilation umbrella code.
         DbError::PlsqlCompile(_) => 6550,
+        DbError::Oracle { code, .. } => *code,
     }
 }
 
@@ -75,6 +76,7 @@ pub fn mysql(error: &DbError) -> u16 {
         // for operator budgets.
         DbError::Cancelled => 1317,
         DbError::ResourceExceeded(_) => 1031,
+        DbError::Oracle { .. } => 1105,
         // ER_SUBQUERY_NO_1_ROW (1242): exact MySQL analogue of ORA-01427.
         DbError::SingleRowSubqueryMultiRow => 1242,
         // ER_OPERAND_COLUMNS (1241): exact analogue of ORA-00913.

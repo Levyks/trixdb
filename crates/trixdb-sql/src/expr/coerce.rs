@@ -108,7 +108,7 @@ pub(super) fn trunc_digit_count(second: &Option<Value>) -> Result<i64, DbError> 
     Ok(raw.clamp(-64, 64))
 }
 
-pub(super) fn value_to_i64(value: &Value, fn_name: &str) -> Result<i64, DbError> {
+pub(crate) fn value_to_i64(value: &Value, fn_name: &str) -> Result<i64, DbError> {
     match value {
         Value::Int64(v) => Ok(*v),
         Value::Decimal(v) => i64::try_from(v.trunc()).map_err(|_| {
@@ -126,7 +126,7 @@ pub(super) fn value_to_i64(value: &Value, fn_name: &str) -> Result<i64, DbError>
     }
 }
 
-pub(super) fn value_to_f64(value: &Value, fn_name: &str) -> Result<f64, DbError> {
+pub(crate) fn value_to_f64(value: &Value, fn_name: &str) -> Result<f64, DbError> {
     let out = match value {
         Value::Int64(v) => *v as f64,
         Value::Decimal(v) => v.to_string().parse::<f64>().map_err(|_| {
