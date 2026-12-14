@@ -2695,6 +2695,56 @@ impl Session {
                     Vec::new(),
                 ))
             }
+            Statement::Analyze(analyze) => {
+                // ANALYZE gathers optimizer statistics. Statistics are cost
+                // inputs only — they never change query results — and this
+                // engine's planner does not consume them, so the statement
+                // is a semantic no-op here rather than invented data. The
+                // named table must still resolve, exactly like Oracle's
+                // ORA-00942 for a missing object; dictionary statistics
+                // columns honestly remain NULL.
+                let Some(table_name) = &analyze.table_name else {
+                    return Err(DbError::Unsupported(
+                        "ANALYZE without a table target is not supported".into(),
+                    ));
+                };
+                let parts = &table_name.0;
+                let (schema, name) = match parts.as_slice() {
+                    [one] => {
+                        let ident = one.as_ident().ok_or_else(|| {
+                            DbError::Unsupported("dynamic ANALYZE table name".into())
+                        })?;
+                        (
+                            config.schema.clone(),
+                            crate::ident::normalize_ident(ident, config.dialect),
+                        )
+                    }
+                    [schema_part, name_part] => {
+                        let schema_ident = schema_part.as_ident().ok_or_else(|| {
+                            DbError::Unsupported("dynamic ANALYZE table name".into())
+                        })?;
+                        let name_ident = name_part.as_ident().ok_or_else(|| {
+                            DbError::Unsupported("dynamic ANALYZE table name".into())
+                        })?;
+                        (
+                            crate::ident::normalize_ident(schema_ident, config.dialect),
+                            crate::ident::normalize_ident(name_ident, config.dialect),
+                        )
+                    }
+                    _ => {
+                        return Err(DbError::Unsupported(
+                            "too many qualification parts in ANALYZE table name".into(),
+                        ));
+                    }
+                };
+                if catalog_state.table(&schema, &name).is_none() {
+                    return Err(DbError::TableNotFound(format!("{schema}.{name}")));
+                }
+                Ok((
+                    StatementOutput::Done(DoneOutput::Affected(0)),
+                    Vec::new(),
+                ))
+            }
             other => Err(DbError::Unsupported(format!(
                 "unsupported SQL statement `{other}`"
             ))),

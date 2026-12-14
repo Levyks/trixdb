@@ -611,3 +611,28 @@ noop-accept vs honest unsupported; Hibernate usage analysis needed).
 2. P5 metadata acceptance: full MetaProbe matrix + Hibernate startup probe.
 3. P7-gap-1: python-oracledb refcursor framing iteration.
 4. Continue P2 surface as application probes demand.
+
+### ANALYZE TABLE + statistics columns — COMPLETE, MetaProbe 6/6 green
+Decision: ANALYZE TABLE ... COMPUTE STATISTICS is a semantic no-op, NOT
+invented data. Optimizer statistics are cost inputs only — they never
+change query results — and this engine's planner consumes none, so there
+is nothing to compute. The statement validates table existence exactly
+like Oracle (ORA-00942 for missing objects) and reports success.
+Dictionary statistics columns (ALL_TABLES.NUM_ROWS/BLOCKS,
+ALL_INDEXES.DISTINCT_KEYS/LEAF_BLOCKS plus TABLE_OWNER) exist with honest
+NULL values. 3 tests in analyze_stats.rs.
+DRIVER-VERIFIED ojdbc8 21.1.0.0: **all six MetaProbe operations green —
+getSchemas, getTables, getColumns, getPrimaryKeys, getIndexInfo (rows=2:
+table-statistics row + index row), getTypeInfo** — with connection reuse
+throughout and zero hangs. This completes the DatabaseMetaData surface
+that ORM tooling (Hibernate et al.) exercises at startup.
+
+### Exact next actions
+1. P5 metadata acceptance: extend MetaProbe beyond the six core operations
+   (getExportedKeys/ImportedKeys getTablePrivileges, etc. — capture first,
+   honest unsupported where surface is missing).
+2. Hibernate startup probe against real application-shaped DDL — the
+   original hanging-application reproduction territory.
+3. P7-gap-1: python-oracledb refcursor framing iteration.
+4. Wire-fidelity sweep: ojdbc11/ODP.NET driver matrix on the green
+   metadata operations.

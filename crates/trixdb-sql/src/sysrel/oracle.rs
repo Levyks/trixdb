@@ -120,13 +120,21 @@ fn date() -> DataType {
 fn virtual_schema(table: VirtualTable) -> Vec<ColumnMeta> {
     match table {
         VirtualTable::Dual => vec![meta("X", varchar())],
-        VirtualTable::UserTables => {
-            vec![meta("TABLE_NAME", varchar()), meta("TABLE_TYPE", varchar())]
-        }
+        // NUM_ROWS/BLOCKS are optimizer statistics: this engine gathers
+        // none (ANALYZE is a documented no-op), so rows honestly report
+        // NULL rather than invented cardinalities.
+        VirtualTable::UserTables => vec![
+            meta("TABLE_NAME", varchar()),
+            meta("TABLE_TYPE", varchar()),
+            meta("NUM_ROWS", int()),
+            meta("BLOCKS", int()),
+        ],
         VirtualTable::AllTables => vec![
             meta("OWNER", varchar()),
             meta("TABLE_NAME", varchar()),
             meta("TABLE_TYPE", varchar()),
+            meta("NUM_ROWS", int()),
+            meta("BLOCKS", int()),
         ],
         VirtualTable::UserViews => {
             vec![meta("VIEW_NAME", varchar()), meta("TEXT", varchar())]
@@ -157,12 +165,18 @@ fn virtual_schema(table: VirtualTable) -> Vec<ColumnMeta> {
             meta("INDEX_NAME", varchar()),
             meta("TABLE_NAME", varchar()),
             meta("UNIQUENESS", varchar()),
+            meta("TABLE_OWNER", varchar()),
+            meta("DISTINCT_KEYS", int()),
+            meta("LEAF_BLOCKS", int()),
         ],
         VirtualTable::AllIndexes => vec![
             meta("OWNER", varchar()),
             meta("INDEX_NAME", varchar()),
             meta("TABLE_NAME", varchar()),
             meta("UNIQUENESS", varchar()),
+            meta("TABLE_OWNER", varchar()),
+            meta("DISTINCT_KEYS", int()),
+            meta("LEAF_BLOCKS", int()),
         ],
         VirtualTable::UserTabPartitions => vec![
             meta("TABLE_NAME", varchar()),
@@ -376,6 +390,8 @@ fn scan_relation_rows(
                 }
                 values.push(Value::Varchar(table_def.name.clone()));
                 values.push(Value::Varchar("TABLE".into()));
+                values.push(Value::Null);
+                values.push(Value::Null);
                 rows.push(Row::new(values));
             }
         }
@@ -470,6 +486,9 @@ fn scan_relation_rows(
                         Value::Varchar(index.name.clone()),
                         Value::Varchar(table_def.name.clone()),
                         Value::Varchar(if index.unique { "UNIQUE" } else { "NONUNIQUE" }.into()),
+                        Value::Varchar(table_def.schema.clone()),
+                        Value::Null,
+                        Value::Null,
                     ]);
                     rows.push(Row::new(values));
                 }
