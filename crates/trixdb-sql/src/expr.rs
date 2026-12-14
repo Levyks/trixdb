@@ -146,6 +146,18 @@ pub enum BoundExpr {
         slot: usize,
         data_type: DataType,
     },
+    /// Demand-driven scalar subquery reference: self-contained expression
+    /// node produced by the planner's rewrite pass. Carrying the shared
+    /// evaluator inside the expression makes evaluation lazy by construction
+    /// — the subquery runs exactly when a consuming expression demands the
+    /// value, so CASE/COALESCE branches that are never selected never run
+    /// their subquery (Oracle-verified short-circuit semantics). The
+    /// appended-column machinery does not exist for these.
+    ScalarSubqueryEval {
+        slot: usize,
+        data_type: DataType,
+        evaluator: std::sync::Arc<crate::executor::ScalarSubqueryEvaluator>,
+    },
     Unary {
         op: UnaryOperator,
         expr: Box<BoundExpr>,
@@ -1123,6 +1135,9 @@ impl BoundExpr {
             Self::ScalarSubquery { slot, .. } => Err(DbError::Internal(format!(
                 "scalar subquery slot {slot} reached scalar evaluation without planner rewrite"
             ))),
+            Self::ScalarSubqueryEval {
+                slot, evaluator, ..
+            } => evaluator.eval_slot(*slot, row),
             Self::Column { index, .. } => row.values.get(*index).cloned().ok_or_else(|| {
                 DbError::Internal(format!("row column index {index} out of bounds"))
             }),
@@ -1285,6 +1300,7 @@ impl BoundExpr {
                 Value::Bytes(_) => DataType::Bytes,
             },
             Self::Column { data_type, .. } => data_type.clone(),
+            Self::ScalarSubqueryEval { data_type, .. } => data_type.clone(),
             Self::Unary { op, expr } => match op {
                 UnaryOperator::Not | UnaryOperator::BangNot => DataType::Bool,
                 _ => expr.data_type(),
@@ -1983,28 +1999,34 @@ pub fn shift_bound_columns(expr: BoundExpr, shift: usize) -> Result<BoundExpr, D
     crate::planner::map_bound_children_pub(expr, |child| shift_bound_columns(child, shift))
 }
 
-pub fn rewrite_scalar_subqueries(
-    expr: BoundExpr,
-    input_width: usize,
+/// Demand-driven variant of the scalar-subquery rewrite: placeholders
+/// become self-contained `ScalarSubqueryEval` nodes sharing one evaluator,
+/// so each subquery runs exactly when a consuming expression demands its
+/// value — never for rows or branches that never read it. No row-layout
+/// surgery is involved, which is the point: CASE/COALESCE short-circuit
+/// semantics (Oracle-verified) fall out of ordinary expression evaluation.
+pub fn rewrite_scalar_subqueries_lazy(
+    expr: &BoundExpr,
     slot_types: &[DataType],
+    evaluator: &std::sync::Arc<crate::executor::ScalarSubqueryEvaluator>,
 ) -> Result<BoundExpr, DbError> {
-    if let BoundExpr::ScalarSubquery { slot, .. } = expr {
-        let data_type = slot_types.get(slot).cloned().ok_or_else(|| {
-            DbError::Internal(format!("scalar subquery slot {slot} has no probed type"))
-        })?;
-        return Ok(BoundExpr::Column {
-            index: input_width + slot,
-            data_type,
+    if let BoundExpr::ScalarSubquery { slot, data_type } = expr {
+        return Ok(BoundExpr::ScalarSubqueryEval {
+            slot: *slot,
+            data_type: slot_types.get(*slot).cloned().unwrap_or_else(|| data_type.clone()),
+            evaluator: std::sync::Arc::clone(evaluator),
         });
     }
-    crate::planner::map_bound_children_pub(expr, |child| {
-        rewrite_scalar_subqueries(child, input_width, slot_types)
+    crate::planner::map_bound_children_pub(expr.clone(), |child| {
+        rewrite_scalar_subqueries_lazy(&child, slot_types, evaluator)
     })
 }
 
 pub fn child_exprs(expr: &BoundExpr) -> Vec<&BoundExpr> {
     match expr {
-        BoundExpr::SequenceRef { .. } | BoundExpr::ScalarSubquery { .. } => vec![],
+        BoundExpr::SequenceRef { .. }
+        | BoundExpr::ScalarSubquery { .. }
+        | BoundExpr::ScalarSubqueryEval { .. } => vec![],
         BoundExpr::Unary { expr, .. }
         | BoundExpr::IsNull { expr, .. }
         | BoundExpr::IsBool { expr, .. }
@@ -2242,6 +2264,7 @@ pub fn materialize_sequence_refs(
     let b = |inner: &BoundExpr| -> Result<Box<BoundExpr>, DbError> { Ok(Box::new(m(inner)?)) };
     Ok(match expr {
         BoundExpr::ScalarSubquery { .. } => expr.clone(),
+        BoundExpr::ScalarSubqueryEval { .. } => expr.clone(),
         BoundExpr::SequenceRef {
             sequence_id,
             schema,

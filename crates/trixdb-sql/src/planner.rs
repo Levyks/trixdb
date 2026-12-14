@@ -436,6 +436,7 @@ pub fn map_bound_children_pub(
         | BoundExpr::Column { .. }
         | BoundExpr::SequenceRef { .. }
         | BoundExpr::ScalarSubquery { .. }
+        | BoundExpr::ScalarSubqueryEval { .. }
         | BoundExpr::AggregateRef(_) => expr,
         BoundExpr::Unary { op, expr } => BoundExpr::Unary {
             op,
@@ -1009,19 +1010,19 @@ fn build_subquery_specs(
 
 /// Wrap a pipeline executor with per-row subquery evaluation: rows gain
 /// one appended value per spec, evaluated against the row itself.
-fn wrap_subquery_eval(
-    exec: Box<dyn Executor>,
-    input_meta: Vec<ColumnMeta>,
-    specs: Vec<crate::executor::ScalarSubquerySpec>,
+/// Execution-time context shared by every scalar-subquery evaluation in
+/// one statement: storage/catalog pinned to the statement's read view so
+/// all evaluations observe one consistent snapshot.
+fn subquery_runtime(
     ctx: &ReadContext<'_, '_>,
-) -> Result<Box<dyn Executor>, DbError> {
+) -> Result<crate::executor::ScalarSubqueryRuntime, DbError> {
     let storage = ctx.storage.clone().ok_or_else(|| {
         DbError::Unsupported("subqueries are not supported in this execution context".into())
     })?;
     let catalog_pin = ctx.catalog_pin.clone().ok_or_else(|| {
         DbError::Unsupported("subqueries are not supported in this execution context".into())
     })?;
-    let runtime = std::sync::Arc::new(crate::executor::ScalarSubqueryRuntime {
+    Ok(crate::executor::ScalarSubqueryRuntime {
         storage,
         catalog: catalog_pin,
         frozen: std::sync::Arc::clone(ctx.frozen),
@@ -1029,23 +1030,7 @@ fn wrap_subquery_eval(
         binds: ctx.binds.to_vec(),
         layout: ctx.layout.clone(),
         cancel: ctx.cancel.clone(),
-    });
-    let mut appended_schema = input_meta;
-    for (slot, spec) in specs.iter().enumerate() {
-        appended_schema.push(ColumnMeta::new(
-            format!("__subquery_{slot}"),
-            spec.data_type.clone(),
-            true,
-        ));
-    }
-    let limits = crate::executor::OperatorLimits::new(
-        ctx.cancel.clone(),
-        ctx.config.operator_budget_bytes,
-    );
-    Ok(Box::new(
-        crate::executor::SubqueryEvalExec::new(exec, specs, appended_schema, runtime)
-            .with_limits(limits),
-    ))
+    })
 }
 
 fn plan_select<'t>(
@@ -1183,36 +1168,18 @@ fn plan_select<'t>(
             }
             let captures = std::mem::take(&mut binder.scalar_subqueries);
             let (specs, slot_types) = build_subquery_specs(&captures, ctx)?;
-            // ROWNUM sits in the scope but only enters rows physically when
-            // the numbering operator wraps the pipeline AFTER the ordinary
-            // filter — evaluation columns append at scan width instead.
-            // Mirroring that exact layout in the scope (hidden columns
-            // inserted ahead of ROWNUM) keeps every downstream index —
-            // ROWNUM references included — correct by construction.
-            let scan_width = relation
-                .scope
-                .columns
-                .iter()
-                .position(|column| column.name == "ROWNUM")
-                .unwrap_or(relation.scope.columns.len());
-            let input_meta = relation.scope.columns[..scan_width]
-                .iter()
-                .map(|column| ColumnMeta::new(column.name.clone(), column.data_type.clone(), true))
-                .collect();
-            for (slot, data_type) in slot_types.iter().enumerate() {
-                relation.scope.columns.insert(
-                    scan_width + slot,
-                    crate::expr::ScopeColumn::new(
-                        format!("__where_subquery_{slot}"),
-                        None,
-                        data_type.clone(),
-                        true,
-                    ),
-                );
-            }
-            relation.exec = wrap_subquery_eval(relation.exec, input_meta, specs, ctx)?;
+            // Demand-driven evaluation: placeholders rewrite into
+            // self-contained nodes sharing one evaluator — no pipeline
+            // operator, no appended columns, no scope surgery. The subquery
+            // runs exactly when the predicate consumes its value.
+            let evaluator = std::sync::Arc::new(crate::executor::ScalarSubqueryEvaluator::new(
+                specs,
+                subquery_runtime(ctx)?,
+            ));
             bound
-                .map(|expr| crate::expr::rewrite_scalar_subqueries(expr, scan_width, &slot_types))
+                .map(|expr| {
+                    crate::expr::rewrite_scalar_subqueries_lazy(&expr, &slot_types, &evaluator)
+                })
                 .transpose()?
         } else {
             bound
@@ -1305,15 +1272,18 @@ fn plan_select<'t>(
             ));
         }
         let (specs, slot_types) = build_subquery_specs(&captures, ctx)?;
-        // Rewrite placeholders into appended-column references. Slots append
-        // in capture order after the physical input width — which includes
-        // any columns a WHERE-stage evaluation appended below.
-        let input_width = input_scope.columns.len();
+        // Demand-driven: projection placeholders become self-contained
+        // nodes. Unselected CASE/COALESCE branches never evaluate their
+        // subquery (Oracle-verified short-circuit semantics) because no
+        // eager evaluation operator exists at all.
+        let evaluator = std::sync::Arc::new(crate::executor::ScalarSubqueryEvaluator::new(
+            specs,
+            subquery_runtime(ctx)?,
+        ));
         output_exprs = output_exprs
             .iter()
-            .map(|expr| crate::expr::rewrite_scalar_subqueries(expr.clone(), input_width, &slot_types))
+            .map(|expr| crate::expr::rewrite_scalar_subqueries_lazy(expr, &slot_types, &evaluator))
             .collect::<Result<Vec<_>, _>>()?;
-        relation.exec = wrap_subquery_eval(relation.exec, input_scope.column_meta(true), specs, ctx)?;
     }
 
     let mut raw_having = select

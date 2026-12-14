@@ -63,3 +63,19 @@ Resume protocol: read this file + `git log --oneline` + `git status` in all thre
 - serve.exe locks build outputs; kill owned serve process before rebuilding (owned = started by us)
 - ODP.NET probe: C:\Users\Levyks\dev\odp-probe (verify), port 15299 serve, SCOTT/trixdb/FREEPDB1
 - Java harness copy: must use disposable copy, never modify existing checkouts
+
+## Demand-driven scalar subqueries — IN PROGRESS (uncommitted at ledger time)
+
+Architecture change replacing eager appended-column evaluation:
+- Scalar subqueries now rewrite into self-contained `ScalarSubqueryEval`
+  expression nodes carrying an `Arc<ScalarSubqueryEvaluator>`; evaluation
+  happens exactly when a consuming expression demands the value.
+- Removed: `SubqueryEvalExec` operator, `wrap_subquery_eval`, scope/row-layout
+  surgery, eager `rewrite_scalar_subqueries`.
+- Oracle-verified semantics now correct: unselected CASE/COALESCE branches
+  never evaluate their subquery (probe result: 7).
+- Permanent tests: `subquery_shortcircuit.rs` 6/6, `scalar_subquery` 6/6,
+  `exists_probe` 8/8, `exists_cardinality` 6/6, independent audit probe green.
+- Known follow-up: AND/OR do not short-circuit (legal — SQL predicate order
+  undefined); recorded as optional optimization, not a correctness defect.
+- Clippy trixdb-sql clean. Full sql-crate sweep running at commit time.

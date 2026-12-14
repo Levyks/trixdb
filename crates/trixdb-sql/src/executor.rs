@@ -447,64 +447,79 @@ pub struct ScalarSubquerySpec {
     pub first_row_only: bool,
 }
 
-/// Appends scalar-subquery values to every input row (one column per spec,
-/// in slot order). Per row the captured query re-plans with correlated
-/// references substituted as literals from the row itself — the engine's
-/// literal-baking architecture makes this the natural evaluation mechanism,
-/// at documented re-plan cost. Zero rows yield NULL, two or more raise the
-/// ORA-01427 analogue.
-pub struct SubqueryEvalExec {
-    input: Box<dyn Executor>,
+/// Demand-driven scalar-subquery evaluation context shared by every
+/// reference within one statement execution. The planner rewrites scalar
+/// subquery markers into self-contained expression nodes carrying an `Arc`
+/// to this evaluator; evaluation happens exactly when an expression consumes
+/// the value — CASE/COALESCE branches that are never selected never run
+/// their subquery, so a multi-row branch only raises when actually selected
+/// (Oracle-verified short-circuit semantics). Correlated captures re-plan
+/// per row with outer references substituted as literals — the engine's
+/// literal-baking architecture — at documented re-plan cost; uncorrelated
+/// captures evaluate at most once per execution behind the cache.
+///
+/// Consistency: every evaluation plans and scans through the statement's
+/// pinned catalog and frozen read view, so all rows observe one read view.
+/// The lazily-created side transaction exists purely because the planner's
+/// read context requires one for partition metadata visibility — never for
+/// row data.
+pub struct ScalarSubqueryEvaluator {
     specs: Vec<ScalarSubquerySpec>,
-    schema: Vec<ColumnMeta>,
-    runtime: std::sync::Arc<ScalarSubqueryRuntime>,
-    txn: Option<trixdb_storage::Transaction>,
-    cache: Vec<Option<Value>>,
-    limits: OperatorLimits,
-    evaluated: u64,
+    runtime: ScalarSubqueryRuntime,
+    txn: std::sync::Mutex<Option<trixdb_storage::Transaction>>,
+    cache: Vec<std::sync::Mutex<Option<Value>>>,
 }
 
-impl SubqueryEvalExec {
-    pub fn new(
-        input: Box<dyn Executor>,
-        specs: Vec<ScalarSubquerySpec>,
-        schema: Vec<ColumnMeta>,
-        runtime: std::sync::Arc<ScalarSubqueryRuntime>,
-    ) -> Self {
-        let cache = vec![None; specs.len()];
+impl ScalarSubqueryEvaluator {
+    pub fn new(specs: Vec<ScalarSubquerySpec>, runtime: ScalarSubqueryRuntime) -> Self {
+        let cache = specs.iter().map(|_| std::sync::Mutex::new(None)).collect();
         Self {
-            input,
             specs,
-            schema,
             runtime,
-            txn: None,
+            txn: std::sync::Mutex::new(None),
             cache,
-            limits: OperatorLimits::default(),
-            evaluated: 0,
         }
     }
 
-    pub(crate) fn with_limits(mut self, limits: OperatorLimits) -> Self {
-        self.limits = limits;
-        self
+    pub fn slot_count(&self) -> usize {
+        self.specs.len()
     }
 
-    fn eval_subquery(&mut self, slot: usize, row: &Row) -> Result<Value, DbError> {
-        let spec = &self.specs[slot];
-        if !spec.correlated
-            && let Some(value) = &self.cache[slot]
-        {
-            return Ok(value.clone());
+    /// Evaluate one slot against the current expression row. Demand-driven:
+    /// invoked exactly when the consuming expression evaluates.
+    pub fn eval_slot(&self, slot: usize, row: &Row) -> Result<Value, DbError> {
+        let spec = self.specs.get(slot).ok_or_else(|| {
+            DbError::Internal(format!("scalar subquery slot {slot} out of range"))
+        })?;
+        if !spec.correlated {
+            let cached = self.cache[slot].lock().unwrap();
+            if let Some(value) = &*cached {
+                return Ok(value.clone());
+            }
         }
-        if self.txn.is_none() {
-            self.txn = Some(self.runtime.storage.begin()?);
+        let value = self.eval_slot_uncached(spec, row)?;
+        if !spec.correlated {
+            *self.cache[slot].lock().unwrap() = Some(value.clone());
+        }
+        Ok(value)
+    }
+
+    fn eval_slot_uncached(
+        &self,
+        spec: &ScalarSubquerySpec,
+        row: &Row,
+    ) -> Result<Value, DbError> {
+        self.runtime.cancel.check()?;
+        let mut txn_guard = self.txn.lock().unwrap();
+        if txn_guard.is_none() {
+            *txn_guard = Some(self.runtime.storage.begin()?);
         }
         let outer_values = std::sync::Arc::new(
             row.values[..spec.outer_scope.columns.len().min(row.values.len())].to_vec(),
         );
         let used_outer = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let ctx = crate::planner::ReadContext {
-            txn: self.txn.as_ref().unwrap(),
+            txn: txn_guard.as_ref().unwrap(),
             frozen: &self.runtime.frozen,
             catalog: &self.runtime.catalog,
             config: &self.runtime.config,
@@ -544,33 +559,41 @@ impl SubqueryEvalExec {
                 }
             }
         };
-        self.evaluated += 1;
-        if !spec.correlated {
-            self.cache[slot] = Some(value.clone());
-        }
         Ok(value)
     }
 }
 
-impl Executor for SubqueryEvalExec {
-    fn schema(&self) -> &[ColumnMeta] {
-        &self.schema
-    }
-
-    fn next_row(&mut self) -> Result<Option<Row>, DbError> {
-        self.limits.poll_cancel(self.evaluated)?;
-        let Some(mut row) = self.input.next_row()? else {
-            return Ok(None);
-        };
-        for slot in 0..self.specs.len() {
-            let value = self.eval_subquery(slot, &row)?;
-            row.values.push(value);
-        }
-        self.evaluated += 1;
-        Ok(Some(row))
+impl std::fmt::Debug for ScalarSubqueryEvaluator {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ScalarSubqueryEvaluator")
+            .field("specs", &self.specs.len())
+            .finish()
     }
 }
 
+/// Expression identity is semantic, not runtime: two evaluators carrying the
+/// same specs are the same plan element regardless of execution machinery.
+impl PartialEq for ScalarSubqueryEvaluator {
+    fn eq(&self, other: &Self) -> bool {
+        self.specs.len() == other.specs.len()
+            && self
+                .specs
+                .iter()
+                .zip(&other.specs)
+                .all(|(a, b)| {
+                    a.data_type == b.data_type
+                        && a.correlated == b.correlated
+                        && a.first_row_only == b.first_row_only
+                })
+    }
+}
+
+/// Appends scalar-subquery values to every input row (one column per spec,
+/// in slot order). Per row the captured query re-plans with correlated
+/// references substituted as literals from the row itself — the engine's
+/// literal-baking architecture makes this the natural evaluation mechanism,
+/// at documented re-plan cost. Zero rows yield NULL, two or more raise the
+/// ORA-01427 analogue.
 pub struct LimitExec {
     input: Box<dyn Executor>,
     remaining: u64,
@@ -969,7 +992,7 @@ pub(crate) fn collect_expr_columns(expr: &BoundExpr, out: &mut Vec<usize>) {
         BoundExpr::Column { index, .. } => out.push(*index),
         // Plan-time placeholder rewritten into ordinary column references
         // before execution; no input columns of its own.
-        BoundExpr::ScalarSubquery { .. } => {}
+        BoundExpr::ScalarSubquery { .. } | BoundExpr::ScalarSubqueryEval { .. } => {}
         BoundExpr::Unary { expr, .. } => collect_expr_columns(expr, out),
         BoundExpr::Binary { left, right, .. } => {
             collect_expr_columns(left, out);
