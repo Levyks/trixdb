@@ -1,6 +1,6 @@
 //! Table row access paths, partition routing, and secondary-index access.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::BTreeSet;
 
 use trixdb_core::{DataType, DbError, PartitionId, PartitionMeta, Value};
 use trixdb_storage::key_codec;
@@ -40,9 +40,45 @@ enum RangeOp {
 
 #[derive(Default)]
 pub(crate) struct PredicateAnalysis {
-    equalities: HashMap<usize, Value>,
-    ranges: BTreeMap<usize, Vec<(RangeOp, Value)>>,
+    // Linear-scan small vectors, not hash maps: predicates in practice carry
+    // zero to three column comparisons, where a Vec scan is several times
+    // cheaper than SipHash insert+lookup and never allocates per entry. The
+    // containers are only ever accessed per-column, never iterated as maps.
+    equalities: Vec<(usize, Value)>,
+    ranges: Vec<(usize, Vec<(RangeOp, Value)>)>,
     partition_comparisons: Vec<TimestampComparison>,
+}
+
+impl PredicateAnalysis {
+    fn equality(&self, column: usize) -> Option<&Value> {
+        self.equalities
+            .iter()
+            .find(|(c, _)| *c == column)
+            .map(|(_, v)| v)
+    }
+
+    fn insert_equality(&mut self, column: usize, value: Value) {
+        if let Some(slot) = self.equalities.iter_mut().find(|(c, _)| *c == column) {
+            slot.1 = value;
+        } else {
+            self.equalities.push((column, value));
+        }
+    }
+
+    fn ranges_for(&self, column: usize) -> Option<&Vec<(RangeOp, Value)>> {
+        self.ranges
+            .iter()
+            .find(|(c, _)| *c == column)
+            .map(|(_, r)| r)
+    }
+
+    fn push_range(&mut self, column: usize, item: (RangeOp, Value)) {
+        if let Some(slot) = self.ranges.iter_mut().find(|(c, _)| *c == column) {
+            slot.1.push(item);
+        } else {
+            self.ranges.push((column, vec![item]));
+        }
+    }
 }
 
 pub(crate) fn analyze_predicate(
@@ -369,12 +405,9 @@ fn record_column_comparison(
         return;
     }
     if op == RangeOp::Eq {
-        out.equalities.insert(column_idx, value.clone());
+        out.insert_equality(column_idx, value.clone());
     }
-    out.ranges
-        .entry(column_idx)
-        .or_default()
-        .push((op, value.clone()));
+    out.push_range(column_idx, (op, value.clone()));
     if table
         .partition
         .as_ref()
@@ -610,7 +643,9 @@ pub fn scan_table_rows_reachable(
     // optimizations. Disabling them must leave every row visible exactly once,
     // which the sequential row scan below satisfies.
     let force_base = instr.is_some_and(|instr| instr.controls.force_base_scan);
+    let sc = crate::session::st_clock_pub();
     let analysis = analyze_predicate(predicate, table);
+    crate::session::st_add_extra(7, crate::session::st_elapsed_pub(sc));
     let mut out = Vec::new();
     let mut examined = 0u64;
     for partition in partitions {
@@ -620,15 +655,24 @@ pub fn scan_table_rows_reachable(
         if examined.is_multiple_of(256) {
             cancel.check()?;
         }
-        if !force_base && let Some(key) = full_pk_lookup_key(table, &analysis) {
+        let sc = crate::session::st_clock_pub();
+        let lookup_key = full_pk_lookup_key(table, &analysis);
+        crate::session::st_add_extra(8, crate::session::st_elapsed_pub(sc));
+        if !force_base && let Some(key) = lookup_key {
             if let Some(instr) = instr {
                 instr.stats.count(&instr.stats.point_scans, 1);
             }
-            if let Some(bytes) = view.get(partition.id, &key)? {
+            let sc = crate::session::st_clock_pub();
+            let got = view.get(partition.id, &key)?;
+            crate::session::st_add_extra(5, crate::session::st_elapsed_pub(sc));
+            if let Some(bytes) = got {
+                let sc = crate::session::st_clock_pub();
+                let values = decode_scanned_row(&bytes, needed_columns, instr)?;
+                crate::session::st_add_extra(6, crate::session::st_elapsed_pub(sc));
                 out.push(LocatedRow {
                     partition: partition.id,
                     key,
-                    values: decode_scanned_row(&bytes, needed_columns, instr)?,
+                    values,
                 });
             }
             continue;
@@ -701,7 +745,7 @@ fn full_pk_lookup_key(table: &TableDef, analysis: &PredicateAnalysis) -> Option<
     }
     let mut values = Vec::with_capacity(table.primary_key.len());
     for column in &table.primary_key {
-        let value = analysis.equalities.get(column)?.clone();
+        let value = analysis.equality(*column)?.clone();
         if value.is_null() {
             return None;
         }
@@ -717,7 +761,7 @@ fn pk_scan_range(table: &TableDef, analysis: &PredicateAnalysis) -> Option<(Vec<
     let mut prefix_values = Vec::new();
     let mut first_open_column = None;
     for (position, column_idx) in table.primary_key.iter().enumerate() {
-        if let Some(value) = analysis.equalities.get(column_idx) {
+        if let Some(value) = analysis.equality(*column_idx) {
             if value.is_null() {
                 return None;
             }
@@ -734,7 +778,7 @@ fn pk_scan_range(table: &TableDef, analysis: &PredicateAnalysis) -> Option<(Vec<
     let mut upper = None;
     if let Some((position, column_idx)) = first_open_column
         && (position == 0 || !prefix_values.is_empty())
-        && let Some(ranges) = analysis.ranges.get(&column_idx)
+        && let Some(ranges) = analysis.ranges_for(column_idx)
     {
         for (op, value) in ranges {
             match op {
@@ -797,13 +841,12 @@ fn index_scan_range<'a>(
         };
         let column_idx = first_column.column_idx;
         let mut lower = analysis
-            .equalities
-            .get(&column_idx)
+            .equality(column_idx)
             .cloned()
             .map(|value| (value, true));
         let mut upper = lower.clone();
         if lower.is_none()
-            && let Some(ranges) = analysis.ranges.get(&column_idx)
+            && let Some(ranges) = analysis.ranges_for(column_idx)
         {
             for (op, value) in ranges {
                 match op {

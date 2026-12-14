@@ -49,8 +49,20 @@ pub const META_2PC_WAL: u8 = 0x14;
 
 /// Encode one key column. `desc` bitwise-inverts the column bytes, reversing
 /// its order while preserving composite-key concatenation.
+/// Encode one key column. Allocating convenience wrapper around
+/// [`encode_key_component_into`] for tests and one-off key construction;
+/// hot paths write into caller buffers.
 pub fn encode_key_component(value: &Value, desc: bool) -> Vec<u8> {
     let mut out = Vec::new();
+    encode_key_component_into(value, desc, &mut out);
+    out
+}
+
+/// Write one key component into `out`. Descending inversion covers exactly
+/// the bytes of this component, tag included — the ordering contract is
+/// unchanged from the allocating predecessor.
+fn encode_key_component_into(value: &Value, desc: bool, out: &mut Vec<u8>) {
+    let start = out.len();
     match value {
         Value::Null => out.push(KEY_TAG_NULL),
         Value::Bool(v) => {
@@ -71,35 +83,40 @@ pub fn encode_key_component(value: &Value, desc: bool) -> Vec<u8> {
         }
         Value::Varchar(v) => {
             out.push(KEY_TAG_NON_NULL);
-            encode_terminated_bytes(v.as_bytes(), &mut out);
+            encode_terminated_bytes(v.as_bytes(), out);
         }
         Value::Bytes(v) => {
             out.push(KEY_TAG_NON_NULL);
-            encode_terminated_bytes(v, &mut out);
+            encode_terminated_bytes(v, out);
         }
         Value::Decimal(v) => {
             out.push(KEY_TAG_NON_NULL);
-            out.extend_from_slice(&encode_decimal_order(v));
+            encode_decimal_order_into(v, out);
         }
     }
     if desc {
-        for byte in &mut out {
+        for byte in &mut out[start..] {
             *byte = !*byte;
         }
     }
-    out
 }
 
 /// Encode a composite key. Missing `desc` entries default to ascending.
 pub fn encode_composite_key(values: &[Value], desc: &[bool]) -> Vec<u8> {
-    let mut out = Vec::new();
-    for (i, value) in values.iter().enumerate() {
-        out.extend_from_slice(&encode_key_component(
-            value,
-            desc.get(i).copied().unwrap_or(false),
-        ));
-    }
+    // Capacity estimate: fixed-width components are 9 bytes, varchar/bytes
+    // grow the vec amortized — the common numeric/small-key case allocates
+    // exactly once.
+    let mut out = Vec::with_capacity(values.len() * 9 + 2);
+    encode_composite_key_into(values, desc, &mut out);
     out
+}
+
+/// Write a composite key into a caller-provided buffer: zero intermediate
+/// allocations regardless of component count.
+pub fn encode_composite_key_into(values: &[Value], desc: &[bool], out: &mut Vec<u8>) {
+    for (i, value) in values.iter().enumerate() {
+        encode_key_component_into(value, desc.get(i).copied().unwrap_or(false), out);
+    }
 }
 
 /// Canonicalize one value for key encoding under its declared column type.
@@ -148,8 +165,10 @@ pub fn canonical_key_tuple(types: &[DataType], values: &[Value]) -> Result<Vec<V
 }
 
 pub fn row_key(table_id: u32, pk_values: &[Value]) -> Vec<u8> {
-    let mut out = row_prefix(table_id);
-    out.extend_from_slice(&encode_composite_key(pk_values, &[]));
+    let mut out = Vec::with_capacity(5 + pk_values.len() * 9 + 2);
+    out.extend_from_slice(&table_id.to_be_bytes());
+    out.push(KIND_ROW);
+    encode_composite_key_into(pk_values, &[], &mut out);
     out
 }
 
@@ -581,19 +600,56 @@ fn encode_terminated_bytes(bytes: &[u8], out: &mut Vec<u8>) {
     out.extend_from_slice(&[0x00, 0x00]);
 }
 
-/// Decimal order encoding. rust_decimal values have at most 29 significant
-/// decimal digits, so after conversion to scientific form the mantissa is
-/// fixed-width padded to 29 digits. Positive values are sign byte `0xC0` +
-/// order-preserving i16 decimal exponent + base-100 digit bytes + zero
-/// terminator; zero is sentinel `0x80`; negative values invert every byte of
-/// the corresponding positive magnitude encoding and use the inverted sign
-/// byte `0x3F`. This preserves total numeric order byte-for-byte.
-fn encode_decimal_order(value: &Decimal) -> Vec<u8> {
+/// Decimal order encoding, buffer-writing form. rust_decimal values have at
+/// most 29 significant decimal digits, so after conversion to scientific
+/// form the mantissa is fixed-width padded to 29 digits. Positive values are
+/// sign byte `0xC0` + order-preserving i16 decimal exponent + base-100 digit
+/// bytes + zero terminator; zero is sentinel `0x80`; negative values invert
+/// every byte of the corresponding positive encoding (inverting the sign
+/// byte yields `0x3F`). The digit-pair packing writes directly into the
+/// output; negative inversion covers exactly the component's byte range.
+fn encode_decimal_order_into(value: &Decimal, out: &mut Vec<u8>) {
+    let start = out.len();
     if value.is_zero() {
-        return vec![0x80];
+        out.push(0x80);
+        return;
     }
     let normalized = value.normalize();
     let negative = normalized.is_sign_negative();
+    // Fast path: integral values extract decimal digits arithmetically into
+    // a small stack buffer — the general path's string conversion dominates
+    // key encoding of ordinary integer NUMBER keys otherwise. The emitted
+    // bytes are identical: same mantissa digits, same right-padding, same
+    // exponent arithmetic.
+    if normalized.scale() == 0 {
+        let mut mantissa = normalized.mantissa().unsigned_abs();
+        let mut digits = [0u8; 30];
+        let mut len = 0usize;
+        while mantissa > 0 {
+            digits[29 - len] = b'0' + (mantissa % 10) as u8;
+            mantissa /= 10;
+            len += 1;
+        }
+        // Right-pad to the fixed 30-digit width: the integer's trailing
+        // digit positions are zero-filled either way; rotate the extracted
+        // digits left-aligned.
+        let mut padded = [b'0'; 30];
+        padded[..len].copy_from_slice(&digits[30 - len..]);
+        let exponent = len as i32;
+        out.push(0xC0);
+        out.extend_from_slice(&(((exponent as i16) as u16) ^ 0x8000).to_be_bytes());
+        for pair in padded.as_chunks::<2>().0 {
+            let n = (pair[0] - b'0') * 10 + (pair[1] - b'0');
+            out.push(n + 1);
+        }
+        out.push(0x00);
+        if negative {
+            for byte in &mut out[start..] {
+                *byte = !*byte;
+            }
+        }
+        return;
+    }
     let mantissa = normalized.mantissa().unsigned_abs().to_string();
     // value = 0.<digits> * 10^exponent, where digits is the normalized integer
     // mantissa padded on the right to the fixed rust_decimal precision width.
@@ -603,27 +659,32 @@ fn encode_decimal_order(value: &Decimal) -> Vec<u8> {
     while digits.len() < 30 {
         digits.push('0');
     }
-    let mut digit_bytes = Vec::with_capacity(15);
+    out.push(0xC0);
+    out.extend_from_slice(&(((exponent as i16) as u16) ^ 0x8000).to_be_bytes());
     for pair in digits.as_bytes().as_chunks::<2>().0 {
         let n = (pair[0] - b'0') * 10 + (pair[1] - b'0');
-        digit_bytes.push(n + 1); // reserve zero as a terminator
+        out.push(n + 1); // reserve zero as a terminator
     }
-    let exponent_bytes = (((exponent as i16) as u16) ^ 0x8000).to_be_bytes();
-    let mut positive = Vec::with_capacity(1 + 2 + digit_bytes.len() + 1);
-    positive.push(0xC0);
-    positive.extend_from_slice(&exponent_bytes);
-    positive.extend_from_slice(&digit_bytes);
-    positive.push(0x00);
-    if !negative {
-        return positive;
+    out.push(0x00);
+    if negative {
+        for byte in &mut out[start..] {
+            *byte = !*byte;
+        }
     }
-    positive.into_iter().map(|byte| !byte).collect()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::cmp::Ordering;
+
+    /// Test-local shorthand matching the pre-refactor per-component API;
+    /// production code writes into caller buffers directly.
+    fn encode_key_component(value: &Value, desc: bool) -> Vec<u8> {
+        let mut out = Vec::new();
+        super::encode_key_component_into(value, desc, &mut out);
+        out
+    }
 
     /// Golden bytes: canonical decimal key forms. NUMBER keys must be
     /// representation-independent — Int64 fast-path payloads, integral

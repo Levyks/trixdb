@@ -523,7 +523,10 @@ pub(crate) fn execute_simple_select(
             "stale simple SELECT plan reached execution".into(),
         ));
     }
+    let sc = crate::session::st_clock_pub();
     let predicate = instantiate_predicate(plan, binds, config)?;
+    crate::session::st_add_extra(0, crate::session::st_elapsed_pub(sc));
+    let sc = crate::session::st_clock_pub();
     let partition_list = crate::rowstore::partitions_for_scan_controlled(
         txn,
         catalog,
@@ -531,7 +534,11 @@ pub(crate) fn execute_simple_select(
         predicate.as_ref(),
         instr,
     )?;
+    crate::session::st_add_extra(1, crate::session::st_elapsed_pub(sc));
+    let sc = crate::session::st_clock_pub();
     let frozen = trixdb_storage::FrozenReadView::capture(txn);
+    crate::session::st_add_extra(2, crate::session::st_elapsed_pub(sc));
+    let sc = crate::session::st_clock_pub();
     let rows = scan_table_rows_projected(
         &frozen,
         &plan.table,
@@ -541,6 +548,8 @@ pub(crate) fn execute_simple_select(
         instr,
         cancel,
     )?;
+    crate::session::st_add_extra(3, crate::session::st_elapsed_pub(sc));
+    let sc_proj = crate::session::st_clock_pub();
     // The residual filter may only be skipped when the scan actually
     // performed enforces the predicate exactly; `scan_exactly_enforces` is
     // the single decision point shared with the scan operator.
@@ -624,6 +633,7 @@ pub(crate) fn execute_simple_select(
         }
         out.push(Row::new(values));
     }
+    crate::session::st_add_extra(4, crate::session::st_elapsed_pub(sc_proj));
     Ok((plan.output_schema.clone(), out))
 }
 
