@@ -508,7 +508,7 @@ impl<'a> Binder<'a> {
                         "EXISTS over set operations is not supported".into(),
                     ));
                 };
-                let flat_projection = !select.distinct.is_some()
+                let flat_projection = select.distinct.is_none()
                     && select.having.is_none()
                     && matches!(
                         &select.group_by,
@@ -1464,18 +1464,7 @@ fn eval_binary(left: &Value, op: &BinaryOperator, right: &Value) -> Result<Value
     }
 }
 
-/// Compare values with Oracle-style implicit conversion for common
-/// string/number/timestamp combinations.
-/// Oracle/MySQL shared SUBSTR semantics: positions are 1-based, zero is
-/// treated as one, negative positions count back from the end of the
-/// string, and the length argument (when present) truncates the result.
-
-/// Extract the digit-count argument of numeric TRUNC. Counts are clamped to
-/// +-64: beyond that range the truncated outcome no longer depends on the
-/// exact count, and the clamp keeps every downstream scale computation in
-/// guaranteed-non-overflowing territory. Omission is the caller's concern —
-/// this only runs when a second argument was actually supplied.
-
+// (Orphaned doc fragments from moved helpers removed.)
 /// Conservative AST scan: true when the expression tree contains any
 /// function call. The EXISTS capture uses it to decide whether rewriting a
 /// projection to a constant is cardinality-safe — aggregate calls collapse

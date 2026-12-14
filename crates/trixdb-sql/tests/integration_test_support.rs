@@ -1,0 +1,26 @@
+// Consolidated test-support integration test binary for trixdb-sql.
+#![cfg(feature = "test-support")]
+#![allow(dead_code)]
+
+mod support;
+
+#[path = "suites/consistency_gate.rs"]
+mod consistency_gate;
+#[path = "suites/covering_engagement.rs"]
+mod covering_engagement;
+#[path = "suites/differential.rs"]
+mod differential;
+#[path = "suites/e5_workspace.rs"]
+mod e5_workspace;
+#[path = "suites/enforcement_elimination.rs"]
+mod enforcement_elimination;
+#[path = "suites/k3_matrix.rs"]
+mod k3_matrix;
+#[path = "suites/merge_join.rs"]
+mod merge_join;
+#[path = "suites/parameter_order.rs"]
+mod parameter_order;
+#[path = "suites/plan_equivalence.rs"]
+mod plan_equivalence;
+#[path = "suites/scan_budget.rs"]
+mod scan_budget;

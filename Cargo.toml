@@ -33,4 +33,9 @@ tokio = { version = "1", features = ["full"] }
 tracing = "0.1"
 
 [profile.dev]
-opt-level = 1
+opt-level = 0
+debug = "line-tables-only"
+incremental = false
+
+[profile.dev.package."*"]
+opt-level = 2

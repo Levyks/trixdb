@@ -445,6 +445,12 @@ pub struct ScalarSubquerySpec {
     /// EXISTS evaluation: stop at the first row instead of raising the
     /// multi-row error — row presence is the whole semantics.
     pub first_row_only: bool,
+    /// Precomputed AST column-usage analysis so fallback re-planning never
+    /// re-walks the subquery AST per outer row.
+    pub(crate) column_usage: crate::planner::QueryColumnUsage,
+    /// Precompiled value-independent plan for simple single-table correlated
+    /// or uncorrelated subqueries (zero AST re-analysis or re-planning per row).
+    pub(crate) simple_plan: Option<std::sync::Arc<crate::simple_plan::SimpleSelectPlan>>,
 }
 
 /// Demand-driven scalar-subquery evaluation context shared by every
@@ -514,12 +520,40 @@ impl ScalarSubqueryEvaluator {
         if txn_guard.is_none() {
             *txn_guard = Some(self.runtime.storage.begin()?);
         }
-        let outer_values = std::sync::Arc::new(
-            row.values[..spec.outer_scope.columns.len().min(row.values.len())].to_vec(),
-        );
+        let txn = txn_guard.as_ref().unwrap();
+        let outer_len = spec.outer_scope.columns.len().min(row.values.len());
+        if let Some(simple) = &spec.simple_plan
+            && simple.catalog_generation == self.runtime.catalog.generation()
+        {
+            let row_limit = if spec.first_row_only {
+                Some(1)
+            } else {
+                Some(2)
+            };
+            let (_, rows) = crate::simple_plan::execute_simple_select_with_outer(
+                simple,
+                txn,
+                Some(&self.runtime.frozen),
+                &self.runtime.catalog,
+                &self.runtime.config,
+                &self.runtime.binds,
+                Some(&row.values[..outer_len]),
+                row_limit,
+                None,
+                &self.runtime.cancel,
+            )?;
+            return match rows.len() {
+                0 => Ok(Value::Null),
+                1 if spec.first_row_only => Ok(Value::Int64(1)),
+                1 => Ok(rows.into_iter().next().unwrap().values.into_iter().next().unwrap_or(Value::Null)),
+                _ if spec.first_row_only => Ok(Value::Int64(1)),
+                _ => Err(DbError::SingleRowSubqueryMultiRow),
+            };
+        }
+        let outer_values = std::sync::Arc::new(row.values[..outer_len].to_vec());
         let used_outer = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let ctx = crate::planner::ReadContext {
-            txn: txn_guard.as_ref().unwrap(),
+            txn,
             frozen: &self.runtime.frozen,
             catalog: &self.runtime.catalog,
             config: &self.runtime.config,
@@ -535,8 +569,8 @@ impl ScalarSubqueryEvaluator {
             storage: Some(self.runtime.storage.clone()),
             catalog_pin: Some(self.runtime.catalog.clone()),
         };
-        let usage = crate::planner::analyze_query_column_usage(&spec.query, self.runtime.config.dialect);
-        let planned = crate::planner::plan_query_with_column_usage(&spec.query, &ctx, &usage)?;
+        let planned =
+            crate::planner::plan_query_with_column_usage(&spec.query, &ctx, &spec.column_usage)?;
         let mut exec = planned.exec;
         let first = exec.next_row()?;
         let value = match first {

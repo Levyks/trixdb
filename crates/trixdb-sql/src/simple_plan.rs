@@ -18,7 +18,7 @@ use trixdb_storage::Transaction;
 use crate::catalog::TableDef;
 use crate::config::SessionConfig;
 use crate::executor::compare_values_for_sort;
-use crate::expr::BoundExpr;
+use crate::expr::{BoundExpr, Scope};
 use crate::ident::normalize_ident;
 use crate::planner::{object_name_parts, resolve_schema_name};
 use crate::rowstore::scan_table_rows_projected;
@@ -36,6 +36,7 @@ pub(crate) struct SimpleSelectPlan {
     pub(crate) uniquely_bounded: bool,
     table: Arc<TableDef>,
     projection: Vec<SimpleProjection>,
+    is_count_star: bool,
     projection_unique: bool,
     predicate: Vec<SimpleComparison>,
     sort_keys: Vec<SimpleSortKey>,
@@ -44,8 +45,10 @@ pub(crate) struct SimpleSelectPlan {
 }
 
 #[derive(Debug, Clone)]
-struct SimpleProjection {
-    source_idx: usize,
+enum SimpleProjection {
+    Column { source_idx: usize },
+    Literal(Value),
+    CountStar,
 }
 
 #[derive(Debug, Clone)]
@@ -65,6 +68,7 @@ struct SimpleSortKey {
 #[derive(Debug, Clone)]
 enum SimpleOperand {
     Column { index: usize, data_type: DataType },
+    OuterCol { index: usize },
     Bind { index: usize, text: String },
     /// Compile-time constant. Literals convert exactly once at compilation
     /// through the same exact-numeric and string-normalization rules the
@@ -119,6 +123,29 @@ pub(crate) fn compile_simple_select(
     catalog: &crate::catalog::CatalogState,
     config: &SessionConfig,
     layout: &crate::params::BindLayout,
+) -> Option<SimpleSelectPlan> {
+    compile_simple_select_internal(query, catalog, config, layout, None, false)
+}
+
+/// Compile a scalar or EXISTS subquery into a bind-and-outer-row reusable plan
+/// when it matches the conservative single-table shape.
+pub(crate) fn compile_simple_subquery(
+    query: &Query,
+    catalog: &crate::catalog::CatalogState,
+    config: &SessionConfig,
+    layout: &crate::params::BindLayout,
+    outer_scope: &Scope,
+) -> Option<SimpleSelectPlan> {
+    compile_simple_select_internal(query, catalog, config, layout, Some(outer_scope), true)
+}
+
+fn compile_simple_select_internal(
+    query: &Query,
+    catalog: &crate::catalog::CatalogState,
+    config: &SessionConfig,
+    layout: &crate::params::BindLayout,
+    outer_scope: Option<&Scope>,
+    allow_subquery_shapes: bool,
 ) -> Option<SimpleSelectPlan> {
     if query.with.is_some()
         || query.limit_clause.is_some()
@@ -183,32 +210,68 @@ pub(crate) fn compile_simple_select(
     let mut projection = Vec::new();
     let mut output_schema = Vec::new();
     let mut needed_columns = vec![false; table.columns.len()];
-    for item in &select.projection {
-        let (expr, output_name) = match item {
-            SelectItem::UnnamedExpr(expr) => (expr, inferred_simple_column_name(expr, config)?),
-            SelectItem::ExprWithAlias { expr, alias } => {
-                (expr, normalize_ident(alias, config.dialect))
+    let mut is_count_star = false;
+    if allow_subquery_shapes
+        && select.projection.len() == 1
+        && let Some(count_meta) = match_count_star(&select.projection[0], config)
+    {
+        is_count_star = true;
+        projection.push(SimpleProjection::CountStar);
+        output_schema.push(count_meta);
+    }
+    if !is_count_star {
+        for item in &select.projection {
+            let (expr, output_name) = match item {
+                SelectItem::UnnamedExpr(expr) => (
+                    expr,
+                    inferred_simple_column_name(expr, config).unwrap_or_else(|| "COL".to_string()),
+                ),
+                SelectItem::ExprWithAlias { expr, alias } => {
+                    (expr, normalize_ident(alias, config.dialect))
+                }
+                _ => return None,
+            };
+            if let Some(source_idx) = column_reference(expr, &table, &qualifier, config) {
+                if matches!(item, SelectItem::UnnamedExpr(_))
+                    && inferred_simple_column_name(expr, config).is_none()
+                {
+                    return None;
+                }
+                needed_columns[source_idx] = true;
+                projection.push(SimpleProjection::Column { source_idx });
+                output_schema.push(ColumnMeta::new(
+                    output_name,
+                    table.columns[source_idx].data_type.clone(),
+                    true,
+                ));
+            } else if allow_subquery_shapes
+                && let Expr::Value(val) = expr
+                && let Some(lit) = literal_from_ast(val, config)
+            {
+                let dt = literal_data_type(&lit);
+                projection.push(SimpleProjection::Literal(lit));
+                output_schema.push(ColumnMeta::new(output_name, dt, true));
+            } else {
+                return None;
             }
-            _ => return None,
-        };
-        let source_idx = column_reference(expr, &table, &qualifier, config)?;
-        needed_columns[source_idx] = true;
-        projection.push(SimpleProjection { source_idx });
-        output_schema.push(ColumnMeta::new(
-            output_name,
-            table.columns[source_idx].data_type.clone(),
-            true,
-        ));
+        }
     }
     if projection.is_empty() {
         return None;
     }
-    let projection_unique = projection
-        .iter()
-        .map(|projection| projection.source_idx)
-        .collect::<std::collections::BTreeSet<_>>()
-        .len()
-        == projection.len();
+    if is_count_star && query.order_by.is_some() {
+        return None;
+    }
+    let mut seen_cols = std::collections::BTreeSet::new();
+    let mut projection_unique = true;
+    for proj in &projection {
+        if let SimpleProjection::Column { source_idx } = proj
+            && !seen_cols.insert(*source_idx)
+        {
+            projection_unique = false;
+            break;
+        }
+    }
 
     let mut predicate = Vec::new();
     if let Some(selection) = &select.selection {
@@ -229,8 +292,8 @@ pub(crate) fn compile_simple_select(
             ) {
                 return None;
             }
-            let left = simple_operand(left, &table, &qualifier, config, layout)?;
-            let right = simple_operand(right, &table, &qualifier, config, layout)?;
+            let left = simple_operand(left, &table, &qualifier, config, layout, outer_scope)?;
+            let right = simple_operand(right, &table, &qualifier, config, layout, outer_scope)?;
             for operand in [&left, &right] {
                 if let SimpleOperand::Column { index, .. } = operand {
                     needed_columns[*index] = true;
@@ -265,7 +328,10 @@ pub(crate) fn compile_simple_select(
                     .map(|(index, _)| index)
                     .collect::<Vec<_>>();
                 match matches.as_slice() {
-                    [output_index] => projection[*output_index].source_idx,
+                    [output_index] => match projection[*output_index] {
+                        SimpleProjection::Column { source_idx } => source_idx,
+                        _ => return None,
+                    },
                     [] => column_reference(&order.expr, &table, &qualifier, config)?,
                     _ => return None,
                 }
@@ -292,6 +358,7 @@ pub(crate) fn compile_simple_select(
         uniquely_bounded,
         table,
         projection,
+        is_count_star,
         projection_unique,
         predicate,
         sort_keys,
@@ -369,26 +436,40 @@ fn column_reference(
     table.column_index(&column)
 }
 
-fn simple_operand(
-    expr: &Expr,
-    table: &TableDef,
-    qualifier: &str,
-    config: &SessionConfig,
-    layout: &crate::params::BindLayout,
-) -> Option<SimpleOperand> {
-    if let Some(index) = column_reference(expr, table, qualifier, config) {
-        return Some(SimpleOperand::Column {
-            index,
-            data_type: table.columns[index].data_type.clone(),
-        });
-    }
-    let Expr::Value(value) = expr else {
+fn match_count_star(item: &SelectItem, config: &SessionConfig) -> Option<ColumnMeta> {
+    let (expr, output_name) = match item {
+        SelectItem::UnnamedExpr(expr) => (expr, "COUNT(*)".to_string()),
+        SelectItem::ExprWithAlias { expr, alias } => {
+            (expr, normalize_ident(alias, config.dialect))
+        }
+        _ => return None,
+    };
+    let Expr::Function(func) = expr else {
         return None;
     };
-    // Literal operands compile as constants — the exact same conversions the
-    // generic binder performs (D exactness: integer-or-decimal, never a
-    // rounding parse; empty-string normalization per dialect).
-    let literal = match &value.value {
+    if func.filter.is_some() || func.over.is_some() || !func.within_group.is_empty() {
+        return None;
+    }
+    let name = func.name.0.last()?.as_ident()?;
+    if !name.value.eq_ignore_ascii_case("COUNT") {
+        return None;
+    }
+    let sqlparser::ast::FunctionArguments::List(list) = &func.args else {
+        return None;
+    };
+    if list.duplicate_treatment.is_some() || list.args.len() != 1 {
+        return None;
+    }
+    match &list.args[0] {
+        sqlparser::ast::FunctionArg::Unnamed(sqlparser::ast::FunctionArgExpr::Wildcard) => {
+            Some(ColumnMeta::new(output_name, DataType::Int64, true))
+        }
+        _ => None,
+    }
+}
+
+fn literal_from_ast(value: &sqlparser::ast::ValueWithSpan, config: &SessionConfig) -> Option<Value> {
+    match &value.value {
         AstValue::Number(text, _) => {
             if !text.contains(['.', 'e', 'E']) {
                 if let Ok(v) = text.parse::<i64>() {
@@ -416,28 +497,93 @@ fn simple_operand(
                 Value::Varchar(s.value.clone())
             })
         }
+        AstValue::Null => Some(Value::Null),
+        AstValue::Boolean(b) => Some(Value::Bool(*b)),
         _ => None,
-    };
-    if let Some(value) = literal {
-        return Some(SimpleOperand::Literal(value));
     }
-    let AstValue::Placeholder(text) = &value.value else {
+}
+
+fn literal_data_type(value: &Value) -> DataType {
+    match value {
+        Value::Null => DataType::Varchar { max_len: None },
+        Value::Bool(_) => DataType::Bool,
+        Value::Int64(_) => DataType::Int64,
+        Value::Float64(_) => DataType::Float64,
+        Value::Decimal(_) => DataType::Decimal {
+            precision: None,
+            scale: None,
+        },
+        Value::Varchar(_) => DataType::Varchar { max_len: None },
+        Value::Timestamp(_) => DataType::Timestamp,
+        Value::Bytes(_) => DataType::Bytes,
+    }
+}
+
+fn outer_column_reference(
+    expr: &Expr,
+    outer: &Scope,
+    config: &SessionConfig,
+) -> Option<usize> {
+    let Expr::CompoundIdentifier(parts) = expr else {
         return None;
     };
-    // Placeholders carry internal occurrence ids fixed at parse time. Slots
-    // are looked up, never allocated here, so cached plans are independent of
-    // compilation visitation order.
-    let id = crate::params::BindLayout::decode_internal(text)?;
-    let occurrence = layout.occurrence(id)?;
-    let label = match &occurrence.label {
-        crate::params::BindLabel::Numbered(number) => format!(":{number}"),
-        crate::params::BindLabel::Named { spelling, .. } => spelling.clone(),
-        crate::params::BindLabel::Anonymous => "?".to_string(),
+    let normalized = parts
+        .iter()
+        .map(|part| normalize_ident(part, config.dialect))
+        .collect::<Vec<_>>();
+    let (qualifier, column) = match normalized.as_slice() {
+        [qualifier, column] => (qualifier.as_str(), column.as_str()),
+        [_, table_name, column] => (table_name.as_str(), column.as_str()),
+        _ => return None,
     };
-    Some(SimpleOperand::Bind {
-        index: occurrence.slot as usize,
-        text: label,
-    })
+    outer.resolve(Some(qualifier), column).ok()
+}
+
+fn simple_operand(
+    expr: &Expr,
+    table: &TableDef,
+    qualifier: &str,
+    config: &SessionConfig,
+    layout: &crate::params::BindLayout,
+    outer_scope: Option<&Scope>,
+) -> Option<SimpleOperand> {
+    if let Some(index) = column_reference(expr, table, qualifier, config) {
+        return Some(SimpleOperand::Column {
+            index,
+            data_type: table.columns[index].data_type.clone(),
+        });
+    }
+    if let Expr::Value(value) = expr {
+        // Literal operands compile as constants — the exact same conversions the
+        // generic binder performs (D exactness: integer-or-decimal, never a
+        // rounding parse; empty-string normalization per dialect).
+        if let Some(lit) = literal_from_ast(value, config) {
+            return Some(SimpleOperand::Literal(lit));
+        }
+        let AstValue::Placeholder(text) = &value.value else {
+            return None;
+        };
+        // Placeholders carry internal occurrence ids fixed at parse time. Slots
+        // are looked up, never allocated here, so cached plans are independent of
+        // compilation visitation order.
+        let id = crate::params::BindLayout::decode_internal(text)?;
+        let occurrence = layout.occurrence(id)?;
+        let label = match &occurrence.label {
+            crate::params::BindLabel::Numbered(number) => format!(":{number}"),
+            crate::params::BindLabel::Named { spelling, .. } => spelling.clone(),
+            crate::params::BindLabel::Anonymous => "?".to_string(),
+        };
+        return Some(SimpleOperand::Bind {
+            index: occurrence.slot as usize,
+            text: label,
+        });
+    }
+    if let Some(outer) = outer_scope
+        && let Some(index) = outer_column_reference(expr, outer, config)
+    {
+        return Some(SimpleOperand::OuterCol { index });
+    }
+    None
 }
 
 fn collect_simple_conjuncts<'a>(expr: &'a Expr, out: &mut Vec<&'a Expr>) {
@@ -457,6 +603,7 @@ fn collect_simple_conjuncts<'a>(expr: &'a Expr, out: &mut Vec<&'a Expr>) {
 fn operand_bound(
     operand: &SimpleOperand,
     binds: &[Value],
+    outer_row: Option<&[Value]>,
     config: &SessionConfig,
 ) -> Result<BoundExpr, DbError> {
     match operand {
@@ -464,6 +611,17 @@ fn operand_bound(
             index: *index,
             data_type: data_type.clone(),
         }),
+        SimpleOperand::OuterCol { index } => {
+            let value = outer_row
+                .and_then(|values| values.get(*index))
+                .cloned()
+                .unwrap_or(Value::Null);
+            let value = match value {
+                Value::Varchar(s) if config.empty_string_as_null && s.is_empty() => Value::Null,
+                other => other,
+            };
+            Ok(BoundExpr::Literal(value))
+        }
         SimpleOperand::Bind { index, text } => {
             let Some(value) = binds.get(*index) else {
                 return Err(DbError::TypeMismatch(format!(
@@ -484,14 +642,15 @@ fn operand_bound(
 fn instantiate_predicate(
     plan: &SimpleSelectPlan,
     binds: &[Value],
+    outer_row: Option<&[Value]>,
     config: &SessionConfig,
 ) -> Result<Option<BoundExpr>, DbError> {
     let mut predicate = None;
     for comparison in &plan.predicate {
         let comparison = BoundExpr::Binary {
-            left: Box::new(operand_bound(&comparison.left, binds, config)?),
+            left: Box::new(operand_bound(&comparison.left, binds, outer_row, config)?),
             op: comparison.op.clone(),
-            right: Box::new(operand_bound(&comparison.right, binds, config)?),
+            right: Box::new(operand_bound(&comparison.right, binds, outer_row, config)?),
         };
         predicate = Some(match predicate {
             None => comparison,
@@ -518,13 +677,40 @@ pub(crate) fn execute_simple_select(
     instr: Option<&crate::controls::PlanInstrumentation>,
     cancel: &crate::cancel::Cancel,
 ) -> Result<(Vec<ColumnMeta>, Vec<Row>), DbError> {
+    execute_simple_select_with_outer(
+        plan,
+        txn,
+        None,
+        catalog,
+        config,
+        binds,
+        None,
+        None,
+        instr,
+        cancel,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn execute_simple_select_with_outer(
+    plan: &SimpleSelectPlan,
+    txn: &Transaction,
+    frozen_override: Option<&trixdb_storage::FrozenReadView>,
+    catalog: &crate::catalog::CatalogState,
+    config: &SessionConfig,
+    binds: &[Value],
+    outer_row: Option<&[Value]>,
+    row_limit: Option<usize>,
+    instr: Option<&crate::controls::PlanInstrumentation>,
+    cancel: &crate::cancel::Cancel,
+) -> Result<(Vec<ColumnMeta>, Vec<Row>), DbError> {
     if plan.catalog_generation != catalog.generation() {
         return Err(DbError::Internal(
             "stale simple SELECT plan reached execution".into(),
         ));
     }
     let sc = crate::session::st_clock_pub();
-    let predicate = instantiate_predicate(plan, binds, config)?;
+    let predicate = instantiate_predicate(plan, binds, outer_row, config)?;
     crate::session::st_add_extra(0, crate::session::st_elapsed_pub(sc));
     let sc = crate::session::st_clock_pub();
     let partition_list = crate::rowstore::partitions_for_scan_controlled(
@@ -536,15 +722,32 @@ pub(crate) fn execute_simple_select(
     )?;
     crate::session::st_add_extra(1, crate::session::st_elapsed_pub(sc));
     let sc = crate::session::st_clock_pub();
-    let frozen = trixdb_storage::FrozenReadView::capture(txn);
+    let owned_frozen;
+    let frozen = match frozen_override {
+        Some(f) => f,
+        None => {
+            owned_frozen = trixdb_storage::FrozenReadView::capture(txn);
+            &owned_frozen
+        }
+    };
     crate::session::st_add_extra(2, crate::session::st_elapsed_pub(sc));
     let sc = crate::session::st_clock_pub();
+    let exact = predicate
+        .as_ref()
+        .is_some_and(|pred| crate::rowstore::scan_exactly_enforces(pred, &plan.table, instr));
+    let all_false_needed;
+    let needed = if plan.is_count_star && exact {
+        all_false_needed = vec![false; plan.table.columns.len()];
+        &all_false_needed
+    } else {
+        &plan.needed_columns
+    };
     let rows = scan_table_rows_projected(
-        &frozen,
+        frozen,
         &plan.table,
         &partition_list,
         predicate.as_ref(),
-        Some(&plan.needed_columns),
+        Some(needed),
         instr,
         cancel,
     )?;
@@ -553,19 +756,38 @@ pub(crate) fn execute_simple_select(
     // The residual filter may only be skipped when the scan actually
     // performed enforces the predicate exactly; `scan_exactly_enforces` is
     // the single decision point shared with the scan operator.
-    let residual = match predicate {
-        Some(predicate)
-            if crate::rowstore::scan_exactly_enforces(&predicate, &plan.table, instr) =>
-        {
-            None
-        }
-        other => other,
-    };
+    let residual = if exact { None } else { predicate };
+
+    if plan.is_count_star {
+        let count = if let Some(predicate) = &residual {
+            let mut matched = 0i64;
+            let mut examined = 0u64;
+            for located in rows {
+                examined += 1;
+                if examined.is_multiple_of(256) {
+                    cancel.check()?;
+                }
+                let row = Row::new(located.values);
+                if predicate.eval(&row, None)?.truthy() == Some(true) {
+                    matched += 1;
+                }
+            }
+            matched
+        } else {
+            rows.len() as i64
+        };
+        crate::session::st_add_extra(4, crate::session::st_elapsed_pub(sc_proj));
+        return Ok((
+            plan.output_schema.clone(),
+            vec![Row::new(vec![Value::Int64(count)])],
+        ));
+    }
 
     let mut filtered = Vec::with_capacity(rows.len());
     let mut examined = 0u64;
     let mut charged = 0u64;
     let sorting = !plan.sort_keys.is_empty();
+    let cap = if sorting { None } else { row_limit };
     for located in rows {
         examined += 1;
         if examined.is_multiple_of(256) {
@@ -590,6 +812,11 @@ pub(crate) fn execute_simple_select(
             }
         }
         filtered.push(row);
+        if let Some(limit) = cap
+            && filtered.len() >= limit
+        {
+            break;
+        }
     }
     if sorting {
         let mut input_sorted = true;
@@ -612,23 +839,35 @@ pub(crate) fn execute_simple_select(
         let mut values = Vec::with_capacity(plan.projection.len());
         if plan.projection_unique {
             for projection in &plan.projection {
-                let Some(value) = source.get_mut(projection.source_idx) else {
-                    return Err(DbError::Internal(format!(
-                        "row column index {} out of bounds",
-                        projection.source_idx
-                    )));
-                };
-                values.push(std::mem::replace(value, Value::Null));
+                match projection {
+                    SimpleProjection::Column { source_idx } => {
+                        let Some(value) = source.get_mut(*source_idx) else {
+                            return Err(DbError::Internal(format!(
+                                "row column index {} out of bounds",
+                                source_idx
+                            )));
+                        };
+                        values.push(std::mem::replace(value, Value::Null));
+                    }
+                    SimpleProjection::Literal(lit) => values.push(lit.clone()),
+                    SimpleProjection::CountStar => unreachable!("handled above"),
+                }
             }
         } else {
             for projection in &plan.projection {
-                let Some(value) = source.get(projection.source_idx) else {
-                    return Err(DbError::Internal(format!(
-                        "row column index {} out of bounds",
-                        projection.source_idx
-                    )));
-                };
-                values.push(value.clone());
+                match projection {
+                    SimpleProjection::Column { source_idx } => {
+                        let Some(value) = source.get(*source_idx) else {
+                            return Err(DbError::Internal(format!(
+                                "row column index {} out of bounds",
+                                source_idx
+                            )));
+                        };
+                        values.push(value.clone());
+                    }
+                    SimpleProjection::Literal(lit) => values.push(lit.clone()),
+                    SimpleProjection::CountStar => unreachable!("handled above"),
+                }
             }
         }
         out.push(Row::new(values));

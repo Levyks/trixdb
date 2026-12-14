@@ -25,3 +25,12 @@ tempfile = "3"
 # Enables per-session planner controls and execution counters used by the
 # differential correctness suite. Off by default; production API unchanged.
 test-support = []
+
+[[test]]
+name = "integration"
+path = "tests/integration.rs"
+
+[[test]]
+name = "integration_test_support"
+path = "tests/integration_test_support.rs"
+required-features = ["test-support"]

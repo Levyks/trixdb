@@ -1,7 +1,7 @@
 # Goal 2 — Differential Testing, Exact Types, Oracle SQL/PLSQL & Embedded MySQL Proof
 
 > **Prerequisite:** [GOAL_1_ARCHITECTURE.md](GOAL_1_ARCHITECTURE.md) complete (sync core, modular `LogicalPlan` IR, `RowBuf` executor, audit repairs green).
-> **Authoritative requirements:** [FINISH.md](../oracle/FINISH.md) §§1, 3, and 4.
+> **Authoritative requirements:** [FINISH.md](../oracle/FINISH.md) §§1, 3, and 4, plus Part 1 (Waves 2–4) and Part 2 (PostgreSQL roadmap) of [DIALECTS_TYPES_AND_FUNCTIONS.md](DIALECTS_TYPES_AND_FUNCTIONS.md) (Wave 1 type aliases & shared scalar functions land in Goal 1).
 
 ## Scope
 1. **Independent differential test system (`FINISH.md` §1):**

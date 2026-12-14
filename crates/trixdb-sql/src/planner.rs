@@ -563,7 +563,7 @@ fn order_expr_as_usize(expr: &Expr, width: usize) -> Option<usize> {
         return None;
     };
     let index = text.parse::<usize>().ok()?;
-    (index > 0 && index <= width).then_some(index - 1)
+    (index > 0 && index <= width).then(|| index - 1)
 }
 
 fn bind_order_expr(
@@ -993,6 +993,18 @@ fn build_subquery_specs(
         }
         let data_type = probe_schema[0].data_type.clone();
         let correlated = used_outer.load(std::sync::atomic::Ordering::Relaxed);
+        let simple_plan = if ctx.instr.as_ref().is_some_and(|i| i.controls.force_base_scan) {
+            None
+        } else {
+            crate::simple_plan::compile_simple_subquery(
+                &capture.query,
+                ctx.catalog,
+                ctx.config,
+                ctx.layout,
+                &capture.outer_scope,
+            )
+            .map(std::sync::Arc::new)
+        };
         slot_types.push(data_type.clone());
         specs.push(crate::executor::ScalarSubquerySpec {
             query: (*capture.query).clone(),
@@ -1000,6 +1012,8 @@ fn build_subquery_specs(
             data_type,
             correlated,
             first_row_only: capture.first_row_only,
+            column_usage: probe_usage,
+            simple_plan,
         });
     }
     Ok((specs, slot_types))

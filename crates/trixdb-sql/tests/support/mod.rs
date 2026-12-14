@@ -153,5 +153,11 @@ pub fn error_category(error: &DbError) -> &'static str {
         DbError::ResourceExceeded(_) => "resource_exceeded",
         DbError::RecoveryRequired(_) => "recovery_required",
         DbError::ConnectByLoop => "connect_by_loop",
+        DbError::SingleRowSubqueryMultiRow => "single_row_subquery_multi_row",
+        DbError::SubqueryTooManyColumns { .. } => "subquery_too_many_columns",
+        DbError::SetOperationColumnCount { .. } => "set_operation_column_count",
+        DbError::SetOperationTypeMismatch { .. } => "set_operation_type_mismatch",
+        DbError::DistinctOrderByNotSelected(_) => "distinct_order_by_not_selected",
+        DbError::PlsqlCompile(_) => "plsql_compile",
     }
 }
