@@ -486,6 +486,7 @@ impl CatalogState {
             principals: live.principals.clone(),
             grants: live.grants.clone(),
             generation: self.generation,
+            statistics: Arc::clone(&self.statistics),
         }
     }
 
