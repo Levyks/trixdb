@@ -149,7 +149,6 @@ pub fn audit_from_rows(rows: &[BenchRow]) -> Result<Vec<AuditRow>> {
 // ---------- trixdb ----------
 
 struct TrixdbEngine {
-    runtime: tokio::runtime::Runtime,
     session: trixdb::Session,
     name: &'static str,
 }
@@ -161,11 +160,6 @@ impl TrixdbEngine {
         durability: trixdb_storage::RedbDurability,
         name: &'static str,
     ) -> Result<Self> {
-        let runtime = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(2)
-            .enable_all()
-            .build()
-            .context("build trixdb benchmark runtime")?;
         let options = trixdb::EngineOptions {
             retention_janitor_interval: None,
             unique_build_budget: 1_000_000,
@@ -178,17 +172,12 @@ impl TrixdbEngine {
         }
         .map_err(|error| anyhow!(error.to_string()))?;
         let session = db.session();
-        Ok(Self {
-            runtime,
-            session,
-            name,
-        })
+        Ok(Self { session, name })
     }
 
     fn execute(&mut self, sql: &str, binds: &[trixdb::Value]) -> Result<trixdb::Execution> {
-        let runtime = &self.runtime;
-        runtime
-            .block_on(self.session.execute(sql, binds))
+        self.session
+            .execute(sql, binds)
             .map_err(|error| anyhow!(error.to_string()))
     }
 
@@ -218,6 +207,7 @@ impl TrixdbEngine {
             trixdb::Outcome::Mutation(mutation) => validate_affected(mutation.affected),
             trixdb::Outcome::Command => validate_affected(0),
             trixdb::Outcome::Rows(_) => Err(anyhow!("expected affected count, got rows")),
+            trixdb::Outcome::Plsql(_) => Err(anyhow!("expected affected count, got plsql")),
         }
     }
 }
