@@ -239,6 +239,11 @@ impl Session {
             ContextFingerprint, ParameterMeta, Prepared, ResultColumn, StatementKind,
         };
 
+        if self.config.dialect == crate::Dialect::Oracle && crate::plsql::is_plsql_block(sql) {
+            return Err(DbError::Unsupported(
+                "PL/SQL blocks are direct-only and cannot be prepared; execute them as text".into(),
+            ));
+        }
         let statements = split_statements(sql)?;
         if statements.len() != 1 {
             return Err(DbError::Syntax(format!(

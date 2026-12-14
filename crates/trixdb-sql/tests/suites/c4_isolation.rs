@@ -115,13 +115,20 @@ fn same_key_write_conflict_aborts_later_commit() {
 }
 
 #[test]
-fn unsupported_isolation_requests_are_rejected() {
+fn read_only_transactions_refuse_dml() {
     let engine = Engine::in_memory().unwrap();
     let mut session = engine.session(SessionConfig::oracle());
-    assert!(
-        session.execute("SET TRANSACTION READ ONLY", &[]).is_err(),
-        "SET TRANSACTION READ ONLY must be rejected"
-    );
+    session
+        .execute("CREATE TABLE ro_t (id NUMBER)", &[])
+        .unwrap();
+    session.execute("SET TRANSACTION READ ONLY", &[]).unwrap();
+    assert!(matches!(
+        session.execute("INSERT INTO ro_t VALUES (1)", &[]),
+        Err(trixdb_core::DbError::Oracle { code: 1456, .. })
+    ));
+    session.commit().unwrap();
+    session.execute("INSERT INTO ro_t VALUES (1)", &[]).unwrap();
+    session.commit().unwrap();
     // Supported transaction characteristics: READ WRITE and READ COMMITTED / SERIALIZABLE.
     for sql in [
         "SET TRANSACTION READ WRITE",

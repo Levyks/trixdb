@@ -71,6 +71,38 @@ fn bind_extract_field(field: &DateTimeField) -> Result<ExtractField, DbError> {
     }
 }
 
+/// Whether an operand is an Oracle `TIMESTAMP` rather than a `DATE`. Both
+/// literal forms bind to the same value, so the written form is consulted.
+fn is_timestamp_operand(written: &Expr, bound: &BoundExpr) -> bool {
+    match written {
+        Expr::Nested(inner) => return is_timestamp_operand(inner, bound),
+        Expr::TypedString(typed) => {
+            return matches!(typed.data_type, AstDataType::Timestamp(..));
+        }
+        Expr::Identifier(ident)
+            if ident.value.eq_ignore_ascii_case("SYSTIMESTAMP")
+                || ident.value.eq_ignore_ascii_case("CURRENT_TIMESTAMP")
+                || ident.value.eq_ignore_ascii_case("LOCALTIMESTAMP") =>
+        {
+            return true;
+        }
+        _ => {}
+    }
+    matches!(
+        bound,
+        BoundExpr::Column {
+            data_type: DataType::Timestamp { .. } | DataType::TimestampTz { .. },
+            ..
+        } | BoundExpr::Cast {
+            data_type: DataType::Timestamp { .. } | DataType::TimestampTz { .. },
+            ..
+        } | BoundExpr::Scalar {
+            func: ScalarFunc::ToTimestamp,
+            ..
+        }
+    )
+}
+
 fn is_numeric_or_null_expr(expr: &BoundExpr) -> bool {
     matches!(expr, BoundExpr::Literal(Value::Null))
         || matches!(
@@ -382,8 +414,17 @@ impl<'a> Binder<'a> {
                             if bound_left.data_type().is_temporal()
                                 && bound_right.data_type().is_temporal()
                             {
+                                // Two DATEs differ by a number of days;
+                                // with a TIMESTAMP operand, by an interval.
+                                let func = if is_timestamp_operand(left, &bound_left)
+                                    || is_timestamp_operand(right, &bound_right)
+                                {
+                                    ScalarFunc::TimestampDiff
+                                } else {
+                                    ScalarFunc::DateDiffDays
+                                };
                                 return Ok(BoundExpr::Scalar {
-                                    func: ScalarFunc::DateDiffDays,
+                                    func,
                                     args: vec![bound_left, bound_right],
                                 });
                             }
@@ -631,6 +672,10 @@ impl<'a> Binder<'a> {
                 }
                 "USER" if scope.resolve(None, &name).is_err() => {
                     return Ok(BoundExpr::Literal(Value::Varchar(self.config.user.clone())));
+                }
+                // The database stores UTC.
+                "DBTIMEZONE" => {
+                    return Ok(BoundExpr::Literal(Value::Varchar("+00:00".into())));
                 }
                 "SESSIONTIMEZONE" => {
                     let minutes = self.config.time_zone_minutes;

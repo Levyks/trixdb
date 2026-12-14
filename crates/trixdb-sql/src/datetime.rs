@@ -217,6 +217,26 @@ pub fn interval_ds_to_string(micros: i64) -> String {
     format!("{sign}{:02} {}", micros / day, clock_to_string(micros % day))
 }
 
+/// Add calendar months. A month end stays a month end only through
+/// `ADD_MONTHS`; interval arithmetic rejects a day the month does not have
+/// (ORA-01839).
+pub fn shift_months(micros: i64, months: i64) -> Result<i64, DbError> {
+    use chrono::Datelike;
+    let invalid_date = || DbError::Oracle {
+        code: 1839,
+        message: "date not valid for month specified".into(),
+    };
+    let dt = chrono::DateTime::from_timestamp_micros(micros)
+        .ok_or_else(invalid_date)?
+        .naive_utc();
+    let total = i64::from(dt.year()) * 12 + i64::from(dt.month0()) + months;
+    let year = i32::try_from(total.div_euclid(12)).map_err(|_| invalid_date())?;
+    let month = total.rem_euclid(12) as u32 + 1;
+    chrono::NaiveDate::from_ymd_opt(year, month, dt.day())
+        .map(|date| date.and_time(dt.time()).and_utc().timestamp_micros())
+        .ok_or_else(invalid_date)
+}
+
 /// Parse the ISO-ish timestamp forms accepted implicitly by the engine.
 pub fn parse_timestamp(text: &str) -> Result<i64, DbError> {
     parse_timestamp_with_format(text, None)
@@ -264,9 +284,10 @@ pub fn parse_timestamp_with_format(text: &str, format: Option<&str>) -> Result<i
             return Ok(date.and_time(NaiveTime::MIN).and_utc().timestamp_micros());
         }
     }
-    Err(DbError::TypeMismatch(format!(
-        "cannot parse `{text}` as a UTC timestamp"
-    )))
+    Err(DbError::Oracle {
+        code: 1858,
+        message: format!("cannot parse `{text}` as a UTC timestamp"),
+    })
 }
 
 fn oracle_format_to_chrono(format: &str) -> String {

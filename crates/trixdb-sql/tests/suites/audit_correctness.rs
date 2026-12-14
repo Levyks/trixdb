@@ -261,8 +261,8 @@ fn group_by_rejects_non_grouped_non_aggregate_references() {
     ] {
         let err = session.execute(sql, &[]).unwrap_err();
         assert!(
-            matches!(err, DbError::TypeMismatch(_)),
-            "{sql}: expected TypeMismatch, got {err:?}"
+            matches!(err, DbError::Oracle { code: 979, .. }),
+            "{sql}: expected ORA-00979, got {err:?}"
         );
     }
 

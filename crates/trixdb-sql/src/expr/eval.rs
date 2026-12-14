@@ -230,7 +230,24 @@ impl BoundExpr {
                 | BinaryOperator::Multiply
                 | BinaryOperator::Divide
                 | BinaryOperator::Modulo => {
-                    if matches!(left.data_type(), DataType::Float64)
+                    let (l, r) = (left.data_type(), right.data_type());
+                    let interval = |t: &DataType| {
+                        matches!(t, DataType::IntervalYm { .. } | DataType::IntervalDs { .. })
+                    };
+                    if l.is_temporal() {
+                        l
+                    } else if r.is_temporal() || interval(&r) && !interval(&l) {
+                        r
+                    } else if interval(&l) {
+                        l
+                    } else if matches!(l, DataType::Varchar { .. })
+                        || matches!(r, DataType::Varchar { .. })
+                    {
+                        DataType::Decimal {
+                            precision: None,
+                            scale: None,
+                        }
+                    } else if matches!(left.data_type(), DataType::Float64)
                         || matches!(right.data_type(), DataType::Float64)
                     {
                         DataType::Float64
@@ -739,9 +756,7 @@ pub fn materialize_sequence_refs(
                     .or_else(|| currval.get(&id))
                     .copied()
                     .ok_or_else(|| {
-                        DbError::Constraint(format!(
-                            "CURRVAL before NEXTVAL for sequence {schema}.{name}"
-                        ))
+                        DbError::Oracle { code: 8002, message: format!("CURRVAL before NEXTVAL for sequence {schema}.{name}") }
                     })?,
             };
             BoundExpr::Literal(Value::Int64(value))

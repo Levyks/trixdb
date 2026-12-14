@@ -79,6 +79,7 @@ impl Session {
         self.stat_savepoints.clear();
         self.session_isolation = IsolationLevel::Snapshot;
         self.txn_isolation = None;
+        self.txn_read_only = false;
         self.temp_rows.clear();
         self.dbms_output = crate::plsql::DbmsOutputBuffer::new();
         Ok(())

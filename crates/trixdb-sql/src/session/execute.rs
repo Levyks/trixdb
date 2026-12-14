@@ -261,6 +261,12 @@ impl Session {
                 "connection is read-only".into(),
             ));
         }
+        if self.txn_read_only && parsed.is_dml() {
+            return Err(DbError::Oracle {
+                code: 1456,
+                message: "may not perform insert/delete/update operation inside a READ ONLY transaction".into(),
+            });
+        }
         // A statement inside a PL/SQL block shares the block's generation.
         let in_block = self.block_cancel.is_some();
         let (cancel, slot_guard) = match &self.block_cancel {
@@ -324,11 +330,17 @@ impl Session {
                     });
                 }
                 let mut requested_iso: Option<IsolationLevel> = None;
+                let mut read_only = false;
                 for mode in modes {
                     match mode {
                         sqlparser::ast::TransactionMode::AccessMode(
                             sqlparser::ast::TransactionAccessMode::ReadWrite,
                         ) => {}
+                        sqlparser::ast::TransactionMode::AccessMode(
+                            sqlparser::ast::TransactionAccessMode::ReadOnly,
+                        ) if self.config.dialect == crate::Dialect::Oracle => {
+                            read_only = true;
+                        }
                         sqlparser::ast::TransactionMode::IsolationLevel(level) => match level {
                             sqlparser::ast::TransactionIsolationLevel::ReadCommitted => {
                                 requested_iso = Some(IsolationLevel::ReadCommitted);
@@ -353,6 +365,11 @@ impl Session {
                 }
                 if let Some(iso) = requested_iso {
                     self.txn_isolation = Some(iso);
+                }
+                if read_only {
+                    // Every read of a read-only transaction sees one snapshot.
+                    self.txn_isolation = Some(IsolationLevel::Snapshot);
+                    self.txn_read_only = true;
                 }
                 return Ok(StatementOutput::Done(DoneOutput::Affected(0)));
             }
@@ -542,6 +559,7 @@ impl Session {
                         self.pinned_catalog = None;
                         self.txn_scope = TxnScope::Idle;
                         self.txn_isolation = None;
+                        self.txn_read_only = false;
                         let admission = schema_write.take().expect("DDL admission held");
                         let ddl_commit = self.commit_ddl_private(ddl_txn, admission, true);
                         if let Err(error) = &ddl_commit {

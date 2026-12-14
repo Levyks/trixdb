@@ -270,6 +270,10 @@ pub(super) fn scalar_data_type(func: ScalarFunc, args: &[BoundExpr]) -> DataType
             precision: None,
             scale: None,
         },
+        ScalarFunc::TimestampDiff => DataType::IntervalDs {
+            day_precision: 9,
+            fraction_precision: 6,
+        },
         ScalarFunc::Extract(ExtractField::Second) => DataType::Decimal {
             precision: None,
             scale: None,
@@ -566,6 +570,18 @@ pub(super) fn eval_scalar(
         ScalarFunc::DateAddDays => eval_date_add_days(false, args, row, aggregate_values),
         ScalarFunc::DateSubDays => eval_date_add_days(true, args, row, aggregate_values),
         ScalarFunc::DateDiffDays => eval_date_diff_days(args, row, aggregate_values),
+        ScalarFunc::TimestampDiff => {
+            let left = args[0].eval(row, aggregate_values)?;
+            let right = args[1].eval(row, aggregate_values)?;
+            if left.is_null() || right.is_null() {
+                return Ok(Value::Null);
+            }
+            let a = value_to_timestamp_micros(&left, "TIMESTAMP subtraction")?;
+            let b = value_to_timestamp_micros(&right, "TIMESTAMP subtraction")?;
+            a.checked_sub(b)
+                .map(Value::IntervalDs)
+                .ok_or_else(|| DbError::TypeMismatch("TIMESTAMP subtraction overflow".into()))
+        }
     }
 }
 
@@ -1389,6 +1405,19 @@ fn eval_extract(
     if d.is_null() {
         return Ok(Value::Null);
     }
+    let part = |value: i64| Ok(Value::Int64(value));
+    match (&d, field) {
+        (Value::IntervalYm(m), ExtractField::Year) => return part(i64::from(*m / 12)),
+        (Value::IntervalYm(m), ExtractField::Month) => return part(i64::from(*m % 12)),
+        (Value::IntervalDs(us), ExtractField::Day) => return part(us / 86_400_000_000),
+        (Value::IntervalDs(us), ExtractField::Hour) => return part(us / 3_600_000_000 % 24),
+        (Value::IntervalDs(us), ExtractField::Minute) => return part(us / 60_000_000 % 60),
+        (Value::IntervalDs(us), ExtractField::Second) => {
+            let seconds = Decimal::from_i128_with_scale(i128::from(us % 60_000_000), 6);
+            return Ok(Value::Decimal(seconds));
+        }
+        _ => {}
+    }
     let micros = value_to_timestamp_micros(&d, "EXTRACT")?;
     let dt = DateTime::from_timestamp_micros(micros)
         .ok_or_else(|| DbError::TypeMismatch(format!("timestamp {micros} out of range")))?
@@ -1428,6 +1457,10 @@ fn eval_date_add_days(
     let n = args[1].eval(row, aggregate_values)?;
     if d.is_null() || n.is_null() {
         return Ok(Value::Null);
+    }
+    if matches!(n, Value::IntervalYm(_) | Value::IntervalDs(_)) {
+        let op = if subtract { NumericOp::Sub } else { NumericOp::Add };
+        return numeric_binary(&d, &n, op);
     }
     // Day arithmetic on a zone-aware value works on its local reading.
     let micros = match d {
@@ -1830,6 +1863,14 @@ mod tests {
             eval_sql(
                 Dialect::Oracle,
                 "SELECT TIMESTAMP '2024-01-02 12:00:00' - TIMESTAMP '2024-01-01 00:00:00' FROM dual"
+            )
+            .unwrap(),
+            Value::IntervalDs(129_600_000_000)
+        );
+        assert_eq!(
+            eval_sql(
+                Dialect::Oracle,
+                "SELECT CAST(TIMESTAMP '2024-01-02 12:00:00' AS DATE) - DATE '2024-01-01' FROM dual"
             )
             .unwrap(),
             Value::Decimal(Decimal::new(15, 1))

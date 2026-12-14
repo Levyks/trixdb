@@ -111,6 +111,25 @@ pub(crate) fn bind_query<'t>(
     } else {
         None
     };
+    // A parenthesised query block is that block; clauses written outside the
+    // parentheses apply to it.
+    if let SetExpr::Query(inner) = query.body.as_ref() {
+        if query.with.is_none() && locks.is_none() {
+            let outer_bare = query.order_by.is_none()
+                && query.limit_clause.is_none()
+                && query.fetch.is_none();
+            if outer_bare {
+                return bind_query(inner, ctx, column_usage);
+            }
+            if inner.order_by.is_none() && inner.limit_clause.is_none() && inner.fetch.is_none() {
+                let mut merged = inner.as_ref().clone();
+                merged.order_by = query.order_by.clone();
+                merged.limit_clause = query.limit_clause.clone();
+                merged.fetch = query.fetch.clone();
+                return bind_query(&merged, ctx, column_usage);
+            }
+        }
+    }
     let is_set_operation = matches!(query.body.as_ref(), SetExpr::SetOperation { .. });
     if !is_set_operation && !matches!(query.body.as_ref(), SetExpr::Select(_)) {
         return Err(DbError::Unsupported(
@@ -981,17 +1000,13 @@ fn validate_grouped_references(
 ) -> Result<(), DbError> {
     for expr in output_exprs {
         if !grouped_expression_valid(expr, group_exprs) {
-            return Err(DbError::TypeMismatch(
-                "SELECT expression must be grouped or wrapped in an aggregate function".into(),
-            ));
+            return Err(DbError::Oracle { code: 979, message: "SELECT expression must be grouped or wrapped in an aggregate function".into() });
         }
     }
     if let Some(having) = having
         && !grouped_expression_valid(having, group_exprs)
     {
-        return Err(DbError::TypeMismatch(
-            "HAVING expression must be grouped or wrapped in an aggregate function".into(),
-        ));
+        return Err(DbError::Oracle { code: 979, message: "HAVING expression must be grouped or wrapped in an aggregate function".into() });
     }
     Ok(())
 }

@@ -491,9 +491,7 @@ fn validate_decimal_precision(
     };
     // NUMBER(p,s) holds |x| < 10^(p-s); rounding to `s` already happened.
     if !value.is_zero() && value.adjusted() > i32::from(precision) - i32::from(scale.unwrap_or(0)) {
-        return Err(DbError::Constraint(format!(
-            "NUMBER precision {precision} exceeded"
-        )));
+        return Err(DbError::Oracle { code: 1438, message: format!("NUMBER precision {precision} exceeded") });
     }
     Ok(())
 }
@@ -588,10 +586,96 @@ fn hex_digit(byte: u8) -> Result<u8, DbError> {
     }
 }
 
+/// ORA-01476.
+fn divisor_is_zero() -> DbError {
+    DbError::Oracle {
+        code: 1476,
+        message: "divisor is equal to zero".into(),
+    }
+}
+
+/// A string operand of arithmetic converts to `NUMBER` (ORA-01722).
+fn implicit_number(value: &Value) -> Result<Option<Value>, DbError> {
+    let Value::Varchar(text) = value else {
+        return Ok(None);
+    };
+    Ok(Some(match text.trim().parse::<i64>() {
+        Ok(integer) => Value::Int64(integer),
+        Err(_) => Value::Decimal(crate::numeric::parse_exact_decimal(text)?),
+    }))
+}
+
+/// Datetime and interval arithmetic; `None` when neither operand pairs that way.
+fn temporal_binary(left: &Value, right: &Value, op: NumericOp) -> Result<Option<Value>, DbError> {
+    use Value::{IntervalDs, IntervalYm, Timestamp, TimestampTz};
+    let sign: i64 = match op {
+        NumericOp::Add => 1,
+        NumericOp::Sub => -1,
+        _ => return Ok(None),
+    };
+    let overflow = || DbError::Oracle {
+        code: 1873,
+        message: "the leading precision of the interval is too small".into(),
+    };
+    let shift_micros = |micros: i64, delta: i64| {
+        delta
+            .checked_mul(sign)
+            .and_then(|delta| micros.checked_add(delta))
+            .ok_or_else(overflow)
+    };
+    let shift_months = |micros: i64, months: i32| {
+        crate::datetime::shift_months(micros, i64::from(months) * sign)
+    };
+    Ok(Some(match (left, right) {
+        (Timestamp(t), IntervalDs(d)) => Timestamp(shift_micros(*t, *d)?),
+        (Timestamp(t), IntervalYm(m)) => Timestamp(shift_months(*t, *m)?),
+        (IntervalDs(d), Timestamp(t)) if sign == 1 => Timestamp(shift_micros(*t, *d)?),
+        (IntervalYm(m), Timestamp(t)) if sign == 1 => Timestamp(shift_months(*t, *m)?),
+        (
+            TimestampTz {
+                utc_micros,
+                offset_minutes,
+            },
+            IntervalDs(d),
+        ) => TimestampTz {
+            utc_micros: shift_micros(*utc_micros, *d)?,
+            offset_minutes: *offset_minutes,
+        },
+        (
+            TimestampTz {
+                utc_micros,
+                offset_minutes,
+            },
+            IntervalYm(m),
+        ) => {
+            // Months are counted on the local calendar.
+            let offset = i64::from(*offset_minutes) * 60_000_000;
+            TimestampTz {
+                utc_micros: shift_months(utc_micros + offset, *m)? - offset,
+                offset_minutes: *offset_minutes,
+            }
+        }
+        (IntervalDs(a), IntervalDs(b)) => IntervalDs(shift_micros(*a, *b)?),
+        (IntervalYm(a), IntervalYm(b)) => IntervalYm(
+            i64::from(*b)
+                .checked_mul(sign)
+                .and_then(|b| i32::try_from(i64::from(*a) + b).ok())
+                .ok_or_else(overflow)?,
+        ),
+        _ => return Ok(None),
+    }))
+}
+
 pub fn numeric_binary(left: &Value, right: &Value, op: NumericOp) -> Result<Value, DbError> {
     if left.is_null() || right.is_null() {
         return Ok(Value::Null);
     }
+    if let Some(value) = temporal_binary(left, right, op)? {
+        return Ok(value);
+    }
+    let converted = (implicit_number(left)?, implicit_number(right)?);
+    let left = converted.0.as_ref().unwrap_or(left);
+    let right = converted.1.as_ref().unwrap_or(right);
     if matches!(left, Value::Float64(_)) || matches!(right, Value::Float64(_)) {
         let a = numeric_to_f64(left)?;
         let b = numeric_to_f64(right)?;
@@ -601,13 +685,13 @@ pub fn numeric_binary(left: &Value, right: &Value, op: NumericOp) -> Result<Valu
             NumericOp::Mul => a * b,
             NumericOp::Div => {
                 if b == 0.0 {
-                    return Err(DbError::TypeMismatch("division by zero".into()));
+                    return Err(divisor_is_zero());
                 }
                 a / b
             }
             NumericOp::Mod => {
                 if b == 0.0 {
-                    return Err(DbError::TypeMismatch("division by zero".into()));
+                    return Err(divisor_is_zero());
                 }
                 a % b
             }
@@ -631,13 +715,13 @@ pub fn numeric_binary(left: &Value, right: &Value, op: NumericOp) -> Result<Valu
             NumericOp::Mul => a.checked_mul(b),
             NumericOp::Div => {
                 if b.is_zero() {
-                    return Err(DbError::TypeMismatch("division by zero".into()));
+                    return Err(divisor_is_zero());
                 }
                 a.checked_div(b)
             }
             NumericOp::Mod => {
                 if b.is_zero() {
-                    return Err(DbError::TypeMismatch("division by zero".into()));
+                    return Err(divisor_is_zero());
                 }
                 a.checked_rem(b)
             }
@@ -658,7 +742,7 @@ pub fn numeric_binary(left: &Value, right: &Value, op: NumericOp) -> Result<Valu
                 NumericOp::Mul => exact(a.checked_mul(*b), Decimal::checked_mul),
                 NumericOp::Mod => {
                     if *b == 0 {
-                        return Err(DbError::TypeMismatch("division by zero".into()));
+                        return Err(divisor_is_zero());
                     }
                     // Only `i64::MIN % -1` wraps, and it is zero.
                     Ok(Value::Int64(a.wrapping_rem(*b)))

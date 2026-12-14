@@ -85,6 +85,8 @@ pub(crate) enum VirtualTable {
     UserSynonyms,
     AllSynonyms,
     DbaSynonyms,
+    NlsSessionParameters,
+    GlobalName,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -187,6 +189,8 @@ fn virtual_table_for_name(name: &str) -> Option<VirtualTable> {
         "DBA_TAB_PRIVS" => Some(VirtualTable::DbaTabPrivs),
         "ALL_PROCEDURES" => Some(VirtualTable::AllProcedures),
         "ALL_ARGUMENTS" => Some(VirtualTable::AllArguments),
+        "NLS_SESSION_PARAMETERS" => Some(VirtualTable::NlsSessionParameters),
+        "GLOBAL_NAME" => Some(VirtualTable::GlobalName),
         "USER_TAB_COMMENTS" => Some(VirtualTable::UserTabComments),
         "ALL_TAB_COMMENTS" => Some(VirtualTable::AllTabComments),
         "DBA_TAB_COMMENTS" => Some(VirtualTable::DbaTabComments),
@@ -298,7 +302,11 @@ fn date() -> DataType {
 fn virtual_schema(table: VirtualTable) -> Vec<ColumnMeta> {
     let all = table.includes_owner();
     match table {
-        VirtualTable::Dual => vec![meta("X", varchar())],
+        VirtualTable::Dual => vec![meta("DUMMY", varchar())],
+        VirtualTable::NlsSessionParameters => {
+            vec![meta("PARAMETER", varchar()), meta("VALUE", varchar())]
+        }
+        VirtualTable::GlobalName => vec![meta("GLOBAL_NAME", varchar())],
         VirtualTable::UserTabComments
         | VirtualTable::AllTabComments
         | VirtualTable::DbaTabComments => owned_columns(
@@ -1093,6 +1101,31 @@ impl OracleCursor {
             VirtualTable::Dual => {
                 static_rows.push(Row::new(vec![Value::Varchar("X".into())]));
             }
+            VirtualTable::NlsSessionParameters => {
+                // Only the settings this engine honors.
+                for (name, value) in [
+                    (
+                        "NLS_DATE_FORMAT",
+                        ctx.session.date_format.as_deref().unwrap_or("YYYY-MM-DD HH24:MI:SS"),
+                    ),
+                    (
+                        "NLS_TIMESTAMP_FORMAT",
+                        ctx.session
+                            .timestamp_format
+                            .as_deref()
+                            .unwrap_or("YYYY-MM-DD HH24:MI:SS.FF"),
+                    ),
+                ] {
+                    static_rows.push(Row::new(vec![
+                        Value::Varchar(name.into()),
+                        Value::Varchar(value.into()),
+                    ]));
+                }
+            }
+            VirtualTable::GlobalName => {
+                // The same name V$DATABASE reports.
+                static_rows.push(Row::new(vec![Value::Varchar("TRIXDB".into())]));
+            }
             VirtualTable::Version => {
                 static_rows.push(Row::new(vec![Value::Varchar(
                     "TrixDB 0.1 - Oracle-compatible embedded SQL engine".into(),
@@ -1434,7 +1467,9 @@ impl OracleCursor {
             | VirtualTable::DbaColComments
             | VirtualTable::UserSynonyms
             | VirtualTable::AllSynonyms
-            | VirtualTable::DbaSynonyms => self.static_rows.next(),
+            | VirtualTable::DbaSynonyms
+            | VirtualTable::NlsSessionParameters
+            | VirtualTable::GlobalName => self.static_rows.next(),
             VirtualTable::UserTables | VirtualTable::AllTables | VirtualTable::DbaTables => {
                 let t = self.tables.get(self.idx)?;
                 self.idx += 1;

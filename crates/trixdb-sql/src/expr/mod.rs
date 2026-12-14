@@ -87,9 +87,7 @@ impl Scope {
                 None => name.to_string(),
             })),
             1 => Ok(effective[0]),
-            _ if qualifier.is_none() => Err(DbError::ColumnNotFound(format!(
-                "ambiguous column reference `{name}`"
-            ))),
+            _ if qualifier.is_none() => Err(DbError::Oracle { code: 918, message: format!("ambiguous column reference `{name}`") }),
             _ => Err(DbError::ColumnNotFound(format!(
                 "ambiguous qualified column reference `{name}`"
             ))),
@@ -315,6 +313,8 @@ pub enum ScalarFunc {
     DateAddDays,
     DateSubDays,
     DateDiffDays,
+    /// `timestamp - timestamp`: a day-to-second interval.
+    TimestampDiff,
     Oracle(OracleFunc),
 }
 

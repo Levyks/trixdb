@@ -199,6 +199,18 @@ pub fn split_statements(sql: &str) -> Result<Vec<String>, DbError> {
         }
 
         match ch {
+            // Oracle q'[...]' literals are rewritten to the ordinary quoted
+            // form, which every later scanner of the statement understands.
+            'q' | 'Q'
+                if chars.peek() == Some(&'\'')
+                    && !current
+                        .strip_suffix(['n', 'N'])
+                        .unwrap_or(&current)
+                        .ends_with(is_identifier_continue) =>
+            {
+                chars.next();
+                push_quote_delimited(&mut chars, &mut current)?;
+            }
             '\'' => {
                 single = true;
                 current.push(ch);
@@ -239,6 +251,33 @@ pub fn split_statements(sql: &str) -> Result<Vec<String>, DbError> {
         statements.push(trimmed.to_string());
     }
     Ok(statements)
+}
+
+/// Consume the delimiter and body of a `q'` literal, appending it as `'...'`.
+fn push_quote_delimited(
+    chars: &mut std::iter::Peekable<std::str::Chars<'_>>,
+    out: &mut String,
+) -> Result<(), DbError> {
+    let unterminated = || DbError::Syntax("unterminated string or comment".into());
+    let closer = match chars.next().ok_or_else(unterminated)? {
+        '[' => ']',
+        '{' => '}',
+        '(' => ')',
+        '<' => '>',
+        other => other,
+    };
+    out.push('\'');
+    loop {
+        match chars.next().ok_or_else(unterminated)? {
+            ch if ch == closer && chars.peek() == Some(&'\'') => {
+                chars.next();
+                out.push('\'');
+                return Ok(());
+            }
+            '\'' => out.push_str("''"),
+            ch => out.push(ch),
+        }
+    }
 }
 
 fn is_identifier_continue(ch: char) -> bool {

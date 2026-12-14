@@ -306,6 +306,7 @@ impl Engine {
             dbms_output: crate::plsql::DbmsOutputBuffer::new(),
             block_cancel: None,
             read_only: false,
+            txn_read_only: false,
         }
     }
 
@@ -820,6 +821,8 @@ pub struct Session {
     pub(super) block_cancel: Option<crate::cancel::Cancel>,
     /// Refuse every statement that would change data or definitions.
     pub(super) read_only: bool,
+    /// `SET TRANSACTION READ ONLY` for the current transaction.
+    pub(super) txn_read_only: bool,
 }
 
 

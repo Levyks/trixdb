@@ -167,7 +167,7 @@ fn unique_index_and_hidden_rowid() {
 #[test]
 fn dual_virtual_join_rownum() {
     let (_engine, mut session) = engine_session();
-    let rows = row_values(session.execute("SELECT 1, X FROM DUAL", &[]).unwrap());
+    let rows = row_values(session.execute("SELECT 1, DUMMY FROM DUAL", &[]).unwrap());
     println!("dual rows {rows:?}");
     assert_eq!(rows.len(), 1);
     session

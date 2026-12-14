@@ -208,6 +208,7 @@ impl Session {
     pub fn commit(&mut self) -> Result<(), DbError> {
         self.repair_pending_statement()?;
         self.txn_isolation = None;
+        self.txn_read_only = false;
         let Some(mut txn) = self.txn.take() else {
             // COMMIT with no active transaction still ends any explicit
             // scope: the transaction is over either way (D3.6).
@@ -249,6 +250,7 @@ impl Session {
         self.stat_savepoints.clear();
         self.txn_scope = TxnScope::Idle;
         self.txn_isolation = None;
+        self.txn_read_only = false;
         if let Some(txn) = self.txn.take() {
             txn.rollback();
         }
@@ -386,6 +388,7 @@ impl Session {
         self.ddl_private_txn = false;
         self.batch_scope = None;
         self.txn_isolation = None;
+        self.txn_read_only = false;
         if let Some(txn) = self.txn.take() {
             txn.rollback();
         }

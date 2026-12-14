@@ -512,7 +512,10 @@ fn number_precision_accounts_for_scale_and_negative_scale_rounds() {
         "INSERT INTO num_precision VALUES (999.995)",
     ] {
         let error = session.execute(sql, &[]).unwrap_err();
-        assert!(matches!(error, DbError::Constraint(_)), "{sql}: {error}");
+        assert!(
+            matches!(error, DbError::Oracle { code: 1438, .. }),
+            "{sql}: {error}"
+        );
     }
 
     // sqlparser 0.62 currently rejects a negative type modifier in SQL text
@@ -527,7 +530,7 @@ fn number_precision_accounts_for_scale_and_negative_scale_rounds() {
     assert_eq!(value, Value::Int64(123_500));
     assert!(matches!(
         trixdb_sql::values::coerce_value(Value::Int64(9999999), &negative_scale),
-        Err(DbError::Constraint(_))
+        Err(DbError::Oracle { code: 1438, .. })
     ));
 }
 
