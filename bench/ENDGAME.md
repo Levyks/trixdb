@@ -24,6 +24,28 @@ same operation mix, same iteration counts (2,000 latency / 30 throughput,
 with warmups discarded). The raw samples are in `endgame-trixdb.json` and
 `endgame-oracle.json`.
 
+## Final state — end of release program (measured, this host)
+
+After the E4/E5 execution-model work, the memory-tree in-place mutation,
+the cancellation/scan cost program and the reverse-scan regression fix
+(documented in `review/release/PROGRESS.md`):
+
+| op | trixdb | oracle | winner |
+|---|---:|---:|---|
+| point select by PK | 2 µs | 523 µs | trixdb (in-process advantage) |
+| point insert + commit | 1,250 µs | 2,962 µs | **trixdb 2.4×** |
+| point update + commit | 1,250 µs | 4,454 µs | **trixdb 3.6×** |
+| bulk insert | **166,826 rows/s** | 103,562 rows/s | **trixdb 1.6×** |
+| full-scan COUNT(*) | 5,005 µs | 2,046 µs | oracle 2.4× |
+| SUM(amount) | 11,310 µs | 3,140 µs | oracle 3.6× |
+| ORDER BY id DESC first page | **19 µs** | 604 µs | **trixdb 31.8×** |
+
+Bulk insert improved 122k → 167k rows/s over the program window; the
+ordered first page was found silently regressed to ~70ms mid-program
+(redundant sort invisible to correctness tests) and is now pinned by a
+performance regression test. Scan-aggregate shapes remain Oracle's win —
+decode elimination (E9c) is the documented residual lever.
+
 ## Results
 
 | op | trixdb | oracle | reading |
