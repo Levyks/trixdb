@@ -331,3 +331,47 @@ async fn stale_sequence_identity_cannot_allocate_after_recreate() {
     let fresh = rows(&mut session, "SELECT s.NEXTVAL FROM DUAL").await;
     assert_eq!(fresh, vec![vec![Value::Int64(1)]]);
 }
+
+#[tokio::test]
+async fn oracle_default_minmax_materialize_in_dictionary() {
+    // Hibernate's dialect bootstrap reads MIN_VALUE/MAX_VALUE from
+    // ALL_SEQUENCES and calls longValue() on them — Oracle never leaves them
+    // NULL because the DDL-time defaults are concrete bounds, so the
+    // dictionary must expose the same concrete values.
+    let (_engine, mut session) = setup().await;
+    let out = rows(
+        &mut session,
+        "SELECT MIN_VALUE, MAX_VALUE, INCREMENT_BY FROM ALL_SEQUENCES WHERE SEQUENCE_NAME = 'S'",
+    )
+    .await;
+    assert_eq!(out.len(), 1);
+    // Ascending default: min 1, max clamped to the engine's i64 sequence
+    // state (Oracle's 10^28-1 is unrepresentable; unreachable either way).
+    assert_eq!(out[0][0], Value::Int64(1));
+    assert_eq!(out[0][1], Value::Int64(i64::MAX));
+
+    session
+        .execute("CREATE SEQUENCE d INCREMENT BY -1", &[])
+        .await
+        .unwrap();
+    let desc = rows(
+        &mut session,
+        "SELECT MIN_VALUE, MAX_VALUE FROM ALL_SEQUENCES WHERE SEQUENCE_NAME = 'D'",
+    )
+    .await;
+    assert_eq!(desc.len(), 1);
+    assert_eq!(desc[0][0], Value::Int64(i64::MIN + 1));
+    assert_eq!(desc[0][1], Value::Int64(-1));
+
+    // Explicit bounds are never overridden by the defaults.
+    session
+        .execute("CREATE SEQUENCE e MINVALUE 5 MAXVALUE 50", &[])
+        .await
+        .unwrap();
+    let explicit = rows(
+        &mut session,
+        "SELECT MIN_VALUE, MAX_VALUE FROM ALL_SEQUENCES WHERE SEQUENCE_NAME = 'E'",
+    )
+    .await;
+    assert_eq!(explicit, vec![vec![Value::Int64(5), Value::Int64(50)]]);
+}

@@ -772,7 +772,24 @@ getTablePrivileges/getProcedures), zero hangs, all shapes correct.**
 Regression: 504/504 trixdb-sql, clippy clean, HbProbe/RcProbe/python
 refcursor probe all still green.
 
+### Hibernate sequences/relationships — COMPLETE, Oracle-parity verified
+HbSeqProbe (review/oracle/probes/java/HbSeqProbe.java) covers the ORM
+sequence/relationship frontier end-to-end: sequence-generated ids
+(`select SEQ.nextval from dual` + id-in-insert idiom), fixture DDL,
+bootstrap, persist, relationship persist, HQL joins, fetch-joins and lazy
+initialization. Two engine gaps fixed along the way: all_sequences
+MIN_VALUE/MAX_VALUE now carry Oracle DDL-time defaults (ascending: min 1,
+max i64::MAX) so Hibernate's dialect bootstrap no longer NPEs reading
+them; LAST_NUMBER stays honest NULL (runtime state — separate item).
+DIFFERENTIAL EVIDENCE: the probe output on TrixDB is byte-identical to
+real Oracle 23.4 (docker FREEPDB1) line-for-line, including the
+`rel-read author=null` / `authorId=0` lazy-proxy behavior — that anomaly
+is a Hibernate field-access artifact, not an engine divergence; the wire
+capture proves correct bytes end-to-end (bind `c1 02`, row id/fk/title
+correct on the wire). The probe is now a reusable oracle-vs-trixdb
+differential fixture: same output on both ends means behaviorally
+indistinguishable.
+
 ### Exact next actions
-1. Hibernate frontier extension: sequences/identity columns, relationships.
-2. Driver matrix: ojdbc11/ODP.NET sweep.
-3. P6: full application acceptance.
+1. Driver matrix: ojdbc11/ODP.NET sweep.
+2. P6: full application acceptance.

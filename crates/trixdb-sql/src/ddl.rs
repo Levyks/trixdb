@@ -1104,6 +1104,20 @@ pub async fn create_sequence(
             "sequence INCREMENT cannot be zero".into(),
         ));
     }
+    // Oracle assigns bounding defaults when the DDL omits them (and
+    // NOMINVALUE/NOMAXVALUE explicitly request these same defaults, not
+    // unboundedness): ascending sequences run 1..=9999999999999999999999999999
+    // (10^28-1), descending -(10^27-1)..=-1. The engine's sequence state is
+    // i64, so the unrepresentable extremes clamp to the i64 range — a
+    // documented representation divergence, never reachable because the
+    // sequence state itself cannot leave i64 either way.
+    if increment > 0 {
+        min_value = min_value.or(Some(1));
+        max_value = max_value.or(Some(i64::MAX));
+    } else {
+        max_value = max_value.or(Some(-1));
+        min_value = min_value.or(Some(i64::MIN + 1));
+    }
     let id = u32::try_from(allocate_counter_range(storage, "SEQUENCE_ID", 1, 1).await?)
         .map_err(|_| DbError::Internal("sequence id overflow".into()))?;
     let sequence = SequenceDef {

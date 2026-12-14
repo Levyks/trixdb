@@ -892,13 +892,10 @@ fn expr_has_subquery_syntax(expr: &Expr) -> bool {
                     sqlparser::ast::FunctionArg::Unnamed(
                         sqlparser::ast::FunctionArgExpr::Expr(e),
                     ) => expr_has_subquery_syntax(e),
-                    sqlparser::ast::FunctionArg::Named { arg, .. } => {
-                        if let sqlparser::ast::FunctionArgExpr::Expr(e) = arg {
-                            expr_has_subquery_syntax(e)
-                        } else {
-                            false
-                        }
-                    }
+                    sqlparser::ast::FunctionArg::Named {
+                        arg: sqlparser::ast::FunctionArgExpr::Expr(e),
+                        ..
+                    } => expr_has_subquery_syntax(e),
                     _ => false,
                 }),
             _ => false,
