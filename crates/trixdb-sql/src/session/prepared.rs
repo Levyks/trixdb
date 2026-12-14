@@ -190,7 +190,10 @@ impl Session {
             return Ok(parsed);
         }
         let parsed = Arc::new(parse_statement(sql, self.config.dialect)?);
-        self.text_cache.insert(key, Arc::from(sql), &parsed);
+        // Account statements can carry a password; keep no copy of their text.
+        if parsed.account.is_none() {
+            self.text_cache.insert(key, Arc::from(sql), &parsed);
+        }
         Ok(parsed)
     }
 

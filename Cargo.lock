@@ -1591,8 +1591,12 @@ version = "0.1.0"
 dependencies = [
  "bytes",
  "chrono",
+ "pbkdf2",
  "postcard",
+ "rand",
  "serde",
+ "sha1",
+ "sha2",
  "sqlparser",
  "tempfile",
  "thiserror 2.0.21",

@@ -348,3 +348,58 @@ fn zoned_clock_readings_work_with_zone_less_columns() {
         2
     );
 }
+
+#[test]
+fn passwords_are_verified_without_being_stored() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("passwords.db");
+    {
+        let engine = Engine::open(&path).unwrap();
+        let mut owner = engine.session(config("SCOTT"));
+        run(&mut owner, "CREATE USER bob IDENTIFIED BY Sekrit_Phrase");
+        run(&mut owner, "CREATE USER carol IDENTIFIED BY \"with space!\"");
+        run(&mut owner, "CREATE USER nobody");
+        run(&mut owner, "CREATE ROLE readers");
+    }
+    let mut pending = vec![directory.path().to_path_buf()];
+    let mut files = 0;
+    while let Some(entry) = pending.pop() {
+        if entry.is_dir() {
+            pending.extend(std::fs::read_dir(entry).unwrap().map(|e| e.unwrap().path()));
+            continue;
+        }
+        files += 1;
+        let bytes = std::fs::read(entry).unwrap();
+        for secret in ["Sekrit_Phrase", "with space!"] {
+            assert!(!bytes.windows(secret.len()).any(|w| w == secret.as_bytes()));
+        }
+    }
+    assert!(files > 0);
+    let engine = Engine::open(&path).unwrap();
+    let check = |user: &str, password: &str| engine.verify_password(user, password).unwrap();
+    assert!(check("BOB", "Sekrit_Phrase"));
+    // Passwords keep their case; names fold.
+    assert!(!check("BOB", "sekrit_phrase"));
+    assert!(check("CAROL", "with space!"));
+    for user in ["NOBODY", "READERS", "SCOTT", "GHOST"] {
+        assert!(!check(user, ""));
+        assert!(engine.verifiers(user).unwrap().is_none());
+    }
+    assert!(engine.login_user(config("GHOST")).is_err());
+
+    let mut owner = engine.session(config("SCOTT"));
+    run(&mut owner, "ALTER USER bob IDENTIFIED BY second");
+    assert!(check("BOB", "second"));
+    assert!(!check("BOB", "Sekrit_Phrase"));
+    run(&mut owner, "GRANT CREATE SESSION TO bob");
+    let mut bob = engine.login_user(config("BOB")).unwrap();
+    run(&mut bob, "ALTER USER bob IDENTIFIED BY third");
+    assert!(check("BOB", "third"));
+    assert!(matches!(
+        bob.execute("ALTER USER carol IDENTIFIED BY mine", &[]),
+        Err(DbError::InsufficientPrivileges(_))
+    ));
+    run(&mut owner, "DROP USER bob CASCADE");
+    assert!(!check("BOB", "third"));
+    assert!(engine.login_user(config("BOB")).is_err());
+}

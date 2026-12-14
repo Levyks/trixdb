@@ -5,9 +5,42 @@ use trixdb_core::DbError;
 
 use super::*;
 use crate::account::{AccountStatement, IsolationSetting, SessionSetting};
-use crate::security::Access;
+use crate::password::{PasswordVerifiers, decode_verifiers, password_key};
+use crate::security::{Access, PrincipalKind};
 
 impl Engine {
+    /// The password verifiers of a user made with `CREATE USER ... IDENTIFIED
+    /// BY`; `None` for any other name.
+    pub fn verifiers(&self, user: &str) -> Result<Option<PasswordVerifiers>, DbError> {
+        let principal = self.catalog().pin().principal(user);
+        let Some(principal) = principal.filter(|p| p.kind == PrincipalKind::User) else {
+            return Ok(None);
+        };
+        let txn = self.inner.storage.begin()?;
+        txn.get(0, &password_key(principal.id))?
+            .map(|bytes| decode_verifiers(&bytes))
+            .transpose()
+    }
+
+    /// Whether `password` is that of the database user `user`.
+    pub fn verify_password(&self, user: &str, password: &str) -> Result<bool, DbError> {
+        Ok(self
+            .verifiers(user)?
+            .is_some_and(|verifiers| verifiers.matches(password)))
+    }
+
+    /// [`Engine::login`] for someone who authenticated as a database user:
+    /// refused unless that user still exists, so dropping it between the
+    /// password check and here never yields an unrestricted session.
+    pub fn login_user(&self, config: SessionConfig) -> Result<Session, DbError> {
+        let session = self.login(config)?;
+        if session.restricted {
+            Ok(session)
+        } else {
+            Err(DbError::UnknownPrincipal(session.config.user.clone()))
+        }
+    }
+
     /// Open a session for the user named by `config.schema`. A name that was
     /// never created with `CREATE USER` is the unrestricted owner of its
     /// schema, as with [`Engine::session`]; a created user needs

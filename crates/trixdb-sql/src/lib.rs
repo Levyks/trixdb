@@ -2,6 +2,7 @@
 
 pub mod cancel;
 pub mod account;
+pub mod password;
 pub mod catalog;
 pub mod catalog_codec;
 pub mod config;

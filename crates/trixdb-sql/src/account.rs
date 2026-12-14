@@ -11,6 +11,7 @@ use trixdb_core::DbError;
 use trixdb_storage::Transaction;
 
 use crate::catalog::CatalogState;
+use crate::password::{Password, PasswordVerifiers, encode_verifiers, password_key};
 use crate::security::{
     Access, Action, GrantKey, META_GRANT, ObjectClass, ObjectRef, Principal, PrincipalKind,
     Privilege, SYS_ID, SYSTEM_PRIVILEGES, decode_grant_key, encode_principal, grant_key,
@@ -20,7 +21,15 @@ use crate::{Dialect, SessionConfig};
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum AccountStatement {
-    CreateUser(String),
+    CreateUser {
+        name: String,
+        /// Without one the user cannot log in over the wire.
+        password: Option<Password>,
+    },
+    AlterUser {
+        name: String,
+        password: Password,
+    },
     DropUser { name: String, cascade: bool },
     CreateRole(String),
     DropRole(String),
@@ -84,6 +93,8 @@ enum Word {
 
 struct Cursor {
     words: Vec<Word>,
+    /// Each name as written, which a password must keep.
+    written: Vec<String>,
     at: usize,
 }
 
@@ -125,6 +136,16 @@ impl Cursor {
             Ok(())
         } else {
             Err(syntax(format!("expected {expected}")))
+        }
+    }
+
+    fn password(&mut self) -> Result<Password, DbError> {
+        let written = self.written.get(self.at).cloned();
+        match (self.next(), written) {
+            (Some(Word::Plain(_) | Word::Quoted(_)), Some(text)) if !text.is_empty() => {
+                Ok(Password::new(text))
+            }
+            _ => Err(syntax("expected a password")),
         }
     }
 
@@ -174,9 +195,19 @@ pub(crate) fn parse(sql: &str) -> Option<Result<AccountStatement, DbError>> {
     }
     let tokens = Tokenizer::new(&OracleDialect {}, sql).tokenize().ok()?;
     let mut words = Vec::new();
+    let mut written = Vec::new();
     for token in tokens {
+        if matches!(
+            token,
+            Token::Whitespace(_) | Token::SemiColon | Token::EOF
+        ) {
+            continue;
+        }
+        written.push(match &token {
+            Token::Word(word) => word.value.clone(),
+            _ => String::new(),
+        });
         words.push(match token {
-            Token::Whitespace(_) | Token::SemiColon | Token::EOF => continue,
             Token::Word(word) if word.quote_style.is_some() => Word::Quoted(word.value),
             Token::Word(word) => Word::Plain(word.value.to_uppercase()),
             Token::SingleQuotedString(text) => Word::Text(text),
@@ -187,9 +218,15 @@ pub(crate) fn parse(sql: &str) -> Option<Result<AccountStatement, DbError>> {
             _ => Word::Text(String::new()),
         });
     }
-    let mut cursor = Cursor { words, at: 0 };
+    let mut cursor = Cursor {
+        words,
+        written,
+        at: 0,
+    };
     let statement = if cursor.eat_all(&["CREATE", "USER"]) {
         create_user(&mut cursor)
+    } else if cursor.eat_all(&["ALTER", "USER"]) {
+        alter_user(&mut cursor)
     } else if cursor.eat_all(&["CREATE", "ROLE"]) {
         cursor.name().map(AccountStatement::CreateRole)
     } else if cursor.eat_all(&["DROP", "USER"]) {
@@ -211,16 +248,23 @@ pub(crate) fn parse(sql: &str) -> Option<Result<AccountStatement, DbError>> {
     Some(statement.and_then(|statement| cursor.end().map(|()| statement)))
 }
 
-/// Passwords are not stored: embedded sessions are not authenticated and the
-/// wire listener has its own credential store.
 fn create_user(cursor: &mut Cursor) -> Result<AccountStatement, DbError> {
     let name = cursor.name()?;
-    if cursor.eat_all(&["IDENTIFIED", "BY"]) {
-        cursor.next().ok_or_else(|| syntax("expected a password"))?;
+    let password = if cursor.eat_all(&["IDENTIFIED", "BY"]) {
+        Some(cursor.password()?)
     } else {
         cursor.eat_all(&["NO", "AUTHENTICATION"]);
-    }
-    Ok(AccountStatement::CreateUser(name))
+        None
+    };
+    Ok(AccountStatement::CreateUser { name, password })
+}
+
+fn alter_user(cursor: &mut Cursor) -> Result<AccountStatement, DbError> {
+    let name = cursor.name()?;
+    cursor.expect("IDENTIFIED")?;
+    cursor.expect("BY")?;
+    let password = cursor.password()?;
+    Ok(AccountStatement::AlterUser { name, password })
 }
 
 fn grant(cursor: &mut Cursor, revoke: bool) -> Result<AccountStatement, DbError> {
@@ -453,6 +497,12 @@ fn revoke_where(
     Ok(count)
 }
 
+fn put_password(txn: &mut Transaction, user: u64, password: &Password) -> Result<(), DbError> {
+    let verifiers = PasswordVerifiers::derive(password);
+    txn.put(0, password_key(user), encode_verifiers(&verifiers)?);
+    Ok(())
+}
+
 fn object_owner(catalog: &CatalogState, class: ObjectClass, id: u32) -> Option<u64> {
     let schema = match class {
         ObjectClass::Table => catalog.tables().find(|t| t.id == id).map(|t| &t.schema),
@@ -522,7 +572,7 @@ pub(crate) fn apply(
         },
     };
     match statement {
-        AccountStatement::CreateUser(name) => {
+        AccountStatement::CreateUser { name, password } => {
             issuer.require(|access| access.has_system("CREATE USER"))?;
             if catalog.grantee_id(name).is_some() {
                 return Err(DbError::NameConflict(name.clone()));
@@ -537,6 +587,19 @@ pub(crate) fn apply(
                     kind: PrincipalKind::User,
                 }),
             );
+            if let Some(password) = password {
+                put_password(txn, id, password)?;
+            }
+        }
+        AccountStatement::AlterUser { name, password } => {
+            let principal = catalog
+                .principal(name)
+                .filter(|principal| principal.kind == PrincipalKind::User)
+                .ok_or_else(|| DbError::UnknownPrincipal(name.clone()))?;
+            issuer.require(|access| {
+                access.id() == principal.id || access.has_system("ALTER USER")
+            })?;
+            put_password(txn, principal.id, password)?;
         }
         AccountStatement::CreateRole(name) => {
             issuer.require(|access| access.has_system("CREATE ROLE"))?;
@@ -576,6 +639,7 @@ pub(crate) fn apply(
                 grant.grantee == principal.id || grant.grantor == principal.id
             })?;
             txn.delete(0, principal_key(name));
+            txn.delete(0, password_key(principal.id));
             crate::catalog::delete_namespace_in_txn(txn, name);
             return Ok(partitions);
         }

@@ -40,6 +40,7 @@ const BUILTIN_ROLES: [(&str, u64); 3] = [
 /// System privileges that can be granted.
 pub(crate) const SYSTEM_PRIVILEGES: &[&str] = &[
     "ALTER ANY TABLE",
+    "ALTER USER",
     "ANALYZE ANY",
     "CREATE ANY INDEX",
     "CREATE ANY SEQUENCE",
