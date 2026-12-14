@@ -145,7 +145,7 @@ fn mysql_type_name(data_type: &DataType) -> &'static str {
         DataType::Float64 => "double",
         DataType::Decimal { .. } => "decimal",
         DataType::Varchar { .. } => "varchar",
-        DataType::Timestamp => "datetime",
+        DataType::Timestamp | DataType::Date => "datetime",
         DataType::Bytes => "varbinary",
         DataType::Bool => "tinyint",
     }

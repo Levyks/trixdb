@@ -22,9 +22,21 @@ pub enum DataType {
     Bytes,
     /// Boolean, mainly for predicates and modern SQL clients.
     Bool,
+    /// Oracle `DATE`: a datetime constrained to whole-second precision.
+    /// Same microsecond representation as `Timestamp`; the separate tag
+    /// carries Oracle's DATE/TIMESTAMP distinction for describe fidelity.
+    /// Appended last so any index-based serialization of earlier variants
+    /// keeps its existing assignments.
+    Date,
 }
 
 impl DataType {
+    /// Oracle DATE and TIMESTAMP share one microsecond representation and
+    /// one value domain; they differ only in describe/wire typing.
+    pub fn is_temporal(&self) -> bool {
+        matches!(self, Self::Timestamp | Self::Date)
+    }
+
     pub fn number() -> Self {
         Self::Decimal {
             precision: None,

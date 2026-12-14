@@ -70,6 +70,11 @@ pub(crate) fn column_meta(
             column.name.clone(),
             max_len.unwrap_or(4000).clamp(1, 4000),
         ),
+        // Oracle DATE columns describe as type 12 (the 7-byte date form) on
+        // every driver generation — that is what ojdbc materializes as
+        // java.sql.Timestamp in getObject; type 180 would surface as
+        // oracle.sql.TIMESTAMP and break client-side casts.
+        DataType::Date => tnswire::wire::ColumnMeta::date(column.name.clone()),
         DataType::Timestamp if caps.native_timestamps && !caps.datetime_as_date => {
             let scale = if caps.timestamp_scale_zero { 0 } else { 6 };
             tnswire::wire::ColumnMeta::timestamp(column.name.clone(), scale)

@@ -296,6 +296,8 @@ pub(crate) fn plan_query_with_column_usage<'t>(
                     &mut binder,
                     &output_scope,
                     (carry_input_for_order && !planned.distinct).then_some(&planned.input_scope),
+                    (carry_input_for_order && planned.distinct)
+                        .then_some((&planned.input_scope, planned.projection.as_slice())),
                 )?;
                 let expr = if let Some(projection) = deferred_exprs {
                     // Deferred rows are pre-projection input rows. Rebase
@@ -569,6 +571,7 @@ fn bind_order_expr(
     binder: &mut Binder<'_>,
     output_scope: &Scope,
     input_scope: Option<&Scope>,
+    distinct_match: Option<(&Scope, &[BoundExpr])>,
 ) -> Result<BoundExpr, DbError> {
     if let Some(index) = ordinal {
         let column = output_scope
@@ -589,6 +592,29 @@ fn bind_order_expr(
             Ok(bound)
         }
         Err(error @ DbError::ColumnNotFound(_)) => {
+            if let Some((distinct_input_scope, projection)) = distinct_match {
+                // SELECT DISTINCT collapses rows onto the projection output, so
+                // carried input positions cannot feed the sort. Oracle's rule
+                // for this shape: every ORDER BY expression must appear in the
+                // select list (ORA-01791 otherwise). Bind the term against the
+                // input scope and match it structurally against the projection;
+                // a match at position i is exactly output column i, which the
+                // post-distinct sort rows carry.
+                let mut trial = binder.clone();
+                if let Ok(bound_input) = trial.bind(expr, distinct_input_scope)
+                    && let Some(index) = projection.iter().position(|p| *p == bound_input)
+                    && index < output_scope.columns.len()
+                {
+                    *binder = trial;
+                    return Ok(BoundExpr::Column {
+                        index,
+                        data_type: output_scope.columns[index].data_type.clone(),
+                    });
+                }
+                return Err(DbError::ColumnNotFound(format!(
+                    "ORDER BY expression is not a SELECTed expression under DISTINCT: {expr}"
+                )));
+            }
             let Some(input_scope) = input_scope else {
                 return Err(error);
             };
@@ -2219,6 +2245,9 @@ fn lookup_types_exactly_compatible(left: &DataType, right: &DataType) -> bool {
         (DataType::Float64, DataType::Float64)
             | (DataType::Varchar { .. }, DataType::Varchar { .. })
             | (DataType::Timestamp, DataType::Timestamp)
+            | (DataType::Date, DataType::Date)
+            | (DataType::Timestamp, DataType::Date)
+            | (DataType::Date, DataType::Timestamp)
             | (DataType::Bytes, DataType::Bytes)
             | (DataType::Bool, DataType::Bool)
     )
@@ -2265,6 +2294,9 @@ fn hash_join_types_compatible(left: &DataType, right: &DataType) -> bool {
         (left, right),
         (DataType::Varchar { .. }, DataType::Varchar { .. })
             | (DataType::Timestamp, DataType::Timestamp)
+            | (DataType::Date, DataType::Date)
+            | (DataType::Timestamp, DataType::Date)
+            | (DataType::Date, DataType::Timestamp)
             | (DataType::Bytes, DataType::Bytes)
             | (DataType::Bool, DataType::Bool)
     )

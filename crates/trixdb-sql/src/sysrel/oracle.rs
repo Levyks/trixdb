@@ -98,6 +98,7 @@ fn base_type_name(data_type: &DataType) -> String {
         DataType::Float64 => "BINARY_DOUBLE".into(),
         DataType::Varchar { .. } => "VARCHAR2".into(),
         DataType::Timestamp => "TIMESTAMP".into(),
+        DataType::Date => "DATE".into(),
         DataType::Bytes => "BLOB".into(),
         DataType::Bool => "BOOLEAN".into(),
     }

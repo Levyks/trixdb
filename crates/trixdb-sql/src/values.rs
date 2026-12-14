@@ -28,7 +28,8 @@ pub fn convert_data_type(ast: &AstDataType, dialect: Dialect) -> Result<DataType
             }
         }
         Clob(_) | Text | String(_) => DataType::Varchar { max_len: None },
-        Date | Datetime(_) | Timestamp(_, _) | TimestampNtz(_) => DataType::Timestamp,
+        Date | Datetime(_) => DataType::Date,
+        Timestamp(_, _) | TimestampNtz(_) => DataType::Timestamp,
         Binary(_) | Varbinary(_) | Blob(_) | Bytes(_) | Bytea => DataType::Bytes,
         Bool | Boolean => DataType::Bool,
         Custom(name, modifiers) => {
@@ -208,6 +209,16 @@ pub fn coerce_value(value: Value, target: &DataType) -> Result<Value, DbError> {
             Value::Varchar(s) => Value::Timestamp(parse_timestamp(&s)?),
             other => return type_err(&other, target),
         },
+        DataType::Date => match value {
+            // Oracle DATE precision is one second; fractional microseconds
+            // of a TIMESTAMP source are truncated, never rounded.
+            Value::Timestamp(v) => Value::Timestamp(v - v.rem_euclid(1_000_000)),
+            Value::Varchar(s) => {
+                let v = parse_timestamp(&s)?;
+                Value::Timestamp(v - v.rem_euclid(1_000_000))
+            }
+            other => return type_err(&other, target),
+        },
         DataType::Bytes => match value {
             Value::Bytes(v) => Value::Bytes(v),
             Value::Varchar(s) => Value::Bytes(s.into_bytes()),
@@ -301,6 +312,7 @@ pub fn type_name(data_type: &DataType) -> String {
             max_len.map_or_else(|| "VARCHAR2".into(), |len| format!("VARCHAR2({len})"))
         }
         DataType::Timestamp => "TIMESTAMP".into(),
+        DataType::Date => "DATE".into(),
         DataType::Bytes => "BLOB".into(),
         DataType::Bool => "BOOLEAN".into(),
     }

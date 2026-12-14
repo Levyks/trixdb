@@ -146,7 +146,7 @@ fn probe_exactly_comparable(column_type: &DataType, probe: &Value) -> bool {
             Value::Int64(_) | Value::Decimal(_) | Value::Float64(_)
         ),
         DataType::Varchar { .. } => matches!(probe, Value::Varchar(_)),
-        DataType::Timestamp => matches!(probe, Value::Timestamp(_)),
+        DataType::Timestamp | DataType::Date => matches!(probe, Value::Timestamp(_)),
         DataType::Bool => matches!(probe, Value::Bool(_)),
         DataType::Bytes => matches!(probe, Value::Bytes(_)),
     }
@@ -198,6 +198,7 @@ pub(crate) fn convert_probe_value(probe: &Value, column_type: &DataType) -> Opti
         }
         (DataType::Varchar { .. }, Value::Varchar(v)) => Some(Value::Varchar(v.clone())),
         (DataType::Timestamp, Value::Timestamp(v)) => Some(Value::Timestamp(*v)),
+        (DataType::Date, Value::Timestamp(v)) => Some(Value::Timestamp(*v - v.rem_euclid(1_000_000))),
         (DataType::Bool, Value::Bool(v)) => Some(Value::Bool(*v)),
         (DataType::Bytes, Value::Bytes(v)) => Some(Value::Bytes(v.clone())),
         _ => None,
@@ -1567,6 +1568,7 @@ fn exact_reconstruction_type(data_type: &trixdb_core::DataType) -> bool {
         data_type,
         trixdb_core::DataType::Int64
             | trixdb_core::DataType::Timestamp
+            | trixdb_core::DataType::Date
             | trixdb_core::DataType::Bool
             | trixdb_core::DataType::Varchar { .. }
             | trixdb_core::DataType::Bytes

@@ -4,7 +4,7 @@ use sqlparser::ast::{
     ColumnOption, CreateIndex, CreateTable, CreateTableOptions, CreateView, Expr, IndexColumn,
     ObjectType, SequenceOptions, TableConstraint,
 };
-use trixdb_core::{DataType, DbError, PartitionMeta, PartitionSpec};
+use trixdb_core::{DbError, PartitionMeta, PartitionSpec};
 use trixdb_storage::key_codec;
 use trixdb_storage::{Storage, Transaction};
 
@@ -217,7 +217,7 @@ pub async fn create_table(
                 .ok_or_else(|| {
                     DbError::ColumnNotFound(format!("partition column {}", clause.column))
                 })?;
-            if columns[column_idx].data_type != DataType::Timestamp {
+            if !columns[column_idx].data_type.is_temporal() {
                 return Err(DbError::TypeMismatch(
                     "partition column must have TIMESTAMP/DATE type".into(),
                 ));

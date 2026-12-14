@@ -233,6 +233,7 @@ const TYPE_VARCHAR: u8 = 4;
 const TYPE_TIMESTAMP: u8 = 5;
 const TYPE_BYTES: u8 = 6;
 const TYPE_BOOL: u8 = 7;
+const TYPE_DATE: u8 = 8;
 
 fn encode_data_type(ty: &DataType) -> Vec<u8> {
     let mut out = Vec::new();
@@ -267,6 +268,7 @@ fn encode_data_type(ty: &DataType) -> Vec<u8> {
             }
         }
         DataType::Timestamp => out.push(TYPE_TIMESTAMP),
+        DataType::Date => out.push(TYPE_DATE),
         DataType::Bytes => out.push(TYPE_BYTES),
         DataType::Bool => out.push(TYPE_BOOL),
     }
@@ -329,6 +331,10 @@ fn decode_data_type(data: &[u8]) -> Result<DataType, DbError> {
         TYPE_TIMESTAMP => {
             no_trailing(rest, "timestamp")?;
             Ok(DataType::Timestamp)
+        }
+        TYPE_DATE => {
+            no_trailing(rest, "date")?;
+            Ok(DataType::Date)
         }
         TYPE_BYTES => {
             no_trailing(rest, "bytes")?;

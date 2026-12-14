@@ -211,6 +211,7 @@ pub enum ScalarFunc {
     Concat(ConcatMode),
     Substr,
     Decode,
+    Trunc,
 }
 
 /// NULL propagation for the CONCAT builtin, fixed at bind time from the
@@ -381,6 +382,7 @@ fn builtin_def(dialect: Dialect, name: &str) -> Option<BuiltinDef> {
             "DECODE" => Some(scalar(ScalarFunc::Decode, 3, usize::MAX)),
             "SYSDATE" | "SYSTIMESTAMP" | "CURRENT_TIMESTAMP" => Some(clock()),
             "TO_DATE" => Some(scalar(ScalarFunc::ToDate, 1, 2)),
+            "TRUNC" => Some(scalar(ScalarFunc::Trunc, 1, 2)),
             "TO_CHAR" => Some(scalar(ScalarFunc::ToChar, 1, 2)),
             "CONCAT" => Some(scalar(
                 ScalarFunc::Concat(ConcatMode::OracleNullAsEmpty),
@@ -1298,7 +1300,17 @@ impl BoundExpr {
                     .get(2)
                     .map_or(DataType::Varchar { max_len: None }, BoundExpr::data_type),
                 ScalarFunc::Length => DataType::Int64,
-                ScalarFunc::ToDate => DataType::Timestamp,
+                ScalarFunc::ToDate => DataType::Date,
+                ScalarFunc::Trunc => {
+                    let input = args
+                        .first()
+                        .map_or(DataType::Varchar { max_len: None }, BoundExpr::data_type);
+                    if input.is_temporal() {
+                        DataType::Date
+                    } else {
+                        input
+                    }
+                }
             },
             Self::ScalarSubquery { data_type, .. } => data_type.clone(),
             Self::Cast { data_type, .. } => data_type.clone(),
@@ -1642,6 +1654,66 @@ fn eval_scalar(
                 &text,
                 format.as_deref(),
             )?))
+        }
+        ScalarFunc::Trunc => {
+            let value = args[0].eval(row, aggregate_values)?;
+            if value.is_null() {
+                return Ok(Value::Null);
+            }
+            let second = if args.len() == 2 {
+                match args[1].eval(row, aggregate_values)? {
+                    Value::Null => None,
+                    other => Some(other),
+                }
+            } else {
+                None
+            };
+            match value {
+                Value::Timestamp(micros) => {
+                    let unit = match &second {
+                        None => None,
+                        Some(Value::Varchar(unit)) => Some(unit.as_str()),
+                        Some(other) => {
+                            return Err(DbError::TypeMismatch(format!(
+                                "TRUNC datetime unit must be a string, got {other:?}"
+                            )));
+                        }
+                    };
+                    Ok(Value::Timestamp(crate::datetime::trunc_datetime(
+                        micros, unit,
+                    )?))
+                }
+                // TRUNC(number, digits): digits counts fractional digits to
+                // keep when positive, positions left of the decimal point
+                // when negative; absent digits truncates to an integer.
+                Value::Decimal(number) => {
+                    let digits = match &second {
+                        None => 0i32,
+                        Some(Value::Int64(v)) => *v as i32,
+                        Some(Value::Decimal(v)) => v.trunc().try_into().unwrap_or(0),
+                        Some(other) => {
+                            return Err(DbError::TypeMismatch(format!(
+                                "TRUNC numeric digit count must be numeric, got {other:?}"
+                            )));
+                        }
+                    };
+                    let mut scale = rust_decimal::Decimal::ONE;
+                    for _ in 0..digits.unsigned_abs() {
+                        scale *= rust_decimal::Decimal::TEN;
+                    }
+                    let truncated = if digits >= 0 {
+                        (number * scale).trunc() / scale
+                    } else {
+                        (number / scale).trunc() * scale
+                    };
+                    Ok(Value::Decimal(truncated))
+                }
+                Value::Int64(v) => Ok(Value::Int64(v)),
+                Value::Float64(v) => Ok(Value::Float64(v.trunc())),
+                other => Err(DbError::TypeMismatch(format!(
+                    "TRUNC requires a datetime or numeric input, got {other:?}"
+                ))),
+            }
         }
         ScalarFunc::ToChar => {
             let value = args[0].eval(row, aggregate_values)?;

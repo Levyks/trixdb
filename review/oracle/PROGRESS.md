@@ -875,3 +875,78 @@ cargo check clean (no API break).
 2. G-CONNECTBY: hierarchical queries (CONNECT BY / START WITH / PRIOR) —
    engine feature, blocks the `connect_by` probe section and real
    applications using the idiom.
+
+## P6 — real-application acceptance: abstraction.mdc 32/32 (2026-12-14)
+
+The goal-level acceptance target: the Eletra `abstraction.mdc` Spring
+Boot integration suite (32 tests, 4 classes — CemigBillingToRelayOp,
+DailyBilling, Equipments, Swagger) — the tests the real application runs
+in CI against testcontainers-oracle-xe — executed against **real Oracle
+XE 11.2** for the baseline and against **trixdb's TNS listener** for the
+compatibility measurement, identical suite both sides.
+
+### Harness (test-side, no application changes)
+- testcontainers 1.16.2 cannot negotiate Docker API ≥ 1.44 on this host
+  (docker 29.x, npipe plumbing broken two independent ways); the harness
+  was redirected instead of repaired: `ApplicationTests` gained an
+  overridable-coordinate `OracleTestConfiguration` building the
+  HikariDataSource from `ABSTRACTION_TEST_DB_URL/HOST/PORT/SID/USER/PASS`
+  env vars — the same shim serves both the real-Oracle baseline and the
+  trixdb measurement. testcontainers bumped to 1.21.3 in the pom as
+  inert hygiene (the container path is no longer exercised).
+- Baseline: `gvenzl/oracle-xe:11` at 127.0.0.1:11523, SID XE —
+  **32/32 green** (P6.1 established).
+- Measurement: trixdb serve example, memory backing, 127.0.0.1:15299.
+- Environmental hazard documented: stale tnsdump capture proxies from
+  prior sessions linger as python.exe processes bound to localhost ports
+  and silently hijack docker-forwarded Oracle ports — always check for
+  orphaned proxies before trusting port behavior.
+
+### First contact → iterated failure triage
+First run: 19/32. Every failure root-caused to an engine or wire gap,
+fixed in the engine (never in the application), re-verified:
+
+1. **DDL surface**: `NOT NULL ENABLE` — Oracle constraint-state suffixes
+   were already implemented (`3fe207a`) but the measurement binary was
+   stale; with the current binary **all 299 fixture statements** (11
+   CREATE TABLE + every @Sql fixture INSERT/DELETE) execute clean.
+2. **`column not found: AEQUIPMETE0_.ASSETNO`** (7 tests): SELECT DISTINCT
+   with ORDER BY — the ordering scope excluded input columns under
+   DISTINCT entirely, so even select-list expressions failed resolution.
+   Oracle's rule implemented: ORDER BY terms are bound against the input
+   scope and matched structurally against the projection; a match at
+   position i sorts on output column i (ORA-01791-honest failure for
+   non-selected terms). Regression: `distinct_order_by.rs` 6/6 including
+   the exact Hibernate pagination shape.
+3. **`oracle.sql.TIMESTAMP cannot be cast to java.sql.Timestamp`** (3
+   tests): the engine had a single temporal type and ojdbc received type
+   180 describes for what the application declares as DATE — real Oracle
+   describes DATE as type 12, which ojdbc materializes as
+   java.sql.Timestamp. The engine gained a real `DataType::Date`:
+   whole-second coercion on insert (fractional microseconds truncated,
+   Oracle semantics), TO_DATE typed DATE, dictionary and codec coverage,
+   wire describe type 12 unconditionally. 21 touch points across
+   values/keyutil/rowstore/planner/sysrel/catalog_codec.
+4. **Empty query results** (3 tests): `TRUNC` did not exist — implemented
+   with Oracle semantics (datetime units YYYY/MM/DD/HH24/MI, day-midnight
+   default, numeric form with signed digit count, honest unsupported for
+   quarter/week units) typed DATE. `GROUP BY TRUNC(tv)` — grouping by a
+   non-projected scalar expression — already worked generically.
+   Regression: `trunc_date_type.rs` 7/7.
+
+### Result
+**32/32 green against trixdb** — identical count to the real-Oracle
+baseline. The application boots, Hibernate validates its schema against
+the dictionary, fixtures load, and every controller query — pagination
+idioms, DISTINCT+ORDER BY, TO_DATE range predicates, GROUP BY TRUNC
+aggregation — returns correct data over the real ojdbc8 wire.
+
+Verification at commit: trixdb-sql 524/524 (incl. distinct_order_by 6/6,
+trunc_date_type 7/7), clippy workspace clean, wire/driver battery
+unchanged (DATE describe matches real Oracle exactly — it is the
+correction, not a regression).
+
+### Remaining ledgered gaps (unchanged)
+- G-CONNECTBY: hierarchical queries — engine feature.
+- ojdbc11 session-continuity handshake (0x60) answered honest-unsupported
+  — tolerated by the driver, non-load-bearing in every observed flow.
