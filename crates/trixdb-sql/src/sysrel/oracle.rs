@@ -42,6 +42,9 @@ pub(crate) enum VirtualTable {
     AllConstraints,
     UserConsColumns,
     AllConsColumns,
+    UserTabCols,
+    AllTabCols,
+    AllTypes,
 }
 
 fn virtual_table_for_name(name: &str) -> Option<VirtualTable> {
@@ -70,7 +73,25 @@ fn virtual_table_for_name(name: &str) -> Option<VirtualTable> {
         "ALL_CONSTRAINTS" => Some(VirtualTable::AllConstraints),
         "USER_CONS_COLUMNS" => Some(VirtualTable::UserConsColumns),
         "ALL_CONS_COLUMNS" => Some(VirtualTable::AllConsColumns),
+        "USER_TAB_COLS" => Some(VirtualTable::UserTabCols),
+        "ALL_TAB_COLS" => Some(VirtualTable::AllTabCols),
+        "ALL_TYPES" => Some(VirtualTable::AllTypes),
         _ => None,
+    }
+}
+
+/// Oracle dictionary DATA_TYPE text: the BARE type name with no precision,
+/// scale or length parameters — those live in dedicated columns. Driver
+/// DECODE cascades match exact names, so this is load-bearing fidelity.
+fn base_type_name(data_type: &DataType) -> String {
+    match data_type {
+        DataType::Decimal { .. } => "NUMBER".into(),
+        DataType::Int64 => "INTEGER".into(),
+        DataType::Float64 => "BINARY_DOUBLE".into(),
+        DataType::Varchar { .. } => "VARCHAR2".into(),
+        DataType::Timestamp => "TIMESTAMP".into(),
+        DataType::Bytes => "BLOB".into(),
+        DataType::Bool => "BOOLEAN".into(),
     }
 }
 
@@ -157,6 +178,44 @@ fn virtual_schema(table: VirtualTable) -> Vec<ColumnMeta> {
             meta("HIGH_VALUE", varchar()),
         ],
         VirtualTable::Version => vec![meta("BANNER", varchar())],
+        // ALL_TAB_COLS: the ojdbc getColumns relation. Column layout follows
+        // the Oracle 19c reference for every column the driver query reads;
+        // access is by name so positions beyond the leading set are
+        // reference-faithful but not load-bearing.
+        VirtualTable::UserTabCols | VirtualTable::AllTabCols => {
+            let all = matches!(table, VirtualTable::AllTabCols);
+            let mut cols = Vec::new();
+            if all {
+                cols.push(meta_nn("OWNER", varchar()));
+            }
+            cols.extend([
+                meta_nn("TABLE_NAME", varchar()),
+                meta_nn("COLUMN_NAME", varchar()),
+                meta("DATA_TYPE", varchar()),
+                meta("DATA_TYPE_MOD", varchar()),
+                meta("DATA_TYPE_OWNER", varchar()),
+                meta_nn("DATA_LENGTH", int()),
+                meta("DATA_PRECISION", int()),
+                meta("DATA_SCALE", int()),
+                meta_nn("NULLABLE", varchar()),
+                meta("COLUMN_ID", int()),
+                meta("DEFAULT_LENGTH", int()),
+                meta("DATA_DEFAULT", varchar()),
+                meta("CHAR_LENGTH", int()),
+                meta_nn("VIRTUAL_COLUMN", varchar()),
+                meta_nn("USER_GENERATED", varchar()),
+            ]);
+            cols
+        }
+        // ALL_TYPES: user-defined types do not exist in this engine, so the
+        // relation is honestly EMPTY — every row the driver might decode
+        // through it falls back to the generic jdbc type. Columns match the
+        // names the driver subquery reads.
+        VirtualTable::AllTypes => vec![
+            meta("OWNER", varchar()),
+            meta_nn("TYPE_NAME", varchar()),
+            meta("TYPECODE", varchar()),
+        ],
         // ALL_USERS/USER_USERS: Oracle 19c reference leading columns. Columns
         // whose infrastructure does not exist (account status detail,
         // tablespaces, creation time) are present with NULL rather than
@@ -415,6 +474,121 @@ fn scan_relation_rows(
                     rows.push(Row::new(values));
                 }
             }
+        }
+        VirtualTable::UserTabCols | VirtualTable::AllTabCols => {
+            let all = table == VirtualTable::AllTabCols;
+            let emit = |owner: &str,
+                            object_name: &str,
+                            column: &crate::catalog::ColumnDef,
+                            column_id: i64,
+                            rows: &mut Vec<Row>| {
+                let (precision, scale) = match column.data_type {
+                    DataType::Decimal { precision, scale } => (
+                        precision.map_or(Value::Null, |p| Value::Int64(i64::from(p))),
+                        scale.map_or(Value::Null, |s| Value::Int64(i64::from(s))),
+                    ),
+                    _ => (Value::Null, Value::Null),
+                };
+                let data_len = match column.data_type {
+                    DataType::Varchar { max_len: Some(len) } => i64::from(len),
+                    DataType::Int64 => 19,
+                    DataType::Timestamp => 11,
+                    DataType::Bool => 1,
+                    _ => 22,
+                };
+                let char_len = match column.data_type {
+                    DataType::Varchar { max_len: Some(len) } => Value::Int64(i64::from(len)),
+                    DataType::Varchar { max_len: None } => Value::Null,
+                    _ => Value::Int64(0),
+                };
+                let (default_len, default_text) = match &column.default_sql {
+                    Some(text) => (
+                        Value::Int64(text.len() as i64),
+                        Value::Varchar(text.clone()),
+                    ),
+                    None => (Value::Null, Value::Null),
+                };
+                let nullable = if column.nullable { "Y" } else { "N" };
+                // Hidden columns (the synthetic _ROWID) are not user
+                // generated; everything visible is. Virtual generated
+                // columns do not exist in this engine — an honest constant.
+                let user_generated = if column.hidden { "NO" } else { "YES" };
+                let mut values = Vec::new();
+                if all {
+                    values.push(Value::Varchar(owner.to_string()));
+                }
+                values.extend([
+                    Value::Varchar(object_name.to_string()),
+                    Value::Varchar(column.name.clone()),
+                    // Oracle DATA_TYPE is the BARE type name — precision,
+                    // scale and length live in their own columns. The driver
+                    // DECODEs exact type names, so parameters must not leak.
+                    Value::Varchar(base_type_name(&column.data_type)),
+                    Value::Null, // DATA_TYPE_MOD
+                    Value::Null, // DATA_TYPE_OWNER — no user-defined types
+                    Value::Int64(data_len),
+                    precision,
+                    scale,
+                    Value::Varchar(nullable.into()),
+                    if column.hidden {
+                        Value::Null
+                    } else {
+                        Value::Int64(column_id)
+                    },
+                    default_len,
+                    default_text,
+                    char_len,
+                    Value::Varchar("NO".into()),
+                    Value::Varchar(user_generated.into()),
+                ]);
+                rows.push(Row::new(values));
+            };
+            for table_def in catalog.tables() {
+                if !all && table_def.schema != session_schema {
+                    continue;
+                }
+                let mut column_id = 0i64;
+                for column in &table_def.columns {
+                    if !column.hidden {
+                        column_id += 1;
+                    }
+                    emit(
+                        &table_def.schema,
+                        &table_def.name,
+                        column,
+                        column_id,
+                        &mut rows,
+                    );
+                }
+            }
+            for view_def in catalog.views() {
+                if !all && view_def.schema != session_schema {
+                    continue;
+                }
+                for (position, column) in view_def.columns.iter().enumerate() {
+                    // View columns carry no defaults/spelling beyond what the
+                    // catalog records; hidden never applies to view columns.
+                    let synthetic = crate::catalog::ColumnDef {
+                        name: column.name.clone(),
+                        data_type: column.data_type.clone(),
+                        nullable: column.nullable,
+                        hidden: false,
+                        default_sql: None,
+                        spelling: String::new(),
+                    };
+                    emit(
+                        &view_def.schema,
+                        &view_def.name,
+                        &synthetic,
+                        position as i64 + 1,
+                        &mut rows,
+                    );
+                }
+            }
+        }
+        VirtualTable::AllTypes => {
+            // Honestly empty: no user-defined type feature exists. The
+            // driver's ALL_TYPES subquery decodes to its generic fallback.
         }
         VirtualTable::UserUsers | VirtualTable::AllUsers => {
             // TrixDB schemas are implicit: the honest user inventory is the

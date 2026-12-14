@@ -198,6 +198,8 @@ pub enum ScalarFunc {
     Length,
     ToDate,
     Concat(ConcatMode),
+    Substr,
+    Decode,
 }
 
 /// NULL propagation for the CONCAT builtin, fixed at bind time from the
@@ -320,6 +322,9 @@ fn builtin_def(dialect: Dialect, name: &str) -> Option<BuiltinDef> {
         "UPPER" => Some(scalar(ScalarFunc::Upper, 1, 1)),
         "LOWER" => Some(scalar(ScalarFunc::Lower, 1, 1)),
         "LENGTH" => Some(scalar(ScalarFunc::Length, 1, 1)),
+        // SUBSTR/SUBSTRING share 1-based positioning with negative counts
+        // from the end across both supported dialects.
+        "SUBSTR" | "SUBSTRING" => Some(scalar(ScalarFunc::Substr, 2, 3)),
         _ => None,
     };
     if common.is_some() {
@@ -328,6 +333,10 @@ fn builtin_def(dialect: Dialect, name: &str) -> Option<BuiltinDef> {
     match dialect {
         Dialect::Oracle => match name {
             "NVL" => Some(scalar(ScalarFunc::Nvl, 2, 2)),
+            // DECODE(expr, search, result, ..., default?) — variadic
+            // search-equality switching, an Oracle-only idiom with no
+            // MySQL analogue.
+            "DECODE" => Some(scalar(ScalarFunc::Decode, 3, usize::MAX)),
             "SYSDATE" | "SYSTIMESTAMP" | "CURRENT_TIMESTAMP" => Some(clock()),
             "TO_DATE" => Some(scalar(ScalarFunc::ToDate, 1, 2)),
             "CONCAT" => Some(scalar(
@@ -546,6 +555,32 @@ impl<'a> Binder<'a> {
                         .as_ref()
                         .map(|expr| self.bind(expr, scope).map(Box::new))
                         .transpose()?,
+                })
+            }
+            Expr::Substring {
+                expr: inner,
+                substring_from,
+                substring_for,
+                ..
+            } => {
+                // sqlparser renders SUBSTR(x, p[, n]) — including the driver
+                // metadata idiom — as a dedicated node rather than a
+                // function call. Semantics are the shared 1-based primitive.
+                let mut args = vec![self.bind(inner, scope)?];
+                match substring_from {
+                    Some(from) => args.push(self.bind(from, scope)?),
+                    None => {
+                        return Err(DbError::Unsupported(
+                            "SUBSTRING without a position is not supported".into(),
+                        ));
+                    }
+                }
+                if let Some(for_len) = substring_for {
+                    args.push(self.bind(for_len, scope)?);
+                }
+                Ok(BoundExpr::Scalar {
+                    func: ScalarFunc::Substr,
+                    args,
                 })
             }
             other => Err(DbError::Unsupported(format!(
@@ -1063,9 +1098,15 @@ impl BoundExpr {
                 ScalarFunc::Nvl | ScalarFunc::Coalesce => args
                     .first()
                     .map_or(DataType::Varchar { max_len: None }, BoundExpr::data_type),
-                ScalarFunc::Upper | ScalarFunc::Lower | ScalarFunc::Concat(_) => {
-                    DataType::Varchar { max_len: None }
-                }
+                ScalarFunc::Upper
+                | ScalarFunc::Lower
+                | ScalarFunc::Concat(_)
+                | ScalarFunc::Substr => DataType::Varchar { max_len: None },
+                // DECODE's result type is the type of its first result
+                // argument — Oracle's rule.
+                ScalarFunc::Decode => args
+                    .get(2)
+                    .map_or(DataType::Varchar { max_len: None }, BoundExpr::data_type),
                 ScalarFunc::Length => DataType::Int64,
                 ScalarFunc::ToDate => DataType::Timestamp,
             },
@@ -1164,6 +1205,28 @@ fn eval_binary(left: &Value, op: &BinaryOperator, right: &Value) -> Result<Value
 
 /// Compare values with Oracle-style implicit conversion for common
 /// string/number/timestamp combinations.
+/// Oracle/MySQL shared SUBSTR semantics: positions are 1-based, zero is
+/// treated as one, negative positions count back from the end of the
+/// string, and the length argument (when present) truncates the result.
+fn substr_oracle(text: &str, position: i64, length: Option<i64>) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    let len = chars.len() as i64;
+    let start = if position < 0 {
+        (len + position).max(0)
+    } else {
+        (position - 1).max(0)
+    };
+    if start >= len {
+        return String::new();
+    }
+    let end = match length {
+        Some(l) if l >= 0 => (start + l).min(len),
+        Some(_) => start,
+        None => len,
+    };
+    chars[start as usize..end as usize].iter().collect()
+}
+
 pub fn compare_sql_values(
     left: &Value,
     right: &Value,
@@ -1296,6 +1359,70 @@ fn eval_scalar(
                 return Ok(Value::Null);
             }
             Ok(Value::Varchar(pieces.concat()))
+        }
+        ScalarFunc::Substr => {
+            let value = args[0].eval(row, aggregate_values)?;
+            let Value::Varchar(text) = value else {
+                if value.is_null() {
+                    return Ok(Value::Null);
+                }
+                return Err(DbError::TypeMismatch(format!(
+                    "SUBSTR requires a string input, got {value:?}"
+                )));
+            };
+            let position = match args[1].eval(row, aggregate_values)? {
+                Value::Int64(v) => v,
+                Value::Decimal(v) => v.trunc().try_into().unwrap_or(0),
+                Value::Null => return Ok(Value::Null),
+                other => {
+                    return Err(DbError::TypeMismatch(format!(
+                        "SUBSTR position must be numeric, got {other:?}"
+                    )));
+                }
+            };
+            let length = if args.len() == 3 {
+                match args[2].eval(row, aggregate_values)? {
+                    Value::Int64(v) => Some(v),
+                    Value::Decimal(v) => Some(v.trunc().try_into().unwrap_or(0)),
+                    Value::Null => return Ok(Value::Null),
+                    other => {
+                        return Err(DbError::TypeMismatch(format!(
+                            "SUBSTR length must be numeric, got {other:?}"
+                        )));
+                    }
+                }
+            } else {
+                None
+            };
+            Ok(Value::Varchar(substr_oracle(&text, position, length)))
+        }
+        ScalarFunc::Decode => {
+            let target = args[0].eval(row, aggregate_values)?;
+            // (search, result) pairs fill indices 1.., and a trailing
+            // default exists exactly when the total count is even.
+            let pair_count = (args.len() - 1) / 2;
+            for pair in 0..pair_count {
+                let index = 1 + pair * 2;
+                let search = args[index].eval(row, aggregate_values)?;
+                // Oracle DECODE equality: NULL equals NULL, otherwise the
+                // ordinary SQL comparison domains apply.
+                let equal = if target.is_null() && search.is_null() {
+                    true
+                } else {
+                    matches!(
+                        compare_sql_values(&target, &search)?,
+                        Some(std::cmp::Ordering::Equal)
+                    )
+                };
+                if equal {
+                    return args[index + 1].eval(row, aggregate_values);
+                }
+            }
+            if args.len().is_multiple_of(2) {
+                args[args.len() - 1].eval(row, aggregate_values)
+            } else {
+                Ok(Value::Null)
+            }
         }
         ScalarFunc::ToDate => {
             let value = args[0].eval(row, aggregate_values)?;

@@ -162,6 +162,9 @@ impl OracleCursor for TypedCursor {
 #[async_trait::async_trait]
 impl BackendSession for TrixdbBackend {
     async fn execute(&self, request: Request<'_>) -> Result<Reply> {
+        if std::env::var_os("TRIXDB_LOG_SQL").is_some() {
+            eprintln!("TRIXDB_SQL: {}", request.statement.sql.replace('\n', "\\n"));
+        }
         // Session-settings interception on the original text, before any
         // rendering — the exact legacy hook semantics: Oracle-specific NLS
         // settings are session-local no-ops (drivers issue them at login);
