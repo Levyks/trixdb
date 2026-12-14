@@ -74,6 +74,52 @@ real Oracle error frames (sybil bench infrastructure can capture).
 
 ## Session log
 
+- Session 1 continued — P1.1 real-driver reproduction results (ojdbc8 21.1.0.0
+  AND ojdbc11 23.5.0.24.07, temurin-17, memory listener):
+  * NO HANG reproduced on simple error paths: syntax errors, missing table/
+    column, unique violation, DDL duplicate, bind-count mismatch, long/multibyte
+    messages — all delivered in 0-50ms with correct Oracle error codes
+    (900/942/904/1/955/932) and connection reuse intact on both drivers.
+  * Mid-fetch error probe: MOD and TO_NUMBER unsupported (SQL gaps, recorded);
+    large multi-fetch result (200 rows via LIMIT over cross join) streamed fine.
+  * DatabaseMetaData probe (the Hibernate startup surface) — MULTIPLE defects:
+    1. getSchemas -> ORA-942 ALL_USERS missing (dictionary gap, expected)
+    2. getTables -> 'only plain SELECT query bodies are supported' (SQL shape gap)
+    3. getColumns -> **protocol error: execute SQL length does not match header**
+       — WIRE PARSE BUG, evidence captured
+    4. getPrimaryKeys -> ORA-942 ALL_CONS_COLUMNS missing (dictionary gap)
+    5. getIndexInfo -> driver issues `ANALYZE TABLE x COMPUTE STATISTICS` (gap)
+    6. getTypeInfo -> query-body shape gap
+  * CAPTURED WIRE EVIDENCE (evidence-tnsdump-getcolumns.log, tnsdump.py proxy):
+    ojdbc8 21.1's getColumns does NOT send plain SQL — it sends an anonymous
+    PL/SQL block: `declare in_owner varchar2(256) := null; ... xyzzy
+    SYS_REFCURSOR; begin in_owner := :1; ... open xyzzy for SELECT ...` —
+    THE DRIVER'S METADATA IDIOM DEPENDS ON PL/SQL + SYS_REFCURSOR EXECUTION.
+    This is a general driver requirement (P7-adjacent), not app-specific.
+    The frame parses wrong in BOTH tnswire execute parsers: strict (fixed
+    layout) misreads the preamble variant -> sql_len mismatch; the scan
+    fallback also fails (cause not yet determined — next action).
+  * Long-SQL fragmentation is NOT the bug: plain/prepared statements padded
+    to 32KB execute fine, including multi-packet reassembly.
+  * WORKTREE INVENTORY (eletra-mdc-trixdb-wt): the user's diagnostic experiment
+    swapped ojdbc8->ojdbc11 23.5 AND Oracle10gDialect->PostgreSQL95Dialect —
+    per goal §9 these are diagnostic-only, NOT acceptance evidence. The
+    sanctioned bootstrap redirection pattern (hardcoded JDBC URL replacing
+    the testcontainer) is confirmed in its diff. Worktree left untouched.
+- NEXT ACTIONS (exact):
+  1. Determine why parse_execute_scan fails on the PL/SQL execute frame —
+     frame28 bytes in evidence log (capture truncates at 4096; tnsdump.py
+     max_len since raised to 128K — re-capture if frame40 needed).
+     locate_sql_body boundary rule `want = sql_len as u8` TRUNCATES for
+     sql_len > 255 — prime suspect for large-SQL scan failure.
+  2. Even with parsing fixed, the block needs PL/SQL execution or a correct
+     clean error; prototype minimal general `declare/bind/open-cursor-for`
+     support is the driver-metadata-critical path (P7 reprioritization input).
+  3. Recorded SQL gaps to verify against real Oracle: MOD, TO_NUMBER,
+     UNION-shaped metadata queries, ANALYZE statement handling.
+  4. Hang root cause still open: no hang in probed paths — the app's hang may
+     involve metadata-frame errors surfacing mid-describe or in specific
+     batch/re-execute shapes; capture-based investigation continues.
 - Session 1 (this): read goal-mandated docs (release/README, roadmap/02,03,07
   wire/dialect/semantics). Checkpointed prior performance experiment:
   statement-section timing committed at trixdb `2c2319f` — decomposition

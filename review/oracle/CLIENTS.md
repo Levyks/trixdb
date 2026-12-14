@@ -16,7 +16,13 @@ result, artifact.
 
 ## Results
 
-(none yet — reproduction harness is P0.2/P1.1)
+- ojdbc8 21.1.0.0 thin, temurin-17, trixdb memory listener: connect/auth/
+  SELECT/DDL/DML/error-delivery/reuse — PASS (no hangs). DatabaseMetaData:
+  getColumns frame-misparse (wire bug, evidence captured); getSchemas/
+  getPrimaryKeys blocked on dictionary; getTables/getTypeInfo on SQL shapes;
+  getIndexInfo driver issues ANALYZE. See PROGRESS.md session 1.
+- ojdbc11 23.5.0.24.07 thin, same surface: identical PASS on base paths;
+  error frames include docs.oracle.com error-help URLs (driver-side feature).
 
 ## IDE gates
 
