@@ -184,10 +184,7 @@ pub fn parse_group(name: &str, text: &str) -> Result<Group, String> {
     };
     let mut lines = text.lines();
     let mut pending: Option<&str> = None;
-    loop {
-        let Some(line) = pending.take().or_else(|| lines.next()) else {
-            break;
-        };
+    while let Some(line) = pending.take().or_else(|| lines.next()) {
         let line = line.trim();
         if line.is_empty()
             || line.starts_with('#')

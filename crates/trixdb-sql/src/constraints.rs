@@ -305,6 +305,9 @@ pub(crate) fn referencing(
     out
 }
 
+/// One referenced-key value and its canonical bytes.
+type KeyBytes = (Vec<Value>, Vec<u8>);
+
 /// Canonical bytes of one referenced-key value, or `None` when any component
 /// is NULL (such a row references nothing).
 fn key_bytes(
@@ -312,7 +315,7 @@ fn key_bytes(
     parent_columns: &[usize],
     row: &[Value],
     columns: &[usize],
-) -> Result<Option<(Vec<Value>, Vec<u8>)>, DbError> {
+) -> Result<Option<KeyBytes>, DbError> {
     let values: Vec<Value> = columns.iter().map(|slot| row[*slot].clone()).collect();
     if values.iter().any(Value::is_null) {
         return Ok(None);

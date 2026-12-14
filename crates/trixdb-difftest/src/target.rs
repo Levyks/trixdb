@@ -125,7 +125,11 @@ fn family(data_type: &DataType) -> &'static str {
         DataType::Decimal { .. } | DataType::Int64 | DataType::Float64 => "NUMBER",
         DataType::Varchar { .. } => "CHAR",
         DataType::Date | DataType::DateOnly => "DATE",
-        DataType::Timestamp => "TIMESTAMP",
+        DataType::Timestamp { .. } => "TIMESTAMP",
+        DataType::TimestampTz { .. } => "TIMESTAMP WITH TIME ZONE",
+        DataType::Time { .. } => "TIME",
+        DataType::IntervalYm { .. } => "INTERVAL YEAR TO MONTH",
+        DataType::IntervalDs { .. } => "INTERVAL DAY TO SECOND",
         DataType::Bytes => "RAW",
         DataType::Bool => "BOOL",
         #[allow(unreachable_patterns)]
