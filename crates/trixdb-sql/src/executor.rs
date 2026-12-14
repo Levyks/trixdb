@@ -602,6 +602,173 @@ impl Executor for LimitExec {
     }
 }
 
+/// Oracle hierarchical-query operator (CONNECT BY). The input row stream is
+/// the base relation — hierarchy construction precedes WHERE filtering in
+/// Oracle semantics, so this operator sits directly on the scan below every
+/// filter. Execution is blocking by nature: the base rows are materialized
+/// once (budget-charged), roots are the rows satisfying START WITH (every row
+/// when absent), and descendants are found per parent by testing the connect
+/// condition — with PRIOR references bound against the parent's values —
+/// over all base rows. Rows emit in depth-first pre-order, siblings in scan
+/// order, each appended with its one-based LEVEL as the final column.
+///
+/// The connect condition evaluates against a concatenated layout
+/// `[child columns..., child LEVEL, parent columns..., parent LEVEL]`; the
+/// planner binds ordinary references into the child half and PRIOR-shifted
+/// references into the parent half, so evaluation here is ordinary
+/// single-row evaluation over the concatenation. The candidate child's
+/// prospective level (parent + 1) is what LEVEL means inside the condition —
+/// that is what makes the row-generator idiom `CONNECT BY LEVEL <= n`
+/// terminate at exactly n rows.
+///
+/// Cycle detection tracks the ancestor path by materialized-row identity
+/// (position), Oracle's ROWID-equivalent: reaching a row already on its own
+/// path is a loop. NOCYCLE cuts the edge — the row is not emitted again and
+/// not expanded — otherwise the traversal raises ORA-01436. A row reached
+/// through two disjoint paths (a diamond) is not a loop and emits once per
+/// path, matching Oracle.
+pub struct ConnectByExec {
+    input: Option<Box<dyn Executor>>,
+    schema: Vec<ColumnMeta>,
+    condition: BoundExpr,
+    start_with: Option<BoundExpr>,
+    nocycle: bool,
+    /// Oracle activates loop detection only when the connect condition
+    /// references PRIOR — verified against Oracle XE 11: the row-generator
+    /// idiom `CONNECT BY LEVEL <= n` over DUAL traverses the same row as its
+    /// own descendant indefinitely without ORA-01436, while the same shape
+    /// with any PRIOR reference (even `PRIOR 1 = 1`) errors immediately.
+    detect_loops: bool,
+    scan_width: usize,
+    out: VecDeque<Row>,
+    computed: bool,
+    limits: OperatorLimits,
+}
+
+impl ConnectByExec {
+    pub fn new(
+        input: Box<dyn Executor>,
+        condition: BoundExpr,
+        start_with: Option<BoundExpr>,
+        nocycle: bool,
+        detect_loops: bool,
+        scan_width: usize,
+    ) -> Self {
+        let mut schema = input.schema().to_vec();
+        schema.push(ColumnMeta::new("LEVEL", DataType::Int64, false));
+        Self {
+            input: Some(input),
+            schema,
+            condition,
+            start_with,
+            nocycle,
+            detect_loops,
+            scan_width,
+            out: VecDeque::new(),
+            computed: false,
+            limits: OperatorLimits::default(),
+        }
+    }
+
+    pub(crate) fn with_limits(mut self, limits: OperatorLimits) -> Self {
+        self.limits = limits;
+        self
+    }
+
+    fn compute(&mut self) -> Result<(), DbError> {
+        let mut input = self.input.take().expect("compute once");
+        let width = self.scan_width;
+        let mut rows: Vec<Row> = Vec::new();
+        let mut examined = 0u64;
+        while let Some(row) = input.next_row()? {
+            examined += 1;
+            self.limits.poll_cancel(examined)?;
+            self.limits
+                .charge_workspace(estimate_row_bytes(&row), "connect by")?;
+            rows.push(row);
+        }
+
+        // Root selection: START WITH filters the base rows with ordinary
+        // single-row semantics; without it every row is a root.
+        let mut roots = Vec::new();
+        for (index, row) in rows.iter().enumerate() {
+            let is_root = match &self.start_with {
+                Some(expr) => expr.eval(row, None)?.truthy() == Some(true),
+                None => true,
+            };
+            if is_root {
+                roots.push(index);
+            }
+        }
+
+        // Iterative depth-first pre-order traversal. The stack carries
+        // (row index, level); `path` tracks the ancestor chain of the node
+        // currently being emitted and is truncated back to depth on every
+        // pop, which is exactly correct for pre-order because a node's
+        // ancestors are precisely the not-yet-completed earlier entries of
+        // its depth's prefix.
+        let mut out = Vec::new();
+        let mut scratch: Vec<Value> = Vec::new();
+        for root in roots {
+            let mut stack: Vec<(usize, i64)> = vec![(root, 1)];
+            let mut path: Vec<usize> = Vec::new();
+            while let Some((index, level)) = stack.pop() {
+                self.limits.cancel.check()?;
+                path.truncate(level as usize - 1);
+                path.push(index);
+                let mut emitted = rows[index].clone();
+                self.limits
+                    .charge_workspace(estimate_row_bytes(&emitted), "connect by")?;
+                emitted.values.push(Value::Int64(level));
+                out.push(emitted);
+
+                // Find children in scan order: candidates for which the
+                // connect condition holds with PRIOR bound to this parent.
+                // Pushed reversed so the earliest-scan child is visited
+                // first.
+                let mut children = Vec::new();
+                for candidate in 0..rows.len() {
+                    scratch.clear();
+                    scratch.extend_from_slice(&rows[candidate].values);
+                    scratch.push(Value::Int64(level + 1));
+                    scratch.extend_from_slice(&rows[index].values);
+                    scratch.push(Value::Int64(level));
+                    debug_assert_eq!(scratch.len(), 2 * (width + 1));
+                    let scratch_row = Row::new(scratch.clone());
+                    if self.condition.eval(&scratch_row, None)?.truthy() == Some(true) {
+                        children.push(candidate);
+                    }
+                }
+                for &child in children.iter().rev() {
+                    if self.detect_loops && path.contains(&child) {
+                        if self.nocycle {
+                            continue;
+                        }
+                        return Err(DbError::ConnectByLoop);
+                    }
+                    stack.push((child, level + 1));
+                }
+            }
+        }
+        self.out = out.into();
+        Ok(())
+    }
+}
+
+impl Executor for ConnectByExec {
+    fn schema(&self) -> &[ColumnMeta] {
+        &self.schema
+    }
+
+    fn next_row(&mut self) -> Result<Option<Row>, DbError> {
+        if !self.computed {
+            self.compute()?;
+            self.computed = true;
+        }
+        Ok(self.out.pop_front())
+    }
+}
+
 /// Appends Oracle's hidden one-based ROWNUM pseudo-column. It is intentionally
 /// part of the internal row, not the public projection unless explicitly
 /// referenced.

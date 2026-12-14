@@ -152,5 +152,6 @@ pub fn error_category(error: &DbError) -> &'static str {
         DbError::Cancelled => "cancelled",
         DbError::ResourceExceeded(_) => "resource_exceeded",
         DbError::RecoveryRequired(_) => "recovery_required",
+        DbError::ConnectByLoop => "connect_by_loop",
     }
 }

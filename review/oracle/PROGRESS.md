@@ -876,6 +876,65 @@ cargo check clean (no API break).
    engine feature, blocks the `connect_by` probe section and real
    applications using the idiom.
 
+## G-CONNECTBY — hierarchical queries implemented (2026-12-14)
+
+The last ledgered engine-feature gap closed: Oracle hierarchical queries —
+CONNECT BY / START WITH / PRIOR / LEVEL / NOCYCLE — implemented natively
+in the engine (binder PRIOR machinery, planner integration, blocking
+ConnectByExec operator). No interception, no special cases: the operator is
+fully generic over its input row stream, so joins + CONNECT BY and DUAL row
+generation fall out of the same mechanism.
+
+### Oracle XE 11.2 semantic evidence (sqlplus, exact reference behaviors)
+- `SELECT LEVEL FROM DUAL CONNECT BY LEVEL <= 3` yields 1,2,3 with NO loop
+  error despite the DUAL row trivially being its own descendant — loop
+  detection is NOT pure row identity.
+- Same shape with any PRIOR reference (`PRIOR 1 = 1`, even constant) errors
+  ORA-01436 immediately — **loop detection activates only when the connect
+  condition references PRIOR**. Implemented exactly so.
+- LEVEL inside the condition is the child candidate's prospective level:
+  `LEVEL <= 1` yields only the root; `LEVEL < 1` still yields the root
+  (roots are never condition-gated).
+- Two-node cycle without NOCYCLE: ORA-01436; with NOCYCLE: rows emit once,
+  the loop-closing edge is cut (the row is not re-emitted).
+- Self-loop NOCYCLE emits just the root.
+- `PRIOR LEVEL` rejected by Oracle (ORA-00976 pseudocolumn not allowed) —
+  ledgered minor gap: trixdb currently binds it.
+
+### Implementation shape
+- `BoundExpr` unchanged: PRIOR subtrees bind against the parent scope and
+  shift column indices into the parent half of a concatenated evaluation
+  row `[child cols, child LEVEL, parent cols, parent LEVEL]` — evaluation
+  is ordinary single-row eval, zero hot-path cost outside hierarchies.
+- LEVEL is a hidden appended column: `SELECT *` excludes it (Oracle
+  pseudocolumn behavior), explicit reference resolves. Sits ahead of the
+  trailing ROWNUM slot, mirroring physical row layout by construction.
+- Depth-first pre-order emission, siblings in scan order, per-root ancestor
+  paths (a row appearing in two independent traversals is not a loop).
+- WHERE applies post-hierarchy (filters output, never trims traversal) —
+  forced off the scan-ownership path.
+- Blocking operator, budget-charged materialization, cancellation-polled.
+
+### Verification
+- 7 engine tests (`trixdb-sql/tests/connect_by.rs`): pre-order+levels,
+  DUAL row generator, WHERE-post-hierarchy, START WITH root selection,
+  cycle error, NOCYCLE edge cutting, multi-root independence.
+- **Driver-verified: ODP.NET probe 20/20 against trixdb** — including
+  `connect_by` section (`SELECT LEVEL FROM DUAL CONNECT BY LEVEL <= 2500
+  ORDER BY LEVEL`, count+last exact) — full parity with the same probe
+  against real Oracle 23.4 (also 20/20). Gap inventory of the probe is
+  now empty.
+- Workspace 108 test files green, zero failures; clippy clean.
+
+### Remaining honest gaps (documented, error not silently wrong)
+- PRIOR in the SELECT list (parent-value projection) — unsupported error.
+- CONNECT_BY_ROOT, SYS_CONNECT_BY_PATH, CONNECT_BY_ISLEAF/ISCYCLE
+  pseudocolumns — unresolvable, honest errors.
+- ORDER SIBLINGS BY — not implemented.
+- `PRIOR LEVEL` binds (Oracle rejects with ORA-00976).
+- Child-finding is O(base rows) per parent — correct-first; indexing the
+  join key is a ledgered optimization for deep hierarchies.
+
 ## P6 — real-application acceptance: abstraction.mdc 32/32 (2026-12-14)
 
 The goal-level acceptance target: the Eletra `abstraction.mdc` Spring

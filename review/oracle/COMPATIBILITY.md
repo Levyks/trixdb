@@ -36,7 +36,7 @@ claim of coverage.
 | Q-ANALYTIC | ROW_NUMBER/RANK/DENSE_RANK windows | partial | |
 | Q-FUNCS | CASE/DECODE/NVL/NVL2/COALESCE/NULLIF | implemented-unverified | |
 | Q-PLUSJOIN | legacy (+) outer joins | unsupported | |
-| Q-HIERARCHICAL | CONNECT BY | unsupported | documented gap candidate |
+| Q-HIERARCHICAL | CONNECT BY | verified equivalent (core semantics) | XE 11-verified semantics; driver-verified ODP.NET 20/20; PRIOR-in-projection/CONNECT_BY_ROOT/SYS_CONNECT_BY_PATH/ORDER SIBLINGS BY unsupported — honest errors |
 | Q-DISTINCT-ORDER | DISTINCT alias resolution with qualified ORDER BY | partial | known issue entry point |
 
 ## Functions/values

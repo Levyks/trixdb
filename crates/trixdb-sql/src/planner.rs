@@ -8,9 +8,9 @@ use std::collections::HashSet;
 use std::ops::ControlFlow;
 
 use sqlparser::ast::{
-    BinaryOperator, Distinct, Expr, GroupByExpr, JoinConstraint, JoinOperator, LimitClause,
-    ObjectName, OrderByKind, Query, Select, SelectItem, SelectItemQualifiedWildcardKind, SetExpr,
-    TableFactor, Value as AstValue, visit_expressions,
+    BinaryOperator, ConnectByKind, Distinct, Expr, GroupByExpr, JoinConstraint, JoinOperator,
+    LimitClause, ObjectName, OrderByKind, Query, Select, SelectItem,
+    SelectItemQualifiedWildcardKind, SetExpr, TableFactor, Value as AstValue, visit_expressions,
 };
 use trixdb_core::{ColumnMeta, DataType, DbError, Row, Value};
 use trixdb_storage::Transaction;
@@ -1056,7 +1056,6 @@ fn plan_select<'t>(
     if select.into.is_some()
         || select.prewhere.is_some()
         || !select.lateral_views.is_empty()
-        || !select.connect_by.is_empty()
         || !select.cluster_by.is_empty()
         || !select.distribute_by.is_empty()
         || !select.sort_by.is_empty()
@@ -1078,10 +1077,14 @@ fn plan_select<'t>(
         .selection
         .as_ref()
         .is_some_and(expr_has_subquery_syntax);
+    // Hierarchical queries never take the scan-ownership path: WHERE filters
+    // the hierarchy output in Oracle semantics, it never trims traversal, so
+    // the selection must stay a residual filter above the CONNECT BY operator.
     let simple_table = select.from.len() == 1
         && select.from[0].joins.is_empty()
         && matches!(select.from[0].relation, TableFactor::Table { .. })
-        && !selection_has_subquery;
+        && !selection_has_subquery
+        && select.connect_by.is_empty();
     // ROWNUM is Oracle-only syntax (D3.2): numbering exists only for Oracle
     // simple-table scans and multi-table Oracle queries. Scan ownership of the
     // selection is the coupled Oracle behavior; MySQL always uses ordinary
@@ -1091,7 +1094,7 @@ fn plan_select<'t>(
     let simple_needs_rownum = simple_table && oracle;
     let simple_owns_selection = simple_table && oracle;
 
-    let mut relation = if select.from.is_empty() {
+    let relation = if select.from.is_empty() {
         let exec: Box<dyn Executor> =
             Box::new(VecExec::new(Vec::new(), vec![Row::new(Vec::new())]));
         let mut scope = Scope::default();
@@ -1141,6 +1144,11 @@ fn plan_select<'t>(
         }
         relation
     };
+
+    let mut relation = relation;
+    if !select.connect_by.is_empty() {
+        relation = wrap_connect_by(relation, &select.connect_by, ctx, binder)?;
+    }
 
     let predicate = if simple_table {
         relation.filter.take()
@@ -1569,6 +1577,134 @@ fn validate_grouped_references(
         ));
     }
     Ok(())
+}
+
+/// Wrap the base relation in Oracle hierarchical-query execution. The
+/// operator is fully generic over its input — joins included — because
+/// Oracle defines the hierarchy over the FROM result exactly as the base
+/// relation produces it here. Layout contract: rows entering the operator
+/// are scan-width (ROWNUM enters rows physically only when the numbering
+/// operator wraps above the filters), the operator appends LEVEL physically,
+/// and the scope insertion below mirrors that position exactly — ahead of
+/// the trailing ROWNUM entry — so every downstream index stays correct by
+/// construction. LEVEL is hidden: `SELECT *` excludes pseudocolumns in
+/// Oracle, while an explicit `LEVEL` reference still resolves.
+fn wrap_connect_by(
+    mut relation: PlannedRelation,
+    clauses: &[ConnectByKind],
+    ctx: &ReadContext<'_, '_>,
+    binder: &mut Binder<'_>,
+) -> Result<PlannedRelation, DbError> {
+    let mut relationships: Vec<Expr> = Vec::new();
+    let mut nocycle = false;
+    let mut start_with: Option<Expr> = None;
+    for clause in clauses {
+        match clause {
+            ConnectByKind::ConnectBy {
+                nocycle: nc,
+                relationships: rels,
+                ..
+            } => {
+                if !relationships.is_empty() {
+                    return Err(DbError::Unsupported(
+                        "multiple CONNECT BY clauses are not valid".into(),
+                    ));
+                }
+                nocycle = *nc;
+                relationships.extend(rels.iter().cloned());
+            }
+            ConnectByKind::StartWith { condition, .. } => {
+                if start_with.is_some() {
+                    return Err(DbError::Unsupported(
+                        "multiple START WITH clauses are not valid".into(),
+                    ));
+                }
+                start_with = Some((**condition).clone());
+            }
+        }
+    }
+    if relationships.is_empty() {
+        return Err(DbError::Unsupported(
+            "CONNECT BY requires a join condition".into(),
+        ));
+    }
+
+    // Width of rows physically entering the operator: the trailing hidden
+    // ROWNUM scope entry has no physical slot yet (the numbering operator
+    // appends it above the filters), so scan width is its position.
+    let scan_width = relation
+        .scope
+        .columns
+        .iter()
+        .position(|column| column.name == "ROWNUM")
+        .unwrap_or(relation.scope.columns.len());
+    let scan_scope = crate::expr::Scope {
+        columns: relation.scope.columns[..scan_width].to_vec(),
+    };
+    // The condition's candidate-child scope: base columns plus the hidden
+    // LEVEL pseudocolumn, whose value inside the condition is the child's
+    // prospective level. The parent half of the concatenated evaluation row
+    // begins at scan_width + 1 — the binder shifts PRIOR references there.
+    let mut child_columns = scan_scope.columns.clone();
+    child_columns.push(crate::expr::ScopeColumn::new(
+        "LEVEL",
+        None,
+        DataType::Int64,
+        true,
+    ));
+    let child_scope = crate::expr::Scope {
+        columns: child_columns,
+    };
+
+    let start_bound = start_with
+        .as_ref()
+        .map(|expr| binder.bind(expr, &scan_scope))
+        .transpose()?;
+
+    // Several relationship expressions conjoin, exactly like the join
+    // condition list Oracle parses them as.
+    let combined = relationships
+        .into_iter()
+        .reduce(|left, right| Expr::BinaryOp {
+            left: Box::new(left),
+            op: BinaryOperator::And,
+            right: Box::new(right),
+        })
+        .expect("non-empty checked");
+    binder.prior_scope = Some((child_scope.clone(), scan_width + 1));
+    let bound_result = binder.bind(&combined, &child_scope);
+    binder.prior_scope = None;
+    let condition = bound_result?;
+
+    // Oracle activates loop detection only when the condition references
+    // PRIOR (XE 11-verified; see the operator's documentation).
+    let mut has_prior = false;
+    let _ = visit_expressions(&combined, |expr| {
+        if matches!(expr, Expr::Prior(_)) {
+            has_prior = true;
+        }
+        std::ops::ControlFlow::<(), ()>::Continue(())
+    });
+
+    relation.exec = Box::new(
+        crate::executor::ConnectByExec::new(
+            relation.exec,
+            condition,
+            start_bound,
+            nocycle,
+            has_prior,
+            scan_width,
+        )
+        .with_limits(crate::executor::OperatorLimits::new(
+            ctx.cancel.clone(),
+            ctx.config.operator_budget_bytes,
+        )),
+    );
+    relation.scope.columns.insert(
+        scan_width,
+        crate::expr::ScopeColumn::new("LEVEL", None, DataType::Int64, true),
+    );
+    Ok(relation)
 }
 
 fn append_rownum(mut relation: PlannedRelation) -> PlannedRelation {

@@ -301,6 +301,12 @@ pub struct Binder<'a> {
     /// while binding projection expressions. Everywhere else the honest
     /// unsupported error fires at bind time.
     pub allow_scalar_subqueries: bool,
+    /// CONNECT BY PRIOR scope and concatenation shift. Set by the planner
+    /// strictly while binding the connect condition: ordinary references
+    /// resolve against the candidate-child scope, while a PRIOR subtree
+    /// binds here and every column index in it shifts past the child half
+    /// of the concatenated evaluation row.
+    pub prior_scope: Option<(Scope, usize)>,
     /// Outer scope chain for binding a subquery body: when a column
     /// reference misses the inner scope, resolution cascades here and the
     /// hit substitutes a literal — the row value when evaluating, NULL when
@@ -422,6 +428,7 @@ impl<'a> Binder<'a> {
             layout,
             scalar_subqueries: Vec::new(),
             allow_scalar_subqueries: false,
+            prior_scope: None,
             outer_scope: None,
             outer_values: None,
             used_outer: false,
@@ -505,6 +512,21 @@ impl<'a> Binder<'a> {
                     }),
                     negated: !*negated,
                 })
+            }
+            Expr::Prior(inner) => {
+                let Some((prior_scope, shift)) = self.prior_scope.clone() else {
+                    return Err(DbError::Unsupported(
+                        "PRIOR cannot be nested and is only valid inside a CONNECT BY condition"
+                            .into(),
+                    ));
+                };
+                // Nested PRIOR has no meaning in Oracle: clearing the scope
+                // while binding the operand makes a second PRIOR error out
+                // instead of silently shifting twice.
+                let saved = self.prior_scope.take();
+                let bound = self.bind(inner, &prior_scope);
+                self.prior_scope = saved;
+                shift_bound_columns(bound?, shift)
             }
             Expr::OuterJoin(_) => Err(DbError::Unsupported(
                 "Oracle (+) outer-join syntax is not supported; use ANSI OUTER JOIN".into(),
@@ -1820,6 +1842,21 @@ fn like_match(
 /// against the evaluation operator's appended slots. Runs once at plan time
 /// after probe-planning fixes each slot's output type; any placeholder left
 /// after this rewrite is a planner bug, not a runtime state.
+/// Shift every column index in a bound subtree by a constant. Used exactly
+/// once: PRIOR operands bind against the parent half of the CONNECT BY
+/// concatenated evaluation row, whose base is the child half's width. The
+/// transform is total over the tree because the operand's column references
+/// can only mean parent columns — every other leaf kind carries no row index.
+pub fn shift_bound_columns(expr: BoundExpr, shift: usize) -> Result<BoundExpr, DbError> {
+    if let BoundExpr::Column { index, data_type } = expr {
+        return Ok(BoundExpr::Column {
+            index: index + shift,
+            data_type,
+        });
+    }
+    crate::planner::map_bound_children_pub(expr, |child| shift_bound_columns(child, shift))
+}
+
 pub fn rewrite_scalar_subqueries(
     expr: BoundExpr,
     input_width: usize,

@@ -26,6 +26,8 @@ pub fn oracle(error: &DbError) -> u32 {
         DbError::Unsupported(_) => 3001,
         DbError::Constraint(_) => 2290,
         DbError::Internal(_) => 600,
+        // ORA-01436: CONNECT BY loop in user data — exact match.
+        DbError::ConnectByLoop => 1436,
         // Generic internal-error numbers with safe reconcile-before-retry
         // text; adapters must never expose storage details.
         DbError::CommitOutcomeUnknown { .. } => 600,
@@ -57,6 +59,8 @@ pub fn mysql(error: &DbError) -> u16 {
         DbError::Unsupported(_) => 1235,
         DbError::Constraint(_) => 3819,
         DbError::Internal(_) => 1105,
+        // MySQL has no hierarchical-query execution; unreachable in practice.
+        DbError::ConnectByLoop => 1105,
         DbError::CommitOutcomeUnknown { .. } => 1105,
         DbError::RecoveryRequired(_) => 1105,
         // ER_QUERY_INTERRUPTED (1317) for cancellation; ER_OUTOFMEMORY (1031)

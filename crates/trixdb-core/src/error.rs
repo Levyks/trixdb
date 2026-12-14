@@ -33,6 +33,10 @@ pub enum DbError {
     Constraint(String),
     #[error("internal error: {0}")]
     Internal(String),
+    /// ORA-01436: hierarchical traversal reached a row already on its own
+    /// ancestor path without NOCYCLE.
+    #[error("CONNECT BY loop in user data")]
+    ConnectByLoop,
     /// A storage commit may or may not have become durable: the error was
     /// raised during the commit pipeline at a point where persistence cannot
     /// be ruled out. The caller must reconcile (for example by close/reopen
