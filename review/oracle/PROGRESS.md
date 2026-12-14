@@ -636,3 +636,29 @@ that ORM tooling (Hibernate et al.) exercises at startup.
 3. P7-gap-1: python-oracledb refcursor framing iteration.
 4. Wire-fidelity sweep: ojdbc11/ODP.NET driver matrix on the green
    metadata operations.
+
+### SYS_CONTEXT + Hibernate startup — COMPLETE, original symptom territory green
+SYS_CONTEXT('USERENV', ...) implemented as bind-time literal resolution
+(session-fixed values): CURRENT_SCHEMA/SESSION_USER/CURRENT_USER/
+SESSION_SCHEMA answer truthfully; unknown namespaces/keys are honest
+unsupported errors mirroring ORA-02003 — no invented values. Hibernate
+uses CURRENT_SCHEMA for validation namespace resolution, which is why
+schema-validate reported "missing table" before this landed despite the
+table being visible through metadata.
+DRIVER-VERIFIED ojdbc8 21.1.0.0 + Hibernate 5.5.9.Final (javax.persistence
+2.2), HbProbe: **fixture DDL, SessionFactory bootstrap with
+hbm2ddl.auto=validate in 598ms, entity persist, entity readback with
+correct values — all green, zero hangs**. This is the exact startup path
+of the original hanging application; the symptom does not reproduce
+anywhere in the metadata/bootstrap/persist territory.
+Probe artifacts: review/oracle/probes/java/HbProbe.java + SimHb.java +
+hbprobe.cp.txt (classpath manifest for the Hibernate dependency closure,
+all jars from the local .m2).
+
+### Exact next actions
+1. Hibernate frontier extension: sequences/identity columns, HQL queries,
+   pagination (ROWNUM emulation surface), update/delete, relationships —
+   capture-driven exactly like metadata.
+2. P5: extend MetaProbe matrix (getExportedKeys/ImportedKeys etc.).
+3. P7-gap-1: python-oracledb refcursor framing iteration.
+4. Driver matrix: ojdbc11/ODP.NET.

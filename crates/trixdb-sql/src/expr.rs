@@ -927,6 +927,43 @@ impl<'a> Binder<'a> {
             }));
         }
 
+        // SYS_CONTEXT resolves session-fixed values at bind time — the
+        // current schema cannot change mid-statement, so a literal is the
+        // exact semantics. Keys the engine cannot answer truthfully are an
+        // honest unsupported error, mirroring Oracle's ORA-02003 for an
+        // invalid parameter rather than inventing values.
+        if name == "SYS_CONTEXT" && matches!(self.config.dialect, Dialect::Oracle) {
+            let args = self.function_args(function, scope)?;
+            if args.len() != 2 {
+                return Err(DbError::TypeMismatch(
+                    "SYS_CONTEXT expects 2 arguments".into(),
+                ));
+            }
+            let literal_string = |expr: &BoundExpr| -> Result<String, DbError> {
+                match expr {
+                    BoundExpr::Literal(Value::Varchar(text)) => Ok(text.to_uppercase()),
+                    _ => Err(DbError::Unsupported(
+                        "SYS_CONTEXT arguments must be string literals".into(),
+                    )),
+                }
+            };
+            let namespace = literal_string(&args[0])?;
+            let key = literal_string(&args[1])?;
+            if namespace != "USERENV" {
+                return Err(DbError::Unsupported(format!(
+                    "SYS_CONTEXT namespace `{namespace}` is not supported"
+                )));
+            }
+            return match key.as_str() {
+                "CURRENT_SCHEMA" | "SESSION_USER" | "CURRENT_USER" | "SESSION_SCHEMA" => {
+                    Ok(BoundExpr::Literal(Value::Varchar(self.config.schema.clone())))
+                }
+                other => Err(DbError::Unsupported(format!(
+                    "SYS_CONTEXT parameter `{other}` is not supported"
+                ))),
+            };
+        }
+
         let args = self.function_args(function, scope)?;
         let Some(def) = builtin_def(self.config.dialect, &name) else {
             return Err(DbError::Unsupported(format!(
