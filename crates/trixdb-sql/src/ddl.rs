@@ -85,6 +85,11 @@ pub async fn create_table(
 
     let mut columns = Vec::with_capacity(create.columns.len() + 1);
     let mut pk_sets: Vec<Vec<usize>> = Vec::new();
+    // Declared PRIMARY KEY constraint name (inline `CONSTRAINT x PRIMARY KEY`
+    // or table-level). Oracle constraint and index names share a namespace;
+    // the name becomes the primary-alias index name, which is already
+    // persisted — no catalog format change is needed.
+    let mut pk_constraint_name: Option<String> = None;
     let mut unique_sets: Vec<(Option<String>, Vec<usize>)> = Vec::new();
 
     for ast_column in &create.columns {
@@ -120,11 +125,15 @@ pub async fn create_table(
                 ColumnOption::PrimaryKey(_) => {
                     nullable = false;
                     pk_sets.push(vec![column_idx]);
+                    if let Some(name) = &option_def.name {
+                        pk_constraint_name = Some(normalize_ident(name, config.dialect));
+                    }
                 }
                 ColumnOption::Unique(unique) => {
-                    let constraint_name = unique
+                    let constraint_name = option_def
                         .name
                         .as_ref()
+                        .or(unique.name.as_ref())
                         .or(unique.index_name.as_ref())
                         .map(|ident| normalize_ident(ident, config.dialect));
                     unique_sets.push((constraint_name, vec![column_idx]));
@@ -146,6 +155,9 @@ pub async fn create_table(
         match constraint {
             TableConstraint::PrimaryKey(pk) => {
                 pk_sets.push(resolve_index_columns(&columns, &pk.columns, config)?);
+                if let Some(name) = &pk.name {
+                    pk_constraint_name = Some(normalize_ident(name, config.dialect));
+                }
             }
             TableConstraint::Unique(unique) => {
                 let constraint_name = unique
@@ -245,7 +257,9 @@ pub async fn create_table(
         // entries, backfills or secondary lookups.
         indexes.push(IndexDef {
             id: next_index_id,
-            name: format!("SYS_C{table_id}_PK"),
+            name: pk_constraint_name
+                .clone()
+                .unwrap_or_else(|| format!("SYS_C{table_id}_PK")),
             columns: primary_key
                 .iter()
                 .map(|column_idx| IndexColumnDef {

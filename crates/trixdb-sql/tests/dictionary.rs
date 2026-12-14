@@ -195,3 +195,57 @@ async fn ind_columns_char_length_only_for_character_types() {
         }
     }
 }
+
+#[tokio::test]
+async fn constraints_expose_primary_key_with_positions() {
+    let (_engine, mut session) = fixture().await;
+    // Mirrors the ojdbc getPrimaryKeys query shape (frame-32 capture):
+    // comma join of all_cons_columns/all_constraints on owner+table+name.
+    let result = rows(
+        &mut session,
+        "SELECT c.column_name, c.position, c.constraint_name          FROM all_cons_columns c, all_constraints k          WHERE k.constraint_type = 'P'            AND k.table_name = 'ITEMS'            AND k.constraint_name = c.constraint_name            AND k.table_name = c.table_name            AND k.owner = c.owner          ORDER BY column_name",
+    )
+    .await;
+    assert_eq!(result.len(), 1, "ITEMS has one PK column: {result:?}");
+    assert_eq!(varchar(&result[0][0]), "ID");
+    assert!(matches!(result[0][1], Value::Int64(1)));
+    assert_eq!(varchar(&result[0][2]), format!("SYS_C1_PK").as_str());
+}
+
+#[tokio::test]
+async fn constraints_report_real_generated_and_user_names() {
+    let engine = Engine::in_memory().unwrap();
+    let mut session = engine.session(SessionConfig::oracle());
+    session
+        .execute(
+            "CREATE TABLE cons_t(id INTEGER PRIMARY KEY, email VARCHAR2(40) CONSTRAINT uq_email UNIQUE)",
+            &[],
+        )
+        .await
+        .unwrap();
+    session.commit().await.unwrap();
+    let result = rows(
+        &mut session,
+        "SELECT CONSTRAINT_NAME, CONSTRAINT_TYPE, STATUS, GENERATED FROM USER_CONSTRAINTS          WHERE TABLE_NAME = 'CONS_T' ORDER BY CONSTRAINT_TYPE",
+    )
+    .await;
+    assert_eq!(result.len(), 2, "P + U constraints: {result:?}");
+    let (pk, uq) = if varchar(&result[0][1]) == "P" {
+        (&result[0], &result[1])
+    } else {
+        (&result[1], &result[0])
+    };
+    assert_eq!(varchar(&pk[2]), "ENABLED");
+    assert_eq!(varchar(&pk[3]), "GENERATED NAME");
+    assert_eq!(varchar(&uq[0]), "UQ_EMAIL");
+    assert_eq!(varchar(&uq[3]), "USER NAME");
+    assert_eq!(varchar(&uq[1]), "U");
+    // NOT DEFERRABLE / VALIDATED reflect the only engine behavior.
+    let deferrable = rows(
+        &mut session,
+        "SELECT DEFERRABLE, VALIDATED FROM USER_CONSTRAINTS WHERE CONSTRAINT_NAME = 'UQ_EMAIL'",
+    )
+    .await;
+    assert_eq!(varchar(&deferrable[0][0]), "NOT DEFERRABLE");
+    assert_eq!(varchar(&deferrable[0][1]), "VALIDATED");
+}

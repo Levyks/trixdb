@@ -29,6 +29,10 @@ pub enum VirtualTable {
     AllSequences,
     UserIndColumns,
     AllIndColumns,
+    UserConstraints,
+    AllConstraints,
+    UserConsColumns,
+    AllConsColumns,
 }
 
 pub fn virtual_table_for_name(name: &str) -> Option<VirtualTable> {
@@ -53,6 +57,10 @@ pub fn virtual_table_for_name(name: &str) -> Option<VirtualTable> {
         "ALL_SEQUENCES" => Some(VirtualTable::AllSequences),
         "USER_IND_COLUMNS" => Some(VirtualTable::UserIndColumns),
         "ALL_IND_COLUMNS" => Some(VirtualTable::AllIndColumns),
+        "USER_CONSTRAINTS" => Some(VirtualTable::UserConstraints),
+        "ALL_CONSTRAINTS" => Some(VirtualTable::AllConstraints),
+        "USER_CONS_COLUMNS" => Some(VirtualTable::UserConsColumns),
+        "ALL_CONS_COLUMNS" => Some(VirtualTable::AllConsColumns),
         _ => None,
     }
 }
@@ -229,6 +237,50 @@ pub fn virtual_schema(table: VirtualTable) -> Vec<ColumnMeta> {
             meta_nn("CHAR_LENGTH", int()),
             meta_nn("DESCEND", varchar()),
         ],
+        VirtualTable::UserConstraints => vec![
+            meta("CONSTRAINT_NAME", varchar()),
+            meta("CONSTRAINT_TYPE", varchar()),
+            meta_nn("TABLE_NAME", varchar()),
+            meta("SEARCH_CONDITION", varchar()),
+            meta("R_OWNER", varchar()),
+            meta("R_CONSTRAINT_NAME", varchar()),
+            meta("DELETE_RULE", varchar()),
+            meta("STATUS", varchar()),
+            meta("DEFERRABLE", varchar()),
+            meta("DEFERRED", varchar()),
+            meta("VALIDATED", varchar()),
+            meta("GENERATED", varchar()),
+            meta("INDEX_NAME", varchar()),
+        ],
+        VirtualTable::AllConstraints => vec![
+            meta_nn("OWNER", varchar()),
+            meta("CONSTRAINT_NAME", varchar()),
+            meta("CONSTRAINT_TYPE", varchar()),
+            meta_nn("TABLE_NAME", varchar()),
+            meta("SEARCH_CONDITION", varchar()),
+            meta("R_OWNER", varchar()),
+            meta("R_CONSTRAINT_NAME", varchar()),
+            meta("DELETE_RULE", varchar()),
+            meta("STATUS", varchar()),
+            meta("DEFERRABLE", varchar()),
+            meta("DEFERRED", varchar()),
+            meta("VALIDATED", varchar()),
+            meta("GENERATED", varchar()),
+            meta("INDEX_NAME", varchar()),
+        ],
+        VirtualTable::UserConsColumns => vec![
+            meta_nn("CONSTRAINT_NAME", varchar()),
+            meta_nn("TABLE_NAME", varchar()),
+            meta_nn("COLUMN_NAME", varchar()),
+            meta("POSITION", int()),
+        ],
+        VirtualTable::AllConsColumns => vec![
+            meta_nn("OWNER", varchar()),
+            meta_nn("CONSTRAINT_NAME", varchar()),
+            meta_nn("TABLE_NAME", varchar()),
+            meta_nn("COLUMN_NAME", varchar()),
+            meta("POSITION", int()),
+        ],
     }
 }
 
@@ -361,7 +413,7 @@ pub fn scan_virtual_table(
             // connected session user. Oracle user ids are arbitrary unique
             // integers — sorted ordinals are deterministic and documented.
             let mut names: Vec<String> = Vec::new();
-            let mut push_unique = |name: &str, names: &mut Vec<String>| {
+            let push_unique = |name: &str, names: &mut Vec<String>| {
                 if !name.is_empty() && !names.iter().any(|n| n == name) {
                     names.push(name.to_string());
                 }
@@ -411,7 +463,7 @@ pub fn scan_virtual_table(
             //   INDEX:    2<<48 | table_id<<24 | index_id
             //   VIEW:     3<<48 | view_id
             //   SEQUENCE: 4<<48 | sequence_id
-            let mut emit = |owner: &str,
+            let emit = |owner: &str,
                             name: &str,
                             object_id: i64,
                             object_type: &str,
@@ -547,6 +599,81 @@ pub fn scan_virtual_table(
                                 _ => 0,
                             }),
                             Value::Varchar(if index_column.desc { "DESC" } else { "ASC" }.into()),
+                        ]);
+                        rows.push(Row::new(values));
+                    }
+                }
+            }
+        }
+        VirtualTable::UserConstraints | VirtualTable::AllConstraints => {
+            // Constraints in the catalog today: the primary key (as its
+            // PrimaryAlias index, always auto-named SYS_C<table>_PK until
+            // declared-name capture lands) and unique constraints/indexes
+            // with real declared or generated names. Enforcement is total
+            // and immediate — STATUS/DEFERRABLE/VALIDATED below are not
+            // decorative, they are the engine's only behavior.
+            let all = table == VirtualTable::AllConstraints;
+            for table_def in catalog.tables() {
+                if !all && table_def.schema != session_schema {
+                    continue;
+                }
+                for index in &table_def.indexes {
+                    if !index.unique {
+                        continue;
+                    }
+                    let constraint_type =
+                        if index.is_primary_alias() { "P" } else { "U" };
+                    let generated = if index.name.starts_with("SYS_C") {
+                        "GENERATED NAME"
+                    } else {
+                        "USER NAME"
+                    };
+                    let mut values = Vec::new();
+                    if all {
+                        values.push(Value::Varchar(table_def.schema.clone()));
+                    }
+                    values.extend([
+                        Value::Varchar(index.name.clone()),
+                        Value::Varchar(constraint_type.into()),
+                        Value::Varchar(table_def.name.clone()),
+                        Value::Null,
+                        Value::Null,
+                        Value::Null,
+                        Value::Null,
+                        Value::Varchar("ENABLED".into()),
+                        Value::Varchar("NOT DEFERRABLE".into()),
+                        Value::Varchar("IMMEDIATE".into()),
+                        Value::Varchar("VALIDATED".into()),
+                        Value::Varchar(generated.into()),
+                        Value::Varchar(index.name.clone()),
+                    ]);
+                    rows.push(Row::new(values));
+                }
+            }
+        }
+        VirtualTable::UserConsColumns | VirtualTable::AllConsColumns => {
+            let all = table == VirtualTable::AllConsColumns;
+            for table_def in catalog.tables() {
+                if !all && table_def.schema != session_schema {
+                    continue;
+                }
+                for index in &table_def.indexes {
+                    if !index.unique {
+                        continue;
+                    }
+                    for (position, index_column) in index.columns.iter().enumerate() {
+                        let Some(column) = table_def.columns.get(index_column.column_idx) else {
+                            continue;
+                        };
+                        let mut values = Vec::new();
+                        if all {
+                            values.push(Value::Varchar(table_def.schema.clone()));
+                        }
+                        values.extend([
+                            Value::Varchar(index.name.clone()),
+                            Value::Varchar(table_def.name.clone()),
+                            Value::Varchar(column.name.clone()),
+                            Value::Int64(position as i64 + 1),
                         ]);
                         rows.push(Row::new(values));
                     }
