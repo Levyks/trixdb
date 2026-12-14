@@ -1489,7 +1489,6 @@ impl LazyScan {
     #[doc(hidden)]
     pub fn next_row(&mut self) -> Result<Option<LocatedRow>, DbError> {
         loop {
-            // Drain covering rows first — they carry values directly (J1).
             if let Some((key, values)) = self.covering_rows.pop_front() {
                 let partition = self
                     .current_partition
@@ -1502,7 +1501,6 @@ impl LazyScan {
                     values,
                 }));
             }
-            // Drain buffered row bytes first.
             if let Some((key, bytes)) = self.row_chunk.pop_front() {
                 let partition = self
                     .current_partition
@@ -1528,6 +1526,46 @@ impl LazyScan {
                         .cloned()
                     else {
                         return Ok(None);
+                    };
+                    self.partition_pos += 1;
+                    self.begin_partition(partition)?;
+                }
+                ScanPhase::Rows => {
+                    self.refill_rows()?;
+                }
+                ScanPhase::IndexEntries => {
+                    self.refill_index_probe()?;
+                }
+            }
+        }
+    }
+
+    /// Scratch-reusing variant of [`LazyScan::next_row`] that decodes directly
+    /// into caller-owned `out` without allocating a fresh `Vec<Value>` per row.
+    pub fn next_row_into(&mut self, out: &mut Vec<Value>) -> Result<bool, DbError> {
+        loop {
+            if let Some((_key, values)) = self.covering_rows.pop_front() {
+                out.clear();
+                out.extend(values);
+                return Ok(true);
+            }
+            if let Some((_key, bytes)) = self.row_chunk.pop_front() {
+                decode_scanned_row_into(
+                    &bytes,
+                    self.needed_columns.as_deref(),
+                    self.instr.as_deref(),
+                    out,
+                )?;
+                return Ok(true);
+            }
+            match self.phase {
+                ScanPhase::PartitionDone => {
+                    let Some(partition) = self
+                        .partition_list
+                        .get(self.partition_pos)
+                        .cloned()
+                    else {
+                        return Ok(false);
                     };
                     self.partition_pos += 1;
                     self.begin_partition(partition)?;
@@ -2215,7 +2253,7 @@ impl crate::executor::Executor for ScanExec {
         &self.schema
     }
 
-    fn next_row(&mut self) -> Result<Option<trixdb_core::Row>, DbError> {
+    fn next_into(&mut self, out: &mut crate::executor::RowBuf) -> Result<bool, DbError> {
         // Cancellation is polled at least every 256 examined rows, counting
         // every consumed input row — including ones a parent filter will
         // drop, since the scan itself does the examining here.
@@ -2223,10 +2261,7 @@ impl crate::executor::Executor for ScanExec {
         if self.examined.is_multiple_of(256) {
             self.cancel.check()?;
         }
-        Ok(self
-            .scan
-            .next_row()?
-            .map(|located| trixdb_core::Row::new(located.values)))
+        self.scan.next_row_into(out.values_mut())
     }
 
     fn drain(

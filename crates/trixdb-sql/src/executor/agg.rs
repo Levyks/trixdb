@@ -10,7 +10,7 @@ use crate::numeric::{
 };
 use crate::values::{NumericOp, numeric_binary};
 use super::{
-    Executor, OperatorLimits, estimate_row_bytes, coerce_key_row, hash_key_row, hash_key_position, key_position_eq,
+    Executor, OperatorLimits, RowBuf, estimate_row_bytes, coerce_key_row, hash_key_row, hash_key_position, key_position_eq,
     key_rows_equal, collect_expr_columns,
 };
 
@@ -364,11 +364,17 @@ impl Executor for HashAggregateExec {
         &self.schema
     }
 
-    fn next_row(&mut self) -> Result<Option<Row>, DbError> {
+    fn next_into(&mut self, out: &mut RowBuf) -> Result<bool, DbError> {
         if !self.initialized {
             self.initialize()?;
         }
-        Ok(self.rows.pop_front())
+        match self.rows.pop_front() {
+            Some(row) => {
+                *out.values_mut() = row.values;
+                Ok(true)
+            }
+            None => Ok(false),
+        }
     }
 }
 

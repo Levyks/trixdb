@@ -282,12 +282,25 @@ impl QueryCursor {
     /// collection for callers that intentionally want the whole result.
     /// Mid-stream errors fail the collection — partial rows are never
     /// silently returned as if complete.
-    pub fn into_rows(mut self) -> Result<Vec<Row>, DbError> {
-        let mut out = Vec::new();
-        while let Some(row) = self.next_row()? {
-            out.push(row);
+    pub fn into_rows(self) -> Result<Vec<Row>, DbError> {
+        match self.source {
+            CursorSource::Materialized(rows) => Ok(rows.into()),
+            CursorSource::Streaming {
+                mut exec,
+                pending,
+                ..
+            } => {
+                let mut out = Vec::new();
+                if let Some(row) = pending {
+                    out.push(row);
+                }
+                let mut buf = crate::executor::RowBuf::with_capacity(self.schema.len());
+                while exec.next_into(&mut buf)? {
+                    out.push(buf.to_row());
+                }
+                Ok(out)
+            }
         }
-        Ok(out)
     }
 
     /// Fetch up to `max_rows` rows within `max_bytes` of encoded value
@@ -302,8 +315,8 @@ impl QueryCursor {
                 "fetch with max_rows = 0 makes no progress; use schema() for describe-only".into(),
             ));
         }
-        let row_size = |row: &Row| -> usize {
-            row.values
+        let values_size = |values: &[Value]| -> usize {
+            values
                 .iter()
                 .map(|value| match value {
                     Value::Null => 1,
@@ -321,7 +334,7 @@ impl QueryCursor {
             CursorSource::Materialized(rows) => {
                 while out.len() < max_rows {
                     let Some(row) = rows.front() else { break };
-                    let row_bytes = row_size(row);
+                    let row_bytes = values_size(&row.values);
                     if !out.is_empty() && bytes + row_bytes > max_bytes {
                         break;
                     }
@@ -332,22 +345,26 @@ impl QueryCursor {
                 }
             }
             CursorSource::Streaming { exec, pending, .. } => {
+                if out.len() < max_rows
+                    && let Some(row) = pending.take()
+                {
+                    let row_bytes = values_size(&row.values);
+                    bytes += row_bytes;
+                    out.push(row);
+                }
+                let mut buf = crate::executor::RowBuf::with_capacity(self.schema.len());
                 while out.len() < max_rows {
-                    let next = match pending.take() {
-                        Some(row) => Some(row),
-                        None => exec.next_row()?,
-                    };
-                    let Some(row) = next else {
+                    if !exec.next_into(&mut buf)? {
                         break;
-                    };
-                    let row_bytes = row_size(&row);
+                    }
+                    let row_bytes = values_size(buf.values());
                     if !out.is_empty() && bytes + row_bytes > max_bytes {
-                        *pending = Some(row);
+                        *pending = Some(buf.to_row());
                         break;
                     }
                     // First row of the batch always emits (progress).
                     bytes += row_bytes;
-                    out.push(row);
+                    out.push(buf.to_row());
                 }
             }
         }

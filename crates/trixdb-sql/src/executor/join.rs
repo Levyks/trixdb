@@ -10,7 +10,7 @@ use crate::numeric::{
     NumericDomain, domain_value_cmp,
 };
 use super::{
-    Executor, OperatorLimits, estimate_row_bytes,
+    Executor, OperatorLimits, RowBuf, estimate_row_bytes,
     key_domains_for_types, coerce_key_row, hash_key_row, key_rows_equal,
 };
 
@@ -51,6 +51,7 @@ pub struct UsingCoalesceExec {
     /// inserted coalesce positions carrying their input pair instead.
     layout: Vec<UsingSlot>,
     schema: Vec<ColumnMeta>,
+    scratch: RowBuf,
 }
 
 #[derive(Clone, Copy)]
@@ -85,10 +86,12 @@ impl UsingCoalesceExec {
             layout.push(UsingSlot::Physical(index));
             schema.push(inner_schema[index].clone());
         }
+        let scratch = RowBuf::with_capacity(inner_schema.len());
         Self {
             inner,
             layout,
             schema,
+            scratch,
         }
     }
 }
@@ -98,25 +101,28 @@ impl Executor for UsingCoalesceExec {
         &self.schema
     }
 
-    fn next_row(&mut self) -> Result<Option<Row>, DbError> {
-        let Some(row) = self.inner.next_row()? else {
-            return Ok(None);
-        };
-        let mut values = Vec::with_capacity(self.layout.len());
+    fn next_into(&mut self, out: &mut RowBuf) -> Result<bool, DbError> {
+        if !self.inner.next_into(&mut self.scratch)? {
+            return Ok(false);
+        }
+        let src = self.scratch.values();
+        let values = out.values_mut();
+        values.clear();
+        values.reserve(self.layout.len());
         for slot in &self.layout {
             match slot {
-                UsingSlot::Physical(index) => values.push(row.values[*index].clone()),
+                UsingSlot::Physical(index) => values.push(src[*index].clone()),
                 UsingSlot::Coalesce { left, right } => {
-                    let value = if row.values[*left] == Value::Null {
-                        row.values[*right].clone()
+                    let value = if src[*left] == Value::Null {
+                        src[*right].clone()
                     } else {
-                        row.values[*left].clone()
+                        src[*left].clone()
                     };
                     values.push(value);
                 }
             }
         }
-        Ok(Some(Row::new(values)))
+        Ok(true)
     }
 }
 
@@ -191,27 +197,30 @@ impl JoinExec {
         let Some(mut right) = self.right.take() else {
             return Ok(());
         };
-        while let Some(row) = right.next_row()? {
+        let mut buf = RowBuf::with_capacity(self.right_width);
+        while right.next_into(&mut buf)? {
             self.examined += 1;
             self.limits
-                .account_row(self.examined, &row, "nested-loop right side")?;
-            self.right_rows.push(row);
+                .account_row(self.examined, buf.as_row(), "nested-loop right side")?;
+            self.right_rows.push(buf.to_row());
         }
         self.matched_right = vec![false; self.right_rows.len()];
         self.initialized_right = true;
         Ok(())
     }
 
-    fn combined(&self, left: &Row, right: &Row) -> Row {
-        let mut values = left.values.clone();
-        values.extend(right.values.iter().cloned());
-        Row::new(values)
+    fn combine_into(left: &Row, right: &Row, out: &mut Vec<Value>) {
+        out.clear();
+        out.reserve(left.values.len() + right.values.len());
+        out.extend_from_slice(&left.values);
+        out.extend_from_slice(&right.values);
     }
 
-    fn padded_right_null(&self, left: &Row) -> Row {
-        let mut values = left.values.clone();
-        values.extend(std::iter::repeat_n(Value::Null, self.right_width));
-        Row::new(values)
+    fn padded_right_null_into(&self, left: &Row, out: &mut Vec<Value>) {
+        out.clear();
+        out.reserve(left.values.len() + self.right_width);
+        out.extend_from_slice(&left.values);
+        out.extend(std::iter::repeat_n(Value::Null, self.right_width));
     }
 
     fn padded_left_null(&self, right: &Row) -> Row {
@@ -234,11 +243,12 @@ impl Executor for JoinExec {
         &self.schema
     }
 
-    fn next_row(&mut self) -> Result<Option<Row>, DbError> {
+    fn next_into(&mut self, out: &mut RowBuf) -> Result<bool, DbError> {
         self.initialize_right()?;
         loop {
             if let Some(row) = self.unmatched_right.pop_front() {
-                return Ok(Some(row));
+                *out.values_mut() = row.values;
+                return Ok(true);
             }
             if self.current_left.is_none() {
                 self.current_left = self.left.next_row()?.map(Arc::new);
@@ -251,11 +261,8 @@ impl Executor for JoinExec {
                 self.emitted_left_null = false;
                 if self.current_left.is_none() {
                     if matches!(self.join_type, JoinType::Right | JoinType::Full) {
-                        // Unmatched right rows are a finite postfix, not a
-                        // repeatable input. Emitting them again on every EOF
-                        // made FULL/RIGHT joins generate an unbounded stream.
                         if self.emitted_unmatched_right {
-                            return Ok(None);
+                            return Ok(false);
                         }
                         self.emitted_unmatched_right = true;
                         for (index, right) in self.right_rows.iter().enumerate() {
@@ -266,7 +273,7 @@ impl Executor for JoinExec {
                         }
                         continue;
                     }
-                    return Ok(None);
+                    return Ok(false);
                 }
             }
             let left = self.current_left.clone().expect("current_left checked");
@@ -277,26 +284,23 @@ impl Executor for JoinExec {
                     && !self.emitted_left_null
                 {
                     self.emitted_left_null = true;
-                    return Ok(Some(self.padded_right_null(&left)));
+                    self.padded_right_null_into(&left, out.values_mut());
+                    return Ok(true);
                 }
                 continue;
             }
             let right_index = self.right_index;
             self.right_index += 1;
-            // Pair examinations are the dominant cost of cross and
-            // low-selectivity joins — the enumeration loop must poll
-            // cancellation or a client break only lands after the whole
-            // product is scanned.
             self.examined += 1;
             if self.examined.is_multiple_of(256) {
                 self.limits.cancel.check()?;
             }
             let right = &self.right_rows[right_index];
-            let combined = self.combined(&left, right);
-            if self.predicate_matches(&combined)? {
+            Self::combine_into(&left, right, out.values_mut());
+            if self.predicate_matches(out.as_row())? {
                 self.current_left_matched = true;
                 self.matched_right[right_index] = true;
-                return Ok(Some(combined));
+                return Ok(true);
             }
         }
     }
@@ -798,12 +802,12 @@ impl Executor for IndexedNestedLoopExec {
         &self.schema
     }
 
-    fn next_row(&mut self) -> Result<Option<Row>, DbError> {
+    fn next_into(&mut self, out: &mut RowBuf) -> Result<bool, DbError> {
         loop {
             if self.active_scan.is_none() {
                 let Some((key_values, coerced, positions)) = self.groups.pop_front() else {
                     if !self.refill_chunk()? {
-                        return Ok(None);
+                        return Ok(false);
                     }
                     continue;
                 };
@@ -823,35 +827,25 @@ impl Executor for IndexedNestedLoopExec {
                         None => break,
                     }
                 }
-                // Take the row out instead of cloning: it moves back into
-                // the state machine only when a yield suspends mid-positions,
-                // so matched rows never pay a deep clone per probe.
                 let right = self.active_right.take().expect("right row present");
                 if !self.key_matches(&right, &self.active_coerced)? {
-                    // Access-path superset row: the probe narrowed but could
-                    // not enforce every equality conjunct — discard.
                     continue;
                 }
                 while self.active_pos_index < self.active_positions.len() {
                     let position = self.active_positions[self.active_pos_index];
                     self.active_pos_index += 1;
                     let left = &self.chunk_rows[position];
-                    let mut values = Vec::with_capacity(left.values.len() + right.values.len());
-                    values.extend(left.values.iter().cloned());
-                    values.extend(right.values.iter().cloned());
-                    let combined = Row::new(values);
-                    if self.residual_matches(&combined)? {
-                        // Suspending mid-positions: the right row must
-                        // survive in the state machine for the next pull.
+                    let values = out.values_mut();
+                    values.clear();
+                    values.reserve(left.values.len() + right.values.len());
+                    values.extend_from_slice(&left.values);
+                    values.extend_from_slice(&right.values);
+                    if self.residual_matches(out.as_row())? {
                         self.active_right = Some(right);
-                        return Ok(Some(combined));
+                        return Ok(true);
                     }
                 }
-                // Positions exhausted for this right row — advance the scan.
-                // `right` drops here without ever having been cloned.
             }
-            // The scan is fully exhausted — retain it for range-reset reuse
-            // by the next probe group instead of dropping every allocation.
             self.spare_scan = self.active_scan.take();
         }
     }
@@ -1040,11 +1034,11 @@ impl MergeJoinExec {
         Ok(None)
     }
 
-    fn combine(left: &Row, right: &Row) -> Row {
-        let mut values = Vec::with_capacity(left.values.len() + right.values.len());
-        values.extend(left.values.iter().cloned());
-        values.extend(right.values.iter().cloned());
-        Row::new(values)
+    fn combine_into(left: &Row, right: &Row, out: &mut Vec<Value>) {
+        out.clear();
+        out.reserve(left.values.len() + right.values.len());
+        out.extend_from_slice(&left.values);
+        out.extend_from_slice(&right.values);
     }
 
     fn residual_matches(&self, combined: &Row) -> Result<bool, DbError> {
@@ -1060,21 +1054,18 @@ impl Executor for MergeJoinExec {
         &self.schema
     }
 
-    fn next_row(&mut self) -> Result<Option<Row>, DbError> {
+    fn next_into(&mut self, out: &mut RowBuf) -> Result<bool, DbError> {
         loop {
-            // Invariant: neither held row is ever re-emitted. After a
-            // suspension the right side has already advanced past the
-            // emitted row, so every comparison involves fresh pairs only.
             if self.current_left.is_none() {
                 self.current_left = self.next_valid_left()?;
                 if self.current_left.is_none() {
-                    return Ok(None);
+                    return Ok(false);
                 }
             }
             if self.current_right.is_none() {
                 self.current_right = self.next_valid_right()?;
                 if self.current_right.is_none() {
-                    return Ok(None);
+                    return Ok(false);
                 }
             }
             let ordering = {
@@ -1084,8 +1075,6 @@ impl Executor for MergeJoinExec {
             };
             match ordering {
                 std::cmp::Ordering::Less => {
-                    // Left key unmatched (unique-left proof: no later right
-                    // row can match it once the right key passed it).
                     self.current_left = None;
                 }
                 std::cmp::Ordering::Greater => {
@@ -1094,14 +1083,10 @@ impl Executor for MergeJoinExec {
                 std::cmp::Ordering::Equal => {
                     let left = self.current_left.as_ref().expect("left");
                     let right = self.current_right.as_ref().expect("right");
-                    let combined = Self::combine(left, right);
-                    // Whether emitted or residual-rejected, this right row
-                    // never pairs with the current left again — advance
-                    // past it before the next decision. Duplicate right
-                    // keys then stream against the same unique left row.
+                    Self::combine_into(left, right, out.values_mut());
                     self.current_right = self.next_valid_right()?;
-                    if self.residual_matches(&combined)? {
-                        return Ok(Some(combined));
+                    if self.residual_matches(out.as_row())? {
+                        return Ok(true);
                     }
                 }
             }
@@ -1151,7 +1136,8 @@ pub struct HashJoinExec {
     hash_table: HashMap<u64, Vec<usize>>,
     probe_candidates: Vec<usize>,
     probe_index: usize,
-    current_left: Option<Row>,
+    current_left_present: bool,
+    left_scratch: RowBuf,
     left_width: usize,
     right_width: usize,
     left_keys: Vec<usize>,
@@ -1211,7 +1197,8 @@ impl HashJoinExec {
             hash_table: HashMap::new(),
             probe_candidates: Vec::new(),
             probe_index: 0,
-            current_left: None,
+            current_left_present: false,
+            left_scratch: RowBuf::with_capacity(left_width),
             left_width,
             right_width,
             left_keys,
@@ -1246,15 +1233,16 @@ impl HashJoinExec {
         let Some(mut right) = self.right.take() else {
             return Ok(());
         };
-        while let Some(row) = right.next_row()? {
+        let mut buf = RowBuf::with_capacity(self.right_width);
+        while right.next_into(&mut buf)? {
             self.examined += 1;
             self.limits
-                .account_row(self.examined, &row, "hash join build")?;
+                .account_row(self.examined, buf.as_row(), "hash join build")?;
             let row_index = self.right_rows.len();
             let key_values = self
                 .right_keys
                 .iter()
-                .map(|index| row.values[*index].clone())
+                .map(|index| buf.values()[*index].clone())
                 .collect::<Vec<_>>();
             let coerced = coerce_key_row(&key_values, &self.key_domains)?;
             let has_null_key = coerced.iter().any(Value::is_null);
@@ -1264,23 +1252,25 @@ impl HashJoinExec {
             }
             self.right_keys_coerced
                 .push((!has_null_key).then_some(coerced));
-            self.right_rows.push(row);
+            self.right_rows.push(buf.to_row());
         }
         self.matched_right = vec![false; self.right_rows.len()];
         self.initialized_right = true;
         Ok(())
     }
 
-    fn combined(&self, left: &Row, right: &Row) -> Row {
-        let mut values = left.values.clone();
-        values.extend(right.values.iter().cloned());
-        Row::new(values)
+    fn combine_into(left: &Row, right: &Row, out: &mut Vec<Value>) {
+        out.clear();
+        out.reserve(left.values.len() + right.values.len());
+        out.extend_from_slice(&left.values);
+        out.extend_from_slice(&right.values);
     }
 
-    fn padded_right_null(&self, left: &Row) -> Row {
-        let mut values = left.values.clone();
-        values.extend(std::iter::repeat_n(Value::Null, self.right_width));
-        Row::new(values)
+    fn padded_right_null_into(&self, left: &Row, out: &mut Vec<Value>) {
+        out.clear();
+        out.reserve(left.values.len() + self.right_width);
+        out.extend_from_slice(&left.values);
+        out.extend(std::iter::repeat_n(Value::Null, self.right_width));
     }
 
     fn padded_left_null(&self, right: &Row) -> Row {
@@ -1306,14 +1296,15 @@ impl HashJoinExec {
         }
     }
 
-    fn load_probe_candidates(&mut self, left: &Row) -> Result<(), DbError> {
+    fn load_probe_candidates(&mut self) -> Result<(), DbError> {
         self.probe_candidates.clear();
         self.probe_index = 0;
         self.probe_key_values = None;
+        let left = self.left_scratch.values();
         let key_values = self
             .left_keys
             .iter()
-            .map(|index| left.values[*index].clone())
+            .map(|index| left[*index].clone())
             .collect::<Vec<_>>();
         let coerced = coerce_key_row(&key_values, &self.key_domains)?;
         if coerced.iter().any(Value::is_null) {
@@ -1333,24 +1324,25 @@ impl Executor for HashJoinExec {
         &self.schema
     }
 
-    fn next_row(&mut self) -> Result<Option<Row>, DbError> {
+    fn next_into(&mut self, out: &mut RowBuf) -> Result<bool, DbError> {
         self.initialize_right()?;
         loop {
             if let Some(row) = self.unmatched_right.pop_front() {
-                return Ok(Some(row));
+                *out.values_mut() = row.values;
+                return Ok(true);
             }
-            if self.current_left.is_none() {
-                self.current_left = self.left.next_row()?;
+            if !self.current_left_present {
                 self.probe_candidates.clear();
                 self.probe_index = 0;
                 self.current_left_matched = false;
                 self.emitted_left_null = false;
-                if let Some(left) = self.current_left.clone() {
-                    self.load_probe_candidates(&left)?;
+                if self.left.next_into(&mut self.left_scratch)? {
+                    self.current_left_present = true;
+                    self.load_probe_candidates()?;
                 } else {
                     if matches!(self.join_type, JoinType::Right | JoinType::Full) {
                         if self.emitted_unmatched_right {
-                            return Ok(None);
+                            return Ok(false);
                         }
                         self.emitted_unmatched_right = true;
                         for (index, right) in self.right_rows.iter().enumerate() {
@@ -1361,19 +1353,19 @@ impl Executor for HashJoinExec {
                         }
                         continue;
                     }
-                    return Ok(None);
+                    return Ok(false);
                 }
             }
 
-            let left = self.current_left.clone().expect("current_left checked");
             if self.probe_index >= self.probe_candidates.len() {
-                self.current_left = None;
+                self.current_left_present = false;
                 if matches!(self.join_type, JoinType::Left | JoinType::Full)
                     && !self.current_left_matched
                     && !self.emitted_left_null
                 {
                     self.emitted_left_null = true;
-                    return Ok(Some(self.padded_right_null(&left)));
+                    self.padded_right_null_into(self.left_scratch.as_row(), out.values_mut());
+                    return Ok(true);
                 }
                 continue;
             }
@@ -1382,15 +1374,13 @@ impl Executor for HashJoinExec {
             self.probe_index += 1;
             let right = &self.right_rows[right_index];
             if !self.key_matches(right_index) {
-                // Hash collisions are expected for values whose canonical
-                // numeric hash agrees even when SQL equality does not.
                 continue;
             }
-            let combined = self.combined(&left, right);
-            if self.residual_matches(&combined)? {
+            Self::combine_into(self.left_scratch.as_row(), right, out.values_mut());
+            if self.residual_matches(out.as_row())? {
                 self.current_left_matched = true;
                 self.matched_right[right_index] = true;
-                return Ok(Some(combined));
+                return Ok(true);
             }
         }
     }

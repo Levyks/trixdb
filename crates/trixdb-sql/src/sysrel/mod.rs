@@ -132,11 +132,14 @@ impl crate::executor::Executor for SystemRelationExec {
         &self.schema
     }
 
-    fn next_row(&mut self) -> Result<Option<Row>, DbError> {
+    fn next_into(&mut self, out: &mut crate::executor::RowBuf) -> Result<bool, DbError> {
         match self.rows.next() {
-            Some(Ok(row)) => Ok(Some(row)),
+            Some(Ok(row)) => {
+                *out.values_mut() = row.values;
+                Ok(true)
+            }
             Some(Err(error)) => Err(error),
-            None => Ok(None),
+            None => Ok(false),
         }
     }
 }

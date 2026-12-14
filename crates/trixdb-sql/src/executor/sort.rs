@@ -7,7 +7,7 @@ use trixdb_core::{ColumnMeta, DbError, Row, Value};
 use crate::expr::BoundExpr;
 use crate::numeric::NumericDomain;
 use super::{
-    Executor, OperatorLimits, estimate_row_bytes,
+    Executor, OperatorLimits, RowBuf, estimate_row_bytes,
     key_domains_for_types, coerce_key_row, key_rows_equal,
 };
 
@@ -60,30 +60,30 @@ impl Executor for DistinctExec {
         self.input.schema()
     }
 
-    fn next_row(&mut self) -> Result<Option<Row>, DbError> {
-        while let Some(row) = self.input.next_row()? {
+    fn next_into(&mut self, out: &mut RowBuf) -> Result<bool, DbError> {
+        while self.input.next_into(out)? {
             self.examined += 1;
             // E5: input rows are work, not workspace — poll cancellation per
             // row but charge memory only when a previously-unseen key is
             // retained. Duplicate rows cost nothing but the probe.
             self.limits.poll_cancel(self.examined)?;
-            let width = self.distinct_width.unwrap_or(row.values.len());
+            let width = self.distinct_width.unwrap_or(out.values().len());
             let domains = &self.key_domains[..width];
-            let key = coerce_key_row(&row.values[..width], domains)?;
+            let key = coerce_key_row(&out.values()[..width], domains)?;
             let duplicate = self
                 .seen_keys
                 .iter()
                 .any(|seen| key_rows_equal(seen, &key, domains));
             if !duplicate {
-                let retained = estimate_row_bytes(&row)
+                let retained = estimate_row_bytes(out.as_row())
                     + key.iter().map(|v| estimate_row_bytes(&Row::new(vec![v.clone()]))).sum::<u64>();
                 self.limits.charge_workspace(retained, "distinct")?;
-                self.seen.push(row.clone());
+                self.seen.push(out.to_row());
                 self.seen_keys.push(key);
-                return Ok(Some(row));
+                return Ok(true);
             }
         }
-        Ok(None)
+        Ok(false)
     }
 }
 
@@ -154,10 +154,11 @@ impl SetOpExec {
         let Some(mut right) = self.right.take() else {
             return Ok(());
         };
-        while let Some(row) = right.next_row()? {
+        let mut right_buf = RowBuf::with_capacity(right.schema().len());
+        while right.next_into(&mut right_buf)? {
             self.examined += 1;
             self.limits.poll_cancel(self.examined)?;
-            let key = coerce_key_row(&row.values, &self.key_domains)?;
+            let key = coerce_key_row(right_buf.values(), &self.key_domains)?;
             let duplicate = self
                 .right_keys
                 .iter()
@@ -181,17 +182,17 @@ impl Executor for SetOpExec {
         &self.schema
     }
 
-    fn next_row(&mut self) -> Result<Option<Row>, DbError> {
+    fn next_into(&mut self, out: &mut RowBuf) -> Result<bool, DbError> {
         if !self.right_done {
             self.drain_right()?;
         }
         let Some(left) = self.left.as_mut() else {
-            return Ok(None);
+            return Ok(false);
         };
-        while let Some(row) = left.next_row()? {
+        while left.next_into(out)? {
             self.examined += 1;
             self.limits.poll_cancel(self.examined)?;
-            let key = coerce_key_row(&row.values, &self.key_domains)?;
+            let key = coerce_key_row(out.values(), &self.key_domains)?;
             if self
                 .seen_left
                 .iter()
@@ -214,13 +215,13 @@ impl Executor for SetOpExec {
                     .sum();
                 self.limits.charge_workspace(retained, "set operation")?;
                 self.seen_left.push(key);
-                return Ok(Some(row));
+                return Ok(true);
             }
             // Non-emitted rows still count as seen for dedupe: Oracle's
             // distinct semantics are about the key, not the emission.
             self.seen_left.push(key);
         }
-        Ok(None)
+        Ok(false)
     }
 }
 
@@ -274,18 +275,19 @@ impl SortExec {
         let Some(mut input) = self.input.take() else {
             return Ok(());
         };
-        let mut rows = Vec::new();
+        let mut rows: Vec<Row> = Vec::new();
         let mut input_sorted = true;
-        while let Some(row) = input.next_row()? {
+        let mut buf = RowBuf::with_capacity(self.schema.len());
+        while input.next_into(&mut buf)? {
             self.examined += 1;
-            self.limits.account_row(self.examined, &row, "sort")?;
+            self.limits.account_row(self.examined, buf.as_row(), "sort")?;
             if input_sorted
                 && let Some(previous) = rows.last()
-                && compare_rows_for_sort(previous, &row, &self.keys)? == std::cmp::Ordering::Greater
+                && compare_rows_for_sort(previous, buf.as_row(), &self.keys)? == std::cmp::Ordering::Greater
             {
                 input_sorted = false;
             }
-            rows.push(row);
+            rows.push(buf.to_row());
         }
         if !input_sorted {
             let keys = self.keys.clone();
@@ -317,17 +319,20 @@ impl Executor for SortExec {
         &self.schema
     }
 
-    fn next_row(&mut self) -> Result<Option<Row>, DbError> {
+    fn next_into(&mut self, out: &mut RowBuf) -> Result<bool, DbError> {
         if !self.initialized {
             self.initialize()?;
         }
-        let row = self.rows.pop_front();
-        if let Some(ref emitted) = row {
-            // E5 release discipline: emitted rows leave the operator's
-            // workspace — downstream retention is the consumer's charge.
-            self.limits.release_workspace(estimate_row_bytes(emitted));
+        match self.rows.pop_front() {
+            Some(emitted) => {
+                // E5 release discipline: emitted rows leave the operator's
+                // workspace — downstream retention is the consumer's charge.
+                self.limits.release_workspace(estimate_row_bytes(&emitted));
+                *out.values_mut() = emitted.values;
+                Ok(true)
+            }
+            None => Ok(false),
         }
-        Ok(row)
     }
 }
 

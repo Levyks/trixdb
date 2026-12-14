@@ -5,7 +5,7 @@ use trixdb_core::{ColumnMeta, DataType, DbError, Row, Value};
 
 use crate::expr::BoundExpr;
 use super::{
-    Executor, OperatorLimits, estimate_row_bytes,
+    Executor, OperatorLimits, RowBuf, estimate_row_bytes,
 };
 
 pub struct ConnectByExec {
@@ -228,11 +228,17 @@ impl Executor for ConnectByExec {
         &self.schema
     }
 
-    fn next_row(&mut self) -> Result<Option<Row>, DbError> {
+    fn next_into(&mut self, out: &mut RowBuf) -> Result<bool, DbError> {
         if !self.initialized {
             self.initialize()?;
             self.initialized = true;
         }
-        self.advance()
+        match self.advance()? {
+            Some(row) => {
+                *out.values_mut() = row.values;
+                Ok(true)
+            }
+            None => Ok(false),
+        }
     }
 }

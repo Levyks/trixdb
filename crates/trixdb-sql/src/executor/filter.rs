@@ -4,9 +4,7 @@
 use trixdb_core::{ColumnMeta, DataType, DbError, Row, Value};
 
 use crate::expr::BoundExpr;
-use super::{
-    Executor, OperatorLimits,
-};
+use super::{Executor, OperatorLimits, RowBuf};
 
 pub struct FilterExec {
     input: Box<dyn Executor>,
@@ -36,19 +34,19 @@ impl Executor for FilterExec {
         self.input.schema()
     }
 
-    fn next_row(&mut self) -> Result<Option<Row>, DbError> {
-        while let Some(row) = self.input.next_row()? {
+    fn next_into(&mut self, out: &mut RowBuf) -> Result<bool, DbError> {
+        while self.input.next_into(out)? {
             // Rejection loops are unbounded work — a selective filter over a
             // large input must stay cancellable between matching rows.
             self.examined += 1;
             if self.examined.is_multiple_of(256) {
                 self.limits.cancel.check()?;
             }
-            if self.predicate.eval(&row, None)?.truthy() == Some(true) {
-                return Ok(Some(row));
+            if self.predicate.eval(out.as_row(), None)?.truthy() == Some(true) {
+                return Ok(true);
             }
         }
-        Ok(None)
+        Ok(false)
     }
 
     fn drain(
@@ -79,6 +77,7 @@ pub struct ProjectExec {
     direct_projection: Option<Vec<usize>>,
     schema: Vec<ColumnMeta>,
     append_input_row: bool,
+    scratch: RowBuf,
 }
 
 impl ProjectExec {
@@ -87,6 +86,7 @@ impl ProjectExec {
         expressions: Vec<BoundExpr>,
         schema: Vec<ColumnMeta>,
     ) -> Self {
+        let scratch = RowBuf::with_capacity(input.schema().len());
         let direct_projection = Self::compute_direct_projection(&expressions, false);
         Self {
             input,
@@ -94,6 +94,7 @@ impl ProjectExec {
             direct_projection,
             schema,
             append_input_row: false,
+            scratch,
         }
     }
 
@@ -106,12 +107,14 @@ impl ProjectExec {
         expressions: Vec<BoundExpr>,
         schema: Vec<ColumnMeta>,
     ) -> Self {
+        let scratch = RowBuf::with_capacity(input.schema().len());
         Self {
             input,
             expressions,
             direct_projection: None,
             schema,
             append_input_row: true,
+            scratch,
         }
     }
 }
@@ -150,13 +153,15 @@ impl Executor for ProjectExec {
         self.input.count_output_exact()
     }
 
-    fn next_row(&mut self) -> Result<Option<Row>, DbError> {
-        let Some(row) = self.input.next_row()? else {
-            return Ok(None);
-        };
+    fn next_into(&mut self, out: &mut RowBuf) -> Result<bool, DbError> {
+        if !self.input.next_into(&mut self.scratch)? {
+            return Ok(false);
+        }
+        let values = out.values_mut();
+        values.clear();
         if let Some(indexes) = &self.direct_projection {
-            let mut source = row.values;
-            let mut values = Vec::with_capacity(indexes.len());
+            values.reserve(indexes.len());
+            let source = self.scratch.values_mut();
             for index in indexes {
                 let Some(value) = source.get_mut(*index) else {
                     return Err(DbError::Internal(format!(
@@ -165,16 +170,16 @@ impl Executor for ProjectExec {
                 };
                 values.push(std::mem::replace(value, Value::Null));
             }
-            return Ok(Some(Row::new(values)));
+            return Ok(true);
         }
-        let mut values = Vec::with_capacity(self.expressions.len());
+        values.reserve(self.expressions.len());
         for expression in &self.expressions {
-            values.push(expression.eval(&row, None)?);
+            values.push(expression.eval(self.scratch.as_row(), None)?);
         }
         if self.append_input_row {
-            values.extend(row.values);
+            values.extend(self.scratch.values_mut().drain(..));
         }
-        Ok(Some(Row::new(values)))
+        Ok(true)
     }
 
     fn drain(
@@ -448,22 +453,23 @@ impl Executor for LimitExec {
         self.input.schema()
     }
 
-    fn next_row(&mut self) -> Result<Option<Row>, DbError> {
+    fn next_into(&mut self, out: &mut RowBuf) -> Result<bool, DbError> {
         if self.remaining == 0 {
-            return Ok(None);
+            return Ok(false);
         }
         while self.offset > 0 {
             self.offset -= 1;
-            if self.input.next_row()?.is_none() {
+            if !self.input.next_into(out)? {
                 self.remaining = 0;
-                return Ok(None);
+                return Ok(false);
             }
         }
-        let row = self.input.next_row()?;
-        if row.is_some() {
+        if self.input.next_into(out)? {
             self.remaining -= 1;
+            Ok(true)
+        } else {
+            Ok(false)
         }
-        Ok(row)
     }
 }
 
@@ -529,13 +535,13 @@ impl Executor for RownumExec {
         self.input.count_output_exact()
     }
 
-    fn next_row(&mut self) -> Result<Option<Row>, DbError> {
-        let Some(mut row) = self.input.next_row()? else {
-            return Ok(None);
-        };
-        row.values.push(Value::Int64(self.next));
+    fn next_into(&mut self, out: &mut RowBuf) -> Result<bool, DbError> {
+        if !self.input.next_into(out)? {
+            return Ok(false);
+        }
+        out.values_mut().push(Value::Int64(self.next));
         self.next = self.next.saturating_add(1);
-        Ok(Some(row))
+        Ok(true)
     }
 
     fn drain(
@@ -600,19 +606,19 @@ impl Executor for RownumFilterExec {
         &self.schema
     }
 
-    fn next_row(&mut self) -> Result<Option<Row>, DbError> {
-        while let Some(mut row) = self.input.next_row()? {
+    fn next_into(&mut self, out: &mut RowBuf) -> Result<bool, DbError> {
+        while self.input.next_into(out)? {
             self.examined += 1;
             if self.examined.is_multiple_of(256) {
                 self.limits.cancel.check()?;
             }
-            row.values.push(Value::Int64(self.next));
-            if self.predicate.eval(&row, None)?.truthy() == Some(true) {
+            out.values_mut().push(Value::Int64(self.next));
+            if self.predicate.eval(out.as_row(), None)?.truthy() == Some(true) {
                 self.next = self.next.saturating_add(1);
-                return Ok(Some(row));
+                return Ok(true);
             }
         }
-        Ok(None)
+        Ok(false)
     }
 }
 
@@ -650,15 +656,14 @@ impl Executor for CoerceExec {
         &self.schema
     }
 
-    fn next_row(&mut self) -> Result<Option<Row>, DbError> {
-        let Some(row) = self.input.next_row()? else {
-            return Ok(None);
-        };
-        let mut values = Vec::with_capacity(row.values.len());
-        for (value, target) in row.values.iter().zip(&self.targets) {
-            values.push(Self::coerce(value, target)?);
+    fn next_into(&mut self, out: &mut RowBuf) -> Result<bool, DbError> {
+        if !self.input.next_into(out)? {
+            return Ok(false);
         }
-        Ok(Some(Row::new(values)))
+        for (slot, target) in out.values_mut().iter_mut().zip(&self.targets) {
+            *slot = Self::coerce(slot, target)?;
+        }
+        Ok(true)
     }
 }
 
@@ -695,13 +700,13 @@ impl Executor for ConcatExec {
         &self.schema
     }
 
-    fn next_row(&mut self) -> Result<Option<Row>, DbError> {
+    fn next_into(&mut self, out: &mut RowBuf) -> Result<bool, DbError> {
         loop {
             if let Some(left) = self.left.as_mut() {
                 self.examined += 1;
                 self.limits.poll_cancel(self.examined)?;
-                if let Some(row) = left.next_row()? {
-                    return Ok(Some(row));
+                if left.next_into(out)? {
+                    return Ok(true);
                 }
                 self.left = None;
                 continue;
@@ -709,12 +714,12 @@ impl Executor for ConcatExec {
             if let Some(right) = self.right.as_mut() {
                 self.examined += 1;
                 self.limits.poll_cancel(self.examined)?;
-                if let Some(row) = right.next_row()? {
-                    return Ok(Some(row));
+                if right.next_into(out)? {
+                    return Ok(true);
                 }
                 self.right = None;
             }
-            return Ok(None);
+            return Ok(false);
         }
     }
 }

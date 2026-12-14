@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use trixdb_core::{ColumnMeta, DbError, Row};
 
-use super::Executor;
+use super::{Executor, RowBuf};
 
 pub struct VecExec {
     schema: Vec<ColumnMeta>,
@@ -45,14 +45,23 @@ impl Executor for VecExec {
         &self.schema
     }
 
-    fn next_row(&mut self) -> Result<Option<Row>, DbError> {
+    fn next_into(&mut self, out: &mut RowBuf) -> Result<bool, DbError> {
         match &mut self.rows {
-            VecExecRows::Owned(rows) => Ok(rows.pop_front()),
-            VecExecRows::Shared { rows, position } => {
-                let row = rows.get(*position).cloned();
-                *position += usize::from(row.is_some());
-                Ok(row)
-            }
+            VecExecRows::Owned(rows) => match rows.pop_front() {
+                Some(row) => {
+                    *out.values_mut() = row.values;
+                    Ok(true)
+                }
+                None => Ok(false),
+            },
+            VecExecRows::Shared { rows, position } => match rows.get(*position) {
+                Some(row) => {
+                    *position += 1;
+                    out.set_from_slice(&row.values);
+                    Ok(true)
+                }
+                None => Ok(false),
+            },
         }
     }
 }

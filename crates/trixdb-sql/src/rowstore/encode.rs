@@ -118,3 +118,111 @@ pub fn row_and_index_keys(table: &TableDef, row: &[Value]) -> Result<RowAndIndex
     Ok((row_key, indexes))
 }
 
+/// Decode only the specified `col_indices` (in the requested order) into `out`,
+/// skipping deserialization of unused columns and reusing `out`'s existing
+/// buffer capacity across rows.
+pub fn decode_projected_into(
+    bytes: &[u8],
+    col_indices: &[usize],
+    out: &mut crate::executor::RowBuf,
+) -> Result<(), DbError> {
+    let payload = bytes
+        .strip_prefix(&[key_codec::ROW_FORMAT_V1])
+        .ok_or_else(|| DbError::Storage("invalid or unsupported encoded row header".into()))?;
+    // Decode postcard varint column count (LEB128).
+    let mut col_count = 0usize;
+    let mut shift = 0u32;
+    let mut ok = false;
+    for &byte in payload.iter().take(10) {
+        col_count |= ((byte & 0x7f) as usize) << shift;
+        if (byte & 0x80) == 0 {
+            ok = true;
+            break;
+        }
+        shift += 7;
+    }
+    if !ok || col_count > payload.len() {
+        return Err(DbError::Storage("malformed row column count".into()));
+    }
+    for &idx in col_indices {
+        if idx >= col_count {
+            return Err(DbError::Internal(format!(
+                "projected column index {idx} out of bounds for {col_count}-column row"
+            )));
+        }
+    }
+    if col_indices.is_empty() {
+        out.values_mut().clear();
+        return Ok(());
+    }
+
+    let sorted_unique = col_indices.windows(2).all(|w| w[0] < w[1]);
+    let mut mask_stack = [false; 64];
+    let mut mask_heap: Vec<bool>;
+    let mask: &mut [bool] = if col_count <= mask_stack.len() {
+        for &idx in col_indices {
+            mask_stack[idx] = true;
+        }
+        &mut mask_stack[..col_count]
+    } else {
+        mask_heap = vec![false; col_count];
+        for &idx in col_indices {
+            mask_heap[idx] = true;
+        }
+        &mut mask_heap
+    };
+
+    key_codec::decode_row_projected_into(bytes, mask, out.values_mut())?;
+    let vals = out.values_mut();
+    if sorted_unique {
+        for (dst, &src) in col_indices.iter().enumerate() {
+            if dst != src {
+                vals.swap(dst, src);
+            }
+        }
+        vals.truncate(col_indices.len());
+    } else {
+        let mut reordered = Vec::with_capacity(col_indices.len());
+        for &src in col_indices {
+            reordered.push(vals[src].clone());
+        }
+        vals.clear();
+        vals.extend(reordered);
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod projected_decode_tests {
+    use super::*;
+    use crate::executor::RowBuf;
+
+    #[test]
+    fn decode_projected_into_skips_unused_and_reuses_capacity() {
+        let row1 = vec![
+            Value::Int64(10),
+            Value::Varchar("ignored-big-string-1".into()),
+            Value::Bool(true),
+            Value::Varchar("keep-me".into()),
+        ];
+        let row2 = vec![
+            Value::Int64(20),
+            Value::Varchar("ignored-big-string-2".into()),
+            Value::Bool(false),
+            Value::Varchar("keep-2".into()),
+        ];
+        let b1 = key_codec::encode_row(&row1).unwrap();
+        let b2 = key_codec::encode_row(&row2).unwrap();
+
+        let mut buf = RowBuf::with_capacity(4);
+        decode_projected_into(&b1, &[0, 3], &mut buf).unwrap();
+        assert_eq!(buf.values(), &[Value::Int64(10), Value::Varchar("keep-me".into())]);
+        let cap_after_first = buf.values_mut().capacity();
+        assert!(cap_after_first >= 4);
+
+        decode_projected_into(&b2, &[3, 0], &mut buf).unwrap();
+        assert_eq!(buf.values(), &[Value::Varchar("keep-2".into()), Value::Int64(20)]);
+        assert_eq!(buf.values_mut().capacity(), cap_after_first);
+    }
+}
+

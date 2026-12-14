@@ -23,39 +23,106 @@ use crate::numeric::{
     opaque_key_eq, opaque_key_hash,
 };
 
+/// Reusable caller-owned row buffer that preserves allocation capacity across
+/// Volcano operator calls (`Executor::next_into`).
+#[derive(Debug, Clone)]
+pub struct RowBuf {
+    row: Row,
+    scratch_bytes: Vec<u8>,
+}
+
+impl Default for RowBuf {
+    fn default() -> Self {
+        Self::with_capacity(0)
+    }
+}
+
+impl RowBuf {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn with_capacity(cols: usize) -> Self {
+        Self {
+            row: Row::new(Vec::with_capacity(cols)),
+            scratch_bytes: Vec::new(),
+        }
+    }
+
+    pub fn clear(&mut self) {
+        self.row.values.clear();
+        self.scratch_bytes.clear();
+    }
+
+    pub fn resize(&mut self, cols: usize) {
+        self.row.values.resize(cols, Value::Null);
+    }
+
+    pub fn values(&self) -> &[Value] {
+        &self.row.values
+    }
+
+    pub fn values_mut(&mut self) -> &mut Vec<Value> {
+        &mut self.row.values
+    }
+
+    pub fn as_row(&self) -> &Row {
+        &self.row
+    }
+
+    pub fn as_row_mut(&mut self) -> &mut Row {
+        &mut self.row
+    }
+
+    pub fn set_from_slice(&mut self, slice: &[Value]) {
+        self.row.values.clear();
+        self.row.values.extend_from_slice(slice);
+    }
+
+    pub fn to_row(&self) -> Row {
+        self.row.clone()
+    }
+
+    pub fn into_row(self) -> Row {
+        self.row
+    }
+
+    pub fn scratch_bytes_mut(&mut self) -> &mut Vec<u8> {
+        &mut self.scratch_bytes
+    }
+}
+
 pub trait Executor: Send {
     fn schema(&self) -> &[ColumnMeta];
-    fn next_row(&mut self) -> Result<Option<Row>, DbError>;
+
+    /// Populate `out` with the next row. Returns `Ok(true)` if a row was
+    /// produced, `Ok(false)` at EOF. Reuses `out`'s existing capacity.
+    fn next_into(&mut self, out: &mut RowBuf) -> Result<bool, DbError>;
+
+    fn next_row(&mut self) -> Result<Option<Row>, DbError> {
+        let mut buf = RowBuf::with_capacity(self.schema().len());
+        if self.next_into(&mut buf)? {
+            Ok(Some(buf.into_row()))
+        } else {
+            Ok(None)
+        }
+    }
 
     /// Consume every remaining row, invoking `sink` once per row in order
-    /// (P3.2). The default implementation is the ordinary pull loop; scan
-    /// operators override it with a scratch-reusing push walk that skips
-    /// per-row row construction and virtual dispatch. The borrowed row is
-    /// valid only for the duration of the callback — implementations may
-    /// reuse its storage for the next row — so the sink must clone anything
-    /// it retains. The row is mutable so pass-through operators (ROWNUM
-    /// numbering) can stamp values in place; mutating what you do not own
-    /// is safe exactly because the producer rebuilds the storage per row,
-    /// and a sink must never assume its mutations survive the callback.
-    /// Either pull or drain consumes an executor; mixing them on one
-    /// instance is a logic error the operators never commit.
+    /// (P3.2). The default implementation reuses a single `RowBuf` via
+    /// `next_into`.
     fn drain(
         &mut self,
         sink: &mut dyn FnMut(&mut Row) -> Result<(), DbError>,
     ) -> Result<(), DbError> {
-        while let Some(mut row) = self.next_row()? {
-            sink(&mut row)?;
+        let mut buf = RowBuf::with_capacity(self.schema().len());
+        while self.next_into(&mut buf)? {
+            sink(buf.as_row_mut())?;
         }
         Ok(())
     }
 
-    /// Exact output row count shortcut (J2 count sink): when the operator
-    /// can compute the exact number of rows it would emit from this point —
-    /// with all filtering applied, under the same visibility rules as row
-    /// production — without materializing them, it consumes itself fully
-    /// and returns `Some(count)`. Returning `None` must consume nothing:
-    /// the caller falls back to ordinary draining either way. The count is
-    /// exactly what iterating the rows would yield, never an estimate.
+    /// Exact output row count shortcut (J2 count sink).
     fn count_output_exact(&mut self) -> Result<Option<u64>, DbError> {
         Ok(None)
     }
@@ -67,8 +134,9 @@ pub fn collect(
 ) -> Result<(Vec<ColumnMeta>, Vec<Row>), DbError> {
     let schema = executor.schema().to_vec();
     let mut rows = Vec::new();
-    while let Some(row) = executor.next_row()? {
-        rows.push(row);
+    let mut buf = RowBuf::with_capacity(schema.len());
+    while executor.next_into(&mut buf)? {
+        rows.push(buf.to_row());
     }
     Ok((schema, rows))
 }
