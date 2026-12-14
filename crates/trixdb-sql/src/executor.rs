@@ -551,9 +551,7 @@ impl ScalarSubqueryEvaluator {
                     Value::Int64(1)
                 } else {
                     if exec.next_row()?.is_some() {
-                        return Err(DbError::TypeMismatch(
-                            "single-row subquery returns more than one row (ORA-01427)".into(),
-                        ));
+                        return Err(DbError::SingleRowSubqueryMultiRow);
                     }
                     first_row.values.into_iter().next().unwrap_or(Value::Null)
                 }

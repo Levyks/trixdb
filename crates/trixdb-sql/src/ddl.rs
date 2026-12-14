@@ -91,6 +91,8 @@ pub async fn create_table(
     // persisted — no catalog format change is needed.
     let mut pk_constraint_name: Option<String> = None;
     let mut unique_sets: Vec<(Option<String>, Vec<usize>)> = Vec::new();
+    // Non-unique bare indexes declared inline (MySQL KEY/INDEX members).
+    let mut plain_index_sets: Vec<(Option<String>, Vec<usize>)> = Vec::new();
 
     for ast_column in &create.columns {
         let column_name = normalize_ident(&ast_column.name, config.dialect);
@@ -172,12 +174,15 @@ pub async fn create_table(
                 ));
             }
             TableConstraint::Index(index) => {
-                let constraint_name = index
+                // MySQL KEY/INDEX table members are NON-unique bare indexes:
+                // no uniqueness enforcement and no constraint row, exactly
+                // like a standalone CREATE INDEX.
+                let index_name = index
                     .name
                     .as_ref()
                     .map(|ident| normalize_ident(ident, config.dialect));
-                unique_sets.push((
-                    constraint_name,
+                plain_index_sets.push((
+                    index_name,
                     resolve_index_columns(&columns, &index.columns, config)?,
                 ));
             }
@@ -274,6 +279,7 @@ pub async fn create_table(
             // recorded for uniformity and never affects enforcement.
             nulls: creation_null_policy(config),
             spelling: String::new(),
+            constraint: Some(crate::catalog::ConstraintProvenance::PrimaryKey),
         });
         next_index_id += 1;
     }
@@ -292,6 +298,26 @@ pub async fn create_table(
             kind: crate::catalog::IndexKind::Secondary,
             nulls: creation_null_policy(config),
             spelling: String::new(),
+            constraint: Some(crate::catalog::ConstraintProvenance::Unique),
+        });
+        next_index_id += 1;
+    }
+    for (ordinal, (index_name, column_indexes)) in plain_index_sets.into_iter().enumerate() {
+        indexes.push(IndexDef {
+            id: next_index_id,
+            name: index_name.unwrap_or_else(|| format!("IX_{table_id}_{ordinal}")),
+            columns: column_indexes
+                .into_iter()
+                .map(|column_idx| IndexColumnDef {
+                    column_idx,
+                    desc: false,
+                })
+                .collect(),
+            unique: false,
+            kind: crate::catalog::IndexKind::Secondary,
+            nulls: creation_null_policy(config),
+            spelling: String::new(),
+            constraint: None,
         });
         next_index_id += 1;
     }
@@ -308,6 +334,7 @@ pub async fn create_table(
         partition,
         creation: crate::config::CreationContext::capture(config),
     };
+    crate::catalog::ensure_namespace_in_txn(txn, &table.schema)?;
     persist_table(txn, &table)?;
 
     // Oracle allows one or more explicit range partitions before the interval
@@ -484,6 +511,7 @@ pub async fn create_view(
         columns,
         creation: crate::config::CreationContext::capture(config),
     };
+    crate::catalog::ensure_namespace_in_txn(txn, &view.schema)?;
     persist_view(txn, &view)?;
     Ok(Some(view))
 }
@@ -602,6 +630,9 @@ pub fn create_index(
         kind: crate::catalog::IndexKind::Secondary,
         nulls: creation_null_policy(config),
         spelling: crate::ident::raw_object_spelling(name_object).unwrap_or_default(),
+        // A standalone CREATE [UNIQUE] INDEX is never a constraint — Oracle
+        // and MySQL agree: only in-table declarations produce constraint rows.
+        constraint: None,
     };
     table.indexes.push(index.clone());
 
@@ -1130,6 +1161,7 @@ pub async fn create_sequence(
         max_value,
         cycle,
     };
+    crate::catalog::ensure_namespace_in_txn(txn, &sequence.schema)?;
     persist_sequence(txn, &sequence)?;
     Ok(Some(sequence))
 }

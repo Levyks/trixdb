@@ -240,6 +240,7 @@ impl Engine {
             poisoned: false,
             txn_scope: TxnScope::Idle,
             invalidated: false,
+            namespace_ensured: false,
             pinned_catalog: None,
             cancel_handle: crate::cancel::CancelHandle::default(),
             sequence_currval: crate::seqproj::SequenceCurrval::new(),
@@ -897,6 +898,11 @@ pub struct Session {
     /// dropped. Earlier explicit-transaction work sits below the frame and
     /// is never touched by batch undo.
     batch_scope: Option<trixdb_storage::StatementFrameToken>,
+    /// Whether this session's schema has been registered in the stable
+    /// namespace registry. Registration is a one-time mini-transaction per
+    /// schema per database; the flag merely avoids re-checking on every
+    /// statement of this session.
+    namespace_ensured: bool,
     /// Immutable catalog cut pinned when the current transaction began (C3).
     /// Captured inside the same publication critical section as the storage
     /// snapshot, so object definitions and row visibility can never skew.
@@ -1232,8 +1238,8 @@ impl Session {
                 PlsqlStatement::Assign { target, source } => match target {
                     PlsqlTarget::Var(name) => {
                         if !vars.contains_key(name) {
-                            return Err(DbError::Syntax(format!(
-                                "PL/SQL variable `{name}` is not declared (ORA-06550-style error)"
+                            return Err(DbError::PlsqlCompile(format!(
+                                "identifier `{name}` must be declared"
                             )));
                         }
                         let value = eval_block_source(source, binds, &mut vars, false)?;
@@ -1405,6 +1411,19 @@ impl Session {
         let (cancel, signal) = crate::cancel::Cancel::new();
         self.cancel_handle.install(signal);
         let slot_guard = CancelSlotGuard(Some(self.cancel_handle.clone()));
+        // Stable namespace identity: the session schema is registered once
+        // per database through a metadata mini-transaction — invisible to
+        // user transactions exactly like counter allocation — so dictionary
+        // user ids never renumber when unrelated schemas appear.
+        if !self.namespace_ensured {
+            crate::catalog::ensure_namespace_registered(
+                self.engine.storage(),
+                self.engine.catalog(),
+                &self.config.schema,
+            )
+            .await?;
+            self.namespace_ensured = true;
+        }
         // SQL transaction-control statements are session operations rather
         // than ordinary savepoint-wrapped work (D3.6). They dispatch before
         // ensure_txn: control flow must never open a storage snapshot just

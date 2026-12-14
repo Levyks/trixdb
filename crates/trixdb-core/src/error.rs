@@ -59,6 +59,29 @@ pub enum DbError {
     /// statement effects are rolled back by the statement boundary.
     #[error("operation cancelled")]
     Cancelled,
+    /// ORA-01427: a scalar (single-row) subquery produced more than one row.
+    /// Raised exactly when the value is demanded — demand-driven evaluation
+    /// means unselected CASE/COALESCE branches never raise it.
+    #[error("single-row subquery returns more than one row")]
+    SingleRowSubqueryMultiRow,
+    /// ORA-00913: a scalar subquery projects more than one column. EXISTS
+    /// probes are exempt — row presence is their whole semantics.
+    #[error("too many values: scalar subquery returns {found} columns")]
+    SubqueryTooManyColumns { found: usize },
+    /// ORA-01789: set-operation branches project different column counts.
+    #[error("query block has incorrect number of result columns: {left} vs {right}")]
+    SetOperationColumnCount { left: usize, right: usize },
+    /// ORA-01790: set-operation branch column types cannot be unified.
+    #[error("expression must have same datatype as corresponding expression: {left} vs {right}")]
+    SetOperationTypeMismatch { left: String, right: String },
+    /// ORA-01791: ORDER BY references an expression absent from the SELECT
+    /// list of a DISTINCT query.
+    #[error("not a SELECTed expression: {0}")]
+    DistinctOrderByNotSelected(String),
+    /// ORA-06550 family: PL/SQL compilation error (undeclared identifier,
+    /// malformed block structure). Carries the specific PLS-style detail.
+    #[error("PL/SQL compilation error: {0}")]
+    PlsqlCompile(String),
     /// A blocking operator (sort, hash build, aggregate) exceeded its byte
     /// budget. The statement fails explicitly rather than exhausting memory;
     /// spilling is not implemented.

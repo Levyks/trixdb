@@ -62,7 +62,7 @@ async fn selected_branch_does_raise_multi_row_error() {
     let err = scalar(&mut session, "SELECT CASE WHEN 1=1 THEN (SELECT id FROM m) ELSE 7 END FROM dual")
         .await
         .expect_err("selected multi-row branch must raise");
-    assert!(err.contains("ORA-01427") || err.contains("more than one row"), "unexpected error: {err}");
+    assert!(err.contains("single-row subquery returns more than one row"), "structured message expected: {err}");
 }
 
 #[tokio::test]
@@ -82,7 +82,7 @@ async fn coalesce_evaluates_when_first_is_null() {
     let err = scalar(&mut session, "SELECT COALESCE(NULL, (SELECT id FROM m)) FROM dual")
         .await
         .expect_err("demanded multi-row subquery must raise");
-    assert!(err.contains("ORA-01427") || err.contains("more than one row"), "unexpected error: {err}");
+    assert!(err.contains("single-row subquery returns more than one row"), "structured message expected: {err}");
 }
 
 #[tokio::test]

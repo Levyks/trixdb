@@ -28,7 +28,15 @@ pub fn convert_data_type(ast: &AstDataType, dialect: Dialect) -> Result<DataType
             }
         }
         Clob(_) | Text | String(_) => DataType::Varchar { max_len: None },
-        Date | Datetime(_) => DataType::Date,
+        // Temporal resolution is dialect semantics, not spelling: MySQL DATE
+        // is calendar-date-only while Oracle DATE carries time-of-day to
+        // seconds — the canonical types keep them irreversibly distinct.
+        // MySQL DATETIME(fsp≤6) is exactly the microsecond Timestamp domain.
+        Date => match dialect {
+            Dialect::MySql => DataType::DateOnly,
+            Dialect::Oracle => DataType::Date,
+        },
+        Datetime(_) => DataType::Timestamp,
         Timestamp(_, _) | TimestampNtz(_) => DataType::Timestamp,
         Binary(_) | Varbinary(_) | Blob(_) | Bytes(_) | Bytea => DataType::Bytes,
         Bool | Boolean => DataType::Bool,
@@ -219,6 +227,18 @@ pub fn coerce_value(value: Value, target: &DataType) -> Result<Value, DbError> {
             }
             other => return type_err(&other, target),
         },
+        DataType::DateOnly => match value {
+            // MySQL DATE discards time-of-day entirely: the stored value is
+            // midnight-aligned — truncated toward the calendar day, never
+            // rounded. Negative (pre-epoch) instants floor correctly through
+            // rem_euclid because the remainder is always non-negative.
+            Value::Timestamp(v) => Value::Timestamp(v - v.rem_euclid(86_400_000_000)),
+            Value::Varchar(s) => {
+                let v = parse_timestamp(&s)?;
+                Value::Timestamp(v - v.rem_euclid(86_400_000_000))
+            }
+            other => return type_err(&other, target),
+        },
         DataType::Bytes => match value {
             Value::Bytes(v) => Value::Bytes(v),
             Value::Varchar(s) => Value::Bytes(s.into_bytes()),
@@ -313,6 +333,7 @@ pub fn type_name(data_type: &DataType) -> String {
         }
         DataType::Timestamp => "TIMESTAMP".into(),
         DataType::Date => "DATE".into(),
+        DataType::DateOnly => "DATE".into(),
         DataType::Bytes => "BLOB".into(),
         DataType::Bool => "BOOLEAN".into(),
     }

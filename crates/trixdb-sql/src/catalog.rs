@@ -19,6 +19,10 @@ const META_COUNTER: u8 = 0x15;
 const META_SEQUENCE_CATALOG: u8 = 0x16;
 const META_PARTITION_BUCKET: u8 = 0x18;
 const META_VIEW_CATALOG: u8 = 0x19;
+/// Namespace (user/schema) registry entries: stable user identities.
+/// Key layout: tag, schema bytes. Value: 8-byte big-endian user id.
+/// 0x1B — 0x1A is the storage format marker (kv.rs), not catalog keyspace.
+const META_NAMESPACE_CATALOG: u8 = 0x1B;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ColumnDef {
@@ -91,6 +95,20 @@ pub enum IndexKind {
     Secondary,
 }
 
+/// Whether an index backs a declared constraint — and therefore appears in
+/// USER_CONSTRAINTS/ALL_CONSTRAINTS — or is a bare index existing purely as
+/// an access structure. Oracle and MySQL agree on the rule: uniqueness
+/// declared in the table definition (inline or table-level) is a constraint;
+/// a standalone CREATE UNIQUE INDEX is not. Enforcement is identical either
+/// way — provenance is purely dictionary truth, never a behavioral switch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ConstraintProvenance {
+    /// Declared PRIMARY KEY constraint — dictionary type 'P'.
+    PrimaryKey,
+    /// Declared UNIQUE constraint — dictionary type 'U'.
+    Unique,
+}
+
 /// Unique-constraint NULL policy, persisted per constraint at creation time
 /// (K3.2). Writers always follow the definition's policy, never the current
 /// session dialect.
@@ -131,6 +149,10 @@ pub struct IndexDef {
     /// Declared spelling as written in DDL; empty = canonical key. See
     /// [`ColumnDef::spelling`] for the identity-vs-key contract.
     pub spelling: String,
+    /// Constraint provenance: `Some` when this index backs a declared
+    /// PRIMARY KEY/UNIQUE constraint, `None` for bare indexes. Drives
+    /// constraint-visibility in the dictionary; enforcement never reads it.
+    pub constraint: Option<ConstraintProvenance>,
 }
 
 impl IndexDef {
@@ -334,6 +356,11 @@ pub struct CatalogState {
     /// their committed effects globally rather than making namespace membership
     /// part of a reader's row snapshot.
     partitions: BTreeMap<u32, Vec<PartitionMeta>>,
+    /// Stable namespace identities: schema name → user id assigned once at
+    /// first registration and never renumbered, persisted in the catalog
+    /// keyspace. Oracle user ids are arbitrary unique integers; allocation
+    /// order, not name order, decides them.
+    namespaces: BTreeMap<String, u64>,
     /// Monotonic committed-catalog version. SQL plan caches key on this
     /// generation so DDL and interval-partition publication invalidate cached
     /// object shapes without every read paying a catalog reload. Never
@@ -387,6 +414,7 @@ impl CatalogState {
             views: self.views.clone(),
             sequences: self.sequences.clone(),
             partitions: merged,
+            namespaces: self.namespaces.clone(),
             generation: self.generation,
         })
     }
@@ -399,6 +427,22 @@ impl CatalogState {
         self.tables
             .get(&(schema.to_string(), name.to_string()))
             .cloned()
+    }
+
+    /// Stable user id for a registered namespace, if present.
+    pub fn namespace_user_id(&self, schema: &str) -> Option<u64> {
+        self.namespaces.get(schema).copied()
+    }
+
+    /// Every registered namespace in stable id-allocation order.
+    pub fn namespaces(&self) -> Vec<(String, u64)> {
+        let mut out: Vec<(String, u64)> = self
+            .namespaces
+            .iter()
+            .map(|(name, id)| (name.clone(), *id))
+            .collect();
+        out.sort_by_key(|(_, id)| *id);
+        out
     }
 
     pub fn view(&self, schema: &str, name: &str) -> Option<Arc<ViewDef>> {
@@ -507,11 +551,22 @@ impl Catalog {
             let parts = scan_partitions(txn, table.id)?;
             partitions.insert(table.id, parts);
         }
+        let mut namespaces = BTreeMap::new();
+        for (key, value) in scan_prefix(txn, 0, &[META_NAMESPACE_CATALOG])? {
+            if value.len() != 8 {
+                return Err(DbError::Storage("corrupt namespace catalog entry".into()));
+            }
+            let schema = String::from_utf8_lossy(&key[1..]).into_owned();
+            let mut raw = [0u8; 8];
+            raw.copy_from_slice(&value);
+            namespaces.insert(schema, u64::from_be_bytes(raw));
+        }
         Ok(CatalogState {
             tables,
             views,
             sequences,
             partitions,
+            namespaces,
             generation: 0,
         })
     }
@@ -559,6 +614,7 @@ impl Catalog {
             views: current.views.clone(),
             sequences: current.sequences.clone(),
             partitions: current.partitions.clone(),
+            namespaces: current.namespaces.clone(),
             generation,
         });
     }
@@ -706,6 +762,86 @@ fn counter_key(name: &str) -> Vec<u8> {
     out
 }
 
+/// Register a namespace inside an already-open DDL transaction. Object
+/// creation in a not-yet-registered schema allocates the identity atomically
+/// with the object definition itself: a rolled-back DDL retracts both, so
+/// identities never burn and never exist without their object. No-op when
+/// the namespace already exists.
+pub fn ensure_namespace_in_txn(txn: &mut Transaction, schema: &str) -> Result<(), DbError> {
+    let key = namespace_catalog_key(schema);
+    if txn.get(0, &key)?.is_some() {
+        return Ok(());
+    }
+    let ckey = counter_key("USER_ID");
+    let next = match txn.get(0, &ckey)? {
+        Some(bytes) if bytes.len() == 8 => {
+            let mut raw = [0u8; 8];
+            raw.copy_from_slice(&bytes);
+            u64::from_be_bytes(raw)
+                .checked_add(1)
+                .ok_or_else(|| DbError::Internal("user id counter overflow".into()))?
+        }
+        Some(_) => return Err(DbError::Storage("corrupt user id counter".into())),
+        None => 1,
+    };
+    txn.put(0, ckey, next.to_be_bytes().to_vec());
+    txn.put(0, key, next.to_be_bytes().to_vec());
+    Ok(())
+}
+
+fn namespace_catalog_key(schema: &str) -> Vec<u8> {
+    let mut out = vec![META_NAMESPACE_CATALOG];
+    out.extend_from_slice(schema.as_bytes());
+    out
+}
+
+/// Register a namespace with a stable persisted user id, committing the
+/// registration in its own retried mini-transaction — exactly like counter
+/// allocation, so user rollback can never retract an identity and concurrent
+/// sessions never conflict their own transactions over it. Idempotent:
+/// returns the existing id when the namespace is already registered, and
+/// concurrent first registrations converge through optimistic-concurrency
+/// retry because the loser re-reads the winner's committed entry.
+pub async fn ensure_namespace_registered(
+    storage: &Storage,
+    catalog: &Catalog,
+    schema: &str,
+) -> Result<u64, DbError> {
+    if let Some(id) = catalog.pin().namespace_user_id(schema) {
+        return Ok(id);
+    }
+    commit_metadata_mutation(storage, Some(catalog), |txn| {
+        let key = namespace_catalog_key(schema);
+        if let Some(existing) = txn.get(0, &key)? {
+            if existing.len() == 8 {
+                let mut raw = [0u8; 8];
+                raw.copy_from_slice(&existing);
+                return Ok(u64::from_be_bytes(raw));
+            }
+            return Err(DbError::Storage("corrupt namespace catalog entry".into()));
+        }
+        // Allocate inside this same mini-transaction: the counter key write
+        // is part of the commit, so a rolled-back registration can never
+        // burn ids, and OCC retry re-reads the winner's allocation.
+        let ckey = counter_key("USER_ID");
+        let next = match txn.get(0, &ckey)? {
+            Some(bytes) if bytes.len() == 8 => {
+                let mut raw = [0u8; 8];
+                raw.copy_from_slice(&bytes);
+                u64::from_be_bytes(raw)
+                    .checked_add(1)
+                    .ok_or_else(|| DbError::Internal("user id counter overflow".into()))?
+            }
+            Some(_) => return Err(DbError::Storage("corrupt user id counter".into())),
+            None => 1,
+        };
+        txn.put(0, ckey, next.to_be_bytes().to_vec());
+        txn.put(0, key, next.to_be_bytes().to_vec());
+        Ok(next)
+    })
+    .await
+}
+
 /// Commit a tiny metadata mutation, retrying optimistic-concurrency failures
 /// internally. Allocation and sequence state are deliberately kept out of the
 /// caller's transaction: rolling back user work must neither reuse already
@@ -746,7 +882,7 @@ pub(crate) async fn commit_metadata_mutation<T>(
 
 /// Maximum allocatable table id. Table-prefixed keys begin with a big-endian
 /// u32 table id, and guard keys share partition zero with the metadata
-/// keyspace (0x10..=0x1a); constraining ids to `1..=0x0fff_ffff` guarantees
+/// keyspace (0x10..=0x1b); constraining ids to `1..=0x0fff_ffff` guarantees
 /// the first key byte never collides with metadata tags. Allocation must
 /// reject exhaustion explicitly — counters never wrap.
 pub const MAX_TABLE_ID: u32 = 0x0fff_ffff;
@@ -928,6 +1064,7 @@ pub fn delete_partition_bucket_guard(
 /// the diff inside the publication completion is infallible.
 #[derive(Debug)]
 pub(crate) enum CatalogDiffOp {
+    PutNamespace(String, u64),
     PutTable(Arc<TableDef>),
     DropTable(u32),
     PutView(Arc<ViewDef>),
@@ -1012,6 +1149,26 @@ impl CatalogDiff {
                         diff.ops.push(CatalogDiffOp::DropSequence(schema, name));
                     }
                 }
+            } else if tag == META_NAMESPACE_CATALOG {
+                let schema = String::from_utf8_lossy(&key[1..]).into_owned();
+                match op {
+                    trixdb_storage::WriteOp::Put(payload) => {
+                        if payload.len() != 8 {
+                            return Err(DbError::Storage(
+                                "malformed namespace catalog payload".into(),
+                            ));
+                        }
+                        let mut raw = [0u8; 8];
+                        raw.copy_from_slice(payload);
+                        diff.ops.push(CatalogDiffOp::PutNamespace(
+                            schema,
+                            u64::from_be_bytes(raw),
+                        ));
+                    }
+                    // Namespaces are never dropped in the current model; a
+                    // delete is ignored rather than losing the whole diff.
+                    trixdb_storage::WriteOp::Delete => {}
+                }
             } else if tag == key_codec::META_PARTITION && key.len() == 13 {
                 let table_id = u32::from_be_bytes([key[1], key[2], key[3], key[4]]);
                 let partition_id = u64::from_be_bytes([
@@ -1047,6 +1204,7 @@ impl CatalogDiff {
         let mut views = base.views.clone();
         let mut sequences = base.sequences.clone();
         let mut partitions = base.partitions.clone();
+        let mut namespaces = base.namespaces.clone();
         for op in &self.ops {
             match op {
                 CatalogDiffOp::PutTable(table) => {
@@ -1099,6 +1257,9 @@ impl CatalogDiff {
                         }
                     }
                 }
+                CatalogDiffOp::PutNamespace(schema, user_id) => {
+                    namespaces.insert(schema.clone(), *user_id);
+                }
             }
         }
         CatalogState {
@@ -1106,6 +1267,7 @@ impl CatalogDiff {
             views,
             sequences,
             partitions,
+            namespaces,
             generation,
         }
     }

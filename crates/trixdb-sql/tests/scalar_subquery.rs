@@ -76,8 +76,16 @@ async fn multirow_subquery_is_ora_01427() {
     let err = s
         .execute("SELECT i.id, (SELECT k.label FROM kinds k) FROM items i", &[])
         .await;
+    let check = |e: &trixdb_core::DbError| {
+        assert!(
+            matches!(e, trixdb_core::DbError::SingleRowSubqueryMultiRow),
+            "structured SingleRowSubqueryMultiRow expected, got {e:?}"
+        );
+        assert_eq!(trixdb_core::codes::oracle(e), 1427, "exact Oracle vendor code");
+        assert_eq!(trixdb_core::codes::mysql(e), 1242, "MySQL analogue");
+    };
     match err {
-        Err(e) => assert!(format!("{e}").contains("01427"), "ORA-01427 analogue, got {e}"),
+        Err(e) => check(&e),
         Ok(execution) => {
             // The error may surface at row production rather than planning.
             let Outcome::Rows(cursor) = execution.outcome else {
@@ -85,8 +93,7 @@ async fn multirow_subquery_is_ora_01427() {
             };
             let result = cursor.into_rows();
             assert!(result.is_err(), "multi-row subquery must error");
-            let e = result.unwrap_err();
-            assert!(format!("{e}").contains("01427"), "ORA-01427 analogue, got {e}");
+            check(&result.unwrap_err());
         }
     }
 }
@@ -97,19 +104,23 @@ async fn multi_column_subquery_rejected_at_plan_time() {
     let err = s
         .execute("SELECT i.id, (SELECT k.name, k.label FROM kinds k WHERE k.name = i.kind) FROM items i", &[])
         .await;
-    let text = match err {
-        Err(e) => format!("{e}"),
+    let e = match err {
+        Err(e) => e,
         Ok(execution) => {
             let Outcome::Rows(cursor) = execution.outcome else {
                 panic!("expected rows");
             };
             match cursor.into_rows() {
-                Err(e) => format!("{e}"),
+                Err(e) => e,
                 Ok(_) => panic!("multi-column subquery must be rejected"),
             }
         }
     };
-    assert!(text.contains("00913") || text.contains("exactly one column"), "ORA-00913 analogue, got {text}");
+    assert!(
+        matches!(e, trixdb_core::DbError::SubqueryTooManyColumns { found: 2 }),
+        "structured SubqueryTooManyColumns, got {e:?}"
+    );
+    assert_eq!(trixdb_core::codes::oracle(&e), 913, "exact Oracle vendor code");
 }
 
 #[tokio::test]

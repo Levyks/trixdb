@@ -612,9 +612,7 @@ fn bind_order_expr(
                         data_type: output_scope.columns[index].data_type.clone(),
                     });
                 }
-                return Err(DbError::ColumnNotFound(format!(
-                    "ORDER BY expression is not a SELECTed expression under DISTINCT: {expr}"
-                )));
+                return Err(DbError::DistinctOrderByNotSelected(format!("{expr}")));
             }
             let Some(input_scope) = input_scope else {
                 return Err(error);
@@ -719,9 +717,10 @@ fn unify_branch_type(
     if matches!(left, T::Varchar { .. }) && matches!(right, T::Varchar { .. }) {
         return Ok((T::Varchar { max_len: None }, false, false));
     }
-    Err(DbError::TypeMismatch(format!(
-        "set operation branches have incompatible column types {left:?} and {right:?} (ORA-01790-style error)"
-    )))
+    Err(DbError::SetOperationTypeMismatch {
+        left: format!("{left:?}"),
+        right: format!("{right:?}"),
+    })
 }
 
 /// Plan one branch of a set operation into a row executor and its output
@@ -807,11 +806,10 @@ fn plan_set_operation_body<'t>(
     let (left_exec, left_schema) = plan_set_branch(left, ctx, binder, column_usage)?;
     let (right_exec, right_schema) = plan_set_branch(right, ctx, binder, column_usage)?;
     if left_schema.len() != right_schema.len() {
-        return Err(DbError::TypeMismatch(format!(
-            "set-operation branches project {} and {} columns (ORA-01789: query block has incorrect number of result columns)",
-            left_schema.len(),
-            right_schema.len()
-        )));
+        return Err(DbError::SetOperationColumnCount {
+            left: left_schema.len(),
+            right: right_schema.len(),
+        });
     }
 
     let mut unified_types = Vec::with_capacity(left_schema.len());
@@ -989,10 +987,9 @@ fn build_subquery_specs(
         // scalar-value captures. Oracle accepts multi-column EXISTS
         // projections without ORA-00913.
         if !capture.first_row_only && probe_schema.len() != 1 {
-            return Err(DbError::TypeMismatch(format!(
-                "scalar subquery must return exactly one column, found {} (ORA-00913)",
-                probe_schema.len()
-            )));
+            return Err(DbError::SubqueryTooManyColumns {
+                found: probe_schema.len(),
+            });
         }
         let data_type = probe_schema[0].data_type.clone();
         let correlated = used_outer.load(std::sync::atomic::Ordering::Relaxed);
@@ -1569,6 +1566,14 @@ fn wrap_connect_by(
     ctx: &ReadContext<'_, '_>,
     binder: &mut Binder<'_>,
 ) -> Result<PlannedRelation, DbError> {
+    // CONNECT BY is Oracle-only syntax. In the MySQL dialect the correct
+    // answer is a dialect feature error at planning time — never the
+    // internal row-layout corruption the audit recorded (error 600).
+    if ctx.config.dialect != crate::Dialect::Oracle {
+        return Err(DbError::Unsupported(
+            "CONNECT BY is not supported in the MySQL dialect".into(),
+        ));
+    }
     let mut relationships: Vec<Expr> = Vec::new();
     let mut nocycle = false;
     let mut start_with: Option<Expr> = None;

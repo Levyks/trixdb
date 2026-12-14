@@ -28,13 +28,19 @@ pub enum DataType {
     /// Appended last so any index-based serialization of earlier variants
     /// keeps its existing assignments.
     Date,
+    /// Calendar date with no time component — MySQL `DATE` semantics. The
+    /// microsecond representation is always midnight-aligned (time-of-day
+    /// exactly zero); assignment coercion truncates toward the calendar day.
+    /// Distinct from Oracle `Date`, which keeps time-of-day to seconds: the
+    /// two datatypes share no value domain beyond coincidence at midnight.
+    DateOnly,
 }
 
 impl DataType {
     /// Oracle DATE and TIMESTAMP share one microsecond representation and
     /// one value domain; they differ only in describe/wire typing.
     pub fn is_temporal(&self) -> bool {
-        matches!(self, Self::Timestamp | Self::Date)
+        matches!(self, Self::Timestamp | Self::Date | Self::DateOnly)
     }
 
     pub fn number() -> Self {

@@ -99,6 +99,10 @@ fn base_type_name(data_type: &DataType) -> String {
         DataType::Varchar { .. } => "VARCHAR2".into(),
         DataType::Timestamp => "TIMESTAMP".into(),
         DataType::Date => "DATE".into(),
+        // DateOnly is MySQL-only by construction; an Oracle session can
+        // meet it only through cross-dialect inspection, where DATE is the
+        // honest nearest Oracle spelling.
+        DataType::DateOnly => "DATE".into(),
         DataType::Bytes => "BLOB".into(),
         DataType::Bool => "BOOLEAN".into(),
     }
@@ -712,29 +716,18 @@ fn scan_relation_rows(
             // Honestly empty: no stored-procedure feature exists.
         }
         VirtualTable::UserUsers | VirtualTable::AllUsers => {
-            // TrixDB schemas are implicit: the honest user inventory is the
-            // distinct set of schema names owning catalog objects plus the
-            // connected session user. Oracle user ids are arbitrary unique
-            // integers — sorted ordinals are deterministic and documented.
-            let mut names: Vec<String> = Vec::new();
-            let push_unique = |name: &str, names: &mut Vec<String>| {
-                if !name.is_empty() && !names.iter().any(|n| n == name) {
-                    names.push(name.to_string());
-                }
-            };
-            push_unique(session_schema, &mut names);
-            for table_def in catalog.tables() {
-                push_unique(&table_def.schema, &mut names);
-            }
-            for view_def in catalog.views() {
-                push_unique(&view_def.schema, &mut names);
-            }
-            for seq in catalog.sequences_list() {
-                push_unique(&seq.schema, &mut names);
-            }
-            names.sort();
-            for (position, name) in names.iter().enumerate() {
-                let user_id = position as i64 + 1;
+            // Stable registered identities: user ids come from the
+            // persisted namespace registry, allocated once in registration
+            // order and never renumbered — creating a new schema can never
+            // shift an existing user's id (audit-b10419b repair). Every
+            // executing session registers its schema before its first
+            // statement, and object-creating DDL registers the target schema
+            // atomically, so the registry is always complete for visible
+            // objects. A catalog pin older than a registration may not show
+            // the newest user yet — consistent with transaction-pin
+            // semantics everywhere else in the dictionary.
+            for (name, user_id) in catalog.namespaces() {
+                let user_id = user_id as i64;
                 if table == VirtualTable::AllUsers {
                     rows.push(Row::new(vec![
                         Value::Varchar(name.clone()),
@@ -910,11 +903,12 @@ fn scan_relation_rows(
             }
         }
         VirtualTable::UserConstraints | VirtualTable::AllConstraints => {
-            // Constraints in the catalog today: the primary key (as its
-            // PrimaryAlias index, always auto-named SYS_C<table>_PK until
-            // declared-name capture lands) and unique constraints/indexes
-            // with real declared or generated names. Enforcement is total
-            // and immediate — STATUS/DEFERRABLE/VALIDATED below are not
+            // Constraint visibility is provenance-driven: only indexes that
+            // back declared constraints appear here. A standalone CREATE
+            // UNIQUE INDEX enforces uniqueness but is not a constraint —
+            // Oracle-verified behavior (audit-b10419b repair: bare unique
+            // indexes must not invent 'U' rows). Enforcement is total and
+            // immediate — STATUS/DEFERRABLE/VALIDATED below are not
             // decorative, they are the engine's only behavior.
             let all = table == VirtualTable::AllConstraints;
             for table_def in catalog.tables() {
@@ -922,11 +916,13 @@ fn scan_relation_rows(
                     continue;
                 }
                 for index in &table_def.indexes {
-                    if !index.unique {
+                    let Some(provenance) = index.constraint else {
                         continue;
-                    }
-                    let constraint_type =
-                        if index.is_primary_alias() { "P" } else { "U" };
+                    };
+                    let constraint_type = match provenance {
+                        crate::catalog::ConstraintProvenance::PrimaryKey => "P",
+                        crate::catalog::ConstraintProvenance::Unique => "U",
+                    };
                     let generated = if index.name.starts_with("SYS_C") {
                         "GENERATED NAME"
                     } else {
@@ -962,7 +958,7 @@ fn scan_relation_rows(
                     continue;
                 }
                 for index in &table_def.indexes {
-                    if !index.unique {
+                    if index.constraint.is_none() {
                         continue;
                     }
                     for (position, index_column) in index.columns.iter().enumerate() {

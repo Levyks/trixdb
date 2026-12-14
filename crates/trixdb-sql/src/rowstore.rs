@@ -182,7 +182,7 @@ fn probe_exactly_comparable(column_type: &DataType, probe: &Value) -> bool {
             Value::Int64(_) | Value::Decimal(_) | Value::Float64(_)
         ),
         DataType::Varchar { .. } => matches!(probe, Value::Varchar(_)),
-        DataType::Timestamp | DataType::Date => matches!(probe, Value::Timestamp(_)),
+        DataType::Timestamp | DataType::Date | DataType::DateOnly => matches!(probe, Value::Timestamp(_)),
         DataType::Bool => matches!(probe, Value::Bool(_)),
         DataType::Bytes => matches!(probe, Value::Bytes(_)),
     }

@@ -145,7 +145,11 @@ fn mysql_type_name(data_type: &DataType) -> &'static str {
         DataType::Float64 => "double",
         DataType::Decimal { .. } => "decimal",
         DataType::Varchar { .. } => "varchar",
+        // Canonical Timestamp covers MySQL DATETIME(fsp) exactly; Oracle
+        // DATE has no MySQL analogue and renders as its closest cousin
+        // under cross-dialect inspection — never the reverse mapping.
         DataType::Timestamp | DataType::Date => "datetime",
+        DataType::DateOnly => "date",
         DataType::Bytes => "varbinary",
         DataType::Bool => "tinyint",
     }
@@ -286,6 +290,35 @@ fn scan_rows(
                     ]));
                 }
             }
+            // MySQL information_schema.COLUMNS includes view columns. View
+            // definitions carry their resolved column list, so the rows are
+            // real rather than fabricated — the audit-b10419b gap.
+            for view in catalog.views() {
+                let mut ordinal = 0i64;
+                for column in &view.columns {
+                    ordinal += 1;
+                    rows.push(Row::new(vec![
+                        v("def"),
+                        v(view.schema.clone()),
+                        v(view.display_spelling().to_string()),
+                        v(column.display_spelling().to_string()),
+                        Value::Int64(ordinal),
+                        column
+                            .default_sql
+                            .as_ref()
+                            .map(|d| v(d.clone()))
+                            .unwrap_or(Value::Null),
+                        v(if column.nullable { "YES" } else { "NO" }),
+                        v(mysql_type_name(&column.data_type)),
+                        Value::Null,
+                        Value::Null,
+                        Value::Null,
+                        v(mysql_column_type(&column.data_type)),
+                        v(""),
+                        v(""),
+                    ]));
+                }
+            }
         }
         IsTable::Statistics => {
             for table in catalog.tables() {
@@ -320,15 +353,17 @@ fn scan_rows(
             }
         }
         IsTable::TableConstraints => {
+            // Same provenance rule as the Oracle dictionary: only indexes
+            // backing declared constraints appear — a standalone CREATE
+            // UNIQUE INDEX is not a constraint in MySQL either.
             for table in catalog.tables() {
                 for index in &table.indexes {
-                    if !index.unique {
+                    let Some(provenance) = index.constraint else {
                         continue;
-                    }
-                    let constraint_type = if index.is_primary_alias() {
-                        "PRIMARY KEY"
-                    } else {
-                        "UNIQUE"
+                    };
+                    let constraint_type = match provenance {
+                        crate::catalog::ConstraintProvenance::PrimaryKey => "PRIMARY KEY",
+                        crate::catalog::ConstraintProvenance::Unique => "UNIQUE",
                     };
                     rows.push(Row::new(vec![
                         v("def"),
@@ -350,7 +385,7 @@ fn scan_rows(
         IsTable::KeyColumnUsage => {
             for table in catalog.tables() {
                 for index in &table.indexes {
-                    if !index.unique {
+                    if index.constraint.is_none() {
                         continue;
                     }
                     for (ordinal, index_column) in index.columns.iter().enumerate() {
@@ -658,6 +693,10 @@ pub fn execute_show(
                 if !column.nullable {
                     line.push_str(" NOT NULL");
                 }
+                if let Some(default) = &column.default_sql {
+                    line.push_str(" DEFAULT ");
+                    line.push_str(default);
+                }
                 lines.push(line);
             }
             if !table.primary_key.is_empty() {
@@ -670,6 +709,40 @@ pub fn execute_show(
                 if !pk_cols.is_empty() {
                     lines.push(format!("  PRIMARY KEY ({})", pk_cols.join(",")));
                 }
+            }
+            // Secondary indexes render exactly as MySQL reports them:
+            // UNIQUE KEY for unique indexes, KEY for non-unique — declared
+            // constraints and bare indexes alike, since index visibility is
+            // provenance-independent. The primary-key alias is row-key
+            // backed and never a secondary entry.
+            for index in &table.indexes {
+                if !index.is_physical_secondary() {
+                    continue;
+                }
+                let cols: Vec<String> = index
+                    .columns
+                    .iter()
+                    .map(|index_column| {
+                        format!(
+                            "`{}`",
+                            table.columns[index_column.column_idx].display_spelling()
+                        )
+                    })
+                    .collect();
+                let keyword = if index.unique { "UNIQUE KEY" } else { "KEY" };
+                // MySQL displays the declared spelling, never the canonical
+                // resolution key — exactly why spelling is captured.
+                let display = if index.spelling.is_empty() {
+                    &index.name
+                } else {
+                    &index.spelling
+                };
+                lines.push(format!(
+                    "  {} `{}` ({})",
+                    keyword,
+                    display,
+                    cols.join(",")
+                ));
             }
             ddl.push_str(&lines.join(",\n"));
             ddl.push_str("\n) ENGINE=TrixDB");

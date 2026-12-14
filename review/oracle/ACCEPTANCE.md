@@ -22,15 +22,15 @@ Resume protocol: read this file + `git log --oneline` + `git status` in all thre
 | TRUNC numeric wrong (123,-1)→123 | verified | independent+trunc_date_type green; Oracle-23.4-verified expectations | int/decimal/float/bind fixed; clamped digits, no overflow possible |
 | TRUNC NULL vs omitted digits | verified | TRUNC(x,NULL)=NULL Oracle-verified; omitted=0 | implemented |
 | EXISTS aggregate cardinality | verified | exists_cardinality.rs 6/6 + exists_probe 8/8 | row-presence eval; rewrite restricted to flat projections; multi-col EXISTS admitted |
-| Scalar subquery eager evaluation | failed | CASE/COALESCE unselected branch must not error | demand-driven in SubqueryEvalExec |
-| Error codes: 1427 vs 932 TypeMismatch | failed | audit 913/1791/other codes in TypeMismatch text | structured errors + wire mapping |
+| Scalar subquery eager evaluation | verified | subquery_shortcircuit 6/6, scalar_subquery 6/6 (49d100f) | demand-driven lazy ScalarSubqueryEval; eager machinery deleted |
+| Error codes: 1427 vs 932 TypeMismatch | verified | scalar_subquery/subquery_shortcircuit/distinct_order_by assert codes::oracle() structurally | DbError structured variants: SingleRowSubqueryMultipleRows(1427), TooManyColumns(913), SetOpColumnCountMismatch(1789), SetOpColumnTypeMismatch(1790), DistinctOrderByNonSelected(1791), PlsqlCompileError(6550) — raise sites moved off TypeMismatch strings |
 | Correlated per-row replanning | pending | remove where safe | |
 | **DELETE/UPDATE through covering index silently no-ops + corrupts commit** (pre-existing, not in audit) | verified-fixed | delete_covering.rs 4/4 | covering scan emitted empty LocatedRow.key; mutations targeted void key; commit panicked catalog.rs:970. Fix: always derive row key in covering path (byte-slice only, covering win preserved) |
-| user renumbering on create table aaa.z | failed | user_id 1→2 for DEFAULT user | stable identities, P3 |
-| CREATE UNIQUE INDEX invents U constraint | failed | user_constraints EMAIL_IX U | constraint provenance separate from indexes |
-| mysql: VIEWS columns empty, SHOW CREATE missing defaults/indexes | failed | independent.rs mysql section | |
-| mysql: DATE keeps time, DATETIME(6) drops fractions | failed | mysql_dt probe | |
-| mysql: CONNECT BY → internal 600 not dialect error | failed | LEVEL probe | |
+| user renumbering on create table aaa.z | verified | stable_user_ids 4/4 + trixdb stable_ids_fork | persistent catalog registry, tag 0x1B (0x1A was the storage FORMAT_MARKER collision, caught); registration via metadata-commit pipeline; redb+memory+fork all green |
+| CREATE UNIQUE INDEX invents U constraint | verified | constraint_provenance 4/4; sysrel_cross corrected to correct semantics | IndexDef provenance field (catalog TLV tag 8); ddl construction sites distinguish constraint-backed vs index-only; oracle+mysql dictionary producers provenance-aware |
+| mysql: VIEWS columns empty, SHOW CREATE missing defaults/indexes | verified | mysql_audit 6/6 | information_schema.COLUMNS emits view columns; SHOW CREATE renders DEFAULT + UNIQUE KEY/KEY lines with declared spelling. GAP-NOTED: inferred view column names are canonical-case (uppercase) not declared-case — display-fidelity gap, not absence |
+| mysql: DATE keeps time, DATETIME(6) drops fractions | verified | mysql_audit 6/6 | new canonical DataType::DateOnly (midnight-aligned micros, rem_euclid truncation correct pre-epoch); mysql DATE→DateOnly, DATETIME(fsp)→Timestamp preserving micros; catalog codec TYPE_DATEONLY=9; key codec/rowstore/keyutil/wire arms complete; Oracle DATE semantics unchanged (seconds truncation) |
+| mysql: CONNECT BY → internal 600 not dialect error | verified | mysql_audit 6/6 | planner rejects CONNECT BY in MySQL dialect with DbError::Unsupported before row-index internals |
 | ConnectByExec eager/budget | failed | LEVEL<=1000 FETCH FIRST 1 with 4KiB | must be incremental (§4.3) |
 | WITH unsupported | pending | feature gap §4.2 | |
 | COUNT(*) OVER() unsupported | pending | analytic functions §4.2 | |

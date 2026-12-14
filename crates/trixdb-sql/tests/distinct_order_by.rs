@@ -116,7 +116,12 @@ async fn distinct_order_by_unselected_expression_fails_honestly() {
     let result = session
         .execute("SELECT DISTINCT t.asset FROM m t ORDER BY t.model", &[])
         .await;
-    assert!(result.is_err(), "unselected ORDER BY term must fail");
+    let err = result.expect_err("unselected ORDER BY term must fail");
+    assert!(
+        matches!(err, trixdb_core::DbError::DistinctOrderByNotSelected(_)),
+        "structured DistinctOrderByNotSelected expected, got {err:?}"
+    );
+    assert_eq!(trixdb_core::codes::oracle(&err), 1791, "exact Oracle vendor code");
 }
 
 #[tokio::test]

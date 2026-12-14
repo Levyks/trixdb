@@ -19,7 +19,8 @@
 //! Catalog/meta keys are single-byte kinds (`0x10..=0x14`) in partition zero,
 //! followed by fixed-width ids or name payloads. The `0x14` range stores the
 //! multi-partition roll-forward commit WAL. SQL catalog counters/sequences use
-//! `0x15`/`0x16`; higher SQL catalog extensions use `0x18..=0x19`. Storage-private
+//! `0x15`/`0x16`; higher SQL catalog extensions use `0x18..=0x19` and `0x1B`.
+//! `0x1a` is the storage format marker (kv.rs). Storage-private
 //! partition lifecycle metadata uses `0x17` and is not part of
 //! the SQL catalog key namespace.
 
@@ -138,7 +139,7 @@ pub fn canonical_key_value(ty: &DataType, value: &Value) -> Result<Value, DbErro
         | (DataType::Bool, Value::Bool(_))
         | (DataType::Varchar { .. }, Value::Varchar(_))
         | (DataType::Bytes, Value::Bytes(_))
-        | (DataType::Timestamp | DataType::Date, Value::Timestamp(_)) => Ok(value.clone()),
+        | (DataType::Timestamp | DataType::Date | DataType::DateOnly, Value::Timestamp(_)) => Ok(value.clone()),
         (DataType::Float64, Value::Float64(x)) if x.is_finite() => Ok(value.clone()),
         _ => Err(DbError::TypeMismatch(format!(
             "key domain mismatch: value {value:?} is not in the domain of {ty:?}"

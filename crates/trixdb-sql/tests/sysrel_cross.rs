@@ -242,7 +242,14 @@ async fn ddl_propagates_to_both_representations() {
         "SELECT COUNT(*) FROM information_schema.TABLE_CONSTRAINTS WHERE TABLE_NAME = 'evolving'",
     )
     .await;
-    assert_eq!(count[0][0], Value::Int64(2), "unique index surfaces as a constraint");
+    // Corrected semantics (audit-b10419b constraint-provenance repair): a
+    // plain CREATE UNIQUE INDEX is index metadata only — Oracle reports no
+    // constraint for it. The count stays at the table's primary key alone.
+    assert_eq!(
+        count[0][0],
+        Value::Int64(1),
+        "bare unique index must NOT surface as a constraint"
+    );
 
     let mut oracle = engine.session(SessionConfig::oracle());
     let count = rows(
@@ -256,7 +263,11 @@ async fn ddl_propagates_to_both_representations() {
         "SELECT COUNT(*) FROM USER_CONSTRAINTS WHERE TABLE_NAME = 'EVOLVING'",
     )
     .await;
-    assert_eq!(count[0][0], Value::Int64(2), "oracle dictionary agrees on constraints");
+    assert_eq!(
+        count[0][0],
+        Value::Int64(1),
+        "oracle dictionary agrees: index-only unique index is not a constraint"
+    );
 
     // DROP removes it everywhere.
     mysql.execute("DROP TABLE evolving", &[]).await.unwrap();

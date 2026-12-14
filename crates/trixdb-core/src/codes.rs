@@ -37,6 +37,14 @@ pub fn oracle(error: &DbError) -> u32 {
         // ORA-04030: out of process memory when trying to allocate — the real
         // Oracle code a too-large in-memory operation surfaces as.
         DbError::ResourceExceeded(_) => 4030,
+        // Exact Oracle matches for the structured semantic errors.
+        DbError::SingleRowSubqueryMultiRow => 1427,
+        DbError::SubqueryTooManyColumns { .. } => 913,
+        DbError::SetOperationColumnCount { .. } => 1789,
+        DbError::SetOperationTypeMismatch { .. } => 1790,
+        DbError::DistinctOrderByNotSelected(_) => 1791,
+        // ORA-06550: the PL/SQL compilation umbrella code.
+        DbError::PlsqlCompile(_) => 6550,
     }
 }
 
@@ -67,6 +75,19 @@ pub fn mysql(error: &DbError) -> u16 {
         // for operator budgets.
         DbError::Cancelled => 1317,
         DbError::ResourceExceeded(_) => 1031,
+        // ER_SUBQUERY_NO_1_ROW (1242): exact MySQL analogue of ORA-01427.
+        DbError::SingleRowSubqueryMultiRow => 1242,
+        // ER_OPERAND_COLUMNS (1241): exact analogue of ORA-00913.
+        DbError::SubqueryTooManyColumns { .. } => 1241,
+        // ER_WRONG_NUMBER_OF_COLUMNS_IN_SELECT (1222): UNION branch count.
+        DbError::SetOperationColumnCount { .. } => 1222,
+        // MySQL coerces UNION branch types instead of rejecting — no direct
+        // analogue; generic unknown error is the honest mapping.
+        DbError::SetOperationTypeMismatch { .. } => 1105,
+        // MySQL imposes no DISTINCT/ORDER BY selection restriction.
+        DbError::DistinctOrderByNotSelected(_) => 1105,
+        // MySQL stored-program compile failures surface as 1064 syntax errors.
+        DbError::PlsqlCompile(_) => 1064,
     }
 }
 

@@ -75,6 +75,10 @@ pub(crate) fn column_meta(
         // java.sql.Timestamp in getObject; type 180 would surface as
         // oracle.sql.TIMESTAMP and break client-side casts.
         DataType::Date => tnswire::wire::ColumnMeta::date(column.name.clone()),
+        // DateOnly is MySQL semantics reachable over the Oracle wire only
+        // through cross-dialect inspection; type 12 at midnight is the exact
+        // representation of the value — no information is lost or invented.
+        DataType::DateOnly => tnswire::wire::ColumnMeta::date(column.name.clone()),
         DataType::Timestamp if caps.native_timestamps && !caps.datetime_as_date => {
             let scale = if caps.timestamp_scale_zero { 0 } else { 6 };
             tnswire::wire::ColumnMeta::timestamp(column.name.clone(), scale)

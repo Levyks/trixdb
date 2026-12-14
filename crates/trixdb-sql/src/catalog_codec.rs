@@ -173,6 +173,13 @@ impl<'a> TlvReader<'a> {
         }
     }
 
+    fn opt_u8f(&self, tag: u8) -> Result<Option<u8>, DbError> {
+        match self.fields.get(&tag) {
+            None => Ok(None),
+            Some(_) => self.u8f(tag).map(Some),
+        }
+    }
+
     fn opt_strf(&self, tag: u8) -> Result<Option<String>, DbError> {
         match self.fields.get(&tag) {
             None => Ok(None),
@@ -234,6 +241,7 @@ const TYPE_TIMESTAMP: u8 = 5;
 const TYPE_BYTES: u8 = 6;
 const TYPE_BOOL: u8 = 7;
 const TYPE_DATE: u8 = 8;
+const TYPE_DATEONLY: u8 = 9;
 
 fn encode_data_type(ty: &DataType) -> Vec<u8> {
     let mut out = Vec::new();
@@ -269,6 +277,7 @@ fn encode_data_type(ty: &DataType) -> Vec<u8> {
         }
         DataType::Timestamp => out.push(TYPE_TIMESTAMP),
         DataType::Date => out.push(TYPE_DATE),
+        DataType::DateOnly => out.push(TYPE_DATEONLY),
         DataType::Bytes => out.push(TYPE_BYTES),
         DataType::Bool => out.push(TYPE_BOOL),
     }
@@ -335,6 +344,10 @@ fn decode_data_type(data: &[u8]) -> Result<DataType, DbError> {
         TYPE_DATE => {
             no_trailing(rest, "date")?;
             Ok(DataType::Date)
+        }
+        TYPE_DATEONLY => {
+            no_trailing(rest, "dateonly")?;
+            Ok(DataType::DateOnly)
         }
         TYPE_BYTES => {
             no_trailing(rest, "bytes")?;
@@ -444,12 +457,21 @@ fn encode_index(index: &IndexDef) -> Vec<u8> {
     if !index.spelling.is_empty() {
         w.strf(7, &index.spelling);
     }
+    if let Some(provenance) = index.constraint {
+        w.u8f(
+            8,
+            match provenance {
+                crate::catalog::ConstraintProvenance::PrimaryKey => 1,
+                crate::catalog::ConstraintProvenance::Unique => 2,
+            },
+        );
+    }
     w.out
 }
 
 fn decode_index(data: &[u8]) -> Result<IndexDef, DbError> {
     let r = TlvReader::parse(data)?;
-    r.reject_unknown(&[1, 2, 3, 4, 5, 6, 7])?;
+    r.reject_unknown(&[1, 2, 3, 4, 5, 6, 7, 8])?;
     let columns = decode_nested_list(r.required(3)?)?
         .iter()
         .map(|item| decode_index_column(item))
@@ -474,6 +496,14 @@ fn decode_index(data: &[u8]) -> Result<IndexDef, DbError> {
             other => return Err(corrupt(format!("unknown unique-nulls tag {other}"))),
         },
     };
+    let constraint = match r.opt_u8f(8)? {
+        None => None,
+        Some(1) => Some(crate::catalog::ConstraintProvenance::PrimaryKey),
+        Some(2) => Some(crate::catalog::ConstraintProvenance::Unique),
+        Some(other) => {
+            return Err(corrupt(format!("unknown constraint-provenance tag {other}")))
+        }
+    };
     Ok(IndexDef {
         id: r.u32f(1)?,
         name: r.strf(2)?,
@@ -482,6 +512,7 @@ fn decode_index(data: &[u8]) -> Result<IndexDef, DbError> {
         kind,
         nulls,
         spelling: r.opt_strf(7)?.unwrap_or_default(),
+        constraint,
     })
 }
 

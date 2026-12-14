@@ -191,7 +191,7 @@ fn skip_key_component(
 
     match data_type {
         DataType::Bool => take_fixed(key, pos, 1),
-        DataType::Int64 | DataType::Timestamp | DataType::Date | DataType::Float64 => take_fixed(key, pos, 8),
+        DataType::Int64 | DataType::Timestamp | DataType::Date | DataType::DateOnly | DataType::Float64 => take_fixed(key, pos, 8),
         DataType::Decimal { .. } => {
             let Some(&first) = key.get(pos) else {
                 return Err(DbError::Storage("truncated decimal key".into()));
@@ -290,7 +290,7 @@ pub fn decode_exact_key_component(
             }
             Value::Bool(payload[0] != 0)
         }
-        DataType::Int64 | DataType::Timestamp | DataType::Date => {
+        DataType::Int64 | DataType::Timestamp | DataType::Date | DataType::DateOnly => {
             if payload.len() != 8 {
                 return Err(DbError::Storage("invalid integer key payload width".into()));
             }
