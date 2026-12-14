@@ -14,8 +14,8 @@ pub fn convert_data_type(ast: &AstDataType, dialect: Dialect) -> Result<DataType
         Numeric(info) | Decimal(info) | Dec(info) | BigNumeric(info) | BigDecimal(info) => {
             decimal_type(*info)?
         }
-        Int2(_) | SmallInt(_) | Int(_) | Int4(_) | Int8(_) | Integer(_) | BigInt(_) | Signed
-        | SignedInteger => DataType::Int64,
+        Int2(_) | SmallInt(_) | TinyInt(_) | MediumInt(_) | Int(_) | Int4(_) | Int8(_)
+        | Integer(_) | BigInt(_) | Signed | SignedInteger => DataType::Int64,
         Float(_) | Real | Float4 | Float32 | Float64 | Float8 | Double(_) | DoublePrecision => {
             DataType::Float64
         }
@@ -27,7 +27,14 @@ pub fn convert_data_type(ast: &AstDataType, dialect: Dialect) -> Result<DataType
                 max_len: character_len(*length),
             }
         }
-        Clob(_) | Text | String(_) => DataType::Varchar { max_len: None },
+        Clob(_)
+        | CharacterLargeObject(_)
+        | CharLargeObject(_)
+        | Text
+        | TinyText
+        | MediumText
+        | LongText
+        | String(_) => DataType::Varchar { max_len: None },
         // Temporal resolution is dialect semantics, not spelling: MySQL DATE
         // is calendar-date-only while Oracle DATE carries time-of-day to
         // seconds — the canonical types keep them irreversibly distinct.
@@ -38,7 +45,8 @@ pub fn convert_data_type(ast: &AstDataType, dialect: Dialect) -> Result<DataType
         },
         Datetime(_) => DataType::Timestamp,
         Timestamp(_, _) | TimestampNtz(_) => DataType::Timestamp,
-        Binary(_) | Varbinary(_) | Blob(_) | Bytes(_) | Bytea => DataType::Bytes,
+        Binary(_) | Varbinary(_) | Blob(_) | TinyBlob | MediumBlob | LongBlob | Bytes(_)
+        | Bytea => DataType::Bytes,
         Bool | Boolean => DataType::Bool,
         Custom(name, modifiers) => {
             let Some(ObjectNamePart::Identifier(ident)) = name.0.first() else {
@@ -51,7 +59,7 @@ pub fn convert_data_type(ast: &AstDataType, dialect: Dialect) -> Result<DataType
                     let scale = modifiers.get(1).and_then(|v| v.parse::<i8>().ok());
                     DataType::Decimal { precision, scale }
                 }
-                "VARCHAR2" | "NVARCHAR2" => DataType::Varchar {
+                "VARCHAR2" | "NVARCHAR2" | "NVARCHAR" | "NCHAR" => DataType::Varchar {
                     max_len: modifiers.first().and_then(|v| v.parse::<u32>().ok()),
                 },
                 "CHAR" => DataType::Varchar {
@@ -60,9 +68,12 @@ pub fn convert_data_type(ast: &AstDataType, dialect: Dialect) -> Result<DataType
                         .and_then(|v| v.parse::<u32>().ok())
                         .or(Some(1)),
                 },
-                "RAW" => DataType::Bytes,
+                "NCLOB" | "LONG" | "TINYTEXT" | "MEDIUMTEXT" | "LONGTEXT" => {
+                    DataType::Varchar { max_len: None }
+                }
+                "RAW" | "TINYBLOB" | "MEDIUMBLOB" | "LONGBLOB" => DataType::Bytes,
                 "BINARY_DOUBLE" | "BINARY_FLOAT" => DataType::Float64,
-                "INTEGER" | "INT" => DataType::Int64,
+                "INTEGER" | "INT" | "TINYINT" | "MEDIUMINT" | "YEAR" => DataType::Int64,
                 _ => return Err(DbError::Unsupported(format!("unsupported type `{ast}`"))),
             }
         }
@@ -510,5 +521,110 @@ pub fn negate_numeric(value: &Value) -> Result<Value, DbError> {
         other => Err(DbError::TypeMismatch(format!(
             "cannot negate non-numeric value {other:?}"
         ))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sqlparser::ast::{Ident, ObjectName, ObjectNamePart, Statement};
+    use sqlparser::dialect::{MySqlDialect, OracleDialect};
+    use sqlparser::parser::Parser;
+
+    fn parse_column_type(sql: &str, dialect: Dialect) -> DataType {
+        let statements = match dialect {
+            Dialect::Oracle => Parser::parse_sql(&OracleDialect {}, sql).unwrap(),
+            Dialect::MySql => Parser::parse_sql(&MySqlDialect {}, sql).unwrap(),
+        };
+        let Statement::CreateTable(create) = &statements[0] else {
+            panic!("expected CREATE TABLE for `{sql}`");
+        };
+        convert_data_type(&create.columns[0].data_type, dialect).unwrap()
+    }
+
+    #[test]
+    fn converts_wave1_mysql_type_aliases() {
+        assert_eq!(
+            parse_column_type("CREATE TABLE t (c TINYINT)", Dialect::MySql),
+            DataType::Int64
+        );
+        assert_eq!(
+            parse_column_type("CREATE TABLE t (c TINYINT(1))", Dialect::MySql),
+            DataType::Int64
+        );
+        assert_eq!(
+            parse_column_type("CREATE TABLE t (c MEDIUMINT(9))", Dialect::MySql),
+            DataType::Int64
+        );
+        assert_eq!(
+            parse_column_type("CREATE TABLE t (c YEAR)", Dialect::MySql),
+            DataType::Int64
+        );
+        assert_eq!(
+            parse_column_type("CREATE TABLE t (c YEAR(4))", Dialect::MySql),
+            DataType::Int64
+        );
+        for ty in ["TINYTEXT", "MEDIUMTEXT", "LONGTEXT"] {
+            assert_eq!(
+                parse_column_type(&format!("CREATE TABLE t (c {ty})"), Dialect::MySql),
+                DataType::Varchar { max_len: None }
+            );
+        }
+        for ty in ["TINYBLOB", "MEDIUMBLOB", "LONGBLOB"] {
+            assert_eq!(
+                parse_column_type(&format!("CREATE TABLE t (c {ty})"), Dialect::MySql),
+                DataType::Bytes
+            );
+        }
+    }
+
+    #[test]
+    fn converts_wave1_oracle_type_aliases() {
+        assert_eq!(
+            parse_column_type("CREATE TABLE t (c NCHAR(10))", Dialect::Oracle),
+            DataType::Varchar { max_len: Some(10) }
+        );
+        assert_eq!(
+            parse_column_type("CREATE TABLE t (c NVARCHAR(25))", Dialect::Oracle),
+            DataType::Varchar { max_len: Some(25) }
+        );
+        assert_eq!(
+            parse_column_type("CREATE TABLE t (c NCLOB)", Dialect::Oracle),
+            DataType::Varchar { max_len: None }
+        );
+        assert_eq!(
+            parse_column_type("CREATE TABLE t (c LONG)", Dialect::Oracle),
+            DataType::Varchar { max_len: None }
+        );
+    }
+
+    #[test]
+    fn converts_wave1_custom_fallback_aliases() {
+        let custom = |name: &str, mods: Vec<&str>| {
+            AstDataType::Custom(
+                ObjectName(vec![ObjectNamePart::Identifier(Ident::new(name))]),
+                mods.into_iter().map(String::from).collect(),
+            )
+        };
+        assert_eq!(
+            convert_data_type(&custom("tinyint", vec!["1"]), Dialect::MySql).unwrap(),
+            DataType::Int64
+        );
+        assert_eq!(
+            convert_data_type(&custom("mediumint", vec![]), Dialect::MySql).unwrap(),
+            DataType::Int64
+        );
+        assert_eq!(
+            convert_data_type(&custom("longtext", vec![]), Dialect::MySql).unwrap(),
+            DataType::Varchar { max_len: None }
+        );
+        assert_eq!(
+            convert_data_type(&custom("longblob", vec![]), Dialect::MySql).unwrap(),
+            DataType::Bytes
+        );
+        assert_eq!(
+            convert_data_type(&custom("nvarchar", vec!["32"]), Dialect::Oracle).unwrap(),
+            DataType::Varchar { max_len: Some(32) }
+        );
     }
 }

@@ -1,0 +1,859 @@
+//! Public embedded engine, session, transaction, and result API.
+
+pub mod execute;
+pub mod prepared;
+pub mod txn;
+
+pub(crate) use execute::statement_kind_name;
+pub(crate) use prepared::TextCache;
+
+use std::sync::{Arc, Mutex as StdMutex};
+
+use trixdb_core::DbError;
+use trixdb_storage::{Storage, Transaction, key_codec};
+
+use crate::catalog::{Catalog, delete_partition_bucket_guard, scan_partitions};
+use crate::config::{EngineOptions, SessionConfig};
+use crate::partition::{expired_partitions, retention_cutoff};
+
+pub(crate) type EngineInnerToken = EngineInner;
+
+pub(crate) struct EngineInner {
+    pub(super) storage: Storage,
+    pub(super) catalog: Arc<Catalog>,
+    pub(super) retention_lock: Arc<StdMutex<()>>,
+    /// Schema admission gate. Destructive DDL takes it exclusive for the
+    /// whole statement â€” pre-snapshot, backfill and commit â€” so no row write
+    /// can commit between the backfill snapshot and publication. DML commits
+    /// take it shared across generation recheck and commit publication, so a
+    /// DDL cannot slip a destructive change between validation and apply.
+    /// The coordinator never touches this gate.
+    pub(super) schema_admission: Arc<SchemaAdmissionGate>,
+    /// Monotonic destructive schema generation. In-memory by design:
+    /// staleness is an intra-instance interleaving property, and no
+    /// transaction can span a reopen. Bumped only while exclusive admission
+    /// is held, never decremented or reused.
+    pub(super) schema_generation: Arc<std::sync::atomic::AtomicU64>,
+    janitor: StdMutex<Option<JanitorHandle>>,
+    pub(super) unique_build_budget: usize,
+    pub(super) sweep_barrier: std::sync::Arc<SweepBarrierSlot>,
+}
+
+struct JanitorHandle {
+    stop: Arc<(StdMutex<bool>, std::sync::Condvar)>,
+    join: std::thread::JoinHandle<()>,
+}
+
+#[derive(Default)]
+struct GateState {
+    readers: usize,
+    writer: bool,
+    waiting_writers: usize,
+}
+
+/// Fair, `Send + 'static` reader/writer admission gate using pure `std::sync`.
+pub(super) struct SchemaAdmissionGate {
+    state: StdMutex<GateState>,
+    cvar: std::sync::Condvar,
+}
+
+impl SchemaAdmissionGate {
+    fn new() -> Self {
+        Self {
+            state: StdMutex::new(GateState::default()),
+            cvar: std::sync::Condvar::new(),
+        }
+    }
+
+    fn read_owned(self: &Arc<Self>) -> ReadAdmissionGuard {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        while state.writer || state.waiting_writers > 0 {
+            state = self.cvar.wait(state).unwrap_or_else(|e| e.into_inner());
+        }
+        state.readers += 1;
+        ReadAdmissionGuard(Arc::clone(self))
+    }
+
+    fn write_owned(self: &Arc<Self>) -> WriteAdmissionGuard {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.waiting_writers += 1;
+        while state.writer || state.readers > 0 {
+            state = self.cvar.wait(state).unwrap_or_else(|e| e.into_inner());
+        }
+        state.waiting_writers -= 1;
+        state.writer = true;
+        WriteAdmissionGuard(Arc::clone(self))
+    }
+}
+
+pub(super) struct ReadAdmissionGuard(Arc<SchemaAdmissionGate>);
+impl Drop for ReadAdmissionGuard {
+    fn drop(&mut self) {
+        let mut state = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.readers -= 1;
+        if state.readers == 0 {
+            self.0.cvar.notify_all();
+        }
+    }
+}
+
+pub(super) struct WriteAdmissionGuard(Arc<SchemaAdmissionGate>);
+impl Drop for WriteAdmissionGuard {
+    fn drop(&mut self) {
+        let mut state = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.writer = false;
+        self.0.cvar.notify_all();
+    }
+}
+
+impl Drop for EngineInner {
+    fn drop(&mut self) {
+        if let Some(handle) = self
+            .janitor
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .take()
+        {
+            let (lock, cvar) = &*handle.stop;
+            *lock.lock().unwrap_or_else(|e| e.into_inner()) = true;
+            cvar.notify_all();
+            let _ = handle.join.join();
+        }
+        // Close redb partition handles deterministically when the final Engine
+        // clone is dropped. This is especially important on Windows, where a
+        // lingering file lock prevents immediate reopening of the database.
+        let _ = self.storage.close();
+    }
+}
+
+#[derive(Clone)]
+pub struct Engine {
+    inner: Arc<EngineInner>,
+}
+
+impl Engine {
+    pub fn in_memory() -> Result<Self, DbError> {
+        Self::new(Storage::in_memory()?)
+    }
+
+    pub fn in_memory_with_options(options: EngineOptions) -> Result<Self, DbError> {
+        Self::new_with_options(Storage::in_memory()?, options)
+    }
+
+    pub fn open(path: impl AsRef<std::path::Path>) -> Result<Self, DbError> {
+        Self::new(Storage::redb(path)?)
+    }
+
+    pub fn open_with_options(
+        path: impl AsRef<std::path::Path>,
+        options: EngineOptions,
+    ) -> Result<Self, DbError> {
+        Self::new_with_options(
+            Storage::redb_with_durability(path, options.redb_durability)?,
+            options,
+        )
+    }
+
+    pub fn new(storage: Storage) -> Result<Self, DbError> {
+        Self::new_with_options(storage, EngineOptions::default())
+    }
+
+    pub fn new_with_options(storage: Storage, options: EngineOptions) -> Result<Self, DbError> {
+        let catalog = Catalog::load(&storage)?;
+        Ok(Self::with_catalog(storage, options, catalog))
+    }
+
+    /// Capture the committed catalog pin and the storage memory image as one
+    /// consistent cut (M2.3): both are captured inside the C3 publication
+    /// gate, so a concurrent commit is either wholly before or wholly after
+    /// the pair. Only valid for in-memory backends â€” the storage image
+    /// capture is the backend's own check.
+    pub fn memory_template_cut(
+        &self,
+    ) -> Result<
+        (
+            trixdb_storage::MemoryImage,
+            Arc<crate::catalog::CatalogState>,
+        ),
+        DbError,
+    > {
+        let catalog = self.inner.catalog.clone();
+        let kv = self.inner.storage.kv();
+        let (_, (image, pin)) = self.inner.storage.begin_with(|| {
+            let image = kv.memory_image();
+            let pin = catalog.pin();
+            (image, pin)
+        })?;
+        Ok((image?, pin))
+    }
+
+    /// Build an engine around caller-provided storage with a prebuilt
+    /// catalog, skipping the storage decode walk (M2.3). The catalog must
+    /// be initialized from the template's pinned state; storage contents and
+    /// catalog definitions are the same committed cut by construction.
+    pub fn from_template_child(
+        storage: Storage,
+        options: EngineOptions,
+        catalog_state: Arc<crate::catalog::CatalogState>,
+    ) -> Result<Self, DbError> {
+        let catalog = Catalog::from_pinned_state(catalog_state);
+        Ok(Self::with_catalog(storage, options, catalog))
+    }
+
+    fn with_catalog(storage: Storage, options: EngineOptions, catalog: Catalog) -> Self {
+        let inner = Arc::new(EngineInner {
+            storage,
+            catalog: Arc::new(catalog),
+            retention_lock: Arc::new(StdMutex::new(())),
+            schema_admission: Arc::new(SchemaAdmissionGate::new()),
+            schema_generation: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            janitor: StdMutex::new(None),
+            unique_build_budget: options.unique_build_budget,
+            sweep_barrier: std::sync::Arc::new(StdMutex::new(None)),
+        });
+        if let Some(period) = options.retention_janitor_interval {
+            let storage = inner.storage.clone();
+            let catalog = inner.catalog.clone();
+            let retention_lock = inner.retention_lock.clone();
+            let schema_admission = inner.schema_admission.clone();
+            let schema_generation = inner.schema_generation.clone();
+            let sweep_barrier = inner.sweep_barrier.clone();
+            let stop = Arc::new((StdMutex::new(false), std::sync::Condvar::new()));
+            let stop_worker = Arc::clone(&stop);
+            if let Ok(join) = std::thread::Builder::new()
+                .name("trixdb-janitor".into())
+                .spawn(move || {
+                    let (lock, cvar) = &*stop_worker;
+                    loop {
+                        let mut stopped = lock.lock().unwrap_or_else(|e| e.into_inner());
+                        if *stopped {
+                            break;
+                        }
+                        let (guard, _) = cvar
+                            .wait_timeout(stopped, period)
+                            .unwrap_or_else(|e| e.into_inner());
+                        stopped = guard;
+                        if *stopped {
+                            break;
+                        }
+                        drop(stopped);
+                        if let Err(error) = run_retention_pass(
+                            &storage,
+                            catalog.as_ref(),
+                            retention_lock.as_ref(),
+                            &schema_admission,
+                            &schema_generation,
+                            crate::datetime::now_micros(),
+                        ) {
+                            tracing::warn!(%error, "background retention pass failed");
+                        }
+                        if let Err(error) = sweep_guard_debt(
+                            &storage,
+                            catalog.as_ref(),
+                            SWEEP_BATCH_LIMIT,
+                            &sweep_barrier,
+                        ) {
+                            tracing::warn!(%error, "background guard-debt sweep failed");
+                        }
+                    }
+                })
+            {
+                *inner
+                    .janitor
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner()) =
+                    Some(JanitorHandle { stop, join });
+            }
+        }
+        Self { inner }
+    }
+
+    pub fn session(&self, config: SessionConfig) -> Session {
+        Session {
+            engine: self.clone(),
+            config,
+            txn: None,
+            pending_statement_frame: None,
+            poisoned: false,
+            txn_scope: TxnScope::Idle,
+            invalidated: false,
+            namespace_ensured: false,
+            pinned_catalog: None,
+            cancel_handle: crate::cancel::CancelHandle::default(),
+            sequence_currval: crate::seqproj::SequenceCurrval::new(),
+            ddl_private_txn: false,
+            pending_commit: None,
+            batch_scope: None,
+            txn_generation: 0,
+            text_cache: TextCache::new(),
+            instrumentation: std::sync::Arc::new(crate::controls::PlanInstrumentation::new()),
+        }
+    }
+
+    /// Run interval-partition retention once. Returns the number of dropped
+    /// partitions. Physical removal is deliberately performed only after the
+    /// catalog-removal commit succeeds; redb unlinks files when the last old
+    /// snapshot handle is dropped.
+    pub fn run_retention_now(&self) -> Result<u64, DbError> {
+        self.run_retention_at(crate::datetime::now_micros())
+    }
+
+    /// Run one retention pass with an explicit clock reading, in microseconds
+    /// UTC. Tests use this to control the cutoff deterministically; production
+    /// entry points pass the current time.
+    pub fn run_retention_at(&self, now_utc_micros: i64) -> Result<u64, DbError> {
+        run_retention_pass(
+            &self.inner.storage,
+            self.inner.catalog.as_ref(),
+            self.inner.retention_lock.as_ref(),
+            &self.inner.schema_admission,
+            &self.inner.schema_generation,
+            now_utc_micros,
+        )
+    }
+
+    /// Install a one-shot pre-commit barrier for this engine's guard
+    /// sweeper (test-support only). The barrier fires at most once, inside
+    /// this engine's next sweep batch commit, and never inside another
+    /// engine's sweep.
+    #[cfg(feature = "test-support")]
+    pub fn install_sweep_pre_commit_barrier(&self, barrier: impl Fn() + Send + 'static) {
+        *self
+            .inner
+            .sweep_barrier
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = Some(Box::new(barrier));
+    }
+
+    /// Clear any installed sweep barrier on this engine (test-support only).
+    #[cfg(feature = "test-support")]
+    pub fn clear_sweep_pre_commit_barrier(&self) {
+        *self
+            .inner
+            .sweep_barrier
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = None;
+    }
+
+    /// Run one incremental guard-debt sweep with the production batch limit
+    /// (C4.2). Returns inspection and reclamation counts; rows decoded is
+    /// always zero because sweeping never enumerates row payloads.
+    pub fn sweep_guards_now(&self) -> Result<SweepReport, DbError> {
+        sweep_guard_debt(
+            &self.inner.storage,
+            &self.inner.catalog,
+            SWEEP_BATCH_LIMIT,
+            &self.inner.sweep_barrier,
+        )
+    }
+
+    pub fn storage(&self) -> &Storage {
+        &self.inner.storage
+    }
+
+    pub fn catalog(&self) -> &Catalog {
+        &self.inner.catalog
+    }
+
+    /// Flush backend-level volatile committed state. With the default
+    /// immediate durability mode this is a no-op; with redb volatile commits it
+    /// performs a durable empty redb commit per open partition file.
+    pub fn sync(&self) -> Result<(), DbError> {
+        self.inner.storage.sync()
+    }
+}
+
+/// Outcome of one guard-debt sweep invocation (C4.2). `rows_decoded` is
+/// always zero by construction: the sweeper never enumerates row payloads â€”
+/// it validates owner identity keys only.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct SweepReport {
+    pub inspected: usize,
+    pub reclaimed: usize,
+    /// Key + value bytes inspected while sweeping.
+    pub bytes_inspected: usize,
+    pub rows_decoded: usize,
+}
+
+/// Maximum guard keys inspected per sweeper transaction (C4.2).
+const SWEEP_BATCH_LIMIT: usize = 1024;
+
+/// One-shot pre-commit sweep barrier slot, scoped to one engine.
+type SweepBarrierSlot = StdMutex<Option<Box<dyn Fn() + Send>>>;
+
+/// Incrementally reclaim retired-owner uniqueness guard debt (C4.2). Scans
+/// the partition-zero guard namespace in key order with a resumable cursor,
+/// revalidating every candidate inside the sweeper transaction's own
+/// snapshot: a guard is debt only when its owner row is unreachable because
+/// the table is gone, the owner partition is retired in the committed
+/// catalog, or the row is physically absent. Live replacements are never
+/// deleted â€” a replacement committing after the sweeper's snapshot conflicts
+/// the delete through ordinary physical-key OCC validation, aborting the
+/// batch into a fresh retry. Idempotent across reopen and safe to run
+/// concurrently with writers.
+fn sweep_guard_debt(
+    storage: &Storage,
+    catalog: &Catalog,
+    batch_limit: usize,
+    barrier_slot: &SweepBarrierSlot,
+) -> Result<SweepReport, DbError> {
+    let mut report = SweepReport::default();
+    let scan_end = vec![key_codec::META_TABLE_CATALOG];
+    // Cursor resume position: the last processed key with one zero byte
+    // appended is the smallest key strictly after it.
+    let mut cursor = vec![0u8];
+    loop {
+        let state = catalog.pin();
+        let mut txn = storage.begin()?;
+        let scanned = txn.scan(0, &cursor, &scan_end)?;
+        if scanned.is_empty() {
+            txn.rollback();
+            break;
+        }
+        let mut last_key = cursor.clone();
+        let mut batch = 0usize;
+        let mut debt: Vec<Vec<u8>> = Vec::new();
+        for (key, value) in scanned {
+            last_key = key.clone();
+            // Guard keys are <table be32><kind><values> with kind 0x03/0x04;
+            // anything else in this range is not sweepable state.
+            if key.len() < 6 || !matches!(key[4], 0x03 | 0x04) {
+                batch += 1;
+                if batch >= batch_limit {
+                    break;
+                }
+                continue;
+            }
+            batch += 1;
+            report.inspected += 1;
+            report.bytes_inspected += key.len() + value.len();
+            let table_id = u32::from_be_bytes([key[0], key[1], key[2], key[3]]);
+            let (owner_partition, _generation, pk_suffix) =
+                crate::keyutil::decode_guard_owner(&value)?;
+            let table = state.tables().find(|table| table.id == table_id).cloned();
+            let is_debt = match table {
+                None => true,
+                Some(table) => {
+                    let retired_partition = table.partition.is_some()
+                        && !state
+                            .partitions(table_id)
+                            .iter()
+                            .any(|part| part.id == owner_partition);
+                    if retired_partition {
+                        true
+                    } else {
+                        let owner_row_key =
+                            crate::keyutil::row_key_for_pk_suffix(table_id, pk_suffix);
+                        txn.get(owner_partition, &owner_row_key)?.is_none()
+                    }
+                }
+            };
+            if is_debt {
+                debt.push(key.clone());
+            }
+            if batch >= batch_limit {
+                break;
+            }
+        }
+        let exhausted = batch < batch_limit;
+        for key in &debt {
+            txn.delete(0, key.clone());
+        }
+        {
+            let barrier = barrier_slot
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .take();
+            if let Some(barrier) = barrier {
+                barrier();
+            }
+        }
+        match txn.commit() {
+            Ok(_) => {
+                report.reclaimed += debt.len();
+            }
+            Err(DbError::SerializationConflict) => {
+                // A concurrent writer touched a key in this batch â€” possibly
+                // replacing a guard we meant to delete. Revalidate from the
+                // same cursor in a fresh snapshot; live replacements survive.
+                std::thread::yield_now();
+                continue;
+            }
+            Err(error) => return Err(error),
+        }
+        if exhausted {
+            break;
+        }
+        cursor = last_key;
+        cursor.push(0);
+    }
+    Ok(report)
+}
+
+fn run_retention_pass(
+    storage: &Storage,
+    catalog: &Catalog,
+    retention_lock: &StdMutex<()>,
+    schema_admission: &Arc<SchemaAdmissionGate>,
+    schema_generation_arc: &Arc<std::sync::atomic::AtomicU64>,
+    now: i64,
+) -> Result<u64, DbError> {
+    let _guard = retention_lock.lock().unwrap_or_else(|e| e.into_inner());
+    let _schema_write = schema_admission.write_owned();
+    let mut dropped = 0u64;
+    for table in catalog.tables() {
+        let Some(spec) = &table.partition else {
+            continue;
+        };
+        let Some((unit, count)) = spec.retention else {
+            continue;
+        };
+        let cutoff = retention_cutoff(now, unit, count)?;
+        let mut txn = storage.begin()?;
+        let parts = scan_partitions(&txn, table.id)?;
+        let expired = expired_partitions(&parts, cutoff);
+        if expired.is_empty() {
+            txn.rollback();
+            continue;
+        }
+        for partition in &expired {
+            // C4: no row enumeration. Row and index entries die wholesale
+            // with the physical partition, and the uniqueness guards their
+            // rows owned become retired-owner debt the moment membership
+            // publishes: guard validation resolves liveness in the reader's
+            // catalog cut, so a guard whose owner partition is no longer a
+            // live member is reclaimable without touching physical bytes.
+            // The incremental sweeper reclaims the debt keys afterwards.
+            crate::catalog::delete_partition_metadata(&mut txn, table.id, partition.id);
+            delete_partition_bucket_guard(&mut txn, table.id, partition);
+        }
+        // Retention publishes its catalog diff atomically with the commit
+        // and bumps the destructive generation in the same cut (C3), exactly
+        // like DDL: a transaction beginning after this commit can never mix
+        // pre-drop definitions with post-drop rows.
+        let diff = crate::catalog::CatalogDiff::from_write_buf(&txn.context().write_buf)?;
+        let completion = diff.map(|diff| {
+            let catalog = catalog.clone();
+            let schema_generation = schema_generation_arc.clone();
+            Box::new(move || {
+                catalog.publish_diff(diff);
+                schema_generation.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+            }) as trixdb_storage::CommitCompletion
+        });
+        txn.commit_with(completion)?;
+        for partition in expired {
+            if partition.id != 0 {
+                storage.mark_partition_dropped(partition.id)?;
+                dropped += 1;
+            }
+        }
+    }
+    Ok(dropped)
+}
+
+/// Transaction scope of a session (D3.6). This is the explicit state machine
+/// the spec requires: autocommit behavior is derived, never a loose flag
+/// consulted at random points.
+///
+/// ```text
+/// effective autocommit = configured_autocommit && scope != Explicit
+/// START TRANSACTION (MySQL) -> finish active transaction first, enter Explicit
+/// COMMIT or ROLLBACK        -> finish, return Idle, configured flag preserved
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum TxnScope {
+    /// No transaction is active. The next ordinary statement starts one
+    /// lazily, and with effective autocommit every statement finishes its
+    /// own transaction â€” including SELECT, whose cursor pins its own cut.
+    Idle,
+    /// An ordinary implicit transaction is active (Oracle-style multi-
+    /// statement transactions and MySQL with autocommit=0).
+    Implicit,
+    /// MySQL START TRANSACTION scope: autocommit is suspended until the
+    /// transaction ends by COMMIT or ROLLBACK.
+    Explicit,
+}
+
+/// The engine's single transaction isolation model (C4.3).
+///
+/// `Snapshot` means every transaction reads one consistent catalog-and-data
+/// cut captured atomically at begin: reads are repeatable within the
+/// transaction, writers always read their own writes through the transaction
+/// overlay, and two transactions writing the same physical key conflict â€”
+/// the later commit aborts with `DbError::SerializationConflict` and must be
+/// retried by the caller.
+///
+/// Snapshot isolation admits write skew: two concurrent transactions may
+/// each read overlapping state, write disjoint keys, and both commit even
+/// when their combined writes violate an invariant that spans the keys they
+/// read. Uniqueness constraints are protected against this by owner-bearing
+/// guard keys that force equal logical values onto one shared physical
+/// conflict slot, but application-level invariants across rows are not.
+///
+/// Oracle `READ COMMITTED` semantics â€” a new snapshot per statement â€” are
+/// deliberately not offered: implementing them requires preserving the own
+/// overlay across snapshot refreshes, per-key validation from each original
+/// write, DML rechecks and cursor snapshot lifetimes. `SET TRANSACTION`
+/// requests for anything other than the default read-write access mode are
+/// rejected rather than acknowledged.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IsolationLevel {
+    Snapshot,
+}
+
+/// One bounded per-session text cache (P2): parse output, column usage and
+/// the compiled simple plan for one SQL text live in one entry, so a text
+/// statement pays at most one lookup per stage and eviction is least-
+/// recently-used rather than clear-all. Both the entry-count limit (128)
+/// and the estimated-byte limit (2 MiB) are enforced; oversized keys are
+/// skipped rather than cached. Entries carry a monotone tick for LRU order;
+/// hits update the tick in O(1) and only eviction scans.
+
+pub struct StmtSectionTimes {
+    pub entry_nanos: u64,
+    pub plan_nanos: u64,
+    pub exec_nanos: u64,
+    pub close_nanos: u64,
+    pub statements: u64,
+}
+
+thread_local! {
+    static ST_ENTRY: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    static ST_PLAN: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    static ST_EXEC: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    static ST_CLOSE: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    static ST_COUNT: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    static ST_EXTRA: std::cell::Cell<[u64; 16]> = const { std::cell::Cell::new([0; 16]) };
+}
+
+/// Fine-grained section counters for decomposing executor interiors (P8.1).
+/// Slots are assigned per measurement campaign in the probing binary; the
+/// production build compiles every use away with the test-support gate.
+#[cfg(feature = "test-support")]
+pub(crate) fn st_add_extra(idx: usize, nanos: u64) {
+    ST_EXTRA.with(|c| {
+        let mut v = c.get();
+        v[idx] += nanos;
+        c.set(v);
+    });
+}
+
+#[cfg(not(feature = "test-support"))]
+pub(crate) fn st_add_extra(_idx: usize, _nanos: u64) {}
+
+/// Read the fine-section accumulators on this thread.
+#[cfg(feature = "test-support")]
+pub fn stmt_extra_times() -> [u64; 16] {
+    ST_EXTRA.with(|c| c.get())
+}
+
+#[cfg(not(feature = "test-support"))]
+pub fn stmt_extra_times() -> [u64; 16] {
+    [0; 16]
+}
+
+/// Section clock shared with executor modules â€” same zero-cost gate.
+#[cfg(feature = "test-support")]
+pub(crate) fn st_clock_pub() -> Option<std::time::Instant> {
+    Some(std::time::Instant::now())
+}
+
+#[cfg(not(feature = "test-support"))]
+pub(crate) fn st_clock_pub() -> Option<std::time::Instant> {
+    None
+}
+
+#[cfg(feature = "test-support")]
+pub(crate) fn st_elapsed_pub(clock: Option<std::time::Instant>) -> u64 {
+    clock.map(|c| c.elapsed().as_nanos() as u64).unwrap_or(0)
+}
+
+#[cfg(not(feature = "test-support"))]
+pub(crate) fn st_elapsed_pub(_clock: Option<std::time::Instant>) -> u64 {
+    0
+}
+
+#[cfg(feature = "test-support")]
+pub(super) fn st_add(counter: &'static std::thread::LocalKey<std::cell::Cell<u64>>, nanos: u64) {
+    counter.with(|c| c.set(c.get() + nanos));
+}
+
+#[cfg(not(feature = "test-support"))]
+pub(super) fn st_add(_counter: &'static std::thread::LocalKey<std::cell::Cell<u64>>, _nanos: u64) {}
+
+/// Start-of-section clock. Compiles to a zero-cost placeholder without the
+/// test-support feature so the production statement path pays nothing.
+#[cfg(feature = "test-support")]
+pub(super) fn st_clock() -> Option<std::time::Instant> {
+    Some(std::time::Instant::now())
+}
+
+#[cfg(not(feature = "test-support"))]
+pub(super) fn st_clock() -> Option<std::time::Instant> {
+    None
+}
+
+#[cfg(feature = "test-support")]
+pub(super) fn st_elapsed(clock: Option<std::time::Instant>) -> u64 {
+    clock.map(|c| c.elapsed().as_nanos() as u64).unwrap_or(0)
+}
+
+#[cfg(not(feature = "test-support"))]
+pub(super) fn st_elapsed(_clock: Option<std::time::Instant>) -> u64 {
+    0
+}
+
+/// Reset the statement-section counters on this thread.
+#[cfg(feature = "test-support")]
+pub fn reset_stmt_section_times() {
+    for key in [&ST_ENTRY, &ST_PLAN, &ST_EXEC, &ST_CLOSE, &ST_COUNT] {
+        key.with(|c| c.set(0));
+    }
+    ST_EXTRA.with(|c| c.set([0; 16]));
+}
+
+/// Read the accumulated statement-section counters on this thread.
+#[cfg(feature = "test-support")]
+pub fn stmt_section_times() -> StmtSectionTimes {
+    StmtSectionTimes {
+        entry_nanos: ST_ENTRY.with(|c| c.get()),
+        plan_nanos: ST_PLAN.with(|c| c.get()),
+        exec_nanos: ST_EXEC.with(|c| c.get()),
+        close_nanos: ST_CLOSE.with(|c| c.get()),
+        statements: ST_COUNT.with(|c| c.get()),
+    }
+}
+
+pub struct Session {
+    pub(super) engine: Engine,
+    pub(super) config: SessionConfig,
+    pub(super) txn_scope: TxnScope,
+    pub(super) txn: Option<Transaction>,
+    /// Proof token of a statement frame left behind when an execute future is
+    /// dropped mid-statement. Repaired synchronously at the entry of the next
+    /// session operation so partial writes can never become usable.
+    pub(super) pending_statement_frame: Option<trixdb_storage::StatementFrameToken>,
+    /// Set when statement atomicity could not be proved. A poisoned session
+    /// only accepts full rollback; everything else fails.
+    pub(super) poisoned: bool,
+    /// Set when a commit outcome is unknown (C1 fencing): the writes may or
+    /// may not be durable, so no statement state can be trusted. An
+    /// invalidated session rejects everything â€” there is no automatic retry,
+    /// because retrying could double-apply the uncertain writes.
+    pub(super) invalidated: bool,
+    pub(super) sequence_currval: crate::seqproj::SequenceCurrval,
+    /// The current transaction is a private DDL transaction started after
+    /// the Oracle implicit precommit (E1). This marker never grants any
+    /// exemption â€” it exists purely so a dropped DDL execute is rolled back
+    /// whole at the next operation instead of leaking half-staged catalog
+    /// writes into an ordinary user commit.
+    pub(super) ddl_private_txn: bool,
+    /// Outcome receiver of an accepted commit whose driving future was
+    /// dropped mid-flight (E2). Installed before the first post-acceptance
+    /// await, so cancellation can never lose the answer: the next session
+    /// operation settles it â€” committed and rejected are both consistent
+    /// resolutions â€” or invalidates when the outcome is undecidable.
+    pub(super) pending_commit: Option<trixdb_storage::CommitWaiter>,
+    /// Outer undo scope of an in-flight `execute_many` batch (E2). While
+    /// present, autocommit is suppressed for inner statements through an
+    /// explicit execution mode â€” never through configuration mutation â€” and
+    /// the token lets the synchronous repair path undo the whole batch (inner
+    /// frame first, then this outer frame) when the driving future is
+    /// dropped. Earlier explicit-transaction work sits below the frame and
+    /// is never touched by batch undo.
+    pub(super) batch_scope: Option<trixdb_storage::StatementFrameToken>,
+    /// Whether this session's schema has been registered in the stable
+    /// namespace registry. Registration is a one-time mini-transaction per
+    /// schema per database; the flag merely avoids re-checking on every
+    /// statement of this session.
+    pub(super) namespace_ensured: bool,
+    /// Immutable catalog cut pinned when the current transaction began (C3).
+    /// Captured inside the same publication critical section as the storage
+    /// snapshot, so object definitions and row visibility can never skew.
+    /// Planning, access paths, virtual tables and transaction reads use this
+    /// pin â€” never the live catalog â€” for the life of the transaction.
+    pub(super) pinned_catalog: Option<Arc<crate::catalog::CatalogState>>,
+    /// Session-stable cancellation slot: the wire layer holds a clone and
+    /// cancels whatever statement generation is in flight right now.
+    pub(super) cancel_handle: crate::cancel::CancelHandle,
+    /// Destructive schema generation captured when the current transaction
+    /// began. A commit that finds the generation advanced must be rejected:
+    /// the transaction's reads and writes were planned against object
+    /// definitions â€” especially index coverage â€” that no longer describe the
+    /// committed schema.
+    pub(super) txn_generation: u64,
+    pub(super) text_cache: TextCache,
+    pub(super) instrumentation: std::sync::Arc<crate::controls::PlanInstrumentation>,
+}
+
+
+pub(super) struct CancelSlotGuard(Option<crate::cancel::CancelHandle>);
+impl CancelSlotGuard {
+    /// Transfer cancellation ownership out of the statement boundary: used
+    /// when a streaming cursor escapes execute â€” the cursor's own guard
+    /// clears the slot (generation-matched) when IT drops instead.
+    pub(super) fn disarm(mut self) {
+        self.0 = None;
+    }
+}
+impl Drop for CancelSlotGuard {
+    fn drop(&mut self) {
+        if let Some(handle) = self.0.take() {
+            handle.clear();
+        }
+    }
+}
+
+impl Session {
+    pub fn config(&self) -> &SessionConfig {
+        &self.config
+    }
+
+    /// Cancellation handle for the in-flight statement. Cloning shares the
+    /// same generation slot; cancelling between statements is a no-op, and a
+    /// signal never reaches into a future statement.
+    pub fn cancellation(&self) -> crate::cancel::CancelHandle {
+        self.cancel_handle.clone()
+    }
+
+    /// Replace this session's execution-path controls. Test-support only:
+    /// controls force alternative execution paths whose results must be
+    /// identical; they are diagnostics, not tuning knobs.
+    #[cfg(feature = "test-support")]
+    pub fn set_plan_controls(&mut self, controls: crate::controls::PlanControls) {
+        let Some(instr) = std::sync::Arc::get_mut(&mut self.instrumentation) else {
+            panic!(
+                "cannot replace plan controls while a streaming cursor shares the instrumentation; drop the cursor first"
+            );
+        };
+        instr.controls = controls;
+    }
+
+    /// Current execution-path controls.
+    #[cfg(feature = "test-support")]
+    pub fn plan_controls(&self) -> crate::controls::PlanControls {
+        self.instrumentation.controls
+    }
+
+    /// Counters of execution paths actually taken since the last reset.
+    #[cfg(feature = "test-support")]
+    pub fn plan_stats(&self) -> crate::controls::PlanStatsSnapshot {
+        self.instrumentation.stats.snapshot()
+    }
+
+    /// Zero this session's execution counters.
+    #[cfg(feature = "test-support")]
+    pub fn reset_plan_stats(&mut self) {
+        self.instrumentation.stats.reset();
+    }
+
+
+    /// The isolation level every transaction on this session runs under
+    /// (C4.3). Always `IsolationLevel::Snapshot` â€” see the type
+    /// documentation for the exact guarantees and the write-skew caveat.
+    pub fn isolation_level(&self) -> IsolationLevel {
+        IsolationLevel::Snapshot
+    }
+
+
+}

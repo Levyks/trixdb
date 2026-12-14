@@ -1,0 +1,350 @@
+//! Expression binding, type inference, and SQL three-valued evaluation.
+
+mod bind;
+mod coerce;
+mod eval;
+mod functions;
+
+pub use bind::*;
+pub use coerce::*;
+pub use eval::*;
+
+use sqlparser::ast::{BinaryOperator, UnaryOperator};
+use trixdb_core::{DataType, DbError, Value};
+
+/// A column visible to the binder. Column ordering is row ordering.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ScopeColumn {
+    pub name: String,
+    pub qualifier: Option<String>,
+    pub data_type: DataType,
+    pub hidden: bool,
+}
+
+impl ScopeColumn {
+    pub fn new(
+        name: impl Into<String>,
+        qualifier: Option<String>,
+        data_type: DataType,
+        hidden: bool,
+    ) -> Self {
+        Self {
+            name: name.into(),
+            qualifier,
+            data_type,
+            hidden,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Scope {
+    pub columns: Vec<ScopeColumn>,
+}
+
+impl Scope {
+    pub fn empty_row() -> Self {
+        Self::default()
+    }
+
+    pub fn merge(&self, other: &Self) -> Self {
+        let mut columns = self.columns.clone();
+        columns.extend(other.columns.iter().cloned());
+        Self { columns }
+    }
+
+    pub fn resolve(&self, qualifier: Option<&str>, name: &str) -> Result<usize, DbError> {
+        let mut matches = Vec::new();
+        for (idx, column) in self.columns.iter().enumerate() {
+            if column.name != name {
+                continue;
+            }
+            if let Some(qualifier) = qualifier
+                && column.qualifier.as_deref() != Some(qualifier)
+            {
+                continue;
+            }
+            matches.push(idx);
+        }
+        // Hidden columns (merged USING-key copies, internal identity) lose
+        // ties against visible ones: the visible shape is what unqualified
+        // resolution means. Several visible or several hidden matches stay
+        // genuinely ambiguous.
+        let visible: Vec<usize> = matches
+            .iter()
+            .copied()
+            .filter(|index| !self.columns[*index].hidden)
+            .collect();
+        let effective = if visible.len() == 1 {
+            &visible
+        } else {
+            &matches
+        };
+        match effective.len() {
+            0 => Err(DbError::ColumnNotFound(match qualifier {
+                Some(q) => format!("{q}.{name}"),
+                None => name.to_string(),
+            })),
+            1 => Ok(effective[0]),
+            _ if qualifier.is_none() => Err(DbError::ColumnNotFound(format!(
+                "ambiguous column reference `{name}`"
+            ))),
+            _ => Err(DbError::ColumnNotFound(format!(
+                "ambiguous qualified column reference `{name}`"
+            ))),
+        }
+    }
+
+    pub fn column_meta(&self, include_hidden: bool) -> Vec<trixdb_core::ColumnMeta> {
+        self.columns
+            .iter()
+            .filter(|column| include_hidden || !column.hidden)
+            .map(|column| {
+                trixdb_core::ColumnMeta::new(column.name.clone(), column.data_type.clone(), true)
+            })
+            .collect()
+    }
+}
+
+/// Whether a sequence reference allocates (`NEXTVAL`) or reads the current
+/// session value (`CURRVAL`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SequenceOp {
+    Next,
+    Current,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum BoundExpr {
+    Literal(Value),
+    /// Unresolved-at-eval sequence pseudocolumn reference. Binding produces
+    /// these only in legal positions; the execution pipeline resolves the
+    /// catalog identity and materializes per-row values into literals before
+    /// synchronous evaluation (Q2.2). Evaluating one directly is an internal
+    /// error.
+    SequenceRef {
+        /// Catalog identity filled in by resolution; `None` until then.
+        sequence_id: Option<u32>,
+        schema: String,
+        name: String,
+        op: SequenceOp,
+    },
+    Column {
+        index: usize,
+        data_type: DataType,
+    },
+    /// Scalar subquery placeholder. Binding captures the subquery AST into
+    /// the binder's side table and emits this marker; the planner probe-plans
+    /// the capture, rewrites every marker into an ordinary column reference
+    /// against the subquery-eval operator's appended values, and only then
+    /// is the expression evaluable. Evaluating one directly is an internal
+    /// error — exactly like SequenceRef.
+    ScalarSubquery {
+        slot: usize,
+        data_type: DataType,
+    },
+    /// Demand-driven scalar subquery reference: self-contained expression
+    /// node produced by the planner's rewrite pass. Carrying the shared
+    /// evaluator inside the expression makes evaluation lazy by construction
+    /// — the subquery runs exactly when a consuming expression demands the
+    /// value, so CASE/COALESCE branches that are never selected never run
+    /// their subquery (Oracle-verified short-circuit semantics). The
+    /// appended-column machinery does not exist for these.
+    ScalarSubqueryEval {
+        slot: usize,
+        data_type: DataType,
+        evaluator: std::sync::Arc<crate::executor::ScalarSubqueryEvaluator>,
+    },
+    Unary {
+        op: UnaryOperator,
+        expr: Box<BoundExpr>,
+    },
+    Binary {
+        left: Box<BoundExpr>,
+        op: BinaryOperator,
+        right: Box<BoundExpr>,
+    },
+    IsNull {
+        expr: Box<BoundExpr>,
+        negated: bool,
+    },
+    IsBool {
+        expr: Box<BoundExpr>,
+        value: bool,
+        negated: bool,
+    },
+    Between {
+        expr: Box<BoundExpr>,
+        negated: bool,
+        low: Box<BoundExpr>,
+        high: Box<BoundExpr>,
+    },
+    InList {
+        expr: Box<BoundExpr>,
+        list: Vec<BoundExpr>,
+        negated: bool,
+    },
+    Like {
+        expr: Box<BoundExpr>,
+        negated: bool,
+        pattern: Box<BoundExpr>,
+        case_insensitive: bool,
+        escape_char: Option<char>,
+    },
+    Scalar {
+        func: ScalarFunc,
+        args: Vec<BoundExpr>,
+    },
+    Cast {
+        expr: Box<BoundExpr>,
+        data_type: DataType,
+    },
+    Case {
+        operand: Option<Box<BoundExpr>>,
+        conditions: Vec<(BoundExpr, BoundExpr)>,
+        else_result: Option<Box<BoundExpr>>,
+    },
+    Aggregate(AggregateSpec),
+    AggregateRef(usize),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScalarFunc {
+    Nvl,
+    Coalesce,
+    Upper,
+    Lower,
+    Length,
+    ToDate,
+    ToChar,
+    Concat(ConcatMode),
+    Substr,
+    Decode,
+    Trunc,
+    Trim(TrimSide),
+    Replace(ReplaceMode),
+    Lpad,
+    Rpad,
+    Left,
+    Right,
+    Initcap,
+    Chr,
+    Char,
+    Ascii,
+    Reverse,
+    Instr,
+    Round,
+    Floor,
+    Ceil,
+    Abs,
+    Mod(ModZeroMode),
+    Power,
+    Sqrt(SqrtNegativeMode),
+    Sign,
+    Greatest(ExtremumNullMode),
+    Least(ExtremumNullMode),
+    NullIf,
+    ToNumber,
+    ToTimestamp,
+    AddMonths,
+    LastDay { strip_time: bool },
+    Extract(ExtractField),
+    DateAddDays,
+    DateSubDays,
+    DateDiffDays,
+}
+
+/// NULL propagation for the CONCAT builtin, fixed at bind time from the
+/// session dialect (D3.3): Oracle treats one NULL operand as the empty
+/// string and yields NULL only when every operand is NULL, while MySQL
+/// propagates any NULL to the result. The evaluator itself is dialect-free.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConcatMode {
+    OracleNullAsEmpty,
+    MysqlPropagateNull,
+}
+
+/// Which ends of a string `TRIM`/`LTRIM`/`RTRIM` removes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TrimSide {
+    Both,
+    Leading,
+    Trailing,
+}
+
+/// NULL-replacement handling for `REPLACE`: Oracle treats an omitted or NULL
+/// replacement as deleting matches (`""`), whereas MySQL propagates NULL.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReplaceMode {
+    OracleNullToEmpty,
+    MysqlPropagateNull,
+}
+
+/// Zero-divisor handling for `MOD(a, 0)`: Oracle returns `a`, MySQL returns NULL.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ModZeroMode {
+    ReturnDividend,
+    ReturnNull,
+}
+
+/// Negative-input handling for `SQRT(x)`: Oracle errors, MySQL returns NULL.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SqrtNegativeMode {
+    Error,
+    ReturnNull,
+}
+
+/// NULL handling for `GREATEST` / `LEAST`, fixed at bind time.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExtremumNullMode {
+    ReturnNullIfAnyNull,
+    IgnoreNulls,
+}
+
+/// Calendar/time field extracted by `EXTRACT(field FROM expr)`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExtractField {
+    Year,
+    Month,
+    Day,
+    Hour,
+    Minute,
+    Second,
+    Quarter,
+    DayOfWeek,
+    DayOfYear,
+    Microsecond,
+    Epoch,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AggregateFunc {
+    Count,
+    Sum,
+    Min,
+    Max,
+    Avg,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct AggregateSpec {
+    pub func: AggregateFunc,
+    /// `None` represents `COUNT(*)`.
+    pub arg: Option<Box<BoundExpr>>,
+    pub distinct: bool,
+}
+
+/// A scalar subquery captured during binding: the raw query AST plus the
+/// column scope visible at the capture position. Correlated references
+/// inside the subquery resolve against this scope when the subquery is
+/// planned; per-row evaluation substitutes the row's own values.
+#[derive(Debug, Clone)]
+pub struct ScalarSubqueryCapture {
+    pub query: Box<sqlparser::ast::Query>,
+    pub outer_scope: Scope,
+    /// EXISTS evaluation: row presence is the whole semantics, so per-row
+    /// evaluation stops at the first row instead of raising the multi-row
+    /// single-row-subquery error. Set when the capture comes from an
+    /// `EXISTS` predicate whose projection was rewritten to a constant.
+    pub first_row_only: bool,
+}

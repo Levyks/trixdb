@@ -1,0 +1,371 @@
+//! Sort, distinct, and set-operation execution operators.
+
+use std::collections::VecDeque;
+
+use trixdb_core::{ColumnMeta, DbError, Row, Value};
+
+use crate::expr::BoundExpr;
+use crate::numeric::NumericDomain;
+use super::{
+    Executor, OperatorLimits, estimate_row_bytes,
+    key_domains_for_types, coerce_key_row, key_rows_equal,
+};
+
+pub struct DistinctExec {
+    input: Box<dyn Executor>,
+    seen: Vec<Row>,
+    seen_keys: Vec<Vec<Value>>,
+    key_domains: Vec<Option<NumericDomain>>,
+    distinct_width: Option<usize>,
+    limits: OperatorLimits,
+    examined: u64,
+}
+
+impl DistinctExec {
+    pub fn new(input: Box<dyn Executor>) -> Self {
+        let key_domains = key_domains_for_types(input.schema().iter().map(|c| &c.data_type));
+        Self {
+            input,
+            seen: Vec::new(),
+            seen_keys: Vec::new(),
+            key_domains,
+            distinct_width: None,
+            limits: OperatorLimits::default(),
+            examined: 0,
+        }
+    }
+
+    pub fn new_with_width(input: Box<dyn Executor>, width: usize) -> Self {
+        let key_domains = key_domains_for_types(input.schema().iter().map(|c| &c.data_type));
+        Self {
+            input,
+            seen: Vec::new(),
+            seen_keys: Vec::new(),
+            key_domains,
+            distinct_width: Some(width),
+            limits: OperatorLimits::default(),
+            examined: 0,
+        }
+    }
+
+    /// Attach cancellation and a byte budget over the dedup workspace.
+    pub(crate) fn with_limits(mut self, limits: OperatorLimits) -> Self {
+        self.limits = limits;
+        self
+    }
+}
+
+impl Executor for DistinctExec {
+    fn schema(&self) -> &[ColumnMeta] {
+        self.input.schema()
+    }
+
+    fn next_row(&mut self) -> Result<Option<Row>, DbError> {
+        while let Some(row) = self.input.next_row()? {
+            self.examined += 1;
+            // E5: input rows are work, not workspace — poll cancellation per
+            // row but charge memory only when a previously-unseen key is
+            // retained. Duplicate rows cost nothing but the probe.
+            self.limits.poll_cancel(self.examined)?;
+            let width = self.distinct_width.unwrap_or(row.values.len());
+            let domains = &self.key_domains[..width];
+            let key = coerce_key_row(&row.values[..width], domains)?;
+            let duplicate = self
+                .seen_keys
+                .iter()
+                .any(|seen| key_rows_equal(seen, &key, domains));
+            if !duplicate {
+                let retained = estimate_row_bytes(&row)
+                    + key.iter().map(|v| estimate_row_bytes(&Row::new(vec![v.clone()]))).sum::<u64>();
+                self.limits.charge_workspace(retained, "distinct")?;
+                self.seen.push(row.clone());
+                self.seen_keys.push(key);
+                return Ok(Some(row));
+            }
+        }
+        Ok(None)
+    }
+}
+
+/// Per-column value coercion applied to a set-operation branch whose column
+/// types are numeric-compatible with but narrower than the unified output
+/// type. Only widening numeric conversions exist here — the planner rejects
+/// every other pairing before construction. NULL passes through untouched.
+
+/// Which binary set operation a [`SetOpExec`] implements. Both share the
+/// "materialize the right keys, then stream-dedupe the left" shape; they
+/// differ only in the membership test.
+pub enum SetOpKind {
+    /// INTERSECT: emit deduped left rows whose key exists on the right.
+    Intersect,
+    /// EXCEPT / Oracle MINUS: emit deduped left rows whose key is absent
+    /// on the right.
+    Except,
+}
+
+/// Distinct-semantics binary set operation. Oracle evaluates INTERSECT and
+/// MINUS with implicit DISTINCT on both sides: duplicates collapse before
+/// membership is tested, and NULL keys compare equal to NULL keys (the same
+/// key-equality rules as DISTINCT, shared through `coerce_key_row` /
+/// `key_rows_equal`). The right side is materialized once as a key set; the
+/// left streams with dedupe tracking — memory is bounded by the distinct
+/// keys of both sides, charged to the operator budget.
+pub struct SetOpExec {
+    kind: SetOpKind,
+    left: Option<Box<dyn Executor>>,
+    right: Option<Box<dyn Executor>>,
+    schema: Vec<ColumnMeta>,
+    right_keys: Vec<Vec<Value>>,
+    seen_left: Vec<Vec<Value>>,
+    key_domains: Vec<Option<NumericDomain>>,
+    right_done: bool,
+    limits: OperatorLimits,
+    examined: u64,
+}
+
+impl SetOpExec {
+    pub fn new(
+        kind: SetOpKind,
+        left: Box<dyn Executor>,
+        right: Box<dyn Executor>,
+        schema: Vec<ColumnMeta>,
+    ) -> Self {
+        let key_domains = key_domains_for_types(schema.iter().map(|c| &c.data_type));
+        Self {
+            kind,
+            left: Some(left),
+            right: Some(right),
+            schema,
+            right_keys: Vec::new(),
+            seen_left: Vec::new(),
+            key_domains,
+            right_done: false,
+            limits: OperatorLimits::default(),
+            examined: 0,
+        }
+    }
+
+    pub(crate) fn with_limits(mut self, limits: OperatorLimits) -> Self {
+        self.limits = limits;
+        self
+    }
+
+    fn drain_right(&mut self) -> Result<(), DbError> {
+        let Some(mut right) = self.right.take() else {
+            return Ok(());
+        };
+        while let Some(row) = right.next_row()? {
+            self.examined += 1;
+            self.limits.poll_cancel(self.examined)?;
+            let key = coerce_key_row(&row.values, &self.key_domains)?;
+            let duplicate = self
+                .right_keys
+                .iter()
+                .any(|seen| key_rows_equal(seen, &key, &self.key_domains));
+            if !duplicate {
+                let retained: u64 = key
+                    .iter()
+                    .map(|v| estimate_row_bytes(&Row::new(vec![v.clone()])))
+                    .sum();
+                self.limits.charge_workspace(retained, "set operation")?;
+                self.right_keys.push(key);
+            }
+        }
+        self.right_done = true;
+        Ok(())
+    }
+}
+
+impl Executor for SetOpExec {
+    fn schema(&self) -> &[ColumnMeta] {
+        &self.schema
+    }
+
+    fn next_row(&mut self) -> Result<Option<Row>, DbError> {
+        if !self.right_done {
+            self.drain_right()?;
+        }
+        let Some(left) = self.left.as_mut() else {
+            return Ok(None);
+        };
+        while let Some(row) = left.next_row()? {
+            self.examined += 1;
+            self.limits.poll_cancel(self.examined)?;
+            let key = coerce_key_row(&row.values, &self.key_domains)?;
+            if self
+                .seen_left
+                .iter()
+                .any(|seen| key_rows_equal(seen, &key, &self.key_domains))
+            {
+                continue;
+            }
+            let member = self
+                .right_keys
+                .iter()
+                .any(|right| key_rows_equal(right, &key, &self.key_domains));
+            let emit = match self.kind {
+                SetOpKind::Intersect => member,
+                SetOpKind::Except => !member,
+            };
+            if emit {
+                let retained: u64 = key
+                    .iter()
+                    .map(|v| estimate_row_bytes(&Row::new(vec![v.clone()])))
+                    .sum();
+                self.limits.charge_workspace(retained, "set operation")?;
+                self.seen_left.push(key);
+                return Ok(Some(row));
+            }
+            // Non-emitted rows still count as seen for dedupe: Oracle's
+            // distinct semantics are about the key, not the emission.
+            self.seen_left.push(key);
+        }
+        Ok(None)
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct SortKey {
+    pub expr: BoundExpr,
+    pub desc: bool,
+    /// NULL placement resolved once at plan time: explicit NULLS FIRST/LAST
+    /// wins, otherwise the session dialect default applies (D3.4).
+    pub nulls_first: bool,
+}
+
+pub struct SortExec {
+    input: Option<Box<dyn Executor>>,
+    keys: Vec<SortKey>,
+    schema: Vec<ColumnMeta>,
+    rows: VecDeque<Row>,
+    initialized: bool,
+    carry_input_row: bool,
+    limits: OperatorLimits,
+    examined: u64,
+}
+
+impl SortExec {
+    pub fn new(input: Box<dyn Executor>, keys: Vec<SortKey>) -> Self {
+        let schema = input.schema().to_vec();
+        Self {
+            input: Some(input),
+            keys,
+            schema,
+            rows: VecDeque::new(),
+            initialized: false,
+            carry_input_row: false,
+            limits: OperatorLimits::default(),
+            examined: 0,
+        }
+    }
+
+    pub fn with_input_carry(mut self) -> Self {
+        self.carry_input_row = true;
+        self
+    }
+
+    /// Attach cancellation and a byte budget over the materialized input.
+    pub(crate) fn with_limits(mut self, limits: OperatorLimits) -> Self {
+        self.limits = limits;
+        self
+    }
+
+    fn initialize(&mut self) -> Result<(), DbError> {
+        let Some(mut input) = self.input.take() else {
+            return Ok(());
+        };
+        let mut rows = Vec::new();
+        let mut input_sorted = true;
+        while let Some(row) = input.next_row()? {
+            self.examined += 1;
+            self.limits.account_row(self.examined, &row, "sort")?;
+            if input_sorted
+                && let Some(previous) = rows.last()
+                && compare_rows_for_sort(previous, &row, &self.keys)? == std::cmp::Ordering::Greater
+            {
+                input_sorted = false;
+            }
+            rows.push(row);
+        }
+        if !input_sorted {
+            let keys = self.keys.clone();
+            let mut error = None;
+            rows.sort_by(|a, b| {
+                if error.is_some() {
+                    return std::cmp::Ordering::Equal;
+                }
+                match compare_rows_for_sort(a, b, &keys) {
+                    Ok(ordering) => ordering,
+                    Err(err) => {
+                        error = Some(err);
+                        std::cmp::Ordering::Equal
+                    }
+                }
+            });
+            if let Some(err) = error {
+                return Err(err);
+            }
+        }
+        self.rows = rows.into();
+        self.initialized = true;
+        Ok(())
+    }
+}
+
+impl Executor for SortExec {
+    fn schema(&self) -> &[ColumnMeta] {
+        &self.schema
+    }
+
+    fn next_row(&mut self) -> Result<Option<Row>, DbError> {
+        if !self.initialized {
+            self.initialize()?;
+        }
+        let row = self.rows.pop_front();
+        if let Some(ref emitted) = row {
+            // E5 release discipline: emitted rows leave the operator's
+            // workspace — downstream retention is the consumer's charge.
+            self.limits.release_workspace(estimate_row_bytes(emitted));
+        }
+        Ok(row)
+    }
+}
+
+/// Compare two key values for sorting. NULL placement is positional and
+/// already resolved by the planner — explicit syntax first, otherwise the
+/// dialect default — so it is applied before, and never reversed by, the
+/// direction of the non-null comparison (D3.4).
+pub(crate) fn compare_values_for_sort(
+    av: &Value,
+    bv: &Value,
+    desc: bool,
+    nulls_first: bool,
+) -> std::cmp::Ordering {
+    match (av.is_null(), bv.is_null()) {
+        (true, true) => std::cmp::Ordering::Equal,
+        (true, false) if nulls_first => std::cmp::Ordering::Less,
+        (true, false) => std::cmp::Ordering::Greater,
+        (false, true) if nulls_first => std::cmp::Ordering::Greater,
+        (false, true) => std::cmp::Ordering::Less,
+        (false, false) => {
+            let ordering = av.cmp_sort(bv, true);
+            if desc { ordering.reverse() } else { ordering }
+        }
+    }
+}
+
+fn compare_rows_for_sort(
+    a: &Row,
+    b: &Row,
+    keys: &[SortKey],
+) -> Result<std::cmp::Ordering, DbError> {
+    for key in keys {
+        let av = key.expr.eval(a, None)?;
+        let bv = key.expr.eval(b, None)?;
+        let ordering = compare_values_for_sort(&av, &bv, key.desc, key.nulls_first);
+        if ordering != std::cmp::Ordering::Equal {
+            return Ok(ordering);
+        }
+    }
+    Ok(std::cmp::Ordering::Equal)
+}

@@ -1,0 +1,543 @@
+//! Hash aggregation execution operator.
+
+use std::collections::{HashMap, VecDeque};
+
+use trixdb_core::{ColumnMeta, DbError, Row, Value};
+
+use crate::expr::{AggregateFunc, AggregateSpec, BoundExpr};
+use crate::numeric::{
+    NumericDomain, coerce_key_value,
+};
+use crate::values::{NumericOp, numeric_binary};
+use super::{
+    Executor, OperatorLimits, estimate_row_bytes, coerce_key_row, hash_key_row, hash_key_position, key_position_eq,
+    key_rows_equal, collect_expr_columns,
+};
+
+pub struct HashAggregateExec {
+    input: Option<Box<dyn Executor>>,
+    input_width: usize,
+    group_exprs: Vec<BoundExpr>,
+    key_domains: Vec<Option<NumericDomain>>,
+    aggregates: Vec<AggregateSpec>,
+    output_exprs: Vec<BoundExpr>,
+    having: Option<BoundExpr>,
+    schema: Vec<ColumnMeta>,
+    rows: VecDeque<Row>,
+    initialized: bool,
+    carry_input_row: bool,
+    limits: OperatorLimits,
+}
+
+impl HashAggregateExec {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        input: Box<dyn Executor>,
+        input_width: usize,
+        group_exprs: Vec<BoundExpr>,
+        aggregates: Vec<AggregateSpec>,
+        output_exprs: Vec<BoundExpr>,
+        having: Option<BoundExpr>,
+        schema: Vec<ColumnMeta>,
+    ) -> Self {
+        let key_domains = group_exprs
+            .iter()
+            .map(|expr| NumericDomain::for_type(&expr.data_type()))
+            .collect();
+        Self {
+            input: Some(input),
+            input_width,
+            group_exprs,
+            key_domains,
+            aggregates,
+            output_exprs,
+            having,
+            schema,
+            rows: VecDeque::new(),
+            initialized: false,
+            carry_input_row: false,
+            limits: OperatorLimits::default(),
+        }
+    }
+
+    pub fn with_input_carry(mut self) -> Self {
+        self.carry_input_row = true;
+        self
+    }
+
+    /// Attach cancellation and a byte budget over the grouping workspace.
+    pub(crate) fn with_limits(mut self, limits: OperatorLimits) -> Self {
+        self.limits = limits;
+        self
+    }
+
+    fn initialize(&mut self) -> Result<(), DbError> {
+        let Some(mut input) = self.input.take() else {
+            return Ok(());
+        };
+        // Fast path: aggregation without GROUP BY has exactly one group, so
+        // no key construction, coercion, hashing or lookup happens per row.
+        if self.group_exprs.is_empty() {
+            // J2 count sink: exactly one global COUNT(*) with no input-column
+            // references anywhere downstream can take the operator's exact
+            // count when it can prove one. The count replaces the drain
+            // bit-for-bit — same visibility, same value, same empty-input
+            // zero — only the discarded per-row work is skipped.
+            let pure_count_star = self.aggregates.len() == 1
+                && self.aggregates[0].func == AggregateFunc::Count
+                && self.aggregates[0].arg.is_none()
+                && !self.aggregates[0].distinct
+                && self.having.is_none()
+                && !self.carry_input_row
+                && self
+                    .output_exprs
+                    .iter()
+                    .all(|expr| matches!(expr, BoundExpr::AggregateRef(_)));
+            if pure_count_star
+                && let Some(count) = input.count_output_exact()?
+            {
+                let aggregate_values = vec![Value::Int64(count as i64)];
+                let base_row = Row::new(vec![Value::Null; self.input_width]);
+                let mut values = Vec::with_capacity(self.output_exprs.len());
+                for expression in &self.output_exprs {
+                    values.push(expression.eval(&base_row, Some(&aggregate_values))?);
+                }
+                self.rows.push_back(Row::new(values));
+                self.initialized = true;
+                return Ok(());
+            }
+            let mut row_count = 0usize;
+            let mut states: Vec<AggState> = self.aggregates.iter().map(AggState::new).collect();
+            let mut base_row = Row::new(vec![Value::Null; self.input_width]);
+            let mut saw_row = false;
+            // Drain pushes rows through the input — scans reuse one scratch
+            // row for the whole scan — with accounting and state updates
+            // identical to the pull loop: every consumed row accounted
+            // exactly once, states see rows in the same scan order (P3.2).
+            let aggregates = &self.aggregates;
+            let limits = &mut self.limits;
+            // Constant-space accounting (E5): the states vector and one
+            // representative row are the entire retention — charged once —
+            // while a billion streamed rows cost only cancellation polls.
+            limits.charge_workspace((states.len() as u64) * 128, "hash aggregate")?;
+            let mut representative_charged = false;
+            input.drain(&mut |row| {
+                row_count += 1;
+                limits.poll_cancel(row_count as u64)?;
+                if !saw_row {
+                    // The single group's representative row is the first input
+                    // row, exactly as the grouped path materializes it. The
+                    // drain borrow ends with the callback, so this must clone.
+                    base_row = row.clone();
+                    if !representative_charged {
+                        limits.charge_workspace(estimate_row_bytes(&base_row), "hash aggregate")?;
+                        representative_charged = true;
+                    }
+                }
+                saw_row = true;
+                for (state, spec) in states.iter_mut().zip(aggregates) {
+                    state.update(spec, row)?;
+                }
+                Ok(())
+            })?;
+            let _ = row_count;
+            // Aggregate queries without GROUP BY always emit one row, even
+            // for an empty input: COUNT(*) is zero, everything else NULL.
+            let aggregate_values = states
+                .iter()
+                .map(AggState::finish)
+                .collect::<Result<Vec<_>, _>>()?;
+            if let Some(having) = &self.having
+                && having.eval(&base_row, Some(&aggregate_values))?.truthy() != Some(true)
+            {
+                self.initialized = true;
+                return Ok(());
+            }
+            {
+                let mut values = Vec::with_capacity(self.output_exprs.len());
+                for expression in &self.output_exprs {
+                    values.push(expression.eval(&base_row, Some(&aggregate_values))?);
+                }
+                if self.carry_input_row {
+                    values.extend(base_row.values);
+                }
+                self.rows.push_back(Row::new(values));
+            }
+            self.initialized = true;
+            return Ok(());
+        }
+        // Retention mask: the representative row survives only for output and
+        // HAVING evaluation, so positions neither references are stored as
+        // NULL — same width (positional evaluation), no payload retention.
+        let mut referenced: Vec<usize> = Vec::new();
+        for expression in &self.output_exprs {
+            collect_expr_columns(expression, &mut referenced);
+        }
+        if let Some(having) = &self.having {
+            collect_expr_columns(having, &mut referenced);
+        }
+        let mut retention_mask = vec![false; self.input_width];
+        // carry_input_row appends the entire representative row downstream,
+        // so every position is live and masking would corrupt output.
+        let mut mask_applicable = !self.carry_input_row;
+        for index in &referenced {
+            if *index < self.input_width {
+                retention_mask[*index] = true;
+            } else {
+                mask_applicable = false;
+            }
+        }
+        if retention_mask.iter().all(|kept| *kept) {
+            mask_applicable = false;
+        }
+        let retention_mask = &retention_mask;
+        let mask_row = |row: &Row| -> Row {
+            if !mask_applicable {
+                return row.clone();
+            }
+            Row::new(
+                row.values
+                    .iter()
+                    .zip(retention_mask.iter())
+                    .map(|(value, kept)| {
+                        if *kept {
+                            value.clone()
+                        } else {
+                            Value::Null
+                        }
+                    })
+                    .collect(),
+            )
+        };
+
+        let mut groups: Vec<(Vec<Value>, Row, Vec<AggState>)> = Vec::new();
+        // Single exact-integer key specialization: typed map plus a separate
+        // NULL slot, no per-row key vector, coercion or Value hashing (P3.2).
+        let single_int_key = self.group_exprs.len() == 1
+            && self.key_domains[0] == Some(NumericDomain::Int);
+        let mut int_map: HashMap<i64, usize> = HashMap::new();
+        let mut int_null_group: Option<usize> = None;
+        let mut hash_table: HashMap<u64, Vec<usize>> = HashMap::new();
+        let mut row_count = 0usize;
+        let group_exprs = &self.group_exprs;
+        let key_domains = &self.key_domains;
+        let aggregates = &self.aggregates;
+        let limits = &mut self.limits;
+        let mut key_scratch: Vec<Value> = Vec::with_capacity(group_exprs.len());
+        // Per-group retention accounting (E5): rows streaming into existing
+        // groups cost only a cancellation poll; memory charges happen exactly
+        // when a new group's key + representative row + state vector is
+        // retained. `charge_group` centralizes the estimate so every group
+        // creation site below stays consistent.
+        let charge_group = |limits: &mut OperatorLimits,
+                            key: &[Value],
+                            representative: &Row,
+                            state_count: usize|
+         -> Result<(), DbError> {
+            let key_bytes = key.iter().map(|v| estimate_row_bytes(&Row::new(vec![v.clone()]))).sum::<u64>();
+            limits.charge_workspace(
+                key_bytes + estimate_row_bytes(representative) + (state_count as u64) * 128,
+                "hash aggregate",
+            )
+        };
+        input.drain(&mut |row| {
+            row_count += 1;
+            limits.poll_cancel(row_count as u64)?;
+            let index = if single_int_key {
+                let value = group_exprs[0].eval(row, None)?;
+                let int_key = match value {
+                    Value::Int64(key) => Some(key),
+                    Value::Null => None,
+                    other => {
+                        return Err(DbError::TypeMismatch(format!(
+                            "comparison domain integer input got {other:?}"
+                        )))
+                    }
+                };
+                match int_key {
+                    Some(key) => match int_map.get(&key) {
+                        Some(index) => *index,
+                        None => {
+                            let index = groups.len();
+                            let representative = mask_row(row);
+                            charge_group(limits, &[Value::Int64(key)], &representative, aggregates.len())?;
+                            groups.push((
+                                vec![Value::Int64(key)],
+                                representative,
+                                aggregates.iter().map(AggState::new).collect(),
+                            ));
+                            int_map.insert(key, index);
+                            index
+                        }
+                    },
+                    None => match int_null_group {
+                        Some(index) => index,
+                        None => {
+                            let index = groups.len();
+                            let representative = mask_row(row);
+                            charge_group(limits, &[Value::Null], &representative, aggregates.len())?;
+                            groups.push((
+                                vec![Value::Null],
+                                representative,
+                                aggregates.iter().map(AggState::new).collect(),
+                            ));
+                            int_null_group = Some(index);
+                            index
+                        }
+                    },
+                }
+            } else {
+                key_scratch.clear();
+                for expression in group_exprs {
+                    key_scratch.push(expression.eval(row, None)?);
+                }
+                let key = coerce_key_row(&key_scratch, key_domains)?;
+                let hash = hash_key_row(&key, key_domains);
+                let group_index = hash_table.get(&hash).and_then(|candidates| {
+                    candidates.iter().copied().find(|index| {
+                        groups
+                            .get(*index)
+                            .is_some_and(|(existing, _, _)| key_rows_equal(existing, &key, key_domains))
+                    })
+                });
+                match group_index {
+                    Some(index) => index,
+                    None => {
+                        let index = groups.len();
+                        let representative = mask_row(row);
+                        charge_group(limits, &key, &representative, aggregates.len())?;
+                        groups.push((
+                            key,
+                            representative,
+                            aggregates.iter().map(AggState::new).collect(),
+                        ));
+                        hash_table.entry(hash).or_default().push(index);
+                        index
+                    }
+                }
+            };
+            let (_, _, states) = &mut groups[index];
+            for (state, spec) in states.iter_mut().zip(aggregates) {
+                state.update(spec, row)?;
+            }
+            Ok(())
+        })?;
+
+        if groups.is_empty() && self.group_exprs.is_empty() {
+            // Aggregate queries without GROUP BY always emit one row, even for
+            // an empty input. COUNT(*) is zero and all other aggregates NULL.
+            let base = Row::new(vec![Value::Null; self.input_width]);
+            groups.push((
+                Vec::new(),
+                base,
+                self.aggregates.iter().map(AggState::new).collect(),
+            ));
+        }
+        let _ = row_count;
+
+        for (_, base_row, states) in groups {
+            let aggregate_values = states
+                .iter()
+                .map(AggState::finish)
+                .collect::<Result<Vec<_>, _>>()?;
+            if let Some(having) = &self.having
+                && having.eval(&base_row, Some(&aggregate_values))?.truthy() != Some(true)
+            {
+                continue;
+            }
+            let mut values = Vec::with_capacity(self.output_exprs.len());
+            for expression in &self.output_exprs {
+                values.push(expression.eval(&base_row, Some(&aggregate_values))?);
+            }
+            if self.carry_input_row {
+                values.extend(base_row.values);
+            }
+            self.rows.push_back(Row::new(values));
+        }
+        self.initialized = true;
+        Ok(())
+    }
+}
+
+impl Executor for HashAggregateExec {
+    fn schema(&self) -> &[ColumnMeta] {
+        &self.schema
+    }
+
+    fn next_row(&mut self) -> Result<Option<Row>, DbError> {
+        if !self.initialized {
+            self.initialize()?;
+        }
+        Ok(self.rows.pop_front())
+    }
+}
+
+#[derive(Debug)]
+struct AggState {
+    func: AggregateFunc,
+    count: u64,
+    sum: Value,
+    extreme: Value,
+    /// Bare-column input position when the aggregate argument is exactly a
+    /// column reference (P3.2): values read without round-tripping the
+    /// expression evaluator. Outer `None` means the aggregate has no
+    /// argument (COUNT(*)); inner `None` means a generic expression input.
+    input_column: Option<Option<usize>>,
+    /// Specialized integer accumulation (P3.2): while every contribution
+    /// is Int64 the running sum lives here as a bare i64, bit-identical to
+    /// the generic pairwise left-fold because the generic path performs
+    /// exactly the same checked additions in the same scan order —
+    /// including the overflow error at the exact same row. On the first
+    /// non-Int64 contribution the accumulator flushes into `sum` once and
+    /// accumulation continues generically, again exactly as the generic
+    /// path computes it. Invariant: at most one of `sum_int`/`sum` is
+    /// active (`sum` non-null implies `sum_int` is None).
+    sum_int: Option<i64>,
+    distinct_seen: Vec<Value>,
+    /// Hash buckets over `distinct_seen` indices (P3.2): membership probes
+    /// recheck equality only inside one bucket instead of scanning every
+    /// seen value, so DISTINCT aggregation is no longer quadratic in the
+    /// distinct count. Equality semantics are exactly the linear scan's —
+    /// the bucket is a lookup hint, never the decision.
+    distinct_buckets: HashMap<u64, Vec<usize>>,
+}
+
+impl AggState {
+    fn new(spec: &AggregateSpec) -> Self {
+        let input_column = spec.arg.as_ref().map(|arg| match arg.as_ref() {
+            BoundExpr::Column { index, .. } => Some(*index),
+            _ => None,
+        });
+        Self {
+            func: spec.func,
+            count: 0,
+            sum: Value::Null,
+            extreme: Value::Null,
+            input_column,
+            sum_int: None,
+            distinct_seen: Vec::new(),
+            distinct_buckets: HashMap::new(),
+        }
+    }
+
+    fn update(&mut self, spec: &AggregateSpec, row: &Row) -> Result<(), DbError> {
+        // Bare-column inputs read the slot directly (P3.2) — same value the
+        // evaluator would produce, without the dispatch. Small scalar clones
+        // are memcpy-cheap; allocation-bearing values only clone where the
+        // generic path requires ownership anyway.
+        let value = match (self.input_column, &spec.arg) {
+            (Some(Some(index)), Some(_)) => row.values.get(index).cloned().ok_or_else(|| {
+                DbError::Internal(format!("row column index {index} out of bounds"))
+            })?,
+            (_, Some(arg)) => arg.eval(row, None)?,
+            (_, None) => Value::Int64(1),
+        };
+        if spec.distinct && spec.arg.is_some() {
+            let domain = spec
+                .arg
+                .as_ref()
+                .and_then(|arg| NumericDomain::for_type(&arg.data_type()));
+            let identity = coerce_key_value(value.clone(), domain)?;
+            use std::hash::Hasher;
+            let mut hasher = std::collections::hash_map::DefaultHasher::new();
+            hash_key_position(&identity, domain, &mut hasher);
+            let hash = hasher.finish();
+            let bucket = self.distinct_buckets.entry(hash).or_default();
+            if bucket
+                .iter()
+                .any(|index| key_position_eq(&self.distinct_seen[*index], &identity, domain))
+            {
+                return Ok(());
+            }
+            bucket.push(self.distinct_seen.len());
+            self.distinct_seen.push(identity);
+        }
+        match self.func {
+            AggregateFunc::Count => {
+                if spec.arg.is_none() || !value.is_null() {
+                    self.count += 1;
+                }
+            }
+            AggregateFunc::Sum | AggregateFunc::Avg => {
+                if !value.is_null() {
+                    self.count += 1;
+                    if self.sum.is_null()
+                        && let Value::Int64(contribution) = value
+                    {
+                        // Integer fast path: checked addition in scan order,
+                        // erroring at exactly the row the generic pairwise
+                        // fold would.
+                        let acc = self.sum_int.unwrap_or(0);
+                        self.sum_int = Some(acc.checked_add(contribution).ok_or_else(|| {
+                            DbError::TypeMismatch("integer arithmetic overflow".into())
+                        })?);
+                        return Ok(());
+                    }
+                    // First contribution, or a non-integer/mixed input: flush
+                    // any integer accumulator into the generic sum exactly as
+                    // the generic path would hold it, then fold generically.
+                    if self.sum.is_null() {
+                        self.sum = match self.sum_int.take() {
+                            Some(acc) => {
+                                numeric_binary(&Value::Int64(acc), &value, NumericOp::Add)?
+                            }
+                            None => value,
+                        };
+                    } else {
+                        self.sum = numeric_binary(&self.sum, &value, NumericOp::Add)?;
+                    }
+                }
+            }
+            AggregateFunc::Min | AggregateFunc::Max => {
+                if !value.is_null() {
+                    if self.extreme.is_null() {
+                        self.extreme = value;
+                    } else {
+                        let ordering = crate::expr::compare_sql_values(&value, &self.extreme)?;
+                        let replace = match (self.func, ordering) {
+                            (AggregateFunc::Min, Some(std::cmp::Ordering::Less)) => true,
+                            (AggregateFunc::Max, Some(std::cmp::Ordering::Greater)) => true,
+                            (_, None) => {
+                                return Err(DbError::TypeMismatch(
+                                    "cannot compare aggregate values".into(),
+                                ));
+                            }
+                            _ => false,
+                        };
+                        if replace {
+                            self.extreme = value;
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn finish(&self) -> Result<Value, DbError> {
+        Ok(match self.func {
+            AggregateFunc::Count => Value::Int64(self.count as i64),
+            AggregateFunc::Sum => match self.sum_int {
+                Some(acc) => Value::Int64(acc),
+                None => self.sum.clone(),
+            },
+            AggregateFunc::Min | AggregateFunc::Max => self.extreme.clone(),
+            AggregateFunc::Avg => {
+                let sum = match self.sum_int {
+                    Some(acc) => Value::Int64(acc),
+                    None => self.sum.clone(),
+                };
+                if self.count == 0 || sum.is_null() {
+                    Value::Null
+                } else {
+                    numeric_binary(
+                        &sum,
+                        &Value::Decimal(rust_decimal::Decimal::from(self.count)),
+                        NumericOp::Div,
+                    )?
+                }
+            }
+        })
+    }
+}
+

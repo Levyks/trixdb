@@ -1,0 +1,469 @@
+//! Mechanical `PhysicalQuery -> Box<dyn Executor>` instantiation.
+
+use std::sync::Arc;
+
+use trixdb_core::{ColumnMeta, DataType, DbError, PartitionMeta, Row};
+
+use crate::catalog::{CatalogState, TableDef};
+use crate::executor::{
+    CoerceExec, ConcatExec, ConnectByExec, DistinctExec, Executor, FilterExec, HashAggregateExec,
+    HashJoinExec, IndexedNestedLoopExec, JoinExec, JoinType, LimitExec, MergeJoinExec,
+    OperatorLimits, ProjectExec, RownumExec, RownumFilterExec, SetOpExec, SetOpKind, SortExec,
+    SortKey, UsingCoalesceExec, VecExec,
+};
+use crate::expr::{AggregateSpec, BoundExpr};
+use crate::numeric::NumericDomain;
+use crate::rowstore::{LazyScan, ScanExec};
+
+use super::logical::LogicalSetOpKind;
+use super::{DeferredProjection, PlannedQuery, ReadContext, map_bound_children_pub};
+
+pub(crate) struct PhysicalQuery {
+    pub(crate) plan: PhysicalPlan,
+    pub(crate) output_schema: Vec<ColumnMeta>,
+    pub(crate) deferred_projection: Option<Vec<BoundExpr>>,
+}
+
+pub(crate) struct PhysicalScanSpec {
+    pub(crate) scan: Option<LazyScan>,
+    pub(crate) schema: Vec<ColumnMeta>,
+}
+
+pub(crate) enum PhysicalPlan {
+    Dual {
+        output_schema: Vec<ColumnMeta>,
+    },
+    EmptyVec {
+        schema: Vec<ColumnMeta>,
+    },
+    Scan(PhysicalScanSpec),
+    SysRel {
+        parts: Vec<String>,
+        columns: Vec<ColumnMeta>,
+    },
+    Filter {
+        input: Box<PhysicalPlan>,
+        predicate: BoundExpr,
+        output_schema: Vec<ColumnMeta>,
+    },
+    Rownum {
+        input: Box<PhysicalPlan>,
+        output_schema: Vec<ColumnMeta>,
+    },
+    RownumFilter {
+        input: Box<PhysicalPlan>,
+        predicate: BoundExpr,
+        output_schema: Vec<ColumnMeta>,
+    },
+    ConnectBy {
+        input: Box<PhysicalPlan>,
+        condition: BoundExpr,
+        start_with: Option<BoundExpr>,
+        nocycle: bool,
+        has_prior: bool,
+        scan_width: usize,
+        output_schema: Vec<ColumnMeta>,
+    },
+    MergeJoin {
+        left: Box<PhysicalPlan>,
+        right: Box<PhysicalPlan>,
+        left_key: usize,
+        right_key: usize,
+        domain: NumericDomain,
+        residual: Option<BoundExpr>,
+        schema: Vec<ColumnMeta>,
+    },
+    IndexedNestedLoop {
+        left: Box<PhysicalPlan>,
+        table: Arc<TableDef>,
+        partitions: Vec<PartitionMeta>,
+        left_keys: Vec<usize>,
+        right_keys: Vec<usize>,
+        residual: Option<BoundExpr>,
+        schema: Vec<ColumnMeta>,
+        needed_columns: Option<Vec<bool>>,
+        left_key_types: Vec<DataType>,
+        output_reachable: Vec<bool>,
+    },
+    HashJoin {
+        left: Box<PhysicalPlan>,
+        right: Box<PhysicalPlan>,
+        join_type: JoinType,
+        left_keys: Vec<usize>,
+        right_keys: Vec<usize>,
+        residual: Option<BoundExpr>,
+        schema: Vec<ColumnMeta>,
+    },
+    NestedLoopJoin {
+        left: Box<PhysicalPlan>,
+        right: Box<PhysicalPlan>,
+        join_type: JoinType,
+        predicate: Option<BoundExpr>,
+        schema: Vec<ColumnMeta>,
+    },
+    UsingCoalesce {
+        input: Box<PhysicalPlan>,
+        coalesce_pairs: Vec<(usize, usize)>,
+        #[allow(dead_code)]
+        raw_width: usize,
+        physical_width: usize,
+        output_schema: Vec<ColumnMeta>,
+    },
+    HashAggregate {
+        input: Box<PhysicalPlan>,
+        input_width: usize,
+        group_exprs: Vec<BoundExpr>,
+        specs: Vec<AggregateSpec>,
+        output_exprs: Vec<BoundExpr>,
+        having: Option<BoundExpr>,
+        physical_schema: Vec<ColumnMeta>,
+        carry_input_for_order: bool,
+    },
+    Project {
+        input: Box<PhysicalPlan>,
+        exprs: Vec<BoundExpr>,
+        schema: Vec<ColumnMeta>,
+    },
+    ProjectWithInputCarry {
+        input: Box<PhysicalPlan>,
+        exprs: Vec<BoundExpr>,
+        schema: Vec<ColumnMeta>,
+    },
+    Distinct {
+        input: Box<PhysicalPlan>,
+        width: Option<usize>,
+        output_schema: Vec<ColumnMeta>,
+    },
+    SetOp {
+        left: Box<PhysicalPlan>,
+        right: Box<PhysicalPlan>,
+        op: LogicalSetOpKind,
+        left_coercions: Option<Vec<DataType>>,
+        right_coercions: Option<Vec<DataType>>,
+        output_schema: Vec<ColumnMeta>,
+    },
+    Sort {
+        input: Box<PhysicalPlan>,
+        keys: Vec<SortKey>,
+        output_schema: Vec<ColumnMeta>,
+    },
+    Limit {
+        input: Box<PhysicalPlan>,
+        limit: u64,
+        offset: u64,
+        output_schema: Vec<ColumnMeta>,
+    },
+}
+
+impl PhysicalPlan {
+    pub(crate) fn output_schema(&self) -> &[ColumnMeta] {
+        match self {
+            Self::Dual { output_schema }
+            | Self::SysRel {
+                columns: output_schema,
+                ..
+            }
+            | Self::Filter { output_schema, .. }
+            | Self::Rownum { output_schema, .. }
+            | Self::RownumFilter { output_schema, .. }
+            | Self::ConnectBy { output_schema, .. }
+            | Self::UsingCoalesce { output_schema, .. }
+            | Self::Distinct { output_schema, .. }
+            | Self::SetOp { output_schema, .. }
+            | Self::Sort { output_schema, .. }
+            | Self::Limit { output_schema, .. } => output_schema,
+            Self::EmptyVec { schema }
+            | Self::Scan(PhysicalScanSpec { schema, .. })
+            | Self::MergeJoin { schema, .. }
+            | Self::IndexedNestedLoop { schema, .. }
+            | Self::HashJoin { schema, .. }
+            | Self::NestedLoopJoin { schema, .. }
+            | Self::Project { schema, .. }
+            | Self::ProjectWithInputCarry { schema, .. } => schema,
+            Self::HashAggregate {
+                physical_schema, ..
+            } => physical_schema,
+        }
+    }
+}
+
+pub(crate) fn build_query_executor(
+    physical: PhysicalQuery,
+    ctx: &ReadContext<'_, '_>,
+) -> Result<PlannedQuery, DbError> {
+    let exec = build_node(physical.plan, ctx)?;
+    let deferred = match physical.deferred_projection {
+        Some(exprs) => Some(DeferredProjection {
+            exprs: resolve_sequence_identities(exprs, ctx.catalog)?,
+            schema: physical.output_schema,
+        }),
+        None => None,
+    };
+    Ok(PlannedQuery { exec, deferred })
+}
+
+fn build_node(plan: PhysicalPlan, ctx: &ReadContext<'_, '_>) -> Result<Box<dyn Executor>, DbError> {
+    let limits = || OperatorLimits::new(ctx.cancel.clone(), ctx.config.operator_budget_bytes);
+    Ok(match plan {
+        PhysicalPlan::Dual { output_schema } => {
+            Box::new(VecExec::new(output_schema, vec![Row::new(Vec::new())]))
+        }
+        PhysicalPlan::EmptyVec { schema } => Box::new(VecExec::new(schema, Vec::new())),
+        PhysicalPlan::Scan(mut spec) => {
+            if let Some(scan) = spec.scan.take() {
+                Box::new(ScanExec::new(scan, spec.schema, ctx.cancel.clone()))
+            } else {
+                Box::new(VecExec::new(spec.schema, Vec::new()))
+            }
+        }
+        PhysicalPlan::SysRel { parts, columns } => {
+            let resolved = crate::sysrel::resolve(ctx.config.dialect, &parts, ctx.config)
+                .ok_or_else(|| DbError::TableNotFound(parts.join(".")))?;
+            let scan_ctx = crate::sysrel::ScanContext {
+                catalog: ctx.catalog,
+                txn: ctx.txn,
+                session: ctx.config,
+            };
+            let rows = resolved.relation.scan(&scan_ctx, None)?;
+            Box::new(crate::sysrel::SystemRelationExec::new(columns, rows))
+        }
+        PhysicalPlan::Filter {
+            input, predicate, ..
+        } => {
+            let child = build_node(*input, ctx)?;
+            Box::new(FilterExec::new(child, predicate).with_limits(limits()))
+        }
+        PhysicalPlan::Rownum { input, .. } => {
+            let child = build_node(*input, ctx)?;
+            Box::new(RownumExec::new(child))
+        }
+        PhysicalPlan::RownumFilter {
+            input, predicate, ..
+        } => {
+            let child = build_node(*input, ctx)?;
+            Box::new(RownumFilterExec::new(child, predicate).with_limits(limits()))
+        }
+        PhysicalPlan::ConnectBy {
+            input,
+            condition,
+            start_with,
+            nocycle,
+            has_prior,
+            scan_width,
+            ..
+        } => {
+            let child = build_node(*input, ctx)?;
+            Box::new(
+                ConnectByExec::new(child, condition, start_with, nocycle, has_prior, scan_width)
+                    .with_limits(limits()),
+            )
+        }
+        PhysicalPlan::MergeJoin {
+            left,
+            right,
+            left_key,
+            right_key,
+            domain,
+            residual,
+            schema,
+        } => {
+            let left_exec = build_node(*left, ctx)?;
+            let right_exec = build_node(*right, ctx)?;
+            Box::new(
+                MergeJoinExec::new(
+                    left_exec, right_exec, left_key, right_key, domain, residual, schema,
+                )
+                .with_limits(limits()),
+            )
+        }
+        PhysicalPlan::IndexedNestedLoop {
+            left,
+            table,
+            partitions,
+            left_keys,
+            right_keys,
+            residual,
+            schema,
+            needed_columns,
+            left_key_types,
+            output_reachable,
+        } => {
+            let left_exec = build_node(*left, ctx)?;
+            Box::new(
+                IndexedNestedLoopExec::new(
+                    left_exec,
+                    Arc::clone(ctx.frozen),
+                    table,
+                    partitions,
+                    left_keys,
+                    right_keys,
+                    residual,
+                    schema,
+                    needed_columns,
+                    ctx.instr.clone(),
+                    &left_key_types,
+                    Some(output_reachable),
+                )
+                .with_limits(limits()),
+            )
+        }
+        PhysicalPlan::HashJoin {
+            left,
+            right,
+            join_type,
+            left_keys,
+            right_keys,
+            residual,
+            ..
+        } => {
+            let left_exec = build_node(*left, ctx)?;
+            let right_exec = build_node(*right, ctx)?;
+            Box::new(
+                HashJoinExec::new(
+                    left_exec, right_exec, join_type, left_keys, right_keys, residual,
+                )
+                .with_limits(limits()),
+            )
+        }
+        PhysicalPlan::NestedLoopJoin {
+            left,
+            right,
+            join_type,
+            predicate,
+            ..
+        } => {
+            let left_exec = build_node(*left, ctx)?;
+            let right_exec = build_node(*right, ctx)?;
+            Box::new(JoinExec::new(left_exec, right_exec, join_type, predicate).with_limits(limits()))
+        }
+        PhysicalPlan::UsingCoalesce {
+            input,
+            coalesce_pairs,
+            physical_width,
+            ..
+        } => {
+            let child = build_node(*input, ctx)?;
+            Box::new(UsingCoalesceExec::new(
+                child,
+                &coalesce_pairs,
+                physical_width,
+            ))
+        }
+        PhysicalPlan::HashAggregate {
+            input,
+            input_width,
+            group_exprs,
+            specs,
+            output_exprs,
+            having,
+            physical_schema,
+            carry_input_for_order,
+        } => {
+            let child = build_node(*input, ctx)?;
+            let agg = HashAggregateExec::new(
+                child,
+                input_width,
+                group_exprs,
+                specs,
+                output_exprs,
+                having,
+                physical_schema,
+            );
+            Box::new(if carry_input_for_order {
+                agg.with_input_carry().with_limits(limits())
+            } else {
+                agg.with_limits(limits())
+            })
+        }
+        PhysicalPlan::Project { input, exprs, schema } => {
+            let child = build_node(*input, ctx)?;
+            Box::new(ProjectExec::new(child, exprs, schema))
+        }
+        PhysicalPlan::ProjectWithInputCarry { input, exprs, schema } => {
+            let child = build_node(*input, ctx)?;
+            Box::new(ProjectExec::new_with_input_carry(child, exprs, schema))
+        }
+        PhysicalPlan::Distinct { input, width, .. } => {
+            let child = build_node(*input, ctx)?;
+            Box::new(if let Some(width) = width {
+                DistinctExec::new_with_width(child, width).with_limits(limits())
+            } else {
+                DistinctExec::new(child).with_limits(limits())
+            })
+        }
+        PhysicalPlan::SetOp {
+            left,
+            right,
+            op,
+            left_coercions,
+            right_coercions,
+            output_schema,
+        } => {
+            let mut left_exec = build_node(*left, ctx)?;
+            let mut right_exec = build_node(*right, ctx)?;
+            if let Some(coerced) = left_coercions {
+                left_exec = Box::new(CoerceExec::new(left_exec, coerced, output_schema.clone()));
+            }
+            if let Some(coerced) = right_coercions {
+                right_exec = Box::new(CoerceExec::new(right_exec, coerced, output_schema.clone()));
+            }
+            match op {
+                LogicalSetOpKind::UnionAll => Box::new(
+                    ConcatExec::new(left_exec, right_exec, output_schema).with_limits(limits()),
+                ),
+                LogicalSetOpKind::Intersect => Box::new(
+                    SetOpExec::new(SetOpKind::Intersect, left_exec, right_exec, output_schema)
+                        .with_limits(limits()),
+                ),
+                LogicalSetOpKind::Except => Box::new(
+                    SetOpExec::new(SetOpKind::Except, left_exec, right_exec, output_schema)
+                        .with_limits(limits()),
+                ),
+            }
+        }
+        PhysicalPlan::Sort { input, keys, .. } => {
+            let child = build_node(*input, ctx)?;
+            Box::new(SortExec::new(child, keys).with_limits(limits()))
+        }
+        PhysicalPlan::Limit {
+            input,
+            limit,
+            offset,
+            ..
+        } => {
+            let child = build_node(*input, ctx)?;
+            Box::new(LimitExec::new(child, limit, offset))
+        }
+    })
+}
+
+fn resolve_sequence_identities(
+    exprs: Vec<BoundExpr>,
+    catalog: &CatalogState,
+) -> Result<Vec<BoundExpr>, DbError> {
+    fn resolve(expr: BoundExpr, catalog: &CatalogState) -> Result<BoundExpr, DbError> {
+        match expr {
+            BoundExpr::SequenceRef {
+                sequence_id: None,
+                schema,
+                name,
+                op,
+            } => {
+                let sequence = catalog
+                    .sequence(&schema, &name)
+                    .ok_or_else(|| DbError::TableNotFound(format!("sequence {schema}.{name}")))?;
+                Ok(BoundExpr::SequenceRef {
+                    sequence_id: Some(sequence.id),
+                    schema,
+                    name,
+                    op,
+                })
+            }
+            other => map_bound_children_pub(other, |child| resolve(child, catalog)),
+        }
+    }
+    exprs
+        .into_iter()
+        .map(|expr| resolve(expr, catalog))
+        .collect()
+}

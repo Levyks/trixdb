@@ -1,0 +1,793 @@
+//! Bound expression evaluation, type inference, and tree-rewriting utilities.
+
+use sqlparser::ast::{BinaryOperator, UnaryOperator};
+use trixdb_core::{DataType, DbError, Row, Value};
+
+use crate::values::{NumericOp, coerce_value, negate_numeric, numeric_binary, value_to_display_string};
+
+use super::coerce::compare_sql_values;
+use super::functions::{eval_scalar, scalar_data_type};
+use super::{AggregateFunc, AggregateSpec, BoundExpr, SequenceOp};
+
+impl BoundExpr {
+    pub fn eval(&self, row: &Row, aggregate_values: Option<&[Value]>) -> Result<Value, DbError> {
+        match self {
+            Self::Literal(value) => Ok(value.clone()),
+            Self::SequenceRef { schema, name, .. } => Err(DbError::Internal(format!(
+                "sequence reference {schema}.{name} reached scalar evaluation unresolved"
+            ))),
+            Self::ScalarSubquery { slot, .. } => Err(DbError::Internal(format!(
+                "scalar subquery slot {slot} reached scalar evaluation without planner rewrite"
+            ))),
+            Self::ScalarSubqueryEval {
+                slot, evaluator, ..
+            } => evaluator.eval_slot(*slot, row),
+            Self::Column { index, .. } => row.values.get(*index).cloned().ok_or_else(|| {
+                DbError::Internal(format!("row column index {index} out of bounds"))
+            }),
+            Self::Unary { op, expr } => {
+                let value = expr.eval(row, aggregate_values)?;
+                eval_unary(*op, &value)
+            }
+            Self::Binary { left, op, right } => {
+                let a = left.eval(row, aggregate_values)?;
+                let b = right.eval(row, aggregate_values)?;
+                eval_binary(&a, op, &b)
+            }
+            Self::IsNull { expr, negated } => {
+                let is_null = expr.eval(row, aggregate_values)?.is_null();
+                Ok(Value::Bool(if *negated { !is_null } else { is_null }))
+            }
+            Self::IsBool {
+                expr,
+                value,
+                negated,
+            } => {
+                let v = expr.eval(row, aggregate_values)?;
+                let result = match v.truthy() {
+                    Some(actual) => actual == *value,
+                    None => false,
+                };
+                Ok(Value::Bool(if *negated { !result } else { result }))
+            }
+            Self::Between {
+                expr,
+                negated,
+                low,
+                high,
+            } => {
+                let value = expr.eval(row, aggregate_values)?;
+                let low = low.eval(row, aggregate_values)?;
+                let high = high.eval(row, aggregate_values)?;
+                let lower = compare_sql_values(&value, &low)?;
+                let upper = compare_sql_values(&value, &high)?;
+                let result = match (lower, upper) {
+                    (Some(lo), Some(hi)) => {
+                        Some(lo != std::cmp::Ordering::Less && hi != std::cmp::Ordering::Greater)
+                    }
+                    _ => None,
+                };
+                Ok(match result {
+                    Some(v) => Value::Bool(if *negated { !v } else { v }),
+                    None => Value::Null,
+                })
+            }
+            Self::InList {
+                expr,
+                list,
+                negated,
+            } => {
+                let needle = expr.eval(row, aggregate_values)?;
+                let mut saw_null = needle.is_null();
+                let mut found = false;
+                for item in list {
+                    let candidate = item.eval(row, aggregate_values)?;
+                    match compare_sql_values(&needle, &candidate)? {
+                        Some(std::cmp::Ordering::Equal) => found = true,
+                        None => saw_null = true,
+                        _ => {}
+                    }
+                }
+                if found {
+                    Ok(Value::Bool(!*negated))
+                } else if saw_null {
+                    Ok(Value::Null)
+                } else {
+                    Ok(Value::Bool(*negated))
+                }
+            }
+            Self::Like {
+                expr,
+                negated,
+                pattern,
+                case_insensitive,
+                escape_char,
+            } => {
+                let value = expr.eval(row, aggregate_values)?;
+                let pattern = pattern.eval(row, aggregate_values)?;
+                match (&value, &pattern) {
+                    (Value::Null, _) | (_, Value::Null) => Ok(Value::Null),
+                    (Value::Varchar(value), Value::Varchar(pattern)) => {
+                        let matched = like_match(value, pattern, *case_insensitive, *escape_char);
+                        Ok(Value::Bool(if *negated { !matched } else { matched }))
+                    }
+                    _ => Err(DbError::TypeMismatch(
+                        "LIKE requires string operands".into(),
+                    )),
+                }
+            }
+            Self::Scalar { func, args } => eval_scalar(*func, args, row, aggregate_values),
+            Self::Cast { expr, data_type } => {
+                coerce_value(expr.eval(row, aggregate_values)?, data_type)
+            }
+            Self::Case {
+                operand,
+                conditions,
+                else_result,
+            } => {
+                let operand_value = operand
+                    .as_ref()
+                    .map(|expr| expr.eval(row, aggregate_values))
+                    .transpose()?;
+                for (condition, result) in conditions {
+                    let matched = if let Some(operand_value) = &operand_value {
+                        let condition = condition.eval(row, aggregate_values)?;
+                        compare_sql_values(operand_value, &condition)?
+                            == Some(std::cmp::Ordering::Equal)
+                    } else {
+                        condition.eval(row, aggregate_values)?.truthy() == Some(true)
+                    };
+                    if matched {
+                        return result.eval(row, aggregate_values);
+                    }
+                }
+                match else_result {
+                    Some(expr) => expr.eval(row, aggregate_values),
+                    None => Ok(Value::Null),
+                }
+            }
+            Self::Aggregate(_) => Err(DbError::Internal(
+                "aggregate evaluated outside aggregate executor".into(),
+            )),
+            Self::AggregateRef(index) => aggregate_values
+                .and_then(|values| values.get(*index))
+                .cloned()
+                .ok_or_else(|| DbError::Internal("aggregate reference out of bounds".into())),
+        }
+    }
+
+    pub fn data_type(&self) -> DataType {
+        match self {
+            Self::SequenceRef { .. } => DataType::Int64,
+            Self::Literal(value) => match value {
+                Value::Null => DataType::Varchar { max_len: None },
+                Value::Bool(_) => DataType::Bool,
+                Value::Int64(_) => DataType::Int64,
+                Value::Float64(_) => DataType::Float64,
+                Value::Decimal(_) => DataType::Decimal {
+                    precision: None,
+                    scale: None,
+                },
+                Value::Varchar(_) => DataType::Varchar { max_len: None },
+                Value::Timestamp(_) => DataType::Timestamp,
+                Value::Bytes(_) => DataType::Bytes,
+            },
+            Self::Column { data_type, .. } => data_type.clone(),
+            Self::ScalarSubqueryEval { data_type, .. } => data_type.clone(),
+            Self::Unary { op, expr } => match op {
+                UnaryOperator::Not | UnaryOperator::BangNot => DataType::Bool,
+                _ => expr.data_type(),
+            },
+            Self::Binary { left, op, right } => match op {
+                BinaryOperator::Eq
+                | BinaryOperator::NotEq
+                | BinaryOperator::Gt
+                | BinaryOperator::GtEq
+                | BinaryOperator::Lt
+                | BinaryOperator::LtEq
+                | BinaryOperator::And
+                | BinaryOperator::Or => DataType::Bool,
+                BinaryOperator::StringConcat => DataType::Varchar { max_len: None },
+                BinaryOperator::Plus
+                | BinaryOperator::Minus
+                | BinaryOperator::Multiply
+                | BinaryOperator::Divide
+                | BinaryOperator::Modulo => {
+                    if matches!(left.data_type(), DataType::Float64)
+                        || matches!(right.data_type(), DataType::Float64)
+                    {
+                        DataType::Float64
+                    } else if matches!(left.data_type(), DataType::Decimal { .. })
+                        || matches!(right.data_type(), DataType::Decimal { .. })
+                        || matches!(op, BinaryOperator::Divide)
+                    {
+                        DataType::Decimal {
+                            precision: None,
+                            scale: None,
+                        }
+                    } else {
+                        DataType::Int64
+                    }
+                }
+                _ => DataType::Varchar { max_len: None },
+            },
+            Self::IsNull { .. }
+            | Self::IsBool { .. }
+            | Self::Between { .. }
+            | Self::InList { .. }
+            | Self::Like { .. } => DataType::Bool,
+            Self::Scalar { func, args } => scalar_data_type(*func, args),
+            Self::ScalarSubquery { data_type, .. } => data_type.clone(),
+            Self::Cast { data_type, .. } => data_type.clone(),
+            Self::Case {
+                conditions,
+                else_result,
+                ..
+            } => conditions
+                .iter()
+                .map(|(_, result)| result)
+                .chain(else_result.as_deref())
+                .find(|expr| !matches!(expr, Self::Literal(Value::Null)))
+                .map(Self::data_type)
+                .unwrap_or(DataType::Varchar { max_len: None }),
+            Self::Aggregate(spec) => match spec.func {
+                AggregateFunc::Count => DataType::Int64,
+                AggregateFunc::Sum | AggregateFunc::Avg => DataType::Decimal {
+                    precision: None,
+                    scale: None,
+                },
+                AggregateFunc::Min | AggregateFunc::Max => spec
+                    .arg
+                    .as_ref()
+                    .map_or(DataType::Varchar { max_len: None }, |arg| arg.data_type()),
+            },
+            Self::AggregateRef(_) => DataType::Varchar { max_len: None },
+        }
+    }
+}
+
+fn eval_unary(op: UnaryOperator, value: &Value) -> Result<Value, DbError> {
+    match op {
+        UnaryOperator::Minus => negate_numeric(value),
+        UnaryOperator::Plus => Ok(value.clone()),
+        UnaryOperator::Not | UnaryOperator::BangNot => match value.truthy() {
+            Some(v) => Ok(Value::Bool(!v)),
+            None if value.is_null() => Ok(Value::Null),
+            None => Err(DbError::TypeMismatch("NOT requires a boolean value".into())),
+        },
+        _ => Err(DbError::Unsupported(format!(
+            "unsupported unary operator `{op}`"
+        ))),
+    }
+}
+
+pub(super) fn eval_binary(
+    left: &Value,
+    op: &BinaryOperator,
+    right: &Value,
+) -> Result<Value, DbError> {
+    use std::cmp::Ordering;
+    match op {
+        BinaryOperator::Eq => Ok(match compare_sql_values(left, right)? {
+            Some(Ordering::Equal) => Value::Bool(true),
+            Some(_) => Value::Bool(false),
+            None => Value::Null,
+        }),
+        BinaryOperator::NotEq => Ok(match compare_sql_values(left, right)? {
+            Some(Ordering::Equal) => Value::Bool(false),
+            Some(_) => Value::Bool(true),
+            None => Value::Null,
+        }),
+        BinaryOperator::Gt | BinaryOperator::GtEq | BinaryOperator::Lt | BinaryOperator::LtEq => {
+            let Some(ordering) = compare_sql_values(left, right)? else {
+                return Ok(Value::Null);
+            };
+            let result = match op {
+                BinaryOperator::Gt => ordering == Ordering::Greater,
+                BinaryOperator::GtEq => ordering != Ordering::Less,
+                BinaryOperator::Lt => ordering == Ordering::Less,
+                BinaryOperator::LtEq => ordering != Ordering::Greater,
+                _ => unreachable!(),
+            };
+            Ok(Value::Bool(result))
+        }
+        BinaryOperator::And => match (left.truthy(), right.truthy()) {
+            (Some(false), _) | (_, Some(false)) => Ok(Value::Bool(false)),
+            (Some(true), Some(true)) => Ok(Value::Bool(true)),
+            (None, _) | (_, None) if left.is_null() || right.is_null() => Ok(Value::Null),
+            _ => Err(DbError::TypeMismatch(
+                "AND requires boolean operands".into(),
+            )),
+        },
+        BinaryOperator::Or => match (left.truthy(), right.truthy()) {
+            (Some(true), _) | (_, Some(true)) => Ok(Value::Bool(true)),
+            (Some(false), Some(false)) => Ok(Value::Bool(false)),
+            (None, _) | (_, None) if left.is_null() || right.is_null() => Ok(Value::Null),
+            _ => Err(DbError::TypeMismatch("OR requires boolean operands".into())),
+        },
+        BinaryOperator::Plus => numeric_binary(left, right, NumericOp::Add),
+        BinaryOperator::Minus => numeric_binary(left, right, NumericOp::Sub),
+        BinaryOperator::Multiply => numeric_binary(left, right, NumericOp::Mul),
+        BinaryOperator::Divide => numeric_binary(left, right, NumericOp::Div),
+        BinaryOperator::Modulo => numeric_binary(left, right, NumericOp::Mod),
+        BinaryOperator::StringConcat => {
+            if left.is_null() && right.is_null() {
+                return Ok(Value::Null);
+            }
+            let a = if left.is_null() {
+                String::new()
+            } else {
+                value_to_display_string(left)
+            };
+            let b = if right.is_null() {
+                String::new()
+            } else {
+                value_to_display_string(right)
+            };
+            Ok(Value::Varchar(format!("{a}{b}")))
+        }
+        _ => Err(DbError::Unsupported(format!(
+            "unsupported binary operator `{op}`"
+        ))),
+    }
+}
+
+fn like_match(
+    value: &str,
+    pattern: &str,
+    case_insensitive: bool,
+    escape_char: Option<char>,
+) -> bool {
+    fn inner(value: &[char], pattern: &[char], ci: bool, escape_char: Option<char>) -> bool {
+        if pattern.is_empty() {
+            return value.is_empty();
+        }
+
+        let mut literal = pattern[0];
+        let mut consumed = 1;
+        let mut escaped = false;
+        if Some(literal) == escape_char {
+            escaped = true;
+            if pattern.len() > 1 {
+                literal = pattern[1];
+                consumed = 2;
+            }
+        }
+
+        if !escaped && literal == '%' {
+            for skip in 0..=value.len() {
+                if inner(&value[skip..], &pattern[consumed..], ci, escape_char) {
+                    return true;
+                }
+            }
+            return false;
+        }
+        if !escaped && literal == '_' {
+            return !value.is_empty() && inner(&value[1..], &pattern[consumed..], ci, escape_char);
+        }
+        if value.is_empty() {
+            return false;
+        }
+        let eq = if ci {
+            literal.eq_ignore_ascii_case(&value[0])
+        } else {
+            literal == value[0]
+        };
+        eq && inner(&value[1..], &pattern[consumed..], ci, escape_char)
+    }
+    inner(
+        &value.chars().collect::<Vec<_>>(),
+        &pattern.chars().collect::<Vec<_>>(),
+        case_insensitive,
+        escape_char,
+    )
+}
+
+/// Shift every column index in a bound subtree by a constant. Used exactly
+/// once: PRIOR operands bind against the parent half of the CONNECT BY
+/// concatenated evaluation row, whose base is the child half's width. The
+/// transform is total over the tree because the operand's column references
+/// can only mean parent columns — every other leaf kind carries no row index.
+pub fn shift_bound_columns(expr: BoundExpr, shift: usize) -> Result<BoundExpr, DbError> {
+    if let BoundExpr::Column { index, data_type } = expr {
+        return Ok(BoundExpr::Column {
+            index: index + shift,
+            data_type,
+        });
+    }
+    crate::planner::map_bound_children_pub(expr, |child| shift_bound_columns(child, shift))
+}
+
+/// Demand-driven variant of the scalar-subquery rewrite: placeholders
+/// become self-contained `ScalarSubqueryEval` nodes sharing one evaluator,
+/// so each subquery runs exactly when a consuming expression demands its
+/// value — never for rows or branches that never read it. No row-layout
+/// surgery is involved, which is the point: CASE/COALESCE short-circuit
+/// semantics (Oracle-verified) fall out of ordinary expression evaluation.
+pub fn rewrite_scalar_subqueries_lazy(
+    expr: &BoundExpr,
+    slot_types: &[DataType],
+    evaluator: &std::sync::Arc<crate::executor::ScalarSubqueryEvaluator>,
+) -> Result<BoundExpr, DbError> {
+    if let BoundExpr::ScalarSubquery { slot, data_type } = expr {
+        return Ok(BoundExpr::ScalarSubqueryEval {
+            slot: *slot,
+            data_type: slot_types
+                .get(*slot)
+                .cloned()
+                .unwrap_or_else(|| data_type.clone()),
+            evaluator: std::sync::Arc::clone(evaluator),
+        });
+    }
+    crate::planner::map_bound_children_pub(expr.clone(), |child| {
+        rewrite_scalar_subqueries_lazy(&child, slot_types, evaluator)
+    })
+}
+
+/// Return direct child expressions in deterministic evaluation order. This is
+/// a binder/planner utility; it deliberately includes aggregate arguments so
+/// callers can decide whether to cross aggregate boundaries themselves.
+pub fn child_exprs(expr: &BoundExpr) -> Vec<&BoundExpr> {
+    match expr {
+        BoundExpr::SequenceRef { .. }
+        | BoundExpr::ScalarSubquery { .. }
+        | BoundExpr::ScalarSubqueryEval { .. } => vec![],
+        BoundExpr::Unary { expr, .. }
+        | BoundExpr::IsNull { expr, .. }
+        | BoundExpr::IsBool { expr, .. }
+        | BoundExpr::Cast { expr, .. } => vec![expr],
+        BoundExpr::Binary { left, right, .. } => vec![left, right],
+        BoundExpr::Between {
+            expr, low, high, ..
+        } => vec![expr, low, high],
+        BoundExpr::InList { expr, list, .. } => {
+            let mut out = Vec::with_capacity(list.len() + 1);
+            out.push(expr.as_ref());
+            out.extend(list.iter());
+            out
+        }
+        BoundExpr::Like { expr, pattern, .. } => vec![expr, pattern],
+        BoundExpr::Scalar { args, .. } => args.iter().collect(),
+        BoundExpr::Case {
+            operand,
+            conditions,
+            else_result,
+        } => {
+            let mut out = Vec::new();
+            if let Some(operand) = operand {
+                out.push(operand.as_ref());
+            }
+            for (condition, result) in conditions {
+                out.push(condition);
+                out.push(result);
+            }
+            if let Some(else_result) = else_result {
+                out.push(else_result.as_ref());
+            }
+            out
+        }
+        BoundExpr::Aggregate(spec) => spec.arg.as_deref().into_iter().collect(),
+        BoundExpr::Literal(_) | BoundExpr::Column { .. } | BoundExpr::AggregateRef(_) => Vec::new(),
+    }
+}
+
+pub fn contains_aggregate(expr: &BoundExpr) -> bool {
+    match expr {
+        BoundExpr::Aggregate(_) => true,
+        BoundExpr::Unary { expr, .. }
+        | BoundExpr::IsNull { expr, .. }
+        | BoundExpr::IsBool { expr, .. }
+        | BoundExpr::Cast { expr, .. } => contains_aggregate(expr),
+        BoundExpr::Binary { left, right, .. } => {
+            contains_aggregate(left) || contains_aggregate(right)
+        }
+        BoundExpr::Between {
+            expr, low, high, ..
+        } => contains_aggregate(expr) || contains_aggregate(low) || contains_aggregate(high),
+        BoundExpr::InList { expr, list, .. } => {
+            contains_aggregate(expr) || list.iter().any(contains_aggregate)
+        }
+        BoundExpr::Like { expr, pattern, .. } => {
+            contains_aggregate(expr) || contains_aggregate(pattern)
+        }
+        BoundExpr::Scalar { args, .. } => args.iter().any(contains_aggregate),
+        BoundExpr::Case {
+            operand,
+            conditions,
+            else_result,
+        } => {
+            operand
+                .as_ref()
+                .is_some_and(|expr| contains_aggregate(expr))
+                || conditions.iter().any(|(condition, result)| {
+                    contains_aggregate(condition) || contains_aggregate(result)
+                })
+                || else_result
+                    .as_ref()
+                    .is_some_and(|expr| contains_aggregate(expr))
+        }
+        _ => false,
+    }
+}
+
+/// Replace aggregate subtrees with ordinal references while collecting their
+/// specs in first-use order.
+pub fn collect_aggregates(expr: &BoundExpr, specs: &mut Vec<AggregateSpec>) -> BoundExpr {
+    match expr {
+        BoundExpr::Aggregate(spec) => {
+            let mut spec = spec.clone();
+            if let Some(arg) = &spec.arg {
+                spec.arg = Some(Box::new(collect_aggregates(arg, specs)));
+            }
+            specs.push(spec);
+            BoundExpr::AggregateRef(specs.len() - 1)
+        }
+        BoundExpr::Unary { op, expr } => BoundExpr::Unary {
+            op: *op,
+            expr: Box::new(collect_aggregates(expr, specs)),
+        },
+        BoundExpr::Binary { left, op, right } => BoundExpr::Binary {
+            left: Box::new(collect_aggregates(left, specs)),
+            op: op.clone(),
+            right: Box::new(collect_aggregates(right, specs)),
+        },
+        BoundExpr::IsNull { expr, negated } => BoundExpr::IsNull {
+            expr: Box::new(collect_aggregates(expr, specs)),
+            negated: *negated,
+        },
+        BoundExpr::IsBool {
+            expr,
+            value,
+            negated,
+        } => BoundExpr::IsBool {
+            expr: Box::new(collect_aggregates(expr, specs)),
+            value: *value,
+            negated: *negated,
+        },
+        BoundExpr::Between {
+            expr,
+            negated,
+            low,
+            high,
+        } => BoundExpr::Between {
+            expr: Box::new(collect_aggregates(expr, specs)),
+            negated: *negated,
+            low: Box::new(collect_aggregates(low, specs)),
+            high: Box::new(collect_aggregates(high, specs)),
+        },
+        BoundExpr::InList {
+            expr,
+            list,
+            negated,
+        } => BoundExpr::InList {
+            expr: Box::new(collect_aggregates(expr, specs)),
+            list: list
+                .iter()
+                .map(|item| collect_aggregates(item, specs))
+                .collect(),
+            negated: *negated,
+        },
+        BoundExpr::Like {
+            expr,
+            negated,
+            pattern,
+            case_insensitive,
+            escape_char,
+        } => BoundExpr::Like {
+            expr: Box::new(collect_aggregates(expr, specs)),
+            negated: *negated,
+            pattern: Box::new(collect_aggregates(pattern, specs)),
+            case_insensitive: *case_insensitive,
+            escape_char: *escape_char,
+        },
+        BoundExpr::Scalar { func, args } => BoundExpr::Scalar {
+            func: *func,
+            args: args
+                .iter()
+                .map(|arg| collect_aggregates(arg, specs))
+                .collect(),
+        },
+        BoundExpr::Cast { expr, data_type } => BoundExpr::Cast {
+            expr: Box::new(collect_aggregates(expr, specs)),
+            data_type: data_type.clone(),
+        },
+        BoundExpr::Case {
+            operand,
+            conditions,
+            else_result,
+        } => BoundExpr::Case {
+            operand: operand
+                .as_ref()
+                .map(|expr| Box::new(collect_aggregates(expr, specs))),
+            conditions: conditions
+                .iter()
+                .map(|(condition, result)| {
+                    (
+                        collect_aggregates(condition, specs),
+                        collect_aggregates(result, specs),
+                    )
+                })
+                .collect(),
+            else_result: else_result
+                .as_ref()
+                .map(|expr| Box::new(collect_aggregates(expr, specs))),
+        },
+        other => other.clone(),
+    }
+}
+
+/// True when the expression tree contains any sequence pseudocolumn reference.
+pub fn contains_sequence_ref(expr: &BoundExpr) -> bool {
+    if matches!(expr, BoundExpr::SequenceRef { .. }) {
+        return true;
+    }
+    child_exprs(expr).into_iter().any(contains_sequence_ref)
+}
+
+/// Distinct sequence identities referenced with `NEXTVAL`, in first-use
+/// (lexical evaluation) order. Per-row allocation follows this order exactly
+/// so duplicate references in one row share a single allocated value (Q2.2).
+pub fn nextval_sequences_in_order(exprs: &[BoundExpr]) -> Vec<(Option<u32>, String, String)> {
+    fn walk(expr: &BoundExpr, out: &mut Vec<(Option<u32>, String, String)>) {
+        if let BoundExpr::SequenceRef {
+            sequence_id,
+            schema,
+            name,
+            op,
+        } = expr
+        {
+            if *op == SequenceOp::Next {
+                let key = (*sequence_id, schema.clone(), name.clone());
+                if !out.contains(&key) {
+                    out.push(key);
+                }
+            }
+            return;
+        }
+        for child in child_exprs(expr) {
+            walk(child, out);
+        }
+    }
+    let mut out = Vec::new();
+    for expr in exprs {
+        walk(expr, &mut out);
+    }
+    out
+}
+
+/// Rewrite every sequence reference in the tree to an Int64 literal using
+/// first the row-local allocation map, then session CURRVAL state. `currval`
+/// is keyed by resolved sequence id; unresolved ids or missing CURRVAL state
+/// are structured errors, exactly as Oracle raises ORA-08002. Aggregates are
+/// never rewritten across: a reference inside one is a binding-time bug.
+pub fn materialize_sequence_refs(
+    expr: &BoundExpr,
+    row_values: &std::collections::HashMap<u32, i64>,
+    currval: &std::collections::HashMap<u32, i64>,
+) -> Result<BoundExpr, DbError> {
+    let m = |inner: &BoundExpr| materialize_sequence_refs(inner, row_values, currval);
+    let b = |inner: &BoundExpr| -> Result<Box<BoundExpr>, DbError> { Ok(Box::new(m(inner)?)) };
+    Ok(match expr {
+        BoundExpr::ScalarSubquery { .. } => expr.clone(),
+        BoundExpr::ScalarSubqueryEval { .. } => expr.clone(),
+        BoundExpr::SequenceRef {
+            sequence_id,
+            schema,
+            name,
+            op,
+        } => {
+            let id = sequence_id.ok_or_else(|| {
+                DbError::Internal(format!("sequence reference {schema}.{name} never resolved"))
+            })?;
+            let value = match op {
+                SequenceOp::Next => row_values.get(&id).copied().ok_or_else(|| {
+                    DbError::Internal(format!(
+                        "row-local NEXTVAL allocation missing for sequence {schema}.{name}"
+                    ))
+                })?,
+                SequenceOp::Current => row_values
+                    .get(&id)
+                    .or_else(|| currval.get(&id))
+                    .copied()
+                    .ok_or_else(|| {
+                        DbError::Constraint(format!(
+                            "CURRVAL before NEXTVAL for sequence {schema}.{name}"
+                        ))
+                    })?,
+            };
+            BoundExpr::Literal(Value::Int64(value))
+        }
+        BoundExpr::Literal(_) | BoundExpr::Column { .. } | BoundExpr::AggregateRef(_) => {
+            expr.clone()
+        }
+        BoundExpr::Unary { op, expr: inner } => BoundExpr::Unary {
+            op: *op,
+            expr: b(inner)?,
+        },
+        BoundExpr::Binary { left, op, right } => BoundExpr::Binary {
+            left: b(left)?,
+            op: op.clone(),
+            right: b(right)?,
+        },
+        BoundExpr::IsNull {
+            expr: inner,
+            negated,
+        } => BoundExpr::IsNull {
+            expr: b(inner)?,
+            negated: *negated,
+        },
+        BoundExpr::IsBool {
+            expr: inner,
+            value,
+            negated,
+        } => BoundExpr::IsBool {
+            expr: b(inner)?,
+            value: *value,
+            negated: *negated,
+        },
+        BoundExpr::Between {
+            expr: inner,
+            negated,
+            low,
+            high,
+        } => BoundExpr::Between {
+            expr: b(inner)?,
+            negated: *negated,
+            low: b(low)?,
+            high: b(high)?,
+        },
+        BoundExpr::InList {
+            expr: inner,
+            list,
+            negated,
+        } => BoundExpr::InList {
+            expr: b(inner)?,
+            list: list.iter().map(&m).collect::<Result<Vec<_>, _>>()?,
+            negated: *negated,
+        },
+        BoundExpr::Like {
+            expr: inner,
+            negated,
+            pattern,
+            case_insensitive,
+            escape_char,
+        } => BoundExpr::Like {
+            expr: b(inner)?,
+            negated: *negated,
+            pattern: b(pattern)?,
+            case_insensitive: *case_insensitive,
+            escape_char: *escape_char,
+        },
+        BoundExpr::Scalar { func, args } => BoundExpr::Scalar {
+            func: *func,
+            args: args.iter().map(&m).collect::<Result<Vec<_>, _>>()?,
+        },
+        BoundExpr::Cast {
+            expr: inner,
+            data_type,
+        } => BoundExpr::Cast {
+            expr: b(inner)?,
+            data_type: data_type.clone(),
+        },
+        BoundExpr::Case {
+            operand,
+            conditions,
+            else_result,
+        } => BoundExpr::Case {
+            operand: operand.as_deref().map(m).transpose()?.map(Box::new),
+            conditions: conditions
+                .iter()
+                .map(|(condition, result)| Ok((m(condition)?, m(result)?)))
+                .collect::<Result<Vec<(BoundExpr, BoundExpr)>, DbError>>()?,
+            else_result: else_result.as_deref().map(m).transpose()?.map(Box::new),
+        },
+        BoundExpr::Aggregate(spec) => {
+            if spec.arg.as_deref().is_some_and(contains_sequence_ref) {
+                return Err(DbError::Internal(
+                    "sequence reference reached materialization inside an aggregate".into(),
+                ));
+            }
+            BoundExpr::Aggregate(spec.clone())
+        }
+    })
+}

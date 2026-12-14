@@ -1,0 +1,720 @@
+//! Filtering, projection, scalar subqueries, ROWNUM, coercion, and limit operators.
+
+
+use trixdb_core::{ColumnMeta, DataType, DbError, Row, Value};
+
+use crate::expr::BoundExpr;
+use super::{
+    Executor, OperatorLimits,
+};
+
+pub struct FilterExec {
+    input: Box<dyn Executor>,
+    predicate: BoundExpr,
+    limits: OperatorLimits,
+    examined: u64,
+}
+
+impl FilterExec {
+    pub fn new(input: Box<dyn Executor>, predicate: BoundExpr) -> Self {
+        Self {
+            input,
+            predicate,
+            limits: OperatorLimits::default(),
+            examined: 0,
+        }
+    }
+
+    pub(crate) fn with_limits(mut self, limits: OperatorLimits) -> Self {
+        self.limits = limits;
+        self
+    }
+}
+
+impl Executor for FilterExec {
+    fn schema(&self) -> &[ColumnMeta] {
+        self.input.schema()
+    }
+
+    fn next_row(&mut self) -> Result<Option<Row>, DbError> {
+        while let Some(row) = self.input.next_row()? {
+            // Rejection loops are unbounded work — a selective filter over a
+            // large input must stay cancellable between matching rows.
+            self.examined += 1;
+            if self.examined.is_multiple_of(256) {
+                self.limits.cancel.check()?;
+            }
+            if self.predicate.eval(&row, None)?.truthy() == Some(true) {
+                return Ok(Some(row));
+            }
+        }
+        Ok(None)
+    }
+
+    fn drain(
+        &mut self,
+        sink: &mut dyn FnMut(&mut Row) -> Result<(), DbError>,
+    ) -> Result<(), DbError> {
+        let predicate = &self.predicate;
+        let limits = &self.limits;
+        let mut examined = self.examined;
+        let result = self.input.drain(&mut |row| {
+            examined += 1;
+            if examined.is_multiple_of(256) {
+                limits.cancel.check()?;
+            }
+            if predicate.eval(row, None)?.truthy() == Some(true) {
+                sink(row)?;
+            }
+            Ok(())
+        });
+        self.examined = examined;
+        result
+    }
+}
+
+pub struct ProjectExec {
+    input: Box<dyn Executor>,
+    expressions: Vec<BoundExpr>,
+    direct_projection: Option<Vec<usize>>,
+    schema: Vec<ColumnMeta>,
+    append_input_row: bool,
+}
+
+impl ProjectExec {
+    pub fn new(
+        input: Box<dyn Executor>,
+        expressions: Vec<BoundExpr>,
+        schema: Vec<ColumnMeta>,
+    ) -> Self {
+        let direct_projection = Self::compute_direct_projection(&expressions, false);
+        Self {
+            input,
+            expressions,
+            direct_projection,
+            schema,
+            append_input_row: false,
+        }
+    }
+
+    /// Project expressions and append the complete input row after the
+    /// projected values. The planner uses this internal representation only
+    /// to evaluate ORDER BY terms that are not themselves projected; the extra
+    /// values are stripped before rows reach the public cursor.
+    pub fn new_with_input_carry(
+        input: Box<dyn Executor>,
+        expressions: Vec<BoundExpr>,
+        schema: Vec<ColumnMeta>,
+    ) -> Self {
+        Self {
+            input,
+            expressions,
+            direct_projection: None,
+            schema,
+            append_input_row: true,
+        }
+    }
+}
+
+impl ProjectExec {
+    fn compute_direct_projection(
+        expressions: &[BoundExpr],
+        append_input_row: bool,
+    ) -> Option<Vec<usize>> {
+        if append_input_row {
+            return None;
+        }
+        let indexes = expressions
+            .iter()
+            .map(|expression| match expression {
+                BoundExpr::Column { index, .. } => Some(*index),
+                _ => None,
+            })
+            .collect::<Option<Vec<_>>>()?;
+        let unique = indexes
+            .iter()
+            .collect::<std::collections::BTreeSet<_>>()
+            .len();
+        (unique == indexes.len()).then_some(indexes)
+    }
+}
+
+impl Executor for ProjectExec {
+    fn schema(&self) -> &[ColumnMeta] {
+        &self.schema
+    }
+
+    /// Projection is cardinality-preserving: one output row per input row,
+    /// so the exact input count is the exact output count.
+    fn count_output_exact(&mut self) -> Result<Option<u64>, DbError> {
+        self.input.count_output_exact()
+    }
+
+    fn next_row(&mut self) -> Result<Option<Row>, DbError> {
+        let Some(row) = self.input.next_row()? else {
+            return Ok(None);
+        };
+        if let Some(indexes) = &self.direct_projection {
+            let mut source = row.values;
+            let mut values = Vec::with_capacity(indexes.len());
+            for index in indexes {
+                let Some(value) = source.get_mut(*index) else {
+                    return Err(DbError::Internal(format!(
+                        "row column index {index} out of bounds"
+                    )));
+                };
+                values.push(std::mem::replace(value, Value::Null));
+            }
+            return Ok(Some(Row::new(values)));
+        }
+        let mut values = Vec::with_capacity(self.expressions.len());
+        for expression in &self.expressions {
+            values.push(expression.eval(&row, None)?);
+        }
+        if self.append_input_row {
+            values.extend(row.values);
+        }
+        Ok(Some(Row::new(values)))
+    }
+
+    fn drain(
+        &mut self,
+        sink: &mut dyn FnMut(&mut Row) -> Result<(), DbError>,
+    ) -> Result<(), DbError> {
+        // Projection builds an owned output row per input regardless of the
+        // consumption mode, but draining still skips every per-row cost
+        // below this operator (scan copies, intermediate dispatch). Values
+        // are cloned rather than moved out of the drained row: a projection
+        // may reference one input position more than once.
+        let direct = self.direct_projection.clone();
+        let expressions = &self.expressions;
+        let append_input_row = self.append_input_row;
+        self.input.drain(&mut |row| {
+            let mut projected = if let Some(indexes) = &direct {
+                let mut values = Vec::with_capacity(indexes.len());
+                for index in indexes {
+                    let Some(value) = row.values.get(*index) else {
+                        return Err(DbError::Internal(format!(
+                            "row column index {index} out of bounds"
+                        )));
+                    };
+                    values.push(value.clone());
+                }
+                Row::new(values)
+            } else {
+                let mut values = Vec::with_capacity(expressions.len());
+                for expression in expressions {
+                    values.push(expression.eval(row, None)?);
+                }
+                if append_input_row {
+                    values.extend(row.values.iter().cloned());
+                }
+                Row::new(values)
+            };
+            sink(&mut projected)
+        })
+    }
+}
+
+/// Runtime materials a scalar-subquery evaluation needs to re-plan its
+/// captured query per row. Everything is Arc-shared or cheap-cloned from the
+/// outer statement's planning context: row scans read through the SAME
+/// frozen view (exact statement-level read consistency), the catalog is the
+/// SAME pinned cut, and the side transaction exists purely because the
+/// planner's read context requires one for partition metadata visibility —
+/// never for row data.
+pub struct ScalarSubqueryRuntime {
+    pub storage: trixdb_storage::Storage,
+    pub catalog: std::sync::Arc<crate::catalog::CatalogState>,
+    pub frozen: std::sync::Arc<trixdb_storage::FrozenReadView>,
+    pub config: crate::SessionConfig,
+    pub binds: Vec<Value>,
+    pub layout: crate::params::BindLayout,
+    pub cancel: crate::cancel::Cancel,
+}
+
+/// One scalar subquery captured in a projection: the original query AST
+/// (correlation is resolved at bind time inside re-planning, never by text
+/// rewriting), the input-row scope it correlates against, the probed output
+/// type, and whether probe binding observed any outer reference — the
+/// uncorrelated case evaluates once and caches.
+pub struct ScalarSubquerySpec {
+    pub query: sqlparser::ast::Query,
+    pub outer_scope: crate::expr::Scope,
+    pub data_type: DataType,
+    pub correlated: bool,
+    /// EXISTS evaluation: stop at the first row instead of raising the
+    /// multi-row error — row presence is the whole semantics.
+    pub first_row_only: bool,
+    /// Precomputed AST column-usage analysis so fallback re-planning never
+    /// re-walks the subquery AST per outer row.
+    pub(crate) column_usage: crate::planner::QueryColumnUsage,
+    /// Precompiled value-independent plan for simple single-table correlated
+    /// or uncorrelated subqueries (zero AST re-analysis or re-planning per row).
+    pub(crate) simple_plan: Option<std::sync::Arc<crate::simple_plan::SimpleSelectPlan>>,
+}
+
+/// Demand-driven scalar-subquery evaluation context shared by every
+/// reference within one statement execution. The planner rewrites scalar
+/// subquery markers into self-contained expression nodes carrying an `Arc`
+/// to this evaluator; evaluation happens exactly when an expression consumes
+/// the value — CASE/COALESCE branches that are never selected never run
+/// their subquery, so a multi-row branch only raises when actually selected
+/// (Oracle-verified short-circuit semantics). Correlated captures re-plan
+/// per row with outer references substituted as literals — the engine's
+/// literal-baking architecture — at documented re-plan cost; uncorrelated
+/// captures evaluate at most once per execution behind the cache.
+///
+/// Consistency: every evaluation plans and scans through the statement's
+/// pinned catalog and frozen read view, so all rows observe one read view.
+/// The lazily-created side transaction exists purely because the planner's
+/// read context requires one for partition metadata visibility — never for
+/// row data.
+pub struct ScalarSubqueryEvaluator {
+    specs: Vec<ScalarSubquerySpec>,
+    runtime: ScalarSubqueryRuntime,
+    txn: std::sync::Mutex<Option<trixdb_storage::Transaction>>,
+    cache: Vec<std::sync::Mutex<Option<Value>>>,
+}
+
+impl ScalarSubqueryEvaluator {
+    pub fn new(specs: Vec<ScalarSubquerySpec>, runtime: ScalarSubqueryRuntime) -> Self {
+        let cache = specs.iter().map(|_| std::sync::Mutex::new(None)).collect();
+        Self {
+            specs,
+            runtime,
+            txn: std::sync::Mutex::new(None),
+            cache,
+        }
+    }
+
+    pub fn slot_count(&self) -> usize {
+        self.specs.len()
+    }
+
+    /// Evaluate one slot against the current expression row. Demand-driven:
+    /// invoked exactly when the consuming expression evaluates.
+    pub fn eval_slot(&self, slot: usize, row: &Row) -> Result<Value, DbError> {
+        let spec = self.specs.get(slot).ok_or_else(|| {
+            DbError::Internal(format!("scalar subquery slot {slot} out of range"))
+        })?;
+        if !spec.correlated {
+            let cached = self.cache[slot].lock().unwrap();
+            if let Some(value) = &*cached {
+                return Ok(value.clone());
+            }
+        }
+        let value = self.eval_slot_uncached(spec, row)?;
+        if !spec.correlated {
+            *self.cache[slot].lock().unwrap() = Some(value.clone());
+        }
+        Ok(value)
+    }
+
+    fn eval_slot_uncached(
+        &self,
+        spec: &ScalarSubquerySpec,
+        row: &Row,
+    ) -> Result<Value, DbError> {
+        self.runtime.cancel.check()?;
+        let mut txn_guard = self.txn.lock().unwrap();
+        if txn_guard.is_none() {
+            *txn_guard = Some(self.runtime.storage.begin()?);
+        }
+        let txn = txn_guard.as_ref().unwrap();
+        let outer_len = spec.outer_scope.columns.len().min(row.values.len());
+        if let Some(simple) = &spec.simple_plan
+            && simple.catalog_generation == self.runtime.catalog.generation()
+        {
+            let row_limit = if spec.first_row_only {
+                Some(1)
+            } else {
+                Some(2)
+            };
+            let (_, rows) = crate::simple_plan::execute_simple_select_with_outer(
+                simple,
+                txn,
+                Some(&self.runtime.frozen),
+                &self.runtime.catalog,
+                &self.runtime.config,
+                &self.runtime.binds,
+                Some(&row.values[..outer_len]),
+                row_limit,
+                None,
+                &self.runtime.cancel,
+            )?;
+            return match rows.len() {
+                0 => Ok(Value::Null),
+                1 if spec.first_row_only => Ok(Value::Int64(1)),
+                1 => Ok(rows.into_iter().next().unwrap().values.into_iter().next().unwrap_or(Value::Null)),
+                _ if spec.first_row_only => Ok(Value::Int64(1)),
+                _ => Err(DbError::SingleRowSubqueryMultiRow),
+            };
+        }
+        let outer_values = std::sync::Arc::new(row.values[..outer_len].to_vec());
+        let used_outer = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let ctx = crate::planner::ReadContext {
+            txn,
+            frozen: &self.runtime.frozen,
+            catalog: &self.runtime.catalog,
+            config: &self.runtime.config,
+            binds: &self.runtime.binds,
+            layout: &self.runtime.layout,
+            partition_trace: None,
+            explain_only: false,
+            view_path: &[],
+            instr: None,
+            cancel: self.runtime.cancel.clone(),
+            subquery_outer: Some((spec.outer_scope.clone(), Some(outer_values))),
+            outer_used_out: Some(used_outer.clone()),
+            storage: Some(self.runtime.storage.clone()),
+            catalog_pin: Some(self.runtime.catalog.clone()),
+        };
+        let planned =
+            crate::planner::plan_query_with_column_usage(&spec.query, &ctx, &spec.column_usage)?;
+        let mut exec = planned.exec;
+        let first = exec.next_row()?;
+        let value = match first {
+            None => Value::Null,
+            Some(first_row) => {
+                if spec.first_row_only {
+                    // EXISTS: row presence is the entire semantics. The
+                    // marker must be non-null whenever a row exists —
+                    // including aggregate rows whose value is itself NULL
+                    // (`SELECT MAX(x) FROM ...` over empty input) — and must
+                    // not depend on the projection's values at all.
+                    Value::Int64(1)
+                } else {
+                    if exec.next_row()?.is_some() {
+                        return Err(DbError::SingleRowSubqueryMultiRow);
+                    }
+                    first_row.values.into_iter().next().unwrap_or(Value::Null)
+                }
+            }
+        };
+        Ok(value)
+    }
+}
+
+impl std::fmt::Debug for ScalarSubqueryEvaluator {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ScalarSubqueryEvaluator")
+            .field("specs", &self.specs.len())
+            .finish()
+    }
+}
+
+/// Expression identity is semantic, not runtime: two evaluators carrying the
+/// same specs are the same plan element regardless of execution machinery.
+impl PartialEq for ScalarSubqueryEvaluator {
+    fn eq(&self, other: &Self) -> bool {
+        self.specs.len() == other.specs.len()
+            && self
+                .specs
+                .iter()
+                .zip(&other.specs)
+                .all(|(a, b)| {
+                    a.data_type == b.data_type
+                        && a.correlated == b.correlated
+                        && a.first_row_only == b.first_row_only
+                })
+    }
+}
+
+/// Appends scalar-subquery values to every input row (one column per spec,
+/// in slot order). Per row the captured query re-plans with correlated
+/// references substituted as literals from the row itself — the engine's
+/// literal-baking architecture makes this the natural evaluation mechanism,
+/// at documented re-plan cost. Zero rows yield NULL, two or more raise the
+/// ORA-01427 analogue.
+pub struct LimitExec {
+    input: Box<dyn Executor>,
+    remaining: u64,
+    offset: u64,
+}
+
+impl LimitExec {
+    pub fn new(input: Box<dyn Executor>, limit: u64, offset: u64) -> Self {
+        Self {
+            input,
+            remaining: limit,
+            offset,
+        }
+    }
+}
+
+impl Executor for LimitExec {
+    fn schema(&self) -> &[ColumnMeta] {
+        self.input.schema()
+    }
+
+    fn next_row(&mut self) -> Result<Option<Row>, DbError> {
+        if self.remaining == 0 {
+            return Ok(None);
+        }
+        while self.offset > 0 {
+            self.offset -= 1;
+            if self.input.next_row()?.is_none() {
+                self.remaining = 0;
+                return Ok(None);
+            }
+        }
+        let row = self.input.next_row()?;
+        if row.is_some() {
+            self.remaining -= 1;
+        }
+        Ok(row)
+    }
+}
+
+/// Oracle hierarchical-query operator (CONNECT BY). The input row stream is
+/// the base relation — hierarchy construction precedes WHERE filtering in
+/// Oracle semantics, so this operator sits directly on the scan below every
+/// filter. Execution is blocking by nature: the base rows are materialized
+/// once (budget-charged), roots are the rows satisfying START WITH (every row
+/// when absent), and descendants are found per parent by testing the connect
+/// condition — with PRIOR references bound against the parent's values —
+/// over all base rows. Rows emit in depth-first pre-order, siblings in scan
+/// order, each appended with its one-based LEVEL as the final column.
+///
+/// The connect condition evaluates against a concatenated layout
+/// `[child columns..., child LEVEL, parent columns..., parent LEVEL]`; the
+/// planner binds ordinary references into the child half and PRIOR-shifted
+/// references into the parent half, so evaluation here is ordinary
+/// single-row evaluation over the concatenation. The candidate child's
+/// prospective level (parent + 1) is what LEVEL means inside the condition —
+/// that is what makes the row-generator idiom `CONNECT BY LEVEL <= n`
+/// terminate at exactly n rows.
+///
+/// Cycle detection tracks the ancestor path by materialized-row identity
+/// (position), Oracle's ROWID-equivalent: reaching a row already on its own
+/// path is a loop. NOCYCLE cuts the edge — the row is not emitted again and
+/// not expanded — otherwise the traversal raises ORA-01436. A row reached
+/// through two disjoint paths (a diamond) is not a loop and emits once per
+/// path, matching Oracle.
+
+/// Appends Oracle's hidden one-based ROWNUM pseudo-column. It is intentionally
+/// part of the internal row, not the public projection unless explicitly
+/// referenced.
+pub struct RownumExec {
+    input: Box<dyn Executor>,
+    schema: Vec<ColumnMeta>,
+    next: i64,
+}
+
+impl RownumExec {
+    pub fn new(input: Box<dyn Executor>) -> Self {
+        let mut schema = input.schema().to_vec();
+        schema.push(ColumnMeta::new(
+            "ROWNUM",
+            trixdb_core::DataType::Int64,
+            false,
+        ));
+        Self {
+            input,
+            schema,
+            next: 1,
+        }
+    }
+}
+
+impl Executor for RownumExec {
+    fn schema(&self) -> &[ColumnMeta] {
+        &self.schema
+    }
+
+    /// ROWNUM numbering is cardinality-preserving: the count of numbered
+    /// rows is exactly the count of input rows.
+    fn count_output_exact(&mut self) -> Result<Option<u64>, DbError> {
+        self.input.count_output_exact()
+    }
+
+    fn next_row(&mut self) -> Result<Option<Row>, DbError> {
+        let Some(mut row) = self.input.next_row()? else {
+            return Ok(None);
+        };
+        row.values.push(Value::Int64(self.next));
+        self.next = self.next.saturating_add(1);
+        Ok(Some(row))
+    }
+
+    fn drain(
+        &mut self,
+        sink: &mut dyn FnMut(&mut Row) -> Result<(), DbError>,
+    ) -> Result<(), DbError> {
+        // Stamping into the drained row is safe: the producer rebuilds its
+        // storage for the next row, so the appended ROWNUM slot never leaks
+        // into a successor row.
+        let mut next = self.next;
+        self.input.drain(&mut |row| {
+            row.values.push(Value::Int64(next));
+            next = next.saturating_add(1);
+            sink(row)
+        })?;
+        self.next = next;
+        Ok(())
+    }
+}
+
+/// Assign Oracle ROWNUM values while evaluating a predicate that mentions
+/// ROWNUM. Oracle does not consume a row number for a candidate rejected by
+/// that predicate: the first candidate is always numbered 1, and only an
+/// accepted row advances the next number. Consequently `WHERE ROWNUM = 2`
+/// (or any predicate whose first acceptable number is greater than one)
+/// correctly returns no rows.
+pub struct RownumFilterExec {
+    input: Box<dyn Executor>,
+    predicate: BoundExpr,
+    schema: Vec<ColumnMeta>,
+    next: i64,
+    limits: OperatorLimits,
+    examined: u64,
+}
+
+impl RownumFilterExec {
+    pub fn new(input: Box<dyn Executor>, predicate: BoundExpr) -> Self {
+        let mut schema = input.schema().to_vec();
+        schema.push(ColumnMeta::new(
+            "ROWNUM",
+            trixdb_core::DataType::Int64,
+            false,
+        ));
+        Self {
+            input,
+            predicate,
+            schema,
+            next: 1,
+            limits: OperatorLimits::default(),
+            examined: 0,
+        }
+    }
+
+    pub(crate) fn with_limits(mut self, limits: OperatorLimits) -> Self {
+        self.limits = limits;
+        self
+    }
+}
+
+impl Executor for RownumFilterExec {
+    fn schema(&self) -> &[ColumnMeta] {
+        &self.schema
+    }
+
+    fn next_row(&mut self) -> Result<Option<Row>, DbError> {
+        while let Some(mut row) = self.input.next_row()? {
+            self.examined += 1;
+            if self.examined.is_multiple_of(256) {
+                self.limits.cancel.check()?;
+            }
+            row.values.push(Value::Int64(self.next));
+            if self.predicate.eval(&row, None)?.truthy() == Some(true) {
+                self.next = self.next.saturating_add(1);
+                return Ok(Some(row));
+            }
+        }
+        Ok(None)
+    }
+}
+
+
+pub struct CoerceExec {
+    input: Box<dyn Executor>,
+    targets: Vec<DataType>,
+    schema: Vec<ColumnMeta>,
+}
+
+impl CoerceExec {
+    pub fn new(input: Box<dyn Executor>, targets: Vec<DataType>, schema: Vec<ColumnMeta>) -> Self {
+        Self { input, targets, schema }
+    }
+
+    fn coerce(value: &Value, target: &DataType) -> Result<Value, DbError> {
+        match (value, target) {
+            (Value::Null, _) => Ok(Value::Null),
+            (Value::Int64(v), DataType::Decimal { .. }) => {
+                Ok(Value::Decimal(rust_decimal::Decimal::from(*v)))
+            }
+            (Value::Int64(v), DataType::Float64) => Ok(Value::Float64(*v as f64)),
+            (Value::Decimal(v), DataType::Float64) => Ok(Value::Float64(
+                rust_decimal::prelude::ToPrimitive::to_f64(v).unwrap_or(f64::NAN),
+            )),
+            // Identity: the planner unifies only when the value already
+            // inhabits the target domain.
+            (value, _) => Ok(value.clone()),
+        }
+    }
+}
+
+impl Executor for CoerceExec {
+    fn schema(&self) -> &[ColumnMeta] {
+        &self.schema
+    }
+
+    fn next_row(&mut self) -> Result<Option<Row>, DbError> {
+        let Some(row) = self.input.next_row()? else {
+            return Ok(None);
+        };
+        let mut values = Vec::with_capacity(row.values.len());
+        for (value, target) in row.values.iter().zip(&self.targets) {
+            values.push(Self::coerce(value, target)?);
+        }
+        Ok(Some(Row::new(values)))
+    }
+}
+
+/// Concatenation of two row streams in order (UNION ALL semantics — no
+/// dedup, no reordering). Branch executors are fully typed at plan time;
+/// rows pass through unchanged.
+pub struct ConcatExec {
+    left: Option<Box<dyn Executor>>,
+    right: Option<Box<dyn Executor>>,
+    schema: Vec<ColumnMeta>,
+    limits: OperatorLimits,
+    examined: u64,
+}
+
+impl ConcatExec {
+    pub fn new(left: Box<dyn Executor>, right: Box<dyn Executor>, schema: Vec<ColumnMeta>) -> Self {
+        Self {
+            left: Some(left),
+            right: Some(right),
+            schema,
+            limits: OperatorLimits::default(),
+            examined: 0,
+        }
+    }
+
+    pub(crate) fn with_limits(mut self, limits: OperatorLimits) -> Self {
+        self.limits = limits;
+        self
+    }
+}
+
+impl Executor for ConcatExec {
+    fn schema(&self) -> &[ColumnMeta] {
+        &self.schema
+    }
+
+    fn next_row(&mut self) -> Result<Option<Row>, DbError> {
+        loop {
+            if let Some(left) = self.left.as_mut() {
+                self.examined += 1;
+                self.limits.poll_cancel(self.examined)?;
+                if let Some(row) = left.next_row()? {
+                    return Ok(Some(row));
+                }
+                self.left = None;
+                continue;
+            }
+            if let Some(right) = self.right.as_mut() {
+                self.examined += 1;
+                self.limits.poll_cancel(self.examined)?;
+                if let Some(row) = right.next_row()? {
+                    return Ok(Some(row));
+                }
+                self.right = None;
+            }
+            return Ok(None);
+        }
+    }
+}

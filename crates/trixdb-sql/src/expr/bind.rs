@@ -1,0 +1,969 @@
+//! AST-to-BoundExpr binding, parameter/sequence/subquery capture, and dialect normalization.
+
+use sqlparser::ast::{
+    BinaryOperator, CaseWhen, CastKind, CeilFloorKind, DataType as AstDataType, DateTimeField,
+    Expr, FunctionArg, FunctionArgExpr, FunctionArguments, Ident, TrimWhereField,
+    Value as AstValue,
+};
+use trixdb_core::{DataType, DbError, Value};
+
+use crate::config::{Dialect, SessionConfig};
+use crate::datetime::{now_micros, parse_timestamp};
+use crate::ident::normalize_ident;
+use crate::values::{coerce_value, convert_data_type, hex_decode};
+
+use super::eval::shift_bound_columns;
+use super::functions::{BuiltinKind, builtin_def};
+use super::{
+    AggregateFunc, AggregateSpec, BoundExpr, ExtractField, ScalarFunc, ScalarSubqueryCapture,
+    Scope, SequenceOp, TrimSide,
+};
+
+fn bind_like_escape_char(
+    escape_char: Option<&sqlparser::ast::ValueWithSpan>,
+) -> Result<Option<char>, DbError> {
+    let Some(escape_char) = escape_char else {
+        return Ok(None);
+    };
+    let text = match &escape_char.value {
+        AstValue::SingleQuotedString(text)
+        | AstValue::DoubleQuotedString(text)
+        | AstValue::EscapedStringLiteral(text)
+        | AstValue::UnicodeStringLiteral(text)
+        | AstValue::NationalStringLiteral(text) => text.as_str(),
+        AstValue::QuoteDelimitedStringLiteral(text)
+        | AstValue::NationalQuoteDelimitedStringLiteral(text) => text.value.as_str(),
+        other => {
+            return Err(DbError::TypeMismatch(format!(
+                "LIKE ESCAPE must be a one-character string, got `{other}`"
+            )));
+        }
+    };
+    let mut chars = text.chars();
+    match (chars.next(), chars.next()) {
+        (Some(ch), None) => Ok(Some(ch)),
+        _ => Err(DbError::TypeMismatch(
+            "LIKE ESCAPE must be exactly one character".into(),
+        )),
+    }
+}
+
+fn bind_extract_field(field: &DateTimeField) -> Result<ExtractField, DbError> {
+    match field {
+        DateTimeField::Year | DateTimeField::Years => Ok(ExtractField::Year),
+        DateTimeField::Month | DateTimeField::Months => Ok(ExtractField::Month),
+        DateTimeField::Day | DateTimeField::Days => Ok(ExtractField::Day),
+        DateTimeField::Hour | DateTimeField::Hours => Ok(ExtractField::Hour),
+        DateTimeField::Minute | DateTimeField::Minutes => Ok(ExtractField::Minute),
+        DateTimeField::Second | DateTimeField::Seconds => Ok(ExtractField::Second),
+        DateTimeField::Quarter => Ok(ExtractField::Quarter),
+        DateTimeField::DayOfWeek | DateTimeField::Dow => Ok(ExtractField::DayOfWeek),
+        DateTimeField::DayOfYear | DateTimeField::Doy => Ok(ExtractField::DayOfYear),
+        DateTimeField::Microsecond | DateTimeField::Microseconds => Ok(ExtractField::Microsecond),
+        DateTimeField::Epoch => Ok(ExtractField::Epoch),
+        other => Err(DbError::Unsupported(format!(
+            "unsupported EXTRACT field `{other}`"
+        ))),
+    }
+}
+
+fn is_numeric_or_null_expr(expr: &BoundExpr) -> bool {
+    matches!(expr, BoundExpr::Literal(Value::Null))
+        || matches!(
+            expr.data_type(),
+            DataType::Int64 | DataType::Decimal { .. } | DataType::Float64
+        )
+}
+
+#[derive(Clone)]
+pub struct Binder<'a> {
+    binds: &'a [Value],
+    config: &'a SessionConfig,
+    /// Lexical slot assignment fixed at parse time. The binder never
+    /// allocates positions: every placeholder already carries an internal
+    /// occurrence id, and this map is the only way to resolve it.
+    layout: &'a crate::params::BindLayout,
+    /// Scalar subqueries captured during binding, in slot order. The planner
+    /// drains this table after binding projection expressions.
+    pub scalar_subqueries: Vec<ScalarSubqueryCapture>,
+    /// Position gate: scalar subquery evaluation machinery exists only in
+    /// the projection pipeline, so the planner enables capture strictly
+    /// while binding projection expressions. Everywhere else the honest
+    /// unsupported error fires at bind time.
+    pub allow_scalar_subqueries: bool,
+    /// CONNECT BY PRIOR scope and concatenation shift. Set by the planner
+    /// strictly while binding the connect condition: ordinary references
+    /// resolve against the candidate-child scope, while a PRIOR subtree
+    /// binds here and every column index in it shifts past the child half
+    /// of the concatenated evaluation row.
+    pub prior_scope: Option<(Scope, usize)>,
+    /// Outer scope chain for binding a subquery body: when a column
+    /// reference misses the inner scope, resolution cascades here and the
+    /// hit substitutes a literal — the row value when evaluating, NULL when
+    /// probe-planning. `used_outer` records whether any correlation fired,
+    /// which decides caching.
+    pub outer_scope: Option<Scope>,
+    pub outer_values: Option<std::sync::Arc<Vec<Value>>>,
+    pub used_outer: bool,
+    /// Sequence pseudocolumn references (`seq.NEXTVAL`/`seq.CURRVAL`) are
+    /// legal only in a final projection or DML value position (Q2.2). Every
+    /// other binding context — predicates, grouping, ordering, joins —
+    /// leaves this false so references are rejected at bind time.
+    pub allow_sequence_refs: bool,
+    /// One stable UTC instant in microseconds for the whole statement
+    /// (D3.3). NOW()/SYSDATE/SYSTIMESTAMP substitute this exact value at
+    /// bind time so every row and every occurrence in the statement agree.
+    /// Captured once when the binder is constructed; clones share it. The
+    /// one-shot plan architecture makes binder construction part of the
+    /// statement boundary — prepared-plan caching (P2) must re-capture per
+    /// execution and is documented in the roadmap ledger.
+    statement_instant: i64,
+}
+
+impl<'a> Binder<'a> {
+    pub fn new(
+        binds: &'a [Value],
+        config: &'a SessionConfig,
+        layout: &'a crate::params::BindLayout,
+    ) -> Self {
+        Self {
+            allow_sequence_refs: false,
+            binds,
+            config,
+            layout,
+            scalar_subqueries: Vec::new(),
+            allow_scalar_subqueries: false,
+            prior_scope: None,
+            outer_scope: None,
+            outer_values: None,
+            used_outer: false,
+            statement_instant: now_micros(),
+        }
+    }
+
+    pub fn dialect(&self) -> Dialect {
+        self.config.dialect
+    }
+
+    /// The statement clock reading substituted for NOW()/SYSDATE/
+    /// SYSTIMESTAMP: one stable UTC instant shared by every occurrence and
+    /// every row of the executing statement (D3.3).
+    fn statement_timestamp(&self) -> BoundExpr {
+        BoundExpr::Literal(Value::Timestamp(self.statement_instant))
+    }
+
+    pub fn bind(&mut self, expr: &Expr, scope: &Scope) -> Result<BoundExpr, DbError> {
+        match expr {
+            Expr::Identifier(ident) => self.bind_identifier(ident, scope),
+            Expr::CompoundIdentifier(parts) => self.bind_compound_identifier(parts, scope),
+            Expr::Nested(inner) => self.bind(inner, scope),
+            Expr::Subquery(query) => {
+                if !self.allow_scalar_subqueries {
+                    return Err(DbError::Unsupported(
+                        "scalar subqueries are only supported in projection positions".into(),
+                    ));
+                }
+                let slot = self.scalar_subqueries.len();
+                self.scalar_subqueries.push(ScalarSubqueryCapture {
+                    query: query.clone(),
+                    outer_scope: scope.clone(),
+                    first_row_only: false,
+                });
+                // Type is refined by the planner's probe-plan rewrite before
+                // any consumer can observe it.
+                Ok(BoundExpr::ScalarSubquery {
+                    slot,
+                    data_type: DataType::Varchar { max_len: None },
+                })
+            }
+            Expr::Exists { subquery, negated } => {
+                if !self.allow_scalar_subqueries {
+                    return Err(DbError::Unsupported(
+                        "EXISTS subqueries are only supported in projection and WHERE positions"
+                            .into(),
+                    ));
+                }
+                // EXISTS semantics reduce to row presence. Evaluation is
+                // presence-based (see first_row_only in SubqueryEvalExec), so
+                // the projection values themselves are irrelevant — except
+                // that projection shape can change CARDINALITY: an ungrouped
+                // aggregate query produces exactly one row even over empty
+                // input, DISTINCT/GROUP BY collapse rows and HAVING filters
+                // them. Flat row-multiplying queries keep their input
+                // cardinality under any projection, so rewriting those to a
+                // constant is semantics-preserving and skips evaluating
+                // projection expressions that row presence never consumes.
+                // Anything cardinality-affecting keeps its original
+                // projection unmodified.
+                let mut query = (**subquery).clone();
+                let sqlparser::ast::SetExpr::Select(select) = query.body.as_mut() else {
+                    return Err(DbError::Unsupported(
+                        "EXISTS over set operations is not supported".into(),
+                    ));
+                };
+                let flat_projection = select.distinct.is_none()
+                    && select.having.is_none()
+                    && matches!(
+                        &select.group_by,
+                        sqlparser::ast::GroupByExpr::Expressions(exprs, _) if exprs.is_empty()
+                    )
+                    && select.projection.iter().all(|item| match item {
+                        sqlparser::ast::SelectItem::UnnamedExpr(expr)
+                        | sqlparser::ast::SelectItem::ExprWithAlias { expr, .. } => {
+                            !ast_contains_function_call(expr)
+                        }
+                        _ => false,
+                    });
+                if flat_projection {
+                    select.projection = vec![sqlparser::ast::SelectItem::UnnamedExpr(
+                        Expr::Value(sqlparser::ast::ValueWithSpan {
+                            value: sqlparser::ast::Value::Number("1".into(), false),
+                            span: sqlparser::tokenizer::Span::empty(),
+                        }),
+                    )];
+                }
+                let slot = self.scalar_subqueries.len();
+                self.scalar_subqueries.push(ScalarSubqueryCapture {
+                    query: Box::new(query),
+                    outer_scope: scope.clone(),
+                    first_row_only: true,
+                });
+                // EXISTS == the rewritten scalar IS NOT NULL; NOT EXISTS
+                // inverts. Both ride the ordinary IsNull machinery.
+                Ok(BoundExpr::IsNull {
+                    expr: Box::new(BoundExpr::ScalarSubquery {
+                        slot,
+                        data_type: DataType::Int64,
+                    }),
+                    negated: !*negated,
+                })
+            }
+            Expr::Prior(inner) => {
+                let Some((prior_scope, shift)) = self.prior_scope.clone() else {
+                    return Err(DbError::Unsupported(
+                        "PRIOR cannot be nested and is only valid inside a CONNECT BY condition"
+                            .into(),
+                    ));
+                };
+                // Nested PRIOR has no meaning in Oracle: clearing the scope
+                // while binding the operand makes a second PRIOR error out
+                // instead of silently shifting twice.
+                let saved = self.prior_scope.take();
+                let bound = self.bind(inner, &prior_scope);
+                self.prior_scope = saved;
+                shift_bound_columns(bound?, shift)
+            }
+            Expr::OuterJoin(_) => Err(DbError::Unsupported(
+                "Oracle (+) outer-join syntax is not supported; use ANSI OUTER JOIN".into(),
+            )),
+            Expr::Value(value) => self.bind_literal(value),
+            Expr::TypedString(typed) => {
+                let raw = typed
+                    .value
+                    .value
+                    .clone()
+                    .into_string()
+                    .ok_or_else(|| DbError::Syntax("typed literal must be a string".into()))?;
+                match typed.data_type {
+                    AstDataType::Date
+                    | AstDataType::Timestamp(_, _)
+                    | AstDataType::TimestampNtz(_) => {
+                        Ok(BoundExpr::Literal(Value::Timestamp(parse_timestamp(&raw)?)))
+                    }
+                    _ => {
+                        let target = convert_data_type(&typed.data_type, self.config.dialect)?;
+                        let coerced = coerce_value(self.normalize_string(raw), &target)?;
+                        Ok(BoundExpr::Literal(coerced))
+                    }
+                }
+            }
+            Expr::UnaryOp { op, expr } => Ok(BoundExpr::Unary {
+                op: *op,
+                expr: Box::new(self.bind(expr, scope)?),
+            }),
+            Expr::BinaryOp { left, op, right } => {
+                // `||` is Oracle concatenation syntax. MySQL's PIPES_AS_CONCAT
+                // sql mode is outside the supported subset, so the operator
+                // is rejected explicitly rather than silently applying Oracle
+                // NULL-as-empty semantics in a MySQL session (D3.3).
+                if matches!(op, BinaryOperator::StringConcat)
+                    && matches!(self.config.dialect, Dialect::MySql)
+                {
+                    return Err(DbError::Unsupported(
+                        "the `||` operator is not supported in MySQL mode; use CONCAT".into(),
+                    ));
+                }
+                let bound_left = self.bind(left, scope)?;
+                let bound_right = self.bind(right, scope)?;
+                if matches!(self.config.dialect, Dialect::Oracle) {
+                    match op {
+                        BinaryOperator::Plus => {
+                            if bound_left.data_type().is_temporal()
+                                && is_numeric_or_null_expr(&bound_right)
+                            {
+                                return Ok(BoundExpr::Scalar {
+                                    func: ScalarFunc::DateAddDays,
+                                    args: vec![bound_left, bound_right],
+                                });
+                            }
+                            if is_numeric_or_null_expr(&bound_left)
+                                && bound_right.data_type().is_temporal()
+                            {
+                                return Ok(BoundExpr::Scalar {
+                                    func: ScalarFunc::DateAddDays,
+                                    args: vec![bound_right, bound_left],
+                                });
+                            }
+                        }
+                        BinaryOperator::Minus => {
+                            if bound_left.data_type().is_temporal()
+                                && bound_right.data_type().is_temporal()
+                            {
+                                return Ok(BoundExpr::Scalar {
+                                    func: ScalarFunc::DateDiffDays,
+                                    args: vec![bound_left, bound_right],
+                                });
+                            }
+                            if bound_left.data_type().is_temporal()
+                                && is_numeric_or_null_expr(&bound_right)
+                            {
+                                return Ok(BoundExpr::Scalar {
+                                    func: ScalarFunc::DateSubDays,
+                                    args: vec![bound_left, bound_right],
+                                });
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                Ok(BoundExpr::Binary {
+                    left: Box::new(bound_left),
+                    op: op.clone(),
+                    right: Box::new(bound_right),
+                })
+            }
+            Expr::IsNull(inner) => Ok(BoundExpr::IsNull {
+                expr: Box::new(self.bind(inner, scope)?),
+                negated: false,
+            }),
+            Expr::IsNotNull(inner) => Ok(BoundExpr::IsNull {
+                expr: Box::new(self.bind(inner, scope)?),
+                negated: true,
+            }),
+            Expr::IsTrue(inner) => Ok(BoundExpr::IsBool {
+                expr: Box::new(self.bind(inner, scope)?),
+                value: true,
+                negated: false,
+            }),
+            Expr::IsNotTrue(inner) => Ok(BoundExpr::IsBool {
+                expr: Box::new(self.bind(inner, scope)?),
+                value: true,
+                negated: true,
+            }),
+            Expr::IsFalse(inner) => Ok(BoundExpr::IsBool {
+                expr: Box::new(self.bind(inner, scope)?),
+                value: false,
+                negated: false,
+            }),
+            Expr::IsNotFalse(inner) => Ok(BoundExpr::IsBool {
+                expr: Box::new(self.bind(inner, scope)?),
+                value: false,
+                negated: true,
+            }),
+            Expr::Between {
+                expr: inner,
+                negated,
+                low,
+                high,
+            } => Ok(BoundExpr::Between {
+                expr: Box::new(self.bind(inner, scope)?),
+                negated: *negated,
+                low: Box::new(self.bind(low, scope)?),
+                high: Box::new(self.bind(high, scope)?),
+            }),
+            Expr::InList {
+                expr: inner,
+                list,
+                negated,
+            } => Ok(BoundExpr::InList {
+                expr: Box::new(self.bind(inner, scope)?),
+                list: list
+                    .iter()
+                    .map(|item| self.bind(item, scope))
+                    .collect::<Result<Vec<_>, _>>()?,
+                negated: *negated,
+            }),
+            Expr::Like {
+                negated,
+                expr: inner,
+                pattern,
+                escape_char,
+                ..
+            } => Ok(BoundExpr::Like {
+                expr: Box::new(self.bind(inner, scope)?),
+                negated: *negated,
+                pattern: Box::new(self.bind(pattern, scope)?),
+                case_insensitive: false,
+                escape_char: bind_like_escape_char(escape_char.as_ref())?,
+            }),
+            Expr::ILike {
+                negated,
+                expr: inner,
+                pattern,
+                escape_char,
+                ..
+            } => Ok(BoundExpr::Like {
+                expr: Box::new(self.bind(inner, scope)?),
+                negated: *negated,
+                pattern: Box::new(self.bind(pattern, scope)?),
+                case_insensitive: true,
+                escape_char: bind_like_escape_char(escape_char.as_ref())?,
+            }),
+            Expr::Function(function) => self.bind_function(function, scope),
+            Expr::Cast {
+                kind,
+                expr: inner,
+                data_type,
+                ..
+            } => {
+                if matches!(kind, CastKind::TryCast | CastKind::SafeCast) {
+                    return Err(DbError::Unsupported("TRY_CAST is not supported".into()));
+                }
+                Ok(BoundExpr::Cast {
+                    expr: Box::new(self.bind(inner, scope)?),
+                    data_type: convert_data_type(data_type, self.config.dialect)?,
+                })
+            }
+            Expr::Case {
+                operand,
+                conditions,
+                else_result,
+                ..
+            } => {
+                let operand = operand
+                    .as_ref()
+                    .map(|expr| self.bind(expr, scope).map(Box::new))
+                    .transpose()?;
+                let mut bound_conditions = Vec::with_capacity(conditions.len());
+                for CaseWhen { condition, result } in conditions {
+                    bound_conditions
+                        .push((self.bind(condition, scope)?, self.bind(result, scope)?));
+                }
+                Ok(BoundExpr::Case {
+                    operand,
+                    conditions: bound_conditions,
+                    else_result: else_result
+                        .as_ref()
+                        .map(|expr| self.bind(expr, scope).map(Box::new))
+                        .transpose()?,
+                })
+            }
+            Expr::Substring {
+                expr: inner,
+                substring_from,
+                substring_for,
+                ..
+            } => {
+                // sqlparser renders SUBSTR(x, p[, n]) — including the driver
+                // metadata idiom — as a dedicated node rather than a
+                // function call. Semantics are the shared 1-based primitive.
+                let mut args = vec![self.bind(inner, scope)?];
+                match substring_from {
+                    Some(from) => args.push(self.bind(from, scope)?),
+                    None => {
+                        return Err(DbError::Unsupported(
+                            "SUBSTRING without a position is not supported".into(),
+                        ));
+                    }
+                }
+                if let Some(for_len) = substring_for {
+                    args.push(self.bind(for_len, scope)?);
+                }
+                Ok(BoundExpr::Scalar {
+                    func: ScalarFunc::Substr,
+                    args,
+                })
+            }
+            Expr::Trim {
+                trim_where,
+                trim_what,
+                expr: inner,
+                trim_characters,
+            } => {
+                let side = match trim_where {
+                    Some(TrimWhereField::Leading) => TrimSide::Leading,
+                    Some(TrimWhereField::Trailing) => TrimSide::Trailing,
+                    Some(TrimWhereField::Both) | None => TrimSide::Both,
+                };
+                let mut args = vec![self.bind(inner, scope)?];
+                if let Some(what) = trim_what {
+                    args.push(self.bind(what, scope)?);
+                } else if let Some(chars) = trim_characters
+                    && !chars.is_empty()
+                {
+                    if chars.len() == 1 {
+                        args.push(self.bind(&chars[0], scope)?);
+                    } else {
+                        return Err(DbError::Unsupported(
+                            "TRIM with multiple character arguments is not supported".into(),
+                        ));
+                    }
+                }
+                Ok(BoundExpr::Scalar {
+                    func: ScalarFunc::Trim(side),
+                    args,
+                })
+            }
+            Expr::Position { expr: needle, r#in } => Ok(BoundExpr::Scalar {
+                func: ScalarFunc::Instr,
+                args: vec![self.bind(r#in, scope)?, self.bind(needle, scope)?],
+            }),
+            Expr::Extract { field, expr, .. } => {
+                let extract_field = bind_extract_field(field)?;
+                Ok(BoundExpr::Scalar {
+                    func: ScalarFunc::Extract(extract_field),
+                    args: vec![self.bind(expr, scope)?],
+                })
+            }
+            Expr::Ceil { expr, field } => {
+                if !matches!(field, CeilFloorKind::DateTimeField(DateTimeField::NoDateTime)) {
+                    return Err(DbError::Unsupported(
+                        "CEIL with datetime field or scale is not supported".into(),
+                    ));
+                }
+                Ok(BoundExpr::Scalar {
+                    func: ScalarFunc::Ceil,
+                    args: vec![self.bind(expr, scope)?],
+                })
+            }
+            Expr::Floor { expr, field } => {
+                if !matches!(field, CeilFloorKind::DateTimeField(DateTimeField::NoDateTime)) {
+                    return Err(DbError::Unsupported(
+                        "FLOOR with datetime field or scale is not supported".into(),
+                    ));
+                }
+                Ok(BoundExpr::Scalar {
+                    func: ScalarFunc::Floor,
+                    args: vec![self.bind(expr, scope)?],
+                })
+            }
+            other => Err(DbError::Unsupported(format!(
+                "unsupported expression `{other}`"
+            ))),
+        }
+    }
+
+    fn bind_identifier(&mut self, ident: &Ident, scope: &Scope) -> Result<BoundExpr, DbError> {
+        let name = normalize_ident(ident, self.config.dialect);
+        if ident.quote_style.is_none() && matches!(self.config.dialect, Dialect::Oracle) {
+            match name.as_str() {
+                "SYSDATE" => {
+                    return Ok(self.statement_timestamp());
+                }
+                "SYSTIMESTAMP" => {
+                    return Ok(self.statement_timestamp());
+                }
+                _ => {}
+            }
+        }
+        let index = scope.resolve(None, &name)?;
+        Ok(BoundExpr::Column {
+            index,
+            data_type: scope.columns[index].data_type.clone(),
+        })
+    }
+
+    /// Correlate a reference against the outer scope chain when binding a
+    /// subquery body. The hit substitutes the row value as a literal — the
+    /// engine's literal-baking architecture makes per-row re-planning the
+    /// evaluation mechanism, so correlation is exactly value substitution.
+    /// Probe planning passes no values and substitutes NULL purely for
+    /// shape validation; `used_outer` records that correlation exists.
+    fn resolve_outer(
+        &mut self,
+        qualifier: Option<&str>,
+        name: &str,
+    ) -> Result<Option<BoundExpr>, DbError> {
+        let Some(outer) = self.outer_scope.clone() else {
+            return Ok(None);
+        };
+
+        let Ok(index) = outer.resolve(qualifier, name) else {
+            return Ok(None);
+        };
+        self.used_outer = true;
+        let value = self
+            .outer_values
+            .as_ref()
+            .and_then(|values| values.get(index).cloned())
+            .unwrap_or(Value::Null);
+        Ok(Some(BoundExpr::Literal(value)))
+    }
+
+    /// Bind `seq.NEXTVAL`/`seq.CURRVAL` against the catalog. The reference
+    /// captures the sequence identity (id + schema + name) at bind time;
+    /// allocation happens per qualifying row at the final projection or DML
+    /// point, never during binding (Q2.2).
+    fn bind_sequence_reference(&mut self, normalized: &[String]) -> Result<BoundExpr, DbError> {
+        if !self.allow_sequence_refs {
+            return Err(DbError::Unsupported(
+                "sequence references are only supported in a final projection or DML value position"
+                    .into(),
+            ));
+        }
+        if matches!(self.config.dialect, Dialect::MySql) {
+            return Err(DbError::Unsupported(
+                "sequence pseudocolumns are Oracle-only syntax".into(),
+            ));
+        }
+        let terminal = normalized.last().expect("terminal checked").as_str();
+        let sequence_parts = &normalized[..normalized.len() - 1];
+        let (schema, name) = match sequence_parts {
+            [name] => (self.config.schema.clone(), name.clone()),
+            [schema, name] => (schema.clone(), name.clone()),
+            _ => {
+                return Err(DbError::Unsupported(
+                    "sequence references support at most schema.sequence".into(),
+                ));
+            }
+        };
+        // The catalog lookup requires planner context the binder does not
+        // carry; resolution happens in a dedicated pass over the bound tree
+        // (resolve_sequence_refs) before execution.
+        Ok(BoundExpr::SequenceRef {
+            sequence_id: None,
+            schema,
+            name,
+            op: if terminal == "NEXTVAL" {
+                SequenceOp::Next
+            } else {
+                SequenceOp::Current
+            },
+        })
+    }
+
+    fn bind_compound_identifier(
+        &mut self,
+        parts: &[Ident],
+        scope: &Scope,
+    ) -> Result<BoundExpr, DbError> {
+        if parts.len() == 1 {
+            return self.bind_identifier(&parts[0], scope);
+        }
+        let normalized = parts
+            .iter()
+            .map(|part| normalize_ident(part, self.config.dialect))
+            .collect::<Vec<_>>();
+        if normalized
+            .last()
+            .is_some_and(|part| part == "NEXTVAL" || part == "CURRVAL")
+        {
+            return self.bind_sequence_reference(&normalized);
+        }
+        let (qualifier, column) = match normalized.as_slice() {
+            [qualifier, column] => (qualifier.clone(), column.clone()),
+            [schema, table, column] => (format!("{schema}.{table}"), column.clone()),
+            _ => {
+                return Err(DbError::Unsupported(
+                    "too many qualification parts in column reference".into(),
+                ));
+            }
+        };
+        // Prefer exact alias qualification, but accept schema.table qualification.
+        let resolved = scope.resolve(Some(&qualifier), &column).or_else(|_| {
+            let alias = qualifier
+                .rsplit('.')
+                .next()
+                .unwrap_or(&qualifier)
+                .to_string();
+            scope.resolve(Some(&alias), &column)
+        });
+        match resolved {
+            Ok(index) => Ok(BoundExpr::Column {
+                index,
+                data_type: scope.columns[index].data_type.clone(),
+            }),
+            Err(err) => {
+                let alias = qualifier
+                    .rsplit('.')
+                    .next()
+                    .unwrap_or(&qualifier)
+                    .to_string();
+                if let Some(bound) = self.resolve_outer(Some(&alias), &column)? {
+                    return Ok(bound);
+                }
+                Err(err)
+            }
+        }
+    }
+
+    fn bind_literal(
+        &mut self,
+        value: &sqlparser::ast::ValueWithSpan,
+    ) -> Result<BoundExpr, DbError> {
+        let value = match &value.value {
+            AstValue::Number(text, _) => {
+                if !text.contains(['.', 'e', 'E']) {
+                    if let Ok(v) = text.parse::<i64>() {
+                        Value::Int64(v)
+                    } else {
+                        Value::Decimal(crate::numeric::parse_exact_decimal(text)?)
+                    }
+                } else {
+                    // Exact conversion only: plain parsing rounds input with
+                    // too many significant digits, which can silently make
+                    // unequal literals compare equal — including in keys and
+                    // index bounds (finding D). Scientific notation is
+                    // normalized by exact decimal-point movement, never by
+                    // arithmetic that could round.
+                    Value::Decimal(crate::numeric::parse_exact_decimal(text)?)
+                }
+            }
+            AstValue::SingleQuotedString(s)
+            | AstValue::DoubleQuotedString(s)
+            | AstValue::EscapedStringLiteral(s)
+            | AstValue::UnicodeStringLiteral(s)
+            | AstValue::NationalStringLiteral(s) => self.normalize_string(s.clone()),
+            AstValue::QuoteDelimitedStringLiteral(s)
+            | AstValue::NationalQuoteDelimitedStringLiteral(s) => {
+                self.normalize_string(s.value.clone())
+            }
+            AstValue::HexStringLiteral(s) => Value::Bytes(hex_decode(s)?),
+            AstValue::Boolean(v) => Value::Bool(*v),
+            AstValue::Null => Value::Null,
+            AstValue::Placeholder(text) => self.bind_value_for_placeholder(text)?,
+            other => {
+                return Err(DbError::Unsupported(format!(
+                    "unsupported literal `{other}`"
+                )));
+            }
+        };
+        Ok(BoundExpr::Literal(value))
+    }
+
+    fn normalize_string(&self, value: String) -> Value {
+        if self.config.empty_string_as_null && value.is_empty() {
+            Value::Null
+        } else {
+            Value::Varchar(value)
+        }
+    }
+
+    fn bind_value_for_placeholder(&mut self, text: &str) -> Result<Value, DbError> {
+        let id = crate::params::BindLayout::decode_internal(text).ok_or_else(|| {
+            DbError::Internal(format!(
+                "placeholder `{text}` was not assigned a lexical occurrence at parse time"
+            ))
+        })?;
+        let occurrence = self.layout.occurrence(id).ok_or_else(|| {
+            DbError::Internal(format!("unknown bind occurrence id {id} in this statement"))
+        })?;
+        let index = occurrence.slot as usize;
+        let Some(value) = self.binds.get(index) else {
+            let label = match &occurrence.label {
+                crate::params::BindLabel::Numbered(number) => format!(":{number}"),
+                crate::params::BindLabel::Named { spelling, .. } => spelling.clone(),
+                crate::params::BindLabel::Anonymous => "?".to_string(),
+            };
+            return Err(DbError::TypeMismatch(format!(
+                "bind `{label}` requires value at index {index}, but only {} values were supplied",
+                self.binds.len()
+            )));
+        };
+        Ok(match value {
+            Value::Varchar(s) if self.config.empty_string_as_null && s.is_empty() => Value::Null,
+            other => other.clone(),
+        })
+    }
+
+    fn bind_function(
+        &mut self,
+        function: &sqlparser::ast::Function,
+        scope: &Scope,
+    ) -> Result<BoundExpr, DbError> {
+        let Some(name_part) = function.name.0.last().and_then(|part| part.as_ident()) else {
+            return Err(DbError::Unsupported("dynamic function name".into()));
+        };
+        // Function names are case-insensitive keywords in both dialects. In
+        // particular, MySQL-style lower-case identifier folding must not make
+        // built-in functions unreachable.
+        let name = name_part.value.to_uppercase();
+        if function.over.is_some() {
+            return Err(DbError::Unsupported(format!(
+                "window function `{name}` is not supported"
+            )));
+        }
+
+        if matches!(name.as_str(), "COUNT" | "SUM" | "MIN" | "MAX" | "AVG") {
+            let func = match name.as_str() {
+                "COUNT" => AggregateFunc::Count,
+                "SUM" => AggregateFunc::Sum,
+                "MIN" => AggregateFunc::Min,
+                "MAX" => AggregateFunc::Max,
+                _ => AggregateFunc::Avg,
+            };
+            let mut args = self.function_args(function, scope)?;
+            let wildcard = function_arg_is_wildcard(function);
+            if wildcard {
+                if func != AggregateFunc::Count {
+                    return Err(DbError::TypeMismatch(format!(
+                        "{name}(*) is only valid for COUNT"
+                    )));
+                }
+                args.clear();
+            }
+            let expected = usize::from(func != AggregateFunc::Count || !wildcard);
+            if args.len() != expected && !(func == AggregateFunc::Count && args.len() <= 1) {
+                return Err(DbError::TypeMismatch(format!(
+                    "{name} expects {} argument(s), got {}",
+                    expected,
+                    args.len()
+                )));
+            }
+            let distinct = matches!(
+                &function.args,
+                FunctionArguments::List(list)
+                    if matches!(list.duplicate_treatment, Some(sqlparser::ast::DuplicateTreatment::Distinct))
+            );
+            return Ok(BoundExpr::Aggregate(AggregateSpec {
+                func,
+                arg: args.pop().map(Box::new),
+                distinct,
+            }));
+        }
+
+        // SYS_CONTEXT resolves session-fixed values at bind time — the
+        // current schema cannot change mid-statement, so a literal is the
+        // exact semantics. Keys the engine cannot answer truthfully are an
+        // honest unsupported error, mirroring Oracle's ORA-02003 for an
+        // invalid parameter rather than inventing values.
+        if name == "SYS_CONTEXT" && matches!(self.config.dialect, Dialect::Oracle) {
+            let args = self.function_args(function, scope)?;
+            if args.len() != 2 {
+                return Err(DbError::TypeMismatch(
+                    "SYS_CONTEXT expects 2 arguments".into(),
+                ));
+            }
+            let literal_string = |expr: &BoundExpr| -> Result<String, DbError> {
+                match expr {
+                    BoundExpr::Literal(Value::Varchar(text)) => Ok(text.to_uppercase()),
+                    _ => Err(DbError::Unsupported(
+                        "SYS_CONTEXT arguments must be string literals".into(),
+                    )),
+                }
+            };
+            let namespace = literal_string(&args[0])?;
+            let key = literal_string(&args[1])?;
+            if namespace != "USERENV" {
+                return Err(DbError::Unsupported(format!(
+                    "SYS_CONTEXT namespace `{namespace}` is not supported"
+                )));
+            }
+            return match key.as_str() {
+                "CURRENT_SCHEMA" | "SESSION_USER" | "CURRENT_USER" | "SESSION_SCHEMA" => {
+                    Ok(BoundExpr::Literal(Value::Varchar(self.config.schema.clone())))
+                }
+                other => Err(DbError::Unsupported(format!(
+                    "SYS_CONTEXT parameter `{other}` is not supported"
+                ))),
+            };
+        }
+
+        let args = self.function_args(function, scope)?;
+        let Some(def) = builtin_def(self.config.dialect, &name) else {
+            return Err(DbError::Unsupported(format!(
+                "unsupported scalar function `{name}`"
+            )));
+        };
+        if args.len() < def.min_args || args.len() > def.max_args {
+            return Err(DbError::TypeMismatch(format!(
+                "wrong number of arguments to `{name}`"
+            )));
+        }
+        match def.kind {
+            BuiltinKind::StatementTimestamp => Ok(self.statement_timestamp()),
+            BuiltinKind::Scalar(func) => Ok(BoundExpr::Scalar { func, args }),
+            BuiltinKind::Nvl2 => {
+                let mut iter = args.into_iter();
+                let target = iter.next().expect("arity checked");
+                let if_not_null = iter.next().expect("arity checked");
+                let if_null = iter.next().expect("arity checked");
+                Ok(BoundExpr::Case {
+                    operand: None,
+                    conditions: vec![(
+                        BoundExpr::IsNull {
+                            expr: Box::new(target),
+                            negated: true,
+                        },
+                        if_not_null,
+                    )],
+                    else_result: Some(Box::new(if_null)),
+                })
+            }
+            BuiltinKind::If => {
+                let mut iter = args.into_iter();
+                let cond = iter.next().expect("arity checked");
+                let then_expr = iter.next().expect("arity checked");
+                let else_expr = iter.next().expect("arity checked");
+                Ok(BoundExpr::Case {
+                    operand: None,
+                    conditions: vec![(cond, then_expr)],
+                    else_result: Some(Box::new(else_expr)),
+                })
+            }
+        }
+    }
+
+    fn function_args(
+        &mut self,
+        function: &sqlparser::ast::Function,
+        scope: &Scope,
+    ) -> Result<Vec<BoundExpr>, DbError> {
+        let FunctionArguments::List(list) = &function.args else {
+            return Ok(Vec::new());
+        };
+        let mut out = Vec::new();
+        for arg in &list.args {
+            let expr = match arg {
+                FunctionArg::Unnamed(FunctionArgExpr::Expr(expr)) => expr,
+                FunctionArg::Unnamed(FunctionArgExpr::Wildcard) => continue,
+                _ => {
+                    return Err(DbError::Unsupported(
+                        "named or wildcard function arguments are not supported here".into(),
+                    ));
+                }
+            };
+            out.push(self.bind(expr, scope)?);
+        }
+        Ok(out)
+    }
+}
+
+fn function_arg_is_wildcard(function: &sqlparser::ast::Function) -> bool {
+    match &function.args {
+        FunctionArguments::List(list) => list.args.iter().any(|arg| {
+            matches!(
+                arg,
+                FunctionArg::Unnamed(FunctionArgExpr::Wildcard)
+                    | FunctionArg::Unnamed(FunctionArgExpr::QualifiedWildcard(_))
+            )
+        }),
+        _ => false,
+    }
+}
+
+/// Conservative AST scan: true when the expression tree contains any
+/// function call. The EXISTS capture uses it to decide whether rewriting a
+/// projection to a constant is cardinality-safe — aggregate calls collapse
+/// cardinality, and misclassifying a scalar call only forgoes a minor
+/// optimization, never correctness.
+pub fn ast_contains_function_call(expr: &Expr) -> bool {
+    let mut found = false;
+    let _ = sqlparser::ast::visit_expressions(expr, |e| {
+        if matches!(e, Expr::Function(_)) {
+            found = true;
+        }
+        std::ops::ControlFlow::<(), ()>::Continue(())
+    });
+    found
+}

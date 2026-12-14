@@ -1,0 +1,398 @@
+//! Session transaction lifecycle, autocommit, savepoints, and statement repair.
+
+use std::sync::Arc;
+
+use trixdb_core::DbError;
+
+use super::*;
+
+impl Session {
+    pub(super) fn merge_additive_partitions(&mut self) {
+        let Some(pinned) = self.pinned_catalog.clone() else {
+            return;
+        };
+        let live = self.engine.inner.catalog.pin();
+        if let Some(merged) = pinned.merge_additive_partitions(&live) {
+            self.pinned_catalog = Some(Arc::new(merged));
+        }
+    }
+
+    pub(super) fn ensure_txn(&mut self) -> Result<(), DbError> {
+        if self.txn.is_none() {
+            // Storage snapshot, catalog pin and destructive schema generation
+            // are one publication-gate cut (E1): the generation bump is part
+            // of the commit completion inside the write section, so reading
+            // it inside the same capture means this transaction's snapshot,
+            // object definitions and staleness label can never come from
+            // different logical moments. A transaction either precedes a DDL
+            // publication entirely â€” and is rejected as stale at commit â€” or
+            // follows it entirely, writing correct index entries.
+            let catalog = self.engine.inner.catalog.clone();
+            let generation = self.engine.inner.schema_generation.clone();
+            let (txn, (pinned, captured_generation)) =
+                self.engine.inner.storage.begin_with(move || {
+                    (
+                        catalog.pin(),
+                        generation.load(std::sync::atomic::Ordering::Acquire),
+                    )
+                })?;
+            self.txn = Some(txn);
+            self.pinned_catalog = Some(pinned);
+            self.txn_generation = captured_generation;
+        }
+        Ok(())
+    }
+
+    /// Execute one statement through the single execution pipeline (E4):
+    /// text shares the prepared outcome shape exactly. Row production is a
+    /// cursor â€” streaming for generic planned queries, materialized for the
+    /// simple fast path and sequence-deferred projections â€” and mutations
+    /// report typed counts. Session status rides alongside the outcome.
+
+    /// Repair a statement frame left behind by a cancelled execution and
+    /// enforce the poisoned-session contract. Runs synchronously at the entry
+    /// of every session operation so no partial write can be observed or
+    /// committed, regardless of how the previous future was dropped.
+    pub(super) fn repair_pending_statement(&mut self) -> Result<(), DbError> {
+        if self.invalidated {
+            return Err(DbError::Internal(
+                "session is invalidated because a commit outcome is unknown; close it instead of retrying".into(),
+            ));
+        }
+        if self.poisoned {
+            return Err(DbError::Internal(
+                "session is poisoned because statement atomicity could not be proved;                  roll back the transaction before continuing"
+                    .into(),
+            ));
+        }
+        // A commit accepted before its driving future dropped has its
+        // outcome receiver installed here (E2). Settle it before anything
+        // else: a committed or rejected outcome is a consistent resolution
+        // either way â€” the transaction was consumed at commit entry â€” while
+        // an undecidable outcome invalidates the session instead of letting
+        // anyone guess. When the outcome is still in flight, settle by
+        // waiting: the coordinator resolves every accepted commit exactly
+        // once, so this cannot hang outside coordinator shutdown, which
+        // itself surfaces as an unknown outcome.
+        if self.pending_commit.is_some() {
+            let settled = match self.pending_commit.as_mut() {
+                Some(waiter) => match waiter.try_settle() {
+                    Some(outcome) => Some(outcome),
+                    None => Some(waiter.wait()),
+                },
+                None => None,
+            };
+            self.pending_commit = None;
+            if let Some(Err(error)) = settled
+                && matches!(
+                    error,
+                    DbError::CommitOutcomeUnknown { .. } | DbError::RecoveryRequired(_)
+                )
+            {
+                self.invalidated = true;
+                return Err(DbError::Internal(
+                    "session is invalidated because a commit outcome is unknown; close it instead of retrying".into(),
+                ));
+            }
+        }
+        // A dropped DDL execute leaves its private transaction behind; the
+        // admission guard dropped with the future, so the staged catalog
+        // writes can never legitimately publish. Discard the transaction
+        // wholesale before any operation â€” including COMMIT â€” can consume it.
+        // The completed Oracle precommit is deliberately untouched.
+        if self.ddl_private_txn {
+            self.discard_ddl_private_txn();
+        }
+        if let Some(token) = self.pending_statement_frame.take()
+            && let Some(txn) = self.txn.as_mut()
+            && let Err(error) = txn.rollback_statement_frame(token)
+        {
+            self.poisoned = true;
+            return Err(error);
+        }
+        // A dropped execute_many leaves its outer batch scope behind
+        // together with the autocommit suppression mode. The inner frame â€”
+        // if any â€” is already undone above; the batch frame sits below it in
+        // the savepoint stack and undoes every row effect of the batch while
+        // preserving work the user committed to the transaction before the
+        // batch started. Both undos run here, synchronously, before any
+        // subsequent operation â€” including COMMIT and SAVEPOINT â€” can
+        // observe or finalize partial batch writes (C).
+        if let Some(batch_frame) = self.batch_scope.take()
+            && let Some(txn) = self.txn.as_mut()
+            && let Err(error) = txn.rollback_statement_frame(batch_frame)
+        {
+            self.poisoned = true;
+            return Err(error);
+        }
+        Ok(())
+    }
+
+
+    pub(super) fn start_transaction(
+        &mut self,
+        modes: &[sqlparser::ast::TransactionMode],
+    ) -> Result<(), DbError> {
+        if matches!(self.config.dialect, crate::Dialect::Oracle) {
+            return Err(DbError::Unsupported(
+                "START TRANSACTION is MySQL syntax; Oracle transactions begin implicitly".into(),
+            ));
+        }
+        let supported = modes.iter().all(|mode| {
+            matches!(
+                mode,
+                sqlparser::ast::TransactionMode::AccessMode(
+                    sqlparser::ast::TransactionAccessMode::ReadWrite
+                )
+            )
+        });
+        if !supported {
+            return Err(DbError::Unsupported(
+                "transaction characteristics are not supported; the engine provides one read-write snapshot transaction model".into(),
+            ));
+        }
+        self.repair_pending_statement()?;
+        // MySQL semantics: START TRANSACTION implicitly commits any active
+        // transaction. The commit finishing the transaction returns the
+        // scope to Idle; the explicit scope begins only if that succeeds.
+        self.commit()?;
+        self.txn_scope = TxnScope::Explicit;
+        Ok(())
+    }
+
+    /// MySQL `SET autocommit = 0|1` (D3.6). Switching to 1 commits the
+    /// active transaction first and flips the configured flag only when the
+    /// commit succeeds; switching to 0 changes the session setting without
+    /// opening an eager transaction.
+    pub(super) fn set_autocommit(&mut self, values: &[sqlparser::ast::Expr]) -> Result<(), DbError> {
+        if matches!(self.config.dialect, crate::Dialect::Oracle) {
+            return Err(DbError::Unsupported(
+                "SET autocommit is MySQL syntax".into(),
+            ));
+        }
+        let enabled = match values {
+            [sqlparser::ast::Expr::Value(v)] => match &v.value {
+                sqlparser::ast::Value::Number(n, _) if n == "1" => true,
+                sqlparser::ast::Value::Number(n, _) if n == "0" => false,
+                sqlparser::ast::Value::Boolean(b) => *b,
+                _ => return Err(DbError::Unsupported("autocommit accepts only 0/1".into())),
+            },
+            _ => {
+                return Err(DbError::Unsupported(
+                    "autocommit accepts a single 0/1 value".into(),
+                ));
+            }
+        };
+        self.repair_pending_statement()?;
+        if enabled {
+            // Commit first; the flag flips only if the commit succeeds.
+            self.commit()?;
+            self.config.autocommit = true;
+        } else {
+            self.config.autocommit = false;
+        }
+        Ok(())
+    }
+
+    /// Effective autocommit (D3.6): the configured flag suspended by an
+    /// explicit START TRANSACTION scope.
+    pub(super) fn effective_autocommit(&self) -> bool {
+        // The batch scope is an execution mode, not configuration: inner
+        // statements of execute_many must never commit mid-batch (C). The
+        // mode is repaired away with the batch frame itself if the driving
+        // future is dropped, so no operation can observe stale suppression.
+        self.config.autocommit && self.txn_scope != TxnScope::Explicit && self.batch_scope.is_none()
+    }
+
+    /// The isolation level every transaction on this session runs under
+    /// (C4.3). Always `IsolationLevel::Snapshot` â€” see the type
+    /// documentation for the exact guarantees and the write-skew caveat.
+
+    pub fn commit(&mut self) -> Result<(), DbError> {
+        self.repair_pending_statement()?;
+        let Some(txn) = self.txn.take() else {
+            // COMMIT with no active transaction still ends any explicit
+            // scope: the transaction is over either way (D3.6).
+            self.txn_scope = TxnScope::Idle;
+            self.pinned_catalog = None;
+            return Ok(());
+        };
+        self.pinned_catalog = None;
+        // The transaction is finished by this commit in every outcome:
+        // success publishes, failure either discards (ordinary error) or
+        // invalidates the session (unknown outcome â€” no retry is safe).
+        self.txn_scope = TxnScope::Idle;
+        let commit_result = self.commit_txn_inner(txn);
+        if let Err(error) = &commit_result
+            && matches!(
+                error,
+                DbError::CommitOutcomeUnknown { .. } | DbError::RecoveryRequired(_)
+            )
+        {
+            self.invalidated = true;
+        }
+        commit_result
+    }
+
+    /// Discard a live private DDL transaction wholesale. Used both by the
+    /// DDL failure path and by the drop fence at the next operation entry:
+    /// the transaction only ever contains one incomplete statement's writes.
+    pub(super) fn discard_ddl_private_txn(&mut self) {
+        self.ddl_private_txn = false;
+        self.pending_statement_frame = None;
+        self.batch_scope = None;
+        self.pinned_catalog = None;
+        self.txn_scope = TxnScope::Idle;
+        if let Some(txn) = self.txn.take() {
+            txn.rollback();
+        }
+    }
+
+    /// Commit a private DDL transaction with its owned exclusive schema
+    /// admission (E1). The guard is the only proof of exclusion â€” there is
+    /// no session boolean â€” and it moves into the completion hook, so even
+    /// if the caller's future is dropped after enqueue the exclusion covers
+    /// validation through publication exactly. The catalog diff decodes
+    /// fallibly before submission, and the generation bump rides the same
+    /// publication cut as the diff.
+    pub(super) fn commit_ddl_private(
+        &mut self,
+        txn: trixdb_storage::Transaction,
+        admission: WriteAdmissionGuard,
+    ) -> Result<(), DbError> {
+        let diff = crate::catalog::CatalogDiff::from_write_buf(&txn.context().write_buf)?;
+        let catalog = self.engine.inner.catalog.as_ref().clone();
+        let schema_generation = self.engine.inner.schema_generation.clone();
+        let completion: trixdb_storage::CommitCompletion = Box::new(move || {
+            if let Some(diff) = diff {
+                catalog.publish_diff(diff);
+            }
+            schema_generation.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+            // The admission guard drops here â€” inside the publication cut â€”
+            // so exclusion covers the entire publish, never just the call.
+            drop(admission);
+        });
+        let waiter = txn.submit_commit(Some(completion))?;
+        // Same ownership transfer as the ordinary path: the outcome survives
+        // a dropped DDL future in the session, never in the wind (E2).
+        self.pending_commit = Some(waiter);
+        let result = self
+            .pending_commit
+            .as_mut()
+            .expect("waiter installed")
+            .wait();
+        self.pending_commit = None;
+        result?;
+        Ok(())
+    }
+
+    fn commit_txn_inner(&mut self, txn: trixdb_storage::Transaction) -> Result<(), DbError> {
+        let has_work =
+            !txn.context().write_buf.is_empty() || !txn.context().conflict_keys.is_empty();
+        if !has_work {
+            // Read-only transactions carry nothing a schema change could
+            // invalidate; their commit is a no-op at the coordinator.
+            txn.commit()?;
+            return Ok(());
+        }
+        // Shared admission across recheck and publication: DDL cannot slip a
+        // destructive schema change between the validation and the apply.
+        // The guard moves into the completion hook so cancellation of the
+        // caller's future can never shorten the exclusion window (E1
+        // ownership rule) â€” it is held by the coordinator until the commit
+        // publishes or terminally fails.
+        let read_admission = self
+            .engine
+            .inner
+            .schema_admission
+            .read_owned();
+        let current = self
+            .engine
+            .inner
+            .schema_generation
+            .load(std::sync::atomic::Ordering::Acquire);
+        if current != self.txn_generation {
+            // Stale writer: reads and writes were shaped by object definitions
+            // a destructive DDL replaced. Discard the buffer; a fresh
+            // transaction replays against the live schema.
+            txn.rollback();
+            return Err(DbError::SerializationConflict);
+        }
+        let diff = crate::catalog::CatalogDiff::from_write_buf(&txn.context().write_buf)?;
+        if diff.is_some() {
+            // Ordinary commits never carry catalog writes: DDL publishes only
+            // through the owned-guard path. Reaching this arm means the write
+            // buffer escaped the DDL flow â€” refuse rather than publish
+            // without exclusion.
+            txn.rollback();
+            return Err(DbError::Internal(
+                "catalog writes reached the ordinary commit path; transaction discarded".into(),
+            ));
+        }
+        let completion: trixdb_storage::CommitCompletion = Box::new(move || {
+            // No catalog state to publish for an ordinary write commit; the
+            // hook exists to carry the admission guard into the publication
+            // cut so exclusion holds validation-through-publication even if
+            // the caller's future is dropped after enqueue.
+            drop(read_admission);
+        });
+        let waiter = txn.submit_commit(Some(completion))?;
+        // Installed before the first post-acceptance await: dropping this
+        // future now can never lose the outcome â€” repair settles it (E2).
+        self.pending_commit = Some(waiter);
+        let result = self
+            .pending_commit
+            .as_mut()
+            .expect("waiter installed")
+            .wait();
+        self.pending_commit = None;
+        result?;
+        Ok(())
+    }
+
+    pub fn rollback(&mut self) -> Result<(), DbError> {
+        if self.invalidated {
+            return Err(DbError::Internal(
+                "session is invalidated because a commit outcome is unknown; close it instead of retrying".into(),
+            ));
+        }
+        self.pending_statement_frame = None;
+        self.poisoned = false;
+        self.txn_scope = TxnScope::Idle;
+        self.pinned_catalog = None;
+        self.ddl_private_txn = false;
+        self.batch_scope = None;
+        if let Some(txn) = self.txn.take() {
+            txn.rollback();
+        }
+        // No catalog reload here (C3): rollback discards only uncommitted
+        // write-buffer contents, which were never published, so committed
+        // catalog state cannot have changed. Committed DDL and lazy
+        // partition creation publish through their own reload paths, and
+        // read consistency inside a transaction comes from the pin.
+        Ok(())
+    }
+
+    pub fn savepoint(&mut self, name: &str) -> Result<(), DbError> {
+        self.repair_pending_statement()?;
+        self.ensure_txn()?;
+        self.txn
+            .as_mut()
+            .expect("transaction ensured")
+            .savepoint(name);
+        Ok(())
+    }
+
+    pub fn rollback_to_savepoint(&mut self, name: &str) -> Result<(), DbError> {
+        self.repair_pending_statement()?;
+        self.ensure_txn()?;
+        self.txn
+            .as_mut()
+            .expect("transaction ensured")
+            .rollback_to_savepoint(name)?;
+        // Savepoint rollback can undo DDL writes in the transaction buffer.
+        // Rebuilding the committed cache and then re-adding cache-only objects
+        // is intentionally conservative; statement-level use never performs DDL.
+        Ok(())
+    }
+}
