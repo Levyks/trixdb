@@ -21,7 +21,7 @@ impl TrixdbBackend {
     /// streaming cursor as client fetches arrive, so an unbounded result
     /// never materializes in the server. Execution kinds are the engine's
     /// own typed outcome — nothing is re-sniffed here.
-    fn typed_reply(&self, outcome: Outcome, caps: DescribeCaps) -> Result<Reply> {
+    fn typed_reply(&self, outcome: Outcome, caps: DescribeCaps, bind_count: usize) -> Result<Reply> {
         match outcome {
             Outcome::Mutation(mutation) => Ok(Reply::Affected(mutation.affected)),
             Outcome::Command => Ok(Reply::Affected(0)),
@@ -39,17 +39,54 @@ impl TrixdbBackend {
                     exhausted: false,
                 })))
             }
-            // P7a engine milestone: the block executor produces typed out
-            // binds; the wire contract for refcursor out values is the next
-            // stage. Until then the conversion fails explicitly rather than
-            // dropping the out binds — the exact legacy honesty rule.
-            Outcome::Plsql(out_binds) => Err(Error::ora(
-                6550,
-                format!(
-                    "PL/SQL block executed but wire encoding of its {} out bind(s) is not implemented yet",
-                    out_binds.len()
-                ),
-            )),
+            // PL/SQL anonymous block with OUT binds (P7b). Bind labels are
+            // the dense numeric placeholders the wire rendered (`:N` → slot
+            // N-1); cursor values become lazy wire cursors exactly like
+            // ordinary row results, registered server-side by id.
+            Outcome::Plsql(out_binds) => {
+                let mut outputs = Vec::with_capacity(out_binds.len());
+                for bind in out_binds {
+                    let slot = bind.label.parse::<usize>().ok().and_then(|n| n.checked_sub(1)).ok_or_else(|| {
+                        Error::ora(
+                            6550,
+                            format!(
+                                "PL/SQL out bind label `{}` is not a numeric positional placeholder",
+                                bind.label
+                            ),
+                        )
+                    })?;
+                    let value = match bind.value {
+                        trixdb_sql::plsql::VarValue::Null => {
+                            tnswire::contract::PlsqlOutValue::Scalar(None)
+                        }
+                        trixdb_sql::plsql::VarValue::Scalar(value) => {
+                            let oracle_type = match &value {
+                                trixdb_core::Value::Varchar(_) => 1,
+                                trixdb_core::Value::Timestamp(_) => 180,
+                                _ => 2,
+                            };
+                            let encoded = encode_value(&value, oracle_type, caps.oci)?;
+                            tnswire::contract::PlsqlOutValue::Scalar(encoded)
+                        }
+                        trixdb_sql::plsql::VarValue::Cursor(cursor) => {
+                            let columns: Vec<ColumnMeta> = cursor
+                                .schema()
+                                .iter()
+                                .enumerate()
+                                .map(|(i, c)| column_meta(c, i + 1, caps))
+                                .collect();
+                            tnswire::contract::PlsqlOutValue::Cursor(Box::new(TypedCursor {
+                                columns,
+                                cursor: Some(cursor),
+                                caps,
+                                exhausted: false,
+                            }))
+                        }
+                    };
+                    outputs.push((slot, value));
+                }
+                Ok(Reply::Plsql { bind_count, outputs })
+            }
         }
     }
 }
@@ -164,13 +201,16 @@ impl BackendSession for TrixdbBackend {
                 // layout resolves occurrences against the client value count,
                 // so `slots` is the exact engine arity and trailing extras
                 // drop here — the only place protocol generosity may exist.
+                let client_bind_count = values.len();
                 let values = values[..values.len().min(layout.slots)]
                     .iter()
                     .map(bind_to_value)
                     .collect::<Result<Vec<_>>>()?;
                 let mut session = self.lock_session().await;
                 let reply = match session.execute(&sql, &values).await.map_err(db_error) {
-                    Ok(execution) => self.typed_reply(execution.outcome, request.describe),
+                    Ok(execution) => {
+                        self.typed_reply(execution.outcome, request.describe, client_bind_count)
+                    }
                     Err(e) => Err(e),
                 };
                 // Exactly-once autocommit inside the session-critical path:
