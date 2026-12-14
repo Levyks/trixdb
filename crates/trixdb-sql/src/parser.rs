@@ -241,6 +241,223 @@ fn preprocess_hidden_rowid(sql: &str) -> String {
     String::from_utf8(out).expect("preprocessing only removes ASCII `_rowid` bytes")
 }
 
+
+/// A lexical word in DDL text: byte span plus whether it was double-quoted.
+/// Strings and comments never produce words; quoted identifiers never count
+/// as keywords.
+#[derive(Debug, Clone)]
+struct DdlWord {
+    start: usize,
+    end: usize,
+    upper: String,
+    quoted: bool,
+    rparen: bool,
+    lparen: bool,
+    comma: bool,
+}
+
+/// Lex SQL text into significant words/punctuation, skipping whitespace,
+/// string literals and both comment styles. Byte-oriented like
+/// [`preprocess_hidden_rowid`]: UTF-8 continuation bytes never collide with
+/// the ASCII structural characters being scanned.
+fn lex_ddl_words(sql: &str) -> Vec<DdlWord> {
+    let bytes = sql.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\'' => {
+                // String literal: skip, honoring '' escapes.
+                i += 1;
+                while i < bytes.len() {
+                    if bytes[i] == b'\'' {
+                        if i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
+                            i += 2;
+                        } else {
+                            i += 1;
+                            break;
+                        }
+                    } else {
+                        i += 1;
+                    }
+                }
+            }
+            b'"' => {
+                // Quoted identifier: emit a quoted word; never a keyword.
+                let start = i;
+                i += 1;
+                let content_start = i;
+                while i < bytes.len() && bytes[i] != b'"' {
+                    i += 1;
+                }
+                let content_end = i;
+                i = (i + 1).min(bytes.len());
+                out.push(DdlWord {
+                    start,
+                    end: i,
+                    upper: sql[content_start..content_end].to_string(),
+                    quoted: true,
+                    rparen: false,
+                    lparen: false,
+                    comma: false,
+                });
+            }
+            b'-' if i + 1 < bytes.len() && bytes[i + 1] == b'-' => {
+                while i < bytes.len() && bytes[i] != b'\n' {
+                    i += 1;
+                }
+            }
+            b'/' if i + 1 < bytes.len() && bytes[i + 1] == b'*' => {
+                i += 2;
+                while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                    i += 1;
+                }
+                i = (i + 2).min(bytes.len());
+            }
+            b'(' | b')' | b',' => {
+                out.push(DdlWord {
+                    start: i,
+                    end: i + 1,
+                    upper: String::new(),
+                    quoted: false,
+                    rparen: bytes[i] == b')',
+                    lparen: bytes[i] == b'(',
+                    comma: bytes[i] == b',',
+                });
+                i += 1;
+            }
+            byte if is_ident_byte(byte) => {
+                let start = i;
+                while i < bytes.len() && is_ident_byte(bytes[i]) {
+                    i += 1;
+                }
+                out.push(DdlWord {
+                    start,
+                    end: i,
+                    upper: sql[start..i].to_uppercase(),
+                    quoted: false,
+                    rparen: false,
+                    lparen: false,
+                    comma: false,
+                });
+            }
+            _ => {
+                i += 1;
+            }
+        }
+    }
+    out
+}
+
+/// Oracle constraint-state keywords that spell exactly this engine's only
+/// behavior — constraints are always enforced and always validated — so they
+/// can be blanked without semantic change.
+const CONSTRAINT_STATE_NOOP: &[&str] = &["ENABLE", "VALIDATE"];
+
+/// Constraint states that change enforcement or validation timing. These
+/// must fail honestly rather than be silently accepted.
+const CONSTRAINT_STATE_UNSUPPORTED: &[&str] = &[
+    "DISABLE",
+    "NOVALIDATE",
+    "DEFERRABLE",
+    "NORELY",
+    "RELY",
+];
+
+/// Does this comma-separated DDL item contain a constraint the state suffix
+/// can attach to?
+fn ddl_item_has_constraint_anchor(words: &[&DdlWord]) -> bool {
+    let mut i = 0usize;
+    while i < words.len() {
+        let w = words[i];
+        if !w.quoted {
+            match w.upper.as_str() {
+                "CONSTRAINT" | "UNIQUE" | "CHECK" | "REFERENCES" | "FOREIGN" => return true,
+                "NOT" if words.get(i + 1).is_some_and(|n| n.upper == "NULL") => return true,
+                "NULL" => return true,
+                "PRIMARY" if words.get(i + 1).is_some_and(|n| n.upper == "KEY") => return true,
+                _ => {}
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Neutralize Oracle constraint-state suffixes in CREATE/ALTER DDL that
+/// sqlparser 0.62 cannot parse (`NOT NULL ENABLE`, `... ENABLE VALIDATE`).
+/// No-op states are blanked in place — byte positions are preserved so error
+/// positions after the blanked span remain accurate. Enforcement-changing
+/// states produce an explicit unsupported error. Returns `None` when no
+/// constraint-state keyword appears, leaving the original parse failure to
+/// the caller.
+///
+/// Only comma-separated items carrying a constraint anchor (NOT NULL,
+/// PRIMARY KEY, UNIQUE, CHECK, REFERENCES, FOREIGN KEY, CONSTRAINT) are
+/// examined, so the same words in any other position are left alone and the
+/// statement fails exactly as before.
+fn neutralize_constraint_states(sql: &str) -> Result<Option<String>, DbError> {
+    let words = lex_ddl_words(sql);
+    let has_state_word = words.iter().any(|w| {
+        !w.quoted
+            && (CONSTRAINT_STATE_NOOP.contains(&w.upper.as_str())
+                || CONSTRAINT_STATE_UNSUPPORTED.contains(&w.upper.as_str()))
+    });
+    if !has_state_word {
+        return Ok(None);
+    }
+    // Split the token stream into items at commas of paren depth <= 1: the
+    // column/constraint list of CREATE TABLE lives at depth 1, ALTER actions
+    // at depth 0. Anchors are evaluated per item.
+    let mut depth = 0i32;
+    let mut items: Vec<Vec<&DdlWord>> = Vec::new();
+    let mut current: Vec<&DdlWord> = Vec::new();
+    for w in &words {
+        if w.comma && depth <= 1 {
+            items.push(std::mem::take(&mut current));
+            continue;
+        }
+        if w.lparen {
+            depth += 1;
+        } else if w.rparen {
+            depth -= 1;
+        }
+        current.push(w);
+    }
+    if !current.is_empty() {
+        items.push(current);
+    }
+    let mut bytes: Vec<u8> = sql.as_bytes().to_vec();
+    let mut blanked = false;
+    for item in &items {
+        if !ddl_item_has_constraint_anchor(item) {
+            continue;
+        }
+        for w in item {
+            if w.quoted {
+                continue;
+            }
+            if CONSTRAINT_STATE_NOOP.contains(&w.upper.as_str()) {
+                for byte in bytes.iter_mut().take(w.end).skip(w.start) {
+                    *byte = b' ';
+                }
+                blanked = true;
+            } else if CONSTRAINT_STATE_UNSUPPORTED.contains(&w.upper.as_str()) {
+                return Err(DbError::Unsupported(format!(
+                    "Oracle constraint state `{}` changes enforcement or validation and is not implemented: constraints are always enforced (ENABLE VALIDATE)",
+                    w.upper
+                )));
+            }
+        }
+    }
+    if !blanked {
+        return Ok(None);
+    }
+    String::from_utf8(bytes)
+        .map(Some)
+        .map_err(|_| DbError::Internal("constraint-state blanking produced invalid UTF-8".into()))
+}
+
 /// sqlparser accepts SQLite/Postgres-style `EXPLAIN SELECT ...` but not
 /// Oracle's spelling `EXPLAIN PLAN FOR SELECT ...`. Normalize only that
 /// leading utility-statement prefix; the inner query text is left untouched.
@@ -303,7 +520,23 @@ pub fn parse_statement(sql: &str, dialect: Dialect) -> Result<ParsedStatement, D
     let (mut statements, bind_layout) = match parse_with(base_sql) {
         Ok(pair) => pair,
         Err(first_error) => {
-            if dialect == Dialect::Oracle
+            // Oracle DDL constraint states (`NOT NULL ENABLE` et al.) are
+            // beyond sqlparser 0.62: blank the no-op states
+            // position-preservingly and retry once. Enforcement-changing
+            // states fail inside the neutralizer with an explicit error.
+            let constraint_text: Option<String> = if dialect == Dialect::Oracle {
+                let head = base_sql.trim_start().to_uppercase();
+                if head.starts_with("CREATE") || head.starts_with("ALTER") {
+                    neutralize_constraint_states(base_sql)?
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            if let Some(neutralized) = constraint_text {
+                parse_with(&neutralized)?
+            } else if dialect == Dialect::Oracle
                 && let Some(statement) = parse_oracle_partition_ddl(base_sql)
             {
                 // The fallback parser bypasses sqlparser but the layout still
@@ -1199,6 +1432,69 @@ mod tests {
         let sql = "select 'café 🚀 ' as txt from dual";
         let parsed = parse_statement(sql, Dialect::Oracle).unwrap();
         assert_eq!(parsed.original_sql, sql);
+    }
+
+    #[test]
+    fn oracle_not_null_enable_parses_as_plain_not_null() {
+        let parsed = parse_statement(
+            "CREATE TABLE t (id NUMBER NOT NULL ENABLE, name VARCHAR2(30))",
+            Dialect::Oracle,
+        )
+        .unwrap();
+        let Statement::CreateTable(create) = &parsed.statement else {
+            panic!("expected CREATE TABLE, got {:?}", parsed.statement);
+        };
+        let id = &create.columns[0];
+        assert!(
+            id.options
+                .iter()
+                .any(|o| matches!(o.option, sqlparser::ast::ColumnOption::NotNull))
+        );
+    }
+
+    #[test]
+    fn oracle_enable_validate_suffixes_blank_on_anchored_items() {
+        for sql in [
+            "CREATE TABLE t (id NUMBER PRIMARY KEY ENABLE)",
+            "CREATE TABLE t (id NUMBER, CONSTRAINT pk_t PRIMARY KEY (id) ENABLE VALIDATE)",
+            "CREATE TABLE t (id NUMBER UNIQUE ENABLE, c VARCHAR2(5) CHECK (c <> 'x') ENABLE)",
+            "CREATE TABLE t (id NUMBER REFERENCES parent (id) ENABLE)",
+            "ALTER TABLE t ADD CONSTRAINT ck_u UNIQUE (id) ENABLE",
+        ] {
+            parse_statement(sql, Dialect::Oracle).unwrap_or_else(|e| panic!("{sql}: {e}"));
+        }
+    }
+
+    #[test]
+    fn oracle_enforcement_changing_states_fail_honestly() {
+        for (sql, state) in [
+            ("CREATE TABLE t (id NUMBER NOT NULL DISABLE)", "DISABLE"),
+            ("CREATE TABLE t (id NUMBER PRIMARY KEY DISABLE VALIDATE)", "DISABLE"),
+            ("CREATE TABLE t (id NUMBER, CONSTRAINT ck CHECK (id > 0) NOVALIDATE)", "NOVALIDATE"),
+        ] {
+            let err = parse_statement(sql, Dialect::Oracle).unwrap_err();
+            let text = err.to_string();
+            assert!(
+                text.contains(state),
+                "{sql}: expected `{state}` in error, got {text}"
+            );
+        }
+    }
+
+    #[test]
+    fn constraint_state_words_in_strings_and_quoted_idents_untouched() {
+        // ENABLE inside a string literal or quoted identifier is not a state.
+        let sql = "CREATE TABLE t (id NUMBER NOT NULL, note VARCHAR2(20) DEFAULT 'ENABLE')";
+        parse_statement(sql, Dialect::Oracle).unwrap();
+        let sql = "CREATE TABLE t (\"ENABLE\" NUMBER NOT NULL)";
+        parse_statement(sql, Dialect::Oracle).unwrap();
+    }
+
+    #[test]
+    fn non_constraint_enable_still_fails_as_before() {
+        // No constraint anchor in the item: no blanking, original parse error.
+        let err = parse_statement("CREATE TABLE t (id NUMBER ENABLE)", Dialect::Oracle).unwrap_err();
+        assert!(matches!(err, DbError::Syntax(_)), "got {err}");
     }
 
     #[test]
