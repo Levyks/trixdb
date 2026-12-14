@@ -149,20 +149,38 @@ documented unresolved hypothesis — `server.rs` reads req_seq per request
 (`last_req_seq`) and the OCI path uses it, but `build_error_response_at`
 hardcodes 0 for thin/JDBC callers.
 
+## Session 1 late — req_seq echo repaired (tnswire second commit)
+
+`build_error_response_at` hardcoded req_seq=0 despite `write_end_of_call_jdbc`
+documenting the echo requirement; the per-request sequence was already tracked
+in server.rs and used only on the OCI path. Now threaded through the thin/JDBC
+path; connect-phase errors pass zero honestly. Driver-verified: error delivery
+and reuse unchanged with ojdbc8 21.1 (no regression — the driver tolerated the
+zero echo in simple cases, which is why basic probes never hung; whether the
+mismatch mattered in the application's exact frame sequence remains open).
+
+Committed state: tnswire two fix commits ahead of `4b6080d`; sybil RefCursor
+arms committed; trixdb convert+evidence committed. All wire tests green (89),
+sybil lib 76/76 + clippy clean.
+
+THE CRITICAL-PATH FEATURE is now unambiguous: implement the anonymous-block
+`open <rc> for <query>` SYS_REFCURSOR idiom (P7 elevated) plus the dictionary
+relations it surfaces (P4). Ordering decision for next sessions: dictionary
+first (P4.1/P4.2 minimal core) since even a perfectly executed refcursor
+query dies on missing ALL_TAB_COLUMNS; then the block execution itself.
+
 - NEXT ACTIONS (exact):
-  1. Determine why parse_execute_scan fails on the PL/SQL execute frame —
-     frame28 bytes in evidence log (capture truncates at 4096; tnsdump.py
-     max_len since raised to 128K — re-capture if frame40 needed).
-     locate_sql_body boundary rule `want = sql_len as u8` TRUNCATES for
-     sql_len > 255 — prime suspect for large-SQL scan failure.
-  2. Even with parsing fixed, the block needs PL/SQL execution or a correct
-     clean error; prototype minimal general `declare/bind/open-cursor-for`
-     support is the driver-metadata-critical path (P7 reprioritization input).
-  3. Recorded SQL gaps to verify against real Oracle: MOD, TO_NUMBER,
-     UNION-shaped metadata queries, ANALYZE statement handling.
-  4. Hang root cause still open: no hang in probed paths — the app's hang may
-     involve metadata-frame errors surfacing mid-describe or in specific
-     batch/re-execute shapes; capture-based investigation continues.
+  1. P4.1/P4.2: dictionary provider core — ALL_USERS, ALL_TABLES,
+     ALL_TAB_COLUMNS, ALL_CONSTRAINTS/CONS_COLUMNS as real catalog-backed
+     relations (goal §5 architecture, no fake rows).
+  2. P7-elevated: anonymous-block + SYS_REFCURSOR open-for execution stage,
+     the JDBC-metadata-critical path.
+  3. P2.1 quick win: NOT NULL ENABLE parse acceptance (confirmed failing
+     with real driver).
+  4. SQL gaps to verify against real Oracle and implement: MOD, TO_NUMBER,
+     UNION-shaped metadata queries, ANALYZE handling.
+  5. Hang root cause: no reproduction yet; remaining territory documented in
+     the investigation note above.
 - Session 1 (this): read goal-mandated docs (release/README, roadmap/02,03,07
   wire/dialect/semantics). Checkpointed prior performance experiment:
   statement-section timing committed at trixdb `2c2319f` — decomposition
