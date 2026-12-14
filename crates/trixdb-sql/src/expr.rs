@@ -478,25 +478,45 @@ impl<'a> Binder<'a> {
                             .into(),
                     ));
                 }
-                // EXISTS semantics reduce to row presence: rewrite the
-                // projection to a constant so the evaluation value is
-                // non-null exactly when a row exists — `(SELECT <anything>)
-                // EXISTS` cannot use the first column's nullness, because
-                // `SELECT NULL FROM ...` rows exist with NULL values. The
-                // rewrite is semantics-preserving exactly because SQL
-                // defines EXISTS over row existence alone.
+                // EXISTS semantics reduce to row presence. Evaluation is
+                // presence-based (see first_row_only in SubqueryEvalExec), so
+                // the projection values themselves are irrelevant — except
+                // that projection shape can change CARDINALITY: an ungrouped
+                // aggregate query produces exactly one row even over empty
+                // input, DISTINCT/GROUP BY collapse rows and HAVING filters
+                // them. Flat row-multiplying queries keep their input
+                // cardinality under any projection, so rewriting those to a
+                // constant is semantics-preserving and skips evaluating
+                // projection expressions that row presence never consumes.
+                // Anything cardinality-affecting keeps its original
+                // projection unmodified.
                 let mut query = (**subquery).clone();
                 let sqlparser::ast::SetExpr::Select(select) = query.body.as_mut() else {
                     return Err(DbError::Unsupported(
                         "EXISTS over set operations is not supported".into(),
                     ));
                 };
-                select.projection = vec![sqlparser::ast::SelectItem::UnnamedExpr(Expr::Value(
-                    sqlparser::ast::ValueWithSpan {
-                        value: sqlparser::ast::Value::Number("1".into(), false),
-                        span: sqlparser::tokenizer::Span::empty(),
-                    },
-                ))];
+                let flat_projection = !select.distinct.is_some()
+                    && select.having.is_none()
+                    && matches!(
+                        &select.group_by,
+                        sqlparser::ast::GroupByExpr::Expressions(exprs, _) if exprs.is_empty()
+                    )
+                    && select.projection.iter().all(|item| match item {
+                        sqlparser::ast::SelectItem::UnnamedExpr(expr)
+                        | sqlparser::ast::SelectItem::ExprWithAlias { expr, .. } => {
+                            !crate::expr::ast_contains_function_call(expr)
+                        }
+                        _ => false,
+                    });
+                if flat_projection {
+                    select.projection = vec![sqlparser::ast::SelectItem::UnnamedExpr(
+                        Expr::Value(sqlparser::ast::ValueWithSpan {
+                            value: sqlparser::ast::Value::Number("1".into(), false),
+                            span: sqlparser::tokenizer::Span::empty(),
+                        }),
+                    )];
+                }
                 let slot = self.scalar_subqueries.len();
                 self.scalar_subqueries.push(ScalarSubqueryCapture {
                     query: Box::new(query),
@@ -1433,6 +1453,65 @@ fn eval_binary(left: &Value, op: &BinaryOperator, right: &Value) -> Result<Value
 /// Oracle/MySQL shared SUBSTR semantics: positions are 1-based, zero is
 /// treated as one, negative positions count back from the end of the
 /// string, and the length argument (when present) truncates the result.
+
+/// Extract the digit-count argument of numeric TRUNC. Counts are clamped to
+/// +-64: beyond that range the truncated outcome no longer depends on the
+/// exact count, and the clamp keeps every downstream scale computation in
+/// guaranteed-non-overflowing territory. Omission is the caller's concern —
+/// this only runs when a second argument was actually supplied.
+
+/// Conservative AST scan: true when the expression tree contains any
+/// function call. The EXISTS capture uses it to decide whether rewriting a
+/// projection to a constant is cardinality-safe — aggregate calls collapse
+/// cardinality, and misclassifying a scalar call only forgoes a minor
+/// optimization, never correctness.
+pub fn ast_contains_function_call(expr: &Expr) -> bool {
+    let mut found = false;
+    let _ = sqlparser::ast::visit_expressions(expr, |e| {
+        if matches!(e, Expr::Function(_)) {
+            found = true;
+        }
+        std::ops::ControlFlow::<(), ()>::Continue(())
+    });
+    found
+}
+
+fn trunc_digit_count(second: &Option<Value>) -> Result<i64, DbError> {
+    let raw = match second {
+        None => 0,
+        Some(Value::Int64(v)) => *v,
+        Some(Value::Decimal(v)) => {
+            // Fractional counts truncate toward zero before use, and counts
+            // beyond the clamp range saturate rather than narrow.
+            let truncated = v.trunc();
+            if truncated > rust_decimal::Decimal::from(64i64) {
+                return Ok(64);
+            }
+            if truncated < rust_decimal::Decimal::from(-64i64) {
+                return Ok(-64);
+            }
+            truncated.to_string().parse::<i64>().map_err(|_| {
+                DbError::TypeMismatch("TRUNC digit count is outside the integer domain".into())
+            })?
+        }
+        Some(Value::Float64(v)) if v.is_finite() => {
+            if *v > 64.0 {
+                return Ok(64);
+            }
+            if *v < -64.0 {
+                return Ok(-64);
+            }
+            v.trunc() as i64
+        }
+        Some(other) => {
+            return Err(DbError::TypeMismatch(format!(
+                "TRUNC numeric digit count must be numeric, got {other:?}"
+            )));
+        }
+    };
+    Ok(raw.clamp(-64, 64))
+}
+
 fn substr_oracle(text: &str, position: i64, length: Option<i64>) -> String {
     let chars: Vec<char> = text.chars().collect();
     let len = chars.len() as i64;
@@ -1682,9 +1761,13 @@ fn eval_scalar(
             if value.is_null() {
                 return Ok(Value::Null);
             }
+            // NULL is not omission: TRUNC(x, NULL) is NULL in Oracle for both
+            // the numeric digits and the datetime unit (verified against
+            // Oracle 23.4), while omitting the argument truncates to the
+            // integer/day default.
             let second = if args.len() == 2 {
                 match args[1].eval(row, aggregate_values)? {
-                    Value::Null => None,
+                    Value::Null => return Ok(Value::Null),
                     other => Some(other),
                 }
             } else {
@@ -1708,30 +1791,73 @@ fn eval_scalar(
                 // TRUNC(number, digits): digits counts fractional digits to
                 // keep when positive, positions left of the decimal point
                 // when negative; absent digits truncates to an integer.
+                // Digit counts are clamped to +-64 after extraction — beyond
+                // those magnitudes the outcome no longer changes (positive:
+                // no representable value carries that many fractional
+                // digits; negative: the result is zero) — so no narrowing
+                // cast and no scale multiplication can overflow.
                 Value::Decimal(number) => {
-                    let digits = match &second {
-                        None => 0i32,
-                        Some(Value::Int64(v)) => *v as i32,
-                        Some(Value::Decimal(v)) => v.trunc().try_into().unwrap_or(0),
-                        Some(other) => {
-                            return Err(DbError::TypeMismatch(format!(
-                                "TRUNC numeric digit count must be numeric, got {other:?}"
-                            )));
+                    let digits = trunc_digit_count(&second)?;
+                    if digits >= 0 {
+                        // No-op fast path: the value already carries at most
+                        // `digits` fractional digits. rust_decimal scales
+                        // never exceed 28, so large positive counts end here
+                        // without arithmetic.
+                        if digits >= 28 || number.scale() <= digits as u32 {
+                            return Ok(Value::Decimal(number));
                         }
-                    };
+                        return Ok(Value::Decimal(number.round_dp_with_strategy(
+                            digits as u32,
+                            rust_decimal::RoundingStrategy::ToZero,
+                        )));
+                    }
+                    let magnitude = (-digits) as u32;
+                    // 10^29 exceeds every representable decimal magnitude, so
+                    // truncation at 29+ integer positions is always zero.
+                    if magnitude >= 29 {
+                        return Ok(Value::Decimal(rust_decimal::Decimal::ZERO));
+                    }
                     let mut scale = rust_decimal::Decimal::ONE;
-                    for _ in 0..digits.unsigned_abs() {
+                    for _ in 0..magnitude {
                         scale *= rust_decimal::Decimal::TEN;
                     }
-                    let truncated = if digits >= 0 {
-                        (number * scale).trunc() / scale
-                    } else {
-                        (number / scale).trunc() * scale
-                    };
-                    Ok(Value::Decimal(truncated))
+                    Ok(Value::Decimal((number / scale).trunc() * scale))
                 }
-                Value::Int64(v) => Ok(Value::Int64(v)),
-                Value::Float64(v) => Ok(Value::Float64(v.trunc())),
+                Value::Int64(v) => {
+                    let digits = trunc_digit_count(&second)?;
+                    if digits >= 0 {
+                        return Ok(Value::Int64(v));
+                    }
+                    let magnitude = (-digits) as u32;
+                    // i64 magnitudes stay below 10^19, so truncating at 19+
+                    // integer positions is always zero.
+                    if magnitude >= 19 {
+                        return Ok(Value::Int64(0));
+                    }
+                    let scale = 10i64.pow(magnitude);
+                    // Integer division truncates toward zero, which is
+                    // exactly TRUNC's sign-independent behavior:
+                    // TRUNC(-123,-2) = -100 in Oracle.
+                    Ok(Value::Int64(v / scale * scale))
+                }
+                Value::Float64(v) => {
+                    let digits = trunc_digit_count(&second)?;
+                    let factor = 10f64.powi(digits.clamp(-308, 308) as i32);
+                    let truncated = if digits >= 0 {
+                        // When the scaling multiplication overflows, the
+                        // input's magnitude already exceeds the truncation
+                        // granularity and the value is its own truncation.
+                        let scaled = v * factor;
+                        if scaled.is_finite() {
+                            scaled.trunc() / factor
+                        } else {
+                            v
+                        }
+                    } else {
+                        (v / factor).trunc() * factor
+                    };
+                    Ok(Value::Float64(truncated))
+                }
                 other => Err(DbError::TypeMismatch(format!(
                     "TRUNC requires a datetime or numeric input, got {other:?}"
                 ))),

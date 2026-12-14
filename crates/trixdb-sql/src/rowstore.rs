@@ -233,8 +233,11 @@ pub(crate) fn convert_probe_value(probe: &Value, column_type: &DataType) -> Opti
             converted.is_finite().then_some(Value::Float64(converted))
         }
         (DataType::Varchar { .. }, Value::Varchar(v)) => Some(Value::Varchar(v.clone())),
-        (DataType::Timestamp, Value::Timestamp(v)) => Some(Value::Timestamp(*v)),
-        (DataType::Date, Value::Timestamp(v)) => Some(Value::Timestamp(*v - v.rem_euclid(1_000_000))),
+        // Temporal probes keep full microsecond precision. Stored DATE values
+        // are second-aligned by assignment coercion, but exactness must not
+        // rely on that: a fractional probe compares exactly in the index,
+        // which is what makes indexed and unindexed results agree.
+        (DataType::Timestamp | DataType::Date, Value::Timestamp(v)) => Some(Value::Timestamp(*v)),
         (DataType::Bool, Value::Bool(v)) => Some(Value::Bool(*v)),
         (DataType::Bytes, Value::Bytes(v)) => Some(Value::Bytes(v.clone())),
         _ => None,
@@ -1081,12 +1084,15 @@ fn scan_index_range(
                     instr,
                     key,
                 )?;
-                // The row key is derivable but unused by every covering
-                // consumer; carrying an empty key matches the row-range
-                // scan's treatment of unread keys.
+                // Mutation consumers (UPDATE/DELETE) locate rows through
+                // this scan and delete by `key`, so the row key must always
+                // be reconstructed. Deriving it is byte slicing plus a
+                // prefix concatenation — the covering win is avoiding the
+                // base-row fetch, which is unaffected.
+                let suffix = index_key_pk_suffix(key, table_id, index_id, &index_columns)?;
                 out.push(LocatedRow {
                     partition,
-                    key: Vec::new(),
+                    key: row_key_for_pk_suffix(table_id, &suffix),
                     values,
                 });
                 return Ok(());

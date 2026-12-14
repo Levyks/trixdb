@@ -1,0 +1,30 @@
+diff --git a/crates/trixdb-sql/src/planner.rs b/crates/trixdb-sql/src/planner.rs
+index 10aa3a8..3dc1e84 100644
+--- a/crates/trixdb-sql/src/planner.rs
++++ b/crates/trixdb-sql/src/planner.rs
+@@ -220,6 +220,25 @@ pub(crate) fn plan_query_with_column_usage<'t>(
+             "only SELECT and set-operation query bodies are supported".into(),
+         ));
+     }
++    // Legacy Oracle (+) outer joins are rewritten into ANSI LEFT JOINs as a
++    // structural AST transform before any planning — every downstream shape
++    // (scan ownership, scope construction, join planning) then sees ordinary
++    // ANSI joins. The rewrite is per query block; nested blocks recurse
++    // through this same funnel.
++    let rewritten_query;
++    let query = if let SetExpr::Select(select) = query.body.as_ref() {
++        match rewrite_oracle_outer_joins(select, ctx)? {
++            Some(rewritten_select) => {
++                let mut cloned = query.clone();
++                *cloned.body = SetExpr::Select(Box::new(rewritten_select));
++                rewritten_query = cloned;
++                &rewritten_query
++            }
++            None => query,
++        }
++    } else {
++        query
++    };
+     let mut binder = Binder::new(ctx.binds, ctx.config, ctx.layout);
+     if let Some((outer_scope, outer_values)) = &ctx.subquery_outer {
+         binder.outer_scope = Some(outer_scope.clone());

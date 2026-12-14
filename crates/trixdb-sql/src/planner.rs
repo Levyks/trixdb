@@ -983,7 +983,11 @@ fn build_subquery_specs(
         let probe = plan_query_with_column_usage(&capture.query, &probe_ctx, &probe_usage)?;
         let probe_schema = probe.exec.schema().to_vec();
         drop(probe);
-        if probe_schema.len() != 1 {
+        // EXISTS captures never read a column value — row presence is the
+        // whole semantics — so the single-column rule applies only to
+        // scalar-value captures. Oracle accepts multi-column EXISTS
+        // projections without ORA-00913.
+        if !capture.first_row_only && probe_schema.len() != 1 {
             return Err(DbError::TypeMismatch(format!(
                 "scalar subquery must return exactly one column, found {} (ORA-00913)",
                 probe_schema.len()

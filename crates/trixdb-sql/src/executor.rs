@@ -527,12 +527,21 @@ impl SubqueryEvalExec {
         let value = match first {
             None => Value::Null,
             Some(first_row) => {
-                if !spec.first_row_only && exec.next_row()?.is_some() {
-                    return Err(DbError::TypeMismatch(
-                        "single-row subquery returns more than one row (ORA-01427)".into(),
-                    ));
+                if spec.first_row_only {
+                    // EXISTS: row presence is the entire semantics. The
+                    // marker must be non-null whenever a row exists —
+                    // including aggregate rows whose value is itself NULL
+                    // (`SELECT MAX(x) FROM ...` over empty input) — and must
+                    // not depend on the projection's values at all.
+                    Value::Int64(1)
+                } else {
+                    if exec.next_row()?.is_some() {
+                        return Err(DbError::TypeMismatch(
+                            "single-row subquery returns more than one row (ORA-01427)".into(),
+                        ));
+                    }
+                    first_row.values.into_iter().next().unwrap_or(Value::Null)
                 }
-                first_row.values.into_iter().next().unwrap_or(Value::Null)
             }
         };
         self.evaluated += 1;

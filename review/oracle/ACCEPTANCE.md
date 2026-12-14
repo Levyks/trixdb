@@ -1,0 +1,65 @@
+# Acceptance ledger — FINISH.md execution
+
+Live index mapping requirements to evidence. Status values: pending, failed, verified, blocked, measured-rejection.
+Resume protocol: read this file + `git log --oneline` + `git status` in all three repos.
+
+## 0. Checkpoint recovery
+
+| Item | Status | Evidence / notes |
+|---|---|---|
+| HEAD trixdb | verified | b10419b (matches reviewed revision) |
+| HEAD tnswire | verified | 09b3ed0 clean (matches) |
+| HEAD sybil | verified | 121ef99 clean (matches) |
+| (+) planner hunk | verified | saved at review/oracle/recovery/plus-join-hook-b10419b.diff; planner.rs restored to buildable; stray markers error in binder expr.rs:531 |
+| Audit reproduction | verified | independent.rs ported to crates/trixdb-sql/tests/independent.rs; reproduced exactly: TRUNC wrong/panic, EXISTS agg cardinality, scalar subquery eager+codes, DATE key domain, user renumbering, unique-index-invents-constraint, mysql COLUMNS/VIEWS gaps, datetime fractions, connect-by internal-600-in-mysql, connect-by eager budget |
+| td3.log/tdlongerr.log | pending | raw captures kept private, untracked |
+
+## Repair queue (FINISH §2) — active
+
+| Defect | Status | Test(s) | Notes |
+|---|---|---|---|
+| DATE keys: canonical_key_value rejects Date/Timestamp | verified | date_keys.rs 9/9 (pk/secondary/unique/composite/nulls/pre-epoch/binds/joins/reopen/desc) | codec admits (Date,Timestamp); probe keeps full micros; coercion already truncated correctly |
+| TRUNC numeric wrong (123,-1)→123 | verified | independent+trunc_date_type green; Oracle-23.4-verified expectations | int/decimal/float/bind fixed; clamped digits, no overflow possible |
+| TRUNC NULL vs omitted digits | verified | TRUNC(x,NULL)=NULL Oracle-verified; omitted=0 | implemented |
+| EXISTS aggregate cardinality | verified | exists_cardinality.rs 6/6 + exists_probe 8/8 | row-presence eval; rewrite restricted to flat projections; multi-col EXISTS admitted |
+| Scalar subquery eager evaluation | failed | CASE/COALESCE unselected branch must not error | demand-driven in SubqueryEvalExec |
+| Error codes: 1427 vs 932 TypeMismatch | failed | audit 913/1791/other codes in TypeMismatch text | structured errors + wire mapping |
+| Correlated per-row replanning | pending | remove where safe | |
+| **DELETE/UPDATE through covering index silently no-ops + corrupts commit** (pre-existing, not in audit) | verified-fixed | delete_covering.rs 4/4 | covering scan emitted empty LocatedRow.key; mutations targeted void key; commit panicked catalog.rs:970. Fix: always derive row key in covering path (byte-slice only, covering win preserved) |
+| user renumbering on create table aaa.z | failed | user_id 1→2 for DEFAULT user | stable identities, P3 |
+| CREATE UNIQUE INDEX invents U constraint | failed | user_constraints EMAIL_IX U | constraint provenance separate from indexes |
+| mysql: VIEWS columns empty, SHOW CREATE missing defaults/indexes | failed | independent.rs mysql section | |
+| mysql: DATE keeps time, DATETIME(6) drops fractions | failed | mysql_dt probe | |
+| mysql: CONNECT BY → internal 600 not dialect error | failed | LEVEL probe | |
+| ConnectByExec eager/budget | failed | LEVEL<=1000 FETCH FIRST 1 with 4KiB | must be incremental (§4.3) |
+| WITH unsupported | pending | feature gap §4.2 | |
+| COUNT(*) OVER() unsupported | pending | analytic functions §4.2 | |
+
+## Section status
+
+| FINISH section | Status | Notes |
+|---|---|---|
+| §1.1 driver smoke post-CONNECT-BY | pending | rebuild serve, run ojdbc8/11, python, ODP.NET, oracle-rs |
+| §1.2-1.4 differential harness + corpus port | pending | neutral runner, sybil corpus, holdout |
+| §2 repair queue | in-progress | see above |
+| §3 types/catalog/sessions | pending | NUMBER precision, temporal canonical, P3 identity, READ COMMITTED policy |
+| §4.1 (+) joins | pending | hunk recovered; structural AST lowering per query block |
+| §4.2 SQL completion | pending | derived/WITH/analytic/functions |
+| §4.3 ConnectBy incremental | pending | overlaps repair queue |
+| §4.4 DDL/constraints | pending | CHECK/FK enforcement |
+| §4.5 dictionary | pending | after P3 |
+| §4.6 PL/SQL | pending | staged |
+| §5 wire/clients/IDE/java | pending | DBeaver/DataGrip, abstraction.mdc 32/32 rerun |
+| §6 memory fork ergonomics | pending | R1 scenario |
+| §7 P8.1-P8.14 | pending | P8.1 round1 done in prior era (revalidate); rest open |
+| §8 distribution/final | pending | sybil pin resolution, packaging, release decisions |
+
+## Environment facts
+
+- Windows, 16 cores, 61GB free RAM, 97% disk used (careful with worktrees/target dirs)
+- Oracle XE 11 docker container `oracle-xe-11` port 11523 (system/oracle), Oracle 23.4 free may also exist
+- Do NOT kill java processes / unrelated processes (user constraint)
+- cargo must go through `python -B review/roadmap/check.py root|bench|wire|sybil SECONDS ...`
+- serve.exe locks build outputs; kill owned serve process before rebuilding (owned = started by us)
+- ODP.NET probe: C:\Users\Levyks\dev\odp-probe (verify), port 15299 serve, SCOTT/trixdb/FREEPDB1
+- Java harness copy: must use disposable copy, never modify existing checkouts

@@ -1,0 +1,165 @@
+   Compiling trixdb-sql v0.1.0 (<isolated-repo>\crates\trixdb-sql)
+    Finished `release` profile [optimized] target(s) in 1m 20s
+     Running tests\connect_by.rs (target\release\deps\connect_by-f42a90bbda093f22.exe)
+
+running 7 tests
+test cycle_without_nocycle_errors ... ok
+test hierarchy_preorder_levels_and_prior ... ok
+test multiple_roots_traverse_independently ... ok
+test nocycle_cuts_loop_edges ... ok
+test row_generator_idiom_over_dual ... ok
+test start_with_selects_roots ... ok
+test where_filters_output_without_trimming_traversal ... ok
+
+test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests\independent.rs (target\release\deps\independent-883e258b28afc96b.exe)
+
+running 2 tests
+test audit ... RAM
+CREATE TABLE a (id INTEGER PRIMARY KEY, k INTEGER) => ok
+INSERT INTO a VALUES(1,1),(2,2),(3,1) => ok
+COMMIT => ok
+SELECT TRUNC(123,-1), TRUNC(-123,-2), TRUNC(123.4,-1) FROM dual => [[Int64(123), Int64(-123), Decimal(120)]]
+SELECT TRUNC(2.3,NULL),TRUNC(123,NULL) FROM dual => [[Decimal(2), Int64(123)]]
+SELECT 1 FROM dual WHERE EXISTS(SELECT COUNT(*) FROM a WHERE id=0) => []
+SELECT 1 FROM dual WHERE NOT EXISTS(SELECT COUNT(*) FROM a WHERE id=0) => [[Int64(1)]]
+SELECT COUNT(*) FROM a WHERE id=0 => [[Int64(0)]]
+SELECT (SELECT id FROM a) FROM dual => ERR TypeMismatch("single-row subquery returns more than one row (ORA-01427)") code=932
+SELECT CASE WHEN 1=1 THEN 7 ELSE (SELECT id FROM a) END FROM dual => ERR TypeMismatch("single-row subquery returns more than one row (ORA-01427)") code=932
+SELECT COALESCE(7, (SELECT id FROM a)) FROM dual => ERR TypeMismatch("single-row subquery returns more than one row (ORA-01427)") code=932
+SELECT (SELECT NULL FROM dual) FROM dual => [[Null]]
+SELECT id, (SELECT MAX(b.id) FROM a b WHERE b.k=x.k) FROM a x ORDER BY id => [[Int64(1), Int64(3)], [Int64(2), Int64(2)], [Int64(3), Int64(3)]]
+SELECT id FROM a x WHERE EXISTS(SELECT 1 FROM a b WHERE b.k=x.id) ORDER BY id => [[Int64(1)], [Int64(2)]]
+SELECT id, rownum FROM a WHERE rownum > 1 => []
+SELECT LEVEL FROM dual CONNECT BY LEVEL <= 4 => [[Int64(1)], [Int64(2)], [Int64(3)], [Int64(4)]]
+SELECT DISTINCT k AS val FROM a ORDER BY a.k => [[Int64(1)], [Int64(2)]]
+SELECT TRUNC(TIMESTAMP '2025-01-01 12:34:56','HH24') FROM dual => [[Timestamp(1735732800000000)]]
+CREATE TABLE date_pk (dt DATE PRIMARY KEY, n INTEGER) => ok
+INSERT INTO date_pk VALUES (DATE '2025-01-01',1) => ok
+INSERT INTO date_pk VALUES (TIMESTAMP '2025-01-01 12:34:56',1) => ok
+CREATE TABLE d(dt DATE, n INTEGER PRIMARY KEY) => ok
+INSERT INTO d VALUES (TIMESTAMP '2025-01-01 12:34:56',1) => ok
+COMMIT => ok
+SELECT n FROM d WHERE dt=TIMESTAMP '2025-01-01 12:34:56.5' => []
+SELECT n FROM d WHERE dt<TIMESTAMP '2025-01-01 12:34:56.5' => [[Int64(1)]]
+SELECT n FROM d WHERE dt>=TIMESTAMP '2025-01-01 12:34:56.5' => []
+SELECT n FROM d WHERE dt=TIMESTAMP '2025-01-01 12:34:56.5' OR 1=0 => []
+SELECT n FROM d WHERE dt<TIMESTAMP '2025-01-01 12:34:56.5' OR 1=0 => [[Int64(1)]]
+SELECT n FROM d WHERE dt>=TIMESTAMP '2025-01-01 12:34:56.5' OR 1=0 => []
+SELECT * FROM d => [[Timestamp(1735734896000000), Int64(1)]]
+CREATE INDEX idx_dt ON d(dt) => ok
+SELECT n FROM d WHERE dt=TIMESTAMP '2025-01-01 12:34:56.5' => []
+SELECT n FROM d WHERE dt<TIMESTAMP '2025-01-01 12:34:56.5' => [[Int64(1)]]
+CREATE TABLE qd (id INTEGER PRIMARY KEY, dt DATE) => ok
+CREATE INDEX idx_qd ON qd(dt) => ok
+INSERT INTO qd VALUES (1, TIMESTAMP '2025-01-01 12:34:56') => ok
+COMMIT => ok
+SELECT * FROM qd => [[Int64(1), Timestamp(1735734896000000)]]
+SELECT username,user_id FROM user_users => [[Varchar("DEFAULT"), Int64(1)]]
+CREATE TABLE aaa.z(id INTEGER) => ok
+SELECT username,user_id FROM user_users => [[Varchar("DEFAULT"), Int64(2)]]
+CREATE TABLE constraints_test(id INT PRIMARY KEY, email VARCHAR2(40) DEFAULT 'a') => ok
+CREATE UNIQUE INDEX email_ix ON constraints_test(email) => ok
+SELECT constraint_name,constraint_type FROM user_constraints WHERE table_name='CONSTRAINTS_TEST' => [[Varchar("SYS_C6_PK"), Varchar("P")], [Varchar("EMAIL_IX"), Varchar("U")]]
+CREATE VIEW v_probe AS SELECT id FROM a => ok
+SELECT column_name FROM user_tab_columns WHERE table_name='V_PROBE' => [[Varchar("ID")]]
+SELECT SYS_CONTEXT('USERENV','SESSION_USER') FROM dual => [[Varchar("DEFAULT")]]
+SELECT 1 AS k FROM dual UNION ALL SELECT 2 FROM dual => [[Int64(1)], [Int64(2)]]
+WITH b AS (SELECT 1 AS x FROM dual) SELECT x FROM b => ERR Unsupported("WITH queries are not supported") code=3001
+SELECT COUNT(*) OVER() FROM a => ERR Unsupported("window function `COUNT` is not supported") code=3001
+SELECT id FROM a ORDER BY 0 => [[Int64(1)], [Int64(2)], [Int64(3)]]
+SELECT TABLE_NAME FROM information_schema.VIEWS => [[Varchar("v_probe")]]
+SELECT TABLE_NAME, COLUMN_NAME FROM information_schema.COLUMNS WHERE TABLE_NAME='V_PROBE' OR TABLE_NAME='v_probe' => []
+SHOW CREATE TABLE constraints_test => [[Varchar("constraints_test"), Varchar("CREATE TABLE `constraints_test` (\n  `id` bigint NOT NULL,\n  `email` varchar(40),\n  PRIMARY KEY (`id`)\n) ENGINE=TrixDB")]]
+CREATE TABLE mysql_dt(id INTEGER PRIMARY KEY,d DATE, t datetime(6)) => ok
+INSERT INTO mysql_dt VALUES(1,'2022-04-05 18:30:31','2022-04-05 18:30:31.123456') => ok
+SELECT d,t FROM mysql_dt => [[Timestamp(1649183431000000), Timestamp(1649183431000000)]]
+SELECT COLUMN_NAME,DATA_TYPE FROM information_schema.columns WHERE table_name='mysql_dt' => [[Varchar("id"), Varchar("bigint")], [Varchar("d"), Varchar("datetime")], [Varchar("t"), Varchar("datetime")]]
+SHOW CREATE TABLE mysql_dt => [[Varchar("mysql_dt"), Varchar("CREATE TABLE `mysql_dt` (\n  `id` bigint NOT NULL,\n  `d` datetime,\n  `t` datetime,\n  PRIMARY KEY (`id`)\n) ENGINE=TrixDB")]]
+SELECT TRUNC(123,-1) FROM a WHERE id=1 => ERR Unsupported("unsupported scalar function `TRUNC`") code=3001
+SELECT LEVEL FROM a CONNECT BY LEVEL <= 1 => ERR Internal("row column index 2 out of bounds") code=600
+SELECT LEVEL FROM dual CONNECT BY LEVEL <= 1000 FETCH FIRST 1 ROW ONLY => ERR ResourceExceeded("connect by retained workspace exceeds the operator budget of 4096 bytes") code=4030
+COMMIT => ok
+trunc bind => Ok([Row { values: [Int64(123)] }])
+FILE
+CREATE TABLE a (id INTEGER PRIMARY KEY, k INTEGER) => ok
+INSERT INTO a VALUES(1,1),(2,2),(3,1) => ok
+COMMIT => ok
+SELECT TRUNC(123,-1), TRUNC(-123,-2), TRUNC(123.4,-1) FROM dual => [[Int64(123), Int64(-123), Decimal(120)]]
+SELECT TRUNC(2.3,NULL),TRUNC(123,NULL) FROM dual => [[Decimal(2), Int64(123)]]
+SELECT 1 FROM dual WHERE EXISTS(SELECT COUNT(*) FROM a WHERE id=0) => []
+SELECT 1 FROM dual WHERE NOT EXISTS(SELECT COUNT(*) FROM a WHERE id=0) => [[Int64(1)]]
+SELECT COUNT(*) FROM a WHERE id=0 => [[Int64(0)]]
+SELECT (SELECT id FROM a) FROM dual => ERR TypeMismatch("single-row subquery returns more than one row (ORA-01427)") code=932
+SELECT CASE WHEN 1=1 THEN 7 ELSE (SELECT id FROM a) END FROM dual => ERR TypeMismatch("single-row subquery returns more than one row (ORA-01427)") code=932
+SELECT COALESCE(7, (SELECT id FROM a)) FROM dual => ERR TypeMismatch("single-row subquery returns more than one row (ORA-01427)") code=932
+SELECT (SELECT NULL FROM dual) FROM dual => [[Null]]
+SELECT id, (SELECT MAX(b.id) FROM a b WHERE b.k=x.k) FROM a x ORDER BY id => [[Int64(1), Int64(3)], [Int64(2), Int64(2)], [Int64(3), Int64(3)]]
+SELECT id FROM a x WHERE EXISTS(SELECT 1 FROM a b WHERE b.k=x.id) ORDER BY id => [[Int64(1)], [Int64(2)]]
+SELECT id, rownum FROM a WHERE rownum > 1 => []
+SELECT LEVEL FROM dual CONNECT BY LEVEL <= 4 => [[Int64(1)], [Int64(2)], [Int64(3)], [Int64(4)]]
+SELECT DISTINCT k AS val FROM a ORDER BY a.k => [[Int64(1)], [Int64(2)]]
+SELECT TRUNC(TIMESTAMP '2025-01-01 12:34:56','HH24') FROM dual => [[Timestamp(1735732800000000)]]
+CREATE TABLE date_pk (dt DATE PRIMARY KEY, n INTEGER) => ok
+INSERT INTO date_pk VALUES (DATE '2025-01-01',1) => ok
+INSERT INTO date_pk VALUES (TIMESTAMP '2025-01-01 12:34:56',1) => ok
+CREATE TABLE d(dt DATE, n INTEGER PRIMARY KEY) => ok
+INSERT INTO d VALUES (TIMESTAMP '2025-01-01 12:34:56',1) => ok
+COMMIT => ok
+SELECT n FROM d WHERE dt=TIMESTAMP '2025-01-01 12:34:56.5' => []
+SELECT n FROM d WHERE dt<TIMESTAMP '2025-01-01 12:34:56.5' => [[Int64(1)]]
+SELECT n FROM d WHERE dt>=TIMESTAMP '2025-01-01 12:34:56.5' => []
+SELECT n FROM d WHERE dt=TIMESTAMP '2025-01-01 12:34:56.5' OR 1=0 => []
+SELECT n FROM d WHERE dt<TIMESTAMP '2025-01-01 12:34:56.5' OR 1=0 => [[Int64(1)]]
+SELECT n FROM d WHERE dt>=TIMESTAMP '2025-01-01 12:34:56.5' OR 1=0 => []
+SELECT * FROM d => [[Timestamp(1735734896000000), Int64(1)]]
+CREATE INDEX idx_dt ON d(dt) => ok
+SELECT n FROM d WHERE dt=TIMESTAMP '2025-01-01 12:34:56.5' => []
+SELECT n FROM d WHERE dt<TIMESTAMP '2025-01-01 12:34:56.5' => [[Int64(1)]]
+CREATE TABLE qd (id INTEGER PRIMARY KEY, dt DATE) => ok
+CREATE INDEX idx_qd ON qd(dt) => ok
+INSERT INTO qd VALUES (1, TIMESTAMP '2025-01-01 12:34:56') => ok
+COMMIT => ok
+SELECT * FROM qd => [[Int64(1), Timestamp(1735734896000000)]]
+SELECT username,user_id FROM user_users => [[Varchar("DEFAULT"), Int64(1)]]
+CREATE TABLE aaa.z(id INTEGER) => ok
+SELECT username,user_id FROM user_users => [[Varchar("DEFAULT"), Int64(2)]]
+CREATE TABLE constraints_test(id INT PRIMARY KEY, email VARCHAR2(40) DEFAULT 'a') => ok
+CREATE UNIQUE INDEX email_ix ON constraints_test(email) => ok
+SELECT constraint_name,constraint_type FROM user_constraints WHERE table_name='CONSTRAINTS_TEST' => [[Varchar("SYS_C6_PK"), Varchar("P")], [Varchar("EMAIL_IX"), Varchar("U")]]
+CREATE VIEW v_probe AS SELECT id FROM a => ok
+SELECT column_name FROM user_tab_columns WHERE table_name='V_PROBE' => [[Varchar("ID")]]
+SELECT SYS_CONTEXT('USERENV','SESSION_USER') FROM dual => [[Varchar("DEFAULT")]]
+SELECT 1 AS k FROM dual UNION ALL SELECT 2 FROM dual => [[Int64(1)], [Int64(2)]]
+WITH b AS (SELECT 1 AS x FROM dual) SELECT x FROM b => ERR Unsupported("WITH queries are not supported") code=3001
+SELECT COUNT(*) OVER() FROM a => ERR Unsupported("window function `COUNT` is not supported") code=3001
+SELECT id FROM a ORDER BY 0 => [[Int64(1)], [Int64(2)], [Int64(3)]]
+SELECT TABLE_NAME FROM information_schema.VIEWS => [[Varchar("v_probe")]]
+SELECT TABLE_NAME, COLUMN_NAME FROM information_schema.COLUMNS WHERE TABLE_NAME='V_PROBE' OR TABLE_NAME='v_probe' => []
+SHOW CREATE TABLE constraints_test => [[Varchar("constraints_test"), Varchar("CREATE TABLE `constraints_test` (\n  `id` bigint NOT NULL,\n  `email` varchar(40),\n  PRIMARY KEY (`id`)\n) ENGINE=TrixDB")]]
+CREATE TABLE mysql_dt(id INTEGER PRIMARY KEY,d DATE, t datetime(6)) => ok
+INSERT INTO mysql_dt VALUES(1,'2022-04-05 18:30:31','2022-04-05 18:30:31.123456') => ok
+SELECT d,t FROM mysql_dt => [[Timestamp(1649183431000000), Timestamp(1649183431000000)]]
+SELECT COLUMN_NAME,DATA_TYPE FROM information_schema.columns WHERE table_name='mysql_dt' => [[Varchar("id"), Varchar("bigint")], [Varchar("d"), Varchar("datetime")], [Varchar("t"), Varchar("datetime")]]
+SHOW CREATE TABLE mysql_dt => [[Varchar("mysql_dt"), Varchar("CREATE TABLE `mysql_dt` (\n  `id` bigint NOT NULL,\n  `d` datetime,\n  `t` datetime,\n  PRIMARY KEY (`id`)\n) ENGINE=TrixDB")]]
+SELECT TRUNC(123,-1) FROM a WHERE id=1 => ERR Unsupported("unsupported scalar function `TRUNC`") code=3001
+SELECT LEVEL FROM a CONNECT BY LEVEL <= 1 => ERR Internal("row column index 2 out of bounds") code=600
+SELECT LEVEL FROM dual CONNECT BY LEVEL <= 1000 FETCH FIRST 1 ROW ONLY => ERR ResourceExceeded("connect by retained workspace exceeds the operator budget of 4096 bytes") code=4030
+COMMIT => ok
+trunc bind => Ok([Row { values: [Int64(123)] }])
+ok
+
+thread 'decimals' (9580) panicked at <profile>\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\rust_decimal-1.43.0\src\arithmetic_impls.rs:232:18:
+Multiplication overflowed
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+test decimals ... FAILED
+
+failures:
+
+failures:
+    decimals
+
+test result: FAILED. 1 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.06s
+
+error: test failed, to rerun pass `-p trixdb-sql --test independent`

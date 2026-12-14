@@ -138,7 +138,7 @@ pub fn canonical_key_value(ty: &DataType, value: &Value) -> Result<Value, DbErro
         | (DataType::Bool, Value::Bool(_))
         | (DataType::Varchar { .. }, Value::Varchar(_))
         | (DataType::Bytes, Value::Bytes(_))
-        | (DataType::Timestamp, Value::Timestamp(_)) => Ok(value.clone()),
+        | (DataType::Timestamp | DataType::Date, Value::Timestamp(_)) => Ok(value.clone()),
         (DataType::Float64, Value::Float64(x)) if x.is_finite() => Ok(value.clone()),
         _ => Err(DbError::TypeMismatch(format!(
             "key domain mismatch: value {value:?} is not in the domain of {ty:?}"
