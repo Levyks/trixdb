@@ -829,3 +829,93 @@ anywhere. Improvement retention is evidence-based throughout: every
 optimization in the tree is backed by a before/after measurement recorded
 in this ledger, and measured rejections (validation copy elimination,
 merge join performance) are documented as rejections, not claims.
+
+
+---
+
+## SHIP-READINESS DECISIONS (final, honest, per surface)
+
+Validation state at this writing: 600/600 workspace, 542/542 gated,
+TNS lanes green, clippy clean across the workspace. Commit `f62af9c`.
+
+### 1. Disposable fixtures / tests / ephemeral embedded use — **SHIP**
+
+Evidence: the entire correctness suite runs on in-memory engines;
+snapshot isolation, statement atomicity, cancellation, bounded memory,
+corruption-bounded decode and lease lifecycle are all proven here.
+Memory templates (`memory_image` forks) are exercised by forked-template
+tests. No known correctness defect exists in this surface.
+
+### 2. Persistent storage (redb file backend) — **SHIP WITH DOCUMENTED LIMITS**
+
+Evidence: recovery matrices pass; commit-ordering WAL validation,
+partition lifecycle and destructive-DDL fencing are proven; redb commits
+fsync per Immediate durability and the commit pipeline is measured.
+Limits a user must know: (a) the file-backend join probe path is ~2.5x
+slower than memory-backend for scan-per-probe shapes (documented residual
+with decomposition hypothesis — not a correctness issue); (b) redb is a
+single-file embedded backend — no replication, no network storage, no
+concurrent multi-process access (by design, same as sqlite).
+
+### 3. TNS listener — **NOT YET SHIP for production driver traffic**
+
+Evidence FOR: protocol layer shares tnswire with DbSaci, which passes
+real ojdbc11 thin-driver CI lanes; exact EOF protocol, cancellation
+responsiveness (71us abort), exact-arity normalization all verified;
+40/40 wire end-to-end tests green; the serve example runs a standalone
+listener. Evidence MISSING: no real-driver traffic has ever been observed
+against trixdb itself — the user's JDBC experiment is the first. Expect
+metadata/dictionary gaps (driver startup probes), type-mapping edges and
+authentication policy questions (single dev credential). Decision: ship
+for evaluation and development use with the known-gaps list; production
+driver traffic gates on real-driver evidence — exactly what the parallel
+JDBC experiment produces.
+
+### 4. Standalone crates (trixdb-*, tnswire as libraries) — **SHIP-PENDING PUSH**
+
+Evidence: packaging gate PASS — clean-consumer verification builds against
+staged standalone artifacts for default and TNS features; version
+requirements correct; sybil's CI pins the verified tnswire revision. The
+single gate: tnswire is 18 commits and sybil 7 commits ahead of their
+remotes — a fresh clone of either remote DOES NOT reproduce the verified
+state. Publishing or pushing requires the user's explicit approval
+(program constraint). Until then the crates are consumable only as local
+sibling checkouts.
+
+### 5. DbSaci (sybil) — **UNCHANGED, INDEPENDENTLY SHIPPED PROJECT**
+
+DbSaci was the donor/consumer validation surface, not a deliverable of
+this program. Its own CI lanes (real Oracle drivers, corpus matrices)
+govern its readiness. This program's contributions: the typed contract
+API landed and is pinned; tnswire improvements (exact EOF, lifecycle
+hooks) flow to it automatically once pushed.
+
+### Unresolved requirements (complete list)
+
+1. E9c decode elimination — baselines measured, implementation not done.
+   Expected value: scan-heavy shapes (range_scan 0.59-0.97x, aggregate
+   already 1.16x) — moderate, since scans are near parity already.
+2. Per-statement fixed overhead ~2us — affects point_select (0.38x mem),
+   transfer_txn, bulk_insert. Decomposition proven (empty-result floor =
+   full point-select cost — ALL overhead, no row work) but the section
+   attribution instrumentation was abandoned as low-ROI in the remaining
+   window; no single dominant cost exists — it is spread across the
+   statement-entry machinery.
+3. File-backend join probe cost — hypothesis documented above.
+4. J3 merge join — correctness-complete, performance-negative without
+   key-streaming scans; retained per spec as infrastructure, never
+   claimed as an improvement.
+5. E6 residue: real-driver break tests and DbSaci lanes — require the
+   real-client harness; the wire is otherwise cancellation-complete.
+6. Fallback batch-path inter-row cancel gap (nanoseconds wide, Oracle
+   break semantics are best-effort) — documented.
+7. Extended matrices for E2/E3 (spec-marked as beyond core).
+
+### Exact next actions if resumed
+
+1. Await user's JDBC experiment results; fix whatever wire/SQL gaps it
+   surfaces (highest-value correctness information available).
+2. Push gate: user approval to push tnswire (18) + sybil (7) commits.
+3. File-backend probe decomposition (commit_probe pattern) → if redb
+   scan setup dominates, evaluate probe-side cursor caching.
+4. E9c borrowed-decode implementation against the recorded baselines.
