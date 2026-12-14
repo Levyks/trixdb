@@ -371,3 +371,45 @@ what a server must emit.
   no-sql execute => re-execute/fetch from live cursor instead of ORA-01003
   (keep ORA-01003 only when cursor unknown).
 - P7d driver-verify MetaProbe getTables/getColumns/getTypeInfo.
+
+---
+
+## Session 3 checkpoint — P7a engine done; architecture mandate reprioritizes
+
+### Completed this session
+- **P7a PL/SQL block engine** committed `d191779`: real lexer/parser/executor
+  in crates/trixdb-sql/src/plsql.rs (not string matching). DECLARE with typed
+  defaults, BEGIN..END, plain assignments, OPEN cursor FOR query, out-bind
+  capture. Host references substitute in the AST (sqlparser visitor) — never
+  textual — type-preserving, case-insensitive per PL/SQL. Everything outside
+  the subset fails honest unsupported. Outcome::Plsql carries typed out binds
+  with streaming cursors. 9 tests incl. exact ojdbc block shape; 459/459
+  package green, clippy clean. Wire conversion staged with explicit error
+  (trixdb-server-tns session.rs Outcome::Plsql arm).
+
+### Architecture mandate (user, binding) — reprioritizes everything
+Full text now in PLAN.md "Architecture invariants". Key ordering change:
+**A0 dialect/system-relation architecture comes BEFORE further dictionary
+growth and before P7b/c wire completion**, because the Oracle dictionary must
+not grow further inside the generic virtual_tables.rs and the wire work does
+not depend on the dictionary refactor. Dependency order now:
+  A0.1 framework → A0.2 Oracle provider move → A0.3 MySQL proof provider →
+  A0.4 cross-dialect tests → A0.5 catalog audit → then resume P7b/P7c/P7d →
+  P5 metadata acceptance → P6 application.
+Performance obligations are individually tracked in PLAN.md P8.1–P8.14.
+
+### Exact next actions
+1. A0.1+A0.2: create crates/trixdb-sql/src/sysrel/ framework module; move
+   Oracle dictionary relations out of virtual_tables.rs into
+   sysrel/oracle/; planner resolves through a dialect-dispatched registry
+   with zero Oracle-name/SYS logic. Keep behavior identical (tests pin it).
+2. A0.3: sysrel/mysql/ provider — information_schema.SCHEMATA/TABLES/
+   COLUMNS/STATISTICS/TABLE_CONSTRAINTS/KEY_COLUMN_USAGE/VIEWS + SHOW
+       TABLES/COLUMNS/CREATE TABLE execution path.
+3. A0.4 cross-dialect tests per PLAN.
+4. A0.5 catalog audit — identifier folding/ownership separation gaps
+   become tracked ledger items.
+5. Resume P7b: tnswire Reply::PlsqlOut contract; P7c wire encode of
+   io-vector + refcursor describe + cursor registration + no-sql
+   re-execute-as-fetch (evidence in ledger above); P7d MetaProbe.
+6. Driver-verify everything claimed end-to-end with real ojdbc8 21.1.
