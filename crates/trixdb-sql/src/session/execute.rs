@@ -8,12 +8,11 @@ use trixdb_storage::Transaction;
 
 use crate::config::SessionConfig;
 use crate::ddl::{
-    create_index, create_sequence, create_table, create_view, drop_object, drop_table_partitions,
-    truncate_table_partitions,
+    create_index, create_sequence, create_view, drop_object, truncate_table_partitions,
 };
 use crate::dml::{delete_tracked, insert_tracked, update_tracked};
 use crate::executor::collect;
-use crate::parser::{ParsedStatement, split_statements};
+use crate::parser::{ParsedStatement, StatementExtension, split_statements};
 use crate::planner::{
     QueryColumnUsage, ReadContext, plan_query,
     plan_query_with_column_usage,
@@ -98,17 +97,16 @@ impl Session {
                 crate::prepared::Outcome::Rows(crate::prepared::QueryCursor::from_parts(schema, rows))
             }
             StatementOutput::Done(DoneOutput::Affected(affected)) => {
-                match parsed.statement {
-                    Statement::Insert(_) | Statement::Update(_) | Statement::Delete(_) => {
-                        crate::prepared::Outcome::Mutation(crate::prepared::MutationResult {
-                            affected,
-                            matched: None,
-                            changed: None,
-                            generated_id: None,
-                            outputs: Vec::new(),
-                        })
-                    }
-                    _ => crate::prepared::Outcome::Command,
+                if parsed.is_dml() {
+                    crate::prepared::Outcome::Mutation(crate::prepared::MutationResult {
+                        affected,
+                        matched: None,
+                        changed: None,
+                        generated_id: None,
+                        outputs: Vec::new(),
+                    })
+                } else {
+                    crate::prepared::Outcome::Command
                 }
             }
         };
@@ -153,118 +151,6 @@ impl Session {
     /// The shared preamble of text execution: single-statement validation,
     /// pending-statement repair, parse caching and bind validation.
     /// Returns the single statement text and its cached parse.
-    /// Execute an anonymous PL/SQL block (P7a): sequential procedural
-    /// execution over a variable scope. Assignments evaluate their source
-    /// against the scope and the client binds; `OPEN <rc> FOR <query>` runs
-    /// the query through the ordinary execution path after host-reference
-    /// substitution and captures its streaming cursor in the variable;
-    /// assignments to `:N` targets collect out binds for the wire layer.
-    fn execute_block(
-        &mut self,
-        sql: &str,
-        binds: &[Value],
-    ) -> Result<crate::prepared::Execution, DbError> {
-        use crate::plsql::{PlsqlOutBind, PlsqlStatement, PlsqlTarget, VarValue, eval_block_source};
-        use std::collections::HashMap;
-
-        let block = crate::plsql::parse_block(sql)?;
-        let mut vars: HashMap<String, VarValue> = HashMap::new();
-        for decl in &block.declarations {
-            let value = match &decl.default {
-                Some(source) => eval_block_source(source, binds, &mut vars, false)?,
-                None => VarValue::Null,
-            };
-            vars.insert(decl.name.clone(), value);
-        }
-
-        let mut out_binds: Vec<PlsqlOutBind> = Vec::new();
-        for statement in &block.statements {
-            match statement {
-                PlsqlStatement::Null => {}
-                PlsqlStatement::ProcedureCall { name } => {
-                    // Whitelisted honest no-ops. DBMS_STATS.GATHER_TABLE_STATS
-                    // is the ojdbc11+ getIndexInfo statistics precursor; the
-                    // engine does not maintain cost statistics (the ANALYZE
-                    // statement is a documented noop-accept for the same
-                    // reason), so the honest execution of the gather is a
-                    // noop rather than fabricated rows in the statistics
-                    // columns. Every other procedure errors unsupported â€”
-                    // silently succeeding for unknown procedures would be
-                    // dishonest.
-                    if !name.eq_ignore_ascii_case("DBMS_STATS.GATHER_TABLE_STATS") {
-                        return Err(DbError::Unsupported(format!(
-                            "PL/SQL procedure `{name}` is not implemented"
-                        )));
-                    }
-                }
-                PlsqlStatement::Assign { target, source } => match target {
-                    PlsqlTarget::Var(name) => {
-                        if !vars.contains_key(name) {
-                            return Err(DbError::PlsqlCompile(format!(
-                                "identifier `{name}` must be declared"
-                            )));
-                        }
-                        let value = eval_block_source(source, binds, &mut vars, false)?;
-                        if matches!(value, VarValue::Cursor(_)) {
-                            return Err(DbError::Unsupported(
-                                "cursor-to-variable assignment inside blocks is not implemented".into(),
-                            ));
-                        }
-                        vars.insert(name.clone(), value);
-                    }
-                    PlsqlTarget::Bind(label) => {
-                        // Cursor sources move out of the scope â€” Oracle's
-                        // out-bind capture semantics; the variable is no
-                        // longer open inside the block afterwards.
-                        let value = eval_block_source(source, binds, &mut vars, true)?;
-                        out_binds.push(PlsqlOutBind {
-                            label: label.clone(),
-                            value,
-                        });
-                    }
-                },
-                PlsqlStatement::OpenFor { var, select_sql } => {
-                    let declared = vars.get(var).map(|_| true).unwrap_or(false);
-                    if !declared {
-                        return Err(DbError::Syntax(format!(
-                            "PL/SQL cursor variable `{var}` is not declared"
-                        )));
-                    }
-                    let mut query_ast = crate::plsql::parse_open_query(select_sql)?;
-                    let scalars: HashMap<String, Value> = vars
-                        .iter()
-                        .filter_map(|(name, value)| match value {
-                            VarValue::Scalar(v) => Some((name.clone(), v.clone())),
-                            _ => None,
-                        })
-                        .collect();
-                    crate::plsql::substitute_host_references(&mut query_ast, &scalars, binds)?;
-                    let rendered = query_ast.to_string();
-                    let execution = self.execute(&rendered, &[])?;
-                    let cursor = match execution.outcome {
-                        crate::prepared::Outcome::Rows(cursor) => cursor,
-                        _ => {
-                            return Err(DbError::Internal(
-                                "OPEN FOR query did not produce a row cursor".into(),
-                            ));
-                        }
-                    };
-                    vars.insert(var.clone(), VarValue::Cursor(cursor));
-                }
-            }
-        }
-
-        let status = crate::prepared::SessionStatus {
-            in_transaction: self.txn.is_some(),
-            autocommit: self.effective_autocommit(),
-            warning_count: 0,
-        };
-        Ok(crate::prepared::Execution {
-            outcome: crate::prepared::Outcome::Plsql(out_binds),
-            status,
-        })
-    }
-
     fn prepare_execution(
         &mut self,
         sql: &str,
@@ -370,9 +256,21 @@ impl Session {
         // boundary exits by any path, so a break can never cancel the wrong
         // generation.
         let st_entry_start = st_clock();
-        let (cancel, signal) = crate::cancel::Cancel::new();
-        self.cancel_handle.install(signal);
-        let slot_guard = CancelSlotGuard(Some(self.cancel_handle.clone()));
+        if self.read_only && !parsed.is_read_only() {
+            return Err(DbError::InsufficientPrivileges(
+                "connection is read-only".into(),
+            ));
+        }
+        // A statement inside a PL/SQL block shares the block's generation.
+        let in_block = self.block_cancel.is_some();
+        let (cancel, slot_guard) = match &self.block_cancel {
+            Some(cancel) => (cancel.clone(), CancelSlotGuard(None)),
+            None => {
+                let (cancel, signal) = crate::cancel::Cancel::new();
+                self.cancel_handle.install(signal);
+                (cancel, CancelSlotGuard(Some(self.cancel_handle.clone())))
+            }
+        };
         // Stable namespace identity: the session schema is registered once
         // per database through a metadata mini-transaction â€” invisible to
         // user transactions exactly like counter allocation â€” so dictionary
@@ -435,7 +333,9 @@ impl Session {
                             sqlparser::ast::TransactionIsolationLevel::ReadCommitted => {
                                 requested_iso = Some(IsolationLevel::ReadCommitted);
                             }
-                            sqlparser::ast::TransactionIsolationLevel::Serializable => {
+                            sqlparser::ast::TransactionIsolationLevel::Serializable
+                                if self.config.dialect == crate::Dialect::Oracle =>
+                            {
                                 requested_iso = Some(IsolationLevel::Snapshot);
                             }
                             other => {
@@ -485,16 +385,7 @@ impl Session {
         // Oracle DDL performs an implicit commit before and after the DDL
         // statement. Start the DDL in a fresh transaction so a later rollback
         // cannot remove the object just created.
-        let is_ddl = matches!(
-            parsed.statement,
-            Statement::CreateTable(_)
-                | Statement::CreateView(_)
-                | Statement::CreateIndex(_)
-                | Statement::CreateSequence { .. }
-                | Statement::Drop { .. }
-                | Statement::AlterTable(_)
-                | Statement::Truncate(_)
-        );
+        let is_ddl = parsed.is_ddl();
         if is_ddl {
             // Oracle implicit pre-commit of preceding user work. This is a
             // normal DML commit: shared admission and staleness validation
@@ -584,7 +475,7 @@ impl Session {
             if self.batch_scope.is_none() {
                 self.saved_stat_churn = Some(saved_churn.clone());
             }
-            let mut stmt_churn: Option<(u32, u64)> = None;
+            let mut stmt_churn: Vec<(u32, u64)> = Vec::new();
             let rc_retry = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
             let authorized = self.authorize(&pinned, &parsed);
             let result = authorized.and_then(|()| {
@@ -637,10 +528,10 @@ impl Session {
                         self.poisoned = true;
                         return Err(error);
                     }
-                    if let Some((table_id, rows)) = stmt_churn
-                        && rows > 0
-                    {
-                        *self.pending_stat_churn.entry(table_id).or_default() += rows;
+                    for (table_id, rows) in stmt_churn {
+                        if rows > 0 {
+                            *self.pending_stat_churn.entry(table_id).or_default() += rows;
+                        }
                     }
                     if self.batch_scope.is_none() {
                         self.saved_stat_churn = None;
@@ -677,6 +568,7 @@ impl Session {
                         self.commit()?;
                     }
                     if let StatementOutput::Stream { cancel: slot, .. } = &mut result
+                        && !in_block
                         && let Some(flag) = cancel.flag_arc()
                     {
                         *slot = Some(crate::prepared::CursorCancelGuard::new(
@@ -1255,7 +1147,7 @@ impl Session {
         parsed: &ParsedStatement,
         binds: &[Value],
         prepared_query: PreparedQuery<'_>,
-        stat_churn_out: &mut Option<(u32, u64)>,
+        stat_churn_out: &mut Vec<(u32, u64)>,
     ) -> Result<(StatementOutput, Vec<u64>), DbError> {
         let engine = env.engine;
         let config = env.config;
@@ -1265,6 +1157,48 @@ impl Session {
         // branch so the simple OLTP fast path (which scans directly) does not
         // pay for it. Writes the statement itself performs never feed back
         // into its scans.
+        let write_env = crate::dml::WriteEnv {
+            storage: &engine.inner.storage,
+            catalog: catalog_state,
+            live_catalog: engine.inner.catalog.as_ref(),
+            cancel: env.cancel.clone(),
+            read_committed: env.read_committed,
+            snapshot_seq: env.snapshot_seq,
+            retry_flag: Some(env.rc_retry.as_ref()),
+        };
+        match parsed.extension.as_deref() {
+            Some(StatementExtension::Ddl(command)) => {
+                let physical_partitions = crate::ddl::execute_oracle_ddl_command(
+                    txn,
+                    &engine.inner.storage,
+                    catalog_state,
+                    config,
+                    command,
+                )?;
+                return Ok((
+                    StatementOutput::Done(DoneOutput::Affected(0)),
+                    physical_partitions,
+                ));
+            }
+            Some(StatementExtension::InsertAll) => {
+                let (churn, affected) = crate::dml::try_execute_insert_all(
+                    txn,
+                    &write_env,
+                    config,
+                    binds,
+                    &parsed.bind_layout,
+                    &parsed.original_sql,
+                    sequence_currval,
+                )?
+                .ok_or_else(|| DbError::Internal("multitable insert expected".into()))?;
+                stat_churn_out.extend(churn);
+                return Ok((
+                    StatementOutput::Done(DoneOutput::Affected(affected)),
+                    Vec::new(),
+                ));
+            }
+            None => {}
+        }
         match &parsed.statement {
             // MySQL SHOW meta-grammar (architecture invariant 3, dialect
             // frontend): executes over canonical catalog state through the
@@ -1517,21 +1451,13 @@ impl Session {
             Statement::Insert(statement) => {
                 let (table_id, affected) = insert_tracked(
                     txn,
-                    &crate::dml::WriteEnv {
-                        storage: &engine.inner.storage,
-                        catalog: catalog_state,
-                        live_catalog: engine.inner.catalog.as_ref(),
-                        cancel: env.cancel.clone(),
-                        read_committed: env.read_committed,
-                        snapshot_seq: env.snapshot_seq,
-                        retry_flag: Some(env.rc_retry.as_ref()),
-                    },
+                    &write_env,
                     config,
                     crate::params::BindInputs::new(binds, &parsed.bind_layout),
                     statement,
                     sequence_currval,
                 )?;
-                *stat_churn_out = Some((table_id, affected));
+                stat_churn_out.push((table_id, affected));
                 Ok((
                     StatementOutput::Done(DoneOutput::Affected(affected)),
                     Vec::new(),
@@ -1540,21 +1466,13 @@ impl Session {
             Statement::Update(statement) => {
                 let (table_id, affected) = update_tracked(
                     txn,
-                    &crate::dml::WriteEnv {
-                        storage: &engine.inner.storage,
-                        catalog: catalog_state,
-                        live_catalog: engine.inner.catalog.as_ref(),
-                        cancel: env.cancel.clone(),
-                        read_committed: env.read_committed,
-                        snapshot_seq: env.snapshot_seq,
-                        retry_flag: Some(env.rc_retry.as_ref()),
-                    },
+                    &write_env,
                     config,
                     crate::params::BindInputs::new(binds, &parsed.bind_layout),
                     statement,
                     sequence_currval,
                 )?;
-                *stat_churn_out = Some((table_id, affected));
+                stat_churn_out.push((table_id, affected));
                 Ok((
                     StatementOutput::Done(DoneOutput::Affected(affected)),
                     Vec::new(),
@@ -1574,20 +1492,36 @@ impl Session {
                         env.rc_retry.as_ref(),
                     )),
                 )?;
-                *stat_churn_out = Some((table_id, affected));
+                stat_churn_out.push((table_id, affected));
+                Ok((
+                    StatementOutput::Done(DoneOutput::Affected(affected)),
+                    Vec::new(),
+                ))
+            }
+            Statement::Merge(merge) => {
+                let (table_id, affected) = crate::dml::merge_tracked(
+                    txn,
+                    &write_env,
+                    config,
+                    crate::params::BindInputs::new(binds, &parsed.bind_layout),
+                    merge,
+                    sequence_currval,
+                )?;
+                stat_churn_out.push((table_id, affected));
                 Ok((
                     StatementOutput::Done(DoneOutput::Affected(affected)),
                     Vec::new(),
                 ))
             }
             Statement::CreateTable(create) => {
-                create_table(
+                crate::ddl::create_table_with_hints(
                     txn,
                     &engine.inner.storage,
                     catalog_state,
                     config,
                     create,
                     parsed.partition_clause.as_ref(),
+                    Some(&parsed.create_hints),
                 )?;
                 // The cache is rebuilt from committed catalog state after the
                 // implicit DDL commit. Installing objects here would expose
@@ -1657,33 +1591,17 @@ impl Session {
                 ))
             }
             Statement::AlterTable(alter) => {
-                if alter.operations.len() != 1 {
-                    return Err(DbError::Unsupported(
-                        "ALTER TABLE supports one partition operation at a time".into(),
-                    ));
-                }
-                match &alter.operations[0] {
-                    sqlparser::ast::AlterTableOperation::DropPartitions {
-                        partitions,
-                        if_exists,
-                    } => {
-                        let physical_partitions = drop_table_partitions(
-                            txn,
-                            catalog_state,
-                            config,
-                            &alter.name,
-                            partitions,
-                            *if_exists,
-                        )?;
-                        Ok((
-                            StatementOutput::Done(DoneOutput::Affected(0)),
-                            physical_partitions,
-                        ))
-                    }
-                    other => Err(DbError::Unsupported(format!(
-                        "unsupported ALTER TABLE operation `{other}`"
-                    ))),
-                }
+                let physical_partitions = crate::ddl::alter_table(
+                    txn,
+                    &engine.inner.storage,
+                    catalog_state,
+                    config,
+                    alter,
+                )?;
+                Ok((
+                    StatementOutput::Done(DoneOutput::Affected(0)),
+                    physical_partitions,
+                ))
             }
             Statement::Truncate(truncate) => {
                 if truncate.table_names.len() != 1

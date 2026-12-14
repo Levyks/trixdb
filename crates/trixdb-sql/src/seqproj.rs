@@ -123,6 +123,7 @@ pub fn resolve_dml_sequence_refs(
                 name,
                 op,
             } => {
+                let (schema, name) = catalog.resolve_object_name(&schema, &name);
                 let sequence = catalog
                     .sequence(&schema, &name)
                     .ok_or_else(|| DbError::TableNotFound(format!("sequence {schema}.{name}")))?;

@@ -85,6 +85,10 @@ mod independent;
 mod input_cells;
 #[path = "suites/mysql_audit.rs"]
 mod mysql_audit;
+#[path = "suites/oracle_ddl_ext.rs"]
+mod oracle_ddl_ext;
+#[path = "suites/oracle_wiring.rs"]
+mod oracle_wiring;
 #[path = "suites/order_by_nulls.rs"]
 mod order_by_nulls;
 #[path = "suites/owner_guards.rs"]
@@ -115,6 +119,8 @@ mod partition_utils;
 mod planner_smoke;
 #[path = "suites/plsql.rs"]
 mod plsql;
+#[path = "suites/plsql_ext.rs"]
+mod plsql_ext;
 #[path = "suites/primary_alias.rs"]
 mod primary_alias;
 #[path = "suites/read_committed.rs"]

@@ -55,12 +55,13 @@ impl<R: AsyncRuntime> TrixdbBackendFactory<R> {
             .pin()
             .principal(&username)
             .is_some_and(|p| p.kind == trixdb_sql::security::PrincipalKind::User);
-        let session = if is_catalog_user {
+        let mut session = if is_catalog_user {
             self.engine.login_user(config)
         } else {
             self.engine.login(config)
         }
         .map_err(crate::convert::db_error)?;
+        session.set_read_only(self.read_only);
         let cancellation = session.cancellation();
         Ok(Arc::new(TrixdbBackend {
             session: Arc::new(StdMutex::new(session)),

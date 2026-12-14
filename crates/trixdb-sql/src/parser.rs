@@ -41,6 +41,103 @@ pub struct ParsedStatement {
     /// Seconds specified in Oracle `FOR UPDATE ... WAIT <n>` (extracted
     /// pre-parse because `sqlparser` 0.62 only parses `NOWAIT`/`SKIP LOCKED`).
     pub for_update_wait: Option<u64>,
+    /// Set for Oracle statements sqlparser cannot represent; `statement` is
+    /// then a placeholder that nothing executes.
+    pub extension: Option<Box<StatementExtension>>,
+    /// Oracle `CREATE TABLE` clauses the sqlparser AST has no place for.
+    pub create_hints: crate::ddl::OracleCreateHints,
+}
+
+#[derive(Debug, Clone)]
+pub enum StatementExtension {
+    Ddl(crate::ddl::OracleDdlCommand),
+    /// Multitable `INSERT ALL` / `INSERT FIRST`, parsed again by its executor.
+    InsertAll,
+}
+
+impl ParsedStatement {
+    pub fn is_ddl(&self) -> bool {
+        match self.extension.as_deref() {
+            Some(StatementExtension::Ddl(_)) => true,
+            Some(StatementExtension::InsertAll) => false,
+            None => matches!(
+                self.statement,
+                Statement::CreateTable(_)
+                    | Statement::CreateView(_)
+                    | Statement::CreateIndex(_)
+                    | Statement::CreateSequence { .. }
+                    | Statement::Drop { .. }
+                    | Statement::AlterTable(_)
+                    | Statement::Truncate(_)
+            ),
+        }
+    }
+
+    /// Whether the statement reports a row count.
+    pub fn is_dml(&self) -> bool {
+        matches!(
+            self.extension.as_deref(),
+            Some(StatementExtension::InsertAll)
+        ) || matches!(
+            self.statement,
+            Statement::Insert(_)
+                | Statement::Update(_)
+                | Statement::Delete(_)
+                | Statement::Merge(_)
+        )
+    }
+
+    /// Whether a read-only session may run the statement.
+    pub fn is_read_only(&self) -> bool {
+        use sqlparser::ast::Set;
+        if let Some(account) = &self.account {
+            return matches!(
+                account.as_ref(),
+                crate::account::AccountStatement::AlterSession(_)
+            );
+        }
+        if self.extension.is_some() {
+            return false;
+        }
+        match &self.statement {
+            Statement::Query(_)
+            | Statement::Explain { .. }
+            | Statement::Commit { .. }
+            | Statement::Rollback { .. }
+            | Statement::Savepoint { .. }
+            | Statement::ReleaseSavepoint { .. }
+            | Statement::StartTransaction { .. }
+            | Statement::ShowTables { .. }
+            | Statement::ShowColumns { .. }
+            | Statement::ShowCreate { .. }
+            | Statement::Set(Set::SetTransaction { .. }) => true,
+            Statement::Set(Set::SingleAssignment { variable, .. }) => variable
+                .0
+                .last()
+                .and_then(|part| part.as_ident())
+                .is_some_and(|ident| ident.value.eq_ignore_ascii_case("autocommit")),
+            _ => false,
+        }
+    }
+
+    fn placeholder(
+        sql: &str,
+        bind_layout: crate::params::BindLayout,
+        extension: Option<StatementExtension>,
+    ) -> Self {
+        Self {
+            statement: Statement::Discard {
+                object_type: sqlparser::ast::DiscardObject::ALL,
+            },
+            partition_clause: None,
+            original_sql: sql.to_string(),
+            bind_layout,
+            account: None,
+            for_update_wait: None,
+            extension: extension.map(Box::new),
+            create_hints: Default::default(),
+        }
+    }
 }
 
 /// Split input at top-level semicolons while respecting strings, quoted
@@ -558,16 +655,34 @@ pub fn parse_statement(sql: &str, dialect: Dialect) -> Result<ParsedStatement, D
         && let Some(account) = crate::account::parse(sql)
     {
         return Ok(ParsedStatement {
-            statement: Statement::Discard {
-                object_type: sqlparser::ast::DiscardObject::ALL,
-            },
-            partition_clause: None,
-            original_sql: sql.to_string(),
-            bind_layout: Default::default(),
             account: Some(Box::new(account?)),
-            for_update_wait: None,
+            ..ParsedStatement::placeholder(sql, Default::default(), None)
         });
     }
+    let original = sql;
+    let mut create_hints = crate::ddl::OracleCreateHints::default();
+    let mut rewritten_ddl = None;
+    if dialect == Dialect::Oracle {
+        if let Some(command) = crate::ddl::parse_oracle_ddl_statement(sql, dialect)? {
+            return Ok(ParsedStatement::placeholder(
+                sql,
+                Default::default(),
+                Some(StatementExtension::Ddl(command)),
+            ));
+        }
+        if let Some(layout) = crate::dml::scan_insert_all(sql, dialect)? {
+            return Ok(ParsedStatement::placeholder(
+                sql,
+                layout,
+                Some(StatementExtension::InsertAll),
+            ));
+        }
+        if let Some(preprocessed) = crate::ddl::preprocess_oracle_ddl(sql, dialect)? {
+            create_hints = preprocessed.hints;
+            rewritten_ddl = Some(preprocessed.sql);
+        }
+    }
+    let sql = rewritten_ddl.as_deref().unwrap_or(original);
     // Oracle-only preprocessing is dispatched before any transformation runs
     // (D3.2): EXPLAIN PLAN normalization, hidden ROWID rewriting, interval
     // partition extraction, partition-DDL fallback and sequence clause
@@ -669,10 +784,12 @@ pub fn parse_statement(sql: &str, dialect: Dialect) -> Result<ParsedStatement, D
     Ok(ParsedStatement {
         statement: statements.remove(0),
         partition_clause,
-        original_sql: sql.to_string(),
+        original_sql: original.to_string(),
         bind_layout,
         account: None,
         for_update_wait,
+        extension: None,
+        create_hints,
     })
 }
 

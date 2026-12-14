@@ -747,6 +747,26 @@ impl CatalogState {
         None
     }
 
+    /// The object `schema.name` stands for: itself when a table, view or
+    /// sequence has that name, otherwise the end of its synonym chain.
+    pub fn resolve_object_name(&self, schema: &str, name: &str) -> (String, String) {
+        if self.table(schema, name).is_none()
+            && self.view(schema, name).is_none()
+            && self.sequence(schema, name).is_none()
+            && let Some(target) = self.resolve_synonym_target(schema, name)
+        {
+            return target;
+        }
+        (schema.to_string(), name.to_string())
+    }
+
+    /// Every global temporary table with its commit behaviour.
+    pub fn temporary_tables(&self) -> impl Iterator<Item = (u32, TempTableScope)> + '_ {
+        self.table_extras
+            .iter()
+            .filter_map(|(id, extras)| Some((*id, extras.temporary?)))
+    }
+
     /// Extended Oracle DDL metadata for `table_id`, if any.
     pub fn table_extras(&self, table_id: u32) -> Option<&TableExtras> {
         self.table_extras.get(&table_id).map(Arc::as_ref)

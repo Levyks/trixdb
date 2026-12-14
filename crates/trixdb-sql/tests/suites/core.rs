@@ -437,12 +437,14 @@ fn expressions_distinct_outer_join_insert_select() {
     assert_eq!(rows[0][1], Value::Varchar("one".into()));
     assert_eq!(rows[1][1], Value::Null);
 
-    if let Some(error) = session
+    session
         .execute("CREATE TABLE copy AS SELECT * FROM x WHERE id=1", &[])
-        .err()
-    {
-        println!("ctas unsupported {error}");
-    }
+        .unwrap();
+    assert_eq!(
+        row_values(session.execute("SELECT id FROM copy", &[]).unwrap()),
+        [[Value::Int64(1)]]
+    );
+    session.execute("DROP TABLE copy", &[]).unwrap();
     session
         .execute(
             "CREATE TABLE copy (id INTEGER PRIMARY KEY, v INTEGER, s VARCHAR2(30))",

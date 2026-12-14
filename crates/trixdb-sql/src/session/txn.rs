@@ -39,6 +39,7 @@ impl Session {
             self.txn = Some(txn);
             self.pinned_catalog = Some(pinned);
             self.txn_generation = captured_generation;
+            self.restore_temp_rows();
         }
         Ok(())
     }
@@ -198,19 +199,23 @@ impl Session {
         // statements of execute_many must never commit mid-batch (C). The
         // mode is repaired away with the batch frame itself if the driving
         // future is dropped, so no operation can observe stale suppression.
-        self.config.autocommit && self.txn_scope != TxnScope::Explicit && self.batch_scope.is_none()
+        self.config.autocommit
+            && self.txn_scope != TxnScope::Explicit
+            && self.batch_scope.is_none()
+            && self.block_cancel.is_none()
     }
 
     pub fn commit(&mut self) -> Result<(), DbError> {
         self.repair_pending_statement()?;
         self.txn_isolation = None;
-        let Some(txn) = self.txn.take() else {
+        let Some(mut txn) = self.txn.take() else {
             // COMMIT with no active transaction still ends any explicit
             // scope: the transaction is over either way (D3.6).
             self.txn_scope = TxnScope::Idle;
             self.pinned_catalog = None;
             return Ok(());
         };
+        let preserved = self.take_temp_writes(&mut txn);
         self.pinned_catalog = None;
         // The transaction is finished by this commit in every outcome:
         // success publishes, failure either discards (ordinary error) or
@@ -224,6 +229,9 @@ impl Session {
             )
         {
             self.invalidated = true;
+        }
+        if commit_result.is_ok() {
+            self.temp_rows = preserved;
         }
         commit_result
     }
@@ -255,10 +263,11 @@ impl Session {
     /// publication cut as the diff.
     pub(super) fn commit_ddl_private(
         &mut self,
-        txn: trixdb_storage::Transaction,
+        mut txn: trixdb_storage::Transaction,
         admission: WriteAdmissionGuard,
         destructive: bool,
     ) -> Result<(), DbError> {
+        let preserved = self.take_temp_writes(&mut txn);
         let diff = crate::catalog::CatalogDiff::from_write_buf(&txn.context().write_buf)?;
         let catalog = self.engine.inner.catalog.as_ref().clone();
         let schema_generation = self.engine.inner.schema_generation.clone();
@@ -284,6 +293,7 @@ impl Session {
             .wait();
         self.pending_commit = None;
         result?;
+        self.temp_rows = preserved;
         Ok(())
     }
 

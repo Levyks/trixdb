@@ -256,6 +256,19 @@ impl Session {
         let pin = self.engine.inner.catalog.pin();
         let generation = pin.generation();
         let (kind, columns) = match &parsed.statement {
+            _ if matches!(
+                parsed.extension.as_deref(),
+                Some(crate::parser::StatementExtension::InsertAll)
+            ) =>
+            {
+                (StatementKind::Mutation, Vec::new())
+            }
+            _ if parsed.extension.is_some() => {
+                return Err(DbError::Unsupported(
+                    "this statement is direct-only and cannot be prepared; execute it as text"
+                        .into(),
+                ));
+            }
             Statement::Query(query) => {
                 // Bind the physical plan once against a throwaway snapshot
                 // purely for result metadata. The executor is dropped without
@@ -317,6 +330,7 @@ impl Session {
                 };
                 (kind, Vec::new())
             }
+            Statement::Merge(_) => (StatementKind::Mutation, Vec::new()),
             Statement::Delete(delete) => {
                 let kind = if delete.returning.is_some() {
                     StatementKind::MutationReturning

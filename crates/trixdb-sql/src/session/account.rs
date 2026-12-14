@@ -79,6 +79,8 @@ impl Session {
         self.stat_savepoints.clear();
         self.session_isolation = IsolationLevel::Snapshot;
         self.txn_isolation = None;
+        self.temp_rows.clear();
+        self.dbms_output = crate::plsql::DbmsOutputBuffer::new();
         Ok(())
     }
 
@@ -93,12 +95,23 @@ impl Session {
             return Ok(());
         }
         let live = self.engine.inner.catalog.pin();
-        crate::security::authorize(
-            &pinned.with_security_of(&live),
-            &self.config.user,
-            &parsed.statement,
-            &crate::config::CreationContext::capture(&self.config),
-        )
+        let catalog = pinned.with_security_of(&live);
+        let context = crate::config::CreationContext::capture(&self.config);
+        match &parsed.extension {
+            Some(extension) => crate::security::authorize_extension(
+                &catalog,
+                &self.config.user,
+                extension,
+                &parsed.original_sql,
+                &context,
+            ),
+            None => crate::security::authorize(
+                &catalog,
+                &self.config.user,
+                &parsed.statement,
+                &context,
+            ),
+        }
     }
 
     pub(super) fn execute_account(

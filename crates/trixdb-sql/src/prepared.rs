@@ -193,6 +193,15 @@ enum CursorSource {
     },
 }
 
+impl QueryCursor {
+    /// Give a streaming cursor ownership of its cancellation generation.
+    pub(crate) fn attach_cancel(&mut self, guard: CursorCancelGuard) {
+        if let CursorSource::Streaming { cancel, .. } = &mut self.source {
+            *cancel = Some(guard);
+        }
+    }
+}
+
 pub(crate) struct CursorCancelGuard {
     handle: crate::cancel::CancelHandle,
     flag: std::sync::Arc<std::sync::atomic::AtomicBool>,

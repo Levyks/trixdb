@@ -151,16 +151,34 @@ fn default_semantics_survive_reopen() {
 }
 
 #[test]
-fn default_on_null_rejected_or_unsupported() {
+fn default_on_null_replaces_a_supplied_null() {
     let engine = Engine::in_memory().unwrap();
     let mut session = engine.session(SessionConfig::oracle());
-    let result = session
+    session
         .execute(
-            "CREATE TABLE don(id INTEGER, v INTEGER DEFAULT ON NULL 42)",
+            "CREATE TABLE don(id INTEGER PRIMARY KEY, v INTEGER DEFAULT ON NULL 42)",
             &[],
-        );
-    assert!(
-        result.is_err(),
-        "DEFAULT ON NULL must be rejected until its stored flag exists"
+        )
+        .unwrap();
+    session
+        .execute("INSERT INTO don VALUES (1, NULL)", &[])
+        .unwrap();
+    session
+        .execute("INSERT INTO don VALUES (2, 7)", &[])
+        .unwrap();
+    session
+        .execute("INSERT INTO don(id) VALUES (3)", &[])
+        .unwrap();
+    assert_eq!(
+        scalar(&mut session, "SELECT v FROM don WHERE id = 1"),
+        Value::Int64(42)
+    );
+    assert_eq!(
+        scalar(&mut session, "SELECT v FROM don WHERE id = 2"),
+        Value::Int64(7)
+    );
+    assert_eq!(
+        scalar(&mut session, "SELECT v FROM don WHERE id = 3"),
+        Value::Int64(42)
     );
 }

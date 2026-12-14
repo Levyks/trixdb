@@ -76,6 +76,15 @@ pub(crate) enum VirtualTable {
     DbaTabPrivs,
     AllProcedures,
     AllArguments,
+    UserTabComments,
+    AllTabComments,
+    DbaTabComments,
+    UserColComments,
+    AllColComments,
+    DbaColComments,
+    UserSynonyms,
+    AllSynonyms,
+    DbaSynonyms,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -100,7 +109,10 @@ impl VirtualTable {
             | Self::UserConstraints
             | Self::UserConsColumns
             | Self::UserTabCols
-            | Self::UserTabPrivs => ViewScope::User,
+            | Self::UserTabPrivs
+            | Self::UserTabComments
+            | Self::UserColComments
+            | Self::UserSynonyms => ViewScope::User,
             Self::DbaTables
             | Self::DbaViews
             | Self::DbaTabColumns
@@ -113,7 +125,10 @@ impl VirtualTable {
             | Self::DbaConstraints
             | Self::DbaConsColumns
             | Self::DbaTabCols
-            | Self::DbaTabPrivs => ViewScope::Dba,
+            | Self::DbaTabPrivs
+            | Self::DbaTabComments
+            | Self::DbaColComments
+            | Self::DbaSynonyms => ViewScope::Dba,
             _ => ViewScope::All,
         }
     }
@@ -172,6 +187,15 @@ fn virtual_table_for_name(name: &str) -> Option<VirtualTable> {
         "DBA_TAB_PRIVS" => Some(VirtualTable::DbaTabPrivs),
         "ALL_PROCEDURES" => Some(VirtualTable::AllProcedures),
         "ALL_ARGUMENTS" => Some(VirtualTable::AllArguments),
+        "USER_TAB_COMMENTS" => Some(VirtualTable::UserTabComments),
+        "ALL_TAB_COMMENTS" => Some(VirtualTable::AllTabComments),
+        "DBA_TAB_COMMENTS" => Some(VirtualTable::DbaTabComments),
+        "USER_COL_COMMENTS" => Some(VirtualTable::UserColComments),
+        "ALL_COL_COMMENTS" => Some(VirtualTable::AllColComments),
+        "DBA_COL_COMMENTS" => Some(VirtualTable::DbaColComments),
+        "USER_SYNONYMS" => Some(VirtualTable::UserSynonyms),
+        "ALL_SYNONYMS" => Some(VirtualTable::AllSynonyms),
+        "DBA_SYNONYMS" => Some(VirtualTable::DbaSynonyms),
         _ => None,
     }
 }
@@ -275,6 +299,27 @@ fn virtual_schema(table: VirtualTable) -> Vec<ColumnMeta> {
     let all = table.includes_owner();
     match table {
         VirtualTable::Dual => vec![meta("X", varchar())],
+        VirtualTable::UserTabComments
+        | VirtualTable::AllTabComments
+        | VirtualTable::DbaTabComments => owned_columns(
+            all,
+            "OWNER",
+            &["TABLE_NAME", "TABLE_TYPE", "COMMENTS"],
+        ),
+        VirtualTable::UserColComments
+        | VirtualTable::AllColComments
+        | VirtualTable::DbaColComments => owned_columns(
+            all,
+            "OWNER",
+            &["TABLE_NAME", "COLUMN_NAME", "COMMENTS"],
+        ),
+        VirtualTable::UserSynonyms | VirtualTable::AllSynonyms | VirtualTable::DbaSynonyms => {
+            owned_columns(
+                all,
+                "OWNER",
+                &["SYNONYM_NAME", "TABLE_OWNER", "TABLE_NAME", "DB_LINK"],
+            )
+        }
         // NUM_ROWS/BLOCKS are optimizer statistics: this engine gathers
         // none (ANALYZE is a documented no-op), so rows honestly report
         // NULL rather than invented cardinalities.
@@ -573,6 +618,15 @@ fn virtual_schema(table: VirtualTable) -> Vec<ColumnMeta> {
     }
 }
 
+/// Text columns, led by the owner column in the `ALL_`/`DBA_` variants.
+fn owned_columns(all: bool, owner: &str, names: &[&str]) -> Vec<ColumnMeta> {
+    all.then_some(owner)
+        .into_iter()
+        .chain(names.iter().copied())
+        .map(|name| meta(name, varchar()))
+        .collect()
+}
+
 // ---------------------------------------------------------------------------
 // Visibility and privilege checks
 // ---------------------------------------------------------------------------
@@ -653,6 +707,43 @@ fn visible_sequences(
         })
         .cloned()
         .collect()
+}
+
+/// A dictionary row of text values, led by the owner when `all`.
+fn owned_row(all: bool, owner: &str, values: [Option<&str>; 3]) -> Row {
+    let cells = all.then_some(Some(owner)).into_iter().chain(values);
+    Row::new(
+        cells
+            .map(|value| value.map_or(Value::Null, |text| Value::Varchar(text.to_string())))
+            .collect(),
+    )
+}
+
+/// Synonyms the scope shows: a public one is visible to everyone, another
+/// when its owner or its target is.
+fn visible_synonyms(
+    catalog: &CatalogState,
+    scope: ViewScope,
+    user: &str,
+    access: Option<&Access<'_>>,
+) -> Vec<Arc<crate::catalog::SynonymDef>> {
+    let mut synonyms: Vec<_> = catalog
+        .synonyms()
+        .filter(|synonym| match scope {
+            ViewScope::User => synonym.schema == user,
+            ViewScope::Dba => true,
+            ViewScope::All => {
+                synonym.schema == user
+                    || synonym.schema == "PUBLIC"
+                    || catalog
+                        .relation_ref(&synonym.target_schema, &synonym.target_name)
+                        .is_none_or(|object| access.is_none_or(|access| access.sees(&object)))
+            }
+        })
+        .cloned()
+        .collect();
+    synonyms.sort_by(|a, b| (&a.schema, &a.name).cmp(&(&b.schema, &b.name)));
+    synonyms
 }
 
 // ---------------------------------------------------------------------------
@@ -1123,6 +1214,74 @@ impl OracleCursor {
             | VirtualTable::AllTriggerCols
             | VirtualTable::AllProcedures
             | VirtualTable::AllArguments => {}
+            VirtualTable::UserTabComments
+            | VirtualTable::AllTabComments
+            | VirtualTable::DbaTabComments => {
+                let all = table.includes_owner();
+                let relations = visible_tables(catalog, scope, user, access_ref)
+                    .into_iter()
+                    .map(|t| (t.schema.clone(), t.name.clone(), "TABLE"))
+                    .chain(
+                        visible_views(catalog, scope, user, access_ref)
+                            .into_iter()
+                            .map(|v| (v.schema.clone(), v.name.clone(), "VIEW")),
+                    );
+                for (owner, name, kind) in relations {
+                    static_rows.push(owned_row(
+                        all,
+                        &owner,
+                        [
+                            Some(&name),
+                            Some(kind),
+                            catalog.table_comment(&owner, &name),
+                        ],
+                    ));
+                }
+            }
+            VirtualTable::UserColComments
+            | VirtualTable::AllColComments
+            | VirtualTable::DbaColComments => {
+                let all = table.includes_owner();
+                let mut add = |owner: &str, name: &str, column: &str| {
+                    static_rows.push(owned_row(
+                        all,
+                        owner,
+                        [
+                            Some(name),
+                            Some(column),
+                            catalog.column_comment(owner, name, column),
+                        ],
+                    ));
+                };
+                for t in visible_tables(catalog, scope, user, access_ref) {
+                    for column in t.columns.iter().filter(|column| !column.hidden) {
+                        add(&t.schema, &t.name, &column.name);
+                    }
+                }
+                for v in visible_views(catalog, scope, user, access_ref) {
+                    for column in &v.columns {
+                        add(&v.schema, &v.name, &column.name);
+                    }
+                }
+            }
+            VirtualTable::UserSynonyms
+            | VirtualTable::AllSynonyms
+            | VirtualTable::DbaSynonyms => {
+                let all = table.includes_owner();
+                for synonym in visible_synonyms(catalog, scope, user, access_ref) {
+                    let mut row = owned_row(
+                        all,
+                        &synonym.schema,
+                        [
+                            Some(&synonym.name),
+                            Some(&synonym.target_schema),
+                            Some(&synonym.target_name),
+                        ],
+                    );
+                    row.values.push(Value::Null);
+                    static_rows.push(row);
+                }
+            }
             VirtualTable::UserTables
             | VirtualTable::AllTables
             | VirtualTable::DbaTables
@@ -1156,6 +1315,20 @@ impl OracleCursor {
                 tables = visible_tables(catalog, scope, user, access_ref);
                 views = visible_views(catalog, scope, user, access_ref);
                 sequences = visible_sequences(catalog, scope, user, access_ref);
+                // Emitted after the other object kinds.
+                let all = table.includes_owner();
+                for (index, synonym) in visible_synonyms(catalog, scope, user, access_ref)
+                    .iter()
+                    .enumerate()
+                {
+                    static_rows.push(build_object_row(
+                        all,
+                        &synonym.schema,
+                        &synonym.name,
+                        (5i64 << 48) | index as i64,
+                        "SYNONYM",
+                    ));
+                }
             }
             VirtualTable::UserSequences
             | VirtualTable::AllSequences
@@ -1252,7 +1425,16 @@ impl OracleCursor {
             | VirtualTable::AllTypes
             | VirtualTable::AllTriggerCols
             | VirtualTable::AllProcedures
-            | VirtualTable::AllArguments => self.static_rows.next(),
+            | VirtualTable::AllArguments
+            | VirtualTable::UserTabComments
+            | VirtualTable::AllTabComments
+            | VirtualTable::DbaTabComments
+            | VirtualTable::UserColComments
+            | VirtualTable::AllColComments
+            | VirtualTable::DbaColComments
+            | VirtualTable::UserSynonyms
+            | VirtualTable::AllSynonyms
+            | VirtualTable::DbaSynonyms => self.static_rows.next(),
             VirtualTable::UserTables | VirtualTable::AllTables | VirtualTable::DbaTables => {
                 let t = self.tables.get(self.idx)?;
                 self.idx += 1;
@@ -1546,7 +1728,9 @@ impl OracleCursor {
                 self.phase = 2;
                 self.idx = 0;
             }
-            let seq = self.sequences.get(self.idx)?;
+            let Some(seq) = self.sequences.get(self.idx) else {
+                return self.static_rows.next();
+            };
             self.idx += 1;
             return Some(build_object_row(
                 all,

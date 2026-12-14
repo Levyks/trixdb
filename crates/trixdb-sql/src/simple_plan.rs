@@ -198,14 +198,15 @@ fn compile_simple_select_internal(
     let parts = object_name_parts(name, config).ok()?;
     let (schema, table_name) = resolve_schema_name(&parts, config);
     let catalog_generation = catalog.generation();
-    let table = catalog.table(&schema, &table_name)?;
+    let (object_schema, object) = catalog.resolve_object_name(&schema, &table_name);
+    let table = catalog.table(&object_schema, &object)?;
     if catalog_generation != catalog.generation() {
         return None;
     }
     let qualifier = alias
         .as_ref()
         .map(|alias| normalize_ident(&alias.name, config.dialect))
-        .unwrap_or_else(|| table.name.clone());
+        .unwrap_or_else(|| table_name.clone());
 
     let mut projection = Vec::new();
     let mut output_schema = Vec::new();

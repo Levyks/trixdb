@@ -14,7 +14,7 @@ use trixdb_storage::FrozenReadView;
 use trixdb_storage::key_codec;
 use trixdb_storage::{Storage, Transaction};
 
-use crate::catalog::{TableDef, allocate_table_rowids};
+use crate::catalog::{ColumnDef, IdentityGeneration, TableDef, allocate_table_rowids};
 use crate::config::SessionConfig;
 use crate::expr::{Binder, BoundExpr, ScalarSubqueryCapture, Scope, ScopeColumn};
 use crate::ident::normalize_ident;
@@ -56,6 +56,14 @@ pub struct WriteEnv<'a> {
     pub read_committed: bool,
     pub snapshot_seq: u64,
     pub retry_flag: Option<&'a std::sync::atomic::AtomicBool>,
+}
+
+impl WriteEnv<'_> {
+    /// Whether writes to `table_id` take row locks: only under READ
+    /// COMMITTED, and never for the private rows of a temporary table.
+    fn row_locks(&self, table_id: u32) -> bool {
+        self.read_committed && self.catalog.temporary_scope(table_id).is_none()
+    }
 }
 
 pub(crate) fn acquire_dml_row_lock(
@@ -209,7 +217,7 @@ pub(crate) fn insert_tracked(
             .prepare_row(storage, catalog, &input, rowid, sequence_currval)?;
         let partition =
             find_or_create_partition(txn, storage, catalog, live_catalog, &table, &row)?;
-        if env.read_committed && !table.primary_key.is_empty() {
+        if env.row_locks(table.id) && !table.primary_key.is_empty() {
             let pk_vals = table.pk_values(&row);
             if !pk_vals.iter().any(Value::is_null) {
                 let pk_vals = key_codec::canonical_key_tuple(&table.pk_types(), &pk_vals)?;
@@ -243,6 +251,87 @@ pub(crate) struct InsertProgram {
     pub(crate) target_columns: Vec<usize>,
     defaults: Vec<Option<crate::expr::BoundExpr>>,
     pub(crate) needs_rowid: bool,
+    /// Columns whose default also replaces a supplied NULL.
+    on_null: Vec<bool>,
+    /// `GENERATED ALWAYS AS IDENTITY` columns, which take no supplied value.
+    always: Vec<bool>,
+    virtuals: VirtualColumns,
+}
+
+/// The virtual generated columns of a table, compiled once per statement.
+struct VirtualColumns(Vec<(usize, crate::expr::BoundExpr)>);
+
+impl VirtualColumns {
+    fn compile(
+        catalog: &crate::catalog::CatalogState,
+        table: &TableDef,
+    ) -> Result<Self, DbError> {
+        let mut columns = Vec::new();
+        if catalog.table_extras(table.id).is_none() {
+            return Ok(Self(columns));
+        }
+        let config = table.creation.binding_config();
+        let scope = table.scope(None);
+        for (index, column) in table.columns.iter().enumerate() {
+            let Some(sql) = catalog.column_generated_expr(table.id, &column.name) else {
+                continue;
+            };
+            let expr = parse_default_expr(sql, &config)?;
+            let mut binder = Binder::new(&[], &config, crate::params::BindLayout::empty());
+            columns.push((index, binder.bind(&expr, &scope)?));
+        }
+        Ok(Self(columns))
+    }
+
+    fn contains(&self, column: usize) -> bool {
+        self.0.iter().any(|(index, _)| *index == column)
+    }
+
+    /// Recompute every virtual column of `values` from its other columns.
+    fn apply(&self, table: &TableDef, values: &mut Vec<Value>) -> Result<(), DbError> {
+        if self.0.is_empty() {
+            return Ok(());
+        }
+        let row = Row::new(std::mem::take(values));
+        let computed: Result<Vec<(usize, Value)>, DbError> = self
+            .0
+            .iter()
+            .map(|(index, expr)| {
+                let value = expr.eval(&row, None)?;
+                Ok((*index, coerce_value(value, &table.columns[*index].data_type)?))
+            })
+            .collect();
+        *values = row.values;
+        for (index, value) in computed? {
+            values[index] = value;
+        }
+        Ok(())
+    }
+}
+
+/// Oracle refuses assignments to virtual and `ALWAYS` identity columns.
+fn check_assignable(
+    catalog: &crate::catalog::CatalogState,
+    table: &TableDef,
+    virtuals: &VirtualColumns,
+    column: usize,
+) -> Result<(), DbError> {
+    if virtuals.contains(column) {
+        return Err(DbError::Oracle {
+            code: 54017,
+            message: "UPDATE operation disallowed on virtual columns".into(),
+        });
+    }
+    if catalog
+        .column_identity(table.id, &table.columns[column].name)
+        .is_some_and(|identity| identity.generation == IdentityGeneration::Always)
+    {
+        return Err(DbError::Oracle {
+            code: 32796,
+            message: "cannot update a generated always identity column".into(),
+        });
+    }
+    Ok(())
 }
 
 impl InsertProgram {
@@ -276,6 +365,7 @@ impl InsertProgram {
         };
         let parts = object_name_parts(table_name, config)?;
         let (schema, name) = resolve_schema_name(&parts, config);
+        let (schema, name) = catalog.resolve_object_name(&schema, &name);
         if catalog.table(&schema, &name).is_none() && catalog.view(&schema, &name).is_some() {
             return Err(DbError::Unsupported(
                 "DML through views is not supported".into(),
@@ -285,38 +375,7 @@ impl InsertProgram {
             .table(&schema, &name)
             .ok_or_else(|| DbError::TableNotFound(format!("{schema}.{name}")))?;
         let target_columns = insert_target_columns(&table, insert, config)?;
-        // Column defaults compile once here: they are stored expressions
-        // re-parsed and re-bound under the table's creation context (D3.5),
-        // never the caller's session language. Sequence catalog identities
-        // resolve once; allocation and evaluation stay per-row.
-        let mut defaults = Vec::with_capacity(table.columns.len());
-        for column in &table.columns {
-            if let Some(default_sql) = &column.default_sql {
-                let creation_config = table.creation.binding_config();
-                let expr = parse_default_expr(default_sql, &creation_config)?;
-                let mut binder =
-                    Binder::new(&[], &creation_config, crate::params::BindLayout::empty());
-                binder.allow_sequence_refs = true;
-                let bound = binder.bind(&expr, &crate::expr::Scope::default())?;
-                let bound = crate::seqproj::resolve_dml_sequence_refs(vec![bound], catalog)?
-                    .into_iter()
-                    .next()
-                    .expect("one in one out");
-                defaults.push(Some(bound));
-            } else {
-                defaults.push(None);
-            }
-        }
-        let needs_rowid = table
-            .columns
-            .iter()
-            .any(|column| column.hidden && column.name == "_ROWID");
-        Ok(Self {
-            table,
-            target_columns,
-            defaults,
-            needs_rowid,
-        })
+        compile_insert_program_for_columns(table, target_columns, catalog)
     }
 
     /// Prepare one physical row from input cells using the compiled default
@@ -350,11 +409,27 @@ impl InsertProgram {
             if column.hidden {
                 continue;
             }
-            match &assignments[index] {
-                InputCell::Supplied(value) => {
+            let supplied = match &assignments[index] {
+                InputCell::Supplied(value) => Some(value),
+                InputCell::Omitted | InputCell::DefaultKeyword => None,
+            };
+            if supplied.is_some() && self.virtuals.contains(index) {
+                return Err(DbError::Oracle {
+                    code: 54013,
+                    message: "INSERT operation disallowed on virtual columns".into(),
+                });
+            }
+            if supplied.is_some() && self.always[index] {
+                return Err(DbError::Oracle {
+                    code: 32795,
+                    message: "cannot insert into a generated always identity column".into(),
+                });
+            }
+            match supplied.filter(|value| !(self.on_null[index] && value.is_null())) {
+                Some(value) => {
                     row[index] = coerce_value(value.clone(), &column.data_type)?;
                 }
-                InputCell::Omitted | InputCell::DefaultKeyword => {
+                None => {
                     if let Some(bound) = &self.defaults[index] {
                         let materialized = crate::seqproj::allocate_for_row_exprs(
                             storage,
@@ -378,6 +453,7 @@ impl InsertProgram {
                 })?);
             }
         }
+        self.virtuals.apply(table, &mut row)?;
         validate_not_null(table, &row)?;
         Ok(row)
     }
@@ -623,6 +699,7 @@ pub(crate) fn update_tracked(
     let mut binder = Binder::new(binds, config, layout);
     binder.allow_sequence_refs = true;
     binder.allow_scalar_subqueries = true;
+    let virtuals = VirtualColumns::compile(catalog, &table)?;
     let mut assignments = Vec::with_capacity(update.assignments.len());
     for assignment in &update.assignments {
         let AssignmentTarget::ColumnName(object) = &assignment.target else {
@@ -636,6 +713,7 @@ pub(crate) fn update_tracked(
             .column_index(&name)
             .filter(|index| !table.columns[*index].hidden)
             .ok_or_else(|| DbError::ColumnNotFound(name.clone()))?;
+        check_assignable(catalog, &table, &virtuals, column_idx)?;
         let expr = binder.bind(&assignment.value, &scope)?;
         assignments.push((column_idx, expr));
     }
@@ -681,7 +759,8 @@ pub(crate) fn update_tracked(
     }
     let in_place = assignments
         .iter()
-        .all(|(column_idx, _)| !dependencies.contains(column_idx));
+        .all(|(column_idx, _)| !dependencies.contains(column_idx))
+        && !virtuals.0.iter().any(|(index, _)| dependencies.contains(index));
 
     let scan_predicate = predicate.as_ref().and_then(strip_subquery_conjuncts);
     let partitions = partitions_for_scan(txn, catalog, &table, scan_predicate.as_ref())?;
@@ -729,7 +808,7 @@ pub(crate) fn update_tracked(
                 continue;
             }
         }
-        if env.read_committed {
+        if env.row_locks(table.id) {
             let orig_bytes = key_codec::encode_row(&located.values)?;
             acquire_dml_row_lock(
                 txn,
@@ -753,6 +832,7 @@ pub(crate) fn update_tracked(
             };
             new_values[*column_idx] = coerce_value(value, &table.columns[*column_idx].data_type)?;
         }
+        virtuals.apply(&table, &mut new_values)?;
         validate_not_null(&table, &new_values)?;
         constraints.row_written(&new_values)?;
         constraints.row_removed(&located.values);
@@ -880,7 +960,10 @@ pub(crate) fn delete_tracked(
                 continue;
             }
         }
-        if let Some((rc_storage, snapshot_seq, retry_flag)) = read_committed_ctx {
+        // Temporary table rows are private: there is nothing to lock.
+        if let Some((rc_storage, snapshot_seq, retry_flag)) = read_committed_ctx
+            && catalog.temporary_scope(table.id).is_none()
+        {
             let orig_bytes = key_codec::encode_row(&located.values)?;
             acquire_dml_row_lock(
                 txn,
@@ -917,6 +1000,8 @@ fn single_write_table(
     };
     let parts = object_name_parts(name, config)?;
     let (schema, table_name) = resolve_schema_name(&parts, config);
+    let written = table_name.clone();
+    let (schema, table_name) = catalog.resolve_object_name(&schema, &table_name);
     if catalog.table(&schema, &table_name).is_none() && catalog.view(&schema, &table_name).is_some()
     {
         return Err(DbError::Unsupported(
@@ -929,7 +1014,7 @@ fn single_write_table(
     let qualifier = alias
         .as_ref()
         .map(|alias| normalize_ident(&alias.name, config.dialect))
-        .unwrap_or_else(|| table.name.clone());
+        .unwrap_or(written);
     Ok((table.as_ref().clone(), table.scope(Some(qualifier))))
 }
 
@@ -1518,11 +1603,33 @@ fn compile_insert_program_for_columns(
         .columns
         .iter()
         .any(|column| column.hidden && column.name == "_ROWID");
+    let identity = |column: &ColumnDef| {
+        catalog
+            .column_identity(table.id, &column.name)
+            .map(|identity| identity.generation)
+    };
+    let on_null = table
+        .columns
+        .iter()
+        .map(|column| {
+            catalog.column_default_on_null(table.id, &column.name)
+                || identity(column) == Some(IdentityGeneration::ByDefaultOnNull)
+        })
+        .collect();
+    let always = table
+        .columns
+        .iter()
+        .map(|column| identity(column) == Some(IdentityGeneration::Always))
+        .collect();
+    let virtuals = VirtualColumns::compile(catalog, &table)?;
     Ok(InsertProgram {
         table,
         target_columns,
         defaults,
         needs_rowid,
+        on_null,
+        always,
+        virtuals,
     })
 }
 
@@ -1565,6 +1672,7 @@ fn resolve_table_by_name(
 ) -> Result<std::sync::Arc<TableDef>, DbError> {
     let parts = object_name_parts(name, config)?;
     let (schema, table_name) = resolve_schema_name(&parts, config);
+    let (schema, table_name) = catalog.resolve_object_name(&schema, &table_name);
     if catalog.table(&schema, &table_name).is_none() && catalog.view(&schema, &table_name).is_some()
     {
         return Err(DbError::Unsupported(
@@ -1576,6 +1684,10 @@ fn resolve_table_by_name(
         .ok_or_else(|| DbError::TableNotFound(format!("{schema}.{table_name}")))
 }
 
+/// Columns, rows and qualifier of a materialized `MERGE` source.
+type MergeSource = (Vec<ColumnMeta>, Vec<Row>, Option<String>);
+
+#[allow(clippy::too_many_arguments)]
 fn materialize_merge_source(
     source: &TableFactor,
     txn: &Transaction,
@@ -1586,8 +1698,8 @@ fn materialize_merge_source(
     inputs: crate::params::BindInputs<'_>,
     sequence_currval: &mut crate::seqproj::SequenceCurrval,
     cancel: &crate::cancel::Cancel,
-) -> Result<(Vec<ColumnMeta>, Vec<Row>, Option<String>), DbError> {
-    let dummy_parsed = parse_statement("SELECT * FROM __DUMMY__", config.dialect)?;
+) -> Result<MergeSource, DbError> {
+    let dummy_parsed = parse_statement("SELECT * FROM DUAL", config.dialect)?;
     let Statement::Query(mut dummy_query) = dummy_parsed.statement else {
         return Err(DbError::Internal("synthetic MERGE source query failed".into()));
     };
@@ -1671,6 +1783,9 @@ pub(crate) fn merge_tracked(
     merge: &Merge,
     sequence_currval: &mut crate::seqproj::SequenceCurrval,
 ) -> Result<(u32, u64), DbError> {
+    if merge.clauses.is_empty() {
+        return Err(DbError::Syntax("MERGE requires a WHEN clause".into()));
+    }
     if merge.output.is_some() {
         return Err(DbError::Unsupported("MERGE OUTPUT clause is not supported".into()));
     }
@@ -1724,6 +1839,31 @@ pub(crate) fn merge_tracked(
     binder.allow_sequence_refs = true;
     binder.allow_scalar_subqueries = true;
     let on_cond = binder.bind(&merge.on, &combined_scope)?;
+    let on_columns: std::collections::HashSet<usize> = {
+        let mut columns = std::collections::HashSet::new();
+        let _ = sqlparser::ast::visit_expressions(&merge.on, |expr| {
+            let parts = match expr {
+                Expr::Identifier(ident) => std::slice::from_ref(ident),
+                Expr::CompoundIdentifier(parts) => parts.as_slice(),
+                _ => return std::ops::ControlFlow::<()>::Continue(()),
+            };
+            if let Some((column, qualifiers)) = parts.split_last() {
+                let qualifier = qualifiers
+                    .last()
+                    .map(|part| normalize_ident(part, config.dialect));
+                if let Ok(index) = combined_scope.resolve(
+                    qualifier.as_deref(),
+                    &normalize_ident(column, config.dialect),
+                ) && index < target_width
+                {
+                    columns.insert(index);
+                }
+            }
+            std::ops::ControlFlow::<()>::Continue(())
+        });
+        columns
+    };
+    let virtuals = VirtualColumns::compile(env.catalog, &table)?;
 
     enum BoundMergeClause {
         MatchedUpdate {
@@ -1744,7 +1884,6 @@ pub(crate) fn merge_tracked(
     }
 
     let mut clauses = Vec::with_capacity(merge.clauses.len());
-    let mut has_matched_clause = false;
     for clause in &merge.clauses {
         let clause_pred = clause
             .predicate
@@ -1753,7 +1892,6 @@ pub(crate) fn merge_tracked(
             .transpose()?;
         match (&clause.clause_kind, &clause.action) {
             (MergeClauseKind::Matched, MergeAction::Update(upd)) => {
-                has_matched_clause = true;
                 let mut assignments = Vec::with_capacity(upd.assignments.len());
                 for assignment in &upd.assignments {
                     let AssignmentTarget::ColumnName(object) = &assignment.target else {
@@ -1767,6 +1905,15 @@ pub(crate) fn merge_tracked(
                         .column_index(&col_name)
                         .filter(|i| !table.columns[*i].hidden)
                         .ok_or_else(|| DbError::ColumnNotFound(col_name.clone()))?;
+                    if on_columns.contains(&col_idx) {
+                        return Err(DbError::Oracle {
+                            code: 38104,
+                            message: format!(
+                                "Columns referenced in the ON Clause cannot be updated: {col_name}"
+                            ),
+                        });
+                    }
+                    check_assignable(env.catalog, &table, &virtuals, col_idx)?;
                     let expr = binder.bind(&assignment.value, &combined_scope)?;
                     let expr =
                         crate::seqproj::resolve_dml_sequence_refs(vec![expr], env.catalog)?
@@ -1793,7 +1940,6 @@ pub(crate) fn merge_tracked(
                 });
             }
             (MergeClauseKind::Matched, MergeAction::Delete { .. }) => {
-                has_matched_clause = true;
                 clauses.push(BoundMergeClause::MatchedDelete { clause_pred });
             }
             (
@@ -1906,17 +2052,6 @@ pub(crate) fn merge_tracked(
         }
     }
 
-    if has_matched_clause {
-        for matched in &target_matches {
-            if matched.len() > 1 {
-                return Err(DbError::Oracle {
-                    code: 30926,
-                    message: "unable to get a stable set of rows in the source tables".into(),
-                });
-            }
-        }
-    }
-
     let mut constraints = crate::constraints::Statement::new(env.catalog, &table)?;
     let mut affected = 0u64;
 
@@ -1935,10 +2070,14 @@ pub(crate) fn merge_tracked(
     }
 
     // Execute WHEN MATCHED clauses.
+    let unstable = || DbError::Oracle {
+        code: 30926,
+        message: "unable to get a stable set of rows in the source tables".into(),
+    };
     for (t_idx, matched_sources) in target_matches.iter().enumerate() {
-        let Some(&s_idx) = matched_sources.first() else {
-            continue;
-        };
+      // A target row may be changed by one source row only.
+      let mut changed = false;
+      for &s_idx in matched_sources {
         env.cancel.check()?;
         let t_loc = &target_rows[t_idx];
         let s_row = &source_rows[s_idx];
@@ -1973,7 +2112,10 @@ pub(crate) fn merge_tracked(
                             continue;
                         }
                     }
-                    if env.read_committed {
+                    if std::mem::replace(&mut changed, true) {
+                        return Err(unstable());
+                    }
+                    if env.row_locks(table.id) {
                         let orig_bytes = key_codec::encode_row(&t_loc.values)?;
                         acquire_dml_row_lock(
                             txn,
@@ -2002,6 +2144,8 @@ pub(crate) fn merge_tracked(
                         new_values[*col_idx] =
                             coerce_value(val, &table.columns[*col_idx].data_type)?;
                     }
+
+                    virtuals.apply(&table, &mut new_values)?;
 
                     // Check Oracle's UPDATE ... DELETE WHERE <pred> against updated target values.
                     let should_delete = if let Some(dp) = delete_pred {
@@ -2034,7 +2178,8 @@ pub(crate) fn merge_tracked(
                         constraints.row_removed(&t_loc.values);
                         let in_place = assignments
                             .iter()
-                            .all(|(col_idx, _)| !dependencies.contains(col_idx));
+                            .all(|(col_idx, _)| !dependencies.contains(col_idx))
+                            && !virtuals.0.iter().any(|(i, _)| dependencies.contains(i));
                         if in_place {
                             let encoded = key_codec::encode_row(&new_values)?;
                             txn.put(t_loc.partition, t_loc.key.clone(), encoded);
@@ -2076,7 +2221,10 @@ pub(crate) fn merge_tracked(
                             continue;
                         }
                     }
-                    if env.read_committed {
+                    if std::mem::replace(&mut changed, true) {
+                        return Err(unstable());
+                    }
+                    if env.row_locks(table.id) {
                         let orig_bytes = key_codec::encode_row(&t_loc.values)?;
                         acquire_dml_row_lock(
                             txn,
@@ -2102,6 +2250,7 @@ pub(crate) fn merge_tracked(
                 BoundMergeClause::NotMatchedInsert { .. } => {}
             }
         }
+      }
     }
 
     // Execute WHEN NOT MATCHED clauses.
@@ -2195,7 +2344,7 @@ pub(crate) fn merge_tracked(
                     &table,
                     &new_row,
                 )?;
-                if env.read_committed && !table.primary_key.is_empty() {
+                if env.row_locks(table.id) && !table.primary_key.is_empty() {
                     let pk_vals = table.pk_values(&new_row);
                     if !pk_vals.iter().any(Value::is_null) {
                         let pk_vals = key_codec::canonical_key_tuple(&table.pk_types(), &pk_vals)?;
@@ -2407,6 +2556,56 @@ fn parse_multi_table_insert_all(
     Ok(Some((ast, scanned.layout)))
 }
 
+/// The bind layout of `sql` when it is a multitable insert.
+pub(crate) fn scan_insert_all(
+    sql: &str,
+    dialect: crate::Dialect,
+) -> Result<Option<crate::params::BindLayout>, DbError> {
+    Ok(parse_multi_table_insert_all(sql, dialect)?.map(|(_, layout)| layout))
+}
+
+/// The tables a multitable insert writes and the relations it reads.
+pub(crate) fn insert_all_objects(
+    sql: &str,
+    dialect: crate::Dialect,
+) -> Result<(Vec<ObjectName>, Vec<ObjectName>), DbError> {
+    let Some((ast, _)) = parse_multi_table_insert_all(sql, dialect)? else {
+        return Ok((Vec::new(), Vec::new()));
+    };
+    let mut targets = Vec::new();
+    let mut sources = Vec::new();
+    let mut read = |name: &ObjectName| {
+        sources.push(name.clone());
+        std::ops::ControlFlow::<()>::Continue(())
+    };
+    match &ast {
+        MultiTableInsertAst::Unconditional {
+            into_clauses,
+            source,
+        } => {
+            targets.extend(into_clauses.iter().map(|into| into.table.clone()));
+            let _ = sqlparser::ast::visit_relations(source, &mut read);
+        }
+        MultiTableInsertAst::Conditional {
+            when_clauses,
+            else_clauses,
+            source,
+            ..
+        } => {
+            targets.extend(else_clauses.iter().map(|into| into.table.clone()));
+            for when in when_clauses {
+                targets.extend(when.into_clauses.iter().map(|into| into.table.clone()));
+                let _ = sqlparser::ast::visit_relations(&when.condition, &mut read);
+            }
+            let _ = sqlparser::ast::visit_relations(source, &mut read);
+        }
+    }
+    Ok((targets, sources))
+}
+
+/// Rows written per table id, and in total, by a multitable insert.
+type MultiInsertOutcome = (Vec<(u32, u64)>, u64);
+
 struct CompiledMultiInto {
     program: InsertProgram,
     values: Option<Vec<ValuesCell>>,
@@ -2472,7 +2671,7 @@ pub(crate) fn try_execute_insert_all(
     layout: &crate::params::BindLayout,
     sql: &str,
     sequence_currval: &mut crate::seqproj::SequenceCurrval,
-) -> Result<Option<(Vec<(u32, u64)>, u64)>, DbError> {
+) -> Result<Option<MultiInsertOutcome>, DbError> {
     let Some((ast, scanned_layout)) = parse_multi_table_insert_all(sql, config.dialect)? else {
         return Ok(None);
     };
@@ -2711,11 +2910,9 @@ fn emit_multi_into_row<'a>(
     total_affected: &mut u64,
 ) -> Result<(), DbError> {
     let table = &target.program.table;
-    if !constraints_by_table.contains_key(&table.id) {
-        constraints_by_table.insert(
-            table.id,
-            crate::constraints::Statement::new(env.catalog, table)?,
-        );
+    if let std::collections::btree_map::Entry::Vacant(slot) = constraints_by_table.entry(table.id)
+    {
+        slot.insert(crate::constraints::Statement::new(env.catalog, table)?);
     }
     let input = match &target.values {
         None => source_row
@@ -2776,7 +2973,7 @@ fn emit_multi_into_row<'a>(
         table,
         &new_row,
     )?;
-    if env.read_committed && !table.primary_key.is_empty() {
+    if env.row_locks(table.id) && !table.primary_key.is_empty() {
         let pk_vals = table.pk_values(&new_row);
         if !pk_vals.iter().any(Value::is_null) {
             let pk_vals = key_codec::canonical_key_tuple(&table.pk_types(), &pk_vals)?;

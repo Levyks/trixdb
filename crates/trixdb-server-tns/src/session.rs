@@ -24,31 +24,6 @@ fn read_only_error() -> Error {
     ))
 }
 
-fn is_read_only_statement(statement: &sqlparser::ast::Statement) -> bool {
-    use sqlparser::ast::{Set, Statement};
-    match statement {
-        Statement::Query(_)
-        | Statement::Explain { .. }
-        | Statement::Commit { .. }
-        | Statement::Rollback { .. }
-        | Statement::Savepoint { .. }
-        | Statement::ReleaseSavepoint { .. }
-        | Statement::StartTransaction { .. }
-        | Statement::ShowTables { .. } => true,
-        Statement::Set(Set::SetTransaction { .. }) => true,
-        Statement::Set(Set::SingleAssignment { variable, .. })
-            if variable
-                .0
-                .last()
-                .and_then(|part| part.as_ident())
-                .is_some_and(|ident| ident.value.eq_ignore_ascii_case("autocommit")) =>
-        {
-            true
-        }
-        _ => false,
-    }
-}
-
 fn leading_words(sql: &str) -> (Option<String>, Option<String>) {
     let bytes = sql.as_bytes();
     let mut i = 0usize;
@@ -111,30 +86,12 @@ fn looks_mutating_keyword(sql: &str) -> bool {
     )
 }
 
+/// Refuses statements a read-only listener can reject before running them.
+/// The session enforces the same rule, which covers what PL/SQL blocks do.
 fn check_read_only(sql: &str) -> Result<()> {
-    if crate::backend::alter_session_setting(sql.trim()).is_some() {
-        return Ok(());
-    }
-    if trixdb_sql::plsql::is_plsql_block(sql) {
-        let block = trixdb_sql::plsql::parse_block(sql).map_err(|_| read_only_error())?;
-        for stmt in &block.statements {
-            match stmt {
-                trixdb_sql::plsql::PlsqlStatement::Null
-                | trixdb_sql::plsql::PlsqlStatement::Assign { .. } => {}
-                trixdb_sql::plsql::PlsqlStatement::OpenFor { select_sql, .. } => {
-                    let parsed = trixdb_sql::plsql::parse_open_query(select_sql)
-                        .map_err(|_| read_only_error())?;
-                    if !is_read_only_statement(&parsed) {
-                        return Err(read_only_error());
-                    }
-                }
-                trixdb_sql::plsql::PlsqlStatement::ProcedureCall { name }
-                    if name.eq_ignore_ascii_case("DBMS_STATS.GATHER_TABLE_STATS") => {}
-                trixdb_sql::plsql::PlsqlStatement::ProcedureCall { .. } => {
-                    return Err(read_only_error());
-                }
-            }
-        }
+    if crate::backend::alter_session_setting(sql.trim()).is_some()
+        || trixdb_sql::plsql::is_plsql_block(sql)
+    {
         return Ok(());
     }
     let Ok(statements) = trixdb_sql::parser::split_statements(sql) else {
@@ -145,23 +102,10 @@ fn check_read_only(sql: &str) -> Result<()> {
     };
     for stmt in statements {
         match trixdb_sql::parser::parse_statement(&stmt, trixdb_sql::Dialect::Oracle) {
-            Ok(parsed) => {
-                if let Some(account) = &parsed.account {
-                    if !matches!(
-                        account.as_ref(),
-                        trixdb_sql::account::AccountStatement::AlterSession(_)
-                    ) {
-                        return Err(read_only_error());
-                    }
-                } else if !is_read_only_statement(&parsed.statement) {
-                    return Err(read_only_error());
-                }
-            }
-            Err(_) => {
-                if looks_mutating_keyword(&stmt) {
-                    return Err(read_only_error());
-                }
-            }
+            Ok(parsed) if parsed.is_read_only() => {}
+            Ok(_) => return Err(read_only_error()),
+            Err(_) if looks_mutating_keyword(&stmt) => return Err(read_only_error()),
+            Err(_) => {}
         }
     }
     Ok(())

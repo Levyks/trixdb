@@ -213,14 +213,23 @@ fn failed_ddl_in_autocommit_publishes_nothing() {
 fn set_transaction_accepts_only_the_supported_model() {
     let engine = Engine::in_memory().unwrap();
     for config in [SessionConfig::oracle(), SessionConfig::mysql()] {
+        let engine_dialect = config.dialect;
         let mut session = engine.session(config);
         // The default access mode describes the engine's one behavior.
         session
             .execute("SET TRANSACTION READ WRITE", &[])
             .unwrap();
-        // Everything else fails explicitly and changes nothing.
+        // Oracle SERIALIZABLE is the engine's snapshot isolation. MySQL's
+        // also locks what it reads, which the engine does not do.
+        let serializable =
+            session.execute("SET TRANSACTION ISOLATION LEVEL SERIALIZABLE", &[]);
+        if engine_dialect == trixdb_sql::Dialect::Oracle {
+            serializable.unwrap();
+        } else {
+            assert!(serializable.unwrap_err().to_string().contains("not supported"));
+        }
         let err = session
-            .execute("SET TRANSACTION ISOLATION LEVEL SERIALIZABLE", &[])
+            .execute("SET TRANSACTION ISOLATION LEVEL READ UNCOMMITTED", &[])
             .unwrap_err();
         assert!(
             err.to_string().contains("not supported"),

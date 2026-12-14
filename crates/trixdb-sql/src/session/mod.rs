@@ -1,8 +1,10 @@
 //! Public embedded engine, session, transaction, and result API.
 
 mod account;
+mod block;
 pub mod execute;
 pub mod prepared;
+mod temp;
 pub mod txn;
 
 pub(crate) use execute::statement_kind_name;
@@ -300,6 +302,10 @@ impl Engine {
             stat_savepoints: Vec::new(),
             session_isolation: IsolationLevel::Snapshot,
             txn_isolation: None,
+            temp_rows: Default::default(),
+            dbms_output: crate::plsql::DbmsOutputBuffer::new(),
+            block_cancel: None,
+            read_only: false,
         }
     }
 
@@ -805,6 +811,15 @@ pub struct Session {
     pub(super) session_isolation: IsolationLevel,
     /// Per-transaction isolation override set by `SET TRANSACTION ISOLATION LEVEL`.
     pub(super) txn_isolation: Option<IsolationLevel>,
+    /// Rows this session holds in `ON COMMIT PRESERVE ROWS` temporary tables.
+    pub(super) temp_rows: temp::TempRows,
+    /// `DBMS_OUTPUT` lines, kept between blocks until the client reads them.
+    pub(super) dbms_output: crate::plsql::DbmsOutputBuffer,
+    /// Set while an anonymous block runs: the token all its statements share.
+    /// Autocommit waits until the block ends.
+    pub(super) block_cancel: Option<crate::cancel::Cancel>,
+    /// Refuse every statement that would change data or definitions.
+    pub(super) read_only: bool,
 }
 
 
@@ -828,6 +843,12 @@ impl Drop for CancelSlotGuard {
 impl Session {
     pub fn config(&self) -> &SessionConfig {
         &self.config
+    }
+
+    /// Refuse statements that change data or definitions, including those
+    /// reached from inside PL/SQL blocks.
+    pub fn set_read_only(&mut self, read_only: bool) {
+        self.read_only = read_only;
     }
 
     /// Cancellation handle for the in-flight statement. Cloning shares the

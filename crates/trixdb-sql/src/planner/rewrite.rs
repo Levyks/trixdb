@@ -108,6 +108,7 @@ impl Lowering<'_, '_, '_> {
         };
         let parts = object_name_parts(name, self.ctx.config).ok()?;
         let (schema, table) = resolve_schema_name(&parts, self.ctx.config);
+        let (schema, table) = self.ctx.catalog.resolve_object_name(&schema, &table);
         if let Some(table_def) = self.ctx.catalog.table(&schema, &table) {
             return Some(
                 table_def

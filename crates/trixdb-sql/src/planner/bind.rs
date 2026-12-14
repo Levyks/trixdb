@@ -1177,14 +1177,15 @@ fn bind_right_join_candidate(
             reject_reason.get_or_insert("merge right input uses unsupported table syntax");
         } else if let Ok(parts) = object_name_parts(name, ctx.config) {
             let (schema, table_name) = resolve_schema_name(&parts, ctx.config);
-            if let Some(table) = ctx.catalog.table(&schema, &table_name) {
+            let (object_schema, object) = ctx.catalog.resolve_object_name(&schema, &table_name);
+            if let Some(table) = ctx.catalog.table(&object_schema, &object) {
                 if table.partition.is_some() {
                     reject_reason.get_or_insert("merge right table is partitioned");
                 }
                 let qualifier = alias
                     .as_ref()
                     .map(|alias| normalize_ident(&alias.name, ctx.config.dialect))
-                    .unwrap_or_else(|| table.name.clone());
+                    .unwrap_or_else(|| table_name.clone());
                 qualifier_out = qualifier.clone();
                 if let Some(expr) = on_expr {
                     let right_scope = table.scope(Some(qualifier));
@@ -1643,7 +1644,10 @@ fn bind_table_factor<'t>(
         extracted_selection.as_ref()
     };
 
-    if let Some(table) = ctx.catalog.table(&schema, &table_name) {
+    // A synonym stands for its target; columns stay qualified by the name
+    // the statement wrote.
+    let (object_schema, object) = ctx.catalog.resolve_object_name(&schema, &table_name);
+    if let Some(table) = ctx.catalog.table(&object_schema, &object) {
         let mut scope = table.scope(Some(qualifier.clone()));
         if mode.needs_rownum {
             scope
@@ -1689,8 +1693,8 @@ fn bind_table_factor<'t>(
         });
     }
 
-    if let Some(view) = ctx.catalog.view(&schema, &table_name) {
-        let key = (schema.clone(), table_name.clone());
+    if let Some(view) = ctx.catalog.view(&object_schema, &object) {
+        let key = (object_schema.clone(), object.clone());
         if ctx.view_path.contains(&key) {
             return Err(DbError::InvalidObject(format!(
                 "recursive view reference {}",

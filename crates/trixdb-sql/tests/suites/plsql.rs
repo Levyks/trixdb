@@ -110,14 +110,13 @@ fn scalar_out_binds_carry_values() {
     let mut session = fixture();
     let block = "declare x number := 41;\n\
                  begin\n\
-                 x := x + 0;\n\
+                 x := x + 1;\n\
+                 :1 := x;\n\
                  end;";
-    // Arithmetic is outside the subset Ã¢â‚¬â€ honest unsupported error.
-    let err = session.execute(block, &[]).unwrap_err();
-    assert!(
-        err.to_string().contains("not implemented") || err.to_string().contains("unsupported"),
-        "unexpected error: {err}"
-    );
+    let out = run_block(&mut session, block, &[Value::Null]);
+    let VarValue::Scalar(Value::Int64(42)) = &out[0].value else {
+        panic!("expected scalar 42, got {:?}", out[0].value);
+    };
 
     let block = "declare x number := 41;\n\
                  begin\n\
@@ -182,16 +181,16 @@ fn undeclared_variable_fails_honestly() {
 }
 
 #[test]
-fn control_flow_is_rejected_not_silently_skipped() {
+fn control_flow_runs_the_taken_branch_only() {
     let mut session = fixture();
     let block = "begin\n\
-                 if 1 = 1 then null; end if;\n\
+                 if 1 = 1 then :1 := 'then'; else :1 := 'else'; end if;\n\
                  end;";
-    let err = session.execute(block, &[]).unwrap_err();
-    assert!(
-        err.to_string().contains("not implemented") || err.to_string().contains("unsupported"),
-        "unexpected: {err}"
-    );
+    let out = run_block(&mut session, block, &[Value::Null]);
+    let VarValue::Scalar(Value::Varchar(taken)) = &out[0].value else {
+        panic!("expected scalar, got {:?}", out[0].value);
+    };
+    assert_eq!(taken, "then");
 }
 
 #[test]

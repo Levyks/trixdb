@@ -39,16 +39,21 @@ const BUILTIN_ROLES: [(&str, u64); 3] = [
 
 /// System privileges that can be granted.
 pub(crate) const SYSTEM_PRIVILEGES: &[&str] = &[
+    "ALTER ANY SEQUENCE",
     "ALTER ANY TABLE",
     "ALTER USER",
     "ANALYZE ANY",
+    "COMMENT ANY TABLE",
     "CREATE ANY INDEX",
     "CREATE ANY SEQUENCE",
+    "CREATE ANY SYNONYM",
     "CREATE ANY TABLE",
     "CREATE ANY VIEW",
+    "CREATE PUBLIC SYNONYM",
     "CREATE ROLE",
     "CREATE SEQUENCE",
     "CREATE SESSION",
+    "CREATE SYNONYM",
     "CREATE TABLE",
     "CREATE USER",
     "CREATE VIEW",
@@ -56,8 +61,10 @@ pub(crate) const SYSTEM_PRIVILEGES: &[&str] = &[
     "DROP ANY INDEX",
     "DROP ANY ROLE",
     "DROP ANY SEQUENCE",
+    "DROP ANY SYNONYM",
     "DROP ANY TABLE",
     "DROP ANY VIEW",
+    "DROP PUBLIC SYNONYM",
     "DROP USER",
     "GRANT ANY OBJECT PRIVILEGE",
     "GRANT ANY PRIVILEGE",
@@ -521,9 +528,14 @@ pub(crate) fn authorize(
         .ok_or_else(|| DbError::InsufficientPrivileges(format!("user {user} no longer exists")))?;
     // Sources need SELECT; `target`, named once among them, needs `action`.
     let data = |target: Option<(&ObjectName, Action)>| -> Result<(), DbError> {
-        let mut named = relations(statement, context);
+        let resolve =
+            |(schema, name): (String, String)| catalog.resolve_object_name(&schema, &name);
+        let mut named: Vec<(String, String)> = relations(statement, context)
+            .into_iter()
+            .map(resolve)
+            .collect();
         if let Some((name, action)) = target {
-            let target = qualified(name, context);
+            let target = resolve(qualified(name, context));
             if let Some(at) = named.iter().position(|found| *found == target) {
                 named.remove(at);
             }
@@ -536,7 +548,7 @@ pub(crate) fn authorize(
                 access.require(&object, Action::Select)?;
             }
         }
-        for (schema, name) in sequences(statement, context) {
+        for (schema, name) in sequences(statement, context).into_iter().map(resolve) {
             if let Some(object) = catalog.sequence_ref(&schema, &name) {
                 access.require(&object, Action::Select)?;
             }
@@ -592,6 +604,23 @@ pub(crate) fn authorize(
             data(Some((&name, Action::Delete)))
         }
         Statement::Explain { statement, .. } => authorize(catalog, user, statement, context),
+        Statement::Merge(merge) => {
+            let (schema, name) = qualified(&relation_target(&merge.table)?, context);
+            let (schema, name) = catalog.resolve_object_name(&schema, &name);
+            if let Some(object) = catalog.relation_ref(&schema, &name) {
+                for clause in &merge.clauses {
+                    access.require(
+                        &object,
+                        match clause.action {
+                            sqlparser::ast::MergeAction::Insert(_) => Action::Insert,
+                            sqlparser::ast::MergeAction::Update(_) => Action::Update,
+                            sqlparser::ast::MergeAction::Delete { .. } => Action::Delete,
+                        },
+                    )?;
+                }
+            }
+            data(None)
+        }
         Statement::CreateTable(table) => {
             create(&table.name, "CREATE TABLE", "CREATE ANY TABLE")?;
             data(Some((&table.name, Action::Insert))).or_else(|error| match error {
@@ -603,6 +632,7 @@ pub(crate) fn authorize(
         Statement::CreateView(view) => {
             create(&view.name, "CREATE VIEW", "CREATE ANY VIEW")?;
             for (schema, name) in relations(&Statement::Query(view.query.clone()), context) {
+                let (schema, name) = catalog.resolve_object_name(&schema, &name);
                 if let Some(object) = catalog.relation_ref(&schema, &name) {
                     access.require(&object, Action::Select)?;
                 }
@@ -638,6 +668,76 @@ pub(crate) fn authorize(
         other => Err(DbError::InsufficientPrivileges(
             crate::session::statement_kind_name(other).to_string(),
         )),
+    }
+}
+
+/// [`authorize`] for the statements sqlparser cannot represent.
+pub(crate) fn authorize_extension(
+    catalog: &CatalogState,
+    user: &str,
+    extension: &crate::parser::StatementExtension,
+    sql: &str,
+    context: &CreationContext,
+) -> Result<(), DbError> {
+    use crate::ddl::OracleDdlCommand;
+    use crate::parser::StatementExtension;
+    let access = Access::of(catalog, user)
+        .ok_or_else(|| DbError::InsufficientPrivileges(format!("user {user} no longer exists")))?;
+    let system = |privilege: &str| {
+        if access.has_system(privilege) {
+            Ok(())
+        } else {
+            Err(DbError::InsufficientPrivileges(privilege.to_string()))
+        }
+    };
+    let own_or = |name: &ObjectName, any: &str| {
+        if qualified(name, context).0 == user {
+            Ok(())
+        } else {
+            system(any)
+        }
+    };
+    match extension {
+        StatementExtension::Ddl(command) => match command {
+            OracleDdlCommand::CommentOnTable { target, .. } => {
+                own_or(target, "COMMENT ANY TABLE")
+            }
+            OracleDdlCommand::CommentOnColumn { target, .. } => {
+                // The last part names the column.
+                let mut table = target.clone();
+                table.0.pop();
+                own_or(&table, "COMMENT ANY TABLE")
+            }
+            OracleDdlCommand::CreateSynonym { public: true, .. } => {
+                system("CREATE PUBLIC SYNONYM")
+            }
+            OracleDdlCommand::CreateSynonym { name, .. } => {
+                if qualified(name, context).0 == user {
+                    system("CREATE SYNONYM")
+                } else {
+                    system("CREATE ANY SYNONYM")
+                }
+            }
+            OracleDdlCommand::DropSynonym { public: true, .. } => system("DROP PUBLIC SYNONYM"),
+            OracleDdlCommand::DropSynonym { name, .. } => own_or(name, "DROP ANY SYNONYM"),
+            OracleDdlCommand::AlterSequence { name, .. } => own_or(name, "ALTER ANY SEQUENCE"),
+            OracleDdlCommand::AlterTable(alter) => own_or(&alter.table_name, "ALTER ANY TABLE"),
+        },
+        StatementExtension::InsertAll => {
+            let (targets, sources) = crate::dml::insert_all_objects(sql, context.dialect)?;
+            let uses = targets
+                .iter()
+                .map(|name| (name, Action::Insert))
+                .chain(sources.iter().map(|name| (name, Action::Select)));
+            for (name, action) in uses {
+                let (schema, name) = qualified(name, context);
+                let (schema, name) = catalog.resolve_object_name(&schema, &name);
+                if let Some(object) = catalog.relation_ref(&schema, &name) {
+                    access.require(&object, action)?;
+                }
+            }
+            Ok(())
+        }
     }
 }
 
