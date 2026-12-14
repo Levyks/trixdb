@@ -429,3 +429,46 @@ async fn descending_scan_sees_uncommitted_overlay() {
     assert_eq!(ids(result), vec![500, rows, rows - 1]);
     session.execute("ROLLBACK", &[]).await.unwrap();
 }
+
+/// Performance regression pin (P3.1.3): ORDER BY pk DESC FETCH FIRST must
+/// stream the reverse scan — touching only the rows it returns — never
+/// materialize-and-sort the table. The structural proof is a ratio against
+/// the full descending scan over the same table in the same session:
+/// machine speed and noise cancel out, while a materializing plan costs the
+/// whole scan plus sort regardless of the limit. This test exists because
+/// the elimination once regressed silently for months: every correctness
+/// test kept passing while the optimization was dead.
+#[tokio::test]
+async fn descending_fetch_first_is_bounded_work_not_full_sort() {
+    let rows = 20_000i64;
+    let mut session = big_fixture(rows).await;
+
+    // Control: full descending scan+sort cost on this table.
+    let full_start = std::time::Instant::now();
+    let result = session
+        .execute("SELECT id FROM big ORDER BY id DESC", &[])
+        .await
+        .unwrap();
+    assert_eq!(ids(result).len(), rows as usize);
+    let full_elapsed = full_start.elapsed();
+
+    // Measured: warm repetitions of the fetch-first shape.
+    let mut best = std::time::Duration::MAX;
+    for _ in 0..10 {
+        let start = std::time::Instant::now();
+        let result = session
+            .execute(
+                "SELECT id FROM big ORDER BY id DESC FETCH FIRST 10 ROWS ONLY",
+                &[],
+            )
+            .await
+            .unwrap();
+        assert_eq!(ids(result).len(), 10);
+        best = best.min(start.elapsed());
+    }
+    assert!(
+        best < full_elapsed / 10,
+        "fetch-first-10 ({best:?}) must be bounded well below the full scan+sort ({full_elapsed:?}) — \
+         a ratio near 1 means the reverse-scan elimination regressed to materialize-and-sort"
+    );
+}

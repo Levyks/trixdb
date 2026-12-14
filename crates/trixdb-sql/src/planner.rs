@@ -2471,7 +2471,10 @@ fn plan_table_factor<'t>(
         // exactly one equality class yields ascending pk-suffix order
         // (J3 proof in rowstore). Both are unique orderings over the same
         // primary-key columns, so the same claim shape serves sort
-        // elimination and merge ordering proofs. Reverse scans never claim.
+        // elimination and merge ordering proofs. Reverse scans claim their
+        // descending order honestly in the same tuple: sort elimination
+        // matches directions exactly, and merge proofs reject descending
+        // claims explicitly, so neither consumer can be misled.
         // The claim needs a scan whose rows physically arrive in access
         // order: lazy scans stream in order, eager full-range scans
         // materialize in the same order — but keyed join-lookup probes
@@ -2482,7 +2485,6 @@ fn plan_table_factor<'t>(
         let scan_ordering = if arrives_in_access_order
             && (row_order_access || pk_order_proof.is_some())
             && partition_list.len() == 1
-            && !scan_desc
             && !table.primary_key.is_empty()
             && table
                 .primary_key

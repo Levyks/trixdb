@@ -754,3 +754,14 @@ Caveats: quick-mode noise on this host is documented ±50%; scan ratios need alt
   `Storage::live_writer_leases()` introspection added for leak detection.
 - E5 state: slices 1-3 committed, inventory largely closed. Remaining E5-
   adjacent: wire-level stuck-midfetch evidence (belongs with E6 remainder).
+
+
+### G DML cancellation slice (committed)
+
+Batch fast path cancel token wired (was installed-but-discarded); DML write
+loops poll cancel every 256 rows; insert/batch loops yield cooperatively so
+the wire task can read break packets. Regression tests: concurrent cancel
+aborts a 100k-row UPDATE write loop and a 200k-row insert batch. Residual:
+fallback batch path re-arms generations per row — break landing in an
+inter-row gap is best-effort (Oracle-consistent). Driver-level break tests
+and DbSaci lanes remain the E6 residue; they need the real-client harness.
