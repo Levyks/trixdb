@@ -248,6 +248,15 @@ enum CoordinatorMsg {
     Shutdown,
 }
 
+/// Reserved partition ids in [`TxnContext::conflict_keys`] for logical
+/// conflicts between transactions that write no common physical key, such as
+/// a child insert racing a parent delete under a foreign key. A
+/// `SIGNAL_PUBLISH` entry is recorded as written when its transaction commits
+/// and never conflicts with another publisher; a `SIGNAL_CHECK` entry aborts
+/// its transaction when the same key was published after its snapshot.
+pub const SIGNAL_PUBLISH: PartitionId = PartitionId::MAX;
+pub const SIGNAL_CHECK: PartitionId = PartitionId::MAX - 1;
+
 fn key_has_conflict(
     committed_writers: &HashMap<(PartitionId, Vec<u8>), u64>,
     batch_written: &HashSet<(PartitionId, Vec<u8>)>,
@@ -410,6 +419,15 @@ impl CoordinatorState {
                 )
             });
             let has_lock_conflict = req.conflict_keys.iter().any(|key| {
+                let signal;
+                let key = match key.0 {
+                    SIGNAL_PUBLISH => return false,
+                    SIGNAL_CHECK => {
+                        signal = (SIGNAL_PUBLISH, key.1.clone());
+                        &signal
+                    }
+                    _ => key,
+                };
                 key_has_conflict(
                     &self.committed_writers,
                     &batch_written,
@@ -423,6 +441,12 @@ impl CoordinatorState {
                 continue;
             }
 
+            write_keys.extend(
+                req.conflict_keys
+                    .iter()
+                    .filter(|key| key.0 == SIGNAL_PUBLISH)
+                    .cloned(),
+            );
             if batch_len > 1 {
                 batch_written.extend(write_keys.iter().cloned());
             }
