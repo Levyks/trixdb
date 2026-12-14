@@ -119,6 +119,9 @@ impl Session {
             self.poisoned = true;
             return Err(error);
         }
+        if let Some(saved) = self.saved_stat_churn.take() {
+            self.pending_stat_churn = saved;
+        }
         Ok(())
     }
 
@@ -232,6 +235,9 @@ impl Session {
         self.pending_statement_frame = None;
         self.batch_scope = None;
         self.pinned_catalog = None;
+        self.pending_stat_churn.clear();
+        self.saved_stat_churn = None;
+        self.stat_savepoints.clear();
         self.txn_scope = TxnScope::Idle;
         if let Some(txn) = self.txn.take() {
             txn.rollback();
@@ -280,6 +286,9 @@ impl Session {
     }
 
     fn commit_txn_inner(&mut self, txn: trixdb_storage::Transaction) -> Result<(), DbError> {
+        let pending_churn = std::mem::take(&mut self.pending_stat_churn);
+        self.saved_stat_churn = None;
+        self.stat_savepoints.clear();
         let has_work =
             !txn.context().write_buf.is_empty() || !txn.context().conflict_keys.is_empty();
         if !has_work {
@@ -322,11 +331,17 @@ impl Session {
                 "catalog writes reached the ordinary commit path; transaction discarded".into(),
             ));
         }
+        let stats_catalog = if pending_churn.is_empty() {
+            None
+        } else {
+            Some(self.engine.inner.catalog.pin())
+        };
         let completion: trixdb_storage::CommitCompletion = Box::new(move || {
-            // No catalog state to publish for an ordinary write commit; the
-            // hook exists to carry the admission guard into the publication
-            // cut so exclusion holds validation-through-publication even if
-            // the caller's future is dropped after enqueue.
+            if let Some(catalog) = stats_catalog {
+                for (table_id, rows) in pending_churn {
+                    catalog.statistics().note_churn(table_id, rows);
+                }
+            }
             drop(read_admission);
         });
         let waiter = txn.submit_commit(Some(completion))?;
@@ -353,6 +368,9 @@ impl Session {
         self.poisoned = false;
         self.txn_scope = TxnScope::Idle;
         self.pinned_catalog = None;
+        self.pending_stat_churn.clear();
+        self.saved_stat_churn = None;
+        self.stat_savepoints.clear();
         self.ddl_private_txn = false;
         self.batch_scope = None;
         if let Some(txn) = self.txn.take() {
@@ -373,6 +391,8 @@ impl Session {
             .as_mut()
             .expect("transaction ensured")
             .savepoint(name);
+        self.stat_savepoints
+            .push((name.to_ascii_uppercase(), self.pending_stat_churn.clone()));
         Ok(())
     }
 
@@ -383,6 +403,11 @@ impl Session {
             .as_mut()
             .expect("transaction ensured")
             .rollback_to_savepoint(name)?;
+        let key = name.to_ascii_uppercase();
+        if let Some(pos) = self.stat_savepoints.iter().rposition(|(n, _)| *n == key) {
+            self.pending_stat_churn = self.stat_savepoints[pos].1.clone();
+            self.stat_savepoints.truncate(pos + 1);
+        }
         // Savepoint rollback can undo DDL writes in the transaction buffer.
         // Rebuilding the committed cache and then re-adding cache-only objects
         // is intentionally conservative; statement-level use never performs DDL.

@@ -183,3 +183,23 @@ fn join_chunks_do_not_accumulate() {
     }
     assert_eq!(rows, 1, "join count completes within the cycling budget");
 }
+
+#[test]
+fn in_subquery_respects_operator_budget() {
+    let mut session = fixture(500, 1024);
+    let outcome = session
+        .execute(
+            "SELECT COUNT(*) FROM ws WHERE id IN (SELECT id FROM ws)",
+            &[],
+        )
+        .unwrap()
+        .outcome;
+    let trixdb_sql::Outcome::Rows(cursor) = outcome else {
+        panic!("expected streaming rows cursor");
+    };
+    let err = cursor.into_rows().unwrap_err();
+    assert!(
+        matches!(err, trixdb_core::DbError::ResourceExceeded(_)),
+        "expected ResourceExceeded for oversized IN subquery, got {err:?}"
+    );
+}

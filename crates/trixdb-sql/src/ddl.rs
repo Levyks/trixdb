@@ -501,6 +501,7 @@ pub fn create_view(
             outer_used_out: None,
             storage: None,
             catalog_pin: None,
+            pending_stat_churn: None,
         };
         let planned = plan_query(&create.query, &ctx)?;
         if planned.deferred.is_some() {

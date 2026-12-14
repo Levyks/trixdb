@@ -55,6 +55,20 @@ pub fn insert(
     insert: &Insert,
     sequence_currval: &mut crate::seqproj::SequenceCurrval,
 ) -> Result<u64, DbError> {
+    let (table_id, affected) =
+        insert_tracked(txn, env, config, inputs, insert, sequence_currval)?;
+    env.catalog.statistics().note_churn(table_id, affected);
+    Ok(affected)
+}
+
+pub(crate) fn insert_tracked(
+    txn: &mut Transaction,
+    env: &WriteEnv<'_>,
+    config: &SessionConfig,
+    inputs: crate::params::BindInputs<'_>,
+    insert: &Insert,
+    sequence_currval: &mut crate::seqproj::SequenceCurrval,
+) -> Result<(u32, u64), DbError> {
     let storage = env.storage;
     let catalog = env.catalog;
     let live_catalog = env.live_catalog;
@@ -163,8 +177,7 @@ pub fn insert(
         affected += 1;
     }
     constraints.finish(txn, &env.cancel)?;
-    catalog.statistics().note_churn(table.id, affected);
-    Ok(affected)
+    Ok((table.id, affected))
 }
 
 /// Compiled immutable insert program (E9d): table resolution, target column
@@ -455,6 +468,7 @@ fn insert_input_rows(
                 outer_used_out: None,
                 storage: None,
                 catalog_pin: None,
+                pending_stat_churn: None,
             };
             let (schema, rows, deferred) = collect_planned_maybe_deferred(source, &ctx)?;
             if schema.len() != width {
@@ -527,6 +541,20 @@ pub fn update(
     update: &Update,
     sequence_currval: &mut crate::seqproj::SequenceCurrval,
 ) -> Result<u64, DbError> {
+    let (table_id, affected) =
+        update_tracked(txn, env, config, inputs, update, sequence_currval)?;
+    env.catalog.statistics().note_churn(table_id, affected);
+    Ok(affected)
+}
+
+pub(crate) fn update_tracked(
+    txn: &mut Transaction,
+    env: &WriteEnv<'_>,
+    config: &SessionConfig,
+    inputs: crate::params::BindInputs<'_>,
+    update: &Update,
+    sequence_currval: &mut crate::seqproj::SequenceCurrval,
+) -> Result<(u32, u64), DbError> {
     let storage = env.storage;
     let catalog = env.catalog;
     let live_catalog = env.live_catalog;
@@ -664,8 +692,7 @@ pub fn update(
         affected += 1;
     }
     constraints.finish(txn, &env.cancel)?;
-    catalog.statistics().note_churn(table.id, affected);
-    Ok(affected)
+    Ok((table.id, affected))
 }
 
 pub fn delete(
@@ -676,6 +703,19 @@ pub fn delete(
     delete: &Delete,
     cancel: &crate::cancel::Cancel,
 ) -> Result<u64, DbError> {
+    let (table_id, affected) = delete_tracked(txn, catalog, config, inputs, delete, cancel)?;
+    catalog.statistics().note_churn(table_id, affected);
+    Ok(affected)
+}
+
+pub(crate) fn delete_tracked(
+    txn: &mut Transaction,
+    catalog: &crate::catalog::CatalogState,
+    config: &SessionConfig,
+    inputs: crate::params::BindInputs<'_>,
+    delete: &Delete,
+    cancel: &crate::cancel::Cancel,
+) -> Result<(u32, u64), DbError> {
     let binds = inputs.values;
     let layout = inputs.layout;
     if delete.returning.is_some()
@@ -732,8 +772,7 @@ pub fn delete(
         affected += 1;
     }
     constraints.finish(txn, cancel)?;
-    catalog.statistics().note_churn(table.id, affected);
-    Ok(affected)
+    Ok((table.id, affected))
 }
 
 fn single_write_table(

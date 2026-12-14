@@ -232,7 +232,7 @@ fn user_ids_are_stable_and_dropping_a_user_removes_its_objects_and_grants() {
     run(&mut admin, "CREATE USER bob");
     assert!(matches!(
         engine.login(config("BOB")),
-        Err(DbError::InsufficientPrivileges(_))
+        Err(DbError::CreateSessionDenied(_))
     ));
     assert_ne!(id(&engine, "BOB"), bob_id);
 }
@@ -402,4 +402,20 @@ fn passwords_are_verified_without_being_stored() {
     run(&mut owner, "DROP USER bob CASCADE");
     assert!(!check("BOB", "third"));
     assert!(engine.login_user(config("BOB")).is_err());
+}
+
+#[test]
+fn missing_create_session_maps_to_ora_01045() {
+    let engine = Engine::in_memory().unwrap();
+    let mut owner = engine.session(config("SCOTT"));
+    run(&mut owner, "CREATE USER locked_user IDENTIFIED BY secret");
+    let Err(err) = engine.login_user(config("LOCKED_USER")) else {
+        panic!("expected CreateSessionDenied");
+    };
+    assert!(
+        matches!(err, DbError::CreateSessionDenied(_)),
+        "expected CreateSessionDenied, got {err:?}"
+    );
+    assert_eq!(trixdb_core::codes::oracle(&err), 1045);
+    assert_eq!(trixdb_core::codes::mysql(&err), 1045);
 }

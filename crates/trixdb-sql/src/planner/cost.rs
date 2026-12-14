@@ -35,8 +35,19 @@ pub(super) fn estimate_outer(plan: &LogicalPlan, ctx: &ReadContext<'_, '_>) -> O
     }
 }
 
+fn table_stats(
+    table_id: u32,
+    ctx: &ReadContext<'_, '_>,
+) -> Option<std::sync::Arc<crate::statistics::TableStats>> {
+    let extra = ctx
+        .pending_stat_churn
+        .and_then(|map| map.get(&table_id).copied())
+        .unwrap_or(0);
+    ctx.catalog.statistics().get_with_pending_churn(table_id, extra)
+}
+
 fn estimate_scan(scan: &LogicalTableScan, ctx: &ReadContext<'_, '_>) -> Option<OuterEstimate> {
-    let stats = ctx.catalog.statistics().get(scan.table.id)?;
+    let stats = table_stats(scan.table.id, ctx)?;
     let mut rows = stats.rows;
     let mut pending: Vec<&BoundExpr> = scan.scan_predicate.iter().collect();
     while let Some(expr) = pending.pop() {
@@ -70,9 +81,10 @@ pub(super) fn prefer_hash(
     inner_key: usize,
     ctx: &ReadContext<'_, '_>,
 ) -> bool {
-    let store = ctx.catalog.statistics();
-    let (Some(inner_stats), Some(outer_stats)) = (store.get(inner.id), store.get(outer.table_id))
-    else {
+    let (Some(inner_stats), Some(outer_stats)) = (
+        table_stats(inner.id, ctx),
+        table_stats(outer.table_id, ctx),
+    ) else {
         return false;
     };
     if inner_stats.rows.saturating_mul(HASH_ROW_BYTES) > ctx.config.operator_budget_bytes / 2 {

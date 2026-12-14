@@ -145,6 +145,7 @@ pub fn error_category(error: &DbError) -> &'static str {
         DbError::Partition(_) => "partition",
         DbError::Storage(_) => "storage",
         DbError::AuthenticationFailed => "authentication_failed",
+        DbError::CreateSessionDenied(_) => "create_session_denied",
         DbError::InsufficientPrivileges(_) => "insufficient_privileges",
         DbError::UnknownPrincipal(_) => "unknown_principal",
         DbError::UnknownSchema(_) => "unknown_schema",

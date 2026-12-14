@@ -159,6 +159,7 @@ fn lower_node(
                 outer_used_out: None,
                 storage: ctx.storage.clone(),
                 catalog_pin: ctx.catalog_pin.clone(),
+                pending_stat_churn: ctx.pending_stat_churn,
             };
             let child_usage = super::QueryColumnUsage::default();
             let sub = lower_query(*view.query, &view_ctx, &child_usage)?;

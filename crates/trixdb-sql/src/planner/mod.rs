@@ -93,6 +93,10 @@ pub struct ReadContext<'a, 't> {
     /// Pinned catalog as an Arc for the same runtime: executor trees are
     /// 'static and cannot borrow the planning frame.
     pub catalog_pin: Option<std::sync::Arc<crate::catalog::CatalogState>>,
+    /// Uncommitted per-table write churn in the current transaction, so the
+    /// owning session sees its own uncommitted churn without polluting the
+    /// shared statistics store before commit.
+    pub pending_stat_churn: Option<&'a std::collections::BTreeMap<u32, u64>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

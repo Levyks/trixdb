@@ -51,9 +51,7 @@ impl Engine {
         let user = session.config.user.clone();
         if let Some(access) = Access::of(&catalog, &user) {
             if !access.has_system("CREATE SESSION") {
-                return Err(DbError::InsufficientPrivileges(format!(
-                    "user {user} lacks CREATE SESSION"
-                )));
+                return Err(DbError::CreateSessionDenied(user));
             }
             session.restricted = true;
         }
@@ -76,6 +74,9 @@ impl Session {
         self.text_cache = TextCache::new();
         self.sequence_currval = crate::seqproj::SequenceCurrval::new();
         self.namespace_ensured = false;
+        self.pending_stat_churn.clear();
+        self.saved_stat_churn = None;
+        self.stat_savepoints.clear();
         Ok(())
     }
 

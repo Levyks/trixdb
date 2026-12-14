@@ -1703,6 +1703,7 @@ fn bind_table_factor<'t>(
             outer_used_out: None,
             storage: ctx.storage.clone(),
             catalog_pin: ctx.catalog_pin.clone(),
+            pending_stat_churn: ctx.pending_stat_churn,
         };
         let view_usage = analyze_query_column_usage(&query, child_ctx.config.dialect);
         let inner = bind_query(&query, &child_ctx, &view_usage)

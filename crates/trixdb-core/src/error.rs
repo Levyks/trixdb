@@ -42,6 +42,9 @@ pub enum DbError {
     NotGranted(String),
     #[error("authentication failed")]
     AuthenticationFailed,
+    /// ORA-01045: user lacks CREATE SESSION privilege; logon denied.
+    #[error("user {0} lacks CREATE SESSION privilege; logon denied")]
+    CreateSessionDenied(String),
     #[error("unsupported operation: {0}")]
     Unsupported(String),
     #[error("constraint violation: {0}")]

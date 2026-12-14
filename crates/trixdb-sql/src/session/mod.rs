@@ -295,6 +295,9 @@ impl Engine {
             txn_generation: 0,
             text_cache: TextCache::new(),
             instrumentation: std::sync::Arc::new(crate::controls::PlanInstrumentation::new()),
+            pending_stat_churn: std::collections::BTreeMap::new(),
+            saved_stat_churn: None,
+            stat_savepoints: Vec::new(),
         }
     }
 
@@ -788,6 +791,13 @@ pub struct Session {
     pub(super) txn_generation: u64,
     pub(super) text_cache: TextCache,
     pub(super) instrumentation: std::sync::Arc<crate::controls::PlanInstrumentation>,
+    /// Uncommitted per-table write counts in this transaction, flushed to the
+    /// shared `StatisticsStore` only inside `CommitCompletion`.
+    pub(super) pending_stat_churn: std::collections::BTreeMap<u32, u64>,
+    /// Pre-statement / pre-batch snapshot of `pending_stat_churn` for frame undo.
+    pub(super) saved_stat_churn: Option<std::collections::BTreeMap<u32, u64>>,
+    /// Savepoint snapshots of `pending_stat_churn` for `ROLLBACK TO SAVEPOINT`.
+    pub(super) stat_savepoints: Vec<(String, std::collections::BTreeMap<u32, u64>)>,
 }
 
 

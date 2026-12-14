@@ -407,6 +407,20 @@ impl CatalogState {
         &self.statistics
     }
 
+    pub(crate) fn with_forked_statistics(&self) -> Self {
+        Self {
+            tables: self.tables.clone(),
+            views: self.views.clone(),
+            sequences: self.sequences.clone(),
+            partitions: self.partitions.clone(),
+            namespaces: self.namespaces.clone(),
+            principals: self.principals.clone(),
+            grants: self.grants.clone(),
+            generation: self.generation,
+            statistics: Arc::new(self.statistics.fork_snapshot()),
+        }
+    }
+
     /// Fold additively created interval partitions from a newer committed
     /// state into this one (C3). Lazy partition creation commits outside the
     /// user transaction by design, so a transaction pin cannot include
@@ -667,7 +681,7 @@ impl Catalog {
     pub fn from_pinned_state(state: Arc<CatalogState>) -> Self {
         let generation = state.generation;
         Self {
-            state: Arc::new(RwLock::new(state)),
+            state: Arc::new(RwLock::new(Arc::new(state.with_forked_statistics()))),
             next_generation: Arc::new(AtomicU64::new(generation + 1)),
         }
     }

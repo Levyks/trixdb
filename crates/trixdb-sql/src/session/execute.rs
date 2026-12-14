@@ -11,7 +11,7 @@ use crate::ddl::{
     create_index, create_sequence, create_table, create_view, drop_object, drop_table_partitions,
     truncate_table_partitions,
 };
-use crate::dml::{delete, insert, update};
+use crate::dml::{delete_tracked, insert_tracked, update_tracked};
 use crate::executor::collect;
 use crate::parser::{ParsedStatement, split_statements};
 use crate::planner::{
@@ -59,6 +59,8 @@ pub(crate) struct StatementEnv<'a> {
     /// Cooperative cancellation token of the executing statement, threaded
     /// into scan and blocking operators.
     pub(crate) cancel: crate::cancel::Cancel,
+    /// Uncommitted table churn in this transaction, visible only to the owning session.
+    pub(crate) pending_stat_churn: &'a std::collections::BTreeMap<u32, u64>,
 }
 
 impl Session {
@@ -542,10 +544,16 @@ impl Session {
             st_add(&ST_ENTRY, end.duration_since(start).as_nanos() as u64);
         }
         st_add(&ST_COUNT, 1);
+        let saved_churn = self.pending_stat_churn.clone();
+        if self.batch_scope.is_none() {
+            self.saved_stat_churn = Some(saved_churn.clone());
+        }
+        let mut stmt_churn: Option<(u32, u64)> = None;
         let authorized = self.authorize(&pinned, &parsed);
         let result = authorized.and_then(|()| {
             let txn = self.txn.as_mut().expect("transaction ensured");
             let sequence_currval = &mut self.sequence_currval;
+            let pending_stat_churn = &self.pending_stat_churn;
             Self::execute_statement(
                 &StatementEnv {
                     engine: &self.engine,
@@ -553,6 +561,7 @@ impl Session {
                     catalog: &pinned,
                     catalog_pin: &pinned,
                     cancel: cancel.clone(),
+                    pending_stat_churn,
                 },
                 txn,
                 sequence_currval,
@@ -563,6 +572,7 @@ impl Session {
                     simple_plan,
                     instr: &self.instrumentation,
                 },
+                &mut stmt_churn,
             )
         });
         let st_exec_end = st_clock();
@@ -586,6 +596,14 @@ impl Session {
                 if let Err(error) = txn.commit_statement_frame(frame_token) {
                     self.poisoned = true;
                     return Err(error);
+                }
+                if let Some((table_id, rows)) = stmt_churn
+                    && rows > 0
+                {
+                    *self.pending_stat_churn.entry(table_id).or_default() += rows;
+                }
+                if self.batch_scope.is_none() {
+                    self.saved_stat_churn = None;
                 }
                 if is_ddl {
                     // The private DDL transaction commits through the owned
@@ -662,7 +680,14 @@ impl Session {
                     return Err(error);
                 }
                 match txn.rollback_statement_frame(frame_token) {
-                    Ok(()) => Err(error),
+                    Ok(()) => {
+                        self.pending_stat_churn = if self.batch_scope.is_none() {
+                            self.saved_stat_churn.take().unwrap_or(saved_churn)
+                        } else {
+                            saved_churn
+                        };
+                        Err(error)
+                    }
                     Err(undo_error) => {
                         // Statement atomicity cannot be proved; the session must
                         // not continue applying writes on top of unknown state.
@@ -844,6 +869,8 @@ impl Session {
             .push_statement_frame();
         self.pending_statement_frame = None;
         self.batch_scope = Some(batch_frame);
+        let saved_batch_churn = self.pending_stat_churn.clone();
+        self.saved_stat_churn = Some(saved_batch_churn.clone());
         let mut affected_total = 0u64;
         let mut failure: Option<crate::prepared::BatchFailure> = None;
         // E9d fast path: a single-row VALUES insert drives the whole batch
@@ -906,6 +933,7 @@ impl Session {
                         error: undo_error,
                     });
                 }
+                self.pending_stat_churn = self.saved_stat_churn.take().unwrap_or(saved_batch_churn);
                 // Rolling back the batch frame leaves the transaction empty;
                 // an implicit autocommit transaction has no reason to exist.
                 if autocommit {
@@ -918,6 +946,7 @@ impl Session {
                     self.poisoned = true;
                     return Err(crate::prepared::BatchFailure { row: 0, error });
                 }
+                self.saved_stat_churn = None;
                 if autocommit && let Err(error) = self.commit() {
                     return Err(crate::prepared::BatchFailure { row: 0, error });
                 }
@@ -1048,7 +1077,9 @@ impl Session {
             // transaction pin before the next row resolves its target.
             self.merge_additive_partitions();
         }
-        pinned.statistics().note_churn(program.table.id, affected);
+        if affected > 0 {
+            *self.pending_stat_churn.entry(program.table.id).or_default() += affected;
+        }
         Ok(affected)
     }
 
@@ -1177,6 +1208,7 @@ impl Session {
         parsed: &ParsedStatement,
         binds: &[Value],
         prepared_query: PreparedQuery<'_>,
+        stat_churn_out: &mut Option<(u32, u64)>,
     ) -> Result<(StatementOutput, Vec<u64>), DbError> {
         let engine = env.engine;
         let config = env.config;
@@ -1244,6 +1276,7 @@ impl Session {
                     outer_used_out: None,
                     storage: Some(env.engine.inner.storage.clone()),
                     catalog_pin: Some(env.catalog_pin.clone()),
+                    pending_stat_churn: Some(env.pending_stat_churn),
                 };
                 let planned = if let Some(usage) = prepared_query.column_usage {
                     plan_query_with_column_usage(query, &ctx, usage)?
@@ -1321,6 +1354,7 @@ impl Session {
                         outer_used_out: None,
                         storage: Some(env.engine.inner.storage.clone()),
                         catalog_pin: Some(env.catalog_pin.clone()),
+                        pending_stat_churn: Some(env.pending_stat_churn),
                     };
                     // Build and validate the ordinary physical plan, including
                     // access-path selection and pruning, but do not pull rows.
@@ -1367,7 +1401,7 @@ impl Session {
                 ))
             }
             Statement::Insert(statement) => {
-                let affected = insert(
+                let (table_id, affected) = insert_tracked(
                     txn,
                     &crate::dml::WriteEnv {
                         storage: &engine.inner.storage,
@@ -1380,13 +1414,14 @@ impl Session {
                     statement,
                     sequence_currval,
                 )?;
+                *stat_churn_out = Some((table_id, affected));
                 Ok((
                     StatementOutput::Done(DoneOutput::Affected(affected)),
                     Vec::new(),
                 ))
             }
             Statement::Update(statement) => {
-                let affected = update(
+                let (table_id, affected) = update_tracked(
                     txn,
                     &crate::dml::WriteEnv {
                         storage: &engine.inner.storage,
@@ -1399,13 +1434,14 @@ impl Session {
                     statement,
                     sequence_currval,
                 )?;
+                *stat_churn_out = Some((table_id, affected));
                 Ok((
                     StatementOutput::Done(DoneOutput::Affected(affected)),
                     Vec::new(),
                 ))
             }
             Statement::Delete(statement) => {
-                let affected = delete(
+                let (table_id, affected) = delete_tracked(
                     txn,
                     catalog_state,
                     config,
@@ -1413,6 +1449,7 @@ impl Session {
                     statement,
                     &env.cancel,
                 )?;
+                *stat_churn_out = Some((table_id, affected));
                 Ok((
                     StatementOutput::Done(DoneOutput::Affected(affected)),
                     Vec::new(),

@@ -117,6 +117,7 @@ fn query_rows(storage: &Storage, catalog: &Catalog, sql: &str) -> Vec<Row> {
         outer_used_out: None,
         storage: None,
         catalog_pin: None,
+        pending_stat_churn: None,
     };
     let (_, rows) = collect(plan_query(&query, &ctx).unwrap().exec).unwrap();
     txn.rollback();

@@ -13,42 +13,34 @@ fn key(index: u64) -> Vec<u8> {
 }
 
 fn main() -> Result<()> {
-    let runtime = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(4)
-        .enable_all()
-        .build()?;
-    runtime.block_on(run())
-}
-
-async fn run() -> Result<()> {
     println!(
         "backend,commits,batch_txns,validation_ns_per_commit,apply_ns_per_commit,publication_ns_per_commit,payload_bytes_per_commit,history_keys_per_commit,wall_us_per_commit"
     );
 
     // Memory inline.
     let memory = Storage::in_memory()?;
-    measure(&memory, "memory-inline", 2000).await?;
+    measure(&memory, "memory-inline", 2000)?;
 
     // Redb group commit.
     let dir = tempfile::tempdir()?;
     let redb = Storage::redb(dir.path().join("db"))?;
-    measure(&redb, "redb-group", 2000).await?;
+    measure(&redb, "redb-group", 2000)?;
     Ok(())
 }
 
-async fn measure(storage: &Storage, label: &str, commits: u64) -> Result<()> {
+fn measure(storage: &Storage, label: &str, commits: u64) -> Result<()> {
     // Warmup.
     for index in 0..100u64 {
         let mut txn = storage.begin()?;
         txn.put(0, key(index), vec![1u8; 32]);
-        txn.commit().await?;
+        txn.commit()?;
     }
     reset_commit_metrics();
     let wall = Instant::now();
     for index in 0..commits {
         let mut txn = storage.begin()?;
         txn.put(0, key(1000 + index), vec![1u8; 32]);
-        txn.commit().await?;
+        txn.commit()?;
     }
     let elapsed = wall.elapsed().as_micros();
     let metrics = commit_metrics();

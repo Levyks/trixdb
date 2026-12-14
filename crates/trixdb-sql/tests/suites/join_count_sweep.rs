@@ -216,3 +216,76 @@ fn statistics_choose_the_join_and_never_change_results() {
     exec(&mut session, "DELETE FROM t WHERE id <= 200");
     assert_eq!(hashed(&mut session, 100).0, 0);
 }
+
+#[test]
+fn statistics_isolate_uncommitted_churn_and_template_forks() {
+    let engine = Engine::in_memory().unwrap();
+    let mut owner = engine.session(SessionConfig::oracle());
+    seed(&mut owner, "NUMBER", Value::Int64, false);
+    for id in 1001..=4000i64 {
+        owner
+            .execute("INSERT INTO a VALUES(?, 100)", &[Value::Int64(id)])
+            .unwrap();
+    }
+    exec(&mut owner, "COMMIT");
+    exec(&mut owner, "ANALYZE TABLE a");
+    exec(&mut owner, "ANALYZE TABLE t");
+
+    // Uncommitted churn in owner does not invalidate stats for other sessions
+    // or after ROLLBACK.
+    let mut reader = engine.session(SessionConfig::oracle());
+    exec(&mut owner, "DELETE FROM t WHERE id <= 200");
+    let query = "SELECT a.id, t.id FROM a JOIN t ON t.account_id = a.id WHERE a.branch = 100";
+    owner.reset_plan_stats();
+    let _ = rows_query(&mut owner, query);
+    assert_eq!(owner.plan_stats().cost_hash_joins, 0);
+    reader.reset_plan_stats();
+    let _ = rows_query(&mut reader, query);
+    assert_eq!(
+        reader.plan_stats().cost_hash_joins,
+        1,
+        "reader must not see owner's uncommitted churn"
+    );
+    exec(&mut owner, "ROLLBACK");
+    owner.reset_plan_stats();
+    let _ = rows_query(&mut owner, query);
+    assert_eq!(
+        owner.plan_stats().cost_hash_joins,
+        1,
+        "rollback must leave statistics intact"
+    );
+
+    // Forked template children keep independent statistics stores.
+    let (image, catalog_state) = engine.memory_template_cut().unwrap();
+    let child_a_storage = image.clone().open_storage().unwrap();
+    let child_a =
+        Engine::from_template_child(child_a_storage, Default::default(), catalog_state.clone())
+            .unwrap();
+    let child_b_storage = image.open_storage().unwrap();
+    let child_b =
+        Engine::from_template_child(child_b_storage, Default::default(), catalog_state).unwrap();
+
+    let mut sa = child_a.session(SessionConfig::oracle());
+    let mut sb = child_b.session(SessionConfig::oracle());
+    exec(&mut sa, "DELETE FROM t WHERE id <= 200");
+    exec(&mut sa, "COMMIT");
+    sa.reset_plan_stats();
+    let _ = rows_query(&mut sa, query);
+    assert_eq!(sa.plan_stats().cost_hash_joins, 0);
+
+    sb.reset_plan_stats();
+    let _ = rows_query(&mut sb, query);
+    assert_eq!(
+        sb.plan_stats().cost_hash_joins,
+        1,
+        "child A churn must not invalidate child B statistics"
+    );
+}
+
+fn rows_query(session: &mut Session, sql: &str) -> Vec<trixdb_core::Row> {
+    let result = session.execute(sql, &[]).unwrap();
+    let Outcome::Rows(rows) = result.outcome else {
+        panic!("expected rows");
+    };
+    rows.into_rows().unwrap()
+}

@@ -10,6 +10,9 @@ default-run = "trixdb-bench"
 # benchmark dependencies never become dependencies of the embedded trixdb crates.
 [workspace]
 
+[profile.dev]
+incremental = false
+
 [dependencies]
 trixdb = { path = "../crates/trixdb" }
 # Explicit benchmark dependencies on the lower-level crates: the embedded

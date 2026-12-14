@@ -23,6 +23,7 @@ pub fn oracle(error: &DbError) -> u32 {
         DbError::Partition(_) => 14400,
         DbError::Storage(_) => 600,
         DbError::AuthenticationFailed => 1017,
+        DbError::CreateSessionDenied(_) => 1045,
         DbError::InsufficientPrivileges(_) => 1031,
         DbError::UnknownPrincipal(_) => 1918,
         DbError::UnknownSchema(_) => 1435,
@@ -70,6 +71,7 @@ pub fn mysql(error: &DbError) -> u16 {
         DbError::Partition(_) => 1526,
         DbError::Storage(_) => 1105,
         DbError::AuthenticationFailed => 1045,
+        DbError::CreateSessionDenied(_) => 1045,
         // ER_TABLEACCESS_DENIED_ERROR, ER_CANNOT_USER, ER_NONEXISTING_GRANT.
         DbError::InsufficientPrivileges(_) => 1142,
         DbError::UnknownPrincipal(_) => 1396,
@@ -130,6 +132,7 @@ mod tests {
             DbError::Cancelled,
             DbError::ResourceExceeded("b".into()),
             DbError::AuthenticationFailed,
+            DbError::CreateSessionDenied("u".into()),
             DbError::InsufficientPrivileges("p".into()),
             DbError::UnknownPrincipal("u".into()),
             DbError::UnknownSchema("u".into()),
@@ -148,6 +151,7 @@ mod tests {
         assert_eq!(oracle(&DbError::UniqueViolation("x".into())), 1);
         assert_eq!(oracle(&DbError::SerializationConflict), 8177);
         assert_eq!(oracle(&DbError::AuthenticationFailed), 1017);
+        assert_eq!(oracle(&DbError::CreateSessionDenied("bob".into())), 1045);
         // Every variant maps to a nonzero code.
         for error in errors {
             assert!(oracle(&error) > 0);

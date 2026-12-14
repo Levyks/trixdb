@@ -365,12 +365,19 @@ impl ScalarSubqueryEvaluator {
             outer_used_out: None,
             storage: Some(self.runtime.storage.clone()),
             catalog_pin: Some(self.runtime.catalog.clone()),
+            pending_stat_churn: None,
         };
         let planned =
             crate::planner::plan_query_with_column_usage(&spec.query, &ctx, &spec.column_usage)?;
+        let mut limits = crate::executor::OperatorLimits::new(
+            self.runtime.cancel.clone(),
+            self.runtime.config.operator_budget_bytes,
+        );
         let mut exec = planned.exec;
         let mut values = Vec::new();
         while let Some(row) = exec.next_row()? {
+            limits.poll_cancel(values.len() as u64)?;
+            limits.charge_workspace(crate::executor::estimate_row_bytes(&row), "IN subquery")?;
             values.push(row.values.into_iter().next().unwrap_or(Value::Null));
         }
         Ok(values)
@@ -434,6 +441,7 @@ impl ScalarSubqueryEvaluator {
             outer_used_out: Some(used_outer.clone()),
             storage: Some(self.runtime.storage.clone()),
             catalog_pin: Some(self.runtime.catalog.clone()),
+            pending_stat_churn: None,
         };
         let planned =
             crate::planner::plan_query_with_column_usage(&spec.query, &ctx, &spec.column_usage)?;

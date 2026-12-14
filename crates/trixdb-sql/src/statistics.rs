@@ -55,7 +55,7 @@ pub struct TableStats {
     pub columns: HashMap<usize, ColumnStats>,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 struct Entry {
     stats: Arc<TableStats>,
     /// Rows written since the gather.
@@ -65,8 +65,8 @@ struct Entry {
 impl Entry {
     /// A fifth of the table (and at least 50 rows) rewritten makes the
     /// gathered shape untrustworthy.
-    fn stale(&self) -> bool {
-        self.churn > (self.stats.rows / 5).max(50)
+    fn stale_with(&self, extra_churn: u64) -> bool {
+        self.churn.saturating_add(extra_churn) > (self.stats.rows / 5).max(50)
     }
 }
 
@@ -91,15 +91,34 @@ impl StatisticsStore {
         self.any.store(true, Ordering::Release);
     }
 
+    /// Clone current committed/live table statistics for an isolated child
+    /// engine (memory-template fork) so parent/sibling churn never leaks.
+    pub fn fork_snapshot(&self) -> Self {
+        if !self.any.load(Ordering::Acquire) {
+            return Self::default();
+        }
+        let tables = self.tables.read().unwrap_or_else(|e| e.into_inner()).clone();
+        Self {
+            any: AtomicBool::new(!tables.is_empty()),
+            tables: RwLock::new(tables),
+        }
+    }
+
     /// Fresh statistics for a table, or `None` when absent or stale.
     pub fn get(&self, table_id: u32) -> Option<Arc<TableStats>> {
+        self.get_with_pending_churn(table_id, 0)
+    }
+
+    /// Fresh statistics accounting for extra uncommitted churn in the calling
+    /// session without mutating the shared engine store.
+    pub fn get_with_pending_churn(&self, table_id: u32, extra_churn: u64) -> Option<Arc<TableStats>> {
         if !self.any.load(Ordering::Acquire) {
             return None;
         }
         let tables = self.tables.read().unwrap_or_else(|e| e.into_inner());
         tables
             .get(&table_id)
-            .filter(|entry| !entry.stale())
+            .filter(|entry| !entry.stale_with(extra_churn))
             .map(|entry| Arc::clone(&entry.stats))
     }
 
