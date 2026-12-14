@@ -105,3 +105,8 @@ Program spec: `review/program/GOAL_1_ARCHITECTURE.md` + `review/program/DIALECTS
 - Zero-`tokio` non-dev dependency proof (`cargo tree ... -e no-dev` matching `"tokio"` = **0 matches**): `trixdb-storage`, `trixdb-sql`, `trixdb --no-default-features`, `trixdb-server-tns --no-default-features --features runtime-smol`, `trixdb --no-default-features --features tns-smol`, and `../tnswire --no-default-features --features runtime-smol`.
 - Note: external-driver network tests (`network_jdbc`, `network_dotnet_odp`, `network_python_oracledb`, `z_py_stream`) were not run in this sweep; pure-Rust `network_oracle_rs` and `network_smol_oracle_rs` were run and passed.
 
+
+## Goal 1 exit follow-up (2026-12-14, code at 2201fa1)
+
+- External drivers: `python -B review/roadmap/check.py root 580 test -p trixdb --features tns --test network_jdbc --test network_dotnet_odp --test network_python_oracledb --test z_py_stream`: 4 passed, 0 failed, no skips (ojdbc11 23.5.0.24.07, ODP.NET managed, python-oracledb 26.2.0 thin with the 1000-row stream and abandoned-cursor probe).
+- Exit benchmark: before/after recorded in `PERFORMANCE.md`, no checksum mismatches.

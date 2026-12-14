@@ -80,3 +80,50 @@ visibility). Next levers, in expected-value order:
 ## Metadata workload measurements
 
 (none yet — will accumulate with P4/P5 introspection work)
+
+## Goal 1 exit benchmark (2026-12-14)
+
+Before `8421735`, after `c5cdaa6` + `2201fa1`, back to back on one Windows host (Intel Core 7 250U), 5,000 rows, one series each.
+Run by the repository owner; no engine failures or checksum mismatches. Raw reports are in [goal1-bench/](goal1-bench/).
+One series only and SQLite itself moved between the two runs, so treat deltas as indicative; this is not the paired evidence P8 requires.
+The reports contain no `sqlite-memory` rows, so no in-memory SQLite comparison is recorded here.
+
+| trixdb-memory workload | before ops/s | after ops/s | delta |
+|---|---:|---:|---:|
+| bulk_insert | 253,852 | 296,224 | +16.7% |
+| point_select | 468,746 | 504,007 | +7.5% |
+| range_scan_100_rows | 26,168 | 34,625 | +32.3% |
+| index_branch_scan | 22,841 | 28,385 | +24.3% |
+| aggregate_group_by | 1,531 | 1,543 | +0.8% |
+| transfer_txn_2_updates_1_insert | 68,968 | 84,525 | +22.6% |
+| join_audit_count | 21,475 | 22,543 | +5.0% |
+
+| trixdb-file workload | before ops/s | after ops/s | delta |
+|---|---:|---:|---:|
+| bulk_insert | 39,290 | 43,018 | +9.5% |
+| point_select | 458,863 | 634,820 | +38.3% |
+| range_scan_100_rows | 22,568 | 30,116 | +33.4% |
+| index_branch_scan | 20,605 | 20,210 | -1.9% |
+| aggregate_group_by | 1,112 | 1,160 | +4.3% |
+| transfer_txn_2_updates_1_insert | 815 | 728 | -10.7% |
+| join_audit_count | 17,454 | 17,521 | +0.4% |
+
+| trixdb-file-volatile workload | before ops/s | after ops/s | delta |
+|---|---:|---:|---:|
+| bulk_insert | 58,291 | 30,290 | -48.0% |
+| point_select | 430,496 | 510,334 | +18.5% |
+| range_scan_100_rows | 22,707 | 22,586 | -0.5% |
+| index_branch_scan | 16,674 | 22,519 | +35.1% |
+| aggregate_group_by | 1,096 | 1,117 | +1.9% |
+| transfer_txn_2_updates_1_insert | 4,587 | 3,834 | -16.4% |
+| join_audit_count | 16,019 | 14,420 | -10.0% |
+
+| sqlite-file workload | before ops/s | after ops/s | delta |
+|---|---:|---:|---:|
+| bulk_insert | 155,689 | 304,212 | +95.4% |
+| point_select | 432,554 | 369,256 | -14.6% |
+| range_scan_100_rows | 48,603 | 42,994 | -11.5% |
+| index_branch_scan | 35,332 | 29,078 | -17.7% |
+| aggregate_group_by | 1,441 | 1,270 | -11.8% |
+| transfer_txn_2_updates_1_insert | 8,698 | 6,444 | -25.9% |
+| join_audit_count | 79,156 | 71,702 | -9.4% |
