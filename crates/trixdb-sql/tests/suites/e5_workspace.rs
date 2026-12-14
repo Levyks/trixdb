@@ -7,7 +7,7 @@
 use trixdb_core::{DbError, Value};
 use trixdb_sql::{Engine, Session, SessionConfig};
 
-async fn fixture(rows: i64, budget_bytes: u64) -> Session {
+fn fixture(rows: i64, budget_bytes: u64) -> Session {
     let engine = Engine::in_memory().unwrap();
     let mut config = SessionConfig::oracle();
     config.operator_budget_bytes = budget_bytes;
@@ -17,21 +17,19 @@ async fn fixture(rows: i64, budget_bytes: u64) -> Session {
             "CREATE TABLE ws (id NUMBER PRIMARY KEY, k NUMBER, v NUMBER)",
             &[],
         )
-        .await
         .unwrap();
     let stmt = session
         .prepare("INSERT INTO ws (id, k, v) VALUES (?, ?, ?)")
-        .await
         .unwrap();
     let batch: Vec<Vec<Value>> = (1..=rows)
         .map(|i| vec![Value::Int64(i), Value::Int64(i % 7), Value::Int64(i)])
         .collect();
-    session.execute_many(&stmt, &batch).await.unwrap();
-    session.commit().await.unwrap();
+    session.execute_many(&stmt, &batch).unwrap();
+    session.commit().unwrap();
     session
 }
 
-async fn pull_all(mut cursor: trixdb_sql::prepared::QueryCursor) -> usize {
+fn pull_all(mut cursor: trixdb_sql::prepared::QueryCursor) -> usize {
     let mut count = 0;
     while cursor.next_row().unwrap().is_some() {
         count += 1;
@@ -41,14 +39,13 @@ async fn pull_all(mut cursor: trixdb_sql::prepared::QueryCursor) -> usize {
 
 /// 20k rows streamed through a global COUNT in a workspace far smaller than
 /// the input: rows examined are work, not retention.
-#[tokio::test]
-async fn streaming_count_fits_tiny_workspace() {
+#[test]
+fn streaming_count_fits_tiny_workspace() {
     // Input is ~20k rows * ~100 bytes estimated = ~2MB of row data; the
-    // workspace budget is 8 KiB â€” two orders of magnitude below input size.
-    let mut session = fixture(20_000, 8 << 10).await;
+    // workspace budget is 8 KiB Ã¢â‚¬â€ two orders of magnitude below input size.
+    let mut session = fixture(20_000, 8 << 10);
     let mut cursor = session
         .query("SELECT COUNT(*), SUM(v) FROM ws", &[])
-        .await
         .unwrap();
     let mut rows = 0;
     while cursor.next_row().unwrap().is_some() {
@@ -57,33 +54,30 @@ async fn streaming_count_fits_tiny_workspace() {
     assert_eq!(rows, 1, "one aggregate row, no resource error");
 }
 
-/// Grouped aggregation over few distinct keys also fits â€” retention is
+/// Grouped aggregation over few distinct keys also fits Ã¢â‚¬â€ retention is
 /// per-group, not per-row.
-#[tokio::test]
-async fn few_groups_fit_tiny_workspace() {
-    let mut session = fixture(20_000, 16 << 10).await;
+#[test]
+fn few_groups_fit_tiny_workspace() {
+    let mut session = fixture(20_000, 16 << 10);
     assert_eq!(
         pull_all(
             session
                 .query("SELECT k, COUNT(*) FROM ws GROUP BY k", &[])
-                .await
                 .unwrap()
-        )
-        .await,
+        ),
         7,
         "7 groups stream under a small cap"
     );
 }
 
-/// Many distinct groups exceed a small cap with a structured error â€” the
+/// Many distinct groups exceed a small cap with a structured error Ã¢â‚¬â€ the
 /// per-group retention is the charged memory.
-#[tokio::test]
-async fn many_distinct_groups_stop_at_cap() {
-    // 20k rows with k = id % 7 â€” regroup by v instead (20k distinct keys).
-    let mut session = fixture(20_000, 16 << 10).await;
+#[test]
+fn many_distinct_groups_stop_at_cap() {
+    // 20k rows with k = id % 7 Ã¢â‚¬â€ regroup by v instead (20k distinct keys).
+    let mut session = fixture(20_000, 16 << 10);
     let mut cursor = session
         .query("SELECT v, COUNT(*) FROM ws GROUP BY v", &[])
-        .await
         .unwrap();
     let mut error = None;
     loop {
@@ -103,13 +97,12 @@ async fn many_distinct_groups_stop_at_cap() {
     );
 }
 
-/// A large sort stops at the cap â€” sort buffers are retained workspace.
-#[tokio::test]
-async fn large_sort_stops_at_cap() {
-    let mut session = fixture(20_000, 16 << 10).await;
+/// A large sort stops at the cap Ã¢â‚¬â€ sort buffers are retained workspace.
+#[test]
+fn large_sort_stops_at_cap() {
+    let mut session = fixture(20_000, 16 << 10);
     let mut cursor = session
         .query("SELECT id, v FROM ws ORDER BY v DESC", &[])
-        .await
         .unwrap();
     let mut error = None;
     loop {
@@ -131,23 +124,21 @@ async fn large_sort_stops_at_cap() {
 
 /// DISTINCT charges retention per distinct key, not per input row: many
 /// duplicates of few keys fit, while many distinct keys do not.
-#[tokio::test]
-async fn distinct_charges_keys_not_rows() {
-    // k has only 7 distinct values across 20k rows â€” fits easily.
-    let mut session = fixture(20_000, 16 << 10).await;
+#[test]
+fn distinct_charges_keys_not_rows() {
+    // k has only 7 distinct values across 20k rows Ã¢â‚¬â€ fits easily.
+    let mut session = fixture(20_000, 16 << 10);
     assert_eq!(
         pull_all(
             session
                 .query("SELECT DISTINCT k FROM ws", &[])
-                .await
                 .unwrap()
-        )
-        .await,
+        ),
         7
     );
-    // id is distinct per row â€” 20k distinct keys blow the same cap.
-    let mut session = fixture(20_000, 16 << 10).await;
-    let mut cursor = session.query("SELECT DISTINCT id FROM ws", &[]).await.unwrap();
+    // id is distinct per row Ã¢â‚¬â€ 20k distinct keys blow the same cap.
+    let mut session = fixture(20_000, 16 << 10);
+    let mut cursor = session.query("SELECT DISTINCT id FROM ws", &[]).unwrap();
     let mut error = None;
     loop {
         match cursor.next_row() {
@@ -166,28 +157,25 @@ async fn distinct_charges_keys_not_rows() {
 }
 
 /// A long indexed nested loop join does not accumulate chunk memory across
-/// the whole input â€” per-chunk retention is released at refill.
-#[tokio::test]
-async fn join_chunks_do_not_accumulate() {
-    let mut session = fixture(20_000, 64 << 10).await;
+/// the whole input Ã¢â‚¬â€ per-chunk retention is released at refill.
+#[test]
+fn join_chunks_do_not_accumulate() {
+    let mut session = fixture(20_000, 64 << 10);
     session
         .execute("CREATE TABLE ws_r (id NUMBER PRIMARY KEY, x NUMBER)", &[])
-        .await
         .unwrap();
     let stmt = session
         .prepare("INSERT INTO ws_r (id, x) VALUES (?, ?)")
-        .await
         .unwrap();
     let batch: Vec<Vec<Value>> = (1..=20_000i64)
         .map(|i| vec![Value::Int64(i), Value::Int64(i)])
         .collect();
-    session.execute_many(&stmt, &batch).await.unwrap();
-    session.commit().await.unwrap();
-    // 20k outer rows probe 20k inner rows â€” chunk memory must cycle, or this
+    session.execute_many(&stmt, &batch).unwrap();
+    session.commit().unwrap();
+    // 20k outer rows probe 20k inner rows Ã¢â‚¬â€ chunk memory must cycle, or this
     // exceeds a 64 KiB budget within a few hundred rows.
     let mut cursor = session
         .query("SELECT COUNT(*) FROM ws JOIN ws_r ON ws_r.id = ws.id", &[])
-        .await
         .unwrap();
     let mut rows = 0;
     while cursor.next_row().unwrap().is_some() {

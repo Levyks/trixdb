@@ -24,17 +24,11 @@ fn collect_reverse(
 
 fn storage_with_rows(rows: &[(u8, u8)]) -> Storage {
     let storage = Storage::in_memory().unwrap();
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap();
-    runtime.block_on(async {
-        let mut txn = storage.begin().unwrap();
-        for (k, v) in rows {
-            txn.put(0, key(&[*k]), vec![*v]);
-        }
-        txn.commit().await.unwrap();
-    });
+    let mut txn = storage.begin().unwrap();
+    for (k, v) in rows {
+        txn.put(0, key(&[*k]), vec![*v]);
+    }
+    txn.commit().unwrap();
     storage
 }
 
@@ -123,17 +117,11 @@ fn reverse_walk_covers_many_keys_exactly_once() {
     let rows: Vec<(u8, u8)> = Vec::new();
     drop(rows);
     let storage = Storage::in_memory().unwrap();
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap();
-    runtime.block_on(async {
-        let mut txn = storage.begin().unwrap();
-        for i in 0u32..300 {
-            txn.put(0, i.to_be_bytes().to_vec(), vec![(i % 251) as u8]);
-        }
-        txn.commit().await.unwrap();
-    });
+    let mut txn = storage.begin().unwrap();
+    for i in 0u32..300 {
+        txn.put(0, i.to_be_bytes().to_vec(), vec![(i % 251) as u8]);
+    }
+    txn.commit().unwrap();
     let txn = storage.begin().unwrap();
     let mut out = Vec::new();
     txn.scan_visit_reverse(0, &[0, 0, 0, 0], &[255, 255, 255, 255], &mut |k, v| {
@@ -170,17 +158,11 @@ fn redb_backend_reverse_streams_natively() {
     // backwards without materializing — same mirror contract as memory.
     let dir = tempfile::tempdir().unwrap();
     let storage = Storage::redb(dir.path().join("db")).unwrap();
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap();
-    runtime.block_on(async {
-        let mut txn = storage.begin().unwrap();
-        for k in 0..100u8 {
-            txn.put(0, key(&[k]), vec![k]);
-        }
-        txn.commit().await.unwrap();
-    });
+    let mut txn = storage.begin().unwrap();
+    for k in 0..100u8 {
+        txn.put(0, key(&[k]), vec![k]);
+    }
+    txn.commit().unwrap();
     let txn = storage.begin().unwrap();
     let mut out = Vec::new();
     txn.scan_visit_reverse(0, b"\x00", b"\xff", &mut |k, v| {

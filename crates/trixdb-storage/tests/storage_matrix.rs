@@ -117,8 +117,8 @@ fn composite_keys_nulls_and_descending_columns_preserve_order() {
     );
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn redb_group_commits_survive_reopen() {
+#[test]
+fn redb_group_commits_survive_reopen() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("db");
     {
@@ -126,14 +126,14 @@ async fn redb_group_commits_survive_reopen() {
         let mut tasks = Vec::new();
         for i in 0..32u8 {
             let storage = storage.clone();
-            tasks.push(tokio::spawn(async move {
+            tasks.push(std::thread::spawn(move || {
                 let mut txn = storage.begin().unwrap();
                 txn.put(0, vec![1, i], vec![i]);
-                txn.commit().await
+                txn.commit()
             }));
         }
         for task in tasks {
-            task.await.unwrap().unwrap();
+            task.join().unwrap().unwrap();
         }
         storage.close().unwrap();
         drop(storage);
@@ -146,15 +146,15 @@ async fn redb_group_commits_survive_reopen() {
     }
 }
 
-#[tokio::test]
-async fn redb_storage_reopens_after_drop_without_explicit_close() {
+#[test]
+fn redb_storage_reopens_after_drop_without_explicit_close() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("db");
     {
         let storage = Storage::redb(&path).unwrap();
         let mut txn = storage.begin().unwrap();
         txn.put(0, b"reopen".to_vec(), b"yes".to_vec());
-        txn.commit().await.unwrap();
+        txn.commit().unwrap();
         // No close(): dropping the final Storage clone must signal and join
         // the coordinator and synchronously close redb handles.
         drop(storage);

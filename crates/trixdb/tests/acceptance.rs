@@ -25,7 +25,7 @@ fn scott_mysql() -> SessionConfig {
 /// The acceptance schema: NUMBER primary key, secondary index, nullable
 /// defaulted column, sequence, view and an interval-partitioned events
 /// table — frozen as a memory template once committed.
-async fn frozen_seed() -> MemoryTemplate {
+fn frozen_seed() -> MemoryTemplate {
     let db = Database::in_memory().unwrap();
     let mut s = db.session_with(scott_oracle());
     for sql in [
@@ -36,21 +36,21 @@ async fn frozen_seed() -> MemoryTemplate {
         "CREATE TABLE events (id NUMBER PRIMARY KEY, ts TIMESTAMP NOT NULL, msg VARCHAR2(100)) \
          PARTITION BY RANGE (ts) INTERVAL (NUMTOYMINTERVAL(1, 'MONTH'))",
     ] {
-        s.execute(sql, &[]).await.unwrap();
+        s.execute(sql, &[]).unwrap();
     }
     for sql in [
         "INSERT INTO app_rows (id, label, amount) VALUES (1, 'seed-a', 10.50)",
         "INSERT INTO app_rows (id, label, amount) VALUES (2, 'seed-b', NULL)",
         "INSERT INTO events VALUES (1, TIMESTAMP '2024-01-15 12:00:00', 'seed-event')",
     ] {
-        s.execute(sql, &[]).await.unwrap();
+        s.execute(sql, &[]).unwrap();
     }
-    s.commit().await.unwrap();
+    s.commit().unwrap();
     db.memory_template().unwrap()
 }
 
-async fn scalar(session: &mut trixdb::Session, sql: &str) -> Value {
-    let Outcome::Rows(rows) = session.execute(sql, &[]).await.unwrap().outcome else {
+fn scalar(session: &mut trixdb::Session, sql: &str) -> Value {
+    let Outcome::Rows(rows) = session.execute(sql, &[]).unwrap().outcome else {
         panic!("query returned no rows: {sql}");
     };
     let mut all = rows.into_rows().unwrap();
@@ -83,7 +83,7 @@ async fn oracle_connect(port: u16) -> oracle_rs::Connection {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn acceptance_siblings_dialects_disconnect_and_listener() {
-    let template = frozen_seed().await;
+    let template = frozen_seed();
 
     // ---- Two siblings: one served over TNS, one embedded. ----
     let tns_child = template.fork().unwrap();
@@ -100,12 +100,12 @@ async fn acceptance_siblings_dialects_disconnect_and_listener() {
     assert_eq!(result.rows.len(), 1);
     let mut check = embedded_child.session_with(scott_oracle());
     assert_eq!(
-        scalar(&mut check, "SELECT COUNT(*) FROM app_labels").await,
+        scalar(&mut check, "SELECT COUNT(*) FROM app_labels"),
         Value::Int64(2)
     );
     // The nullable default survived the freeze.
     assert_eq!(
-        scalar(&mut check, "SELECT label FROM app_rows WHERE id = 1").await,
+        scalar(&mut check, "SELECT label FROM app_rows WHERE id = 1"),
         Value::Varchar("seed-a".into())
     );
 
@@ -123,38 +123,34 @@ async fn acceptance_siblings_dialects_disconnect_and_listener() {
             "INSERT INTO app_rows (id, label) VALUES (42, 'embedded-copy')",
             &[],
         )
-        .await
         .unwrap();
-    writer.commit().await.unwrap();
+    writer.commit().unwrap();
 
     // ---- Within one child: correct conflicts and DDL ordering. ----
     let conflict = writer
         .execute(
             "INSERT INTO app_rows (id, label) VALUES (42, 'duplicate')",
             &[],
-        )
-        .await;
+        );
     assert!(
         conflict.is_err(),
         "duplicate primary key inside one child must be rejected"
     );
-    writer.rollback().await.unwrap();
+    writer.rollback().unwrap();
     // DDL ordering: create then use immediately in the same child.
     writer
         .execute("CREATE TABLE ddl_order (id NUMBER PRIMARY KEY)", &[])
-        .await
         .unwrap();
     writer
         .execute("INSERT INTO ddl_order VALUES (1)", &[])
-        .await
         .unwrap();
-    writer.commit().await.unwrap();
+    writer.commit().unwrap();
     assert_eq!(
-        scalar(&mut writer, "SELECT COUNT(*) FROM ddl_order").await,
+        scalar(&mut writer, "SELECT COUNT(*) FROM ddl_order"),
         Value::Int64(1)
     );
     // The sequence survives freezing and advances per child independently.
-    let seq_val = scalar(&mut writer, "SELECT app_seq.NEXTVAL FROM DUAL").await;
+    let seq_val = scalar(&mut writer, "SELECT app_seq.NEXTVAL FROM DUAL");
     assert_eq!(
         seq_val,
         Value::Int64(100),
@@ -163,7 +159,7 @@ async fn acceptance_siblings_dialects_disconnect_and_listener() {
 
     // ---- Both dialects in the embedded sibling, same schema. ----
     let mut mysql_session = embedded_child.session_with(scott_mysql());
-    let dialect_count = scalar(&mut mysql_session, "SELECT COUNT(*) FROM app_rows").await;
+    let dialect_count = scalar(&mut mysql_session, "SELECT COUNT(*) FROM app_rows");
     assert!(
         matches!(dialect_count, Value::Int64(3)),
         "mysql dialect session reads the same schema: {dialect_count:?}"
@@ -213,7 +209,7 @@ async fn acceptance_siblings_dialects_disconnect_and_listener() {
     // by design — the earlier  session predates ddl_order's DDL). ----
     let mut after = embedded_child.session_with(scott_oracle());
     assert_eq!(
-        scalar(&mut after, "SELECT COUNT(*) FROM ddl_order").await,
+        scalar(&mut after, "SELECT COUNT(*) FROM ddl_order"),
         Value::Int64(1),
         "embedded sibling keeps its own committed work"
     );
@@ -222,17 +218,16 @@ async fn acceptance_siblings_dialects_disconnect_and_listener() {
     let fresh = template.fork().unwrap();
     let mut fresh_session = fresh.session_with(scott_oracle());
     assert_eq!(
-        scalar(&mut fresh_session, "SELECT COUNT(*) FROM app_rows").await,
+        scalar(&mut fresh_session, "SELECT COUNT(*) FROM app_rows"),
         Value::Int64(2),
         "fresh fork sees only the frozen seed rows"
     );
     assert_eq!(
-        scalar(&mut fresh_session, "SELECT COUNT(*) FROM events").await,
+        scalar(&mut fresh_session, "SELECT COUNT(*) FROM events"),
         Value::Int64(1)
     );
     let missing = fresh_session
-        .execute("SELECT COUNT(*) FROM ddl_order", &[])
-        .await;
+        .execute("SELECT COUNT(*) FROM ddl_order", &[]);
     assert!(
         missing.is_err(),
         "post-freeze DDL must not exist in a fresh fork"
@@ -241,8 +236,8 @@ async fn acceptance_siblings_dialects_disconnect_and_listener() {
 
 /// The same logical fixture built from scratch in redb: reopen verifies the
 /// physical state, and file-backed databases still reject memory templates.
-#[tokio::test]
-async fn acceptance_redb_reopen_and_template_rejection() {
+#[test]
+fn acceptance_redb_reopen_and_template_rejection() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("acceptance.redb");
     {
@@ -261,40 +256,39 @@ async fn acceptance_redb_reopen_and_template_rejection() {
             "CREATE TABLE events (id NUMBER PRIMARY KEY, ts TIMESTAMP NOT NULL, msg VARCHAR2(100)) \
              PARTITION BY RANGE (ts) INTERVAL (NUMTOYMINTERVAL(1, 'MONTH'))",
         ] {
-            s.execute(sql, &[]).await.unwrap();
+            s.execute(sql, &[]).unwrap();
         }
         for sql in [
             "INSERT INTO app_rows (id, label, amount) VALUES (1, 'seed-a', 10.50)",
             "INSERT INTO app_rows (id, label, amount) VALUES (2, 'seed-b', NULL)",
             "INSERT INTO events VALUES (1, TIMESTAMP '2024-01-15 12:00:00', 'seed-event')",
         ] {
-            s.execute(sql, &[]).await.unwrap();
+            s.execute(sql, &[]).unwrap();
         }
-        s.commit().await.unwrap();
+        s.commit().unwrap();
     }
     // Reopen: the physical state carries every schema object and row.
     {
         let db = Database::open(&path).unwrap();
         let mut s = db.session_with(scott_oracle());
         assert_eq!(
-            scalar(&mut s, "SELECT COUNT(*) FROM app_labels").await,
+            scalar(&mut s, "SELECT COUNT(*) FROM app_labels"),
             Value::Int64(2),
             "view resolves after reopen"
         );
         assert_eq!(
-            scalar(&mut s, "SELECT COUNT(*) FROM events").await,
+            scalar(&mut s, "SELECT COUNT(*) FROM events"),
             Value::Int64(1),
             "partitioned events survive reopen"
         );
-        let seq_val = scalar(&mut s, "SELECT app_seq.NEXTVAL FROM DUAL").await;
+        let seq_val = scalar(&mut s, "SELECT app_seq.NEXTVAL FROM DUAL");
         assert_eq!(seq_val, Value::Int64(100), "sequence state persisted");
         // Defaulted column metadata intact: omitting label yields 'unset'.
         s.execute("INSERT INTO app_rows (id, amount) VALUES (3, 1.00)", &[])
-            .await
             .unwrap();
-        s.commit().await.unwrap();
+        s.commit().unwrap();
         assert_eq!(
-            scalar(&mut s, "SELECT label FROM app_rows WHERE id = 3").await,
+            scalar(&mut s, "SELECT label FROM app_rows WHERE id = 3"),
             Value::Varchar("unset".into())
         );
     }

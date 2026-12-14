@@ -36,7 +36,7 @@ fn config() -> SessionConfig {
     }
 }
 
-async fn seed() -> (Storage, Catalog) {
+fn seed() -> (Storage, Catalog) {
     let storage = Storage::in_memory().unwrap();
     let catalog = Catalog::default();
     let dept = table(
@@ -83,7 +83,7 @@ async fn seed() -> (Storage, Catalog) {
         )
         .unwrap();
     }
-    txn.commit().await.unwrap();
+    txn.commit().unwrap();
     catalog.insert_table_cache(dept);
     catalog.insert_table_cache(emp);
     (storage, catalog)
@@ -120,9 +120,9 @@ fn query_rows(storage: &Storage, catalog: &Catalog, sql: &str) -> Vec<Row> {
     rows
 }
 
-#[tokio::test]
-async fn planner_filters_projects_sorts_and_limits() {
-    let (storage, catalog) = seed().await;
+#[test]
+fn planner_filters_projects_sorts_and_limits() {
+    let (storage, catalog) = seed();
     let rows = query_rows(
         &storage,
         &catalog,
@@ -135,9 +135,9 @@ async fn planner_filters_projects_sorts_and_limits() {
     );
 }
 
-#[tokio::test]
-async fn planner_joins_groups_and_aggregates() {
-    let (storage, catalog) = seed().await;
+#[test]
+fn planner_joins_groups_and_aggregates() {
+    let (storage, catalog) = seed();
     let rows = query_rows(
         &storage,
         &catalog,
@@ -152,8 +152,8 @@ async fn planner_joins_groups_and_aggregates() {
     assert_eq!(rows[1].values[1], Value::Int64(2));
 }
 
-#[tokio::test]
-async fn planner_dual_and_oracle_empty_string() {
+#[test]
+fn planner_dual_and_oracle_empty_string() {
     let storage = Storage::in_memory().unwrap();
     let catalog = Catalog::default();
     let rows = query_rows(&storage, &catalog, "SELECT NVL('', 'fallback') FROM DUAL");
@@ -161,9 +161,9 @@ async fn planner_dual_and_oracle_empty_string() {
     assert_eq!(rows[0].values, vec![Value::Varchar("fallback".into())]);
 }
 
-#[tokio::test]
-async fn planner_uses_rownum_before_ordering() {
-    let (storage, catalog) = seed().await;
+#[test]
+fn planner_uses_rownum_before_ordering() {
+    let (storage, catalog) = seed();
     let rows = query_rows(
         &storage,
         &catalog,

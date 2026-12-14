@@ -210,7 +210,7 @@ impl BackendSession for TrixdbBackend {
                     .map(bind_to_value)
                     .collect::<Result<Vec<_>>>()?;
                 let mut session = self.lock_session().await;
-                let reply = match session.execute(&sql, &values).await.map_err(db_error) {
+                let reply = match session.execute(&sql, &values).map_err(db_error) {
                     Ok(execution) => {
                         self.typed_reply(execution.outcome, request.describe, client_bind_count)
                     }
@@ -222,7 +222,7 @@ impl BackendSession for TrixdbBackend {
                 // TrixDB cursors survive commit, so row results commit here
                 // too — the materialized rows are already cursor-owned.
                 if reply.is_ok() && request.auto_commit {
-                    session.commit().await.map_err(db_error)?;
+                    session.commit().map_err(db_error)?;
                 }
                 reply
             }
@@ -240,11 +240,11 @@ impl BackendSession for TrixdbBackend {
                     );
                 }
                 let mut session = self.lock_session().await;
-                let prepared = session.prepare(&sql).await.map_err(db_error)?;
-                match session.execute_many(&prepared, &values).await {
+                let prepared = session.prepare(&sql).map_err(db_error)?;
+                match session.execute_many(&prepared, &values) {
                     Ok(mutation) => {
                         if request.auto_commit {
-                            session.commit().await.map_err(db_error)?;
+                            session.commit().map_err(db_error)?;
                         }
                         Ok(Reply::Affected(mutation.affected))
                     }
@@ -259,12 +259,12 @@ impl BackendSession for TrixdbBackend {
 
     async fn commit(&self) -> Result<()> {
         let mut session = self.lock_session().await;
-        session.commit().await.map_err(db_error)
+        session.commit().map_err(db_error)
     }
 
     async fn rollback(&self) -> Result<()> {
         let mut session = self.lock_session().await;
-        session.rollback().await.map_err(db_error)
+        session.rollback().map_err(db_error)
     }
 
     async fn cancel(&self) {

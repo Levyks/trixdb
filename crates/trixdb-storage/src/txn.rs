@@ -8,10 +8,8 @@
 //! metadata operations plus WAL deletion finish in one final redb transaction.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
-
-use tokio::sync::{mpsc, oneshot, watch};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, mpsc};
 use trixdb_core::{DbError, PartitionId};
 
 use crate::kv::{KvPair, KvSnapshot, OrderedKv, PartitionWrites, WriteOp};
@@ -42,16 +40,15 @@ pub enum SavepointKind {
 /// future so a session can install it before the first post-acceptance
 /// await and settle it on a later operation after a cancellation.
 pub struct CommitWaiter {
-    rx: tokio::sync::oneshot::Receiver<Result<u64, DbError>>,
+    rx: mpsc::Receiver<Result<u64, DbError>>,
 }
 
 impl CommitWaiter {
-    /// Await the commit outcome. Cancellation-safe in the other direction:
-    /// dropping this future never loses the outcome — the waiter still owns
-    /// the receiver and a later `wait`/`try_settle` observes the same reply.
-    pub async fn wait(&mut self) -> Result<u64, DbError> {
-        (&mut self.rx)
-            .await
+    /// Block until the commit outcome arrives. If the receiver is dropped
+    /// without receiving an answer, the outcome is unknown.
+    pub fn wait(&mut self) -> Result<u64, DbError> {
+        self.rx
+            .recv()
             .map_err(|_| DbError::CommitOutcomeUnknown {
                 batch_id: None,
                 detail: "commit coordinator dropped the outcome reply".into(),
@@ -65,8 +62,8 @@ impl CommitWaiter {
     pub fn try_settle(&mut self) -> Option<Result<u64, DbError>> {
         match self.rx.try_recv() {
             Ok(outcome) => Some(outcome),
-            Err(tokio::sync::oneshot::error::TryRecvError::Empty) => None,
-            Err(tokio::sync::oneshot::error::TryRecvError::Closed) => {
+            Err(mpsc::TryRecvError::Empty) => None,
+            Err(mpsc::TryRecvError::Disconnected) => {
                 Some(Err(DbError::CommitOutcomeUnknown {
                     batch_id: None,
                     detail: "commit coordinator dropped the outcome reply".into(),
@@ -237,13 +234,18 @@ pub struct CommitRequest {
     pub snapshot_seq: u64,
     pub writes: Vec<PartitionWrites>,
     pub conflict_keys: Vec<ConflictKey>,
-    pub reply: oneshot::Sender<Result<u64, DbError>>,
+    pub reply: mpsc::SyncSender<Result<u64, DbError>>,
     /// Optional publication-atomic completion; see [`CommitCompletion`].
     pub completion: Option<CommitCompletion>,
     /// The writer lease moves here before the transaction releases its
     /// snapshot, so conflict history stays pinned through queueing,
-    /// validation and publication even if the caller drops the reply future.
+    /// validation and publication even if the caller drops the reply waiter.
     pub lease: Option<WriterLease>,
+}
+
+enum CoordinatorMsg {
+    Request(CommitRequest),
+    Shutdown,
 }
 
 fn key_has_conflict(
@@ -260,12 +262,30 @@ fn key_has_conflict(
 
 fn collect_batch(
     first: CommitRequest,
-    rx: &mut mpsc::Receiver<CommitRequest>,
+    rx: &mpsc::Receiver<CommitRequest>,
 ) -> Vec<CommitRequest> {
     let mut batch = vec![first];
     while batch.len() < 64 {
         match rx.try_recv() {
             Ok(req) => batch.push(req),
+            Err(_) => break,
+        }
+    }
+    batch
+}
+
+fn collect_msg_batch(
+    first: CommitRequest,
+    rx: &mpsc::Receiver<CoordinatorMsg>,
+    shutdown_seen: &mut bool,
+) -> Vec<CommitRequest> {
+    let mut batch = vec![first];
+    while batch.len() < 64 {
+        match rx.try_recv() {
+            Ok(CoordinatorMsg::Request(req)) => batch.push(req),
+            Ok(CoordinatorMsg::Shutdown) => {
+                *shutdown_seen = true;
+            }
             Err(_) => break,
         }
     }
@@ -489,69 +509,61 @@ impl CoordinatorState {
     }
 }
 
-/// Single background task owning physical commits. Concurrent, non-conflicting
+/// Single background loop owning physical commits. Concurrent, non-conflicting
 /// transactions are validated in order and then flushed as one physical batch.
-pub async fn run_commit_coordinator(
+pub fn run_commit_coordinator(
     kv: Arc<dyn OrderedKv>,
-    mut rx: mpsc::Receiver<CommitRequest>,
+    rx: mpsc::Receiver<CommitRequest>,
     current_seq: Arc<AtomicU64>,
     publication: Arc<std::sync::RwLock<Publication>>,
     leases: SharedLeases,
 ) {
     let mut state = CoordinatorState::new(kv, current_seq, publication, leases);
-    while let Some(first) = rx.recv().await {
-        let batch = collect_batch(first, &mut rx);
+    while let Ok(first) = rx.recv() {
+        let batch = collect_batch(first, &rx);
         state.process_batch(batch);
     }
 }
 
 /// Coordinator loop used by [`Storage`]. Shutdown is graceful: once signalled,
-/// the receiver is closed to new senders and already queued requests are
-/// drained before the dedicated thread exits.
-async fn run_commit_coordinator_with_shutdown(
+/// already queued requests are drained before the dedicated thread exits.
+fn run_commit_coordinator_with_shutdown(
     kv: Arc<dyn OrderedKv>,
-    mut rx: mpsc::Receiver<CommitRequest>,
+    rx: mpsc::Receiver<CoordinatorMsg>,
     current_seq: Arc<AtomicU64>,
     publication: Arc<std::sync::RwLock<Publication>>,
     leases: SharedLeases,
-    mut shutdown: watch::Receiver<bool>,
+    shutdown: Arc<AtomicBool>,
 ) {
     let mut state = CoordinatorState::new(kv, current_seq, publication, leases);
-    let mut closing = *shutdown.borrow();
-    if closing {
-        rx.close();
-    }
-
+    let mut shutdown_seen = false;
     loop {
-        let first = if closing {
-            match rx.recv().await {
-                Some(first) => first,
-                None => break,
-            }
-        } else {
-            tokio::select! {
-                changed = shutdown.changed() => {
-                    if changed.is_err() || *shutdown.borrow() {
-                        rx.close();
-                        closing = true;
-                    }
-                    continue;
-                }
-                first = rx.recv() => {
-                    match first {
-                        Some(first) => first,
-                        None => break,
-                    }
+        if shutdown_seen || shutdown.load(Ordering::Acquire) {
+            // Drain any remaining queued requests without blocking.
+            while let Ok(msg) = rx.try_recv() {
+                if let CoordinatorMsg::Request(first) = msg {
+                    let batch = collect_msg_batch(first, &rx, &mut shutdown_seen);
+                    state.process_batch(batch);
                 }
             }
-        };
-        let batch = collect_batch(first, &mut rx);
-        state.process_batch(batch);
+            break;
+        }
+        match rx.recv() {
+            Ok(CoordinatorMsg::Request(first)) => {
+                let batch = collect_msg_batch(first, &rx, &mut shutdown_seen);
+                state.process_batch(batch);
+            }
+            Ok(CoordinatorMsg::Shutdown) => {
+                shutdown_seen = true;
+            }
+            Err(_) => break,
+        }
     }
 }
 
 struct CoordinatorHandle {
-    shutdown: watch::Sender<bool>,
+    shutdown: Arc<AtomicBool>,
+    wake_tx: mpsc::SyncSender<CoordinatorMsg>,
     join: std::thread::JoinHandle<()>,
 }
 
@@ -560,7 +572,8 @@ impl CoordinatorHandle {
     /// join its dedicated thread. Joining is what makes database close/drop
     /// deterministic enough for an immediate redb reopen.
     fn shutdown_and_join(self) -> Result<(), DbError> {
-        let _ = self.shutdown.send(true);
+        self.shutdown.store(true, Ordering::Release);
+        let _ = self.wake_tx.try_send(CoordinatorMsg::Shutdown);
         self.join
             .join()
             .map_err(|_| DbError::Storage("commit coordinator panicked".into()))
@@ -570,28 +583,20 @@ impl CoordinatorHandle {
 /// How commits are serialized and applied (M2). `Group` is the threaded
 /// group-commit coordinator used for redb and custom backends. `Inline` is
 /// the serialized in-process coordinator for built-in memory storage: no
-/// dedicated commit thread per database, admission ordered by a Tokio mutex,
-/// small commits applied synchronously on the caller's task budget.
+/// dedicated commit thread per database, serialized directly by a mutex.
 enum CommitStrategy {
     Group {
-        commit_tx: mpsc::Sender<CommitRequest>,
+        commit_tx: mpsc::SyncSender<CoordinatorMsg>,
         coordinator: Mutex<Option<CoordinatorHandle>>,
     },
     Inline(Arc<InlineCommit>),
 }
 
-/// State for the inline memory coordinator. The Tokio mutex orders
-/// admission without blocking executor threads; once admitted, validation,
-/// application and publication run inside the synchronous state mutex with
-/// no `.await` anywhere in the section.
+/// State for the inline memory coordinator. Validation, application and
+/// publication run inside the synchronous state mutex.
 struct InlineCommit {
-    admission: Arc<tokio::sync::Mutex<()>>,
     state: std::sync::Mutex<CoordinatorState>,
 }
-
-/// Batches larger than this many mutations are handed to the bounded
-/// blocking worker pool instead of running on the executor thread (M2.2).
-const INLINE_SMALL_BATCH_LIMIT: usize = 256;
 
 struct StorageInner {
     kv: Arc<dyn OrderedKv>,
@@ -721,8 +726,8 @@ impl Storage {
     /// runs the coordinator, so constructors are safe both inside and outside
     /// an application Tokio runtime.
     pub fn new(kv: Arc<dyn OrderedKv>) -> Result<Self, DbError> {
-        let (tx, rx) = mpsc::channel(1024);
-        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let (tx, rx) = mpsc::sync_channel(1024);
+        let shutdown = Arc::new(AtomicBool::new(false));
         let current_seq = Arc::new(AtomicU64::new(0));
         let publication = Arc::new(std::sync::RwLock::new(Publication::default()));
         let leases: SharedLeases = Arc::new(std::sync::Mutex::new(LeaseRegistry::default()));
@@ -730,12 +735,11 @@ impl Storage {
         let coordinator_seq = current_seq.clone();
         let coordinator_publication = publication.clone();
         let coordinator_leases = leases.clone();
+        let coordinator_shutdown = shutdown.clone();
         LIVE_COORDINATORS.fetch_add(1, Ordering::AcqRel);
         let join = std::thread::Builder::new()
             .name("trixdb-commit-coordinator".into())
             .spawn(move || {
-                // Drop guard: the count decrements even if the coordinator
-                // panics, keeping the diagnostic honest for leak detection.
                 struct DecrementOnDrop;
                 impl Drop for DecrementOnDrop {
                     fn drop(&mut self) {
@@ -743,24 +747,14 @@ impl Storage {
                     }
                 }
                 let _guard = DecrementOnDrop;
-                let runtime = tokio::runtime::Builder::new_current_thread()
-                    .enable_all()
-                    .build();
-                match runtime {
-                    Ok(runtime) => {
-                        runtime.block_on(run_commit_coordinator_with_shutdown(
-                            coordinator_kv,
-                            rx,
-                            coordinator_seq,
-                            coordinator_publication,
-                            coordinator_leases,
-                            shutdown_rx,
-                        ));
-                    }
-                    Err(error) => {
-                        tracing::error!(%error, "could not start commit coordinator runtime");
-                    }
-                }
+                run_commit_coordinator_with_shutdown(
+                    coordinator_kv,
+                    rx,
+                    coordinator_seq,
+                    coordinator_publication,
+                    coordinator_leases,
+                    coordinator_shutdown,
+                );
             })
             .map_err(|e| {
                 LIVE_COORDINATORS.fetch_sub(1, Ordering::AcqRel);
@@ -770,9 +764,10 @@ impl Storage {
             inner: Arc::new(StorageInner {
                 kv,
                 strategy: CommitStrategy::Group {
-                    commit_tx: tx,
+                    commit_tx: tx.clone(),
                     coordinator: Mutex::new(Some(CoordinatorHandle {
-                        shutdown: shutdown_tx,
+                        shutdown,
+                        wake_tx: tx,
                         join,
                     })),
                 },
@@ -785,9 +780,6 @@ impl Storage {
 
     /// Storage around a built-in memory backend with the serialized inline
     /// coordinator (M2): no dedicated commit thread, no channel machinery.
-    /// Validation, application and publication run the exact same
-    /// `CoordinatorState::process_batch` logic as group commit — only the
-    /// admission and execution strategy differ.
     fn inline_memory(kv: Arc<dyn OrderedKv>) -> Self {
         let current_seq = Arc::new(AtomicU64::new(0));
         let publication = Arc::new(std::sync::RwLock::new(Publication::default()));
@@ -802,7 +794,6 @@ impl Storage {
             inner: Arc::new(StorageInner {
                 kv,
                 strategy: CommitStrategy::Inline(Arc::new(InlineCommit {
-                    admission: Arc::new(tokio::sync::Mutex::new(())),
                     state: std::sync::Mutex::new(state),
                 })),
                 current_seq,
@@ -987,7 +978,7 @@ impl crate::kv::MemoryImage {
 /// admission mutex and applies inside the caller's task for small batches.
 #[derive(Clone)]
 enum CommitSubmit {
-    Group(mpsc::Sender<CommitRequest>),
+    Group(mpsc::SyncSender<CoordinatorMsg>),
     Inline(Arc<InlineCommit>),
 }
 
@@ -1235,42 +1226,20 @@ impl Transaction {
 
     /// Commit through the group coordinator. On success the transaction is
     /// consumed and the returned sequence is the commit sequence.
-    pub async fn commit(self) -> Result<u64, DbError> {
-        self.commit_with(None).await
+    pub fn commit(self) -> Result<u64, DbError> {
+        self.commit_with(None)
     }
 
-    /// Commit with a publication-atomic completion hook (C3). The hook runs
-    /// inside the coordinator's publication critical section if and only if
-    /// this commit publishes — never on conflict or uncertain outcomes.
-    ///
-    /// This is the one-shot convenience form of the two-phase commit API:
-    /// `submit_commit` + `CommitWaiter::wait`. Callers that must survive
-    /// cancellation of their own future — sessions, per E2 — use the
-    /// two-phase form so the outcome receiver outlives a dropped await.
-    pub async fn commit_with(self, completion: Option<CommitCompletion>) -> Result<u64, DbError> {
-        let mut waiter = self.submit_commit(completion).await?;
-        waiter.wait().await
+    /// Commit with a publication-atomic completion hook (C3).
+    pub fn commit_with(self, completion: Option<CommitCompletion>) -> Result<u64, DbError> {
+        let mut waiter = self.submit_commit(completion)?;
+        waiter.wait()
     }
 
     /// Phase one of the commit protocol (E2): move the transaction's writes,
     /// conflict keys, lease and completion into a coordinator request and
     /// get it accepted — or fail before acceptance.
-    ///
-    /// Cancellation contract, exact:
-    ///
-    /// * Dropped before this future returns: **definite non-commit**. No
-    ///   request was accepted; the transaction's resources drop with the
-    ///   future and nothing can ever publish these writes. The group path
-    ///   reserves channel capacity before moving anything, so acceptance is
-    ///   the synchronous permit send with no cancellation point inside; the
-    ///   inline path admits before detaching resources exactly as before.
-    /// * Once this returns `Ok(waiter)`: **accepted**. The coordinator owns
-    ///   the request and will publish or reject it exactly once, and the
-    ///   outcome always arrives on the waiter — dropping the waiter only
-    ///   loses the answer, never the commit. Losing the answer after
-    ///   acceptance is an unknown outcome, which is why the session installs
-    ///   the waiter before the first post-acceptance await.
-    pub async fn submit_commit(
+    pub fn submit_commit(
         mut self,
         completion: Option<CommitCompletion>,
     ) -> Result<CommitWaiter, DbError> {
@@ -1285,55 +1254,33 @@ impl Transaction {
         }
         let writes: Vec<_> = grouped.into_iter().collect();
         if writes.is_empty() && self.ctx.conflict_keys.is_empty() {
-            // Nothing to validate or publish: the lease releases here, then
-            // the snapshot. The waiter resolves immediately — there is no
-            // acceptance boundary because there is nothing to accept.
             drop(lease);
             drop(self.ctx.snapshot.take());
-            let (tx, rx) = oneshot::channel();
+            let (tx, rx) = mpsc::sync_channel(1);
             let _ = tx.send(Ok(self.ctx.snapshot_seq));
             return Ok(CommitWaiter { rx });
         }
         let submit = self.submit.clone();
         match submit {
             CommitSubmit::Group(commit_tx) => {
-                // Reserve capacity BEFORE any resource detaches. A
-                // cancellation here leaves the whole request — lease,
-                // conflict keys, writes — inside the dropping future, so a
-                // dropped submit can never half-submit (E2).
-                let permit = commit_tx
-                    .reserve()
-                    .await
-                    .map_err(|_| DbError::Storage("commit coordinator stopped".into()))?;
-                let (tx, rx) = oneshot::channel();
+                let (tx, rx) = mpsc::sync_channel(1);
                 let request = CommitRequest {
                     snapshot_seq: self.ctx.snapshot_seq,
                     writes,
                     conflict_keys: std::mem::take(&mut self.ctx.conflict_keys),
                     reply: tx,
-                    // The lease moves into the request before the snapshot release:
-                    // even if the caller drops the reply future, the coordinator owns
-                    // completion state and the lease through validation/publication.
                     lease,
                     completion,
                 };
                 drop(self.ctx.snapshot.take());
                 bump(&CM_ENQUEUED, 1);
-                // Synchronous and infallible with a reserved permit: this is
-                // the exact acceptance boundary. Everything before it is a
-                // definite non-commit on cancellation; everything after it
-                // settles through the waiter.
-                permit.send(request);
+                commit_tx
+                    .send(CoordinatorMsg::Request(request))
+                    .map_err(|_| DbError::Storage("commit coordinator stopped".into()))?;
                 Ok(CommitWaiter { rx })
             }
             CommitSubmit::Inline(inline) => {
-                // M2.2: admission is awaited BEFORE any transaction resources
-                // detach, so a cancelled commit future releases the snapshot
-                // and lease through the ordinary transaction drop with no
-                // commit half-submitted.
-                let permit = inline.admission.clone().lock_owned().await;
-                let mutations: usize = writes.iter().map(|(_, ops)| ops.len()).sum();
-                let (tx, rx) = oneshot::channel();
+                let (tx, rx) = mpsc::sync_channel(1);
                 let request = CommitRequest {
                     snapshot_seq: self.ctx.snapshot_seq,
                     writes,
@@ -1343,34 +1290,11 @@ impl Transaction {
                     completion,
                 };
                 drop(self.ctx.snapshot.take());
-                if mutations <= INLINE_SMALL_BATCH_LIMIT {
-                    // Small commit: validate, apply and publish synchronously
-                    // on the caller's task budget. No `.await` occurs while
-                    // the state mutex or the permit is held, and the outcome
-                    // is already queued when this function returns — the
-                    // waiter can never observe an in-flight state.
-                    {
-                        let mut state = inline.state.lock().unwrap_or_else(|e| e.into_inner());
-                        state.process_batch(vec![request]);
-                    }
-                    drop(permit);
-                    Ok(CommitWaiter { rx })
-                } else {
-                    // Large batch: hand the owned admission permit and request
-                    // to the bounded blocking worker pool. The reply receiver
-                    // stays with the caller's waiter from the start — the
-                    // worker only carries the request — so the outcome never
-                    // depends on the join handle outliving anything.
-                    let worker = move || {
-                        let _permit = permit;
-                        {
-                            let mut state = inline.state.lock().unwrap_or_else(|e| e.into_inner());
-                            state.process_batch(vec![request]);
-                        }
-                    };
-                    tokio::task::spawn_blocking(worker);
-                    Ok(CommitWaiter { rx })
+                {
+                    let mut state = inline.state.lock().unwrap_or_else(|e| e.into_inner());
+                    state.process_batch(vec![request]);
                 }
+                Ok(CommitWaiter { rx })
             }
         }
     }
@@ -1412,8 +1336,8 @@ mod tests {
         )
     }
 
-    #[tokio::test]
-    async fn completion_runs_exactly_once_on_successful_commit() {
+    #[test]
+    fn completion_runs_exactly_once_on_successful_commit() {
         let storage = storage();
         storage.ensure_partition(1).unwrap();
         let ran = Arc::new(AtomicU64::new(0));
@@ -1423,46 +1347,37 @@ mod tests {
         txn.commit_with(Some(Box::new(move || {
             ran2.fetch_add(1, Ordering::SeqCst);
         })))
-        .await
         .unwrap();
         assert_eq!(ran.load(Ordering::SeqCst), 1);
     }
 
-    #[tokio::test]
-    async fn completion_never_runs_on_conflict() {
+    #[test]
+    fn completion_never_runs_on_conflict() {
         let storage = storage();
         storage.ensure_partition(1).unwrap();
-        // Seed a committed write so the conflicting transaction fails OCC.
         let mut seed = storage.begin().unwrap();
         seed.put(1, b"k".to_vec(), b"v0".to_vec());
-        seed.commit().await.unwrap();
+        seed.commit().unwrap();
 
         let ran = Arc::new(AtomicU64::new(0));
-        // stale: began before the seed committed
         let mut stale = {
-            // construct ordering: begin first, then overwrite the key
             let t = storage.begin().unwrap();
             let mut seed2 = storage.begin().unwrap();
             seed2.put(1, b"k".to_vec(), b"v1".to_vec());
-            seed2.commit().await.unwrap();
+            seed2.commit().unwrap();
             t
         };
         let ran2 = ran.clone();
         stale.put(1, b"k".to_vec(), b"v2".to_vec());
-        let outcome = stale
-            .commit_with(Some(Box::new(move || {
-                ran2.fetch_add(1, Ordering::SeqCst);
-            })))
-            .await;
+        let outcome = stale.commit_with(Some(Box::new(move || {
+            ran2.fetch_add(1, Ordering::SeqCst);
+        })));
         assert!(matches!(outcome, Err(DbError::SerializationConflict)));
         assert_eq!(ran.load(Ordering::SeqCst), 0);
     }
 
-    #[tokio::test]
-    async fn completion_publish_is_atomic_with_begin_capture() {
-        // A begin_with capture after the commit must observe both the commit
-        // sequence and the completion's publication; one before must observe
-        // neither. This pins the single-cut contract structurally.
+    #[test]
+    fn completion_publish_is_atomic_with_begin_capture() {
         let storage = storage();
         storage.ensure_partition(1).unwrap();
         let published = Arc::new(AtomicU64::new(0));
@@ -1474,7 +1389,6 @@ mod tests {
             .commit_with(Some(Box::new(move || {
                 cell.store(1, Ordering::SeqCst);
             })))
-            .await
             .unwrap();
         assert_eq!(published.load(Ordering::SeqCst), 1);
 
@@ -1574,21 +1488,19 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn transactions_release_leases_on_commit_rollback_and_drop() {
+    #[test]
+    fn transactions_release_leases_on_commit_rollback_and_drop() {
         let storage = storage();
         let mut committed = storage.begin().unwrap();
         committed.put(0, b"a".to_vec(), b"1".to_vec());
-        committed.commit().await.unwrap();
+        committed.commit().unwrap();
         let rolled_back = storage.begin().unwrap();
         rolled_back.rollback();
         let dropped = storage.begin().unwrap();
         drop(dropped);
-        // Give the coordinator a beat by committing once more; all leases
-        // must be back to zero and the registry empty.
         let mut probe = storage.begin().unwrap();
         probe.put(0, b"b".to_vec(), b"2".to_vec());
-        probe.commit().await.unwrap();
+        probe.commit().unwrap();
         assert!(
             storage
                 .inner
@@ -1601,13 +1513,12 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn read_your_own_writes_and_scan_merge() {
+    #[test]
+    fn read_your_own_writes_and_scan_merge() {
         let storage = storage();
-        let setup = storage.begin().unwrap();
-        let mut setup = setup;
+        let mut setup = storage.begin().unwrap();
         setup.put(0, b"b".to_vec(), b"snap".to_vec());
-        setup.commit().await.unwrap();
+        setup.commit().unwrap();
 
         let mut txn = storage.begin().unwrap();
         txn.put(0, b"a".to_vec(), b"new".to_vec());
@@ -1625,20 +1536,20 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn tombstone_suppresses_snapshot_row() {
+    #[test]
+    fn tombstone_suppresses_snapshot_row() {
         let storage = storage();
         let mut setup = storage.begin().unwrap();
         setup.put(0, b"x".to_vec(), b"old".to_vec());
-        setup.commit().await.unwrap();
+        setup.commit().unwrap();
         let mut txn = storage.begin().unwrap();
         txn.delete(0, b"x".to_vec());
         assert_eq!(txn.get(0, b"x").unwrap(), None);
         assert!(txn.scan(0, b"a", b"z").unwrap().is_empty());
     }
 
-    #[tokio::test]
-    async fn savepoint_rolls_back_only_later_writes() {
+    #[test]
+    fn savepoint_rolls_back_only_later_writes() {
         let storage = storage();
         let mut txn = storage.begin().unwrap();
         txn.put(0, b"a".to_vec(), b"1".to_vec());
@@ -1650,16 +1561,16 @@ mod tests {
         assert_eq!(txn.get(0, b"b").unwrap(), None);
     }
 
-    #[tokio::test]
-    async fn occ_rejects_concurrent_same_key_commit() {
+    #[test]
+    fn occ_rejects_concurrent_same_key_commit() {
         let storage = storage();
         let mut a = storage.begin().unwrap();
         let mut b = storage.begin().unwrap();
         a.put(0, b"x".to_vec(), b"a".to_vec());
         b.put(0, b"x".to_vec(), b"b".to_vec());
-        a.commit().await.unwrap();
+        a.commit().unwrap();
         assert!(matches!(
-            b.commit().await,
+            b.commit(),
             Err(DbError::SerializationConflict)
         ));
     }
@@ -1749,20 +1660,20 @@ mod tests {
         assert_eq!(txn.get(0, b"stmt").unwrap(), None);
     }
 
-    #[tokio::test]
-    async fn group_commit_accepts_many_independent_writers() {
+    #[test]
+    fn group_commit_accepts_many_independent_writers() {
         let storage = storage();
         let mut tasks = Vec::new();
         for i in 0..32u8 {
             let storage = storage.clone();
-            tasks.push(tokio::spawn(async move {
+            tasks.push(std::thread::spawn(move || {
                 let mut txn = storage.begin().unwrap();
                 txn.put(0, vec![i], vec![i]);
-                txn.commit().await
+                txn.commit()
             }));
         }
         for task in tasks {
-            task.await.unwrap().unwrap();
+            task.join().unwrap().unwrap();
         }
         let snapshot = storage.kv().snapshot().unwrap();
         for i in 0..32u8 {

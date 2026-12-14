@@ -41,17 +41,11 @@ fn collect_limited(
 
 fn storage_with_rows(rows: &[(u8, u8)]) -> Storage {
     let storage = Storage::in_memory().unwrap();
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap();
-    runtime.block_on(async {
-        let mut txn = storage.begin().unwrap();
-        for (k, v) in rows {
-            txn.put(0, key(&[*k]), vec![*v]);
-        }
-        txn.commit().await.unwrap();
-    });
+    let mut txn = storage.begin().unwrap();
+    for (k, v) in rows {
+        txn.put(0, key(&[*k]), vec![*v]);
+    }
+    txn.commit().unwrap();
     storage
 }
 
@@ -171,16 +165,10 @@ fn snapshot_stability_during_walk() {
     // and the walk itself stays consistent.
     let storage = storage_with_rows(&[(10, 1), (20, 2)]);
     let walker = storage.begin().unwrap();
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap();
-    runtime.block_on(async {
-        let mut writer = storage.begin().unwrap();
-        writer.put(0, key(&[15]), vec![9]);
-        writer.put(0, key(&[25]), vec![9]);
-        writer.commit().await.unwrap();
-    });
+    let mut writer = storage.begin().unwrap();
+    writer.put(0, key(&[15]), vec![9]);
+    writer.put(0, key(&[25]), vec![9]);
+    writer.commit().unwrap();
     let rows = collect_range(&walker, b"\x00", b"\xff").unwrap();
     assert_eq!(rows.len(), 2, "old snapshot must not see newer commits");
 }
@@ -191,17 +179,11 @@ fn redb_backend_streams_natively() {
     // correctness including early stop on the persistent backend.
     let dir = tempfile::tempdir().unwrap();
     let storage = Storage::redb(dir.path().join("db")).unwrap();
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap();
-    runtime.block_on(async {
-        let mut txn = storage.begin().unwrap();
-        for k in 0..100u8 {
-            txn.put(0, key(&[k]), vec![k]);
-        }
-        txn.commit().await.unwrap();
-    });
+    let mut txn = storage.begin().unwrap();
+    for k in 0..100u8 {
+        txn.put(0, key(&[k]), vec![k]);
+    }
+    txn.commit().unwrap();
     let txn = storage.begin().unwrap();
     let rows = collect_limited(&txn, b"\x00", b"\xff", 3).unwrap();
     assert_eq!(rows.len(), 3);

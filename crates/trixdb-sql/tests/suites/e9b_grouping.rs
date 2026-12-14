@@ -12,7 +12,7 @@ fn rows(result: Execution) -> Vec<trixdb_core::Row> {
     }
 }
 
-async fn setup() -> trixdb_sql::Session {
+fn setup() -> trixdb_sql::Session {
     let engine = Engine::in_memory().unwrap();
     let mut session = engine.session(SessionConfig::oracle());
     session
@@ -20,14 +20,13 @@ async fn setup() -> trixdb_sql::Session {
             "CREATE TABLE g (id NUMBER(10) PRIMARY KEY, k NUMBER(10), d NUMBER(10,2), t VARCHAR2(50))",
             &[],
         )
-        .await
         .unwrap();
     session
 }
 
-#[tokio::test]
-async fn integer_groups_exact_counts() {
-    let mut session = setup().await;
+#[test]
+fn integer_groups_exact_counts() {
+    let mut session = setup();
     // Skewed distribution: key 1 dominates, keys 2..=5 sparse, one NULL key.
     let mut values = Vec::new();
     let mut id = 1i64;
@@ -47,12 +46,10 @@ async fn integer_groups_exact_counts() {
             &format!("INSERT INTO g VALUES {}", values.join(",")),
             &[],
         )
-        .await
         .unwrap();
     let out = rows(
         session
             .execute("SELECT k, COUNT(*) FROM g GROUP BY k ORDER BY k", &[])
-            .await
             .unwrap(),
     );
     assert_eq!(out.len(), 6, "five keys plus the NULL group: {out:?}");
@@ -68,9 +65,9 @@ async fn integer_groups_exact_counts() {
     assert_eq!(count_for(&Value::Null), Some(Value::Int64(1)));
 }
 
-#[tokio::test]
-async fn all_distinct_keys_one_group_each() {
-    let mut session = setup().await;
+#[test]
+fn all_distinct_keys_one_group_each() {
+    let mut session = setup();
     let values: Vec<String> = (1..=200i64)
         .map(|i| format!("({i}, {i}, 1.00, 'x')"))
         .collect();
@@ -79,21 +76,19 @@ async fn all_distinct_keys_one_group_each() {
             &format!("INSERT INTO g VALUES {}", values.join(",")),
             &[],
         )
-        .await
         .unwrap();
     let grouped = rows(
         session
             .execute("SELECT k, COUNT(*) FROM g GROUP BY k", &[])
-            .await
             .unwrap(),
     );
     assert_eq!(grouped.len(), 200);
     assert!(grouped.iter().all(|row| row.values[1] == Value::Int64(1)));
 }
 
-#[tokio::test]
-async fn decimal_keys_normalize_into_one_group() {
-    let mut session = setup().await;
+#[test]
+fn decimal_keys_normalize_into_one_group() {
+    let mut session = setup();
     // 1, 1.0 and 1.00 are numerically equal: exact decimal grouping must
     // normalize scale and produce ONE group, not three.
     session
@@ -101,12 +96,10 @@ async fn decimal_keys_normalize_into_one_group() {
             "INSERT INTO g VALUES (1, 1, 1.0, 'a'), (2, 1, 1.00, 'b'), (3, 1, 1.000, 'c'), (4, 1, 2.00, 'd')",
             &[],
         )
-        .await
         .unwrap();
     let out = rows(
         session
             .execute("SELECT d, COUNT(*) FROM g GROUP BY d ORDER BY d", &[])
-            .await
             .unwrap(),
     );
     assert_eq!(out.len(), 2, "scale-normalized groups: {out:?}");
@@ -114,33 +107,31 @@ async fn decimal_keys_normalize_into_one_group() {
     assert_eq!(out[1].values[1], Value::Int64(1));
 }
 
-#[tokio::test]
-async fn empty_input_grouped_produces_no_rows() {
-    let mut session = setup().await;
+#[test]
+fn empty_input_grouped_produces_no_rows() {
+    let mut session = setup();
     let out = rows(
         session
             .execute("SELECT k, COUNT(*) FROM g GROUP BY k", &[])
-            .await
             .unwrap(),
     );
     assert!(out.is_empty());
     // Global aggregation on empty input still emits exactly one row.
     let out = rows(
-        session.execute("SELECT COUNT(*) FROM g", &[]).await.unwrap(),
+        session.execute("SELECT COUNT(*) FROM g", &[]).unwrap(),
     );
     assert_eq!(out.len(), 1);
     assert_eq!(out[0].values[0], Value::Int64(0));
 }
 
-#[tokio::test]
-async fn having_and_null_slot() {
-    let mut session = setup().await;
+#[test]
+fn having_and_null_slot() {
+    let mut session = setup();
     session
         .execute(
             "INSERT INTO g VALUES (1, NULL, 1.00, 'a'), (2, NULL, 1.00, 'b'), (3, 7, 1.00, 'c')",
             &[],
         )
-        .await
         .unwrap();
     let out = rows(
         session
@@ -148,7 +139,6 @@ async fn having_and_null_slot() {
                 "SELECT k, COUNT(*) FROM g GROUP BY k HAVING COUNT(*) > 1",
                 &[],
             )
-            .await
             .unwrap(),
     );
     assert_eq!(out.len(), 1);
@@ -156,15 +146,14 @@ async fn having_and_null_slot() {
     assert_eq!(out[0].values[1], Value::Int64(2));
 }
 
-#[tokio::test]
-async fn text_and_multikey_groups() {
-    let mut session = setup().await;
+#[test]
+fn text_and_multikey_groups() {
+    let mut session = setup();
     session
         .execute(
             "INSERT INTO g VALUES (1, 1, 1.00, 'a'), (2, 1, 1.00, 'a'), (3, 1, 2.00, 'a'), (4, 2, 1.00, 'b')",
             &[],
         )
-        .await
         .unwrap();
     let out = rows(
         session
@@ -172,7 +161,6 @@ async fn text_and_multikey_groups() {
                 "SELECT t, d, COUNT(*) FROM g GROUP BY t, d ORDER BY t, d",
                 &[],
             )
-            .await
             .unwrap(),
     );
     assert_eq!(out.len(), 3, "composite groups: {out:?}");
@@ -181,15 +169,14 @@ async fn text_and_multikey_groups() {
     assert_eq!(out[2].values[2], Value::Int64(1));
 }
 
-#[tokio::test]
-async fn aggregate_values_correct_across_groups() {
-    let mut session = setup().await;
+#[test]
+fn aggregate_values_correct_across_groups() {
+    let mut session = setup();
     session
         .execute(
             "INSERT INTO g VALUES (1, 1, 10.00, 'a'), (2, 1, 20.00, 'b'), (3, 2, 5.00, 'c')",
             &[],
         )
-        .await
         .unwrap();
     let out = rows(
         session
@@ -197,7 +184,6 @@ async fn aggregate_values_correct_across_groups() {
                 "SELECT k, COUNT(*), SUM(d), MIN(d), MAX(d), AVG(d) FROM g GROUP BY k ORDER BY k",
                 &[],
             )
-            .await
             .unwrap(),
     );
     assert_eq!(out.len(), 2);

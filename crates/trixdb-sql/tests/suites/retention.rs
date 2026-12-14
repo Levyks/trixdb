@@ -1,8 +1,8 @@
 use trixdb_sql::catalog::scan_partitions;
 use trixdb_sql::{Engine, SessionConfig};
 
-#[tokio::test]
-async fn retention_drops_expired_partition_metadata() {
+#[test]
+fn retention_drops_expired_partition_metadata() {
     let engine = Engine::in_memory().unwrap();
     let mut session = engine.session(SessionConfig::oracle());
     session
@@ -12,16 +12,14 @@ async fn retention_drops_expired_partition_metadata() {
              RETENTION (NUMTOYMINTERVAL(1, 'MONTH'))",
             &[],
         )
-        .await
         .unwrap();
     session
         .execute(
             "INSERT INTO events VALUES (1, TIMESTAMP '2020-01-15 12:00:00', 'old')",
             &[],
         )
-        .await
         .unwrap();
-    session.commit().await.unwrap();
+    session.commit().unwrap();
 
     let table = engine
         .catalog()
@@ -33,7 +31,7 @@ async fn retention_drops_expired_partition_metadata() {
     assert_eq!(scan_partitions(&txn, table.id).unwrap().len(), 1);
     txn.rollback();
 
-    assert_eq!(engine.run_retention_now().await.unwrap(), 1);
+    assert_eq!(engine.run_retention_now().unwrap(), 1);
 
     let txn = engine.storage().begin().unwrap();
     assert!(scan_partitions(&txn, table.id).unwrap().is_empty());

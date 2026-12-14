@@ -1,7 +1,5 @@
 use std::sync::atomic::AtomicU64;
-use std::sync::{Arc, Mutex};
-
-use tokio::sync::{mpsc, oneshot};
+use std::sync::{Arc, Mutex, mpsc};
 use trixdb_core::{DbError, PartitionId};
 use trixdb_storage::{
     CommitRequest, InMemoryKv, KvSnapshot, OrderedKv, PartitionWrites, Publication, Storage,
@@ -44,8 +42,8 @@ impl OrderedKv for RecordingKv {
     }
 }
 
-#[tokio::test]
-async fn savepoint_rollback_removes_derived_conflict_key() {
+#[test]
+fn savepoint_rollback_removes_derived_conflict_key() {
     let storage = Storage::in_memory().unwrap();
     let mut rolled_back = storage.begin().unwrap();
     let mut winner = storage.begin().unwrap();
@@ -57,23 +55,23 @@ async fn savepoint_rollback_removes_derived_conflict_key() {
     rolled_back.put(0, b"y".to_vec(), b"unrelated".to_vec());
 
     winner.put(0, b"x".to_vec(), b"winner".to_vec());
-    winner.commit().await.unwrap();
+    winner.commit().unwrap();
 
     // If rollback failed to remove the derived conflict key for x, this commit
     // would incorrectly fail with OCC serialization conflict.
-    rolled_back.commit().await.unwrap();
+    rolled_back.commit().unwrap();
 }
 
-#[tokio::test]
-async fn coordinator_rejects_same_batch_write_conflict() {
+#[test]
+fn coordinator_rejects_same_batch_write_conflict() {
     let kv: Arc<dyn OrderedKv> = Arc::new(InMemoryKv::new());
     let sequence = Arc::new(AtomicU64::new(0));
     let publication = Arc::new(std::sync::RwLock::new(Publication::default()));
-    let (tx, rx) = mpsc::channel(8);
+    let (tx, rx) = mpsc::channel();
 
     let writes = || vec![(0, vec![(b"same".to_vec(), WriteOp::Put(b"v".to_vec()))])];
-    let (reply1, response1) = oneshot::channel();
-    let (reply2, response2) = oneshot::channel();
+    let (reply1, response1) = mpsc::sync_channel(1);
+    let (reply2, response2) = mpsc::sync_channel(1);
     tx.send(CommitRequest {
         snapshot_seq: 0,
         writes: writes(),
@@ -82,7 +80,6 @@ async fn coordinator_rejects_same_batch_write_conflict() {
         lease: None,
         completion: None,
     })
-    .await
     .unwrap();
     tx.send(CommitRequest {
         snapshot_seq: 0,
@@ -92,7 +89,6 @@ async fn coordinator_rejects_same_batch_write_conflict() {
         lease: None,
         completion: None,
     })
-    .await
     .unwrap();
     drop(tx);
 
@@ -104,26 +100,22 @@ async fn coordinator_rejects_same_batch_write_conflict() {
         std::sync::Arc::new(std::sync::Mutex::new(
             trixdb_storage::LeaseRegistry::default(),
         )),
-    )
-    .await;
-    assert!(matches!(response1.await.unwrap(), Ok(1)));
+    );
+    assert!(matches!(response1.recv().unwrap(), Ok(1)));
     assert!(matches!(
-        response2.await.unwrap(),
+        response2.recv().unwrap(),
         Err(DbError::SerializationConflict)
     ));
 }
 
-#[tokio::test]
-async fn coordinator_lock_only_keys_do_not_poison_same_batch() {
+#[test]
+fn coordinator_lock_only_keys_do_not_poison_same_batch() {
     let kv: Arc<dyn OrderedKv> = Arc::new(InMemoryKv::new());
     let sequence = Arc::new(AtomicU64::new(0));
     let publication = Arc::new(std::sync::RwLock::new(Publication::default()));
-    let (tx, rx) = mpsc::channel(8);
+    let (tx, rx) = mpsc::channel();
     let mut responses = Vec::new();
 
-    // A lock-only key is a validation key, not a physical write version. The
-    // batch can therefore be serialized as lock(x) -> write(x), and multiple
-    // lock-only transactions on y do not conflict with one another.
     let requests = [
         (Vec::new(), vec![(0, b"x".to_vec())]),
         (
@@ -134,7 +126,7 @@ async fn coordinator_lock_only_keys_do_not_poison_same_batch() {
         (Vec::new(), vec![(0, b"y".to_vec())]),
     ];
     for (writes, conflict_keys) in requests {
-        let (reply, response) = oneshot::channel();
+        let (reply, response) = mpsc::sync_channel(1);
         responses.push(response);
         tx.send(CommitRequest {
             snapshot_seq: 0,
@@ -144,7 +136,6 @@ async fn coordinator_lock_only_keys_do_not_poison_same_batch() {
             lease: None,
             completion: None,
         })
-        .await
         .unwrap();
     }
     drop(tx);
@@ -157,21 +148,20 @@ async fn coordinator_lock_only_keys_do_not_poison_same_batch() {
         std::sync::Arc::new(std::sync::Mutex::new(
             trixdb_storage::LeaseRegistry::default(),
         )),
-    )
-    .await;
+    );
     for response in responses {
-        assert!(matches!(response.await.unwrap(), Ok(1)));
+        assert!(matches!(response.recv().unwrap(), Ok(1)));
     }
 }
 
-#[tokio::test]
-async fn coordinator_rejects_same_batch_write_then_lock_conflict() {
+#[test]
+fn coordinator_rejects_same_batch_write_then_lock_conflict() {
     let kv: Arc<dyn OrderedKv> = Arc::new(InMemoryKv::new());
     let sequence = Arc::new(AtomicU64::new(0));
     let publication = Arc::new(std::sync::RwLock::new(Publication::default()));
-    let (tx, rx) = mpsc::channel(8);
-    let (reply1, response1) = oneshot::channel();
-    let (reply2, response2) = oneshot::channel();
+    let (tx, rx) = mpsc::channel();
+    let (reply1, response1) = mpsc::sync_channel(1);
+    let (reply2, response2) = mpsc::sync_channel(1);
 
     tx.send(CommitRequest {
         snapshot_seq: 0,
@@ -181,7 +171,6 @@ async fn coordinator_rejects_same_batch_write_then_lock_conflict() {
         lease: None,
         completion: None,
     })
-    .await
     .unwrap();
     tx.send(CommitRequest {
         snapshot_seq: 0,
@@ -191,7 +180,6 @@ async fn coordinator_rejects_same_batch_write_then_lock_conflict() {
         lease: None,
         completion: None,
     })
-    .await
     .unwrap();
     drop(tx);
 
@@ -203,17 +191,16 @@ async fn coordinator_rejects_same_batch_write_then_lock_conflict() {
         std::sync::Arc::new(std::sync::Mutex::new(
             trixdb_storage::LeaseRegistry::default(),
         )),
-    )
-    .await;
-    assert!(matches!(response1.await.unwrap(), Ok(1)));
+    );
+    assert!(matches!(response1.recv().unwrap(), Ok(1)));
     assert!(matches!(
-        response2.await.unwrap(),
+        response2.recv().unwrap(),
         Err(DbError::SerializationConflict)
     ));
 }
 
-#[tokio::test]
-async fn lock_only_commit_does_not_create_a_committed_write_version() {
+#[test]
+fn lock_only_commit_does_not_create_a_committed_write_version() {
     let storage = Storage::in_memory().unwrap();
     let mut lock_only = storage.begin().unwrap();
     let mut writer = storage.begin().unwrap();
@@ -224,15 +211,12 @@ async fn lock_only_commit_does_not_create_a_committed_write_version() {
         .push((0, b"x".to_vec()));
     writer.put(0, b"x".to_vec(), b"write".to_vec());
 
-    lock_only.commit().await.unwrap();
-    // The lock-only transaction validated x but did not write it. A writer
-    // whose snapshot predates that lock-only commit must therefore still pass
-    // OCC; otherwise validation metadata has been incorrectly versioned.
-    writer.commit().await.unwrap();
+    lock_only.commit().unwrap();
+    writer.commit().unwrap();
 }
 
-#[tokio::test]
-async fn committed_write_conflicts_with_lock_only_validation() {
+#[test]
+fn committed_write_conflicts_with_lock_only_validation() {
     let storage = Storage::in_memory().unwrap();
     let mut writer = storage.begin().unwrap();
     let mut lock_only = storage.begin().unwrap();
@@ -243,23 +227,23 @@ async fn committed_write_conflicts_with_lock_only_validation() {
         .conflict_keys
         .push((0, b"x".to_vec()));
 
-    writer.commit().await.unwrap();
+    writer.commit().unwrap();
     assert!(matches!(
-        lock_only.commit().await,
+        lock_only.commit(),
         Err(DbError::SerializationConflict)
     ));
 }
 
-#[tokio::test]
-async fn coordinator_applies_partition_zero_after_data_partitions() {
+#[test]
+fn coordinator_applies_partition_zero_after_data_partitions() {
     let recording = Arc::new(RecordingKv::new());
     recording.ensure_partition(7).unwrap();
     let kv: Arc<dyn OrderedKv> = recording.clone();
     let sequence = Arc::new(AtomicU64::new(0));
     let publication = Arc::new(std::sync::RwLock::new(Publication::default()));
-    let (tx, rx) = mpsc::channel(8);
-    let (reply1, response1) = oneshot::channel();
-    let (reply2, response2) = oneshot::channel();
+    let (tx, rx) = mpsc::channel();
+    let (reply1, response1) = mpsc::sync_channel(1);
+    let (reply2, response2) = mpsc::sync_channel(1);
 
     tx.send(CommitRequest {
         snapshot_seq: 0,
@@ -269,7 +253,6 @@ async fn coordinator_applies_partition_zero_after_data_partitions() {
         lease: None,
         completion: None,
     })
-    .await
     .unwrap();
     tx.send(CommitRequest {
         snapshot_seq: 0,
@@ -279,7 +262,6 @@ async fn coordinator_applies_partition_zero_after_data_partitions() {
         lease: None,
         completion: None,
     })
-    .await
     .unwrap();
     drop(tx);
 
@@ -291,10 +273,9 @@ async fn coordinator_applies_partition_zero_after_data_partitions() {
         std::sync::Arc::new(std::sync::Mutex::new(
             trixdb_storage::LeaseRegistry::default(),
         )),
-    )
-    .await;
-    assert!(matches!(response1.await.unwrap(), Ok(1)));
-    assert!(matches!(response2.await.unwrap(), Ok(1)));
+    );
+    assert!(matches!(response1.recv().unwrap(), Ok(1)));
+    assert!(matches!(response2.recv().unwrap(), Ok(1)));
     assert_eq!(
         recording.batches.lock().unwrap().as_slice(),
         &[vec![7, 0]],
@@ -302,8 +283,8 @@ async fn coordinator_applies_partition_zero_after_data_partitions() {
     );
 }
 
-#[tokio::test]
-async fn release_savepoint_releases_nested_savepoints_and_preserves_writes() {
+#[test]
+fn release_savepoint_releases_nested_savepoints_and_preserves_writes() {
     let storage = Storage::in_memory().unwrap();
     let mut txn = storage.begin().unwrap();
     txn.savepoint("outer");
@@ -315,24 +296,22 @@ async fn release_savepoint_releases_nested_savepoints_and_preserves_writes() {
     assert!(txn.rollback_to_savepoint("inner").is_err());
     assert_eq!(txn.get(0, b"a").unwrap(), Some(b"outer".to_vec()));
     assert_eq!(txn.get(0, b"b").unwrap(), Some(b"inner".to_vec()));
-    txn.commit().await.unwrap();
+    txn.commit().unwrap();
 }
 
 /// C2 behavioral stake: a long-held transaction must still conflict correctly
 /// after the key it targets was overwritten, deleted and recreated thousands
 /// of times — the lease pins exactly the history needed and no more.
-#[tokio::test]
-async fn stale_writer_conflicts_after_ten_thousand_commits() {
+#[test]
+fn stale_writer_conflicts_after_ten_thousand_commits() {
     let storage = Storage::new(Arc::new(InMemoryKv::default())).unwrap();
 
-    // Seed the target key before the long-lived transaction begins.
     let mut seed = storage.begin().unwrap();
     seed.put(0, b"target".to_vec(), b"0".to_vec());
-    seed.commit().await.unwrap();
+    seed.commit().unwrap();
 
     let mut long_lived = storage.begin().unwrap();
 
-    // 10,000 commits churning the target: overwrite, delete, recreate.
     for round in 0u32..10_000 {
         let mut churn = storage.begin().unwrap();
         match round % 3 {
@@ -340,83 +319,68 @@ async fn stale_writer_conflicts_after_ten_thousand_commits() {
             1 => churn.delete(0, b"target".to_vec()),
             _ => churn.put(0, b"target".to_vec(), b"recreated".to_vec()),
         }
-        churn.commit().await.unwrap();
+        churn.commit().unwrap();
     }
 
-    // The stale write to the churned key must conflict.
     long_lived.put(0, b"target".to_vec(), b"stale".to_vec());
-    let result = long_lived.commit().await;
+    let result = long_lived.commit();
     assert!(
         matches!(result, Err(DbError::SerializationConflict)),
         "stale write must conflict after 10k overwriting commits, got {result:?}"
     );
 
-    // A transaction of the same age writing a disjoint key still commits.
     let mut disjoint = storage.begin().unwrap();
     let mut churn = storage.begin().unwrap();
     churn.put(0, b"other".to_vec(), b"x".to_vec());
-    churn.commit().await.unwrap();
+    churn.commit().unwrap();
     disjoint.put(0, b"disjoint".to_vec(), b"fine".to_vec());
-    disjoint.commit().await.unwrap();
+    disjoint.commit().unwrap();
 }
 
-/// C2 bounded admission: dropping a commit future before the request is
-/// enqueued must release everything; once the request is accepted, the
-/// coordinator owns completion independently of the caller's runtime.
-#[tokio::test]
-async fn dropped_commit_future_before_enqueue_releases_lease() {
+/// C2 bounded admission: dropping a transaction before `submit_commit`
+/// releases everything; once `submit_commit` returns a waiter, the coordinator
+/// owns completion independently of whether the waiter is dropped.
+#[test]
+fn dropped_txn_before_submit_releases_lease() {
     let storage = Storage::new(Arc::new(InMemoryKv::default())).unwrap();
     {
         let mut txn = storage.begin().unwrap();
         txn.put(0, b"k".to_vec(), b"v".to_vec());
-        // Drop the commit future immediately: the request never reaches the
-        // coordinator, so the lease and buffer release with the future.
-        let future = txn.commit();
-        drop(future);
+        drop(txn);
     }
-    // A subsequent transaction must begin and commit cleanly — no lease or
-    // state leak blocks later work.
     let mut probe = storage.begin().unwrap();
     probe.put(0, b"after".to_vec(), b"ok".to_vec());
-    probe.commit().await.unwrap();
+    probe.commit().unwrap();
 }
 
-/// Once accepted by the coordinator, completion is owned independently of
-/// the caller: dropping the reply future mid-commit must not lose the write.
-#[tokio::test]
-async fn dropped_reply_future_still_publishes_accepted_commit() {
+#[test]
+fn dropped_waiter_still_publishes_accepted_commit() {
     let storage = Storage::new(Arc::new(InMemoryKv::default())).unwrap();
     let mut txn = storage.begin().unwrap();
     txn.put(0, b"owned".to_vec(), b"committed".to_vec());
-    let future = txn.commit();
-    // Let the coordinator accept the request, then drop the future before
-    // awaiting the reply.
-    tokio::task::yield_now().await;
-    drop(future);
-    // Give the coordinator a chance to process, then verify in a fresh
-    // transaction. The exact timing does not matter: either the write is
-    // visible, or (if the drop happened before enqueue) it is not — but the
-    // engine must stay consistent and accept new work.
-    tokio::task::yield_now().await;
-    let probe = storage.begin().unwrap();
-    let _ = probe.get(0, b"owned").unwrap();
-    drop(probe);
+    let waiter = txn.submit_commit(None).unwrap();
+    drop(waiter);
     let mut after = storage.begin().unwrap();
     after.put(0, b"post".to_vec(), b"1".to_vec());
-    after.commit().await.unwrap();
+    after.commit().unwrap();
+    let probe = storage.begin().unwrap();
+    assert_eq!(probe.get(0, b"owned").unwrap(), Some(b"committed".to_vec()));
 }
 
 /// Channel closure: when the storage owner is dropped, in-flight transactions
 /// fail deterministically rather than hanging.
-#[tokio::test]
-async fn commit_after_storage_close_fails_deterministically() {
+#[test]
+fn commit_after_storage_close_fails_deterministically() {
     let storage = Storage::new(Arc::new(InMemoryKv::default())).unwrap();
     let mut txn = storage.begin().unwrap();
     txn.put(0, b"orphan".to_vec(), b"x".to_vec());
     drop(storage);
-    let result = tokio::time::timeout(std::time::Duration::from_secs(10), txn.commit()).await;
-    match result {
+    let (done_tx, done_rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = done_tx.send(txn.commit());
+    });
+    match done_rx.recv_timeout(std::time::Duration::from_secs(10)) {
         Ok(Err(_)) | Ok(Ok(_)) => {}
-        Err(_) => panic!("commit must not hang after storage close"),
+        Err(err) => panic!("commit must not hang after storage close: {err}"),
     }
 }

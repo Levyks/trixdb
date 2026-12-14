@@ -4,25 +4,23 @@
 use trixdb_core::Value;
 use trixdb_sql::{Execution, Engine, prepared::Outcome as Outcome, SessionConfig};
 
-async fn fixture(rows: i64) -> (Engine, trixdb_sql::Session) {
+fn fixture(rows: i64) -> (Engine, trixdb_sql::Session) {
     let engine = Engine::in_memory().unwrap();
     let mut session = engine.session(SessionConfig::oracle());
     session
         .execute("CREATE TABLE items (id NUMBER PRIMARY KEY, v NUMBER)", &[])
-        .await
         .unwrap();
     // Batch inserts for speed.
     let insert = session
         .prepare("INSERT INTO items (id, v) VALUES (?, ?)")
-        .await
         .unwrap();
     for base in (0..rows).step_by(1000) {
         let batch: Vec<Vec<Value>> = (base..(base + 1000).min(rows))
             .map(|index| vec![Value::Int64(index), Value::Int64(index * 2)])
             .collect();
-        session.execute_many(&insert, &batch).await.unwrap();
+        session.execute_many(&insert, &batch).unwrap();
     }
-    session.execute("COMMIT", &[]).await.unwrap();
+    session.execute("COMMIT", &[]).unwrap();
     (engine, session)
 }
 
@@ -33,13 +31,13 @@ fn scalar(result: Execution) -> Value {
     rows.next_row().unwrap().unwrap().values.remove(0)
 }
 
-#[tokio::test]
-async fn limit_one_reads_bounded_prefix() {
+#[test]
+fn limit_one_reads_bounded_prefix() {
     // FETCH FIRST-style short-circuit: LIMIT 1 over a large table must cost
     // the same as over a small one. Measure wall time for both sizes and
     // require the large-table query within a generous factor of the small
-    // one â€” the pre-P3.3 eager scan scaled linearly instead.
-    let (small_engine, mut small) = fixture(128).await;
+    // one Ã¢â‚¬â€ the pre-P3.3 eager scan scaled linearly instead.
+    let (small_engine, mut small) = fixture(128);
     let _ = small_engine;
     let start = std::time::Instant::now();
     for _ in 0..50 {
@@ -47,16 +45,14 @@ async fn limit_one_reads_bounded_prefix() {
             .execute(
                 "SELECT v FROM items ORDER BY id FETCH FIRST 1 ROWS ONLY",
                 &[],
-            )
-            .await;
+            );
         // FETCH FIRST may be unsupported; LIMIT is the portable shape.
         // Lazy execution: rows must be pulled or the loop measures only
-        // planning â€” exactly the work this test exists to time.
+        // planning Ã¢â‚¬â€ exactly the work this test exists to time.
         match result {
             Err(_) => {
                 let mut cursor = small
                     .query("SELECT v FROM items ORDER BY id LIMIT 1", &[])
-                    .await
                     .unwrap();
                 while cursor.next_row().unwrap().is_some() {}
             }
@@ -70,13 +66,12 @@ async fn limit_one_reads_bounded_prefix() {
     }
     let small_time = start.elapsed();
 
-    let (large_engine, mut large) = fixture(8192).await;
+    let (large_engine, mut large) = fixture(8192);
     let _ = large_engine;
     let start = std::time::Instant::now();
     for _ in 0..50 {
         let mut cursor = large
             .query("SELECT v FROM items ORDER BY id LIMIT 1", &[])
-            .await
             .unwrap();
         while cursor.next_row().unwrap().is_some() {}
     }
@@ -85,18 +80,17 @@ async fn limit_one_reads_bounded_prefix() {
     // bound to avoid flake: the eager implementation would show ~64x.
     assert!(
         large_time.as_micros() < small_time.as_micros().max(1) * 20,
-        "large {large_time:?} vs small {small_time:?} â€” scan is not bounded-prefix"
+        "large {large_time:?} vs small {small_time:?} Ã¢â‚¬â€ scan is not bounded-prefix"
     );
 }
 
-#[tokio::test]
-async fn chunked_scan_ordering_is_exact() {
-    // 1000 rows â€” many chunk boundaries at size 128 â€” scanned in full must
+#[test]
+fn chunked_scan_ordering_is_exact() {
+    // 1000 rows Ã¢â‚¬â€ many chunk boundaries at size 128 Ã¢â‚¬â€ scanned in full must
     // arrive in exact key order with correct values.
-    let (_engine, mut session) = fixture(1000).await;
+    let (_engine, mut session) = fixture(1000);
     let result = session
         .execute("SELECT id, v FROM items ORDER BY id", &[])
-        .await
         .unwrap();
     let Outcome::Rows(rows) = result.outcome else {
         panic!()
@@ -109,11 +103,11 @@ async fn chunked_scan_ordering_is_exact() {
     }
 }
 
-#[tokio::test]
-async fn unfiltered_scan_ordering_is_exact() {
-    // Without ORDER BY the scan arrives in physical key order â€” still exact.
-    let (_engine, mut session) = fixture(300).await;
-    let result = session.execute("SELECT id FROM items", &[]).await.unwrap();
+#[test]
+fn unfiltered_scan_ordering_is_exact() {
+    // Without ORDER BY the scan arrives in physical key order Ã¢â‚¬â€ still exact.
+    let (_engine, mut session) = fixture(300);
+    let result = session.execute("SELECT id FROM items", &[]).unwrap();
     let Outcome::Rows(rows) = result.outcome else {
         panic!()
     };
@@ -133,8 +127,8 @@ async fn unfiltered_scan_ordering_is_exact() {
     assert_eq!(ids[299], 299);
 }
 
-#[tokio::test]
-async fn index_scan_streams_correctly() {
+#[test]
+fn index_scan_streams_correctly() {
     let engine = Engine::in_memory().unwrap();
     let mut session = engine.session(SessionConfig::oracle());
     session
@@ -142,46 +136,40 @@ async fn index_scan_streams_correctly() {
             "CREATE TABLE items (id NUMBER PRIMARY KEY, grp NUMBER)",
             &[],
         )
-        .await
         .unwrap();
     session
         .execute("CREATE INDEX items_grp ON items (grp)", &[])
-        .await
         .unwrap();
-    // 400 rows across 4 groups â€” index entries cross chunk boundaries.
+    // 400 rows across 4 groups Ã¢â‚¬â€ index entries cross chunk boundaries.
     let insert = session
         .prepare("INSERT INTO items (id, grp) VALUES (?, ?)")
-        .await
         .unwrap();
     let batch: Vec<Vec<Value>> = (0..400i64)
         .map(|index| vec![Value::Int64(index), Value::Int64(index % 4)])
         .collect();
-    session.execute_many(&insert, &batch).await.unwrap();
-    session.execute("COMMIT", &[]).await.unwrap();
+    session.execute_many(&insert, &batch).unwrap();
+    session.execute("COMMIT", &[]).unwrap();
     let result = session
         .execute("SELECT COUNT(*) FROM items WHERE grp = 2", &[])
-        .await
         .unwrap();
     assert_eq!(scalar(result), Value::Int64(100));
     // Point lookups and range scans still exact through the lazy path.
     let result = session
         .execute("SELECT COUNT(*) FROM items WHERE id >= 350", &[])
-        .await
         .unwrap();
     assert_eq!(scalar(result), Value::Int64(50));
 }
 
-#[tokio::test]
-async fn limit_independent_of_table_size_correctness() {
+#[test]
+fn limit_independent_of_table_size_correctness() {
     // Result correctness for short limits: the first rows in key order.
-    let (_engine, mut session) = fixture(1000).await;
+    let (_engine, mut session) = fixture(1000);
     for (limit, expect_last) in [(1i64, 0i64), (2, 1), (127, 126), (128, 127), (129, 128)] {
         let result = session
             .execute(
                 &format!("SELECT id FROM items ORDER BY id LIMIT {limit}"),
                 &[],
             )
-            .await
             .unwrap();
         let Outcome::Rows(rows) = result.outcome else {
             panic!()

@@ -802,7 +802,7 @@ fn namespace_catalog_key(schema: &str) -> Vec<u8> {
 /// returns the existing id when the namespace is already registered, and
 /// concurrent first registrations converge through optimistic-concurrency
 /// retry because the loser re-reads the winner's committed entry.
-pub async fn ensure_namespace_registered(
+pub fn ensure_namespace_registered(
     storage: &Storage,
     catalog: &Catalog,
     schema: &str,
@@ -839,14 +839,13 @@ pub async fn ensure_namespace_registered(
         txn.put(0, key, next.to_be_bytes().to_vec());
         Ok(next)
     })
-    .await
 }
 
 /// Commit a tiny metadata mutation, retrying optimistic-concurrency failures
 /// internally. Allocation and sequence state are deliberately kept out of the
 /// caller's transaction: rolling back user work must neither reuse already
 /// handed-out values nor make unrelated sessions conflict on a shared counter.
-pub(crate) async fn commit_metadata_mutation<T>(
+pub(crate) fn commit_metadata_mutation<T>(
     storage: &Storage,
     catalog: Option<&Catalog>,
     mut mutate: impl FnMut(&mut Transaction) -> Result<T, DbError>,
@@ -870,10 +869,10 @@ pub(crate) async fn commit_metadata_mutation<T>(
             },
             None => None,
         };
-        match txn.commit_with(completion).await {
+        match txn.commit_with(completion) {
             Ok(_) => return Ok(value),
             Err(DbError::SerializationConflict) => {
-                tokio::task::yield_now().await;
+                std::thread::yield_now();
             }
             Err(error) => return Err(error),
         }
@@ -891,7 +890,7 @@ pub const MAX_TABLE_ID: u32 = 0x0fff_ffff;
 /// first reserved value. The counter write is committed in its own retried
 /// mini-transaction, so independent user transactions never inherit an OCC
 /// dependency on this shared allocation key.
-pub async fn allocate_counter_range(
+pub fn allocate_counter_range(
     storage: &Storage,
     name: &str,
     first: u64,
@@ -921,18 +920,17 @@ pub async fn allocate_counter_range(
         txn.put(0, key.clone(), last_value.to_be_bytes().to_vec());
         Ok(first_value)
     })
-    .await
 }
 
 /// Reserve a range of hidden rowids for `table_id`, returning the first id.
 /// Gaps created by rolled-back or failed inserts are intentional; durability
 /// and uniqueness are the correctness requirements for these internal ids.
-pub async fn allocate_table_rowids(
+pub fn allocate_table_rowids(
     storage: &Storage,
     table_id: u32,
     count: u64,
 ) -> Result<i64, DbError> {
-    let first = allocate_counter_range(storage, &format!("ROWID:{table_id}"), 1, count).await?;
+    let first = allocate_counter_range(storage, &format!("ROWID:{table_id}"), 1, count)?;
     let last = first
         .checked_add(count - 1)
         .ok_or_else(|| DbError::Internal("rowid counter overflow".into()))?;
@@ -983,7 +981,7 @@ fn advance_sequence_value(current: Option<i64>, sequence: &SequenceDef) -> Resul
 /// not return the value to the sequence. Concurrent allocations may conflict
 /// internally at the commit coordinator, but those conflicts are retried here
 /// rather than exposed as user-transaction serialization failures.
-pub async fn next_sequence_value_committed(
+pub fn next_sequence_value_committed(
     storage: &Storage,
     sequence: &SequenceDef,
 ) -> Result<i64, DbError> {
@@ -1020,7 +1018,6 @@ pub async fn next_sequence_value_committed(
         write_sequence_state(txn, sequence.id, next);
         Ok(next)
     })
-    .await
 }
 
 /// Namespace guard for an interval bucket. Concurrent creators write the same

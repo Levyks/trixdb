@@ -12,21 +12,19 @@ fn rows_of(result: Execution) -> Vec<trixdb_core::Row> {
     }
 }
 
-async fn session() -> trixdb_sql::Session {
+fn session() -> trixdb_sql::Session {
     let engine = Engine::in_memory().unwrap();
     engine.session(SessionConfig::oracle())
 }
 
-#[tokio::test]
-async fn repeated_ids_inside_batch_fail_at_second_occurrence() {
-    let mut session = session().await;
+#[test]
+fn repeated_ids_inside_batch_fail_at_second_occurrence() {
+    let mut session = session();
     session
         .execute("CREATE TABLE b (id NUMBER PRIMARY KEY, v NUMBER)", &[])
-        .await
         .unwrap();
     let insert = session
         .prepare("INSERT INTO b VALUES(?, ?)")
-        .await
         .unwrap();
     let batch = vec![
         vec![Value::Int64(1), Value::Int64(10)],
@@ -35,16 +33,15 @@ async fn repeated_ids_inside_batch_fail_at_second_occurrence() {
     ];
     let failure = session
         .execute_many(&insert, &batch)
-        .await
         .expect_err("duplicate key inside batch must fail");
     assert_eq!(failure.row, 2, "failing input index: {failure:?}");
     // The batch is atomic: nothing survives, not even the valid earlier rows.
-    let rows = rows_of(session.execute("SELECT COUNT(*) FROM b", &[]).await.unwrap());
+    let rows = rows_of(session.execute("SELECT COUNT(*) FROM b", &[]).unwrap());
     assert_eq!(rows[0].values[0], Value::Int64(0));
 }
 
-#[tokio::test]
-async fn failure_positions_zero_middle_last() {
+#[test]
+fn failure_positions_zero_middle_last() {
     for (rows_values, expected_row) in [
         (
             vec![
@@ -62,103 +59,89 @@ async fn failure_positions_zero_middle_last() {
             2,
         ),
     ] {
-        let mut session = session().await;
+        let mut session = session();
         session
             .execute("CREATE TABLE b (id NUMBER PRIMARY KEY, v NUMBER)", &[])
-            .await
             .unwrap();
         let insert = session
             .prepare("INSERT INTO b VALUES(?, ?)")
-            .await
             .unwrap();
         let failure = session
             .execute_many(&insert, &rows_values)
-            .await
             .expect_err("must fail");
         assert_eq!(failure.row, expected_row);
     }
     // Failure at row 0: conflicting with committed state.
-    let mut session = session().await;
+    let mut session = session();
     session
         .execute("CREATE TABLE b (id NUMBER PRIMARY KEY, v NUMBER)", &[])
-        .await
         .unwrap();
     session
         .execute("INSERT INTO b VALUES(1, 1)", &[])
-        .await
         .unwrap();
     let insert = session
         .prepare("INSERT INTO b VALUES(?, ?)")
-        .await
         .unwrap();
     let failure = session
         .execute_many(&insert, &[vec![Value::Int64(1), Value::Int64(9)]])
-        .await
         .expect_err("conflict with committed row");
     assert_eq!(failure.row, 0);
 }
 
-#[tokio::test]
-async fn partial_null_unique_keys_oracle_semantics() {
-    let mut session = session().await;
+#[test]
+fn partial_null_unique_keys_oracle_semantics() {
+    let mut session = session();
     session
         .execute(
             "CREATE TABLE b (id NUMBER PRIMARY KEY, a NUMBER, c NUMBER)",
             &[],
         )
-        .await
         .unwrap();
     session
         .execute("CREATE UNIQUE INDEX bu ON b(a, c)", &[])
-        .await
         .unwrap();
     let insert = session
         .prepare("INSERT INTO b VALUES(?, ?, ?)")
-        .await
         .unwrap();
     // Oracle semantics: rows with SOME (not all) NULL key components are
-    // indexed and DO conflict â€” repeated (7, NULL) fails at the second row.
+    // indexed and DO conflict Ã¢â‚¬â€ repeated (7, NULL) fails at the second row.
     let batch: Vec<Vec<Value>> = (1..=3i64)
         .map(|i| vec![Value::Int64(i), Value::Int64(7), Value::Null])
         .collect();
     let failure = session
         .execute_many(&insert, &batch)
-        .await
         .expect_err("partial-NULL composite keys conflict in Oracle semantics");
     assert_eq!(failure.row, 1, "second identical partial key: {failure:?}");
     // Rows NULL in EVERY key component are not indexed and never conflict.
     let batch: Vec<Vec<Value>> = (10..=13i64)
         .map(|i| vec![Value::Int64(i), Value::Null, Value::Null])
         .collect();
-    let result = session.execute_many(&insert, &batch).await;
+    let result = session.execute_many(&insert, &batch);
     assert!(
         result.is_ok(),
         "all-NULL composite keys must not conflict: {result:?}"
     );
-    let rows = rows_of(session.execute("SELECT COUNT(*) FROM b", &[]).await.unwrap());
+    let rows = rows_of(session.execute("SELECT COUNT(*) FROM b", &[]).unwrap());
     assert_eq!(rows[0].values[0], Value::Int64(4));
 }
 
-#[tokio::test]
-async fn defaults_apply_per_row_not_once() {
-    let mut session = session().await;
+#[test]
+fn defaults_apply_per_row_not_once() {
+    let mut session = session();
     session
         .execute(
             "CREATE TABLE b (id NUMBER PRIMARY KEY, v NUMBER DEFAULT 42)",
             &[],
         )
-        .await
         .unwrap();
     let insert = session
         .prepare("INSERT INTO b(id) VALUES(?)")
-        .await
         .unwrap();
     let batch: Vec<Vec<Value>> = (1..=4i64).map(|i| vec![Value::Int64(i)]).collect();
-    session.execute_many(&insert, &batch).await.unwrap();
+    session.execute_many(&insert, &batch).unwrap();
     let rows = rows_of(
         session
             .execute("SELECT v FROM b ORDER BY id", &[])
-            .await
             .unwrap(),
     );
     assert_eq!(rows.len(), 4);
@@ -167,27 +150,23 @@ async fn defaults_apply_per_row_not_once() {
     }
 }
 
-#[tokio::test]
-async fn sequences_advance_per_row() {
-    let mut session = session().await;
+#[test]
+fn sequences_advance_per_row() {
+    let mut session = session();
     session
         .execute("CREATE SEQUENCE seq_b START WITH 100", &[])
-        .await
         .unwrap();
     session
         .execute("CREATE TABLE b (id NUMBER PRIMARY KEY, v NUMBER)", &[])
-        .await
         .unwrap();
     let insert = session
         .prepare("INSERT INTO b VALUES(seq_b.NEXTVAL, ?)")
-        .await
         .unwrap();
     let batch: Vec<Vec<Value>> = (1..=3i64).map(|i| vec![Value::Int64(i)]).collect();
-    session.execute_many(&insert, &batch).await.unwrap();
+    session.execute_many(&insert, &batch).unwrap();
     let rows = rows_of(
         session
             .execute("SELECT id FROM b ORDER BY id", &[])
-            .await
             .unwrap(),
     );
     assert_eq!(rows.len(), 3);
@@ -197,25 +176,23 @@ async fn sequences_advance_per_row() {
     assert_eq!(rows[2].values[0], Value::Int64(102));
 }
 
-#[tokio::test]
-async fn batch_then_rollback_undoes_everything() {
-    let mut session = session().await;
+#[test]
+fn batch_then_rollback_undoes_everything() {
+    let mut session = session();
     session
         .execute("CREATE TABLE b (id NUMBER PRIMARY KEY, v NUMBER)", &[])
-        .await
         .unwrap();
-    session.execute("BEGIN", &[]).await.ok();
+    session.execute("BEGIN", &[]).ok();
     let insert = session
         .prepare("INSERT INTO b VALUES(?, ?)")
-        .await
         .unwrap();
     let batch: Vec<Vec<Value>> = (1..=10i64)
         .map(|i| vec![Value::Int64(i), Value::Int64(i)])
         .collect();
     // Explicit transaction: batch does not commit; rollback undoes it.
-    session.execute("START TRANSACTION", &[]).await.ok();
-    let _ = session.execute_many(&insert, &batch).await;
-    session.execute("ROLLBACK", &[]).await.unwrap();
-    let rows = rows_of(session.execute("SELECT COUNT(*) FROM b", &[]).await.unwrap());
+    session.execute("START TRANSACTION", &[]).ok();
+    let _ = session.execute_many(&insert, &batch);
+    session.execute("ROLLBACK", &[]).unwrap();
+    let rows = rows_of(session.execute("SELECT COUNT(*) FROM b", &[]).unwrap());
     assert_eq!(rows[0].values[0], Value::Int64(0));
 }

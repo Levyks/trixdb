@@ -1,6 +1,6 @@
 //! E5 resource inventory: zero-budget behavior, early-close bounded work,
 //! exact EOF, stuck-midfetch release and lease counting. These tests pin
-//! the resource contract â€” memory, snapshot leases and cancellation slots
+//! the resource contract Ã¢â‚¬â€ memory, snapshot leases and cancellation slots
 //! are accounted from acquisition until release, never leaked past the
 //! lifetime of the cursor or transaction that owns them.
 
@@ -8,7 +8,7 @@ use std::time::Instant;
 use trixdb_core::Value;
 use trixdb_sql::{Engine, Session, SessionConfig};
 
-async fn fixture(rows: i64, budget_bytes: u64) -> Session {
+fn fixture(rows: i64, budget_bytes: u64) -> Session {
     let engine = Engine::in_memory().unwrap();
     let mut config = SessionConfig::oracle();
     config.operator_budget_bytes = budget_bytes;
@@ -18,33 +18,30 @@ async fn fixture(rows: i64, budget_bytes: u64) -> Session {
             "CREATE TABLE ri (id NUMBER PRIMARY KEY, k NUMBER, v NUMBER)",
             &[],
         )
-        .await
         .unwrap();
     let stmt = session
         .prepare("INSERT INTO ri (id, k, v) VALUES (?, ?, ?)")
-        .await
         .unwrap();
     for chunk in (1..=rows).collect::<Vec<_>>().chunks(1000) {
         let batch: Vec<Vec<Value>> = chunk
             .iter()
             .map(|&i| vec![Value::Int64(i), Value::Int64(i % 7), Value::Int64(i)])
             .collect();
-        session.execute_many(&stmt, &batch).await.unwrap();
+        session.execute_many(&stmt, &batch).unwrap();
     }
-    session.commit().await.unwrap();
+    session.commit().unwrap();
     session
 }
 
 /// A literal zero byte budget still admits constant-space streaming work:
 /// rows examined are work, not retention, and a streaming COUNT retains
-/// only a handful of accumulator bytes â€” which even zero tolerance must
+/// only a handful of accumulator bytes Ã¢â‚¬â€ which even zero tolerance must
 /// not charge, because nothing is retained per row.
-#[tokio::test]
-async fn zero_budget_admits_streaming_count() {
-    let mut session = fixture(5_000, 0).await;
+#[test]
+fn zero_budget_admits_streaming_count() {
+    let mut session = fixture(5_000, 0);
     let mut cursor = session
         .query("SELECT COUNT(*) FROM ri", &[])
-        .await
         .unwrap();
     let mut rows = 0;
     while cursor.next_row().unwrap().is_some() {
@@ -54,13 +51,12 @@ async fn zero_budget_admits_streaming_count() {
 }
 
 /// The same zero budget stops a materializing sort immediately with a
-/// structured resource error â€” never a panic, never unbounded growth.
-#[tokio::test]
-async fn zero_budget_stops_sort_with_structured_error() {
-    let mut session = fixture(1_000, 0).await;
+/// structured resource error Ã¢â‚¬â€ never a panic, never unbounded growth.
+#[test]
+fn zero_budget_stops_sort_with_structured_error() {
+    let mut session = fixture(1_000, 0);
     let mut cursor = session
         .query("SELECT v FROM ri ORDER BY v", &[])
-        .await
         .unwrap();
     let mut error = None;
     loop {
@@ -81,14 +77,13 @@ async fn zero_budget_stops_sort_with_structured_error() {
 }
 
 /// Exact EOF at the embedded boundary: a cursor yields exactly the rows of
-/// the result and then fuses â€” repeated pulls after exhaustion return None
+/// the result and then fuses Ã¢â‚¬â€ repeated pulls after exhaustion return None
 /// without error, never duplicating or inventing rows.
-#[tokio::test]
-async fn exact_eof_fuses_after_last_row() {
-    let mut session = fixture(50, u64::MAX).await;
+#[test]
+fn exact_eof_fuses_after_last_row() {
+    let mut session = fixture(50, u64::MAX);
     let mut cursor = session
         .query("SELECT id FROM ri WHERE id <= 10 ORDER BY id", &[])
-        .await
         .unwrap();
     let mut seen = Vec::new();
     while let Some(row) = cursor.next_row().unwrap() {
@@ -105,17 +100,17 @@ async fn exact_eof_fuses_after_last_row() {
 
 /// Early close performs bounded work independent of table size. A
 /// close-after-one-row scan over 50k rows must cost a small fraction of
-/// the full scan over the same table â€” laziness is structural, so the
+/// the full scan over the same table Ã¢â‚¬â€ laziness is structural, so the
 /// margin is orders of magnitude rather than noise-level. The control is
 /// measured on the same table in the same session, so machine speed and
 /// noise cancel out of the ratio.
-#[tokio::test]
-async fn early_close_is_bounded_work() {
-    let mut session = fixture(50_000, u64::MAX).await;
+#[test]
+fn early_close_is_bounded_work() {
+    let mut session = fixture(50_000, u64::MAX);
 
     // Control: full scan cost on this table.
     let full_start = Instant::now();
-    let mut cursor = session.query("SELECT id FROM ri", &[]).await.unwrap();
+    let mut cursor = session.query("SELECT id FROM ri", &[]).unwrap();
     let mut rows = 0;
     while cursor.next_row().unwrap().is_some() {
         rows += 1;
@@ -123,11 +118,11 @@ async fn early_close_is_bounded_work() {
     assert_eq!(rows, 50_000);
     let full_elapsed = full_start.elapsed();
 
-    // Measured: open, pull exactly one row, drop â€” repeated for stability.
+    // Measured: open, pull exactly one row, drop Ã¢â‚¬â€ repeated for stability.
     let mut close_elapsed = std::time::Duration::ZERO;
     for _ in 0..20 {
         let start = Instant::now();
-        let mut cursor = session.query("SELECT id FROM ri", &[]).await.unwrap();
+        let mut cursor = session.query("SELECT id FROM ri", &[]).unwrap();
         let first = cursor.next_row().unwrap();
         assert!(first.is_some(), "the one fetched row exists");
         drop(cursor);
@@ -143,11 +138,11 @@ async fn early_close_is_bounded_work() {
 /// A cursor abandoned mid-stream releases its session-visible resources:
 /// the session remains fully usable, a later cancellation cannot reach
 /// into the dead cursor's generation, and new statements stream normally.
-#[tokio::test]
-async fn stuck_midfetch_releases_session_state() {
-    let mut session = fixture(5_000, u64::MAX).await;
+#[test]
+fn stuck_midfetch_releases_session_state() {
+    let mut session = fixture(5_000, u64::MAX);
     {
-        let mut cursor = session.query("SELECT id FROM ri", &[]).await.unwrap();
+        let mut cursor = session.query("SELECT id FROM ri", &[]).unwrap();
         cursor.next_row().unwrap().expect("row 1");
         cursor.next_row().unwrap().expect("row 2");
         // Drop mid-stream: 4,998 rows never fetched.
@@ -155,18 +150,16 @@ async fn stuck_midfetch_releases_session_state() {
     // The session answers new work immediately and correctly.
     let mut cursor = session
         .query("SELECT COUNT(*) FROM ri", &[])
-        .await
         .unwrap();
     let row = cursor.next_row().unwrap().expect("count row");
     assert_eq!(row.values[0], Value::Int64(5_000));
     drop(cursor);
 
-    // Cancelling now â€” with no statement in flight â€” must not disturb the
+    // Cancelling now Ã¢â‚¬â€ with no statement in flight Ã¢â‚¬â€ must not disturb the
     // next statement: no stale generation may be armed by the dead cursor.
     session.cancellation().cancel();
     let mut cursor = session
         .query("SELECT id FROM ri WHERE id <= 3 ORDER BY id", &[])
-        .await
         .unwrap();
     let mut count = 0;
     while cursor.next_row().unwrap().is_some() {
@@ -176,21 +169,20 @@ async fn stuck_midfetch_releases_session_state() {
 }
 
 /// Writer-lease counting: transactions pin exactly one lease while open
-/// and release it on every terminal path â€” commit, rollback and drop.
-#[tokio::test]
-async fn writer_leases_are_counted_until_released() {
+/// and release it on every terminal path Ã¢â‚¬â€ commit, rollback and drop.
+#[test]
+fn writer_leases_are_counted_until_released() {
     let engine = Engine::in_memory().unwrap();
     let mut session = engine.session(SessionConfig::oracle());
     session
         .execute("CREATE TABLE lt (id NUMBER PRIMARY KEY)", &[])
-        .await
         .unwrap();
     let storage = engine.storage().clone();
     let baseline = storage.live_writer_leases();
 
     // Oracle config does not autocommit: the DDL above leaves a transaction
     // open. Commit it away to reach a clean baseline first.
-    session.commit().await.unwrap();
+    session.commit().unwrap();
     let settled = storage.live_writer_leases();
     assert!(
         settled <= baseline,
@@ -200,7 +192,6 @@ async fn writer_leases_are_counted_until_released() {
     // Open transaction: one lease pinned.
     session
         .execute("INSERT INTO lt (id) VALUES (1)", &[])
-        .await
         .unwrap();
     let open = storage.live_writer_leases();
     assert_eq!(
@@ -210,22 +201,20 @@ async fn writer_leases_are_counted_until_released() {
     );
 
     // Commit releases it.
-    session.commit().await.unwrap();
+    session.commit().unwrap();
     assert_eq!(storage.live_writer_leases(), settled);
 
     // Rollback releases it.
     session
         .execute("INSERT INTO lt (id) VALUES (2)", &[])
-        .await
         .unwrap();
     assert_eq!(storage.live_writer_leases(), settled + 1);
-    session.rollback().await.unwrap();
+    session.rollback().unwrap();
     assert_eq!(storage.live_writer_leases(), settled);
 
     // Drop of the whole session releases it.
     session
         .execute("INSERT INTO lt (id) VALUES (3)", &[])
-        .await
         .unwrap();
     assert_eq!(storage.live_writer_leases(), settled + 1);
     drop(session);

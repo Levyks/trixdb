@@ -11,10 +11,9 @@
 use trixdb_core::Value;
 use trixdb_sql::{Engine, Session, SessionConfig, prepared::Outcome};
 
-async fn rows_of(session: &mut Session, sql: &str) -> Vec<Vec<Value>> {
+fn rows_of(session: &mut Session, sql: &str) -> Vec<Vec<Value>> {
     let execution = session
         .execute(sql, &[])
-        .await
         .unwrap_or_else(|e| panic!("{sql} failed: {e}"));
     let Outcome::Rows(rows) = execution.outcome else {
         panic!("rows expected for {sql}");
@@ -26,7 +25,7 @@ async fn rows_of(session: &mut Session, sql: &str) -> Vec<Vec<Value>> {
         .collect()
 }
 
-async fn fixture() -> Session {
+fn fixture() -> Session {
     let engine = Engine::in_memory().unwrap();
     let mut session = engine.session(SessionConfig::mysql());
     session
@@ -34,16 +33,14 @@ async fn fixture() -> Session {
             "CREATE TABLE mysql_dt(id INTEGER PRIMARY KEY, d DATE, t datetime(6))",
             &[],
         )
-        .await
         .unwrap();
     session
         .execute(
             "INSERT INTO mysql_dt VALUES(1,'2022-04-05 18:30:31','2022-04-05 18:30:31.123456')",
             &[],
         )
-        .await
         .unwrap();
-    session.execute("COMMIT", &[]).await.unwrap();
+    session.execute("COMMIT", &[]).unwrap();
     session
 }
 
@@ -54,10 +51,10 @@ fn micros_of(value: &Value) -> i64 {
     }
 }
 
-#[tokio::test]
-async fn mysql_date_discards_time_datetime_keeps_fractions() {
-    let mut session = fixture().await;
-    let rows = rows_of(&mut session, "SELECT d, t FROM mysql_dt").await;
+#[test]
+fn mysql_date_discards_time_datetime_keeps_fractions() {
+    let mut session = fixture();
+    let rows = rows_of(&mut session, "SELECT d, t FROM mysql_dt");
     assert_eq!(rows.len(), 1);
     let d = micros_of(&rows[0][0]);
     let t = micros_of(&rows[0][1]);
@@ -69,14 +66,13 @@ async fn mysql_date_discards_time_datetime_keeps_fractions() {
     assert_eq!(t / 1_000_000 % 86_400, 18 * 3600 + 30 * 60 + 31);
 }
 
-#[tokio::test]
-async fn mysql_columns_report_date_and_datetime() {
-    let mut session = fixture().await;
+#[test]
+fn mysql_columns_report_date_and_datetime() {
+    let mut session = fixture();
     let rows = rows_of(
         &mut session,
         "SELECT COLUMN_NAME, DATA_TYPE FROM information_schema.columns WHERE table_name='mysql_dt' ORDER BY ordinal_position",
-    )
-    .await;
+    );
     let types: Vec<(String, String)> = rows
         .iter()
         .map(|r| match (&r[0], &r[1]) {
@@ -94,8 +90,8 @@ async fn mysql_columns_report_date_and_datetime() {
     );
 }
 
-#[tokio::test]
-async fn mysql_show_create_renders_date_type_and_indexes() {
+#[test]
+fn mysql_show_create_renders_date_type_and_indexes() {
     let engine = Engine::in_memory().unwrap();
     let mut session = engine.session(SessionConfig::mysql());
     session
@@ -103,11 +99,10 @@ async fn mysql_show_create_renders_date_type_and_indexes() {
             "CREATE TABLE constraints_test(id INTEGER PRIMARY KEY, email VARCHAR(40) UNIQUE, name VARCHAR(30) DEFAULT 'none', d DATE)",
             &[],
         )
-        .await
         .unwrap();
-    session.execute("CREATE INDEX name_ix ON constraints_test (name)", &[]).await.unwrap();
-    session.execute("COMMIT", &[]).await.unwrap();
-    let rows = rows_of(&mut session, "SHOW CREATE TABLE constraints_test").await;
+    session.execute("CREATE INDEX name_ix ON constraints_test (name)", &[]).unwrap();
+    session.execute("COMMIT", &[]).unwrap();
+    let rows = rows_of(&mut session, "SHOW CREATE TABLE constraints_test");
     let Value::Varchar(ddl) = &rows[0][1] else {
         panic!("ddl text expected");
     };
@@ -118,18 +113,17 @@ async fn mysql_show_create_renders_date_type_and_indexes() {
     assert!(ddl.contains("KEY `name_ix`"), "plain indexes render: {ddl}");
 }
 
-#[tokio::test]
-async fn mysql_view_columns_appear_in_information_schema() {
+#[test]
+fn mysql_view_columns_appear_in_information_schema() {
     let engine = Engine::in_memory().unwrap();
     let mut session = engine.session(SessionConfig::mysql());
-    session.execute("CREATE TABLE a (id INTEGER PRIMARY KEY, k INTEGER)", &[]).await.unwrap();
-    session.execute("CREATE VIEW v_probe AS SELECT id, k FROM a", &[]).await.unwrap();
-    session.execute("COMMIT", &[]).await.unwrap();
+    session.execute("CREATE TABLE a (id INTEGER PRIMARY KEY, k INTEGER)", &[]).unwrap();
+    session.execute("CREATE VIEW v_probe AS SELECT id, k FROM a", &[]).unwrap();
+    session.execute("COMMIT", &[]).unwrap();
     let rows = rows_of(
         &mut session,
         "SELECT COLUMN_NAME FROM information_schema.columns WHERE table_name='v_probe' ORDER BY ordinal_position",
-    )
-    .await;
+    );
     let names: Vec<String> = rows
         .iter()
         .map(|r| match &r[0] {
@@ -137,18 +131,18 @@ async fn mysql_view_columns_appear_in_information_schema() {
             other => panic!("unexpected {other:?}"),
         })
         .collect();
-    // View-inferred column names are canonical keys â€” spelling capture for
+    // View-inferred column names are canonical keys Ã¢â‚¬â€ spelling capture for
     // inferred view columns is a documented fidelity gap (tracked in the
     // acceptance ledger); the audit defect was their total absence.
     assert_eq!(names, vec!["ID".to_string(), "K".to_string()], "view columns must appear");
 }
 
-#[tokio::test]
-async fn mysql_connect_by_is_dialect_error_not_internal() {
+#[test]
+fn mysql_connect_by_is_dialect_error_not_internal() {
     let engine = Engine::in_memory().unwrap();
     let mut session = engine.session(SessionConfig::mysql());
-    session.execute("CREATE TABLE a (id INTEGER PRIMARY KEY)", &[]).await.unwrap();
-    let result = session.execute("SELECT LEVEL FROM a CONNECT BY LEVEL <= 1", &[]).await;
+    session.execute("CREATE TABLE a (id INTEGER PRIMARY KEY)", &[]).unwrap();
+    let result = session.execute("SELECT LEVEL FROM a CONNECT BY LEVEL <= 1", &[]);
     let err = match result {
         Err(e) => e,
         Ok(execution) => {
@@ -172,17 +166,16 @@ async fn mysql_connect_by_is_dialect_error_not_internal() {
     );
 }
 
-#[tokio::test]
-async fn oracle_date_still_keeps_seconds() {
+#[test]
+fn oracle_date_still_keeps_seconds() {
     // Cross-check the canonical split: Oracle DATE semantics unchanged.
     let engine = Engine::in_memory().unwrap();
     let mut session = engine.session(SessionConfig::oracle());
-    session.execute("CREATE TABLE od (d DATE)", &[]).await.unwrap();
+    session.execute("CREATE TABLE od (d DATE)", &[]).unwrap();
     session
         .execute("INSERT INTO od VALUES (TIMESTAMP '2022-04-05 18:30:31.999')", &[])
-        .await
         .unwrap();
-    let rows = rows_of(&mut session, "SELECT d FROM od").await;
+    let rows = rows_of(&mut session, "SELECT d FROM od");
     let v = micros_of(&rows[0][0]);
     assert_eq!(v % 1_000_000, 0, "Oracle DATE truncates to seconds");
     assert_ne!(v % 86_400_000_000, 0, "Oracle DATE keeps time-of-day");

@@ -28,7 +28,7 @@ pub type SequenceCurrval = HashMap<u32, i64>;
 /// row, so a row that fails mid-projection cannot leak half-materialized
 /// state into its successor — though allocated values stay consumed, exactly
 /// like Oracle.
-pub async fn evaluate_deferred_projection(
+pub fn evaluate_deferred_projection(
     storage: &Storage,
     catalog: &crate::catalog::CatalogState,
     deferred: &DeferredProjection,
@@ -53,7 +53,7 @@ pub async fn evaluate_deferred_projection(
                     "sequence {schema}.{name} was recreated since the statement was planned"
                 )));
             }
-            let value = next_sequence_value_committed(storage, &sequence).await?;
+            let value = next_sequence_value_committed(storage, &sequence)?;
             row_values.insert(id, value);
             currval.insert(id, value);
         }
@@ -73,7 +73,7 @@ pub async fn evaluate_deferred_projection(
 /// reference replaced by literals ready for synchronous evaluation. When no
 /// expression references a sequence the original tree is returned unchanged
 /// and nothing is allocated.
-pub async fn allocate_for_row_exprs(
+pub fn allocate_for_row_exprs(
     storage: &Storage,
     catalog: &crate::catalog::CatalogState,
     exprs: &[crate::expr::BoundExpr],
@@ -95,7 +95,7 @@ pub async fn allocate_for_row_exprs(
                 "sequence {schema}.{name} was recreated since the statement was planned"
             )));
         }
-        let value = next_sequence_value_committed(storage, &sequence).await?;
+        let value = next_sequence_value_committed(storage, &sequence)?;
         row_values.insert(id, value);
         currval.insert(id, value);
     }

@@ -12,7 +12,6 @@ redb.workspace = true
 rust_decimal = { workspace = true, features = ["serde-str"] }
 serde.workspace = true
 thiserror.workspace = true
-tokio.workspace = true
 tracing.workspace = true
 
 [features]
@@ -21,5 +20,4 @@ tracing.workspace = true
 fault-injection = []
 
 [dev-dependencies]
-tokio.workspace = true
 tempfile = "3"

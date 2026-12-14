@@ -47,7 +47,7 @@ pub struct WriteEnv<'a> {
     pub cancel: crate::cancel::Cancel,
 }
 
-pub async fn insert(
+pub fn insert(
     txn: &mut Transaction,
     env: &WriteEnv<'_>,
     config: &SessionConfig,
@@ -74,8 +74,7 @@ pub async fn insert(
         target_columns.len(),
         sequence_currval,
         env.cancel.clone(),
-    )
-    .await?;
+    )?;
     // VALUES expressions evaluate here — once per row at the async boundary —
     // so sequence references allocate exactly once per inserted row in
     // first-use order (Q2.2). INSERT SELECT rows arrive already evaluated by
@@ -98,8 +97,7 @@ pub async fn insert(
                     catalog,
                     &exprs,
                     sequence_currval,
-                )
-                .await?;
+                )?;
                 let mut expr_iter = materialized.iter();
                 let mut cells = Vec::with_capacity(row.len());
                 for cell in &row {
@@ -125,8 +123,7 @@ pub async fn insert(
                 table.id,
                 u64::try_from(rows.len())
                     .map_err(|_| DbError::Internal("insert row count overflow".into()))?,
-            )
-            .await?,
+            )?,
         )
     } else {
         None
@@ -141,7 +138,7 @@ pub async fn insert(
         if row_number % 256 == 0 {
             env.cancel.check()?;
             if row_number != 0 {
-                tokio::task::yield_now().await;
+                std::thread::yield_now();
             }
         }
         let rowid = match first_rowid {
@@ -157,10 +154,9 @@ pub async fn insert(
             None => None,
         };
         let row = program
-            .prepare_row(storage, catalog, &input, rowid, sequence_currval)
-            .await?;
+            .prepare_row(storage, catalog, &input, rowid, sequence_currval)?;
         let partition =
-            find_or_create_partition(txn, storage, catalog, live_catalog, &table, &row).await?;
+            find_or_create_partition(txn, storage, catalog, live_catalog, &table, &row)?;
         write_row_and_indexes_visible(txn, catalog, &table, partition.id, &row)?;
         affected += 1;
     }
@@ -256,7 +252,7 @@ impl InsertProgram {
     /// Prepare one physical row from input cells using the compiled default
     /// programs: sequences allocate and expressions evaluate at this row's
     /// boundary, exactly as the uncached path did per row.
-    pub(crate) async fn prepare_row(
+    pub(crate) fn prepare_row(
         &self,
         storage: &Storage,
         catalog: &crate::catalog::CatalogState,
@@ -295,8 +291,7 @@ impl InsertProgram {
                             catalog,
                             std::slice::from_ref(bound),
                             sequence_currval,
-                        )
-                        .await?;
+                        )?;
                         let value = materialized
                             .first()
                             .expect("one in one out")
@@ -366,7 +361,7 @@ pub enum InsertInputRows {
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn insert_input_rows(
+fn insert_input_rows(
     txn: &Transaction,
     storage: &Storage,
     catalog: &crate::catalog::CatalogState,
@@ -472,8 +467,7 @@ async fn insert_input_rows(
                         &deferred,
                         rows,
                         sequence_currval,
-                    )
-                    .await?
+                    )?
                 }
                 None => rows,
             };
@@ -521,7 +515,7 @@ fn validate_not_null(table: &TableDef, row: &[Value]) -> Result<(), DbError> {
     Ok(())
 }
 
-pub async fn update(
+pub fn update(
     txn: &mut Transaction,
     env: &WriteEnv<'_>,
     config: &SessionConfig,
@@ -621,7 +615,7 @@ pub async fn update(
         if visited.is_multiple_of(256) {
             env.cancel.check()?;
             if visited != 0 {
-                tokio::task::yield_now().await;
+                std::thread::yield_now();
             }
         }
         let original = Row::new(located.values.clone());
@@ -634,8 +628,7 @@ pub async fn update(
         let exprs: Vec<crate::expr::BoundExpr> =
             assignments.iter().map(|(_, expr)| expr.clone()).collect();
         let materialized =
-            crate::seqproj::allocate_for_row_exprs(storage, catalog, &exprs, sequence_currval)
-                .await?;
+            crate::seqproj::allocate_for_row_exprs(storage, catalog, &exprs, sequence_currval)?;
         for ((column_idx, _), expr) in assignments.iter().zip(&materialized) {
             let value = expr.eval(&original, None)?;
             new_values[*column_idx] = coerce_value(value, &table.columns[*column_idx].data_type)?;
@@ -651,8 +644,7 @@ pub async fn update(
             txn.put(located.partition, located.key.clone(), encoded);
         } else {
             let target_partition =
-                find_or_create_partition(txn, storage, catalog, live_catalog, &table, &new_values)
-                    .await?;
+                find_or_create_partition(txn, storage, catalog, live_catalog, &table, &new_values)?;
             delete_row_and_indexes(
                 txn,
                 &table,

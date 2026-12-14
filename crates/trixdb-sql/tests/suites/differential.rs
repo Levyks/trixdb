@@ -1,6 +1,6 @@
 //! Differential correctness suite: every statement script runs under the
 //! stock engine, under each individual plan-control switch, under all
-//! switches together, and â€” for generated tiny cases â€” under all 64 switch
+//! switches together, and Ã¢â‚¬â€ for generated tiny cases Ã¢â‚¬â€ under all 64 switch
 //! combinations. Results must be identical in every run, and the execution
 //! counters must prove that a requested alternative path actually executed.
 //!
@@ -50,11 +50,11 @@ fn canonical_row(row: &[Value]) -> String {
         .join("|")
 }
 
-async fn run_statement(session: &mut Session, sql: &str, ordered: bool) -> Outcome {
-    match session.execute(sql, &[]).await {
+fn run_statement(session: &mut Session, sql: &str, ordered: bool) -> Outcome {
+    match session.execute(sql, &[]) {
         Ok(result) => match result.outcome {
             trixdb_sql::Outcome::Rows(_) => {
-                let (schema, rows) = rows_and_schema(result).await;
+                let (schema, rows) = rows_and_schema(result);
                 let mut encoded: Vec<String> = rows.iter().map(|row| canonical_row(row)).collect();
                 if !ordered {
                     encoded.sort();
@@ -104,7 +104,7 @@ struct Script {
     export_tables: Vec<String>,
 }
 
-async fn run_script(
+fn run_script(
     fixture: &mut Fixture,
     script: &Script,
     controls: PlanControls,
@@ -113,11 +113,11 @@ async fn run_script(
     fixture.alice.reset_plan_stats();
     let mut trace = Vec::new();
     for step in &script.steps {
-        trace.push(run_statement(&mut fixture.alice, &step.sql, step.ordered).await);
+        trace.push(run_statement(&mut fixture.alice, &step.sql, step.ordered));
     }
     for table in &script.export_tables {
         let export = format!("SELECT * FROM {table}");
-        trace.push(run_statement(&mut fixture.alice, &export, false).await);
+        trace.push(run_statement(&mut fixture.alice, &export, false));
     }
     let stats = fixture.alice.plan_stats();
     (trace, stats)
@@ -191,14 +191,14 @@ fn switch_name(index: usize) -> &'static str {
 /// stock trace is the reference; every controlled trace must equal it, and
 /// each switch must produce counter evidence that its alternative path
 /// actually executed.
-async fn differential_fixture(backend: Backend, script: &Script) {
-    let mut fixture = Fixture::new(backend).await;
-    let (reference, stock_stats) = run_script(&mut fixture, script, ALL_OFF).await;
+fn differential_fixture(backend: Backend, script: &Script) {
+    let mut fixture = Fixture::new(backend);
+    let (reference, stock_stats) = run_script(&mut fixture, script, ALL_OFF);
 
     for switch in 0..6 {
-        let mut fixture = Fixture::new(backend).await;
+        let mut fixture = Fixture::new(backend);
         let controls = single_switch(switch);
-        let (trace, stats) = run_script(&mut fixture, script, controls).await;
+        let (trace, stats) = run_script(&mut fixture, script, controls);
         assert_eq!(
             trace,
             reference,
@@ -209,8 +209,8 @@ async fn differential_fixture(backend: Backend, script: &Script) {
         assert_path_evidence(script, switch, stock_stats, stats);
     }
 
-    let mut fixture = Fixture::new(backend).await;
-    let (trace, _) = run_script(&mut fixture, script, ALL_ON).await;
+    let mut fixture = Fixture::new(backend);
+    let (trace, _) = run_script(&mut fixture, script, ALL_ON);
     assert_eq!(
         trace, reference,
         "script {} diverged under all switches",
@@ -439,7 +439,7 @@ fn number_key_script() -> Script {
             ),
             Step::unordered("CREATE INDEX diff_num_amount ON diff_num (amount)"),
             // Mixed representations: integer input keeps the Int64 fast path,
-            // decimal input stores Decimal â€” same NUMBER values either way.
+            // decimal input stores Decimal Ã¢â‚¬â€ same NUMBER values either way.
             Step::unordered("INSERT INTO diff_num VALUES (1, 'one', 10.5)"),
             Step::unordered("INSERT INTO diff_num VALUES (2.0, 'two', 20)"),
             Step::unordered("INSERT INTO diff_num VALUES (3, 'three', 30.25)"),
@@ -484,74 +484,74 @@ fn number_join_script() -> Script {
     }
 }
 
-#[tokio::test]
-async fn differential_simple_select_memory() {
-    differential_fixture(Backend::Memory, &simple_select_script()).await;
+#[test]
+fn differential_simple_select_memory() {
+    differential_fixture(Backend::Memory, &simple_select_script());
 }
 
-#[tokio::test]
-async fn differential_simple_select_file() {
-    differential_fixture(Backend::File, &simple_select_script()).await;
+#[test]
+fn differential_simple_select_file() {
+    differential_fixture(Backend::File, &simple_select_script());
 }
 
-#[tokio::test]
-async fn differential_join_memory() {
-    differential_fixture(Backend::Memory, &join_script()).await;
+#[test]
+fn differential_join_memory() {
+    differential_fixture(Backend::Memory, &join_script());
 }
 
-#[tokio::test]
-async fn differential_join_file() {
-    differential_fixture(Backend::File, &join_script()).await;
+#[test]
+fn differential_join_file() {
+    differential_fixture(Backend::File, &join_script());
 }
 
-#[tokio::test]
-async fn differential_number_keys_memory() {
-    differential_fixture(Backend::Memory, &number_key_script()).await;
+#[test]
+fn differential_number_keys_memory() {
+    differential_fixture(Backend::Memory, &number_key_script());
 }
 
-#[tokio::test]
-async fn differential_number_keys_file() {
-    differential_fixture(Backend::File, &number_key_script()).await;
+#[test]
+fn differential_number_keys_file() {
+    differential_fixture(Backend::File, &number_key_script());
 }
 
-#[tokio::test]
-async fn differential_number_join_memory() {
-    differential_fixture(Backend::Memory, &number_join_script()).await;
+#[test]
+fn differential_number_join_memory() {
+    differential_fixture(Backend::Memory, &number_join_script());
 }
 
-#[tokio::test]
-async fn differential_number_join_file() {
-    differential_fixture(Backend::File, &number_join_script()).await;
+#[test]
+fn differential_number_join_file() {
+    differential_fixture(Backend::File, &number_join_script());
 }
 
-#[tokio::test]
-async fn differential_errors_memory() {
-    differential_fixture(Backend::Memory, &error_semantics_script()).await;
+#[test]
+fn differential_errors_memory() {
+    differential_fixture(Backend::Memory, &error_semantics_script());
 }
 
-#[tokio::test]
-async fn differential_errors_file() {
-    differential_fixture(Backend::File, &error_semantics_script()).await;
+#[test]
+fn differential_errors_file() {
+    differential_fixture(Backend::File, &error_semantics_script());
 }
 
-#[tokio::test]
-async fn differential_partition_pruning_memory() {
-    differential_fixture(Backend::Memory, &pruning_script()).await;
+#[test]
+fn differential_partition_pruning_memory() {
+    differential_fixture(Backend::Memory, &pruning_script());
 }
 
-#[tokio::test]
-async fn differential_partition_pruning_file() {
-    differential_fixture(Backend::File, &pruning_script()).await;
+#[test]
+fn differential_partition_pruning_file() {
+    differential_fixture(Backend::File, &pruning_script());
 }
 
 // ---------------------------------------------------------------------------
 // Handwritten expected results independent of the engine
 // ---------------------------------------------------------------------------
 
-#[tokio::test]
-async fn handwritten_expected_simple_select() {
-    let mut fixture = Fixture::new(Backend::Memory).await;
-    let (trace, _) = run_script(&mut fixture, &simple_select_script(), ALL_OFF).await;
+#[test]
+fn handwritten_expected_simple_select() {
+    let mut fixture = Fixture::new(Backend::Memory);
+    let (trace, _) = run_script(&mut fixture, &simple_select_script(), ALL_OFF);
     // Step 4: point lookup id=1 returns exactly alice's row.
     let Outcome::Rows { rows, .. } = &trace[4] else {
         panic!("step 4 must be rows: {:?}", trace[4])
@@ -575,10 +575,10 @@ async fn handwritten_expected_simple_select() {
     assert_eq!(rows.len(), 3, "export multiset: {rows:?}");
 }
 
-#[tokio::test]
-async fn handwritten_expected_join_counts() {
-    let mut fixture = Fixture::new(Backend::Memory).await;
-    let (trace, _) = run_script(&mut fixture, &join_script(), ALL_OFF).await;
+#[test]
+fn handwritten_expected_join_counts() {
+    let mut fixture = Fixture::new(Backend::Memory);
+    let (trace, _) = run_script(&mut fixture, &join_script(), ALL_OFF);
     // Step 11: COUNT over the join is 3 (two rows for account 1, one for 2;
     // account 3 and the NULL-key row never match).
     let Outcome::Rows { rows, .. } = &trace[11] else {
@@ -592,7 +592,7 @@ async fn handwritten_expected_join_counts() {
 // Generated tiny cases: all 64 switch combinations
 // ---------------------------------------------------------------------------
 
-/// xorshift64* â€” fixed-seed deterministic generator. No wall clock, no
+/// xorshift64* Ã¢â‚¬â€ fixed-seed deterministic generator. No wall clock, no
 /// system entropy: every run of this suite sees identical objects.
 struct Rng(u64);
 
@@ -681,12 +681,12 @@ fn generated_script(seed: u64) -> Script {
     }
 }
 
-#[tokio::test]
-async fn differential_generated_all_64_combinations_memory() {
+#[test]
+fn differential_generated_all_64_combinations_memory() {
     for seed in [0xC0FFEE, 0x5EED] {
         let script = generated_script(seed);
-        let mut fixture = Fixture::new(Backend::Memory).await;
-        let (reference, _) = run_script(&mut fixture, &script, ALL_OFF).await;
+        let mut fixture = Fixture::new(Backend::Memory);
+        let (reference, _) = run_script(&mut fixture, &script, ALL_OFF);
         // Every step must succeed or fail identically; sanity: the reference
         // run itself must not contain internal errors.
         for outcome in &reference {
@@ -699,8 +699,8 @@ async fn differential_generated_all_64_combinations_memory() {
         }
         for bits in 0..64 {
             let controls = combination(bits);
-            let mut fixture = Fixture::new(Backend::Memory).await;
-            let (trace, _) = run_script(&mut fixture, &script, controls).await;
+            let mut fixture = Fixture::new(Backend::Memory);
+            let (trace, _) = run_script(&mut fixture, &script, controls);
             assert_eq!(
                 trace, reference,
                 "generated seed {seed:#x} diverged under combination {bits:06b}"
@@ -709,15 +709,15 @@ async fn differential_generated_all_64_combinations_memory() {
     }
 }
 
-#[tokio::test]
-async fn differential_generated_all_64_combinations_file() {
+#[test]
+fn differential_generated_all_64_combinations_file() {
     let script = generated_script(0xC0FFEE);
-    let mut fixture = Fixture::new(Backend::File).await;
-    let (reference, _) = run_script(&mut fixture, &script, ALL_OFF).await;
+    let mut fixture = Fixture::new(Backend::File);
+    let (reference, _) = run_script(&mut fixture, &script, ALL_OFF);
     for bits in 0..64 {
         let controls = combination(bits);
-        let mut fixture = Fixture::new(Backend::File).await;
-        let (trace, _) = run_script(&mut fixture, &script, controls).await;
+        let mut fixture = Fixture::new(Backend::File);
+        let (trace, _) = run_script(&mut fixture, &script, controls);
         assert_eq!(
             trace, reference,
             "generated file seed diverged under combination {bits:06b}"
@@ -733,10 +733,10 @@ async fn differential_generated_all_64_combinations_file() {
 /// then compare final table state under each single switch. Sessions use
 /// explicit transactions (not autocommit) so rollback discards are part of
 /// the compared state.
-#[tokio::test]
-async fn differential_transaction_shapes() {
-    async fn trace(backend: Backend, controls: PlanControls) -> Vec<Outcome> {
-        let mut fixture = Fixture::new(backend).await;
+#[test]
+fn differential_transaction_shapes() {
+    fn trace(backend: Backend, controls: PlanControls) -> Vec<Outcome> {
+        let mut fixture = Fixture::new(backend);
         fixture.alice.set_plan_controls(controls);
         fixture.bob.set_plan_controls(controls);
         let mut out = Vec::new();
@@ -744,29 +744,27 @@ async fn differential_transaction_shapes() {
             "CREATE TABLE txn_t (id INTEGER PRIMARY KEY, v INTEGER)",
             "INSERT INTO txn_t VALUES (1, 1)",
         ] {
-            out.push(run_statement(&mut fixture.alice, step, false).await);
+            out.push(run_statement(&mut fixture.alice, step, false));
         }
-        fixture.alice.commit().await.unwrap();
+        fixture.alice.commit().unwrap();
         // Uncommitted insert invisible to the other session; committed row
         // visible.
-        out.push(run_statement(&mut fixture.bob, "INSERT INTO txn_t VALUES (2, 2)", false).await);
+        out.push(run_statement(&mut fixture.bob, "INSERT INTO txn_t VALUES (2, 2)", false));
         out.push(
             run_statement(
                 &mut fixture.alice,
                 "SELECT id, v FROM txn_t ORDER BY id",
                 true,
-            )
-            .await,
+            ),
         );
         // Rollback discards the second row.
-        fixture.bob.rollback().await.unwrap();
+        fixture.bob.rollback().unwrap();
         out.push(
             run_statement(
                 &mut fixture.alice,
                 "SELECT id, v FROM txn_t ORDER BY id",
                 true,
-            )
-            .await,
+            ),
         );
         // Update + commit through the writer session.
         out.push(
@@ -774,24 +772,22 @@ async fn differential_transaction_shapes() {
                 &mut fixture.bob,
                 "UPDATE txn_t SET v = 10 WHERE id = 1",
                 false,
-            )
-            .await,
+            ),
         );
-        fixture.bob.commit().await.unwrap();
+        fixture.bob.commit().unwrap();
         out.push(
             run_statement(
                 &mut fixture.alice,
                 "SELECT id, v FROM txn_t ORDER BY id",
                 true,
-            )
-            .await,
+            ),
         );
         out
     }
 
-    let reference = trace(Backend::Memory, ALL_OFF).await;
+    let reference = trace(Backend::Memory, ALL_OFF);
     for switch in 0..6 {
-        let controlled = trace(Backend::Memory, single_switch(switch)).await;
+        let controlled = trace(Backend::Memory, single_switch(switch));
         assert_eq!(
             controlled,
             reference,
@@ -799,7 +795,7 @@ async fn differential_transaction_shapes() {
             switch_name(switch)
         );
     }
-    let all = trace(Backend::Memory, ALL_ON).await;
+    let all = trace(Backend::Memory, ALL_ON);
     assert_eq!(
         all, reference,
         "transaction shape diverged under all switches"
@@ -810,11 +806,11 @@ async fn differential_transaction_shapes() {
 // Counter self-test: evidence plumbing counts what it claims
 // ---------------------------------------------------------------------------
 
-#[tokio::test]
-async fn counters_distinguish_execution_paths() {
-    let mut fixture = Fixture::new(Backend::Memory).await;
+#[test]
+fn counters_distinguish_execution_paths() {
+    let mut fixture = Fixture::new(Backend::Memory);
     let script = simple_select_script();
-    let (_, stock) = run_script(&mut fixture, &script, ALL_OFF).await;
+    let (_, stock) = run_script(&mut fixture, &script, ALL_OFF);
     // Stock uses the simple fast path for the point lookups and decodes
     // projections for the narrow SELECTs.
     assert!(stock.simple_selects > 0, "stock stats: {stock:?}");
@@ -825,15 +821,15 @@ async fn counters_distinguish_execution_paths() {
         "repeated SQL must hit the parse cache"
     );
 
-    let mut fixture = Fixture::new(Backend::Memory).await;
-    let (_, scan) = run_script(&mut fixture, &join_script(), ALL_OFF).await;
+    let mut fixture = Fixture::new(Backend::Memory);
+    let (_, scan) = run_script(&mut fixture, &join_script(), ALL_OFF);
     assert!(
         scan.join_lookup_scans > 0,
         "selective inner join must use lookup scans in stock mode: {scan:?}"
     );
 
-    let mut fixture = Fixture::new(Backend::Memory).await;
-    let (_, pruning) = run_script(&mut fixture, &pruning_script(), ALL_OFF).await;
+    let mut fixture = Fixture::new(Backend::Memory);
+    let (_, pruning) = run_script(&mut fixture, &pruning_script(), ALL_OFF);
     assert!(
         pruning.partitions_pruned > 0,
         "bounded partition scan must prune in stock mode: {pruning:?}"
@@ -844,9 +840,9 @@ async fn counters_distinguish_execution_paths() {
 // Reopen consistency: file state survives close/reopen under either control
 // ---------------------------------------------------------------------------
 
-#[tokio::test]
-async fn file_reopen_preserves_committed_state() {
-    let mut fixture = Fixture::new(Backend::File).await;
+#[test]
+fn file_reopen_preserves_committed_state() {
+    let mut fixture = Fixture::new(Backend::File);
     assert_eq!(fixture.backend, Backend::File);
     fixture
         .alice
@@ -854,21 +850,18 @@ async fn file_reopen_preserves_committed_state() {
             "CREATE TABLE reopen_t (id INTEGER PRIMARY KEY, v VARCHAR2(10))",
             &[],
         )
-        .await
         .unwrap();
     fixture
         .alice
         .execute("INSERT INTO reopen_t VALUES (1, 'one')", &[])
-        .await
         .unwrap();
-    fixture.alice.commit().await.unwrap();
-    fixture.reopen().await;
+    fixture.alice.commit().unwrap();
+    fixture.reopen();
     let result = fixture
         .alice
         .execute("SELECT id, v FROM reopen_t ORDER BY id", &[])
-        .await
         .unwrap();
-    let rows = rows(result).await;
+    let rows = rows(result);
     assert_eq!(
         rows,
         vec![vec![

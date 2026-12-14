@@ -13,22 +13,15 @@
 //! use trixdb::{Database, DbError, Outcome, Value};
 //!
 //! # fn main() -> Result<(), DbError> {
-//! # let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
-//! # rt.block_on(async {
-//! # scenario().await
-//! # })
-//! # }
-//! # async fn scenario() -> Result<(), DbError> {
 //! let db = Database::in_memory()?;
 //! let mut s = db.session();
-//! s.execute("CREATE TABLE items (id NUMBER PRIMARY KEY, v NUMBER)", &[]).await?;
+//! s.execute("CREATE TABLE items (id NUMBER PRIMARY KEY, v NUMBER)", &[])?;
 //!
 //! // One prepared handle, changing bind sets, mutation counts per execution.
-//! let insert = s.prepare("INSERT INTO items VALUES (:1, :2)").await?;
+//! let insert = s.prepare("INSERT INTO items VALUES (:1, :2)")?;
 //! for (id, v) in [(1i64, 10i64), (2, 20), (3, 30)] {
 //!     let execution = s
-//!         .execute_prepared(&insert, &[Value::Int64(id), Value::Int64(v)])
-//!         .await?;
+//!         .execute_prepared(&insert, &[Value::Int64(id), Value::Int64(v)])?;
 //!     let Outcome::Mutation(mutation) = execution.outcome else {
 //!         panic!("inserts are mutations")
 //!     };
@@ -37,16 +30,16 @@
 //!
 //! // DML pends until commit: rolling back here undoes all three inserts
 //! // (the CREATE TABLE implicit-committed itself, Oracle-style).
-//! s.rollback().await?;
-//! let empty = s.query("SELECT id FROM items", &[]).await?;
+//! s.rollback()?;
+//! let empty = s.query("SELECT id FROM items", &[])?;
 //! assert_eq!(empty.into_rows()?.len(), 0, "rollback undid the inserts");
 //!
 //! // Reinsert and commit; lazy cursor streams rows on demand.
 //! for (id, v) in [(1i64, 10i64), (2, 20)] {
-//!     s.execute_prepared(&insert, &[Value::Int64(id), Value::Int64(v)]).await?;
+//!     s.execute_prepared(&insert, &[Value::Int64(id), Value::Int64(v)])?;
 //! }
-//! s.commit().await?;
-//! let mut cursor = s.query("SELECT id FROM items ORDER BY id", &[]).await?;
+//! s.commit()?;
+//! let mut cursor = s.query("SELECT id FROM items ORDER BY id", &[])?;
 //! assert_eq!(cursor.fetch(1, 4096)?.len(), 1);
 //! cursor.close()?; // early close: remaining rows are never produced
 //!
@@ -55,7 +48,7 @@
 //! drop(db);
 //! let child = template.fork()?;
 //! let mut check = child.session();
-//! let rows = check.query("SELECT COUNT(*) FROM items", &[]).await?;
+//! let rows = check.query("SELECT COUNT(*) FROM items", &[])?;
 //! assert_eq!(rows.into_rows()?[0].values[0], Value::Int64(2));
 //! # Ok(())
 //! # }
@@ -229,7 +222,7 @@ impl Database {
     /// Run one retention pass synchronously. This is deterministic and therefore
     /// suitable for tests; the engine also runs the background janitor when it
     /// is available.
-    pub async fn run_retention_now(&self) -> Result<(), DbError> {
-        self.engine.run_retention_now().await.map(|_| ())
+    pub fn run_retention_now(&self) -> Result<(), DbError> {
+        self.engine.run_retention_now().map(|_| ())
     }
 }

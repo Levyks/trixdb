@@ -31,7 +31,7 @@ pub struct Fixture {
 }
 
 impl Fixture {
-    pub async fn new(backend: Backend) -> Self {
+    pub fn new(backend: Backend) -> Self {
         let options = EngineOptions {
             retention_janitor_interval: None,
             ..EngineOptions::default()
@@ -63,7 +63,7 @@ impl Fixture {
     /// Close every session and the engine, then reopen the same files. Only
     /// meaningful for file fixtures; memory fixtures reopen empty and tests
     /// must not rely on surviving state.
-    pub async fn reopen(&mut self) {
+    pub fn reopen(&mut self) {
         let options = EngineOptions {
             retention_janitor_interval: None,
             ..EngineOptions::default()
@@ -97,7 +97,7 @@ impl Fixture {
 
 /// Typed row values in arrival order. Comparison is by `Value` equality,
 /// preserving NULL versus empty bytes/varchar distinctions.
-pub async fn rows(result: Execution) -> Vec<Vec<Value>> {
+pub fn rows(result: Execution) -> Vec<Vec<Value>> {
     let Outcome::Rows(mut rows) = result.outcome else {
         panic!("expected rows, got {result:?}")
     };
@@ -109,7 +109,7 @@ pub async fn rows(result: Execution) -> Vec<Vec<Value>> {
 }
 
 /// Full result: schema metadata plus typed rows.
-pub async fn rows_and_schema(result: Execution) -> (Vec<ColumnMeta>, Vec<Vec<Value>>) {
+pub fn rows_and_schema(result: Execution) -> (Vec<ColumnMeta>, Vec<Vec<Value>>) {
     let Outcome::Rows(mut rows) = result.outcome else {
         panic!("expected rows, got {result:?}")
     };

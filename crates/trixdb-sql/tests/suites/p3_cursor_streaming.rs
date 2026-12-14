@@ -1,4 +1,4 @@
-//! P3.1.3 streaming cursors: the operator tree owns a frozen read position â€”
+//! P3.1.3 streaming cursors: the operator tree owns a frozen read position Ã¢â‚¬â€
 //! rows a cursor has yet to produce are immune to same-session mutation,
 //! own-transaction commits, and other sessions' commits. Fetch budgets never
 //! drop or duplicate a row.
@@ -7,27 +7,25 @@ use trixdb_core::Value;
 use trixdb_sql::prepared::Outcome;
 use trixdb_sql::{Engine, SessionConfig};
 
-async fn fixture() -> trixdb_sql::Session {
-    fixture_with_engine().await.1
+fn fixture() -> trixdb_sql::Session {
+    fixture_with_engine().1
 }
 
-async fn fixture_with_engine() -> (Engine, trixdb_sql::Session) {
+fn fixture_with_engine() -> (Engine, trixdb_sql::Session) {
     let engine = Engine::in_memory().unwrap();
     let mut session = engine.session(SessionConfig::oracle());
     session
         .execute("CREATE TABLE s (id NUMBER PRIMARY KEY, v NUMBER)", &[])
-        .await
         .unwrap();
-    session.execute("COMMIT", &[]).await.unwrap();
+    session.execute("COMMIT", &[]).unwrap();
     let insert = session
         .prepare("INSERT INTO s (id, v) VALUES (?, ?)")
-        .await
         .unwrap();
     let batch: Vec<Vec<Value>> = (1..=200)
         .map(|i| vec![Value::Int64(i), Value::Int64(i * 10)])
         .collect();
-    session.execute_many(&insert, &batch).await.unwrap();
-    session.execute("COMMIT", &[]).await.unwrap();
+    session.execute_many(&insert, &batch).unwrap();
+    session.execute("COMMIT", &[]).unwrap();
     (engine, session)
 }
 
@@ -45,16 +43,15 @@ fn int_rows(rows: Vec<trixdb_core::Row>) -> Vec<(i64, i64)> {
         .collect()
 }
 
-async fn open_cursor(session: &mut trixdb_sql::Session) -> trixdb_sql::prepared::QueryCursor {
+fn open_cursor(session: &mut trixdb_sql::Session) -> trixdb_sql::prepared::QueryCursor {
     // `id + 1 > 0` is always true but not a simple-path conjunct: the query
     // must plan through the generic pipeline, which is what streams. The
-    // cancellation test is the canary â€” a materialized cursor can never
+    // cancellation test is the canary Ã¢â‚¬â€ a materialized cursor can never
     // error at fetch time, so its passing proves streaming engagement.
     let stmt = session
         .prepare("SELECT id, v FROM s WHERE id + 1 > 0 ORDER BY id")
-        .await
         .unwrap();
-    let execution = session.execute_prepared(&stmt, &[]).await.unwrap();
+    let execution = session.execute_prepared(&stmt, &[]).unwrap();
     let Outcome::Rows(cursor) = execution.outcome else {
         panic!("expected rows")
     };
@@ -65,10 +62,10 @@ fn expected_rows() -> Vec<(i64, i64)> {
     (1..=200i64).map(|i| (i, i * 10)).collect()
 }
 
-#[tokio::test]
-async fn streaming_cursor_returns_all_rows_in_order() {
-    let mut session = fixture().await;
-    let mut cursor = open_cursor(&mut session).await;
+#[test]
+fn streaming_cursor_returns_all_rows_in_order() {
+    let mut session = fixture();
+    let mut cursor = open_cursor(&mut session);
     let mut all = Vec::new();
     loop {
         let batch = cursor.fetch(50, 1 << 20).unwrap();
@@ -80,27 +77,24 @@ async fn streaming_cursor_returns_all_rows_in_order() {
     assert_eq!(all, expected_rows());
 }
 
-#[tokio::test]
-async fn cursor_ignores_same_session_mutation_after_open() {
-    let mut session = fixture().await;
-    let mut cursor = open_cursor(&mut session).await;
+#[test]
+fn cursor_ignores_same_session_mutation_after_open() {
+    let mut session = fixture();
+    let mut cursor = open_cursor(&mut session);
     // First page, then mutate heavily: update values, delete rows, insert
-    // new ones â€” committed AND uncommitted.
+    // new ones Ã¢â‚¬â€ committed AND uncommitted.
     let first = cursor.fetch(10, 1 << 20).unwrap();
     assert_eq!(int_rows(first), expected_rows()[..10]);
     session
         .execute("UPDATE s SET v = 99999 WHERE id <= 150", &[])
-        .await
         .unwrap();
     session
         .execute("DELETE FROM s WHERE id > 150", &[])
-        .await
         .unwrap();
     session
         .execute("INSERT INTO s (id, v) VALUES (201, 2010)", &[])
-        .await
         .unwrap();
-    session.execute("COMMIT", &[]).await.unwrap();
+    session.execute("COMMIT", &[]).unwrap();
     let mut rest = Vec::new();
     loop {
         let batch = cursor.fetch(50, 1 << 20).unwrap();
@@ -116,18 +110,17 @@ async fn cursor_ignores_same_session_mutation_after_open() {
     );
 }
 
-#[tokio::test]
-async fn cursor_ignores_other_session_commits() {
-    let (engine, mut session) = fixture_with_engine().await;
+#[test]
+fn cursor_ignores_other_session_commits() {
+    let (engine, mut session) = fixture_with_engine();
     let mut other = engine.session(SessionConfig::oracle());
-    let mut cursor = open_cursor(&mut session).await;
+    let mut cursor = open_cursor(&mut session);
     let first = cursor.fetch(10, 1 << 20).unwrap();
     assert_eq!(int_rows(first), expected_rows()[..10]);
     other
         .execute("UPDATE s SET v = 0 WHERE id > 10", &[])
-        .await
         .unwrap();
-    other.execute("COMMIT", &[]).await.unwrap();
+    other.execute("COMMIT", &[]).unwrap();
     let mut rest = Vec::new();
     loop {
         let batch = cursor.fetch(50, 1 << 20).unwrap();
@@ -139,11 +132,11 @@ async fn cursor_ignores_other_session_commits() {
     assert_eq!(rest, expected_rows()[10..]);
 }
 
-#[tokio::test]
-async fn fetch_row_budgets_concatenate_to_full_stream() {
-    let mut session = fixture().await;
+#[test]
+fn fetch_row_budgets_concatenate_to_full_stream() {
+    let mut session = fixture();
     for size in [1usize, 2, 127, 128, 129, 1000] {
-        let mut cursor = open_cursor(&mut session).await;
+        let mut cursor = open_cursor(&mut session);
         let mut all = Vec::new();
         loop {
             let batch = cursor.fetch(size, 1 << 20).unwrap();
@@ -163,12 +156,12 @@ async fn fetch_row_budgets_concatenate_to_full_stream() {
     }
 }
 
-#[tokio::test]
-async fn fetch_byte_budgets_never_drop_or_duplicate_rows() {
-    let mut session = fixture().await;
+#[test]
+fn fetch_byte_budgets_never_drop_or_duplicate_rows() {
+    let mut session = fixture();
     // Each row: two i64 values = 16 bytes by the budget accounting.
     // 24-byte budget admits exactly one row per fetch; 8 admits none.
-    let mut cursor = open_cursor(&mut session).await;
+    let mut cursor = open_cursor(&mut session);
     let mut all = Vec::new();
     for _ in 0..500 {
         let batch = cursor.fetch(1000, 24).unwrap();
@@ -180,10 +173,10 @@ async fn fetch_byte_budgets_never_drop_or_duplicate_rows() {
     assert_eq!(all, expected_rows(), "one-row-per-fetch byte budget");
     drop(cursor);
 
-    // Tiny budget: the first row does not fit â€” spec P3.1.4 demands the
+    // Tiny budget: the first row does not fit Ã¢â‚¬â€ spec P3.1.4 demands the
     // stream still make progress, so the row emits ALONE as a one-row
     // batch rather than starving. Every row still arrives exactly once.
-    let mut cursor = open_cursor(&mut session).await;
+    let mut cursor = open_cursor(&mut session);
     let mut all = Vec::new();
     let mut lone_batches = 0usize;
     for _ in 0..500 {
@@ -199,10 +192,10 @@ async fn fetch_byte_budgets_never_drop_or_duplicate_rows() {
     assert_eq!(all, expected_rows(), "no row dropped or duplicated");
 }
 
-#[tokio::test]
-async fn fetch_zero_rows_is_a_caller_error() {
-    let mut session = fixture().await;
-    let mut cursor = open_cursor(&mut session).await;
+#[test]
+fn fetch_zero_rows_is_a_caller_error() {
+    let mut session = fixture();
+    let mut cursor = open_cursor(&mut session);
     let result = cursor.fetch(0, 1 << 20);
     assert!(result.is_err(), "zero-row fetch is a caller error");
     // The error consumes nothing: the stream is intact.
@@ -210,8 +203,8 @@ async fn fetch_zero_rows_is_a_caller_error() {
     assert_eq!(int_rows(batch), expected_rows()[..3]);
 }
 
-#[tokio::test]
-async fn oversized_wide_row_emits_alone_mid_stream() {
+#[test]
+fn oversized_wide_row_emits_alone_mid_stream() {
     let engine = Engine::in_memory().unwrap();
     let mut session = engine.session(SessionConfig::oracle());
     session
@@ -219,9 +212,8 @@ async fn oversized_wide_row_emits_alone_mid_stream() {
             "CREATE TABLE w (id NUMBER PRIMARY KEY, blob VARCHAR2(4000))",
             &[],
         )
-        .await
         .unwrap();
-    session.execute("COMMIT", &[]).await.unwrap();
+    session.execute("COMMIT", &[]).unwrap();
     let wide = "x".repeat(2000);
     for i in 1..=5i64 {
         let blob = if i == 3 {
@@ -234,15 +226,13 @@ async fn oversized_wide_row_emits_alone_mid_stream() {
                 &format!("INSERT INTO w (id, blob) VALUES ({i}, '{blob}')"),
                 &[],
             )
-            .await
             .unwrap();
     }
-    session.execute("COMMIT", &[]).await.unwrap();
+    session.execute("COMMIT", &[]).unwrap();
     let stmt = session
         .prepare("SELECT id, blob FROM w WHERE id + 1 > 0 ORDER BY id")
-        .await
         .unwrap();
-    let execution = session.execute_prepared(&stmt, &[]).await.unwrap();
+    let execution = session.execute_prepared(&stmt, &[]).unwrap();
     let Outcome::Rows(mut cursor) = execution.outcome else {
         panic!()
     };
@@ -267,19 +257,18 @@ async fn oversized_wide_row_emits_alone_mid_stream() {
     assert!(saw_lone_wide, "the wide row was emitted as a lone batch");
 }
 
-#[tokio::test]
-async fn cursor_close_and_drop_release_without_error() {
-    let mut session = fixture().await;
-    let cursor = open_cursor(&mut session).await;
+#[test]
+fn cursor_close_and_drop_release_without_error() {
+    let mut session = fixture();
+    let cursor = open_cursor(&mut session);
     cursor.close().unwrap();
     // A partially consumed cursor drops cleanly mid-stream.
-    let mut cursor = open_cursor(&mut session).await;
+    let mut cursor = open_cursor(&mut session);
     let _ = cursor.fetch(5, 1 << 20).unwrap();
     drop(cursor);
     // Session remains fully usable.
     let result = session
         .execute("SELECT COUNT(*) FROM s", &[])
-        .await
         .unwrap();
     let trixdb_sql::Outcome::Rows(rows) = result.outcome else {
         panic!()
@@ -287,14 +276,13 @@ async fn cursor_close_and_drop_release_without_error() {
     assert_eq!(rows.into_rows().unwrap()[0].values[0], Value::Int64(200));
 }
 
-#[tokio::test]
-async fn streaming_matches_one_shot_execution_content() {
-    let mut session = fixture().await;
-    // One-shot embedded execution materializes internally â€” the content must
+#[test]
+fn streaming_matches_one_shot_execution_content() {
+    let mut session = fixture();
+    // One-shot embedded execution materializes internally Ã¢â‚¬â€ the content must
     // be identical to the streaming cursor's.
     let trixdb_sql::Outcome::Rows(rows) = session
         .execute("SELECT id, v FROM s ORDER BY id", &[])
-        .await
         .unwrap().outcome
     else {
         panic!()
@@ -303,18 +291,17 @@ async fn streaming_matches_one_shot_execution_content() {
     assert_eq!(one_shot, expected_rows());
 }
 
-#[tokio::test]
-async fn cursor_survives_rollback_of_later_work() {
-    let mut session = fixture().await;
-    let mut cursor = open_cursor(&mut session).await;
+#[test]
+fn cursor_survives_rollback_of_later_work() {
+    let mut session = fixture();
+    let mut cursor = open_cursor(&mut session);
     let first = cursor.fetch(10, 1 << 20).unwrap();
     assert_eq!(int_rows(first), expected_rows()[..10]);
-    // Mutate and roll back â€” the cursor's frozen position is unaffected.
+    // Mutate and roll back Ã¢â‚¬â€ the cursor's frozen position is unaffected.
     session
         .execute("DELETE FROM s WHERE id > 10", &[])
-        .await
         .unwrap();
-    session.execute("ROLLBACK", &[]).await.unwrap();
+    session.execute("ROLLBACK", &[]).unwrap();
     let mut rest = Vec::new();
     loop {
         let batch = cursor.fetch(50, 1 << 20).unwrap();
@@ -327,7 +314,6 @@ async fn cursor_survives_rollback_of_later_work() {
     // The table itself must be intact after the rollback too.
     let trixdb_sql::Outcome::Rows(rows) = session
         .execute("SELECT COUNT(*) FROM s", &[])
-        .await
         .unwrap().outcome
     else {
         panic!()
@@ -335,19 +321,17 @@ async fn cursor_survives_rollback_of_later_work() {
     assert_eq!(rows.into_rows().unwrap()[0].values[0], Value::Int64(200));
 }
 
-#[tokio::test]
-async fn streaming_desc_order_matches_and_survives_mutation() {
-    let mut session = fixture().await;
+#[test]
+fn streaming_desc_order_matches_and_survives_mutation() {
+    let mut session = fixture();
     session
         .execute("UPDATE s SET v = 1 WHERE id > 150", &[])
-        .await
         .unwrap();
-    session.execute("COMMIT", &[]).await.unwrap();
+    session.execute("COMMIT", &[]).unwrap();
     let stmt = session
         .prepare("SELECT id, v FROM s WHERE id + 1 > 0 ORDER BY id DESC")
-        .await
         .unwrap();
-    let execution = session.execute_prepared(&stmt, &[]).await.unwrap();
+    let execution = session.execute_prepared(&stmt, &[]).unwrap();
     let Outcome::Rows(mut cursor) = execution.outcome else {
         panic!()
     };
@@ -356,9 +340,8 @@ async fn streaming_desc_order_matches_and_survives_mutation() {
     // Mutate the rows the DESC scan has not reached yet.
     session
         .execute("UPDATE s SET v = 424242 WHERE id <= 100", &[])
-        .await
         .unwrap();
-    session.execute("COMMIT", &[]).await.unwrap();
+    session.execute("COMMIT", &[]).unwrap();
     let mut rest = Vec::new();
     loop {
         let batch = cursor.fetch(13, 1 << 20).unwrap();
@@ -375,41 +358,36 @@ async fn streaming_desc_order_matches_and_survives_mutation() {
     assert_eq!(rest, consumed, "desc stream frozen at open");
 }
 
-#[tokio::test]
-async fn streaming_join_matches_hash_and_survives_mutation() {
+#[test]
+fn streaming_join_matches_hash_and_survives_mutation() {
     let engine = Engine::in_memory().unwrap();
     let mut session = engine.session(SessionConfig::oracle());
     session
         .execute("CREATE TABLE ja (id NUMBER PRIMARY KEY, av NUMBER)", &[])
-        .await
         .unwrap();
     session
         .execute("CREATE TABLE jb (id NUMBER PRIMARY KEY, bv NUMBER)", &[])
-        .await
         .unwrap();
-    session.execute("COMMIT", &[]).await.unwrap();
+    session.execute("COMMIT", &[]).unwrap();
     for i in 1..=300i64 {
         session
             .execute(
                 &format!("INSERT INTO ja (id, av) VALUES ({i}, {})", i * 2),
                 &[],
             )
-            .await
             .unwrap();
         session
             .execute(
                 &format!("INSERT INTO jb (id, bv) VALUES ({i}, {})", i * 3),
                 &[],
             )
-            .await
             .unwrap();
     }
-    session.execute("COMMIT", &[]).await.unwrap();
+    session.execute("COMMIT", &[]).unwrap();
     let stmt = session
         .prepare("SELECT ja.id, av, bv FROM ja JOIN jb ON ja.id = jb.id ORDER BY ja.id")
-        .await
         .unwrap();
-    let execution = session.execute_prepared(&stmt, &[]).await.unwrap();
+    let execution = session.execute_prepared(&stmt, &[]).unwrap();
     let Outcome::Rows(mut cursor) = execution.outcome else {
         panic!()
     };
@@ -418,9 +396,8 @@ async fn streaming_join_matches_hash_and_survives_mutation() {
     // Mutate the right table mid-stream.
     session
         .execute("DELETE FROM jb WHERE id > 20", &[])
-        .await
         .unwrap();
-    session.execute("COMMIT", &[]).await.unwrap();
+    session.execute("COMMIT", &[]).unwrap();
     let mut all: Vec<(i64, i64, i64)> = first
         .into_iter()
         .map(|row| {
@@ -461,20 +438,19 @@ async fn streaming_join_matches_hash_and_survives_mutation() {
     }
 }
 
-#[tokio::test]
-async fn cancellation_surfaces_at_fetch_time() {
-    let mut session = fixture().await;
+#[test]
+fn cancellation_surfaces_at_fetch_time() {
+    let mut session = fixture();
     // Grow the table well past the 256-row cancellation poll cadence.
     let insert = session
         .prepare("INSERT INTO s (id, v) VALUES (?, ?)")
-        .await
         .unwrap();
     let batch: Vec<Vec<Value>> = (201..=3000)
         .map(|i| vec![Value::Int64(i), Value::Int64(i * 10)])
         .collect();
-    session.execute_many(&insert, &batch).await.unwrap();
-    session.execute("COMMIT", &[]).await.unwrap();
-    let mut cursor = open_cursor(&mut session).await;
+    session.execute_many(&insert, &batch).unwrap();
+    session.execute("COMMIT", &[]).unwrap();
+    let mut cursor = open_cursor(&mut session);
     let first = cursor.fetch(5, 1 << 20).unwrap();
     assert_eq!(first.len(), 5);
     let handle = session.cancellation();
@@ -486,22 +462,21 @@ async fn cancellation_surfaces_at_fetch_time() {
     );
 }
 
-#[tokio::test]
-async fn concurrent_streaming_cursors_independent() {
-    let mut session = fixture().await;
-    let mut cursor_a = open_cursor(&mut session).await;
-    let mut cursor_b = open_cursor(&mut session).await;
+#[test]
+fn concurrent_streaming_cursors_independent() {
+    let mut session = fixture();
+    let mut cursor_a = open_cursor(&mut session);
+    let mut cursor_b = open_cursor(&mut session);
     // Interleave fetches: each cursor owns independent operator state.
     let a1 = cursor_a.fetch(10, 1 << 20).unwrap();
     let b1 = cursor_b.fetch(50, 1 << 20).unwrap();
     assert_eq!(int_rows(a1), expected_rows()[..10]);
     assert_eq!(int_rows(b1), expected_rows()[..50]);
-    // Mutate after the second cursor opened â€” only the first sees history.
+    // Mutate after the second cursor opened Ã¢â‚¬â€ only the first sees history.
     session
         .execute("DELETE FROM s WHERE id <= 100", &[])
-        .await
         .unwrap();
-    session.execute("COMMIT", &[]).await.unwrap();
+    session.execute("COMMIT", &[]).unwrap();
     let mut rest_a = Vec::new();
     loop {
         let batch = cursor_a.fetch(40, 1 << 20).unwrap();
@@ -522,26 +497,24 @@ async fn concurrent_streaming_cursors_independent() {
     assert_eq!(rest_b, expected_rows()[50..]);
 }
 
-#[tokio::test]
-async fn simple_eligible_unbounded_scan_streams_too() {
-    // `SELECT bare cols ORDER BY pk` is simple-path eligible â€” and unbounded.
+#[test]
+fn simple_eligible_unbounded_scan_streams_too() {
+    // `SELECT bare cols ORDER BY pk` is simple-path eligible Ã¢â‚¬â€ and unbounded.
     // Streaming execution must not materialize it (the memory hole): the
     // cancellation-at-fetch canary proves the generic streaming pipeline
     // engaged, and mutation immunity proves cursor ownership.
-    let mut session = fixture().await;
+    let mut session = fixture();
     let insert = session
         .prepare("INSERT INTO s (id, v) VALUES (?, ?)")
-        .await
         .unwrap();
     let batch: Vec<Vec<Value>> = (201..=3000)
         .map(|i| vec![Value::Int64(i), Value::Int64(i * 10)])
         .collect();
-    session.execute_many(&insert, &batch).await.unwrap();
-    session.execute("COMMIT", &[]).await.unwrap();
+    session.execute_many(&insert, &batch).unwrap();
+    session.execute("COMMIT", &[]).unwrap();
 
     let outcome = session
         .execute("SELECT id, v FROM s ORDER BY id", &[])
-        .await
         .unwrap();
     let trixdb_sql::prepared::Outcome::Rows(mut cursor) = outcome.outcome else {
         panic!("expected rows")
@@ -552,9 +525,8 @@ async fn simple_eligible_unbounded_scan_streams_too() {
     // Mutation immunity: rows not yet produced freeze at execute.
     session
         .execute("UPDATE s SET v = 0 WHERE id > 5", &[])
-        .await
         .unwrap();
-    session.execute("COMMIT", &[]).await.unwrap();
+    session.execute("COMMIT", &[]).unwrap();
     let batch = cursor.fetch(10, 1 << 20).unwrap();
     assert_eq!(
         batch.iter().map(|r| &r.values[1]).collect::<Vec<_>>(),
@@ -565,12 +537,11 @@ async fn simple_eligible_unbounded_scan_streams_too() {
         "frozen values survive the update"
     );
 
-    // Cancellation reaches the stream â€” impossible for a materialized
+    // Cancellation reaches the stream Ã¢â‚¬â€ impossible for a materialized
     // cursor, proving streaming engagement.
     drop(cursor);
     let outcome = session
         .execute("SELECT id, v FROM s ORDER BY id", &[])
-        .await
         .unwrap();
     let trixdb_sql::prepared::Outcome::Rows(mut cursor) = outcome.outcome else {
         panic!()
@@ -580,12 +551,11 @@ async fn simple_eligible_unbounded_scan_streams_too() {
     assert!(cursor.fetch(1000, 1 << 20).is_err());
 }
 
-#[tokio::test]
-async fn streaming_small_scan_content_exact() {
-    let mut session = fixture().await;
+#[test]
+fn streaming_small_scan_content_exact() {
+    let mut session = fixture();
     let outcome = session
         .execute("SELECT id, v FROM s ORDER BY id", &[])
-        .await
         .unwrap();
     let trixdb_sql::prepared::Outcome::Rows(mut cursor) = outcome.outcome else {
         panic!()

@@ -1,5 +1,5 @@
 //! P1.1 update mutation planning: dependency-disjoint assignments rewrite
-//! the base payload in place â€” one physical write, no index or guard churn â€”
+//! the base payload in place Ã¢â‚¬â€ one physical write, no index or guard churn Ã¢â‚¬â€
 //! while dependency-touching assignments keep the full replacement path.
 //! Assertions count physical entries, not just visible rows.
 
@@ -37,7 +37,7 @@ fn physical_counts(engine: &Engine, partition: u64) -> (usize, usize, usize) {
     (rows, secondary, guards)
 }
 
-async fn setup() -> Engine {
+fn setup() -> Engine {
     let engine = Engine::in_memory().unwrap();
     let mut session = engine.session(SessionConfig::oracle());
     session
@@ -45,50 +45,48 @@ async fn setup() -> Engine {
             "CREATE TABLE up (id INTEGER PRIMARY KEY, balance INTEGER, email VARCHAR2(30) UNIQUE)",
             &[],
         )
-        .await
         .unwrap();
-    session.commit().await.unwrap();
+    session.commit().unwrap();
     engine
 }
 
-async fn exec(session: &mut trixdb_sql::Session, sql: &str) -> u64 {
-    match session.execute(sql, &[]).await.unwrap().outcome {
+fn exec(session: &mut trixdb_sql::Session, sql: &str) -> u64 {
+    match session.execute(sql, &[]).unwrap().outcome {
         trixdb_sql::Outcome::Mutation(mutation) => mutation.affected,
         other => panic!("unexpected result: {other:?}"),
     }
 }
 
-#[tokio::test]
-async fn insert_writes_base_plus_branch_entries() {
-    let engine = setup().await;
+#[test]
+fn insert_writes_base_plus_branch_entries() {
+    let engine = setup();
     let mut session = engine.session(SessionConfig::oracle());
-    exec(&mut session, "INSERT INTO up VALUES (1, 100, 'a@x')").await;
-    session.commit().await.unwrap();
+    exec(&mut session, "INSERT INTO up VALUES (1, 100, 'a@x')");
+    session.commit().unwrap();
     let (rows, secondary, guards) = physical_counts(&engine, 0);
     assert_eq!(rows, 1, "one base row");
     assert_eq!(secondary, 1, "one email secondary entry");
     assert!(guards >= 1, "unique guard present");
 }
 
-#[tokio::test]
-async fn balance_only_update_is_one_base_write() {
-    let engine = setup().await;
+#[test]
+fn balance_only_update_is_one_base_write() {
+    let engine = setup();
     let mut session = engine.session(SessionConfig::oracle());
-    exec(&mut session, "INSERT INTO up VALUES (1, 100, 'a@x')").await;
-    session.commit().await.unwrap();
+    exec(&mut session, "INSERT INTO up VALUES (1, 100, 'a@x')");
+    session.commit().unwrap();
     let before = physical_counts(&engine, 0);
 
     assert_eq!(
-        exec(&mut session, "UPDATE up SET balance = 200 WHERE id = 1").await,
+        exec(&mut session, "UPDATE up SET balance = 200 WHERE id = 1"),
         1
     );
-    session.commit().await.unwrap();
-    // Same physical shape: one row, one secondary, same guards â€” nothing
+    session.commit().unwrap();
+    // Same physical shape: one row, one secondary, same guards Ã¢â‚¬â€ nothing
     // was deleted or reinserted.
     assert_eq!(physical_counts(&engine, 0), before);
     let result = session
         .execute("SELECT balance FROM up WHERE id = 1", &[])
-        .await
         .unwrap();
     let Outcome::Rows(mut rows) = result.outcome else {
         panic!("not rows");
@@ -99,25 +97,24 @@ async fn balance_only_update_is_one_base_write() {
     );
 }
 
-#[tokio::test]
-async fn indexed_column_update_replaces_entries_correctly() {
-    let engine = setup().await;
+#[test]
+fn indexed_column_update_replaces_entries_correctly() {
+    let engine = setup();
     let mut session = engine.session(SessionConfig::oracle());
-    exec(&mut session, "INSERT INTO up VALUES (1, 100, 'a@x')").await;
-    session.commit().await.unwrap();
+    exec(&mut session, "INSERT INTO up VALUES (1, 100, 'a@x')");
+    session.commit().unwrap();
 
     // Email is a dependency: the full replacement path runs, and physical
     // shape is preserved exactly (same counts, new value).
     assert_eq!(
-        exec(&mut session, "UPDATE up SET email = 'b@x' WHERE id = 1").await,
+        exec(&mut session, "UPDATE up SET email = 'b@x' WHERE id = 1"),
         1
     );
-    session.commit().await.unwrap();
+    session.commit().unwrap();
     assert_eq!(physical_counts(&engine, 0), (1, 1, 1));
     // Old value no longer resolves, new one does.
     let result = session
         .execute("SELECT id FROM up WHERE email = 'b@x'", &[])
-        .await
         .unwrap();
     let Outcome::Rows(mut rows) = result.outcome else {
         panic!("not rows");
@@ -125,24 +122,22 @@ async fn indexed_column_update_replaces_entries_correctly() {
     assert!(rows.next_row().unwrap().is_some());
 }
 
-#[tokio::test]
-async fn failed_unique_update_preserves_old_value() {
-    let engine = setup().await;
+#[test]
+fn failed_unique_update_preserves_old_value() {
+    let engine = setup();
     let mut session = engine.session(SessionConfig::oracle());
-    exec(&mut session, "INSERT INTO up VALUES (1, 100, 'a@x')").await;
-    exec(&mut session, "INSERT INTO up VALUES (2, 200, 'b@x')").await;
-    session.commit().await.unwrap();
+    exec(&mut session, "INSERT INTO up VALUES (1, 100, 'a@x')");
+    exec(&mut session, "INSERT INTO up VALUES (2, 200, 'b@x')");
+    session.commit().unwrap();
 
     // Updating row 2's email to row 1's value must fail, and row 2 must
-    // keep its old value â€” a failed new unique value never erases the old.
+    // keep its old value Ã¢â‚¬â€ a failed new unique value never erases the old.
     let outcome = session
-        .execute("UPDATE up SET email = 'a@x' WHERE id = 2", &[])
-        .await;
+        .execute("UPDATE up SET email = 'a@x' WHERE id = 2", &[]);
     assert!(outcome.is_err(), "unique violation: {outcome:?}");
-    session.rollback().await.unwrap();
+    session.rollback().unwrap();
     let result = session
         .execute("SELECT email FROM up WHERE id = 2", &[])
-        .await
         .unwrap();
     let Outcome::Rows(mut rows) = result.outcome else {
         panic!("not rows");
@@ -151,59 +146,57 @@ async fn failed_unique_update_preserves_old_value() {
     assert_eq!(row.values[0], Value::Varchar("b@x".into()));
 }
 
-#[tokio::test]
-async fn concurrent_balance_updates_produce_one_winner() {
-    let engine = setup().await;
+#[test]
+fn concurrent_balance_updates_produce_one_winner() {
+    let engine = setup();
     let mut session = engine.session(SessionConfig::oracle());
-    exec(&mut session, "INSERT INTO up VALUES (1, 100, 'a@x')").await;
-    session.commit().await.unwrap();
+    exec(&mut session, "INSERT INTO up VALUES (1, 100, 'a@x')");
+    session.commit().unwrap();
 
     let mut first = engine.session(SessionConfig::oracle());
     let mut second = engine.session(SessionConfig::oracle());
-    exec(&mut first, "UPDATE up SET balance = 300 WHERE id = 1").await;
-    exec(&mut second, "UPDATE up SET balance = 400 WHERE id = 1").await;
-    first.commit().await.unwrap();
+    exec(&mut first, "UPDATE up SET balance = 300 WHERE id = 1");
+    exec(&mut second, "UPDATE up SET balance = 400 WHERE id = 1");
+    first.commit().unwrap();
     assert!(
-        second.commit().await.is_err(),
+        second.commit().is_err(),
         "same-row update conflicts even though the write is in-place"
     );
 }
 
-#[tokio::test]
-async fn unchanged_assignment_still_writes_and_conflicts() {
-    let engine = setup().await;
+#[test]
+fn unchanged_assignment_still_writes_and_conflicts() {
+    let engine = setup();
     let mut session = engine.session(SessionConfig::oracle());
-    exec(&mut session, "INSERT INTO up VALUES (1, 100, 'a@x')").await;
-    session.commit().await.unwrap();
+    exec(&mut session, "INSERT INTO up VALUES (1, 100, 'a@x')");
+    session.commit().unwrap();
 
     // Same-value assignment: semantically a no-op, physically still a write
     // that participates in OCC.
     assert_eq!(
-        exec(&mut session, "UPDATE up SET balance = 100 WHERE id = 1").await,
+        exec(&mut session, "UPDATE up SET balance = 100 WHERE id = 1"),
         1
     );
-    session.commit().await.unwrap();
+    session.commit().unwrap();
     assert_eq!(physical_counts(&engine, 0), (1, 1, 1));
 }
 
-#[tokio::test]
-async fn repeated_updates_and_rollback_preserve_shape() {
-    let engine = setup().await;
+#[test]
+fn repeated_updates_and_rollback_preserve_shape() {
+    let engine = setup();
     let mut session = engine.session(SessionConfig::oracle());
-    exec(&mut session, "INSERT INTO up VALUES (1, 100, 'a@x')").await;
-    session.commit().await.unwrap();
+    exec(&mut session, "INSERT INTO up VALUES (1, 100, 'a@x')");
+    session.commit().unwrap();
 
     for round in 0..5 {
         exec(
             &mut session,
             &format!("UPDATE up SET balance = {} WHERE id = 1", round * 10),
-        )
-        .await;
+        );
     }
-    session.rollback().await.unwrap();
+    session.rollback().unwrap();
     let result = session
         .execute("SELECT balance FROM up WHERE id = 1", &[])
-        .await
         .unwrap();
     let Outcome::Rows(mut rows) = result.outcome else {
         panic!("not rows");

@@ -475,7 +475,7 @@ pub(crate) fn partitions_for_scan_controlled(
     Ok(pruned)
 }
 
-pub async fn find_or_create_partition(
+pub fn find_or_create_partition(
     txn: &Transaction,
     storage: &Storage,
     catalog: &crate::catalog::CatalogState,
@@ -519,7 +519,7 @@ pub async fn find_or_create_partition(
     {
         return Ok(part.clone());
     }
-    create_interval_partition_committed(storage, live_catalog, table, spec, *ts, low, high).await
+    create_interval_partition_committed(storage, live_catalog, table, spec, *ts, low, high)
 }
 
 /// Create an interval partition in a committed metadata mini-transaction.
@@ -527,7 +527,7 @@ pub async fn find_or_create_partition(
 /// monotonic partition-id counter from making unrelated inserts conflict. The
 /// deterministic bucket guard serializes only creators of the *same* bucket;
 /// losers retry internally and then use the winner's metadata.
-async fn create_interval_partition_committed(
+fn create_interval_partition_committed(
     storage: &Storage,
     live_catalog: &Catalog,
     table: &TableDef,
@@ -536,7 +536,7 @@ async fn create_interval_partition_committed(
     low: i64,
     high: i64,
 ) -> Result<PartitionMeta, DbError> {
-    let id = allocate_counter_range(storage, "PARTITION_ID", 1, 1).await?;
+    let id = allocate_counter_range(storage, "PARTITION_ID", 1, 1)?;
     // Create the physical partition before publishing metadata. If another
     // creator wins the bucket race this unused empty partition is removed
     // again below.
@@ -563,8 +563,7 @@ async fn create_interval_partition_committed(
         write_partition_bucket_guard(meta_txn, table.id, &candidate);
         persist_partition(meta_txn, table.id, &candidate)?;
         Ok(candidate.clone())
-    })
-    .await?;
+    })?;
     if partition.id != id {
         // The allocated id was never published because another creator won.
         // It is impossible for user data to exist in this private empty

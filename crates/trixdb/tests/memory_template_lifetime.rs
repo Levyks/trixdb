@@ -3,8 +3,8 @@
 //! when no other tests fork children concurrently.
 use trixdb::{Database, DbError, EngineOptions};
 
-#[tokio::test]
-async fn repeated_child_creation_leaves_no_threads_or_files() -> Result<(), DbError> {
+#[test]
+fn repeated_child_creation_leaves_no_threads_or_files() -> Result<(), DbError> {
     let image = {
         let db = Database::in_memory_with_options(EngineOptions {
             retention_janitor_interval: None,
@@ -24,12 +24,12 @@ async fn repeated_child_creation_leaves_no_threads_or_files() -> Result<(), DbEr
             break;
         }
         baseline = count;
-        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        std::thread::sleep(std::time::Duration::from_millis(10));
     }
     for _ in 0..20 {
         let child = image.fork()?;
         let mut s = child.session();
-        s.execute("SELECT 1 FROM dual", &[]).await?;
+        s.execute("SELECT 1 FROM dual", &[])?;
         drop(s);
         drop(child);
     }
@@ -39,7 +39,7 @@ async fn repeated_child_creation_leaves_no_threads_or_files() -> Result<(), DbEr
             settled = true;
             break;
         }
-        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        std::thread::sleep(std::time::Duration::from_millis(10));
     }
     assert!(
         settled,

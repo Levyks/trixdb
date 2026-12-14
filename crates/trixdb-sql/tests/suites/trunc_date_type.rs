@@ -6,13 +6,13 @@
 use trixdb_core::Value;
 use trixdb_sql::{Engine, SessionConfig, prepared::Outcome};
 
-async fn session() -> trixdb_sql::Session {
+fn session() -> trixdb_sql::Session {
     let engine = Engine::in_memory().unwrap();
     engine.session(SessionConfig::oracle())
 }
 
-async fn scalar(session: &mut trixdb_sql::Session, sql: &str) -> Value {
-    let execution = session.execute(sql, &[]).await.unwrap();
+fn scalar(session: &mut trixdb_sql::Session, sql: &str) -> Value {
+    let execution = session.execute(sql, &[]).unwrap();
     let Outcome::Rows(cursor) = execution.outcome else {
         panic!("expected rows for {sql}");
     };
@@ -30,34 +30,33 @@ fn micros(y: i32, mo: u32, d: u32, h: u32, mi: u32, s: u32) -> i64 {
         .timestamp_micros()
 }
 
-#[tokio::test]
-async fn trunc_defaults_to_day_midnight() {
-    let mut s = session().await;
-    let v = scalar(&mut s, "SELECT TRUNC(TIMESTAMP '2022-08-23 08:26:48') FROM dual").await;
+#[test]
+fn trunc_defaults_to_day_midnight() {
+    let mut s = session();
+    let v = scalar(&mut s, "SELECT TRUNC(TIMESTAMP '2022-08-23 08:26:48') FROM dual");
     assert_eq!(v, Value::Timestamp(micros(2022, 8, 23, 0, 0, 0)));
 }
 
-#[tokio::test]
-async fn trunc_units() {
-    let mut s = session().await;
-    let v = scalar(&mut s, "SELECT TRUNC(TIMESTAMP '2022-08-23 08:26:48', 'MM') FROM dual").await;
+#[test]
+fn trunc_units() {
+    let mut s = session();
+    let v = scalar(&mut s, "SELECT TRUNC(TIMESTAMP '2022-08-23 08:26:48', 'MM') FROM dual");
     assert_eq!(v, Value::Timestamp(micros(2022, 8, 1, 0, 0, 0)));
-    let v = scalar(&mut s, "SELECT TRUNC(TIMESTAMP '2022-08-23 08:26:48', 'YYYY') FROM dual").await;
+    let v = scalar(&mut s, "SELECT TRUNC(TIMESTAMP '2022-08-23 08:26:48', 'YYYY') FROM dual");
     assert_eq!(v, Value::Timestamp(micros(2022, 1, 1, 0, 0, 0)));
-    let v = scalar(&mut s, "SELECT TRUNC(TIMESTAMP '2022-08-23 08:26:48', 'HH24') FROM dual").await;
+    let v = scalar(&mut s, "SELECT TRUNC(TIMESTAMP '2022-08-23 08:26:48', 'HH24') FROM dual");
     assert_eq!(v, Value::Timestamp(micros(2022, 8, 23, 8, 0, 0)));
-    let v = scalar(&mut s, "SELECT TRUNC(TIMESTAMP '2022-08-23 08:26:48', 'MI') FROM dual").await;
+    let v = scalar(&mut s, "SELECT TRUNC(TIMESTAMP '2022-08-23 08:26:48', 'MI') FROM dual");
     assert_eq!(v, Value::Timestamp(micros(2022, 8, 23, 8, 26, 0)));
 }
 
-#[tokio::test]
-async fn trunc_unsupported_unit_fails_honestly() {
-    let mut s = session().await;
+#[test]
+fn trunc_unsupported_unit_fails_honestly() {
+    let mut s = session();
     // TRUNC evaluates per-row, so the honest error surfaces when the cursor
     // is consumed rather than at plan time.
     let execution = s
-        .execute("SELECT TRUNC(TIMESTAMP '2022-08-23 08:26:48', 'Q') FROM dual", &[])
-        .await;
+        .execute("SELECT TRUNC(TIMESTAMP '2022-08-23 08:26:48', 'Q') FROM dual", &[]);
     let failed = match execution {
         Err(_) => true,
         Ok(execution) => match execution.outcome {
@@ -68,31 +67,29 @@ async fn trunc_unsupported_unit_fails_honestly() {
     assert!(failed, "quarter truncation must fail honestly");
 }
 
-#[tokio::test]
-async fn trunc_numeric() {
-    let mut s = session().await;
-    let v = scalar(&mut s, "SELECT TRUNC(12.567) FROM dual").await;
+#[test]
+fn trunc_numeric() {
+    let mut s = session();
+    let v = scalar(&mut s, "SELECT TRUNC(12.567) FROM dual");
     assert_eq!(v, Value::Decimal(rust_decimal::Decimal::new(12, 0)));
-    let v = scalar(&mut s, "SELECT TRUNC(12.567, 1) FROM dual").await;
+    let v = scalar(&mut s, "SELECT TRUNC(12.567, 1) FROM dual");
     assert_eq!(v, Value::Decimal(rust_decimal::Decimal::new(125, 1)));
-    let v = scalar(&mut s, "SELECT TRUNC(1256.7, -2) FROM dual").await;
+    let v = scalar(&mut s, "SELECT TRUNC(1256.7, -2) FROM dual");
     assert_eq!(v, Value::Decimal(rust_decimal::Decimal::new(1200, 0)));
 }
 
-#[tokio::test]
-async fn date_column_truncates_fractional_seconds() {
-    let mut s = session().await;
+#[test]
+fn date_column_truncates_fractional_seconds() {
+    let mut s = session();
     s.execute("CREATE TABLE dt (id NUMBER PRIMARY KEY, tv DATE)", &[])
-        .await
         .unwrap();
     s.execute(
         "INSERT INTO dt (id, tv) VALUES (1, TIMESTAMP '2022-08-23 08:26:48.500000')",
         &[],
     )
-    .await
     .unwrap();
-    s.execute("COMMIT", &[]).await.unwrap();
-    let v = scalar(&mut s, "SELECT tv FROM dt WHERE id = 1").await;
+    s.execute("COMMIT", &[]).unwrap();
+    let v = scalar(&mut s, "SELECT tv FROM dt WHERE id = 1");
     assert_eq!(
         v,
         Value::Timestamp(micros(2022, 8, 23, 8, 26, 48)),
@@ -100,27 +97,24 @@ async fn date_column_truncates_fractional_seconds() {
     );
 }
 
-#[tokio::test]
-async fn to_date_result_types_as_date() {
-    let mut s = session().await;
+#[test]
+fn to_date_result_types_as_date() {
+    let mut s = session();
     s.execute("CREATE TABLE dt2 (id NUMBER PRIMARY KEY, tv DATE)", &[])
-        .await
         .unwrap();
     s.execute(
         "INSERT INTO dt2 (id, tv) VALUES (1, DATE '2022-08-23')",
         &[],
     )
-    .await
     .unwrap();
-    s.execute("COMMIT", &[]).await.unwrap();
-    // DATE column compared against TO_DATE output â€” the application query
+    s.execute("COMMIT", &[]).unwrap();
+    // DATE column compared against TO_DATE output Ã¢â‚¬â€ the application query
     // shape; both sides share the whole-second DATE domain.
     let execution = s
         .execute(
             "SELECT id FROM dt2 WHERE tv BETWEEN TO_DATE('2022-08-23', 'YYYY-MM-DD') AND TO_DATE('2022-08-24', 'YYYY-MM-DD')",
             &[],
         )
-        .await
         .unwrap();
     let Outcome::Rows(cursor) = execution.outcome else {
         panic!("expected rows");
@@ -128,13 +122,12 @@ async fn to_date_result_types_as_date() {
     assert_eq!(cursor.into_rows().unwrap().len(), 1);
 }
 
-#[tokio::test]
-async fn group_by_trunc_expression() {
+#[test]
+fn group_by_trunc_expression() {
     // The exact application acceptance shape: GROUP BY a non-projected
     // scalar expression with aggregates in the projection.
-    let mut s = session().await;
+    let mut s = session();
     s.execute("CREATE TABLE fe (data_id VARCHAR2(32), tv DATE, fa NUMBER)", &[])
-        .await
         .unwrap();
     for (id, tv, fa) in [
         ("x", "2022-08-23 01:00:00", 1),
@@ -145,16 +138,14 @@ async fn group_by_trunc_expression() {
             &format!("INSERT INTO fe (data_id, tv, fa) VALUES ('{id}', TIMESTAMP '{tv}.000000', {fa})"),
             &[],
         )
-        .await
         .unwrap();
     }
-    s.execute("COMMIT", &[]).await.unwrap();
+    s.execute("COMMIT", &[]).unwrap();
     let execution = s
         .execute(
             "SELECT data_id, MAX(fa) FROM fe GROUP BY data_id, TRUNC(tv) ORDER BY data_id",
             &[],
         )
-        .await
         .unwrap();
     let Outcome::Rows(cursor) = execution.outcome else {
         panic!("expected rows");

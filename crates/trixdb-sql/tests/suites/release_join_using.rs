@@ -9,28 +9,25 @@ use support::{Backend, Fixture, rows};
 use trixdb_core::Value;
 use trixdb_sql::SessionConfig;
 
-async fn fixture_tables() -> Fixture {
-    let fixture = Fixture::new(Backend::Memory).await;
+fn fixture_tables() -> Fixture {
+    let fixture = Fixture::new(Backend::Memory);
     let mut s = fixture.engine.session(SessionConfig::oracle());
     s.execute(
         "CREATE TABLE a(id INTEGER PRIMARY KEY, av VARCHAR(10))",
         &[],
     )
-    .await
     .unwrap();
     s.execute(
         "CREATE TABLE b(id INTEGER PRIMARY KEY, bv VARCHAR(10))",
         &[],
     )
-    .await
     .unwrap();
-    // a has ids 1,2,3 â€” b has ids 2,3,4: every match direction exists.
+    // a has ids 1,2,3 Ã¢â‚¬â€ b has ids 2,3,4: every match direction exists.
     for (id, av) in [(1, "a1"), (2, "a2"), (3, "a3")] {
         s.execute(
             "INSERT INTO a VALUES(:1, :2)",
             &[Value::Int64(id), Value::Varchar(av.into())],
         )
-        .await
         .unwrap();
     }
     for (id, bv) in [(2, "b2"), (3, "b3"), (4, "b4")] {
@@ -38,10 +35,9 @@ async fn fixture_tables() -> Fixture {
             "INSERT INTO b VALUES(:1, :2)",
             &[Value::Int64(id), Value::Varchar(bv.into())],
         )
-        .await
         .unwrap();
     }
-    s.execute("COMMIT", &[]).await.unwrap();
+    s.execute("COMMIT", &[]).unwrap();
     fixture
 }
 
@@ -49,20 +45,18 @@ fn ints(rows: &[Vec<Value>], column: usize) -> Vec<Value> {
     rows.iter().map(|row| row[column].clone()).collect()
 }
 
-#[tokio::test]
-async fn left_join_using_unqualified_resolves_and_carries_left_key() {
-    let fixture = fixture_tables().await;
+#[test]
+fn left_join_using_unqualified_resolves_and_carries_left_key() {
+    let fixture = fixture_tables();
     let mut s = fixture.engine.session(SessionConfig::oracle());
-    // Unqualified id must resolve â€” not fail as ambiguous.
+    // Unqualified id must resolve Ã¢â‚¬â€ not fail as ambiguous.
     let result = rows(
         s.execute(
             "SELECT id, av, bv FROM a LEFT JOIN b USING(id) ORDER BY id",
             &[],
         )
-        .await
         .unwrap(),
-    )
-    .await;
+    );
     assert_eq!(result.len(), 3);
     assert_eq!(
         ints(&result, 0),
@@ -77,9 +71,9 @@ async fn left_join_using_unqualified_resolves_and_carries_left_key() {
     assert_eq!(result[1][2], Value::Varchar("b2".into()));
 }
 
-#[tokio::test]
-async fn full_join_using_coalesces_right_only_keys() {
-    let fixture = fixture_tables().await;
+#[test]
+fn full_join_using_coalesces_right_only_keys() {
+    let fixture = fixture_tables();
     let mut s = fixture.engine.session(SessionConfig::oracle());
     // The reproduced failure: right-only id 4 must appear in the first
     // (common) column, and the output width is three columns, not four.
@@ -88,10 +82,8 @@ async fn full_join_using_coalesces_right_only_keys() {
             "SELECT id, av, bv FROM a FULL OUTER JOIN b USING(id) ORDER BY id",
             &[],
         )
-        .await
         .unwrap(),
-    )
-    .await;
+    );
     assert_eq!(result.len(), 4, "one row per distinct key");
     assert!(
         result.iter().all(|row| row.len() == 3),
@@ -115,19 +107,17 @@ async fn full_join_using_coalesces_right_only_keys() {
     assert_eq!(result[3][2], Value::Varchar("b4".into()));
 }
 
-#[tokio::test]
-async fn right_join_using_carries_right_key_in_common_column() {
-    let fixture = fixture_tables().await;
+#[test]
+fn right_join_using_carries_right_key_in_common_column() {
+    let fixture = fixture_tables();
     let mut s = fixture.engine.session(SessionConfig::oracle());
     let result = rows(
         s.execute(
             "SELECT id, av, bv FROM a RIGHT JOIN b USING(id) ORDER BY id",
             &[],
         )
-        .await
         .unwrap(),
-    )
-    .await;
+    );
     assert_eq!(result.len(), 3);
     assert_eq!(
         ints(&result, 0),
@@ -141,22 +131,20 @@ async fn right_join_using_carries_right_key_in_common_column() {
     );
 }
 
-#[tokio::test]
-async fn star_expansion_shows_common_key_once() {
-    let fixture = fixture_tables().await;
+#[test]
+fn star_expansion_shows_common_key_once() {
+    let fixture = fixture_tables();
     let mut s = fixture.engine.session(SessionConfig::oracle());
     let result = rows(
         s.execute(
             "SELECT * FROM a FULL OUTER JOIN b USING(id) ORDER BY 1",
             &[],
         )
-        .await
         .unwrap(),
-    )
-    .await;
+    );
     assert!(
         result.iter().all(|row| row.len() == 3),
-        "star expansion: id, av, bv â€” exactly three columns, got {result:?}"
+        "star expansion: id, av, bv Ã¢â‚¬â€ exactly three columns, got {result:?}"
     );
     assert_eq!(
         ints(&result, 0),
@@ -169,79 +157,66 @@ async fn star_expansion_shows_common_key_once() {
     );
 }
 
-#[tokio::test]
-async fn qualified_references_still_reach_physical_copies() {
-    let fixture = fixture_tables().await;
+#[test]
+fn qualified_references_still_reach_physical_copies() {
+    let fixture = fixture_tables();
     let mut s = fixture.engine.session(SessionConfig::oracle());
     let result = rows(
         s.execute(
             "SELECT a.id, b.id FROM a FULL OUTER JOIN b USING(id) ORDER BY 1",
             &[],
         )
-        .await
         .unwrap(),
-    )
-    .await;
+    );
     assert_eq!(result.len(), 4);
     // Right-only row: a.id is NULL, b.id carries 4.
     assert_eq!(result[3][0], Value::Null);
     assert_eq!(result[3][1], Value::Int64(4));
 }
 
-#[tokio::test]
-async fn explicit_on_equivalence_for_inner_join() {
-    let fixture = fixture_tables().await;
+#[test]
+fn explicit_on_equivalence_for_inner_join() {
+    let fixture = fixture_tables();
     let mut s = fixture.engine.session(SessionConfig::oracle());
     let using = rows(
         s.execute("SELECT id, av, bv FROM a JOIN b USING(id) ORDER BY id", &[])
-            .await
             .unwrap(),
-    )
-    .await;
+    );
     let explicit = rows(
         s.execute(
             "SELECT a.id, av, bv FROM a JOIN b ON a.id = b.id ORDER BY a.id",
             &[],
         )
-        .await
         .unwrap(),
-    )
-    .await;
+    );
     assert_eq!(
         using, explicit,
         "USING and equivalent ON must agree for inner joins"
     );
 }
 
-#[tokio::test]
-async fn multi_key_using_coalesces_each_key() {
-    let fixture = Fixture::new(Backend::Memory).await;
+#[test]
+fn multi_key_using_coalesces_each_key() {
+    let fixture = Fixture::new(Backend::Memory);
     let mut s = fixture.engine.session(SessionConfig::oracle());
     s.execute("CREATE TABLE x(k1 INTEGER, k2 INTEGER, xv INTEGER)", &[])
-        .await
         .unwrap();
     s.execute("CREATE TABLE y(k1 INTEGER, k2 INTEGER, yv INTEGER)", &[])
-        .await
         .unwrap();
     s.execute("INSERT INTO x VALUES(1, 1, 10)", &[])
-        .await
         .unwrap();
     s.execute("INSERT INTO y VALUES(1, 1, 20)", &[])
-        .await
         .unwrap();
     s.execute("INSERT INTO y VALUES(2, 2, 40)", &[])
-        .await
         .unwrap();
-    s.execute("COMMIT", &[]).await.unwrap();
+    s.execute("COMMIT", &[]).unwrap();
     let result = rows(
         s.execute(
             "SELECT k1, k2, xv, yv FROM x FULL OUTER JOIN y USING(k1, k2) ORDER BY k1",
             &[],
         )
-        .await
         .unwrap(),
-    )
-    .await;
+    );
     assert_eq!(result.len(), 2);
     assert!(
         result.iter().all(|row| row.len() == 4),

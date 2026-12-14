@@ -1,6 +1,6 @@
 //! K3.5/K3.6 consistency-gate tests: the fixture is created once, then the
 //! checker must report a perfectly consistent database at every lifecycle
-//! gate â€” fresh, closed, reopened, reopened again â€” and must classify
+//! gate Ã¢â‚¬â€ fresh, closed, reopened, reopened again Ã¢â‚¬â€ and must classify
 //! injected corruption into the right divergence bucket.
 
 
@@ -30,55 +30,48 @@ fn check_now(engine: &Engine, schema: &str, table_name: &str) {
     );
 }
 
-async fn build_fixture(engine: &Engine) {
+fn build_fixture(engine: &Engine) {
     let mut session = engine.session(SessionConfig::oracle());
     session
         .execute(
             "CREATE TABLE gate(id INTEGER PRIMARY KEY, v INTEGER, w NUMBER)",
             &[],
         )
-        .await
         .unwrap();
     session
         .execute("CREATE UNIQUE INDEX gate_v ON gate(v)", &[])
-        .await
         .unwrap();
     session
         .execute("CREATE INDEX gate_w ON gate(w)", &[])
-        .await
         .unwrap();
     for n in 1..=20 {
         session
             .execute(&format!("INSERT INTO gate VALUES ({n}, {n}0, {n}.5)"), &[])
-            .await
             .unwrap();
     }
     // A deleted row leaves retired-owner debt and no residue after the
     // guard is retired.
     session
         .execute("INSERT INTO gate VALUES (99, 990, 99.5)", &[])
-        .await
         .unwrap();
     session
         .execute("DELETE FROM gate WHERE id = 99", &[])
-        .await
         .unwrap();
-    session.commit().await.unwrap();
+    session.commit().unwrap();
     // Updates rewrite keys cleanly.
     session
         .execute("UPDATE gate SET v = 1000 WHERE id = 1", &[])
-        .await
         .unwrap();
-    session.commit().await.unwrap();
+    session.commit().unwrap();
 }
 
-#[tokio::test]
-async fn fixture_consistent_at_every_lifecycle_gate() {
+#[test]
+fn fixture_consistent_at_every_lifecycle_gate() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("db");
     {
         let engine = Engine::open(&path).unwrap();
-        build_fixture(&engine).await;
+        build_fixture(&engine);
         check_now(&engine, "DEFAULT", "GATE");
     }
     // Reopen twice: WAL replay and catalog reload must not introduce drift.
@@ -90,20 +83,19 @@ async fn fixture_consistent_at_every_lifecycle_gate() {
             let mut session = engine.session(SessionConfig::oracle());
             session
                 .execute("INSERT INTO gate VALUES (30, 300, 30.5)", &[])
-                .await
                 .unwrap();
-            session.commit().await.unwrap();
+            session.commit().unwrap();
             check_now(&engine, "DEFAULT", "GATE");
         }
     }
 }
 
-#[tokio::test]
-async fn checker_classifies_injected_corruption() {
+#[test]
+fn checker_classifies_injected_corruption() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("db");
     let engine = Engine::open(&path).unwrap();
-    build_fixture(&engine).await;
+    build_fixture(&engine);
 
     let catalog = engine.catalog();
     let table = catalog.table("DEFAULT", "GATE").unwrap();
@@ -131,7 +123,7 @@ async fn checker_classifies_injected_corruption() {
         &[trixdb_core::Value::Int64(7777)],
     );
     txn.put(0, stale, Vec::new());
-    txn.commit().await.unwrap();
+    txn.commit().unwrap();
 
     let txn = engine.storage().begin().unwrap();
     let report = check_table_consistency(&txn, &table, &partitions).unwrap();

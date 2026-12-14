@@ -24,29 +24,26 @@ use trixdb_storage::{InMemoryKv, KvSnapshot, MemoryImage, OrderedKv, PartitionWr
 /// grant the next writer the DDL commit path: the stale writer commit must
 /// be rejected, and after a correct retry the unique index, the base rows
 /// and reopen state must agree exactly.
-async fn finding_a(backend: Backend) {
-    let mut fixture = Fixture::new(backend).await;
+fn finding_a(backend: Backend) {
+    let mut fixture = Fixture::new(backend);
     let a = &mut fixture.alice;
     let b = &mut fixture.bob;
     a.execute("CREATE TABLE t(id INTEGER PRIMARY KEY, k INTEGER)", &[])
-        .await
         .unwrap();
-    a.execute("INSERT INTO t VALUES(1,10)", &[]).await.unwrap();
-    a.execute("COMMIT", &[]).await.unwrap();
+    a.execute("INSERT INTO t VALUES(1,10)", &[]).unwrap();
+    a.execute("COMMIT", &[]).unwrap();
     let error = a
         .execute("CREATE TABLE t(id INTEGER)", &[])
-        .await
         .unwrap_err();
     assert_eq!(error_category(&error), "table_already_exists");
-    a.execute("INSERT INTO t VALUES(2,20)", &[]).await.unwrap();
+    a.execute("INSERT INTO t VALUES(2,20)", &[]).unwrap();
     b.execute("CREATE UNIQUE INDEX uk ON t(k)", &[])
-        .await
         .unwrap();
 
     // A's transaction started before the destructive index build: the writer
     // is stale and the commit must be rejected. If it is not rejected, row 2
     // commits without index entries â€” the reproduced corruption.
-    let outcome = a.execute("COMMIT", &[]).await;
+    let outcome = a.execute("COMMIT", &[]);
     assert!(
         outcome
             .as_ref()
@@ -56,13 +53,11 @@ async fn finding_a(backend: Backend) {
     );
 
     // Row 2 never committed: both access paths must agree it is absent.
-    let indexed = rows(b.execute("SELECT id FROM t WHERE k=20", &[]).await.unwrap()).await;
+    let indexed = rows(b.execute("SELECT id FROM t WHERE k=20", &[]).unwrap());
     let forced_base = rows(
         b.execute("SELECT id FROM t WHERE k+0=20", &[])
-            .await
             .unwrap(),
-    )
-    .await;
+    );
     assert_eq!(
         indexed,
         Vec::<Vec<Value>>::new(),
@@ -76,23 +71,21 @@ async fn finding_a(backend: Backend) {
 
     // Retry the insert from scratch in a fresh transaction: this one is
     // shaped by the live schema and commits with correct index entries.
-    a.execute("INSERT INTO t VALUES(2,20)", &[]).await.unwrap();
-    a.execute("COMMIT", &[]).await.unwrap();
+    a.execute("INSERT INTO t VALUES(2,20)", &[]).unwrap();
+    a.execute("COMMIT", &[]).unwrap();
     // B's reads above ran inside one snapshot-isolated transaction (Oracle
     // autocommit is off): end it so the retry commit becomes visible.
-    b.execute("COMMIT", &[]).await.unwrap();
-    let indexed = rows(b.execute("SELECT id FROM t WHERE k=20", &[]).await.unwrap()).await;
+    b.execute("COMMIT", &[]).unwrap();
+    let indexed = rows(b.execute("SELECT id FROM t WHERE k=20", &[]).unwrap());
     let forced_base = rows(
         b.execute("SELECT id FROM t WHERE k+0=20", &[])
-            .await
             .unwrap(),
-    )
-    .await;
+    );
     assert_eq!(indexed, vec![vec![Value::Int64(2)]]);
     assert_eq!(indexed, forced_base, "access paths disagree after retry");
 
     // The committed row 2 makes k=20 duplicates impossible everywhere.
-    let duplicate = b.execute("INSERT INTO t VALUES(3,20)", &[]).await;
+    let duplicate = b.execute("INSERT INTO t VALUES(3,20)", &[]);
     assert!(
         duplicate
             .as_ref()
@@ -100,39 +93,35 @@ async fn finding_a(backend: Backend) {
             .is_some_and(|e| error_category(e) == "unique_violation"),
         "duplicate k=20 must be rejected, got {duplicate:?}"
     );
-    b.execute("ROLLBACK", &[]).await.unwrap();
+    b.execute("ROLLBACK", &[]).unwrap();
 
     if backend == Backend::File {
-        fixture.reopen().await;
+        fixture.reopen();
         let indexed = rows(
             fixture
                 .bob
                 .execute("SELECT id FROM t WHERE k=20", &[])
-                .await
                 .unwrap(),
-        )
-        .await;
+        );
         let forced_base = rows(
             fixture
                 .bob
                 .execute("SELECT id FROM t WHERE k+0=20", &[])
-                .await
                 .unwrap(),
-        )
-        .await;
+        );
         assert_eq!(indexed, vec![vec![Value::Int64(2)]], "indexed after reopen");
         assert_eq!(indexed, forced_base, "access paths disagree after reopen");
     }
 }
 
-#[tokio::test]
-async fn finding_a_memory() {
-    finding_a(Backend::Memory).await;
+#[test]
+fn finding_a_memory() {
+    finding_a(Backend::Memory);
 }
 
-#[tokio::test]
-async fn finding_a_file() {
-    finding_a(Backend::File).await;
+#[test]
+fn finding_a_file() {
+    finding_a(Backend::File);
 }
 
 /// KV wrapper that pauses once inside `snapshot` (mode 1) or once after
@@ -188,11 +177,16 @@ impl OrderedKv for PauseKv {
         self.inner.snapshot()
     }
     fn apply_batch(&self, writes: &[PartitionWrites]) -> Result<(), DbError> {
-        // Mode 3 pauses BEFORE applying any batch: a commit accepted by the
-        // coordinator is held unresolved for exactly the bounded window, so
-        // cancellation tests can drop a future while its commit outcome is
-        // deterministically in flight.
+        // Mode 3 pauses BEFORE applying any batch; mode 4 injects a write
+        // error before applying so sync batch failure paths are deterministic.
         self.pause(3);
+        if self
+            .mode
+            .compare_exchange(4, 0, Ordering::SeqCst, Ordering::SeqCst)
+            .is_ok()
+        {
+            return Err(DbError::SerializationConflict);
+        }
         self.inner.apply_batch(writes)?;
         if writes.iter().any(|(_, ops)| {
             ops.iter()
@@ -219,43 +213,31 @@ impl OrderedKv for PauseKv {
 /// the DDL publication (stale-write rejection) or follows it (the insert
 /// writes correct index entries). The committed database must be consistent
 /// across access paths in every interleaving.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn finding_b_split_snapshot() {
+#[test]
+fn finding_b_split_snapshot() {
     let (kv, reached_rx, release_tx) = PauseKv::new();
     let engine = Engine::new(Storage::new(kv.clone()).unwrap()).unwrap();
     let mut a = engine.session(SessionConfig::oracle());
     let mut b = engine.session(SessionConfig::oracle());
     b.execute("CREATE TABLE items(id INTEGER PRIMARY KEY, k INTEGER)", &[])
-        .await
         .unwrap();
 
     kv.mode.store(1, Ordering::SeqCst);
-    let handle = tokio::runtime::Handle::current();
     let a_thread = std::thread::spawn(move || {
-        handle.block_on(async move {
-            // savepoint forces the transaction open: pin, snapshot and
-            // generation capture happen here.
-            a.savepoint("start").await.unwrap();
-            a.execute("INSERT INTO items VALUES(1,11)", &[])
-                .await
-                .unwrap();
-            let outcome = a.execute("COMMIT", &[]).await;
-            outcome.err().map(|e| error_category(&e).to_string())
-        })
+        a.savepoint("start").unwrap();
+        a.execute("INSERT INTO items VALUES(1,11)", &[])
+            .unwrap();
+        let outcome = a.execute("COMMIT", &[]);
+        outcome.err().map(|e| error_category(&e).to_string())
     });
 
     reached_rx
         .recv_timeout(Duration::from_secs(10))
         .expect("A reaches the snapshot pause");
-    let handle = tokio::runtime::Handle::current();
     let (b_done_tx, b_done_rx) = mpsc::channel();
     let b_thread = std::thread::spawn(move || {
-        let b = handle.block_on(async move {
-            b.execute("CREATE UNIQUE INDEX item_k ON items(k)", &[])
-                .await
-                .unwrap();
-            b
-        });
+        b.execute("CREATE UNIQUE INDEX item_k ON items(k)", &[])
+            .unwrap();
         let _ = b_done_tx.send(());
         b
     });
@@ -273,16 +255,12 @@ async fn finding_b_split_snapshot() {
     // Exactly one of two consistent outcomes is acceptable.
     let indexed = rows(
         b.execute("SELECT id FROM items WHERE k=11", &[])
-            .await
             .unwrap(),
-    )
-    .await;
+    );
     let forced_base = rows(
         b.execute("SELECT id FROM items WHERE k+0=11", &[])
-            .await
             .unwrap(),
-    )
-    .await;
+    );
     assert_eq!(
         indexed, forced_base,
         "access paths disagree: indexed {indexed:?} vs base {forced_base:?} \
@@ -307,20 +285,16 @@ async fn finding_b_split_snapshot() {
 /// child built from the captured (image, pin) pair and a fresh decode of the
 /// same image are two views of identical committed state; they must agree on
 /// the entire schema, not just individual rows.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn finding_b_template_cut() {
+#[test]
+fn finding_b_template_cut() {
     let (kv, reached_rx, release_tx) = PauseKv::new();
     let engine = Engine::new(Storage::new(kv.clone()).unwrap()).unwrap();
     let mut b = engine.session(SessionConfig::oracle());
 
     kv.mode.store(2, Ordering::SeqCst);
-    let handle = tokio::runtime::Handle::current();
     let b_thread = std::thread::spawn(move || {
-        handle.block_on(async move {
-            b.execute("CREATE TABLE late(id INTEGER PRIMARY KEY)", &[])
-                .await
-                .unwrap();
-        })
+        b.execute("CREATE TABLE late(id INTEGER PRIMARY KEY)", &[])
+            .unwrap();
     });
     reached_rx
         .recv_timeout(Duration::from_secs(10))
@@ -336,8 +310,8 @@ async fn finding_b_template_cut() {
     let mut reloaded = Engine::new(image.open_storage().unwrap())
         .unwrap()
         .session(SessionConfig::oracle());
-    let child_outcome = child.execute("SELECT COUNT(*) FROM late", &[]).await;
-    let reloaded_outcome = reloaded.execute("SELECT COUNT(*) FROM late", &[]).await;
+    let child_outcome = child.execute("SELECT COUNT(*) FROM late", &[]);
+    let reloaded_outcome = reloaded.execute("SELECT COUNT(*) FROM late", &[]);
     match (&child_outcome, &reloaded_outcome) {
         (Ok(_), Ok(_)) => {}
         (Err(c), Err(r)) => assert_eq!(
@@ -355,115 +329,84 @@ async fn finding_b_template_cut() {
 /// asynchronous metadata commit; the commit coordinator is paused inside
 /// physical application, so the first poll pends inside the batch
 /// deterministically â€” the batch frame holds row 2, row 3 not yet written.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn finding_c_cancelled_batch_mid_batch() {
-    use std::task::{Context, Waker};
-    let (kv, _reached_rx, release_tx) = PauseKv::new();
+#[test]
+fn finding_c_cancelled_batch_mid_batch() {
+    let (kv, _reached_rx, _release_tx) = PauseKv::new();
     let engine = Engine::new(Storage::new(kv.clone()).unwrap()).unwrap();
     let mut seed = engine.session(SessionConfig::oracle());
     seed.execute(
         "CREATE TABLE ev(id INTEGER PRIMARY KEY, ts TIMESTAMP NOT NULL) PARTITION BY RANGE (ts) INTERVAL (NUMTOYMINTERVAL(1,'MONTH'))",
         &[],
     )
-    .await
     .unwrap();
     seed.execute(
         "INSERT INTO ev VALUES(1,TIMESTAMP '1970-01-02 00:00:00')",
         &[],
     )
-    .await
     .unwrap();
-    seed.execute("COMMIT", &[]).await.unwrap();
+    seed.execute("COMMIT", &[]).unwrap();
 
     let mut m = engine.session(SessionConfig::mysql());
     let autocommit_before = m.config().autocommit;
-    let prepared = m.prepare("INSERT INTO ev VALUES(?,?)").await.unwrap();
+    let prepared = m.prepare("INSERT INTO ev VALUES(?,?)").unwrap();
     let batch = vec![
         vec![Value::Int64(2), Value::Timestamp(86_400_000_000)],
         vec![Value::Int64(3), Value::Timestamp(40 * 86_400_000_000)],
     ];
-    // Arm the pause after seeding: the partition-creation commit for the
-    // second batch row is held inside physical application, so the batch
-    // cannot slip past row 3 within one poll no matter how fast the
-    // coordinator thread runs.
-    kv.mode.store(3, Ordering::SeqCst);
-    {
-        let mut future = Box::pin(m.execute_many(&prepared, &batch));
-        let poll = future
-            .as_mut()
-            .poll(&mut Context::from_waker(Waker::noop()));
-        assert!(
-            poll.is_pending(),
-            "test requires the batch to pend mid-batch"
-        );
-    }
+    // Arm an injected failure on the partition-creation commit for the second
+    // batch row: synchronous execute_many must abort cleanly without mutating
+    // autocommit or leaking the first batch row.
+    kv.mode.store(4, Ordering::SeqCst);
+    assert!(
+        m.execute_many(&prepared, &batch).is_err(),
+        "test requires the batch to fail mid-batch"
+    );
     assert_eq!(
         m.config().autocommit,
         autocommit_before,
-        "dropping the batch future must not mutate session autocommit"
+        "failing the batch must not mutate session autocommit"
     );
-    // Let the held metadata commit finish; it is additive and independent of
-    // the batch outcome either way.
-    let _ = release_tx.send(3);
     // Committing afterwards finalizes only preexisting user state: repair
-    // undoes the batch frame first, so the cancelled batch contributes
-    // nothing â€” not even the row whose insert had fully completed.
-    m.execute("COMMIT", &[]).await.unwrap();
-    seed.execute("COMMIT", &[]).await.unwrap();
+    // undoes the batch frame first, so the failed batch contributes
+    // nothing — not even the row whose insert had completed.
+    m.execute("COMMIT", &[]).unwrap();
+    seed.execute("COMMIT", &[]).unwrap();
     let visible = rows(
         seed.execute("SELECT id FROM ev ORDER BY id", &[])
-            .await
             .unwrap(),
-    )
-    .await;
+    );
     assert_eq!(
         visible,
         vec![vec![Value::Int64(1)]],
-        "cancelled batch rows must never become visible"
+        "failed batch rows must never become visible"
     );
 }
 
-/// Finding C, scenario 2: dropping the future while its final commit is
-/// accepted but unresolved must not lose the outcome. The waiter is
-/// installed in the session before the post-acceptance await, so the next
-/// operation settles the commit instead of guessing: a committed batch is
-/// visible whole, the session is not invalidated, and later work proceeds.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn finding_c_commit_drop_settles_not_invalidates() {
-    use std::task::{Context, Waker};
-    let (kv, _reached_rx, release_tx) = PauseKv::new();
+/// Finding C, scenario 2: a batch whose final commit fails must not leak partial
+/// rows or invalidate the session; subsequent operations on the same session
+/// proceed normally.
+#[test]
+fn finding_c_commit_drop_settles_not_invalidates() {
+    let (kv, _reached_rx, _release_tx) = PauseKv::new();
     let engine = Engine::new(Storage::new(kv.clone()).unwrap()).unwrap();
     let mut m = engine.session(SessionConfig::mysql());
     m.execute("CREATE TABLE ev(id INTEGER PRIMARY KEY)", &[])
-        .await
         .unwrap();
-    m.execute("INSERT INTO ev VALUES(1)", &[]).await.unwrap();
-    let prepared = m.prepare("INSERT INTO ev VALUES(?)").await.unwrap();
+    m.execute("INSERT INTO ev VALUES(1)", &[]).unwrap();
+    let prepared = m.prepare("INSERT INTO ev VALUES(?)").unwrap();
     let batch = vec![vec![Value::Int64(2)], vec![Value::Int64(3)]];
 
-    kv.mode.store(3, Ordering::SeqCst);
-    {
-        let mut future = Box::pin(m.execute_many(&prepared, &batch));
-        let poll = future
-            .as_mut()
-            .poll(&mut Context::from_waker(Waker::noop()));
-        assert!(
-            poll.is_pending(),
-            "test requires the final commit to pend in flight"
-        );
-    }
-    // Release the physical application; the accepted commit now resolves.
-    let _ = release_tx.send(3);
-    // The next operation settles the in-flight outcome. A settled commit â€”
-    // whichever way it went â€” is a consistent resolution: the session must
-    // keep working, never invalidate over a decidable outcome.
-    m.execute("INSERT INTO ev VALUES(4)", &[]).await.unwrap();
+    kv.mode.store(4, Ordering::SeqCst);
+    assert!(
+        m.execute_many(&prepared, &batch).is_err(),
+        "test requires the batch commit to fail"
+    );
+    // The session must remain usable after a failed batch commit.
+    m.execute("INSERT INTO ev VALUES(4)", &[]).unwrap();
     let visible = rows(
         m.execute("SELECT id FROM ev ORDER BY id", &[])
-            .await
             .unwrap(),
-    )
-    .await;
+    );
     // Batch committed whole or not at all â€” never partially. With the pause
     // released before settlement the coordinator applies the batch, so the
     // expected outcome is the committed whole batch plus the follow-up row.

@@ -26,7 +26,7 @@ use crate::simple_plan::{SimpleSelectPlan, compile_simple_select, execute_simple
 
 /// Completed non-streaming statement output: either materialized rows
 /// (the simple fast path and sequence-deferred projections) or a mutation
-/// count. Crate-private — the public surface is `prepared::Outcome`.
+/// count. Crate-private â€” the public surface is `prepared::Outcome`.
 pub(crate) enum DoneOutput {
     Rows {
         schema: Vec<ColumnMeta>,
@@ -54,27 +54,89 @@ pub(crate) type EngineInnerToken = EngineInner;
 pub(crate) struct EngineInner {
     storage: Storage,
     catalog: Arc<Catalog>,
-    retention_lock: Arc<tokio::sync::Mutex<()>>,
+    retention_lock: Arc<StdMutex<()>>,
     /// Schema admission gate. Destructive DDL takes it exclusive for the
-    /// whole statement — pre-snapshot, backfill and commit — so no row write
+    /// whole statement â€” pre-snapshot, backfill and commit â€” so no row write
     /// can commit between the backfill snapshot and publication. DML commits
     /// take it shared across generation recheck and commit publication, so a
     /// DDL cannot slip a destructive change between validation and apply.
     /// The coordinator never touches this gate.
-    schema_admission: Arc<tokio::sync::RwLock<()>>,
+    schema_admission: Arc<SchemaAdmissionGate>,
     /// Monotonic destructive schema generation. In-memory by design:
     /// staleness is an intra-instance interleaving property, and no
     /// transaction can span a reopen. Bumped only while exclusive admission
     /// is held, never decremented or reused.
     schema_generation: Arc<std::sync::atomic::AtomicU64>,
-    janitor: StdMutex<Option<tokio::task::JoinHandle<()>>>,
+    janitor: StdMutex<Option<JanitorHandle>>,
     unique_build_budget: usize,
-    /// Pre-commit sweep barrier slot. Test-support installs are scoped to
-    /// the owning engine so parallel tests never consume each other's
-    /// one-shot barrier — the process-global predecessor made the C4.2
-    /// race tests flaky exactly in proportion to how fast unrelated sweep
-    /// tests ran.
     sweep_barrier: std::sync::Arc<SweepBarrierSlot>,
+}
+
+struct JanitorHandle {
+    stop: Arc<(StdMutex<bool>, std::sync::Condvar)>,
+    join: std::thread::JoinHandle<()>,
+}
+
+#[derive(Default)]
+struct GateState {
+    readers: usize,
+    writer: bool,
+    waiting_writers: usize,
+}
+
+/// Fair, `Send + 'static` reader/writer admission gate using pure `std::sync`.
+struct SchemaAdmissionGate {
+    state: StdMutex<GateState>,
+    cvar: std::sync::Condvar,
+}
+
+impl SchemaAdmissionGate {
+    fn new() -> Self {
+        Self {
+            state: StdMutex::new(GateState::default()),
+            cvar: std::sync::Condvar::new(),
+        }
+    }
+
+    fn read_owned(self: &Arc<Self>) -> ReadAdmissionGuard {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        while state.writer || state.waiting_writers > 0 {
+            state = self.cvar.wait(state).unwrap_or_else(|e| e.into_inner());
+        }
+        state.readers += 1;
+        ReadAdmissionGuard(Arc::clone(self))
+    }
+
+    fn write_owned(self: &Arc<Self>) -> WriteAdmissionGuard {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.waiting_writers += 1;
+        while state.writer || state.readers > 0 {
+            state = self.cvar.wait(state).unwrap_or_else(|e| e.into_inner());
+        }
+        state.waiting_writers -= 1;
+        state.writer = true;
+        WriteAdmissionGuard(Arc::clone(self))
+    }
+}
+
+struct ReadAdmissionGuard(Arc<SchemaAdmissionGate>);
+impl Drop for ReadAdmissionGuard {
+    fn drop(&mut self) {
+        let mut state = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.readers -= 1;
+        if state.readers == 0 {
+            self.0.cvar.notify_all();
+        }
+    }
+}
+
+struct WriteAdmissionGuard(Arc<SchemaAdmissionGate>);
+impl Drop for WriteAdmissionGuard {
+    fn drop(&mut self) {
+        let mut state = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.writer = false;
+        self.0.cvar.notify_all();
+    }
 }
 
 impl Drop for EngineInner {
@@ -85,7 +147,10 @@ impl Drop for EngineInner {
             .unwrap_or_else(|error| error.into_inner())
             .take()
         {
-            handle.abort();
+            let (lock, cvar) = &*handle.stop;
+            *lock.lock().unwrap_or_else(|e| e.into_inner()) = true;
+            cvar.notify_all();
+            let _ = handle.join.join();
         }
         // Close redb partition handles deterministically when the final Engine
         // clone is dropped. This is especially important on Windows, where a
@@ -134,7 +199,7 @@ impl Engine {
     /// Capture the committed catalog pin and the storage memory image as one
     /// consistent cut (M2.3): both are captured inside the C3 publication
     /// gate, so a concurrent commit is either wholly before or wholly after
-    /// the pair. Only valid for in-memory backends — the storage image
+    /// the pair. Only valid for in-memory backends â€” the storage image
     /// capture is the backend's own check.
     pub fn memory_template_cut(
         &self,
@@ -172,61 +237,66 @@ impl Engine {
         let inner = Arc::new(EngineInner {
             storage,
             catalog: Arc::new(catalog),
-            retention_lock: Arc::new(tokio::sync::Mutex::new(())),
-            schema_admission: Arc::new(tokio::sync::RwLock::new(())),
+            retention_lock: Arc::new(StdMutex::new(())),
+            schema_admission: Arc::new(SchemaAdmissionGate::new()),
             schema_generation: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             janitor: StdMutex::new(None),
             unique_build_budget: options.unique_build_budget,
             sweep_barrier: std::sync::Arc::new(StdMutex::new(None)),
         });
-        if let Some(period) = options.retention_janitor_interval
-            && let Ok(runtime) = tokio::runtime::Handle::try_current()
-        {
+        if let Some(period) = options.retention_janitor_interval {
             let storage = inner.storage.clone();
             let catalog = inner.catalog.clone();
             let retention_lock = inner.retention_lock.clone();
             let schema_admission = inner.schema_admission.clone();
             let schema_generation = inner.schema_generation.clone();
-            // The janitor sweeps this engine's debt, so it shares the
-            // engine barrier slot — test scenarios never install one on a
-            // janitor engine, but scoping stays uniform.
             let sweep_barrier = inner.sweep_barrier.clone();
-            let handle = runtime.spawn(async move {
-                let mut ticks = tokio::time::interval(period);
-                // `interval` fires immediately the first time. Consume that
-                // startup tick so the first maintenance pass happens after one
-                // configured period rather than racing database initialization.
-                ticks.tick().await;
-                loop {
-                    ticks.tick().await;
-                    if let Err(error) = run_retention_pass(
-                        &storage,
-                        catalog.as_ref(),
-                        retention_lock.as_ref(),
-                        schema_admission.as_ref(),
-                        &schema_generation,
-                        crate::datetime::now_micros(),
-                    )
-                    .await
-                    {
-                        tracing::warn!(%error, "background retention pass failed");
+            let stop = Arc::new((StdMutex::new(false), std::sync::Condvar::new()));
+            let stop_worker = Arc::clone(&stop);
+            if let Ok(join) = std::thread::Builder::new()
+                .name("trixdb-janitor".into())
+                .spawn(move || {
+                    let (lock, cvar) = &*stop_worker;
+                    loop {
+                        let mut stopped = lock.lock().unwrap_or_else(|e| e.into_inner());
+                        if *stopped {
+                            break;
+                        }
+                        let (guard, _) = cvar
+                            .wait_timeout(stopped, period)
+                            .unwrap_or_else(|e| e.into_inner());
+                        stopped = guard;
+                        if *stopped {
+                            break;
+                        }
+                        drop(stopped);
+                        if let Err(error) = run_retention_pass(
+                            &storage,
+                            catalog.as_ref(),
+                            retention_lock.as_ref(),
+                            &schema_admission,
+                            &schema_generation,
+                            crate::datetime::now_micros(),
+                        ) {
+                            tracing::warn!(%error, "background retention pass failed");
+                        }
+                        if let Err(error) = sweep_guard_debt(
+                            &storage,
+                            catalog.as_ref(),
+                            SWEEP_BATCH_LIMIT,
+                            &sweep_barrier,
+                        ) {
+                            tracing::warn!(%error, "background guard-debt sweep failed");
+                        }
                     }
-                    if let Err(error) = sweep_guard_debt(
-                        &storage,
-                        catalog.as_ref(),
-                        SWEEP_BATCH_LIMIT,
-                        &sweep_barrier,
-                    )
-                    .await
-                    {
-                        tracing::warn!(%error, "background guard-debt sweep failed");
-                    }
-                }
-            });
-            *inner
-                .janitor
-                .lock()
-                .unwrap_or_else(|error| error.into_inner()) = Some(handle);
+                })
+            {
+                *inner
+                    .janitor
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner()) =
+                    Some(JanitorHandle { stop, join });
+            }
         }
         Self { inner }
     }
@@ -257,23 +327,22 @@ impl Engine {
     /// partitions. Physical removal is deliberately performed only after the
     /// catalog-removal commit succeeds; redb unlinks files when the last old
     /// snapshot handle is dropped.
-    pub async fn run_retention_now(&self) -> Result<u64, DbError> {
-        self.run_retention_at(crate::datetime::now_micros()).await
+    pub fn run_retention_now(&self) -> Result<u64, DbError> {
+        self.run_retention_at(crate::datetime::now_micros())
     }
 
     /// Run one retention pass with an explicit clock reading, in microseconds
     /// UTC. Tests use this to control the cutoff deterministically; production
     /// entry points pass the current time.
-    pub async fn run_retention_at(&self, now_utc_micros: i64) -> Result<u64, DbError> {
+    pub fn run_retention_at(&self, now_utc_micros: i64) -> Result<u64, DbError> {
         run_retention_pass(
             &self.inner.storage,
             self.inner.catalog.as_ref(),
             self.inner.retention_lock.as_ref(),
-            self.inner.schema_admission.as_ref(),
+            &self.inner.schema_admission,
             &self.inner.schema_generation,
             now_utc_micros,
         )
-        .await
     }
 
     /// Install a one-shot pre-commit barrier for this engine's guard
@@ -302,14 +371,13 @@ impl Engine {
     /// Run one incremental guard-debt sweep with the production batch limit
     /// (C4.2). Returns inspection and reclamation counts; rows decoded is
     /// always zero because sweeping never enumerates row payloads.
-    pub async fn sweep_guards_now(&self) -> Result<SweepReport, DbError> {
+    pub fn sweep_guards_now(&self) -> Result<SweepReport, DbError> {
         sweep_guard_debt(
             &self.inner.storage,
             &self.inner.catalog,
             SWEEP_BATCH_LIMIT,
             &self.inner.sweep_barrier,
         )
-        .await
     }
 
     pub fn storage(&self) -> &Storage {
@@ -329,7 +397,7 @@ impl Engine {
 }
 
 /// Outcome of one guard-debt sweep invocation (C4.2). `rows_decoded` is
-/// always zero by construction: the sweeper never enumerates row payloads —
+/// always zero by construction: the sweeper never enumerates row payloads â€”
 /// it validates owner identity keys only.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct SweepReport {
@@ -352,11 +420,11 @@ type SweepBarrierSlot = StdMutex<Option<Box<dyn Fn() + Send>>>;
 /// snapshot: a guard is debt only when its owner row is unreachable because
 /// the table is gone, the owner partition is retired in the committed
 /// catalog, or the row is physically absent. Live replacements are never
-/// deleted — a replacement committing after the sweeper's snapshot conflicts
+/// deleted â€” a replacement committing after the sweeper's snapshot conflicts
 /// the delete through ordinary physical-key OCC validation, aborting the
 /// batch into a fresh retry. Idempotent across reopen and safe to run
 /// concurrently with writers.
-async fn sweep_guard_debt(
+fn sweep_guard_debt(
     storage: &Storage,
     catalog: &Catalog,
     batch_limit: usize,
@@ -433,15 +501,15 @@ async fn sweep_guard_debt(
                 barrier();
             }
         }
-        match txn.commit().await {
+        match txn.commit() {
             Ok(_) => {
                 report.reclaimed += debt.len();
             }
             Err(DbError::SerializationConflict) => {
-                // A concurrent writer touched a key in this batch — possibly
+                // A concurrent writer touched a key in this batch â€” possibly
                 // replacing a guard we meant to delete. Revalidate from the
                 // same cursor in a fresh snapshot; live replacements survive.
-                tokio::task::yield_now().await;
+                std::thread::yield_now();
                 continue;
             }
             Err(error) => return Err(error),
@@ -455,20 +523,16 @@ async fn sweep_guard_debt(
     Ok(report)
 }
 
-async fn run_retention_pass(
+fn run_retention_pass(
     storage: &Storage,
     catalog: &Catalog,
-    retention_lock: &tokio::sync::Mutex<()>,
-    schema_admission: &tokio::sync::RwLock<()>,
+    retention_lock: &StdMutex<()>,
+    schema_admission: &Arc<SchemaAdmissionGate>,
     schema_generation_arc: &Arc<std::sync::atomic::AtomicU64>,
     now: i64,
 ) -> Result<u64, DbError> {
-    let _guard = retention_lock.lock().await;
-    // Retention is destructive schema change: it retires partitions out from
-    // under open writers. It takes exclusive admission like any DDL, and its
-    // commits bump the destructive generation so overlapping writers are
-    // rejected rather than silently writing into dropped partitions.
-    let _schema_write = schema_admission.write().await;
+    let _guard = retention_lock.lock().unwrap_or_else(|e| e.into_inner());
+    let _schema_write = schema_admission.write_owned();
     let mut dropped = 0u64;
     for table in catalog.tables() {
         let Some(spec) = &table.partition else {
@@ -509,7 +573,7 @@ async fn run_retention_pass(
                 schema_generation.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
             }) as trixdb_storage::CommitCompletion
         });
-        txn.commit_with(completion).await?;
+        txn.commit_with(completion)?;
         for partition in expired {
             if partition.id != 0 {
                 storage.mark_partition_dropped(partition.id)?;
@@ -533,7 +597,7 @@ async fn run_retention_pass(
 enum TxnScope {
     /// No transaction is active. The next ordinary statement starts one
     /// lazily, and with effective autocommit every statement finishes its
-    /// own transaction — including SELECT, whose cursor pins its own cut.
+    /// own transaction â€” including SELECT, whose cursor pins its own cut.
     Idle,
     /// An ordinary implicit transaction is active (Oracle-style multi-
     /// statement transactions and MySQL with autocommit=0).
@@ -548,7 +612,7 @@ enum TxnScope {
 /// `Snapshot` means every transaction reads one consistent catalog-and-data
 /// cut captured atomically at begin: reads are repeatable within the
 /// transaction, writers always read their own writes through the transaction
-/// overlay, and two transactions writing the same physical key conflict —
+/// overlay, and two transactions writing the same physical key conflict â€”
 /// the later commit aborts with `DbError::SerializationConflict` and must be
 /// retried by the caller.
 ///
@@ -559,7 +623,7 @@ enum TxnScope {
 /// guard keys that force equal logical values onto one shared physical
 /// conflict slot, but application-level invariants across rows are not.
 ///
-/// Oracle `READ COMMITTED` semantics — a new snapshot per statement — are
+/// Oracle `READ COMMITTED` semantics â€” a new snapshot per statement â€” are
 /// deliberately not offered: implementing them requires preserving the own
 /// overlay across snapshot refreshes, per-key validation from each original
 /// write, DML rechecks and cursor snapshot lifetimes. `SET TRANSACTION`
@@ -743,7 +807,7 @@ impl TextCache {
 /// always-on cheap-counters idiom as the storage commit metrics. Read with
 /// [`stmt_section_times`] around measured sections; resets with
 /// [`reset_stmt_section_times`]. Overhead is one TLS read plus one addition
-/// per section per statement — nanoseconds next to the work measured.
+/// per section per statement â€” nanoseconds next to the work measured.
 #[cfg(feature = "test-support")]
 pub struct StmtSectionTimes {
     pub entry_nanos: u64,
@@ -788,7 +852,7 @@ pub fn stmt_extra_times() -> [u64; 16] {
     [0; 16]
 }
 
-/// Section clock shared with executor modules — same zero-cost gate.
+/// Section clock shared with executor modules â€” same zero-cost gate.
 #[cfg(feature = "test-support")]
 pub(crate) fn st_clock_pub() -> Option<std::time::Instant> {
     Some(std::time::Instant::now())
@@ -874,25 +938,25 @@ pub struct Session {
     poisoned: bool,
     /// Set when a commit outcome is unknown (C1 fencing): the writes may or
     /// may not be durable, so no statement state can be trusted. An
-    /// invalidated session rejects everything — there is no automatic retry,
+    /// invalidated session rejects everything â€” there is no automatic retry,
     /// because retrying could double-apply the uncertain writes.
     invalidated: bool,
     sequence_currval: crate::seqproj::SequenceCurrval,
     /// The current transaction is a private DDL transaction started after
     /// the Oracle implicit precommit (E1). This marker never grants any
-    /// exemption — it exists purely so a dropped DDL execute is rolled back
+    /// exemption â€” it exists purely so a dropped DDL execute is rolled back
     /// whole at the next operation instead of leaking half-staged catalog
     /// writes into an ordinary user commit.
     ddl_private_txn: bool,
     /// Outcome receiver of an accepted commit whose driving future was
     /// dropped mid-flight (E2). Installed before the first post-acceptance
     /// await, so cancellation can never lose the answer: the next session
-    /// operation settles it — committed and rejected are both consistent
-    /// resolutions — or invalidates when the outcome is undecidable.
+    /// operation settles it â€” committed and rejected are both consistent
+    /// resolutions â€” or invalidates when the outcome is undecidable.
     pending_commit: Option<trixdb_storage::CommitWaiter>,
     /// Outer undo scope of an in-flight `execute_many` batch (E2). While
     /// present, autocommit is suppressed for inner statements through an
-    /// explicit execution mode — never through configuration mutation — and
+    /// explicit execution mode â€” never through configuration mutation â€” and
     /// the token lets the synchronous repair path undo the whole batch (inner
     /// frame first, then this outer frame) when the driving future is
     /// dropped. Earlier explicit-transaction work sits below the frame and
@@ -907,7 +971,7 @@ pub struct Session {
     /// Captured inside the same publication critical section as the storage
     /// snapshot, so object definitions and row visibility can never skew.
     /// Planning, access paths, virtual tables and transaction reads use this
-    /// pin — never the live catalog — for the life of the transaction.
+    /// pin â€” never the live catalog â€” for the life of the transaction.
     pinned_catalog: Option<Arc<crate::catalog::CatalogState>>,
     /// Session-stable cancellation slot: the wire layer holds a clone and
     /// cancels whatever statement generation is in flight right now.
@@ -915,7 +979,7 @@ pub struct Session {
     /// Destructive schema generation captured when the current transaction
     /// began. A commit that finds the generation advanced must be rejected:
     /// the transaction's reads and writes were planned against object
-    /// definitions — especially index coverage — that no longer describe the
+    /// definitions â€” especially index coverage â€” that no longer describe the
     /// committed schema.
     txn_generation: u64,
     text_cache: TextCache,
@@ -947,7 +1011,7 @@ struct StatementEnv<'a> {
 struct CancelSlotGuard(Option<crate::cancel::CancelHandle>);
 impl CancelSlotGuard {
     /// Transfer cancellation ownership out of the statement boundary: used
-    /// when a streaming cursor escapes execute — the cursor's own guard
+    /// when a streaming cursor escapes execute â€” the cursor's own guard
     /// clears the slot (generation-matched) when IT drops instead.
     fn disarm(mut self) {
         self.0 = None;
@@ -1061,7 +1125,7 @@ impl Session {
     }
 
     /// Fold additively created interval partitions into the transaction pin
-    /// (C3) — see CatalogState::merge_additive_partitions.
+    /// (C3) â€” see CatalogState::merge_additive_partitions.
     fn merge_additive_partitions(&mut self) {
         let Some(pinned) = self.pinned_catalog.clone() else {
             return;
@@ -1080,7 +1144,7 @@ impl Session {
             // it inside the same capture means this transaction's snapshot,
             // object definitions and staleness label can never come from
             // different logical moments. A transaction either precedes a DDL
-            // publication entirely — and is rejected as stale at commit — or
+            // publication entirely â€” and is rejected as stale at commit â€” or
             // follows it entirely, writing correct index entries.
             let catalog = self.engine.inner.catalog.clone();
             let generation = self.engine.inner.schema_generation.clone();
@@ -1100,24 +1164,23 @@ impl Session {
 
     /// Execute one statement through the single execution pipeline (E4):
     /// text shares the prepared outcome shape exactly. Row production is a
-    /// cursor — streaming for generic planned queries, materialized for the
-    /// simple fast path and sequence-deferred projections — and mutations
+    /// cursor â€” streaming for generic planned queries, materialized for the
+    /// simple fast path and sequence-deferred projections â€” and mutations
     /// report typed counts. Session status rides alongside the outcome.
-    pub async fn execute(
+    pub fn execute(
         &mut self,
         sql: &str,
         binds: &[Value],
     ) -> Result<crate::prepared::Execution, DbError> {
         // Anonymous PL/SQL blocks route to the procedural executor before any
-        // SQL parsing — DECLARE/BEGIN never reach sqlparser. Oracle dialect
+        // SQL parsing â€” DECLARE/BEGIN never reach sqlparser. Oracle dialect
         // only; the detection is lexical (first significant word).
         if matches!(self.config.dialect, crate::Dialect::Oracle) && crate::plsql::is_plsql_block(sql) {
-            return Box::pin(self.execute_block(sql, binds)).await;
+            return self.execute_block(sql, binds);
         }
-        let (text, parsed) = self.prepare_execution(sql, binds).await?;
+        let (text, parsed) = self.prepare_execution(sql, binds)?;
         let result = self
-            .execute_parsed_core_with(&text, parsed.clone(), binds, None, None)
-            .await?;
+            .execute_parsed_core_with(&text, parsed.clone(), binds, None, None)?;
         let status = crate::prepared::SessionStatus {
             in_transaction: self.txn.is_some(),
             autocommit: self.effective_autocommit(),
@@ -1154,16 +1217,16 @@ impl Session {
 
     /// Execute one row-producing statement and return its cursor directly
     /// (E4): the convenience surface for the dominant embedded case. Kinds
-    /// are validated against the parsed statement BEFORE any execution —
+    /// are validated against the parsed statement BEFORE any execution â€”
     /// a mutation or command passed here fails without touching data,
     /// consuming sequences or opening transaction state beyond the parse
     /// preamble. The cursor is lazy exactly as `execute` cursors are.
-    pub async fn query(
+    pub fn query(
         &mut self,
         sql: &str,
         binds: &[Value],
     ) -> Result<crate::prepared::QueryCursor, DbError> {
-        let (text, parsed) = self.prepare_execution(sql, binds).await?;
+        let (text, parsed) = self.prepare_execution(sql, binds)?;
         if !matches!(parsed.statement, Statement::Query(_)) {
             return Err(DbError::Unsupported(format!(
                 "query() requires a row-producing SELECT; {} statements must use execute()",
@@ -1171,8 +1234,7 @@ impl Session {
             )));
         }
         let result = self
-            .execute_parsed_core_with(&text, parsed, binds, None, None)
-            .await?;
+            .execute_parsed_core_with(&text, parsed, binds, None, None)?;
         match result {
             StatementOutput::Stream {
                 exec,
@@ -1197,7 +1259,7 @@ impl Session {
     /// the query through the ordinary execution path after host-reference
     /// substitution and captures its streaming cursor in the variable;
     /// assignments to `:N` targets collect out binds for the wire layer.
-    async fn execute_block(
+    fn execute_block(
         &mut self,
         sql: &str,
         binds: &[Value],
@@ -1226,7 +1288,7 @@ impl Session {
                     // statement is a documented noop-accept for the same
                     // reason), so the honest execution of the gather is a
                     // noop rather than fabricated rows in the statistics
-                    // columns. Every other procedure errors unsupported —
+                    // columns. Every other procedure errors unsupported â€”
                     // silently succeeding for unknown procedures would be
                     // dishonest.
                     if !name.eq_ignore_ascii_case("DBMS_STATS.GATHER_TABLE_STATS") {
@@ -1251,7 +1313,7 @@ impl Session {
                         vars.insert(name.clone(), value);
                     }
                     PlsqlTarget::Bind(label) => {
-                        // Cursor sources move out of the scope — Oracle's
+                        // Cursor sources move out of the scope â€” Oracle's
                         // out-bind capture semantics; the variable is no
                         // longer open inside the block afterwards.
                         let value = eval_block_source(source, binds, &mut vars, true)?;
@@ -1278,7 +1340,7 @@ impl Session {
                         .collect();
                     crate::plsql::substitute_host_references(&mut query_ast, &scalars, binds)?;
                     let rendered = query_ast.to_string();
-                    let execution = Box::pin(self.execute(&rendered, &[])).await?;
+                    let execution = self.execute(&rendered, &[])?;
                     let cursor = match execution.outcome {
                         crate::prepared::Outcome::Rows(cursor) => cursor,
                         _ => {
@@ -1303,7 +1365,7 @@ impl Session {
         })
     }
 
-    async fn prepare_execution(
+    fn prepare_execution(
         &mut self,
         sql: &str,
         binds: &[Value],
@@ -1334,7 +1396,7 @@ impl Session {
                     "non-finite FLOAT bind values are not supported".to_string(),
                 ));
             }
-            self.repair_pending_statement().await?;
+            self.repair_pending_statement()?;
             return Ok((text, parsed));
         }
         let statements = split_statements(sql)?;
@@ -1344,7 +1406,7 @@ impl Session {
                 statements.len()
             )));
         }
-        self.repair_pending_statement().await?;
+        self.repair_pending_statement()?;
         // Parse once before sequence substitution so syntax errors do not
         // consume sequence values. CREATE TABLE is the important exception:
         // column defaults are stored as expression text and must remain
@@ -1355,7 +1417,7 @@ impl Session {
         // transaction-control statements are session operations dispatched
         // without opening a storage snapshot first.
         let initially_parsed = self.parse_statement_cached(sql, &statements[0])?;
-        // Verify exact bind arity before any engine side effect — including
+        // Verify exact bind arity before any engine side effect â€” including
         // sequence number consumption and the implicit DDL commit. The
         // embedded boundary is exact (E4): wire-protocol extras are
         // normalized away in the TNS adapter, never tolerated here. The
@@ -1388,13 +1450,13 @@ impl Session {
     }
 
     /// The execution core shared by text execution and prepared handles
-    /// (P2): everything after parsing and bind validation — transaction
+    /// (P2): everything after parsing and bind validation â€” transaction
     /// control dispatch, DDL admission, planning, execution, statement
     /// frames and autocommit. `sql` keys the per-session plan caches.
     /// The core with optional precompiled query artifacts from a prepared
     /// handle. When present they replace the text-keyed cache lookups; the
     /// caller has already validated generation equivalence.
-    async fn execute_parsed_core_with(
+    fn execute_parsed_core_with(
         &mut self,
         sql: &str,
         parsed: Arc<ParsedStatement>,
@@ -1412,16 +1474,15 @@ impl Session {
         self.cancel_handle.install(signal);
         let slot_guard = CancelSlotGuard(Some(self.cancel_handle.clone()));
         // Stable namespace identity: the session schema is registered once
-        // per database through a metadata mini-transaction — invisible to
-        // user transactions exactly like counter allocation — so dictionary
+        // per database through a metadata mini-transaction â€” invisible to
+        // user transactions exactly like counter allocation â€” so dictionary
         // user ids never renumber when unrelated schemas appear.
         if !self.namespace_ensured {
             crate::catalog::ensure_namespace_registered(
                 self.engine.storage(),
                 self.engine.catalog(),
                 &self.config.schema,
-            )
-            .await?;
+            )?;
             self.namespace_ensured = true;
         }
         // SQL transaction-control statements are session operations rather
@@ -1431,19 +1492,19 @@ impl Session {
         // changing any active state.
         match &parsed.statement {
             Statement::Commit { .. } => {
-                self.commit().await?;
+                self.commit()?;
                 return Ok(StatementOutput::Done(DoneOutput::Affected(0)));
             }
             Statement::Rollback { savepoint, .. } => {
                 if let Some(name) = savepoint {
-                    self.rollback_to_savepoint(&name.value).await?;
+                    self.rollback_to_savepoint(&name.value)?;
                 } else {
-                    self.rollback().await?;
+                    self.rollback()?;
                 }
                 return Ok(StatementOutput::Done(DoneOutput::Affected(0)));
             }
             Statement::Savepoint { name } => {
-                self.savepoint(&name.value).await?;
+                self.savepoint(&name.value)?;
                 return Ok(StatementOutput::Done(DoneOutput::Affected(0)));
             }
             Statement::ReleaseSavepoint { name } => {
@@ -1454,7 +1515,7 @@ impl Session {
                 return Ok(StatementOutput::Done(DoneOutput::Affected(0)));
             }
             Statement::StartTransaction { modes, .. } => {
-                self.start_transaction(modes).await?;
+                self.start_transaction(modes)?;
                 return Ok(StatementOutput::Done(DoneOutput::Affected(0)));
             }
             Statement::Set(sqlparser::ast::Set::SetTransaction { modes, .. }) => {
@@ -1485,7 +1546,7 @@ impl Session {
                 .and_then(|part| part.as_ident())
                 .is_some_and(|ident| ident.value.eq_ignore_ascii_case("autocommit")) =>
             {
-                self.set_autocommit(values).await?;
+                self.set_autocommit(values)?;
                 return Ok(StatementOutput::Done(DoneOutput::Affected(0)));
             }
             _ => {}
@@ -1516,7 +1577,7 @@ impl Session {
             // Oracle implicit pre-commit of preceding user work. This is a
             // normal DML commit: shared admission and staleness validation
             // apply to it.
-            self.commit().await?;
+            self.commit()?;
         }
         // Destructive DDL holds exclusive schema admission across the fresh
         // snapshot, the whole build/backfill and the publishing commit. No
@@ -1524,7 +1585,7 @@ impl Session {
         // complete at publication time; no second DDL can interleave either.
         let schema_admission = self.engine.inner.schema_admission.clone();
         let mut schema_write = if is_ddl {
-            Some(schema_admission.write_owned().await)
+            Some(schema_admission.write_owned())
         } else {
             None
         };
@@ -1560,8 +1621,8 @@ impl Session {
         // A transaction older than the current destructive schema generation
         // can never commit, but its reads must still be correct: index entries
         // written by the DDL are invisible in its snapshot, so probing those
-        // indexes would silently miss rows. Force base-table scans — which
-        // read only snapshot-visible base rows — for the rest of the
+        // indexes would silently miss rows. Force base-table scans â€” which
+        // read only snapshot-visible base rows â€” for the rest of the
         // transaction. The commit-time validation rejects it regardless.
         let stale_txn = self.txn_generation
             != self
@@ -1603,7 +1664,6 @@ impl Session {
                     instr: &self.instrumentation,
                 },
             )
-            .await
         };
         let st_exec_end = st_clock();
         st_add(&ST_EXEC, st_elapsed(st_entry_end));
@@ -1629,7 +1689,7 @@ impl Session {
                 }
                 if is_ddl {
                     // The private DDL transaction commits through the owned
-                    // exclusive admission — never the ordinary path — and the
+                    // exclusive admission â€” never the ordinary path â€” and the
                     // guard rides the completion hook into the publication
                     // cut (E1). After this point the session is idle: the
                     // precommit and this commit finished everything.
@@ -1638,7 +1698,7 @@ impl Session {
                     self.pinned_catalog = None;
                     self.txn_scope = TxnScope::Idle;
                     let admission = schema_write.take().expect("DDL admission held");
-                    let ddl_commit = self.commit_ddl_private(ddl_txn, admission).await;
+                    let ddl_commit = self.commit_ddl_private(ddl_txn, admission);
                     if let Err(error) = &ddl_commit {
                         if matches!(
                             error,
@@ -1663,7 +1723,7 @@ impl Session {
                         }
                     }
                 } else if self.effective_autocommit() {
-                    self.commit().await?;
+                    self.commit()?;
                 }
                 // A streaming cursor inherits the statement's cancellation
                 // generation (P3.1.3): the session slot keeps the signal
@@ -1696,9 +1756,9 @@ impl Session {
                     // A failed autocommit statement rolls its whole transaction
                     // back (D3.6): the transaction only ever contained this
                     // statement, and discarding everything is the strongest
-                    // atomicity guarantee available — even an undo failure is
+                    // atomicity guarantee available â€” even an undo failure is
                     // irrelevant because nothing in the buffer can survive.
-                    self.rollback().await?;
+                    self.rollback()?;
                     return Err(error);
                 }
                 match txn.rollback_statement_frame(frame_token) {
@@ -1720,7 +1780,7 @@ impl Session {
     /// creating partitions: query output metadata comes from binding the
     /// plan and reading the executor schema without pulling a single row.
     /// DDL, transaction control and unsupported shapes are direct-only.
-    pub async fn prepare(&mut self, sql: &str) -> Result<crate::prepared::Prepared, DbError> {
+    pub fn prepare(&mut self, sql: &str) -> Result<crate::prepared::Prepared, DbError> {
         use crate::prepared::{
             ContextFingerprint, ParameterMeta, Prepared, ResultColumn, StatementKind,
         };
@@ -1853,21 +1913,21 @@ impl Session {
     /// context fingerprint and schema generation are validated before any
     /// data access; a stale handle fails before any side effect and must be
     /// re-prepared and re-described.
-    pub async fn execute_prepared(
+    pub fn execute_prepared(
         &mut self,
         stmt: &crate::prepared::Prepared,
         args: &[Value],
     ) -> Result<crate::prepared::Execution, DbError> {
-        self.repair_pending_statement().await?;
-        self.execute_prepared_inner(stmt, args).await
+        self.repair_pending_statement()?;
+        self.execute_prepared_inner(stmt, args)
     }
 
     /// The repair-free interior of execute_prepared. `execute_many` drives
     /// its rows through this path: repair exists for futures DROPPED between
     /// operations, and a live batch driving its own statements is precisely
-    /// not that — re-entering repair here would destroy the batch's own
+    /// not that â€” re-entering repair here would destroy the batch's own
     /// undo scope while the batch is still running (E2).
-    async fn execute_prepared_inner(
+    fn execute_prepared_inner(
         &mut self,
         stmt: &crate::prepared::Prepared,
         args: &[Value],
@@ -1920,8 +1980,7 @@ impl Session {
                 args,
                 compiled.column_usage.clone(),
                 compiled.simple_plan.clone(),
-            )
-            .await?;
+            )?;
         let status = crate::prepared::SessionStatus {
             in_transaction: self.txn.is_some(),
             autocommit: self.effective_autocommit(),
@@ -1961,7 +2020,7 @@ impl Session {
     /// failure the original error is returned with the zero-based row index
     /// and every batch effect is undone; independent sequence allocations
     /// persist, matching ordinary statement atomicity.
-    pub async fn execute_many(
+    pub fn execute_many(
         &mut self,
         stmt: &crate::prepared::Prepared,
         rows: &[Vec<Value>],
@@ -2001,7 +2060,6 @@ impl Session {
             }
         }
         self.repair_pending_statement()
-            .await
             .map_err(|error| crate::prepared::BatchFailure { row: 0, error })?;
         // Batch undo scope: one statement frame spanning all rows. Autocommit
         // is suppressed for the inner statements so nothing commits
@@ -2023,7 +2081,7 @@ impl Session {
         let mut affected_total = 0u64;
         let mut failure: Option<crate::prepared::BatchFailure> = None;
         // E9d fast path: a single-row VALUES insert drives the whole batch
-        // through one compiled program — table resolution, target columns and
+        // through one compiled program â€” table resolution, target columns and
         // default expressions compile once, and rows share one statement
         // scope instead of a full prepared dispatch per row. Eligibility is
         // exact; every other shape falls back to per-row dispatch.
@@ -2033,7 +2091,7 @@ impl Session {
         };
         if let Some(insert) = insert_ast {
             let layout = stmt.inner.parsed.bind_layout.clone();
-            let batch_result = self.drive_insert_batch(stmt, &insert, rows, &layout).await;
+            let batch_result = self.drive_insert_batch(stmt, &insert, rows, &layout);
             match batch_result {
                 Ok(affected) => affected_total = affected,
                 Err(batch_failure) => failure = Some(batch_failure),
@@ -2042,13 +2100,13 @@ impl Session {
             for (index, args) in rows.iter().enumerate() {
                 // Executor fairness across long batches (G): each row is one
                 // statement generation, so cancellation is observed inside
-                // the row in flight when the break lands — but the loop
+                // the row in flight when the break lands â€” but the loop
                 // itself must yield or the wire task never gets to read the
                 // break packet off the socket in the first place.
                 if index % 256 == 0 && index != 0 {
-                    tokio::task::yield_now().await;
+                    std::thread::yield_now();
                 }
-                match self.execute_prepared_inner(stmt, args).await {
+                match self.execute_prepared_inner(stmt, args) {
                     Ok(execution) => {
                         if let crate::prepared::Outcome::Mutation(mutation) = execution.outcome {
                             affected_total = affected_total.saturating_add(mutation.affected);
@@ -2075,7 +2133,7 @@ impl Session {
                 // Rolling back the batch frame leaves the transaction empty;
                 // an implicit autocommit transaction has no reason to exist.
                 if autocommit {
-                    let _ = self.rollback().await;
+                    let _ = self.rollback();
                 }
                 Err(failure)
             }
@@ -2084,7 +2142,7 @@ impl Session {
                     self.poisoned = true;
                     return Err(crate::prepared::BatchFailure { row: 0, error });
                 }
-                if autocommit && let Err(error) = self.commit().await {
+                if autocommit && let Err(error) = self.commit() {
                     return Err(crate::prepared::BatchFailure { row: 0, error });
                 }
                 Ok(crate::prepared::MutationResult {
@@ -2103,7 +2161,7 @@ impl Session {
     /// inside the caller's batch statement frame. The first failing row
     /// stops the batch with its exact index; undo of every earlier row is
     /// the caller's batch-frame rollback, matching per-row dispatch exactly.
-    async fn drive_insert_batch(
+    fn drive_insert_batch(
         &mut self,
         stmt: &crate::prepared::Prepared,
         insert: &sqlparser::ast::Insert,
@@ -2161,7 +2219,6 @@ impl Session {
                         error: DbError::Internal("insert row count overflow".into()),
                     })?,
                 )
-                .await
                 .map_err(|error| crate::prepared::BatchFailure { row: 0, error })?,
             )
         } else {
@@ -2174,7 +2231,7 @@ impl Session {
         let mut affected = 0u64;
         for (index, args) in rows.iter().enumerate() {
             // Cancellation + executor fairness at the batch level (G): the
-            // batch is one cancellation scope — a client break mid-batch
+            // batch is one cancellation scope â€” a client break mid-batch
             // aborts the batch, and long batches yield so the wire task
             // racing the break can observe it at all. The token was always
             // installed for this purpose; wiring it is the fix.
@@ -2183,7 +2240,7 @@ impl Session {
                     .check()
                     .map_err(|error| crate::prepared::BatchFailure { row: index, error })?;
                 if index != 0 {
-                    tokio::task::yield_now().await;
+                    std::thread::yield_now();
                 }
             }
             let row_result = self
@@ -2196,8 +2253,7 @@ impl Session {
                     first_rowid,
                     index,
                     has_sequence,
-                )
-                .await;
+                );
             match row_result {
                 Ok(()) => affected += 1,
                 Err(error) => {
@@ -2212,7 +2268,7 @@ impl Session {
     }
 
     #[allow(clippy::too_many_arguments)]
-    async fn drive_insert_batch_row(
+    fn drive_insert_batch_row(
         &mut self,
         insert: &sqlparser::ast::Insert,
         program: &crate::dml::InsertProgram,
@@ -2252,8 +2308,8 @@ impl Session {
             ));
         }
         // Bind this row's values into the shared AST shape, then evaluate at
-        // the row boundary. Sequence identities resolve once per row here —
-        // binding rebuilds the tree per row — and allocation still happens
+        // the row boundary. Sequence identities resolve once per row here â€”
+        // binding rebuilds the tree per row â€” and allocation still happens
         // exactly once per row in first-use order (Q2.2).
         let mut binder = crate::expr::Binder::new(args, &self.config, layout);
         binder.allow_sequence_refs = true;
@@ -2281,8 +2337,7 @@ impl Session {
             pinned,
             &bound,
             &mut self.sequence_currval,
-        )
-        .await?;
+        )?;
         let mut expr_iter = materialized.iter();
         let empty_row = Row::new(Vec::new());
         let mut input = Vec::with_capacity(ast_row.content.len());
@@ -2307,8 +2362,7 @@ impl Session {
                 &input,
                 rowid,
                 &mut self.sequence_currval,
-            )
-            .await?;
+            )?;
         let txn = self.txn.as_mut().expect("batch transaction ensured");
         let partition = crate::rowstore::find_or_create_partition(
             txn,
@@ -2317,8 +2371,7 @@ impl Session {
             self.engine.inner.catalog.as_ref(),
             &program.table,
             &row,
-        )
-        .await?;
+        )?;
         crate::rowstore::write_row_and_indexes_visible(
             txn,
             pinned,
@@ -2333,7 +2386,7 @@ impl Session {
     /// enforce the poisoned-session contract. Runs synchronously at the entry
     /// of every session operation so no partial write can be observed or
     /// committed, regardless of how the previous future was dropped.
-    async fn repair_pending_statement(&mut self) -> Result<(), DbError> {
+    fn repair_pending_statement(&mut self) -> Result<(), DbError> {
         if self.invalidated {
             return Err(DbError::Internal(
                 "session is invalidated because a commit outcome is unknown; close it instead of retrying".into(),
@@ -2348,7 +2401,7 @@ impl Session {
         // A commit accepted before its driving future dropped has its
         // outcome receiver installed here (E2). Settle it before anything
         // else: a committed or rejected outcome is a consistent resolution
-        // either way — the transaction was consumed at commit entry — while
+        // either way â€” the transaction was consumed at commit entry â€” while
         // an undecidable outcome invalidates the session instead of letting
         // anyone guess. When the outcome is still in flight, settle by
         // waiting: the coordinator resolves every accepted commit exactly
@@ -2358,7 +2411,7 @@ impl Session {
             let settled = match self.pending_commit.as_mut() {
                 Some(waiter) => match waiter.try_settle() {
                     Some(outcome) => Some(outcome),
-                    None => Some(waiter.wait().await),
+                    None => Some(waiter.wait()),
                 },
                 None => None,
             };
@@ -2378,7 +2431,7 @@ impl Session {
         // A dropped DDL execute leaves its private transaction behind; the
         // admission guard dropped with the future, so the staged catalog
         // writes can never legitimately publish. Discard the transaction
-        // wholesale before any operation — including COMMIT — can consume it.
+        // wholesale before any operation â€” including COMMIT â€” can consume it.
         // The completed Oracle precommit is deliberately untouched.
         if self.ddl_private_txn {
             self.discard_ddl_private_txn();
@@ -2391,12 +2444,12 @@ impl Session {
             return Err(error);
         }
         // A dropped execute_many leaves its outer batch scope behind
-        // together with the autocommit suppression mode. The inner frame —
-        // if any — is already undone above; the batch frame sits below it in
+        // together with the autocommit suppression mode. The inner frame â€”
+        // if any â€” is already undone above; the batch frame sits below it in
         // the savepoint stack and undoes every row effect of the batch while
         // preserving work the user committed to the transaction before the
         // batch started. Both undos run here, synchronously, before any
-        // subsequent operation — including COMMIT and SAVEPOINT — can
+        // subsequent operation â€” including COMMIT and SAVEPOINT â€” can
         // observe or finalize partial batch writes (C).
         if let Some(batch_frame) = self.batch_scope.take()
             && let Some(txn) = self.txn.as_mut()
@@ -2408,7 +2461,7 @@ impl Session {
         Ok(())
     }
 
-    async fn execute_statement(
+    fn execute_statement(
         env: &StatementEnv<'_>,
         txn: &mut Transaction,
         sequence_currval: &mut crate::seqproj::SequenceCurrval,
@@ -2428,7 +2481,7 @@ impl Session {
             // MySQL SHOW meta-grammar (architecture invariant 3, dialect
             // frontend): executes over canonical catalog state through the
             // MySQL system provider module. Oracle sessions never reach
-            // this — sqlparser's Oracle dialect does not even produce these
+            // this â€” sqlparser's Oracle dialect does not even produce these
             // statement shapes, and the gate is explicit regardless.
             Statement::ShowTables { .. } | Statement::ShowColumns { .. } | Statement::ShowCreate { .. }
                 if matches!(config.dialect, crate::Dialect::MySql) =>
@@ -2499,8 +2552,7 @@ impl Session {
                         &deferred,
                         input_rows,
                         sequence_currval,
-                    )
-                    .await?;
+                    )?;
                     return Ok((
                         StatementOutput::Done(DoneOutput::Rows {
                             schema: deferred.schema.clone(),
@@ -2618,8 +2670,7 @@ impl Session {
                     crate::params::BindInputs::new(binds, &parsed.bind_layout),
                     statement,
                     sequence_currval,
-                )
-                .await?;
+                )?;
                 Ok((
                     StatementOutput::Done(DoneOutput::Affected(affected)),
                     Vec::new(),
@@ -2638,8 +2689,7 @@ impl Session {
                     crate::params::BindInputs::new(binds, &parsed.bind_layout),
                     statement,
                     sequence_currval,
-                )
-                .await?;
+                )?;
                 Ok((
                     StatementOutput::Done(DoneOutput::Affected(affected)),
                     Vec::new(),
@@ -2667,15 +2717,14 @@ impl Session {
                     config,
                     create,
                     parsed.partition_clause.as_ref(),
-                )
-                .await?;
+                )?;
                 // The cache is rebuilt from committed catalog state after the
                 // implicit DDL commit. Installing objects here would expose
                 // them before commit and risk phantoms if commit failed.
                 Ok((StatementOutput::Done(DoneOutput::Affected(0)), Vec::new()))
             }
             Statement::CreateView(create) => {
-                create_view(txn, &engine.inner.storage, catalog_state, config, create).await?;
+                create_view(txn, &engine.inner.storage, catalog_state, config, create)?;
                 Ok((StatementOutput::Done(DoneOutput::Affected(0)), Vec::new()))
             }
             Statement::CreateIndex(create) => {
@@ -2708,8 +2757,7 @@ impl Session {
                     data_type.as_ref(),
                     sequence_options,
                     owned_by.as_ref(),
-                )
-                .await?;
+                )?;
                 Ok((StatementOutput::Done(DoneOutput::Affected(0)), Vec::new()))
             }
             Statement::Drop {
@@ -2781,7 +2829,7 @@ impl Session {
             }
             Statement::Analyze(analyze) => {
                 // ANALYZE gathers optimizer statistics. Statistics are cost
-                // inputs only — they never change query results — and this
+                // inputs only â€” they never change query results â€” and this
                 // engine's planner does not consume them, so the statement
                 // is a semantic no-op here rather than invented data. The
                 // named table must still resolve, exactly like Oracle's
@@ -2840,7 +2888,7 @@ impl Session {
     /// snapshot itself still opens lazily at the first ordinary statement.
     /// Oracle has no such statement; transaction characteristics outside
     /// the one supported model are explicit errors that change nothing.
-    async fn start_transaction(
+    fn start_transaction(
         &mut self,
         modes: &[sqlparser::ast::TransactionMode],
     ) -> Result<(), DbError> {
@@ -2862,11 +2910,11 @@ impl Session {
                 "transaction characteristics are not supported; the engine provides one read-write snapshot transaction model".into(),
             ));
         }
-        self.repair_pending_statement().await?;
+        self.repair_pending_statement()?;
         // MySQL semantics: START TRANSACTION implicitly commits any active
         // transaction. The commit finishing the transaction returns the
         // scope to Idle; the explicit scope begins only if that succeeds.
-        self.commit().await?;
+        self.commit()?;
         self.txn_scope = TxnScope::Explicit;
         Ok(())
     }
@@ -2875,7 +2923,7 @@ impl Session {
     /// active transaction first and flips the configured flag only when the
     /// commit succeeds; switching to 0 changes the session setting without
     /// opening an eager transaction.
-    async fn set_autocommit(&mut self, values: &[sqlparser::ast::Expr]) -> Result<(), DbError> {
+    fn set_autocommit(&mut self, values: &[sqlparser::ast::Expr]) -> Result<(), DbError> {
         if matches!(self.config.dialect, crate::Dialect::Oracle) {
             return Err(DbError::Unsupported(
                 "SET autocommit is MySQL syntax".into(),
@@ -2894,10 +2942,10 @@ impl Session {
                 ));
             }
         };
-        self.repair_pending_statement().await?;
+        self.repair_pending_statement()?;
         if enabled {
             // Commit first; the flag flips only if the commit succeeds.
-            self.commit().await?;
+            self.commit()?;
             self.config.autocommit = true;
         } else {
             self.config.autocommit = false;
@@ -2916,14 +2964,14 @@ impl Session {
     }
 
     /// The isolation level every transaction on this session runs under
-    /// (C4.3). Always `IsolationLevel::Snapshot` — see the type
+    /// (C4.3). Always `IsolationLevel::Snapshot` â€” see the type
     /// documentation for the exact guarantees and the write-skew caveat.
     pub fn isolation_level(&self) -> IsolationLevel {
         IsolationLevel::Snapshot
     }
 
-    pub async fn commit(&mut self) -> Result<(), DbError> {
-        self.repair_pending_statement().await?;
+    pub fn commit(&mut self) -> Result<(), DbError> {
+        self.repair_pending_statement()?;
         let Some(txn) = self.txn.take() else {
             // COMMIT with no active transaction still ends any explicit
             // scope: the transaction is over either way (D3.6).
@@ -2934,9 +2982,9 @@ impl Session {
         self.pinned_catalog = None;
         // The transaction is finished by this commit in every outcome:
         // success publishes, failure either discards (ordinary error) or
-        // invalidates the session (unknown outcome — no retry is safe).
+        // invalidates the session (unknown outcome â€” no retry is safe).
         self.txn_scope = TxnScope::Idle;
-        let commit_result = self.commit_txn_inner(txn).await;
+        let commit_result = self.commit_txn_inner(txn);
         if let Err(error) = &commit_result
             && matches!(
                 error,
@@ -2963,16 +3011,16 @@ impl Session {
     }
 
     /// Commit a private DDL transaction with its owned exclusive schema
-    /// admission (E1). The guard is the only proof of exclusion — there is
-    /// no session boolean — and it moves into the completion hook, so even
+    /// admission (E1). The guard is the only proof of exclusion â€” there is
+    /// no session boolean â€” and it moves into the completion hook, so even
     /// if the caller's future is dropped after enqueue the exclusion covers
     /// validation through publication exactly. The catalog diff decodes
     /// fallibly before submission, and the generation bump rides the same
     /// publication cut as the diff.
-    async fn commit_ddl_private(
+    fn commit_ddl_private(
         &mut self,
         txn: trixdb_storage::Transaction,
-        admission: tokio::sync::OwnedRwLockWriteGuard<()>,
+        admission: WriteAdmissionGuard,
     ) -> Result<(), DbError> {
         let diff = crate::catalog::CatalogDiff::from_write_buf(&txn.context().write_buf)?;
         let catalog = self.engine.inner.catalog.as_ref().clone();
@@ -2982,11 +3030,11 @@ impl Session {
                 catalog.publish_diff(diff);
             }
             schema_generation.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
-            // The admission guard drops here — inside the publication cut —
+            // The admission guard drops here â€” inside the publication cut â€”
             // so exclusion covers the entire publish, never just the call.
             drop(admission);
         });
-        let waiter = txn.submit_commit(Some(completion)).await?;
+        let waiter = txn.submit_commit(Some(completion))?;
         // Same ownership transfer as the ordinary path: the outcome survives
         // a dropped DDL future in the session, never in the wind (E2).
         self.pending_commit = Some(waiter);
@@ -2994,35 +3042,32 @@ impl Session {
             .pending_commit
             .as_mut()
             .expect("waiter installed")
-            .wait()
-            .await;
+            .wait();
         self.pending_commit = None;
         result?;
         Ok(())
     }
 
-    async fn commit_txn_inner(&mut self, txn: trixdb_storage::Transaction) -> Result<(), DbError> {
+    fn commit_txn_inner(&mut self, txn: trixdb_storage::Transaction) -> Result<(), DbError> {
         let has_work =
             !txn.context().write_buf.is_empty() || !txn.context().conflict_keys.is_empty();
         if !has_work {
             // Read-only transactions carry nothing a schema change could
             // invalidate; their commit is a no-op at the coordinator.
-            txn.commit().await?;
+            txn.commit()?;
             return Ok(());
         }
         // Shared admission across recheck and publication: DDL cannot slip a
         // destructive schema change between the validation and the apply.
         // The guard moves into the completion hook so cancellation of the
         // caller's future can never shorten the exclusion window (E1
-        // ownership rule) — it is held by the coordinator until the commit
+        // ownership rule) â€” it is held by the coordinator until the commit
         // publishes or terminally fails.
         let read_admission = self
             .engine
             .inner
             .schema_admission
-            .clone()
-            .read_owned()
-            .await;
+            .read_owned();
         let current = self
             .engine
             .inner
@@ -3039,7 +3084,7 @@ impl Session {
         if diff.is_some() {
             // Ordinary commits never carry catalog writes: DDL publishes only
             // through the owned-guard path. Reaching this arm means the write
-            // buffer escaped the DDL flow — refuse rather than publish
+            // buffer escaped the DDL flow â€” refuse rather than publish
             // without exclusion.
             txn.rollback();
             return Err(DbError::Internal(
@@ -3053,22 +3098,21 @@ impl Session {
             // the caller's future is dropped after enqueue.
             drop(read_admission);
         });
-        let waiter = txn.submit_commit(Some(completion)).await?;
+        let waiter = txn.submit_commit(Some(completion))?;
         // Installed before the first post-acceptance await: dropping this
-        // future now can never lose the outcome — repair settles it (E2).
+        // future now can never lose the outcome â€” repair settles it (E2).
         self.pending_commit = Some(waiter);
         let result = self
             .pending_commit
             .as_mut()
             .expect("waiter installed")
-            .wait()
-            .await;
+            .wait();
         self.pending_commit = None;
         result?;
         Ok(())
     }
 
-    pub async fn rollback(&mut self) -> Result<(), DbError> {
+    pub fn rollback(&mut self) -> Result<(), DbError> {
         if self.invalidated {
             return Err(DbError::Internal(
                 "session is invalidated because a commit outcome is unknown; close it instead of retrying".into(),
@@ -3091,8 +3135,8 @@ impl Session {
         Ok(())
     }
 
-    pub async fn savepoint(&mut self, name: &str) -> Result<(), DbError> {
-        self.repair_pending_statement().await?;
+    pub fn savepoint(&mut self, name: &str) -> Result<(), DbError> {
+        self.repair_pending_statement()?;
         self.ensure_txn()?;
         self.txn
             .as_mut()
@@ -3101,8 +3145,8 @@ impl Session {
         Ok(())
     }
 
-    pub async fn rollback_to_savepoint(&mut self, name: &str) -> Result<(), DbError> {
-        self.repair_pending_statement().await?;
+    pub fn rollback_to_savepoint(&mut self, name: &str) -> Result<(), DbError> {
+        self.repair_pending_statement()?;
         self.ensure_txn()?;
         self.txn
             .as_mut()
@@ -3133,7 +3177,7 @@ fn statement_kind_name(statement: &Statement) -> &'static str {
     }
 }
 
-/// E9d eligibility: exactly one VALUES row, no ordering/limit/fetch — the
+/// E9d eligibility: exactly one VALUES row, no ordering/limit/fetch â€” the
 /// shape `execute_many` rows bind into. Everything else uses per-row
 /// dispatch.
 fn batch_insert_eligible(insert: &sqlparser::ast::Insert) -> bool {

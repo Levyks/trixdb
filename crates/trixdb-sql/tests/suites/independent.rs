@@ -1,8 +1,8 @@
 use trixdb_core::{Value, codes};
 use trixdb_sql::{Engine, Session, SessionConfig, prepared::Outcome};
-async fn q(s: &mut Session, sql: &str) {
-    let res = async {
-        let e = s.execute(sql, &[]).await?;
+fn q(s: &mut Session, sql: &str) {
+    let res: Result<String, trixdb_core::DbError> = (|| {
+        let e = s.execute(sql, &[])?;
         match e.outcome {
             Outcome::Rows(rows) => Ok(format!(
                 "{:?}",
@@ -13,14 +13,13 @@ async fn q(s: &mut Session, sql: &str) {
             )),
             _ => Ok("ok".to_owned()),
         }
-    }
-    .await;
+    })();
     match res {
         Ok(v) => println!("{sql} => {v}"),
         Err(e) => println!("{sql} => ERR {:?} code={}", e, codes::oracle(&e)),
     }
 }
-async fn run(e: &Engine) {
+fn run(e: &Engine) {
     let mut s = e.session(SessionConfig::oracle());
     for sql in [
         "CREATE TABLE a (id INTEGER PRIMARY KEY, k INTEGER)",
@@ -76,7 +75,7 @@ async fn run(e: &Engine) {
         "SELECT COUNT(*) OVER() FROM a",
         "SELECT id FROM a ORDER BY 0",
     ] {
-        q(&mut s, sql).await;
+        q(&mut s, sql);
     }
     let mut m = e.session(SessionConfig::mysql());
     for sql in [
@@ -91,7 +90,7 @@ async fn run(e: &Engine) {
         "SELECT TRUNC(123,-1) FROM a WHERE id=1",
         "SELECT LEVEL FROM a CONNECT BY LEVEL <= 1",
     ] {
-        q(&mut m, sql).await;
+        q(&mut m, sql);
     }
     let mut conf = SessionConfig::oracle();
     conf.operator_budget_bytes = 4096;
@@ -99,28 +98,27 @@ async fn run(e: &Engine) {
     q(
         &mut small,
         "SELECT LEVEL FROM dual CONNECT BY LEVEL <= 1000 FETCH FIRST 1 ROW ONLY",
-    )
-    .await;
-    q(&mut s, "COMMIT").await;
-    let stmt = s.prepare("SELECT TRUNC(:1, -1) FROM dual").await;
+    );
+    q(&mut s, "COMMIT");
+    let stmt = s.prepare("SELECT TRUNC(:1, -1) FROM dual");
     if let Ok(st) = stmt {
-        let r = s.execute_prepared(&st, &[Value::Int64(123)]).await.unwrap();
+        let r = s.execute_prepared(&st, &[Value::Int64(123)]).unwrap();
         if let Outcome::Rows(rows) = r.outcome {
             println!("trunc bind => {:?}", rows.into_rows());
         }
     }
 }
-#[tokio::test]
-async fn audit() {
+#[test]
+fn audit() {
     println!("RAM");
-    run(&Engine::in_memory().unwrap()).await;
+    run(&Engine::in_memory().unwrap());
     println!("FILE");
     let d = tempfile::tempdir().unwrap();
-    run(&Engine::open(d.path()).unwrap()).await;
+    run(&Engine::open(d.path()).unwrap());
 }
-#[tokio::test]
-async fn decimals() {
+#[test]
+fn decimals() {
     let e = Engine::in_memory().unwrap();
     let mut s = e.session(SessionConfig::oracle());
-    q(&mut s, "SELECT TRUNC(1.1,30) FROM dual").await;
+    q(&mut s, "SELECT TRUNC(1.1,30) FROM dual");
 }

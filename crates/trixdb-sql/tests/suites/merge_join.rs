@@ -1,6 +1,6 @@
 //! J3 merge join correctness through SQL: the forced merge must produce
 //! results identical to the ordinary indexed nested loop across NULLs,
-//! duplicates, unmatched keys, own-transaction writes and rollback â€” and a
+//! duplicates, unmatched keys, own-transaction writes and rollback Ã¢â‚¬â€ and a
 //! forced-but-ineligible shape must report its rejection.
 
 use trixdb_core::Value;
@@ -14,7 +14,7 @@ fn rows_of(result: Execution) -> Vec<trixdb_core::Row> {
     }
 }
 
-async fn fixture() -> trixdb_sql::Session {
+fn fixture() -> trixdb_sql::Session {
     let engine = Engine::in_memory().unwrap();
     let mut session = engine.session(SessionConfig::oracle());
     session
@@ -22,22 +22,18 @@ async fn fixture() -> trixdb_sql::Session {
             "CREATE TABLE mj_accounts(id NUMBER PRIMARY KEY, branch NUMBER)",
             &[],
         )
-        .await
         .unwrap();
     session
         .execute("CREATE INDEX idx_mj_accounts_branch ON mj_accounts(branch)", &[])
-        .await
         .unwrap();
     session
         .execute(
             "CREATE TABLE mj_audit(id NUMBER PRIMARY KEY, account_id NUMBER, amount NUMBER)",
             &[],
         )
-        .await
         .unwrap();
     session
         .execute("CREATE INDEX idx_mj_audit_account ON mj_audit(account_id)", &[])
-        .await
         .unwrap();
     session
 }
@@ -49,9 +45,9 @@ fn force_merge(session: &mut trixdb_sql::Session) {
     });
 }
 
-async fn seed(session: &mut trixdb_sql::Session) {
+fn seed(session: &mut trixdb_sql::Session) {
     // Accounts: ids interleaved across branches so branch=7 yields an
-    // ascending id subset â€” exactly the motivating-query ordering shape.
+    // ascending id subset Ã¢â‚¬â€ exactly the motivating-query ordering shape.
     for (id, branch) in [
         (1i64, 7i64),
         (2, 8),
@@ -66,7 +62,6 @@ async fn seed(session: &mut trixdb_sql::Session) {
                 "INSERT INTO mj_accounts VALUES(?, ?)",
                 &[Value::Int64(id), Value::Int64(branch)],
             )
-            .await
             .unwrap();
     }
     // Audit: duplicates on account 3, none for 5, plus rows for accounts
@@ -85,10 +80,9 @@ async fn seed(session: &mut trixdb_sql::Session) {
                 "INSERT INTO mj_audit VALUES(?, ?, ?)",
                 &[Value::Int64(id), Value::Int64(account), Value::Int64(amount)],
             )
-            .await
             .unwrap();
     }
-    session.execute("COMMIT", &[]).await.unwrap();
+    session.execute("COMMIT", &[]).unwrap();
 }
 
 const JOIN_SQL: &str =
@@ -105,88 +99,81 @@ fn sorted_rows(result: Execution) -> Vec<Vec<Value>> {
     rows
 }
 
-#[tokio::test]
-async fn forced_merge_matches_unforced_rows_and_count() {
-    let mut session = fixture().await;
-    seed(&mut session).await;
-    let baseline_rows = sorted_rows(session.execute(JOIN_SQL, &[]).await.unwrap());
-    let baseline_count = rows_of(session.execute(COUNT_SQL, &[]).await.unwrap())[0].values[0].clone();
+#[test]
+fn forced_merge_matches_unforced_rows_and_count() {
+    let mut session = fixture();
+    seed(&mut session);
+    let baseline_rows = sorted_rows(session.execute(JOIN_SQL, &[]).unwrap());
+    let baseline_count = rows_of(session.execute(COUNT_SQL, &[]).unwrap())[0].values[0].clone();
 
     force_merge(&mut session);
-    let merged_rows = sorted_rows(session.execute(JOIN_SQL, &[]).await.unwrap());
-    let merged_count = rows_of(session.execute(COUNT_SQL, &[]).await.unwrap())[0].values[0].clone();
+    let merged_rows = sorted_rows(session.execute(JOIN_SQL, &[]).unwrap());
+    let merged_count = rows_of(session.execute(COUNT_SQL, &[]).unwrap())[0].values[0].clone();
 
-    // Branch 7 accounts are 1,3,5,7 â€” audit matches: 1â†’1 row, 3â†’3 rows,
-    // 5â†’none, 7â†’1 row = 5 joined rows.
+    // Branch 7 accounts are 1,3,5,7 Ã¢â‚¬â€ audit matches: 1Ã¢â€ â€™1 row, 3Ã¢â€ â€™3 rows,
+    // 5Ã¢â€ â€™none, 7Ã¢â€ â€™1 row = 5 joined rows.
     assert_eq!(baseline_rows.len(), 5);
     assert_eq!(merged_rows, baseline_rows);
     assert_eq!(baseline_count, Value::Int64(5));
     assert_eq!(merged_count, baseline_count);
 }
 
-#[tokio::test]
-async fn forced_merge_null_keys_never_match() {
-    let mut session = fixture().await;
+#[test]
+fn forced_merge_null_keys_never_match() {
+    let mut session = fixture();
     session
         .execute("INSERT INTO mj_accounts VALUES(1, 7)", &[])
-        .await
         .unwrap();
     session
         .execute("INSERT INTO mj_audit VALUES(1, NULL, 5)", &[])
-        .await
         .unwrap();
     session
         .execute("INSERT INTO mj_audit VALUES(2, 1, 6)", &[])
-        .await
         .unwrap();
-    session.execute("COMMIT", &[]).await.unwrap();
+    session.execute("COMMIT", &[]).unwrap();
     force_merge(&mut session);
-    let rows = rows_of(session.execute(JOIN_SQL, &[]).await.unwrap());
+    let rows = rows_of(session.execute(JOIN_SQL, &[]).unwrap());
     assert_eq!(rows.len(), 1);
 }
 
-#[tokio::test]
-async fn forced_merge_empty_inputs() {
-    let mut session = fixture().await;
+#[test]
+fn forced_merge_empty_inputs() {
+    let mut session = fixture();
     force_merge(&mut session);
-    let count = rows_of(session.execute(COUNT_SQL, &[]).await.unwrap())[0].values[0].clone();
+    let count = rows_of(session.execute(COUNT_SQL, &[]).unwrap())[0].values[0].clone();
     assert_eq!(count, Value::Int64(0));
 }
 
-#[tokio::test]
-async fn forced_merge_own_writes_and_rollback() {
-    let mut session = fixture().await;
+#[test]
+fn forced_merge_own_writes_and_rollback() {
+    let mut session = fixture();
     force_merge(&mut session);
     // Oracle autocommit-off: writes below are uncommitted own-writes.
     session
         .execute("INSERT INTO mj_accounts VALUES(1, 7)", &[])
-        .await
         .unwrap();
     session
         .execute("INSERT INTO mj_audit VALUES(1, 1, 5)", &[])
-        .await
         .unwrap();
     session
         .execute("INSERT INTO mj_audit VALUES(2, 1, 6)", &[])
-        .await
         .unwrap();
-    let count = rows_of(session.execute(COUNT_SQL, &[]).await.unwrap())[0].values[0].clone();
+    let count = rows_of(session.execute(COUNT_SQL, &[]).unwrap())[0].values[0].clone();
     assert_eq!(count, Value::Int64(2), "uncommitted own writes must be visible");
     session
         .execute("DELETE FROM mj_audit WHERE id = 2", &[])
-        .await
         .unwrap();
-    let count = rows_of(session.execute(COUNT_SQL, &[]).await.unwrap())[0].values[0].clone();
+    let count = rows_of(session.execute(COUNT_SQL, &[]).unwrap())[0].values[0].clone();
     assert_eq!(count, Value::Int64(1), "tombstones must not count");
-    session.execute("ROLLBACK", &[]).await.unwrap();
-    let count = rows_of(session.execute(COUNT_SQL, &[]).await.unwrap())[0].values[0].clone();
+    session.execute("ROLLBACK", &[]).unwrap();
+    let count = rows_of(session.execute(COUNT_SQL, &[]).unwrap())[0].values[0].clone();
     assert_eq!(count, Value::Int64(0));
 }
 
-#[tokio::test]
-async fn forced_merge_ineligible_shape_reports_rejection() {
-    let mut session = fixture().await;
-    seed(&mut session).await;
+#[test]
+fn forced_merge_ineligible_shape_reports_rejection() {
+    let mut session = fixture();
+    seed(&mut session);
     force_merge(&mut session);
     // Joining on branch (not the pk-ordering key) must reject: the left
     // scan is not proven ordered-unique by branch.
@@ -194,8 +181,7 @@ async fn forced_merge_ineligible_shape_reports_rejection() {
         .execute(
             "SELECT COUNT(*) FROM mj_accounts a JOIN mj_audit t ON t.account_id = a.branch WHERE a.branch = 7",
             &[],
-        )
-        .await;
+        );
     match result {
         Err(error) => {
             let text = format!("{error:?}");
@@ -208,26 +194,25 @@ async fn forced_merge_ineligible_shape_reports_rejection() {
     }
 }
 
-#[tokio::test]
-async fn forced_merge_left_join_rejects() {
-    let mut session = fixture().await;
-    seed(&mut session).await;
+#[test]
+fn forced_merge_left_join_rejects() {
+    let mut session = fixture();
+    seed(&mut session);
     force_merge(&mut session);
     let result = session
         .execute(
             "SELECT COUNT(*) FROM mj_accounts a LEFT JOIN mj_audit t ON t.account_id = a.id WHERE a.branch = 7",
             &[],
-        )
-        .await;
+        );
     assert!(result.is_err(), "outer joins must reject the forced merge");
 }
 
-#[tokio::test]
-async fn merge_projection_rows_exact_values() {
-    let mut session = fixture().await;
-    seed(&mut session).await;
+#[test]
+fn merge_projection_rows_exact_values() {
+    let mut session = fixture();
+    seed(&mut session);
     force_merge(&mut session);
-    let rows = sorted_rows(session.execute(JOIN_SQL, &[]).await.unwrap());
+    let rows = sorted_rows(session.execute(JOIN_SQL, &[]).unwrap());
     // Exact joined pairs: account id with the matched audit amount.
     let expected: Vec<(i64, i64)> = vec![(1, 10), (3, 20), (3, 30), (3, 40), (7, 50)];
     let got: Vec<(i64, i64)> = rows
@@ -244,34 +229,32 @@ async fn merge_projection_rows_exact_values() {
     assert_eq!(got_sorted, expected_sorted);
 }
 
-#[tokio::test]
-async fn forced_merge_large_interleaved_correctness() {
-    let mut session = fixture().await;
+#[test]
+fn forced_merge_large_interleaved_correctness() {
+    let mut session = fixture();
     // Larger deterministic interleave crossing chunk boundaries.
     let insert = session
         .prepare("INSERT INTO mj_accounts VALUES(?, ?)")
-        .await
         .unwrap();
     let batch: Vec<Vec<Value>> = (1..=500i64)
         .map(|i| vec![Value::Int64(i), Value::Int64(if i % 3 == 0 { 7 } else { 8 })])
         .collect();
-    session.execute_many(&insert, &batch).await.unwrap();
+    session.execute_many(&insert, &batch).unwrap();
     let insert = session
         .prepare("INSERT INTO mj_audit VALUES(?, ?, ?)")
-        .await
         .unwrap();
     let batch: Vec<Vec<Value>> = (1..=700i64)
         .map(|i| vec![Value::Int64(i), Value::Int64((i * 7) % 500 + 1), Value::Int64(i)])
         .collect();
-    session.execute_many(&insert, &batch).await.unwrap();
-    session.execute("COMMIT", &[]).await.unwrap();
+    session.execute_many(&insert, &batch).unwrap();
+    session.execute("COMMIT", &[]).unwrap();
 
-    let baseline = rows_of(session.execute(COUNT_SQL, &[]).await.unwrap())[0].values[0].clone();
+    let baseline = rows_of(session.execute(COUNT_SQL, &[]).unwrap())[0].values[0].clone();
     force_merge(&mut session);
-    let merged = rows_of(session.execute(COUNT_SQL, &[]).await.unwrap())[0].values[0].clone();
+    let merged = rows_of(session.execute(COUNT_SQL, &[]).unwrap())[0].values[0].clone();
     assert_eq!(merged, baseline);
     // Cross-check the count arithmetically: audit rows whose account is a
     // multiple of 3 (branch 7) in range.
-    let rows = rows_of(session.execute(JOIN_SQL, &[]).await.unwrap());
+    let rows = rows_of(session.execute(JOIN_SQL, &[]).unwrap());
     assert_eq!(rows.len() as i64, match merged { Value::Int64(v) => v, _ => panic!() });
 }

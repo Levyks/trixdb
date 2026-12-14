@@ -39,7 +39,7 @@ fn creation_null_policy(config: &SessionConfig) -> crate::catalog::UniqueNulls {
     }
 }
 
-pub async fn create_table(
+pub fn create_table(
     txn: &mut Transaction,
     storage: &Storage,
     catalog: &crate::catalog::CatalogState,
@@ -245,7 +245,7 @@ pub async fn create_table(
     // Allocate the object id outside the DDL transaction. This committed
     // allocation cannot be rolled back (ids may have gaps), but independent
     // concurrent DDL no longer conflicts on the shared counter key.
-    let table_id_u64 = allocate_counter_range(storage, "TABLE_ID", 1, 1).await?;
+    let table_id_u64 = allocate_counter_range(storage, "TABLE_ID", 1, 1)?;
     if table_id_u64 > u64::from(crate::catalog::MAX_TABLE_ID) {
         return Err(DbError::Unsupported(format!(
             "table id space exhausted: maximum {} reached",
@@ -347,7 +347,7 @@ pub async fn create_table(
         validate_initial_partition_bounds(clause)?;
         let mut low_bound = i64::MIN;
         for initial in &clause.initial_partitions {
-            let id = allocate_counter_range(storage, "PARTITION_ID", 1, 1).await?;
+            let id = allocate_counter_range(storage, "PARTITION_ID", 1, 1)?;
             storage.ensure_partition(id)?;
             let partition = PartitionMeta {
                 id,
@@ -367,7 +367,7 @@ pub async fn create_table(
 /// validated immediately with row reads disabled; execution re-plans the stored
 /// query later so schema changes fail as invalid objects instead of relying on
 /// a stale compiled plan.
-pub async fn create_view(
+pub fn create_view(
     txn: &mut Transaction,
     storage: &Storage,
     catalog: &crate::catalog::CatalogState,
@@ -499,7 +499,7 @@ pub async fn create_view(
 
     let id = match existing_view.as_ref() {
         Some(existing) => existing.id,
-        None => u32::try_from(allocate_counter_range(storage, "VIEW_ID", 1, 1).await?)
+        None => u32::try_from(allocate_counter_range(storage, "VIEW_ID", 1, 1)?)
             .map_err(|_| DbError::Internal("view id overflow".into()))?,
     };
     let view = ViewDef {
@@ -1071,7 +1071,7 @@ fn drop_index(txn: &mut Transaction, table: &TableDef, index: &IndexDef) -> Resu
 }
 
 #[allow(clippy::too_many_arguments)]
-pub async fn create_sequence(
+pub fn create_sequence(
     txn: &mut Transaction,
     storage: &Storage,
     catalog: &crate::catalog::CatalogState,
@@ -1149,7 +1149,7 @@ pub async fn create_sequence(
         max_value = max_value.or(Some(-1));
         min_value = min_value.or(Some(i64::MIN + 1));
     }
-    let id = u32::try_from(allocate_counter_range(storage, "SEQUENCE_ID", 1, 1).await?)
+    let id = u32::try_from(allocate_counter_range(storage, "SEQUENCE_ID", 1, 1)?)
         .map_err(|_| DbError::Internal("sequence id overflow".into()))?;
     let sequence = SequenceDef {
         id,
