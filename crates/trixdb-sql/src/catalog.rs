@@ -361,6 +361,9 @@ pub struct CatalogState {
     /// keyspace. Oracle user ids are arbitrary unique integers; allocation
     /// order, not name order, decides them.
     namespaces: BTreeMap<String, u64>,
+    principals: BTreeMap<String, crate::security::Principal>,
+    /// Grant records and whether each carries its grant or admin option.
+    grants: BTreeMap<crate::security::GrantKey, bool>,
     /// Monotonic committed-catalog version. SQL plan caches key on this
     /// generation so DDL and interval-partition publication invalidate cached
     /// object shapes without every read paying a catalog reload. Never
@@ -415,6 +418,8 @@ impl CatalogState {
             sequences: self.sequences.clone(),
             partitions: merged,
             namespaces: self.namespaces.clone(),
+            principals: self.principals.clone(),
+            grants: self.grants.clone(),
             generation: self.generation,
         })
     }
@@ -432,6 +437,35 @@ impl CatalogState {
     /// Stable user id for a registered namespace, if present.
     pub fn namespace_user_id(&self, schema: &str) -> Option<u64> {
         self.namespaces.get(schema).copied()
+    }
+
+    /// This state's objects with `live`'s users, roles and grants.
+    pub(crate) fn with_security_of(&self, live: &CatalogState) -> CatalogState {
+        CatalogState {
+            tables: self.tables.clone(),
+            views: self.views.clone(),
+            sequences: self.sequences.clone(),
+            partitions: self.partitions.clone(),
+            namespaces: live.namespaces.clone(),
+            principals: live.principals.clone(),
+            grants: live.grants.clone(),
+            generation: self.generation,
+        }
+    }
+
+    /// The user or role record called `name`.
+    pub fn principal(&self, name: &str) -> Option<crate::security::Principal> {
+        self.principals.get(name).copied()
+    }
+
+    /// Every user and role.
+    pub fn principals(&self) -> impl Iterator<Item = (&str, crate::security::Principal)> + '_ {
+        self.principals.iter().map(|(name, p)| (name.as_str(), *p))
+    }
+
+    /// Every grant with whether it carries its grant or admin option.
+    pub fn grants(&self) -> impl Iterator<Item = (&crate::security::GrantKey, bool)> + '_ {
+        self.grants.iter().map(|(grant, option)| (grant, *option))
     }
 
     /// Every registered namespace in stable id-allocation order.
@@ -561,12 +595,26 @@ impl Catalog {
             raw.copy_from_slice(&value);
             namespaces.insert(schema, u64::from_be_bytes(raw));
         }
+        let mut principals = BTreeMap::new();
+        for (key, value) in scan_prefix(txn, 0, &[crate::security::META_PRINCIPAL])? {
+            let name = String::from_utf8_lossy(&key[1..]).into_owned();
+            principals.insert(name, crate::security::decode_principal(&value)?);
+        }
+        let mut grants = BTreeMap::new();
+        for (key, value) in scan_prefix(txn, 0, &[crate::security::META_GRANT])? {
+            grants.insert(
+                crate::security::decode_grant_key(&key)?,
+                value.first() == Some(&1),
+            );
+        }
         Ok(CatalogState {
             tables,
             views,
             sequences,
             partitions,
             namespaces,
+            principals,
+            grants,
             generation: 0,
         })
     }
@@ -615,6 +663,8 @@ impl Catalog {
             sequences: current.sequences.clone(),
             partitions: current.partitions.clone(),
             namespaces: current.namespaces.clone(),
+            principals: current.principals.clone(),
+            grants: current.grants.clone(),
             generation,
         });
     }
@@ -787,6 +837,35 @@ pub fn ensure_namespace_in_txn(txn: &mut Transaction, schema: &str) -> Result<()
     txn.put(0, ckey, next.to_be_bytes().to_vec());
     txn.put(0, key, next.to_be_bytes().to_vec());
     Ok(())
+}
+
+/// The id of a namespace registered in this transaction or before it.
+pub(crate) fn namespace_id_in_txn(txn: &Transaction, schema: &str) -> Result<u64, DbError> {
+    txn.get(0, &namespace_catalog_key(schema))?
+        .and_then(|bytes| bytes.try_into().ok())
+        .map(u64::from_be_bytes)
+        .ok_or_else(|| DbError::Storage("missing namespace catalog entry".into()))
+}
+
+pub(crate) fn delete_namespace_in_txn(txn: &mut Transaction, schema: &str) {
+    txn.delete(0, namespace_catalog_key(schema));
+}
+
+/// An id for a role, from the counter user ids come from.
+pub(crate) fn allocate_principal_id(txn: &mut Transaction) -> Result<u64, DbError> {
+    let key = counter_key("USER_ID");
+    let next = match txn.get(0, &key)? {
+        Some(bytes) => u64::from_be_bytes(
+            bytes
+                .try_into()
+                .map_err(|_| DbError::Storage("corrupt user id counter".into()))?,
+        )
+        .checked_add(1)
+        .ok_or_else(|| DbError::Internal("user id counter overflow".into()))?,
+        None => 1,
+    };
+    txn.put(0, key, next.to_be_bytes().to_vec());
+    Ok(next)
 }
 
 fn namespace_catalog_key(schema: &str) -> Vec<u8> {
@@ -1062,6 +1141,11 @@ pub fn delete_partition_bucket_guard(
 #[derive(Debug)]
 pub(crate) enum CatalogDiffOp {
     PutNamespace(String, u64),
+    DropNamespace(String),
+    PutPrincipal(String, crate::security::Principal),
+    DropPrincipal(String),
+    PutGrant(crate::security::GrantKey, bool),
+    DropGrant(crate::security::GrantKey),
     PutTable(Arc<TableDef>),
     DropTable(u32),
     PutView(Arc<ViewDef>),
@@ -1162,10 +1246,27 @@ impl CatalogDiff {
                             u64::from_be_bytes(raw),
                         ));
                     }
-                    // Namespaces are never dropped in the current model; a
-                    // delete is ignored rather than losing the whole diff.
-                    trixdb_storage::WriteOp::Delete => {}
+                    trixdb_storage::WriteOp::Delete => {
+                        diff.ops.push(CatalogDiffOp::DropNamespace(schema));
+                    }
                 }
+            } else if tag == crate::security::META_PRINCIPAL {
+                let name = String::from_utf8_lossy(&key[1..]).into_owned();
+                diff.ops.push(match op {
+                    trixdb_storage::WriteOp::Put(payload) => CatalogDiffOp::PutPrincipal(
+                        name,
+                        crate::security::decode_principal(payload)?,
+                    ),
+                    trixdb_storage::WriteOp::Delete => CatalogDiffOp::DropPrincipal(name),
+                });
+            } else if tag == crate::security::META_GRANT {
+                let grant = crate::security::decode_grant_key(key)?;
+                diff.ops.push(match op {
+                    trixdb_storage::WriteOp::Put(payload) => {
+                        CatalogDiffOp::PutGrant(grant, payload.first() == Some(&1))
+                    }
+                    trixdb_storage::WriteOp::Delete => CatalogDiffOp::DropGrant(grant),
+                });
             } else if tag == key_codec::META_PARTITION && key.len() == 13 {
                 let table_id = u32::from_be_bytes([key[1], key[2], key[3], key[4]]);
                 let partition_id = u64::from_be_bytes([
@@ -1202,6 +1303,8 @@ impl CatalogDiff {
         let mut sequences = base.sequences.clone();
         let mut partitions = base.partitions.clone();
         let mut namespaces = base.namespaces.clone();
+        let mut principals = base.principals.clone();
+        let mut grants = base.grants.clone();
         for op in &self.ops {
             match op {
                 CatalogDiffOp::PutTable(table) => {
@@ -1257,6 +1360,21 @@ impl CatalogDiff {
                 CatalogDiffOp::PutNamespace(schema, user_id) => {
                     namespaces.insert(schema.clone(), *user_id);
                 }
+                CatalogDiffOp::DropNamespace(schema) => {
+                    namespaces.remove(schema);
+                }
+                CatalogDiffOp::PutPrincipal(name, principal) => {
+                    principals.insert(name.clone(), *principal);
+                }
+                CatalogDiffOp::DropPrincipal(name) => {
+                    principals.remove(name);
+                }
+                CatalogDiffOp::PutGrant(grant, option) => {
+                    grants.insert(grant.clone(), *option);
+                }
+                CatalogDiffOp::DropGrant(grant) => {
+                    grants.remove(grant);
+                }
             }
         }
         CatalogState {
@@ -1265,6 +1383,8 @@ impl CatalogDiff {
             sequences,
             partitions,
             namespaces,
+            principals,
+            grants,
             generation,
         }
     }

@@ -196,6 +196,12 @@ impl Database {
         self.engine.session(config)
     }
 
+    /// Start a session for the user named by `config.schema`. A user created
+    /// with `CREATE USER` is subject to its grants; see [`Engine::login`].
+    pub fn login(&self, config: SessionConfig) -> Result<Session, DbError> {
+        self.engine.login(config)
+    }
+
     /// Start an Oracle-compatible TNS/TTI listener sharing this exact embedded
     /// engine instance. The default development credential is password
     /// `trixdb` for any user; use [`Database::serve_tns_with_options`] and a

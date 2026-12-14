@@ -25,6 +25,21 @@ pub enum DbError {
     Partition(String),
     #[error("storage I/O error: {0}")]
     Storage(String),
+    /// ORA-01031.
+    #[error("insufficient privileges: {0}")]
+    InsufficientPrivileges(String),
+    /// ORA-01918 / ORA-01919: no such user or role.
+    #[error("user or role does not exist: {0}")]
+    UnknownPrincipal(String),
+    /// ORA-01435: no such schema to make current.
+    #[error("user does not exist: {0}")]
+    UnknownSchema(String),
+    /// ORA-01920: the name is taken by a user or role.
+    #[error("user or role name conflicts: {0}")]
+    NameConflict(String),
+    /// ORA-01927 / ORA-01924: revoking what was never granted.
+    #[error("not granted to {0}")]
+    NotGranted(String),
     #[error("authentication failed")]
     AuthenticationFailed,
     #[error("unsupported operation: {0}")]

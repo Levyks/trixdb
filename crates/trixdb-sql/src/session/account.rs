@@ -1,0 +1,155 @@
+//! Session side of accounts: login, `ALTER SESSION`, account DDL, the
+//! per-statement privilege check and pool reset.
+
+use trixdb_core::DbError;
+
+use super::*;
+use crate::account::{AccountStatement, IsolationSetting, SessionSetting};
+use crate::security::Access;
+
+impl Engine {
+    /// Open a session for the user named by `config.schema`. A name that was
+    /// never created with `CREATE USER` is the unrestricted owner of its
+    /// schema, as with [`Engine::session`]; a created user needs
+    /// `CREATE SESSION` and is checked before every statement.
+    pub fn login(&self, config: SessionConfig) -> Result<Session, DbError> {
+        let mut session = self.session(config);
+        let catalog = self.catalog().pin();
+        let user = session.config.user.clone();
+        if let Some(access) = Access::of(&catalog, &user) {
+            if !access.has_system("CREATE SESSION") {
+                return Err(DbError::InsufficientPrivileges(format!(
+                    "user {user} lacks CREATE SESSION"
+                )));
+            }
+            session.restricted = true;
+        }
+        Ok(session)
+    }
+}
+
+impl Session {
+    /// The authenticated user (`USER`).
+    pub fn user(&self) -> &str {
+        &self.config.user
+    }
+
+    /// Return a pooled session to its opening state: roll back, restore the
+    /// schema and `ALTER SESSION` settings and forget sequence values.
+    pub fn reset(&mut self) -> Result<(), DbError> {
+        self.rollback()?;
+        self.config = self.opened_with.clone();
+        self.txn_scope = TxnScope::Idle;
+        self.text_cache = TextCache::new();
+        self.sequence_currval = crate::seqproj::SequenceCurrval::new();
+        self.namespace_ensured = false;
+        Ok(())
+    }
+
+    /// Refuse a statement a restricted user may not run. Objects are those of
+    /// `pinned`; grants are the committed ones, so a revoke applies at once.
+    pub(super) fn authorize(
+        &self,
+        pinned: &crate::catalog::CatalogState,
+        parsed: &crate::parser::ParsedStatement,
+    ) -> Result<(), DbError> {
+        if !self.restricted {
+            return Ok(());
+        }
+        let live = self.engine.inner.catalog.pin();
+        crate::security::authorize(
+            &pinned.with_security_of(&live),
+            &self.config.user,
+            &parsed.statement,
+            &crate::config::CreationContext::capture(&self.config),
+        )
+    }
+
+    pub(super) fn execute_account(
+        &mut self,
+        statement: &AccountStatement,
+    ) -> Result<(), DbError> {
+        match statement {
+            AccountStatement::AlterSession(setting) => self.alter_session(setting),
+            _ => self.execute_account_ddl(statement),
+        }
+    }
+
+    fn alter_session(&mut self, setting: &SessionSetting) -> Result<(), DbError> {
+        match setting {
+            SessionSetting::CurrentSchema(schema) => {
+                if self
+                    .engine
+                    .catalog()
+                    .pin()
+                    .namespace_user_id(schema)
+                    .is_none()
+                {
+                    return Err(DbError::UnknownSchema(schema.clone()));
+                }
+                self.config.schema = schema.clone();
+                self.namespace_ensured = true;
+            }
+            SessionSetting::DateFormat(format) => self.config.date_format = Some(format.clone()),
+            SessionSetting::TimestampFormat(format) => {
+                self.config.timestamp_format = Some(format.clone());
+            }
+            SessionSetting::TimeZone(minutes) => self.config.time_zone_minutes = *minutes,
+            SessionSetting::Isolation(IsolationSetting::Serializable) => {}
+            SessionSetting::Isolation(IsolationSetting::ReadCommitted) => {
+                return Err(DbError::Unsupported(
+                    "READ COMMITTED is not supported".into(),
+                ));
+            }
+        }
+        // Cached plans bake session values and resolved names.
+        self.text_cache = TextCache::new();
+        Ok(())
+    }
+
+    fn execute_account_ddl(&mut self, statement: &AccountStatement) -> Result<(), DbError> {
+        self.commit()?;
+        let admission = self.engine.inner.schema_admission.clone().write_owned();
+        self.ensure_txn()?;
+        self.ddl_private_txn = true;
+        let pinned = self
+            .pinned_catalog
+            .clone()
+            .unwrap_or_else(|| self.engine.inner.catalog.pin());
+        let txn = self.txn.as_mut().expect("transaction ensured");
+        let partitions = match crate::account::apply(
+            txn,
+            &pinned,
+            &self.config,
+            self.restricted,
+            statement,
+        ) {
+            Ok(partitions) => partitions,
+            Err(error) => {
+                self.discard_ddl_private_txn();
+                return Err(error);
+            }
+        };
+        let txn = self.txn.take().expect("transaction ensured");
+        self.ddl_private_txn = false;
+        self.pinned_catalog = None;
+        self.txn_scope = TxnScope::Idle;
+        // Only dropping objects can invalidate another transaction's writes.
+        let destructive = matches!(statement, AccountStatement::DropUser { .. });
+        if let Err(error) = self.commit_ddl_private(txn, admission, destructive) {
+            if matches!(
+                error,
+                DbError::CommitOutcomeUnknown { .. } | DbError::RecoveryRequired(_)
+            ) {
+                self.invalidated = true;
+            }
+            return Err(error);
+        }
+        for partition in partitions {
+            if let Err(error) = self.engine.inner.storage.mark_partition_dropped(partition) {
+                tracing::warn!(partition, %error, "committed DROP USER left a partition");
+            }
+        }
+        Ok(())
+    }
+}

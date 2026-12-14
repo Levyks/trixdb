@@ -933,6 +933,11 @@ pub fn drop_object(
                     return Err(DbError::TableNotFound(format!("{schema}.{object_name}")));
                 };
                 let physical_partitions = drop_table(txn, &table)?;
+                crate::security::purge_object_grants(
+                    txn,
+                    crate::security::ObjectClass::Table,
+                    table.id,
+                )?;
                 dropped.push(DroppedObject {
                     schema,
                     name: object_name,
@@ -949,6 +954,11 @@ pub fn drop_object(
                     )));
                 };
                 delete_view_catalog_entry(txn, &view);
+                crate::security::purge_object_grants(
+                    txn,
+                    crate::security::ObjectClass::View,
+                    view.id,
+                )?;
                 dropped.push(DroppedObject {
                     schema,
                     name: object_name,
@@ -992,6 +1002,11 @@ pub fn drop_object(
                     )));
                 };
                 delete_sequence_catalog_entry(txn, &sequence);
+                crate::security::purge_object_grants(
+                    txn,
+                    crate::security::ObjectClass::Sequence,
+                    sequence.id,
+                )?;
                 dropped.push(DroppedObject {
                     schema,
                     name: object_name,

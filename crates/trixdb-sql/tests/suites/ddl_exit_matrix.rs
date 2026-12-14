@@ -47,15 +47,18 @@ fn drop_index_and_recreate_versus_open_writer() {
     setup.commit().unwrap();
 
     let engine_w = engine.clone();
+    // The DDL must start only once the writer holds its uncommitted row.
+    let (inserted, ready) = std::sync::mpsc::channel();
     let writer = std::thread::spawn(move || {
         let mut session = engine_w.session(oracle());
         session
             .execute("INSERT INTO di VALUES (2, 20)", &[])
             .unwrap();
+        inserted.send(()).unwrap();
         std::thread::sleep(std::time::Duration::from_millis(30));
         session.commit().is_ok()
     });
-    std::thread::sleep(std::time::Duration::from_millis(5));
+    ready.recv().unwrap();
 
     let mut ddl = engine.session(oracle());
     ddl.execute("DROP INDEX dik", &[]).unwrap();
@@ -93,15 +96,18 @@ fn table_drop_recreate_rejects_open_writer() {
     setup.commit().unwrap();
 
     let engine_w = engine.clone();
+    // The DDL must start only once the writer holds its uncommitted row.
+    let (inserted, ready) = std::sync::mpsc::channel();
     let writer = std::thread::spawn(move || {
         let mut session = engine_w.session(oracle());
         session
             .execute("INSERT INTO dr VALUES (99, 1)", &[])
             .unwrap();
+        inserted.send(()).unwrap();
         std::thread::sleep(std::time::Duration::from_millis(30));
         session.commit().is_ok()
     });
-    std::thread::sleep(std::time::Duration::from_millis(5));
+    ready.recv().unwrap();
 
     let mut ddl = engine.session(oracle());
     ddl.execute("DROP TABLE dr", &[]).unwrap();
@@ -134,15 +140,18 @@ fn truncate_rejects_open_writer() {
     setup.commit().unwrap();
 
     let engine_w = engine.clone();
+    // The DDL must start only once the writer holds its uncommitted row.
+    let (inserted, ready) = std::sync::mpsc::channel();
     let writer = std::thread::spawn(move || {
         let mut session = engine_w.session(oracle());
         session
             .execute("INSERT INTO tr VALUES (2, 2)", &[])
             .unwrap();
+        inserted.send(()).unwrap();
         std::thread::sleep(std::time::Duration::from_millis(30));
         session.commit().is_ok()
     });
-    std::thread::sleep(std::time::Duration::from_millis(5));
+    ready.recv().unwrap();
 
     let mut ddl = engine.session(oracle());
     ddl.execute("TRUNCATE TABLE tr", &[]).unwrap();
@@ -174,6 +183,8 @@ fn retention_drop_rejects_open_writer() {
     setup.commit().unwrap();
 
     let engine_w = engine.clone();
+    // The DDL must start only once the writer holds its uncommitted row.
+    let (inserted, ready) = std::sync::mpsc::channel();
     let writer = std::thread::spawn(move || {
         let mut session = engine_w.session(oracle());
         session
@@ -182,10 +193,11 @@ fn retention_drop_rejects_open_writer() {
                 &[],
             )
             .unwrap();
+        inserted.send(()).unwrap();
         std::thread::sleep(std::time::Duration::from_millis(30));
         session.commit().is_ok()
     });
-    std::thread::sleep(std::time::Duration::from_millis(5));
+    ready.recv().unwrap();
 
     assert!(engine.run_retention_now().unwrap() >= 1);
     let committed = writer.join().unwrap();

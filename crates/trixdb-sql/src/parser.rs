@@ -35,6 +35,9 @@ pub struct ParsedStatement {
     /// occurrence in `statement` is an internal occurrence token resolvable
     /// through this layout; slots can never depend on visitation order.
     pub bind_layout: crate::params::BindLayout,
+    /// Set for the account and session statements sqlparser cannot read;
+    /// `statement` is then a placeholder that nothing executes.
+    pub account: Option<Box<crate::account::AccountStatement>>,
 }
 
 /// Split input at top-level semicolons while respecting strings, quoted
@@ -548,6 +551,19 @@ fn normalize_explain_plan_for(sql: &str) -> String {
 }
 
 pub fn parse_statement(sql: &str, dialect: Dialect) -> Result<ParsedStatement, DbError> {
+    if crate::security::account_dialect(dialect)
+        && let Some(account) = crate::account::parse(sql)
+    {
+        return Ok(ParsedStatement {
+            statement: Statement::Discard {
+                object_type: sqlparser::ast::DiscardObject::ALL,
+            },
+            partition_clause: None,
+            original_sql: sql.to_string(),
+            bind_layout: Default::default(),
+            account: Some(Box::new(account?)),
+        });
+    }
     // Oracle-only preprocessing is dispatched before any transformation runs
     // (D3.2): EXPLAIN PLAN normalization, hidden ROWID rewriting, interval
     // partition extraction, partition-DDL fallback and sequence clause
@@ -650,6 +666,7 @@ pub fn parse_statement(sql: &str, dialect: Dialect) -> Result<ParsedStatement, D
         partition_clause,
         original_sql: sql.to_string(),
         bind_layout,
+        account: None,
     })
 }
 

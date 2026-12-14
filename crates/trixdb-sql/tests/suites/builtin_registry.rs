@@ -116,7 +116,13 @@ fn oracle_statement_clock_is_stable_per_statement() {
         assert_eq!(row[0], first, "SYSDATE must be stable within a statement");
     }
     let result = rows(&mut oracle, "SELECT SYSTIMESTAMP FROM dual");
-    assert!(matches!(result[0][0], Value::Timestamp(_)));
+    assert!(matches!(
+        result[0][0],
+        Value::TimestampTz {
+            offset_minutes: 0,
+            ..
+        }
+    ));
 }
 
 #[test]

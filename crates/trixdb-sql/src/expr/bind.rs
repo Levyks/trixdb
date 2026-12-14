@@ -155,6 +155,13 @@ impl<'a> Binder<'a> {
         BoundExpr::Literal(Value::Timestamp(self.statement_instant))
     }
 
+    fn zoned_timestamp(&self, offset_minutes: i16) -> BoundExpr {
+        BoundExpr::Literal(Value::TimestampTz {
+            utc_micros: self.statement_instant,
+            offset_minutes,
+        })
+    }
+
     pub fn bind(&mut self, expr: &Expr, scope: &Scope) -> Result<BoundExpr, DbError> {
         match expr {
             Expr::Identifier(ident) => self.bind_identifier(ident, scope),
@@ -577,7 +584,23 @@ impl<'a> Binder<'a> {
                     return Ok(self.statement_timestamp());
                 }
                 "SYSTIMESTAMP" => {
-                    return Ok(self.statement_timestamp());
+                    return Ok(self.zoned_timestamp(0));
+                }
+                "CURRENT_TIMESTAMP" => {
+                    return Ok(self.zoned_timestamp(self.config.time_zone_minutes));
+                }
+                "USER" => {
+                    return Ok(BoundExpr::Literal(Value::Varchar(self.config.user.clone())));
+                }
+                "SESSIONTIMEZONE" => {
+                    let minutes = self.config.time_zone_minutes;
+                    let sign = if minutes < 0 { '-' } else { '+' };
+                    let minutes = minutes.unsigned_abs();
+                    return Ok(BoundExpr::Literal(Value::Varchar(format!(
+                        "{sign}{:02}:{:02}",
+                        minutes / 60,
+                        minutes % 60
+                    ))));
                 }
                 _ => {}
             }
@@ -876,8 +899,11 @@ impl<'a> Binder<'a> {
                 )));
             }
             return match key.as_str() {
-                "CURRENT_SCHEMA" | "SESSION_USER" | "CURRENT_USER" | "SESSION_SCHEMA" => {
+                "CURRENT_SCHEMA" | "SESSION_SCHEMA" => {
                     Ok(BoundExpr::Literal(Value::Varchar(self.config.schema.clone())))
+                }
+                "SESSION_USER" | "CURRENT_USER" | "AUTHENTICATED_IDENTITY" => {
+                    Ok(BoundExpr::Literal(Value::Varchar(self.config.user.clone())))
                 }
                 other => Err(DbError::Unsupported(format!(
                     "SYS_CONTEXT parameter `{other}` is not supported"
@@ -885,7 +911,29 @@ impl<'a> Binder<'a> {
             };
         }
 
-        let args = self.function_args(function, scope)?;
+        // SYSTIMESTAMP and CURRENT_TIMESTAMP carry a zone in Oracle.
+        if matches!(self.config.dialect, Dialect::Oracle) {
+            match name.as_str() {
+                "SYSTIMESTAMP" => return Ok(self.zoned_timestamp(0)),
+                "CURRENT_TIMESTAMP" => {
+                    return Ok(self.zoned_timestamp(self.config.time_zone_minutes));
+                }
+                _ => {}
+            }
+        }
+
+        let mut args = self.function_args(function, scope)?;
+        // A conversion without a format uses the session's NLS format.
+        if args.len() == 1 {
+            let format = match name.as_str() {
+                "TO_DATE" => self.config.date_format.as_ref(),
+                "TO_TIMESTAMP" => self.config.timestamp_format.as_ref(),
+                _ => None,
+            };
+            if let Some(format) = format {
+                args.push(BoundExpr::Literal(Value::Varchar(format.clone())));
+            }
+        }
         let Some(def) = builtin_def(self.config.dialect, &name) else {
             return Err(DbError::Unsupported(format!(
                 "unsupported scalar function `{name}`"

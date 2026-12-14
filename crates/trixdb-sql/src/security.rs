@@ -1,0 +1,646 @@
+//! Persisted principals (users and roles), grants and authorization.
+//!
+//! A user is a namespace with a principal record; its id is the namespace id,
+//! so creating one user never renumbers another. Roles take ids from the same
+//! counter. A session opened with [`crate::Engine::session`] is the embedded
+//! owner of the database and is not restricted; one opened with
+//! [`crate::Engine::login`] as a created user is checked here before every
+//! statement.
+
+use std::collections::BTreeSet;
+use std::ops::ControlFlow;
+
+use sqlparser::ast::{Expr, ObjectName, ObjectType, Statement, visit_expressions, visit_relations};
+use trixdb_core::DbError;
+use trixdb_storage::Transaction;
+
+use crate::catalog::CatalogState;
+use crate::ident::normalize_ident;
+use crate::Dialect;
+use crate::config::CreationContext;
+
+/// Catalog tags for principal and grant records in partition zero.
+pub(crate) const META_PRINCIPAL: u8 = 0x1C;
+pub(crate) const META_GRANT: u8 = 0x1D;
+
+/// Every user holds what is granted to `PUBLIC`.
+pub const PUBLIC_ID: u64 = 0;
+/// The unrestricted embedded owner, recorded as the grantor of its grants.
+pub const SYS_ID: u64 = u64::MAX;
+/// Predefined roles. They have no catalog record and cannot be dropped.
+const DBA_ID: u64 = u64::MAX - 1;
+const CONNECT_ID: u64 = u64::MAX - 2;
+const RESOURCE_ID: u64 = u64::MAX - 3;
+const BUILTIN_ROLES: [(&str, u64); 3] = [
+    ("DBA", DBA_ID),
+    ("CONNECT", CONNECT_ID),
+    ("RESOURCE", RESOURCE_ID),
+];
+
+/// System privileges that can be granted.
+pub(crate) const SYSTEM_PRIVILEGES: &[&str] = &[
+    "ALTER ANY TABLE",
+    "ANALYZE ANY",
+    "CREATE ANY INDEX",
+    "CREATE ANY SEQUENCE",
+    "CREATE ANY TABLE",
+    "CREATE ANY VIEW",
+    "CREATE ROLE",
+    "CREATE SEQUENCE",
+    "CREATE SESSION",
+    "CREATE TABLE",
+    "CREATE USER",
+    "CREATE VIEW",
+    "DELETE ANY TABLE",
+    "DROP ANY INDEX",
+    "DROP ANY ROLE",
+    "DROP ANY SEQUENCE",
+    "DROP ANY TABLE",
+    "DROP ANY VIEW",
+    "DROP USER",
+    "GRANT ANY OBJECT PRIVILEGE",
+    "GRANT ANY PRIVILEGE",
+    "GRANT ANY ROLE",
+    "INSERT ANY TABLE",
+    "SELECT ANY SEQUENCE",
+    "SELECT ANY TABLE",
+    "UPDATE ANY TABLE",
+];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PrincipalKind {
+    User,
+    Role,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Principal {
+    pub id: u64,
+    pub kind: PrincipalKind,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum ObjectClass {
+    Table,
+    View,
+    Sequence,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Action {
+    Select,
+    Insert,
+    Update,
+    Delete,
+}
+
+impl Action {
+    pub const ALL: [Action; 4] = [Action::Select, Action::Insert, Action::Update, Action::Delete];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Action::Select => "SELECT",
+            Action::Insert => "INSERT",
+            Action::Update => "UPDATE",
+            Action::Delete => "DELETE",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Privilege {
+    System(String),
+    Role(u64),
+    Object {
+        class: ObjectClass,
+        object: u32,
+        action: Action,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct GrantKey {
+    pub grantee: u64,
+    pub grantor: u64,
+    pub privilege: Privilege,
+}
+
+pub(crate) fn principal_key(name: &str) -> Vec<u8> {
+    let mut key = vec![META_PRINCIPAL];
+    key.extend_from_slice(name.as_bytes());
+    key
+}
+
+pub(crate) fn encode_principal(principal: Principal) -> Vec<u8> {
+    let mut value = vec![match principal.kind {
+        PrincipalKind::User => 1,
+        PrincipalKind::Role => 2,
+    }];
+    value.extend_from_slice(&principal.id.to_be_bytes());
+    value
+}
+
+pub(crate) fn decode_principal(value: &[u8]) -> Result<Principal, DbError> {
+    let corrupt = || DbError::Storage("corrupt principal catalog entry".into());
+    let (&tag, id) = value.split_first().ok_or_else(corrupt)?;
+    let kind = match tag {
+        1 => PrincipalKind::User,
+        2 => PrincipalKind::Role,
+        _ => return Err(corrupt()),
+    };
+    Ok(Principal {
+        id: u64::from_be_bytes(id.try_into().map_err(|_| corrupt())?),
+        kind,
+    })
+}
+
+pub(crate) fn grant_key(grant: &GrantKey) -> Vec<u8> {
+    let mut key = vec![META_GRANT];
+    key.extend_from_slice(&grant.grantee.to_be_bytes());
+    key.extend_from_slice(&grant.grantor.to_be_bytes());
+    match &grant.privilege {
+        Privilege::System(name) => {
+            key.push(1);
+            key.extend_from_slice(name.as_bytes());
+        }
+        Privilege::Role(role) => {
+            key.push(2);
+            key.extend_from_slice(&role.to_be_bytes());
+        }
+        Privilege::Object {
+            class,
+            object,
+            action,
+        } => {
+            key.push(3);
+            key.push(*class as u8);
+            key.extend_from_slice(&object.to_be_bytes());
+            key.push(*action as u8);
+        }
+    }
+    key
+}
+
+pub(crate) fn decode_grant_key(key: &[u8]) -> Result<GrantKey, DbError> {
+    let corrupt = || DbError::Storage("corrupt grant catalog key".into());
+    if key.len() < 18 || key[0] != META_GRANT {
+        return Err(corrupt());
+    }
+    let word = |range: std::ops::Range<usize>| {
+        key.get(range)
+            .and_then(|bytes| bytes.try_into().ok())
+            .map(u64::from_be_bytes)
+            .ok_or_else(corrupt)
+    };
+    let rest = &key[18..];
+    let privilege = match key[17] {
+        1 => Privilege::System(String::from_utf8(rest.to_vec()).map_err(|_| corrupt())?),
+        2 => Privilege::Role(word(18..26)?),
+        3 if rest.len() == 6 => Privilege::Object {
+            class: match rest[0] {
+                0 => ObjectClass::Table,
+                1 => ObjectClass::View,
+                2 => ObjectClass::Sequence,
+                _ => return Err(corrupt()),
+            },
+            object: u32::from_be_bytes([rest[1], rest[2], rest[3], rest[4]]),
+            action: *Action::ALL.get(usize::from(rest[5])).ok_or_else(corrupt)?,
+        },
+        _ => return Err(corrupt()),
+    };
+    Ok(GrantKey {
+        grantee: word(1..9)?,
+        grantor: word(9..17)?,
+        privilege,
+    })
+}
+
+/// Remove every grant on a dropped object.
+pub(crate) fn purge_object_grants(
+    txn: &mut Transaction,
+    class: ObjectClass,
+    object: u32,
+) -> Result<(), DbError> {
+    for (key, _) in txn.scan(0, &[META_GRANT], &[META_GRANT + 1])? {
+        if matches!(
+            decode_grant_key(&key)?.privilege,
+            Privilege::Object { class: c, object: o, .. } if c == class && o == object
+        ) {
+            txn.delete(0, key);
+        }
+    }
+    Ok(())
+}
+
+/// A relation or sequence as privileges see it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ObjectRef {
+    pub class: ObjectClass,
+    pub id: u32,
+    pub owner: String,
+    pub name: String,
+}
+
+impl CatalogState {
+    /// The id behind a user or role name, predefined roles included.
+    pub fn grantee_id(&self, name: &str) -> Option<u64> {
+        if name == "PUBLIC" {
+            return Some(PUBLIC_ID);
+        }
+        BUILTIN_ROLES
+            .iter()
+            .find(|(role, _)| *role == name)
+            .map(|(_, id)| *id)
+            .or_else(|| self.principal(name).map(|principal| principal.id))
+    }
+
+    /// The role id behind `name`, if it names a role.
+    pub fn role_id(&self, name: &str) -> Option<u64> {
+        BUILTIN_ROLES
+            .iter()
+            .find(|(role, _)| *role == name)
+            .map(|(_, id)| *id)
+            .or_else(|| {
+                self.principal(name)
+                    .filter(|principal| principal.kind == PrincipalKind::Role)
+                    .map(|principal| principal.id)
+            })
+    }
+
+    /// The table or view called `name` in `owner`'s schema.
+    pub fn relation_ref(&self, owner: &str, name: &str) -> Option<ObjectRef> {
+        let (class, id) = if let Some(table) = self.table(owner, name) {
+            (ObjectClass::Table, table.id)
+        } else {
+            (ObjectClass::View, self.view(owner, name)?.id)
+        };
+        Some(ObjectRef {
+            class,
+            id,
+            owner: owner.to_string(),
+            name: name.to_string(),
+        })
+    }
+
+    pub fn sequence_ref(&self, owner: &str, name: &str) -> Option<ObjectRef> {
+        Some(ObjectRef {
+            class: ObjectClass::Sequence,
+            id: self.sequence(owner, name)?.id,
+            owner: owner.to_string(),
+            name: name.to_string(),
+        })
+    }
+}
+
+/// What one user may do under one catalog cut.
+pub struct Access<'a> {
+    catalog: &'a CatalogState,
+    user: &'a str,
+    /// The user, `PUBLIC` and every role held directly or through roles.
+    holders: BTreeSet<u64>,
+}
+
+impl<'a> Access<'a> {
+    /// `None` when `user` is not (or is no longer) a created user.
+    pub fn of(catalog: &'a CatalogState, user: &'a str) -> Option<Self> {
+        let principal = catalog
+            .principal(user)
+            .filter(|principal| principal.kind == PrincipalKind::User)?;
+        let mut holders = BTreeSet::from([principal.id, PUBLIC_ID]);
+        loop {
+            let found: Vec<u64> = catalog
+                .grants()
+                .filter(|(grant, _)| holders.contains(&grant.grantee))
+                .filter_map(|(grant, _)| match grant.privilege {
+                    Privilege::Role(role) if !holders.contains(&role) => Some(role),
+                    _ => None,
+                })
+                .collect();
+            if found.is_empty() {
+                break;
+            }
+            holders.extend(found);
+        }
+        Some(Self {
+            catalog,
+            user,
+            holders,
+        })
+    }
+
+    pub fn id(&self) -> u64 {
+        self.catalog.principal(self.user).map_or(0, |p| p.id)
+    }
+
+    pub fn is_dba(&self) -> bool {
+        self.holders.contains(&DBA_ID)
+    }
+
+    pub fn holders(&self) -> &BTreeSet<u64> {
+        &self.holders
+    }
+
+    fn grants_held(&self) -> impl Iterator<Item = (&GrantKey, bool)> {
+        self.catalog
+            .grants()
+            .filter(|(grant, _)| self.holders.contains(&grant.grantee))
+    }
+
+    pub fn has_system(&self, privilege: &str) -> bool {
+        if self.is_dba() {
+            return true;
+        }
+        if self.holders.contains(&CONNECT_ID) && privilege == "CREATE SESSION" {
+            return true;
+        }
+        if self.holders.contains(&RESOURCE_ID)
+            && matches!(privilege, "CREATE TABLE" | "CREATE SEQUENCE")
+        {
+            return true;
+        }
+        self.grants_held()
+            .any(|(grant, _)| matches!(&grant.privilege, Privilege::System(p) if p == privilege))
+    }
+
+    /// Whether a system privilege or role is held with `ADMIN OPTION`.
+    pub fn administers(&self, privilege: &Privilege) -> bool {
+        self.is_dba()
+            || self
+                .grants_held()
+                .any(|(grant, admin)| admin && grant.privilege == *privilege)
+    }
+
+    fn object_grant(&self, object: &ObjectRef, action: Action, grantable: bool) -> bool {
+        self.grants_held().any(|(grant, option)| {
+            (option || !grantable)
+                && grant.privilege
+                    == Privilege::Object {
+                        class: object.class,
+                        object: object.id,
+                        action,
+                    }
+        })
+    }
+
+    pub fn may(&self, object: &ObjectRef, action: Action) -> bool {
+        let any = match object.class {
+            ObjectClass::Sequence => "SELECT ANY SEQUENCE".to_string(),
+            _ => format!("{} ANY TABLE", action.name()),
+        };
+        object.owner == self.user
+            || self.object_grant(object, action, false)
+            || self.has_system(&any)
+    }
+
+    pub fn may_grant(&self, object: &ObjectRef, action: Action) -> bool {
+        object.owner == self.user
+            || self.object_grant(object, action, true)
+            || self.has_system("GRANT ANY OBJECT PRIVILEGE")
+    }
+
+    /// Whether the object is visible to this user at all.
+    pub fn sees(&self, object: &ObjectRef) -> bool {
+        Action::ALL.iter().any(|action| self.may(object, *action))
+    }
+
+    fn require(&self, object: &ObjectRef, action: Action) -> Result<(), DbError> {
+        if !self.may(object, action) {
+            // An object the user cannot see at all does not exist to them.
+            return Err(if self.sees(object) {
+                DbError::InsufficientPrivileges(format!("{}.{}", object.owner, object.name))
+            } else {
+                DbError::TableNotFound(format!("{}.{}", object.owner, object.name))
+            });
+        }
+        if object.class == ObjectClass::View && object.owner != self.user {
+            self.require_view_owner(object, 0)?;
+        }
+        Ok(())
+    }
+
+    /// A view runs with its owner's rights. An owner that is a created user
+    /// must still be able to pass those rights on.
+    fn require_view_owner(&self, view: &ObjectRef, depth: usize) -> Result<(), DbError> {
+        let denied =
+            || DbError::InsufficientPrivileges(format!("view {}.{}", view.owner, view.name));
+        let Some(owner) = Access::of(self.catalog, &view.owner) else {
+            return Ok(());
+        };
+        let Some(definition) = self.catalog.view(&view.owner, &view.name) else {
+            return Err(denied());
+        };
+        if depth > 32 {
+            return Err(denied());
+        }
+        let parsed = crate::parser::parse_statement(&definition.query_sql, definition.creation.dialect)?;
+        for (schema, name) in relations(&parsed.statement, &definition.creation) {
+            let Some(base) = self.catalog.relation_ref(&schema, &name) else {
+                continue;
+            };
+            if !owner.may_grant(&base, Action::Select) {
+                return Err(denied());
+            }
+            if base.class == ObjectClass::View && base.owner != view.owner {
+                owner.require_view_owner(&base, depth + 1)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+fn qualified(name: &ObjectName, context: &CreationContext) -> (String, String) {
+    let mut parts = name
+        .0
+        .iter()
+        .filter_map(|part| part.as_ident())
+        .map(|ident| normalize_ident(ident, context.dialect));
+    let first = parts.next().unwrap_or_default();
+    match parts.next() {
+        Some(second) => (first, second),
+        None => (context.schema.clone(), first),
+    }
+}
+
+/// Every relation a statement names, excluding its own `WITH` names.
+fn relations(statement: &Statement, context: &CreationContext) -> Vec<(String, String)> {
+    let mut local = BTreeSet::new();
+    let _ = sqlparser::ast::visit_statements(statement, |inner| {
+        if let Statement::Query(query) = inner
+            && let Some(with) = &query.with
+        {
+            for cte in &with.cte_tables {
+                local.insert(normalize_ident(&cte.alias.name, context.dialect));
+            }
+        }
+        ControlFlow::<()>::Continue(())
+    });
+    let mut found = Vec::new();
+    let _ = visit_relations(statement, |name| {
+        let (schema, object) = qualified(name, context);
+        if !(name.0.len() == 1 && local.contains(&object)) {
+            found.push((schema, object));
+        }
+        ControlFlow::<()>::Continue(())
+    });
+    found
+}
+
+fn sequences(statement: &Statement, context: &CreationContext) -> Vec<(String, String)> {
+    let mut found = Vec::new();
+    let _ = visit_expressions(statement, |expr| {
+        if let Expr::CompoundIdentifier(parts) = expr
+            && let [prefix @ .., last] = parts.as_slice()
+            && (last.value.eq_ignore_ascii_case("nextval")
+                || last.value.eq_ignore_ascii_case("currval"))
+        {
+            let names: Vec<String> = prefix
+                .iter()
+                .map(|ident| normalize_ident(ident, context.dialect))
+                .collect();
+            match names.as_slice() {
+                [name] => found.push((context.schema.clone(), name.clone())),
+                [schema, name] => found.push((schema.clone(), name.clone())),
+                _ => {}
+            }
+        }
+        ControlFlow::<()>::Continue(())
+    });
+    found
+}
+
+/// Refuse `statement` unless `user` may run it with `context.schema` as the
+/// current schema. Statement kinds not listed here are refused.
+pub(crate) fn authorize(
+    catalog: &CatalogState,
+    user: &str,
+    statement: &Statement,
+    context: &CreationContext,
+) -> Result<(), DbError> {
+    let access = Access::of(catalog, user)
+        .ok_or_else(|| DbError::InsufficientPrivileges(format!("user {user} no longer exists")))?;
+    // Sources need SELECT; `target`, named once among them, needs `action`.
+    let data = |target: Option<(&ObjectName, Action)>| -> Result<(), DbError> {
+        let mut named = relations(statement, context);
+        if let Some((name, action)) = target {
+            let target = qualified(name, context);
+            if let Some(at) = named.iter().position(|found| *found == target) {
+                named.remove(at);
+            }
+            if let Some(object) = catalog.relation_ref(&target.0, &target.1) {
+                access.require(&object, action)?;
+            }
+        }
+        for (schema, name) in named {
+            if let Some(object) = catalog.relation_ref(&schema, &name) {
+                access.require(&object, Action::Select)?;
+            }
+        }
+        for (schema, name) in sequences(statement, context) {
+            if let Some(object) = catalog.sequence_ref(&schema, &name) {
+                access.require(&object, Action::Select)?;
+            }
+        }
+        Ok(())
+    };
+    let system = |privilege: &str| {
+        if access.has_system(privilege) {
+            Ok(())
+        } else {
+            Err(DbError::InsufficientPrivileges(privilege.to_string()))
+        }
+    };
+    let create = |name: &ObjectName, own: &str, any: &str| {
+        if qualified(name, context).0 == user && access.has_system(own) {
+            Ok(())
+        } else {
+            system(any)
+        }
+    };
+    let own_or = |name: &ObjectName, any: &str| {
+        if qualified(name, context).0 == user {
+            Ok(())
+        } else {
+            system(any)
+        }
+    };
+    let relation_target = |factor: &sqlparser::ast::TableFactor| match factor {
+        sqlparser::ast::TableFactor::Table { name, .. } => Ok(name.clone()),
+        _ => Err(DbError::InsufficientPrivileges("this DML target".into())),
+    };
+    match statement {
+        Statement::Query(_) => data(None),
+        Statement::Insert(insert) => match &insert.table {
+            sqlparser::ast::TableObject::TableName(name) => data(Some((name, Action::Insert))),
+            _ => Err(DbError::InsufficientPrivileges("this DML target".into())),
+        },
+        Statement::Update(update) => {
+            let name = relation_target(&update.table.relation)?;
+            data(Some((&name, Action::Update)))
+        }
+        Statement::Delete(delete) => {
+            let tables = match &delete.from {
+                sqlparser::ast::FromTable::WithFromKeyword(tables)
+                | sqlparser::ast::FromTable::WithoutKeyword(tables) => tables,
+            };
+            let name = relation_target(
+                &tables
+                    .first()
+                    .ok_or_else(|| DbError::InsufficientPrivileges("this DML target".into()))?
+                    .relation,
+            )?;
+            data(Some((&name, Action::Delete)))
+        }
+        Statement::Explain { statement, .. } => authorize(catalog, user, statement, context),
+        Statement::CreateTable(table) => {
+            create(&table.name, "CREATE TABLE", "CREATE ANY TABLE")?;
+            data(Some((&table.name, Action::Insert))).or_else(|error| match error {
+                // The table being created is not in the catalog yet.
+                DbError::TableNotFound(_) if table.query.is_none() => Ok(()),
+                other => Err(other),
+            })
+        }
+        Statement::CreateView(view) => {
+            create(&view.name, "CREATE VIEW", "CREATE ANY VIEW")?;
+            for (schema, name) in relations(&Statement::Query(view.query.clone()), context) {
+                if let Some(object) = catalog.relation_ref(&schema, &name) {
+                    access.require(&object, Action::Select)?;
+                }
+            }
+            Ok(())
+        }
+        Statement::CreateIndex(index) => own_or(&index.table_name, "CREATE ANY INDEX"),
+        Statement::CreateSequence { name, .. } => {
+            create(name, "CREATE SEQUENCE", "CREATE ANY SEQUENCE")
+        }
+        Statement::Drop {
+            object_type, names, ..
+        } => {
+            let any = match object_type {
+                ObjectType::Table => "DROP ANY TABLE",
+                ObjectType::View => "DROP ANY VIEW",
+                ObjectType::Index => "DROP ANY INDEX",
+                ObjectType::Sequence => "DROP ANY SEQUENCE",
+                other => return Err(DbError::InsufficientPrivileges(format!("DROP {other}"))),
+            };
+            names.iter().try_for_each(|name| own_or(name, any))
+        }
+        Statement::AlterTable(alter) => own_or(&alter.name, "ALTER ANY TABLE"),
+        Statement::Truncate(truncate) => truncate
+            .table_names
+            .iter()
+            .try_for_each(|table| own_or(&table.name, "DROP ANY TABLE")),
+        Statement::Analyze(analyze) => match &analyze.table_name {
+            Some(name) => own_or(name, "ANALYZE ANY"),
+            None => system("ANALYZE ANY"),
+        },
+        Statement::ShowTables { .. } => Ok(()),
+        other => Err(DbError::InsufficientPrivileges(
+            crate::session::statement_kind_name(other).to_string(),
+        )),
+    }
+}
+
+/// Whether statements in this dialect can carry account syntax.
+pub(crate) fn account_dialect(dialect: Dialect) -> bool {
+    dialect == Dialect::Oracle
+}

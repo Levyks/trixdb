@@ -249,6 +249,7 @@ impl Session {
         &mut self,
         txn: trixdb_storage::Transaction,
         admission: WriteAdmissionGuard,
+        destructive: bool,
     ) -> Result<(), DbError> {
         let diff = crate::catalog::CatalogDiff::from_write_buf(&txn.context().write_buf)?;
         let catalog = self.engine.inner.catalog.as_ref().clone();
@@ -257,7 +258,9 @@ impl Session {
             if let Some(diff) = diff {
                 catalog.publish_diff(diff);
             }
-            schema_generation.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+            if destructive {
+                schema_generation.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+            }
             // The admission guard drops here â€” inside the publication cut â€”
             // so exclusion covers the entire publish, never just the call.
             drop(admission);

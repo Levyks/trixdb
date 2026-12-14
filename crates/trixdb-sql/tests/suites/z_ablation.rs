@@ -29,6 +29,7 @@ fn table(id: u32, name: &str, columns: Vec<ColumnDef>, primary_key: Vec<usize>) 
             empty_string_as_null: true,
             autocommit: false,
             operator_budget_bytes: 1 << 30,
+            ..SessionConfig::oracle()
         }),
     }
 }

@@ -116,3 +116,12 @@ All rows are `implemented-unverified`: nothing here was compared with a real Ora
 | L1-LTZ | `TIMESTAMP WITH LOCAL TIME ZONE` | unsupported | does not parse |
 | L1-INTERVAL | `INTERVAL YEAR TO MONTH`, `INTERVAL DAY TO SECOND` | partial | columns, literals, storage, keys, wire types 182/183; no date/interval arithmetic |
 | L1-SESSION-ZONE | session time zone | partial | fixed at UTC; `SYSTIMESTAMP` still returns a zone-less TIMESTAMP |
+
+## Lane 1 — accounts and session context
+
+| ID | feature | status | evidence/notes |
+|---|---|---|---|
+| L1-USERS | `CREATE`/`DROP USER`, `CREATE`/`DROP ROLE` | implemented-unverified | `DROP USER` needs `CASCADE` when it owns objects |
+| L1-GRANTS | `GRANT`/`REVOKE` on tables, views, sequences; system privileges; `DBA`, `CONNECT`, `RESOURCE` | partial | no column privileges, no schema-level grants, only the system privileges the engine checks |
+| L1-ALTERSESSION | `ALTER SESSION SET` | partial | current schema, two NLS formats, fixed-offset time zone |
+| L1-LOGIN-ERR | missing `CREATE SESSION` | incompatible | raises ORA-01031; Oracle raises ORA-01045 |

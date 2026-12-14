@@ -132,3 +132,16 @@ Verification, 2026-12-14:
 - `check.py root 900 clippy --workspace --all-targets` with the same features, `-D warnings`: exit 0.
 - `check.py bench 1200 check --bin trixdb-bench`: builds. `check --all-targets` in `bench/` fails in `decode_probe`, `commit_costs` and `count_scan_probe`, which still `.await` the synchronous API (not touched here).
 - Timing-sensitive tests (`ddl_exit_matrix::*_rejects_open_writer`, `cancel_budget::concurrent_cancel_*`) failed in some runs at full test parallelism and passed with `--test-threads=4`.
+
+### (2) Identities, grants, roles and session context
+
+| Item | Status | Evidence |
+|---|---|---|
+| Persisted users and roles with stable ids; authenticated user separate from current schema | done | `accounts::user_ids_are_stable_*`, `accounts_and_grants_survive_reopen` |
+| Object and system privileges, roles, `PUBLIC`, grant/admin option, cascading revoke, view owner's rights, checked per execution | done | `accounts` suite |
+| `USER`, `SYS_CONTEXT('USERENV', ...)`, `SESSIONTIMEZONE`, zoned `SYSTIMESTAMP`/`CURRENT_TIMESTAMP` | done | `accounts::session_context_*`, `zoned_clock_readings_*` |
+| `ALTER SESSION` `CURRENT_SCHEMA`, `NLS_DATE_FORMAT`, `NLS_TIMESTAMP_FORMAT`, `TIME_ZONE`; `Session::reset` for pools | partial | NLS formats apply to `TO_DATE`/`TO_TIMESTAMP` only; `TO_CHAR` format models are not implemented |
+| Dictionary visibility by privilege | not done here | belongs to item (4) |
+| Behavior compared with a real Oracle | **unverified** | |
+
+Verification, 2026-12-14: workspace tests with all features and `--test-threads=4`: 913 passed, 1 failed, 1 ignored. The failure was the sleep race in `ddl_exit_matrix`; those four tests now wait on a channel and passed 10 of 10 runs. Clippy with `-D warnings`: exit 0.

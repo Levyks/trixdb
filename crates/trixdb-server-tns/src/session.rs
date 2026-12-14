@@ -167,13 +167,18 @@ impl<R: AsyncRuntime> BackendSession for TrixdbBackend<R> {
             eprintln!("TRIXDB_SQL: {}", request.statement.sql.replace('\n', "\\n"));
         }
         if let Some(setting) = crate::backend::alter_session_setting(request.statement.sql.trim()) {
-            if setting == "CURRENT_SCHEMA" {
-                return Err(Error::ora(
-                    2097,
-                    "ALTER SESSION SET CURRENT_SCHEMA is not supported by this backend",
-                ));
+            // The engine implements these; other settings drivers send at
+            // logon are acknowledged without effect.
+            if !matches!(
+                setting.as_str(),
+                "CURRENT_SCHEMA"
+                    | "NLS_DATE_FORMAT"
+                    | "NLS_TIMESTAMP_FORMAT"
+                    | "TIME_ZONE"
+                    | "ISOLATION_LEVEL"
+            ) {
+                return Ok(Reply::Affected(0));
             }
-            return Ok(Reply::Affected(0));
         }
         let value_count = match &request.input {
             Input::Single(values) => values.len(),

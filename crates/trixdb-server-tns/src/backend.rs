@@ -33,7 +33,10 @@ impl<R: AsyncRuntime> TrixdbBackendFactory<R> {
         // quoted/mixed-case usernames only insofar as the wire client sends
         // them; unquoted Oracle usernames normally arrive uppercase already.
         config.schema = login.username.to_ascii_uppercase();
-        let session = self.engine.session(config);
+        let session = self
+            .engine
+            .login(config)
+            .map_err(crate::convert::db_error)?;
         let cancellation = session.cancellation();
         Ok(Arc::new(TrixdbBackend {
             session: Arc::new(StdMutex::new(session)),

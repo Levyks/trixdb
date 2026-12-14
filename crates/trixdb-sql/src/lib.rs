@@ -1,6 +1,7 @@
 //! SQL parser, binder, planner, executor, catalog, and partitioning.
 
 pub mod cancel;
+pub mod account;
 pub mod catalog;
 pub mod catalog_codec;
 pub mod config;
@@ -27,6 +28,7 @@ pub mod seqproj;
 pub mod session;
 mod simple_plan;
 pub mod values;
+pub mod security;
 pub mod sysrel;
 
 pub use prepared::{Execution, MutationResult, Outcome, QueryCursor, StatementKind};

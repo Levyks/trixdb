@@ -446,6 +446,10 @@ impl Session {
             }
             _ => {}
         }
+        if let Some(account) = &parsed.account {
+            self.execute_account(account)?;
+            return Ok(StatementOutput::Done(DoneOutput::Affected(0)));
+        }
 
         // Ordinary statements open the storage snapshot lazily here. A fresh
         // snapshot in Idle scope is an implicit transaction (D3.6).
@@ -538,7 +542,8 @@ impl Session {
             st_add(&ST_ENTRY, end.duration_since(start).as_nanos() as u64);
         }
         st_add(&ST_COUNT, 1);
-        let result = {
+        let authorized = self.authorize(&pinned, &parsed);
+        let result = authorized.and_then(|()| {
             let txn = self.txn.as_mut().expect("transaction ensured");
             let sequence_currval = &mut self.sequence_currval;
             Self::execute_statement(
@@ -559,7 +564,7 @@ impl Session {
                     instr: &self.instrumentation,
                 },
             )
-        };
+        });
         let st_exec_end = st_clock();
         st_add(&ST_EXEC, st_elapsed(st_entry_end));
         if result.is_ok() {
@@ -593,7 +598,7 @@ impl Session {
                     self.pinned_catalog = None;
                     self.txn_scope = TxnScope::Idle;
                     let admission = schema_write.take().expect("DDL admission held");
-                    let ddl_commit = self.commit_ddl_private(ddl_txn, admission);
+                    let ddl_commit = self.commit_ddl_private(ddl_txn, admission, true);
                     if let Err(error) = &ddl_commit {
                         if matches!(
                             error,
@@ -851,8 +856,18 @@ impl Session {
             _ => None,
         };
         if let Some(insert) = insert_ast {
+            let pinned = self
+                .pinned_catalog
+                .clone()
+                .unwrap_or_else(|| self.engine.inner.catalog.pin());
+            if let Err(error) = self.authorize(&pinned, &stmt.inner.parsed) {
+                failure = Some(crate::prepared::BatchFailure { row: 0, error });
+            }
             let layout = stmt.inner.parsed.bind_layout.clone();
-            let batch_result = self.drive_insert_batch(stmt, &insert, rows, &layout);
+            let batch_result = match failure.take() {
+                Some(refused) => Err(refused),
+                None => self.drive_insert_batch(stmt, &insert, rows, &layout),
+            };
             match batch_result {
                 Ok(affected) => affected_total = affected,
                 Err(batch_failure) => failure = Some(batch_failure),

@@ -1,5 +1,6 @@
 //! Public embedded engine, session, transaction, and result API.
 
+mod account;
 pub mod execute;
 pub mod prepared;
 pub mod txn;
@@ -268,9 +269,16 @@ impl Engine {
         Self { inner }
     }
 
-    pub fn session(&self, config: SessionConfig) -> Session {
+    /// Open the embedded owner's session: it is not subject to privileges.
+    /// See [`Engine::login`] for a created user.
+    pub fn session(&self, mut config: SessionConfig) -> Session {
+        if config.user.is_empty() {
+            config.user = config.schema.clone();
+        }
         Session {
             engine: self.clone(),
+            opened_with: config.clone(),
+            restricted: false,
             config,
             txn: None,
             pending_statement_frame: None,
@@ -719,6 +727,10 @@ pub fn stmt_section_times() -> StmtSectionTimes {
 pub struct Session {
     pub(super) engine: Engine,
     pub(super) config: SessionConfig,
+    /// The configuration `reset` returns to.
+    pub(super) opened_with: SessionConfig,
+    /// A created user, checked against its grants before every statement.
+    pub(super) restricted: bool,
     pub(super) txn_scope: TxnScope,
     pub(super) txn: Option<Transaction>,
     /// Proof token of a statement frame left behind when an execute future is

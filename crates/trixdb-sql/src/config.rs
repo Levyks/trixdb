@@ -57,6 +57,10 @@ impl CreationContext {
         SessionConfig {
             dialect: self.dialect,
             schema: self.schema.clone(),
+            user: self.schema.clone(),
+            date_format: None,
+            timestamp_format: None,
+            time_zone_minutes: 0,
             empty_string_as_null: self.empty_string_as_null,
             autocommit: false,
             // CreationContext is language-only; rebinding stored expressions
@@ -72,6 +76,13 @@ pub struct SessionConfig {
     pub dialect: Dialect,
     /// Default schema used for unqualified object names.
     pub schema: String,
+    /// The authenticated user. Empty means the schema the session opens with.
+    pub user: String,
+    /// `NLS_DATE_FORMAT` and `NLS_TIMESTAMP_FORMAT`, when altered.
+    pub date_format: Option<String>,
+    pub timestamp_format: Option<String>,
+    /// The session time zone in minutes east of UTC.
+    pub time_zone_minutes: i16,
     /// Oracle-compatible normalization of `''` to SQL NULL.
     pub empty_string_as_null: bool,
     /// Whether each DML statement commits implicitly.
@@ -90,6 +101,10 @@ impl SessionConfig {
         Self {
             dialect: Dialect::Oracle,
             schema: "DEFAULT".to_string(),
+            user: String::new(),
+            date_format: None,
+            timestamp_format: None,
+            time_zone_minutes: 0,
             empty_string_as_null: true,
             autocommit: false,
             operator_budget_bytes: 1 << 30,
@@ -100,6 +115,10 @@ impl SessionConfig {
         Self {
             dialect: Dialect::MySql,
             schema: "DEFAULT".to_string(),
+            user: String::new(),
+            date_format: None,
+            timestamp_format: None,
+            time_zone_minutes: 0,
             empty_string_as_null: false,
             autocommit: true,
             operator_budget_bytes: 1 << 30,

@@ -82,10 +82,10 @@ async fn fetch_single_number_typed(
     rows[0][0].clone()
 }
 
-/// ALTER SESSION interception lives in the typed execute path: CURRENT_SCHEMA
-/// is an explicit ORA-2097; Oracle NLS settings are session-local no-ops.
+/// ALTER SESSION reaches the engine for the settings it implements; the
+/// others a driver sends at logon are session-local no-ops.
 #[tokio::test]
-async fn alter_session_current_schema_is_an_explicit_unsupported_error() {
+async fn alter_session_current_schema_must_name_an_existing_schema() {
     let backend = open_typed_backend().await;
     let typed: &dyn BackendSession = backend.as_ref();
     let stmt = Statement::new("ALTER SESSION SET CURRENT_SCHEMA = other");
@@ -94,11 +94,7 @@ async fn alter_session_current_schema_is_an_explicit_unsupported_error() {
         .await
         .unwrap_err();
     match error {
-        Error::Ora { code, message, .. } => {
-            assert_eq!(code, 2097);
-            assert!(message.contains("CURRENT_SCHEMA"));
-            assert!(message.contains("not supported"));
-        }
+        Error::Ora { code, .. } => assert_eq!(code, 1435),
         other => panic!("unexpected error kind: {other}"),
     }
 
