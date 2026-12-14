@@ -662,3 +662,19 @@ all jars from the local .m2).
 2. P5: extend MetaProbe matrix (getExportedKeys/ImportedKeys etc.).
 3. P7-gap-1: python-oracledb refcursor framing iteration.
 4. Driver matrix: ojdbc11/ODP.NET.
+
+### FROM derived tables — COMPLETE, full HbProbe green
+FROM-clause derived tables plan recursively through the ordinary query
+planner: the inner executor becomes the relation's row source and joins/
+filters/projection treat it exactly like a base scan. Fidelity correction
+during implementation: Oracle PERMITS aliasless derived tables (SQL Server
+is the dialect that requires them) — columns are then unqualified. Column
+names fold like identifiers; expression-derived unreachable names error on
+resolution exactly like Oracle. LATERAL and column-list aliases are honest
+unsupported. 6 engine tests including the verbatim Hibernate pagination
+idiom `select * from (select row_.*, rownum rownum_ from (...) row_ where
+rownum <= :1) where rownum_ > :2` — ROWNUM machinery (P3.x) composes with
+derived tables with zero additional work, exactly as the layering intended.
+DRIVER-VERIFIED ojdbc8 + Hibernate 5.5.9: **full HbProbe green — bootstrap/
+validate, persist, readback, HQL-where (rows=1), pagination (rows=1,
+first-name=grace correct), update, delete — zero hangs throughout.**

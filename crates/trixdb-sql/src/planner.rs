@@ -16,7 +16,7 @@ use trixdb_core::{ColumnMeta, DataType, DbError, Row, Value};
 use trixdb_storage::Transaction;
 
 use crate::catalog::{ViewDef, scan_partitions_visible};
-use crate::config::SessionConfig;
+use crate::config::{Dialect, SessionConfig};
 use crate::executor::{
     DistinctExec, Executor, FilterExec, HashAggregateExec, HashJoinExec, JoinExec, JoinType,
     LimitExec, ProjectExec, RownumExec, RownumFilterExec, SortExec, SortKey, VecExec, collect,
@@ -157,6 +157,20 @@ pub struct PlannedQuery {
     /// caller must perform allocation + projection per row; `exec` is fully
     /// drained in memory either way, so the two-phase shape costs nothing.
     pub deferred: Option<DeferredProjection>,
+}
+
+
+/// Derived-table column names fold exactly like identifiers: an output name
+/// the inner projection spelled lowercase is referenceable by its uppercase
+/// unquoted form, matching Oracle. Names containing characters no identifier
+/// can spell (expression-derived fallbacks) are unreachable by reference —
+/// the same Oracle outcome — and pass through unchanged.
+fn normalize_derived_column_name(name: &str, dialect: Dialect) -> String {
+    if matches!(dialect, Dialect::Oracle) {
+        name.to_uppercase()
+    } else {
+        name.to_string()
+    }
 }
 
 /// Bind through a trial clone but merge binder-state mutations back on
@@ -2647,6 +2661,69 @@ fn plan_table_factor<'t>(
     mode: ScanSelectionMode,
     column_usage: &QueryColumnUsage,
 ) -> Result<PlannedRelation, DbError> {
+    // Derived tables: the subquery plans recursively through the ordinary
+    // query planner and its executor becomes the relation's row source —
+    // joins, filters and projection then treat it exactly like a base scan.
+    // LATERAL correlation of
+    // a FROM item against its siblings has no Oracle analogue before 12c
+    // and stays honest unsupported. The outer-scope chain passes unchanged:
+    // references to query levels ABOVE the enclosing one are legal inside
+    // the derived query, sibling FROM items are not — matching Oracle.
+    if let TableFactor::Derived {
+        subquery,
+        alias,
+        lateral,
+        ..
+    } = factor
+    {
+        if *lateral {
+            return Err(DbError::Unsupported(
+                "LATERAL derived tables are not supported".into(),
+            ));
+        }
+        // Oracle permits aliasless derived tables (`SELECT * FROM (SELECT
+        // ...)`) — columns are simply unqualified then. Column-list aliases
+        // (`dt(a, b)`) have no Oracle analogue and stay unsupported.
+        let qualifier = match alias {
+            Some(alias) => {
+                if !alias.columns.is_empty() {
+                    return Err(DbError::Unsupported(
+                        "derived-table column aliases are not supported".into(),
+                    ));
+                }
+                Some(normalize_ident(&alias.name, ctx.config.dialect))
+            }
+            None => None,
+        };
+        let planned = plan_query(subquery, ctx)?;
+        if planned.deferred.is_some() {
+            return Err(DbError::Unsupported(
+                "sequence pseudocolumns in derived-table projections are not supported".into(),
+            ));
+        }
+        // Column names arrive as the inner projection produced them; the
+        // scope normalizes exactly like table columns so unquoted
+        // references resolve through dialect folding. Oracle duplicate/
+        // expression-derived names stay as-is — resolution errors on
+        // ambiguity naturally, matching Oracle.
+        let mut scope = Scope::default();
+        for column in planned.exec.schema() {
+            scope.columns.push(ScopeColumn::new(
+                normalize_derived_column_name(&column.name, ctx.config.dialect),
+                qualifier.clone(),
+                column.data_type.clone(),
+                false,
+            ));
+        }
+        return Ok(PlannedRelation {
+            exec: planned.exec,
+            scope,
+            filter: None,
+            enforced_conjuncts: Vec::new(),
+            scan_ordering: None,
+        });
+    }
+
     let TableFactor::Table {
         name,
         alias,
@@ -2657,9 +2734,9 @@ fn plan_table_factor<'t>(
         ..
     } = factor
     else {
-        return Err(DbError::Unsupported(
-            "only base tables and virtual tables are supported in FROM".into(),
-        ));
+        return Err(DbError::Unsupported(format!(
+            "unsupported FROM factor `{factor}`"
+        )));
     };
     if args.is_some() || !with_hints.is_empty() || !partitions.is_empty() || !index_hints.is_empty()
     {

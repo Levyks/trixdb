@@ -23,7 +23,7 @@ import org.hibernate.cfg.Configuration;
  */
 public class HbProbe {
 
-    @Entity
+    @Entity(name = "Person")
     @Table(name = "HB_PERSON")
     public static class Person {
         @Id
@@ -107,6 +107,10 @@ public class HbProbe {
             p.id = 1L;
             p.name = "ada";
             session.persist(p);
+            Person p2 = new Person();
+            p2.id = 2L;
+            p2.name = "grace";
+            session.persist(p2);
             session.getTransaction().commit();
             System.out.println("[hb] persist ok");
 
@@ -118,6 +122,71 @@ public class HbProbe {
             } else {
                 System.out.println("[hb] readback WRONG: " + (loaded == null ? "null" : loaded.name));
             }
+
+            // HQL with restriction — exercises the SQL generation surface
+            try {
+                session.beginTransaction();
+                java.util.List<?> found = session
+                        .createQuery("from Person p where p.name like :pat", Person.class)
+                        .setParameter("pat", "a%")
+                        .getResultList();
+                session.getTransaction().commit();
+                System.out.println("[hb] hql-where rows=" + found.size());
+            } catch (Throwable t) {
+                session.getTransaction().rollback();
+                System.out.println("[hb] hql-where FAILED: "
+                        + t.getClass().getSimpleName() + ": " + firstMeaningfulMessage(t));
+            }
+
+            // pagination — the ROWNUM/offset emulation surface
+            try {
+                session.beginTransaction();
+                java.util.List<?> page = session
+                        .createQuery("from Person p order by p.id", Person.class)
+                        .setFirstResult(1).setMaxResults(1)
+                        .getResultList();
+                session.getTransaction().commit();
+                System.out.println("[hb] pagination rows=" + page.size()
+                        + (page.size() == 1 ? " first-name=" + ((Person) page.get(0)).name : ""));
+            } catch (Throwable t) {
+                session.getTransaction().rollback();
+                System.out.println("[hb] pagination FAILED: "
+                        + t.getClass().getSimpleName() + ": " + firstMeaningfulMessage(t));
+            }
+
+            // update
+            try {
+                session.beginTransaction();
+                Person upd = session.get(Person.class, 2L);
+                upd.name = "hopper";
+                session.merge(upd);
+                session.getTransaction().commit();
+                session.beginTransaction();
+                Person check = session.get(Person.class, 2L);
+                session.getTransaction().commit();
+                System.out.println("[hb] update " + ("hopper".equals(check.name) ? "ok" : "WRONG " + check.name));
+            } catch (Throwable t) {
+                try { session.getTransaction().rollback(); } catch (Throwable ignored) {}
+                System.out.println("[hb] update FAILED: "
+                        + t.getClass().getSimpleName() + ": " + firstMeaningfulMessage(t));
+            }
+
+            // delete
+            try {
+                session.beginTransaction();
+                Person del = session.get(Person.class, 2L);
+                session.remove(del);
+                session.getTransaction().commit();
+                session.beginTransaction();
+                Person gone = session.get(Person.class, 2L);
+                session.getTransaction().commit();
+                System.out.println("[hb] delete " + (gone == null ? "ok" : "WRONG still present"));
+            } catch (Throwable t) {
+                try { session.getTransaction().rollback(); } catch (Throwable ignored) {}
+                System.out.println("[hb] delete FAILED: "
+                        + t.getClass().getSimpleName() + ": " + firstMeaningfulMessage(t));
+            }
+
             session.close();
         } catch (Throwable t) {
             System.out.println("[hb] session-work FAILED: " + t.getClass().getSimpleName()
