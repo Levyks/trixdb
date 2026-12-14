@@ -13,6 +13,7 @@
 
 pub(crate) mod access_path;
 pub(crate) mod bind;
+mod cost;
 pub(crate) mod logical;
 pub(crate) mod optimize;
 pub(crate) mod physical;

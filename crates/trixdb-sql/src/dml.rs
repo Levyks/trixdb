@@ -160,6 +160,7 @@ pub fn insert(
         write_row_and_indexes_visible(txn, catalog, &table, partition.id, &row)?;
         affected += 1;
     }
+    catalog.statistics().note_churn(table.id, affected);
     Ok(affected)
 }
 
@@ -656,6 +657,7 @@ pub fn update(
         }
         affected += 1;
     }
+    catalog.statistics().note_churn(table.id, affected);
     Ok(affected)
 }
 
@@ -720,6 +722,7 @@ pub fn delete(
         delete_row_and_indexes(txn, &table, located.partition, located.key, &located.values)?;
         affected += 1;
     }
+    catalog.statistics().note_churn(table.id, affected);
     Ok(affected)
 }
 

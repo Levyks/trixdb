@@ -1160,6 +1160,7 @@ fn bind_right_join_candidate(
         constraint_on,
         reject_reason,
         unsupported_syntax,
+        count_only: false,
     }
 }
 

@@ -1025,6 +1025,7 @@ impl Session {
             // transaction pin before the next row resolves its target.
             self.merge_additive_partitions();
         }
+        pinned.statistics().note_churn(program.table.id, affected);
         Ok(affected)
     }
 
@@ -1552,9 +1553,12 @@ impl Session {
                         ));
                     }
                 };
-                if catalog_state.table(&schema, &name).is_none() {
+                let Some(table) = catalog_state.table(&schema, &name) else {
                     return Err(DbError::TableNotFound(format!("{schema}.{name}")));
-                }
+                };
+                let gathered =
+                    crate::statistics::gather(txn, catalog_state, &table, &env.cancel)?;
+                catalog_state.statistics().publish(table.id, gathered);
                 Ok((
                     StatementOutput::Done(DoneOutput::Affected(0)),
                     Vec::new(),

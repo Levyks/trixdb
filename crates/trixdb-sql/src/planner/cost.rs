@@ -1,0 +1,107 @@
+//! Join selection from gathered statistics (P8.5). Without statistics for both
+//! sides the planner keeps the indexed nested loop.
+
+use sqlparser::ast::BinaryOperator;
+
+use super::ReadContext;
+use super::logical::{LogicalPlan, LogicalTableScan};
+use crate::catalog::TableDef;
+use crate::expr::BoundExpr;
+
+/// Relative costs, calibrated on the join probe (`examples/join_lab.rs`): one
+/// index probe per outer row, one row reached through it, one inner row read
+/// into a hash table, and one lookup in that table.
+const PROBE: u128 = 10;
+const MATCH: u128 = 6;
+const BUILD: u128 = 7;
+const LOOKUP: u128 = 1;
+/// Assumed bytes per hashed row, for the memory budget test.
+const HASH_ROW_BYTES: u64 = 256;
+
+/// What statistics say about the outer input.
+pub(super) struct OuterEstimate {
+    pub(super) rows: u64,
+    table_id: u32,
+}
+
+/// Rows a base-table input is expected to produce, using the most selective
+/// `column = literal` conjunct of its scan predicate. Any other input shape is
+/// unknown.
+pub(super) fn estimate_outer(plan: &LogicalPlan, ctx: &ReadContext<'_, '_>) -> Option<OuterEstimate> {
+    match plan {
+        LogicalPlan::Selection { input, .. } => estimate_outer(input, ctx),
+        LogicalPlan::TableScan(scan) => estimate_scan(scan, ctx),
+        _ => None,
+    }
+}
+
+fn estimate_scan(scan: &LogicalTableScan, ctx: &ReadContext<'_, '_>) -> Option<OuterEstimate> {
+    let stats = ctx.catalog.statistics().get(scan.table.id)?;
+    let mut rows = stats.rows;
+    let mut pending: Vec<&BoundExpr> = scan.scan_predicate.iter().collect();
+    while let Some(expr) = pending.pop() {
+        let BoundExpr::Binary { left, op, right } = expr else {
+            continue;
+        };
+        match (op, left.as_ref(), right.as_ref()) {
+            (BinaryOperator::And, _, _) => pending.extend([left.as_ref(), right.as_ref()]),
+            (BinaryOperator::Eq, BoundExpr::Column { index, data_type }, BoundExpr::Literal(value))
+            | (BinaryOperator::Eq, BoundExpr::Literal(value), BoundExpr::Column { index, data_type }) => {
+                if let Some(column) = stats.columns.get(index) {
+                    let value = crate::rowstore::convert_probe_value(value, data_type);
+                    rows = rows.min(column.equality_rows(stats.rows, value.as_ref()));
+                }
+            }
+            _ => {}
+        }
+    }
+    Some(OuterEstimate {
+        rows,
+        table_id: scan.table.id,
+    })
+}
+
+/// Whether a hash join over `inner` is expected to beat probing it once per
+/// outer row by at least a fifth, and its build fits the operator budget.
+pub(super) fn prefer_hash(
+    outer: &OuterEstimate,
+    outer_key: usize,
+    inner: &TableDef,
+    inner_key: usize,
+    ctx: &ReadContext<'_, '_>,
+) -> bool {
+    let store = ctx.catalog.statistics();
+    let (Some(inner_stats), Some(outer_stats)) = (store.get(inner.id), store.get(outer.table_id))
+    else {
+        return false;
+    };
+    if inner_stats.rows.saturating_mul(HASH_ROW_BYTES) > ctx.config.operator_budget_bytes / 2 {
+        return false;
+    }
+    let distinct = |stats: &crate::statistics::TableStats, column: usize| {
+        stats.columns.get(&column).map_or(1, |column| column.distinct)
+    };
+    let keys = distinct(&inner_stats, inner_key).max(distinct(&outer_stats, outer_key));
+    let matches = u128::from(outer.rows) * u128::from(inner_stats.rows) / u128::from(keys.max(1));
+    hash_is_cheaper(outer.rows, inner_stats.rows, matches)
+}
+
+fn hash_is_cheaper(outer: u64, inner: u64, matches: u128) -> bool {
+    let probe = u128::from(outer) * PROBE + matches * MATCH;
+    let hash = u128::from(inner) * BUILD + u128::from(outer) * LOOKUP;
+    probe * 5 > hash * 6
+}
+
+#[cfg(test)]
+mod tests {
+    use super::hash_is_cheaper;
+
+    #[test]
+    fn hash_wins_only_when_the_outer_side_is_large_for_the_inner() {
+        assert!(!hash_is_cheaper(50, 500, 5));
+        assert!(!hash_is_cheaper(50, 50_000, 500));
+        assert!(hash_is_cheaper(5_000, 500, 500));
+        assert!(hash_is_cheaper(5_000, 5_000, 5_000));
+        assert!(!hash_is_cheaper(5_000, 50_000, 50_000));
+    }
+}

@@ -56,6 +56,9 @@ pub(crate) struct LogicalRightJoinCandidate {
     pub(crate) constraint_on: Option<BoundExpr>,
     pub(crate) reject_reason: Option<&'static str>,
     pub(crate) unsupported_syntax: bool,
+    /// The join feeds a lone `COUNT(*)`, which the indexed loop answers from
+    /// index keys alone.
+    pub(crate) count_only: bool,
 }
 
 /// Base table scan description without storage/partition execution state.
