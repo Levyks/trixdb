@@ -68,15 +68,12 @@ async fn to_char_null_format_yields_null() {
 #[tokio::test]
 async fn to_char_format_model_rejected_honestly() {
     let mut s = session().await;
+    // The unsupported error may surface at row-pull time instead of execute
+    // time depending on the pipeline shape; both paths are checked below.
     let err = s
         .execute("SELECT TO_CHAR(5, 'FM999') FROM dual", &[])
         .await
-        .err()
-        .or_else(|| {
-            // The unsupported error may surface at row-pull time instead of
-            // execute time depending on the pipeline shape.
-            None::<trixdb_core::DbError>
-        });
+        .err();
     // One of the two honest paths must fire; a silent wrong answer is the bug.
     if err.is_none() {
         let execution = s.execute("SELECT TO_CHAR(5, 'FM999') FROM dual", &[]).await;

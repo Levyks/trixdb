@@ -104,26 +104,6 @@ fn oracle_format_to_chrono(format: &str) -> String {
     out
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn parses_iso_date_and_datetime() {
-        assert_eq!(parse_timestamp("1970-01-01").unwrap(), 0);
-        assert_eq!(parse_timestamp("1970-01-01 00:00:01").unwrap(), 1_000_000);
-    }
-
-    #[test]
-    fn parses_oracle_format() {
-        assert_eq!(
-            parse_timestamp_with_format("2024/02/03 04:05:06", Some("YYYY/MM/DD HH24:MI:SS"))
-                .unwrap(),
-            parse_timestamp("2024-02-03 04:05:06").unwrap()
-        );
-    }
-}
-
 /// Truncate a UTC-microsecond datetime to an Oracle TRUNC unit. The default
 /// unit is day midnight (`DD`). Supported unit spellings follow Oracle's
 /// format models: year (`YYYY`/`YEAR`/`YY`), month (`MM`/`MONTH`/`MON`),
@@ -156,4 +136,24 @@ pub fn trunc_datetime(micros: i64, unit: Option<&str>) -> Result<i64, DbError> {
         return Err(DbError::Internal("TRUNC produced an invalid calendar date".into()));
     };
     Ok(truncated.and_utc().timestamp_micros())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_iso_date_and_datetime() {
+        assert_eq!(parse_timestamp("1970-01-01").unwrap(), 0);
+        assert_eq!(parse_timestamp("1970-01-01 00:00:01").unwrap(), 1_000_000);
+    }
+
+    #[test]
+    fn parses_oracle_format() {
+        assert_eq!(
+            parse_timestamp_with_format("2024/02/03 04:05:06", Some("YYYY/MM/DD HH24:MI:SS"))
+                .unwrap(),
+            parse_timestamp("2024-02-03 04:05:06").unwrap()
+        );
+    }
 }
