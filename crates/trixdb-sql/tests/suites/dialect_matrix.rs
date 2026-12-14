@@ -67,7 +67,7 @@ fn matrix_roundtrip(engine: &Engine) {
                     result,
                     vec![vec![
                         Value::Int64(1),
-                        Value::Decimal(rust_decimal::Decimal::new(25, 1)),
+                        Value::Decimal(trixdb_core::Decimal::new(25, 1)),
                         Value::Varchar("x".into())
                     ]],
                     "table {table} must read identically in both dialects"

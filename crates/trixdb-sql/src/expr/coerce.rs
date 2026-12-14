@@ -1,9 +1,8 @@
 //! SQL value comparison, numeric/string literal parsing, and type inference helpers.
 
-use rust_decimal::Decimal;
-use trixdb_core::{DataType, DbError, Value};
+use trixdb_core::{DataType, DbError, Decimal, Value};
 
-use crate::datetime::parse_timestamp;
+use crate::datetime::{parse_timestamp, parse_timestamp_tz};
 use crate::numeric::parse_exact_decimal;
 
 use super::BoundExpr;
@@ -55,6 +54,18 @@ pub fn compare_sql_values(
     {
         return Ok(Value::Timestamp(ts).cmp_sql(right));
     }
+    let zoned = |text: &str| {
+        parse_timestamp_tz(text).map(|(utc_micros, offset_minutes)| Value::TimestampTz {
+            utc_micros,
+            offset_minutes,
+        })
+    };
+    if let (Value::TimestampTz { .. }, Value::Varchar(s)) = (left, right) {
+        return Ok(left.cmp_sql(&zoned(s)?));
+    }
+    if let (Value::Varchar(s), Value::TimestampTz { .. }) = (left, right) {
+        return Ok(zoned(s)?.cmp_sql(right));
+    }
     Err(DbError::TypeMismatch(format!(
         "cannot compare {left:?} with {right:?}"
     )))
@@ -86,7 +97,7 @@ pub(super) fn trunc_digit_count(second: &Option<Value>) -> Result<i64, DbError> 
             if truncated < Decimal::from(-64i64) {
                 return Ok(-64);
             }
-            truncated.to_string().parse::<i64>().map_err(|_| {
+            truncated.to_i64().ok_or_else(|| {
                 DbError::TypeMismatch("TRUNC digit count is outside the integer domain".into())
             })?
         }
@@ -111,7 +122,7 @@ pub(super) fn trunc_digit_count(second: &Option<Value>) -> Result<i64, DbError> 
 pub(super) fn value_to_i64(value: &Value, fn_name: &str) -> Result<i64, DbError> {
     match value {
         Value::Int64(v) => Ok(*v),
-        Value::Decimal(v) => i64::try_from(v.trunc()).map_err(|_| {
+        Value::Decimal(v) => v.trunc().to_i64().ok_or_else(|| {
             DbError::TypeMismatch(format!("{fn_name} numeric argument is outside i64 range"))
         }),
         Value::Float64(v)
@@ -129,9 +140,7 @@ pub(super) fn value_to_i64(value: &Value, fn_name: &str) -> Result<i64, DbError>
 pub(super) fn value_to_f64(value: &Value, fn_name: &str) -> Result<f64, DbError> {
     let out = match value {
         Value::Int64(v) => *v as f64,
-        Value::Decimal(v) => v.to_string().parse::<f64>().map_err(|_| {
-            DbError::TypeMismatch(format!("{fn_name} decimal argument exceeds float range"))
-        })?,
+        Value::Decimal(v) => v.to_f64(),
         Value::Float64(v) => *v,
         other => {
             return Err(DbError::TypeMismatch(format!(
@@ -150,6 +159,8 @@ pub(super) fn value_to_f64(value: &Value, fn_name: &str) -> Result<f64, DbError>
 pub(super) fn value_to_timestamp_micros(value: &Value, fn_name: &str) -> Result<i64, DbError> {
     match value {
         Value::Timestamp(micros) => Ok(*micros),
+        // Oracle reads datetime fields of a zone-aware value in UTC.
+        Value::TimestampTz { utc_micros, .. } => Ok(*utc_micros),
         Value::Varchar(text) => parse_timestamp(text),
         other => Err(DbError::TypeMismatch(format!(
             "{fn_name} requires a datetime input, got {other:?}"

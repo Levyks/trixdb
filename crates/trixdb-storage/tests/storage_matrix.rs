@@ -1,7 +1,7 @@
 use std::cmp::Ordering;
 use std::sync::Arc;
 
-use rust_decimal::Decimal;
+use trixdb_core::Decimal;
 use trixdb_core::Value;
 use trixdb_storage::key_codec::{encode_composite_key, encode_key_component};
 use trixdb_storage::{OrderedKv, RedbKv, Storage};

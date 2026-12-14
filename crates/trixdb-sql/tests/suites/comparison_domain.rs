@@ -320,7 +320,7 @@ fn non_finite_arithmetic_results_are_rejected() {
 /// decimals, trailing-zero scales, signed zeros, 2^53Ã‚Â±1, i64 extrema and
 /// tiny finite floats, plus non-numeric types for the total-order fallback.
 fn algebra_corpus() -> Vec<Value> {
-    use rust_decimal::Decimal;
+    use trixdb_core::Decimal;
     use std::str::FromStr;
     vec![
         Value::Null,
@@ -411,7 +411,7 @@ fn cmp_sort_is_a_total_order() {
 
 #[test]
 fn numeric_domain_equal_values_share_hashes() {
-    use rust_decimal::Decimal;
+    use trixdb_core::Decimal;
     use std::str::FromStr;
     use trixdb_sql::numeric::{NumericDomain, coerce_numeric, domain_value_eq, domain_value_hash};
     let corpus = algebra_corpus();

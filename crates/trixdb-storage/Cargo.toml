@@ -9,7 +9,6 @@ trixdb-core.workspace = true
 bytes.workspace = true
 postcard.workspace = true
 redb.workspace = true
-rust_decimal = { workspace = true, features = ["serde-str"] }
 serde.workspace = true
 thiserror.workspace = true
 tracing.workspace = true

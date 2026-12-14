@@ -4,7 +4,7 @@ use sqlparser::ast::{
     ColumnOption, CreateIndex, CreateTable, CreateTableOptions, CreateView, Expr, IndexColumn,
     ObjectType, SequenceOptions, TableConstraint,
 };
-use trixdb_core::{DbError, PartitionMeta, PartitionSpec};
+use trixdb_core::{DataType, DbError, PartitionMeta, PartitionSpec};
 use trixdb_storage::key_codec;
 use trixdb_storage::{Storage, Transaction};
 
@@ -207,6 +207,11 @@ pub fn create_table(
         columns[*index].nullable = false;
     }
 
+    reject_zoned_key(&columns, primary_key.iter().copied())?;
+    for (_, unique) in &unique_sets {
+        reject_zoned_key(&columns, unique.iter().copied())?;
+    }
+
     let has_user_pk = !primary_key.is_empty();
     let mut primary_key = primary_key;
     if !has_user_pk {
@@ -222,7 +227,9 @@ pub fn create_table(
                 .ok_or_else(|| {
                     DbError::ColumnNotFound(format!("partition column {}", clause.column))
                 })?;
-            if !columns[column_idx].data_type.is_temporal() {
+            if !columns[column_idx].data_type.is_temporal()
+                || matches!(columns[column_idx].data_type, DataType::TimestampTz { .. })
+            {
                 return Err(DbError::TypeMismatch(
                     "partition column must have TIMESTAMP/DATE type".into(),
                 ));
@@ -576,6 +583,20 @@ fn resolve_index_columns(
     Ok(out)
 }
 
+/// Oracle forbids zone-aware timestamps in unique and primary keys (ORA-02329):
+/// equal instants written in different zones have no single key identity.
+fn reject_zoned_key(
+    columns: &[ColumnDef],
+    mut key: impl Iterator<Item = usize>,
+) -> Result<(), DbError> {
+    if key.any(|idx| matches!(columns[idx].data_type, DataType::TimestampTz { .. })) {
+        return Err(DbError::Constraint(
+            "a TIMESTAMP WITH TIME ZONE column cannot be unique or a primary key".into(),
+        ));
+    }
+    Ok(())
+}
+
 pub fn create_index(
     txn: &mut Transaction,
     catalog: &crate::catalog::CatalogState,
@@ -615,6 +636,9 @@ pub fn create_index(
         )));
     }
     let columns = resolve_index_columns_with_direction(&table, &create.columns, config)?;
+    if create.unique {
+        reject_zoned_key(&table.columns, columns.iter().map(|c| c.column_idx))?;
+    }
     let id = table
         .indexes
         .iter()

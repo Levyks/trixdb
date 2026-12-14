@@ -103,3 +103,16 @@ claim of coverage.
 | SHOW COLUMNS FROM t | Field/Type/Null/Key/Default/Extra | sysrel_cross |
 | SHOW CREATE TABLE t | backtick rendering, PK inline, ENGINE=TrixDB | sysrel_cross |
 | SHOW filters WHERE/EXTENDED/etc | honest unsupported errors | — |
+
+## Lane 1 — exact NUMBER and temporal types
+
+All rows are `implemented-unverified`: nothing here was compared with a real Oracle.
+
+| ID | feature | status | evidence/notes |
+|---|---|---|---|
+| L1-NUMBER | `NUMBER`, `NUMBER(p,s)`, `INTEGER`/`SMALLINT` as `NUMBER(38,0)` | implemented-unverified | exact to 38 significant digits, magnitude 1E-130..1E126, half away from zero. Oracle can keep up to 40 digits; trixdb stops at 38. `NUMBER(p,-s)` and `NUMBER(*,s)` do not parse (use `DECIMAL(p,-s)`) |
+| L1-TIMESTAMP | `TIMESTAMP(p)` | partial | p 0..9 declares, but values hold 6 fraction digits; a nonzero 7th digit is rejected |
+| L1-TSTZ | `TIMESTAMP WITH TIME ZONE` | partial | fixed offsets only, no region names; keys and comparisons use the instant; rejected in PRIMARY KEY/UNIQUE and as partition column |
+| L1-LTZ | `TIMESTAMP WITH LOCAL TIME ZONE` | unsupported | does not parse |
+| L1-INTERVAL | `INTERVAL YEAR TO MONTH`, `INTERVAL DAY TO SECOND` | partial | columns, literals, storage, keys, wire types 182/183; no date/interval arithmetic |
+| L1-SESSION-ZONE | session time zone | partial | fixed at UTC; `SYSTIMESTAMP` still returns a zone-less TIMESTAMP |

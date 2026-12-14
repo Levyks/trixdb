@@ -10,7 +10,6 @@ trixdb-storage.workspace = true
 bytes.workspace = true
 chrono.workspace = true
 postcard.workspace = true
-rust_decimal.workspace = true
 serde.workspace = true
 sqlparser.workspace = true
 thiserror.workspace = true

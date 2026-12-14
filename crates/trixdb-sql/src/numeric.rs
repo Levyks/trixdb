@@ -16,78 +16,18 @@
 use std::cmp::Ordering;
 use std::hash::{Hash, Hasher};
 
-use rust_decimal::Decimal;
-use trixdb_core::{DataType, DbError, Value};
+use trixdb_core::{DataType, DbError, Decimal, NumberError, Value};
 
-/// Parse a decimal input exactly, including scientific notation.
-///
-/// `Decimal::from_str_exact` rejects any input whose nonzero digits do not
-/// fit the exact 96-bit domain — but it does not understand exponents, and
-/// the plain parser silently rounds both high-precision input and exponent
-/// shifts. Exactness is structural here: the exponent is applied by moving
-/// the decimal point within the digit string itself, so no arithmetic can
-/// ever round, and any nonzero digit that would fall outside the exact
-/// domain fails in `from_str_exact` afterwards (finding D).
+/// Parse a decimal input exactly, including scientific notation. Nothing is
+/// ever rounded: input with more than 38 significant digits, or outside the
+/// `NUMBER` range, is an error (finding D).
 pub fn parse_exact_decimal(text: &str) -> Result<Decimal, DbError> {
     let text = text.trim();
-    let (mantissa, exponent) = match text.find(['e', 'E']) {
-        Some(at) => {
-            let (mantissa, exp_text) = text.split_at(at);
-            let exp_text = &exp_text[1..];
-            let exponent: i64 = exp_text
-                .parse()
-                .map_err(|_| DbError::Syntax(format!("invalid decimal exponent in `{text}`")))?;
-            if exponent.abs() > 10_000 {
-                return Err(DbError::Syntax(format!(
-                    "decimal exponent in `{text}` is outside the supported range"
-                )));
-            }
-            (mantissa, exponent)
-        }
-        None => (text, 0),
-    };
-    if exponent == 0 {
-        return Decimal::from_str_exact(mantissa).map_err(|_| {
-            DbError::Syntax(format!(
-                "decimal input `{text}` has nonzero digits outside the exact domain"
-            ))
-        });
-    }
-    // Split the mantissa into sign, integer digits and fraction digits with
-    // strict validation — no arithmetic happens on the value itself.
-    let (sign, unsigned) = match mantissa.strip_prefix('-') {
-        Some(rest) => ("-", rest),
-        None => ("", mantissa.strip_prefix('+').unwrap_or(mantissa)),
-    };
-    let (int_part, frac_part) = match unsigned.split_once('.') {
-        Some((int_part, frac_part)) => (int_part, frac_part),
-        None => (unsigned, ""),
-    };
-    if int_part.len() + frac_part.len() == 0
-        || !int_part.bytes().all(|b| b.is_ascii_digit())
-        || !frac_part.bytes().all(|b| b.is_ascii_digit())
-    {
-        return Err(DbError::Syntax(format!("invalid decimal input `{text}`")));
-    }
-    let digits: String = format!("{int_part}{frac_part}");
-    // Decimal point sits after `int_part.len()` digits; shifting it by the
-    // exponent is exact digit movement.
-    let point = int_part.len() as i64 + exponent;
-    let plain = if point <= 0 {
-        format!("0.{}{}", "0".repeat((-point) as usize), digits)
-    } else if point as usize >= digits.len() {
-        format!("{}{}", digits, "0".repeat(point as usize - digits.len()))
-    } else {
-        format!(
-            "{}.{}",
-            &digits[..point as usize],
-            &digits[point as usize..]
-        )
-    };
-    Decimal::from_str_exact(&format!("{sign}{plain}")).map_err(|_| {
-        DbError::Syntax(format!(
+    text.parse::<Decimal>().map_err(|error| match error {
+        NumberError::Invalid => DbError::Syntax(format!("invalid decimal input `{text}`")),
+        NumberError::Precision | NumberError::Range => DbError::Syntax(format!(
             "decimal input `{text}` has nonzero digits outside the exact domain"
-        ))
+        )),
     })
 }
 
@@ -171,7 +111,7 @@ pub fn coerce_numeric(value: &Value, domain: NumericDomain) -> Result<Value, DbE
         },
         NumericDomain::Float => match value {
             Value::Int64(v) => finite_float(*v as f64).map(Value::Float64),
-            Value::Decimal(v) => finite_float(decimal_to_f64(*v)?).map(Value::Float64),
+            Value::Decimal(v) => finite_float(v.to_f64()).map(Value::Float64),
             Value::Float64(v) => finite_float(*v).map(Value::Float64),
             other => Err(DbError::TypeMismatch(format!(
                 "comparison domain float input got {other:?}"
@@ -189,15 +129,6 @@ pub fn finite_float(value: f64) -> Result<f64, DbError> {
             "non-finite float cannot participate in SQL comparison domains".to_string(),
         ))
     }
-}
-
-fn decimal_to_f64(value: Decimal) -> Result<f64, DbError> {
-    use std::str::FromStr;
-    // `Decimal: ToString` always renders a finite decimal, and finite decimals
-    // parse into finite-or-overflowing f64. Overflow produces an infinity,
-    // which the finite-domain check rejects explicitly.
-    f64::from_str(&value.to_string())
-        .map_err(|_| DbError::TypeMismatch(format!("decimal {value} is not representable as f64")))
 }
 
 /// Canonical zero-collapsed bit pattern of a finite f64. SQL equality treats
@@ -238,8 +169,7 @@ pub fn domain_value_hash(value: &Value, domain: NumericDomain) -> u64 {
             // Input is normalized at coercion time; hash mantissa+scale of
             // the canonical form.
             2u8.hash(&mut hasher);
-            v.mantissa().hash(&mut hasher);
-            v.scale().hash(&mut hasher);
+            v.hash(&mut hasher);
         }
         (Value::Float64(v), NumericDomain::Float) => {
             3u8.hash(&mut hasher);
@@ -318,9 +248,7 @@ pub fn opaque_key_hash(value: &Value) -> u64 {
         // signed zeros collapsed to keep hash consistent with equality.
         Value::Decimal(v) => {
             3u8.hash(&mut hasher);
-            let normalized = normalize_decimal(*v);
-            normalized.mantissa().hash(&mut hasher);
-            normalized.scale().hash(&mut hasher);
+            v.hash(&mut hasher);
         }
         Value::Float64(v) => {
             4u8.hash(&mut hasher);
@@ -342,6 +270,23 @@ pub fn opaque_key_hash(value: &Value) -> u64 {
             7u8.hash(&mut hasher);
             v.hash(&mut hasher);
         }
+        // Grouping and DISTINCT see the instant, not the offset.
+        Value::TimestampTz { utc_micros, .. } => {
+            8u8.hash(&mut hasher);
+            utc_micros.hash(&mut hasher);
+        }
+        Value::Time(v) => {
+            9u8.hash(&mut hasher);
+            v.hash(&mut hasher);
+        }
+        Value::IntervalYm(v) => {
+            10u8.hash(&mut hasher);
+            v.hash(&mut hasher);
+        }
+        Value::IntervalDs(v) => {
+            11u8.hash(&mut hasher);
+            v.hash(&mut hasher);
+        }
     }
     hasher.finish()
 }
@@ -359,6 +304,13 @@ pub fn opaque_key_eq(a: &Value, b: &Value) -> bool {
         (Value::Float64(x), Value::Float64(y)) => x == y,
         (Value::Varchar(x), Value::Varchar(y)) => x == y,
         (Value::Timestamp(x), Value::Timestamp(y)) => x == y,
+        (
+            Value::TimestampTz { utc_micros: x, .. },
+            Value::TimestampTz { utc_micros: y, .. },
+        ) => x == y,
+        (Value::Time(x), Value::Time(y)) => x == y,
+        (Value::IntervalYm(x), Value::IntervalYm(y)) => x == y,
+        (Value::IntervalDs(x), Value::IntervalDs(y)) => x == y,
         (Value::Bytes(x), Value::Bytes(y)) => x == y,
         _ => false,
     }
@@ -369,15 +321,13 @@ mod tests {
     use super::*;
 
     fn dec(text: &str) -> Value {
-        Value::Decimal(Decimal::from_str_exact(text).unwrap())
+        Value::Decimal(text.parse().unwrap())
     }
-
-    use std::str::FromStr;
 
     #[test]
     fn decimal_normalization_unifies_scale() {
-        let a = normalize_decimal(Decimal::from_str_exact("1.0").unwrap());
-        let b = normalize_decimal(Decimal::from_str_exact("1.00").unwrap());
+        let a = normalize_decimal("1.0".parse().unwrap());
+        let b = normalize_decimal("1.00".parse().unwrap());
         assert_eq!(a, b);
         assert_eq!(a.scale(), b.scale());
     }
@@ -449,6 +399,5 @@ mod tests {
         assert!(opaque_key_eq(&dec("1.0"), &dec("1.00")));
         assert!(!opaque_key_eq(&Value::Null, &Value::Int64(0)));
         assert!(opaque_key_eq(&Value::Null, &Value::Null));
-        let _ = Decimal::from_str("1").unwrap();
     }
 }

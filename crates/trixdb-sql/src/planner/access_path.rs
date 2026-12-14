@@ -866,10 +866,10 @@ fn lookup_types_exactly_compatible(left: &DataType, right: &DataType) -> bool {
         (left, right),
         (DataType::Float64, DataType::Float64)
             | (DataType::Varchar { .. }, DataType::Varchar { .. })
-            | (DataType::Timestamp, DataType::Timestamp)
+            | (DataType::Timestamp { .. }, DataType::Timestamp { .. })
             | (DataType::Date, DataType::Date)
-            | (DataType::Timestamp, DataType::Date)
-            | (DataType::Date, DataType::Timestamp)
+            | (DataType::Timestamp { .. }, DataType::Date)
+            | (DataType::Date, DataType::Timestamp { .. })
             | (DataType::Bytes, DataType::Bytes)
             | (DataType::Bool, DataType::Bool)
     )
@@ -915,10 +915,10 @@ fn hash_join_types_compatible(left: &DataType, right: &DataType) -> bool {
     matches!(
         (left, right),
         (DataType::Varchar { .. }, DataType::Varchar { .. })
-            | (DataType::Timestamp, DataType::Timestamp)
+            | (DataType::Timestamp { .. }, DataType::Timestamp { .. })
             | (DataType::Date, DataType::Date)
-            | (DataType::Timestamp, DataType::Date)
-            | (DataType::Date, DataType::Timestamp)
+            | (DataType::Timestamp { .. }, DataType::Date)
+            | (DataType::Date, DataType::Timestamp { .. })
             | (DataType::Bytes, DataType::Bytes)
             | (DataType::Bool, DataType::Bool)
     )

@@ -25,7 +25,6 @@ bytes = "1"
 chrono = "0.4"
 postcard = { version = "1", features = ["alloc"] }
 redb = "2"
-rust_decimal = "1"
 serde = { version = "1", features = ["derive"] }
 sqlparser = { version = "0.62", features = ["visitor"] }
 thiserror = "2"

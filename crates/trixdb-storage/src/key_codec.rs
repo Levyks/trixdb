@@ -12,8 +12,10 @@
 //! integers/timestamps use sign-bit-flipped big-endian u64, floats use the
 //! standard IEEE-754 sign/magnitude total-order transform with `-0.0`
 //! canonicalized to `+0.0`, bytes/strings escape NUL as `00 ff` and terminate
-//! with `00 00`, and decimals use normalized scientific notation bounded by
-//! `rust_decimal`'s precision. A descending column bitwise-inverts only that
+//! with `00 00`, and decimals use normalized scientific notation: sign byte,
+//! order-preserving exponent, base-100 digits (at most 19) and a terminator.
+//! Zone-aware timestamps order by instant alone, so their offset lives only in
+//! the row. A descending column bitwise-inverts only that
 //! column's complete encoding before composite concatenation.
 //!
 //! Catalog/meta keys are single-byte kinds (`0x10..=0x14`) in partition zero,
@@ -24,9 +26,8 @@
 //! partition lifecycle metadata uses `0x17` and is not part of
 //! the SQL catalog key namespace.
 
-use rust_decimal::Decimal;
 use trixdb_core::DataType;
-use trixdb_core::{DbError, Row, Value};
+use trixdb_core::{DbError, Decimal, Row, Value};
 
 pub const ROW_FORMAT_V1: u8 = 0x01;
 pub const KIND_ROW: u8 = 0x01;
@@ -74,9 +75,13 @@ fn encode_key_component_into(value: &Value, desc: bool, out: &mut Vec<u8>) {
             out.push(KEY_TAG_NON_NULL);
             out.extend_from_slice(&encode_i64_order(*v));
         }
-        Value::Timestamp(v) => {
+        Value::Timestamp(v) | Value::Time(v) | Value::IntervalDs(v) => {
             out.push(KEY_TAG_NON_NULL);
             out.extend_from_slice(&encode_i64_order(*v));
+        }
+        Value::IntervalYm(months) => {
+            out.push(KEY_TAG_NON_NULL);
+            out.extend_from_slice(&encode_i64_order(i64::from(*months)));
         }
         Value::Float64(v) => {
             out.push(KEY_TAG_NON_NULL);
@@ -93,6 +98,10 @@ fn encode_key_component_into(value: &Value, desc: bool, out: &mut Vec<u8>) {
         Value::Decimal(v) => {
             out.push(KEY_TAG_NON_NULL);
             encode_decimal_order_into(v, out);
+        }
+        Value::TimestampTz { utc_micros, .. } => {
+            out.push(KEY_TAG_NON_NULL);
+            out.extend_from_slice(&encode_i64_order(*utc_micros));
         }
     }
     if desc {
@@ -130,7 +139,6 @@ pub fn encode_composite_key_into(values: &[Value], desc: &[bool], out: &mut Vec<
 /// never be applied to unvalidated search values; probe exactness is proven
 /// upstream in the scan analysis.
 pub fn canonical_key_value(ty: &DataType, value: &Value) -> Result<Value, DbError> {
-    use rust_decimal::Decimal;
     match (ty, value) {
         (_, Value::Null) => Ok(value.clone()),
         (DataType::Decimal { .. }, Value::Int64(n)) => Ok(Value::Decimal(Decimal::from(*n))),
@@ -139,7 +147,11 @@ pub fn canonical_key_value(ty: &DataType, value: &Value) -> Result<Value, DbErro
         | (DataType::Bool, Value::Bool(_))
         | (DataType::Varchar { .. }, Value::Varchar(_))
         | (DataType::Bytes, Value::Bytes(_))
-        | (DataType::Timestamp | DataType::Date | DataType::DateOnly, Value::Timestamp(_)) => Ok(value.clone()),
+        | (DataType::Timestamp { .. } | DataType::Date | DataType::DateOnly, Value::Timestamp(_))
+        | (DataType::TimestampTz { .. }, Value::TimestampTz { .. })
+        | (DataType::Time { .. }, Value::Time(_))
+        | (DataType::IntervalYm { .. }, Value::IntervalYm(_))
+        | (DataType::IntervalDs { .. }, Value::IntervalDs(_)) => Ok(value.clone()),
         (DataType::Float64, Value::Float64(x)) if x.is_finite() => Ok(value.clone()),
         _ => Err(DbError::TypeMismatch(format!(
             "key domain mismatch: value {value:?} is not in the domain of {ty:?}"
@@ -558,6 +570,44 @@ impl PostcardValueCursor<'_> {
                     Value::Null
                 })
             }
+            8 => {
+                let utc_micros = self.zigzag_i64()?;
+                let offset_minutes = i16::try_from(self.zigzag_i64()?)
+                    .map_err(|_| DbError::Storage("invalid time zone offset".into()))?;
+                Ok(if decode {
+                    Value::TimestampTz {
+                        utc_micros,
+                        offset_minutes,
+                    }
+                } else {
+                    Value::Null
+                })
+            }
+            9 => {
+                let value = self.zigzag_i64()?;
+                Ok(if decode {
+                    Value::Time(value)
+                } else {
+                    Value::Null
+                })
+            }
+            10 => {
+                let months = i32::try_from(self.zigzag_i64()?)
+                    .map_err(|_| DbError::Storage("invalid month interval".into()))?;
+                Ok(if decode {
+                    Value::IntervalYm(months)
+                } else {
+                    Value::Null
+                })
+            }
+            11 => {
+                let value = self.zigzag_i64()?;
+                Ok(if decode {
+                    Value::IntervalDs(value)
+                } else {
+                    Value::Null
+                })
+            }
             other => Err(DbError::Storage(format!(
                 "unknown row value variant {other}"
             ))),
@@ -601,70 +651,37 @@ fn encode_terminated_bytes(bytes: &[u8], out: &mut Vec<u8>) {
     out.extend_from_slice(&[0x00, 0x00]);
 }
 
-/// Decimal order encoding, buffer-writing form. rust_decimal values have at
-/// most 29 significant decimal digits, so after conversion to scientific
-/// form the mantissa is fixed-width padded to 29 digits. Positive values are
-/// sign byte `0xC0` + order-preserving i16 decimal exponent + base-100 digit
-/// bytes + zero terminator; zero is sentinel `0x80`; negative values invert
-/// every byte of the corresponding positive encoding (inverting the sign
-/// byte yields `0x3F`). The digit-pair packing writes directly into the
-/// output; negative inversion covers exactly the component's byte range.
+/// Decimal order encoding. A nonzero value is `0.<digits> * 10^exponent`:
+/// sign byte `0xC0`, order-preserving i16 exponent, the digits packed in pairs
+/// as `pair + 1`, and a zero terminator, so a digit prefix sorts first. Zero
+/// is the sentinel `0x80`; negative values invert every byte of the positive
+/// encoding (the sign byte becomes `0x3F`).
 fn encode_decimal_order_into(value: &Decimal, out: &mut Vec<u8>) {
-    let start = out.len();
-    if value.is_zero() {
+    let (negative, mut coefficient, power) = value.parts();
+    if coefficient == 0 {
         out.push(0x80);
         return;
     }
-    let normalized = value.normalize();
-    let negative = normalized.is_sign_negative();
-    // Fast path: integral values extract decimal digits arithmetically into
-    // a small stack buffer — the general path's string conversion dominates
-    // key encoding of ordinary integer NUMBER keys otherwise. The emitted
-    // bytes are identical: same mantissa digits, same right-padding, same
-    // exponent arithmetic.
-    if normalized.scale() == 0 {
-        let mut mantissa = normalized.mantissa().unsigned_abs();
-        let mut digits = [0u8; 30];
-        let mut len = 0usize;
-        while mantissa > 0 {
-            digits[29 - len] = b'0' + (mantissa % 10) as u8;
-            mantissa /= 10;
-            len += 1;
-        }
-        // Right-pad to the fixed 30-digit width: the integer's trailing
-        // digit positions are zero-filled either way; rotate the extracted
-        // digits left-aligned.
-        let mut padded = [b'0'; 30];
-        padded[..len].copy_from_slice(&digits[30 - len..]);
-        let exponent = len as i32;
-        out.push(0xC0);
-        out.extend_from_slice(&(((exponent as i16) as u16) ^ 0x8000).to_be_bytes());
-        for pair in padded.as_chunks::<2>().0 {
-            let n = (pair[0] - b'0') * 10 + (pair[1] - b'0');
-            out.push(n + 1);
-        }
-        out.push(0x00);
-        if negative {
-            for byte in &mut out[start..] {
-                *byte = !*byte;
-            }
-        }
-        return;
+    let start = out.len();
+    let mut digits = [0u8; 40];
+    let mut len = 0usize;
+    // Extract right to left; small coefficients use native division.
+    while coefficient > u128::from(u64::MAX) {
+        digits[39 - len] = (coefficient % 10) as u8;
+        coefficient /= 10;
+        len += 1;
     }
-    let mantissa = normalized.mantissa().unsigned_abs().to_string();
-    // value = 0.<digits> * 10^exponent, where digits is the normalized integer
-    // mantissa padded on the right to the fixed rust_decimal precision width.
-    let exponent = mantissa.len() as i32 - normalized.scale() as i32;
-    let mut digits = mantissa;
-    debug_assert!(digits.len() <= 29);
-    while digits.len() < 30 {
-        digits.push('0');
+    let mut low = coefficient as u64;
+    while low > 0 {
+        digits[39 - len] = (low % 10) as u8;
+        low /= 10;
+        len += 1;
     }
+    let exponent = len as i32 + power;
     out.push(0xC0);
     out.extend_from_slice(&(((exponent as i16) as u16) ^ 0x8000).to_be_bytes());
-    for pair in digits.as_bytes().as_chunks::<2>().0 {
-        let n = (pair[0] - b'0') * 10 + (pair[1] - b'0');
-        out.push(n + 1); // reserve zero as a terminator
+    for pair in digits[40 - len..].chunks(2) {
+        out.push(pair[0] * 10 + pair.get(1).copied().unwrap_or(0) + 1);
     }
     out.push(0x00);
     if negative {

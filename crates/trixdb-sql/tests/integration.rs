@@ -55,6 +55,8 @@ mod dialect_dispatch;
 mod dialect_matrix;
 #[path = "suites/dialect_semantics.rs"]
 mod dialect_semantics;
+#[path = "suites/exact_types.rs"]
+mod exact_types;
 #[path = "suites/dictionary.rs"]
 mod dictionary;
 #[path = "suites/distinct_order_by.rs"]

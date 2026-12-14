@@ -155,8 +155,12 @@ pub(crate) fn estimate_row_bytes(row: &Row) -> u64 {
                 Value::Bool(_) => 8,
                 Value::Int64(_) => 16,
                 Value::Float64(_) => 16,
-                Value::Decimal(_) => 24,
-                Value::Timestamp(_) => 16,
+                Value::Decimal(_) => 32,
+                Value::Timestamp(_)
+                | Value::TimestampTz { .. }
+                | Value::Time(_)
+                | Value::IntervalYm(_)
+                | Value::IntervalDs(_) => 16,
                 Value::Varchar(text) => 24 + text.len() as u64,
                 Value::Bytes(bytes) => 24 + bytes.len() as u64,
             })

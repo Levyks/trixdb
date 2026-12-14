@@ -217,16 +217,10 @@ fn bench_value_from_trix(value: &trixdb::Value) -> Result<BenchValue> {
         trixdb::Value::Null => BenchValue::Null,
         trixdb::Value::Bool(v) => BenchValue::Int(i64::from(*v)),
         trixdb::Value::Int64(v) => BenchValue::Int(*v),
-        trixdb::Value::Decimal(v) => {
-            if v.scale() != 0 {
-                return Err(anyhow!("non-integer decimal in benchmark row: {v}"));
-            }
-            BenchValue::Int(
-                v.mantissa()
-                    .try_into()
-                    .map_err(|_| anyhow!("decimal {v} does not fit i64"))?,
-            )
-        }
+        trixdb::Value::Decimal(v) => BenchValue::Int(
+            v.to_i64()
+                .ok_or_else(|| anyhow!("decimal {v} in benchmark row is not an i64"))?,
+        ),
         trixdb::Value::Varchar(v) => BenchValue::Text(v.clone()),
         other => return Err(anyhow!("unsupported trixdb value in benchmark: {other:?}")),
     })

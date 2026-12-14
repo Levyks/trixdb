@@ -97,7 +97,18 @@ fn base_type_name(data_type: &DataType) -> String {
         DataType::Int64 => "INTEGER".into(),
         DataType::Float64 => "BINARY_DOUBLE".into(),
         DataType::Varchar { .. } => "VARCHAR2".into(),
-        DataType::Timestamp => "TIMESTAMP".into(),
+        DataType::Timestamp { precision } => format!("TIMESTAMP({precision})"),
+        DataType::TimestampTz { precision } => {
+            format!("TIMESTAMP({precision}) WITH TIME ZONE")
+        }
+        DataType::Time { .. } => "TIME".into(),
+        DataType::IntervalYm { precision } => {
+            format!("INTERVAL YEAR({precision}) TO MONTH")
+        }
+        DataType::IntervalDs {
+            day_precision,
+            fraction_precision,
+        } => format!("INTERVAL DAY({day_precision}) TO SECOND({fraction_precision})"),
         DataType::Date => "DATE".into(),
         // DateOnly is MySQL-only by construction; an Oracle session can
         // meet it only through cross-dialect inspection, where DATE is the
@@ -127,7 +138,7 @@ fn meta_nn(name: &str, data_type: DataType) -> ColumnMeta {
 }
 
 fn date() -> DataType {
-    DataType::Timestamp
+    DataType::timestamp()
 }
 
 fn virtual_schema(table: VirtualTable) -> Vec<ColumnMeta> {
@@ -490,7 +501,7 @@ fn scan_relation_rows(
                     let data_len = match column.data_type {
                         DataType::Varchar { max_len: Some(len) } => i64::from(len),
                         DataType::Int64 => 19,
-                        DataType::Timestamp => 11,
+                        DataType::Timestamp { .. } => 11,
                         DataType::Bool => 1,
                         _ => 22,
                     };
@@ -534,7 +545,7 @@ fn scan_relation_rows(
                     let data_len = match column.data_type {
                         DataType::Varchar { max_len: Some(len) } => i64::from(len),
                         DataType::Int64 => 19,
-                        DataType::Timestamp => 11,
+                        DataType::Timestamp { .. } => 11,
                         DataType::Bool => 1,
                         _ => 22,
                     };
@@ -604,7 +615,7 @@ fn scan_relation_rows(
                 let data_len = match column.data_type {
                     DataType::Varchar { max_len: Some(len) } => i64::from(len),
                     DataType::Int64 => 19,
-                    DataType::Timestamp => 11,
+                    DataType::Timestamp { .. } => 11,
                     DataType::Bool => 1,
                     _ => 22,
                 };
@@ -874,7 +885,7 @@ fn scan_relation_rows(
                         let data_len = match column.data_type {
                             DataType::Varchar { max_len: Some(len) } => i64::from(len),
                             DataType::Int64 => 19,
-                            DataType::Timestamp => 11,
+                            DataType::Timestamp { .. } => 11,
                             DataType::Bool => 1,
                             _ => 22,
                         };

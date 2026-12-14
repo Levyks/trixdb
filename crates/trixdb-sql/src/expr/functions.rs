@@ -1,8 +1,7 @@
 //! Built-in scalar function registry and dialect-free evaluation.
 
 use chrono::{DateTime, Datelike, NaiveDate, NaiveTime, Timelike};
-use rust_decimal::{Decimal, RoundingStrategy};
-use trixdb_core::{DataType, DbError, Row, Value};
+use trixdb_core::{Decimal, RoundingStrategy, DataType, DbError, Row, Value};
 
 use crate::config::Dialect;
 use crate::datetime::{parse_timestamp_with_format, trunc_datetime};
@@ -197,7 +196,7 @@ pub(super) fn scalar_data_type(func: ScalarFunc, args: &[BoundExpr]) -> DataType
             DataType::Int64
         }
         ScalarFunc::ToDate | ScalarFunc::AddMonths => DataType::Date,
-        ScalarFunc::ToTimestamp => DataType::Timestamp,
+        ScalarFunc::ToTimestamp => DataType::timestamp(),
         ScalarFunc::LastDay { strip_time } => {
             if strip_time {
                 DataType::DateOnly
@@ -339,7 +338,7 @@ pub(super) fn eval_scalar(
             };
             let position = match args[1].eval(row, aggregate_values)? {
                 Value::Int64(v) => v,
-                Value::Decimal(v) => v.trunc().try_into().unwrap_or(0),
+                Value::Decimal(v) => v.trunc().to_i64().unwrap_or(0),
                 Value::Null => return Ok(Value::Null),
                 other => {
                     return Err(DbError::TypeMismatch(format!(
@@ -350,7 +349,7 @@ pub(super) fn eval_scalar(
             let length = if args.len() == 3 {
                 match args[2].eval(row, aggregate_values)? {
                     Value::Int64(v) => Some(v),
-                    Value::Decimal(v) => Some(v.trunc().try_into().unwrap_or(0)),
+                    Value::Decimal(v) => Some(v.trunc().to_i64().unwrap_or(0)),
                     Value::Null => return Ok(Value::Null),
                     other => {
                         return Err(DbError::TypeMismatch(format!(
@@ -591,6 +590,15 @@ fn eval_trunc(
     } else {
         None
     };
+    // Truncating a zone-aware value works on its local reading and yields a
+    // DATE.
+    let value = match value {
+        Value::TimestampTz {
+            utc_micros,
+            offset_minutes,
+        } => Value::Timestamp(crate::datetime::local_micros(utc_micros, offset_minutes)),
+        other => other,
+    };
     match value {
         Value::Timestamp(micros) => {
             let unit = match &second {
@@ -614,30 +622,10 @@ fn eval_trunc(
         // cast and no scale multiplication can overflow.
         Value::Decimal(number) => {
             let digits = trunc_digit_count(&second)?;
-            if digits >= 0 {
-                // No-op fast path: the value already carries at most
-                // `digits` fractional digits. rust_decimal scales
-                // never exceed 28, so large positive counts end here
-                // without arithmetic.
-                if digits >= 28 || number.scale() <= digits as u32 {
-                    return Ok(Value::Decimal(number));
-                }
-                return Ok(Value::Decimal(number.round_dp_with_strategy(
-                    digits as u32,
-                    RoundingStrategy::ToZero,
-                )));
-            }
-            let magnitude = (-digits) as u32;
-            // 10^29 exceeds every representable decimal magnitude, so
-            // truncation at 29+ integer positions is always zero.
-            if magnitude >= 29 {
-                return Ok(Value::Decimal(Decimal::ZERO));
-            }
-            let mut scale = Decimal::ONE;
-            for _ in 0..magnitude {
-                scale *= Decimal::TEN;
-            }
-            Ok(Value::Decimal((number / scale).trunc() * scale))
+            number
+                .round_to_scale(digits as i32, RoundingStrategy::ToZero)
+                .map(Value::Decimal)
+                .ok_or_else(|| DbError::TypeMismatch("TRUNC overflow".into()))
         }
         Value::Int64(v) => {
             let digits = trunc_digit_count(&second)?;
@@ -716,7 +704,12 @@ fn eval_to_char(
                 "TO_CHAR does not accept boolean input ({b})"
             )));
         }
-        Value::Timestamp(_) | Value::Bytes(_) => {
+        Value::Timestamp(_)
+        | Value::TimestampTz { .. }
+        | Value::Time(_)
+        | Value::IntervalYm(_)
+        | Value::IntervalDs(_)
+        | Value::Bytes(_) => {
             return Err(DbError::Unsupported(
                 "TO_CHAR for datetime/bytes values is not implemented".into(),
             ));
@@ -1000,32 +993,10 @@ fn eval_round(
     };
     let digits = trunc_digit_count(&second)?;
     match value {
-        Value::Decimal(number) => {
-            if digits >= 0 {
-                if digits >= 28 || number.scale() <= digits as u32 {
-                    return Ok(Value::Decimal(number));
-                }
-                return Ok(Value::Decimal(number.round_dp_with_strategy(
-                    digits as u32,
-                    RoundingStrategy::MidpointAwayFromZero,
-                )));
-            }
-            let magnitude = (-digits) as u32;
-            if magnitude >= 29 {
-                return Ok(Value::Decimal(Decimal::ZERO));
-            }
-            let mut scale = Decimal::ONE;
-            for _ in 0..magnitude {
-                scale *= Decimal::TEN;
-            }
-            let rounded = number
-                .checked_div(scale)
-                .ok_or_else(|| DbError::TypeMismatch("ROUND overflow".into()))?
-                .round_dp_with_strategy(0, RoundingStrategy::MidpointAwayFromZero)
-                .checked_mul(scale)
-                .ok_or_else(|| DbError::TypeMismatch("ROUND overflow".into()))?;
-            Ok(Value::Decimal(rounded))
-        }
+        Value::Decimal(number) => number
+            .round_to_scale(digits as i32, RoundingStrategy::MidpointAwayFromZero)
+            .map(Value::Decimal)
+            .ok_or_else(|| DbError::TypeMismatch("ROUND overflow".into())),
         Value::Int64(v) => {
             if digits >= 0 {
                 return Ok(Value::Int64(v));
@@ -1043,9 +1014,10 @@ fn eval_round(
             } else {
                 q
             } * scale;
-            i64::try_from(rounded)
-                .map(Value::Int64)
-                .map_err(|_| DbError::TypeMismatch("ROUND integer overflow".into()))
+            Ok(i64::try_from(rounded).map_or_else(
+                |_| Value::Decimal(Decimal::from_i128_with_scale(rounded, 0)),
+                Value::Int64,
+            ))
         }
         Value::Float64(v) => {
             if !v.is_finite() {
@@ -1389,18 +1361,23 @@ fn eval_date_add_days(
     if d.is_null() || n.is_null() {
         return Ok(Value::Null);
     }
-    let micros = value_to_timestamp_micros(&d, "DATE arithmetic")?;
+    // Day arithmetic on a zone-aware value works on its local reading.
+    let micros = match d {
+        Value::TimestampTz {
+            utc_micros,
+            offset_minutes,
+        } => crate::datetime::local_micros(utc_micros, offset_minutes),
+        ref other => value_to_timestamp_micros(other, "DATE arithmetic")?,
+    };
     let delta_micros: i128 = match n {
         Value::Int64(days) => i128::from(days)
             .checked_mul(MICROS_PER_DAY)
             .ok_or_else(|| DbError::TypeMismatch("DATE arithmetic overflow".into()))?,
         Value::Decimal(days) => {
-            let scaled = days
-                .checked_mul(Decimal::from(MICROS_PER_DAY as i64))
+            days.checked_mul(Decimal::from(MICROS_PER_DAY as i64))
+                .map(|v| v.round_dp_with_strategy(0, RoundingStrategy::MidpointAwayFromZero))
+                .and_then(|v| v.to_i128())
                 .ok_or_else(|| DbError::TypeMismatch("DATE arithmetic overflow".into()))?
-                .round_dp_with_strategy(0, RoundingStrategy::MidpointAwayFromZero);
-            i128::try_from(scaled)
-                .map_err(|_| DbError::TypeMismatch("DATE arithmetic overflow".into()))?
         }
         Value::Float64(days) => {
             if !days.is_finite() {
@@ -1446,10 +1423,9 @@ fn eval_date_diff_days(
     let a = value_to_timestamp_micros(&left, "DATE subtraction")?;
     let b = value_to_timestamp_micros(&right, "DATE subtraction")?;
     let diff_micros = i128::from(a) - i128::from(b);
-    let days = Decimal::from(diff_micros)
+    let days = Decimal::from_i128_with_scale(diff_micros, 0)
         .checked_div(Decimal::from(MICROS_PER_DAY as i64))
-        .ok_or_else(|| DbError::TypeMismatch("DATE subtraction overflow".into()))?
-        .normalize();
+        .ok_or_else(|| DbError::TypeMismatch("DATE subtraction overflow".into()))?;
     Ok(Value::Decimal(days))
 }
 

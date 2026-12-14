@@ -8,7 +8,10 @@ use sqlparser::ast::{
 use trixdb_core::{DataType, DbError, Value};
 
 use crate::config::{Dialect, SessionConfig};
-use crate::datetime::{now_micros, parse_timestamp};
+use crate::datetime::{
+    local_micros, now_micros, parse_interval_ds, parse_interval_ym, parse_timestamp,
+    parse_timestamp_tz,
+};
 use crate::ident::normalize_ident;
 use crate::values::{coerce_value, convert_data_type, hex_decode};
 
@@ -265,10 +268,22 @@ impl<'a> Binder<'a> {
                     .into_string()
                     .ok_or_else(|| DbError::Syntax("typed literal must be a string".into()))?;
                 match typed.data_type {
-                    AstDataType::Date
-                    | AstDataType::Timestamp(_, _)
-                    | AstDataType::TimestampNtz(_) => {
+                    AstDataType::Date | AstDataType::TimestampNtz(_) => {
                         Ok(BoundExpr::Literal(Value::Timestamp(parse_timestamp(&raw)?)))
+                    }
+                    // A literal carrying an offset is zone-aware.
+                    AstDataType::Timestamp(_, _) => {
+                        let (utc_micros, offset_minutes) = parse_timestamp_tz(&raw)?;
+                        let zoned = utc_micros != local_micros(utc_micros, offset_minutes)
+                            || parse_timestamp(raw.trim()).is_err();
+                        Ok(BoundExpr::Literal(if zoned {
+                            Value::TimestampTz {
+                                utc_micros,
+                                offset_minutes,
+                            }
+                        } else {
+                            Value::Timestamp(utc_micros)
+                        }))
                     }
                     _ => {
                         let target = convert_data_type(&typed.data_type, self.config.dialect)?;
@@ -277,6 +292,7 @@ impl<'a> Binder<'a> {
                     }
                 }
             }
+            Expr::Interval(interval) => interval_literal(interval).map(BoundExpr::Literal),
             Expr::UnaryOp { op, expr } => Ok(BoundExpr::Unary {
                 op: *op,
                 expr: Box::new(self.bind(expr, scope)?),
@@ -966,4 +982,43 @@ pub fn ast_contains_function_call(expr: &Expr) -> bool {
         std::ops::ControlFlow::<(), ()>::Continue(())
     });
     found
+}
+
+/// `INTERVAL '…' <field> [TO <field>]`.
+fn interval_literal(interval: &sqlparser::ast::Interval) -> Result<Value, DbError> {
+    use sqlparser::ast::DateTimeField as Field;
+    let text = match interval.value.as_ref() {
+        Expr::Value(value) => value.value.clone().into_string(),
+        _ => None,
+    }
+    .ok_or_else(|| DbError::Unsupported("INTERVAL takes a string literal".into()))?;
+    let count = |scale: i64| {
+        text.trim()
+            .parse::<i64>()
+            .ok()
+            .and_then(|v| v.checked_mul(scale))
+            .ok_or_else(|| DbError::TypeMismatch(format!("invalid interval value `{text}`")))
+    };
+    let months = |scale: i64| {
+        i32::try_from(count(scale)?)
+            .map(Value::IntervalYm)
+            .map_err(|_| DbError::TypeMismatch("interval out of range".into()))
+    };
+    match (&interval.leading_field, &interval.last_field) {
+        (Some(Field::Year), Some(Field::Month)) => {
+            parse_interval_ym(&text).map(Value::IntervalYm)
+        }
+        (Some(Field::Day), Some(Field::Second)) => {
+            parse_interval_ds(&text).map(Value::IntervalDs)
+        }
+        (Some(Field::Year), None) => months(12),
+        (Some(Field::Month), None) => months(1),
+        (Some(Field::Day), None) => count(86_400_000_000).map(Value::IntervalDs),
+        (Some(Field::Hour), None) => count(3_600_000_000).map(Value::IntervalDs),
+        (Some(Field::Minute), None) => count(60_000_000).map(Value::IntervalDs),
+        (Some(Field::Second), None) => count(1_000_000).map(Value::IntervalDs),
+        _ => Err(DbError::Unsupported(
+            "this INTERVAL qualifier is not supported".into(),
+        )),
+    }
 }

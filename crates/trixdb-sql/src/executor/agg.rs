@@ -467,16 +467,13 @@ impl AggState {
             AggregateFunc::Sum | AggregateFunc::Avg => {
                 if !value.is_null() {
                     self.count += 1;
+                    // Integer fast path. A sum leaving `i64` continues in
+                    // the exact decimal domain below.
                     if self.sum.is_null()
                         && let Value::Int64(contribution) = value
+                        && let Some(next) = self.sum_int.unwrap_or(0).checked_add(contribution)
                     {
-                        // Integer fast path: checked addition in scan order,
-                        // erroring at exactly the row the generic pairwise
-                        // fold would.
-                        let acc = self.sum_int.unwrap_or(0);
-                        self.sum_int = Some(acc.checked_add(contribution).ok_or_else(|| {
-                            DbError::TypeMismatch("integer arithmetic overflow".into())
-                        })?);
+                        self.sum_int = Some(next);
                         return Ok(());
                     }
                     // First contribution, or a non-integer/mixed input: flush
@@ -538,7 +535,7 @@ impl AggState {
                 } else {
                     numeric_binary(
                         &sum,
-                        &Value::Decimal(rust_decimal::Decimal::from(self.count)),
+                        &Value::Decimal(trixdb_core::Decimal::from(self.count)),
                         NumericOp::Div,
                     )?
                 }

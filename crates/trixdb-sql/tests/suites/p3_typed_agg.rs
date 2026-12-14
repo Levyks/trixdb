@@ -56,22 +56,17 @@ fn integer_sum_exact_large_batch() {
     assert_eq!(result, Value::Int64(expected));
 }
 
+/// NUMBER sums continue exactly past the machine-integer range.
 #[test]
-fn integer_sum_overflow_errors() {
+fn integer_sum_past_i64_stays_exact() {
     let mut session = fixture();
     insert_rows(
         &mut session,
         &[(1, Value::Int64(i64::MAX - 1)), (2, Value::Int64(10))],
     );
-    let result = sum_of(&mut session, "v");
-    assert!(
-        result.is_err(),
-        "overflowing sum must error, got {result:?}"
-    );
-    let message = result.err().unwrap().to_string();
-    assert!(
-        message.contains("integer arithmetic overflow"),
-        "unexpected error: {message}"
+    assert_eq!(
+        sum_of(&mut session, "v").unwrap(),
+        Value::Decimal("9223372036854775816".parse().unwrap())
     );
 }
 
@@ -128,7 +123,7 @@ fn avg_of_integers_is_decimal_division() {
     let Value::Decimal(d) = result else {
         panic!("avg must be decimal, got {result:?}")
     };
-    assert_eq!(d, rust_decimal::Decimal::new(85, 1));
+    assert_eq!(d, trixdb_core::Decimal::new(85, 1));
 }
 
 #[test]
@@ -155,7 +150,7 @@ fn single_row_sum_and_avg() {
     let Value::Decimal(d) = avg else {
         panic!("avg must be decimal, got {avg:?}")
     };
-    assert_eq!(d, rust_decimal::Decimal::new(42, 0));
+    assert_eq!(d, trixdb_core::Decimal::new(42, 0));
 }
 
 #[test]

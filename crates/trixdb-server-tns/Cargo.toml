@@ -10,7 +10,6 @@ trixdb-sql.workspace = true
 tnswire = { workspace = true, features = ["tcps"] }
 async-trait.workspace = true
 chrono.workspace = true
-rust_decimal.workspace = true
 tokio = { workspace = true, optional = true }
 tracing.workspace = true
 

@@ -384,6 +384,10 @@ fn ddl_item_has_constraint_anchor(words: &[&DdlWord]) -> bool {
     false
 }
 
+/// Internal type names produced by [`rewrite_interval_types`].
+pub(crate) const INTERVAL_YM_TYPE: &str = "TRIX$IYM";
+pub(crate) const INTERVAL_DS_TYPE: &str = "TRIX$IDS";
+
 /// Neutralize Oracle constraint-state suffixes in CREATE/ALTER DDL that
 /// sqlparser 0.62 cannot parse (`NOT NULL ENABLE`, `... ENABLE VALIDATE`).
 /// No-op states are blanked in place — byte positions are preserved so error
@@ -458,6 +462,69 @@ fn neutralize_constraint_states(sql: &str) -> Result<Option<String>, DbError> {
         .map_err(|_| DbError::Internal("constraint-state blanking produced invalid UTF-8".into()))
 }
 
+/// sqlparser 0.62 reads interval qualifiers only for PostgreSQL, and never
+/// with Oracle's precisions (`INTERVAL DAY(2) TO SECOND(6)`). Rewrite each
+/// such type to an internal custom type of the same byte length, which
+/// [`crate::values::convert_data_type`] understands. An interval literal has a
+/// string between `INTERVAL` and its qualifier, so it never matches. Returns
+/// `None` when there is no interval type.
+fn rewrite_interval_types(sql: &str) -> Option<String> {
+    let words = lex_ddl_words(sql);
+    let is = |index: usize, word: &str| {
+        words
+            .get(index)
+            .is_some_and(|w| !w.quoted && w.upper == word)
+    };
+    // An optional `( n )` starting at `index`: the digits and the next index.
+    let precision = |index: usize| -> (Option<&str>, usize) {
+        match (words.get(index), words.get(index + 1), words.get(index + 2)) {
+            (Some(open), Some(digits), Some(close))
+                if open.lparen
+                    && close.rparen
+                    && digits.upper.len() == 1
+                    && digits.upper.bytes().all(|b| b.is_ascii_digit()) =>
+            {
+                (Some(digits.upper.as_str()), index + 3)
+            }
+            _ => (None, index),
+        }
+    };
+    let mut bytes = sql.as_bytes().to_vec();
+    let mut rewritten = false;
+    for index in 0..words.len() {
+        if !is(index, "INTERVAL") {
+            continue;
+        }
+        let year_month = is(index + 1, "YEAR");
+        if !year_month && !is(index + 1, "DAY") {
+            continue;
+        }
+        let (leading, next) = precision(index + 2);
+        if !is(next, "TO") || !is(next + 1, if year_month { "MONTH" } else { "SECOND" }) {
+            continue;
+        }
+        let leading = leading.unwrap_or("2");
+        let (name, last) = if year_month {
+            (format!("{INTERVAL_YM_TYPE}({leading})"), next + 1)
+        } else {
+            let (fraction, after) = precision(next + 2);
+            let fraction = fraction.unwrap_or("6");
+            (
+                format!("{INTERVAL_DS_TYPE}({leading},{fraction})"),
+                after - 1,
+            )
+        };
+        let span = &mut bytes[words[index].start..words[last].end];
+        span.fill(b' ');
+        span[..name.len()].copy_from_slice(name.as_bytes());
+        rewritten = true;
+    }
+    if !rewritten {
+        return None;
+    }
+    String::from_utf8(bytes).ok()
+}
+
 /// sqlparser accepts SQLite/Postgres-style `EXPLAIN SELECT ...` but not
 /// Oracle's spelling `EXPLAIN PLAN FOR SELECT ...`. Normalize only that
 /// leading utility-statement prefix; the inner query text is left untouched.
@@ -517,7 +584,18 @@ pub fn parse_statement(sql: &str, dialect: Dialect) -> Result<ParsedStatement, D
             .map(|statements| (statements, scanned.layout))
             .map_err(|error| DbError::Syntax(error.to_string()))
     };
-    let (mut statements, bind_layout) = match parse_with(base_sql) {
+    // Interval types are rewritten only after sqlparser has rejected the text.
+    let mut attempt = parse_with(base_sql);
+    let mut interval_text = None;
+    if attempt.is_err()
+        && dialect == Dialect::Oracle
+        && let Some(rewritten) = rewrite_interval_types(base_sql)
+    {
+        attempt = parse_with(&rewritten);
+        interval_text = Some(rewritten);
+    }
+    let base_sql: &str = interval_text.as_deref().unwrap_or(base_sql);
+    let (mut statements, bind_layout) = match attempt {
         Ok(pair) => pair,
         Err(first_error) => {
             // Oracle DDL constraint states (`NOT NULL ENABLE` et al.) are

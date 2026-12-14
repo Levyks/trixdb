@@ -67,6 +67,9 @@ fn build_typed_reply<R: AsyncRuntime>(
                         let oracle_type = match &value {
                             trixdb_core::Value::Varchar(_) => 1,
                             trixdb_core::Value::Timestamp(_) => 180,
+                            trixdb_core::Value::TimestampTz { .. } => 181,
+                            trixdb_core::Value::IntervalYm(_) => 182,
+                            trixdb_core::Value::IntervalDs(_) => 183,
                             _ => 2,
                         };
                         let encoded = encode_value(&value, oracle_type, caps.oci)?;

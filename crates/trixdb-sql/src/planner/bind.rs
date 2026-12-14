@@ -344,7 +344,7 @@ fn eval_u64_constant(expr: &Expr, binder: &mut Binder<'_>, context: &str) -> Res
     let negative = DbError::TypeMismatch(format!("{context} must be a non-negative integer"));
     match value {
         Value::Int64(v) if v >= 0 => Ok(v as u64),
-        Value::Decimal(v) if v >= rust_decimal::Decimal::ZERO && v.fract().is_zero() => {
+        Value::Decimal(v) if v >= trixdb_core::Decimal::ZERO && v.fract().is_zero() => {
             v.to_string().parse::<u64>().map_err(|_| negative)
         }
         _ => Err(negative),

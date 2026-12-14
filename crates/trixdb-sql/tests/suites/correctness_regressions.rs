@@ -523,12 +523,8 @@ fn number_precision_accounts_for_scale_and_negative_scale_rounds() {
         precision: Some(5),
         scale: Some(-2),
     };
-    let Value::Decimal(value) =
-        trixdb_sql::values::coerce_value(Value::Int64(123456), &negative_scale).unwrap()
-    else {
-        panic!("expected decimal negative-scale value")
-    };
-    assert_eq!(value.to_string(), "123500");
+    let value = trixdb_sql::values::coerce_value(Value::Int64(123456), &negative_scale).unwrap();
+    assert_eq!(value, Value::Int64(123_500));
     assert!(matches!(
         trixdb_sql::values::coerce_value(Value::Int64(9999999), &negative_scale),
         Err(DbError::Constraint(_))

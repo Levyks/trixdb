@@ -757,7 +757,7 @@ pub fn eval_block_source(
             if let Ok(int) = n.parse::<i64>() {
                 Ok(VarValue::Scalar(Value::Int64(int)))
             } else {
-                n.parse::<rust_decimal::Decimal>()
+                n.parse::<trixdb_core::Decimal>()
                     .map(Value::Decimal)
                     .map(VarValue::Scalar)
                     .map_err(|_| DbError::Syntax(format!("invalid numeric literal `{n}` in PL/SQL block")))

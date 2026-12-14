@@ -71,11 +71,11 @@ fn trunc_unsupported_unit_fails_honestly() {
 fn trunc_numeric() {
     let mut s = session();
     let v = scalar(&mut s, "SELECT TRUNC(12.567) FROM dual");
-    assert_eq!(v, Value::Decimal(rust_decimal::Decimal::new(12, 0)));
+    assert_eq!(v, Value::Decimal(trixdb_core::Decimal::new(12, 0)));
     let v = scalar(&mut s, "SELECT TRUNC(12.567, 1) FROM dual");
-    assert_eq!(v, Value::Decimal(rust_decimal::Decimal::new(125, 1)));
+    assert_eq!(v, Value::Decimal(trixdb_core::Decimal::new(125, 1)));
     let v = scalar(&mut s, "SELECT TRUNC(1256.7, -2) FROM dual");
-    assert_eq!(v, Value::Decimal(rust_decimal::Decimal::new(1200, 0)));
+    assert_eq!(v, Value::Decimal(trixdb_core::Decimal::new(1200, 0)));
 }
 
 #[test]

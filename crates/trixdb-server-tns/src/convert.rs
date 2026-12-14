@@ -1,10 +1,9 @@
 use chrono::{DateTime, NaiveDateTime};
-use rust_decimal::Decimal;
 use tnswire::backend::DescribeCaps;
 use tnswire::encode;
 use tnswire::error::{Error, Result};
 use tnswire::wire::{self, BindValue};
-use trixdb_core::{DataType, Value};
+use trixdb_core::{DataType, Decimal, Value};
 
 pub(crate) fn bind_to_value(bind: &BindValue) -> Result<Value> {
     match bind {
@@ -37,10 +36,17 @@ fn parse_number(text: &str) -> Result<Value> {
 fn parse_temporal(text: &str) -> Result<Value> {
     let literal = wire::temporal_bind_text(text)?;
     if text.starts_with("TIMESTAMPTZ '") {
+        // Oracle's wire form carries the UTC reading followed by the offset,
+        // so the fields are not shifted by the offset.
         let dt = DateTime::parse_from_str(literal, "%Y-%m-%d %H:%M:%S%.f %z").map_err(|e| {
             Error::DataConversionError(format!("invalid TIMESTAMPTZ bind {literal:?}: {e}"))
         })?;
-        return Ok(Value::Timestamp(dt.timestamp_micros()));
+        let offset_minutes = i16::try_from(dt.offset().local_minus_utc() / 60)
+            .map_err(|_| Error::DataConversionError("time zone offset out of range".into()))?;
+        return Ok(Value::TimestampTz {
+            utc_micros: dt.naive_local().and_utc().timestamp_micros(),
+            offset_minutes,
+        });
     }
     let dt = NaiveDateTime::parse_from_str(literal, "%Y-%m-%d %H:%M:%S%.f").map_err(|e| {
         Error::DataConversionError(format!("invalid TIMESTAMP bind {literal:?}: {e}"))
@@ -79,16 +85,59 @@ pub(crate) fn column_meta(
         // through cross-dialect inspection; type 12 at midnight is the exact
         // representation of the value — no information is lost or invented.
         DataType::DateOnly => tnswire::wire::ColumnMeta::date(column.name.clone()),
-        DataType::Timestamp if caps.native_timestamps && !caps.datetime_as_date => {
-            let scale = if caps.timestamp_scale_zero { 0 } else { 6 };
-            tnswire::wire::ColumnMeta::timestamp(column.name.clone(), scale)
+        DataType::Timestamp { precision } | DataType::TimestampTz { precision }
+            if caps.native_timestamps && !caps.datetime_as_date =>
+        {
+            let scale = if caps.timestamp_scale_zero {
+                0
+            } else {
+                *precision as i8
+            };
+            let mut meta = tnswire::wire::ColumnMeta::timestamp(column.name.clone(), scale);
+            if matches!(column.data_type, DataType::TimestampTz { .. }) {
+                meta.oracle_type = 181;
+                meta.buffer_size = 13;
+                meta.max_size = 13;
+            }
+            meta
         }
-        DataType::Timestamp => tnswire::wire::ColumnMeta::date(column.name.clone()),
+        DataType::Timestamp { .. } | DataType::TimestampTz { .. } => {
+            tnswire::wire::ColumnMeta::date(column.name.clone())
+        }
+        // Oracle has no TIME type; the value travels as text.
+        DataType::Time { .. } => tnswire::wire::ColumnMeta::varchar(column.name.clone(), 17),
+        DataType::IntervalYm { precision } => {
+            interval_meta(&column.name, 182, 5, *precision as i8, 0)
+        }
+        DataType::IntervalDs {
+            day_precision,
+            fraction_precision,
+        } => interval_meta(
+            &column.name,
+            183,
+            11,
+            *day_precision as i8,
+            *fraction_precision as i8,
+        ),
         DataType::Bytes => tnswire::wire::ColumnMeta::raw(column.name.clone(), 2000),
         DataType::Bool => tnswire::wire::ColumnMeta::number(column.name.clone(), 1, 0),
     };
     meta.nullable = column.nullable;
     meta.position = position as u16;
+    meta
+}
+
+fn interval_meta(
+    name: &str,
+    oracle_type: u8,
+    size: u32,
+    precision: i8,
+    scale: i8,
+) -> tnswire::wire::ColumnMeta {
+    let mut meta = tnswire::wire::ColumnMeta::raw(name.to_string(), size);
+    meta.oracle_type = oracle_type;
+    meta.precision = precision;
+    meta.scale = scale;
     meta
 }
 
@@ -109,6 +158,39 @@ pub(crate) fn encode_value(value: &Value, oracle_type: u8, oci: bool) -> Result<
             encode::encode_oracle_timestamp_tz(timestamp_naive(*v)?, (0, 0), oci)
         }
         (Value::Timestamp(v), _) => encode::encode_oracle_timestamp(timestamp_naive(*v)?, None),
+        (
+            Value::TimestampTz {
+                utc_micros,
+                offset_minutes,
+            },
+            181,
+        ) => encode::encode_oracle_timestamp_tz(
+            timestamp_naive(*utc_micros)?,
+            (
+                (offset_minutes / 60) as i8,
+                (offset_minutes % 60) as i8,
+            ),
+            oci,
+        ),
+        // A client that cannot receive the zone sees the local reading.
+        (
+            Value::TimestampTz {
+                utc_micros,
+                offset_minutes,
+            },
+            oracle_type,
+        ) => {
+            let local = utc_micros.saturating_add(i64::from(*offset_minutes) * 60_000_000);
+            let local = timestamp_naive(local)?;
+            if oracle_type == 12 {
+                encode::encode_oracle_date(local)
+            } else {
+                encode::encode_oracle_timestamp(local, None)
+            }
+        }
+        (Value::Time(v), _) => trixdb_sql::datetime::time_to_string(*v).into_bytes(),
+        (Value::IntervalYm(v), _) => encode::encode_interval_year_to_month(*v),
+        (Value::IntervalDs(v), _) => encode::encode_interval_day_to_second(0, 0, *v),
         (Value::Null, _) => unreachable!(),
     };
     Ok(Some(bytes))
@@ -153,6 +235,39 @@ mod tests {
         ))
         .unwrap();
         assert_eq!(value, Value::Timestamp(1_000_001));
+    }
+
+    #[test]
+    fn timestamptz_binds_and_encodes_utc_fields_with_offset() {
+        let value = bind_to_value(&BindValue::Temporal(
+            "TIMESTAMPTZ '1970-01-01 00:00:01 -03:30'".into(),
+        ))
+        .unwrap();
+        assert_eq!(
+            value,
+            Value::TimestampTz {
+                utc_micros: 1_000_000,
+                offset_minutes: -210
+            }
+        );
+        let wire = encode_value(&value, 181, false).unwrap().unwrap();
+        // Century/year 119/170, 00:00:01 UTC, then hour -3 and minute -30.
+        assert_eq!(wire, [119, 170, 1, 1, 1, 1, 2, 0, 0, 0, 0, 17, 30]);
+    }
+
+    #[test]
+    fn number_binds_keep_38_digits() {
+        let text = "-12345678901234567890.123456789012345678";
+        let value = bind_to_value(&BindValue::Number(text.into())).unwrap();
+        let wire = encode_value(&value, 2, false).unwrap().unwrap();
+        assert_eq!(wire, wire::encode_oracle_number_decimal(text).unwrap());
+        assert!(matches!(value, Value::Decimal(d) if d.to_string() == text));
+        assert!(
+            bind_to_value(&BindValue::Number(
+                "1.00000000000000000000000000000000000001".into()
+            ))
+            .is_err()
+        );
     }
 
     #[test]

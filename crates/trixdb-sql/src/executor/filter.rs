@@ -612,11 +612,11 @@ impl CoerceExec {
         match (value, target) {
             (Value::Null, _) => Ok(Value::Null),
             (Value::Int64(v), DataType::Decimal { .. }) => {
-                Ok(Value::Decimal(rust_decimal::Decimal::from(*v)))
+                Ok(Value::Decimal(trixdb_core::Decimal::from(*v)))
             }
             (Value::Int64(v), DataType::Float64) => Ok(Value::Float64(*v as f64)),
             (Value::Decimal(v), DataType::Float64) => Ok(Value::Float64(
-                rust_decimal::prelude::ToPrimitive::to_f64(v).unwrap_or(f64::NAN),
+                v.to_f64(),
             )),
             // Identity: the planner unifies only when the value already
             // inhabits the target domain.

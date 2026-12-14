@@ -25,7 +25,7 @@ fn fixture_table() -> TableDef {
                 false,
             ),
             ColumnDef::visible("NAME", DataType::Varchar { max_len: Some(100) }, true),
-            ColumnDef::visible("TS", DataType::Timestamp, true),
+            ColumnDef::visible("TS", DataType::timestamp(), true),
         ],
         primary_key: vec![0],
         indexes: vec![IndexDef {
@@ -94,7 +94,7 @@ fn every_datatype_variant_roundtrips() {
         DataType::Varchar {
             max_len: Some(4000),
         },
-        DataType::Timestamp,
+        DataType::timestamp(),
         DataType::Bytes,
         DataType::Bool,
     ];
@@ -254,4 +254,33 @@ fn out_of_range_slots_are_rejected_on_decode() {
         decode_table(&bytes).is_err(),
         "index slot outside columns must error"
     );
+}
+
+/// Every temporal type tag, with its precisions, survives the catalog codec.
+#[test]
+fn temporal_column_types_round_trip() {
+    let types = [
+        DataType::Timestamp { precision: 0 },
+        DataType::Timestamp { precision: 9 },
+        DataType::TimestampTz { precision: 3 },
+        DataType::Time { precision: 6 },
+        DataType::IntervalYm { precision: 4 },
+        DataType::IntervalDs {
+            day_precision: 9,
+            fraction_precision: 2,
+        },
+    ];
+    let engine = trixdb_sql::Engine::in_memory().unwrap();
+    let mut session = engine.session(trixdb_sql::SessionConfig::oracle());
+    session
+        .execute("CREATE TABLE seed (id INTEGER PRIMARY KEY)", &[])
+        .unwrap();
+    let mut table = engine.catalog().table("DEFAULT", "SEED").unwrap().as_ref().clone();
+    for (ordinal, data_type) in types.iter().enumerate() {
+        table
+            .columns
+            .push(ColumnDef::visible(format!("C{ordinal}"), data_type.clone(), true));
+    }
+    let decoded = decode_table(&encode_table(&table)).unwrap();
+    assert_eq!(decoded.columns, table.columns);
 }

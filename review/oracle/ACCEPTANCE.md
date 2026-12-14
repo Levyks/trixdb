@@ -110,3 +110,25 @@ Program spec: `review/program/GOAL_1_ARCHITECTURE.md` + `review/program/DIALECTS
 
 - External drivers: `python -B review/roadmap/check.py root 580 test -p trixdb --features tns --test network_jdbc --test network_dotnet_odp --test network_python_oracledb --test z_py_stream`: 4 passed, 0 failed, no skips (ojdbc11 23.5.0.24.07, ODP.NET managed, python-oracledb 26.2.0 thin with the 1000-row stream and abandoned-cursor probe).
 - Exit benchmark: before/after recorded in `PERFORMANCE.md`, no checksum mismatches.
+
+## Lane 1 — Goal 2 §2 core (branch `goal2-core`)
+
+### (1) Exact `NUMBER` and distinct temporal types
+
+| Item | Status | Evidence |
+|---|---|---|
+| `Number`: 38 significant digits, 1E-130..1E126, exact parse, half away from zero, `Int64` as the small form | done | `trixdb-core/src/number.rs` unit tests (including an `i128` differential); `exact_types`; JDBC `exactTypes` round trip |
+| One representation per `NUMBER` value, so indexes cover it | done | `keyutil` tests; `covering_engagement` |
+| Order-preserving keys for the new decimal, TSTZ, TIME and interval forms | done | `key_codec_property`, `keyutil` tests |
+| `TIMESTAMP(p)`, `TIMESTAMP WITH TIME ZONE`, `TIME`, `INTERVAL YEAR TO MONTH`, `INTERVAL DAY TO SECOND` as distinct types through catalog, rows, SQL and TNS | done, with the limits in `COMPATIBILITY.md` (L1 rows) | `exact_types` (memory, file, reopen), `catalog_codec::temporal_column_types_round_trip`, `values` and `convert` unit tests, JDBC `exactTypes` |
+| MySQL unsigned / `DECIMAL` | room only: `Number` holds `u64::MAX` and `DECIMAL(38,s)`; there is no `UInt64` type | `number.rs` |
+| Behavior compared with a real Oracle | **unverified** | no Oracle reference was available |
+
+On-disk format changed (decimal keys, row and catalog tags); older database files are not readable.
+
+Verification, 2026-12-14:
+
+- `check.py root 900 test --workspace --features trixdb-sql/test-support,trixdb-storage/fault-injection,trixdb/tns,trixdb/tns-smol --no-fail-fast -- --test-threads=4 --nocapture`: **904 passed, 0 failed, 1 ignored** (`z_ablation::scan_ablation`), no skip messages. Includes ojdbc11, ODP.NET managed, python-oracledb 26.2.0 (`network_python_oracledb`, `z_py_stream`), `oracle-rs` on tokio and smol.
+- `check.py root 900 clippy --workspace --all-targets` with the same features, `-D warnings`: exit 0.
+- `check.py bench 1200 check --bin trixdb-bench`: builds. `check --all-targets` in `bench/` fails in `decode_probe`, `commit_costs` and `count_scan_probe`, which still `.await` the synchronous API (not touched here).
+- Timing-sensitive tests (`ddl_exit_matrix::*_rejects_open_writer`, `cancel_budget::concurrent_cancel_*`) failed in some runs at full test parallelism and passed with `--test-threads=4`.

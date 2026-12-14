@@ -1,6 +1,6 @@
 use std::cmp::Ordering;
 
-use rust_decimal::Decimal;
+use crate::number::Number;
 
 /// Canonical internal type system. Protocol adapters convert only at the edge.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -16,8 +16,10 @@ pub enum DataType {
     Float64,
     /// UTF-8 string.
     Varchar { max_len: Option<u32> },
-    /// Microseconds since the Unix epoch, UTC.
-    Timestamp,
+    /// `TIMESTAMP(precision)`: a zone-less datetime in microseconds since the
+    /// Unix epoch. `precision` is the declared fraction digits (0..=9);
+    /// values carry at most six.
+    Timestamp { precision: u8 },
     /// Raw binary bytes.
     Bytes,
     /// Boolean, mainly for predicates and modern SQL clients.
@@ -34,13 +36,36 @@ pub enum DataType {
     /// Distinct from Oracle `Date`, which keeps time-of-day to seconds: the
     /// two datatypes share no value domain beyond coincidence at midnight.
     DateOnly,
+    /// `TIMESTAMP(precision) WITH TIME ZONE`: an instant that keeps the
+    /// offset it was written with.
+    TimestampTz { precision: u8 },
+    /// MySQL `TIME(precision)`: a signed duration-like time of day within
+    /// `±838:59:59`.
+    Time { precision: u8 },
+    /// `INTERVAL YEAR(precision) TO MONTH`.
+    IntervalYm { precision: u8 },
+    /// `INTERVAL DAY(day_precision) TO SECOND(fraction_precision)`.
+    IntervalDs {
+        day_precision: u8,
+        fraction_precision: u8,
+    },
 }
 
 impl DataType {
     /// Oracle DATE and TIMESTAMP share one microsecond representation and
     /// one value domain; they differ only in describe/wire typing.
     pub fn is_temporal(&self) -> bool {
-        matches!(self, Self::Timestamp | Self::Date | Self::DateOnly)
+        matches!(
+            self,
+            Self::Timestamp { .. } | Self::Date | Self::DateOnly | Self::TimestampTz { .. }
+        )
+    }
+
+    /// `TIMESTAMP` with Oracle's default fraction precision.
+    pub fn timestamp() -> Self {
+        Self::Timestamp {
+            precision: DEFAULT_TIMESTAMP_PRECISION,
+        }
     }
 
     pub fn number() -> Self {
@@ -51,6 +76,9 @@ impl DataType {
     }
 }
 
+/// Fraction digits of a `TIMESTAMP` declared without a precision.
+pub const DEFAULT_TIMESTAMP_PRECISION: u8 = 6;
+
 /// Canonical SQL value representation.
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum Value {
@@ -58,11 +86,23 @@ pub enum Value {
     Bool(bool),
     Int64(i64),
     Float64(f64),
-    Decimal(Decimal),
+    Decimal(Number),
     Varchar(String),
     /// Microseconds since Unix epoch (UTC).
     Timestamp(i64),
     Bytes(Vec<u8>),
+    /// An instant with the UTC offset it was written in. Comparisons use the
+    /// instant only; derived `PartialEq` also sees the offset.
+    TimestampTz {
+        utc_micros: i64,
+        offset_minutes: i16,
+    },
+    /// Signed microseconds of a `TIME` value.
+    Time(i64),
+    /// Signed months.
+    IntervalYm(i32),
+    /// Signed microseconds.
+    IntervalDs(i64),
 }
 
 impl Value {
@@ -98,7 +138,17 @@ impl Value {
             (Self::Bool(a), Self::Bool(b)) => Some(a.cmp(b)),
             (Self::Varchar(a), Self::Varchar(b)) => Some(a.cmp(b)),
             (Self::Timestamp(a), Self::Timestamp(b)) => Some(a.cmp(b)),
+            (Self::TimestampTz { utc_micros: a, .. }, Self::TimestampTz { utc_micros: b, .. }) => {
+                Some(a.cmp(b))
+            }
+            // A zone-less datetime compared with an instant reads as UTC, the
+            // session default zone.
+            (Self::TimestampTz { utc_micros: a, .. }, Self::Timestamp(b)) => Some(a.cmp(b)),
+            (Self::Timestamp(a), Self::TimestampTz { utc_micros: b, .. }) => Some(a.cmp(b)),
             (Self::Bytes(a), Self::Bytes(b)) => Some(a.cmp(b)),
+            (Self::Time(a), Self::Time(b)) => Some(a.cmp(b)),
+            (Self::IntervalYm(a), Self::IntervalYm(b)) => Some(a.cmp(b)),
+            (Self::IntervalDs(a), Self::IntervalDs(b)) => Some(a.cmp(b)),
             _ => None,
         }
     }
@@ -150,7 +200,7 @@ impl Value {
     pub fn as_i64_lossless(&self) -> Option<i64> {
         match self {
             Self::Int64(v) => Some(*v),
-            Self::Decimal(v) if v.scale() == 0 => v.to_string().parse().ok(),
+            Self::Decimal(v) => v.to_i64(),
             Self::Timestamp(v) => Some(*v),
             _ => None,
         }
@@ -199,7 +249,7 @@ struct NumericSortKey {
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum ExactNumeric {
     Int(i64),
-    Decimal(Decimal),
+    Decimal(Number),
     Float(f64),
 }
 
@@ -211,7 +261,7 @@ fn numeric_sort_key(value: &Value) -> Option<NumericSortKey> {
             exact: ExactNumeric::Int(*v),
         }),
         Value::Decimal(v) => Some(NumericSortKey {
-            promoted: decimal_to_f64_lossy(*v),
+            promoted: v.to_f64(),
             rank: 1,
             exact: ExactNumeric::Decimal(*v),
         }),
@@ -222,15 +272,6 @@ fn numeric_sort_key(value: &Value) -> Option<NumericSortKey> {
         }),
         _ => None,
     }
-}
-
-fn decimal_to_f64_lossy(value: Decimal) -> f64 {
-    use std::str::FromStr;
-    f64::from_str(&value.to_string()).unwrap_or(if value.is_sign_negative() {
-        f64::NEG_INFINITY
-    } else {
-        f64::INFINITY
-    })
 }
 
 /// Total ordering over f64 bit patterns: negative numbers ordered by value,
@@ -262,7 +303,7 @@ fn numeric_sort_cmp(a: NumericSortKey, b: NumericSortKey) -> Ordering {
 
 enum Numeric {
     Int(i64),
-    Decimal(Decimal),
+    Decimal(Number),
     Float(f64),
 }
 
@@ -286,9 +327,9 @@ fn numeric_pair(a: &Value, b: &Value) -> Option<(Numeric, Numeric)> {
     }
 }
 
-fn to_decimal(v: &Value) -> Option<Decimal> {
+fn to_decimal(v: &Value) -> Option<Number> {
     match v {
-        Value::Int64(v) => Some(Decimal::from(*v)),
+        Value::Int64(v) => Some(Number::from(*v)),
         Value::Decimal(v) => Some(*v),
         _ => None,
     }
@@ -297,7 +338,7 @@ fn to_decimal(v: &Value) -> Option<Decimal> {
 fn to_f64(v: &Value) -> Option<f64> {
     match v {
         Value::Int64(v) => Some(*v as f64),
-        Value::Decimal(v) => v.to_string().parse().ok(),
+        Value::Decimal(v) => Some(v.to_f64()),
         Value::Float64(v) => Some(*v),
         _ => None,
     }
@@ -309,15 +350,18 @@ fn type_rank(v: &Value) -> u8 {
         Value::Bool(_) => 1,
         Value::Int64(_) | Value::Decimal(_) | Value::Float64(_) => 2,
         Value::Varchar(_) => 3,
-        Value::Timestamp(_) => 4,
+        Value::Timestamp(_) | Value::TimestampTz { .. } => 4,
         Value::Bytes(_) => 5,
+        Value::Time(_) => 6,
+        Value::IntervalYm(_) => 7,
+        Value::IntervalDs(_) => 8,
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rust_decimal::Decimal;
+    use crate::Decimal;
 
     #[test]
     fn cross_numeric_ordering() {

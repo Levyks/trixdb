@@ -321,8 +321,14 @@ impl QueryCursor {
                 .map(|value| match value {
                     Value::Null => 1,
                     Value::Bool(_) => 1,
-                    Value::Int64(_) | Value::Float64(_) | Value::Timestamp(_) => 8,
-                    Value::Decimal(_) => 16,
+                    Value::Int64(_)
+                    | Value::Float64(_)
+                    | Value::Timestamp(_)
+                    | Value::Time(_)
+                    | Value::IntervalDs(_) => 8,
+                    Value::IntervalYm(_) => 4,
+                    Value::TimestampTz { .. } => 10,
+                    Value::Decimal(_) => 24,
                     Value::Varchar(text) => text.len(),
                     Value::Bytes(bytes) => bytes.len(),
                 })

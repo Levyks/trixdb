@@ -75,7 +75,7 @@ fn schema(table: IsTable) -> Vec<ColumnMeta> {
             meta("TABLE_TYPE", varchar()),
             meta("ENGINE", varchar()),
             meta("TABLE_ROWS", int()),
-            meta("CREATE_TIME", DataType::Timestamp),
+            meta("CREATE_TIME", DataType::timestamp()),
         ],
         IsTable::Columns => vec![
             meta("TABLE_CATALOG", varchar()),
@@ -148,7 +148,11 @@ fn mysql_type_name(data_type: &DataType) -> &'static str {
         // Canonical Timestamp covers MySQL DATETIME(fsp) exactly; Oracle
         // DATE has no MySQL analogue and renders as its closest cousin
         // under cross-dialect inspection — never the reverse mapping.
-        DataType::Timestamp | DataType::Date => "datetime",
+        DataType::Timestamp { .. } | DataType::Date => "datetime",
+        DataType::TimestampTz { .. } => "timestamp",
+        DataType::Time { .. } => "time",
+        // MySQL has no interval columns; a cross-dialect view shows text.
+        DataType::IntervalYm { .. } | DataType::IntervalDs { .. } => "varchar",
         DataType::DateOnly => "date",
         DataType::Bytes => "varbinary",
         DataType::Bool => "tinyint",

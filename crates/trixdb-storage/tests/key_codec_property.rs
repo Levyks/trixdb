@@ -1,6 +1,6 @@
 use std::cmp::Ordering;
 
-use rust_decimal::Decimal;
+use trixdb_core::Decimal;
 use trixdb_core::{Row, Value};
 use trixdb_storage::key_codec::{
     decode_row_struct, encode_composite_key, encode_key_component, encode_row_struct,
@@ -248,6 +248,14 @@ fn row_struct_roundtrip_and_trailing_rejection() {
         Value::Varchar("hello\0world".into()),
         Value::Timestamp(-123456789),
         Value::Bytes(vec![0, 1, 0xff]),
+        Value::Decimal("-12345678901234567890.123456789012345678".parse().unwrap()),
+        Value::TimestampTz {
+            utc_micros: -5,
+            offset_minutes: -210,
+        },
+        Value::Time(-3_020_399_000_000),
+        Value::IntervalYm(-14),
+        Value::IntervalDs(i64::MAX),
     ]);
     let encoded = encode_row_struct(&row).unwrap();
     assert_eq!(decode_row_struct(&encoded).unwrap(), row);
@@ -259,16 +267,28 @@ fn row_struct_roundtrip_and_trailing_rejection() {
 
 #[test]
 fn decimal_extremes_and_scale_boundaries_sort_correctly() {
+    // The NUMBER domain edges, 38-digit neighbours and digit-prefix pairs.
     let ordered = [
-        Decimal::MIN,
-        Decimal::new(-1, 0),
-        Decimal::new(-1, 28),
-        Decimal::ZERO,
-        Decimal::new(1, 28),
-        Decimal::new(1, 0),
-        Decimal::new(10, 0),
-        Decimal::MAX,
-    ];
+        "-99999999999999999999999999999999999999E87",
+        "-12345678901234567890123456789012345678",
+        "-12345678901234567890123456789012345677",
+        "-1",
+        "-0.1201",
+        "-0.12",
+        "-1E-130",
+        "0",
+        "1E-130",
+        "0.1",
+        "0.11",
+        "0.12",
+        "0.1201",
+        "1",
+        "10",
+        "12345678901234567890123456789012345677",
+        "12345678901234567890123456789012345678",
+        "99999999999999999999999999999999999999E87",
+    ]
+    .map(|text| text.parse::<Decimal>().unwrap());
     for pair in ordered.windows(2) {
         assert_eq!(
             key(&Value::Decimal(pair[0]), false).cmp(&key(&Value::Decimal(pair[1]), false)),
@@ -277,5 +297,24 @@ fn decimal_extremes_and_scale_boundaries_sort_correctly() {
             pair[0],
             pair[1]
         );
+    }
+    // Descending order is the exact reverse.
+    for pair in ordered.windows(2) {
+        assert!(key(&Value::Decimal(pair[0]), true) > key(&Value::Decimal(pair[1]), true));
+    }
+}
+
+#[test]
+fn time_and_interval_keys_sort_by_signed_value() {
+    let wrap: [fn(i32) -> Value; 3] = [
+        |v| Value::Time(i64::from(v)),
+        |v| Value::IntervalDs(i64::from(v)),
+        Value::IntervalYm,
+    ];
+    for make in wrap {
+        for pair in [i32::MIN, -13, -1, 0, 1, 12, i32::MAX].windows(2) {
+            assert!(key(&make(pair[0]), false) < key(&make(pair[1]), false));
+            assert!(key(&make(pair[0]), true) > key(&make(pair[1]), true));
+        }
     }
 }

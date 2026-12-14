@@ -1,21 +1,29 @@
 //! SQL type conversion and value arithmetic.
 
-use rust_decimal::{Decimal, RoundingStrategy};
-use sqlparser::ast::{CharacterLength, DataType as AstDataType, ExactNumberInfo, ObjectNamePart};
-use trixdb_core::{DataType, DbError, Value};
+use sqlparser::ast::{
+    CharacterLength, DataType as AstDataType, ExactNumberInfo, IntervalFields, ObjectNamePart,
+    TimezoneInfo,
+};
+use trixdb_core::{
+    DEFAULT_TIMESTAMP_PRECISION, DataType, DbError, Decimal, MAX_DIGITS, RoundingStrategy, Value,
+};
 
 use crate::Dialect;
-use crate::datetime::parse_timestamp;
+use crate::datetime::{
+    parse_interval_ds, parse_interval_ym, parse_time, parse_timestamp, parse_timestamp_tz,
+    round_to_precision,
+};
 use crate::ident::normalize_ident;
+use crate::parser::{INTERVAL_DS_TYPE, INTERVAL_YM_TYPE};
 
 pub fn convert_data_type(ast: &AstDataType, dialect: Dialect) -> Result<DataType, DbError> {
     use AstDataType::*;
     Ok(match ast {
         Numeric(info) | Decimal(info) | Dec(info) | BigNumeric(info) | BigDecimal(info) => {
-            decimal_type(*info)?
+            decimal_type(*info, dialect)?
         }
         Int2(_) | SmallInt(_) | TinyInt(_) | MediumInt(_) | Int(_) | Int4(_) | Int8(_)
-        | Integer(_) | BigInt(_) | Signed | SignedInteger => DataType::Int64,
+        | Integer(_) | BigInt(_) | Signed | SignedInteger => integer_type(dialect),
         Float(_) | Real | Float4 | Float32 | Float64 | Float8 | Double(_) | DoublePrecision => {
             DataType::Float64
         }
@@ -43,8 +51,29 @@ pub fn convert_data_type(ast: &AstDataType, dialect: Dialect) -> Result<DataType
             Dialect::MySql => DataType::DateOnly,
             Dialect::Oracle => DataType::Date,
         },
-        Datetime(_) => DataType::Timestamp,
-        Timestamp(_, _) | TimestampNtz(_) => DataType::Timestamp,
+        // MySQL temporal types default to whole seconds, Oracle to six
+        // fraction digits.
+        Datetime(precision) => timestamp_type(*precision, false, dialect)?,
+        Timestamp(precision, zone) => {
+            let zoned = matches!(zone, TimezoneInfo::WithTimeZone | TimezoneInfo::Tz);
+            // MySQL TIMESTAMP has no stored offset.
+            timestamp_type(*precision, zoned && dialect == Dialect::Oracle, dialect)?
+        }
+        TimestampNtz(precision) => timestamp_type(*precision, false, dialect)?,
+        Time(precision, _) if dialect == Dialect::MySql => {
+            let precision = precision.unwrap_or(0);
+            if precision > 6 {
+                return Err(DbError::TypeMismatch(format!(
+                    "datetime precision {precision} is out of range (0 to 6)"
+                )));
+            }
+            DataType::Time {
+                precision: precision as u8,
+            }
+        }
+        Interval { fields, precision } if dialect == Dialect::Oracle => {
+            interval_type(*fields, *precision)?
+        }
         Binary(_) | Varbinary(_) | Blob(_) | TinyBlob | MediumBlob | LongBlob | Bytes(_)
         | Bytea => DataType::Bytes,
         Bool | Boolean => DataType::Bool,
@@ -55,9 +84,18 @@ pub fn convert_data_type(ast: &AstDataType, dialect: Dialect) -> Result<DataType
             let type_name = normalize_ident(ident, dialect);
             match type_name.as_str() {
                 "NUMBER" => {
-                    let precision = modifiers.first().and_then(|v| v.parse::<u8>().ok());
-                    let scale = modifiers.get(1).and_then(|v| v.parse::<i8>().ok());
-                    DataType::Decimal { precision, scale }
+                    let parse = |index: usize| {
+                        modifiers
+                            .get(index)
+                            .filter(|v| v.as_str() != "*")
+                            .map(|v| {
+                                v.parse::<i64>().map_err(|_| {
+                                    DbError::Syntax(format!("invalid NUMBER modifier `{v}`"))
+                                })
+                            })
+                            .transpose()
+                    };
+                    number_type(parse(0)?, parse(1)?)?
                 }
                 "VARCHAR2" | "NVARCHAR2" | "NVARCHAR" | "NCHAR" => DataType::Varchar {
                     max_len: modifiers.first().and_then(|v| v.parse::<u32>().ok()),
@@ -73,7 +111,26 @@ pub fn convert_data_type(ast: &AstDataType, dialect: Dialect) -> Result<DataType
                 }
                 "RAW" | "TINYBLOB" | "MEDIUMBLOB" | "LONGBLOB" => DataType::Bytes,
                 "BINARY_DOUBLE" | "BINARY_FLOAT" => DataType::Float64,
-                "INTEGER" | "INT" | "TINYINT" | "MEDIUMINT" | "YEAR" => DataType::Int64,
+                "INTEGER" | "INT" => integer_type(dialect),
+                "TINYINT" | "MEDIUMINT" | "YEAR" => DataType::Int64,
+                INTERVAL_YM_TYPE | INTERVAL_DS_TYPE if dialect == Dialect::Oracle => {
+                    let digits = |index: usize| {
+                        modifiers.get(index).and_then(|v| v.parse::<u64>().ok())
+                    };
+                    let (fields, precision) = if type_name == INTERVAL_YM_TYPE {
+                        (IntervalFields::YearToMonth, digits(0))
+                    } else {
+                        (IntervalFields::DayToSecond, digits(1))
+                    };
+                    let mut data_type = interval_type(Some(fields), precision)?;
+                    if let DataType::IntervalDs { day_precision, .. } = &mut data_type {
+                        *day_precision = digits(0).map_or(2, |v| v as u8);
+                    }
+                    if let DataType::IntervalYm { precision } = &mut data_type {
+                        *precision = digits(0).map_or(2, |v| v as u8);
+                    }
+                    data_type
+                }
                 _ => return Err(DbError::Unsupported(format!("unsupported type `{ast}`"))),
             }
         }
@@ -81,27 +138,128 @@ pub fn convert_data_type(ast: &AstDataType, dialect: Dialect) -> Result<DataType
     })
 }
 
-fn decimal_type(info: ExactNumberInfo) -> Result<DataType, DbError> {
+/// Oracle integer spellings are `NUMBER(38,0)`; MySQL integers are machine
+/// integers.
+fn integer_type(dialect: Dialect) -> DataType {
+    match dialect {
+        Dialect::Oracle => DataType::Decimal {
+            precision: Some(MAX_DIGITS as u8),
+            scale: Some(0),
+        },
+        Dialect::MySql => DataType::Int64,
+    }
+}
+
+fn number_type(precision: Option<i64>, scale: Option<i64>) -> Result<DataType, DbError> {
+    let precision = precision
+        .map(|p| {
+            u8::try_from(p)
+                .ok()
+                .filter(|p| (1..=MAX_DIGITS as u8).contains(p))
+                .ok_or_else(|| {
+                    DbError::TypeMismatch(format!(
+                        "numeric precision {p} is out of range (1 to {MAX_DIGITS})"
+                    ))
+                })
+        })
+        .transpose()?;
+    let scale = scale
+        .map(|s| {
+            i8::try_from(s)
+                .ok()
+                .filter(|s| *s >= -84)
+                .ok_or_else(|| {
+                    DbError::TypeMismatch(format!(
+                        "numeric scale {s} is out of range (-84 to 127)"
+                    ))
+                })
+        })
+        .transpose()?;
+    Ok(DataType::Decimal { precision, scale })
+}
+
+fn decimal_type(info: ExactNumberInfo, dialect: Dialect) -> Result<DataType, DbError> {
     let (precision, scale) = match info {
         ExactNumberInfo::None => (None, None),
         ExactNumberInfo::Precision(p) => (Some(p), None),
         ExactNumberInfo::PrecisionAndScale(p, s) => (Some(p), Some(s)),
     };
+    // MySQL DECIMAL without arguments is DECIMAL(10,0).
+    let precision = match dialect {
+        Dialect::MySql => Some(precision.unwrap_or(10)),
+        Dialect::Oracle => precision,
+    };
     let precision = precision
-        .map(u8::try_from)
+        .map(i64::try_from)
         .transpose()
-        .map_err(|_| DbError::TypeMismatch("decimal precision exceeds u8".into()))?;
-    let scale = scale
-        .map(i8::try_from)
-        .transpose()
-        .map_err(|_| DbError::TypeMismatch("decimal scale exceeds i8".into()))?;
-    Ok(DataType::Decimal { precision, scale })
+        .map_err(|_| DbError::TypeMismatch("numeric precision is out of range".into()))?;
+    number_type(precision, scale)
+}
+
+fn timestamp_type(
+    precision: Option<u64>,
+    zoned: bool,
+    dialect: Dialect,
+) -> Result<DataType, DbError> {
+    let default = match dialect {
+        Dialect::Oracle => u64::from(DEFAULT_TIMESTAMP_PRECISION),
+        Dialect::MySql => 0,
+    };
+    let limit = match dialect {
+        Dialect::Oracle => 9,
+        Dialect::MySql => 6,
+    };
+    let precision = precision.unwrap_or(default);
+    if precision > limit {
+        return Err(DbError::TypeMismatch(format!(
+            "datetime precision {precision} is out of range (0 to {limit})"
+        )));
+    }
+    let precision = precision as u8;
+    Ok(if zoned {
+        DataType::TimestampTz { precision }
+    } else {
+        DataType::Timestamp { precision }
+    })
+}
+
+fn interval_type(
+    fields: Option<IntervalFields>,
+    precision: Option<u64>,
+) -> Result<DataType, DbError> {
+    let digits = |value: Option<u64>, default: u64| {
+        u8::try_from(value.unwrap_or(default))
+            .ok()
+            .filter(|v| *v <= 9)
+            .ok_or_else(|| DbError::TypeMismatch("interval precision is out of range".into()))
+    };
+    match fields {
+        Some(IntervalFields::YearToMonth) => Ok(DataType::IntervalYm {
+            precision: digits(precision, 2)?,
+        }),
+        Some(IntervalFields::DayToSecond) => Ok(DataType::IntervalDs {
+            day_precision: digits(None, 2)?,
+            fraction_precision: digits(precision, 6)?,
+        }),
+        _ => Err(DbError::Unsupported(
+            "only INTERVAL YEAR TO MONTH and DAY TO SECOND columns are supported".into(),
+        )),
+    }
 }
 
 fn character_len(length: Option<CharacterLength>) -> Option<u32> {
     match length {
         Some(CharacterLength::IntegerLength { length, .. }) => u32::try_from(length).ok(),
         Some(CharacterLength::Max) | None => None,
+    }
+}
+
+/// The one representation of a `NUMBER` column value: integers that fit
+/// `i64` take the small form, so a value's key bytes determine it exactly.
+pub(crate) fn number_value(decimal: Decimal) -> Value {
+    match decimal.to_i64() {
+        Some(small) if decimal.is_integer() => Value::Int64(small),
+        _ => Value::Decimal(decimal),
     }
 }
 
@@ -112,12 +270,10 @@ pub fn coerce_value(value: Value, target: &DataType) -> Result<Value, DbError> {
     let out = match target {
         DataType::Int64 => match value {
             Value::Int64(v) => Value::Int64(v),
-            Value::Decimal(v) if v.fract().is_zero() => v
-                .trunc()
-                .to_string()
-                .parse::<i64>()
+            Value::Decimal(v) if v.is_integer() => v
+                .to_i64()
                 .map(Value::Int64)
-                .map_err(|_| DbError::TypeMismatch("decimal is outside Int64 range".into()))?,
+                .ok_or_else(|| DbError::TypeMismatch("decimal is outside Int64 range".into()))?,
             Value::Float64(v)
                 if v.is_finite()
                     && v.fract() == 0.0
@@ -138,15 +294,11 @@ pub fn coerce_value(value: Value, target: &DataType) -> Result<Value, DbError> {
             other => return type_err(&other, target),
         },
         DataType::Decimal { precision, scale } => {
-            let integer_input = match value {
-                Value::Int64(v) => Some(v),
-                _ => None,
-            };
             let decimal = match value {
                 Value::Int64(v) => Decimal::from(v),
                 Value::Decimal(v) => v,
                 Value::Float64(v) => Decimal::try_from(v).map_err(|_| {
-                    DbError::TypeMismatch(format!("cannot cast float `{v}` to DECIMAL"))
+                    DbError::TypeMismatch(format!("cannot cast float `{v}` to NUMBER"))
                 })?,
                 Value::Varchar(s) => {
                     crate::numeric::parse_exact_decimal(s.trim()).map_err(|_| {
@@ -162,29 +314,20 @@ pub fn coerce_value(value: Value, target: &DataType) -> Result<Value, DbError> {
             // optional fields, so infer the scale-zero case from the presence
             // of precision.
             let effective_scale = (*scale).or((*precision).map(|_| 0));
-            let decimal = if let Some(scale) = effective_scale {
-                round_decimal_to_scale(decimal, scale)?
-            } else {
-                decimal
+            let decimal = match effective_scale {
+                Some(scale) => decimal
+                    .round_to_scale(i32::from(scale), RoundingStrategy::MidpointAwayFromZero)
+                    .ok_or_else(|| DbError::TypeMismatch("numeric overflow".into()))?,
+                None => decimal,
             };
             validate_decimal_precision(decimal, *precision, effective_scale)?;
-            // NUMBER is exact decimal semantically, but the canonical value
-            // representation has an Int64 fast path. Keep integer input in
-            // that fast path when the column scale does not require fixed
-            // decimal places; arithmetic over integer NUMBERs then remains
-            // integer arithmetic, matching the embedded API contract.
-            match (integer_input, scale) {
-                (Some(v), None | Some(0)) => Value::Int64(v),
-                _ => Value::Decimal(decimal),
-            }
+            number_value(decimal)
         }
         DataType::Float64 => {
             let converted = match value {
                 Value::Float64(v) => v,
                 Value::Int64(v) => v as f64,
-                Value::Decimal(v) => v.to_string().parse::<f64>().map_err(|_| {
-                    DbError::TypeMismatch("decimal cannot be represented as FLOAT".into())
-                })?,
+                Value::Decimal(v) => v.to_f64(),
                 Value::Varchar(s) => s
                     .trim()
                     .parse::<f64>()
@@ -212,6 +355,13 @@ pub fn coerce_value(value: Value, target: &DataType) -> Result<Value, DbError> {
                     }
                 }
                 Value::Timestamp(v) => crate::datetime::timestamp_to_string(v),
+                Value::TimestampTz {
+                    utc_micros,
+                    offset_minutes,
+                } => crate::datetime::timestamp_tz_to_string(utc_micros, offset_minutes),
+                Value::Time(v) => crate::datetime::time_to_string(v),
+                Value::IntervalYm(v) => crate::datetime::interval_ym_to_string(v),
+                Value::IntervalDs(v) => crate::datetime::interval_ds_to_string(v),
                 other => return type_err(&other, target),
             };
             if let Some(max_len) = max_len
@@ -223,33 +373,70 @@ pub fn coerce_value(value: Value, target: &DataType) -> Result<Value, DbError> {
             }
             Value::Varchar(s)
         }
-        DataType::Timestamp => match value {
-            Value::Timestamp(v) => Value::Timestamp(v),
-            Value::Varchar(s) => Value::Timestamp(parse_timestamp(&s)?),
-            other => return type_err(&other, target),
-        },
-        DataType::Date => match value {
-            // Oracle DATE precision is one second; fractional microseconds
-            // of a TIMESTAMP source are truncated, never rounded.
-            Value::Timestamp(v) => Value::Timestamp(v - v.rem_euclid(1_000_000)),
-            Value::Varchar(s) => {
-                let v = parse_timestamp(&s)?;
-                Value::Timestamp(v - v.rem_euclid(1_000_000))
+        DataType::Timestamp { precision } => {
+            let micros = local_datetime(value, target)?;
+            Value::Timestamp(round_to_precision(micros, *precision)?)
+        }
+        DataType::TimestampTz { precision } => {
+            let (utc_micros, offset_minutes) = match value {
+                Value::TimestampTz {
+                    utc_micros,
+                    offset_minutes,
+                } => (utc_micros, offset_minutes),
+                // A zone-less value takes the session zone, UTC.
+                Value::Timestamp(v) => (v, 0),
+                Value::Varchar(s) => parse_timestamp_tz(&s)?,
+                other => return type_err(&other, target),
+            };
+            Value::TimestampTz {
+                utc_micros: round_to_precision(utc_micros, *precision)?,
+                offset_minutes,
             }
-            other => return type_err(&other, target),
-        },
-        DataType::DateOnly => match value {
-            // MySQL DATE discards time-of-day entirely: the stored value is
-            // midnight-aligned — truncated toward the calendar day, never
-            // rounded. Negative (pre-epoch) instants floor correctly through
-            // rem_euclid because the remainder is always non-negative.
-            Value::Timestamp(v) => Value::Timestamp(v - v.rem_euclid(86_400_000_000)),
-            Value::Varchar(s) => {
-                let v = parse_timestamp(&s)?;
-                Value::Timestamp(v - v.rem_euclid(86_400_000_000))
-            }
-            other => return type_err(&other, target),
-        },
+        }
+        // Oracle DATE precision is one second; fractional microseconds of a
+        // TIMESTAMP source are truncated, never rounded.
+        DataType::Date => {
+            let v = local_datetime(value, target)?;
+            Value::Timestamp(v - v.rem_euclid(1_000_000))
+        }
+        // MySQL DATE discards time-of-day entirely: the stored value is
+        // midnight-aligned — truncated toward the calendar day, never
+        // rounded. Negative (pre-epoch) instants floor correctly through
+        // rem_euclid because the remainder is always non-negative.
+        DataType::DateOnly => {
+            let v = local_datetime(value, target)?;
+            Value::Timestamp(v - v.rem_euclid(86_400_000_000))
+        }
+        DataType::Time { precision } => {
+            let micros = match value {
+                Value::Time(v) => v,
+                Value::Varchar(s) => parse_time(&s)?,
+                other => return type_err(&other, target),
+            };
+            Value::Time(round_to_precision(micros, *precision)?)
+        }
+        DataType::IntervalYm { precision } => {
+            let months = match value {
+                Value::IntervalYm(v) => v,
+                Value::Varchar(s) => parse_interval_ym(&s)?,
+                other => return type_err(&other, target),
+            };
+            check_leading(u64::from(months.unsigned_abs() / 12), *precision)?;
+            Value::IntervalYm(months)
+        }
+        DataType::IntervalDs {
+            day_precision,
+            fraction_precision,
+        } => {
+            let micros = match value {
+                Value::IntervalDs(v) => v,
+                Value::Varchar(s) => parse_interval_ds(&s)?,
+                other => return type_err(&other, target),
+            };
+            let micros = round_to_precision(micros, *fraction_precision)?;
+            check_leading(micros.unsigned_abs() / 86_400_000_000, *day_precision)?;
+            Value::IntervalDs(micros)
+        }
         DataType::Bytes => match value {
             Value::Bytes(v) => Value::Bytes(v),
             Value::Varchar(s) => Value::Bytes(s.into_bytes()),
@@ -267,36 +454,27 @@ pub fn coerce_value(value: Value, target: &DataType) -> Result<Value, DbError> {
     Ok(out)
 }
 
-fn round_decimal_to_scale(value: Decimal, scale: i8) -> Result<Decimal, DbError> {
-    if scale >= 0 {
-        return Ok(value.round_dp_with_strategy(
-            u32::try_from(scale).unwrap_or(28),
-            RoundingStrategy::MidpointAwayFromZero,
-        ));
-    }
-
-    // Negative scale rounds left of the decimal point: NUMBER(5,-2) rounds to
-    // hundreds. rust_decimal's public rounding API is fractional-digit based,
-    // so rescale, round to an integer, and scale back with checked arithmetic.
-    let places = u32::from(scale.unsigned_abs());
-    if places > 28 {
-        return Err(DbError::TypeMismatch(format!(
-            "negative NUMBER scale {scale} exceeds the exact decimal representation"
+/// An interval's leading field must fit its declared digits.
+fn check_leading(leading: u64, precision: u8) -> Result<(), DbError> {
+    if leading >= 10u64.pow(u32::from(precision)) {
+        return Err(DbError::Constraint(format!(
+            "interval leading precision {precision} exceeded"
         )));
     }
-    let mut factor = Decimal::from(1u32);
-    for _ in 0..places {
-        factor = factor
-            .checked_mul(Decimal::from(10u32))
-            .ok_or_else(|| DbError::TypeMismatch("negative-scale rounding overflow".into()))?;
+    Ok(())
+}
+
+/// The wall-clock reading of a temporal or textual value.
+fn local_datetime(value: Value, target: &DataType) -> Result<i64, DbError> {
+    match value {
+        Value::Timestamp(v) => Ok(v),
+        Value::TimestampTz {
+            utc_micros,
+            offset_minutes,
+        } => Ok(crate::datetime::local_micros(utc_micros, offset_minutes)),
+        Value::Varchar(s) => parse_timestamp(&s),
+        other => type_err(&other, target),
     }
-    let scaled = value
-        .checked_div(factor)
-        .ok_or_else(|| DbError::TypeMismatch("negative-scale rounding overflow".into()))?
-        .round_dp_with_strategy(0, RoundingStrategy::MidpointAwayFromZero);
-    scaled
-        .checked_mul(factor)
-        .ok_or_else(|| DbError::TypeMismatch("negative-scale rounding overflow".into()))
 }
 
 fn validate_decimal_precision(
@@ -307,16 +485,8 @@ fn validate_decimal_precision(
     let Some(precision) = precision else {
         return Ok(());
     };
-    let digits = value.mantissa().unsigned_abs().to_string().len() as u32;
-    let integer_digits = digits.saturating_sub(value.scale());
-    // Precision counts digits on both sides of the decimal point. Thus the
-    // integer-digit budget is `p - s`: NUMBER(5,2) permits at most three
-    // integer digits, while NUMBER(5,-2) permits seven (five significant
-    // digits followed by the two zeroes implied by negative scale). Clamp at
-    // zero for the unusual `s > p` case; sub-unit values remain subject to
-    // rust_decimal's exact representation limits.
-    let max_integer_digits = (i32::from(precision) - i32::from(scale.unwrap_or(0))).max(0);
-    if i32::try_from(integer_digits).unwrap_or(i32::MAX) > max_integer_digits {
+    // NUMBER(p,s) holds |x| < 10^(p-s); rounding to `s` already happened.
+    if !value.is_zero() && value.adjusted() > i32::from(precision) - i32::from(scale.unwrap_or(0)) {
         return Err(DbError::Constraint(format!(
             "NUMBER precision {precision} exceeded"
         )));
@@ -342,7 +512,18 @@ pub fn type_name(data_type: &DataType) -> String {
         DataType::Varchar { max_len } => {
             max_len.map_or_else(|| "VARCHAR2".into(), |len| format!("VARCHAR2({len})"))
         }
-        DataType::Timestamp => "TIMESTAMP".into(),
+        DataType::Timestamp { precision } => format!("TIMESTAMP({precision})"),
+        DataType::TimestampTz { precision } => {
+            format!("TIMESTAMP({precision}) WITH TIME ZONE")
+        }
+        DataType::Time { precision } => format!("TIME({precision})"),
+        DataType::IntervalYm { precision } => {
+            format!("INTERVAL YEAR({precision}) TO MONTH")
+        }
+        DataType::IntervalDs {
+            day_precision,
+            fraction_precision,
+        } => format!("INTERVAL DAY({day_precision}) TO SECOND({fraction_precision})"),
         DataType::Date => "DATE".into(),
         DataType::DateOnly => "DATE".into(),
         DataType::Bytes => "BLOB".into(),
@@ -359,6 +540,13 @@ pub fn value_to_display_string(value: &Value) -> String {
         Value::Decimal(v) => v.to_string(),
         Value::Varchar(v) => v.clone(),
         Value::Timestamp(v) => crate::datetime::timestamp_to_string(*v),
+        Value::TimestampTz {
+            utc_micros,
+            offset_minutes,
+        } => crate::datetime::timestamp_tz_to_string(*utc_micros, *offset_minutes),
+        Value::Time(v) => crate::datetime::time_to_string(*v),
+        Value::IntervalYm(v) => crate::datetime::interval_ym_to_string(*v),
+        Value::IntervalDs(v) => crate::datetime::interval_ds_to_string(*v),
         Value::Bytes(v) => hex_encode(v),
     }
 }
@@ -455,20 +643,24 @@ pub fn numeric_binary(left: &Value, right: &Value, op: NumericOp) -> Result<Valu
     }
     match (left, right) {
         (Value::Int64(a), Value::Int64(b)) => {
-            let result = match op {
-                NumericOp::Add => a.checked_add(*b),
-                NumericOp::Sub => a.checked_sub(*b),
-                NumericOp::Mul => a.checked_mul(*b),
+            let exact = |r: Option<i64>, wide: fn(Decimal, Decimal) -> Option<Decimal>| {
+                r.map(Value::Int64)
+                    .or_else(|| wide(Decimal::from(*a), Decimal::from(*b)).map(Value::Decimal))
+                    .ok_or_else(|| DbError::TypeMismatch("numeric arithmetic overflow".into()))
+            };
+            match op {
+                NumericOp::Add => exact(a.checked_add(*b), Decimal::checked_add),
+                NumericOp::Sub => exact(a.checked_sub(*b), Decimal::checked_sub),
+                NumericOp::Mul => exact(a.checked_mul(*b), Decimal::checked_mul),
                 NumericOp::Mod => {
                     if *b == 0 {
                         return Err(DbError::TypeMismatch("division by zero".into()));
                     }
-                    a.checked_rem(*b)
+                    // Only `i64::MIN % -1` wraps, and it is zero.
+                    Ok(Value::Int64(a.wrapping_rem(*b)))
                 }
                 NumericOp::Div => unreachable!("integer division is decimal division above"),
             }
-            .ok_or_else(|| DbError::TypeMismatch("integer arithmetic overflow".into()))?;
-            Ok(Value::Int64(result))
         }
         _ => Err(DbError::TypeMismatch(format!(
             "arithmetic requires numeric operands, got {left:?} and {right:?}"
@@ -498,10 +690,7 @@ fn numeric_to_decimal(value: &Value) -> Result<Decimal, DbError> {
 fn numeric_to_f64(value: &Value) -> Result<f64, DbError> {
     match value {
         Value::Int64(v) => Ok(*v as f64),
-        Value::Decimal(v) => v
-            .to_string()
-            .parse::<f64>()
-            .map_err(|_| DbError::TypeMismatch("decimal is outside float range".into())),
+        Value::Decimal(v) => Ok(v.to_f64()),
         Value::Float64(v) => Ok(*v),
         other => Err(DbError::TypeMismatch(format!(
             "expected numeric value, got {other:?}"
@@ -512,10 +701,9 @@ fn numeric_to_f64(value: &Value) -> Result<f64, DbError> {
 pub fn negate_numeric(value: &Value) -> Result<Value, DbError> {
     match value {
         Value::Null => Ok(Value::Null),
-        Value::Int64(v) => v
+        Value::Int64(v) => Ok(v
             .checked_neg()
-            .map(Value::Int64)
-            .ok_or_else(|| DbError::TypeMismatch("integer negation overflow".into())),
+            .map_or_else(|| Value::Decimal(-Decimal::from(*v)), Value::Int64)),
         Value::Decimal(v) => Ok(Value::Decimal(-*v)),
         Value::Float64(v) => Ok(Value::Float64(-*v)),
         other => Err(DbError::TypeMismatch(format!(
@@ -626,5 +814,41 @@ mod tests {
             convert_data_type(&custom("nvarchar", vec!["32"]), Dialect::Oracle).unwrap(),
             DataType::Varchar { max_len: Some(32) }
         );
+    }
+
+    // The Oracle grammar in sqlparser does not yet produce this node for a
+    // column, so the mapping is checked directly.
+    #[test]
+    fn interval_column_types_carry_their_precisions() {
+        let interval = |fields, precision| {
+            convert_data_type(
+                &AstDataType::Interval { fields, precision },
+                Dialect::Oracle,
+            )
+        };
+        assert_eq!(
+            interval(Some(IntervalFields::YearToMonth), None).unwrap(),
+            DataType::IntervalYm { precision: 2 }
+        );
+        assert_eq!(
+            interval(Some(IntervalFields::DayToSecond), Some(3)).unwrap(),
+            DataType::IntervalDs {
+                day_precision: 2,
+                fraction_precision: 3
+            }
+        );
+        assert!(interval(Some(IntervalFields::Year), None).is_err());
+        let ym = DataType::IntervalYm { precision: 1 };
+        assert!(coerce_value(Value::Varchar("9-11".into()), &ym).is_ok());
+        assert!(coerce_value(Value::Varchar("10-0".into()), &ym).is_err());
+        let ds = DataType::IntervalDs {
+            day_precision: 1,
+            fraction_precision: 0,
+        };
+        assert_eq!(
+            coerce_value(Value::Varchar("1 00:00:00.5".into()), &ds).unwrap(),
+            Value::IntervalDs(86_401_000_000)
+        );
+        assert!(coerce_value(Value::Varchar("10 00:00".into()), &ds).is_err());
     }
 }

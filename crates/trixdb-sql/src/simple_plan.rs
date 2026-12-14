@@ -514,7 +514,14 @@ fn literal_data_type(value: &Value) -> DataType {
             scale: None,
         },
         Value::Varchar(_) => DataType::Varchar { max_len: None },
-        Value::Timestamp(_) => DataType::Timestamp,
+        Value::Timestamp(_) => DataType::timestamp(),
+        Value::TimestampTz { .. } => DataType::TimestampTz { precision: 6 },
+        Value::Time(_) => DataType::Time { precision: 6 },
+        Value::IntervalYm(_) => DataType::IntervalYm { precision: 9 },
+        Value::IntervalDs(_) => DataType::IntervalDs {
+            day_precision: 9,
+            fraction_precision: 6,
+        },
         Value::Bytes(_) => DataType::Bytes,
     }
 }

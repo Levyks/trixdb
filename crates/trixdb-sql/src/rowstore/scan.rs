@@ -181,7 +181,13 @@ fn probe_exactly_comparable(column_type: &DataType, probe: &Value) -> bool {
             Value::Int64(_) | Value::Decimal(_) | Value::Float64(_)
         ),
         DataType::Varchar { .. } => matches!(probe, Value::Varchar(_)),
-        DataType::Timestamp | DataType::Date | DataType::DateOnly => matches!(probe, Value::Timestamp(_)),
+        DataType::Timestamp { .. } | DataType::Date | DataType::DateOnly => {
+            matches!(probe, Value::Timestamp(_))
+        }
+        DataType::TimestampTz { .. } => matches!(probe, Value::TimestampTz { .. }),
+        DataType::Time { .. } => matches!(probe, Value::Time(_)),
+        DataType::IntervalYm { .. } => matches!(probe, Value::IntervalYm(_)),
+        DataType::IntervalDs { .. } => matches!(probe, Value::IntervalDs(_)),
         DataType::Bool => matches!(probe, Value::Bool(_)),
         DataType::Bytes => matches!(probe, Value::Bytes(_)),
     }
@@ -215,20 +221,19 @@ pub(crate) fn convert_probe_value(probe: &Value, column_type: &DataType) -> Opti
         // Int64→Decimal lift is exact.
         (DataType::Decimal { .. }, Value::Decimal(v)) => Some(Value::Decimal(*v)),
         (DataType::Decimal { .. }, Value::Int64(v)) => {
-            Some(Value::Decimal(rust_decimal::Decimal::from(*v)))
+            Some(Value::Decimal(trixdb_core::Decimal::from(*v)))
         }
         (DataType::Int64, Value::Int64(v)) => Some(Value::Int64(*v)),
         (DataType::Int64, Value::Decimal(v)) => {
             if !v.fract().is_zero() {
                 return None;
             }
-            v.trunc().to_string().parse::<i64>().ok().map(Value::Int64)
+            v.to_i64().map(Value::Int64)
         }
         (DataType::Float64, Value::Float64(v)) if v.is_finite() => Some(Value::Float64(*v)),
         (DataType::Float64, Value::Int64(v)) => Some(Value::Float64(*v as f64)),
         (DataType::Float64, Value::Decimal(v)) => {
-            use std::str::FromStr;
-            let converted = f64::from_str(&v.to_string()).ok()?;
+            let converted = v.to_f64();
             converted.is_finite().then_some(Value::Float64(converted))
         }
         (DataType::Varchar { .. }, Value::Varchar(v)) => Some(Value::Varchar(v.clone())),
@@ -236,7 +241,14 @@ pub(crate) fn convert_probe_value(probe: &Value, column_type: &DataType) -> Opti
         // are second-aligned by assignment coercion, but exactness must not
         // rely on that: a fractional probe compares exactly in the index,
         // which is what makes indexed and unindexed results agree.
-        (DataType::Timestamp | DataType::Date, Value::Timestamp(v)) => Some(Value::Timestamp(*v)),
+        (DataType::Timestamp { .. } | DataType::Date, Value::Timestamp(v)) => {
+            Some(Value::Timestamp(*v))
+        }
+        // The key orders by instant alone, so the probe offset is immaterial.
+        (DataType::TimestampTz { .. }, Value::TimestampTz { .. })
+        | (DataType::Time { .. }, Value::Time(_))
+        | (DataType::IntervalYm { .. }, Value::IntervalYm(_))
+        | (DataType::IntervalDs { .. }, Value::IntervalDs(_)) => Some(probe.clone()),
         (DataType::Bool, Value::Bool(v)) => Some(Value::Bool(*v)),
         (DataType::Bytes, Value::Bytes(v)) => Some(Value::Bytes(v.clone())),
         _ => None,
@@ -1091,11 +1103,12 @@ fn exact_reconstruction_type(data_type: &trixdb_core::DataType) -> bool {
     matches!(
         data_type,
         trixdb_core::DataType::Int64
-            | trixdb_core::DataType::Timestamp
+            | trixdb_core::DataType::Timestamp { .. }
             | trixdb_core::DataType::Date
             | trixdb_core::DataType::Bool
             | trixdb_core::DataType::Varchar { .. }
             | trixdb_core::DataType::Bytes
+            | trixdb_core::DataType::Decimal { .. }
     )
 }
 

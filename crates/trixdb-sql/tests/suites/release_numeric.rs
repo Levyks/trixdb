@@ -15,7 +15,7 @@ use trixdb_sql::SessionConfig;
 fn float_two_pow_63_is_rejected_everywhere() {
     for backend in [Backend::Memory, Backend::File] {
         let fixture = Fixture::new(backend);
-        let mut s = fixture.engine.session(SessionConfig::oracle());
+        let mut s = fixture.engine.session(SessionConfig::mysql());
         s.execute("CREATE TABLE t(id INTEGER PRIMARY KEY, v INTEGER)", &[])
             .unwrap();
         let two_pow_63 = Value::Float64(9223372036854775808.0);
@@ -47,6 +47,30 @@ fn float_two_pow_63_is_rejected_everywhere() {
     }
 }
 
+/// Oracle INTEGER is NUMBER(38,0), so 2^63 is an ordinary value there and an
+/// integral float converts exactly.
+#[test]
+fn oracle_integer_holds_two_pow_63_exactly() {
+    let fixture = Fixture::new(Backend::Memory);
+    let mut s = fixture.engine.session(SessionConfig::oracle());
+    s.execute("CREATE TABLE t(id INTEGER PRIMARY KEY)", &[])
+        .unwrap();
+    for value in [9223372036854775808.0, 1152921504606846976.0] {
+        s.execute("INSERT INTO t VALUES(:1)", &[Value::Float64(value)])
+            .unwrap();
+    }
+    let stored = rows(s.execute("SELECT id FROM t ORDER BY id", &[]).unwrap());
+    let text: Vec<String> = stored
+        .iter()
+        .map(|row| match &row[0] {
+            Value::Decimal(d) => d.to_string(),
+            Value::Int64(v) => v.to_string(),
+            other => format!("{other:?}"),
+        })
+        .collect();
+    assert_eq!(text, ["1152921504606846976", "9223372036854775808"]);
+}
+
 /// A decimal literal one final nonzero digit beyond exact representation
 /// must be rejected rather than rounded into equality with another value.
 #[test]
@@ -55,13 +79,23 @@ fn lossy_decimal_literal_is_rejected() {
     let mut s = fixture.engine.session(SessionConfig::oracle());
     let outcome = s
         .execute(
-            "SELECT 1 FROM dual WHERE 1.00000000000000000000000000001 = 1",
+            "SELECT 1 FROM dual WHERE 1.00000000000000000000000000000000000001 = 1",
             &[],
         );
     assert!(
         outcome.is_err(),
         "lossy decimal literal must be rejected, got {outcome:?}"
     );
+    // 38 significant digits are kept: a value differing in the last one is
+    // not equal.
+    let distinct = rows(
+        s.execute(
+            "SELECT 1 FROM dual WHERE 1.0000000000000000000000000000000000001 = 1",
+            &[],
+        )
+        .unwrap(),
+    );
+    assert!(distinct.is_empty());
     // Exact decimals still compare correctly.
     let exact = rows(
         s.execute(
@@ -88,7 +122,7 @@ fn lossy_decimal_string_cast_is_rejected() {
     // the rejection surfaces from the cursor Ã¢â‚¬â€ never swallowed.
     let execution = s
         .execute(
-            "SELECT CAST('1.00000000000000000000000000001' AS NUMBER) FROM dual",
+            "SELECT CAST('1.00000000000000000000000000000000000001' AS NUMBER) FROM dual",
             &[],
         )
         .unwrap();

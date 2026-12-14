@@ -116,7 +116,7 @@ fn checker_classifies_injected_corruption() {
     let stale = trixdb_storage::key_codec::index_key(
         table.id,
         index.id,
-        &[trixdb_core::Value::Decimal(rust_decimal::Decimal::from(
+        &[trixdb_core::Value::Decimal(trixdb_core::Decimal::from(
             7777,
         ))],
         &[false],

@@ -40,6 +40,13 @@ fn canonical_value(value: &Value) -> String {
         Value::Varchar(v) => format!("S{}:{};", v.len(), v),
         Value::Bytes(v) => format!("R{}:{:x?};", v.len(), v),
         Value::Timestamp(v) => format!("T{v};"),
+        Value::TimestampTz {
+            utc_micros,
+            offset_minutes,
+        } => format!("Z{utc_micros}@{offset_minutes};"),
+        Value::Time(v) => format!("H{v};"),
+        Value::IntervalYm(v) => format!("Y{v};"),
+        Value::IntervalDs(v) => format!("P{v};"),
     }
 }
 

@@ -5,6 +5,7 @@ import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.Statement;
 import java.sql.Timestamp;
+import java.time.OffsetDateTime;
 
 public class JdbcProbe {
     private static void require(boolean condition, String message) {
@@ -77,7 +78,45 @@ public class JdbcProbe {
                 require("jdbc".equals(rs.getString(1)), "rollback did not restore value");
             }
 
+            exactTypes(conn);
+
             System.out.println("JDBC_OK");
         }
+    }
+
+    /** 38-digit NUMBER and zone-aware timestamps, decoded by the driver. */
+    private static void exactTypes(Connection conn) throws Exception {
+        try (Statement stmt = conn.createStatement()) {
+            stmt.execute("CREATE TABLE jdbc_exact (id NUMBER PRIMARY KEY, n NUMBER, z TIMESTAMP(6) WITH TIME ZONE)");
+        }
+        BigDecimal[] numbers = {
+            new BigDecimal("12345678901234567890.123456789012345678"),
+            new BigDecimal("-99999999999999999999999999999999999999"),
+            new BigDecimal("1E-130"),
+        };
+        OffsetDateTime[] instants = {
+            OffsetDateTime.parse("2024-03-01T12:00:00.555555+05:30"),
+            OffsetDateTime.parse("2024-03-01T23:30:00-03:30"),
+            OffsetDateTime.parse("1969-12-31T23:59:59Z"),
+        };
+        try (PreparedStatement insert = conn.prepareStatement("INSERT INTO jdbc_exact VALUES (?, ?, ?)")) {
+            for (int i = 0; i < numbers.length; i++) {
+                insert.setInt(1, i);
+                insert.setBigDecimal(2, numbers[i]);
+                insert.setObject(3, instants[i]);
+                require(insert.executeUpdate() == 1, "exact insert count mismatch");
+            }
+        }
+        try (Statement stmt = conn.createStatement();
+             ResultSet rs = stmt.executeQuery("SELECT id, n, z FROM jdbc_exact ORDER BY id")) {
+            for (int i = 0; i < numbers.length; i++) {
+                require(rs.next(), "exact row missing");
+                require(numbers[i].compareTo(rs.getBigDecimal(2)) == 0,
+                        "NUMBER mismatch: " + rs.getBigDecimal(2));
+                OffsetDateTime z = rs.getObject(3, OffsetDateTime.class);
+                require(instants[i].equals(z), "TIMESTAMPTZ mismatch: " + z);
+            }
+        }
+        conn.commit();
     }
 }

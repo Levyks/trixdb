@@ -49,7 +49,12 @@ fn malformed_guard_owner_fails_closed() {
         .physical_indexes()
         .find(|index| index.unique)
         .expect("unique index exists");
-    let guard_key = unique_index_guard_key(table.id, index.id, &[trixdb_core::Value::Int64(100)]);
+    let guard_key = unique_index_guard_key(
+        table.id,
+        index.id,
+        // Oracle INTEGER is NUMBER(38,0): keys use the decimal form.
+        &[trixdb_core::Value::Decimal(100.into())],
+    );
     {
         let mut txn = engine.storage().begin().unwrap();
         txn.put(0, guard_key, vec![0xde, 0xad]);

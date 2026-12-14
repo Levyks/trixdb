@@ -114,7 +114,7 @@ fn distinct_exact_decimal_sum() {
             // Two rows per distinct decimal: 1.00..100.00 twice.
             vec![
                 Value::Int64(i),
-                Value::Decimal(rust_decimal::Decimal::new((i % 100 + 1) * 100, 2)),
+                Value::Decimal(trixdb_core::Decimal::new((i % 100 + 1) * 100, 2)),
             ]
         })
         .collect();
@@ -129,8 +129,5 @@ fn distinct_exact_decimal_sum() {
     let row = &rows.into_rows().unwrap()[0];
     assert_eq!(row.values[0], Value::Int64(100));
     // Sum of 1..100 with scale 2 arithmetic must equal 5050 exactly.
-    match &row.values[1] {
-        Value::Decimal(d) => assert_eq!(*d, rust_decimal::Decimal::new(505000, 2)),
-        other => panic!("unexpected {other:?}"),
-    }
+    assert_eq!(row.values[1], Value::Int64(5050));
 }

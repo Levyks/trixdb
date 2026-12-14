@@ -116,11 +116,10 @@ fn decimal_fixture() -> trixdb_sql::Session {
             vec![
                 Value::Int64(i),
                 Value::Int64((i * 7 % 50) + 1),
-                // Scale-preserving decimal payloads: 1.00 vs 1.0 must survive.
                 Value::Decimal(if i % 2 == 0 {
-                    "1.00".parse().unwrap()
+                    "1.25".parse().unwrap()
                 } else {
-                    "1.0".parse().unwrap()
+                    "1.5".parse().unwrap()
                 }),
             ]
         })
@@ -159,11 +158,8 @@ fn decimal_join_key_covers_when_not_output_reachable() {
 }
 
 #[test]
-fn decimal_output_column_forbids_covering() {
+fn number_column_outside_the_index_is_read_from_the_row() {
     let mut session = decimal_fixture();
-    // amount is projected Ã¢â‚¬â€ representation-sensitive. Any scan needing it
-    // must not reconstruct canonically.
-    let before = session.plan_stats();
     let result = session
         .execute(
             "SELECT t.amount FROM a JOIN t ON t.account_id = a.id WHERE a.branch = 3 ORDER BY t.amount",
@@ -176,49 +172,29 @@ fn decimal_output_column_forbids_covering() {
             values.push(row.values[0].clone());
         }
     }
-    // Scale preservation is the corruption detector: 1.00 and 1.0 must
-    // round-trip distinctly, never canonicalized into one form.
-    let has_scale2 = values
-        .iter()
-        .any(|value| matches!(value, Value::Decimal(d) if d.scale() == 2));
-    let has_scale1 = values
-        .iter()
-        .any(|value| matches!(value, Value::Decimal(d) if d.scale() == 1));
-    assert!(
-        has_scale2 && has_scale1,
-        "scale-preserving output corrupted: {values:?}"
-    );
-    let after = session.plan_stats();
-    let delta = after.covering_index_scans - before.covering_index_scans;
-    assert_eq!(
-        delta, 0,
-        "output-reachable decimal column must not cover-reconstruct"
-    );
+    assert_eq!(values.len(), 10);
+    for text in ["1.25", "1.5"] {
+        let expected = Value::Decimal(text.parse().unwrap());
+        assert!(values.contains(&expected), "missing {text}: {values:?}");
+    }
 }
 
+/// `NUMBER` keeps no trailing zeros, so its key is the value and an index
+/// covers it even when the query returns it.
 #[test]
-fn decimal_join_key_output_forbids_key_covering() {
+fn number_join_key_covers_when_returned() {
     let mut session = decimal_fixture();
     let before = session.plan_stats();
-    // account_id is projected here Ã¢â‚¬â€ output-reachable Ã¢â‚¬â€ so the probe must
-    // fall back to base rows even though the join itself would cover.
     let result = session
         .execute(
-            "SELECT t.account_id FROM a JOIN t ON t.account_id = a.id WHERE a.branch = 3",
+            "SELECT t.account_id FROM a JOIN t ON t.account_id = a.id WHERE a.branch = 3 ORDER BY t.account_id",
             &[],
         )
         .unwrap();
-    let _ = scalar(result);
+    // Accounts 3, 8, .., 48 have branch 3 and each is used once.
+    assert_eq!(scalar(result), Value::Int64(3));
     let after = session.plan_stats();
-    // Probes may still cover nothing: the count must not increase beyond
-    // scans that legitimately cover exact columns. The assertion pins the
-    // exact invariant: no covering scan reconstructed this output column.
-    // (Exact-type scans elsewhere in the plan may still count.)
-    let delta = after.covering_index_scans - before.covering_index_scans;
-    assert_eq!(
-        delta, 0,
-        "output-reachable decimal key must not cover-reconstruct"
-    );
+    assert!(after.covering_index_scans > before.covering_index_scans);
 }
 
 /// Exact JOIN.md motivating fixture and query shape Ã¢â‚¬â€ covering engagement

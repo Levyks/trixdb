@@ -242,6 +242,10 @@ const TYPE_BYTES: u8 = 6;
 const TYPE_BOOL: u8 = 7;
 const TYPE_DATE: u8 = 8;
 const TYPE_DATEONLY: u8 = 9;
+const TYPE_TIMESTAMPTZ: u8 = 10;
+const TYPE_TIME: u8 = 11;
+const TYPE_INTERVAL_YM: u8 = 12;
+const TYPE_INTERVAL_DS: u8 = 13;
 
 fn encode_data_type(ty: &DataType) -> Vec<u8> {
     let mut out = Vec::new();
@@ -275,7 +279,30 @@ fn encode_data_type(ty: &DataType) -> Vec<u8> {
                 }
             }
         }
-        DataType::Timestamp => out.push(TYPE_TIMESTAMP),
+        DataType::Timestamp { precision } => {
+            out.push(TYPE_TIMESTAMP);
+            out.push(*precision);
+        }
+        DataType::TimestampTz { precision } => {
+            out.push(TYPE_TIMESTAMPTZ);
+            out.push(*precision);
+        }
+        DataType::Time { precision } => {
+            out.push(TYPE_TIME);
+            out.push(*precision);
+        }
+        DataType::IntervalYm { precision } => {
+            out.push(TYPE_INTERVAL_YM);
+            out.push(*precision);
+        }
+        DataType::IntervalDs {
+            day_precision,
+            fraction_precision,
+        } => {
+            out.push(TYPE_INTERVAL_DS);
+            out.push(*day_precision);
+            out.push(*fraction_precision);
+        }
         DataType::Date => out.push(TYPE_DATE),
         DataType::DateOnly => out.push(TYPE_DATEONLY),
         DataType::Bytes => out.push(TYPE_BYTES),
@@ -337,10 +364,25 @@ fn decode_data_type(data: &[u8]) -> Result<DataType, DbError> {
                 other => Err(corrupt(format!("invalid varchar presence tag {other}"))),
             }
         }
-        TYPE_TIMESTAMP => {
-            no_trailing(rest, "timestamp")?;
-            Ok(DataType::Timestamp)
-        }
+        TYPE_TIMESTAMP => Ok(DataType::Timestamp {
+            precision: decode_precision(rest)?,
+        }),
+        TYPE_TIMESTAMPTZ => Ok(DataType::TimestampTz {
+            precision: decode_precision(rest)?,
+        }),
+        TYPE_TIME => Ok(DataType::Time {
+            precision: decode_precision(rest)?,
+        }),
+        TYPE_INTERVAL_YM => Ok(DataType::IntervalYm {
+            precision: decode_precision(rest)?,
+        }),
+        TYPE_INTERVAL_DS => match rest {
+            [day, fraction] if *day <= 9 && *fraction <= 9 => Ok(DataType::IntervalDs {
+                day_precision: *day,
+                fraction_precision: *fraction,
+            }),
+            _ => Err(corrupt("bad interval precision")),
+        },
         TYPE_DATE => {
             no_trailing(rest, "date")?;
             Ok(DataType::Date)
@@ -358,6 +400,13 @@ fn decode_data_type(data: &[u8]) -> Result<DataType, DbError> {
             Ok(DataType::Bool)
         }
         other => Err(corrupt(format!("unknown data type tag {other}"))),
+    }
+}
+
+fn decode_precision(rest: &[u8]) -> Result<u8, DbError> {
+    match rest {
+        [precision] if *precision <= 9 => Ok(*precision),
+        _ => Err(corrupt("bad timestamp precision")),
     }
 }
 
