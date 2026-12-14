@@ -45,6 +45,10 @@ pub(crate) enum VirtualTable {
     UserTabCols,
     AllTabCols,
     AllTypes,
+    AllTriggerCols,
+    AllTabPrivs,
+    AllProcedures,
+    AllArguments,
 }
 
 fn virtual_table_for_name(name: &str) -> Option<VirtualTable> {
@@ -76,6 +80,10 @@ fn virtual_table_for_name(name: &str) -> Option<VirtualTable> {
         "USER_TAB_COLS" => Some(VirtualTable::UserTabCols),
         "ALL_TAB_COLS" => Some(VirtualTable::AllTabCols),
         "ALL_TYPES" => Some(VirtualTable::AllTypes),
+        "ALL_TRIGGER_COLS" => Some(VirtualTable::AllTriggerCols),
+        "ALL_TAB_PRIVS" => Some(VirtualTable::AllTabPrivs),
+        "ALL_PROCEDURES" => Some(VirtualTable::AllProcedures),
+        "ALL_ARGUMENTS" => Some(VirtualTable::AllArguments),
         _ => None,
     }
 }
@@ -151,6 +159,10 @@ fn virtual_schema(table: VirtualTable) -> Vec<ColumnMeta> {
             meta("DATA_LENGTH", int()),
             meta("NULLABLE", varchar()),
             meta("COLUMN_ID", int()),
+            meta("DATA_PRECISION", int()),
+            meta("DATA_SCALE", int()),
+            meta("CHAR_LENGTH", int()),
+            meta("DATA_TYPE_OWNER", varchar()),
         ],
         VirtualTable::AllTabColumns => vec![
             meta("OWNER", varchar()),
@@ -160,6 +172,10 @@ fn virtual_schema(table: VirtualTable) -> Vec<ColumnMeta> {
             meta("DATA_LENGTH", int()),
             meta("NULLABLE", varchar()),
             meta("COLUMN_ID", int()),
+            meta("DATA_PRECISION", int()),
+            meta("DATA_SCALE", int()),
+            meta("CHAR_LENGTH", int()),
+            meta("DATA_TYPE_OWNER", varchar()),
         ],
         VirtualTable::UserIndexes => vec![
             meta("INDEX_NAME", varchar()),
@@ -229,6 +245,52 @@ fn virtual_schema(table: VirtualTable) -> Vec<ColumnMeta> {
             meta("OWNER", varchar()),
             meta_nn("TYPE_NAME", varchar()),
             meta("TYPECODE", varchar()),
+        ],
+        // ALL_TRIGGER_COLS: trigger infrastructure does not exist, so the
+        // relation is honestly empty — but its reference column layout must
+        // resolve because the driver's getVersionColumns join binds against
+        // it even when no row can ever qualify.
+        VirtualTable::AllTriggerCols => vec![
+            meta("TRIGGER_OWNER", varchar()),
+            meta("TRIGGER_NAME", varchar()),
+            meta("TABLE_OWNER", varchar()),
+            meta("TABLE_NAME", varchar()),
+            meta("COLUMN_NAME", varchar()),
+            meta("COLUMN_LIST", varchar()),
+            meta("COLUMN_USAGE", varchar()),
+        ],
+        // ALL_TAB_PRIVS: no privilege system exists; object visibility is
+        // universal within the embedded database, so honestly empty rather
+        // than invented ALL-grants.
+        VirtualTable::AllTabPrivs => vec![
+            meta("GRANTOR", varchar()),
+            meta("GRANTEE", varchar()),
+            meta("TABLE_SCHEMA", varchar()),
+            meta("TABLE_NAME", varchar()),
+            meta("PRIVILEGE", varchar()),
+            meta("GRANTABLE", varchar()),
+        ],
+        // ALL_PROCEDURES/ALL_ARGUMENTS: stored procedures do not exist
+        // (anonymous blocks are wire-level execution, not cataloged
+        // objects), so both relations are honestly empty with reference
+        // layouts — the driver's getProcedures union binds against them.
+        VirtualTable::AllProcedures => vec![
+            meta("OWNER", varchar()),
+            meta("OBJECT_NAME", varchar()),
+            meta("PROCEDURE_NAME", varchar()),
+            meta("OBJECT_ID", int()),
+            meta("SUBPROGRAM_ID", int()),
+            meta("OVERLOAD", varchar()),
+        ],
+        VirtualTable::AllArguments => vec![
+            meta("OWNER", varchar()),
+            meta("OBJECT_NAME", varchar()),
+            meta("PACKAGE_NAME", varchar()),
+            meta("ARGUMENT_NAME", varchar()),
+            meta("IN_OUT", varchar()),
+            meta("DATA_LEVEL", int()),
+            meta("OBJECT_ID", int()),
+            meta("SUBPROGRAM_ID", int()),
         ],
         // ALL_USERS/USER_USERS: Oracle 19c reference leading columns. Columns
         // whose infrastructure does not exist (account status detail,
@@ -431,6 +493,18 @@ fn scan_relation_rows(
                     if all {
                         values.push(Value::Varchar(table_def.schema.clone()));
                     }
+                    let (precision, scale) = match column.data_type {
+                        DataType::Decimal { precision, scale } => (
+                            precision.map_or(Value::Null, |p| Value::Int64(i64::from(p))),
+                            scale.map_or(Value::Null, |s| Value::Int64(i64::from(s))),
+                        ),
+                        _ => (Value::Null, Value::Null),
+                    };
+                    let char_len = match column.data_type {
+                        DataType::Varchar { max_len: Some(len) } => Value::Int64(i64::from(len)),
+                        DataType::Varchar { max_len: None } => Value::Null,
+                        _ => Value::Int64(0),
+                    };
                     values.extend([
                         Value::Varchar(table_def.name.clone()),
                         Value::Varchar(column.name.clone()),
@@ -438,6 +512,10 @@ fn scan_relation_rows(
                         Value::Int64(data_len),
                         Value::Varchar(nullable.into()),
                         Value::Int64(column_id),
+                        precision,
+                        scale,
+                        char_len,
+                        Value::Null,
                     ]);
                     rows.push(Row::new(values));
                 }
@@ -459,6 +537,11 @@ fn scan_relation_rows(
                     if all {
                         values.push(Value::Varchar(view_def.schema.clone()));
                     }
+                    let char_len = match column.data_type {
+                        DataType::Varchar { max_len: Some(len) } => Value::Int64(i64::from(len)),
+                        DataType::Varchar { max_len: None } => Value::Null,
+                        _ => Value::Int64(0),
+                    };
                     values.extend([
                         Value::Varchar(view_def.name.clone()),
                         Value::Varchar(column.name.clone()),
@@ -466,6 +549,10 @@ fn scan_relation_rows(
                         Value::Int64(data_len),
                         Value::Varchar(nullable.into()),
                         Value::Int64(position as i64 + 1),
+                        Value::Null,
+                        Value::Null,
+                        char_len,
+                        Value::Null,
                     ]);
                     rows.push(Row::new(values));
                 }
@@ -608,6 +695,16 @@ fn scan_relation_rows(
         VirtualTable::AllTypes => {
             // Honestly empty: no user-defined type feature exists. The
             // driver's ALL_TYPES subquery decodes to its generic fallback.
+        }
+        VirtualTable::AllTriggerCols => {
+            // Honestly empty: triggers do not exist.
+        }
+        VirtualTable::AllTabPrivs => {
+            // Honestly empty: no privilege system exists; visibility is
+            // universal rather than grant-tracked.
+        }
+        VirtualTable::AllProcedures | VirtualTable::AllArguments => {
+            // Honestly empty: no stored-procedure feature exists.
         }
         VirtualTable::UserUsers | VirtualTable::AllUsers => {
             // TrixDB schemas are implicit: the honest user inventory is the

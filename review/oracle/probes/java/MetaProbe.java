@@ -20,6 +20,12 @@ public class MetaProbe {
                 {"getPrimaryKeys", ""},
                 {"getIndexInfo", ""},
                 {"getTypeInfo", ""},
+                {"getImportedKeys", ""},
+                {"getExportedKeys", ""},
+                {"getBestRowIdentifier", ""},
+                {"getVersionColumns", ""},
+                {"getTablePrivileges", ""},
+                {"getProcedures", ""},
             };
             int i = 0;
             for (String[] c : calls) {
@@ -35,7 +41,13 @@ public class MetaProbe {
                         case "getColumns": rs = md.getColumns(null, "SCOTT", "MP", "%"); break;
                         case "getPrimaryKeys": rs = md.getPrimaryKeys(null, "SCOTT", "MP"); break;
                         case "getIndexInfo": rs = md.getIndexInfo(null, "SCOTT", "MP", false, false); break;
-                        default: rs = md.getTypeInfo(); break;
+                        case "getTypeInfo": rs = md.getTypeInfo(); break;
+                        case "getImportedKeys": rs = md.getImportedKeys(null, "SCOTT", "MP"); break;
+                        case "getExportedKeys": rs = md.getExportedKeys(null, "SCOTT", "MP"); break;
+                        case "getBestRowIdentifier": rs = md.getBestRowIdentifier(null, "SCOTT", "MP", 0, false); break;
+                        case "getVersionColumns": rs = md.getVersionColumns(null, "SCOTT", "MP"); break;
+                        case "getTablePrivileges": rs = md.getTablePrivileges(null, "SCOTT", "MP"); break;
+                        default: rs = md.getProcedures(null, "SCOTT", "%"); break;
                     }
                     int rows = 0;
                     StringBuilder first = new StringBuilder();

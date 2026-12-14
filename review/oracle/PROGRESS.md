@@ -701,3 +701,55 @@ VERIFIED python-oracledb 4.0.2 thin: full refcursor round-trip — PL/SQL
 block, cursor open, fetch correct rows, plus plain SELECTs with numeric
 columns. ojdbc regression-checked simultaneously: RcProbe 3/3, MetaProbe
 6/6 still green — the driver-keyed divergence is correct in both directions.
+
+### HANG ROOT-CAUSE FIXED — TNS_CCAP_BIG_CHUNK_CLR capability mismatch (the original symptom class)
+The extended MetaProbe run exposed a client hang in getProcedures. Isolation
+evidence chain: the engine produced the honest error in microseconds
+in-process; simple error queries delivered fine through the wire; the
+getProcedures query and minimal reductions of it hung the client forever.
+Bisection pinned the trigger exactly: any error message over 252 bytes
+(pad=13 len=249 ok; pad=14 len=259 hang). Root cause in tnswire:
+`write_bytes_with_length` always emits the big-chunk CLR framing
+(`[0xFE][ub4 len][bytes]…[ub4 0]`), but SERVER_COMPILE_CAPS byte 37
+(`TNS_CCAP_TTC3`) did not advertise bit `0x20` (`TNS_CCAP_BIG_CHUNK_CLR`).
+ojdbc thin keys its CLR decode off the SERVER capability
+(`T4CConnection.hasServerCompileTimeCapability(37, 0x20)` →
+`useCLRBigChunks`): without the bit it reads raw single-byte chunk lengths
+(`unmarshalCLR` small-chunk path), misreads the first compact ub4 length
+byte as a tiny chunk, desynchronizes the stream and waits forever for bytes
+that never arrive — a silent client hang with the server idle, exactly the
+original application's symptom class. python-oracledb thin reads the
+big-chunk framing unconditionally, so advertising the bit is the coherent
+fix for every thin client (small-chunk writing would break python).
+Evidence: real Oracle 23.4 capture of a 433-byte error chunk framed
+`fe 02 01 b1` == compact ub4 — identical to the tnswire encoder.
+FIX: one bit in `src/wire.rs` SERVER_COMPILE_CAPS + regression tests
+(tnswire commit 5325af3). VERIFIED: error messages 229–919 bytes deliver
+correctly, getProcedures now fails fast and honestly in 62ms, python
+refcursor probe / RcProbe / HbProbe / MetaProbe all stay green.
+LESSON for the ledger: any undelivered error or wire desync is a potential
+silent client hang — wire-length framing at encoding boundaries (252/254)
+must be regression-tested at the threshold, not just below it.
+
+### Extended DatabaseMetaData matrix — 11/12 driver-verified
+MetaProbe extended to 12 operations: getSchemas, getTables, getColumns,
+getPrimaryKeys, getIndexInfo, getTypeInfo, getImportedKeys, getExportedKeys,
+getBestRowIdentifier, getVersionColumns, getTablePrivileges, getProcedures.
+Dictionary extensions (honest-empty where infrastructure does not exist):
+ALL_TAB_COLUMNS gained DATA_PRECISION/DATA_SCALE/CHAR_LENGTH/
+DATA_TYPE_OWNER as honest NULLs; ALL_TRIGGER_COLS, ALL_TAB_PRIVS,
+ALL_PROCEDURES, ALL_ARGUMENTS resolve with correct reference column layout
+and zero rows — the driver's joins bind against them even when no row can
+qualify. DRIVER-VERIFIED ojdbc8: 11/12 green including zero-row correct
+shapes for imported/exported keys, best-row identifier, version columns and
+table privileges. Remaining: getProcedures fails fast and honestly —
+`NOT EXISTS` (correlated semi/anti-join) is a real engine feature gap,
+tracked below.
+
+### Exact next actions
+1. EXISTS/NOT EXISTS correlated semi/anti-join — the last getProcedures
+   gap; significant planner+executor feature (probe-planning machinery
+   from scalar subqueries is the foundation).
+2. Hibernate frontier extension: sequences/identity columns, relationships.
+3. Driver matrix: ojdbc11/ODP.NET sweep.
+4. P6: full application acceptance.
