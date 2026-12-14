@@ -919,3 +919,16 @@ hooks) flow to it automatically once pushed.
 3. File-backend probe decomposition (commit_probe pattern) → if redb
    scan setup dominates, evaluate probe-side cursor caching.
 4. E9c borrowed-decode implementation against the recorded baselines.
+
+
+### Post-consolidation additions
+
+- Partition-merge pre-check (this commit): per-statement cost 1.97 -> 1.76us.
+  The remaining overhead is spread across statement-entry machinery with no
+  single dominant section — further reduction is the documented grind, not
+  one fix.
+- File-backend probe decomposition measurement: simple access paths cost
+  the SAME on file vs memory (point 2.71 vs 2.48us; 1-key index count 11.2
+  vs 11.0us) — the file-backend join gap is NOT a storage-access penalty.
+  It is specific to multi-probe join shapes and needs INL-specific
+  instrumentation; hypothesis updated in the residual notes.
