@@ -272,3 +272,40 @@ Components needed (dependency order):
      unblocks getPrimaryKeys/getImportedKeys/getExportedKeys.
 Also queued: ANALYZE TABLE no-op-vs-honest decision for getIndexInfo;
 ALL_TABLES/ALL_TAB_COLUMNS full reference column expansion for IDEs.
+
+## Session 2 end — P4.2 constraints COMPLETE; TWO metadata ops green (trixdb HEAD)
+
+- ALL_CONSTRAINTS/ALL_CONS_COLUMNS (+USER variants): real PK/unique constraint
+  rows, reference leading columns, honest enforcement metadata.
+- FIDELITY FIX: declared constraint names were silently dropped (sqlparser
+  puts inline `CONSTRAINT x` names on ColumnOptionDef wrapper, not variant).
+  PK declared names now become the primary-alias index name (shared Oracle
+  namespace, no format change). Inline + table-level covered.
+- DRIVER-VERIFIED ojdbc8 21.1.0.0: **getPrimaryKeys PASSES** (rows=1,
+  COLUMN_NAME=ID KEY_SEQ=1, reuse-ok) via exact frame-32 comma-join shape.
+  GREEN metadata ops: getSchemas, getPrimaryKeys. P7-blocked: getTables,
+  getTypeInfo, getColumns (+SYS_REFCURSOR). getIndexInfo additionally needs
+  an ANALYZE TABLE decision.
+- FRAME EVIDENCE harvested into this analysis (frames committed):
+  getColumns block queries ALL_TAB_COLS (not ALL_TAB_COLUMNS!) with
+  data_type_owner/virtual_column/user_generated/data_default, nested DECODE,
+  scalar subquery against ALL_TYPES, LIKE ESCAPE '/', in-vars assigned from
+  binds then `:4 := xyzzy`. Exact text in evidence-frame28.hex.
+- trixdb-sql full suite green incl. 10 dictionary tests.
+
+## Exact next actions (priority order)
+1. P7 scaffolding — highest value: everything else in metadata is blocked
+   here. Sub-slices: (a) minimal PL/SQL block recognizer in parser.rs for the
+   observed driver idiom: DECLARE section with `name type [:= default];`,
+   BEGIN, assignments `var := :N` / `:N := var`, `OPEN rc FOR <select>`,
+   END; (b) block executor producing refcursor out values; (c) tnswire
+   type-102 out-bind encode path + cursor frames. Frame-28 text is the
+   exact acceptance shape.
+2. ALL_TAB_COLS relation (superset incl. data_type_owner, virtual_column,
+   user_generated, data_default) — required by the getColumns query text.
+   ALL_TYPES minimal (scalar subquery target, may return zero rows honestly).
+3. LIKE ESCAPE semantics verification (Oracle '/' escape in driver queries).
+4. ANALYZE TABLE decision for getIndexInfo; full ALL_TABLES/ALL_TAB_COLUMNS
+   reference column expansion; catalog DDL timestamps extension.
+5. Standing: wire matrix lanes (oracledb-python, ODP.NET), DbSaci regression
+   green, check.py for ALL cargo, never push.
