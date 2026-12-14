@@ -17,6 +17,7 @@ pub use kv::{
     FORMAT_MARKER_KEY, FORMAT_MARKER_VALUE, InMemoryKv, KvPair, KvSnapshot, MemoryImage, OrderedKv,
     PartitionHandle, PartitionWrites, RedbDurability, RedbKv, Visit, Visitor, WriteOp,
 };
+pub use txn::{SIGNAL_CHECK, SIGNAL_PUBLISH};
 pub use txn::{
     CommitCompletion, CommitMetrics, CommitRequest, CommitWaiter, ConflictKey, FrozenReadView,
     LeaseRegistry, Publication, Savepoint, SavepointKind, SavepointUndo, SequenceNumber,
