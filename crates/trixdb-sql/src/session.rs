@@ -1050,6 +1050,12 @@ impl Session {
         sql: &str,
         binds: &[Value],
     ) -> Result<crate::prepared::Execution, DbError> {
+        // Anonymous PL/SQL blocks route to the procedural executor before any
+        // SQL parsing — DECLARE/BEGIN never reach sqlparser. Oracle dialect
+        // only; the detection is lexical (first significant word).
+        if matches!(self.config.dialect, crate::Dialect::Oracle) && crate::plsql::is_plsql_block(sql) {
+            return Box::pin(self.execute_block(sql, binds)).await;
+        }
         let (text, parsed) = self.prepare_execution(sql, binds).await?;
         let result = self
             .execute_parsed_core_with(&text, parsed.clone(), binds, None, None)
@@ -1127,6 +1133,102 @@ impl Session {
     /// The shared preamble of text execution: single-statement validation,
     /// pending-statement repair, parse caching and bind validation.
     /// Returns the single statement text and its cached parse.
+    /// Execute an anonymous PL/SQL block (P7a): sequential procedural
+    /// execution over a variable scope. Assignments evaluate their source
+    /// against the scope and the client binds; `OPEN <rc> FOR <query>` runs
+    /// the query through the ordinary execution path after host-reference
+    /// substitution and captures its streaming cursor in the variable;
+    /// assignments to `:N` targets collect out binds for the wire layer.
+    async fn execute_block(
+        &mut self,
+        sql: &str,
+        binds: &[Value],
+    ) -> Result<crate::prepared::Execution, DbError> {
+        use crate::plsql::{PlsqlOutBind, PlsqlStatement, PlsqlTarget, VarValue, eval_block_source};
+        use std::collections::HashMap;
+
+        let block = crate::plsql::parse_block(sql)?;
+        let mut vars: HashMap<String, VarValue> = HashMap::new();
+        for decl in &block.declarations {
+            let value = match &decl.default {
+                Some(source) => eval_block_source(source, binds, &mut vars, false)?,
+                None => VarValue::Null,
+            };
+            vars.insert(decl.name.clone(), value);
+        }
+
+        let mut out_binds: Vec<PlsqlOutBind> = Vec::new();
+        for statement in &block.statements {
+            match statement {
+                PlsqlStatement::Null => {}
+                PlsqlStatement::Assign { target, source } => match target {
+                    PlsqlTarget::Var(name) => {
+                        if !vars.contains_key(name) {
+                            return Err(DbError::Syntax(format!(
+                                "PL/SQL variable `{name}` is not declared (ORA-06550-style error)"
+                            )));
+                        }
+                        let value = eval_block_source(source, binds, &mut vars, false)?;
+                        if matches!(value, VarValue::Cursor(_)) {
+                            return Err(DbError::Unsupported(
+                                "cursor-to-variable assignment inside blocks is not implemented".into(),
+                            ));
+                        }
+                        vars.insert(name.clone(), value);
+                    }
+                    PlsqlTarget::Bind(label) => {
+                        // Cursor sources move out of the scope — Oracle's
+                        // out-bind capture semantics; the variable is no
+                        // longer open inside the block afterwards.
+                        let value = eval_block_source(source, binds, &mut vars, true)?;
+                        out_binds.push(PlsqlOutBind {
+                            label: label.clone(),
+                            value,
+                        });
+                    }
+                },
+                PlsqlStatement::OpenFor { var, select_sql } => {
+                    let declared = vars.get(var).map(|_| true).unwrap_or(false);
+                    if !declared {
+                        return Err(DbError::Syntax(format!(
+                            "PL/SQL cursor variable `{var}` is not declared"
+                        )));
+                    }
+                    let mut query_ast = crate::plsql::parse_open_query(select_sql)?;
+                    let scalars: HashMap<String, Value> = vars
+                        .iter()
+                        .filter_map(|(name, value)| match value {
+                            VarValue::Scalar(v) => Some((name.clone(), v.clone())),
+                            _ => None,
+                        })
+                        .collect();
+                    crate::plsql::substitute_host_references(&mut query_ast, &scalars, binds)?;
+                    let rendered = query_ast.to_string();
+                    let execution = Box::pin(self.execute(&rendered, &[])).await?;
+                    let cursor = match execution.outcome {
+                        crate::prepared::Outcome::Rows(cursor) => cursor,
+                        _ => {
+                            return Err(DbError::Internal(
+                                "OPEN FOR query did not produce a row cursor".into(),
+                            ));
+                        }
+                    };
+                    vars.insert(var.clone(), VarValue::Cursor(cursor));
+                }
+            }
+        }
+
+        let status = crate::prepared::SessionStatus {
+            in_transaction: self.txn.is_some(),
+            autocommit: self.effective_autocommit(),
+            warning_count: 0,
+        };
+        Ok(crate::prepared::Execution {
+            outcome: crate::prepared::Outcome::Plsql(out_binds),
+            status,
+        })
+    }
+
     async fn prepare_execution(
         &mut self,
         sql: &str,

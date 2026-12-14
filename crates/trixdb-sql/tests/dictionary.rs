@@ -209,7 +209,7 @@ async fn constraints_expose_primary_key_with_positions() {
     assert_eq!(result.len(), 1, "ITEMS has one PK column: {result:?}");
     assert_eq!(varchar(&result[0][0]), "ID");
     assert!(matches!(result[0][1], Value::Int64(1)));
-    assert_eq!(varchar(&result[0][2]), format!("SYS_C1_PK").as_str());
+    assert_eq!(varchar(&result[0][2]), "SYS_C1_PK");
 }
 
 #[tokio::test]

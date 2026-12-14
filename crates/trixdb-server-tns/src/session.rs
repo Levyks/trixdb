@@ -39,6 +39,17 @@ impl TrixdbBackend {
                     exhausted: false,
                 })))
             }
+            // P7a engine milestone: the block executor produces typed out
+            // binds; the wire contract for refcursor out values is the next
+            // stage. Until then the conversion fails explicitly rather than
+            // dropping the out binds — the exact legacy honesty rule.
+            Outcome::Plsql(out_binds) => Err(Error::ora(
+                6550,
+                format!(
+                    "PL/SQL block executed but wire encoding of its {} out bind(s) is not implemented yet",
+                    out_binds.len()
+                ),
+            )),
         }
     }
 }

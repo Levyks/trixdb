@@ -148,6 +148,10 @@ pub enum Outcome {
     Rows(QueryCursor),
     Mutation(MutationResult),
     Command,
+    /// An anonymous PL/SQL block executed; carries its out binds in
+    /// assignment order. Cursor out binds hold the streaming cursor produced
+    /// by the block's `OPEN ... FOR`.
+    Plsql(Vec<crate::plsql::PlsqlOutBind>),
 }
 
 /// An execution result plus the session state after it.
