@@ -678,3 +678,26 @@ derived tables with zero additional work, exactly as the layering intended.
 DRIVER-VERIFIED ojdbc8 + Hibernate 5.5.9: **full HbProbe green — bootstrap/
 validate, persist, readback, HQL-where (rows=1), pagination (rows=1,
 first-name=grace correct), update, delete — zero hangs throughout.**
+
+### P7-gap-1 CLOSED — python-oracledb refcursor framing fixed
+Three wire bugs fixed in tnswire, each byte-evidenced against the live
+Oracle 23.4 python-oracledb capture and the thin-driver cython source:
+1. The refcursor out-value describe hardcoded the jdbc layout for every
+   driver. Thin clients (python-oracledb, oracle-rs) consume the compact
+   thin describe — same structural divergence as query describes. Now keyed
+   on the same newer_describe_framing predicate, sharing the exact
+   per-column writer with the query describe so the two can never drift.
+2. Precision/scale in the thin describe are raw bytes, not compact sb1
+   (python-oracledb's own bind-metadata write side uses write_uint8 for
+   both — the layouts mirror). The compact-sb1 encoding is jdbc-only.
+   This was a LATENT BUG IN ALL PYTHON THIN QUERY DESCRIBES with nonzero
+   numeric precision — plain SELECT over a NUMBER column failed DPY-5002
+   before this fix and now returns correct rows.
+3. The return-parameters block omitted the registration-info length ub2
+   that python reads unconditionally; the client consumed the end-of-call
+   message type as a length and desynced. Real Oracle writes the zero
+   length exactly there (visible in the capture).
+VERIFIED python-oracledb 4.0.2 thin: full refcursor round-trip — PL/SQL
+block, cursor open, fetch correct rows, plus plain SELECTs with numeric
+columns. ojdbc regression-checked simultaneously: RcProbe 3/3, MetaProbe
+6/6 still green — the driver-keyed divergence is correct in both directions.
