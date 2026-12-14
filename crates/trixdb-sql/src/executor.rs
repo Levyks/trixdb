@@ -787,6 +787,244 @@ impl Executor for DistinctExec {
     }
 }
 
+/// Per-column value coercion applied to a set-operation branch whose column
+/// types are numeric-compatible with but narrower than the unified output
+/// type. Only widening numeric conversions exist here — the planner rejects
+/// every other pairing before construction. NULL passes through untouched.
+pub struct CoerceExec {
+    input: Box<dyn Executor>,
+    targets: Vec<DataType>,
+    schema: Vec<ColumnMeta>,
+}
+
+impl CoerceExec {
+    pub fn new(input: Box<dyn Executor>, targets: Vec<DataType>, schema: Vec<ColumnMeta>) -> Self {
+        Self { input, targets, schema }
+    }
+
+    fn coerce(value: &Value, target: &DataType) -> Result<Value, DbError> {
+        match (value, target) {
+            (Value::Null, _) => Ok(Value::Null),
+            (Value::Int64(v), DataType::Decimal { .. }) => {
+                Ok(Value::Decimal(rust_decimal::Decimal::from(*v)))
+            }
+            (Value::Int64(v), DataType::Float64) => Ok(Value::Float64(*v as f64)),
+            (Value::Decimal(v), DataType::Float64) => Ok(Value::Float64(
+                rust_decimal::prelude::ToPrimitive::to_f64(v).unwrap_or(f64::NAN),
+            )),
+            // Identity: the planner unifies only when the value already
+            // inhabits the target domain.
+            (value, _) => Ok(value.clone()),
+        }
+    }
+}
+
+impl Executor for CoerceExec {
+    fn schema(&self) -> &[ColumnMeta] {
+        &self.schema
+    }
+
+    fn next_row(&mut self) -> Result<Option<Row>, DbError> {
+        let Some(row) = self.input.next_row()? else {
+            return Ok(None);
+        };
+        let mut values = Vec::with_capacity(row.values.len());
+        for (value, target) in row.values.iter().zip(&self.targets) {
+            values.push(Self::coerce(value, target)?);
+        }
+        Ok(Some(Row::new(values)))
+    }
+}
+
+/// Concatenation of two row streams in order (UNION ALL semantics — no
+/// dedup, no reordering). Branch executors are fully typed at plan time;
+/// rows pass through unchanged.
+pub struct ConcatExec {
+    left: Option<Box<dyn Executor>>,
+    right: Option<Box<dyn Executor>>,
+    schema: Vec<ColumnMeta>,
+    limits: OperatorLimits,
+    examined: u64,
+}
+
+impl ConcatExec {
+    pub fn new(left: Box<dyn Executor>, right: Box<dyn Executor>, schema: Vec<ColumnMeta>) -> Self {
+        Self {
+            left: Some(left),
+            right: Some(right),
+            schema,
+            limits: OperatorLimits::default(),
+            examined: 0,
+        }
+    }
+
+    pub(crate) fn with_limits(mut self, limits: OperatorLimits) -> Self {
+        self.limits = limits;
+        self
+    }
+}
+
+impl Executor for ConcatExec {
+    fn schema(&self) -> &[ColumnMeta] {
+        &self.schema
+    }
+
+    fn next_row(&mut self) -> Result<Option<Row>, DbError> {
+        loop {
+            if let Some(left) = self.left.as_mut() {
+                self.examined += 1;
+                self.limits.poll_cancel(self.examined)?;
+                if let Some(row) = left.next_row()? {
+                    return Ok(Some(row));
+                }
+                self.left = None;
+                continue;
+            }
+            if let Some(right) = self.right.as_mut() {
+                self.examined += 1;
+                self.limits.poll_cancel(self.examined)?;
+                if let Some(row) = right.next_row()? {
+                    return Ok(Some(row));
+                }
+                self.right = None;
+            }
+            return Ok(None);
+        }
+    }
+}
+
+/// Which binary set operation a [`SetOpExec`] implements. Both share the
+/// "materialize the right keys, then stream-dedupe the left" shape; they
+/// differ only in the membership test.
+pub enum SetOpKind {
+    /// INTERSECT: emit deduped left rows whose key exists on the right.
+    Intersect,
+    /// EXCEPT / Oracle MINUS: emit deduped left rows whose key is absent
+    /// on the right.
+    Except,
+}
+
+/// Distinct-semantics binary set operation. Oracle evaluates INTERSECT and
+/// MINUS with implicit DISTINCT on both sides: duplicates collapse before
+/// membership is tested, and NULL keys compare equal to NULL keys (the same
+/// key-equality rules as DISTINCT, shared through `coerce_key_row` /
+/// `key_rows_equal`). The right side is materialized once as a key set; the
+/// left streams with dedupe tracking — memory is bounded by the distinct
+/// keys of both sides, charged to the operator budget.
+pub struct SetOpExec {
+    kind: SetOpKind,
+    left: Option<Box<dyn Executor>>,
+    right: Option<Box<dyn Executor>>,
+    schema: Vec<ColumnMeta>,
+    right_keys: Vec<Vec<Value>>,
+    seen_left: Vec<Vec<Value>>,
+    key_domains: Vec<Option<NumericDomain>>,
+    right_done: bool,
+    limits: OperatorLimits,
+    examined: u64,
+}
+
+impl SetOpExec {
+    pub fn new(
+        kind: SetOpKind,
+        left: Box<dyn Executor>,
+        right: Box<dyn Executor>,
+        schema: Vec<ColumnMeta>,
+    ) -> Self {
+        let key_domains = key_domains_for_types(schema.iter().map(|c| &c.data_type));
+        Self {
+            kind,
+            left: Some(left),
+            right: Some(right),
+            schema,
+            right_keys: Vec::new(),
+            seen_left: Vec::new(),
+            key_domains,
+            right_done: false,
+            limits: OperatorLimits::default(),
+            examined: 0,
+        }
+    }
+
+    pub(crate) fn with_limits(mut self, limits: OperatorLimits) -> Self {
+        self.limits = limits;
+        self
+    }
+
+    fn drain_right(&mut self) -> Result<(), DbError> {
+        let Some(mut right) = self.right.take() else {
+            return Ok(());
+        };
+        while let Some(row) = right.next_row()? {
+            self.examined += 1;
+            self.limits.poll_cancel(self.examined)?;
+            let key = coerce_key_row(&row.values, &self.key_domains)?;
+            let duplicate = self
+                .right_keys
+                .iter()
+                .any(|seen| key_rows_equal(seen, &key, &self.key_domains));
+            if !duplicate {
+                let retained: u64 = key
+                    .iter()
+                    .map(|v| estimate_row_bytes(&Row::new(vec![v.clone()])))
+                    .sum();
+                self.limits.charge_workspace(retained, "set operation")?;
+                self.right_keys.push(key);
+            }
+        }
+        self.right_done = true;
+        Ok(())
+    }
+}
+
+impl Executor for SetOpExec {
+    fn schema(&self) -> &[ColumnMeta] {
+        &self.schema
+    }
+
+    fn next_row(&mut self) -> Result<Option<Row>, DbError> {
+        if !self.right_done {
+            self.drain_right()?;
+        }
+        let Some(left) = self.left.as_mut() else {
+            return Ok(None);
+        };
+        while let Some(row) = left.next_row()? {
+            self.examined += 1;
+            self.limits.poll_cancel(self.examined)?;
+            let key = coerce_key_row(&row.values, &self.key_domains)?;
+            if self
+                .seen_left
+                .iter()
+                .any(|seen| key_rows_equal(seen, &key, &self.key_domains))
+            {
+                continue;
+            }
+            let member = self
+                .right_keys
+                .iter()
+                .any(|right| key_rows_equal(right, &key, &self.key_domains));
+            let emit = match self.kind {
+                SetOpKind::Intersect => member,
+                SetOpKind::Except => !member,
+            };
+            if emit {
+                let retained: u64 = key
+                    .iter()
+                    .map(|v| estimate_row_bytes(&Row::new(vec![v.clone()])))
+                    .sum();
+                self.limits.charge_workspace(retained, "set operation")?;
+                self.seen_left.push(key);
+                return Ok(Some(row));
+            }
+            // Non-emitted rows still count as seen for dedupe: Oracle's
+            // distinct semantics are about the key, not the emission.
+            self.seen_left.push(key);
+        }
+        Ok(None)
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct SortKey {
     pub expr: BoundExpr,

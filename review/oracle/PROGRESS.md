@@ -490,3 +490,64 @@ Performance obligations are individually tracked in PLAN.md P8.1–P8.14.
    re-execute-as-fetch — byte evidence in session-2 ledger); P7d MetaProbe
    driver verification.
 3. P2 SQL core continues after P7 unblocks metadata acceptance.
+
+---
+
+## Session 4 — P7 wire complete + set operations: 4/6 MetaProbe operations green
+
+### P7b/c/d refcursor wire path — COMPLETE (tnswire 88c9972, trixdb d9b83ec)
+- tnswire Reply::Plsql contract with typed out binds (cursor/scalar).
+- Wire encoding driver-verified byte-exact against real Oracle captures:
+  io-vector header (flag 0x05, directions 0x20 IN/0x10 OUT), cursor out
+  value = 0x4c length byte + full jdbc describe-info + ub2 cursor id +
+  trailing sb4 zero; re-execute 0x5E no-sql frame fetches refcursor rows
+  (rows + row-header, ORA-1403 when drained).
+- Return-parameters block: al8o4l array with >=3 entries (ojdbc indexes
+  [0..2] unconditionally — readRPA bytecode-decompiled spec).
+- SYS_REFCURSOR rejection gate removed from ttc.rs — the engine implements
+  the idiom.
+- RcProbe.java real ojdbc8 21.1.0.0: all 3 cases pass (dual-cursor,
+  table-cursor, input-scalars); correct rows/labels, connection reusable.
+- KNOWN GAP: python-oracledb refcursor fails DPY-5002 (read integer length
+  4 expecting <=2) — framing misalignment in the python driver's distinct
+  read path; capture decoded, fix iteration owed. Does not affect ojdbc.
+  Tracked as P7-gap-1.
+
+### Set operations — COMPLETE (this commit)
+UNION/UNION ALL/INTERSECT/EXCEPT/MINUS through the ordinary planner/executor:
+- planner.rs: recursive SetExpr planning (nested set ops, Query operands),
+  ORA-01789 column-count mismatch, ORA-01790 type-mismatch analogue,
+  numeric widening (Int64 < Decimal canonicalized < Float64) via CoerceExec,
+  varchar-length relaxation, first-branch naming (Oracle rule).
+- executor.rs: ConcatExec, SetOpExec (intersect/except hash-set semantics),
+  reuse of DistinctExec numeric-domain dedup — NULL keys compare equal in
+  dedup per Oracle. OperatorLimits cancellation/budgets attached everywhere.
+- ORDER BY over compound queries binds strictly against output column names
+  (input-carry strip disabled for set ops — the Oracle rule).
+- 8 engine tests incl. exact driver shapes; 477/477 package green; clippy
+  clean.
+
+### DRIVER-VERIFIED ojdbc8 21.1.0.0 MetaProbe — 4 of 6 operations pass
+- getSchemas: ok (1 row)
+- getTables: **ok** — real rows, correct TABLE_SCHEM/NAME/TYPE (was: plain-
+  SELECT rejection)
+- getPrimaryKeys: ok (correct COLUMN_NAME/KEY_SEQ)
+- getTypeInfo: **ok** — 28 rows, driver's literal-union query executes fully
+- Remaining frontier, both honest-fast with reusable connections:
+  - getColumns: SCOTT.ALL_TAB_COLS missing (dictionary relation — next)
+  - getIndexInfo: ANALYZE TABLE ... COMPUTE STATISTICS unsupported statement
+    (needs accept-and-noop decision — engine has no statistics)
+
+### Exact next actions
+1. ALL_TAB_COLS dictionary relation with driver-needed columns (data_type_
+   owner, char_length, data_default, virtual_column, user_generated) —
+   exact column list in session-2 ledger frame-28 extraction.
+2. Verify DECODE / LIKE ESCAPE '/' / substr coverage against the captured
+   getColumns query text; implement what is missing (P2 core).
+3. Correlated scalar subquery support check: (SELECT a.typecode FROM
+   ALL_TYPES a WHERE ...) — plus ALL_TYPES dictionary decision.
+4. ANALYZE TABLE handling decision (noop-accept vs honest-unsupported —
+   evidence: Hibernate never issues it; getIndexInfo is the only driver
+   path).
+5. P7-gap-1: python-oracledb refcursor framing iteration.
+6. Full MetaProbe pass + P5 metadata acceptance shaping.

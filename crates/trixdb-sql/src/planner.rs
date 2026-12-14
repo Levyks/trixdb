@@ -160,11 +160,12 @@ pub(crate) fn plan_query_with_column_usage<'t>(
             "locking, FOR XML/JSON, and pipe operators are not supported".into(),
         ));
     }
-    let SetExpr::Select(select) = query.body.as_ref() else {
+    let is_set_operation = matches!(query.body.as_ref(), SetExpr::SetOperation { .. });
+    if !is_set_operation && !matches!(query.body.as_ref(), SetExpr::Select(_)) {
         return Err(DbError::Unsupported(
-            "only plain SELECT query bodies are supported".into(),
+            "only SELECT and set-operation query bodies are supported".into(),
         ));
-    };
+    }
     let mut binder = Binder::new(ctx.binds, ctx.config, ctx.layout);
     let carry_input_for_order =
         query
@@ -200,18 +201,28 @@ pub(crate) fn plan_query_with_column_usage<'t>(
                 }
                 OrderByKind::All(_) => false,
             });
-    let planned = plan_select(
-        select,
-        ctx,
-        &mut binder,
-        carry_input_for_order,
-        column_usage,
-        true,
-        desc_order_hint,
-    )?;
+    let planned = match query.body.as_ref() {
+        SetExpr::Select(select) => plan_select(
+            select,
+            ctx,
+            &mut binder,
+            carry_input_for_order,
+            column_usage,
+            true,
+            desc_order_hint,
+        )?,
+        SetExpr::SetOperation { .. } => {
+            plan_set_operation_body(&query.body, ctx, &mut binder, column_usage)?
+        }
+        other => unreachable!("validated query body shape: {:?}", std::mem::discriminant(other)),
+    };
     let output_width = planned.output_schema.len();
     let mut exec = planned.exec;
     let deferred_exprs = planned.deferred_projection.as_ref();
+    // Set-operation output rows have no pre-projection input layout: ORDER BY
+    // binds strictly against output columns (the Oracle rule for compound
+    // queries), and the input-carry strip projection must not fire.
+    let carry_input_for_order = carry_input_for_order && !is_set_operation;
 
     if let Some(order_by) = &query.order_by {
         let OrderByKind::Expressions(expressions) = &order_by.kind else {
@@ -584,6 +595,209 @@ fn eval_u64_constant(expr: &Expr, binder: &mut Binder<'_>, context: &str) -> Res
         }
         _ => Err(negative),
     }
+}
+
+/// Unified column type for one set-operation branch pairing: numeric-family
+/// widening (Int64 < Decimal < Float64) and varchar-length relaxation are
+/// compatible; everything else is an honest mismatch. Returns the unified
+/// type plus whether each side needs row coercion.
+fn unify_branch_type(
+    left: &trixdb_core::DataType,
+    right: &trixdb_core::DataType,
+) -> Result<(trixdb_core::DataType, bool, bool), DbError> {
+    use trixdb_core::DataType as T;
+    if left == right {
+        return Ok((left.clone(), false, false));
+    }
+    let numeric = |t: &T| matches!(t, T::Decimal { .. } | T::Int64 | T::Float64);
+    if numeric(left) && numeric(right) {
+        let rank = |t: &T| match t {
+            T::Float64 => 3,
+            T::Decimal { .. } => 2,
+            _ => 1,
+        };
+        let widest = if rank(left) >= rank(right) { left } else { right };
+        // Numeric unification canonicalizes decimal parameters away: the
+        // union of NUMBER(5,2) and NUMBER(10,0) is unconstrained NUMBER.
+        let unified = match widest {
+            T::Decimal { .. } => T::Decimal { precision: None, scale: None },
+            other => other.clone(),
+        };
+        let left_coerce = left != &unified;
+        let right_coerce = right != &unified;
+        return Ok((unified, left_coerce, right_coerce));
+    }
+    if matches!(left, T::Varchar { .. }) && matches!(right, T::Varchar { .. }) {
+        return Ok((T::Varchar { max_len: None }, false, false));
+    }
+    Err(DbError::TypeMismatch(format!(
+        "set operation branches have incompatible column types {left:?} and {right:?} (ORA-01790-style error)"
+    )))
+}
+
+/// Plan one branch of a set operation into a row executor and its output
+/// schema. Sequence pseudocolumn projections are rejected honestly rather
+/// than silently misaligned.
+fn plan_set_branch<'t>(
+    body: &SetExpr,
+    ctx: &ReadContext<'_, 't>,
+    binder: &mut Binder<'_>,
+    column_usage: &QueryColumnUsage,
+) -> Result<(Box<dyn crate::executor::Executor>, Vec<ColumnMeta>), DbError> {
+    match body {
+        SetExpr::Select(select) => {
+            let planned = plan_select(select, ctx, binder, false, column_usage, true, false)?;
+            if planned.deferred_projection.is_some() {
+                return Err(DbError::Unsupported(
+                    "sequence pseudocolumns in set-operation branches are not supported".into(),
+                ));
+            }
+            Ok((planned.exec, planned.output_schema))
+        }
+        SetExpr::Query(query) => {
+            let usage = analyze_query_column_usage(query, ctx.config.dialect);
+            let _ = column_usage;
+            let planned = plan_query_with_column_usage(query, ctx, &usage)?;
+            if planned.deferred.is_some() {
+                return Err(DbError::Unsupported(
+                    "sequence pseudocolumns in set-operation branches are not supported".into(),
+                ));
+            }
+            let schema = planned.exec.schema().to_vec();
+            Ok((planned.exec, schema))
+        }
+        SetExpr::SetOperation { .. } => {
+            let planned = plan_set_operation_body(body, ctx, binder, column_usage)?;
+            Ok((planned.exec, planned.output_schema))
+        }
+        other => Err(DbError::Unsupported(format!(
+            "set-operation branch shape {other:?} is not supported"
+        ))),
+    }
+}
+
+/// Plan a UNION/INTERSECT/EXCEPT/MINUS query body. Oracle semantics:
+/// column names and types come from the FIRST branch; every branch must
+/// project the same number of columns (ORA-01789 otherwise); the operator
+/// is distinct-valued except UNION ALL; INTERSECT/EXCEPT/MINUS collapse
+/// duplicates on both sides with NULL-equal key semantics shared with
+/// DISTINCT. Type resolution is numeric widening plus varchar-length
+/// relaxation — anything else is the honest ORA-01790 analogue.
+fn plan_set_operation_body<'t>(
+    body: &SetExpr,
+    ctx: &ReadContext<'_, 't>,
+    binder: &mut Binder<'_>,
+    column_usage: &QueryColumnUsage,
+) -> Result<PlannedSelect, DbError> {
+    let SetExpr::SetOperation {
+        left,
+        op,
+        set_quantifier,
+        right,
+    } = body
+    else {
+        return Err(DbError::Internal(
+            "plan_set_operation_body called with a non-set-operation body".into(),
+        ));
+    };
+    use sqlparser::ast::{SetOperator, SetQuantifier};
+    match set_quantifier {
+        SetQuantifier::None | SetQuantifier::All | SetQuantifier::Distinct => {}
+        other => {
+            return Err(DbError::Unsupported(format!(
+                "set-operation quantifier {other:?} is not supported"
+            )));
+        }
+    }
+    if matches!(set_quantifier, SetQuantifier::All) && !matches!(op, SetOperator::Union) {
+        return Err(DbError::Unsupported(
+            "ALL quantifier is only valid for UNION in Oracle".into(),
+        ));
+    }
+
+    let (left_exec, left_schema) = plan_set_branch(left, ctx, binder, column_usage)?;
+    let (right_exec, right_schema) = plan_set_branch(right, ctx, binder, column_usage)?;
+    if left_schema.len() != right_schema.len() {
+        return Err(DbError::TypeMismatch(format!(
+            "set-operation branches project {} and {} columns (ORA-01789: query block has incorrect number of result columns)",
+            left_schema.len(),
+            right_schema.len()
+        )));
+    }
+
+    let mut unified_types = Vec::with_capacity(left_schema.len());
+    let mut left_targets: Vec<Option<trixdb_core::DataType>> = Vec::new();
+    let mut right_targets: Vec<Option<trixdb_core::DataType>> = Vec::new();
+    for (l, r) in left_schema.iter().zip(&right_schema) {
+        let (unified, lc, rc) = unify_branch_type(&l.data_type, &r.data_type)?;
+        left_targets.push(lc.then_some(unified.clone()));
+        right_targets.push(rc.then_some(unified.clone()));
+        unified_types.push(unified);
+    }
+    let output_schema: Vec<ColumnMeta> = left_schema
+        .iter()
+        .zip(&unified_types)
+        .map(|(l, t)| {
+            let mut col = l.clone();
+            col.data_type = t.clone();
+            col
+        })
+        .collect();
+
+    let limits = || {
+        crate::executor::OperatorLimits::new(ctx.cancel.clone(), ctx.config.operator_budget_bytes)
+    };
+    let wrap = |exec: Box<dyn crate::executor::Executor>,
+                targets: Vec<Option<trixdb_core::DataType>>,
+                schema: &Vec<ColumnMeta>|
+     -> Box<dyn crate::executor::Executor> {
+        if targets.iter().any(|t| t.is_some()) {
+            let coerced: Vec<trixdb_core::DataType> = targets
+                .iter()
+                .zip(schema.iter())
+                .map(|(t, c)| t.clone().unwrap_or_else(|| c.data_type.clone()))
+                .collect();
+            Box::new(crate::executor::CoerceExec::new(exec, coerced, schema.clone()))
+        } else {
+            exec
+        }
+    };
+    let left_exec = wrap(left_exec, left_targets, &output_schema);
+    let right_exec = wrap(right_exec, right_targets, &output_schema);
+
+    use crate::executor::{ConcatExec, DistinctExec, SetOpExec, SetOpKind};
+    let output_for_concat = output_schema.clone();
+    let distinct_default = !matches!(set_quantifier, SetQuantifier::All);
+    let exec: Box<dyn crate::executor::Executor> = match op {
+        SetOperator::Union => {
+            let concat: Box<dyn crate::executor::Executor> = Box::new(
+                ConcatExec::new(left_exec, right_exec, output_for_concat).with_limits(limits()),
+            );
+            if distinct_default {
+                Box::new(DistinctExec::new(concat).with_limits(limits()))
+            } else {
+                concat
+            }
+        }
+        SetOperator::Intersect => Box::new(
+            SetOpExec::new(SetOpKind::Intersect, left_exec, right_exec, output_schema.clone())
+                .with_limits(limits()),
+        ),
+        SetOperator::Except | SetOperator::Minus => Box::new(
+            SetOpExec::new(SetOpKind::Except, left_exec, right_exec, output_schema.clone())
+                .with_limits(limits()),
+        ),
+    };
+
+    Ok(PlannedSelect {
+        exec,
+        output_schema: output_schema.clone(),
+        projection: Vec::new(),
+        scan_ordering: None,
+        input_scope: scope_from_meta(&output_schema),
+        distinct: false,
+        deferred_projection: None,
+    })
 }
 
 fn plan_select<'t>(
