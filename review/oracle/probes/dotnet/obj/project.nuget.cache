@@ -1,0 +1,41 @@
+{
+  "version": 2,
+  "dgSpecHash": "sTTbH3cUORA=",
+  "success": true,
+  "projectFilePath": "C:\\Users\\Levyks\\dev\\libs\\trixdb\\review\\oracle\\probes\\dotnet\\Probe.csproj",
+  "expectedPackageFiles": [
+    "C:\\Users\\Levyks\\.nuget\\packages\\oracle.manageddataaccess.core\\23.5.1\\oracle.manageddataaccess.core.23.5.1.nupkg.sha512",
+    "C:\\Users\\Levyks\\.nuget\\packages\\system.configuration.configurationmanager\\8.0.0\\system.configuration.configurationmanager.8.0.0.nupkg.sha512",
+    "C:\\Users\\Levyks\\.nuget\\packages\\system.diagnostics.eventlog\\8.0.0\\system.diagnostics.eventlog.8.0.0.nupkg.sha512",
+    "C:\\Users\\Levyks\\.nuget\\packages\\system.diagnostics.performancecounter\\8.0.0\\system.diagnostics.performancecounter.8.0.0.nupkg.sha512",
+    "C:\\Users\\Levyks\\.nuget\\packages\\system.directoryservices.protocols\\8.0.0\\system.directoryservices.protocols.8.0.0.nupkg.sha512",
+    "C:\\Users\\Levyks\\.nuget\\packages\\system.security.cryptography.pkcs\\8.0.0\\system.security.cryptography.pkcs.8.0.0.nupkg.sha512",
+    "C:\\Users\\Levyks\\.nuget\\packages\\system.security.cryptography.protecteddata\\8.0.0\\system.security.cryptography.protecteddata.8.0.0.nupkg.sha512"
+  ],
+  "logs": [
+    {
+      "code": "NU1902",
+      "level": "Warning",
+      "message": "O pacote 'System.Security.Cryptography.Pkcs' 8.0.0 tem uma moderado vulnerabilidade de gravidade conhecida, https://github.com/advisories/GHSA-2fmv-rv2c-59x7",
+      "projectPath": "C:\\Users\\Levyks\\dev\\libs\\trixdb\\review\\oracle\\probes\\dotnet\\Probe.csproj",
+      "warningLevel": 1,
+      "filePath": "C:\\Users\\Levyks\\dev\\libs\\trixdb\\review\\oracle\\probes\\dotnet\\Probe.csproj",
+      "libraryId": "System.Security.Cryptography.Pkcs",
+      "targetGraphs": [
+        "net10.0"
+      ]
+    },
+    {
+      "code": "NU1903",
+      "level": "Warning",
+      "message": "O pacote 'System.Security.Cryptography.Pkcs' 8.0.0 tem uma alta vulnerabilidade de gravidade conhecida, https://github.com/advisories/GHSA-846f-f764-76mx",
+      "projectPath": "C:\\Users\\Levyks\\dev\\libs\\trixdb\\review\\oracle\\probes\\dotnet\\Probe.csproj",
+      "warningLevel": 1,
+      "filePath": "C:\\Users\\Levyks\\dev\\libs\\trixdb\\review\\oracle\\probes\\dotnet\\Probe.csproj",
+      "libraryId": "System.Security.Cryptography.Pkcs",
+      "targetGraphs": [
+        "net10.0"
+      ]
+    }
+  ]
+}

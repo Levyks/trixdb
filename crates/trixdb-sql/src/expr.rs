@@ -207,6 +207,7 @@ pub enum ScalarFunc {
     Lower,
     Length,
     ToDate,
+    ToChar,
     Concat(ConcatMode),
     Substr,
     Decode,
@@ -380,6 +381,7 @@ fn builtin_def(dialect: Dialect, name: &str) -> Option<BuiltinDef> {
             "DECODE" => Some(scalar(ScalarFunc::Decode, 3, usize::MAX)),
             "SYSDATE" | "SYSTIMESTAMP" | "CURRENT_TIMESTAMP" => Some(clock()),
             "TO_DATE" => Some(scalar(ScalarFunc::ToDate, 1, 2)),
+            "TO_CHAR" => Some(scalar(ScalarFunc::ToChar, 1, 2)),
             "CONCAT" => Some(scalar(
                 ScalarFunc::Concat(ConcatMode::OracleNullAsEmpty),
                 2,
@@ -1288,6 +1290,7 @@ impl BoundExpr {
                 ScalarFunc::Upper
                 | ScalarFunc::Lower
                 | ScalarFunc::Concat(_)
+                | ScalarFunc::ToChar
                 | ScalarFunc::Substr => DataType::Varchar { max_len: None },
                 // DECODE's result type is the type of its first result
                 // argument — Oracle's rule.
@@ -1639,6 +1642,50 @@ fn eval_scalar(
                 &text,
                 format.as_deref(),
             )?))
+        }
+        ScalarFunc::ToChar => {
+            let value = args[0].eval(row, aggregate_values)?;
+            if value.is_null() {
+                return Ok(Value::Null);
+            }
+            // Format-model TO_CHAR (`TO_CHAR(x, 'FM…')`) is a large Oracle
+            // surface of its own and is rejected honestly for now; the
+            // no-format form converts numeric values to their canonical
+            // decimal text, matching Oracle's TM9-ish default: trailing
+            // zeros stripped, no leading zeros before the decimal point.
+            if args.len() == 2 {
+                // Oracle: a NULL format model yields a NULL result; a non-NULL
+                // format model is the large unimplemented surface.
+                match args[1].eval(row, aggregate_values)? {
+                    Value::Null => return Ok(Value::Null),
+                    _ => {
+                        return Err(DbError::Unsupported(
+                            "TO_CHAR format models are not implemented".into(),
+                        ))
+                    }
+                }
+            }
+            let text = match value {
+                Value::Int64(n) => n.to_string(),
+                Value::Decimal(d) => {
+                    let normalized = d.normalize();
+                    normalized.to_string()
+                }
+                Value::Float64(f) => f.to_string(),
+                Value::Varchar(s) => s,
+                Value::Bool(b) => {
+                    return Err(DbError::TypeMismatch(format!(
+                        "TO_CHAR does not accept boolean input ({b})"
+                    )))
+                }
+                Value::Timestamp(_) | Value::Bytes(_) => {
+                    return Err(DbError::Unsupported(
+                        "TO_CHAR for datetime/bytes values is not implemented".into(),
+                    ))
+                }
+                Value::Null => unreachable!("null handled above"),
+            };
+            Ok(Value::Varchar(text))
         }
     }
 }

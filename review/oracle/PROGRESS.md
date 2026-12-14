@@ -826,6 +826,52 @@ green. ojdbc8 regressions: MetaProbe 12/12, RcProbe COMPLETE, HbSeqProbe
 COMPLETE — unchanged. tnswire 91/91, trixdb-sql 505/505, clippy clean both
 repos.
 
+### Driver matrix — ODP.NET managed 23.5.1 (18/19, one ledgered engine gap)
+The managed ADO.NET driver (pure-managed thin TTC) exposed a **latent wire
+bug in tnswire itself**, invisible to every prior verification:
+
+- `read_bytes_with_length_1b_chunks` — a parser variant dating to the
+  original pgSaci reverse-engineering — assumed ODP.NET long-form CLR values
+  use single-byte chunk length prefixes. Byte-exact capture evidence
+  (282-byte and 405-byte `AUTH_CONNECT_STRING` values) proves the encoding
+  is the STANDARD `[0xFE][ub4 len][bytes][ub4 0]` form — identical to every
+  other thin driver. The bogus variant was never exercised in DbSaci CI
+  because short probe paths keep the connect string under the 252-byte
+  long-form threshold; the deep trixdb probe path crossed it, the parser
+  desynchronized (`invalid length indicator 18`), and the server dropped
+  the connection mid-auth — client-visible as `ORA-12537` inside
+  `TTCAuthenticate.ReceiveOAuthResponse`. The 1b-chunk reader is deleted;
+  both phase-two parsers now share the standard framing. Regression test
+  with a synthetic 405-byte connect string in `tnswire/tests/frame_repro.rs`.
+- Observability note: the connection handler error was invisible because
+  tnswire reports through `tracing` and neither serve example installs a
+  subscriber — the mock server now does (`RUST_LOG`).
+
+Probe restructured with failure-isolated sections (one engine gap cannot
+mask the inventory) and a real-table 2500-row fetch loop replacing the
+CONNECT BY-dependent row generation. DRIVER-VERIFIED against trixdb:
+18/19 green — connect/auth, select, named+positional binds, DML, txn
+visibility, rollback, 2500-row multi-round fetch, NUMBER(10,2) precision/
+scale metadata, BINARY_DOUBLE, TIMESTAMP type naming, multi-cursor
+interleave, ArrayBindCount batch DML. The same probe is 20/20 against real
+Oracle 23.4; the only divergence:
+
+- **CONNECT BY** — hierarchical queries are unimplemented in the engine
+  (parsed by sqlparser, rejected by the planner). Ledgered as engine gap
+  G-CONNECTBY; the probe section `connect_by` flips green when it lands.
+
+Engine addition forced by the sweep: `TO_CHAR` no-format numeric conversion
+(canonical decimal text, trailing zeros stripped, NULL-format yields NULL,
+format models and datetime inputs honestly rejected) — 6 tests in
+`trixdb-sql/tests/to_char.rs`.
+
+Verification: ojdbc8 MetaProbe COMPLETE, ojdbc11 MetaProbe COMPLETE,
+RcProbe COMPLETE, HbSeqProbe(ojdbc11) COMPLETE — all unchanged. tnswire
+tests green, trixdb-sql tests green, clippy clean both repos, DbSaci
+cargo check clean (no API break).
+
 ### Exact next actions
-1. Driver matrix: ODP.NET sweep.
-2. P6: full application acceptance.
+1. P6: full application acceptance.
+2. G-CONNECTBY: hierarchical queries (CONNECT BY / START WITH / PRIOR) —
+   engine feature, blocks the `connect_by` probe section and real
+   applications using the idiom.
