@@ -309,3 +309,65 @@ ALL_TABLES/ALL_TAB_COLUMNS full reference column expansion for IDEs.
    reference column expansion; catalog DDL timestamps extension.
 5. Standing: wire matrix lanes (oracledb-python, ODP.NET), DbSaci regression
    green, check.py for ALL cargo, never push.
+
+## Session 3 — P7 wire protocol REVERSE-ENGINEERED from real Oracle captures
+
+Captured python-oracledb 4.0.2 thin AND ojdbc8 21.1 executing SYS_REFCURSOR
+blocks against real Oracle 23.4 (trixdb-bench-oracle container, FREEPDB1)
+through tnsdump proxy. Logs: /tmp/ora-capture.log, /tmp/ora-py.log (volatile —
+re-capturable; key frames decoded below). Reference implementation:
+github.com/oracle/python-oracledb thin driver (cloned /tmp/oracledb-src),
+whose write side is documented and read side is the authoritative spec for
+what a server must emit.
+
+### REFCURSOR protocol facts (verified against real wire bytes)
+
+1. EXECUTE request for a block: func 0x5e, options bitmask PARSE(0x01)
+   BIND(0x08) EXECUTE(0x20) PLSQL_BIND(0x400) (+0x20000 observed). Refcursor
+   out binds appear in the bind descriptor area with type byte 0x66 (102) —
+   confirmed in capture tail after `end;`.
+2. EXECUTE RESPONSE for PL/SQL with out binds is a message sequence:
+   first TNS_MSG_TYPE_IO_VECTOR (0x0b) — bind directions per bind
+   (INPUT/OUTPUT/INOUT per python base.pyx _process_io_vector) — then
+   TNS_MSG_TYPE_ROW_DATA (0x07) carrying out-bind values, then end-of-call.
+3. A SYS_REFCURSOR out-bind value inside row data is encoded as:
+   ub1 length byte, then a FULL DESCRIBE-INFO of the cursor's result columns
+   (same format as query describe — tnswire already emits these for queries),
+   then ub2 cursor id (python base.pyx ORA_TYPE_NUM_CURSOR branch).
+4. THE FETCH MECHANISM IS RE-EXECUTE, not TNS_FUNC_FETCH: both ojdbc8 and
+   python-oracledb fetch refcursor rows by sending a FULL EXECUTE frame
+   (0x5e) with cursor_id=<refcursor id>, sql_len=0 (no SQL text) and
+   num_iters=array size. python execute.pyx docstring: 'the statement refers
+   to a REF cursor (no sql is defined)' forces a full execute. Server
+   semantics: resume pulling rows from the already-open cursor.
+   CONSEQUENCE FOR TNSWIRE: server.rs currently answers ORA-01003 to
+   no-sql executes (statement-cache probe path) — must instead treat them as
+   re-execute/fetch when the named cursor is live. ojdbc frame example:
+   options 0x00028040 (FETCH 0x40 + NOT_PLSQL 0x8000 + 0x20000), iters=100.
+5. Rows response for re-executed refcursor = same shape as ordinary query
+   fetch: ROW_HEADER (0x06) + ROW_DATA (0x07) values + end-of-call with
+   ORA-01403 at EOF (localized server-side; english fine).
+6. ub4 header fields are fixed 4-byte big-endian (verified: sql_len=162
+   appears as 00 00 00 a2 immediately before SQL text at the al8i4 vector).
+   The leading header fields however did NOT align with python's documented
+   write order (cursor/ptr/sql_len) — the leading sql_len copy at byte 10 is
+   a VARIABLE-length encoding. DECODE UNFINISHED: exact header field layout
+   of ojdbc-variant frames is still empirically handled by tnswire's scan
+   parser — do not need perfect knowledge there since parse already works.
+7. What MATTERS for implementation is the RESPONSE side, which is fully
+   specified by python's read path: io vector layout (flag u1, num_requests
+   ub2, num_iters ub4, num_iters_this ub4, uac_len ub2, bitvec, rowid, then
+   1 byte direction per bind), describe-info (already implemented in
+   tnswire), row data values, end-of-call.
+
+### Implementation plan derived (P7 slices)
+- P7a engine: PL/SQL block recognizer+executor in trixdb-sql (general idiom
+  grammar: DECLARE vars, BEGIN, `var := expr` assignments, OPEN rc FOR
+  select, `:N := var` out assignments, END). Outcome carries out binds with
+  cursor values as streaming cursors.
+- P7b contract: tnswire Reply variant for out binds incl. cursor values.
+- P7c wire: encode io-vector + row-data-with-refcursor-describe + end-of-call
+  in execute response; register refcursor ids in the existing cursor table;
+  no-sql execute => re-execute/fetch from live cursor instead of ORA-01003
+  (keep ORA-01003 only when cursor unknown).
+- P7d driver-verify MetaProbe getTables/getColumns/getTypeInfo.
