@@ -234,6 +234,11 @@ pub enum PlsqlTarget {
 pub enum PlsqlStatement {
     Assign { target: PlsqlTarget, source: PlsqlSource },
     OpenFor { var: String, select_sql: String },
+    /// `name(args...);` — a procedure invocation. Arguments are consumed
+    /// with balanced-paren validation but not interpreted: the only honest
+    /// executions today are whitelisted no-ops whose arguments cannot
+    /// change engine state either way.
+    ProcedureCall { name: String },
     Null,
 }
 
@@ -470,12 +475,75 @@ pub fn parse_block(sql: &str) -> Result<PlsqlBlock, DbError> {
                 });
             }
             Some(Tok::Word(w)) if word.is_some() => {
+                // Distinguish `var := source ;` assignments from procedure
+                // invocations `name(...)` / `pkg.name(...)` by the token
+                // following the (possibly dotted) leading word.
+                let is_procedure = matches!(tokens.get(pos + 1), Some(Tok::LParen))
+                    || (matches!(tokens.get(pos + 1), Some(Tok::Other('.')))
+                        && matches!(tokens.get(pos + 2), Some(Tok::Word(_))));
+                if is_procedure {
+                    let mut name = w.clone();
+                    pos += 1;
+                    while matches!(tokens.get(pos), Some(Tok::Other('.'))) {
+                        pos += 1;
+                        match tokens.get(pos) {
+                            Some(Tok::Word(part)) => {
+                                name.push('.');
+                                name.push_str(part);
+                                pos += 1;
+                            }
+                            other => {
+                                return Err(DbError::Syntax(format!(
+                                    "expected identifier after `.` in procedure name, found {other:?}"
+                                )));
+                            }
+                        }
+                    }
+                    if !matches!(tokens.get(pos), Some(Tok::LParen)) {
+                        return Err(DbError::Syntax(format!(
+                            "expected `(` after procedure name `{name}`"
+                        )));
+                    }
+                    // Consume the argument list with balanced-paren
+                    // validation. String literals are lexed atoms, so parens
+                    // inside strings never affect the depth.
+                    let mut depth = 0i32;
+                    loop {
+                        match tokens.get(pos) {
+                            Some(Tok::LParen) => {
+                                depth += 1;
+                                pos += 1;
+                            }
+                            Some(Tok::RParen) => {
+                                depth -= 1;
+                                pos += 1;
+                                if depth == 0 {
+                                    break;
+                                }
+                            }
+                            Some(_) => pos += 1,
+                            None => {
+                                return Err(DbError::Syntax(
+                                    "unterminated procedure call argument list".into(),
+                                ));
+                            }
+                        }
+                    }
+                    if !matches!(tokens.get(pos), Some(Tok::Semicolon)) {
+                        return Err(DbError::Syntax(format!(
+                            "expected `;` after procedure call `{name}`"
+                        )));
+                    }
+                    pos += 1;
+                    statements.push(PlsqlStatement::ProcedureCall { name });
+                    continue;
+                }
                 // var := source ;
                 let target = PlsqlTarget::Var(w.clone());
                 pos += 1;
                 if !matches!(tokens.get(pos), Some(Tok::Assign)) {
                     return Err(DbError::Unsupported(format!(
-                        "PL/SQL statement forms beyond assignments and OPEN FOR are not implemented (near `{w}`)"
+                        "PL/SQL statement forms beyond assignments, procedure calls and OPEN FOR are not implemented (near `{w}`)"
                     )));
                 }
                 pos += 1;

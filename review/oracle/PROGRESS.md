@@ -790,6 +790,42 @@ correct on the wire). The probe is now a reusable oracle-vs-trixdb
 differential fixture: same output on both ends means behaviorally
 indistinguishable.
 
+### Driver matrix — ojdbc11 23.5 COMPLETE (12/12 + HbSeqProbe)
+The newest-generation thin driver needed three deltas over ojdbc8, all
+root-caused to byte-level evidence and driver-verified:
+
+1. getColumns reads `T.IDENTITY_COLUMN`/`T.VIRTUAL_COLUMN` (the 12c+
+   all_tab_cols surface) — IDENTITY_COLUMN added as an honest constant 'NO'
+   (identity columns do not exist in the engine; VIRTUAL was already there).
+2. getIndexInfo runs `begin DBMS_STATS.GATHER_TABLE_STATS(:1,:2); end;`
+   instead of ojdbc8's ANALYZE — the PL/SQL subset gained procedure-call
+   parsing (dotted names, balanced-paren argument validation) with a
+   whitelist executor: GATHER_TABLE_STATS is an honest noop for exactly the
+   documented ANALYZE reason (no cost statistics exist), every other
+   procedure errors unsupported.
+3. THE HANG CLASS, again: a PL/SQL block with zero OUT binds emitted an
+   empty row-data message (0x07) into the response stream — the driver's
+   next read picked it up as a malformed row descriptor (NPE inside
+   T4CTTIrxd.unmarshal, connection desync). Row data now omitted when no
+   outputs exist; regression-tested both directions.
+4. ojdbc11's close performs a session-state call (`0x60`, the 23.x driver's
+   opaque-token continuity handshake — present in the real-Oracle capture,
+   where the server answers with a blob the client echoes on later calls).
+   The piggyback strip did not know the function, fell back to opaque, and
+   the dispatch silently dropped the packet — the driver waits for a
+   response forever. Silent-drop is a hang-class bug regardless of
+   semantics: the function is now recognized and answered with the honest
+   unsupported error, which the driver tolerates gracefully (HbSeqProbe
+   completes, output byte-identical to real Oracle). Full implementation of
+   the continuity handshake is deferred as non-load-bearing for every
+   observed flow — recorded here as a known divergence.
+
+DRIVER-VERIFIED with real ojdbc11 23.5.0.24.07: MetaProbe 12/12 green,
+HbSeqProbe COMPLETE with zero hangs (oracle-parity output), NoopBlockProbe
+green. ojdbc8 regressions: MetaProbe 12/12, RcProbe COMPLETE, HbSeqProbe
+COMPLETE — unchanged. tnswire 91/91, trixdb-sql 505/505, clippy clean both
+repos.
+
 ### Exact next actions
-1. Driver matrix: ojdbc11/ODP.NET sweep.
+1. Driver matrix: ODP.NET sweep.
 2. P6: full application acceptance.

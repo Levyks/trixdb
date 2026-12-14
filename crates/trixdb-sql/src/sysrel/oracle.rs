@@ -234,6 +234,7 @@ fn virtual_schema(table: VirtualTable) -> Vec<ColumnMeta> {
                 meta("CHAR_LENGTH", int()),
                 meta_nn("VIRTUAL_COLUMN", varchar()),
                 meta_nn("USER_GENERATED", varchar()),
+                meta_nn("IDENTITY_COLUMN", varchar()),
             ]);
             cols
         }
@@ -646,6 +647,9 @@ fn scan_relation_rows(
                     char_len,
                     Value::Varchar("NO".into()),
                     Value::Varchar(user_generated.into()),
+                    // IDENTITY columns (GENERATED AS IDENTITY) do not exist
+                    // in this engine — an honest constant, like VIRTUAL.
+                    Value::Varchar("NO".into()),
                 ]);
                 rows.push(Row::new(values));
             };

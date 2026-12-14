@@ -1164,6 +1164,22 @@ impl Session {
         for statement in &block.statements {
             match statement {
                 PlsqlStatement::Null => {}
+                PlsqlStatement::ProcedureCall { name } => {
+                    // Whitelisted honest no-ops. DBMS_STATS.GATHER_TABLE_STATS
+                    // is the ojdbc11+ getIndexInfo statistics precursor; the
+                    // engine does not maintain cost statistics (the ANALYZE
+                    // statement is a documented noop-accept for the same
+                    // reason), so the honest execution of the gather is a
+                    // noop rather than fabricated rows in the statistics
+                    // columns. Every other procedure errors unsupported —
+                    // silently succeeding for unknown procedures would be
+                    // dishonest.
+                    if !name.eq_ignore_ascii_case("DBMS_STATS.GATHER_TABLE_STATS") {
+                        return Err(DbError::Unsupported(format!(
+                            "PL/SQL procedure `{name}` is not implemented"
+                        )));
+                    }
+                }
                 PlsqlStatement::Assign { target, source } => match target {
                     PlsqlTarget::Var(name) => {
                         if !vars.contains_key(name) {
