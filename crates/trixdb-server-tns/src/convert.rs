@@ -15,6 +15,11 @@ pub(crate) fn bind_to_value(bind: &BindValue) -> Result<Value> {
         BindValue::Temporal(v) => parse_temporal(v),
         BindValue::Boolean(v) => Ok(Value::Bool(*v)),
         BindValue::BinaryDouble(v) => Ok(Value::Float64(*v)),
+        // REFCURSOR binds are output channels; their execute-time bytes carry
+        // no input meaning. Null preserves positional alignment without
+        // inventing data — the PL/SQL idiom that produces real cursor results
+        // is engine-side work, not bind conversion.
+        BindValue::RefCursor => Ok(Value::Null),
     }
 }
 

@@ -106,6 +106,49 @@ real Oracle error frames (sybil bench infrastructure can capture).
     per goal §9 these are diagnostic-only, NOT acceptance evidence. The
     sanctioned bootstrap redirection pattern (hardcoded JDBC URL replacing
     the testcontainer) is confirmed in its diff. Worktree left untouched.
+## P1.2 ROOT CAUSE RESOLVED (wire parse layer)
+
+Frame-level analysis of the captured ojdbc8 getColumns execute frame
+(tnswire/tests/ojdbc-plsql-execute-frame.hex — permanent regression test):
+
+1. Declared sql_len (3419) EXACTLY matches the actual contiguous SQL text —
+   the frame is well-formed; both tnswire parsers were at fault in cascade.
+2. The scan parser correctly located the SQL, parsed all 4 bind descriptors,
+   the row marker and values — then `decode_bind_value` REJECTED Oracle type
+   102 (SYS_REFCURSOR), the driver's fourth (output) bind.
+3. The fallback then surfaced the STRICT parser's incidental desync error
+   ("execute SQL length does not match header"), masking the real cause —
+   `Err(_) => Err(strict_err)` precedence was backwards given strict only
+   matches oracle-rs/python-oracledb layouts exactly.
+
+FIXES (tnswire, uncommitted at this note):
+- `BindValue::RefCursor` variant; type 102 decodes without error (output
+  channel bytes carry no input meaning); substitution as input literal errors
+  honestly; trixdb-server-tns maps it to Value::Null preserving positional
+  alignment.
+- Scan error now wins over strict desync artifacts for non-underflow failures.
+- Regression test: real captured frame parses with sql + 4 binds verified.
+
+IMPORTANT STRUCTURAL FINDING for the program: JDBC metadata on this driver
+generation is implemented client-side as anonymous PL/SQL blocks with
+SYS_REFCURSOR outputs. Genuine DatabaseMetaData compatibility REQUIRES the
+`open <rc> for <query>` idiom execution — this elevates the P7 refcursor/
+anonymous-block stage from optional to metadata-critical. It is a general
+Oracle capability (CallableStatement refcursor idiom), not driver-specific
+interception.
+
+## Remaining hang investigation note
+
+No driver hang has been reproduced in any probed path. The reported
+application hang while "decoding a SQL error" remains unexplained by these
+results; candidate territory narrowed to: error responses to frames whose
+parse previously failed at the protocol level (interaction between the
+protocol error and driver state), describe-time errors, or batch/re-execute
+shapes. The req_seq=0 echo discrepancy in the JDBC error path remains a
+documented unresolved hypothesis — `server.rs` reads req_seq per request
+(`last_req_seq`) and the OCI path uses it, but `build_error_response_at`
+hardcodes 0 for thin/JDBC callers.
+
 - NEXT ACTIONS (exact):
   1. Determine why parse_execute_scan fails on the PL/SQL execute frame —
      frame28 bytes in evidence log (capture truncates at 4096; tnsdump.py
