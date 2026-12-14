@@ -736,6 +736,80 @@ impl TextCache {
     }
 }
 
+
+/// Statement-path section timing (E9 diagnostics): thread-local nanosecond
+/// counters over the fixed per-statement sections, following the same
+/// always-on cheap-counters idiom as the storage commit metrics. Read with
+/// [`stmt_section_times`] around measured sections; resets with
+/// [`reset_stmt_section_times`]. Overhead is one TLS read plus one addition
+/// per section per statement — nanoseconds next to the work measured.
+#[cfg(feature = "test-support")]
+pub struct StmtSectionTimes {
+    pub entry_nanos: u64,
+    pub plan_nanos: u64,
+    pub exec_nanos: u64,
+    pub close_nanos: u64,
+    pub statements: u64,
+}
+
+thread_local! {
+    static ST_ENTRY: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    static ST_PLAN: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    static ST_EXEC: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    static ST_CLOSE: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    static ST_COUNT: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(feature = "test-support")]
+fn st_add(counter: &'static std::thread::LocalKey<std::cell::Cell<u64>>, nanos: u64) {
+    counter.with(|c| c.set(c.get() + nanos));
+}
+
+#[cfg(not(feature = "test-support"))]
+fn st_add(_counter: &'static std::thread::LocalKey<std::cell::Cell<u64>>, _nanos: u64) {}
+
+/// Start-of-section clock. Compiles to a zero-cost placeholder without the
+/// test-support feature so the production statement path pays nothing.
+#[cfg(feature = "test-support")]
+fn st_clock() -> Option<std::time::Instant> {
+    Some(std::time::Instant::now())
+}
+
+#[cfg(not(feature = "test-support"))]
+fn st_clock() -> Option<std::time::Instant> {
+    None
+}
+
+#[cfg(feature = "test-support")]
+fn st_elapsed(clock: Option<std::time::Instant>) -> u64 {
+    clock.map(|c| c.elapsed().as_nanos() as u64).unwrap_or(0)
+}
+
+#[cfg(not(feature = "test-support"))]
+fn st_elapsed(_clock: Option<std::time::Instant>) -> u64 {
+    0
+}
+
+/// Reset the statement-section counters on this thread.
+#[cfg(feature = "test-support")]
+pub fn reset_stmt_section_times() {
+    for key in [&ST_ENTRY, &ST_PLAN, &ST_EXEC, &ST_CLOSE, &ST_COUNT] {
+        key.with(|c| c.set(0));
+    }
+}
+
+/// Read the accumulated statement-section counters on this thread.
+#[cfg(feature = "test-support")]
+pub fn stmt_section_times() -> StmtSectionTimes {
+    StmtSectionTimes {
+        entry_nanos: ST_ENTRY.with(|c| c.get()),
+        plan_nanos: ST_PLAN.with(|c| c.get()),
+        exec_nanos: ST_EXEC.with(|c| c.get()),
+        close_nanos: ST_CLOSE.with(|c| c.get()),
+        statements: ST_COUNT.with(|c| c.get()),
+    }
+}
+
 pub struct Session {
     engine: Engine,
     config: SessionConfig,
@@ -1157,6 +1231,7 @@ impl Session {
         // every executor this statement builds. The slot clears when the
         // boundary exits by any path, so a break can never cancel the wrong
         // generation.
+        let st_entry_start = st_clock();
         let (cancel, signal) = crate::cancel::Cancel::new();
         self.cancel_handle.install(signal);
         let slot_guard = CancelSlotGuard(Some(self.cancel_handle.clone()));
@@ -1313,6 +1388,11 @@ impl Session {
             .pinned_catalog
             .clone()
             .unwrap_or_else(|| self.engine.inner.catalog.pin());
+        let st_entry_end = st_clock();
+        if let (Some(end), Some(start)) = (st_entry_end, st_entry_start) {
+            st_add(&ST_ENTRY, end.duration_since(start).as_nanos() as u64);
+        }
+        st_add(&ST_COUNT, 1);
         let result = {
             let txn = self.txn.as_mut().expect("transaction ensured");
             let sequence_currval = &mut self.sequence_currval;
@@ -1335,6 +1415,8 @@ impl Session {
             )
             .await
         };
+        let st_exec_end = st_clock();
+        st_add(&ST_EXEC, st_elapsed(st_entry_end));
         if result.is_ok() {
             // A successful statement may have lazily created interval
             // partitions in committed mini-transactions; fold those additive
@@ -1407,6 +1489,7 @@ impl Session {
                     ));
                     slot_guard.disarm();
                 }
+                st_add(&ST_CLOSE, st_elapsed(st_exec_end));
                 Ok(result)
             }
             Err(error) => {
