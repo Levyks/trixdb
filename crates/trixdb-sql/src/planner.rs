@@ -862,6 +862,165 @@ fn plan_set_operation_body<'t>(
     })
 }
 
+
+/// Whether an AST expression contains a subquery anywhere — an EXISTS
+/// predicate or a scalar subquery. WHERE selections carrying one route
+/// through the filter-level capture pipeline instead of scan ownership.
+fn expr_has_subquery_syntax(expr: &Expr) -> bool {
+    use sqlparser::ast::Expr as E;
+    match expr {
+        E::Exists { .. } | E::Subquery(_) => true,
+        E::Nested(inner) => expr_has_subquery_syntax(inner),
+        E::UnaryOp { expr, .. } => expr_has_subquery_syntax(expr),
+        E::BinaryOp { left, right, .. } => {
+            expr_has_subquery_syntax(left) || expr_has_subquery_syntax(right)
+        }
+        E::IsNull(expr) | E::IsNotNull(expr) => expr_has_subquery_syntax(expr),
+        E::Between { expr, low, high, .. } => {
+            expr_has_subquery_syntax(expr)
+                || expr_has_subquery_syntax(low)
+                || expr_has_subquery_syntax(high)
+        }
+        E::InList { expr, list, .. } => {
+            expr_has_subquery_syntax(expr) || list.iter().any(expr_has_subquery_syntax)
+        }
+        E::Function(func) => match &func.args {
+            sqlparser::ast::FunctionArguments::List(list) => list
+                .args
+                .iter()
+                .any(|arg| match arg {
+                    sqlparser::ast::FunctionArg::Unnamed(
+                        sqlparser::ast::FunctionArgExpr::Expr(e),
+                    ) => expr_has_subquery_syntax(e),
+                    sqlparser::ast::FunctionArg::Named { arg, .. } => {
+                        if let sqlparser::ast::FunctionArgExpr::Expr(e) = arg {
+                            expr_has_subquery_syntax(e)
+                        } else {
+                            false
+                        }
+                    }
+                    _ => false,
+                }),
+            _ => false,
+        },
+        E::Case { operand, conditions, else_result, .. } => {
+            operand.as_deref().is_some_and(expr_has_subquery_syntax)
+                || conditions.iter().any(|when| {
+                    expr_has_subquery_syntax(&when.condition)
+                        || expr_has_subquery_syntax(&when.result)
+                })
+                || else_result.as_deref().is_some_and(expr_has_subquery_syntax)
+        }
+        _ => false,
+    }
+}
+
+/// Probe-plan captured scalar/EXISTS subqueries once each for shape
+/// validation and output typing, producing the runtime specs plus per-slot
+/// types. Shared by the projection-pipeline and WHERE-predicate capture
+/// processing; the rewrite and eval-wrap are position-specific and stay at
+/// the call sites.
+fn build_subquery_specs(
+    captures: &[crate::expr::ScalarSubqueryCapture],
+    ctx: &ReadContext<'_, '_>,
+) -> Result<(Vec<crate::executor::ScalarSubquerySpec>, Vec<DataType>), DbError> {
+    let storage = ctx.storage.clone().ok_or_else(|| {
+        DbError::Unsupported("subqueries are not supported in this execution context".into())
+    })?;
+    let catalog_pin = ctx.catalog_pin.clone().ok_or_else(|| {
+        DbError::Unsupported("subqueries are not supported in this execution context".into())
+    })?;
+    let mut specs = Vec::with_capacity(captures.len());
+    let mut slot_types = Vec::with_capacity(captures.len());
+    for capture in captures {
+        if capture.query.body.as_ref().to_string().is_empty() {
+            return Err(DbError::Internal("empty scalar subquery".into()));
+        }
+        // Probe-plan with NULL correlation purely for shape validation and
+        // output typing. Row data is never pulled here.
+        let used_outer = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let probe_ctx = ReadContext {
+            txn: ctx.txn,
+            frozen: ctx.frozen,
+            catalog: ctx.catalog,
+            config: ctx.config,
+            binds: ctx.binds,
+            layout: ctx.layout,
+            partition_trace: None,
+            explain_only: true,
+            view_path: ctx.view_path,
+            instr: None,
+            cancel: ctx.cancel.clone(),
+            subquery_outer: Some((capture.outer_scope.clone(), None)),
+            outer_used_out: Some(used_outer.clone()),
+            storage: Some(storage.clone()),
+            catalog_pin: Some(catalog_pin.clone()),
+        };
+        let probe_usage = analyze_query_column_usage(&capture.query, ctx.config.dialect);
+        let probe = plan_query_with_column_usage(&capture.query, &probe_ctx, &probe_usage)?;
+        let probe_schema = probe.exec.schema().to_vec();
+        drop(probe);
+        if probe_schema.len() != 1 {
+            return Err(DbError::TypeMismatch(format!(
+                "scalar subquery must return exactly one column, found {} (ORA-00913)",
+                probe_schema.len()
+            )));
+        }
+        let data_type = probe_schema[0].data_type.clone();
+        let correlated = used_outer.load(std::sync::atomic::Ordering::Relaxed);
+        slot_types.push(data_type.clone());
+        specs.push(crate::executor::ScalarSubquerySpec {
+            query: (*capture.query).clone(),
+            outer_scope: capture.outer_scope.clone(),
+            data_type,
+            correlated,
+            first_row_only: capture.first_row_only,
+        });
+    }
+    Ok((specs, slot_types))
+}
+
+/// Wrap a pipeline executor with per-row subquery evaluation: rows gain
+/// one appended value per spec, evaluated against the row itself.
+fn wrap_subquery_eval(
+    exec: Box<dyn Executor>,
+    input_meta: Vec<ColumnMeta>,
+    specs: Vec<crate::executor::ScalarSubquerySpec>,
+    ctx: &ReadContext<'_, '_>,
+) -> Result<Box<dyn Executor>, DbError> {
+    let storage = ctx.storage.clone().ok_or_else(|| {
+        DbError::Unsupported("subqueries are not supported in this execution context".into())
+    })?;
+    let catalog_pin = ctx.catalog_pin.clone().ok_or_else(|| {
+        DbError::Unsupported("subqueries are not supported in this execution context".into())
+    })?;
+    let runtime = std::sync::Arc::new(crate::executor::ScalarSubqueryRuntime {
+        storage,
+        catalog: catalog_pin,
+        frozen: std::sync::Arc::clone(ctx.frozen),
+        config: ctx.config.clone(),
+        binds: ctx.binds.to_vec(),
+        layout: ctx.layout.clone(),
+        cancel: ctx.cancel.clone(),
+    });
+    let mut appended_schema = input_meta;
+    for (slot, spec) in specs.iter().enumerate() {
+        appended_schema.push(ColumnMeta::new(
+            format!("__subquery_{slot}"),
+            spec.data_type.clone(),
+            true,
+        ));
+    }
+    let limits = crate::executor::OperatorLimits::new(
+        ctx.cancel.clone(),
+        ctx.config.operator_budget_bytes,
+    );
+    Ok(Box::new(
+        crate::executor::SubqueryEvalExec::new(exec, specs, appended_schema, runtime)
+            .with_limits(limits),
+    ))
+}
+
 fn plan_select<'t>(
     select: &Select,
     ctx: &ReadContext<'_, 't>,
@@ -886,9 +1045,20 @@ fn plan_select<'t>(
         ));
     }
 
+    // WHERE subqueries (EXISTS or scalar) evaluate through the filter-level
+    // capture pipeline below: the scan must not own or speculatively bind
+    // the selection, so the query takes the ordinary residual-filter path
+    // exactly as if it were not a simple table scan. Extraction still pushes
+    // the non-subquery conjuncts — subquery-bearing conjuncts never match
+    // the simple extraction shapes and stay residual naturally.
+    let selection_has_subquery = select
+        .selection
+        .as_ref()
+        .is_some_and(expr_has_subquery_syntax);
     let simple_table = select.from.len() == 1
         && select.from[0].joins.is_empty()
-        && matches!(select.from[0].relation, TableFactor::Table { .. });
+        && matches!(select.from[0].relation, TableFactor::Table { .. })
+        && !selection_has_subquery;
     // ROWNUM is Oracle-only syntax (D3.2): numbering exists only for Oracle
     // simple-table scans and multi-table Oracle queries. Scan ownership of the
     // selection is the coupled Oracle behavior; MySQL always uses ordinary
@@ -954,7 +1124,8 @@ fn plan_select<'t>(
     } else if let Some(filter) = relation.filter.take() {
         Some(filter)
     } else {
-        select
+        binder.allow_scalar_subqueries = true;
+        let bound = select
             .selection
             .as_ref()
             .map(|expr| drop_enforced_conjuncts(expr, &relation.enforced_conjuncts))
@@ -964,7 +1135,53 @@ fn plan_select<'t>(
                     .transpose()
             })
             .transpose()?
-            .flatten()
+            .flatten();
+        binder.allow_scalar_subqueries = false;
+        // WHERE captures evaluate below the filter: the pipeline gains the
+        // appended per-row existence/value columns first, then the
+        // rewritten predicate tests them like ordinary columns.
+        if !binder.scalar_subqueries.is_empty() {
+            if ctx.subquery_outer.is_some() {
+                return Err(DbError::Unsupported(
+                    "nested subqueries are not supported".into(),
+                ));
+            }
+            let captures = std::mem::take(&mut binder.scalar_subqueries);
+            let (specs, slot_types) = build_subquery_specs(&captures, ctx)?;
+            // ROWNUM sits in the scope but only enters rows physically when
+            // the numbering operator wraps the pipeline AFTER the ordinary
+            // filter — evaluation columns append at scan width instead.
+            // Mirroring that exact layout in the scope (hidden columns
+            // inserted ahead of ROWNUM) keeps every downstream index —
+            // ROWNUM references included — correct by construction.
+            let scan_width = relation
+                .scope
+                .columns
+                .iter()
+                .position(|column| column.name == "ROWNUM")
+                .unwrap_or(relation.scope.columns.len());
+            let input_meta = relation.scope.columns[..scan_width]
+                .iter()
+                .map(|column| ColumnMeta::new(column.name.clone(), column.data_type.clone(), true))
+                .collect();
+            for (slot, data_type) in slot_types.iter().enumerate() {
+                relation.scope.columns.insert(
+                    scan_width + slot,
+                    crate::expr::ScopeColumn::new(
+                        format!("__where_subquery_{slot}"),
+                        None,
+                        data_type.clone(),
+                        true,
+                    ),
+                );
+            }
+            relation.exec = wrap_subquery_eval(relation.exec, input_meta, specs, ctx)?;
+            bound
+                .map(|expr| crate::expr::rewrite_scalar_subqueries(expr, scan_width, &slot_types))
+                .transpose()?
+        } else {
+            bound
+        }
     };
     let (ordinary_predicate, rownum_predicate) = predicate
         .map(|predicate| split_rownum_predicate(predicate, &relation.scope))
@@ -1052,99 +1269,16 @@ fn plan_select<'t>(
                 "scalar subqueries in aggregate projections are not supported".into(),
             ));
         }
-        let storage = ctx.storage.clone().ok_or_else(|| {
-            DbError::Unsupported(
-                "scalar subqueries are not supported in this execution context".into(),
-            )
-        })?;
-        let catalog_pin = ctx.catalog_pin.clone().ok_or_else(|| {
-            DbError::Unsupported(
-                "scalar subqueries are not supported in this execution context".into(),
-            )
-        })?;
-        let mut specs = Vec::with_capacity(captures.len());
-        let mut slot_types = Vec::with_capacity(captures.len());
-        for capture in &captures {
-            if capture.query.body.as_ref().to_string().is_empty() {
-                return Err(DbError::Internal("empty scalar subquery".into()));
-            }
-            // Probe-plan with NULL correlation purely for shape validation
-            // and output typing. Row data is never pulled here.
-            let used_outer = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-            let probe_ctx = ReadContext {
-                txn: ctx.txn,
-                frozen: ctx.frozen,
-                catalog: ctx.catalog,
-                config: ctx.config,
-                binds: ctx.binds,
-                layout: ctx.layout,
-                partition_trace: None,
-                explain_only: true,
-                view_path: ctx.view_path,
-                instr: None,
-                cancel: ctx.cancel.clone(),
-                subquery_outer: Some((capture.outer_scope.clone(), None)),
-                outer_used_out: Some(used_outer.clone()),
-                storage: Some(storage.clone()),
-                catalog_pin: Some(catalog_pin.clone()),
-            };
-            let probe_usage = analyze_query_column_usage(&capture.query, ctx.config.dialect);
-            let probe = plan_query_with_column_usage(&capture.query, &probe_ctx, &probe_usage)?;
-            let probe_schema = probe.exec.schema().to_vec();
-            drop(probe);
-            if probe_schema.len() != 1 {
-                return Err(DbError::TypeMismatch(format!(
-                    "scalar subquery must return exactly one column, found {} (ORA-00913)",
-                    probe_schema.len()
-                )));
-            }
-            let data_type = probe_schema[0].data_type.clone();
-            let correlated = used_outer.load(std::sync::atomic::Ordering::Relaxed);
-            slot_types.push(data_type.clone());
-            specs.push(crate::executor::ScalarSubquerySpec {
-                query: (*capture.query).clone(),
-                outer_scope: capture.outer_scope.clone(),
-                data_type,
-                correlated,
-            });
-        }
+        let (specs, slot_types) = build_subquery_specs(&captures, ctx)?;
         // Rewrite placeholders into appended-column references. Slots append
-        // in capture order after the input width.
+        // in capture order after the physical input width — which includes
+        // any columns a WHERE-stage evaluation appended below.
         let input_width = input_scope.columns.len();
-        let rewrite = |expr: BoundExpr| -> Result<BoundExpr, DbError> {
-            crate::expr::rewrite_scalar_subqueries(expr, input_width, &slot_types)
-        };
         output_exprs = output_exprs
             .iter()
-            .map(|expr| rewrite(expr.clone()))
+            .map(|expr| crate::expr::rewrite_scalar_subqueries(expr.clone(), input_width, &slot_types))
             .collect::<Result<Vec<_>, _>>()?;
-        // Wrap the pre-projection pipeline: rows gain one appended value per
-        // slot, evaluated against the row itself.
-        let runtime = std::sync::Arc::new(crate::executor::ScalarSubqueryRuntime {
-            storage,
-            catalog: catalog_pin,
-            frozen: std::sync::Arc::clone(ctx.frozen),
-            config: ctx.config.clone(),
-            binds: ctx.binds.to_vec(),
-            layout: ctx.layout.clone(),
-            cancel: ctx.cancel.clone(),
-        });
-        let mut appended_schema = input_scope.column_meta(true);
-        for (slot, spec) in specs.iter().enumerate() {
-            appended_schema.push(ColumnMeta::new(
-                format!("__subquery_{slot}"),
-                spec.data_type.clone(),
-                true,
-            ));
-        }
-        let limits = crate::executor::OperatorLimits::new(
-            ctx.cancel.clone(),
-            ctx.config.operator_budget_bytes,
-        );
-        relation.exec = Box::new(
-            crate::executor::SubqueryEvalExec::new(relation.exec, specs, appended_schema, runtime)
-                .with_limits(limits),
-        );
+        relation.exec = wrap_subquery_eval(relation.exec, input_scope.column_meta(true), specs, ctx)?;
     }
 
     let mut raw_having = select

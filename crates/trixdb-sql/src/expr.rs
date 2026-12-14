@@ -276,6 +276,11 @@ fn bind_like_escape_char(
 pub struct ScalarSubqueryCapture {
     pub query: Box<sqlparser::ast::Query>,
     pub outer_scope: Scope,
+    /// EXISTS evaluation: row presence is the whole semantics, so per-row
+    /// evaluation stops at the first row instead of raising the multi-row
+    /// single-row-subquery error. Set when the capture comes from an
+    /// `EXISTS` predicate whose projection was rewritten to a constant.
+    pub first_row_only: bool,
 }
 
 #[derive(Clone)]
@@ -446,12 +451,55 @@ impl<'a> Binder<'a> {
                 self.scalar_subqueries.push(ScalarSubqueryCapture {
                     query: query.clone(),
                     outer_scope: scope.clone(),
+                    first_row_only: false,
                 });
                 // Type is refined by the planner's probe-plan rewrite before
                 // any consumer can observe it.
                 Ok(BoundExpr::ScalarSubquery {
                     slot,
                     data_type: DataType::Varchar { max_len: None },
+                })
+            }
+            Expr::Exists { subquery, negated } => {
+                if !self.allow_scalar_subqueries {
+                    return Err(DbError::Unsupported(
+                        "EXISTS subqueries are only supported in projection and WHERE positions"
+                            .into(),
+                    ));
+                }
+                // EXISTS semantics reduce to row presence: rewrite the
+                // projection to a constant so the evaluation value is
+                // non-null exactly when a row exists — `(SELECT <anything>)
+                // EXISTS` cannot use the first column's nullness, because
+                // `SELECT NULL FROM ...` rows exist with NULL values. The
+                // rewrite is semantics-preserving exactly because SQL
+                // defines EXISTS over row existence alone.
+                let mut query = (**subquery).clone();
+                let sqlparser::ast::SetExpr::Select(select) = query.body.as_mut() else {
+                    return Err(DbError::Unsupported(
+                        "EXISTS over set operations is not supported".into(),
+                    ));
+                };
+                select.projection = vec![sqlparser::ast::SelectItem::UnnamedExpr(Expr::Value(
+                    sqlparser::ast::ValueWithSpan {
+                        value: sqlparser::ast::Value::Number("1".into(), false),
+                        span: sqlparser::tokenizer::Span::empty(),
+                    },
+                ))];
+                let slot = self.scalar_subqueries.len();
+                self.scalar_subqueries.push(ScalarSubqueryCapture {
+                    query: Box::new(query),
+                    outer_scope: scope.clone(),
+                    first_row_only: true,
+                });
+                // EXISTS == the rewritten scalar IS NOT NULL; NOT EXISTS
+                // inverts. Both ride the ordinary IsNull machinery.
+                Ok(BoundExpr::IsNull {
+                    expr: Box::new(BoundExpr::ScalarSubquery {
+                        slot,
+                        data_type: DataType::Int64,
+                    }),
+                    negated: !*negated,
                 })
             }
             Expr::OuterJoin(_) => Err(DbError::Unsupported(

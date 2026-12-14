@@ -746,10 +746,33 @@ table privileges. Remaining: getProcedures fails fast and honestly —
 `NOT EXISTS` (correlated semi/anti-join) is a real engine feature gap,
 tracked below.
 
+### EXISTS/NOT EXISTS — COMPLETE, MetaProbe 12/12 driver-verified
+EXISTS predicates ride the scalar-subquery capture pipeline rather than a
+separate semi-join machinery: binding rewrites the subquery projection to
+a constant (SQL defines EXISTS over row existence alone — value nullness
+cannot proxy it, exactly the driver `SELECT NULL` shape), captures it with
+a first-row-only flag, and emits the ordinary IS [NOT] NULL test over the
+capture slot. WHERE-position capture processing inserts the evaluation
+operator below the filter and mirrors the appended columns as hidden scope
+columns ahead of ROWNUM, so every downstream index — ROWNUM references
+included — stays correct by construction (verified: ROWNUM + EXISTS in
+one query returns correct numbering). Scan ownership/extraction of the
+selection disables syntactically for subquery-bearing WHERE clauses, which
+routes them through the residual-filter path; simple conjuncts still
+extract. Per-row evaluation re-plans through the literal-baking machinery
+exactly like scalar subqueries, at the same documented cost. A side effect
+of the shared pipeline: scalar subqueries in WHERE positions now execute
+correctly too (previously honest-unsupported). Multi-row EXISTS never
+raises ORA-01427 — verified. EXISTS over set operations stays honest
+unsupported. 7 engine tests + driver verification: **MetaProbe 12/12 green
+with real ojdbc8 21.1.0.0 — the complete extended DatabaseMetaData matrix
+(getSchemas/getTables/getColumns/getPrimaryKeys/getIndexInfo/getTypeInfo/
+getImportedKeys/getExportedKeys/getBestRowIdentifier/getVersionColumns/
+getTablePrivileges/getProcedures), zero hangs, all shapes correct.**
+Regression: 504/504 trixdb-sql, clippy clean, HbProbe/RcProbe/python
+refcursor probe all still green.
+
 ### Exact next actions
-1. EXISTS/NOT EXISTS correlated semi/anti-join — the last getProcedures
-   gap; significant planner+executor feature (probe-planning machinery
-   from scalar subqueries is the foundation).
-2. Hibernate frontier extension: sequences/identity columns, relationships.
-3. Driver matrix: ojdbc11/ODP.NET sweep.
-4. P6: full application acceptance.
+1. Hibernate frontier extension: sequences/identity columns, relationships.
+2. Driver matrix: ojdbc11/ODP.NET sweep.
+3. P6: full application acceptance.

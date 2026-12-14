@@ -442,6 +442,9 @@ pub struct ScalarSubquerySpec {
     pub outer_scope: crate::expr::Scope,
     pub data_type: DataType,
     pub correlated: bool,
+    /// EXISTS evaluation: stop at the first row instead of raising the
+    /// multi-row error — row presence is the whole semantics.
+    pub first_row_only: bool,
 }
 
 /// Appends scalar-subquery values to every input row (one column per spec,
@@ -524,7 +527,7 @@ impl SubqueryEvalExec {
         let value = match first {
             None => Value::Null,
             Some(first_row) => {
-                if exec.next_row()?.is_some() {
+                if !spec.first_row_only && exec.next_row()?.is_some() {
                     return Err(DbError::TypeMismatch(
                         "single-row subquery returns more than one row (ORA-01427)".into(),
                     ));
