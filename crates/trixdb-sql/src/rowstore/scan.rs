@@ -1246,7 +1246,12 @@ pub struct LazyScan {
     range_end: Vec<u8>,
     phase: ScanPhase,
     point_done: bool,
+    /// Optional tracker populated with `(partition_id, row_key, raw_bytes)` for
+    /// `SELECT ... FOR UPDATE` row locking without altering row schemas.
+    last_row_loc: Option<std::sync::Arc<std::sync::Mutex<Option<RowLocation>>>>,
 }
+
+pub(crate) type RowLocation = (trixdb_core::PartitionId, Vec<u8>, Vec<u8>);
 
 impl LazyScan {
     /// Constructor with explicit scan direction. `desc` reverses only
@@ -1347,7 +1352,18 @@ impl LazyScan {
             range_end: Vec::new(),
             phase: ScanPhase::PartitionDone,
             point_done: false,
+            last_row_loc: None,
         }
+    }
+
+    pub(crate) fn with_row_loc_tracker(
+        mut self,
+        tracker: std::sync::Arc<std::sync::Mutex<Option<RowLocation>>>,
+    ) -> Self {
+        // FOR UPDATE needs physical base row keys & raw bytes; disable covering decode.
+        self.covering = None;
+        self.last_row_loc = Some(tracker);
+        self
     }
 
     /// Constructor with a pre-decided access path (J2): callers that probe
@@ -1489,6 +1505,7 @@ impl LazyScan {
             range_end: Vec::new(),
             phase: ScanPhase::PartitionDone,
             point_done: false,
+            last_row_loc: None,
         }
     }
 
@@ -1562,13 +1579,21 @@ impl LazyScan {
                 out.extend(values);
                 return Ok(true);
             }
-            if let Some((_key, bytes)) = self.row_chunk.pop_front() {
+            if let Some((key, bytes)) = self.row_chunk.pop_front() {
                 decode_scanned_row_into(
                     &bytes,
                     self.needed_columns.as_deref(),
                     self.instr.as_deref(),
                     out,
                 )?;
+                if let Some(tracker) = &self.last_row_loc {
+                    let pid = self
+                        .current_partition
+                        .as_ref()
+                        .map_or(0, |part| part.id);
+                    *tracker.lock().unwrap_or_else(|e| e.into_inner()) =
+                        Some((pid, key, bytes));
+                }
                 return Ok(true);
             }
             match self.phase {
@@ -1851,13 +1876,18 @@ impl LazyScan {
         key_scratch.clear();
         let mut chunk: std::collections::VecDeque<(Vec<u8>, Vec<u8>)> =
             std::collections::VecDeque::new();
+        let retain_keys = self.last_row_loc.is_some();
         self.read
             .scan_visit(partition, &start, &end, &mut |key, value| {
                 key_scratch.clear();
                 key_scratch.extend_from_slice(key);
                 chunk.push_back((
-                    Vec::new(),
-                    if copy_values {
+                    if retain_keys {
+                        key.to_vec()
+                    } else {
+                        Vec::new()
+                    },
+                    if copy_values || retain_keys {
                         value.to_vec()
                     } else {
                         Vec::new()
@@ -1919,13 +1949,18 @@ impl LazyScan {
         if let Some(instr) = &self.instr {
             instr.stats.count(&instr.stats.scan_visit_calls, 1);
         }
+        let retain_keys = self.last_row_loc.is_some();
         self.read
             .scan_visit_reverse(partition, &start, &end, &mut |key, value| {
                 key_scratch.clear();
                 key_scratch.extend_from_slice(key);
                 chunk.push_back((
-                    Vec::new(),
-                    if copy_values {
+                    if retain_keys {
+                        key.to_vec()
+                    } else {
+                        Vec::new()
+                    },
+                    if copy_values || retain_keys {
                         value.to_vec()
                     } else {
                         Vec::new()
@@ -2250,6 +2285,16 @@ pub(crate) struct ScanExec {
     schema: Vec<trixdb_core::ColumnMeta>,
     cancel: crate::cancel::Cancel,
     examined: u64,
+}
+
+impl ScanExec {
+    pub(crate) fn with_row_loc_tracker(
+        mut self,
+        tracker: std::sync::Arc<std::sync::Mutex<Option<RowLocation>>>,
+    ) -> Self {
+        self.scan = self.scan.with_row_loc_tracker(tracker);
+        self
+    }
 }
 
 impl ScanExec {

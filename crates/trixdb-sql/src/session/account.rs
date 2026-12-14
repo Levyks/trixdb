@@ -77,6 +77,8 @@ impl Session {
         self.pending_stat_churn.clear();
         self.saved_stat_churn = None;
         self.stat_savepoints.clear();
+        self.session_isolation = IsolationLevel::Snapshot;
+        self.txn_isolation = None;
         Ok(())
     }
 
@@ -129,11 +131,11 @@ impl Session {
                 self.config.timestamp_format = Some(format.clone());
             }
             SessionSetting::TimeZone(minutes) => self.config.time_zone_minutes = *minutes,
-            SessionSetting::Isolation(IsolationSetting::Serializable) => {}
+            SessionSetting::Isolation(IsolationSetting::Serializable) => {
+                self.session_isolation = IsolationLevel::Snapshot;
+            }
             SessionSetting::Isolation(IsolationSetting::ReadCommitted) => {
-                return Err(DbError::Unsupported(
-                    "READ COMMITTED is not supported".into(),
-                ));
+                self.session_isolation = IsolationLevel::ReadCommitted;
             }
         }
         // Cached plans bake session values and resolved names.

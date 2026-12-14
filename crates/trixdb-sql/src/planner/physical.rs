@@ -159,6 +159,12 @@ pub(crate) enum PhysicalPlan {
         offset: u64,
         output_schema: Vec<ColumnMeta>,
     },
+    ForUpdate {
+        input: Box<PhysicalPlan>,
+        mode: trixdb_storage::LockMode,
+        wait: trixdb_storage::LockWait,
+        output_schema: Vec<ColumnMeta>,
+    },
 }
 
 impl PhysicalPlan {
@@ -178,7 +184,8 @@ impl PhysicalPlan {
             | Self::Window { output_schema, .. }
             | Self::SetOp { output_schema, .. }
             | Self::Sort { output_schema, .. }
-            | Self::Limit { output_schema, .. } => output_schema,
+            | Self::Limit { output_schema, .. }
+            | Self::ForUpdate { output_schema, .. } => output_schema,
             Self::EmptyVec { schema }
             | Self::Scan(PhysicalScanSpec { schema, .. })
             | Self::MergeJoin { schema, .. }
@@ -198,7 +205,7 @@ pub(crate) fn build_query_executor(
     physical: PhysicalQuery,
     ctx: &ReadContext<'_, '_>,
 ) -> Result<PlannedQuery, DbError> {
-    let exec = build_node(physical.plan, ctx)?;
+    let exec = build_node(physical.plan, ctx, None)?;
     let deferred = match physical.deferred_projection {
         Some(exprs) => Some(DeferredProjection {
             exprs: resolve_sequence_identities(exprs, ctx.catalog)?,
@@ -209,7 +216,11 @@ pub(crate) fn build_query_executor(
     Ok(PlannedQuery { exec, deferred })
 }
 
-fn build_node(plan: PhysicalPlan, ctx: &ReadContext<'_, '_>) -> Result<Box<dyn Executor>, DbError> {
+fn build_node(
+    plan: PhysicalPlan,
+    ctx: &ReadContext<'_, '_>,
+    row_loc_tracker: Option<&std::sync::Arc<std::sync::Mutex<Option<crate::rowstore::RowLocation>>>>,
+) -> Result<Box<dyn Executor>, DbError> {
     let limits = || OperatorLimits::new(ctx.cancel.clone(), ctx.config.operator_budget_bytes);
     Ok(match plan {
         PhysicalPlan::Dual { output_schema } => {
@@ -218,7 +229,11 @@ fn build_node(plan: PhysicalPlan, ctx: &ReadContext<'_, '_>) -> Result<Box<dyn E
         PhysicalPlan::EmptyVec { schema } => Box::new(VecExec::new(schema, Vec::new())),
         PhysicalPlan::Scan(mut spec) => {
             if let Some(scan) = spec.scan.take() {
-                Box::new(ScanExec::new(scan, spec.schema, ctx.cancel.clone()))
+                let mut exec = ScanExec::new(scan, spec.schema, ctx.cancel.clone());
+                if let Some(tracker) = row_loc_tracker {
+                    exec = exec.with_row_loc_tracker(Arc::clone(tracker));
+                }
+                Box::new(exec)
             } else {
                 Box::new(VecExec::new(spec.schema, Vec::new()))
             }
@@ -243,17 +258,17 @@ fn build_node(plan: PhysicalPlan, ctx: &ReadContext<'_, '_>) -> Result<Box<dyn E
         PhysicalPlan::Filter {
             input, predicate, ..
         } => {
-            let child = build_node(*input, ctx)?;
+            let child = build_node(*input, ctx, row_loc_tracker)?;
             Box::new(FilterExec::new(child, predicate).with_limits(limits()))
         }
         PhysicalPlan::Rownum { input, .. } => {
-            let child = build_node(*input, ctx)?;
+            let child = build_node(*input, ctx, row_loc_tracker)?;
             Box::new(RownumExec::new(child))
         }
         PhysicalPlan::RownumFilter {
             input, predicate, ..
         } => {
-            let child = build_node(*input, ctx)?;
+            let child = build_node(*input, ctx, row_loc_tracker)?;
             Box::new(RownumFilterExec::new(child, predicate).with_limits(limits()))
         }
         PhysicalPlan::ConnectBy {
@@ -265,7 +280,7 @@ fn build_node(plan: PhysicalPlan, ctx: &ReadContext<'_, '_>) -> Result<Box<dyn E
             scan_width,
             ..
         } => {
-            let child = build_node(*input, ctx)?;
+            let child = build_node(*input, ctx, None)?;
             Box::new(
                 ConnectByExec::new(child, condition, start_with, nocycle, has_prior, scan_width)
                     .with_limits(limits()),
@@ -280,8 +295,8 @@ fn build_node(plan: PhysicalPlan, ctx: &ReadContext<'_, '_>) -> Result<Box<dyn E
             residual,
             schema,
         } => {
-            let left_exec = build_node(*left, ctx)?;
-            let right_exec = build_node(*right, ctx)?;
+            let left_exec = build_node(*left, ctx, None)?;
+            let right_exec = build_node(*right, ctx, None)?;
             Box::new(
                 MergeJoinExec::new(
                     left_exec, right_exec, left_key, right_key, domain, residual, schema,
@@ -301,7 +316,7 @@ fn build_node(plan: PhysicalPlan, ctx: &ReadContext<'_, '_>) -> Result<Box<dyn E
             left_key_types,
             output_reachable,
         } => {
-            let left_exec = build_node(*left, ctx)?;
+            let left_exec = build_node(*left, ctx, None)?;
             Box::new(
                 IndexedNestedLoopExec::new(
                     left_exec,
@@ -329,8 +344,8 @@ fn build_node(plan: PhysicalPlan, ctx: &ReadContext<'_, '_>) -> Result<Box<dyn E
             residual,
             ..
         } => {
-            let left_exec = build_node(*left, ctx)?;
-            let right_exec = build_node(*right, ctx)?;
+            let left_exec = build_node(*left, ctx, None)?;
+            let right_exec = build_node(*right, ctx, None)?;
             Box::new(
                 HashJoinExec::new(
                     left_exec, right_exec, join_type, left_keys, right_keys, residual,
@@ -345,8 +360,8 @@ fn build_node(plan: PhysicalPlan, ctx: &ReadContext<'_, '_>) -> Result<Box<dyn E
             predicate,
             ..
         } => {
-            let left_exec = build_node(*left, ctx)?;
-            let right_exec = build_node(*right, ctx)?;
+            let left_exec = build_node(*left, ctx, None)?;
+            let right_exec = build_node(*right, ctx, None)?;
             Box::new(JoinExec::new(left_exec, right_exec, join_type, predicate).with_limits(limits()))
         }
         PhysicalPlan::UsingCoalesce {
@@ -355,7 +370,7 @@ fn build_node(plan: PhysicalPlan, ctx: &ReadContext<'_, '_>) -> Result<Box<dyn E
             physical_width,
             ..
         } => {
-            let child = build_node(*input, ctx)?;
+            let child = build_node(*input, ctx, None)?;
             Box::new(UsingCoalesceExec::new(
                 child,
                 &coalesce_pairs,
@@ -372,7 +387,7 @@ fn build_node(plan: PhysicalPlan, ctx: &ReadContext<'_, '_>) -> Result<Box<dyn E
             physical_schema,
             carry_input_for_order,
         } => {
-            let child = build_node(*input, ctx)?;
+            let child = build_node(*input, ctx, None)?;
             let agg = HashAggregateExec::new(
                 child,
                 input_width,
@@ -389,11 +404,11 @@ fn build_node(plan: PhysicalPlan, ctx: &ReadContext<'_, '_>) -> Result<Box<dyn E
             })
         }
         PhysicalPlan::Project { input, exprs, schema } => {
-            let child = build_node(*input, ctx)?;
+            let child = build_node(*input, ctx, row_loc_tracker)?;
             Box::new(ProjectExec::new(child, exprs, schema))
         }
         PhysicalPlan::ProjectWithInputCarry { input, exprs, schema } => {
-            let child = build_node(*input, ctx)?;
+            let child = build_node(*input, ctx, row_loc_tracker)?;
             Box::new(ProjectExec::new_with_input_carry(child, exprs, schema))
         }
         PhysicalPlan::Window {
@@ -401,7 +416,7 @@ fn build_node(plan: PhysicalPlan, ctx: &ReadContext<'_, '_>) -> Result<Box<dyn E
             specs,
             output_schema,
         } => {
-            let child = build_node(*input, ctx)?;
+            let child = build_node(*input, ctx, None)?;
             Box::new(crate::executor::WindowExec::new(
                 child,
                 specs,
@@ -410,7 +425,7 @@ fn build_node(plan: PhysicalPlan, ctx: &ReadContext<'_, '_>) -> Result<Box<dyn E
             ))
         }
         PhysicalPlan::Distinct { input, width, .. } => {
-            let child = build_node(*input, ctx)?;
+            let child = build_node(*input, ctx, None)?;
             Box::new(if let Some(width) = width {
                 DistinctExec::new_with_width(child, width).with_limits(limits())
             } else {
@@ -425,8 +440,8 @@ fn build_node(plan: PhysicalPlan, ctx: &ReadContext<'_, '_>) -> Result<Box<dyn E
             right_coercions,
             output_schema,
         } => {
-            let mut left_exec = build_node(*left, ctx)?;
-            let mut right_exec = build_node(*right, ctx)?;
+            let mut left_exec = build_node(*left, ctx, None)?;
+            let mut right_exec = build_node(*right, ctx, None)?;
             if let Some(coerced) = left_coercions {
                 left_exec = Box::new(CoerceExec::new(left_exec, coerced, output_schema.clone()));
             }
@@ -448,7 +463,7 @@ fn build_node(plan: PhysicalPlan, ctx: &ReadContext<'_, '_>) -> Result<Box<dyn E
             }
         }
         PhysicalPlan::Sort { input, keys, .. } => {
-            let child = build_node(*input, ctx)?;
+            let child = build_node(*input, ctx, None)?;
             Box::new(SortExec::new(child, keys).with_limits(limits()))
         }
         PhysicalPlan::Limit {
@@ -457,8 +472,30 @@ fn build_node(plan: PhysicalPlan, ctx: &ReadContext<'_, '_>) -> Result<Box<dyn E
             offset,
             ..
         } => {
-            let child = build_node(*input, ctx)?;
+            let child = build_node(*input, ctx, row_loc_tracker)?;
             Box::new(LimitExec::new(child, limit, offset))
+        }
+        PhysicalPlan::ForUpdate {
+            input, mode, wait, ..
+        } => {
+            if let Some(fu) = &ctx.for_update {
+                let tracker =
+                    std::sync::Arc::new(std::sync::Mutex::new(None));
+                let child = build_node(*input, ctx, Some(&tracker))?;
+                Box::new(crate::executor::ForUpdateExec::new(
+                    child,
+                    tracker,
+                    fu.storage.clone(),
+                    fu.lock_handle.clone(),
+                    mode,
+                    wait,
+                    fu.snapshot_seq,
+                    Some(Arc::clone(&fu.retry_flag)),
+                    Arc::clone(&fu.own_write_keys),
+                ))
+            } else {
+                build_node(*input, ctx, row_loc_tracker)?
+            }
         }
     })
 }

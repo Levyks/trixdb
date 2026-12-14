@@ -284,6 +284,7 @@ impl Session {
                     storage: None,
                     catalog_pin: None,
                     pending_stat_churn: None,
+                    for_update: None,
                 };
                 let planned = plan_query(query, &ctx)?;
                 let schema = match &planned.deferred {

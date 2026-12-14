@@ -298,6 +298,8 @@ impl Engine {
             pending_stat_churn: std::collections::BTreeMap::new(),
             saved_stat_churn: None,
             stat_savepoints: Vec::new(),
+            session_isolation: IsolationLevel::Snapshot,
+            txn_isolation: None,
         }
     }
 
@@ -610,6 +612,7 @@ pub(super) enum TxnScope {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum IsolationLevel {
     Snapshot,
+    ReadCommitted,
 }
 
 pub struct StmtSectionTimes {
@@ -798,6 +801,10 @@ pub struct Session {
     pub(super) saved_stat_churn: Option<std::collections::BTreeMap<u32, u64>>,
     /// Savepoint snapshots of `pending_stat_churn` for `ROLLBACK TO SAVEPOINT`.
     pub(super) stat_savepoints: Vec<(String, std::collections::BTreeMap<u32, u64>)>,
+    /// Session-default isolation level set by `ALTER SESSION SET ISOLATION_LEVEL`.
+    pub(super) session_isolation: IsolationLevel,
+    /// Per-transaction isolation override set by `SET TRANSACTION ISOLATION LEVEL`.
+    pub(super) txn_isolation: Option<IsolationLevel>,
 }
 
 
@@ -862,11 +869,13 @@ impl Session {
     }
 
 
-    /// The isolation level every transaction on this session runs under
-    /// (C4.3). Always `IsolationLevel::Snapshot` â€” see the type
-    /// documentation for the exact guarantees and the write-skew caveat.
+    pub(super) fn effective_isolation(&self) -> IsolationLevel {
+        self.txn_isolation.unwrap_or(self.session_isolation)
+    }
+
+    /// The isolation level the current (or next) transaction runs under.
     pub fn isolation_level(&self) -> IsolationLevel {
-        IsolationLevel::Snapshot
+        self.effective_isolation()
     }
 
 

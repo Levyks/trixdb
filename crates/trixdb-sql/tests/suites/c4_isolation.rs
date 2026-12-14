@@ -118,18 +118,17 @@ fn same_key_write_conflict_aborts_later_commit() {
 fn unsupported_isolation_requests_are_rejected() {
     let engine = Engine::in_memory().unwrap();
     let mut session = engine.session(SessionConfig::oracle());
+    assert!(
+        session.execute("SET TRANSACTION READ ONLY", &[]).is_err(),
+        "SET TRANSACTION READ ONLY must be rejected"
+    );
+    // Supported transaction characteristics: READ WRITE and READ COMMITTED / SERIALIZABLE.
     for sql in [
+        "SET TRANSACTION READ WRITE",
         "SET TRANSACTION ISOLATION LEVEL SERIALIZABLE",
         "SET TRANSACTION ISOLATION LEVEL READ COMMITTED",
-        "SET TRANSACTION READ ONLY",
     ] {
-        assert!(
-            session.execute(sql, &[]).is_err(),
-            "{sql} must be rejected"
-        );
+        session.execute(sql, &[]).unwrap();
     }
-    // The one acceptable form: default read-write access mode.
-    session
-        .execute("SET TRANSACTION READ WRITE", &[])
-        .unwrap();
+    assert_eq!(session.isolation_level(), IsolationLevel::ReadCommitted);
 }

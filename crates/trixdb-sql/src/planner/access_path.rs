@@ -38,7 +38,11 @@ pub(crate) fn lower_query(
     column_usage: &QueryColumnUsage,
 ) -> Result<PhysicalQuery, DbError> {
     let body = lower_node(*logical.body, ctx, column_usage)?;
-    let mut plan = body.plan;
+    let mut plan = if let Some(lock_spec) = logical.locks {
+        attach_for_update(body.plan, lock_spec)?
+    } else {
+        body.plan
+    };
     let output_width = logical.output_schema.len();
     // A scalar subquery is typed only once lowering has planned it; until
     // then its column carries the unsized VARCHAR placeholder.
@@ -107,6 +111,54 @@ pub(crate) fn lower_query(
     })
 }
 
+fn is_single_scan_chain(plan: &PhysicalPlan) -> bool {
+    match plan {
+        PhysicalPlan::Scan(_) | PhysicalPlan::EmptyVec { .. } => true,
+        PhysicalPlan::Filter { input, .. }
+        | PhysicalPlan::Rownum { input, .. }
+        | PhysicalPlan::RownumFilter { input, .. } => is_single_scan_chain(input),
+        _ => false,
+    }
+}
+
+fn attach_for_update(
+    plan: PhysicalPlan,
+    spec: super::logical::LogicalLockSpec,
+) -> Result<PhysicalPlan, DbError> {
+    match plan {
+        PhysicalPlan::Project {
+            input,
+            exprs,
+            schema,
+        } => Ok(PhysicalPlan::Project {
+            input: Box::new(attach_for_update(*input, spec)?),
+            exprs,
+            schema,
+        }),
+        PhysicalPlan::ProjectWithInputCarry {
+            input,
+            exprs,
+            schema,
+        } => Ok(PhysicalPlan::ProjectWithInputCarry {
+            input: Box::new(attach_for_update(*input, spec)?),
+            exprs,
+            schema,
+        }),
+        other if is_single_scan_chain(&other) => {
+            let output_schema = other.output_schema().to_vec();
+            Ok(PhysicalPlan::ForUpdate {
+                input: Box::new(other),
+                mode: spec.mode,
+                wait: spec.wait,
+                output_schema,
+            })
+        }
+        _ => Err(DbError::Unsupported(
+            "FOR UPDATE is only supported on single-table queries without joins, aggregates, DISTINCT, or set operations".into(),
+        )),
+    }
+}
+
 fn lower_node(
     node: LogicalPlan,
     ctx: &ReadContext<'_, '_>,
@@ -160,6 +212,7 @@ fn lower_node(
                 storage: ctx.storage.clone(),
                 catalog_pin: ctx.catalog_pin.clone(),
                 pending_stat_churn: ctx.pending_stat_churn,
+                for_update: None,
             };
             let child_usage = super::QueryColumnUsage::default();
             let sub = lower_query(*view.query, &view_ctx, &child_usage)?;

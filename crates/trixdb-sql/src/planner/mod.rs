@@ -97,6 +97,18 @@ pub struct ReadContext<'a, 't> {
     /// owning session sees its own uncommitted churn without polluting the
     /// shared statistics store before commit.
     pub pending_stat_churn: Option<&'a std::collections::BTreeMap<u32, u64>>,
+    /// Runtime locking handle and wait policy when executing `SELECT ... FOR UPDATE`.
+    pub for_update: Option<ForUpdateRuntime>,
+}
+
+#[derive(Clone)]
+pub struct ForUpdateRuntime {
+    pub wait_secs: Option<u64>,
+    pub lock_handle: trixdb_storage::TxnLockHandle,
+    pub snapshot_seq: u64,
+    pub storage: trixdb_storage::Storage,
+    pub retry_flag: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    pub own_write_keys: std::sync::Arc<std::collections::HashSet<(u64, Vec<u8>)>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

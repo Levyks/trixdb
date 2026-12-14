@@ -85,11 +85,32 @@ pub(crate) fn bind_query<'t>(
     column_usage: &QueryColumnUsage,
 ) -> Result<LogicalQuery, DbError> {
     let query = &*super::rewrite::lower_query(query, ctx)?;
-    if !query.locks.is_empty() || query.for_clause.is_some() || !query.pipe_operators.is_empty() {
+    if query.for_clause.is_some() || !query.pipe_operators.is_empty() {
         return Err(DbError::Unsupported(
-            "locking, FOR XML/JSON, and pipe operators are not supported".into(),
+            "FOR XML/JSON and pipe operators are not supported".into(),
         ));
     }
+    let locks = if !query.locks.is_empty() {
+        let lock = &query.locks[0];
+        let mode = match lock.lock_type {
+            sqlparser::ast::LockType::Update => trixdb_storage::LockMode::Exclusive,
+            sqlparser::ast::LockType::Share => trixdb_storage::LockMode::Shared,
+        };
+        let wait = if let Some(secs) = ctx.for_update.as_ref().and_then(|fu| fu.wait_secs) {
+            trixdb_storage::LockWait::Wait(std::time::Duration::from_secs(secs))
+        } else {
+            match lock.nonblock {
+                Some(sqlparser::ast::NonBlock::Nowait) => trixdb_storage::LockWait::NoWait,
+                Some(sqlparser::ast::NonBlock::SkipLocked) => {
+                    trixdb_storage::LockWait::SkipLocked
+                }
+                None => trixdb_storage::LockWait::Wait(std::time::Duration::from_secs(5)),
+            }
+        };
+        Some(super::logical::LogicalLockSpec { mode, wait })
+    } else {
+        None
+    };
     let is_set_operation = matches!(query.body.as_ref(), SetExpr::SetOperation { .. });
     if !is_set_operation && !matches!(query.body.as_ref(), SetExpr::Select(_)) {
         return Err(DbError::Unsupported(
@@ -203,6 +224,7 @@ pub(crate) fn bind_query<'t>(
         offset,
         deferred_projection: bound.deferred_projection,
         used_outer: binder.used_outer,
+        locks,
     })
 }
 
@@ -1704,6 +1726,7 @@ fn bind_table_factor<'t>(
             storage: ctx.storage.clone(),
             catalog_pin: ctx.catalog_pin.clone(),
             pending_stat_churn: ctx.pending_stat_churn,
+            for_update: None,
         };
         let view_usage = analyze_query_column_usage(&query, child_ctx.config.dialect);
         let inner = bind_query(&query, &child_ctx, &view_usage)

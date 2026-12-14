@@ -20,6 +20,9 @@ pub fn oracle(error: &DbError) -> u32 {
         DbError::NotNullViolation(_) => 1400,
         DbError::TypeMismatch(_) => 932,
         DbError::SerializationConflict => 8177,
+        DbError::ResourceBusy(_) => 54,
+        DbError::DeadlockDetected => 60,
+        DbError::LockWaitTimeout => 30006,
         DbError::Partition(_) => 14400,
         DbError::Storage(_) => 600,
         DbError::AuthenticationFailed => 1017,
@@ -68,6 +71,9 @@ pub fn mysql(error: &DbError) -> u16 {
         DbError::NotNullViolation(_) => 1048,
         DbError::TypeMismatch(_) => 1366,
         DbError::SerializationConflict => 1213,
+        DbError::ResourceBusy(_) => 1205,
+        DbError::DeadlockDetected => 1213,
+        DbError::LockWaitTimeout => 1205,
         DbError::Partition(_) => 1526,
         DbError::Storage(_) => 1105,
         DbError::AuthenticationFailed => 1045,
@@ -122,6 +128,9 @@ mod tests {
             DbError::NotNullViolation("n".into()),
             DbError::TypeMismatch("t".into()),
             DbError::SerializationConflict,
+            DbError::ResourceBusy("row".into()),
+            DbError::DeadlockDetected,
+            DbError::LockWaitTimeout,
             DbError::Partition("p".into()),
             DbError::Storage("s".into()),
             DbError::CommitOutcomeUnknown {
@@ -150,6 +159,9 @@ mod tests {
         assert_eq!(oracle(&DbError::TableNotFound("x".into())), 942);
         assert_eq!(oracle(&DbError::UniqueViolation("x".into())), 1);
         assert_eq!(oracle(&DbError::SerializationConflict), 8177);
+        assert_eq!(oracle(&DbError::ResourceBusy("x".into())), 54);
+        assert_eq!(oracle(&DbError::DeadlockDetected), 60);
+        assert_eq!(oracle(&DbError::LockWaitTimeout), 30006);
         assert_eq!(oracle(&DbError::AuthenticationFailed), 1017);
         assert_eq!(oracle(&DbError::CreateSessionDenied("bob".into())), 1045);
         // Every variant maps to a nonzero code.

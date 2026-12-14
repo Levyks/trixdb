@@ -366,6 +366,7 @@ impl ScalarSubqueryEvaluator {
             storage: Some(self.runtime.storage.clone()),
             catalog_pin: Some(self.runtime.catalog.clone()),
             pending_stat_churn: None,
+            for_update: None,
         };
         let planned =
             crate::planner::plan_query_with_column_usage(&spec.query, &ctx, &spec.column_usage)?;
@@ -442,6 +443,7 @@ impl ScalarSubqueryEvaluator {
             storage: Some(self.runtime.storage.clone()),
             catalog_pin: Some(self.runtime.catalog.clone()),
             pending_stat_churn: None,
+            for_update: None,
         };
         let planned =
             crate::planner::plan_query_with_column_usage(&spec.query, &ctx, &spec.column_usage)?;
@@ -774,6 +776,94 @@ impl Executor for ConcatExec {
                 self.right = None;
             }
             return Ok(false);
+        }
+    }
+}
+
+/// Acquires `FOR UPDATE` / `FOR SHARE` row locks on every row yielded by a
+/// single-table scan/filter subtree before passing rows up to projection/sort.
+pub struct ForUpdateExec {
+    inner: Box<dyn Executor>,
+    schema: Vec<ColumnMeta>,
+    loc_tracker: std::sync::Arc<std::sync::Mutex<Option<crate::rowstore::RowLocation>>>,
+    storage: trixdb_storage::Storage,
+    lock_handle: trixdb_storage::TxnLockHandle,
+    mode: trixdb_storage::LockMode,
+    wait: trixdb_storage::LockWait,
+    snapshot_seq: u64,
+    retry_flag: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    own_write_keys: std::sync::Arc<std::collections::HashSet<(u64, Vec<u8>)>>,
+}
+
+impl ForUpdateExec {
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn new(
+        inner: Box<dyn Executor>,
+        loc_tracker: std::sync::Arc<std::sync::Mutex<Option<crate::rowstore::RowLocation>>>,
+        storage: trixdb_storage::Storage,
+        lock_handle: trixdb_storage::TxnLockHandle,
+        mode: trixdb_storage::LockMode,
+        wait: trixdb_storage::LockWait,
+        snapshot_seq: u64,
+        retry_flag: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+        own_write_keys: std::sync::Arc<std::collections::HashSet<(u64, Vec<u8>)>>,
+    ) -> Self {
+        let schema = inner.schema().to_vec();
+        Self {
+            inner,
+            schema,
+            loc_tracker,
+            storage,
+            lock_handle,
+            mode,
+            wait,
+            snapshot_seq,
+            retry_flag,
+            own_write_keys,
+        }
+    }
+}
+
+impl Executor for ForUpdateExec {
+    fn schema(&self) -> &[ColumnMeta] {
+        &self.schema
+    }
+
+    fn next_into(&mut self, out: &mut RowBuf) -> Result<bool, DbError> {
+        loop {
+            if !self.inner.next_into(out)? {
+                return Ok(false);
+            }
+            let loc = self
+                .loc_tracker
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take()
+                .ok_or_else(|| {
+                    DbError::Internal("FOR UPDATE missing underlying base row location".into())
+                })?;
+            let (partition, row_key, prior_raw) = loc;
+            let acquired = self.lock_handle.lock_key(
+                (partition, row_key.clone()),
+                self.mode,
+                self.wait,
+            )?;
+            if !acquired {
+                // SKIP LOCKED skipped this row cleanly.
+                continue;
+            }
+            if matches!(self.wait, trixdb_storage::LockWait::Wait(_))
+                && !self.own_write_keys.contains(&(partition, row_key.clone()))
+            {
+                let (cur_seq, cur_raw) = self.storage.committed_get(partition, &row_key)?;
+                if cur_seq > self.snapshot_seq && cur_raw.as_ref() != Some(&prior_raw) {
+                    if let Some(flag) = &self.retry_flag {
+                        flag.store(true, std::sync::atomic::Ordering::Release);
+                    }
+                    return Err(DbError::SerializationConflict);
+                }
+            }
+            return Ok(true);
         }
     }
 }

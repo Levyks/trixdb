@@ -19,6 +19,13 @@ pub(crate) enum LogicalSetOpKind {
     Except,
 }
 
+/// Row-lock specification from `SELECT ... FOR UPDATE / SHARE`.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct LogicalLockSpec {
+    pub(crate) mode: trixdb_storage::LockMode,
+    pub(crate) wait: trixdb_storage::LockWait,
+}
+
 /// Complete logical query tree produced by binding and refined by optimization.
 #[derive(Debug, Clone)]
 pub(crate) struct LogicalQuery {
@@ -32,6 +39,7 @@ pub(crate) struct LogicalQuery {
     pub(crate) deferred_projection: Option<Vec<BoundExpr>>,
     #[allow(dead_code)]
     pub(crate) used_outer: bool,
+    pub(crate) locks: Option<LogicalLockSpec>,
 }
 
 #[derive(Debug, Clone)]

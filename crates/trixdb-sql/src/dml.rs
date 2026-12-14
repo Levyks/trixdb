@@ -45,6 +45,37 @@ pub struct WriteEnv<'a> {
     /// scans (INSERT..SELECT, UPDATE/DELETE driving scans) poll it through
     /// their executors.
     pub cancel: crate::cancel::Cancel,
+    /// When true, DML acquires exclusive row locks and signals
+    /// SerializationConflict + `retry_flag` if a locked row changed after `snapshot_seq`.
+    pub read_committed: bool,
+    pub snapshot_seq: u64,
+    pub retry_flag: Option<&'a std::sync::atomic::AtomicBool>,
+}
+
+pub(crate) fn acquire_dml_row_lock(
+    txn: &mut Transaction,
+    storage: &Storage,
+    partition: trixdb_core::PartitionId,
+    key: &[u8],
+    expected_bytes: Option<&[u8]>,
+    snapshot_seq: u64,
+    retry_flag: Option<&std::sync::atomic::AtomicBool>,
+) -> Result<(), DbError> {
+    txn.lock_key(
+        (partition, key.to_vec()),
+        trixdb_storage::LockMode::Exclusive,
+        trixdb_storage::LockWait::Wait(std::time::Duration::from_secs(5)),
+    )?;
+    if !txn.context().write_buf.contains_key(&(partition, key.to_vec())) {
+        let (latest_seq, latest_bytes) = storage.committed_get(partition, key)?;
+        if latest_seq > snapshot_seq && latest_bytes.as_deref() != expected_bytes {
+            if let Some(flag) = retry_flag {
+                flag.store(true, std::sync::atomic::Ordering::Release);
+            }
+            return Err(DbError::SerializationConflict);
+        }
+    }
+    Ok(())
 }
 
 pub fn insert(
@@ -172,6 +203,22 @@ pub(crate) fn insert_tracked(
             .prepare_row(storage, catalog, &input, rowid, sequence_currval)?;
         let partition =
             find_or_create_partition(txn, storage, catalog, live_catalog, &table, &row)?;
+        if env.read_committed && !table.primary_key.is_empty() {
+            let pk_vals = table.pk_values(&row);
+            if !pk_vals.iter().any(Value::is_null) {
+                let pk_vals = key_codec::canonical_key_tuple(&table.pk_types(), &pk_vals)?;
+                let row_key = key_codec::row_key(table.id, &pk_vals);
+                acquire_dml_row_lock(
+                    txn,
+                    storage,
+                    partition.id,
+                    &row_key,
+                    None,
+                    env.snapshot_seq,
+                    env.retry_flag,
+                )?;
+            }
+        }
         constraints.row_written(&row)?;
         write_row_and_indexes_visible(txn, catalog, &table, partition.id, &row)?;
         affected += 1;
@@ -469,6 +516,7 @@ fn insert_input_rows(
                 storage: None,
                 catalog_pin: None,
                 pending_stat_churn: None,
+                for_update: None,
             };
             let (schema, rows, deferred) = collect_planned_maybe_deferred(source, &ctx)?;
             if schema.len() != width {
@@ -657,6 +705,18 @@ pub(crate) fn update_tracked(
         {
             continue;
         }
+        if env.read_committed {
+            let orig_bytes = key_codec::encode_row(&located.values)?;
+            acquire_dml_row_lock(
+                txn,
+                storage,
+                located.partition,
+                &located.key,
+                Some(orig_bytes.as_slice()),
+                env.snapshot_seq,
+                env.retry_flag,
+            )?;
+        }
         let mut new_values = located.values.clone();
         let exprs: Vec<crate::expr::BoundExpr> =
             assignments.iter().map(|(_, expr)| expr.clone()).collect();
@@ -703,7 +763,8 @@ pub fn delete(
     delete: &Delete,
     cancel: &crate::cancel::Cancel,
 ) -> Result<u64, DbError> {
-    let (table_id, affected) = delete_tracked(txn, catalog, config, inputs, delete, cancel)?;
+    let (table_id, affected) =
+        delete_tracked(txn, catalog, config, inputs, delete, cancel, None)?;
     catalog.statistics().note_churn(table_id, affected);
     Ok(affected)
 }
@@ -715,6 +776,7 @@ pub(crate) fn delete_tracked(
     inputs: crate::params::BindInputs<'_>,
     delete: &Delete,
     cancel: &crate::cancel::Cancel,
+    read_committed_ctx: Option<(&Storage, u64, &std::sync::atomic::AtomicBool)>,
 ) -> Result<(u32, u64), DbError> {
     let binds = inputs.values;
     let layout = inputs.layout;
@@ -766,6 +828,18 @@ pub(crate) fn delete_tracked(
             && predicate.eval(&row, None)?.truthy() != Some(true)
         {
             continue;
+        }
+        if let Some((rc_storage, snapshot_seq, retry_flag)) = read_committed_ctx {
+            let orig_bytes = key_codec::encode_row(&located.values)?;
+            acquire_dml_row_lock(
+                txn,
+                rc_storage,
+                located.partition,
+                &located.key,
+                Some(orig_bytes.as_slice()),
+                snapshot_seq,
+                Some(retry_flag),
+            )?;
         }
         delete_row_and_indexes(txn, &table, located.partition, located.key, &located.values)?;
         constraints.row_removed(&located.values);

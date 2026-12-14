@@ -117,6 +117,8 @@ mod planner_smoke;
 mod plsql;
 #[path = "suites/primary_alias.rs"]
 mod primary_alias;
+#[path = "suites/read_committed.rs"]
+mod read_committed;
 #[path = "suites/release_batch_matrix.rs"]
 mod release_batch_matrix;
 #[path = "suites/release_join_using.rs"]

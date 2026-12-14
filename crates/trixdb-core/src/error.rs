@@ -21,6 +21,15 @@ pub enum DbError {
     TypeMismatch(String),
     #[error("serialization conflict; retry transaction")]
     SerializationConflict,
+    /// ORA-00054: resource busy and acquire with NOWAIT specified.
+    #[error("resource busy: {0}")]
+    ResourceBusy(String),
+    /// ORA-00060: deadlock detected while waiting for resource.
+    #[error("deadlock detected while waiting for resource")]
+    DeadlockDetected,
+    /// ORA-30006: resource busy; acquire with WAIT timeout expired.
+    #[error("lock wait timeout expired")]
+    LockWaitTimeout,
     #[error("partition error: {0}")]
     Partition(String),
     #[error("storage I/O error: {0}")]

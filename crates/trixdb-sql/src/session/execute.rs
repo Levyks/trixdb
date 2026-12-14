@@ -61,6 +61,9 @@ pub(crate) struct StatementEnv<'a> {
     pub(crate) cancel: crate::cancel::Cancel,
     /// Uncommitted table churn in this transaction, visible only to the owning session.
     pub(crate) pending_stat_churn: &'a std::collections::BTreeMap<u32, u64>,
+    pub(crate) read_committed: bool,
+    pub(crate) snapshot_seq: u64,
+    pub(crate) rc_retry: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl Session {
@@ -416,22 +419,40 @@ impl Session {
                 return Ok(StatementOutput::Done(DoneOutput::Affected(0)));
             }
             Statement::Set(sqlparser::ast::Set::SetTransaction { modes, .. }) => {
-                // The engine has exactly one transaction behavior, so the
-                // only acceptable SET TRANSACTION is one that describes it:
-                // no characteristics, or the default READ WRITE access mode.
-                // Everything else is an explicit error and changes nothing.
-                let supported = modes.iter().all(|mode| {
-                    matches!(
-                        mode,
+                if self.txn.is_some() {
+                    return Err(DbError::Oracle {
+                        code: 1453,
+                        message: "SET TRANSACTION must be first statement of transaction".into(),
+                    });
+                }
+                let mut requested_iso: Option<IsolationLevel> = None;
+                for mode in modes {
+                    match mode {
                         sqlparser::ast::TransactionMode::AccessMode(
-                            sqlparser::ast::TransactionAccessMode::ReadWrite
-                        )
-                    )
-                });
-                if !supported {
-                    return Err(DbError::Unsupported(
-                        "SET TRANSACTION characteristics are not supported; the engine provides one read-write snapshot transaction model".into(),
-                    ));
+                            sqlparser::ast::TransactionAccessMode::ReadWrite,
+                        ) => {}
+                        sqlparser::ast::TransactionMode::IsolationLevel(level) => match level {
+                            sqlparser::ast::TransactionIsolationLevel::ReadCommitted => {
+                                requested_iso = Some(IsolationLevel::ReadCommitted);
+                            }
+                            sqlparser::ast::TransactionIsolationLevel::Serializable => {
+                                requested_iso = Some(IsolationLevel::Snapshot);
+                            }
+                            other => {
+                                return Err(DbError::Unsupported(format!(
+                                    "SET TRANSACTION ISOLATION LEVEL {other} is not supported"
+                                )));
+                            }
+                        },
+                        _ => {
+                            return Err(DbError::Unsupported(
+                                "SET TRANSACTION characteristic is not supported".into(),
+                            ));
+                        }
+                    }
+                }
+                if let Some(iso) = requested_iso {
+                    self.txn_isolation = Some(iso);
                 }
                 return Ok(StatementOutput::Done(DoneOutput::Affected(0)));
             }
@@ -498,6 +519,26 @@ impl Session {
             self.ddl_private_txn = true;
         }
 
+        let is_read_committed = !is_ddl
+            && self.batch_scope.is_none()
+            && self.effective_isolation() == IsolationLevel::ReadCommitted;
+        if !scope_was_idle && is_read_committed {
+            let catalog = std::sync::Arc::clone(&self.engine.inner.catalog);
+            let generation = std::sync::Arc::clone(&self.engine.inner.schema_generation);
+            let (_, (new_pinned, new_gen)) = self
+                .txn
+                .as_mut()
+                .expect("transaction ensured")
+                .refresh_snapshot_with(&self.engine.inner.storage, move || {
+                    (
+                        catalog.pin(),
+                        generation.load(std::sync::atomic::Ordering::Acquire),
+                    )
+                })?;
+            self.pinned_catalog = Some(new_pinned);
+            self.txn_generation = new_gen;
+        }
+
         let query_usage = match &parsed.statement {
             Statement::Query(query) => {
                 Some(precompiled_usage.unwrap_or_else(|| self.query_usage_cached(sql, query)))
@@ -510,189 +551,195 @@ impl Session {
             _ => None,
         };
 
-        let frame_token = self
-            .txn
-            .as_mut()
-            .expect("transaction ensured")
-            .push_statement_frame();
-        // Record the in-flight frame so a dropped execute future is repaired
-        // at the entry of the next session operation: partial writes of a
-        // cancelled statement must never become usable.
-        self.pending_statement_frame = Some(frame_token);
-        // A transaction older than the current destructive schema generation
-        // can never commit, but its reads must still be correct: index entries
-        // written by the DDL are invisible in its snapshot, so probing those
-        // indexes would silently miss rows. Force base-table scans â€” which
-        // read only snapshot-visible base rows â€” for the rest of the
-        // transaction. The commit-time validation rejects it regardless.
-        let stale_txn = self.txn_generation
-            != self
-                .engine
-                .inner
-                .schema_generation
-                .load(std::sync::atomic::Ordering::Acquire);
-        let saved_controls = self.instrumentation.controls;
-        if stale_txn && let Some(instr) = std::sync::Arc::get_mut(&mut self.instrumentation) {
-            instr.controls.force_base_scan = true;
-        }
-        let pinned = self
-            .pinned_catalog
-            .clone()
-            .unwrap_or_else(|| self.engine.inner.catalog.pin());
-        let st_entry_end = st_clock();
-        if let (Some(end), Some(start)) = (st_entry_end, st_entry_start) {
-            st_add(&ST_ENTRY, end.duration_since(start).as_nanos() as u64);
-        }
-        st_add(&ST_COUNT, 1);
-        let saved_churn = self.pending_stat_churn.clone();
-        if self.batch_scope.is_none() {
-            self.saved_stat_churn = Some(saved_churn.clone());
-        }
-        let mut stmt_churn: Option<(u32, u64)> = None;
-        let authorized = self.authorize(&pinned, &parsed);
-        let result = authorized.and_then(|()| {
-            let txn = self.txn.as_mut().expect("transaction ensured");
-            let sequence_currval = &mut self.sequence_currval;
-            let pending_stat_churn = &self.pending_stat_churn;
-            Self::execute_statement(
-                &StatementEnv {
-                    engine: &self.engine,
-                    config: &self.config,
-                    catalog: &pinned,
-                    catalog_pin: &pinned,
-                    cancel: cancel.clone(),
-                    pending_stat_churn,
-                },
-                txn,
-                sequence_currval,
-                &parsed,
-                binds,
-                PreparedQuery {
-                    column_usage: query_usage.as_deref(),
-                    simple_plan,
-                    instr: &self.instrumentation,
-                },
-                &mut stmt_churn,
-            )
-        });
-        let st_exec_end = st_clock();
-        st_add(&ST_EXEC, st_elapsed(st_entry_end));
-        if result.is_ok() {
-            // A successful statement may have lazily created interval
-            // partitions in committed mini-transactions; fold those additive
-            // additions into this transaction's pin before the next read.
-            self.merge_additive_partitions();
-        }
-        if self.instrumentation.controls.force_base_scan != saved_controls.force_base_scan
-            && let Some(instr) = std::sync::Arc::get_mut(&mut self.instrumentation)
-        {
-            instr.controls = saved_controls;
-        }
-        self.pending_statement_frame = None;
-        let autocommit_active = self.effective_autocommit();
-        let txn = self.txn.as_mut().expect("transaction ensured");
-        match result {
-            Ok((mut result, physical_partitions)) => {
-                if let Err(error) = txn.commit_statement_frame(frame_token) {
-                    self.poisoned = true;
-                    return Err(error);
-                }
-                if let Some((table_id, rows)) = stmt_churn
-                    && rows > 0
-                {
-                    *self.pending_stat_churn.entry(table_id).or_default() += rows;
-                }
-                if self.batch_scope.is_none() {
-                    self.saved_stat_churn = None;
-                }
-                if is_ddl {
-                    // The private DDL transaction commits through the owned
-                    // exclusive admission â€” never the ordinary path â€” and the
-                    // guard rides the completion hook into the publication
-                    // cut (E1). After this point the session is idle: the
-                    // precommit and this commit finished everything.
-                    let ddl_txn = self.txn.take().expect("DDL transaction ensured");
-                    self.ddl_private_txn = false;
-                    self.pinned_catalog = None;
-                    self.txn_scope = TxnScope::Idle;
-                    let admission = schema_write.take().expect("DDL admission held");
-                    let ddl_commit = self.commit_ddl_private(ddl_txn, admission, true);
-                    if let Err(error) = &ddl_commit {
-                        if matches!(
-                            error,
-                            DbError::CommitOutcomeUnknown { .. } | DbError::RecoveryRequired(_)
-                        ) {
-                            self.invalidated = true;
-                        }
-                        return Err(ddl_commit.expect_err("error branch"));
-                    }
-                    // Physical unlinking is deliberately post-commit. If the
-                    // catalog-removal commit fails, these files still belong to
-                    // the surviving catalog object and must not be touched.
-                    for partition in physical_partitions {
-                        if let Err(error) =
-                            self.engine.inner.storage.mark_partition_dropped(partition)
-                        {
-                            tracing::warn!(
-                                partition,
-                                %error,
-                                "committed DROP could not unlink a physical partition"
-                            );
-                        }
-                    }
-                } else if self.effective_autocommit() {
-                    self.commit()?;
-                }
-                // A streaming cursor inherits the statement's cancellation
-                // generation (P3.1.3): the session slot keeps the signal
-                // installed so a client break mid-stream reaches the cursor's
-                // executors; ownership of clearing the slot transfers to the
-                // cursor guard, which clears generation-matched on drop.
-                if let StatementOutput::Stream { cancel: slot, .. } = &mut result
-                    && let Some(flag) = cancel.flag_arc()
-                {
-                    *slot = Some(crate::prepared::CursorCancelGuard::new(
-                        self.cancel_handle.clone(),
-                        flag,
-                    ));
-                    slot_guard.disarm();
-                }
-                st_add(&ST_CLOSE, st_elapsed(st_exec_end));
-                Ok(result)
+        let mut attempt = 0usize;
+        loop {
+            let frame_token = self
+                .txn
+                .as_mut()
+                .expect("transaction ensured")
+                .push_statement_frame();
+            self.pending_statement_frame = Some(frame_token);
+            let stale_txn = self.txn_generation
+                != self
+                    .engine
+                    .inner
+                    .schema_generation
+                    .load(std::sync::atomic::Ordering::Acquire);
+            let saved_controls = self.instrumentation.controls;
+            if stale_txn && let Some(instr) = std::sync::Arc::get_mut(&mut self.instrumentation) {
+                instr.controls.force_base_scan = true;
             }
-            Err(error) => {
-                if is_ddl {
-                    // Failed DDL discards its whole private transaction in
-                    // every autocommit mode (E1): frame, pin, scope and
-                    // generation state all die here, and no boolean or
-                    // half-staged catalog write can leak into a later commit.
-                    // The completed precommit is deliberately untouched.
-                    self.discard_ddl_private_txn();
-                    return Err(error);
+            let pinned = self
+                .pinned_catalog
+                .clone()
+                .unwrap_or_else(|| self.engine.inner.catalog.pin());
+            if attempt == 0 {
+                let st_entry_end = st_clock();
+                if let (Some(end), Some(start)) = (st_entry_end, st_entry_start) {
+                    st_add(&ST_ENTRY, end.duration_since(start).as_nanos() as u64);
                 }
-                if autocommit_active {
-                    // A failed autocommit statement rolls its whole transaction
-                    // back (D3.6): the transaction only ever contained this
-                    // statement, and discarding everything is the strongest
-                    // atomicity guarantee available â€” even an undo failure is
-                    // irrelevant because nothing in the buffer can survive.
-                    self.rollback()?;
-                    return Err(error);
-                }
-                match txn.rollback_statement_frame(frame_token) {
-                    Ok(()) => {
-                        self.pending_stat_churn = if self.batch_scope.is_none() {
-                            self.saved_stat_churn.take().unwrap_or(saved_churn)
-                        } else {
-                            saved_churn
-                        };
-                        Err(error)
-                    }
-                    Err(undo_error) => {
-                        // Statement atomicity cannot be proved; the session must
-                        // not continue applying writes on top of unknown state.
+                st_add(&ST_COUNT, 1);
+            }
+            let saved_churn = self.pending_stat_churn.clone();
+            if self.batch_scope.is_none() {
+                self.saved_stat_churn = Some(saved_churn.clone());
+            }
+            let mut stmt_churn: Option<(u32, u64)> = None;
+            let rc_retry = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let authorized = self.authorize(&pinned, &parsed);
+            let result = authorized.and_then(|()| {
+                let txn = self.txn.as_mut().expect("transaction ensured");
+                let snapshot_seq = txn.snapshot_seq();
+                let sequence_currval = &mut self.sequence_currval;
+                let pending_stat_churn = &self.pending_stat_churn;
+                Self::execute_statement(
+                    &StatementEnv {
+                        engine: &self.engine,
+                        config: &self.config,
+                        catalog: &pinned,
+                        catalog_pin: &pinned,
+                        cancel: cancel.clone(),
+                        pending_stat_churn,
+                        read_committed: is_read_committed,
+                        snapshot_seq,
+                        rc_retry: std::sync::Arc::clone(&rc_retry),
+                    },
+                    txn,
+                    sequence_currval,
+                    &parsed,
+                    binds,
+                    PreparedQuery {
+                        column_usage: query_usage.as_deref(),
+                        simple_plan: simple_plan.clone(),
+                        instr: &self.instrumentation,
+                    },
+                    &mut stmt_churn,
+                )
+            });
+            let st_exec_end = st_clock();
+            if attempt == 0 {
+                st_add(&ST_EXEC, st_elapsed(st_entry_start));
+            }
+            if result.is_ok() {
+                self.merge_additive_partitions();
+            }
+            if self.instrumentation.controls.force_base_scan != saved_controls.force_base_scan
+                && let Some(instr) = std::sync::Arc::get_mut(&mut self.instrumentation)
+            {
+                instr.controls = saved_controls;
+            }
+            self.pending_statement_frame = None;
+            let autocommit_active = self.effective_autocommit();
+            let txn = self.txn.as_mut().expect("transaction ensured");
+            match result {
+                Ok((mut result, physical_partitions)) => {
+                    if let Err(error) = txn.commit_statement_frame(frame_token) {
                         self.poisoned = true;
-                        Err(undo_error)
+                        return Err(error);
+                    }
+                    if let Some((table_id, rows)) = stmt_churn
+                        && rows > 0
+                    {
+                        *self.pending_stat_churn.entry(table_id).or_default() += rows;
+                    }
+                    if self.batch_scope.is_none() {
+                        self.saved_stat_churn = None;
+                    }
+                    if is_ddl {
+                        let ddl_txn = self.txn.take().expect("DDL transaction ensured");
+                        self.ddl_private_txn = false;
+                        self.pinned_catalog = None;
+                        self.txn_scope = TxnScope::Idle;
+                        self.txn_isolation = None;
+                        let admission = schema_write.take().expect("DDL admission held");
+                        let ddl_commit = self.commit_ddl_private(ddl_txn, admission, true);
+                        if let Err(error) = &ddl_commit {
+                            if matches!(
+                                error,
+                                DbError::CommitOutcomeUnknown { .. } | DbError::RecoveryRequired(_)
+                            ) {
+                                self.invalidated = true;
+                            }
+                            return Err(ddl_commit.expect_err("error branch"));
+                        }
+                        for partition in physical_partitions {
+                            if let Err(error) =
+                                self.engine.inner.storage.mark_partition_dropped(partition)
+                            {
+                                tracing::warn!(
+                                    partition,
+                                    %error,
+                                    "committed DROP could not unlink a physical partition"
+                                );
+                            }
+                        }
+                    } else if self.effective_autocommit() {
+                        self.commit()?;
+                    }
+                    if let StatementOutput::Stream { cancel: slot, .. } = &mut result
+                        && let Some(flag) = cancel.flag_arc()
+                    {
+                        *slot = Some(crate::prepared::CursorCancelGuard::new(
+                            self.cancel_handle.clone(),
+                            flag,
+                        ));
+                        slot_guard.disarm();
+                    }
+                    st_add(&ST_CLOSE, st_elapsed(st_exec_end));
+                    return Ok(result);
+                }
+                Err(DbError::SerializationConflict)
+                    if is_read_committed
+                        && rc_retry.load(std::sync::atomic::Ordering::Acquire)
+                        && attempt < 16 =>
+                {
+                    if let Err(undo_error) = txn.rollback_statement_frame(frame_token) {
+                        self.poisoned = true;
+                        return Err(undo_error);
+                    }
+                    self.pending_stat_churn = if self.batch_scope.is_none() {
+                        self.saved_stat_churn.take().unwrap_or(saved_churn)
+                    } else {
+                        saved_churn
+                    };
+                    let catalog = std::sync::Arc::clone(&self.engine.inner.catalog);
+                    let generation = std::sync::Arc::clone(&self.engine.inner.schema_generation);
+                    let (_, (new_pinned, new_gen)) = txn.refresh_snapshot_with(
+                        &self.engine.inner.storage,
+                        move || {
+                            (
+                                catalog.pin(),
+                                generation.load(std::sync::atomic::Ordering::Acquire),
+                            )
+                        },
+                    )?;
+                    self.pinned_catalog = Some(new_pinned);
+                    self.txn_generation = new_gen;
+                    attempt += 1;
+                    continue;
+                }
+                Err(error) => {
+                    if is_ddl {
+                        self.discard_ddl_private_txn();
+                        return Err(error);
+                    }
+                    if autocommit_active {
+                        self.rollback()?;
+                        return Err(error);
+                    }
+                    match txn.rollback_statement_frame(frame_token) {
+                        Ok(()) => {
+                            self.pending_stat_churn = if self.batch_scope.is_none() {
+                                self.saved_stat_churn.take().unwrap_or(saved_churn)
+                            } else {
+                                saved_churn
+                            };
+                            return Err(error);
+                        }
+                        Err(undo_error) => {
+                            self.poisoned = true;
+                            return Err(undo_error);
+                        }
                     }
                 }
             }
@@ -1240,6 +1287,7 @@ impl Session {
             Statement::Query(query) => {
                 let instr = prepared_query.instr;
                 if let Some(plan) = prepared_query.simple_plan
+                    && query.locks.is_empty()
                     && plan.catalog_generation == catalog_state.generation()
                     && plan.uniquely_bounded
                 {
@@ -1259,6 +1307,33 @@ impl Session {
                     ));
                 }
                 instr.stats.count(&instr.stats.generic_selects, 1);
+                let has_locks = !query.locks.is_empty();
+                let lock_handle = if has_locks {
+                    Some(txn.lock_handle())
+                } else {
+                    None
+                };
+                let for_update = lock_handle.as_ref().map(|handle| {
+                    let own_write_keys = if txn.is_empty() {
+                        std::sync::Arc::new(std::collections::HashSet::new())
+                    } else {
+                        std::sync::Arc::new(
+                            txn.context()
+                                .write_buf
+                                .keys()
+                                .map(|(pid, k)| (*pid, k.clone()))
+                                .collect(),
+                        )
+                    };
+                    crate::planner::ForUpdateRuntime {
+                        wait_secs: parsed.for_update_wait,
+                        lock_handle: handle.clone(),
+                        snapshot_seq: env.snapshot_seq,
+                        storage: engine.inner.storage.clone(),
+                        retry_flag: std::sync::Arc::clone(&env.rc_retry),
+                        own_write_keys,
+                    }
+                });
                 let frozen = std::sync::Arc::new(trixdb_storage::FrozenReadView::capture(txn));
                 let ctx = ReadContext {
                     txn,
@@ -1277,7 +1352,45 @@ impl Session {
                     storage: Some(env.engine.inner.storage.clone()),
                     catalog_pin: Some(env.catalog_pin.clone()),
                     pending_stat_churn: Some(env.pending_stat_churn),
+                    for_update,
                 };
+                if let Some(handle) = lock_handle {
+                    let drain_res: Result<StatementOutput, DbError> = (|| {
+                        let planned = if let Some(usage) = prepared_query.column_usage {
+                            plan_query_with_column_usage(query, &ctx, usage)?
+                        } else {
+                            plan_query(query, &ctx)?
+                        };
+                        let crate::planner::PlannedQuery { exec, deferred } = planned;
+                        if let Some(deferred) = deferred {
+                            let (_, input_rows) = collect(exec)?;
+                            let rows = crate::seqproj::evaluate_deferred_projection(
+                                &engine.inner.storage,
+                                catalog_state,
+                                &deferred,
+                                input_rows,
+                                sequence_currval,
+                            )?;
+                            Ok(StatementOutput::Done(DoneOutput::Rows {
+                                schema: deferred.schema.clone(),
+                                rows,
+                            }))
+                        } else {
+                            let (schema, rows) = collect(exec)?;
+                            Ok(StatementOutput::Done(DoneOutput::Rows { schema, rows }))
+                        }
+                    })();
+                    return match drain_res {
+                        Ok(out) => {
+                            txn.adopt_locks(&handle);
+                            Ok((out, Vec::new()))
+                        }
+                        Err(error) => {
+                            handle.rollback_acquired();
+                            Err(error)
+                        }
+                    };
+                }
                 let planned = if let Some(usage) = prepared_query.column_usage {
                     plan_query_with_column_usage(query, &ctx, usage)?
                 } else {
@@ -1355,6 +1468,7 @@ impl Session {
                         storage: Some(env.engine.inner.storage.clone()),
                         catalog_pin: Some(env.catalog_pin.clone()),
                         pending_stat_churn: Some(env.pending_stat_churn),
+                        for_update: None,
                     };
                     // Build and validate the ordinary physical plan, including
                     // access-path selection and pruning, but do not pull rows.
@@ -1408,6 +1522,9 @@ impl Session {
                         catalog: catalog_state,
                         live_catalog: engine.inner.catalog.as_ref(),
                         cancel: env.cancel.clone(),
+                        read_committed: env.read_committed,
+                        snapshot_seq: env.snapshot_seq,
+                        retry_flag: Some(env.rc_retry.as_ref()),
                     },
                     config,
                     crate::params::BindInputs::new(binds, &parsed.bind_layout),
@@ -1428,6 +1545,9 @@ impl Session {
                         catalog: catalog_state,
                         live_catalog: engine.inner.catalog.as_ref(),
                         cancel: env.cancel.clone(),
+                        read_committed: env.read_committed,
+                        snapshot_seq: env.snapshot_seq,
+                        retry_flag: Some(env.rc_retry.as_ref()),
                     },
                     config,
                     crate::params::BindInputs::new(binds, &parsed.bind_layout),
@@ -1448,6 +1568,11 @@ impl Session {
                     crate::params::BindInputs::new(binds, &parsed.bind_layout),
                     statement,
                     &env.cancel,
+                    env.read_committed.then_some((
+                        &engine.inner.storage,
+                        env.snapshot_seq,
+                        env.rc_retry.as_ref(),
+                    )),
                 )?;
                 *stat_churn_out = Some((table_id, affected));
                 Ok((

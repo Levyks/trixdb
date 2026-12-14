@@ -38,6 +38,9 @@ pub struct ParsedStatement {
     /// Set for the account and session statements sqlparser cannot read;
     /// `statement` is then a placeholder that nothing executes.
     pub account: Option<Box<crate::account::AccountStatement>>,
+    /// Seconds specified in Oracle `FOR UPDATE ... WAIT <n>` (extracted
+    /// pre-parse because `sqlparser` 0.62 only parses `NOWAIT`/`SKIP LOCKED`).
+    pub for_update_wait: Option<u64>,
 }
 
 /// Split input at top-level semicolons while respecting strings, quoted
@@ -562,6 +565,7 @@ pub fn parse_statement(sql: &str, dialect: Dialect) -> Result<ParsedStatement, D
             original_sql: sql.to_string(),
             bind_layout: Default::default(),
             account: Some(Box::new(account?)),
+            for_update_wait: None,
         });
     }
     // Oracle-only preprocessing is dispatched before any transformation runs
@@ -569,17 +573,18 @@ pub fn parse_statement(sql: &str, dialect: Dialect) -> Result<ParsedStatement, D
     // partition extraction, partition-DDL fallback and sequence clause
     // reordering are Oracle syntax and must never shape MySQL statements,
     // even when sqlparser's MySQL dialect would accept pieces of them.
-    let (sql, partition_clause) = match dialect {
+    let (sql, partition_clause, for_update_wait) = match dialect {
         Dialect::Oracle => {
             let sql = normalize_explain_plan_for(sql);
             let sql = preprocess_hidden_rowid(&sql);
             let (base_sql, partition_clause) = extract_partition_clause(&sql, dialect)?;
-            (base_sql, partition_clause)
+            let (base_sql, for_update_wait) = extract_for_update_wait(&base_sql)?;
+            (base_sql, partition_clause, for_update_wait)
         }
         Dialect::MySql => {
             // No Oracle transforms; the partition extension does not exist in
             // this dialect at all.
-            (sql.to_string(), None)
+            (sql.to_string(), None, None)
         }
     };
     let base_sql = &sql;
@@ -667,7 +672,137 @@ pub fn parse_statement(sql: &str, dialect: Dialect) -> Result<ParsedStatement, D
         original_sql: sql.to_string(),
         bind_layout,
         account: None,
+        for_update_wait,
     })
+}
+
+/// Extract Oracle's `FOR UPDATE ... WAIT <n>` timeout (outside literals/comments)
+/// and blank the `WAIT <n>` clause so `sqlparser` 0.62 parses `FOR UPDATE`.
+fn extract_for_update_wait(sql: &str) -> Result<(String, Option<u64>), DbError> {
+    let Some(tokens) = lex_wait_tokens(sql) else {
+        return Ok((sql.to_string(), None));
+    };
+    let mut for_idx = None;
+    for i in 0..tokens.len().saturating_sub(1) {
+        if !tokens[i].quoted
+            && !tokens[i + 1].quoted
+            && tokens[i].text.eq_ignore_ascii_case("FOR")
+            && tokens[i + 1].text.eq_ignore_ascii_case("UPDATE")
+        {
+            for_idx = Some(i);
+        }
+    }
+    let Some(start_idx) = for_idx else {
+        return Ok((sql.to_string(), None));
+    };
+    let mut wait_idx = None;
+    for (idx, tok) in tokens.iter().enumerate().skip(start_idx + 2) {
+        if !tok.quoted && tok.text.eq_ignore_ascii_case("WAIT") {
+            wait_idx = Some(idx);
+            break;
+        }
+    }
+    let Some(w) = wait_idx else {
+        return Ok((sql.to_string(), None));
+    };
+    let Some(num_tok) = tokens.get(w + 1) else {
+        return Err(DbError::Syntax("expected wait seconds after WAIT".into()));
+    };
+    if num_tok.quoted {
+        return Err(DbError::Syntax("expected numeric seconds after WAIT".into()));
+    }
+    let seconds: u64 = num_tok
+        .text
+        .parse()
+        .map_err(|_| DbError::Syntax(format!("invalid WAIT seconds `{}`", num_tok.text)))?;
+    let mut out = sql.as_bytes().to_vec();
+    for b in &mut out[tokens[w].start..num_tok.end] {
+        *b = b' ';
+    }
+    let rewritten = String::from_utf8(out)
+        .map_err(|_| DbError::Internal("WAIT preprocessing broke UTF-8".into()))?;
+    Ok((rewritten, Some(seconds)))
+}
+
+struct WaitSpanToken {
+    text: String,
+    quoted: bool,
+    start: usize,
+    end: usize,
+}
+
+fn lex_wait_tokens(sql: &str) -> Option<Vec<WaitSpanToken>> {
+    let bytes = sql.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b.is_ascii_whitespace() {
+            i += 1;
+            continue;
+        }
+        if b == b'\'' || b == b'"' {
+            let q = b;
+            let start = i;
+            i += 1;
+            while i < bytes.len() {
+                if bytes[i] == q {
+                    if bytes.get(i + 1) == Some(&q) {
+                        i += 2;
+                    } else {
+                        i += 1;
+                        break;
+                    }
+                } else {
+                    i += 1;
+                }
+            }
+            out.push(WaitSpanToken {
+                text: sql[start..i].to_string(),
+                quoted: true,
+                start,
+                end: i,
+            });
+            continue;
+        }
+        if b == b'-' && bytes.get(i + 1) == Some(&b'-') {
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if b == b'/' && bytes.get(i + 1) == Some(&b'*') {
+            i += 2;
+            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                i += 1;
+            }
+            i = (i + 2).min(bytes.len());
+            continue;
+        }
+        if b.is_ascii_alphanumeric() || b == b'_' {
+            let start = i;
+            while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                i += 1;
+            }
+            out.push(WaitSpanToken {
+                text: sql[start..i].to_string(),
+                quoted: false,
+                start,
+                end: i,
+            });
+            continue;
+        }
+        let ch = sql[i..].chars().next()?;
+        let start = i;
+        i += ch.len_utf8();
+        out.push(WaitSpanToken {
+            text: ch.to_string(),
+            quoted: false,
+            start,
+            end: i,
+        });
+    }
+    Some(out)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
