@@ -23,6 +23,18 @@ const META_VIEW_CATALOG: u8 = 0x19;
 /// Key layout: tag, schema bytes. Value: 8-byte big-endian user id.
 /// 0x1B — 0x1A is the storage format marker (kv.rs), not catalog keyspace.
 const META_NAMESPACE_CATALOG: u8 = 0x1B;
+/// Table/view/column comments.
+/// Key layout:
+/// - table:  [0x1F, 1, schema..., 0, table...]
+/// - column: [0x1F, 2, schema..., 0, table..., 0, column...]
+const META_COMMENT_CATALOG: u8 = 0x1F;
+/// Oracle synonyms.
+/// Key layout: [0x20, schema..., 0, name...], Value: [target_schema..., 0, target_name...].
+const META_SYNONYM_CATALOG: u8 = 0x20;
+/// Extended per-table / per-column Oracle DDL metadata (GTT scope, identity
+/// columns, DEFAULT ON NULL, virtual generated columns).
+/// Key layout: [0x21, table_id: u32 BE].
+const META_TABLE_EXT_CATALOG: u8 = 0x21;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ColumnDef {
@@ -370,12 +382,90 @@ pub struct SequenceDef {
     pub cycle: bool,
 }
 
+/// Target of a `COMMENT ON TABLE` or `COMMENT ON COLUMN` metadata entry.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub enum CommentTarget {
+    Table {
+        schema: String,
+        table: String,
+    },
+    Column {
+        schema: String,
+        table: String,
+        column: String,
+    },
+}
+
+/// Persistent definition of an Oracle synonym (`CREATE SYNONYM`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SynonymDef {
+    pub schema: String,
+    pub name: String,
+    pub target_schema: String,
+    pub target_name: String,
+}
+
+/// Global temporary table commit persistence mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TempTableScope {
+    DeleteRows,
+    PreserveRows,
+}
+
+/// Oracle identity column generation mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum IdentityGeneration {
+    Always,
+    ByDefault,
+    ByDefaultOnNull,
+}
+
+/// Identity column backing sequence metadata.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IdentityDef {
+    pub generation: IdentityGeneration,
+    pub sequence_schema: String,
+    pub sequence_name: String,
+}
+
+/// Additive per-column Oracle DDL metadata persisted alongside [`TableDef`].
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct ColumnExtras {
+    #[serde(default)]
+    pub default_on_null: bool,
+    #[serde(default)]
+    pub generated_expr_sql: Option<String>,
+    #[serde(default)]
+    pub identity: Option<IdentityDef>,
+}
+
+impl ColumnExtras {
+    pub fn is_empty(&self) -> bool {
+        !self.default_on_null && self.generated_expr_sql.is_none() && self.identity.is_none()
+    }
+}
+
+/// Additive per-table Oracle DDL metadata persisted in `META_TABLE_EXT_CATALOG`.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct TableExtras {
+    #[serde(default)]
+    pub temporary: Option<TempTableScope>,
+    #[serde(default)]
+    pub columns: BTreeMap<String, ColumnExtras>,
+}
+
+impl TableExtras {
+    pub fn is_empty(&self) -> bool {
+        self.temporary.is_none() && self.columns.values().all(ColumnExtras::is_empty)
+    }
+}
+
 /// One immutable committed catalog state (C3). Every reader that pins this
 /// Arc observes a single consistent cut — tables, views, sequences, partition
 /// membership and the destructive schema generation never skew against each
 /// other, because the state itself is immutable and publication is one
 /// atomic pointer swap.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub struct CatalogState {
     tables: BTreeMap<(String, String), Arc<TableDef>>,
     views: BTreeMap<(String, String), Arc<ViewDef>>,
@@ -393,6 +483,13 @@ pub struct CatalogState {
     principals: BTreeMap<String, crate::security::Principal>,
     /// Grant records and whether each carries its grant or admin option.
     grants: BTreeMap<crate::security::GrantKey, bool>,
+    /// Table/view/column comments (`COMMENT ON TABLE / COLUMN`).
+    comments: BTreeMap<CommentTarget, String>,
+    /// Oracle synonyms (`CREATE [OR REPLACE] [PUBLIC] SYNONYM`).
+    synonyms: BTreeMap<(String, String), Arc<SynonymDef>>,
+    /// Additive per-table / per-column Oracle DDL metadata (GTT scope,
+    /// identity columns, DEFAULT ON NULL, virtual generated columns).
+    table_extras: BTreeMap<u32, Arc<TableExtras>>,
     /// Monotonic committed-catalog version. SQL plan caches key on this
     /// generation so DDL and interval-partition publication invalidate cached
     /// object shapes without every read paying a catalog reload. Never
@@ -416,6 +513,9 @@ impl CatalogState {
             namespaces: self.namespaces.clone(),
             principals: self.principals.clone(),
             grants: self.grants.clone(),
+            comments: self.comments.clone(),
+            synonyms: self.synonyms.clone(),
+            table_extras: self.table_extras.clone(),
             generation: self.generation,
             statistics: Arc::new(self.statistics.fork_snapshot()),
         }
@@ -469,6 +569,9 @@ impl CatalogState {
             namespaces: self.namespaces.clone(),
             principals: self.principals.clone(),
             grants: self.grants.clone(),
+            comments: self.comments.clone(),
+            synonyms: self.synonyms.clone(),
+            table_extras: self.table_extras.clone(),
             generation: self.generation,
             statistics: Arc::clone(&self.statistics),
         })
@@ -499,6 +602,9 @@ impl CatalogState {
             namespaces: live.namespaces.clone(),
             principals: live.principals.clone(),
             grants: live.grants.clone(),
+            comments: self.comments.clone(),
+            synonyms: self.synonyms.clone(),
+            table_extras: self.table_extras.clone(),
             generation: self.generation,
             statistics: Arc::clone(&self.statistics),
         }
@@ -577,6 +683,105 @@ impl CatalogState {
                     .cloned()
                     .map(|index| (Arc::clone(table), index))
             })
+    }
+
+    /// Comment recorded via `COMMENT ON TABLE`, if any.
+    pub fn table_comment(&self, schema: &str, table: &str) -> Option<&str> {
+        self.comments
+            .get(&CommentTarget::Table {
+                schema: schema.to_string(),
+                table: table.to_string(),
+            })
+            .map(String::as_str)
+    }
+
+    /// Comment recorded via `COMMENT ON COLUMN`, if any.
+    pub fn column_comment(&self, schema: &str, table: &str, column: &str) -> Option<&str> {
+        self.comments
+            .get(&CommentTarget::Column {
+                schema: schema.to_string(),
+                table: table.to_string(),
+                column: column.to_string(),
+            })
+            .map(String::as_str)
+    }
+
+    /// Every recorded table/view/column comment.
+    pub fn comments(&self) -> impl Iterator<Item = (&CommentTarget, &str)> + '_ {
+        self.comments.iter().map(|(k, v)| (k, v.as_str()))
+    }
+
+    /// Exact synonym entry in `schema`, if present.
+    pub fn synonym(&self, schema: &str, name: &str) -> Option<Arc<SynonymDef>> {
+        self.synonyms
+            .get(&(schema.to_string(), name.to_string()))
+            .cloned()
+    }
+
+    /// Every registered synonym.
+    pub fn synonyms(&self) -> impl Iterator<Item = &Arc<SynonymDef>> + '_ {
+        self.synonyms.values()
+    }
+
+    /// Resolve a private synonym in `schema` first, falling back to `PUBLIC`.
+    pub fn resolve_synonym(&self, schema: &str, name: &str) -> Option<Arc<SynonymDef>> {
+        self.synonym(schema, name)
+            .or_else(|| self.synonym("PUBLIC", name))
+    }
+
+    /// Follow synonym chain (private then PUBLIC) up to 8 hops to its target
+    /// `(schema, name)`. Returns `None` if no synonym exists or a cycle occurs.
+    pub fn resolve_synonym_target(&self, schema: &str, name: &str) -> Option<(String, String)> {
+        let mut cur_schema = schema.to_string();
+        let mut cur_name = name.to_string();
+        let mut resolved = false;
+        for _ in 0..8 {
+            if let Some(syn) = self.resolve_synonym(&cur_schema, &cur_name) {
+                cur_schema = syn.target_schema.clone();
+                cur_name = syn.target_name.clone();
+                resolved = true;
+            } else {
+                return resolved.then_some((cur_schema, cur_name));
+            }
+        }
+        None
+    }
+
+    /// Extended Oracle DDL metadata for `table_id`, if any.
+    pub fn table_extras(&self, table_id: u32) -> Option<&TableExtras> {
+        self.table_extras.get(&table_id).map(Arc::as_ref)
+    }
+
+    /// Global temporary table commit scope for `table_id`, if temporary.
+    pub fn temporary_scope(&self, table_id: u32) -> Option<TempTableScope> {
+        self.table_extras
+            .get(&table_id)
+            .and_then(|extras| extras.temporary)
+    }
+
+    /// Extended column metadata for `(table_id, column_name)`, if any.
+    pub fn column_extras(&self, table_id: u32, column_name: &str) -> Option<&ColumnExtras> {
+        self.table_extras
+            .get(&table_id)
+            .and_then(|extras| extras.columns.get(column_name))
+    }
+
+    /// Identity column metadata for `(table_id, column_name)`, if any.
+    pub fn column_identity(&self, table_id: u32, column_name: &str) -> Option<&IdentityDef> {
+        self.column_extras(table_id, column_name)
+            .and_then(|col| col.identity.as_ref())
+    }
+
+    /// Virtual generated column expression SQL for `(table_id, column_name)`, if any.
+    pub fn column_generated_expr(&self, table_id: u32, column_name: &str) -> Option<&str> {
+        self.column_extras(table_id, column_name)
+            .and_then(|col| col.generated_expr_sql.as_deref())
+    }
+
+    /// Whether `(table_id, column_name)` was declared `DEFAULT ON NULL`.
+    pub fn column_default_on_null(&self, table_id: u32, column_name: &str) -> bool {
+        self.column_extras(table_id, column_name)
+            .is_some_and(|col| col.default_on_null)
     }
 }
 
@@ -658,6 +863,26 @@ impl Catalog {
                 value.first() == Some(&1),
             );
         }
+        let mut comments = BTreeMap::new();
+        for (key, value) in scan_prefix(txn, 0, &[META_COMMENT_CATALOG])? {
+            let target = decode_comment_key(&key)?;
+            let text = String::from_utf8(value)
+                .map_err(|_| DbError::Storage("corrupt comment catalog entry".into()))?;
+            comments.insert(target, text);
+        }
+        let mut synonyms = BTreeMap::new();
+        for (key, value) in scan_prefix(txn, 0, &[META_SYNONYM_CATALOG])? {
+            let syn = decode_synonym_entry(&key, &value)?;
+            synonyms.insert((syn.schema.clone(), syn.name.clone()), Arc::new(syn));
+        }
+        let mut table_extras = BTreeMap::new();
+        for (key, value) in scan_prefix(txn, 0, &[META_TABLE_EXT_CATALOG])? {
+            let table_id = parse_prefixed_u32_key(&key, META_TABLE_EXT_CATALOG)
+                .ok_or_else(|| DbError::Storage("corrupt table extras catalog key".into()))?;
+            let extras = crate::catalog_codec::decode_table_extras(&value)
+                .map_err(|e| DbError::Storage(format!("corrupt table extras catalog entry: {e}")))?;
+            table_extras.insert(table_id, Arc::new(extras));
+        }
         Ok(CatalogState {
             tables,
             views,
@@ -666,6 +891,9 @@ impl Catalog {
             namespaces,
             principals,
             grants,
+            comments,
+            synonyms,
+            table_extras,
             generation: 0,
             statistics: Arc::default(),
         })
@@ -717,6 +945,9 @@ impl Catalog {
             namespaces: current.namespaces.clone(),
             principals: current.principals.clone(),
             grants: current.grants.clone(),
+            comments: current.comments.clone(),
+            synonyms: current.synonyms.clone(),
+            table_extras: current.table_extras.clone(),
             generation,
             statistics: Arc::clone(&current.statistics),
         });
@@ -769,6 +1000,35 @@ impl Catalog {
         self.pin()
             .find_index(schema, index_name)
             .map(|(table, index)| (table.as_ref().clone(), index))
+    }
+
+    pub fn table_comment(&self, schema: &str, table: &str) -> Option<String> {
+        self.pin().table_comment(schema, table).map(str::to_string)
+    }
+
+    pub fn column_comment(&self, schema: &str, table: &str, column: &str) -> Option<String> {
+        self.pin()
+            .column_comment(schema, table, column)
+            .map(str::to_string)
+    }
+
+    pub fn synonym(&self, schema: &str, name: &str) -> Option<Arc<SynonymDef>> {
+        self.pin().synonym(schema, name)
+    }
+
+    pub fn synonyms(&self) -> Vec<SynonymDef> {
+        self.pin()
+            .synonyms()
+            .map(|syn| syn.as_ref().clone())
+            .collect()
+    }
+
+    pub fn resolve_synonym_target(&self, schema: &str, name: &str) -> Option<(String, String)> {
+        self.pin().resolve_synonym_target(schema, name)
+    }
+
+    pub fn table_extras(&self, table_id: u32) -> Option<TableExtras> {
+        self.pin().table_extras(table_id).cloned()
     }
 }
 
@@ -857,6 +1117,228 @@ pub fn write_sequence_state(txn: &mut Transaction, sequence_id: u32, value: i64)
         key_codec::meta_sequence_key(sequence_id),
         value.to_be_bytes().to_vec(),
     );
+}
+
+fn comment_catalog_key(target: &CommentTarget) -> Vec<u8> {
+    let mut out = vec![META_COMMENT_CATALOG];
+    match target {
+        CommentTarget::Table { schema, table } => {
+            out.push(1);
+            out.extend_from_slice(schema.as_bytes());
+            out.push(0);
+            out.extend_from_slice(table.as_bytes());
+        }
+        CommentTarget::Column {
+            schema,
+            table,
+            column,
+        } => {
+            out.push(2);
+            out.extend_from_slice(schema.as_bytes());
+            out.push(0);
+            out.extend_from_slice(table.as_bytes());
+            out.push(0);
+            out.extend_from_slice(column.as_bytes());
+        }
+    }
+    out
+}
+
+fn decode_comment_key(key: &[u8]) -> Result<CommentTarget, DbError> {
+    if key.len() < 3 || key[0] != META_COMMENT_CATALOG {
+        return Err(DbError::Storage("malformed comment catalog key".into()));
+    }
+    let kind = key[1];
+    let body = &key[2..];
+    match kind {
+        1 => {
+            let nul = body
+                .iter()
+                .position(|b| *b == 0)
+                .ok_or_else(|| DbError::Storage("malformed table comment key".into()))?;
+            let schema = String::from_utf8(body[..nul].to_vec())
+                .map_err(|_| DbError::Storage("invalid UTF-8 in table comment schema".into()))?;
+            let table = String::from_utf8(body[nul + 1..].to_vec())
+                .map_err(|_| DbError::Storage("invalid UTF-8 in table comment name".into()))?;
+            Ok(CommentTarget::Table { schema, table })
+        }
+        2 => {
+            let mut parts = body.splitn(3, |b| *b == 0);
+            let Some(schema_b) = parts.next() else {
+                return Err(DbError::Storage("malformed column comment key".into()));
+            };
+            let Some(table_b) = parts.next() else {
+                return Err(DbError::Storage("malformed column comment key".into()));
+            };
+            let Some(col_b) = parts.next() else {
+                return Err(DbError::Storage("malformed column comment key".into()));
+            };
+            if col_b.contains(&0) {
+                return Err(DbError::Storage("malformed column comment key".into()));
+            }
+            let schema = String::from_utf8(schema_b.to_vec())
+                .map_err(|_| DbError::Storage("invalid UTF-8 in column comment schema".into()))?;
+            let table = String::from_utf8(table_b.to_vec())
+                .map_err(|_| DbError::Storage("invalid UTF-8 in column comment table".into()))?;
+            let column = String::from_utf8(col_b.to_vec())
+                .map_err(|_| DbError::Storage("invalid UTF-8 in column comment name".into()))?;
+            Ok(CommentTarget::Column {
+                schema,
+                table,
+                column,
+            })
+        }
+        other => Err(DbError::Storage(format!(
+            "unknown comment target kind {other}"
+        ))),
+    }
+}
+
+pub fn persist_table_comment(
+    txn: &mut Transaction,
+    schema: &str,
+    table: &str,
+    comment: &str,
+) {
+    let key = comment_catalog_key(&CommentTarget::Table {
+        schema: schema.to_string(),
+        table: table.to_string(),
+    });
+    if comment.is_empty() {
+        txn.delete(0, key);
+    } else {
+        txn.put(0, key, comment.as_bytes().to_vec());
+    }
+}
+
+pub fn persist_column_comment(
+    txn: &mut Transaction,
+    schema: &str,
+    table: &str,
+    column: &str,
+    comment: &str,
+) {
+    let key = comment_catalog_key(&CommentTarget::Column {
+        schema: schema.to_string(),
+        table: table.to_string(),
+        column: column.to_string(),
+    });
+    if comment.is_empty() {
+        txn.delete(0, key);
+    } else {
+        txn.put(0, key, comment.as_bytes().to_vec());
+    }
+}
+
+pub fn delete_table_comment(txn: &mut Transaction, schema: &str, table: &str) {
+    txn.delete(
+        0,
+        comment_catalog_key(&CommentTarget::Table {
+            schema: schema.to_string(),
+            table: table.to_string(),
+        }),
+    );
+}
+
+pub fn delete_column_comment(txn: &mut Transaction, schema: &str, table: &str, column: &str) {
+    txn.delete(
+        0,
+        comment_catalog_key(&CommentTarget::Column {
+            schema: schema.to_string(),
+            table: table.to_string(),
+            column: column.to_string(),
+        }),
+    );
+}
+
+pub fn delete_comments_for_table(txn: &mut Transaction, table: &TableDef) {
+    delete_table_comment(txn, &table.schema, &table.name);
+    for column in &table.columns {
+        if !column.hidden {
+            delete_column_comment(txn, &table.schema, &table.name, &column.name);
+        }
+    }
+}
+
+fn synonym_catalog_key(schema: &str, name: &str) -> Vec<u8> {
+    let mut out = vec![META_SYNONYM_CATALOG];
+    out.extend_from_slice(schema.as_bytes());
+    out.push(0);
+    out.extend_from_slice(name.as_bytes());
+    out
+}
+
+fn decode_synonym_key(key: &[u8]) -> Result<(String, String), DbError> {
+    if key.is_empty() || key[0] != META_SYNONYM_CATALOG {
+        return Err(DbError::Storage("malformed synonym catalog key".into()));
+    }
+    let body = &key[1..];
+    let nul = body
+        .iter()
+        .position(|b| *b == 0)
+        .ok_or_else(|| DbError::Storage("malformed synonym catalog key".into()))?;
+    let schema = String::from_utf8(body[..nul].to_vec())
+        .map_err(|_| DbError::Storage("invalid UTF-8 in synonym schema".into()))?;
+    let name = String::from_utf8(body[nul + 1..].to_vec())
+        .map_err(|_| DbError::Storage("invalid UTF-8 in synonym name".into()))?;
+    Ok((schema, name))
+}
+
+fn decode_synonym_entry(key: &[u8], value: &[u8]) -> Result<SynonymDef, DbError> {
+    let (schema, name) = decode_synonym_key(key)?;
+    let nul = value
+        .iter()
+        .position(|b| *b == 0)
+        .ok_or_else(|| DbError::Storage("malformed synonym catalog payload".into()))?;
+    let target_schema = String::from_utf8(value[..nul].to_vec())
+        .map_err(|_| DbError::Storage("invalid UTF-8 in synonym target schema".into()))?;
+    let target_name = String::from_utf8(value[nul + 1..].to_vec())
+        .map_err(|_| DbError::Storage("invalid UTF-8 in synonym target name".into()))?;
+    Ok(SynonymDef {
+        schema,
+        name,
+        target_schema,
+        target_name,
+    })
+}
+
+pub fn persist_synonym(txn: &mut Transaction, synonym: &SynonymDef) -> Result<(), DbError> {
+    let mut payload = Vec::with_capacity(synonym.target_schema.len() + synonym.target_name.len() + 1);
+    payload.extend_from_slice(synonym.target_schema.as_bytes());
+    payload.push(0);
+    payload.extend_from_slice(synonym.target_name.as_bytes());
+    txn.put(
+        0,
+        synonym_catalog_key(&synonym.schema, &synonym.name),
+        payload,
+    );
+    Ok(())
+}
+
+pub fn delete_synonym_catalog_entry(txn: &mut Transaction, schema: &str, name: &str) {
+    txn.delete(0, synonym_catalog_key(schema, name));
+}
+
+fn table_extras_key(table_id: u32) -> Vec<u8> {
+    let mut out = vec![META_TABLE_EXT_CATALOG];
+    out.extend_from_slice(&table_id.to_be_bytes());
+    out
+}
+
+pub fn persist_table_extras(txn: &mut Transaction, table_id: u32, extras: &TableExtras) {
+    if extras.is_empty() {
+        txn.delete(0, table_extras_key(table_id));
+    } else {
+        txn.put(
+            0,
+            table_extras_key(table_id),
+            crate::catalog_codec::encode_table_extras(extras),
+        );
+    }
+}
+
+pub fn delete_table_extras(txn: &mut Transaction, table_id: u32) {
+    txn.delete(0, table_extras_key(table_id));
 }
 
 fn counter_key(name: &str) -> Vec<u8> {
@@ -1207,6 +1689,12 @@ pub(crate) enum CatalogDiffOp {
     DropSequence(String, String),
     PutPartition(u32, PartitionMeta),
     DropPartition(u32, u64),
+    PutComment(CommentTarget, String),
+    DropComment(CommentTarget),
+    PutSynonym(Arc<SynonymDef>),
+    DropSynonym(String, String),
+    PutTableExtras(u32, Arc<TableExtras>),
+    DropTableExtras(u32),
 }
 
 /// Decoded catalog diff of one transaction. Empty diffs carry no publication
@@ -1338,6 +1826,46 @@ impl CatalogDiff {
                             .push(CatalogDiffOp::DropPartition(table_id, partition_id));
                     }
                 }
+            } else if tag == META_COMMENT_CATALOG {
+                let target = decode_comment_key(key)?;
+                match op {
+                    trixdb_storage::WriteOp::Put(payload) => {
+                        let text = String::from_utf8(payload.clone()).map_err(|_| {
+                            DbError::Storage("staged comment decode: invalid UTF-8".into())
+                        })?;
+                        diff.ops.push(CatalogDiffOp::PutComment(target, text));
+                    }
+                    trixdb_storage::WriteOp::Delete => {
+                        diff.ops.push(CatalogDiffOp::DropComment(target));
+                    }
+                }
+            } else if tag == META_SYNONYM_CATALOG {
+                let (schema, name) = decode_synonym_key(key)?;
+                match op {
+                    trixdb_storage::WriteOp::Put(payload) => {
+                        let syn = decode_synonym_entry(key, payload)?;
+                        diff.ops.push(CatalogDiffOp::PutSynonym(Arc::new(syn)));
+                    }
+                    trixdb_storage::WriteOp::Delete => {
+                        diff.ops.push(CatalogDiffOp::DropSynonym(schema, name));
+                    }
+                }
+            } else if tag == META_TABLE_EXT_CATALOG {
+                let table_id = parse_prefixed_u32_key(key, tag)
+                    .ok_or_else(|| DbError::Storage("malformed table extras catalog key".into()))?;
+                match op {
+                    trixdb_storage::WriteOp::Put(payload) => {
+                        let extras = crate::catalog_codec::decode_table_extras(payload)
+                            .map_err(|e| {
+                                DbError::Storage(format!("staged table extras decode: {e}"))
+                            })?;
+                        diff.ops
+                            .push(CatalogDiffOp::PutTableExtras(table_id, Arc::new(extras)));
+                    }
+                    trixdb_storage::WriteOp::Delete => {
+                        diff.ops.push(CatalogDiffOp::DropTableExtras(table_id));
+                    }
+                }
             }
         }
         if diff.ops.is_empty() {
@@ -1358,9 +1886,23 @@ impl CatalogDiff {
         let mut namespaces = base.namespaces.clone();
         let mut principals = base.principals.clone();
         let mut grants = base.grants.clone();
+        let mut comments = base.comments.clone();
+        let mut synonyms = base.synonyms.clone();
+        let mut table_extras = base.table_extras.clone();
         for op in &self.ops {
             match op {
                 CatalogDiffOp::PutTable(table) => {
+                    // On RENAME TABLE, the same table_id now lives under a new
+                    // (schema, name) key; remove any stale key with matching id.
+                    let stale = tables
+                        .iter()
+                        .find(|(k, t)| {
+                            t.id == table.id && (k.0 != table.schema || k.1 != table.name)
+                        })
+                        .map(|(k, _)| k.clone());
+                    if let Some(stale_key) = stale {
+                        tables.remove(&stale_key);
+                    }
                     tables.insert((table.schema.clone(), table.name.clone()), table.clone());
                 }
                 CatalogDiffOp::DropTable(id) => {
@@ -1428,6 +1970,24 @@ impl CatalogDiff {
                 CatalogDiffOp::DropGrant(grant) => {
                     grants.remove(grant);
                 }
+                CatalogDiffOp::PutComment(target, text) => {
+                    comments.insert(target.clone(), text.clone());
+                }
+                CatalogDiffOp::DropComment(target) => {
+                    comments.remove(target);
+                }
+                CatalogDiffOp::PutSynonym(syn) => {
+                    synonyms.insert((syn.schema.clone(), syn.name.clone()), syn.clone());
+                }
+                CatalogDiffOp::DropSynonym(schema, name) => {
+                    synonyms.remove(&(schema.clone(), name.clone()));
+                }
+                CatalogDiffOp::PutTableExtras(table_id, extras) => {
+                    table_extras.insert(*table_id, extras.clone());
+                }
+                CatalogDiffOp::DropTableExtras(table_id) => {
+                    table_extras.remove(table_id);
+                }
             }
         }
         CatalogState {
@@ -1438,6 +1998,9 @@ impl CatalogDiff {
             namespaces,
             principals,
             grants,
+            comments,
+            synonyms,
+            table_extras,
             generation,
             statistics: Arc::clone(&base.statistics),
         }

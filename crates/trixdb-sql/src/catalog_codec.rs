@@ -16,8 +16,8 @@ use std::collections::BTreeSet;
 use trixdb_core::{DataType, DbError, IntervalUnit, PartitionId, PartitionMeta, PartitionSpec};
 
 use crate::catalog::{
-    CheckDef, ColumnDef, DeleteRule, ForeignKeyDef, IndexColumnDef, IndexDef, SequenceDef,
-    TableDef, ViewDef,
+    CheckDef, ColumnDef, ColumnExtras, DeleteRule, ForeignKeyDef, IdentityDef, IdentityGeneration,
+    IndexColumnDef, IndexDef, SequenceDef, TableDef, TableExtras, TempTableScope, ViewDef,
 };
 
 pub const CATALOG_FORMAT_VERSION: u8 = 1;
@@ -26,6 +26,7 @@ pub const KIND_TABLE: u8 = 1;
 pub const KIND_VIEW: u8 = 2;
 pub const KIND_SEQUENCE: u8 = 3;
 pub const KIND_PARTITION_META: u8 = 4;
+pub const KIND_TABLE_EXTRAS: u8 = 5;
 
 fn corrupt(detail: impl Into<String>) -> DbError {
     DbError::Storage(format!("corrupt catalog object: {}", detail.into()))
@@ -187,6 +188,13 @@ impl<'a> TlvReader<'a> {
         match self.fields.get(&tag) {
             None => Ok(None),
             Some(_) => self.strf(tag).map(Some),
+        }
+    }
+
+    fn opt_boolf(&self, tag: u8) -> Result<Option<bool>, DbError> {
+        match self.fields.get(&tag) {
+            None => Ok(None),
+            Some(_) => self.boolf(tag).map(Some),
         }
     }
 }
@@ -1011,4 +1019,155 @@ pub fn decode_partition_meta(data: &[u8]) -> Result<PartitionMeta, DbError> {
         )));
     }
     Ok(meta)
+}
+
+fn encode_identity(identity: &IdentityDef) -> Vec<u8> {
+    let mut w = TlvWriter::default();
+    w.u8f(
+        1,
+        match identity.generation {
+            IdentityGeneration::Always => 1,
+            IdentityGeneration::ByDefault => 2,
+            IdentityGeneration::ByDefaultOnNull => 3,
+        },
+    );
+    w.strf(2, &identity.sequence_schema);
+    w.strf(3, &identity.sequence_name);
+    w.out
+}
+
+fn decode_identity(data: &[u8]) -> Result<IdentityDef, DbError> {
+    let r = TlvReader::parse(data)?;
+    r.reject_unknown(&[1, 2, 3])?;
+    let generation = match r.u8f(1)? {
+        1 => IdentityGeneration::Always,
+        2 => IdentityGeneration::ByDefault,
+        3 => IdentityGeneration::ByDefaultOnNull,
+        other => return Err(corrupt(format!("unknown identity generation tag {other}"))),
+    };
+    Ok(IdentityDef {
+        generation,
+        sequence_schema: r.strf(2)?,
+        sequence_name: r.strf(3)?,
+    })
+}
+
+fn encode_column_extras(name: &str, col: &ColumnExtras) -> Vec<u8> {
+    let mut w = TlvWriter::default();
+    w.strf(1, name);
+    if col.default_on_null {
+        w.boolf(2, true);
+    }
+    if let Some(expr_sql) = &col.generated_expr_sql {
+        w.strf(3, expr_sql);
+    }
+    if let Some(identity) = &col.identity {
+        w.raw(4, &encode_identity(identity));
+    }
+    w.out
+}
+
+fn decode_column_extras(data: &[u8]) -> Result<(String, ColumnExtras), DbError> {
+    let r = TlvReader::parse(data)?;
+    r.reject_unknown(&[1, 2, 3, 4])?;
+    let name = r.strf(1)?;
+    let default_on_null = r.opt_boolf(2)?.unwrap_or(false);
+    let generated_expr_sql = r.opt_strf(3)?;
+    let identity = r
+        .fields
+        .get(&4)
+        .map(|payload| decode_identity(payload))
+        .transpose()?;
+    Ok((
+        name,
+        ColumnExtras {
+            default_on_null,
+            generated_expr_sql,
+            identity,
+        },
+    ))
+}
+
+pub fn encode_table_extras(extras: &TableExtras) -> Vec<u8> {
+    let mut w = TlvWriter::default();
+    if let Some(temp) = extras.temporary {
+        w.u8f(
+            1,
+            match temp {
+                TempTableScope::DeleteRows => 1,
+                TempTableScope::PreserveRows => 2,
+            },
+        );
+    }
+    if !extras.columns.is_empty() {
+        let cols: Vec<Vec<u8>> = extras
+            .columns
+            .iter()
+            .filter(|(_, col)| !col.is_empty())
+            .map(|(name, col)| encode_column_extras(name, col))
+            .collect();
+        if !cols.is_empty() {
+            w.raw(2, &encode_nested_list(&cols));
+        }
+    }
+    envelope(KIND_TABLE_EXTRAS, w.out)
+}
+
+pub fn decode_table_extras(data: &[u8]) -> Result<TableExtras, DbError> {
+    let body = open_envelope(data, KIND_TABLE_EXTRAS)?;
+    let r = TlvReader::parse(body)?;
+    r.reject_unknown(&[1, 2])?;
+    let temporary = match r.opt_u8f(1)? {
+        None => None,
+        Some(1) => Some(TempTableScope::DeleteRows),
+        Some(2) => Some(TempTableScope::PreserveRows),
+        Some(other) => return Err(corrupt(format!("unknown temp table scope tag {other}"))),
+    };
+    let mut columns = BTreeMap::new();
+    if let Some(payload) = r.fields.get(&2) {
+        for item in decode_nested_list(payload)? {
+            let (name, col) = decode_column_extras(&item)?;
+            columns.insert(name, col);
+        }
+    }
+    Ok(TableExtras { temporary, columns })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn table_extras_roundtrip_and_rejects_unknown_tags() {
+        let mut extras = TableExtras {
+            temporary: Some(TempTableScope::PreserveRows),
+            columns: BTreeMap::new(),
+        };
+        extras.columns.insert(
+            "ID".into(),
+            ColumnExtras {
+                default_on_null: false,
+                generated_expr_sql: None,
+                identity: Some(IdentityDef {
+                    generation: IdentityGeneration::Always,
+                    sequence_schema: "DEFAULT".into(),
+                    sequence_name: "ISEQ$$_1_0".into(),
+                }),
+            },
+        );
+        extras.columns.insert(
+            "TOTAL".into(),
+            ColumnExtras {
+                default_on_null: true,
+                generated_expr_sql: Some("PRICE * QTY".into()),
+                identity: None,
+            },
+        );
+        let bytes = encode_table_extras(&extras);
+        assert_eq!(decode_table_extras(&bytes).unwrap(), extras);
+
+        let mut bad = bytes.clone();
+        bad.extend_from_slice(&[99, 0, 0, 0, 1, 0]);
+        assert!(decode_table_extras(&bad).is_err());
+    }
 }

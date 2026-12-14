@@ -97,16 +97,16 @@ pub fn convert_data_type(ast: &AstDataType, dialect: Dialect) -> Result<DataType
                     };
                     number_type(parse(0)?, parse(1)?)?
                 }
-                "VARCHAR2" | "NVARCHAR2" | "NVARCHAR" | "NCHAR" => DataType::Varchar {
+                "VARCHAR2" | "NVARCHAR2" | "NVARCHAR" => DataType::Varchar {
                     max_len: modifiers.first().and_then(|v| v.parse::<u32>().ok()),
                 },
-                "CHAR" => DataType::Varchar {
+                "CHAR" | "NCHAR" => DataType::Varchar {
                     max_len: modifiers
                         .first()
                         .and_then(|v| v.parse::<u32>().ok())
                         .or(Some(1)),
                 },
-                "NCLOB" | "LONG" | "TINYTEXT" | "MEDIUMTEXT" | "LONGTEXT" => {
+                "CLOB" | "NCLOB" | "LONG" | "TINYTEXT" | "MEDIUMTEXT" | "LONGTEXT" => {
                     DataType::Varchar { max_len: None }
                 }
                 "RAW" | "TINYBLOB" | "MEDIUMBLOB" | "LONGBLOB" => DataType::Bytes,
@@ -367,9 +367,13 @@ pub fn coerce_value(value: Value, target: &DataType) -> Result<Value, DbError> {
             if let Some(max_len) = max_len
                 && s.chars().count() > *max_len as usize
             {
-                return Err(DbError::Constraint(format!(
-                    "value exceeds VARCHAR length {max_len}"
-                )));
+                return Err(DbError::Oracle {
+                    code: 12899,
+                    message: format!(
+                        "value too large for column (actual: {}, maximum: {max_len})",
+                        s.chars().count()
+                    ),
+                });
             }
             Value::Varchar(s)
         }
@@ -850,5 +854,47 @@ mod tests {
             Value::IntervalDs(86_401_000_000)
         );
         assert!(coerce_value(Value::Varchar("10 00:00".into()), &ds).is_err());
+    }
+
+    #[test]
+    fn converts_oracle_ddl_types_and_enforces_varchar_length_ora_12899() {
+        assert_eq!(
+            parse_column_type("CREATE TABLE t (c CLOB)", Dialect::Oracle),
+            DataType::Varchar { max_len: None }
+        );
+        assert_eq!(
+            parse_column_type("CREATE TABLE t (c RAW(16))", Dialect::Oracle),
+            DataType::Bytes
+        );
+        assert_eq!(
+            parse_column_type("CREATE TABLE t (c NVARCHAR2(20))", Dialect::Oracle),
+            DataType::Varchar { max_len: Some(20) }
+        );
+        assert_eq!(
+            parse_column_type("CREATE TABLE t (c NCHAR)", Dialect::Oracle),
+            DataType::Varchar { max_len: Some(1) }
+        );
+        assert_eq!(
+            parse_column_type("CREATE TABLE t (c BINARY_FLOAT)", Dialect::Oracle),
+            DataType::Float64
+        );
+        assert_eq!(
+            parse_column_type("CREATE TABLE t (c BINARY_DOUBLE)", Dialect::Oracle),
+            DataType::Float64
+        );
+        assert_eq!(
+            parse_column_type("CREATE TABLE t (c VARCHAR2(5 CHAR))", Dialect::Oracle),
+            DataType::Varchar { max_len: Some(5) }
+        );
+        assert_eq!(
+            parse_column_type("CREATE TABLE t (c VARCHAR2(5 BYTE))", Dialect::Oracle),
+            DataType::Varchar { max_len: Some(5) }
+        );
+        let err = coerce_value(
+            Value::Varchar("toolong".into()),
+            &DataType::Varchar { max_len: Some(4) },
+        )
+        .unwrap_err();
+        assert!(matches!(err, DbError::Oracle { code: 12899, .. }), "got {err:?}");
     }
 }

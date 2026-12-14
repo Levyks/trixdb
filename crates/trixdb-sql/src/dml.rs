@@ -1,21 +1,27 @@
 //! INSERT, UPDATE, and DELETE execution.
 
 use sqlparser::ast::{
-    AssignmentTarget, Delete, Expr, FromTable, Insert, SelectItem, SetExpr, Statement, TableFactor,
-    TableObject, TableWithJoins, Update,
+    AssignmentTarget, Delete, Expr, FromTable, Insert, Merge, MergeAction, MergeClauseKind,
+    MergeInsertKind, ObjectName, Query, SelectItem, SetExpr, Statement, TableFactor, TableObject,
+    TableWithJoins, Update,
 };
-use trixdb_core::{DbError, Row, Value};
+use sqlparser::dialect::{Dialect as SqlpDialect, MySqlDialect, OracleDialect};
+use sqlparser::keywords::Keyword;
+use sqlparser::parser::Parser;
+use sqlparser::tokenizer::Token;
+use trixdb_core::{ColumnMeta, DbError, Row, Value};
 use trixdb_storage::FrozenReadView;
 use trixdb_storage::key_codec;
 use trixdb_storage::{Storage, Transaction};
 
 use crate::catalog::{TableDef, allocate_table_rowids};
 use crate::config::SessionConfig;
-use crate::expr::Binder;
+use crate::expr::{Binder, BoundExpr, ScalarSubqueryCapture, Scope, ScopeColumn};
 use crate::ident::normalize_ident;
 use crate::parser::parse_statement;
 use crate::planner::{
-    ReadContext, collect_planned_maybe_deferred, object_name_parts, resolve_schema_name,
+    ReadContext, analyze_query_column_usage, collect_planned_maybe_deferred, object_name_parts,
+    plan_query_with_column_usage, resolve_schema_name,
 };
 use crate::rowstore::{
     delete_row_and_indexes, find_or_create_partition, partitions_for_scan, scan_table_rows,
@@ -455,10 +461,7 @@ fn insert_input_rows(
             let mut rows = Vec::with_capacity(values.rows.len());
             for row in &values.rows {
                 if row.content.len() != width {
-                    return Err(DbError::TypeMismatch(format!(
-                        "INSERT row has {} values but target expects {width}",
-                        row.content.len()
-                    )));
+                    return Err(insert_arity_error(config, row.content.len(), width));
                 }
                 let mut cells = Vec::with_capacity(width);
                 for expr in &row.content {
@@ -520,10 +523,7 @@ fn insert_input_rows(
             };
             let (schema, rows, deferred) = collect_planned_maybe_deferred(source, &ctx)?;
             if schema.len() != width {
-                return Err(DbError::TypeMismatch(format!(
-                    "INSERT source has {} columns but target expects {width}",
-                    schema.len()
-                )));
+                return Err(insert_arity_error(config, schema.len(), width));
             }
             let rows = match deferred {
                 Some(deferred) => {
@@ -622,6 +622,7 @@ pub(crate) fn update_tracked(
     let (table, scope) = single_write_table(&update.table, catalog, config)?;
     let mut binder = Binder::new(binds, config, layout);
     binder.allow_sequence_refs = true;
+    binder.allow_scalar_subqueries = true;
     let mut assignments = Vec::with_capacity(update.assignments.len());
     for assignment in &update.assignments {
         let AssignmentTarget::ColumnName(object) = &assignment.target else {
@@ -644,6 +645,8 @@ pub(crate) fn update_tracked(
         .as_ref()
         .map(|expr| binder.bind(expr, &scope))
         .transpose()?;
+    binder.allow_scalar_subqueries = false;
+    let captures = std::mem::take(&mut binder.scalar_subqueries);
     // Resolve sequence identities in assignment values once per statement.
     let assignments = assignments
         .into_iter()
@@ -680,12 +683,29 @@ pub(crate) fn update_tracked(
         .iter()
         .all(|(column_idx, _)| !dependencies.contains(column_idx));
 
-    let partitions = partitions_for_scan(txn, catalog, &table, predicate.as_ref())?;
+    let scan_predicate = predicate.as_ref().and_then(strip_subquery_conjuncts);
+    let partitions = partitions_for_scan(txn, catalog, &table, scan_predicate.as_ref())?;
+    let frozen = std::sync::Arc::new(FrozenReadView::capture(txn));
+    let mut subq_eval = if captures.is_empty() {
+        None
+    } else {
+        Some(DmlSubqueryEval::new(
+            &captures,
+            txn,
+            &frozen,
+            catalog,
+            Some(storage),
+            config,
+            binds,
+            layout,
+            &env.cancel,
+        )?)
+    };
     let rows = scan_table_rows(
-        &FrozenReadView::capture(txn),
+        &frozen,
         &table,
         &partitions,
-        predicate.as_ref(),
+        scan_predicate.as_ref(),
         &env.cancel,
     )?;
     let mut constraints = crate::constraints::Statement::new(catalog, &table)?;
@@ -700,10 +720,14 @@ pub(crate) fn update_tracked(
             }
         }
         let original = Row::new(located.values.clone());
-        if let Some(predicate) = &predicate
-            && predicate.eval(&original, None)?.truthy() != Some(true)
-        {
-            continue;
+        if let Some(predicate) = &predicate {
+            let passed = match &mut subq_eval {
+                Some(eval) => eval.eval(txn, predicate, &original)?,
+                None => predicate.eval(&original, None)?,
+            };
+            if passed.truthy() != Some(true) {
+                continue;
+            }
         }
         if env.read_committed {
             let orig_bytes = key_codec::encode_row(&located.values)?;
@@ -723,7 +747,10 @@ pub(crate) fn update_tracked(
         let materialized =
             crate::seqproj::allocate_for_row_exprs(storage, catalog, &exprs, sequence_currval)?;
         for ((column_idx, _), expr) in assignments.iter().zip(&materialized) {
-            let value = expr.eval(&original, None)?;
+            let value = match &mut subq_eval {
+                Some(eval) => eval.eval(txn, expr, &original)?,
+                None => expr.eval(&original, None)?,
+            };
             new_values[*column_idx] = coerce_value(value, &table.columns[*column_idx].data_type)?;
         }
         validate_not_null(&table, &new_values)?;
@@ -801,17 +828,37 @@ pub(crate) fn delete_tracked(
     }
     let (table, scope) = single_write_table(&tables[0], catalog, config)?;
     let mut binder = Binder::new(binds, config, layout);
+    binder.allow_scalar_subqueries = true;
     let predicate = delete
         .selection
         .as_ref()
         .map(|expr| binder.bind(expr, &scope))
         .transpose()?;
-    let partitions = partitions_for_scan(txn, catalog, &table, predicate.as_ref())?;
+    binder.allow_scalar_subqueries = false;
+    let captures = std::mem::take(&mut binder.scalar_subqueries);
+    let scan_predicate = predicate.as_ref().and_then(strip_subquery_conjuncts);
+    let partitions = partitions_for_scan(txn, catalog, &table, scan_predicate.as_ref())?;
+    let frozen = std::sync::Arc::new(FrozenReadView::capture(txn));
+    let mut subq_eval = if captures.is_empty() {
+        None
+    } else {
+        Some(DmlSubqueryEval::new(
+            &captures,
+            txn,
+            &frozen,
+            catalog,
+            read_committed_ctx.map(|(s, _, _)| s),
+            config,
+            binds,
+            layout,
+            cancel,
+        )?)
+    };
     let rows = scan_table_rows(
-        &FrozenReadView::capture(txn),
+        &frozen,
         &table,
         &partitions,
-        predicate.as_ref(),
+        scan_predicate.as_ref(),
         cancel,
     )?;
     let mut constraints = crate::constraints::Statement::new(catalog, &table)?;
@@ -824,10 +871,14 @@ pub(crate) fn delete_tracked(
             cancel.check()?;
         }
         let row = Row::new(located.values.clone());
-        if let Some(predicate) = &predicate
-            && predicate.eval(&row, None)?.truthy() != Some(true)
-        {
-            continue;
+        if let Some(predicate) = &predicate {
+            let passed = match &mut subq_eval {
+                Some(eval) => eval.eval(txn, predicate, &row)?,
+                None => predicate.eval(&row, None)?,
+            };
+            if passed.truthy() != Some(true) {
+                continue;
+            }
         }
         if let Some((rc_storage, snapshot_seq, retry_flag)) = read_committed_ctx {
             let orig_bytes = key_codec::encode_row(&located.values)?;
@@ -880,4 +931,1873 @@ fn single_write_table(
         .map(|alias| normalize_ident(&alias.name, config.dialect))
         .unwrap_or_else(|| table.name.clone());
     Ok((table.as_ref().clone(), table.scope(Some(qualifier))))
+}
+
+fn insert_arity_error(config: &SessionConfig, found: usize, expected: usize) -> DbError {
+    if config.dialect == crate::Dialect::Oracle {
+        if found < expected {
+            DbError::Oracle {
+                code: 947,
+                message: "not enough values".into(),
+            }
+        } else {
+            DbError::Oracle {
+                code: 913,
+                message: "too many values".into(),
+            }
+        }
+    } else {
+        DbError::TypeMismatch(format!(
+            "INSERT row has {found} values but target expects {expected}"
+        ))
+    }
+}
+
+fn contains_subquery_marker(expr: &BoundExpr) -> bool {
+    match expr {
+        BoundExpr::ScalarSubquery { .. } | BoundExpr::ScalarSubqueryEval { .. } => true,
+        BoundExpr::Literal(_) | BoundExpr::Column { .. } | BoundExpr::SequenceRef { .. } => false,
+        BoundExpr::AggregateRef(_) => false,
+        BoundExpr::Unary { expr, .. }
+        | BoundExpr::IsNull { expr, .. }
+        | BoundExpr::IsBool { expr, .. }
+        | BoundExpr::Cast { expr, .. } => contains_subquery_marker(expr),
+        BoundExpr::Binary { left, right, .. } => {
+            contains_subquery_marker(left) || contains_subquery_marker(right)
+        }
+        BoundExpr::Between {
+            expr, low, high, ..
+        } => {
+            contains_subquery_marker(expr)
+                || contains_subquery_marker(low)
+                || contains_subquery_marker(high)
+        }
+        BoundExpr::InList { expr, list, .. } => {
+            contains_subquery_marker(expr) || list.iter().any(contains_subquery_marker)
+        }
+        BoundExpr::InSubquery { .. } => true,
+        BoundExpr::Like { expr, pattern, .. } => {
+            contains_subquery_marker(expr) || contains_subquery_marker(pattern)
+        }
+        BoundExpr::Scalar { args, .. } => args.iter().any(contains_subquery_marker),
+        BoundExpr::Case {
+            operand,
+            conditions,
+            else_result,
+        } => {
+            operand.as_deref().is_some_and(contains_subquery_marker)
+                || conditions.iter().any(|(c, r)| {
+                    contains_subquery_marker(c) || contains_subquery_marker(r)
+                })
+                || else_result
+                    .as_deref()
+                    .is_some_and(contains_subquery_marker)
+        }
+        BoundExpr::Aggregate(spec) => spec.arg.as_deref().is_some_and(contains_subquery_marker),
+    }
+}
+
+fn strip_subquery_conjuncts(expr: &BoundExpr) -> Option<BoundExpr> {
+    match expr {
+        BoundExpr::Binary {
+            left,
+            op: sqlparser::ast::BinaryOperator::And,
+            right,
+        } => match (
+            strip_subquery_conjuncts(left),
+            strip_subquery_conjuncts(right),
+        ) {
+            (Some(l), Some(r)) => Some(BoundExpr::Binary {
+                left: Box::new(l),
+                op: sqlparser::ast::BinaryOperator::And,
+                right: Box::new(r),
+            }),
+            (Some(l), None) => Some(l),
+            (None, Some(r)) => Some(r),
+            (None, None) => None,
+        },
+        other if contains_subquery_marker(other) => None,
+        other => Some(other.clone()),
+    }
+}
+
+/// Demand-driven subquery evaluator for DML (`UPDATE`/`DELETE`/`MERGE`).
+/// Reuses the statement transaction and a pre-mutation frozen read view so
+/// subqueries observe statement-start consistency without needing a side txn.
+struct DmlSubqueryEval<'a> {
+    specs: Vec<crate::executor::ScalarSubquerySpec>,
+    frozen: &'a std::sync::Arc<FrozenReadView>,
+    catalog_pin: std::sync::Arc<crate::catalog::CatalogState>,
+    storage: Option<&'a Storage>,
+    config: &'a SessionConfig,
+    binds: &'a [Value],
+    layout: &'a crate::params::BindLayout,
+    cancel: &'a crate::cancel::Cancel,
+    scalar_cache: Vec<Option<Value>>,
+    list_cache: Vec<Option<Vec<Value>>>,
+}
+
+impl<'a> DmlSubqueryEval<'a> {
+    #[allow(clippy::too_many_arguments)]
+    fn new(
+        captures: &[ScalarSubqueryCapture],
+        probe_txn: &Transaction,
+        frozen: &'a std::sync::Arc<FrozenReadView>,
+        catalog: &'a crate::catalog::CatalogState,
+        storage: Option<&'a Storage>,
+        config: &'a SessionConfig,
+        binds: &'a [Value],
+        layout: &'a crate::params::BindLayout,
+        cancel: &'a crate::cancel::Cancel,
+    ) -> Result<Self, DbError> {
+        let catalog_pin = std::sync::Arc::new(catalog.with_security_of(catalog));
+        let mut specs = Vec::with_capacity(captures.len());
+        for capture in captures {
+            let used_outer = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let probe_ctx = ReadContext {
+                txn: probe_txn,
+                frozen,
+                catalog,
+                config,
+                binds,
+                layout,
+                partition_trace: None,
+                explain_only: true,
+                view_path: &[],
+                instr: None,
+                cancel: cancel.clone(),
+                subquery_outer: Some((capture.outer_scope.clone(), None)),
+                outer_used_out: Some(used_outer.clone()),
+                storage: storage.cloned(),
+                catalog_pin: Some(catalog_pin.clone()),
+                pending_stat_churn: None,
+                for_update: None,
+            };
+            let usage = analyze_query_column_usage(&capture.query, config.dialect);
+            let probe_logical = crate::planner::bind::bind_query(&capture.query, &probe_ctx, &usage)?;
+            let probe_schema = probe_logical.output_schema;
+            if !capture.first_row_only && probe_schema.len() != 1 {
+                return Err(DbError::SubqueryTooManyColumns {
+                    found: probe_schema.len(),
+                });
+            }
+            let data_type = probe_schema[0].data_type.clone();
+            let correlated = used_outer.load(std::sync::atomic::Ordering::Relaxed);
+            let simple_plan = if capture.list {
+                None
+            } else {
+                crate::simple_plan::compile_simple_subquery(
+                    &capture.query,
+                    catalog,
+                    config,
+                    layout,
+                    &capture.outer_scope,
+                )
+                .map(std::sync::Arc::new)
+            };
+            specs.push(crate::executor::ScalarSubquerySpec {
+                query: (*capture.query).clone(),
+                outer_scope: capture.outer_scope.clone(),
+                data_type,
+                correlated,
+                first_row_only: capture.first_row_only,
+                list: capture.list,
+                column_usage: usage,
+                simple_plan,
+            });
+        }
+        let n = specs.len();
+        Ok(Self {
+            specs,
+            frozen,
+            catalog_pin,
+            storage,
+            config,
+            binds,
+            layout,
+            cancel,
+            scalar_cache: vec![None; n],
+            list_cache: vec![None; n],
+        })
+    }
+
+    fn eval_scalar(
+        &mut self,
+        txn: &Transaction,
+        slot: usize,
+        row: &Row,
+    ) -> Result<Value, DbError> {
+        let spec = &self.specs[slot];
+        if !spec.correlated
+            && let Some(cached) = &self.scalar_cache[slot]
+        {
+            return Ok(cached.clone());
+        }
+        let outer_len = spec.outer_scope.columns.len().min(row.values.len());
+        let val = if let Some(simple) = &spec.simple_plan
+            && simple.catalog_generation == self.catalog_pin.generation()
+        {
+            let row_limit = Some(if spec.first_row_only { 1 } else { 2 });
+            let (_, rows) = crate::simple_plan::execute_simple_select_with_outer(
+                simple,
+                txn,
+                Some(self.frozen),
+                &self.catalog_pin,
+                self.config,
+                self.binds,
+                Some(&row.values[..outer_len]),
+                row_limit,
+                None,
+                self.cancel,
+            )?;
+            match rows.len() {
+                0 => Value::Null,
+                1 => {
+                    if spec.first_row_only {
+                        Value::Int64(1)
+                    } else {
+                        rows.into_iter()
+                            .next()
+                            .and_then(|r| r.values.into_iter().next())
+                            .unwrap_or(Value::Null)
+                    }
+                }
+                _ if spec.first_row_only => Value::Int64(1),
+                _ => return Err(DbError::SingleRowSubqueryMultiRow),
+            }
+        } else {
+            let outer_values = std::sync::Arc::new(row.values[..outer_len].to_vec());
+            let ctx = ReadContext {
+                txn,
+                frozen: self.frozen,
+                catalog: &self.catalog_pin,
+                config: self.config,
+                binds: self.binds,
+                layout: self.layout,
+                partition_trace: None,
+                explain_only: false,
+                view_path: &[],
+                instr: None,
+                cancel: self.cancel.clone(),
+                subquery_outer: Some((spec.outer_scope.clone(), Some(outer_values))),
+                outer_used_out: None,
+                storage: self.storage.cloned(),
+                catalog_pin: Some(self.catalog_pin.clone()),
+                pending_stat_churn: None,
+                for_update: None,
+            };
+            let planned =
+                plan_query_with_column_usage(&spec.query, &ctx, &spec.column_usage)?;
+            let mut exec = planned.exec;
+            let first = exec.next_row()?;
+            if let Some(first_row) = first {
+                if spec.first_row_only {
+                    Value::Int64(1)
+                } else if exec.next_row()?.is_some() {
+                    return Err(DbError::SingleRowSubqueryMultiRow);
+                } else {
+                    first_row.values.into_iter().next().unwrap_or(Value::Null)
+                }
+            } else {
+                Value::Null
+            }
+        };
+        if !self.specs[slot].correlated {
+            self.scalar_cache[slot] = Some(val.clone());
+        }
+        Ok(val)
+    }
+
+    fn eval_list(
+        &mut self,
+        txn: &Transaction,
+        slot: usize,
+        row: &Row,
+    ) -> Result<Vec<Value>, DbError> {
+        let spec = &self.specs[slot];
+        if !spec.correlated
+            && let Some(cached) = &self.list_cache[slot]
+        {
+            return Ok(cached.clone());
+        }
+        let outer_len = spec.outer_scope.columns.len().min(row.values.len());
+        let outer_values = std::sync::Arc::new(row.values[..outer_len].to_vec());
+        let ctx = ReadContext {
+            txn,
+            frozen: self.frozen,
+            catalog: &self.catalog_pin,
+            config: self.config,
+            binds: self.binds,
+            layout: self.layout,
+            partition_trace: None,
+            explain_only: false,
+            view_path: &[],
+            instr: None,
+            cancel: self.cancel.clone(),
+            subquery_outer: Some((spec.outer_scope.clone(), Some(outer_values))),
+            outer_used_out: None,
+            storage: self.storage.cloned(),
+            catalog_pin: Some(self.catalog_pin.clone()),
+            pending_stat_churn: None,
+            for_update: None,
+        };
+        let planned = plan_query_with_column_usage(&spec.query, &ctx, &spec.column_usage)?;
+        let mut limits = crate::executor::OperatorLimits::new(
+            self.cancel.clone(),
+            self.config.operator_budget_bytes,
+        );
+        let mut exec = planned.exec;
+        let mut values = Vec::new();
+        while let Some(r) = exec.next_row()? {
+            limits.poll_cancel(values.len() as u64)?;
+            limits.charge_workspace(crate::executor::estimate_row_bytes(&r), "IN subquery")?;
+            values.push(r.values.into_iter().next().unwrap_or(Value::Null));
+        }
+        if !self.specs[slot].correlated {
+            self.list_cache[slot] = Some(values.clone());
+        }
+        Ok(values)
+    }
+
+    fn eval(&mut self, txn: &Transaction, expr: &BoundExpr, row: &Row) -> Result<Value, DbError> {
+        if !contains_subquery_marker(expr) {
+            return expr.eval(row, None);
+        }
+        match expr {
+            BoundExpr::ScalarSubquery { slot, .. } => self.eval_scalar(txn, *slot, row),
+            BoundExpr::IsNull { expr, negated } => {
+                let value = self.eval(txn, expr, row)?;
+                Ok(Value::Bool(if *negated {
+                    !value.is_null()
+                } else {
+                    value.is_null()
+                }))
+            }
+            BoundExpr::InSubquery {
+                expr: needle_expr,
+                list,
+                negated,
+            } => {
+                let BoundExpr::ScalarSubquery { slot, .. } = list.as_ref() else {
+                    return Err(DbError::Internal("IN subquery marker expected".into()));
+                };
+                let candidates = self.eval_list(txn, *slot, row)?;
+                if candidates.is_empty() {
+                    return Ok(Value::Bool(*negated));
+                }
+                let needle = self.eval(txn, needle_expr, row)?;
+                let mut saw_null = needle.is_null();
+                for candidate in &candidates {
+                    match crate::expr::compare_sql_values(&needle, candidate)? {
+                        Some(std::cmp::Ordering::Equal) => return Ok(Value::Bool(!*negated)),
+                        None => saw_null = true,
+                        _ => {}
+                    }
+                }
+                Ok(if saw_null {
+                    Value::Null
+                } else {
+                    Value::Bool(*negated)
+                })
+            }
+            BoundExpr::Binary {
+                left,
+                op: sqlparser::ast::BinaryOperator::And,
+                right,
+            } => {
+                let l = self.eval(txn, left, row)?;
+                if l.truthy() == Some(false) {
+                    return Ok(Value::Bool(false));
+                }
+                let r = self.eval(txn, right, row)?;
+                match (l.truthy(), r.truthy()) {
+                    (Some(true), Some(true)) => Ok(Value::Bool(true)),
+                    (Some(false), _) | (_, Some(false)) => Ok(Value::Bool(false)),
+                    _ => Ok(Value::Null),
+                }
+            }
+            BoundExpr::Binary {
+                left,
+                op: sqlparser::ast::BinaryOperator::Or,
+                right,
+            } => {
+                let l = self.eval(txn, left, row)?;
+                if l.truthy() == Some(true) {
+                    return Ok(Value::Bool(true));
+                }
+                let r = self.eval(txn, right, row)?;
+                match (l.truthy(), r.truthy()) {
+                    (Some(true), _) | (_, Some(true)) => Ok(Value::Bool(true)),
+                    (Some(false), Some(false)) => Ok(Value::Bool(false)),
+                    _ => Ok(Value::Null),
+                }
+            }
+            BoundExpr::Case {
+                operand,
+                conditions,
+                else_result,
+            } => {
+                let lhs = operand
+                    .as_ref()
+                    .map(|op| self.eval(txn, op, row))
+                    .transpose()?;
+                for (cond, res) in conditions {
+                    let matched = match &lhs {
+                        Some(l) => {
+                            let rhs = self.eval(txn, cond, row)?;
+                            crate::expr::compare_sql_values(l, &rhs)?
+                                == Some(std::cmp::Ordering::Equal)
+                        }
+                        None => self.eval(txn, cond, row)?.truthy() == Some(true),
+                    };
+                    if matched {
+                        return self.eval(txn, res, row);
+                    }
+                }
+                match else_result {
+                    Some(e) => self.eval(txn, e, row),
+                    None => Ok(Value::Null),
+                }
+            }
+            other => {
+                let rewritten = self.substitute_subqueries(txn, other.clone(), row)?;
+                rewritten.eval(row, None)
+            }
+        }
+    }
+
+    fn substitute_subqueries(
+        &mut self,
+        txn: &Transaction,
+        expr: BoundExpr,
+        row: &Row,
+    ) -> Result<BoundExpr, DbError> {
+        if !contains_subquery_marker(&expr) {
+            return Ok(expr);
+        }
+        match expr {
+            BoundExpr::ScalarSubquery { slot, .. } => {
+                let val = self.eval_scalar(txn, slot, row)?;
+                Ok(BoundExpr::Literal(val))
+            }
+            BoundExpr::InSubquery {
+                expr: needle,
+                list,
+                negated,
+            } => {
+                let BoundExpr::ScalarSubquery { slot, .. } = *list else {
+                    return Err(DbError::Internal("IN subquery marker expected".into()));
+                };
+                let needle = self.substitute_subqueries(txn, *needle, row)?;
+                let vals = self.eval_list(txn, slot, row)?;
+                Ok(BoundExpr::InList {
+                    expr: Box::new(needle),
+                    list: vals.into_iter().map(BoundExpr::Literal).collect(),
+                    negated,
+                })
+            }
+            BoundExpr::Unary { op, expr } => Ok(BoundExpr::Unary {
+                op,
+                expr: Box::new(self.substitute_subqueries(txn, *expr, row)?),
+            }),
+            BoundExpr::Binary { left, op, right } => Ok(BoundExpr::Binary {
+                left: Box::new(self.substitute_subqueries(txn, *left, row)?),
+                op,
+                right: Box::new(self.substitute_subqueries(txn, *right, row)?),
+            }),
+            BoundExpr::IsNull { expr, negated } => Ok(BoundExpr::IsNull {
+                expr: Box::new(self.substitute_subqueries(txn, *expr, row)?),
+                negated,
+            }),
+            BoundExpr::IsBool {
+                expr,
+                value,
+                negated,
+            } => Ok(BoundExpr::IsBool {
+                expr: Box::new(self.substitute_subqueries(txn, *expr, row)?),
+                value,
+                negated,
+            }),
+            BoundExpr::Between {
+                expr,
+                negated,
+                low,
+                high,
+            } => Ok(BoundExpr::Between {
+                expr: Box::new(self.substitute_subqueries(txn, *expr, row)?),
+                negated,
+                low: Box::new(self.substitute_subqueries(txn, *low, row)?),
+                high: Box::new(self.substitute_subqueries(txn, *high, row)?),
+            }),
+            BoundExpr::InList {
+                expr,
+                list,
+                negated,
+            } => Ok(BoundExpr::InList {
+                expr: Box::new(self.substitute_subqueries(txn, *expr, row)?),
+                list: list
+                    .into_iter()
+                    .map(|item| self.substitute_subqueries(txn, item, row))
+                    .collect::<Result<Vec<_>, _>>()?,
+                negated,
+            }),
+            BoundExpr::Like {
+                expr,
+                negated,
+                pattern,
+                case_insensitive,
+                escape_char,
+            } => Ok(BoundExpr::Like {
+                expr: Box::new(self.substitute_subqueries(txn, *expr, row)?),
+                negated,
+                pattern: Box::new(self.substitute_subqueries(txn, *pattern, row)?),
+                case_insensitive,
+                escape_char,
+            }),
+            BoundExpr::Scalar { func, args } => Ok(BoundExpr::Scalar {
+                func,
+                args: args
+                    .into_iter()
+                    .map(|arg| self.substitute_subqueries(txn, arg, row))
+                    .collect::<Result<Vec<_>, _>>()?,
+            }),
+            BoundExpr::Cast { expr, data_type } => Ok(BoundExpr::Cast {
+                expr: Box::new(self.substitute_subqueries(txn, *expr, row)?),
+                data_type,
+            }),
+            BoundExpr::Case {
+                operand,
+                conditions,
+                else_result,
+            } => Ok(BoundExpr::Case {
+                operand: operand
+                    .map(|o| self.substitute_subqueries(txn, *o, row).map(Box::new))
+                    .transpose()?,
+                conditions: conditions
+                    .into_iter()
+                    .map(|(c, r)| {
+                        Ok((
+                            self.substitute_subqueries(txn, c, row)?,
+                            self.substitute_subqueries(txn, r, row)?,
+                        ))
+                    })
+                    .collect::<Result<Vec<_>, DbError>>()?,
+                else_result: else_result
+                    .map(|e| self.substitute_subqueries(txn, *e, row).map(Box::new))
+                    .transpose()?,
+            }),
+            other => Ok(other),
+        }
+    }
+}
+
+fn compile_insert_program_for_columns(
+    table: std::sync::Arc<TableDef>,
+    target_columns: Vec<usize>,
+    catalog: &crate::catalog::CatalogState,
+) -> Result<InsertProgram, DbError> {
+    let mut defaults = Vec::with_capacity(table.columns.len());
+    for column in &table.columns {
+        if let Some(default_sql) = &column.default_sql {
+            let creation_config = table.creation.binding_config();
+            let expr = parse_default_expr(default_sql, &creation_config)?;
+            let mut binder =
+                Binder::new(&[], &creation_config, crate::params::BindLayout::empty());
+            binder.allow_sequence_refs = true;
+            let bound = binder.bind(&expr, &Scope::default())?;
+            let bound = crate::seqproj::resolve_dml_sequence_refs(vec![bound], catalog)?
+                .into_iter()
+                .next()
+                .expect("one in one out");
+            defaults.push(Some(bound));
+        } else {
+            defaults.push(None);
+        }
+    }
+    let needs_rowid = table
+        .columns
+        .iter()
+        .any(|column| column.hidden && column.name == "_ROWID");
+    Ok(InsertProgram {
+        table,
+        target_columns,
+        defaults,
+        needs_rowid,
+    })
+}
+
+fn resolve_target_columns(
+    table: &TableDef,
+    column_names: &[ObjectName],
+    config: &SessionConfig,
+) -> Result<Vec<usize>, DbError> {
+    if column_names.is_empty() {
+        return Ok(table
+            .columns
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, col)| (!col.hidden).then_some(idx))
+            .collect());
+    }
+    let mut out = Vec::with_capacity(column_names.len());
+    let mut seen = std::collections::HashSet::with_capacity(column_names.len());
+    for col_obj in column_names {
+        let parts = object_name_parts(col_obj, config)?;
+        let col_name = parts.last().cloned().unwrap_or_default();
+        let idx = table
+            .column_index(&col_name)
+            .filter(|i| !table.columns[*i].hidden)
+            .ok_or_else(|| DbError::ColumnNotFound(col_name.clone()))?;
+        if !seen.insert(idx) {
+            return Err(DbError::Constraint(format!(
+                "duplicate INSERT column {col_name}"
+            )));
+        }
+        out.push(idx);
+    }
+    Ok(out)
+}
+
+fn resolve_table_by_name(
+    name: &ObjectName,
+    catalog: &crate::catalog::CatalogState,
+    config: &SessionConfig,
+) -> Result<std::sync::Arc<TableDef>, DbError> {
+    let parts = object_name_parts(name, config)?;
+    let (schema, table_name) = resolve_schema_name(&parts, config);
+    if catalog.table(&schema, &table_name).is_none() && catalog.view(&schema, &table_name).is_some()
+    {
+        return Err(DbError::Unsupported(
+            "DML through views is not supported".into(),
+        ));
+    }
+    catalog
+        .table(&schema, &table_name)
+        .ok_or_else(|| DbError::TableNotFound(format!("{schema}.{table_name}")))
+}
+
+fn materialize_merge_source(
+    source: &TableFactor,
+    txn: &Transaction,
+    storage: &Storage,
+    frozen: &std::sync::Arc<FrozenReadView>,
+    catalog: &crate::catalog::CatalogState,
+    config: &SessionConfig,
+    inputs: crate::params::BindInputs<'_>,
+    sequence_currval: &mut crate::seqproj::SequenceCurrval,
+    cancel: &crate::cancel::Cancel,
+) -> Result<(Vec<ColumnMeta>, Vec<Row>, Option<String>), DbError> {
+    let dummy_parsed = parse_statement("SELECT * FROM __DUMMY__", config.dialect)?;
+    let Statement::Query(mut dummy_query) = dummy_parsed.statement else {
+        return Err(DbError::Internal("synthetic MERGE source query failed".into()));
+    };
+    let SetExpr::Select(select) = dummy_query.body.as_mut() else {
+        return Err(DbError::Internal("synthetic MERGE source SELECT failed".into()));
+    };
+    select.from = vec![TableWithJoins {
+        relation: source.clone(),
+        joins: Vec::new(),
+    }];
+
+    let src_qualifier = match source {
+        TableFactor::Table { name, alias, .. } => {
+            if let Some(a) = alias {
+                Some(normalize_ident(&a.name, config.dialect))
+            } else {
+                object_name_parts(name, config)
+                    .ok()
+                    .and_then(|p| p.last().cloned())
+            }
+        }
+        TableFactor::Derived { alias, .. } => alias
+            .as_ref()
+            .map(|a| normalize_ident(&a.name, config.dialect)),
+        _ => None,
+    };
+
+    let ctx = ReadContext {
+        txn,
+        frozen,
+        catalog,
+        config,
+        binds: inputs.values,
+        layout: inputs.layout,
+        partition_trace: None,
+        explain_only: false,
+        view_path: &[],
+        instr: None,
+        cancel: cancel.clone(),
+        subquery_outer: None,
+        outer_used_out: None,
+        storage: None,
+        catalog_pin: None,
+        pending_stat_churn: None,
+        for_update: None,
+    };
+    let (schema, rows, deferred) = collect_planned_maybe_deferred(&dummy_query, &ctx)?;
+    let rows = match deferred {
+        Some(deferred) => crate::seqproj::evaluate_deferred_projection(
+            storage,
+            catalog,
+            &deferred,
+            rows,
+            sequence_currval,
+        )?,
+        None => rows,
+    };
+    Ok((schema, rows, src_qualifier))
+}
+
+#[allow(dead_code)]
+pub fn merge(
+    txn: &mut Transaction,
+    env: &WriteEnv<'_>,
+    config: &SessionConfig,
+    inputs: crate::params::BindInputs<'_>,
+    merge: &Merge,
+    sequence_currval: &mut crate::seqproj::SequenceCurrval,
+) -> Result<u64, DbError> {
+    let (table_id, affected) =
+        merge_tracked(txn, env, config, inputs, merge, sequence_currval)?;
+    env.catalog.statistics().note_churn(table_id, affected);
+    Ok(affected)
+}
+
+pub(crate) fn merge_tracked(
+    txn: &mut Transaction,
+    env: &WriteEnv<'_>,
+    config: &SessionConfig,
+    inputs: crate::params::BindInputs<'_>,
+    merge: &Merge,
+    sequence_currval: &mut crate::seqproj::SequenceCurrval,
+) -> Result<(u32, u64), DbError> {
+    if merge.output.is_some() {
+        return Err(DbError::Unsupported("MERGE OUTPUT clause is not supported".into()));
+    }
+    let TableFactor::Table {
+        name: target_name,
+        alias: target_alias,
+        ..
+    } = &merge.table
+    else {
+        return Err(DbError::Unsupported(
+            "MERGE target must be a base table".into(),
+        ));
+    };
+    let table_arc = resolve_table_by_name(target_name, env.catalog, config)?;
+    let table = table_arc.as_ref().clone();
+    let target_qualifier = target_alias
+        .as_ref()
+        .map(|a| normalize_ident(&a.name, config.dialect))
+        .unwrap_or_else(|| table.name.clone());
+    let target_scope = table.scope(Some(target_qualifier));
+
+    let frozen = std::sync::Arc::new(FrozenReadView::capture(txn));
+    let (source_schema, source_rows, source_qualifier) = materialize_merge_source(
+        &merge.source,
+        txn,
+        env.storage,
+        &frozen,
+        env.catalog,
+        config,
+        inputs,
+        sequence_currval,
+        &env.cancel,
+    )?;
+    let source_scope = Scope {
+        columns: source_schema
+            .iter()
+            .map(|c| {
+                ScopeColumn::new(
+                    c.name.clone(),
+                    source_qualifier.clone(),
+                    c.data_type.clone(),
+                    false,
+                )
+            })
+            .collect(),
+    };
+    let combined_scope = target_scope.merge(&source_scope);
+    let target_width = target_scope.columns.len();
+
+    let mut binder = Binder::new(inputs.values, config, inputs.layout);
+    binder.allow_sequence_refs = true;
+    binder.allow_scalar_subqueries = true;
+    let on_cond = binder.bind(&merge.on, &combined_scope)?;
+
+    enum BoundMergeClause {
+        MatchedUpdate {
+            clause_pred: Option<BoundExpr>,
+            update_pred: Option<BoundExpr>,
+            delete_pred: Option<BoundExpr>,
+            assignments: Vec<(usize, BoundExpr)>,
+        },
+        MatchedDelete {
+            clause_pred: Option<BoundExpr>,
+        },
+        NotMatchedInsert {
+            clause_pred: Option<BoundExpr>,
+            insert_pred: Option<BoundExpr>,
+            program: InsertProgram,
+            values_rows: Vec<Vec<ValuesCell>>,
+        },
+    }
+
+    let mut clauses = Vec::with_capacity(merge.clauses.len());
+    let mut has_matched_clause = false;
+    for clause in &merge.clauses {
+        let clause_pred = clause
+            .predicate
+            .as_ref()
+            .map(|p| binder.bind(p, &combined_scope))
+            .transpose()?;
+        match (&clause.clause_kind, &clause.action) {
+            (MergeClauseKind::Matched, MergeAction::Update(upd)) => {
+                has_matched_clause = true;
+                let mut assignments = Vec::with_capacity(upd.assignments.len());
+                for assignment in &upd.assignments {
+                    let AssignmentTarget::ColumnName(object) = &assignment.target else {
+                        return Err(DbError::Unsupported(
+                            "tuple MERGE UPDATE assignments are not supported".into(),
+                        ));
+                    };
+                    let parts = object_name_parts(object, config)?;
+                    let col_name = parts.last().cloned().unwrap_or_default();
+                    let col_idx = table
+                        .column_index(&col_name)
+                        .filter(|i| !table.columns[*i].hidden)
+                        .ok_or_else(|| DbError::ColumnNotFound(col_name.clone()))?;
+                    let expr = binder.bind(&assignment.value, &combined_scope)?;
+                    let expr =
+                        crate::seqproj::resolve_dml_sequence_refs(vec![expr], env.catalog)?
+                            .into_iter()
+                            .next()
+                            .expect("one in one out");
+                    assignments.push((col_idx, expr));
+                }
+                let update_pred = upd
+                    .update_predicate
+                    .as_ref()
+                    .map(|p| binder.bind(p, &combined_scope))
+                    .transpose()?;
+                let delete_pred = upd
+                    .delete_predicate
+                    .as_ref()
+                    .map(|p| binder.bind(p, &combined_scope))
+                    .transpose()?;
+                clauses.push(BoundMergeClause::MatchedUpdate {
+                    clause_pred,
+                    update_pred,
+                    delete_pred,
+                    assignments,
+                });
+            }
+            (MergeClauseKind::Matched, MergeAction::Delete { .. }) => {
+                has_matched_clause = true;
+                clauses.push(BoundMergeClause::MatchedDelete { clause_pred });
+            }
+            (
+                MergeClauseKind::NotMatched | MergeClauseKind::NotMatchedByTarget,
+                MergeAction::Insert(ins),
+            ) => {
+                let target_cols = resolve_target_columns(&table, &ins.columns, config)?;
+                let program = compile_insert_program_for_columns(
+                    table_arc.clone(),
+                    target_cols,
+                    env.catalog,
+                )?;
+                let MergeInsertKind::Values(values) = &ins.kind else {
+                    return Err(DbError::Unsupported(
+                        "MERGE INSERT ROW syntax is not supported".into(),
+                    ));
+                };
+                let mut values_rows = Vec::with_capacity(values.rows.len());
+                for vrow in &values.rows {
+                    if vrow.content.len() != program.target_columns.len() {
+                        return Err(insert_arity_error(
+                            config,
+                            vrow.content.len(),
+                            program.target_columns.len(),
+                        ));
+                    }
+                    let mut cells = Vec::with_capacity(vrow.content.len());
+                    for expr in &vrow.content {
+                        if let Expr::Identifier(ident) = expr
+                            && ident.quote_style.is_none()
+                            && ident.value.eq_ignore_ascii_case("DEFAULT")
+                        {
+                            cells.push(ValuesCell::Default);
+                            continue;
+                        }
+                        let bound = binder.bind(expr, &combined_scope)?;
+                        let bound = crate::seqproj::resolve_dml_sequence_refs(
+                            vec![bound],
+                            env.catalog,
+                        )?
+                        .into_iter()
+                        .next()
+                        .expect("one in one out");
+                        cells.push(ValuesCell::Expr(bound));
+                    }
+                    values_rows.push(cells);
+                }
+                let insert_pred = ins
+                    .insert_predicate
+                    .as_ref()
+                    .map(|p| binder.bind(p, &combined_scope))
+                    .transpose()?;
+                clauses.push(BoundMergeClause::NotMatchedInsert {
+                    clause_pred,
+                    insert_pred,
+                    program,
+                    values_rows,
+                });
+            }
+            _ => {
+                return Err(DbError::Unsupported(
+                    "unsupported MERGE WHEN clause".into(),
+                ));
+            }
+        }
+    }
+    binder.allow_sequence_refs = false;
+    binder.allow_scalar_subqueries = false;
+    let captures = std::mem::take(&mut binder.scalar_subqueries);
+    let mut subq_eval = if captures.is_empty() {
+        None
+    } else {
+        Some(DmlSubqueryEval::new(
+            &captures,
+            txn,
+            &frozen,
+            env.catalog,
+            Some(env.storage),
+            config,
+            inputs.values,
+            inputs.layout,
+            &env.cancel,
+        )?)
+    };
+
+    // Snapshot target rows at statement start.
+    let partitions = partitions_for_scan(txn, env.catalog, &table, None)?;
+    let target_rows = scan_table_rows(&frozen, &table, &partitions, None, &env.cancel)?;
+
+    // Join target_rows and source_rows via ON condition.
+    let mut target_matches: Vec<Vec<usize>> = vec![Vec::new(); target_rows.len()];
+    let mut source_matched = vec![false; source_rows.len()];
+    for (t_idx, t_loc) in target_rows.iter().enumerate() {
+        for (s_idx, s_row) in source_rows.iter().enumerate() {
+            if (t_idx * source_rows.len() + s_idx).is_multiple_of(256) {
+                env.cancel.check()?;
+            }
+            let mut combined = Vec::with_capacity(target_width + s_row.values.len());
+            combined.extend_from_slice(&t_loc.values);
+            combined.extend_from_slice(&s_row.values);
+            let combined_row = Row::new(combined);
+            let matched = match &mut subq_eval {
+                Some(eval) => eval.eval(txn, &on_cond, &combined_row)?,
+                None => on_cond.eval(&combined_row, None)?,
+            };
+            if matched.truthy() == Some(true) {
+                target_matches[t_idx].push(s_idx);
+                source_matched[s_idx] = true;
+            }
+        }
+    }
+
+    if has_matched_clause {
+        for matched in &target_matches {
+            if matched.len() > 1 {
+                return Err(DbError::Oracle {
+                    code: 30926,
+                    message: "unable to get a stable set of rows in the source tables".into(),
+                });
+            }
+        }
+    }
+
+    let mut constraints = crate::constraints::Statement::new(env.catalog, &table)?;
+    let mut affected = 0u64;
+
+    // Track dependency slots for in-place vs full rewrite on updates.
+    let mut dependencies = std::collections::HashSet::new();
+    dependencies.extend(table.primary_key.iter().copied());
+    if let Some(partition_column) = table.partition_column_name()
+        && let Some(slot) = table.column_index(partition_column)
+    {
+        dependencies.insert(slot);
+    }
+    for index in table.physical_indexes() {
+        for column in &index.columns {
+            dependencies.insert(column.column_idx);
+        }
+    }
+
+    // Execute WHEN MATCHED clauses.
+    for (t_idx, matched_sources) in target_matches.iter().enumerate() {
+        let Some(&s_idx) = matched_sources.first() else {
+            continue;
+        };
+        env.cancel.check()?;
+        let t_loc = &target_rows[t_idx];
+        let s_row = &source_rows[s_idx];
+        let mut combined = Vec::with_capacity(target_width + s_row.values.len());
+        combined.extend_from_slice(&t_loc.values);
+        combined.extend_from_slice(&s_row.values);
+        let combined_row = Row::new(combined);
+
+        for clause in &clauses {
+            match clause {
+                BoundMergeClause::MatchedUpdate {
+                    clause_pred,
+                    update_pred,
+                    delete_pred,
+                    assignments,
+                } => {
+                    if let Some(p) = clause_pred {
+                        let v = match &mut subq_eval {
+                            Some(eval) => eval.eval(txn, p, &combined_row)?,
+                            None => p.eval(&combined_row, None)?,
+                        };
+                        if v.truthy() != Some(true) {
+                            continue;
+                        }
+                    }
+                    if let Some(p) = update_pred {
+                        let v = match &mut subq_eval {
+                            Some(eval) => eval.eval(txn, p, &combined_row)?,
+                            None => p.eval(&combined_row, None)?,
+                        };
+                        if v.truthy() != Some(true) {
+                            continue;
+                        }
+                    }
+                    if env.read_committed {
+                        let orig_bytes = key_codec::encode_row(&t_loc.values)?;
+                        acquire_dml_row_lock(
+                            txn,
+                            env.storage,
+                            t_loc.partition,
+                            &t_loc.key,
+                            Some(orig_bytes.as_slice()),
+                            env.snapshot_seq,
+                            env.retry_flag,
+                        )?;
+                    }
+                    let mut new_values = t_loc.values.clone();
+                    let exprs: Vec<BoundExpr> =
+                        assignments.iter().map(|(_, e)| e.clone()).collect();
+                    let materialized = crate::seqproj::allocate_for_row_exprs(
+                        env.storage,
+                        env.catalog,
+                        &exprs,
+                        sequence_currval,
+                    )?;
+                    for ((col_idx, _), expr) in assignments.iter().zip(&materialized) {
+                        let val = match &mut subq_eval {
+                            Some(eval) => eval.eval(txn, expr, &combined_row)?,
+                            None => expr.eval(&combined_row, None)?,
+                        };
+                        new_values[*col_idx] =
+                            coerce_value(val, &table.columns[*col_idx].data_type)?;
+                    }
+
+                    // Check Oracle's UPDATE ... DELETE WHERE <pred> against updated target values.
+                    let should_delete = if let Some(dp) = delete_pred {
+                        let mut post_combined =
+                            Vec::with_capacity(target_width + s_row.values.len());
+                        post_combined.extend_from_slice(&new_values);
+                        post_combined.extend_from_slice(&s_row.values);
+                        let post_row = Row::new(post_combined);
+                        let v = match &mut subq_eval {
+                            Some(eval) => eval.eval(txn, dp, &post_row)?,
+                            None => dp.eval(&post_row, None)?,
+                        };
+                        v.truthy() == Some(true)
+                    } else {
+                        false
+                    };
+
+                    if should_delete {
+                        delete_row_and_indexes(
+                            txn,
+                            &table,
+                            t_loc.partition,
+                            t_loc.key.clone(),
+                            &t_loc.values,
+                        )?;
+                        constraints.row_removed(&t_loc.values);
+                    } else {
+                        validate_not_null(&table, &new_values)?;
+                        constraints.row_written(&new_values)?;
+                        constraints.row_removed(&t_loc.values);
+                        let in_place = assignments
+                            .iter()
+                            .all(|(col_idx, _)| !dependencies.contains(col_idx));
+                        if in_place {
+                            let encoded = key_codec::encode_row(&new_values)?;
+                            txn.put(t_loc.partition, t_loc.key.clone(), encoded);
+                        } else {
+                            let target_partition = find_or_create_partition(
+                                txn,
+                                env.storage,
+                                env.catalog,
+                                env.live_catalog,
+                                &table,
+                                &new_values,
+                            )?;
+                            delete_row_and_indexes(
+                                txn,
+                                &table,
+                                t_loc.partition,
+                                t_loc.key.clone(),
+                                &t_loc.values,
+                            )?;
+                            write_row_and_indexes_visible(
+                                txn,
+                                env.catalog,
+                                &table,
+                                target_partition.id,
+                                &new_values,
+                            )?;
+                        }
+                    }
+                    affected += 1;
+                    break;
+                }
+                BoundMergeClause::MatchedDelete { clause_pred } => {
+                    if let Some(p) = clause_pred {
+                        let v = match &mut subq_eval {
+                            Some(eval) => eval.eval(txn, p, &combined_row)?,
+                            None => p.eval(&combined_row, None)?,
+                        };
+                        if v.truthy() != Some(true) {
+                            continue;
+                        }
+                    }
+                    if env.read_committed {
+                        let orig_bytes = key_codec::encode_row(&t_loc.values)?;
+                        acquire_dml_row_lock(
+                            txn,
+                            env.storage,
+                            t_loc.partition,
+                            &t_loc.key,
+                            Some(orig_bytes.as_slice()),
+                            env.snapshot_seq,
+                            env.retry_flag,
+                        )?;
+                    }
+                    delete_row_and_indexes(
+                        txn,
+                        &table,
+                        t_loc.partition,
+                        t_loc.key.clone(),
+                        &t_loc.values,
+                    )?;
+                    constraints.row_removed(&t_loc.values);
+                    affected += 1;
+                    break;
+                }
+                BoundMergeClause::NotMatchedInsert { .. } => {}
+            }
+        }
+    }
+
+    // Execute WHEN NOT MATCHED clauses.
+    let null_target = vec![Value::Null; target_width];
+    for (s_idx, s_row) in source_rows.iter().enumerate() {
+        if source_matched[s_idx] {
+            continue;
+        }
+        if s_idx.is_multiple_of(256) {
+            env.cancel.check()?;
+        }
+        let mut combined = Vec::with_capacity(target_width + s_row.values.len());
+        combined.extend_from_slice(&null_target);
+        combined.extend_from_slice(&s_row.values);
+        let combined_row = Row::new(combined);
+
+        for clause in &clauses {
+            let BoundMergeClause::NotMatchedInsert {
+                clause_pred,
+                insert_pred,
+                program,
+                values_rows,
+            } = clause
+            else {
+                continue;
+            };
+            if let Some(p) = clause_pred {
+                let v = match &mut subq_eval {
+                    Some(eval) => eval.eval(txn, p, &combined_row)?,
+                    None => p.eval(&combined_row, None)?,
+                };
+                if v.truthy() != Some(true) {
+                    continue;
+                }
+            }
+            if let Some(p) = insert_pred {
+                let v = match &mut subq_eval {
+                    Some(eval) => eval.eval(txn, p, &combined_row)?,
+                    None => p.eval(&combined_row, None)?,
+                };
+                if v.truthy() != Some(true) {
+                    continue;
+                }
+            }
+            for vrow in values_rows {
+                let exprs: Vec<BoundExpr> = vrow
+                    .iter()
+                    .filter_map(|cell| match cell {
+                        ValuesCell::Expr(e) => Some(e.clone()),
+                        ValuesCell::Default => None,
+                    })
+                    .collect();
+                let materialized = crate::seqproj::allocate_for_row_exprs(
+                    env.storage,
+                    env.catalog,
+                    &exprs,
+                    sequence_currval,
+                )?;
+                let mut expr_iter = materialized.iter();
+                let mut input = Vec::with_capacity(vrow.len());
+                for cell in vrow {
+                    match cell {
+                        ValuesCell::Default => input.push(InputCell::DefaultKeyword),
+                        ValuesCell::Expr(_) => {
+                            let e = expr_iter.next().expect("one materialized per expr");
+                            let val = match &mut subq_eval {
+                                Some(eval) => eval.eval(txn, e, &combined_row)?,
+                                None => e.eval(&combined_row, None)?,
+                            };
+                            input.push(InputCell::Supplied(val));
+                        }
+                    }
+                }
+                let rowid = if program.needs_rowid {
+                    Some(allocate_table_rowids(env.storage, table.id, 1)?)
+                } else {
+                    None
+                };
+                let new_row = program.prepare_row(
+                    env.storage,
+                    env.catalog,
+                    &input,
+                    rowid,
+                    sequence_currval,
+                )?;
+                let partition = find_or_create_partition(
+                    txn,
+                    env.storage,
+                    env.catalog,
+                    env.live_catalog,
+                    &table,
+                    &new_row,
+                )?;
+                if env.read_committed && !table.primary_key.is_empty() {
+                    let pk_vals = table.pk_values(&new_row);
+                    if !pk_vals.iter().any(Value::is_null) {
+                        let pk_vals = key_codec::canonical_key_tuple(&table.pk_types(), &pk_vals)?;
+                        let row_key = key_codec::row_key(table.id, &pk_vals);
+                        acquire_dml_row_lock(
+                            txn,
+                            env.storage,
+                            partition.id,
+                            &row_key,
+                            None,
+                            env.snapshot_seq,
+                            env.retry_flag,
+                        )?;
+                    }
+                }
+                constraints.row_written(&new_row)?;
+                write_row_and_indexes_visible(txn, env.catalog, &table, partition.id, &new_row)?;
+                affected += 1;
+            }
+            break;
+        }
+    }
+
+    constraints.finish(txn, &env.cancel)?;
+    Ok((table.id, affected))
+}
+
+struct MultiTableIntoAst {
+    table: ObjectName,
+    columns: Vec<ObjectName>,
+    values: Option<Vec<Expr>>,
+}
+
+struct MultiTableWhenAst {
+    condition: Expr,
+    into_clauses: Vec<MultiTableIntoAst>,
+}
+
+enum MultiTableInsertAst {
+    Unconditional {
+        into_clauses: Vec<MultiTableIntoAst>,
+        source: Box<Query>,
+    },
+    Conditional {
+        is_first: bool,
+        when_clauses: Vec<MultiTableWhenAst>,
+        else_clauses: Vec<MultiTableIntoAst>,
+        source: Box<Query>,
+    },
+}
+
+fn parse_multi_table_into_clause(parser: &mut Parser<'_>) -> Result<MultiTableIntoAst, DbError> {
+    parser
+        .expect_keyword(Keyword::INTO)
+        .map_err(|e| DbError::Syntax(e.to_string()))?;
+    let table = parser
+        .parse_object_name(false)
+        .map_err(|e| DbError::Syntax(e.to_string()))?;
+    let mut columns = Vec::new();
+    if parser.consume_token(&Token::LParen) {
+        let idents = parser
+            .parse_comma_separated(|p| p.parse_identifier())
+            .map_err(|e| DbError::Syntax(e.to_string()))?;
+        parser
+            .expect_token(&Token::RParen)
+            .map_err(|e| DbError::Syntax(e.to_string()))?;
+        columns = idents
+            .into_iter()
+            .map(|ident| ObjectName::from(vec![ident]))
+            .collect();
+    }
+    let values = if parser.parse_keyword(Keyword::VALUES) {
+        parser
+            .expect_token(&Token::LParen)
+            .map_err(|e| DbError::Syntax(e.to_string()))?;
+        let exprs = parser
+            .parse_comma_separated(Parser::parse_expr)
+            .map_err(|e| DbError::Syntax(e.to_string()))?;
+        parser
+            .expect_token(&Token::RParen)
+            .map_err(|e| DbError::Syntax(e.to_string()))?;
+        Some(exprs)
+    } else {
+        None
+    };
+    Ok(MultiTableIntoAst {
+        table,
+        columns,
+        values,
+    })
+}
+
+fn parse_multi_table_insert_all(
+    sql: &str,
+    dialect: crate::Dialect,
+) -> Result<Option<(MultiTableInsertAst, crate::params::BindLayout)>, DbError> {
+    let scanned = crate::params::scan_statement(sql, dialect)?;
+    let mut non_ws = scanned
+        .tokens
+        .iter()
+        .filter(|t| !matches!(t.token, Token::Whitespace(_)));
+    let Some(first) = non_ws.next() else {
+        return Ok(None);
+    };
+    let Some(second) = non_ws.next() else {
+        return Ok(None);
+    };
+    let is_insert = matches!(&first.token, Token::Word(w) if w.keyword == Keyword::INSERT);
+    let is_all_or_first = matches!(
+        &second.token,
+        Token::Word(w) if w.keyword == Keyword::ALL || w.keyword == Keyword::FIRST
+    );
+    if !is_insert || !is_all_or_first {
+        return Ok(None);
+    }
+
+    let dialect_impl: Box<dyn SqlpDialect> = match dialect {
+        crate::Dialect::Oracle => Box::new(OracleDialect {}),
+        crate::Dialect::MySql => Box::new(MySqlDialect {}),
+    };
+    let mut parser =
+        Parser::new(dialect_impl.as_ref()).with_tokens_with_locations(scanned.tokens);
+    parser
+        .expect_keyword(Keyword::INSERT)
+        .map_err(|e| DbError::Syntax(e.to_string()))?;
+    let is_first = if parser.parse_keyword(Keyword::FIRST) {
+        true
+    } else {
+        parser
+            .expect_keyword(Keyword::ALL)
+            .map_err(|e| DbError::Syntax(e.to_string()))?;
+        false
+    };
+
+    let ast = if parser.peek_keyword(Keyword::WHEN) {
+        let mut when_clauses = Vec::new();
+        while parser.parse_keyword(Keyword::WHEN) {
+            let condition = parser
+                .parse_expr()
+                .map_err(|e| DbError::Syntax(e.to_string()))?;
+            parser
+                .expect_keyword(Keyword::THEN)
+                .map_err(|e| DbError::Syntax(e.to_string()))?;
+            let mut into_clauses = Vec::new();
+            while parser.peek_keyword(Keyword::INTO) {
+                into_clauses.push(parse_multi_table_into_clause(&mut parser)?);
+            }
+            if into_clauses.is_empty() {
+                return Err(DbError::Syntax(
+                    "INSERT ALL/FIRST WHEN clause requires at least one INTO clause".into(),
+                ));
+            }
+            when_clauses.push(MultiTableWhenAst {
+                condition,
+                into_clauses,
+            });
+        }
+        let mut else_clauses = Vec::new();
+        if parser.parse_keyword(Keyword::ELSE) {
+            while parser.peek_keyword(Keyword::INTO) {
+                else_clauses.push(parse_multi_table_into_clause(&mut parser)?);
+            }
+            if else_clauses.is_empty() {
+                return Err(DbError::Syntax(
+                    "INSERT ALL/FIRST ELSE clause requires at least one INTO clause".into(),
+                ));
+            }
+        }
+        let source = parser
+            .parse_query()
+            .map_err(|e| DbError::Syntax(e.to_string()))?;
+        MultiTableInsertAst::Conditional {
+            is_first,
+            when_clauses,
+            else_clauses,
+            source,
+        }
+    } else {
+        if is_first {
+            return Err(DbError::Syntax(
+                "INSERT FIRST requires at least one WHEN clause".into(),
+            ));
+        }
+        let mut into_clauses = Vec::new();
+        while parser.peek_keyword(Keyword::INTO) {
+            into_clauses.push(parse_multi_table_into_clause(&mut parser)?);
+        }
+        if into_clauses.is_empty() {
+            return Err(DbError::Syntax(
+                "INSERT ALL requires at least one INTO clause".into(),
+            ));
+        }
+        let source = parser
+            .parse_query()
+            .map_err(|e| DbError::Syntax(e.to_string()))?;
+        MultiTableInsertAst::Unconditional {
+            into_clauses,
+            source,
+        }
+    };
+
+    let _ = parser.consume_token(&Token::SemiColon);
+    if parser.peek_token().token != Token::EOF {
+        return Err(DbError::Syntax(format!(
+            "unexpected trailing token in multi-table INSERT: {}",
+            parser.peek_token()
+        )));
+    }
+    Ok(Some((ast, scanned.layout)))
+}
+
+struct CompiledMultiInto {
+    program: InsertProgram,
+    values: Option<Vec<ValuesCell>>,
+}
+
+fn compile_multi_into(
+    into: &MultiTableIntoAst,
+    source_scope: &Scope,
+    binder: &mut Binder<'_>,
+    catalog: &crate::catalog::CatalogState,
+    config: &SessionConfig,
+) -> Result<CompiledMultiInto, DbError> {
+    let table = resolve_table_by_name(&into.table, catalog, config)?;
+    let target_cols = resolve_target_columns(&table, &into.columns, config)?;
+    let program = compile_insert_program_for_columns(table, target_cols, catalog)?;
+    let values = match &into.values {
+        None => {
+            if source_scope.columns.len() != program.target_columns.len() {
+                return Err(insert_arity_error(
+                    config,
+                    source_scope.columns.len(),
+                    program.target_columns.len(),
+                ));
+            }
+            None
+        }
+        Some(exprs) => {
+            if exprs.len() != program.target_columns.len() {
+                return Err(insert_arity_error(
+                    config,
+                    exprs.len(),
+                    program.target_columns.len(),
+                ));
+            }
+            let mut cells = Vec::with_capacity(exprs.len());
+            for expr in exprs {
+                if let Expr::Identifier(ident) = expr
+                    && ident.quote_style.is_none()
+                    && ident.value.eq_ignore_ascii_case("DEFAULT")
+                {
+                    cells.push(ValuesCell::Default);
+                    continue;
+                }
+                let bound = binder.bind(expr, source_scope)?;
+                let bound = crate::seqproj::resolve_dml_sequence_refs(vec![bound], catalog)?
+                    .into_iter()
+                    .next()
+                    .expect("one in one out");
+                cells.push(ValuesCell::Expr(bound));
+            }
+            Some(cells)
+        }
+    };
+    Ok(CompiledMultiInto { program, values })
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn try_execute_insert_all(
+    txn: &mut Transaction,
+    env: &WriteEnv<'_>,
+    config: &SessionConfig,
+    binds: &[Value],
+    layout: &crate::params::BindLayout,
+    sql: &str,
+    sequence_currval: &mut crate::seqproj::SequenceCurrval,
+) -> Result<Option<(Vec<(u32, u64)>, u64)>, DbError> {
+    let Some((ast, scanned_layout)) = parse_multi_table_insert_all(sql, config.dialect)? else {
+        return Ok(None);
+    };
+    let effective_layout = if layout.arity == 0 && !scanned_layout.occurrences.is_empty() {
+        &scanned_layout
+    } else {
+        layout
+    };
+    if binds.len() < effective_layout.arity {
+        return Err(DbError::TypeMismatch(format!(
+            "missing bind parameter: expected {}, got {}",
+            effective_layout.arity,
+            binds.len()
+        )));
+    }
+
+    let source_query = match &ast {
+        MultiTableInsertAst::Unconditional { source, .. }
+        | MultiTableInsertAst::Conditional { source, .. } => source,
+    };
+    let frozen = std::sync::Arc::new(FrozenReadView::capture(txn));
+    let read_ctx = ReadContext {
+        txn,
+        frozen: &frozen,
+        catalog: env.catalog,
+        config,
+        binds,
+        layout: effective_layout,
+        partition_trace: None,
+        explain_only: false,
+        view_path: &[],
+        instr: None,
+        cancel: env.cancel.clone(),
+        subquery_outer: None,
+        outer_used_out: None,
+        storage: None,
+        catalog_pin: None,
+        pending_stat_churn: None,
+        for_update: None,
+    };
+    let (schema, source_rows, deferred) = collect_planned_maybe_deferred(source_query, &read_ctx)?;
+    let source_rows = match deferred {
+        Some(deferred) => crate::seqproj::evaluate_deferred_projection(
+            env.storage,
+            env.catalog,
+            &deferred,
+            source_rows,
+            sequence_currval,
+        )?,
+        None => source_rows,
+    };
+
+    let source_scope = Scope {
+        columns: schema
+            .iter()
+            .map(|c| ScopeColumn::new(c.name.clone(), None, c.data_type.clone(), false))
+            .collect(),
+    };
+    let mut binder = Binder::new(binds, config, effective_layout);
+    binder.allow_sequence_refs = true;
+    binder.allow_scalar_subqueries = true;
+
+    enum CompiledPlan {
+        Unconditional(Vec<CompiledMultiInto>),
+        Conditional {
+            is_first: bool,
+            whens: Vec<(BoundExpr, Vec<CompiledMultiInto>)>,
+            elses: Vec<CompiledMultiInto>,
+        },
+    }
+
+    let plan = match &ast {
+        MultiTableInsertAst::Unconditional { into_clauses, .. } => {
+            let mut compiled = Vec::with_capacity(into_clauses.len());
+            for into in into_clauses {
+                compiled.push(compile_multi_into(
+                    into,
+                    &source_scope,
+                    &mut binder,
+                    env.catalog,
+                    config,
+                )?);
+            }
+            CompiledPlan::Unconditional(compiled)
+        }
+        MultiTableInsertAst::Conditional {
+            is_first,
+            when_clauses,
+            else_clauses,
+            ..
+        } => {
+            let mut whens = Vec::with_capacity(when_clauses.len());
+            for w in when_clauses {
+                let cond = binder.bind(&w.condition, &source_scope)?;
+                let mut compiled = Vec::with_capacity(w.into_clauses.len());
+                for into in &w.into_clauses {
+                    compiled.push(compile_multi_into(
+                        into,
+                        &source_scope,
+                        &mut binder,
+                        env.catalog,
+                        config,
+                    )?);
+                }
+                whens.push((cond, compiled));
+            }
+            let mut elses = Vec::with_capacity(else_clauses.len());
+            for into in else_clauses {
+                elses.push(compile_multi_into(
+                    into,
+                    &source_scope,
+                    &mut binder,
+                    env.catalog,
+                    config,
+                )?);
+            }
+            CompiledPlan::Conditional {
+                is_first: *is_first,
+                whens,
+                elses,
+            }
+        }
+    };
+    binder.allow_sequence_refs = false;
+    binder.allow_scalar_subqueries = false;
+    let captures = std::mem::take(&mut binder.scalar_subqueries);
+    let mut subq_eval = if captures.is_empty() {
+        None
+    } else {
+        Some(DmlSubqueryEval::new(
+            &captures,
+            txn,
+            &frozen,
+            env.catalog,
+            Some(env.storage),
+            config,
+            binds,
+            effective_layout,
+            &env.cancel,
+        )?)
+    };
+
+    let mut constraints_by_table: std::collections::BTreeMap<u32, crate::constraints::Statement> =
+        std::collections::BTreeMap::new();
+    let mut counts_by_table: std::collections::BTreeMap<u32, u64> =
+        std::collections::BTreeMap::new();
+    let mut total_affected = 0u64;
+
+    for (idx, source_row) in source_rows.iter().enumerate() {
+        if idx.is_multiple_of(256) {
+            env.cancel.check()?;
+        }
+        match &plan {
+            CompiledPlan::Unconditional(targets) => {
+                for target in targets {
+                    emit_multi_into_row(
+                        txn,
+                        env,
+                        target,
+                        source_row,
+                        &mut subq_eval,
+                        sequence_currval,
+                        &mut constraints_by_table,
+                        &mut counts_by_table,
+                        &mut total_affected,
+                    )?;
+                }
+            }
+            CompiledPlan::Conditional {
+                is_first,
+                whens,
+                elses,
+            } => {
+                let mut matched_any = false;
+                for (cond, targets) in whens {
+                    let v = match &mut subq_eval {
+                        Some(eval) => eval.eval(txn, cond, source_row)?,
+                        None => cond.eval(source_row, None)?,
+                    };
+                    if v.truthy() == Some(true) {
+                        for target in targets {
+                            emit_multi_into_row(
+                                txn,
+                                env,
+                                target,
+                                source_row,
+                                &mut subq_eval,
+                                sequence_currval,
+                                &mut constraints_by_table,
+                                &mut counts_by_table,
+                                &mut total_affected,
+                            )?;
+                        }
+                        matched_any = true;
+                        if *is_first {
+                            break;
+                        }
+                    }
+                }
+                if !matched_any {
+                    for target in elses {
+                        emit_multi_into_row(
+                            txn,
+                            env,
+                            target,
+                            source_row,
+                            &mut subq_eval,
+                            sequence_currval,
+                            &mut constraints_by_table,
+                            &mut counts_by_table,
+                            &mut total_affected,
+                        )?;
+                    }
+                }
+            }
+        }
+    }
+
+    for (_, mut constraints) in constraints_by_table {
+        constraints.finish(txn, &env.cancel)?;
+    }
+
+    Ok(Some((counts_by_table.into_iter().collect(), total_affected)))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_multi_into_row<'a>(
+    txn: &mut Transaction,
+    env: &WriteEnv<'a>,
+    target: &CompiledMultiInto,
+    source_row: &Row,
+    subq_eval: &mut Option<DmlSubqueryEval<'_>>,
+    sequence_currval: &mut crate::seqproj::SequenceCurrval,
+    constraints_by_table: &mut std::collections::BTreeMap<u32, crate::constraints::Statement<'a>>,
+    counts_by_table: &mut std::collections::BTreeMap<u32, u64>,
+    total_affected: &mut u64,
+) -> Result<(), DbError> {
+    let table = &target.program.table;
+    if !constraints_by_table.contains_key(&table.id) {
+        constraints_by_table.insert(
+            table.id,
+            crate::constraints::Statement::new(env.catalog, table)?,
+        );
+    }
+    let input = match &target.values {
+        None => source_row
+            .values
+            .iter()
+            .cloned()
+            .map(InputCell::Supplied)
+            .collect(),
+        Some(cells) => {
+            let exprs: Vec<BoundExpr> = cells
+                .iter()
+                .filter_map(|c| match c {
+                    ValuesCell::Expr(e) => Some(e.clone()),
+                    ValuesCell::Default => None,
+                })
+                .collect();
+            let materialized = crate::seqproj::allocate_for_row_exprs(
+                env.storage,
+                env.catalog,
+                &exprs,
+                sequence_currval,
+            )?;
+            let mut expr_iter = materialized.iter();
+            let mut out = Vec::with_capacity(cells.len());
+            for cell in cells {
+                match cell {
+                    ValuesCell::Default => out.push(InputCell::DefaultKeyword),
+                    ValuesCell::Expr(_) => {
+                        let e = expr_iter.next().expect("one materialized per expr");
+                        let val = match subq_eval {
+                            Some(eval) => eval.eval(txn, e, source_row)?,
+                            None => e.eval(source_row, None)?,
+                        };
+                        out.push(InputCell::Supplied(val));
+                    }
+                }
+            }
+            out
+        }
+    };
+    let rowid = if target.program.needs_rowid {
+        Some(allocate_table_rowids(env.storage, table.id, 1)?)
+    } else {
+        None
+    };
+    let new_row = target.program.prepare_row(
+        env.storage,
+        env.catalog,
+        &input,
+        rowid,
+        sequence_currval,
+    )?;
+    let partition = find_or_create_partition(
+        txn,
+        env.storage,
+        env.catalog,
+        env.live_catalog,
+        table,
+        &new_row,
+    )?;
+    if env.read_committed && !table.primary_key.is_empty() {
+        let pk_vals = table.pk_values(&new_row);
+        if !pk_vals.iter().any(Value::is_null) {
+            let pk_vals = key_codec::canonical_key_tuple(&table.pk_types(), &pk_vals)?;
+            let row_key = key_codec::row_key(table.id, &pk_vals);
+            acquire_dml_row_lock(
+                txn,
+                env.storage,
+                partition.id,
+                &row_key,
+                None,
+                env.snapshot_seq,
+                env.retry_flag,
+            )?;
+        }
+    }
+    constraints_by_table
+        .get_mut(&table.id)
+        .expect("inserted above")
+        .row_written(&new_row)?;
+    write_row_and_indexes_visible(txn, env.catalog, table, partition.id, &new_row)?;
+    *counts_by_table.entry(table.id).or_insert(0) += 1;
+    *total_affected += 1;
+    Ok(())
 }
