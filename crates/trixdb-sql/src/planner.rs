@@ -2608,8 +2608,15 @@ fn plan_table_factor<'t>(
     // Oracle dictionary virtual tables resolve only in the Oracle dialect
     // (D3.2): the provider is chosen by session dialect, and the MySQL subset
     // exposes no Oracle spellings even when names coincide.
+    // Oracle name resolution for dictionary relations: unqualified names
+    // resolve through the PUBLIC synonym from any schema (reaching this
+    // fallback means no user object shadowed them), and SYS-qualified
+    // references resolve directly since SYS owns the dictionary. Explicit
+    // qualification with any other schema does not resolve.
+    let dictionary_schema_visible =
+        parts.len() == 1 || (parts.len() == 2 && schema == "SYS");
     if matches!(ctx.config.dialect, crate::config::Dialect::Oracle)
-        && schema == ctx.config.schema
+        && dictionary_schema_visible
         && let Some(virtual_table) = virtual_table_for_name(&table_name)
     {
         let columns = virtual_schema(virtual_table);

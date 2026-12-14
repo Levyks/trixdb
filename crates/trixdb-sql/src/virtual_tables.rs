@@ -21,6 +21,14 @@ pub enum VirtualTable {
     UserTabPartitions,
     AllTabPartitions,
     Version,
+    UserUsers,
+    AllUsers,
+    UserObjects,
+    AllObjects,
+    UserSequences,
+    AllSequences,
+    UserIndColumns,
+    AllIndColumns,
 }
 
 pub fn virtual_table_for_name(name: &str) -> Option<VirtualTable> {
@@ -37,6 +45,14 @@ pub fn virtual_table_for_name(name: &str) -> Option<VirtualTable> {
         "USER_TAB_PARTITIONS" => Some(VirtualTable::UserTabPartitions),
         "ALL_TAB_PARTITIONS" => Some(VirtualTable::AllTabPartitions),
         "V$VERSION" => Some(VirtualTable::Version),
+        "USER_USERS" => Some(VirtualTable::UserUsers),
+        "ALL_USERS" => Some(VirtualTable::AllUsers),
+        "USER_OBJECTS" => Some(VirtualTable::UserObjects),
+        "ALL_OBJECTS" => Some(VirtualTable::AllObjects),
+        "USER_SEQUENCES" => Some(VirtualTable::UserSequences),
+        "ALL_SEQUENCES" => Some(VirtualTable::AllSequences),
+        "USER_IND_COLUMNS" => Some(VirtualTable::UserIndColumns),
+        "ALL_IND_COLUMNS" => Some(VirtualTable::AllIndColumns),
         _ => None,
     }
 }
@@ -51,6 +67,16 @@ fn int() -> DataType {
 
 fn meta(name: &str, data_type: DataType) -> ColumnMeta {
     ColumnMeta::new(name, data_type, true)
+}
+
+/// Reference-nullability column: Oracle dictionary NOT NULL columns must
+/// report nullable=false in describe metadata.
+fn meta_nn(name: &str, data_type: DataType) -> ColumnMeta {
+    ColumnMeta::new(name, data_type, false)
+}
+
+fn date() -> DataType {
+    DataType::Timestamp
 }
 
 pub fn virtual_schema(table: VirtualTable) -> Vec<ColumnMeta> {
@@ -114,6 +140,95 @@ pub fn virtual_schema(table: VirtualTable) -> Vec<ColumnMeta> {
             meta("HIGH_VALUE", varchar()),
         ],
         VirtualTable::Version => vec![meta("BANNER", varchar())],
+        // ALL_USERS/USER_USERS: Oracle 19c reference leading columns. Columns
+        // whose infrastructure does not exist (account status detail,
+        // tablespaces, creation time) are present with NULL rather than
+        // invented values; see COMPATIBILITY.md.
+        VirtualTable::UserUsers => vec![
+            meta_nn("USERNAME", varchar()),
+            meta_nn("USER_ID", int()),
+            meta_nn("ACCOUNT_STATUS", varchar()),
+            meta("LOCK_DATE", date()),
+            meta("EXPIRY_DATE", date()),
+            meta("DEFAULT_TABLESPACE", varchar()),
+            meta("TEMPORARY_TABLESPACE", varchar()),
+            meta("CREATED", date()),
+        ],
+        VirtualTable::AllUsers => vec![
+            meta_nn("USERNAME", varchar()),
+            meta_nn("USER_ID", int()),
+            meta("CREATED", date()),
+        ],
+        VirtualTable::UserObjects => vec![
+            meta("OBJECT_NAME", varchar()),
+            meta("SUBOBJECT_NAME", varchar()),
+            meta_nn("OBJECT_ID", int()),
+            meta("DATA_OBJECT_ID", int()),
+            meta("OBJECT_TYPE", varchar()),
+            meta("CREATED", date()),
+            meta("LAST_DDL_TIME", date()),
+            meta("TIMESTAMP", varchar()),
+            meta("STATUS", varchar()),
+            meta("TEMPORARY", varchar()),
+            meta("GENERATED", varchar()),
+            meta("SECONDARY", varchar()),
+        ],
+        VirtualTable::AllObjects => vec![
+            meta_nn("OWNER", varchar()),
+            meta("OBJECT_NAME", varchar()),
+            meta("SUBOBJECT_NAME", varchar()),
+            meta_nn("OBJECT_ID", int()),
+            meta("DATA_OBJECT_ID", int()),
+            meta("OBJECT_TYPE", varchar()),
+            meta("CREATED", date()),
+            meta("LAST_DDL_TIME", date()),
+            meta("TIMESTAMP", varchar()),
+            meta("STATUS", varchar()),
+            meta("TEMPORARY", varchar()),
+            meta("GENERATED", varchar()),
+            meta("SECONDARY", varchar()),
+        ],
+        VirtualTable::UserSequences => vec![
+            meta_nn("SEQUENCE_NAME", varchar()),
+            meta("MIN_VALUE", int()),
+            meta("MAX_VALUE", int()),
+            meta_nn("INCREMENT_BY", int()),
+            meta_nn("CYCLE_FLAG", varchar()),
+            meta_nn("ORDER_FLAG", varchar()),
+            meta_nn("CACHE_SIZE", int()),
+            meta_nn("LAST_NUMBER", int()),
+        ],
+        VirtualTable::AllSequences => vec![
+            meta_nn("SEQUENCE_OWNER", varchar()),
+            meta_nn("SEQUENCE_NAME", varchar()),
+            meta("MIN_VALUE", int()),
+            meta("MAX_VALUE", int()),
+            meta_nn("INCREMENT_BY", int()),
+            meta_nn("CYCLE_FLAG", varchar()),
+            meta_nn("ORDER_FLAG", varchar()),
+            meta_nn("CACHE_SIZE", int()),
+            meta_nn("LAST_NUMBER", int()),
+        ],
+        VirtualTable::UserIndColumns => vec![
+            meta_nn("INDEX_NAME", varchar()),
+            meta_nn("TABLE_NAME", varchar()),
+            meta("COLUMN_NAME", varchar()),
+            meta_nn("COLUMN_POSITION", int()),
+            meta_nn("COLUMN_LENGTH", int()),
+            meta_nn("CHAR_LENGTH", int()),
+            meta_nn("DESCEND", varchar()),
+        ],
+        VirtualTable::AllIndColumns => vec![
+            meta_nn("INDEX_OWNER", varchar()),
+            meta_nn("INDEX_NAME", varchar()),
+            meta_nn("TABLE_OWNER", varchar()),
+            meta_nn("TABLE_NAME", varchar()),
+            meta("COLUMN_NAME", varchar()),
+            meta_nn("COLUMN_POSITION", int()),
+            meta_nn("COLUMN_LENGTH", int()),
+            meta_nn("CHAR_LENGTH", int()),
+            meta_nn("DESCEND", varchar()),
+        ],
     }
 }
 
@@ -237,6 +352,204 @@ pub fn scan_virtual_table(
                         Value::Varchar(if index.unique { "UNIQUE" } else { "NONUNIQUE" }.into()),
                     ]);
                     rows.push(Row::new(values));
+                }
+            }
+        }
+        VirtualTable::UserUsers | VirtualTable::AllUsers => {
+            // TrixDB schemas are implicit: the honest user inventory is the
+            // distinct set of schema names owning catalog objects plus the
+            // connected session user. Oracle user ids are arbitrary unique
+            // integers — sorted ordinals are deterministic and documented.
+            let mut names: Vec<String> = Vec::new();
+            let mut push_unique = |name: &str, names: &mut Vec<String>| {
+                if !name.is_empty() && !names.iter().any(|n| n == name) {
+                    names.push(name.to_string());
+                }
+            };
+            push_unique(session_schema, &mut names);
+            for table_def in catalog.tables() {
+                push_unique(&table_def.schema, &mut names);
+            }
+            for view_def in catalog.views() {
+                push_unique(&view_def.schema, &mut names);
+            }
+            for seq in catalog.sequences_list() {
+                push_unique(&seq.schema, &mut names);
+            }
+            names.sort();
+            for (position, name) in names.iter().enumerate() {
+                let user_id = position as i64 + 1;
+                if table == VirtualTable::AllUsers {
+                    rows.push(Row::new(vec![
+                        Value::Varchar(name.clone()),
+                        Value::Int64(user_id),
+                        Value::Null,
+                    ]));
+                } else if name == session_schema {
+                    // USER_USERS: the connected session user only.
+                    rows.push(Row::new(vec![
+                        Value::Varchar(name.clone()),
+                        Value::Int64(user_id),
+                        Value::Varchar("OPEN".into()),
+                        Value::Null,
+                        Value::Null,
+                        Value::Null,
+                        Value::Null,
+                        Value::Null,
+                    ]));
+                }
+            }
+        }
+        VirtualTable::UserObjects | VirtualTable::AllObjects => {
+            let all = table == VirtualTable::AllObjects;
+            // Oracle OBJECT_ID is unique database-wide, but storage counters
+            // are per object type (and index ids are per table). The
+            // dictionary therefore emits a tagged composite: type tag in the
+            // high bits, scoped ids below. Encoding is deterministic and
+            // stable across DDL — never renumbered, never invented.
+            //   TABLE:    1<<48 | table_id
+            //   INDEX:    2<<48 | table_id<<24 | index_id
+            //   VIEW:     3<<48 | view_id
+            //   SEQUENCE: 4<<48 | sequence_id
+            let mut emit = |owner: &str,
+                            name: &str,
+                            object_id: i64,
+                            object_type: &str,
+                            rows: &mut Vec<Row>| {
+                if !all && owner != session_schema {
+                    return;
+                }
+                let mut values = Vec::new();
+                if all {
+                    values.push(Value::Varchar(owner.to_string()));
+                }
+                values.extend([
+                    Value::Varchar(name.to_string()),
+                    Value::Null,
+                    Value::Int64(object_id),
+                    Value::Null,
+                    Value::Varchar(object_type.to_string()),
+                    // CREATED/LAST_DDL_TIME/TIMESTAMP: the catalog does not
+                    // yet persist DDL timestamps (catalog extension tracked
+                    // in review/oracle/PROGRESS.md); NULL, never invented.
+                    Value::Null,
+                    Value::Null,
+                    Value::Null,
+                    // Objects present in the committed catalog are valid and
+                    // non-temporary/non-generated by construction.
+                    Value::Varchar("VALID".into()),
+                    Value::Varchar("N".into()),
+                    Value::Varchar("N".into()),
+                    Value::Varchar("N".into()),
+                ]);
+                rows.push(Row::new(values));
+            };
+            for table_def in catalog.tables() {
+                let table_id = i64::from(table_def.id);
+                emit(
+                    &table_def.schema,
+                    &table_def.name,
+                    (1i64 << 48) | table_id,
+                    "TABLE",
+                    &mut rows,
+                );
+                for index in &table_def.indexes {
+                    emit(
+                        &table_def.schema,
+                        &index.name,
+                        (2i64 << 48) | (table_id << 24) | i64::from(index.id),
+                        "INDEX",
+                        &mut rows,
+                    );
+                }
+            }
+            for view_def in catalog.views() {
+                emit(
+                    &view_def.schema,
+                    &view_def.name,
+                    (3i64 << 48) | i64::from(view_def.id),
+                    "VIEW",
+                    &mut rows,
+                );
+            }
+            for seq in catalog.sequences_list() {
+                emit(
+                    &seq.schema,
+                    &seq.name,
+                    (4i64 << 48) | i64::from(seq.id),
+                    "SEQUENCE",
+                    &mut rows,
+                );
+            }
+        }
+        VirtualTable::UserSequences | VirtualTable::AllSequences => {
+            let all = table == VirtualTable::AllSequences;
+            for seq in catalog.sequences_list() {
+                if !all && seq.schema != session_schema {
+                    continue;
+                }
+                let mut values = Vec::new();
+                if all {
+                    values.push(Value::Varchar(seq.schema.clone()));
+                }
+                values.extend([
+                    Value::Varchar(seq.name.clone()),
+                    seq.min_value.map(Value::Int64).unwrap_or(Value::Null),
+                    seq.max_value.map(Value::Int64).unwrap_or(Value::Null),
+                    Value::Int64(seq.increment),
+                    Value::Varchar(if seq.cycle { "Y" } else { "N" }.into()),
+                    // ORDER_FLAG: no ordering-guarantee infrastructure — 'N'
+                    // is the honest sequence behavior. CACHE_SIZE is 0: no
+                    // caching layer exists.
+                    Value::Varchar("N".into()),
+                    Value::Int64(0),
+                    // LAST_NUMBER is runtime sequence state, not catalog
+                    // state; exposing it requires the sequence store and is
+                    // tracked in review/oracle/PROGRESS.md.
+                    Value::Null,
+                ]);
+                rows.push(Row::new(values));
+            }
+        }
+        VirtualTable::UserIndColumns | VirtualTable::AllIndColumns => {
+            let all = table == VirtualTable::AllIndColumns;
+            for table_def in catalog.tables() {
+                if !all && table_def.schema != session_schema {
+                    continue;
+                }
+                for index in &table_def.indexes {
+                    for (position, index_column) in index.columns.iter().enumerate() {
+                        let Some(column) = table_def.columns.get(index_column.column_idx) else {
+                            continue;
+                        };
+                        let data_len = match column.data_type {
+                            DataType::Varchar { max_len: Some(len) } => i64::from(len),
+                            DataType::Int64 => 19,
+                            DataType::Timestamp => 11,
+                            DataType::Bool => 1,
+                            _ => 22,
+                        };
+                        let mut values = Vec::new();
+                        if all {
+                            values.push(Value::Varchar(table_def.schema.clone()));
+                        }
+                        values.push(Value::Varchar(index.name.clone()));
+                        if all {
+                            values.push(Value::Varchar(table_def.schema.clone()));
+                        }
+                        values.extend([
+                            Value::Varchar(table_def.name.clone()),
+                            Value::Varchar(column.name.clone()),
+                            Value::Int64(position as i64 + 1),
+                            Value::Int64(data_len),
+                            Value::Int64(match column.data_type {
+                                DataType::Varchar { .. } => data_len,
+                                _ => 0,
+                            }),
+                            Value::Varchar(if index_column.desc { "DESC" } else { "ASC" }.into()),
+                        ]);
+                        rows.push(Row::new(values));
+                    }
                 }
             }
         }
