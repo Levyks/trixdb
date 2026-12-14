@@ -352,10 +352,25 @@ impl BenchEngine for TrixdbEngine {
 struct SqliteEngine {
     conn: rusqlite::Connection,
     memory: bool,
+    name: &'static str,
+    synchronous: String,
 }
 
 impl SqliteEngine {
     fn new(memory: bool, path: Option<&Path>) -> Result<Self> {
+        Self::with_synchronous(memory, path, "NORMAL", "sqlite-file")
+    }
+
+    /// `synchronous` is part of the durability contract being measured:
+    /// WAL+FULL fsyncs every commit, which is the honest comparison for
+    /// trixdb's default Immediate durability — WAL+NORMAL is strictly
+    /// weaker and is never the comparison of record for durable writes.
+    fn with_synchronous(
+        memory: bool,
+        path: Option<&Path>,
+        synchronous: &str,
+        name: &'static str,
+    ) -> Result<Self> {
         let conn = if memory {
             rusqlite::Connection::open_in_memory()
         } else {
@@ -363,18 +378,23 @@ impl SqliteEngine {
         }
         .context("open sqlite benchmark database")?;
         if !memory {
-            conn.execute_batch(
+            conn.execute_batch(&format!(
                 "PRAGMA journal_mode = WAL;
-                 PRAGMA synchronous = NORMAL;
+                 PRAGMA synchronous = {synchronous};
                  PRAGMA temp_store = MEMORY;
-                 PRAGMA cache_size = -65536;",
-            )
+                 PRAGMA cache_size = -65536;"
+            ))
             .context("configure sqlite")?;
         } else {
             conn.execute_batch("PRAGMA temp_store = MEMORY; PRAGMA cache_size = -65536;")
                 .context("configure sqlite memory database")?;
         }
-        Ok(Self { conn, memory })
+        Ok(Self {
+            conn,
+            memory,
+            name,
+            synchronous: synchronous.to_string(),
+        })
     }
 
     fn query_rows(&mut self, sql: &str, params: impl rusqlite::Params) -> Result<Vec<BenchRow>> {
@@ -405,16 +425,14 @@ fn bench_value_from_sqlite(value: &rusqlite::types::Value) -> Result<BenchValue>
 
 impl BenchEngine for SqliteEngine {
     fn name(&self) -> &'static str {
-        if self.memory {
-            "sqlite-memory"
-        } else {
-            "sqlite-file"
-        }
+        self.name
     }
 
     fn notes(&self) -> &'static str {
         if self.memory {
             "in-memory SQLite; cached prepared statements"
+        } else if self.synchronous == "FULL" {
+            "file SQLite; WAL; synchronous=FULL; cached prepared statements"
         } else {
             "file SQLite; WAL; synchronous=NORMAL; cached prepared statements"
         }
@@ -1165,6 +1183,7 @@ pub fn available_engines() -> &'static [&'static str] {
         "trixdb-file-volatile",
         "trixdb-memory",
         "sqlite-file",
+        "sqlite-file-full",
         "sqlite-memory",
         "gluesql-redb",
         "gluesql-memory",
@@ -1209,6 +1228,12 @@ pub fn create_engine(kind: &str, root: &Path) -> Result<Box<dyn BenchEngine>> {
             Some(&root.join("sqlite.db")),
         )?)),
         "sqlite-memory" => Ok(Box::new(SqliteEngine::new(true, None)?)),
+        "sqlite-file-full" => Ok(Box::new(SqliteEngine::with_synchronous(
+            false,
+            Some(&root.join("sqlite-full.db")),
+            "FULL",
+            "sqlite-file-full",
+        )?)),
         "gluesql-redb" => {
             let storage = gluesql::gluesql_redb_storage::RedbStorage::new(root.join("glue.redb"))
                 .map_err(|error| anyhow!(error.to_string()))?;

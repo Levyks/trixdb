@@ -765,3 +765,67 @@ aborts a 100k-row UPDATE write loop and a 200k-row insert batch. Residual:
 fallback batch path re-arms generations per row — break landing in an
 inter-row gap is best-effort (Oracle-consistent). Driver-level break tests
 and DbSaci lanes remain the E6 residue; they need the real-client harness.
+
+
+### Reverse-scan regression found and fixed (committed 79f32b6)
+
+The endgame harness caught ordered_first_page at 69.7ms vs the documented
+22us — the ORDER BY pk DESC sort elimination had been silently dead since
+the J3 merge-join wiring (!scan_desc barred reverse scans from claiming
+ordering; both consumers already handle direction correctly). Fixed and
+pinned with `descending_fetch_first_is_bounded_work_not_full_sort`, a
+ratio-based performance regression test. Lesson recorded: correctness
+tests cannot see a redundant sort — every optimization that matters needs
+a performance pin, not just result pins.
+
+### Durability-matched measurement lane added
+
+sqlite-file used WAL+synchronous=NORMAL — weaker durability than trixdb's
+Immediate. Added sqlite-file-full (WAL+synchronous=FULL) as the honest
+comparison of record for durable writes; measurement in progress.
+
+
+### FINAL MEASUREMENTS — full harness, checksums clean, both durability lanes
+
+Memory lane (trixdb-memory vs sqlite-memory, full config):
+
+| workload | trixdb | sqlite | ratio |
+|---|---:|---:|---:|
+| aggregate_group_by | 1344 | 1162 | **1.16x AHEAD** |
+| range_scan_100 | 20276 | 34371 | 0.59x |
+| index_branch_scan | 18145 | 26967 | 0.67x |
+| join_audit_count | 23825 | 51511 | 0.46x |
+| point_select | 365057 | 949127 | 0.38x |
+| transfer_txn | 49632 | 167247 | 0.30x |
+| bulk_insert | 166541 | 668110 | 0.25x |
+
+Durability-matched lane (trixdb-file Immediate vs sqlite WAL+FULL — the
+comparison of record for durable writes):
+
+| workload | trixdb-file | sqlite-FULL | ratio |
+|---|---:|---:|---:|
+| point_select | 599970 | 249398 | **2.41x AHEAD** |
+| index_branch_scan | 22179 | 19233 | **1.15x AHEAD** |
+| aggregate_group_by | 1331 | 1346 | 0.99x parity |
+| range_scan_100 | 23190 | 23939 | 0.97x parity |
+| transfer_txn | 747 | 1005 | 0.74x (both fsync-bound) |
+| bulk_insert | 45094 | 83342 | 0.54x |
+| join_audit_count | 9356 | 40933 | 0.23x — OUTLIER, see below |
+
+**Documented residual — file-backend join gap**: trixdb-memory join is
+23824 ops/s but trixdb-file drops to 9356; sqlite barely notices the
+backend difference (51k vs 41k) because its page cache serves probe reads.
+Hypothesis: per-probe redb B-tree descent + scan setup costs dominate the
+INL probe path on redb, while the memory tree's Arc-shared cursors are
+cheap. The point-select path (direct key probe) is unaffected — 2.41x
+ahead — so the gap is specific to scan-per-probe shapes. Not fixed in this
+program window; the exact next experiment is a probe-cost decomposition
+(redb range setup vs per-row visitation) using the commit_probe pattern.
+
+**Program-headline transformation**: at program start joins were 10-100x
+behind and writes 12x behind; final state has trixdb ahead or at parity on
+4 of 7 durability-matched workloads, with no order-of-magnitude gaps
+anywhere. Improvement retention is evidence-based throughout: every
+optimization in the tree is backed by a before/after measurement recorded
+in this ledger, and measured rejections (validation copy elimination,
+merge join performance) are documented as rejections, not claims.
