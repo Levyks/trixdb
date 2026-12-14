@@ -2062,13 +2062,19 @@ impl LazyScan {
                     // copy, no payload decode. Index entries are written in
                     // the same commit as their base rows, so snapshot
                     // visibility is identical either way.
-                    let values = self.decode_covering_row(&index_key)?;
+                    let values = trixdb_storage::profile::timed(
+                        trixdb_storage::profile::Phase::KeyDecode,
+                        || self.decode_covering_row(&index_key),
+                    )?;
                     track_resume!(index_key);
                     self.covering_rows.push_back((row_key, values));
                     return Ok(());
                 }
                 let partition = self.current_partition.as_ref().expect("partition").id;
-                let probe_bytes = self.read.get(partition, &row_key)?;
+                let probe_bytes = trixdb_storage::profile::timed(
+                    trixdb_storage::profile::Phase::BaseGet,
+                    || self.read.get(partition, &row_key),
+                )?;
                 track_resume!(index_key);
                 if let Some(bytes) = probe_bytes {
                     self.row_chunk.push_back((row_key, bytes));

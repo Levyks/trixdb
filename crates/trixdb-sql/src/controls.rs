@@ -65,6 +65,8 @@ pub struct PlanStats {
     /// Storage scan_visit invocations across all scan refills of this
     /// session's operators — the deterministic per-probe cost proof (E8).
     pub scan_visit_calls: AtomicU64,
+    /// Joins where gathered statistics preferred hashing over probing.
+    pub cost_hash_joins: AtomicU64,
 }
 
 impl PlanStats {
@@ -94,7 +96,8 @@ impl PlanStats {
             parse_cache_hits,
             simple_plan_cache_hits,
             partitions_pruned,
-            scan_visit_calls
+            scan_visit_calls,
+            cost_hash_joins
         )
     }
 
@@ -113,6 +116,7 @@ impl PlanStats {
             &self.simple_plan_cache_hits,
             &self.partitions_pruned,
             &self.scan_visit_calls,
+            &self.cost_hash_joins,
         ] {
             counter.store(0, Ordering::Relaxed);
         }
@@ -135,6 +139,7 @@ pub struct PlanStatsSnapshot {
     pub simple_plan_cache_hits: u64,
     pub partitions_pruned: u64,
     pub scan_visit_calls: u64,
+    pub cost_hash_joins: u64,
 }
 
 /// Session-owned instrumentation bundle threaded through planning and scan

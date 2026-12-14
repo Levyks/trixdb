@@ -8,6 +8,7 @@
 pub mod key_codec;
 mod kv;
 pub mod memory_tree;
+pub mod profile;
 mod txn;
 
 #[cfg(feature = "fault-injection")]

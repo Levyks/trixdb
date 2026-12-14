@@ -4,6 +4,7 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 
 use trixdb_core::{ColumnMeta, DataType, DbError, Row, Value};
+use trixdb_storage::profile::{Phase, timed};
 
 use crate::expr::BoundExpr;
 use crate::numeric::{
@@ -403,11 +404,16 @@ pub struct IndexedNestedLoopExec {
     active_coerced: Vec<Value>,
     active_right: Option<Row>,
     active_pos_index: usize,
+    /// Reused arena of the count-only path's encoded chunk keys.
+    count_keys: Vec<u8>,
     examined: u64,
 }
 
 const JOIN_CHUNK_ROWS: usize = 256;
 const JOIN_CHUNK_BYTES: usize = 256 * 1024;
+/// Unwanted index entries the count sweep may pass per chunk key before it
+/// stops and seeks. A skipped entry costs a few percent of a seek.
+const SWEEP_SKIPS_PER_KEY: u64 = 4;
 
 impl IndexedNestedLoopExec {
     #[allow(clippy::too_many_arguments)]
@@ -452,6 +458,7 @@ impl IndexedNestedLoopExec {
             active_coerced: Vec::new(),
             active_right: None,
             active_pos_index: 0,
+            count_keys: Vec::new(),
             examined: 0,
         }
     }
@@ -479,7 +486,7 @@ impl IndexedNestedLoopExec {
             self.groups.clear();
             let mut bytes = 0usize;
             while self.chunk_rows.len() < JOIN_CHUNK_ROWS && bytes < JOIN_CHUNK_BYTES {
-                let Some(row) = self.left.next_row()? else {
+                let Some(row) = timed(Phase::OuterPull, || self.left.next_row())? else {
                     self.left_exhausted = true;
                     break;
                 };
@@ -495,6 +502,7 @@ impl IndexedNestedLoopExec {
             }
             // Coerced key forms per group, parallel to the insertion order
             // — grouping compares in domain space, never raw bytes.
+            let grouping = std::time::Instant::now();
             let mut group_coerced: Vec<Vec<Value>> = Vec::new();
             let mut ordered: Vec<(Vec<Value>, Vec<Value>, Vec<usize>)> = Vec::new();
             // Single exact-integer key specialization (same shape as the
@@ -553,6 +561,7 @@ impl IndexedNestedLoopExec {
                     }
                 }
             }
+            trixdb_storage::profile::record(Phase::Grouping, grouping);
             self.groups = ordered.into();
             if !self.groups.is_empty() {
                 return Ok(true);
@@ -765,6 +774,167 @@ impl IndexedNestedLoopExec {
         )
     }
 
+    /// P8.6: count the whole chunk's matches from index keys alone — no base
+    /// read, no key decode, no row, no probe scan. Sound only when an
+    /// encoded equality range holds exactly the SQL-equal entries: a single
+    /// join key leading the index, of a type whose key encoding is equality
+    /// (floats keep the decoded recheck). Groups this cannot express stay
+    /// queued for the ordinary probe.
+    ///
+    /// The encoded keys are sorted and counted by one forward sweep over the
+    /// index (a merge join of the chunk against the index), which beats one
+    /// tree descent per key when the keys are dense. The sweep gives up after
+    /// passing [`SWEEP_SKIPS_PER_KEY`] unwanted entries per key and seeks the
+    /// remaining keys one by one, so sparse keys waste only a bounded amount.
+    fn count_chunk_from_index(&mut self) -> Result<u64, DbError> {
+        if self.right_keys.len() != 1
+            || self.groups.is_empty()
+            // A leading primary-key join probes rows, not index entries.
+            || self.table.primary_key.first() == Some(&self.right_keys[0])
+        {
+            return Ok(0);
+        }
+        if self.probe_template.is_none() {
+            // Analyze the access shape once; the scan itself is not needed.
+            let first = self.groups[0].0.clone();
+            self.build_probe(&first)?;
+        }
+        let Some((
+            ProbeTemplate::IndexEq {
+                index,
+                prefix,
+                first_desc,
+                value_position,
+                ..
+            },
+            tags,
+        )) = &self.probe_template
+        else {
+            return Ok(0);
+        };
+        let column_type = &self.table.columns[self.right_keys[0]].data_type;
+        if matches!(column_type, DataType::Float64)
+            || index.columns.first().map(|column| column.column_idx) != Some(self.right_keys[0])
+            || self.partitions.len() != 1
+        {
+            return Ok(0);
+        }
+        // Encoded targets live in one buffer: (start, end, multiplicity).
+        self.count_keys.clear();
+        let mut targets: Vec<(usize, usize, usize)> = Vec::with_capacity(self.groups.len());
+        let arena = &mut self.count_keys;
+        self.groups.retain(|(key_values, _, positions)| {
+            let raw = &key_values[*value_position];
+            if tags.first() != Some(&std::mem::discriminant(raw)) {
+                return true;
+            }
+            let Some(converted) = crate::rowstore::convert_probe_value(raw, column_type) else {
+                return true;
+            };
+            let start = arena.len();
+            arena.extend_from_slice(prefix);
+            arena.extend_from_slice(&trixdb_storage::key_codec::encode_key_component(
+                &converted,
+                *first_desc,
+            ));
+            targets.push((start, arena.len(), positions.len()));
+            false
+        });
+        if targets.is_empty() {
+            return Ok(0);
+        }
+        let arena = &self.count_keys;
+        targets.sort_unstable_by(|a, b| arena[a.0..a.1].cmp(&arena[b.0..b.1]));
+        let target = |i: usize, targets: &[(usize, usize, usize)]| {
+            &arena[targets[i].0..targets[i].1]
+        };
+        let partition = self.partitions[0].id;
+        let table_end = || trixdb_storage::key_codec::row_prefix_end(self.table.id);
+        let cancel = &self.limits.cancel;
+        let mut total = 0u64;
+        let mut visited = 0u64;
+        let visit = |visited: &mut u64| -> Result<(), DbError> {
+            *visited += 1;
+            if visited.is_multiple_of(256) {
+                cancel.check()?;
+            }
+            Ok(())
+        };
+
+        // Sweep: `next` is the first target not yet fully counted.
+        let mut next = 0usize;
+        let mut matches = 0u64;
+        let mut gave_up = false;
+        if targets.len() > 1 {
+            let budget = targets.len() as u64 * SWEEP_SKIPS_PER_KEY;
+            let mut skipped = 0u64;
+            let last = target(targets.len() - 1, &targets);
+            let end = trixdb_storage::key_codec::prefix_successor(last).unwrap_or_else(table_end);
+            if let Some(instr) = &self.instr {
+                instr.stats.count(&instr.stats.scan_visit_calls, 1);
+            }
+            let mut failed = None;
+            self.read.scan_visit(
+                partition,
+                target(0, &targets),
+                &end,
+                &mut |key, _| {
+                    visit(&mut visited)?;
+                    while next < targets.len() {
+                        let wanted = target(next, &targets);
+                        if key.starts_with(wanted) {
+                            matches += 1;
+                            return Ok(trixdb_storage::Visit::Continue);
+                        }
+                        if key < wanted {
+                            break;
+                        }
+                        if let Err(error) = add_matches(total, targets[next].2, matches)
+                            .map(|sum| total = sum)
+                        {
+                            failed = Some(error);
+                            return Ok(trixdb_storage::Visit::Stop);
+                        }
+                        matches = 0;
+                        next += 1;
+                    }
+                    skipped += 1;
+                    if next == targets.len() || skipped > budget {
+                        gave_up = next < targets.len();
+                        return Ok(trixdb_storage::Visit::Stop);
+                    }
+                    Ok(trixdb_storage::Visit::Continue)
+                },
+            )?;
+            if let Some(error) = failed {
+                return Err(error);
+            }
+            if !gave_up && next < targets.len() {
+                // The range ended: the current target is complete and every
+                // later one has no entries.
+                total = add_matches(total, targets[next].2, matches)?;
+                next = targets.len();
+            }
+        }
+        // Seek the rest. A partially swept key is recounted from its start.
+        for i in next..targets.len() {
+            let wanted = target(i, &targets);
+            let end = trixdb_storage::key_codec::prefix_successor(wanted).unwrap_or_else(table_end);
+            let mut count = 0u64;
+            if let Some(instr) = &self.instr {
+                instr.stats.count(&instr.stats.scan_visit_calls, 1);
+            }
+            self.read
+                .scan_visit(partition, wanted, &end, &mut |_, _| {
+                    visit(&mut visited)?;
+                    count += 1;
+                    Ok(trixdb_storage::Visit::Continue)
+                })?;
+            total = add_matches(total, targets[i].2, count)?;
+        }
+        Ok(total)
+    }
+
     /// Re-verify the probed right row's keys in domain space, exactly like
     /// the hash join's key match. The probe predicate is only an access
     /// restriction — conjuncts the chosen access path cannot use (say an
@@ -773,20 +943,24 @@ impl IndexedNestedLoopExec {
     /// Positional pairing alone is therefore unsound; this recheck is what
     /// makes correctness independent of access internals.
     fn key_matches(&self, right: &Row, coerced_left: &[Value]) -> Result<bool, DbError> {
-        let right_key_values: Vec<Value> = self
-            .right_keys
+        Self::key_matches_in(&self.right_keys, &self.key_domains, right, coerced_left)
+    }
+
+    fn key_matches_in(
+        right_keys: &[usize],
+        key_domains: &[Option<NumericDomain>],
+        right: &Row,
+        coerced_left: &[Value],
+    ) -> Result<bool, DbError> {
+        let right_key_values: Vec<Value> = right_keys
             .iter()
             .map(|index| right.values.get(*index).cloned().unwrap_or(Value::Null))
             .collect();
         if right_key_values.iter().any(|value| value.is_null()) {
             return Ok(false);
         }
-        let coerced_right = coerce_key_row(&right_key_values, &self.key_domains)?;
-        Ok(key_rows_equal(
-            coerced_left,
-            &coerced_right,
-            &self.key_domains,
-        ))
+        let coerced_right = coerce_key_row(&right_key_values, key_domains)?;
+        Ok(key_rows_equal(coerced_left, &coerced_right, key_domains))
     }
 
     fn residual_matches(&self, combined: &Row) -> Result<bool, DbError> {
@@ -813,13 +987,14 @@ impl Executor for IndexedNestedLoopExec {
                 };
                 self.active_positions = positions;
                 self.active_coerced = coerced;
-                self.active_scan = Some(self.build_probe(&key_values)?);
+                self.active_scan = Some(timed(Phase::ProbeSetup, || self.build_probe(&key_values))?);
                 self.active_right = None;
                 self.active_pos_index = 0;
             }
             loop {
                 if self.active_right.is_none() {
-                    match self.active_scan.as_mut().expect("active scan").next_row()? {
+                    let scan = self.active_scan.as_mut().expect("active scan");
+                    match timed(Phase::ProbeNext, || scan.next_row())? {
                         Some(located) => {
                             self.active_right = Some(Row::new(located.values));
                             self.active_pos_index = 0;
@@ -828,7 +1003,7 @@ impl Executor for IndexedNestedLoopExec {
                     }
                 }
                 let right = self.active_right.take().expect("right row present");
-                if !self.key_matches(&right, &self.active_coerced)? {
+                if !timed(Phase::KeyCheck, || self.key_matches(&right, &self.active_coerced))? {
                     continue;
                 }
                 while self.active_pos_index < self.active_positions.len() {
@@ -869,39 +1044,43 @@ impl Executor for IndexedNestedLoopExec {
                     if !self.refill_chunk()? {
                         break;
                     }
+                    let counted = self.count_chunk_from_index()?;
+                    total = total.checked_add(counted).ok_or_else(|| {
+                        DbError::TypeMismatch("integer arithmetic overflow".into())
+                    })?;
                     continue;
                 };
                 self.active_positions = positions;
                 self.active_coerced = coerced;
-                self.active_scan = Some(self.build_probe(&key_values)?);
+                self.active_scan = Some(timed(Phase::ProbeSetup, || self.build_probe(&key_values))?);
             }
             let mut right_count: u64 = 0;
-            while let Some(located) = self
-                .active_scan
-                .as_mut()
-                .expect("active scan")
-                .next_row()?
-            {
+            let scan = self.active_scan.as_mut().expect("active scan");
+            while let Some(located) = timed(Phase::ProbeNext, || scan.next_row())? {
                 self.examined += 1;
                 if self.examined.is_multiple_of(256) {
                     self.limits.cancel.check()?;
                 }
                 let right = Row::new(located.values);
-                if self.key_matches(&right, &self.active_coerced)? {
+                if timed(Phase::KeyCheck, || {
+                    Self::key_matches_in(&self.right_keys, &self.key_domains, &right, &self.active_coerced)
+                })? {
                     right_count += 1;
                 }
             }
-            let multiplicity = self.active_positions.len() as u64;
-            let delta = multiplicity.checked_mul(right_count).ok_or_else(|| {
-                DbError::TypeMismatch("integer arithmetic overflow".into())
-            })?;
-            total = total.checked_add(delta).ok_or_else(|| {
-                DbError::TypeMismatch("integer arithmetic overflow".into())
-            })?;
+            total = add_matches(total, self.active_positions.len(), right_count)?;
             self.spare_scan = self.active_scan.take();
         }
         Ok(Some(total))
     }
+}
+
+/// `total + multiplicity * matches` with the engine's integer overflow error.
+fn add_matches(total: u64, multiplicity: usize, matches: u64) -> Result<u64, DbError> {
+    (multiplicity as u64)
+        .checked_mul(matches)
+        .and_then(|delta| total.checked_add(delta))
+        .ok_or_else(|| DbError::TypeMismatch("integer arithmetic overflow".into()))
 }
 
 /// Streaming forward-only merge join (J3): two inputs physically ordered

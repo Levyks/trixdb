@@ -86,7 +86,13 @@ impl BindLayout {
 
     /// Look up an occurrence by its internal id.
     pub fn occurrence(&self, id: u32) -> Option<&Occurrence> {
-        self.occurrences.iter().find(|occ| occ.id == id)
+        // Ids are assigned in lexical order, so the id is normally the
+        // position; a linear search per placeholder is quadratic in the
+        // statement's bind count.
+        self.occurrences
+            .get(id as usize)
+            .filter(|occ| occ.id == id)
+            .or_else(|| self.occurrences.iter().find(|occ| occ.id == id))
     }
 
     /// Decode the internal occurrence id from a placeholder string produced by

@@ -1,5 +1,7 @@
 //! Ordered key-value storage abstraction with in-memory and redb backends.
 
+use std::borrow::Cow;
+use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -1034,15 +1036,19 @@ impl RedbKv {
         Ok(())
     }
 
+    /// One operation list per partition. The coordinator already sends each
+    /// partition once, so its keys and values are borrowed, never copied.
     fn normalized_writes(
         writes: &[PartitionWrites],
-    ) -> BTreeMap<PartitionId, Vec<(Vec<u8>, WriteOp)>> {
-        let mut normalized: BTreeMap<PartitionId, Vec<(Vec<u8>, WriteOp)>> = BTreeMap::new();
+    ) -> BorrowedWrites<'_> {
+        let mut normalized = BorrowedWrites::new();
         for (partition, ops) in writes {
-            normalized
-                .entry(*partition)
-                .or_default()
-                .extend(ops.iter().cloned());
+            match normalized.entry(*partition) {
+                Entry::Vacant(entry) => {
+                    entry.insert(Cow::Borrowed(ops.as_slice()));
+                }
+                Entry::Occupied(mut entry) => entry.get_mut().to_mut().extend(ops.iter().cloned()),
+            }
         }
         normalized.retain(|_, ops| !ops.is_empty());
         normalized
@@ -1253,6 +1259,9 @@ impl RedbKv {
     }
 }
 
+/// Per-partition operation lists borrowed from a commit batch.
+type BorrowedWrites<'a> = BTreeMap<PartitionId, Cow<'a, [(Vec<u8>, WriteOp)]>>;
+
 type SnapshotTableCell = std::sync::OnceLock<
     Result<redb::ReadOnlyTable<&'static [u8], &'static [u8]>, String>,
 >;
@@ -1330,16 +1339,21 @@ impl KvSnapshot for RedbSnapshot {
         let Some(partition) = self.partitions.get(&partition) else {
             return Ok(());
         };
-        let table = partition.table()?;
+        use crate::profile::{Phase, timed};
+        let table = timed(Phase::TableHandle, || partition.table())?;
         // Native borrowed walk straight off the redb range cursor: rows are
         // never collected, and Stop drops the cursor at once.
-        for item in table.range(start..end).map_err(storage_error)? {
-            let (key, value) = item.map_err(storage_error)?;
-            if visitor(key.value(), value.value())? == Visit::Stop {
-                break;
+        let range = timed(Phase::RangeSetup, || table.range(start..end)).map_err(storage_error)?;
+        timed(Phase::Visit, || {
+            for item in range {
+                let (key, value) = item.map_err(storage_error)?;
+                let step = timed(Phase::Visitor, || visitor(key.value(), value.value()))?;
+                if step == Visit::Stop {
+                    break;
+                }
             }
-        }
-        Ok(())
+            Ok(())
+        })
     }
 
     fn visit_reverse(
@@ -1457,12 +1471,12 @@ impl OrderedKv for RedbKv {
             return Ok(());
         }
         let transitions = self.lifecycle_transitions(writes);
-        let metadata_input = normalized.get(&0).cloned().unwrap_or_default();
-        let metadata_ops = Self::final_metadata_ops(&metadata_input, &transitions);
+        let metadata_input = normalized.get(&0).map_or(&[][..], |ops| ops.as_ref());
+        let metadata_ops = Self::final_metadata_ops(metadata_input, &transitions);
         let data_writes = normalized
             .iter()
             .filter(|(partition, _)| **partition != 0)
-            .map(|(partition, ops)| (*partition, ops.clone()))
+            .map(|(partition, ops)| (*partition, ops.as_ref()))
             .collect::<Vec<_>>();
 
         // Resolve all partition handles before the first commit so a missing
@@ -1509,7 +1523,10 @@ impl OrderedKv for RedbKv {
             // any data commit. After that point the batch is logically
             // committed; startup recovery replays exact final-state key
             // operations idempotently if the process dies before completion.
-            let mut wal_writes = data_writes.clone();
+            let mut wal_writes: Vec<PartitionWrites> = data_writes
+                .iter()
+                .map(|(partition, ops)| (*partition, ops.to_vec()))
+                .collect();
             wal_writes.push((0, metadata_ops.clone()));
             wal_writes.sort_by_key(|(partition, _)| *partition);
             let record = MultiPartCommitRecord {

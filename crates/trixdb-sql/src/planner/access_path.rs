@@ -304,6 +304,14 @@ fn lower_node(
             physical_schema,
             carry_input_for_order,
         } => {
+            let mut input = input;
+            if group_exprs.is_empty()
+                && matches!(specs.as_slice(), [spec] if spec.func == crate::expr::AggregateFunc::Count
+                    && spec.arg.is_none()
+                    && !spec.distinct)
+            {
+                mark_count_only(&mut input);
+            }
             let child = lower_node(*input, ctx, column_usage)?;
             Ok(LoweredNode {
                 plan: PhysicalPlan::HashAggregate {
@@ -563,6 +571,7 @@ fn lower_join(
     ctx: &ReadContext<'_, '_>,
     column_usage: &QueryColumnUsage,
 ) -> Result<LoweredNode, DbError> {
+    let outer_estimate = super::cost::estimate_outer(&left, ctx);
     let l = lower_node(left, ctx, column_usage)?;
 
     if !propagate_enforced
@@ -654,7 +663,23 @@ fn lower_join(
             });
         }
 
-        if let Some(plan) = check_indexed_nested_loop(&left_scope, join_type, cand, ctx) {
+        let indexed = check_indexed_nested_loop(&left_scope, join_type, cand, ctx).filter(|plan| {
+            let hash = !cand.count_only
+                && outer_estimate.as_ref().is_some_and(|outer| {
+                    super::cost::prefer_hash(
+                        outer,
+                        plan.left_keys[0],
+                        &plan.table,
+                        plan.right_keys[0],
+                        ctx,
+                    )
+                });
+            if hash && let Some(instr) = &ctx.instr {
+                instr.stats.count(&instr.stats.cost_hash_joins, 1);
+            }
+            !hash
+        });
+        if let Some(plan) = indexed {
             if let Some(instr) = &ctx.instr {
                 instr.stats.count(&instr.stats.join_lookup_scans, 1);
             }
@@ -742,6 +767,18 @@ fn lower_join(
         scan_ordering: None,
         scan_enforced_selection: false,
     })
+}
+
+/// Tell the join feeding a lone `COUNT(*)` that only its cardinality matters.
+fn mark_count_only(plan: &mut LogicalPlan) {
+    match plan {
+        LogicalPlan::Selection { input, .. } => mark_count_only(input),
+        LogicalPlan::Join {
+            right_candidate: Some(candidate),
+            ..
+        } => candidate.count_only = true,
+        _ => {}
+    }
 }
 
 struct SelectedRightJoinPlan {

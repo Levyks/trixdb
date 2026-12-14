@@ -27,6 +27,11 @@ tempfile = "3"
 # Enables per-session planner controls and execution counters used by the
 # differential correctness suite. Off by default; production API unchanged.
 test-support = []
+join-profile = ["trixdb-storage/join-profile"]
+
+[[example]]
+name = "join_lab"
+required-features = ["test-support"]
 
 [[test]]
 name = "integration"

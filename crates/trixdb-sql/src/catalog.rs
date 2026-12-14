@@ -398,9 +398,15 @@ pub struct CatalogState {
     /// object shapes without every read paying a catalog reload. Never
     /// decrements and is never reused across drop/recreate.
     generation: u64,
+    /// Advisory optimizer statistics, shared by every later cut.
+    statistics: Arc<crate::statistics::StatisticsStore>,
 }
 
 impl CatalogState {
+    pub(crate) fn statistics(&self) -> &crate::statistics::StatisticsStore {
+        &self.statistics
+    }
+
     /// Fold additively created interval partitions from a newer committed
     /// state into this one (C3). Lazy partition creation commits outside the
     /// user transaction by design, so a transaction pin cannot include
@@ -450,6 +456,7 @@ impl CatalogState {
             principals: self.principals.clone(),
             grants: self.grants.clone(),
             generation: self.generation,
+            statistics: Arc::clone(&self.statistics),
         })
     }
 
@@ -645,6 +652,7 @@ impl Catalog {
             principals,
             grants,
             generation: 0,
+            statistics: Arc::default(),
         })
     }
 
@@ -695,6 +703,7 @@ impl Catalog {
             principals: current.principals.clone(),
             grants: current.grants.clone(),
             generation,
+            statistics: Arc::clone(&current.statistics),
         });
     }
 
@@ -1415,6 +1424,7 @@ impl CatalogDiff {
             principals,
             grants,
             generation,
+            statistics: Arc::clone(&base.statistics),
         }
     }
 }

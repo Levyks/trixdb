@@ -959,6 +959,7 @@ pub fn truncate_table_partitions(
             affected += 1;
         }
     }
+    catalog.statistics().invalidate(table.id);
     Ok(affected)
 }
 

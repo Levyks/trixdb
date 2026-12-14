@@ -163,6 +163,7 @@ pub fn insert(
         affected += 1;
     }
     constraints.finish(txn, &env.cancel)?;
+    catalog.statistics().note_churn(table.id, affected);
     Ok(affected)
 }
 
@@ -663,6 +664,7 @@ pub fn update(
         affected += 1;
     }
     constraints.finish(txn, &env.cancel)?;
+    catalog.statistics().note_churn(table.id, affected);
     Ok(affected)
 }
 
@@ -730,6 +732,7 @@ pub fn delete(
         affected += 1;
     }
     constraints.finish(txn, cancel)?;
+    catalog.statistics().note_churn(table.id, affected);
     Ok(affected)
 }
 

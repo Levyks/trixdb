@@ -14,6 +14,8 @@ mod differential;
 mod e5_workspace;
 #[path = "suites/enforcement_elimination.rs"]
 mod enforcement_elimination;
+#[path = "suites/join_count_sweep.rs"]
+mod join_count_sweep;
 #[path = "suites/k3_matrix.rs"]
 mod k3_matrix;
 #[path = "suites/merge_join.rs"]

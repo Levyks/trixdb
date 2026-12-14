@@ -28,6 +28,7 @@ pub mod prepared;
 pub mod rowstore;
 pub mod seqproj;
 pub mod session;
+pub mod statistics;
 mod simple_plan;
 pub mod values;
 pub mod security;
