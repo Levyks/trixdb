@@ -42,6 +42,10 @@ fn build_typed_reply<R: AsyncRuntime>(
                 runtime: runtime.clone(),
             })))
         }
+        // A block with no placeholders completes like any other statement.
+        Outcome::Plsql(out_binds) if out_binds.is_empty() && bind_count == 0 => {
+            Ok(Reply::Affected(0))
+        }
         Outcome::Plsql(out_binds) => {
             let mut outputs = Vec::with_capacity(out_binds.len());
             for bind in out_binds {

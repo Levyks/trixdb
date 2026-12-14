@@ -33,13 +33,20 @@ struct LoweredNode {
 }
 
 pub(crate) fn lower_query(
-    logical: LogicalQuery,
+    mut logical: LogicalQuery,
     ctx: &ReadContext<'_, '_>,
     column_usage: &QueryColumnUsage,
 ) -> Result<PhysicalQuery, DbError> {
     let body = lower_node(*logical.body, ctx, column_usage)?;
     let mut plan = body.plan;
     let output_width = logical.output_schema.len();
+    // A scalar subquery is typed only once lowering has planned it; until
+    // then its column carries the unsized VARCHAR placeholder.
+    for (column, lowered) in logical.output_schema.iter_mut().zip(plan.output_schema()) {
+        if column.data_type == (DataType::Varchar { max_len: None }) {
+            column.data_type = lowered.data_type.clone();
+        }
+    }
 
     if let Some(order_keys) = logical.order_by {
         let keys: Vec<SortKey> = order_keys
@@ -318,7 +325,7 @@ fn lower_node(
             input,
             mut exprs,
             subqueries,
-            physical_schema,
+            mut physical_schema,
             carry_input_for_order,
         } => {
             let child = lower_node(*input, ctx, column_usage)?;
@@ -330,6 +337,11 @@ fn lower_node(
                         crate::expr::rewrite_scalar_subqueries_lazy(expr, &slot_types, &evaluator)
                     })
                     .collect::<Result<Vec<_>, _>>()?;
+                for (column, expr) in physical_schema.iter_mut().zip(&exprs) {
+                    if matches!(expr, BoundExpr::ScalarSubqueryEval { .. }) {
+                        column.data_type = expr.data_type();
+                    }
+                }
             }
             let plan = if carry_input_for_order {
                 PhysicalPlan::ProjectWithInputCarry {
@@ -348,6 +360,23 @@ fn lower_node(
                 plan,
                 enforced_conjuncts: Vec::new(),
                 scan_ordering: child.scan_ordering,
+                scan_enforced_selection: false,
+            })
+        }
+        LogicalPlan::Window {
+            input,
+            specs,
+            output_schema,
+        } => {
+            let child = lower_node(*input, ctx, column_usage)?;
+            Ok(LoweredNode {
+                plan: PhysicalPlan::Window {
+                    input: Box::new(child.plan),
+                    specs,
+                    output_schema,
+                },
+                enforced_conjuncts: Vec::new(),
+                scan_ordering: None,
                 scan_enforced_selection: false,
             })
         }

@@ -185,6 +185,35 @@ pub struct TableDef {
     /// Language context the table was created under (D3.5). Column defaults
     /// re-bind against this context, never the caller's dialect.
     pub creation: crate::config::CreationContext,
+    pub checks: Vec<CheckDef>,
+    pub foreign_keys: Vec<ForeignKeyDef>,
+}
+
+/// Declared CHECK constraint. The predicate is stored as SQL text and bound
+/// under the table's creation context.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CheckDef {
+    pub name: String,
+    pub expr_sql: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum DeleteRule {
+    NoAction,
+    Cascade,
+    SetNull,
+}
+
+/// Declared foreign key. `columns` and `parent_columns` are column slots held
+/// in the key order of the referenced primary key or unique index.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ForeignKeyDef {
+    pub name: String,
+    pub columns: Vec<usize>,
+    pub parent_schema: String,
+    pub parent_table: String,
+    pub parent_columns: Vec<usize>,
+    pub on_delete: DeleteRule,
 }
 
 impl TableDef {

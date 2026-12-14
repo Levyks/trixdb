@@ -43,6 +43,8 @@ fn fixture_table() -> TableDef {
         }],
         partition: None,
         creation: trixdb_sql::config::CreationContext::capture(&trixdb_sql::SessionConfig::oracle()),
+        checks: Vec::new(),
+        foreign_keys: Vec::new(),
     }
 }
 

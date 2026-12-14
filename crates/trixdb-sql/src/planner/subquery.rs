@@ -62,6 +62,15 @@ pub fn map_bound_children_pub(
             list: list.into_iter().map(t).collect::<Result<Vec<_>, _>>()?,
             negated,
         },
+        BoundExpr::InSubquery {
+            expr,
+            list,
+            negated,
+        } => BoundExpr::InSubquery {
+            expr: Box::new(t(*expr)?),
+            list: Box::new(t(*list)?),
+            negated,
+        },
         BoundExpr::Like {
             expr,
             negated,
@@ -103,7 +112,7 @@ pub fn map_bound_children_pub(
 pub(crate) fn expr_has_subquery_syntax(expr: &Expr) -> bool {
     use sqlparser::ast::Expr as E;
     match expr {
-        E::Exists { .. } | E::Subquery(_) => true,
+        E::Exists { .. } | E::InSubquery { .. } | E::Subquery(_) => true,
         E::Nested(inner) => expr_has_subquery_syntax(inner),
         E::UnaryOp { expr, .. } => expr_has_subquery_syntax(expr),
         E::BinaryOp { left, right, .. } => {
@@ -197,7 +206,7 @@ pub(crate) fn build_subquery_specs(
         }
         let data_type = probe_schema[0].data_type.clone();
         let correlated = used_outer.load(std::sync::atomic::Ordering::Relaxed);
-        let simple_plan = if ctx.instr.as_ref().is_some_and(|i| i.controls.force_base_scan) {
+        let simple_plan = if capture.list || ctx.instr.as_ref().is_some_and(|i| i.controls.force_base_scan) {
             None
         } else {
             crate::simple_plan::compile_simple_subquery(
@@ -216,6 +225,7 @@ pub(crate) fn build_subquery_specs(
             data_type,
             correlated,
             first_row_only: capture.first_row_only,
+            list: capture.list,
             column_usage: probe_usage,
             simple_plan,
         });

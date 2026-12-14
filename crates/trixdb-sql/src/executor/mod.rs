@@ -7,6 +7,7 @@ pub mod filter;
 pub mod join;
 pub mod scan;
 pub mod sort;
+pub mod window;
 
 pub use agg::*;
 pub use connect_by::*;
@@ -14,6 +15,7 @@ pub use filter::*;
 pub use join::*;
 pub use scan::*;
 pub use sort::*;
+pub use window::*;
 
 use trixdb_core::{ColumnMeta, DataType, DbError, Row, Value};
 
@@ -332,6 +334,7 @@ pub(crate) fn collect_expr_columns(expr: &BoundExpr, out: &mut Vec<usize>) {
                 collect_expr_columns(item, out);
             }
         }
+        BoundExpr::InSubquery { expr, .. } => collect_expr_columns(expr, out),
         BoundExpr::Like { expr, pattern, .. } => {
             collect_expr_columns(expr, out);
             collect_expr_columns(pattern, out);

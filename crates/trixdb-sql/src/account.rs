@@ -818,6 +818,7 @@ fn drop_owned_objects(
             &object_type,
             false,
             &names,
+            true,
         )?;
         partitions.extend(
             dropped

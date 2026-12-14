@@ -251,6 +251,8 @@ pub struct ScalarSubquerySpec {
     /// EXISTS evaluation: stop at the first row instead of raising the
     /// multi-row error — row presence is the whole semantics.
     pub first_row_only: bool,
+    /// `IN` evaluation: collect every row instead of requiring at most one.
+    pub list: bool,
     /// Precomputed AST column-usage analysis so fallback re-planning never
     /// re-walks the subquery AST per outer row.
     pub(crate) column_usage: crate::planner::QueryColumnUsage,
@@ -280,12 +282,15 @@ pub struct ScalarSubqueryEvaluator {
     runtime: ScalarSubqueryRuntime,
     txn: std::sync::Mutex<Option<trixdb_storage::Transaction>>,
     cache: Vec<std::sync::Mutex<Option<Value>>>,
+    lists: Vec<std::sync::Mutex<Option<std::sync::Arc<Vec<Value>>>>>,
 }
 
 impl ScalarSubqueryEvaluator {
     pub fn new(specs: Vec<ScalarSubquerySpec>, runtime: ScalarSubqueryRuntime) -> Self {
         let cache = specs.iter().map(|_| std::sync::Mutex::new(None)).collect();
+        let lists = specs.iter().map(|_| std::sync::Mutex::new(None)).collect();
         Self {
+            lists,
             specs,
             runtime,
             txn: std::sync::Mutex::new(None),
@@ -314,6 +319,61 @@ impl ScalarSubqueryEvaluator {
             *self.cache[slot].lock().unwrap() = Some(value.clone());
         }
         Ok(value)
+    }
+
+    /// The single-column result of an `IN` subquery for the current row.
+    pub fn eval_list(&self, slot: usize, row: &Row) -> Result<std::sync::Arc<Vec<Value>>, DbError> {
+        let spec = self
+            .specs
+            .get(slot)
+            .filter(|spec| spec.list)
+            .ok_or_else(|| DbError::Internal(format!("IN subquery slot {slot} is invalid")))?;
+        if !spec.correlated
+            && let Some(values) = &*self.lists[slot].lock().unwrap()
+        {
+            return Ok(values.clone());
+        }
+        let values = std::sync::Arc::new(self.collect_list(spec, row)?);
+        if !spec.correlated {
+            *self.lists[slot].lock().unwrap() = Some(values.clone());
+        }
+        Ok(values)
+    }
+
+    fn collect_list(&self, spec: &ScalarSubquerySpec, row: &Row) -> Result<Vec<Value>, DbError> {
+        self.runtime.cancel.check()?;
+        let mut txn_guard = self.txn.lock().unwrap();
+        if txn_guard.is_none() {
+            *txn_guard = Some(self.runtime.storage.begin()?);
+        }
+        let txn = txn_guard.as_ref().unwrap();
+        let outer_len = spec.outer_scope.columns.len().min(row.values.len());
+        let outer_values = std::sync::Arc::new(row.values[..outer_len].to_vec());
+        let ctx = crate::planner::ReadContext {
+            txn,
+            frozen: &self.runtime.frozen,
+            catalog: &self.runtime.catalog,
+            config: &self.runtime.config,
+            binds: &self.runtime.binds,
+            layout: &self.runtime.layout,
+            partition_trace: None,
+            explain_only: false,
+            view_path: &[],
+            instr: None,
+            cancel: self.runtime.cancel.clone(),
+            subquery_outer: Some((spec.outer_scope.clone(), Some(outer_values))),
+            outer_used_out: None,
+            storage: Some(self.runtime.storage.clone()),
+            catalog_pin: Some(self.runtime.catalog.clone()),
+        };
+        let planned =
+            crate::planner::plan_query_with_column_usage(&spec.query, &ctx, &spec.column_usage)?;
+        let mut exec = planned.exec;
+        let mut values = Vec::new();
+        while let Some(row) = exec.next_row()? {
+            values.push(row.values.into_iter().next().unwrap_or(Value::Null));
+        }
+        Ok(values)
     }
 
     fn eval_slot_uncached(
@@ -498,6 +558,14 @@ impl RownumExec {
     }
 }
 
+/// A scan that needs no column yields rows without values; ROWNUM still
+/// belongs in its declared slot.
+fn pad_to(values: &mut Vec<Value>, width: usize) {
+    if values.len() < width {
+        values.resize(width, Value::Null);
+    }
+}
+
 impl Executor for RownumExec {
     fn schema(&self) -> &[ColumnMeta] {
         &self.schema
@@ -513,6 +581,7 @@ impl Executor for RownumExec {
         if !self.input.next_into(out)? {
             return Ok(false);
         }
+        pad_to(out.values_mut(), self.schema.len() - 1);
         out.values_mut().push(Value::Int64(self.next));
         self.next = self.next.saturating_add(1);
         Ok(true)
@@ -526,7 +595,9 @@ impl Executor for RownumExec {
         // storage for the next row, so the appended ROWNUM slot never leaks
         // into a successor row.
         let mut next = self.next;
+        let width = self.schema.len() - 1;
         self.input.drain(&mut |row| {
+            pad_to(&mut row.values, width);
             row.values.push(Value::Int64(next));
             next = next.saturating_add(1);
             sink(row)
@@ -586,6 +657,7 @@ impl Executor for RownumFilterExec {
             if self.examined.is_multiple_of(256) {
                 self.limits.cancel.check()?;
             }
+            pad_to(out.values_mut(), self.schema.len() - 1);
             out.values_mut().push(Value::Int64(self.next));
             if self.predicate.eval(out.as_row(), None)?.truthy() == Some(true) {
                 self.next = self.next.saturating_add(1);

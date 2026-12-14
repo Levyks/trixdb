@@ -15,7 +15,10 @@ use std::collections::BTreeSet;
 
 use trixdb_core::{DataType, DbError, IntervalUnit, PartitionId, PartitionMeta, PartitionSpec};
 
-use crate::catalog::{ColumnDef, IndexColumnDef, IndexDef, SequenceDef, TableDef, ViewDef};
+use crate::catalog::{
+    CheckDef, ColumnDef, DeleteRule, ForeignKeyDef, IndexColumnDef, IndexDef, SequenceDef,
+    TableDef, ViewDef,
+};
 
 pub const CATALOG_FORMAT_VERSION: u8 = 1;
 
@@ -700,6 +703,76 @@ fn decode_creation(data: &[u8]) -> Result<crate::config::CreationContext, DbErro
     })
 }
 
+fn encode_check(check: &CheckDef) -> Vec<u8> {
+    let mut w = TlvWriter::default();
+    w.strf(1, &check.name);
+    w.strf(2, &check.expr_sql);
+    w.out
+}
+
+fn decode_check(data: &[u8]) -> Result<CheckDef, DbError> {
+    let r = TlvReader::parse(data)?;
+    r.reject_unknown(&[1, 2])?;
+    Ok(CheckDef {
+        name: r.strf(1)?,
+        expr_sql: r.strf(2)?,
+    })
+}
+
+fn encode_slots(slots: &[usize]) -> Vec<u8> {
+    slots
+        .iter()
+        .flat_map(|slot| (*slot as u32).to_be_bytes())
+        .collect()
+}
+
+fn decode_slots(payload: &[u8]) -> Result<Vec<usize>, DbError> {
+    let (chunks, rest) = payload.as_chunks::<4>();
+    if !rest.is_empty() {
+        return Err(corrupt("bad column slot payload width"));
+    }
+    Ok(chunks
+        .iter()
+        .map(|chunk| u32::from_be_bytes(*chunk) as usize)
+        .collect())
+}
+
+fn encode_foreign_key(key: &ForeignKeyDef) -> Vec<u8> {
+    let mut w = TlvWriter::default();
+    w.strf(1, &key.name);
+    w.raw(2, &encode_slots(&key.columns));
+    w.strf(3, &key.parent_schema);
+    w.strf(4, &key.parent_table);
+    w.raw(5, &encode_slots(&key.parent_columns));
+    w.u8f(
+        6,
+        match key.on_delete {
+            DeleteRule::NoAction => 1,
+            DeleteRule::Cascade => 2,
+            DeleteRule::SetNull => 3,
+        },
+    );
+    w.out
+}
+
+fn decode_foreign_key(data: &[u8]) -> Result<ForeignKeyDef, DbError> {
+    let r = TlvReader::parse(data)?;
+    r.reject_unknown(&[1, 2, 3, 4, 5, 6])?;
+    Ok(ForeignKeyDef {
+        name: r.strf(1)?,
+        columns: decode_slots(r.required(2)?)?,
+        parent_schema: r.strf(3)?,
+        parent_table: r.strf(4)?,
+        parent_columns: decode_slots(r.required(5)?)?,
+        on_delete: match r.u8f(6)? {
+            1 => DeleteRule::NoAction,
+            2 => DeleteRule::Cascade,
+            3 => DeleteRule::SetNull,
+            other => return Err(corrupt(format!("unknown delete rule {other}"))),
+        },
+    })
+}
+
 pub fn encode_table(table: &TableDef) -> Vec<u8> {
     let mut w = TlvWriter::default();
     w.u32f(1, table.id);
@@ -719,13 +792,35 @@ pub fn encode_table(table: &TableDef) -> Vec<u8> {
     if !table.spelling.is_empty() {
         w.strf(9, &table.spelling);
     }
+    if !table.checks.is_empty() {
+        let checks: Vec<Vec<u8>> = table.checks.iter().map(encode_check).collect();
+        w.raw(10, &encode_nested_list(&checks));
+    }
+    if !table.foreign_keys.is_empty() {
+        let keys: Vec<Vec<u8>> = table.foreign_keys.iter().map(encode_foreign_key).collect();
+        w.raw(11, &encode_nested_list(&keys));
+    }
     envelope(KIND_TABLE, w.out)
 }
 
 pub fn decode_table(data: &[u8]) -> Result<TableDef, DbError> {
     let body = open_envelope(data, KIND_TABLE)?;
     let r = TlvReader::parse(body)?;
-    r.reject_unknown(&[1, 2, 3, 4, 5, 6, 7, 8, 9])?;
+    r.reject_unknown(&[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11])?;
+    let checks = match r.fields.get(&10) {
+        None => Vec::new(),
+        Some(payload) => decode_nested_list(payload)?
+            .iter()
+            .map(|item| decode_check(item))
+            .collect::<Result<Vec<_>, _>>()?,
+    };
+    let foreign_keys = match r.fields.get(&11) {
+        None => Vec::new(),
+        Some(payload) => decode_nested_list(payload)?
+            .iter()
+            .map(|item| decode_foreign_key(item))
+            .collect::<Result<Vec<_>, _>>()?,
+    };
     let columns = decode_nested_list(r.required(4)?)?
         .iter()
         .map(|item| decode_column(item))
@@ -763,6 +858,8 @@ pub fn decode_table(data: &[u8]) -> Result<TableDef, DbError> {
         indexes,
         partition,
         creation: decode_creation(r.required(8)?)?,
+        checks,
+        foreign_keys,
     };
     validate_table(&table)?;
     Ok(table)
@@ -800,6 +897,13 @@ fn validate_table(table: &TableDef) -> Result<(), DbError> {
                     table.columns.len()
                 )));
             }
+        }
+    }
+    for key in &table.foreign_keys {
+        if key.columns.len() != key.parent_columns.len()
+            || key.columns.iter().any(|slot| *slot >= table.columns.len())
+        {
+            return Err(corrupt(format!("malformed foreign key {}", key.name)));
         }
     }
     if let Some(spec) = &table.partition

@@ -31,6 +31,11 @@ pub(crate) struct PhysicalScanSpec {
 
 #[allow(clippy::large_enum_variant)]
 pub(crate) enum PhysicalPlan {
+    Window {
+        input: Box<PhysicalPlan>,
+        specs: Vec<crate::expr::WindowSpec>,
+        output_schema: Vec<ColumnMeta>,
+    },
     Dual {
         output_schema: Vec<ColumnMeta>,
     },
@@ -170,6 +175,7 @@ impl PhysicalPlan {
             | Self::ConnectBy { output_schema, .. }
             | Self::UsingCoalesce { output_schema, .. }
             | Self::Distinct { output_schema, .. }
+            | Self::Window { output_schema, .. }
             | Self::SetOp { output_schema, .. }
             | Self::Sort { output_schema, .. }
             | Self::Limit { output_schema, .. } => output_schema,
@@ -383,6 +389,19 @@ fn build_node(plan: PhysicalPlan, ctx: &ReadContext<'_, '_>) -> Result<Box<dyn E
         PhysicalPlan::ProjectWithInputCarry { input, exprs, schema } => {
             let child = build_node(*input, ctx)?;
             Box::new(ProjectExec::new_with_input_carry(child, exprs, schema))
+        }
+        PhysicalPlan::Window {
+            input,
+            specs,
+            output_schema,
+        } => {
+            let child = build_node(*input, ctx)?;
+            Box::new(crate::executor::WindowExec::new(
+                child,
+                specs,
+                output_schema,
+                limits(),
+            ))
         }
         PhysicalPlan::Distinct { input, width, .. } => {
             let child = build_node(*input, ctx)?;

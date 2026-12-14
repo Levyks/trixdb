@@ -4,13 +4,15 @@ use chrono::{DateTime, Datelike, NaiveDate, NaiveTime, Timelike};
 use trixdb_core::{Decimal, RoundingStrategy, DataType, DbError, Row, Value};
 
 use crate::config::Dialect;
-use crate::datetime::{parse_timestamp_with_format, trunc_datetime};
+use crate::datetime::parse_timestamp_with_format;
 use crate::values::{NumericOp, numeric_binary, value_to_display_string};
 
 use super::coerce::{
     common_extremum_type, compare_sql_values, parse_oracle_number, trunc_digit_count,
     value_to_f64, value_to_i64, value_to_timestamp_micros, widened_numeric_type,
 };
+use super::oracle::{self, trunc_datetime};
+use super::OracleFunc;
 use super::{
     BoundExpr, ConcatMode, ExtractField, ExtremumNullMode, ModZeroMode, ReplaceMode, ScalarFunc,
     SqrtNegativeMode, TrimSide,
@@ -110,7 +112,22 @@ pub(super) fn builtin_def(dialect: Dialect, name: &str) -> Option<BuiltinDef> {
             // search-equality switching, an Oracle-only idiom with no
             // MySQL analogue.
             "DECODE" => Some(scalar(ScalarFunc::Decode, 3, usize::MAX)),
-            "SYSDATE" | "SYSTIMESTAMP" | "CURRENT_TIMESTAMP" => Some(clock()),
+            "SYSDATE" | "SYSTIMESTAMP" | "CURRENT_TIMESTAMP" | "CURRENT_DATE"
+            | "LOCALTIMESTAMP" => Some(clock()),
+            "MONTHS_BETWEEN" => Some(scalar(ScalarFunc::Oracle(OracleFunc::MonthsBetween), 2, 2)),
+            "NEXT_DAY" => Some(scalar(ScalarFunc::Oracle(OracleFunc::NextDay), 2, 2)),
+            "TRANSLATE" => Some(scalar(ScalarFunc::Oracle(OracleFunc::Translate), 3, 3)),
+            "REGEXP_LIKE" => Some(scalar(ScalarFunc::Oracle(OracleFunc::RegexpLike), 2, 3)),
+            "REGEXP_REPLACE" => Some(scalar(ScalarFunc::Oracle(OracleFunc::RegexpReplace), 2, 6)),
+            "REGEXP_SUBSTR" => Some(scalar(ScalarFunc::Oracle(OracleFunc::RegexpSubstr), 2, 6)),
+            "REGEXP_INSTR" => Some(scalar(ScalarFunc::Oracle(OracleFunc::RegexpInstr), 2, 7)),
+            "REGEXP_COUNT" => Some(scalar(ScalarFunc::Oracle(OracleFunc::RegexpCount), 2, 4)),
+            "BITAND" => Some(scalar(ScalarFunc::Oracle(OracleFunc::BitAnd), 2, 2)),
+            "REMAINDER" => Some(scalar(ScalarFunc::Oracle(OracleFunc::Remainder), 2, 2)),
+            "NANVL" => Some(scalar(ScalarFunc::Oracle(OracleFunc::Nanvl), 2, 2)),
+            "LNNVL" => Some(scalar(ScalarFunc::Oracle(OracleFunc::Lnnvl), 1, 1)),
+            "HEXTORAW" => Some(scalar(ScalarFunc::Oracle(OracleFunc::HexToRaw), 1, 1)),
+            "RAWTOHEX" => Some(scalar(ScalarFunc::Oracle(OracleFunc::RawToHex), 1, 1)),
             "TO_DATE" => Some(scalar(ScalarFunc::ToDate, 1, 2)),
             "TO_TIMESTAMP" => Some(scalar(ScalarFunc::ToTimestamp, 1, 2)),
             "TO_NUMBER" => Some(scalar(ScalarFunc::ToNumber, 1, 2)),
@@ -196,6 +213,20 @@ pub(super) fn scalar_data_type(func: ScalarFunc, args: &[BoundExpr]) -> DataType
             DataType::Int64
         }
         ScalarFunc::ToDate | ScalarFunc::AddMonths => DataType::Date,
+        ScalarFunc::Oracle(func) => match func {
+            OracleFunc::MonthsBetween
+            | OracleFunc::BitAnd
+            | OracleFunc::Remainder
+            | OracleFunc::Nanvl => DataType::number(),
+            OracleFunc::RegexpInstr | OracleFunc::RegexpCount => DataType::Int64,
+            OracleFunc::NextDay => DataType::Date,
+            OracleFunc::RegexpLike | OracleFunc::Lnnvl => DataType::Bool,
+            OracleFunc::HexToRaw => DataType::Bytes,
+            OracleFunc::Translate
+            | OracleFunc::RegexpReplace
+            | OracleFunc::RegexpSubstr
+            | OracleFunc::RawToHex => DataType::Varchar { max_len: None },
+        },
         ScalarFunc::ToTimestamp => DataType::timestamp(),
         ScalarFunc::LastDay { strip_time } => {
             if strip_time {
@@ -218,7 +249,9 @@ pub(super) fn scalar_data_type(func: ScalarFunc, args: &[BoundExpr]) -> DataType
             let input = args
                 .first()
                 .map_or(DataType::Decimal { precision: None, scale: None }, BoundExpr::data_type);
-            if matches!(
+            if input.is_temporal() {
+                DataType::Date
+            } else if matches!(
                 input,
                 DataType::Int64 | DataType::Decimal { .. } | DataType::Float64
             ) {
@@ -484,6 +517,7 @@ pub(super) fn eval_scalar(
         }
         ScalarFunc::Instr => eval_instr(args, row, aggregate_values),
         ScalarFunc::Round => eval_round(args, row, aggregate_values),
+        ScalarFunc::Oracle(func) => oracle::eval(func, args, row, aggregate_values),
         ScalarFunc::Floor => eval_floor_ceil(false, &args[0], row, aggregate_values),
         ScalarFunc::Ceil => eval_floor_ceil(true, &args[0], row, aggregate_values),
         ScalarFunc::Abs => eval_abs(&args[0], row, aggregate_values),
@@ -677,22 +711,31 @@ fn eval_to_char(
     if value.is_null() {
         return Ok(Value::Null);
     }
-    // Format-model TO_CHAR (`TO_CHAR(x, 'FM…')`) is a large Oracle
-    // surface of its own and is rejected honestly for now; the
-    // no-format form converts numeric values to their canonical
-    // decimal text, matching Oracle's TM9-ish default: trailing
-    // zeros stripped, no leading zeros before the decimal point.
+    // Without a format model, numeric values convert to their canonical
+    // decimal text, matching Oracle's TM9-ish default: trailing zeros
+    // stripped.
     if args.len() == 2 {
-        // Oracle: a NULL format model yields a NULL result; a non-NULL
-        // format model is the large unimplemented surface.
-        match args[1].eval(row, aggregate_values)? {
+        // Oracle: a NULL format model yields a NULL result.
+        let format = match args[1].eval(row, aggregate_values)? {
             Value::Null => return Ok(Value::Null),
-            _ => {
-                return Err(DbError::Unsupported(
-                    "TO_CHAR format models are not implemented".into(),
-                ));
+            Value::Varchar(format) => format,
+            other => {
+                return Err(DbError::TypeMismatch(format!(
+                    "TO_CHAR format must be a string, got {other:?}"
+                )));
             }
-        }
+        };
+        let text = match value {
+            Value::Timestamp(micros) => oracle::format_datetime(micros, &format)?,
+            Value::Int64(n) => oracle::format_number(Decimal::from(n), &format)?,
+            Value::Decimal(d) => oracle::format_number(d, &format)?,
+            other => {
+                return Err(DbError::Unsupported(format!(
+                    "TO_CHAR format models do not apply to {other:?}"
+                )));
+            }
+        };
+        return Ok(Value::Varchar(text));
     }
     let text = match value {
         Value::Int64(n) => n.to_string(),
@@ -711,7 +754,7 @@ fn eval_to_char(
         | Value::IntervalDs(_)
         | Value::Bytes(_) => {
             return Err(DbError::Unsupported(
-                "TO_CHAR for datetime/bytes values is not implemented".into(),
+                "TO_CHAR for datetime/bytes values without a format is not implemented".into(),
             ));
         }
         Value::Null => unreachable!("null handled above"),
@@ -979,6 +1022,24 @@ fn eval_round(
     row: &Row,
     aggregate_values: Option<&[Value]>,
 ) -> Result<Value, DbError> {
+    if let Value::Timestamp(micros) = args[0].eval(row, aggregate_values)? {
+        let unit = match args.get(1) {
+            None => None,
+            Some(arg) => match arg.eval(row, aggregate_values)? {
+                Value::Null => return Ok(Value::Null),
+                Value::Varchar(unit) => Some(unit),
+                other => {
+                    return Err(DbError::TypeMismatch(format!(
+                        "ROUND datetime unit must be a string, got {other:?}"
+                    )));
+                }
+            },
+        };
+        return Ok(Value::Timestamp(oracle::round_datetime(
+            micros,
+            unit.as_deref(),
+        )?));
+    }
     let value = args[0].eval(row, aggregate_values)?;
     if value.is_null() {
         return Ok(Value::Null);

@@ -51,12 +51,19 @@ fn trunc_units() {
 }
 
 #[test]
+fn trunc_to_quarter() {
+    let mut s = session();
+    let v = scalar(&mut s, "SELECT TRUNC(TIMESTAMP '2022-08-23 08:26:48', 'Q') FROM dual");
+    assert_eq!(v, Value::Timestamp(micros(2022, 7, 1, 0, 0, 0)));
+}
+
+#[test]
 fn trunc_unsupported_unit_fails_honestly() {
     let mut s = session();
     // TRUNC evaluates per-row, so the honest error surfaces when the cursor
     // is consumed rather than at plan time.
     let execution = s
-        .execute("SELECT TRUNC(TIMESTAMP '2022-08-23 08:26:48', 'Q') FROM dual", &[]);
+        .execute("SELECT TRUNC(TIMESTAMP '2022-08-23 08:26:48', 'XX') FROM dual", &[]);
     let failed = match execution {
         Err(_) => true,
         Ok(execution) => match execution.outcome {
@@ -64,7 +71,7 @@ fn trunc_unsupported_unit_fails_honestly() {
             _ => false,
         },
     };
-    assert!(failed, "quarter truncation must fail honestly");
+    assert!(failed, "an unknown unit must fail");
 }
 
 #[test]

@@ -31,6 +31,8 @@ fn table(id: u32, name: &str, columns: Vec<ColumnDef>, primary_key: Vec<usize>) 
             operator_budget_bytes: 1 << 30,
             ..SessionConfig::oracle()
         }),
+        checks: Vec::new(),
+        foreign_keys: Vec::new(),
     }
 }
 

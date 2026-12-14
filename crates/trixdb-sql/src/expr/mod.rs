@@ -4,6 +4,7 @@ mod bind;
 mod coerce;
 mod eval;
 mod functions;
+mod oracle;
 
 pub use bind::*;
 pub use coerce::*;
@@ -106,6 +107,61 @@ impl Scope {
     }
 }
 
+/// One analytic function call: what to compute and over which window.
+#[derive(Debug, Clone)]
+pub struct WindowSpec {
+    pub func: WindowFunc,
+    pub args: Vec<BoundExpr>,
+    pub partition: Vec<BoundExpr>,
+    pub order: Vec<WindowOrderKey>,
+    /// `None` is Oracle's default: the whole partition without ORDER BY,
+    /// otherwise the start of the partition through the last peer.
+    pub frame: Option<WindowFrame>,
+    /// Type of the appended column.
+    pub data_type: DataType,
+}
+
+#[derive(Debug, Clone)]
+pub struct WindowOrderKey {
+    pub expr: BoundExpr,
+    pub desc: bool,
+    pub nulls_first: bool,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct WindowFrame {
+    /// `ROWS` counts rows; otherwise `RANGE`, where CURRENT ROW means peers.
+    pub rows: bool,
+    pub start: FrameBound,
+    pub end: FrameBound,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FrameBound {
+    UnboundedPreceding,
+    Preceding(u64),
+    CurrentRow,
+    Following(u64),
+    UnboundedFollowing,
+}
+
+#[derive(Debug, Clone)]
+pub enum WindowFunc {
+    RowNumber,
+    Rank,
+    DenseRank,
+    PercentRank,
+    CumeDist,
+    Ntile,
+    Lag,
+    Lead,
+    FirstValue,
+    LastValue,
+    NthValue,
+    RatioToReport,
+    Aggregate(Box<AggregateSpec>),
+}
+
 /// Whether a sequence reference allocates (`NEXTVAL`) or reads the current
 /// session value (`CURRVAL`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -154,6 +210,13 @@ pub enum BoundExpr {
         slot: usize,
         data_type: DataType,
         evaluator: std::sync::Arc<crate::executor::ScalarSubqueryEvaluator>,
+    },
+    /// `expr IN (subquery)`. `list` is the subquery marker, rewritten to a
+    /// [`BoundExpr::ScalarSubqueryEval`] whose capture collects every row.
+    InSubquery {
+        expr: Box<BoundExpr>,
+        list: Box<BoundExpr>,
+        negated: bool,
     },
     Unary {
         op: UnaryOperator,
@@ -252,6 +315,26 @@ pub enum ScalarFunc {
     DateAddDays,
     DateSubDays,
     DateDiffDays,
+    Oracle(OracleFunc),
+}
+
+/// Oracle-only builtins evaluated by the `oracle` module.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OracleFunc {
+    MonthsBetween,
+    NextDay,
+    Translate,
+    RegexpLike,
+    RegexpReplace,
+    RegexpSubstr,
+    RegexpInstr,
+    RegexpCount,
+    BitAnd,
+    Remainder,
+    Nanvl,
+    Lnnvl,
+    HexToRaw,
+    RawToHex,
 }
 
 /// NULL propagation for the CONCAT builtin, fixed at bind time from the
@@ -347,4 +430,6 @@ pub struct ScalarSubqueryCapture {
     /// single-row-subquery error. Set when the capture comes from an
     /// `EXISTS` predicate whose projection was rewritten to a constant.
     pub first_row_only: bool,
+    /// `IN` evaluation: every row of the single output column is wanted.
+    pub list: bool,
 }

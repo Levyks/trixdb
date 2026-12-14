@@ -18,8 +18,9 @@ use crate::values::{coerce_value, convert_data_type, hex_decode};
 use super::eval::shift_bound_columns;
 use super::functions::{BuiltinKind, builtin_def};
 use super::{
-    AggregateFunc, AggregateSpec, BoundExpr, ExtractField, ScalarFunc, ScalarSubqueryCapture,
-    Scope, SequenceOp, TrimSide,
+    AggregateFunc, AggregateSpec, BoundExpr, ExtractField, FrameBound, ScalarFunc,
+    ScalarSubqueryCapture, Scope, SequenceOp, TrimSide, WindowFrame, WindowFunc, WindowOrderKey,
+    WindowSpec, value_to_i64,
 };
 
 fn bind_like_escape_char(
@@ -89,6 +90,9 @@ pub struct Binder<'a> {
     /// Scalar subqueries captured during binding, in slot order. The planner
     /// drains this table after binding projection expressions.
     pub scalar_subqueries: Vec<ScalarSubqueryCapture>,
+    /// Analytic calls captured while binding a select list, with the row
+    /// position of the first appended window column. `None` rejects them.
+    pub windows: Option<(usize, Vec<WindowSpec>)>,
     /// Position gate: scalar subquery evaluation machinery exists only in
     /// the projection pipeline, so the planner enables capture strictly
     /// while binding projection expressions. Everywhere else the honest
@@ -135,6 +139,7 @@ impl<'a> Binder<'a> {
             config,
             layout,
             scalar_subqueries: Vec::new(),
+            windows: None,
             allow_scalar_subqueries: false,
             prior_scope: None,
             outer_scope: None,
@@ -178,12 +183,46 @@ impl<'a> Binder<'a> {
                     query: query.clone(),
                     outer_scope: scope.clone(),
                     first_row_only: false,
+                    list: false,
                 });
                 // Type is refined by the planner's probe-plan rewrite before
                 // any consumer can observe it.
                 Ok(BoundExpr::ScalarSubquery {
                     slot,
                     data_type: DataType::Varchar { max_len: None },
+                })
+            }
+            Expr::InSubquery {
+                expr,
+                subquery,
+                negated,
+            } => {
+                if !self.allow_scalar_subqueries {
+                    return Err(DbError::Unsupported(
+                        "IN subqueries are only supported in projection and WHERE positions"
+                            .into(),
+                    ));
+                }
+                if matches!(expr.as_ref(), Expr::Tuple(_)) {
+                    return Err(DbError::Unsupported(
+                        "multi-column IN subqueries are not supported".into(),
+                    ));
+                }
+                let needle = self.bind(expr, scope)?;
+                let slot = self.scalar_subqueries.len();
+                self.scalar_subqueries.push(ScalarSubqueryCapture {
+                    query: subquery.clone(),
+                    outer_scope: scope.clone(),
+                    first_row_only: false,
+                    list: true,
+                });
+                Ok(BoundExpr::InSubquery {
+                    expr: Box::new(needle),
+                    list: Box::new(BoundExpr::ScalarSubquery {
+                        slot,
+                        data_type: DataType::Varchar { max_len: None },
+                    }),
+                    negated: *negated,
                 })
             }
             Expr::Exists { subquery, negated } => {
@@ -237,6 +276,7 @@ impl<'a> Binder<'a> {
                     query: Box::new(query),
                     outer_scope: scope.clone(),
                     first_row_only: true,
+                    list: false,
                 });
                 // EXISTS == the rewritten scalar IS NOT NULL; NOT EXISTS
                 // inverts. Both ride the ordinary IsNull machinery.
@@ -589,7 +629,7 @@ impl<'a> Binder<'a> {
                 "CURRENT_TIMESTAMP" => {
                     return Ok(self.zoned_timestamp(self.config.time_zone_minutes));
                 }
-                "USER" => {
+                "USER" if scope.resolve(None, &name).is_err() => {
                     return Ok(BoundExpr::Literal(Value::Varchar(self.config.user.clone())));
                 }
                 "SESSIONTIMEZONE" => {
@@ -601,6 +641,9 @@ impl<'a> Binder<'a> {
                         minutes / 60,
                         minutes % 60
                     ))));
+                }
+                "CURRENT_DATE" | "LOCALTIMESTAMP" => {
+                    return Ok(self.statement_timestamp());
                 }
                 _ => {}
             }
@@ -815,6 +858,205 @@ impl<'a> Binder<'a> {
         })
     }
 
+    /// Bind `f(args) OVER (...)`: the call is recorded and replaced by the
+    /// column the window operator appends for it.
+    fn bind_window(
+        &mut self,
+        function: &sqlparser::ast::Function,
+        name: &str,
+        over: &sqlparser::ast::WindowType,
+        scope: &Scope,
+    ) -> Result<BoundExpr, DbError> {
+        use sqlparser::ast::{WindowFrameBound, WindowFrameUnits, WindowType};
+
+        let Some((base, mut windows)) = self.windows.take() else {
+            return Err(DbError::Oracle {
+                code: 30483,
+                message: "window functions are not allowed here".into(),
+            });
+        };
+        let WindowType::WindowSpec(spec) = over else {
+            return Err(DbError::Unsupported("named windows are not supported".into()));
+        };
+        if function.null_treatment.is_some()
+            || function.filter.is_some()
+            || spec.window_name.is_some()
+        {
+            return Err(DbError::Unsupported(format!(
+                "{name} OVER with NULL treatment, FILTER or a named window is not supported"
+            )));
+        }
+        let distinct = matches!(
+            &function.args,
+            FunctionArguments::List(list)
+                if matches!(list.duplicate_treatment, Some(sqlparser::ast::DuplicateTreatment::Distinct))
+        );
+        // Windows do not nest: `self.windows` stays taken while the operands
+        // bind, so an inner OVER fails above.
+        let wildcard = function_arg_is_wildcard(function);
+        let mut args = self.function_args(function, scope)?;
+        if wildcard {
+            args.clear();
+        }
+        let partition = spec
+            .partition_by
+            .iter()
+            .map(|e| self.bind(e, scope))
+            .collect::<Result<Vec<_>, _>>()?;
+        let order = spec
+            .order_by
+            .iter()
+            .map(|key| {
+                let desc = key.options.asc == Some(false);
+                Ok(WindowOrderKey {
+                    expr: self.bind(&key.expr, scope)?,
+                    desc,
+                    nulls_first: key
+                        .options
+                        .nulls_first
+                        .unwrap_or_else(|| self.config.dialect.default_nulls_first(desc)),
+                })
+            })
+            .collect::<Result<Vec<_>, DbError>>()?;
+
+        let invalid = |message: &str| DbError::Oracle {
+            code: 30486,
+            message: message.to_string(),
+        };
+        let frame = match &spec.window_frame {
+            None => None,
+            Some(_) if order.is_empty() => return Err(invalid("a window frame requires ORDER BY")),
+            Some(frame) => {
+                let rows = match frame.units {
+                    WindowFrameUnits::Rows => true,
+                    WindowFrameUnits::Range => false,
+                    WindowFrameUnits::Groups => {
+                        return Err(DbError::Unsupported("GROUPS frames are not supported".into()));
+                    }
+                };
+                let mut bound = |b: &WindowFrameBound| -> Result<FrameBound, DbError> {
+                    let mut count = |e: &Expr| -> Result<u64, DbError> {
+                        if !rows {
+                            return Err(DbError::Unsupported(
+                                "RANGE frames with offsets are not supported".into(),
+                            ));
+                        }
+                        let value = self
+                            .bind(e, &Scope::default())?
+                            .eval(&trixdb_core::Row::new(Vec::new()), None)?;
+                        u64::try_from(value_to_i64(&value, "window frame")?)
+                            .map_err(|_| invalid("frame offset must not be negative"))
+                    };
+                    Ok(match b {
+                        WindowFrameBound::CurrentRow => FrameBound::CurrentRow,
+                        WindowFrameBound::Preceding(None) => FrameBound::UnboundedPreceding,
+                        WindowFrameBound::Following(None) => FrameBound::UnboundedFollowing,
+                        WindowFrameBound::Preceding(Some(e)) => FrameBound::Preceding(count(e)?),
+                        WindowFrameBound::Following(Some(e)) => FrameBound::Following(count(e)?),
+                    })
+                };
+                let start = bound(&frame.start_bound)?;
+                let end = match &frame.end_bound {
+                    Some(end) => bound(end)?,
+                    None => FrameBound::CurrentRow,
+                };
+                Some(WindowFrame { rows, start, end })
+            }
+        };
+
+        let aggregate = match name {
+            "COUNT" => Some(AggregateFunc::Count),
+            "SUM" => Some(AggregateFunc::Sum),
+            "MIN" => Some(AggregateFunc::Min),
+            "MAX" => Some(AggregateFunc::Max),
+            "AVG" => Some(AggregateFunc::Avg),
+            _ => None,
+        };
+        let arity = |min: usize, max: usize| -> Result<(), DbError> {
+            if (min..=max).contains(&args.len()) {
+                Ok(())
+            } else {
+                Err(DbError::Oracle {
+                    code: 909,
+                    message: format!("invalid number of arguments to {name}"),
+                })
+            }
+        };
+        let needs_order = || -> Result<(), DbError> {
+            if order.is_empty() {
+                Err(DbError::Oracle {
+                    code: 30485,
+                    message: format!("{name} requires ORDER BY in the window specification"),
+                })
+            } else {
+                Ok(())
+            }
+        };
+        let (func, data_type) = if let Some(func) = aggregate {
+            arity(usize::from(!wildcard), 1)?;
+            let aggregate = AggregateSpec {
+                func,
+                arg: args.first().cloned().map(Box::new),
+                distinct,
+            };
+            let data_type = BoundExpr::Aggregate(aggregate.clone()).data_type();
+            (WindowFunc::Aggregate(Box::new(aggregate)), data_type)
+        } else {
+            let first = || args.first().map_or(DataType::Int64, BoundExpr::data_type);
+            let (func, data_type) = match name {
+                "ROW_NUMBER" => (WindowFunc::RowNumber, DataType::Int64),
+                "RANK" => (WindowFunc::Rank, DataType::Int64),
+                "DENSE_RANK" => (WindowFunc::DenseRank, DataType::Int64),
+                "PERCENT_RANK" => (WindowFunc::PercentRank, DataType::Float64),
+                "CUME_DIST" => (WindowFunc::CumeDist, DataType::Float64),
+                "NTILE" => (WindowFunc::Ntile, DataType::Int64),
+                "LAG" => (WindowFunc::Lag, first()),
+                "LEAD" => (WindowFunc::Lead, first()),
+                "FIRST_VALUE" => (WindowFunc::FirstValue, first()),
+                "LAST_VALUE" => (WindowFunc::LastValue, first()),
+                "NTH_VALUE" => (WindowFunc::NthValue, first()),
+                "RATIO_TO_REPORT" => (WindowFunc::RatioToReport, DataType::Float64),
+                _ => {
+                    return Err(DbError::Unsupported(format!(
+                        "window function `{name}` is not supported"
+                    )));
+                }
+            };
+            match func {
+                WindowFunc::RowNumber
+                | WindowFunc::Rank
+                | WindowFunc::DenseRank
+                | WindowFunc::PercentRank
+                | WindowFunc::CumeDist => {
+                    arity(0, 0)?;
+                    needs_order()?;
+                }
+                WindowFunc::Ntile => {
+                    arity(1, 1)?;
+                    needs_order()?;
+                }
+                WindowFunc::Lag | WindowFunc::Lead => {
+                    arity(1, 3)?;
+                    needs_order()?;
+                }
+                WindowFunc::NthValue => arity(2, 2)?,
+                _ => arity(1, 1)?,
+            }
+            (func, data_type)
+        };
+        let index = base + windows.len();
+        windows.push(WindowSpec {
+            func,
+            args,
+            partition,
+            order,
+            frame,
+            data_type: data_type.clone(),
+        });
+        self.windows = Some((base, windows));
+        Ok(BoundExpr::Column { index, data_type })
+    }
+
     fn bind_function(
         &mut self,
         function: &sqlparser::ast::Function,
@@ -827,10 +1069,8 @@ impl<'a> Binder<'a> {
         // particular, MySQL-style lower-case identifier folding must not make
         // built-in functions unreachable.
         let name = name_part.value.to_uppercase();
-        if function.over.is_some() {
-            return Err(DbError::Unsupported(format!(
-                "window function `{name}` is not supported"
-            )));
+        if let Some(over) = &function.over {
+            return self.bind_window(function, &name, over, scope);
         }
 
         if matches!(name.as_str(), "COUNT" | "SUM" | "MIN" | "MAX" | "AVG") {

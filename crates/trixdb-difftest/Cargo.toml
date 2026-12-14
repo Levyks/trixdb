@@ -1,0 +1,22 @@
+[package]
+name = "trixdb-difftest"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+description = "Neutral differential runner: Oracle vs TrixDB memory, redb and TNS"
+
+[[bin]]
+name = "difftest"
+path = "src/main.rs"
+
+[dependencies]
+trixdb = { path = "../trixdb", features = ["tns"] }
+trixdb-core.workspace = true
+trixdb-sql = { workspace = true, features = ["test-support"] }
+oracle-rs = "0.1"
+async-trait.workspace = true
+tokio.workspace = true
+tempfile = "3"
+chrono.workspace = true
+regex = "1"

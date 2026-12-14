@@ -275,6 +275,10 @@ fn oracle_format_to_chrono(format: &str) -> String {
     let upper = format.to_uppercase();
     let mut out = upper;
     for (oracle, chrono) in [
+        ("MONTH", "%B"),
+        ("MON", "%b"),
+        ("DAY", "%A"),
+        ("DY", "%a"),
         ("HH24", "%H"),
         ("YYYY", "%Y"),
         (".FF6", "%.6f"),
@@ -292,40 +296,6 @@ fn oracle_format_to_chrono(format: &str) -> String {
         out = out.replace(oracle, chrono);
     }
     out
-}
-
-/// Truncate a UTC-microsecond datetime to an Oracle TRUNC unit. The default
-/// unit is day midnight (`DD`). Supported unit spellings follow Oracle's
-/// format models: year (`YYYY`/`YEAR`/`YY`), month (`MM`/`MONTH`/`MON`),
-/// day (`DD`/`DDD`), hour (`HH24`/`HH`) and minute (`MI`). Quarter (`Q`),
-/// week (`IW`/`W`) and the other calendar-shaped units are honestly
-/// unsupported rather than approximated.
-pub fn trunc_datetime(micros: i64, unit: Option<&str>) -> Result<i64, DbError> {
-    let unit = unit.unwrap_or("DD").to_uppercase();
-    let dt = DateTime::from_timestamp_micros(micros)
-        .ok_or_else(|| DbError::TypeMismatch(format!("timestamp {micros} out of range")))?
-        .naive_utc();
-    use chrono::{Datelike, Timelike};
-    let truncated = match unit.as_str() {
-        "YYYY" | "YEAR" | "YY" => NaiveDate::from_ymd_opt(dt.year(), 1, 1)
-            .map(|d| d.and_time(NaiveTime::MIN)),
-        "MM" | "MONTH" | "MON" => NaiveDate::from_ymd_opt(dt.year(), dt.month(), 1)
-            .map(|d| d.and_time(NaiveTime::MIN)),
-        "DD" | "DDD" => Some(dt.date().and_time(NaiveTime::MIN)),
-        "HH24" | "HH" | "HH12" => dt
-            .date()
-            .and_hms_opt(dt.hour(), 0, 0),
-        "MI" => dt.date().and_hms_opt(dt.hour(), dt.minute(), 0),
-        other => {
-            return Err(DbError::Unsupported(format!(
-                "TRUNC datetime unit `{other}` is not implemented; supported: YYYY, MM, DD, HH24, MI"
-            )))
-        }
-    };
-    let Some(truncated) = truncated else {
-        return Err(DbError::Internal("TRUNC produced an invalid calendar date".into()));
-    };
-    Ok(truncated.and_utc().timestamp_micros())
 }
 
 #[cfg(test)]

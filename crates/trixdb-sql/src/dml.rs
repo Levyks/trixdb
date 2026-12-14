@@ -129,6 +129,7 @@ pub fn insert(
         None
     };
 
+    let mut constraints = crate::constraints::Statement::new(catalog, &table)?;
     let mut affected = 0u64;
     for (row_number, input) in rows.into_iter().enumerate() {
         // Cooperative cancellation + executor fairness in long batches (G):
@@ -157,9 +158,11 @@ pub fn insert(
             .prepare_row(storage, catalog, &input, rowid, sequence_currval)?;
         let partition =
             find_or_create_partition(txn, storage, catalog, live_catalog, &table, &row)?;
+        constraints.row_written(&row)?;
         write_row_and_indexes_visible(txn, catalog, &table, partition.id, &row)?;
         affected += 1;
     }
+    constraints.finish(txn, &env.cancel)?;
     Ok(affected)
 }
 
@@ -481,7 +484,7 @@ fn insert_input_rows(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn parse_default_expr(sql: &str, config: &SessionConfig) -> Result<Expr, DbError> {
+pub(crate) fn parse_default_expr(sql: &str, config: &SessionConfig) -> Result<Expr, DbError> {
     let parsed = parse_statement(&format!("SELECT {sql}"), config.dialect)?;
     let Statement::Query(query) = parsed.statement else {
         return Err(DbError::Internal("default did not parse as a query".into()));
@@ -608,6 +611,7 @@ pub fn update(
         predicate.as_ref(),
         &env.cancel,
     )?;
+    let mut constraints = crate::constraints::Statement::new(catalog, &table)?;
     let mut affected = 0u64;
     for (visited, located) in rows.into_iter().enumerate() {
         // Same cooperative contract as the insert loop (G): long updates
@@ -634,6 +638,8 @@ pub fn update(
             new_values[*column_idx] = coerce_value(value, &table.columns[*column_idx].data_type)?;
         }
         validate_not_null(&table, &new_values)?;
+        constraints.row_written(&new_values)?;
+        constraints.row_removed(&located.values);
         if in_place {
             // Dependency-disjoint assignment: row key, partition placement,
             // secondary keys and guard keys are all byte-identical, so the
@@ -656,6 +662,7 @@ pub fn update(
         }
         affected += 1;
     }
+    constraints.finish(txn, &env.cancel)?;
     Ok(affected)
 }
 
@@ -703,6 +710,7 @@ pub fn delete(
         predicate.as_ref(),
         cancel,
     )?;
+    let mut constraints = crate::constraints::Statement::new(catalog, &table)?;
     let mut affected = 0u64;
     for (visited, located) in rows.into_iter().enumerate() {
         // Cancellation polling at the write cadence; this function is
@@ -718,8 +726,10 @@ pub fn delete(
             continue;
         }
         delete_row_and_indexes(txn, &table, located.partition, located.key, &located.values)?;
+        constraints.row_removed(&located.values);
         affected += 1;
     }
+    constraints.finish(txn, cancel)?;
     Ok(affected)
 }
 
