@@ -26,7 +26,6 @@ use crate::expr::{
     contains_aggregate,
 };
 use crate::ident::{fold_unquoted, normalize_ident};
-use crate::virtual_tables::{scan_virtual_table, virtual_schema, virtual_table_for_name};
 
 pub struct ReadContext<'a, 't> {
     pub txn: &'t Transaction,
@@ -2605,21 +2604,15 @@ fn plan_table_factor<'t>(
         });
     }
 
-    // Oracle dictionary virtual tables resolve only in the Oracle dialect
-    // (D3.2): the provider is chosen by session dialect, and the MySQL subset
-    // exposes no Oracle spellings even when names coincide.
-    // Oracle name resolution for dictionary relations: unqualified names
-    // resolve through the PUBLIC synonym from any schema (reaching this
-    // fallback means no user object shadowed them), and SYS-qualified
-    // references resolve directly since SYS owns the dictionary. Explicit
-    // qualification with any other schema does not resolve.
-    let dictionary_schema_visible =
-        parts.len() == 1 || (parts.len() == 2 && schema == "SYS");
-    if matches!(ctx.config.dialect, crate::config::Dialect::Oracle)
-        && dictionary_schema_visible
-        && let Some(virtual_table) = virtual_table_for_name(&table_name)
-    {
-        let columns = virtual_schema(virtual_table);
+    // System relations resolve through the session dialect's provider
+    // (architecture invariant 1). Every naming rule — Oracle's PUBLIC
+    // synonym fallback and SYS ownership, MySQL's information_schema
+    // qualification — lives inside the provider modules; the planner only
+    // knows the framework contract, so no dictionary relation names or
+    // vendor-specific lookup logic exist here. Reaching this fallback means
+    // no user object shadowed the name.
+    if let Some(resolved) = crate::sysrel::resolve(ctx.config.dialect, &parts, ctx.config) {
+        let columns = resolved.relation.columns();
         let mut scope = Scope {
             columns: columns
                 .iter()
@@ -2651,8 +2644,20 @@ fn plan_table_factor<'t>(
                 .map(|expr| binder.clone().bind(expr, &scope))
                 .transpose()?
         };
-        let rows = scan_virtual_table(virtual_table, ctx.catalog, &ctx.config.schema, ctx.txn)?;
-        let exec: Box<dyn Executor> = Box::new(VecExec::new(columns, rows));
+        // Scan initiation happens at plan time, which is statement start —
+        // the same frozen read position execution would see. Rows stream
+        // through the ordinary executor interface, so cancellation and
+        // budgets apply exactly as for storage scans. Projection pushdown
+        // is not yet computed by the planner for any scan; the framework
+        // contract carries it for when column-usage analysis lands here.
+        let scan_ctx = crate::sysrel::ScanContext {
+            catalog: ctx.catalog,
+            txn: ctx.txn,
+            session: ctx.config,
+        };
+        let rows = resolved.relation.scan(&scan_ctx, None)?;
+        let exec: Box<dyn Executor> =
+            Box::new(crate::sysrel::SystemRelationExec::new(columns, rows));
         return Ok(PlannedRelation {
             exec,
             scope,

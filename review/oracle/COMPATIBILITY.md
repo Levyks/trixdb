@@ -87,3 +87,19 @@ claim of coverage.
 | W-CANCEL | client cancellation CPU-bound and mid-fetch | partial | in-process proven; real-driver evidence missing |
 | W-EOF | end-of-fetch protocol exactness | implemented-unverified | exact EOF protocol landed in prior program |
 
+
+## MySQL proof-provider matrix (A0.3 — architectural proof, not a compat program)
+
+| feature | state | evidence |
+|---|---|---|
+| information_schema.SCHEMATA | core columns, derived from canonical namespaces | sysrel_cross |
+| information_schema.TABLES | BASE TABLE/VIEW, ENGINE=TrixDB, declared spellings | sysrel_cross |
+| information_schema.COLUMNS | ordinals, YES/NO, PRI/UNI keys, mysql type names | sysrel_cross |
+| information_schema.STATISTICS | PRIMARY naming, seq-in-index, A/D collation, BTREE | sysrel_cross |
+| information_schema.TABLE_CONSTRAINTS | PRIMARY KEY/UNIQUE from unique indexes | sysrel_cross |
+| information_schema.KEY_COLUMN_USAGE | ordinal positions per constraint | sysrel_cross |
+| information_schema.VIEWS | definition text, NONE/YES | sysrel_cross |
+| SHOW TABLES [FULL] [LIKE] | incl. views, case-insensitive LIKE | sysrel_cross |
+| SHOW COLUMNS FROM t | Field/Type/Null/Key/Default/Extra | sysrel_cross |
+| SHOW CREATE TABLE t | backtick rendering, PK inline, ENGINE=TrixDB | sysrel_cross |
+| SHOW filters WHERE/EXTENDED/etc | honest unsupported errors | — |

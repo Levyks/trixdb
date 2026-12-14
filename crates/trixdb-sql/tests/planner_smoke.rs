@@ -12,6 +12,7 @@ fn table(id: u32, name: &str, columns: Vec<ColumnDef>, primary_key: Vec<usize>) 
     TableDef {
         id,
         schema: "DEFAULT".into(),
+        spelling: String::new(),
         name: name.into(),
         columns,
         primary_key,

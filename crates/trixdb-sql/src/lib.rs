@@ -27,7 +27,7 @@ pub mod seqproj;
 pub mod session;
 mod simple_plan;
 pub mod values;
-pub mod virtual_tables;
+pub mod sysrel;
 
 pub use prepared::{Execution, MutationResult, Outcome, QueryCursor, StatementKind};
 pub use config::{Dialect, EngineOptions, SessionConfig};

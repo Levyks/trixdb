@@ -13,6 +13,7 @@ fn fixture_table() -> TableDef {
     TableDef {
         id: 7,
         schema: "SCOTT".into(),
+        spelling: String::new(),
         name: "EMP".into(),
         columns: vec![
             ColumnDef::visible(
@@ -30,6 +31,7 @@ fn fixture_table() -> TableDef {
         indexes: vec![IndexDef {
             id: 1,
             name: "SYS_C7_PK".into(),
+            spelling: String::new(),
             columns: vec![IndexColumnDef {
                 column_idx: 0,
                 desc: false,
@@ -145,6 +147,7 @@ fn sequence_and_view_roundtrips() {
         id: 9,
         schema: "S".into(),
         name: "V".into(),
+        spelling: String::new(),
         query_sql: "SELECT 1 FROM DUAL".into(),
         creation: trixdb_sql::config::CreationContext::capture(&trixdb_sql::SessionConfig::oracle()),
         columns: vec![ColumnDef::visible("X", DataType::Bool, true)],

@@ -373,12 +373,15 @@ fn encode_column(column: &ColumnDef) -> Vec<u8> {
     if let Some(default) = &column.default_sql {
         w.strf(5, default);
     }
+    if !column.spelling.is_empty() {
+        w.strf(6, &column.spelling);
+    }
     w.out
 }
 
 fn decode_column(data: &[u8]) -> Result<ColumnDef, DbError> {
     let r = TlvReader::parse(data)?;
-    r.reject_unknown(&[1, 2, 3, 4, 5])?;
+    r.reject_unknown(&[1, 2, 3, 4, 5, 6])?;
     let type_payload = r.required(2)?;
     Ok(ColumnDef {
         name: r.strf(1)?,
@@ -386,6 +389,9 @@ fn decode_column(data: &[u8]) -> Result<ColumnDef, DbError> {
         nullable: r.boolf(3)?,
         hidden: r.boolf(4)?,
         default_sql: r.opt_strf(5)?,
+        // Absent on objects persisted before spelling capture: the canonical
+        // key is the correct fallback spelling for them.
+        spelling: r.opt_strf(6)?.unwrap_or_default(),
     })
 }
 
@@ -429,12 +435,15 @@ fn encode_index(index: &IndexDef) -> Vec<u8> {
             crate::catalog::UniqueNulls::ExemptAnyNull => 2,
         },
     );
+    if !index.spelling.is_empty() {
+        w.strf(7, &index.spelling);
+    }
     w.out
 }
 
 fn decode_index(data: &[u8]) -> Result<IndexDef, DbError> {
     let r = TlvReader::parse(data)?;
-    r.reject_unknown(&[1, 2, 3, 4, 5, 6])?;
+    r.reject_unknown(&[1, 2, 3, 4, 5, 6, 7])?;
     let columns = decode_nested_list(r.required(3)?)?
         .iter()
         .map(|item| decode_index_column(item))
@@ -466,6 +475,7 @@ fn decode_index(data: &[u8]) -> Result<IndexDef, DbError> {
         unique: r.boolf(4)?,
         kind,
         nulls,
+        spelling: r.opt_strf(7)?.unwrap_or_default(),
     })
 }
 
@@ -620,13 +630,16 @@ pub fn encode_table(table: &TableDef) -> Vec<u8> {
     w.raw(6, &encode_nested_list(&indexes));
     w.opt_nested(7, table.partition.as_ref().map(encode_partition_spec));
     w.raw(8, &encode_creation(&table.creation));
+    if !table.spelling.is_empty() {
+        w.strf(9, &table.spelling);
+    }
     envelope(KIND_TABLE, w.out)
 }
 
 pub fn decode_table(data: &[u8]) -> Result<TableDef, DbError> {
     let body = open_envelope(data, KIND_TABLE)?;
     let r = TlvReader::parse(body)?;
-    r.reject_unknown(&[1, 2, 3, 4, 5, 6, 7, 8])?;
+    r.reject_unknown(&[1, 2, 3, 4, 5, 6, 7, 8, 9])?;
     let columns = decode_nested_list(r.required(4)?)?
         .iter()
         .map(|item| decode_column(item))
@@ -658,6 +671,7 @@ pub fn decode_table(data: &[u8]) -> Result<TableDef, DbError> {
         id: r.u32f(1)?,
         schema: r.strf(2)?,
         name: r.strf(3)?,
+        spelling: r.opt_strf(9)?.unwrap_or_default(),
         columns,
         primary_key,
         indexes,
@@ -723,13 +737,16 @@ pub fn encode_view(view: &ViewDef) -> Vec<u8> {
     let columns: Vec<Vec<u8>> = view.columns.iter().map(encode_column).collect();
     w.raw(5, &encode_nested_list(&columns));
     w.raw(6, &encode_creation(&view.creation));
+    if !view.spelling.is_empty() {
+        w.strf(7, &view.spelling);
+    }
     envelope(KIND_VIEW, w.out)
 }
 
 pub fn decode_view(data: &[u8]) -> Result<ViewDef, DbError> {
     let body = open_envelope(data, KIND_VIEW)?;
     let r = TlvReader::parse(body)?;
-    r.reject_unknown(&[1, 2, 3, 4, 5, 6])?;
+    r.reject_unknown(&[1, 2, 3, 4, 5, 6, 7])?;
     let columns = decode_nested_list(r.required(5)?)?
         .iter()
         .map(|item| decode_column(item))
@@ -738,6 +755,7 @@ pub fn decode_view(data: &[u8]) -> Result<ViewDef, DbError> {
         id: r.u32f(1)?,
         schema: r.strf(2)?,
         name: r.strf(3)?,
+        spelling: r.opt_strf(7)?.unwrap_or_default(),
         query_sql: r.strf(4)?,
         creation: decode_creation(r.required(6)?)?,
         columns,

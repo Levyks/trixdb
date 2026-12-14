@@ -147,6 +147,7 @@ pub async fn create_table(
             }
         }
         let mut column = ColumnDef::visible(column_name, data_type, nullable);
+        column.spelling = crate::ident::raw_spelling(&ast_column.name);
         column.default_sql = default_sql;
         columns.push(column);
     }
@@ -272,6 +273,7 @@ pub async fn create_table(
             // PK components are non-null by definition; the policy is
             // recorded for uniformity and never affects enforcement.
             nulls: creation_null_policy(config),
+            spelling: String::new(),
         });
         next_index_id += 1;
     }
@@ -289,6 +291,7 @@ pub async fn create_table(
             unique: true,
             kind: crate::catalog::IndexKind::Secondary,
             nulls: creation_null_policy(config),
+            spelling: String::new(),
         });
         next_index_id += 1;
     }
@@ -297,6 +300,7 @@ pub async fn create_table(
     let table = TableDef {
         id: table_id,
         schema,
+        spelling: crate::ident::raw_object_spelling(&create.name).unwrap_or_default(),
         name,
         columns,
         primary_key,
@@ -361,6 +365,7 @@ pub async fn create_view(
     }
     let parts = object_name_parts(&create.name, config)?;
     let (schema, name) = resolve_schema_name(&parts, config);
+    let view_spelling = crate::ident::raw_object_spelling(&create.name);
     if catalog.table(&schema, &name).is_some() {
         return Err(DbError::TableAlreadyExists(format!(
             "table {schema}.{name} already uses this object name"
@@ -469,6 +474,7 @@ pub async fn create_view(
     let view = ViewDef {
         id,
         schema,
+        spelling: view_spelling.unwrap_or_default(),
         name,
         query_sql: view_query_sql,
         columns,
@@ -591,6 +597,7 @@ pub fn create_index(
         unique: create.unique,
         kind: crate::catalog::IndexKind::Secondary,
         nulls: creation_null_policy(config),
+        spelling: crate::ident::raw_object_spelling(name_object).unwrap_or_default(),
     };
     table.indexes.push(index.clone());
 

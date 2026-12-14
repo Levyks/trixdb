@@ -2333,6 +2333,24 @@ impl Session {
         // pay for it. Writes the statement itself performs never feed back
         // into its scans.
         match &parsed.statement {
+            // MySQL SHOW meta-grammar (architecture invariant 3, dialect
+            // frontend): executes over canonical catalog state through the
+            // MySQL system provider module. Oracle sessions never reach
+            // this — sqlparser's Oracle dialect does not even produce these
+            // statement shapes, and the gate is explicit regardless.
+            Statement::ShowTables { .. } | Statement::ShowColumns { .. } | Statement::ShowCreate { .. }
+                if matches!(config.dialect, crate::Dialect::MySql) =>
+            {
+                let (schema, rows) = crate::sysrel::mysql::execute_show(
+                    &parsed.statement,
+                    catalog_state,
+                    &config.schema,
+                )?;
+                Ok((
+                    StatementOutput::Done(DoneOutput::Rows { schema, rows }),
+                    Vec::new(),
+                ))
+            }
             Statement::Query(query) => {
                 let instr = prepared_query.instr;
                 if let Some(plan) = prepared_query.simple_plan

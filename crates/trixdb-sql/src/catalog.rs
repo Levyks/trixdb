@@ -29,6 +29,12 @@ pub struct ColumnDef {
     /// SQL expression text captured from DDL. It is parsed and bound at insert
     /// time so deterministic literals and SYSDATE-style defaults both work.
     pub default_sql: Option<String>,
+    /// Declared spelling exactly as written in the creating DDL (quotes
+    /// stripped), captured per architecture invariant 2 — the canonical
+    /// `name` is the case-insensitive resolution key, never the identity.
+    /// Empty means the spelling is the canonical key itself (older catalog
+    /// objects predating capture, internal synthetic columns).
+    pub spelling: String,
 }
 
 impl ColumnDef {
@@ -39,6 +45,18 @@ impl ColumnDef {
             nullable,
             hidden: false,
             default_sql: None,
+            spelling: String::new(),
+        }
+    }
+
+    /// The declared spelling when captured, else the canonical key. Oracle
+    /// dictionary representations display the canonical key (correct per
+    /// Oracle semantics); MySQL representations display this spelling.
+    pub fn display_spelling(&self) -> &str {
+        if self.spelling.is_empty() {
+            &self.name
+        } else {
+            &self.spelling
         }
     }
 
@@ -49,6 +67,7 @@ impl ColumnDef {
             nullable: false,
             hidden: true,
             default_sql: None,
+            spelling: String::new(),
         }
     }
 }
@@ -109,6 +128,9 @@ pub struct IndexDef {
     pub unique: bool,
     pub kind: IndexKind,
     pub nulls: UniqueNulls,
+    /// Declared spelling as written in DDL; empty = canonical key. See
+    /// [`ColumnDef::spelling`] for the identity-vs-key contract.
+    pub spelling: String,
 }
 
 impl IndexDef {
@@ -129,6 +151,9 @@ pub struct TableDef {
     pub id: u32,
     pub schema: String,
     pub name: String,
+    /// Declared spelling as written in the creating DDL; empty = canonical
+    /// key. See [`ColumnDef::spelling`] for the identity-vs-key contract.
+    pub spelling: String,
     /// Physical row columns in canonical storage order. If a table has no
     /// user-defined primary key, a hidden `_ROWID` column is appended.
     pub columns: Vec<ColumnDef>,
@@ -143,6 +168,15 @@ pub struct TableDef {
 impl TableDef {
     pub fn qualified_name(&self) -> String {
         format!("{}.{}", self.schema, self.name)
+    }
+
+    /// The declared spelling when captured, else the canonical key.
+    pub fn display_spelling(&self) -> &str {
+        if self.spelling.is_empty() {
+            &self.name
+        } else {
+            &self.spelling
+        }
     }
 
     pub fn column_index(&self, name: &str) -> Option<usize> {
@@ -231,6 +265,8 @@ pub struct ViewDef {
     pub id: u32,
     pub schema: String,
     pub name: String,
+    /// Declared spelling as written in DDL; empty = canonical key.
+    pub spelling: String,
     pub query_sql: String,
     pub columns: Vec<ColumnDef>,
     /// Language context the view was created under (D3.5). The stored query
@@ -242,6 +278,15 @@ pub struct ViewDef {
 impl ViewDef {
     pub fn qualified_name(&self) -> String {
         format!("{}.{}", self.schema, self.name)
+    }
+
+    /// The declared spelling when captured, else the canonical key.
+    pub fn display_spelling(&self) -> &str {
+        if self.spelling.is_empty() {
+            &self.name
+        } else {
+            &self.spelling
+        }
     }
 
     pub fn scope(&self, qualifier: Option<String>) -> Scope {

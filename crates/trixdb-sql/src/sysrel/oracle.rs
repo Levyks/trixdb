@@ -1,14 +1,23 @@
-//! Oracle-compatible virtual catalog tables backed directly by catalog state.
+//! Oracle data dictionary provider: USER_/ALL_ families, DUAL, V$VERSION.
+//!
+//! Every Oracle naming rule lives here and only here — the PUBLIC synonym
+//! fallback for unqualified dictionary names, SYS ownership of the
+//! dictionary, the USER_/ALL_ visibility split. The generic planner and the
+//! framework module contain none of it. Row projections derive from the one
+//! canonical catalog; nothing Oracle-shaped is stored.
+
+use std::sync::Arc;
 
 use trixdb_core::{ColumnMeta, DataType, DbError, Row, Value};
 use trixdb_storage::Transaction;
 
 use crate::catalog::scan_partitions_visible;
 use crate::datetime::timestamp_to_string;
+use crate::sysrel::{ResolvedSystemRelation, RowStream, ScanContext, SystemRelation, SystemRelationProvider};
 use crate::values::type_name;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum VirtualTable {
+pub(crate) enum VirtualTable {
     Dual,
     UserTables,
     AllTables,
@@ -35,7 +44,7 @@ pub enum VirtualTable {
     AllConsColumns,
 }
 
-pub fn virtual_table_for_name(name: &str) -> Option<VirtualTable> {
+fn virtual_table_for_name(name: &str) -> Option<VirtualTable> {
     match name {
         "DUAL" => Some(VirtualTable::Dual),
         "USER_TABLES" => Some(VirtualTable::UserTables),
@@ -87,7 +96,7 @@ fn date() -> DataType {
     DataType::Timestamp
 }
 
-pub fn virtual_schema(table: VirtualTable) -> Vec<ColumnMeta> {
+fn virtual_schema(table: VirtualTable) -> Vec<ColumnMeta> {
     match table {
         VirtualTable::Dual => vec![meta("X", varchar())],
         VirtualTable::UserTables => {
@@ -284,7 +293,7 @@ pub fn virtual_schema(table: VirtualTable) -> Vec<ColumnMeta> {
     }
 }
 
-pub fn scan_virtual_table(
+fn scan_relation_rows(
     table: VirtualTable,
     catalog: &crate::catalog::CatalogState,
     session_schema: &str,
@@ -706,4 +715,64 @@ pub fn scan_virtual_table(
         }
     }
     Ok(rows)
+}
+
+
+/// One Oracle dictionary relation behind the framework trait. Scanning
+/// delegates to the catalog-derived row production above; projections are
+/// applied at output-row construction.
+struct OracleRelation {
+    table: VirtualTable,
+}
+
+impl SystemRelation for OracleRelation {
+    fn columns(&self) -> Vec<ColumnMeta> {
+        virtual_schema(self.table)
+    }
+
+    fn scan(
+        &self,
+        ctx: &ScanContext<'_>,
+        projection: Option<&[usize]>,
+    ) -> Result<RowStream, DbError> {
+        let rows = scan_relation_rows(self.table, ctx.catalog, &ctx.session.schema, ctx.txn)?;
+        let projected: Vec<Result<Row, DbError>> = rows
+            .into_iter()
+            .map(|row| {
+                let values = crate::sysrel::project_row(row.values, projection);
+                Ok(Row::new(values))
+            })
+            .collect();
+        Ok(Box::new(projected.into_iter()))
+    }
+}
+
+/// The Oracle system relation provider. Resolution rules (architecture
+/// invariant 1, provider-owned):
+/// - an unqualified dictionary name resolves through the PUBLIC synonym —
+///   reaching this fallback at all means no user object shadowed it;
+/// - SYS-qualified references resolve directly because SYS owns the
+///   dictionary;
+/// - any other explicit qualification does not resolve.
+pub struct OracleSystemRelations;
+
+pub static ORACLE_PROVIDER: OracleSystemRelations = OracleSystemRelations;
+
+impl SystemRelationProvider for OracleSystemRelations {
+    fn resolve(
+        &self,
+        parts: &[String],
+        _session: &crate::config::SessionConfig,
+    ) -> Option<ResolvedSystemRelation> {
+        let name = match parts {
+            [name] => name.clone(),
+            [schema, name] if schema == "SYS" => name.clone(),
+            _ => return None,
+        };
+        let table = virtual_table_for_name(&name)?;
+        Some(ResolvedSystemRelation {
+            relation: Arc::new(OracleRelation { table }),
+            qualifier: name,
+        })
+    }
 }

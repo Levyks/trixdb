@@ -413,3 +413,80 @@ Performance obligations are individually tracked in PLAN.md P8.1–P8.14.
    io-vector + refcursor describe + cursor registration + no-sql
    re-execute-as-fetch (evidence in ledger above); P7d MetaProbe.
 6. Driver-verify everything claimed end-to-end with real ojdbc8 21.1.
+
+---
+
+## Session 3b — A0 architecture phase implemented (framework + MySQL proof)
+
+### A0.1+A0.2 system relation framework — DONE
+- crates/trixdb-sql/src/sysrel/mod.rs: dialect-neutral framework —
+  ScanContext (catalog/txn/session), RowStream streaming contract,
+  SystemRelation trait (typed columns + scan with projection-pushdown
+  contract), SystemRelationProvider resolution trait, SystemRelationExec
+  streaming executor. No vendor names anywhere in the framework.
+- sysrel/oracle.rs: the entire Oracle dictionary moved behind the provider.
+  PUBLIC-synonym fallback and SYS-ownership resolution rules live ONLY in
+  the provider now. planner.rs contains zero Oracle dictionary logic — the
+  hardcoded SYS/schema block deleted, replaced by one framework call.
+- virtual_tables.rs deleted. All 10 dictionary tests + full suite green.
+
+### A0.3 MySQL proof provider — DONE (no networking, per mandate)
+- sysrel/mysql.rs: information_schema.SCHEMATA/TABLES/COLUMNS/STATISTICS/
+  TABLE_CONSTRAINTS/KEY_COLUMN_USAGE/VIEWS deriving from the same canonical
+  catalog. MySQL-accurate representations: BASE TABLE/VIEW types, YES/NO
+  nullability, bigint/varchar/decimal type names, PRI/UNI column keys,
+  PRIMARY naming for the pk index. Resolution requires explicit
+  information_schema qualification (real MySQL semantics).
+- SHOW TABLES (incl. FULL + LIKE filters) / SHOW COLUMNS / SHOW CREATE TABLE
+  implemented as dialect frontend grammar over canonical catalog state,
+  hooked in the session dispatch gated to the MySQL dialect.
+
+### Canonical catalog spelling preservation (invariant 2) — DONE
+- TableDef/ViewDef/IndexDef/ColumnDef now carry declared spellings captured
+  at DDL time (raw ident text before case folding). The uppercase-folded
+  key is reframed in ident.rs as what it always was architecturally: the
+  case-insensitive RESOLUTION KEY shared by both dialects, never identity.
+- catalog_codec (TLV, K1.3): optional spelling tags 9/7/6/7 for
+  table/index/column/view — old objects decode with canonical fallback.
+- Oracle representations display canonical keys (correct Oracle semantics);
+  MySQL representations display declared spellings.
+
+### A0.4 cross-dialect verification — DONE, 10 tests in sysrel_cross.rs
+- Same object identity visible across dialects both directions; Oracle
+  canonical vs MySQL spelling representations individually correct.
+- Name leakage verified both directions (USER_TABLES/ALL_OBJECTS/SYS.*/DUAL
+  absent in MySQL; information_schema absent in Oracle; unqualified TABLES
+  in MySQL is a user table reference).
+- DROP/CREATE INDEX/constraint propagation verified in both representations.
+- MVCC snapshot correctness verified (cross-transaction visibility requires
+  a new snapshot — correctness, not propagation failure).
+- Memory template fork + persistent reopen preserve metadata and spellings.
+- Prepared handles reject cross-dialect execution with the fingerprint
+  mismatch error.
+
+### A0.5 tracked gaps (must not ship as silent deviations)
+- ALTER TABLE ADD COLUMN does not exist in the engine for ANY dialect —
+  pre-existing engine capability gap; ALTER propagation verifies when it
+  lands. Engine feature, not dialect architecture.
+- Declared TYPE text is not preserved in the canonical catalog — Oracle
+  NUMBER vs MySQL INT both canonicalize to integer/decimal; information_
+  schema type names are one-directional mappings (documented approximation
+  in mysql.rs). Fix: capture declared type text at DDL, per invariant 2.
+- MySQL lower_case_table_names=0 (Linux) case-sensitive resolution is a
+  future resolution-policy variant; current keys implement the case-
+  insensitive lctn=1 semantics shared with Oracle folding.
+- MySQL column-name case-insensitivity independent of table names is a
+  resolution-layer refinement not yet implemented.
+- Temporal canonical representation collapses Oracle DATE/TIMESTAMP and
+  MySQL DATE/DATETIME/TIMESTAMP into one microsecond-utc type — invariant 4
+  demands representation preserving their differences; design owed.
+- Isolation levels are not yet explicit dialect policies (single snapshot
+  model); invariant 4 capability/policy split owed.
+
+### Exact next actions
+1. A0 validation: full package regression + clippy, then commit.
+2. Resume P7b: tnswire Reply::PlsqlOut contract; P7c wire encode
+   (io-vector + refcursor describe + cursor registration + no-sql
+   re-execute-as-fetch — byte evidence in session-2 ledger); P7d MetaProbe
+   driver verification.
+3. P2 SQL core continues after P7 unblocks metadata acceptance.
