@@ -52,18 +52,20 @@ async fn limit_one_reads_bounded_prefix() {
         // FETCH FIRST may be unsupported; LIMIT is the portable shape.
         // Lazy execution: rows must be pulled or the loop measures only
         // planning — exactly the work this test exists to time.
-        if result.is_err() {
-            let mut cursor = small
-                .query("SELECT v FROM items ORDER BY id LIMIT 1", &[])
-                .await
-                .unwrap();
-            while cursor.next_row().unwrap().is_some() {}
-        } else {
-            let mut outcome = result.unwrap().outcome;
-            let trixdb_sql::Outcome::Rows(mut cursor) = outcome else {
-                panic!("expected rows");
-            };
-            while cursor.next_row().unwrap().is_some() {}
+        match result {
+            Err(_) => {
+                let mut cursor = small
+                    .query("SELECT v FROM items ORDER BY id LIMIT 1", &[])
+                    .await
+                    .unwrap();
+                while cursor.next_row().unwrap().is_some() {}
+            }
+            Ok(result) => {
+                let trixdb_sql::Outcome::Rows(mut cursor) = result.outcome else {
+                    panic!("expected rows");
+                };
+                while cursor.next_row().unwrap().is_some() {}
+            }
         }
     }
     let small_time = start.elapsed();

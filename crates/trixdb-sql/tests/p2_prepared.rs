@@ -2,7 +2,7 @@
 //! staleness validation, per-execution semantics, batch atomicity.
 
 use trixdb_core::Value;
-use trixdb_sql::{Engine, Execution};
+use trixdb_sql::Engine;
 use trixdb_sql::prepared::{Outcome, StatementKind};
 
 async fn fixture() -> Engine {

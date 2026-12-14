@@ -39,7 +39,7 @@ async fn create_insert_select() {
         .execute("INSERT INTO users (id, name) VALUES (1, 'alice')", &[])
         .await
         .unwrap();
-    assert!(matches!(r.outcome, Outcome::Mutation(m) if m.affected == 1 as u64));
+    assert!(matches!(r.outcome, Outcome::Mutation(m) if m.affected == 1_u64));
     let rows = row_values(
         session
             .execute("SELECT id, name FROM users", &[])

@@ -122,7 +122,7 @@ async fn update_bind_order_and_reread() {
             )
             .await
             .unwrap();
-        assert!(matches!(result.outcome, Outcome::Mutation(m) if m.affected == 1 as u64));
+        assert!(matches!(result.outcome, Outcome::Mutation(m) if m.affected == 1_u64));
         session.commit().await.unwrap();
         let mut check = engine.session(SessionConfig::oracle());
         let result = check

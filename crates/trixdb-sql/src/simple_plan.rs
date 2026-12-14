@@ -75,7 +75,6 @@ enum SimpleOperand {
 /// Compile `query` into the conservative simple-select shape, or return `None`
 /// so the caller uses the fully general planner. Compilation deliberately
 /// rejects ambiguous constructs rather than duplicating all binder behavior.
-
 /// Cardinality proof for the fast-path gate: every column of the primary key
 /// or of one unique index carries an equality comparison, so at most one row
 /// can match no matter what values the binds take. Oracle partial-NULL

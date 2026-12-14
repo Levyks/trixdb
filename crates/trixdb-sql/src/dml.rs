@@ -611,17 +611,15 @@ pub async fn update(
         &env.cancel,
     )?;
     let mut affected = 0u64;
-    let mut visited = 0u64;
-    for located in rows {
+    for (visited, located) in rows.into_iter().enumerate() {
         // Same cooperative contract as the insert loop (G): long updates
         // must observe client breaks and must not starve the wire task.
-        if visited % 256 == 0 {
+        if visited.is_multiple_of(256) {
             env.cancel.check()?;
             if visited != 0 {
                 tokio::task::yield_now().await;
             }
         }
-        visited += 1;
         let original = Row::new(located.values.clone());
         if let Some(predicate) = &predicate
             && predicate.eval(&original, None)?.truthy() != Some(true)
@@ -710,15 +708,13 @@ pub fn delete(
         cancel,
     )?;
     let mut affected = 0u64;
-    let mut visited = 0u64;
-    for located in rows {
+    for (visited, located) in rows.into_iter().enumerate() {
         // Cancellation polling at the write cadence; this function is
         // synchronous so executor fairness comes from the driving scan —
         // the loop itself can still abort promptly on a break.
-        if visited % 256 == 0 {
+        if visited.is_multiple_of(256) {
             cancel.check()?;
         }
-        visited += 1;
         let row = Row::new(located.values.clone());
         if let Some(predicate) = &predicate
             && predicate.eval(&row, None)?.truthy() != Some(true)

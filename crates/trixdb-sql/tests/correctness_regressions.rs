@@ -937,7 +937,7 @@ async fn update_partition_key_moves_row_to_target_interval_partition() {
         )
         .await
         .unwrap();
-    assert!(matches!(result.outcome, Outcome::Mutation(m) if m.affected == 1 as u64));
+    assert!(matches!(result.outcome, Outcome::Mutation(m) if m.affected == 1_u64));
     session.commit().await.unwrap();
 
     assert_eq!(
