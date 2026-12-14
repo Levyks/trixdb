@@ -450,3 +450,374 @@ fn persistent_reopen_preserves_metadata_and_spellings() {
     let result = rows(&mut mysql, "SHOW CREATE TABLE persistme");
     assert!(varchar(&result[0][1]).contains("CREATE TABLE `persistme`"));
 }
+
+#[test]
+fn embedded_mysql_simulator_with_oracle_compatibility_views_and_mvcc() {
+    use trixdb_core::DbError;
+
+    let engine = Engine::in_memory().unwrap();
+    let mut mysql = engine.session(SessionConfig {
+        schema: "SIM".into(),
+        ..SessionConfig::mysql()
+    });
+
+    // Embedded MySQL creates internal simulator tables, indexes, CHECK and FK constraints.
+    mysql
+        .execute(
+            "CREATE TABLE sim_orders (\
+             id BIGINT PRIMARY KEY, \
+             order_no VARCHAR(32) NOT NULL, \
+             amount DECIMAL(12, 2), \
+             note VARCHAR(100), \
+             created_at DATETIME(6) NOT NULL, \
+             order_day DATE NOT NULL, \
+             CONSTRAINT chk_sim_amount CHECK (amount >= 0))",
+            &[],
+        )
+        .unwrap();
+    mysql
+        .execute(
+            "CREATE INDEX sim_orders_day_ix ON sim_orders (order_day)",
+            &[],
+        )
+        .unwrap();
+    mysql
+        .execute(
+            "CREATE TABLE sim_items (\
+             item_id BIGINT PRIMARY KEY, \
+             order_id BIGINT NOT NULL, \
+             sku VARCHAR(24) NOT NULL, \
+             CONSTRAINT fk_sim_item_order FOREIGN KEY (order_id) REFERENCES sim_orders(id) ON DELETE CASCADE)",
+            &[],
+        )
+        .unwrap();
+
+    // Insert initial rows including empty string `""` vs SQL `NULL`.
+    mysql
+        .execute(
+            "INSERT INTO sim_orders VALUES \
+             (1, 'ORD-001', 123.45, '', '2026-06-01 10:15:30.123456', '2026-06-01'), \
+             (2, 'ORD-002', NULL, NULL, '2026-06-02 08:00:00.000000', '2026-06-02')",
+            &[],
+        )
+        .unwrap();
+    mysql
+        .execute(
+            "INSERT INTO sim_items VALUES (10, 1, 'SKU-A'), (11, 1, 'SKU-B')",
+            &[],
+        )
+        .unwrap();
+    mysql.commit().unwrap();
+
+    // Oracle session creates compatibility views over the MySQL tables.
+    let mut oracle = engine.session(SessionConfig {
+        schema: "SIM".into(),
+        ..SessionConfig::oracle()
+    });
+    oracle
+        .execute(
+            "CREATE VIEW v_sim_orders AS \
+             SELECT id, order_no, \
+                    NVL(amount, 0) AS amount_nvl, \
+                    CAST(amount AS NUMBER(12, 2)) AS amount_num, \
+                    NULLIF(note, '') AS note_nullif, \
+                    CASE WHEN LENGTH(note) = 0 THEN NULL ELSE note END AS note_oracled, \
+                    CAST(created_at AS DATE) AS created_date, \
+                    order_day \
+             FROM sim_orders",
+            &[],
+        )
+        .unwrap();
+    oracle
+        .execute(
+            "CREATE VIEW v_sim_order_items AS \
+             SELECT o.order_no, i.sku, CAST(o.amount AS NUMBER(12, 2)) AS amount \
+             FROM sim_orders o JOIN sim_items i ON i.order_id = o.id",
+            &[],
+        )
+        .unwrap();
+    oracle.commit().unwrap();
+
+    // Query Oracle compatibility views: empty string stays "" at storage (note_nullif),
+    // while Oracle CASE LENGTH=0 maps "" -> NULL cleanly, and NVL/CAST work.
+    let v_rows = rows(
+        &mut oracle,
+        "SELECT id, order_no, amount_nvl, amount_num, note_nullif, note_oracled \
+         FROM v_sim_orders ORDER BY id",
+    );
+    assert_eq!(v_rows.len(), 2);
+    assert_eq!(v_rows[0][0], Value::Int64(1));
+    assert_eq!(varchar(&v_rows[0][1]), "ORD-001");
+    assert_eq!(v_rows[0][2], Value::Decimal(trixdb_core::Decimal::new(12345, 2)));
+    assert_eq!(v_rows[0][3], Value::Decimal(trixdb_core::Decimal::new(12345, 2)));
+    assert_eq!(v_rows[0][4], Value::Varchar(String::new()));
+    assert_eq!(v_rows[0][5], Value::Null);
+    assert_eq!(v_rows[1][2], Value::Int64(0));
+    assert_eq!(v_rows[1][3], Value::Null);
+
+    // Oracle dictionary exposes accurate metadata for BOTH Oracle views and MySQL tables.
+    let view_cols = rows(
+        &mut oracle,
+        "SELECT COLUMN_NAME, DATA_TYPE, DATA_PRECISION, DATA_SCALE, DATA_LENGTH \
+         FROM ALL_TAB_COLUMNS WHERE OWNER = 'SIM' AND TABLE_NAME = 'V_SIM_ORDERS' \
+         ORDER BY COLUMN_ID",
+    );
+    assert_eq!(view_cols.len(), 8);
+    let amt_col = view_cols
+        .iter()
+        .find(|r| varchar(&r[0]) == "AMOUNT_NUM")
+        .unwrap();
+    assert_eq!(varchar(&amt_col[1]), "NUMBER");
+    assert_eq!(amt_col[2], Value::Int64(12));
+    assert_eq!(amt_col[3], Value::Int64(2));
+    let dt_col = view_cols
+        .iter()
+        .find(|r| varchar(&r[0]) == "CREATED_DATE")
+        .unwrap();
+    assert_eq!(varchar(&dt_col[1]), "DATE");
+    assert_eq!(dt_col[4], Value::Int64(7));
+    let day_col = view_cols
+        .iter()
+        .find(|r| varchar(&r[0]) == "ORDER_DAY")
+        .unwrap();
+    assert_eq!(varchar(&day_col[1]), "DATE");
+    assert_eq!(day_col[4], Value::Int64(7));
+
+    let user_views = rows(
+        &mut oracle,
+        "SELECT VIEW_NAME FROM USER_VIEWS ORDER BY VIEW_NAME",
+    );
+    assert_eq!(
+        user_views,
+        vec![
+            vec![Value::Varchar("V_SIM_ORDERS".into())],
+            vec![Value::Varchar("V_SIM_ORDER_ITEMS".into())],
+        ]
+    );
+
+    let all_cons = rows(
+        &mut oracle,
+        "SELECT TABLE_NAME, CONSTRAINT_NAME, CONSTRAINT_TYPE, DELETE_RULE \
+         FROM ALL_CONSTRAINTS WHERE OWNER = 'SIM' ORDER BY TABLE_NAME, CONSTRAINT_TYPE, CONSTRAINT_NAME",
+    );
+    assert!(
+        all_cons.iter().any(|r| {
+            varchar(&r[0]) == "SIM_ORDERS"
+                && varchar(&r[1]) == "CHK_SIM_AMOUNT"
+                && varchar(&r[2]) == "C"
+        }),
+        "missing CHECK constraint in ALL_CONSTRAINTS: {all_cons:?}"
+    );
+    assert!(
+        all_cons.iter().any(|r| {
+            varchar(&r[0]) == "SIM_ITEMS"
+                && varchar(&r[1]) == "FK_SIM_ITEM_ORDER"
+                && varchar(&r[2]) == "R"
+                && varchar(&r[3]) == "CASCADE"
+        }),
+        "missing FK constraint in ALL_CONSTRAINTS: {all_cons:?}"
+    );
+
+    // MySQL information_schema also exposes CHECK, FOREIGN KEY, and view columns accurately.
+    let mysql_cons = rows(
+        &mut mysql,
+        "SELECT TABLE_NAME, CONSTRAINT_NAME, CONSTRAINT_TYPE \
+         FROM information_schema.TABLE_CONSTRAINTS WHERE TABLE_SCHEMA = 'SIM' \
+         ORDER BY TABLE_NAME, CONSTRAINT_TYPE, CONSTRAINT_NAME",
+    );
+    assert!(
+        mysql_cons.iter().any(|r| {
+            varchar(&r[0]) == "sim_orders"
+                && varchar(&r[1]) == "CHK_SIM_AMOUNT"
+                && varchar(&r[2]) == "CHECK"
+        }),
+        "MySQL TABLE_CONSTRAINTS missing CHECK: {mysql_cons:?}"
+    );
+    assert!(
+        mysql_cons.iter().any(|r| {
+            varchar(&r[0]) == "sim_items"
+                && varchar(&r[1]) == "FK_SIM_ITEM_ORDER"
+                && varchar(&r[2]) == "FOREIGN KEY"
+        }),
+        "MySQL TABLE_CONSTRAINTS missing FOREIGN KEY: {mysql_cons:?}"
+    );
+    let mysql_kcu = rows(
+        &mut mysql,
+        "SELECT COLUMN_NAME, REFERENCED_TABLE_NAME, REFERENCED_COLUMN_NAME \
+         FROM information_schema.KEY_COLUMN_USAGE \
+         WHERE TABLE_NAME = 'sim_items' AND CONSTRAINT_NAME = 'FK_SIM_ITEM_ORDER'",
+    );
+    assert_eq!(
+        mysql_kcu,
+        vec![vec![
+            Value::Varchar("order_id".into()),
+            Value::Varchar("sim_orders".into()),
+            Value::Varchar("id".into()),
+        ]]
+    );
+    let mysql_view_cols = rows(
+        &mut mysql,
+        "SELECT COLUMN_NAME, DATA_TYPE, NUMERIC_PRECISION, NUMERIC_SCALE \
+         FROM information_schema.COLUMNS \
+         WHERE TABLE_NAME = 'v_sim_orders' AND COLUMN_NAME = 'AMOUNT_NUM'",
+    );
+    assert_eq!(
+        mysql_view_cols,
+        vec![vec![
+            Value::Varchar("AMOUNT_NUM".into()),
+            Value::Varchar("decimal".into()),
+            Value::Int64(12),
+            Value::Int64(2),
+        ]]
+    );
+
+    // Live MVCC updates/inserts committed by embedded MySQL are visible on Oracle's next snapshot.
+    oracle.commit().unwrap();
+    mysql
+        .execute(
+            "INSERT INTO sim_orders VALUES (3, 'ORD-003', 55.50, 'fresh', '2026-06-03 09:00:00', '2026-06-03')",
+            &[],
+        )
+        .unwrap();
+    mysql
+        .execute("UPDATE sim_orders SET amount = 200.00 WHERE id = 1", &[])
+        .unwrap();
+    mysql.commit().unwrap();
+
+    let live_oracle = rows(
+        &mut oracle,
+        "SELECT id, amount_num, note_oracled FROM v_sim_orders ORDER BY id",
+    );
+    assert_eq!(
+        live_oracle,
+        vec![
+            vec![
+                Value::Int64(1),
+                Value::Int64(200),
+                Value::Null,
+            ],
+            vec![Value::Int64(2), Value::Null, Value::Null],
+            vec![
+                Value::Int64(3),
+                Value::Decimal(trixdb_core::Decimal::new(5550, 2)),
+                Value::Varchar("fresh".into()),
+            ],
+        ]
+    );
+    oracle.commit().unwrap();
+
+    // ViewDef.creation preserves dialect even cross-dialect:
+    // MySQL session queries Oracle view (NVL), and Oracle session queries MySQL view (IFNULL + '').
+    mysql
+        .execute(
+            "CREATE VIEW v_mysql_over_orders AS \
+             SELECT id, IFNULL(note, '') AS note_or_empty FROM sim_orders",
+            &[],
+        )
+        .unwrap();
+    mysql.commit().unwrap();
+    let from_mysql = rows(
+        &mut mysql,
+        "SELECT id, amount_nvl FROM v_sim_orders WHERE id = 2",
+    );
+    assert_eq!(from_mysql, vec![vec![Value::Int64(2), Value::Int64(0)]]);
+    let from_oracle = rows(
+        &mut oracle,
+        "SELECT id, note_or_empty FROM v_mysql_over_orders WHERE id = 2",
+    );
+    assert_eq!(
+        from_oracle,
+        vec![vec![Value::Int64(2), Value::Varchar(String::new())]]
+    );
+    oracle.commit().unwrap();
+
+    // Privilege isolation: restricted wire user with SELECT ONLY on compatibility views
+    // cannot see or query internal `sim_orders` / `sim_items` tables directly.
+    oracle
+        .execute("CREATE USER wire_ro IDENTIFIED BY secret", &[])
+        .unwrap();
+    oracle
+        .execute("GRANT CREATE SESSION TO wire_ro", &[])
+        .unwrap();
+    oracle
+        .execute("GRANT SELECT ON sim.v_sim_orders TO wire_ro", &[])
+        .unwrap();
+    let mut wire_ro = engine
+        .login_user(SessionConfig {
+            schema: "WIRE_RO".into(),
+            ..SessionConfig::oracle()
+        })
+        .unwrap();
+    let ro_rows = rows(
+        &mut wire_ro,
+        "SELECT COUNT(*) FROM sim.v_sim_orders",
+    );
+    assert_eq!(ro_rows, vec![vec![Value::Int64(3)]]);
+    assert!(matches!(
+        wire_ro.execute("SELECT * FROM sim.sim_orders", &[]),
+        Err(DbError::TableNotFound(_))
+    ));
+    let ro_all_tables = rows(&mut wire_ro, "SELECT TABLE_NAME FROM ALL_TABLES");
+    assert!(ro_all_tables.is_empty(), "internal tables hidden: {ro_all_tables:?}");
+    let ro_all_views = rows(&mut wire_ro, "SELECT OWNER, VIEW_NAME FROM ALL_VIEWS");
+    assert_eq!(
+        ro_all_views,
+        vec![vec![
+            Value::Varchar("SIM".into()),
+            Value::Varchar("V_SIM_ORDERS".into())
+        ]]
+    );
+}
+
+#[test]
+fn mysql_information_schema_filters_by_privilege_for_restricted_user() {
+    let engine = Engine::in_memory().unwrap();
+    let mut owner = engine.session(SessionConfig {
+        schema: "SIM".into(),
+        ..SessionConfig::oracle()
+    });
+    owner
+        .execute("CREATE TABLE secret_t (id NUMBER PRIMARY KEY)", &[])
+        .unwrap();
+    owner
+        .execute("CREATE TABLE pub_t (id NUMBER PRIMARY KEY)", &[])
+        .unwrap();
+    owner
+        .execute("CREATE USER bob IDENTIFIED BY secret", &[])
+        .unwrap();
+    owner
+        .execute("GRANT CREATE SESSION TO bob", &[])
+        .unwrap();
+    owner
+        .execute("GRANT SELECT ON sim.pub_t TO bob", &[])
+        .unwrap();
+
+    let mut bob_mysql = engine
+        .login_user(SessionConfig {
+            schema: "BOB".into(),
+            ..SessionConfig::mysql()
+        })
+        .unwrap();
+    let visible = rows(
+        &mut bob_mysql,
+        "SELECT TABLE_SCHEMA, TABLE_NAME FROM information_schema.TABLES ORDER BY TABLE_NAME",
+    );
+    assert_eq!(
+        visible,
+        vec![vec![
+            Value::Varchar("SIM".into()),
+            Value::Varchar("pub_t".into()),
+        ]]
+    );
+    let visible_cols = rows(
+        &mut bob_mysql,
+        "SELECT TABLE_NAME, COLUMN_NAME FROM information_schema.COLUMNS",
+    );
+    assert_eq!(
+        visible_cols,
+        vec![vec![
+            Value::Varchar("pub_t".into()),
+            Value::Varchar("id".into()),
+        ]]
+    );
+}

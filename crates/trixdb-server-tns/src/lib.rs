@@ -14,7 +14,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 pub use backend::{TrixdbBackend, TrixdbBackendFactory};
-use tnswire::credentials::Credentials;
+pub use tnswire::credentials::Credentials;
+use tnswire::credentials::{AuthSecret, CredentialSource, PasswordVerifier};
 pub use tnswire::error::Error as TnsError;
 use tnswire::error::Result;
 pub use tnswire::runtime::{AsyncRuntime, AsyncTcpListener};
@@ -28,7 +29,10 @@ use trixdb_sql::Engine;
 /// Options for an embedded TNS listener.
 #[derive(Clone)]
 pub struct TnsOptions {
-    /// Credential store used by Oracle challenge/response authentication.
+    /// Credential store used by Oracle challenge/response authentication for
+    /// non-catalog fallback schemas. Catalog users created with
+    /// `CREATE USER ... IDENTIFIED BY ...` always authenticate against their
+    /// stored database verifiers.
     pub credentials: Credentials,
     /// Oracle release persona presented to clients.
     pub oracle_version: OracleVersion,
@@ -40,6 +44,13 @@ pub struct TnsOptions {
     pub db_unique_name: String,
     /// Presentational service name sent during Oracle authentication.
     pub service_name: String,
+    /// Enforce a listener-level read-only boundary, rejecting DML, DDL, and
+    /// account DDL with `ORA-01031`.
+    pub read_only: bool,
+    /// Optional Docker-style bootstrap admin `(user, password)`. Created with
+    /// `DBA` privileges only if `user` does not yet exist in the catalog;
+    /// existing users and rotated passwords are never overwritten.
+    pub bootstrap_admin: Option<(String, String)>,
 }
 
 impl Default for TnsOptions {
@@ -54,7 +65,89 @@ impl Default for TnsOptions {
             max_sessions: None,
             db_unique_name: "TRIXDB".into(),
             service_name: "TRIXDB".into(),
+            read_only: false,
+            bootstrap_admin: None,
         }
+    }
+}
+
+/// Create a bootstrap `DBA` user with `password` if `user` does not yet exist
+/// in the catalog. Existing users (including rotated passwords) are untouched.
+pub fn ensure_bootstrap_admin(
+    engine: &Engine,
+    user: &str,
+    password: &str,
+) -> std::result::Result<(), trixdb_core::DbError> {
+    let trimmed = user.trim();
+    if trimmed.is_empty() {
+        return Err(trixdb_core::DbError::Syntax(
+            "bootstrap admin username cannot be empty".into(),
+        ));
+    }
+    if password.is_empty() {
+        return Err(trixdb_core::DbError::Syntax(
+            "bootstrap admin password cannot be empty".into(),
+        ));
+    }
+    let normalized = trixdb_sql::ident::fold_unquoted(trimmed, trixdb_sql::Dialect::Oracle);
+    if let Some(existing) = engine.catalog().pin().principal(&normalized) {
+        return match existing.kind {
+            trixdb_sql::security::PrincipalKind::User => Ok(()),
+            trixdb_sql::security::PrincipalKind::Role => {
+                Err(trixdb_core::DbError::NameConflict(normalized))
+            }
+        };
+    }
+    let mut session = engine.session(trixdb_sql::SessionConfig::oracle());
+    let quoted_user = format!("\"{}\"", normalized.replace('"', "\"\""));
+    let quoted_password = format!("\"{}\"", password.replace('"', "\"\""));
+    session.execute(
+        &format!("CREATE USER {quoted_user} IDENTIFIED BY {quoted_password}"),
+        &[],
+    )?;
+    session.execute(&format!("GRANT DBA TO {quoted_user}"), &[])?;
+    Ok(())
+}
+
+struct TrixdbCredentialSource {
+    engine: Engine,
+    fallback: Credentials,
+}
+
+impl CredentialSource for TrixdbCredentialSource {
+    fn password_for(&self, user: &str) -> Option<String> {
+        let normalized =
+            trixdb_sql::ident::fold_unquoted(user.trim(), trixdb_sql::Dialect::Oracle);
+        if self.engine.catalog().pin().principal(&normalized).is_some() {
+            return None;
+        }
+        self.fallback.password_for(user).map(str::to_owned)
+    }
+
+    fn secret_for(&self, user: &str) -> Option<AuthSecret> {
+        let normalized =
+            trixdb_sql::ident::fold_unquoted(user.trim(), trixdb_sql::Dialect::Oracle);
+        if self.engine.catalog().pin().principal(&normalized).is_some() {
+            return match self.engine.verifiers(&normalized) {
+                Ok(Some(v)) => Some(AuthSecret::Verifier(PasswordVerifier {
+                    salt_11g: v.salt_11g,
+                    hash_11g: v.hash_11g,
+                    salt_12c: v.salt_12c,
+                    rounds_12c: v.rounds_12c,
+                    key_12c: v.key_12c(),
+                })),
+                Ok(None) => None,
+                Err(err) => {
+                    tracing::warn!(user = %normalized, %err, "failed to load password verifiers");
+                    None
+                }
+            };
+        }
+        self.fallback.secret_for(user)
+    }
+
+    fn is_development_fallback(&self) -> bool {
+        self.fallback.is_development_fallback()
     }
 }
 
@@ -109,10 +202,18 @@ pub async fn serve_with_listener_and_runtime<R: AsyncRuntime>(
     options: TnsOptions,
     runtime: R,
 ) -> Result<TnsHandle> {
+    if let Some((admin_user, admin_password)) = &options.bootstrap_admin {
+        ensure_bootstrap_admin(&engine, admin_user, admin_password)
+            .map_err(crate::convert::db_error)?;
+    }
     let local_addr = listener.local_addr()?;
+    let credentials: Arc<dyn CredentialSource> = Arc::new(TrixdbCredentialSource {
+        engine: engine.clone(),
+        fallback: options.credentials,
+    });
     let config = ServerConfig {
         listen_addr: local_addr.to_string(),
-        credentials: Arc::new(options.credentials),
+        credentials,
         idle_timeout: options.idle_timeout,
         oracle_version: options.oracle_version,
         max_sessions: options.max_sessions,
@@ -120,7 +221,9 @@ pub async fn serve_with_listener_and_runtime<R: AsyncRuntime>(
         service_name: options.service_name,
         ..Default::default()
     };
-    let factory = Arc::new(TrixdbBackendFactory::with_runtime(engine, runtime.clone()));
+    let factory = Arc::new(
+        TrixdbBackendFactory::with_runtime(engine, runtime.clone()).read_only(options.read_only),
+    );
     let server = Server::new(config, factory);
     let handle = server.start_with_listener_and_runtime(listener, runtime).await?;
     Ok(TnsHandle {

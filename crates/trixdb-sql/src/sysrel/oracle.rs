@@ -1,54 +1,126 @@
-//! Oracle data dictionary provider: USER_/ALL_ families, DUAL, V$VERSION.
+//! Oracle data dictionary provider: USER_/ALL_/DBA_ families, DUAL, V$ views.
 //!
 //! Every Oracle naming rule lives here and only here — the PUBLIC synonym
 //! fallback for unqualified dictionary names, SYS ownership of the
-//! dictionary, the USER_/ALL_ visibility split. The generic planner and the
-//! framework module contain none of it. Row projections derive from the one
-//! canonical catalog; nothing Oracle-shaped is stored.
+//! dictionary, the USER_/ALL_/DBA_ visibility split and privilege filtering.
+//! The generic planner and the framework module contain none of it. Row
+//! projections derive from the one canonical catalog; nothing Oracle-shaped
+//! is stored.
 
 use std::sync::Arc;
 
-use trixdb_core::{ColumnMeta, DataType, DbError, Row, Value};
-use trixdb_storage::Transaction;
+use sqlparser::ast::{Expr, visit_expressions};
+use sqlparser::dialect::{MySqlDialect, OracleDialect};
+use sqlparser::parser::Parser;
+use trixdb_core::{ColumnMeta, DataType, DbError, PartitionMeta, Row, Value};
 
-use crate::catalog::scan_partitions_visible;
+use crate::catalog::{
+    CatalogState, CheckDef, ConstraintProvenance, DeleteRule, ForeignKeyDef, SequenceDef, TableDef,
+    ViewDef, scan_partitions_visible,
+};
+use crate::config::Dialect;
 use crate::datetime::timestamp_to_string;
-use crate::sysrel::{ResolvedSystemRelation, RowStream, ScanContext, SystemRelation, SystemRelationProvider};
-use crate::values::type_name;
+use crate::ident::normalize_ident;
+use crate::security::{Access, ObjectClass, ObjectRef, PUBLIC_ID, Privilege, SYS_ID};
+use crate::sysrel::{
+    ResolvedSystemRelation, RowStream, ScanContext, SystemRelation, SystemRelationProvider,
+    project_row, session_user,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum VirtualTable {
     Dual,
     UserTables,
     AllTables,
+    DbaTables,
     UserViews,
     AllViews,
+    DbaViews,
     UserTabColumns,
     AllTabColumns,
+    DbaTabColumns,
     UserIndexes,
     AllIndexes,
+    DbaIndexes,
     UserTabPartitions,
     AllTabPartitions,
+    DbaTabPartitions,
     Version,
+    VSession,
+    VDatabase,
     UserUsers,
     AllUsers,
+    DbaUsers,
     UserObjects,
     AllObjects,
+    DbaObjects,
     UserSequences,
     AllSequences,
+    DbaSequences,
     UserIndColumns,
     AllIndColumns,
+    DbaIndColumns,
     UserConstraints,
     AllConstraints,
+    DbaConstraints,
     UserConsColumns,
     AllConsColumns,
+    DbaConsColumns,
     UserTabCols,
     AllTabCols,
+    DbaTabCols,
     AllTypes,
     AllTriggerCols,
+    UserTabPrivs,
     AllTabPrivs,
+    DbaTabPrivs,
     AllProcedures,
     AllArguments,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ViewScope {
+    User,
+    All,
+    Dba,
+}
+
+impl VirtualTable {
+    fn scope(self) -> ViewScope {
+        match self {
+            Self::UserTables
+            | Self::UserViews
+            | Self::UserTabColumns
+            | Self::UserIndexes
+            | Self::UserTabPartitions
+            | Self::UserUsers
+            | Self::UserObjects
+            | Self::UserSequences
+            | Self::UserIndColumns
+            | Self::UserConstraints
+            | Self::UserConsColumns
+            | Self::UserTabCols
+            | Self::UserTabPrivs => ViewScope::User,
+            Self::DbaTables
+            | Self::DbaViews
+            | Self::DbaTabColumns
+            | Self::DbaIndexes
+            | Self::DbaTabPartitions
+            | Self::DbaUsers
+            | Self::DbaObjects
+            | Self::DbaSequences
+            | Self::DbaIndColumns
+            | Self::DbaConstraints
+            | Self::DbaConsColumns
+            | Self::DbaTabCols
+            | Self::DbaTabPrivs => ViewScope::Dba,
+            _ => ViewScope::All,
+        }
+    }
+
+    fn includes_owner(self) -> bool {
+        matches!(self.scope(), ViewScope::All | ViewScope::Dba)
+    }
 }
 
 fn virtual_table_for_name(name: &str) -> Option<VirtualTable> {
@@ -56,32 +128,48 @@ fn virtual_table_for_name(name: &str) -> Option<VirtualTable> {
         "DUAL" => Some(VirtualTable::Dual),
         "USER_TABLES" => Some(VirtualTable::UserTables),
         "ALL_TABLES" => Some(VirtualTable::AllTables),
+        "DBA_TABLES" => Some(VirtualTable::DbaTables),
         "USER_VIEWS" => Some(VirtualTable::UserViews),
         "ALL_VIEWS" => Some(VirtualTable::AllViews),
+        "DBA_VIEWS" => Some(VirtualTable::DbaViews),
         "USER_TAB_COLUMNS" => Some(VirtualTable::UserTabColumns),
         "ALL_TAB_COLUMNS" => Some(VirtualTable::AllTabColumns),
+        "DBA_TAB_COLUMNS" => Some(VirtualTable::DbaTabColumns),
         "USER_INDEXES" => Some(VirtualTable::UserIndexes),
         "ALL_INDEXES" => Some(VirtualTable::AllIndexes),
+        "DBA_INDEXES" => Some(VirtualTable::DbaIndexes),
         "USER_TAB_PARTITIONS" => Some(VirtualTable::UserTabPartitions),
         "ALL_TAB_PARTITIONS" => Some(VirtualTable::AllTabPartitions),
+        "DBA_TAB_PARTITIONS" => Some(VirtualTable::DbaTabPartitions),
         "V$VERSION" => Some(VirtualTable::Version),
+        "V$SESSION" => Some(VirtualTable::VSession),
+        "V$DATABASE" => Some(VirtualTable::VDatabase),
         "USER_USERS" => Some(VirtualTable::UserUsers),
         "ALL_USERS" => Some(VirtualTable::AllUsers),
+        "DBA_USERS" => Some(VirtualTable::DbaUsers),
         "USER_OBJECTS" => Some(VirtualTable::UserObjects),
         "ALL_OBJECTS" => Some(VirtualTable::AllObjects),
+        "DBA_OBJECTS" => Some(VirtualTable::DbaObjects),
         "USER_SEQUENCES" => Some(VirtualTable::UserSequences),
         "ALL_SEQUENCES" => Some(VirtualTable::AllSequences),
+        "DBA_SEQUENCES" => Some(VirtualTable::DbaSequences),
         "USER_IND_COLUMNS" => Some(VirtualTable::UserIndColumns),
         "ALL_IND_COLUMNS" => Some(VirtualTable::AllIndColumns),
+        "DBA_IND_COLUMNS" => Some(VirtualTable::DbaIndColumns),
         "USER_CONSTRAINTS" => Some(VirtualTable::UserConstraints),
         "ALL_CONSTRAINTS" => Some(VirtualTable::AllConstraints),
+        "DBA_CONSTRAINTS" => Some(VirtualTable::DbaConstraints),
         "USER_CONS_COLUMNS" => Some(VirtualTable::UserConsColumns),
         "ALL_CONS_COLUMNS" => Some(VirtualTable::AllConsColumns),
+        "DBA_CONS_COLUMNS" => Some(VirtualTable::DbaConsColumns),
         "USER_TAB_COLS" => Some(VirtualTable::UserTabCols),
         "ALL_TAB_COLS" => Some(VirtualTable::AllTabCols),
+        "DBA_TAB_COLS" => Some(VirtualTable::DbaTabCols),
         "ALL_TYPES" => Some(VirtualTable::AllTypes),
         "ALL_TRIGGER_COLS" => Some(VirtualTable::AllTriggerCols),
+        "USER_TAB_PRIVS" => Some(VirtualTable::UserTabPrivs),
         "ALL_TAB_PRIVS" => Some(VirtualTable::AllTabPrivs),
+        "DBA_TAB_PRIVS" => Some(VirtualTable::DbaTabPrivs),
         "ALL_PROCEDURES" => Some(VirtualTable::AllProcedures),
         "ALL_ARGUMENTS" => Some(VirtualTable::AllArguments),
         _ => None,
@@ -119,6 +207,48 @@ fn base_type_name(data_type: &DataType) -> String {
     }
 }
 
+fn oracle_data_length(data_type: &DataType) -> i64 {
+    match data_type {
+        DataType::Varchar { max_len: Some(len) } => i64::from(*len),
+        DataType::Varchar { max_len: None } => 4000,
+        DataType::Int64 => 19,
+        DataType::Float64 => 8,
+        DataType::Decimal { .. } => 22,
+        DataType::Date | DataType::DateOnly => 7,
+        DataType::Timestamp { precision } => {
+            if *precision == 0 {
+                7
+            } else {
+                11
+            }
+        }
+        DataType::TimestampTz { .. } => 13,
+        DataType::Time { .. } => 11,
+        DataType::IntervalYm { .. } => 5,
+        DataType::IntervalDs { .. } => 11,
+        DataType::Bytes => 4000,
+        DataType::Bool => 1,
+    }
+}
+
+fn oracle_precision_scale(data_type: &DataType) -> (Value, Value) {
+    match data_type {
+        DataType::Decimal { precision, scale } => (
+            precision.map_or(Value::Null, |p| Value::Int64(i64::from(p))),
+            scale.map_or(Value::Null, |s| Value::Int64(i64::from(s))),
+        ),
+        _ => (Value::Null, Value::Null),
+    }
+}
+
+fn oracle_char_length(data_type: &DataType) -> Value {
+    match data_type {
+        DataType::Varchar { max_len: Some(len) } => Value::Int64(i64::from(*len)),
+        DataType::Varchar { max_len: None } => Value::Null,
+        _ => Value::Int64(0),
+    }
+}
+
 fn varchar() -> DataType {
     DataType::Varchar { max_len: None }
 }
@@ -142,94 +272,109 @@ fn date() -> DataType {
 }
 
 fn virtual_schema(table: VirtualTable) -> Vec<ColumnMeta> {
+    let all = table.includes_owner();
     match table {
         VirtualTable::Dual => vec![meta("X", varchar())],
         // NUM_ROWS/BLOCKS are optimizer statistics: this engine gathers
         // none (ANALYZE is a documented no-op), so rows honestly report
         // NULL rather than invented cardinalities.
-        VirtualTable::UserTables => vec![
-            meta("TABLE_NAME", varchar()),
-            meta("TABLE_TYPE", varchar()),
-            meta("NUM_ROWS", int()),
-            meta("BLOCKS", int()),
-        ],
-        VirtualTable::AllTables => vec![
-            meta("OWNER", varchar()),
-            meta("TABLE_NAME", varchar()),
-            meta("TABLE_TYPE", varchar()),
-            meta("NUM_ROWS", int()),
-            meta("BLOCKS", int()),
-        ],
-        VirtualTable::UserViews => {
-            vec![meta("VIEW_NAME", varchar()), meta("TEXT", varchar())]
+        VirtualTable::UserTables | VirtualTable::AllTables | VirtualTable::DbaTables => {
+            let mut cols = Vec::new();
+            if all {
+                cols.push(meta("OWNER", varchar()));
+            }
+            cols.extend([
+                meta("TABLE_NAME", varchar()),
+                meta("TABLE_TYPE", varchar()),
+                meta("NUM_ROWS", int()),
+                meta("BLOCKS", int()),
+            ]);
+            cols
         }
-        VirtualTable::AllViews => vec![
-            meta("OWNER", varchar()),
-            meta("VIEW_NAME", varchar()),
-            meta("TEXT", varchar()),
-        ],
-        VirtualTable::UserTabColumns => vec![
-            meta("TABLE_NAME", varchar()),
-            meta("COLUMN_NAME", varchar()),
-            meta("DATA_TYPE", varchar()),
-            meta("DATA_LENGTH", int()),
-            meta("NULLABLE", varchar()),
-            meta("COLUMN_ID", int()),
-            meta("DATA_PRECISION", int()),
-            meta("DATA_SCALE", int()),
-            meta("CHAR_LENGTH", int()),
-            meta("DATA_TYPE_OWNER", varchar()),
-        ],
-        VirtualTable::AllTabColumns => vec![
-            meta("OWNER", varchar()),
-            meta("TABLE_NAME", varchar()),
-            meta("COLUMN_NAME", varchar()),
-            meta("DATA_TYPE", varchar()),
-            meta("DATA_LENGTH", int()),
-            meta("NULLABLE", varchar()),
-            meta("COLUMN_ID", int()),
-            meta("DATA_PRECISION", int()),
-            meta("DATA_SCALE", int()),
-            meta("CHAR_LENGTH", int()),
-            meta("DATA_TYPE_OWNER", varchar()),
-        ],
-        VirtualTable::UserIndexes => vec![
-            meta("INDEX_NAME", varchar()),
-            meta("TABLE_NAME", varchar()),
-            meta("UNIQUENESS", varchar()),
-            meta("TABLE_OWNER", varchar()),
-            meta("DISTINCT_KEYS", int()),
-            meta("LEAF_BLOCKS", int()),
-        ],
-        VirtualTable::AllIndexes => vec![
-            meta("OWNER", varchar()),
-            meta("INDEX_NAME", varchar()),
-            meta("TABLE_NAME", varchar()),
-            meta("UNIQUENESS", varchar()),
-            meta("TABLE_OWNER", varchar()),
-            meta("DISTINCT_KEYS", int()),
-            meta("LEAF_BLOCKS", int()),
-        ],
-        VirtualTable::UserTabPartitions => vec![
-            meta("TABLE_NAME", varchar()),
-            meta("PARTITION_NAME", varchar()),
-            meta("PARTITION_POSITION", int()),
-            meta("HIGH_VALUE", varchar()),
-        ],
-        VirtualTable::AllTabPartitions => vec![
-            meta("OWNER", varchar()),
-            meta("TABLE_NAME", varchar()),
-            meta("PARTITION_NAME", varchar()),
-            meta("PARTITION_POSITION", int()),
-            meta("HIGH_VALUE", varchar()),
-        ],
+        VirtualTable::UserViews | VirtualTable::AllViews | VirtualTable::DbaViews => {
+            let mut cols = Vec::new();
+            if all {
+                cols.push(meta("OWNER", varchar()));
+            }
+            cols.extend([meta("VIEW_NAME", varchar()), meta("TEXT", varchar())]);
+            cols
+        }
+        VirtualTable::UserTabColumns
+        | VirtualTable::AllTabColumns
+        | VirtualTable::DbaTabColumns => {
+            let mut cols = Vec::new();
+            if all {
+                cols.push(meta("OWNER", varchar()));
+            }
+            cols.extend([
+                meta("TABLE_NAME", varchar()),
+                meta("COLUMN_NAME", varchar()),
+                meta("DATA_TYPE", varchar()),
+                meta("DATA_LENGTH", int()),
+                meta("NULLABLE", varchar()),
+                meta("COLUMN_ID", int()),
+                meta("DATA_PRECISION", int()),
+                meta("DATA_SCALE", int()),
+                meta("CHAR_LENGTH", int()),
+                meta("DATA_TYPE_OWNER", varchar()),
+                meta("DEFAULT_LENGTH", int()),
+                meta("DATA_DEFAULT", varchar()),
+            ]);
+            cols
+        }
+        VirtualTable::UserIndexes | VirtualTable::AllIndexes | VirtualTable::DbaIndexes => {
+            let mut cols = Vec::new();
+            if all {
+                cols.push(meta("OWNER", varchar()));
+            }
+            cols.extend([
+                meta("INDEX_NAME", varchar()),
+                meta("TABLE_NAME", varchar()),
+                meta("UNIQUENESS", varchar()),
+                meta("TABLE_OWNER", varchar()),
+                meta("DISTINCT_KEYS", int()),
+                meta("LEAF_BLOCKS", int()),
+            ]);
+            cols
+        }
+        VirtualTable::UserTabPartitions
+        | VirtualTable::AllTabPartitions
+        | VirtualTable::DbaTabPartitions => {
+            let mut cols = Vec::new();
+            if all {
+                cols.push(meta("OWNER", varchar()));
+            }
+            cols.extend([
+                meta("TABLE_NAME", varchar()),
+                meta("PARTITION_NAME", varchar()),
+                meta("PARTITION_POSITION", int()),
+                meta("HIGH_VALUE", varchar()),
+            ]);
+            cols
+        }
         VirtualTable::Version => vec![meta("BANNER", varchar())],
+        VirtualTable::VSession => vec![
+            meta_nn("SID", int()),
+            meta_nn("SERIAL#", int()),
+            meta("USERNAME", varchar()),
+            meta("SCHEMANAME", varchar()),
+            meta("STATUS", varchar()),
+            meta("TYPE", varchar()),
+            meta("PROGRAM", varchar()),
+        ],
+        VirtualTable::VDatabase => vec![
+            meta_nn("DBID", int()),
+            meta("NAME", varchar()),
+            meta("LOG_MODE", varchar()),
+            meta("OPEN_MODE", varchar()),
+            meta("DATABASE_ROLE", varchar()),
+            meta("PLATFORM_NAME", varchar()),
+        ],
         // ALL_TAB_COLS: the ojdbc getColumns relation. Column layout follows
         // the Oracle 19c reference for every column the driver query reads;
         // access is by name so positions beyond the leading set are
         // reference-faithful but not load-bearing.
-        VirtualTable::UserTabCols | VirtualTable::AllTabCols => {
-            let all = matches!(table, VirtualTable::AllTabCols);
+        VirtualTable::UserTabCols | VirtualTable::AllTabCols | VirtualTable::DbaTabCols => {
             let mut cols = Vec::new();
             if all {
                 cols.push(meta_nn("OWNER", varchar()));
@@ -276,17 +421,16 @@ fn virtual_schema(table: VirtualTable) -> Vec<ColumnMeta> {
             meta("COLUMN_LIST", varchar()),
             meta("COLUMN_USAGE", varchar()),
         ],
-        // ALL_TAB_PRIVS: no privilege system exists; object visibility is
-        // universal within the embedded database, so honestly empty rather
-        // than invented ALL-grants.
-        VirtualTable::AllTabPrivs => vec![
-            meta("GRANTOR", varchar()),
-            meta("GRANTEE", varchar()),
-            meta("TABLE_SCHEMA", varchar()),
-            meta("TABLE_NAME", varchar()),
-            meta("PRIVILEGE", varchar()),
-            meta("GRANTABLE", varchar()),
-        ],
+        VirtualTable::UserTabPrivs | VirtualTable::AllTabPrivs | VirtualTable::DbaTabPrivs => {
+            vec![
+                meta("GRANTOR", varchar()),
+                meta("GRANTEE", varchar()),
+                meta("TABLE_SCHEMA", varchar()),
+                meta("TABLE_NAME", varchar()),
+                meta("PRIVILEGE", varchar()),
+                meta("GRANTABLE", varchar()),
+            ]
+        }
         // ALL_PROCEDURES/ALL_ARGUMENTS: stored procedures do not exist
         // (anonymous blocks are wire-level execution, not cataloged
         // objects), so both relations are honestly empty with reference
@@ -309,11 +453,11 @@ fn virtual_schema(table: VirtualTable) -> Vec<ColumnMeta> {
             meta("OBJECT_ID", int()),
             meta("SUBPROGRAM_ID", int()),
         ],
-        // ALL_USERS/USER_USERS: Oracle 19c reference leading columns. Columns
-        // whose infrastructure does not exist (account status detail,
+        // ALL_USERS/USER_USERS/DBA_USERS: Oracle 19c reference leading columns.
+        // Columns whose infrastructure does not exist (account status detail,
         // tablespaces, creation time) are present with NULL rather than
         // invented values; see COMPATIBILITY.md.
-        VirtualTable::UserUsers => vec![
+        VirtualTable::UserUsers | VirtualTable::DbaUsers => vec![
             meta_nn("USERNAME", varchar()),
             meta_nn("USER_ID", int()),
             meta_nn("ACCOUNT_STATUS", varchar()),
@@ -328,527 +472,895 @@ fn virtual_schema(table: VirtualTable) -> Vec<ColumnMeta> {
             meta_nn("USER_ID", int()),
             meta("CREATED", date()),
         ],
-        VirtualTable::UserObjects => vec![
-            meta("OBJECT_NAME", varchar()),
-            meta("SUBOBJECT_NAME", varchar()),
-            meta_nn("OBJECT_ID", int()),
-            meta("DATA_OBJECT_ID", int()),
-            meta("OBJECT_TYPE", varchar()),
-            meta("CREATED", date()),
-            meta("LAST_DDL_TIME", date()),
-            meta("TIMESTAMP", varchar()),
-            meta("STATUS", varchar()),
-            meta("TEMPORARY", varchar()),
-            meta("GENERATED", varchar()),
-            meta("SECONDARY", varchar()),
-        ],
-        VirtualTable::AllObjects => vec![
-            meta_nn("OWNER", varchar()),
-            meta("OBJECT_NAME", varchar()),
-            meta("SUBOBJECT_NAME", varchar()),
-            meta_nn("OBJECT_ID", int()),
-            meta("DATA_OBJECT_ID", int()),
-            meta("OBJECT_TYPE", varchar()),
-            meta("CREATED", date()),
-            meta("LAST_DDL_TIME", date()),
-            meta("TIMESTAMP", varchar()),
-            meta("STATUS", varchar()),
-            meta("TEMPORARY", varchar()),
-            meta("GENERATED", varchar()),
-            meta("SECONDARY", varchar()),
-        ],
-        VirtualTable::UserSequences => vec![
-            meta_nn("SEQUENCE_NAME", varchar()),
-            meta("MIN_VALUE", int()),
-            meta("MAX_VALUE", int()),
-            meta_nn("INCREMENT_BY", int()),
-            meta_nn("CYCLE_FLAG", varchar()),
-            meta_nn("ORDER_FLAG", varchar()),
-            meta_nn("CACHE_SIZE", int()),
-            meta_nn("LAST_NUMBER", int()),
-        ],
-        VirtualTable::AllSequences => vec![
-            meta_nn("SEQUENCE_OWNER", varchar()),
-            meta_nn("SEQUENCE_NAME", varchar()),
-            meta("MIN_VALUE", int()),
-            meta("MAX_VALUE", int()),
-            meta_nn("INCREMENT_BY", int()),
-            meta_nn("CYCLE_FLAG", varchar()),
-            meta_nn("ORDER_FLAG", varchar()),
-            meta_nn("CACHE_SIZE", int()),
-            meta_nn("LAST_NUMBER", int()),
-        ],
-        VirtualTable::UserIndColumns => vec![
-            meta_nn("INDEX_NAME", varchar()),
-            meta_nn("TABLE_NAME", varchar()),
-            meta("COLUMN_NAME", varchar()),
-            meta_nn("COLUMN_POSITION", int()),
-            meta_nn("COLUMN_LENGTH", int()),
-            meta_nn("CHAR_LENGTH", int()),
-            meta_nn("DESCEND", varchar()),
-        ],
-        VirtualTable::AllIndColumns => vec![
-            meta_nn("INDEX_OWNER", varchar()),
-            meta_nn("INDEX_NAME", varchar()),
-            meta_nn("TABLE_OWNER", varchar()),
-            meta_nn("TABLE_NAME", varchar()),
-            meta("COLUMN_NAME", varchar()),
-            meta_nn("COLUMN_POSITION", int()),
-            meta_nn("COLUMN_LENGTH", int()),
-            meta_nn("CHAR_LENGTH", int()),
-            meta_nn("DESCEND", varchar()),
-        ],
-        VirtualTable::UserConstraints => vec![
-            meta("CONSTRAINT_NAME", varchar()),
-            meta("CONSTRAINT_TYPE", varchar()),
-            meta_nn("TABLE_NAME", varchar()),
-            meta("SEARCH_CONDITION", varchar()),
-            meta("R_OWNER", varchar()),
-            meta("R_CONSTRAINT_NAME", varchar()),
-            meta("DELETE_RULE", varchar()),
-            meta("STATUS", varchar()),
-            meta("DEFERRABLE", varchar()),
-            meta("DEFERRED", varchar()),
-            meta("VALIDATED", varchar()),
-            meta("GENERATED", varchar()),
-            meta("INDEX_NAME", varchar()),
-        ],
-        VirtualTable::AllConstraints => vec![
-            meta_nn("OWNER", varchar()),
-            meta("CONSTRAINT_NAME", varchar()),
-            meta("CONSTRAINT_TYPE", varchar()),
-            meta_nn("TABLE_NAME", varchar()),
-            meta("SEARCH_CONDITION", varchar()),
-            meta("R_OWNER", varchar()),
-            meta("R_CONSTRAINT_NAME", varchar()),
-            meta("DELETE_RULE", varchar()),
-            meta("STATUS", varchar()),
-            meta("DEFERRABLE", varchar()),
-            meta("DEFERRED", varchar()),
-            meta("VALIDATED", varchar()),
-            meta("GENERATED", varchar()),
-            meta("INDEX_NAME", varchar()),
-        ],
-        VirtualTable::UserConsColumns => vec![
-            meta_nn("CONSTRAINT_NAME", varchar()),
-            meta_nn("TABLE_NAME", varchar()),
-            meta_nn("COLUMN_NAME", varchar()),
-            meta("POSITION", int()),
-        ],
-        VirtualTable::AllConsColumns => vec![
-            meta_nn("OWNER", varchar()),
-            meta_nn("CONSTRAINT_NAME", varchar()),
-            meta_nn("TABLE_NAME", varchar()),
-            meta_nn("COLUMN_NAME", varchar()),
-            meta("POSITION", int()),
-        ],
+        VirtualTable::UserObjects | VirtualTable::AllObjects | VirtualTable::DbaObjects => {
+            let mut cols = Vec::new();
+            if all {
+                cols.push(meta_nn("OWNER", varchar()));
+            }
+            cols.extend([
+                meta("OBJECT_NAME", varchar()),
+                meta("SUBOBJECT_NAME", varchar()),
+                meta_nn("OBJECT_ID", int()),
+                meta("DATA_OBJECT_ID", int()),
+                meta("OBJECT_TYPE", varchar()),
+                meta("CREATED", date()),
+                meta("LAST_DDL_TIME", date()),
+                meta("TIMESTAMP", varchar()),
+                meta("STATUS", varchar()),
+                meta("TEMPORARY", varchar()),
+                meta("GENERATED", varchar()),
+                meta("SECONDARY", varchar()),
+            ]);
+            cols
+        }
+        VirtualTable::UserSequences | VirtualTable::AllSequences | VirtualTable::DbaSequences => {
+            let mut cols = Vec::new();
+            if all {
+                cols.push(meta_nn("SEQUENCE_OWNER", varchar()));
+            }
+            cols.extend([
+                meta_nn("SEQUENCE_NAME", varchar()),
+                meta("MIN_VALUE", int()),
+                meta("MAX_VALUE", int()),
+                meta_nn("INCREMENT_BY", int()),
+                meta_nn("CYCLE_FLAG", varchar()),
+                meta_nn("ORDER_FLAG", varchar()),
+                meta_nn("CACHE_SIZE", int()),
+                meta_nn("LAST_NUMBER", int()),
+            ]);
+            cols
+        }
+        VirtualTable::UserIndColumns
+        | VirtualTable::AllIndColumns
+        | VirtualTable::DbaIndColumns => {
+            let mut cols = Vec::new();
+            if all {
+                cols.push(meta_nn("INDEX_OWNER", varchar()));
+            }
+            cols.push(meta_nn("INDEX_NAME", varchar()));
+            if all {
+                cols.push(meta_nn("TABLE_OWNER", varchar()));
+            }
+            cols.extend([
+                meta_nn("TABLE_NAME", varchar()),
+                meta("COLUMN_NAME", varchar()),
+                meta_nn("COLUMN_POSITION", int()),
+                meta_nn("COLUMN_LENGTH", int()),
+                meta_nn("CHAR_LENGTH", int()),
+                meta_nn("DESCEND", varchar()),
+            ]);
+            cols
+        }
+        VirtualTable::UserConstraints
+        | VirtualTable::AllConstraints
+        | VirtualTable::DbaConstraints => {
+            let mut cols = Vec::new();
+            if all {
+                cols.push(meta_nn("OWNER", varchar()));
+            }
+            cols.extend([
+                meta("CONSTRAINT_NAME", varchar()),
+                meta("CONSTRAINT_TYPE", varchar()),
+                meta_nn("TABLE_NAME", varchar()),
+                meta("SEARCH_CONDITION", varchar()),
+                meta("R_OWNER", varchar()),
+                meta("R_CONSTRAINT_NAME", varchar()),
+                meta("DELETE_RULE", varchar()),
+                meta("STATUS", varchar()),
+                meta("DEFERRABLE", varchar()),
+                meta("DEFERRED", varchar()),
+                meta("VALIDATED", varchar()),
+                meta("GENERATED", varchar()),
+                meta("INDEX_NAME", varchar()),
+            ]);
+            cols
+        }
+        VirtualTable::UserConsColumns
+        | VirtualTable::AllConsColumns
+        | VirtualTable::DbaConsColumns => {
+            let mut cols = Vec::new();
+            if all {
+                cols.push(meta_nn("OWNER", varchar()));
+            }
+            cols.extend([
+                meta_nn("CONSTRAINT_NAME", varchar()),
+                meta_nn("TABLE_NAME", varchar()),
+                meta_nn("COLUMN_NAME", varchar()),
+                meta("POSITION", int()),
+            ]);
+            cols
+        }
     }
 }
 
-fn scan_relation_rows(
+// ---------------------------------------------------------------------------
+// Visibility and privilege checks
+// ---------------------------------------------------------------------------
+
+fn can_see_object(
+    scope: ViewScope,
+    user: &str,
+    access: Option<&Access<'_>>,
+    class: ObjectClass,
+    id: u32,
+    owner: &str,
+    name: &str,
+) -> bool {
+    match scope {
+        ViewScope::User => owner == user,
+        ViewScope::Dba => true,
+        ViewScope::All => {
+            if owner == user {
+                return true;
+            }
+            match access {
+                None => true,
+                Some(acc) => acc.sees(&ObjectRef {
+                    class,
+                    id,
+                    owner: owner.to_string(),
+                    name: name.to_string(),
+                }),
+            }
+        }
+    }
+}
+
+fn visible_tables(
+    catalog: &CatalogState,
+    scope: ViewScope,
+    user: &str,
+    access: Option<&Access<'_>>,
+) -> Vec<Arc<TableDef>> {
+    catalog
+        .tables()
+        .filter(|t| can_see_object(scope, user, access, ObjectClass::Table, t.id, &t.schema, &t.name))
+        .cloned()
+        .collect()
+}
+
+fn visible_views(
+    catalog: &CatalogState,
+    scope: ViewScope,
+    user: &str,
+    access: Option<&Access<'_>>,
+) -> Vec<Arc<ViewDef>> {
+    catalog
+        .views()
+        .filter(|v| can_see_object(scope, user, access, ObjectClass::View, v.id, &v.schema, &v.name))
+        .cloned()
+        .collect()
+}
+
+fn visible_sequences(
+    catalog: &CatalogState,
+    scope: ViewScope,
+    user: &str,
+    access: Option<&Access<'_>>,
+) -> Vec<Arc<SequenceDef>> {
+    catalog
+        .sequences_list()
+        .filter(|s| {
+            can_see_object(
+                scope,
+                user,
+                access,
+                ObjectClass::Sequence,
+                s.id,
+                &s.schema,
+                &s.name,
+            )
+        })
+        .cloned()
+        .collect()
+}
+
+// ---------------------------------------------------------------------------
+// Shared row constructors (zero duplication between lazy & fallback paths)
+// ---------------------------------------------------------------------------
+
+fn build_tab_column_row(
+    all: bool,
+    owner: &str,
+    object_name: &str,
+    column: &crate::catalog::ColumnDef,
+    column_id: i64,
+) -> Row {
+    let (precision, scale) = oracle_precision_scale(&column.data_type);
+    let data_len = oracle_data_length(&column.data_type);
+    let char_len = oracle_char_length(&column.data_type);
+    let (default_len, default_text) = match column.default_sql.as_deref() {
+        Some(text) => (
+            Value::Int64(text.len() as i64),
+            Value::Varchar(text.to_string()),
+        ),
+        None => (Value::Null, Value::Null),
+    };
+    let mut values = Vec::with_capacity(if all { 13 } else { 12 });
+    if all {
+        values.push(Value::Varchar(owner.to_string()));
+    }
+    values.extend([
+        Value::Varchar(object_name.to_string()),
+        Value::Varchar(column.name.clone()),
+        Value::Varchar(base_type_name(&column.data_type)),
+        Value::Int64(data_len),
+        Value::Varchar(if column.nullable { "Y" } else { "N" }.into()),
+        Value::Int64(column_id),
+        precision,
+        scale,
+        char_len,
+        Value::Null,
+        default_len,
+        default_text,
+    ]);
+    Row::new(values)
+}
+
+fn build_tab_col_row(
+    all: bool,
+    owner: &str,
+    object_name: &str,
+    column: &crate::catalog::ColumnDef,
+    column_id: i64,
+) -> Row {
+    let (precision, scale) = oracle_precision_scale(&column.data_type);
+    let data_len = oracle_data_length(&column.data_type);
+    let char_len = oracle_char_length(&column.data_type);
+    let (default_len, default_text) = match &column.default_sql {
+        Some(text) => (Value::Int64(text.len() as i64), Value::Varchar(text.clone())),
+        None => (Value::Null, Value::Null),
+    };
+    let nullable = if column.nullable { "Y" } else { "N" };
+    let user_generated = if column.hidden { "NO" } else { "YES" };
+    let mut values = Vec::with_capacity(if all { 17 } else { 16 });
+    if all {
+        values.push(Value::Varchar(owner.to_string()));
+    }
+    values.extend([
+        Value::Varchar(object_name.to_string()),
+        Value::Varchar(column.name.clone()),
+        Value::Varchar(base_type_name(&column.data_type)),
+        Value::Null,
+        Value::Null,
+        Value::Int64(data_len),
+        precision,
+        scale,
+        Value::Varchar(nullable.into()),
+        if column.hidden {
+            Value::Null
+        } else {
+            Value::Int64(column_id)
+        },
+        default_len,
+        default_text,
+        char_len,
+        Value::Varchar("NO".into()),
+        Value::Varchar(user_generated.into()),
+        Value::Varchar("NO".into()),
+    ]);
+    Row::new(values)
+}
+
+fn build_object_row(
+    all: bool,
+    owner: &str,
+    name: &str,
+    object_id: i64,
+    object_type: &str,
+) -> Row {
+    let mut values = Vec::with_capacity(if all { 13 } else { 12 });
+    if all {
+        values.push(Value::Varchar(owner.to_string()));
+    }
+    values.extend([
+        Value::Varchar(name.to_string()),
+        Value::Null,
+        Value::Int64(object_id),
+        Value::Null,
+        Value::Varchar(object_type.to_string()),
+        Value::Null,
+        Value::Null,
+        Value::Null,
+        Value::Varchar("VALID".into()),
+        Value::Varchar("N".into()),
+        Value::Varchar("N".into()),
+        Value::Varchar("N".into()),
+    ]);
+    Row::new(values)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_constraint_row(
+    all: bool,
+    owner: &str,
+    name: &str,
+    constraint_type: &str,
+    table_name: &str,
+    search_condition: Value,
+    r_owner: Value,
+    r_constraint_name: Value,
+    delete_rule: Value,
+    index_name: Value,
+) -> Row {
+    let generated = if name.starts_with("SYS_C") {
+        "GENERATED NAME"
+    } else {
+        "USER NAME"
+    };
+    let mut values = Vec::with_capacity(if all { 14 } else { 13 });
+    if all {
+        values.push(Value::Varchar(owner.to_string()));
+    }
+    values.extend([
+        Value::Varchar(name.to_string()),
+        Value::Varchar(constraint_type.to_string()),
+        Value::Varchar(table_name.to_string()),
+        search_condition,
+        r_owner,
+        r_constraint_name,
+        delete_rule,
+        Value::Varchar("ENABLED".into()),
+        Value::Varchar("NOT DEFERRABLE".into()),
+        Value::Varchar("IMMEDIATE".into()),
+        Value::Varchar("VALIDATED".into()),
+        Value::Varchar(generated.into()),
+        index_name,
+    ]);
+    Row::new(values)
+}
+
+fn build_cons_column_row(
+    all: bool,
+    owner: &str,
+    constraint_name: &str,
+    table_name: &str,
+    column_name: &str,
+    position: Value,
+) -> Row {
+    let mut values = Vec::with_capacity(if all { 5 } else { 4 });
+    if all {
+        values.push(Value::Varchar(owner.to_string()));
+    }
+    values.extend([
+        Value::Varchar(constraint_name.to_string()),
+        Value::Varchar(table_name.to_string()),
+        Value::Varchar(column_name.to_string()),
+        position,
+    ]);
+    Row::new(values)
+}
+
+fn parent_constraint_name(catalog: &CatalogState, fk: &ForeignKeyDef) -> Option<String> {
+    let parent = catalog.table(&fk.parent_schema, &fk.parent_table)?;
+    let mut unique_match = None;
+    for index in &parent.indexes {
+        if index.constraint.is_none() {
+            continue;
+        }
+        let cols_match = index.columns.len() == fk.parent_columns.len()
+            && index
+                .columns
+                .iter()
+                .zip(&fk.parent_columns)
+                .all(|(a, &b)| a.column_idx == b);
+        if cols_match {
+            if index.constraint == Some(ConstraintProvenance::PrimaryKey) {
+                return Some(index.name.clone());
+            }
+            if unique_match.is_none() {
+                unique_match = Some(index.name.clone());
+            }
+        }
+    }
+    unique_match
+}
+
+fn check_constraint_columns(table_def: &TableDef, check: &CheckDef) -> Vec<String> {
+    let dialect = table_def.creation.dialect;
+    let parsed = match dialect {
+        Dialect::Oracle => Parser::new(&OracleDialect {})
+            .try_with_sql(&check.expr_sql)
+            .and_then(|mut parser| parser.parse_expr()),
+        Dialect::MySql => Parser::new(&MySqlDialect {})
+            .try_with_sql(&check.expr_sql)
+            .and_then(|mut parser| parser.parse_expr()),
+    };
+    let Ok(expr) = parsed else {
+        return Vec::new();
+    };
+    let mut cols = Vec::new();
+    let _ = visit_expressions(&expr, |node| {
+        let ident = match node {
+            Expr::Identifier(ident) => Some(ident),
+            Expr::CompoundIdentifier(parts) => parts.last(),
+            _ => None,
+        };
+        if let Some(ident) = ident {
+            let name = normalize_ident(ident, dialect);
+            if table_def.column_index(&name).is_some() && !cols.contains(&name) {
+                cols.push(name);
+            }
+        }
+        std::ops::ControlFlow::<()>::Continue(())
+    });
+    cols
+}
+
+fn non_pk_not_null_columns(table_def: &TableDef) -> Vec<(usize, String)> {
+    table_def
+        .columns
+        .iter()
+        .enumerate()
+        .filter(|(idx, col)| {
+            !col.hidden && !col.nullable && !table_def.primary_key.contains(idx)
+        })
+        .map(|(idx, col)| (idx, col.name.clone()))
+        .collect()
+}
+
+fn resolve_principal_name(catalog: &CatalogState, id: u64) -> String {
+    if id == SYS_ID {
+        return "SYS".to_string();
+    }
+    if id == PUBLIC_ID {
+        return "PUBLIC".to_string();
+    }
+    for builtin in ["DBA", "CONNECT", "RESOURCE"] {
+        if catalog.grantee_id(builtin) == Some(id) {
+            return builtin.to_string();
+        }
+    }
+    catalog
+        .principals()
+        .find(|(_, p)| p.id == id)
+        .map(|(name, _)| name.to_string())
+        .or_else(|| {
+            catalog
+                .namespaces()
+                .into_iter()
+                .find(|(_, ns_id)| *ns_id == id)
+                .map(|(name, _)| name)
+        })
+        .unwrap_or_else(|| format!("ID_{id}"))
+}
+
+fn resolve_grant_object(
+    catalog: &CatalogState,
+    class: ObjectClass,
+    object: u32,
+) -> Option<(String, String)> {
+    match class {
+        ObjectClass::Table => catalog
+            .tables()
+            .find(|t| t.id == object)
+            .map(|t| (t.schema.clone(), t.name.clone())),
+        ObjectClass::View => catalog
+            .views()
+            .find(|v| v.id == object)
+            .map(|v| (v.schema.clone(), v.name.clone())),
+        ObjectClass::Sequence => catalog
+            .sequences_list()
+            .find(|s| s.id == object)
+            .map(|s| (s.schema.clone(), s.name.clone())),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Lazy snapshot-backed cursor
+// ---------------------------------------------------------------------------
+
+struct OracleCursor {
     table: VirtualTable,
-    catalog: &crate::catalog::CatalogState,
-    session_schema: &str,
-    txn: &Transaction,
-) -> Result<Vec<Row>, DbError> {
-    let mut rows = Vec::new();
-    match table {
-        VirtualTable::Dual => rows.push(Row::new(vec![Value::Varchar("X".into())])),
-        VirtualTable::Version => rows.push(Row::new(vec![Value::Varchar(
-            "TrixDB 0.1 - Oracle-compatible embedded SQL engine".into(),
-        )])),
-        VirtualTable::UserTables | VirtualTable::AllTables => {
-            let all = table == VirtualTable::AllTables;
-            for table_def in catalog.tables() {
-                if !all && table_def.schema != session_schema {
-                    continue;
-                }
-                let mut values = Vec::new();
-                if all {
-                    values.push(Value::Varchar(table_def.schema.clone()));
-                }
-                values.push(Value::Varchar(table_def.name.clone()));
-                values.push(Value::Varchar("TABLE".into()));
-                values.push(Value::Null);
-                values.push(Value::Null);
-                rows.push(Row::new(values));
-            }
+    projection: Option<Vec<usize>>,
+    tables: Vec<Arc<TableDef>>,
+    views: Vec<Arc<ViewDef>>,
+    sequences: Vec<Arc<SequenceDef>>,
+    partitions: Vec<(String, String, Vec<PartitionMeta>)>,
+    static_rows: std::vec::IntoIter<Row>,
+    phase: u8,
+    idx: usize,
+    sub_idx: usize,
+    sub_sub_idx: usize,
+    visible_col_id: i64,
+    not_null_cols: Vec<(usize, String)>,
+    check_cols: Vec<String>,
+}
+
+impl OracleCursor {
+    fn open(
+        table: VirtualTable,
+        catalog: &CatalogState,
+        ctx: &ScanContext<'_>,
+        projection: Option<&[usize]>,
+    ) -> Result<Self, DbError> {
+        let user = session_user(ctx.session);
+        let access = Access::of(catalog, user);
+        let scope = table.scope();
+        if scope == ViewScope::Dba
+            && let Some(ref acc) = access
+            && !acc.is_dba()
+        {
+            return Err(DbError::InsufficientPrivileges(
+                "DBA privilege required to query DBA_ dictionary views".into(),
+            ));
         }
-        VirtualTable::UserViews | VirtualTable::AllViews => {
-            let all = table == VirtualTable::AllViews;
-            for view_def in catalog.views() {
-                if !all && view_def.schema != session_schema {
-                    continue;
-                }
-                let mut values = Vec::new();
-                if all {
-                    values.push(Value::Varchar(view_def.schema.clone()));
-                }
-                values.push(Value::Varchar(view_def.name.clone()));
-                values.push(Value::Varchar(view_def.query_sql.clone()));
-                rows.push(Row::new(values));
-            }
+
+        let proj = projection.map(|p| p.to_vec());
+        if ctx.explain_only {
+            return Ok(Self::empty(table, proj));
         }
-        VirtualTable::UserTabColumns | VirtualTable::AllTabColumns => {
-            let all = table == VirtualTable::AllTabColumns;
-            for table_def in catalog.tables() {
-                if !all && table_def.schema != session_schema {
-                    continue;
-                }
-                let mut column_id = 0i64;
-                for column in table_def.columns.iter().filter(|column| !column.hidden) {
-                    column_id += 1;
-                    let data_len = match column.data_type {
-                        DataType::Varchar { max_len: Some(len) } => i64::from(len),
-                        DataType::Int64 => 19,
-                        DataType::Timestamp { .. } => 11,
-                        DataType::Bool => 1,
-                        _ => 22,
-                    };
-                    let nullable = if column.nullable { "Y" } else { "N" };
-                    let mut values = Vec::new();
-                    if all {
-                        values.push(Value::Varchar(table_def.schema.clone()));
+
+        let access_ref = access.as_ref();
+        let mut tables = Vec::new();
+        let mut views = Vec::new();
+        let mut sequences = Vec::new();
+        let mut partitions = Vec::new();
+        let mut static_rows = Vec::new();
+
+        match table {
+            VirtualTable::Dual => {
+                static_rows.push(Row::new(vec![Value::Varchar("X".into())]));
+            }
+            VirtualTable::Version => {
+                static_rows.push(Row::new(vec![Value::Varchar(
+                    "TrixDB 0.1 - Oracle-compatible embedded SQL engine".into(),
+                )]));
+            }
+            VirtualTable::VSession => {
+                static_rows.push(Row::new(vec![
+                    Value::Int64(1),
+                    Value::Int64(1),
+                    Value::Varchar(user.to_string()),
+                    Value::Varchar(ctx.session.schema.clone()),
+                    Value::Varchar("ACTIVE".into()),
+                    Value::Varchar("USER".into()),
+                    Value::Varchar("trixdb".into()),
+                ]));
+            }
+            VirtualTable::VDatabase => {
+                static_rows.push(Row::new(vec![
+                    Value::Int64(1),
+                    Value::Varchar("TRIXDB".into()),
+                    Value::Varchar("NOARCHIVELOG".into()),
+                    Value::Varchar("READ WRITE".into()),
+                    Value::Varchar("PRIMARY".into()),
+                    Value::Varchar(std::env::consts::OS.into()),
+                ]));
+            }
+            VirtualTable::UserUsers | VirtualTable::AllUsers | VirtualTable::DbaUsers => {
+                for (name, user_id) in catalog.namespaces() {
+                    let user_id = user_id as i64;
+                    match table {
+                        VirtualTable::AllUsers => {
+                            static_rows.push(Row::new(vec![
+                                Value::Varchar(name),
+                                Value::Int64(user_id),
+                                Value::Null,
+                            ]));
+                        }
+                        VirtualTable::DbaUsers => {
+                            static_rows.push(Row::new(vec![
+                                Value::Varchar(name),
+                                Value::Int64(user_id),
+                                Value::Varchar("OPEN".into()),
+                                Value::Null,
+                                Value::Null,
+                                Value::Null,
+                                Value::Null,
+                                Value::Null,
+                            ]));
+                        }
+                        VirtualTable::UserUsers => {
+                            if name == user {
+                                static_rows.push(Row::new(vec![
+                                    Value::Varchar(name),
+                                    Value::Int64(user_id),
+                                    Value::Varchar("OPEN".into()),
+                                    Value::Null,
+                                    Value::Null,
+                                    Value::Null,
+                                    Value::Null,
+                                    Value::Null,
+                                ]));
+                            }
+                        }
+                        _ => unreachable!(),
                     }
-                    let (precision, scale) = match column.data_type {
-                        DataType::Decimal { precision, scale } => (
-                            precision.map_or(Value::Null, |p| Value::Int64(i64::from(p))),
-                            scale.map_or(Value::Null, |s| Value::Int64(i64::from(s))),
-                        ),
-                        _ => (Value::Null, Value::Null),
-                    };
-                    let char_len = match column.data_type {
-                        DataType::Varchar { max_len: Some(len) } => Value::Int64(i64::from(len)),
-                        DataType::Varchar { max_len: None } => Value::Null,
-                        _ => Value::Int64(0),
-                    };
-                    values.extend([
-                        Value::Varchar(table_def.name.clone()),
-                        Value::Varchar(column.name.clone()),
-                        Value::Varchar(type_name(&column.data_type)),
-                        Value::Int64(data_len),
-                        Value::Varchar(nullable.into()),
-                        Value::Int64(column_id),
-                        precision,
-                        scale,
-                        char_len,
-                        Value::Null,
-                    ]);
-                    rows.push(Row::new(values));
                 }
             }
-            for view_def in catalog.views() {
-                if !all && view_def.schema != session_schema {
-                    continue;
-                }
-                for (position, column) in view_def.columns.iter().enumerate() {
-                    let data_len = match column.data_type {
-                        DataType::Varchar { max_len: Some(len) } => i64::from(len),
-                        DataType::Int64 => 19,
-                        DataType::Timestamp { .. } => 11,
-                        DataType::Bool => 1,
-                        _ => 22,
+            VirtualTable::UserTabPrivs | VirtualTable::AllTabPrivs | VirtualTable::DbaTabPrivs => {
+                let holders: Option<&std::collections::BTreeSet<u64>> =
+                    access_ref.map(|a| a.holders());
+                let user_id = access_ref.map(Access::id);
+                let is_dba = access_ref.is_some_and(Access::is_dba);
+                for (grant, grant_option) in catalog.grants() {
+                    let Privilege::Object {
+                        class,
+                        object,
+                        action,
+                    } = grant.privilege
+                    else {
+                        continue;
                     };
-                    let nullable = if column.nullable { "Y" } else { "N" };
-                    let mut values = Vec::new();
-                    if all {
-                        values.push(Value::Varchar(view_def.schema.clone()));
+                    let Some((owner, obj_name)) = resolve_grant_object(catalog, class, object)
+                    else {
+                        continue;
+                    };
+                    let visible = match scope {
+                        ViewScope::Dba => true,
+                        ViewScope::All => {
+                            if let Some(holders) = holders {
+                                is_dba
+                                    || owner == user
+                                    || holders.contains(&grant.grantee)
+                                    || user_id.is_some_and(|id| grant.grantor == id)
+                            } else {
+                                true
+                            }
+                        }
+                        ViewScope::User => {
+                            owner == user
+                                || user_id.is_some_and(|id| {
+                                    grant.grantee == id || grant.grantor == id
+                                })
+                        }
+                    };
+                    if !visible {
+                        continue;
                     }
-                    let char_len = match column.data_type {
-                        DataType::Varchar { max_len: Some(len) } => Value::Int64(i64::from(len)),
-                        DataType::Varchar { max_len: None } => Value::Null,
-                        _ => Value::Int64(0),
-                    };
-                    values.extend([
-                        Value::Varchar(view_def.name.clone()),
-                        Value::Varchar(column.name.clone()),
-                        Value::Varchar(type_name(&column.data_type)),
-                        Value::Int64(data_len),
-                        Value::Varchar(nullable.into()),
-                        Value::Int64(position as i64 + 1),
-                        Value::Null,
-                        Value::Null,
-                        char_len,
-                        Value::Null,
-                    ]);
-                    rows.push(Row::new(values));
-                }
-            }
-        }
-        VirtualTable::UserIndexes | VirtualTable::AllIndexes => {
-            let all = table == VirtualTable::AllIndexes;
-            for table_def in catalog.tables() {
-                if !all && table_def.schema != session_schema {
-                    continue;
-                }
-                for index in &table_def.indexes {
-                    let mut values = Vec::new();
-                    if all {
-                        values.push(Value::Varchar(table_def.schema.clone()));
-                    }
-                    values.extend([
-                        Value::Varchar(index.name.clone()),
-                        Value::Varchar(table_def.name.clone()),
-                        Value::Varchar(if index.unique { "UNIQUE" } else { "NONUNIQUE" }.into()),
-                        Value::Varchar(table_def.schema.clone()),
-                        Value::Null,
-                        Value::Null,
-                    ]);
-                    rows.push(Row::new(values));
-                }
-            }
-        }
-        VirtualTable::UserTabCols | VirtualTable::AllTabCols => {
-            let all = table == VirtualTable::AllTabCols;
-            let emit = |owner: &str,
-                            object_name: &str,
-                            column: &crate::catalog::ColumnDef,
-                            column_id: i64,
-                            rows: &mut Vec<Row>| {
-                let (precision, scale) = match column.data_type {
-                    DataType::Decimal { precision, scale } => (
-                        precision.map_or(Value::Null, |p| Value::Int64(i64::from(p))),
-                        scale.map_or(Value::Null, |s| Value::Int64(i64::from(s))),
-                    ),
-                    _ => (Value::Null, Value::Null),
-                };
-                let data_len = match column.data_type {
-                    DataType::Varchar { max_len: Some(len) } => i64::from(len),
-                    DataType::Int64 => 19,
-                    DataType::Timestamp { .. } => 11,
-                    DataType::Bool => 1,
-                    _ => 22,
-                };
-                let char_len = match column.data_type {
-                    DataType::Varchar { max_len: Some(len) } => Value::Int64(i64::from(len)),
-                    DataType::Varchar { max_len: None } => Value::Null,
-                    _ => Value::Int64(0),
-                };
-                let (default_len, default_text) = match &column.default_sql {
-                    Some(text) => (
-                        Value::Int64(text.len() as i64),
-                        Value::Varchar(text.clone()),
-                    ),
-                    None => (Value::Null, Value::Null),
-                };
-                let nullable = if column.nullable { "Y" } else { "N" };
-                // Hidden columns (the synthetic _ROWID) are not user
-                // generated; everything visible is. Virtual generated
-                // columns do not exist in this engine — an honest constant.
-                let user_generated = if column.hidden { "NO" } else { "YES" };
-                let mut values = Vec::new();
-                if all {
-                    values.push(Value::Varchar(owner.to_string()));
-                }
-                values.extend([
-                    Value::Varchar(object_name.to_string()),
-                    Value::Varchar(column.name.clone()),
-                    // Oracle DATA_TYPE is the BARE type name — precision,
-                    // scale and length live in their own columns. The driver
-                    // DECODEs exact type names, so parameters must not leak.
-                    Value::Varchar(base_type_name(&column.data_type)),
-                    Value::Null, // DATA_TYPE_MOD
-                    Value::Null, // DATA_TYPE_OWNER — no user-defined types
-                    Value::Int64(data_len),
-                    precision,
-                    scale,
-                    Value::Varchar(nullable.into()),
-                    if column.hidden {
-                        Value::Null
-                    } else {
-                        Value::Int64(column_id)
-                    },
-                    default_len,
-                    default_text,
-                    char_len,
-                    Value::Varchar("NO".into()),
-                    Value::Varchar(user_generated.into()),
-                    // IDENTITY columns (GENERATED AS IDENTITY) do not exist
-                    // in this engine — an honest constant, like VIRTUAL.
-                    Value::Varchar("NO".into()),
-                ]);
-                rows.push(Row::new(values));
-            };
-            for table_def in catalog.tables() {
-                if !all && table_def.schema != session_schema {
-                    continue;
-                }
-                let mut column_id = 0i64;
-                for column in &table_def.columns {
-                    if !column.hidden {
-                        column_id += 1;
-                    }
-                    emit(
-                        &table_def.schema,
-                        &table_def.name,
-                        column,
-                        column_id,
-                        &mut rows,
-                    );
-                }
-            }
-            for view_def in catalog.views() {
-                if !all && view_def.schema != session_schema {
-                    continue;
-                }
-                for (position, column) in view_def.columns.iter().enumerate() {
-                    // View columns carry no defaults/spelling beyond what the
-                    // catalog records; hidden never applies to view columns.
-                    let synthetic = crate::catalog::ColumnDef {
-                        name: column.name.clone(),
-                        data_type: column.data_type.clone(),
-                        nullable: column.nullable,
-                        hidden: false,
-                        default_sql: None,
-                        spelling: String::new(),
-                    };
-                    emit(
-                        &view_def.schema,
-                        &view_def.name,
-                        &synthetic,
-                        position as i64 + 1,
-                        &mut rows,
-                    );
-                }
-            }
-        }
-        VirtualTable::AllTypes => {
-            // Honestly empty: no user-defined type feature exists. The
-            // driver's ALL_TYPES subquery decodes to its generic fallback.
-        }
-        VirtualTable::AllTriggerCols => {
-            // Honestly empty: triggers do not exist.
-        }
-        VirtualTable::AllTabPrivs => {
-            // Honestly empty: no privilege system exists; visibility is
-            // universal rather than grant-tracked.
-        }
-        VirtualTable::AllProcedures | VirtualTable::AllArguments => {
-            // Honestly empty: no stored-procedure feature exists.
-        }
-        VirtualTable::UserUsers | VirtualTable::AllUsers => {
-            // Stable registered identities: user ids come from the
-            // persisted namespace registry, allocated once in registration
-            // order and never renumbered — creating a new schema can never
-            // shift an existing user's id (audit-b10419b repair). Every
-            // executing session registers its schema before its first
-            // statement, and object-creating DDL registers the target schema
-            // atomically, so the registry is always complete for visible
-            // objects. A catalog pin older than a registration may not show
-            // the newest user yet — consistent with transaction-pin
-            // semantics everywhere else in the dictionary.
-            for (name, user_id) in catalog.namespaces() {
-                let user_id = user_id as i64;
-                if table == VirtualTable::AllUsers {
-                    rows.push(Row::new(vec![
-                        Value::Varchar(name.clone()),
-                        Value::Int64(user_id),
-                        Value::Null,
-                    ]));
-                } else if name == session_schema {
-                    // USER_USERS: the connected session user only.
-                    rows.push(Row::new(vec![
-                        Value::Varchar(name.clone()),
-                        Value::Int64(user_id),
-                        Value::Varchar("OPEN".into()),
-                        Value::Null,
-                        Value::Null,
-                        Value::Null,
-                        Value::Null,
-                        Value::Null,
+                    static_rows.push(Row::new(vec![
+                        Value::Varchar(resolve_principal_name(catalog, grant.grantor)),
+                        Value::Varchar(resolve_principal_name(catalog, grant.grantee)),
+                        Value::Varchar(owner),
+                        Value::Varchar(obj_name),
+                        Value::Varchar(action.name().to_string()),
+                        Value::Varchar(if grant_option { "YES" } else { "NO" }.into()),
                     ]));
                 }
             }
-        }
-        VirtualTable::UserObjects | VirtualTable::AllObjects => {
-            let all = table == VirtualTable::AllObjects;
-            // Oracle OBJECT_ID is unique database-wide, but storage counters
-            // are per object type (and index ids are per table). The
-            // dictionary therefore emits a tagged composite: type tag in the
-            // high bits, scoped ids below. Encoding is deterministic and
-            // stable across DDL — never renumbered, never invented.
-            //   TABLE:    1<<48 | table_id
-            //   INDEX:    2<<48 | table_id<<24 | index_id
-            //   VIEW:     3<<48 | view_id
-            //   SEQUENCE: 4<<48 | sequence_id
-            let emit = |owner: &str,
-                            name: &str,
-                            object_id: i64,
-                            object_type: &str,
-                            rows: &mut Vec<Row>| {
-                if !all && owner != session_schema {
-                    return;
+            VirtualTable::AllTypes
+            | VirtualTable::AllTriggerCols
+            | VirtualTable::AllProcedures
+            | VirtualTable::AllArguments => {}
+            VirtualTable::UserTables
+            | VirtualTable::AllTables
+            | VirtualTable::DbaTables
+            | VirtualTable::UserIndexes
+            | VirtualTable::AllIndexes
+            | VirtualTable::DbaIndexes
+            | VirtualTable::UserIndColumns
+            | VirtualTable::AllIndColumns
+            | VirtualTable::DbaIndColumns
+            | VirtualTable::UserConstraints
+            | VirtualTable::AllConstraints
+            | VirtualTable::DbaConstraints
+            | VirtualTable::UserConsColumns
+            | VirtualTable::AllConsColumns
+            | VirtualTable::DbaConsColumns => {
+                tables = visible_tables(catalog, scope, user, access_ref);
+            }
+            VirtualTable::UserViews | VirtualTable::AllViews | VirtualTable::DbaViews => {
+                views = visible_views(catalog, scope, user, access_ref);
+            }
+            VirtualTable::UserTabColumns
+            | VirtualTable::AllTabColumns
+            | VirtualTable::DbaTabColumns
+            | VirtualTable::UserTabCols
+            | VirtualTable::AllTabCols
+            | VirtualTable::DbaTabCols => {
+                tables = visible_tables(catalog, scope, user, access_ref);
+                views = visible_views(catalog, scope, user, access_ref);
+            }
+            VirtualTable::UserObjects | VirtualTable::AllObjects | VirtualTable::DbaObjects => {
+                tables = visible_tables(catalog, scope, user, access_ref);
+                views = visible_views(catalog, scope, user, access_ref);
+                sequences = visible_sequences(catalog, scope, user, access_ref);
+            }
+            VirtualTable::UserSequences
+            | VirtualTable::AllSequences
+            | VirtualTable::DbaSequences => {
+                sequences = visible_sequences(catalog, scope, user, access_ref);
+            }
+            VirtualTable::UserTabPartitions
+            | VirtualTable::AllTabPartitions
+            | VirtualTable::DbaTabPartitions => {
+                for table_def in visible_tables(catalog, scope, user, access_ref) {
+                    if table_def.partition.is_none() {
+                        continue;
+                    }
+                    let parts = scan_partitions_visible(ctx.txn, catalog, table_def.id)?;
+                    partitions.push((table_def.schema.clone(), table_def.name.clone(), parts));
                 }
-                let mut values = Vec::new();
+            }
+        }
+
+        let not_null_cols = tables
+            .first()
+            .filter(|_| {
+                matches!(
+                    table,
+                    VirtualTable::UserConstraints
+                        | VirtualTable::AllConstraints
+                        | VirtualTable::DbaConstraints
+                        | VirtualTable::UserConsColumns
+                        | VirtualTable::AllConsColumns
+                        | VirtualTable::DbaConsColumns
+                )
+            })
+            .map(|t| non_pk_not_null_columns(t))
+            .unwrap_or_default();
+
+        Ok(Self {
+            table,
+            projection: proj,
+            tables,
+            views,
+            sequences,
+            partitions,
+            static_rows: static_rows.into_iter(),
+            phase: 0,
+            idx: 0,
+            sub_idx: 0,
+            sub_sub_idx: 0,
+            visible_col_id: 0,
+            not_null_cols,
+            check_cols: Vec::new(),
+        })
+    }
+
+    fn empty(table: VirtualTable, projection: Option<Vec<usize>>) -> Self {
+        Self {
+            table,
+            projection,
+            tables: Vec::new(),
+            views: Vec::new(),
+            sequences: Vec::new(),
+            partitions: Vec::new(),
+            static_rows: Vec::new().into_iter(),
+            phase: 0,
+            idx: 0,
+            sub_idx: 0,
+            sub_sub_idx: 0,
+            visible_col_id: 0,
+            not_null_cols: Vec::new(),
+            check_cols: Vec::new(),
+        }
+    }
+
+    fn project(&self, row: Row) -> Row {
+        if self.projection.is_none() {
+            row
+        } else {
+            Row::new(project_row(row.values, self.projection.as_deref()))
+        }
+    }
+
+    fn next_row(&mut self, catalog: &CatalogState) -> Option<Row> {
+        let all = self.table.includes_owner();
+        let row = match self.table {
+            VirtualTable::Dual
+            | VirtualTable::Version
+            | VirtualTable::VSession
+            | VirtualTable::VDatabase
+            | VirtualTable::UserUsers
+            | VirtualTable::AllUsers
+            | VirtualTable::DbaUsers
+            | VirtualTable::UserTabPrivs
+            | VirtualTable::AllTabPrivs
+            | VirtualTable::DbaTabPrivs
+            | VirtualTable::AllTypes
+            | VirtualTable::AllTriggerCols
+            | VirtualTable::AllProcedures
+            | VirtualTable::AllArguments => self.static_rows.next(),
+            VirtualTable::UserTables | VirtualTable::AllTables | VirtualTable::DbaTables => {
+                let t = self.tables.get(self.idx)?;
+                self.idx += 1;
+                let mut values = Vec::with_capacity(if all { 5 } else { 4 });
                 if all {
-                    values.push(Value::Varchar(owner.to_string()));
+                    values.push(Value::Varchar(t.schema.clone()));
                 }
                 values.extend([
-                    Value::Varchar(name.to_string()),
-                    Value::Null,
-                    Value::Int64(object_id),
-                    Value::Null,
-                    Value::Varchar(object_type.to_string()),
-                    // CREATED/LAST_DDL_TIME/TIMESTAMP: the catalog does not
-                    // yet persist DDL timestamps (catalog extension tracked
-                    // in review/oracle/PROGRESS.md); NULL, never invented.
+                    Value::Varchar(t.name.clone()),
+                    Value::Varchar("TABLE".into()),
                     Value::Null,
                     Value::Null,
-                    Value::Null,
-                    // Objects present in the committed catalog are valid and
-                    // non-temporary/non-generated by construction.
-                    Value::Varchar("VALID".into()),
-                    Value::Varchar("N".into()),
-                    Value::Varchar("N".into()),
-                    Value::Varchar("N".into()),
                 ]);
-                rows.push(Row::new(values));
-            };
-            for table_def in catalog.tables() {
-                let table_id = i64::from(table_def.id);
-                emit(
-                    &table_def.schema,
-                    &table_def.name,
-                    (1i64 << 48) | table_id,
-                    "TABLE",
-                    &mut rows,
-                );
-                for index in &table_def.indexes {
-                    emit(
-                        &table_def.schema,
-                        &index.name,
-                        (2i64 << 48) | (table_id << 24) | i64::from(index.id),
-                        "INDEX",
-                        &mut rows,
-                    );
+                Some(Row::new(values))
+            }
+            VirtualTable::UserViews | VirtualTable::AllViews | VirtualTable::DbaViews => {
+                let v = self.views.get(self.idx)?;
+                self.idx += 1;
+                let mut values = Vec::with_capacity(if all { 3 } else { 2 });
+                if all {
+                    values.push(Value::Varchar(v.schema.clone()));
+                }
+                values.push(Value::Varchar(v.name.clone()));
+                values.push(Value::Varchar(v.query_sql.clone()));
+                Some(Row::new(values))
+            }
+            VirtualTable::UserTabColumns
+            | VirtualTable::AllTabColumns
+            | VirtualTable::DbaTabColumns => self.next_tab_column(all),
+            VirtualTable::UserTabCols | VirtualTable::AllTabCols | VirtualTable::DbaTabCols => {
+                self.next_tab_col(all)
+            }
+            VirtualTable::UserIndexes | VirtualTable::AllIndexes | VirtualTable::DbaIndexes => {
+                loop {
+                    let t = self.tables.get(self.idx)?;
+                    if let Some(index) = t.indexes.get(self.sub_idx) {
+                        self.sub_idx += 1;
+                        let mut values = Vec::with_capacity(if all { 7 } else { 6 });
+                        if all {
+                            values.push(Value::Varchar(t.schema.clone()));
+                        }
+                        values.extend([
+                            Value::Varchar(index.name.clone()),
+                            Value::Varchar(t.name.clone()),
+                            Value::Varchar(if index.unique { "UNIQUE" } else { "NONUNIQUE" }.into()),
+                            Value::Varchar(t.schema.clone()),
+                            Value::Null,
+                            Value::Null,
+                        ]);
+                        return Some(self.project(Row::new(values)));
+                    }
+                    self.idx += 1;
+                    self.sub_idx = 0;
                 }
             }
-            for view_def in catalog.views() {
-                emit(
-                    &view_def.schema,
-                    &view_def.name,
-                    (3i64 << 48) | i64::from(view_def.id),
-                    "VIEW",
-                    &mut rows,
-                );
-            }
-            for seq in catalog.sequences_list() {
-                emit(
-                    &seq.schema,
-                    &seq.name,
-                    (4i64 << 48) | i64::from(seq.id),
-                    "SEQUENCE",
-                    &mut rows,
-                );
-            }
-        }
-        VirtualTable::UserSequences | VirtualTable::AllSequences => {
-            let all = table == VirtualTable::AllSequences;
-            for seq in catalog.sequences_list() {
-                if !all && seq.schema != session_schema {
-                    continue;
+            VirtualTable::UserIndColumns
+            | VirtualTable::AllIndColumns
+            | VirtualTable::DbaIndColumns => {
+                loop {
+                    let t = self.tables.get(self.idx)?;
+                    let Some(index) = t.indexes.get(self.sub_idx) else {
+                        self.idx += 1;
+                        self.sub_idx = 0;
+                        self.sub_sub_idx = 0;
+                        continue;
+                    };
+                    let Some(index_column) = index.columns.get(self.sub_sub_idx) else {
+                        self.sub_idx += 1;
+                        self.sub_sub_idx = 0;
+                        continue;
+                    };
+                    let pos = self.sub_sub_idx as i64 + 1;
+                    self.sub_sub_idx += 1;
+                    let Some(column) = t.columns.get(index_column.column_idx) else {
+                        continue;
+                    };
+                    let data_len = oracle_data_length(&column.data_type);
+                    let mut values = Vec::with_capacity(if all { 9 } else { 7 });
+                    if all {
+                        values.push(Value::Varchar(t.schema.clone()));
+                    }
+                    values.push(Value::Varchar(index.name.clone()));
+                    if all {
+                        values.push(Value::Varchar(t.schema.clone()));
+                    }
+                    values.extend([
+                        Value::Varchar(t.name.clone()),
+                        Value::Varchar(column.name.clone()),
+                        Value::Int64(pos),
+                        Value::Int64(data_len),
+                        Value::Int64(match column.data_type {
+                            DataType::Varchar { .. } => data_len,
+                            _ => 0,
+                        }),
+                        Value::Varchar(if index_column.desc { "DESC" } else { "ASC" }.into()),
+                    ]);
+                    return Some(self.project(Row::new(values)));
                 }
-                let mut values = Vec::new();
+            }
+            VirtualTable::UserObjects | VirtualTable::AllObjects | VirtualTable::DbaObjects => {
+                self.next_object(all)
+            }
+            VirtualTable::UserSequences
+            | VirtualTable::AllSequences
+            | VirtualTable::DbaSequences => {
+                let seq = self.sequences.get(self.idx)?;
+                self.idx += 1;
+                let mut values = Vec::with_capacity(if all { 9 } else { 8 });
                 if all {
                     values.push(Value::Varchar(seq.schema.clone()));
                 }
@@ -858,171 +1370,439 @@ fn scan_relation_rows(
                     seq.max_value.map(Value::Int64).unwrap_or(Value::Null),
                     Value::Int64(seq.increment),
                     Value::Varchar(if seq.cycle { "Y" } else { "N" }.into()),
-                    // ORDER_FLAG: no ordering-guarantee infrastructure — 'N'
-                    // is the honest sequence behavior. CACHE_SIZE is 0: no
-                    // caching layer exists.
                     Value::Varchar("N".into()),
                     Value::Int64(0),
-                    // LAST_NUMBER is runtime sequence state, not catalog
-                    // state; exposing it requires the sequence store and is
-                    // tracked in review/oracle/PROGRESS.md.
                     Value::Null,
                 ]);
-                rows.push(Row::new(values));
+                Some(Row::new(values))
             }
-        }
-        VirtualTable::UserIndColumns | VirtualTable::AllIndColumns => {
-            let all = table == VirtualTable::AllIndColumns;
-            for table_def in catalog.tables() {
-                if !all && table_def.schema != session_schema {
-                    continue;
-                }
-                for index in &table_def.indexes {
-                    for (position, index_column) in index.columns.iter().enumerate() {
-                        let Some(column) = table_def.columns.get(index_column.column_idx) else {
-                            continue;
-                        };
-                        let data_len = match column.data_type {
-                            DataType::Varchar { max_len: Some(len) } => i64::from(len),
-                            DataType::Int64 => 19,
-                            DataType::Timestamp { .. } => 11,
-                            DataType::Bool => 1,
-                            _ => 22,
-                        };
-                        let mut values = Vec::new();
-                        if all {
-                            values.push(Value::Varchar(table_def.schema.clone()));
-                        }
-                        values.push(Value::Varchar(index.name.clone()));
-                        if all {
-                            values.push(Value::Varchar(table_def.schema.clone()));
-                        }
-                        values.extend([
-                            Value::Varchar(table_def.name.clone()),
-                            Value::Varchar(column.name.clone()),
-                            Value::Int64(position as i64 + 1),
-                            Value::Int64(data_len),
-                            Value::Int64(match column.data_type {
-                                DataType::Varchar { .. } => data_len,
-                                _ => 0,
-                            }),
-                            Value::Varchar(if index_column.desc { "DESC" } else { "ASC" }.into()),
-                        ]);
-                        rows.push(Row::new(values));
-                    }
-                }
-            }
-        }
-        VirtualTable::UserConstraints | VirtualTable::AllConstraints => {
-            // Constraint visibility is provenance-driven: only indexes that
-            // back declared constraints appear here. A standalone CREATE
-            // UNIQUE INDEX enforces uniqueness but is not a constraint —
-            // Oracle-verified behavior (audit-b10419b repair: bare unique
-            // indexes must not invent 'U' rows). Enforcement is total and
-            // immediate — STATUS/DEFERRABLE/VALIDATED below are not
-            // decorative, they are the engine's only behavior.
-            let all = table == VirtualTable::AllConstraints;
-            for table_def in catalog.tables() {
-                if !all && table_def.schema != session_schema {
-                    continue;
-                }
-                for index in &table_def.indexes {
-                    let Some(provenance) = index.constraint else {
+            VirtualTable::UserConstraints
+            | VirtualTable::AllConstraints
+            | VirtualTable::DbaConstraints => self.next_constraint(all, catalog),
+            VirtualTable::UserConsColumns
+            | VirtualTable::AllConsColumns
+            | VirtualTable::DbaConsColumns => self.next_cons_column(all),
+            VirtualTable::UserTabPartitions
+            | VirtualTable::AllTabPartitions
+            | VirtualTable::DbaTabPartitions => {
+                loop {
+                    let (owner, table_name, parts) = self.partitions.get(self.idx)?;
+                    let Some(part) = parts.get(self.sub_idx) else {
+                        self.idx += 1;
+                        self.sub_idx = 0;
                         continue;
                     };
-                    let constraint_type = match provenance {
-                        crate::catalog::ConstraintProvenance::PrimaryKey => "P",
-                        crate::catalog::ConstraintProvenance::Unique => "U",
-                    };
-                    let generated = if index.name.starts_with("SYS_C") {
-                        "GENERATED NAME"
-                    } else {
-                        "USER NAME"
-                    };
-                    let mut values = Vec::new();
+                    let pos = self.sub_idx as i64 + 1;
+                    self.sub_idx += 1;
+                    let mut values = Vec::with_capacity(if all { 5 } else { 4 });
                     if all {
-                        values.push(Value::Varchar(table_def.schema.clone()));
+                        values.push(Value::Varchar(owner.clone()));
                     }
                     values.extend([
-                        Value::Varchar(index.name.clone()),
-                        Value::Varchar(constraint_type.into()),
-                        Value::Varchar(table_def.name.clone()),
-                        Value::Null,
-                        Value::Null,
-                        Value::Null,
-                        Value::Null,
-                        Value::Varchar("ENABLED".into()),
-                        Value::Varchar("NOT DEFERRABLE".into()),
-                        Value::Varchar("IMMEDIATE".into()),
-                        Value::Varchar("VALIDATED".into()),
-                        Value::Varchar(generated.into()),
-                        Value::Varchar(index.name.clone()),
-                    ]);
-                    rows.push(Row::new(values));
-                }
-            }
-        }
-        VirtualTable::UserConsColumns | VirtualTable::AllConsColumns => {
-            let all = table == VirtualTable::AllConsColumns;
-            for table_def in catalog.tables() {
-                if !all && table_def.schema != session_schema {
-                    continue;
-                }
-                for index in &table_def.indexes {
-                    if index.constraint.is_none() {
-                        continue;
-                    }
-                    for (position, index_column) in index.columns.iter().enumerate() {
-                        let Some(column) = table_def.columns.get(index_column.column_idx) else {
-                            continue;
-                        };
-                        let mut values = Vec::new();
-                        if all {
-                            values.push(Value::Varchar(table_def.schema.clone()));
-                        }
-                        values.extend([
-                            Value::Varchar(index.name.clone()),
-                            Value::Varchar(table_def.name.clone()),
-                            Value::Varchar(column.name.clone()),
-                            Value::Int64(position as i64 + 1),
-                        ]);
-                        rows.push(Row::new(values));
-                    }
-                }
-            }
-        }
-        VirtualTable::UserTabPartitions | VirtualTable::AllTabPartitions => {
-            let all = table == VirtualTable::AllTabPartitions;
-            for table_def in catalog.tables() {
-                if table_def.partition.is_none() || (!all && table_def.schema != session_schema) {
-                    continue;
-                }
-                for (position, part) in scan_partitions_visible(txn, catalog, table_def.id)?
-                    .iter()
-                    .enumerate()
-                {
-                    let mut values = Vec::new();
-                    if all {
-                        values.push(Value::Varchar(table_def.schema.clone()));
-                    }
-                    values.extend([
-                        Value::Varchar(table_def.name.clone()),
+                        Value::Varchar(table_name.clone()),
                         Value::Varchar(part.name.clone()),
-                        Value::Int64(position as i64 + 1),
+                        Value::Int64(pos),
                         Value::Varchar(timestamp_to_string(part.high_bound)),
                     ]);
-                    rows.push(Row::new(values));
+                    return Some(self.project(Row::new(values)));
+                }
+            }
+        }?;
+        Some(self.project(row))
+    }
+
+    fn next_tab_column(&mut self, all: bool) -> Option<Row> {
+        loop {
+            if self.phase == 0 {
+                if let Some(t) = self.tables.get(self.idx) {
+                    if let Some(col) = t.columns.get(self.sub_idx) {
+                        self.sub_idx += 1;
+                        if col.hidden {
+                            continue;
+                        }
+                        self.visible_col_id += 1;
+                        return Some(build_tab_column_row(
+                            all,
+                            &t.schema,
+                            &t.name,
+                            col,
+                            self.visible_col_id,
+                        ));
+                    }
+                    self.idx += 1;
+                    self.sub_idx = 0;
+                    self.visible_col_id = 0;
+                    continue;
+                }
+                self.phase = 1;
+                self.idx = 0;
+                self.sub_idx = 0;
+            }
+            let v = self.views.get(self.idx)?;
+            if let Some(col) = v.columns.get(self.sub_idx) {
+                let col_id = self.sub_idx as i64 + 1;
+                self.sub_idx += 1;
+                return Some(build_tab_column_row(
+                    all,
+                    &v.schema,
+                    &v.name,
+                    col,
+                    col_id,
+                ));
+            }
+            self.idx += 1;
+            self.sub_idx = 0;
+        }
+    }
+
+    fn next_tab_col(&mut self, all: bool) -> Option<Row> {
+        loop {
+            if self.phase == 0 {
+                if let Some(t) = self.tables.get(self.idx) {
+                    if let Some(col) = t.columns.get(self.sub_idx) {
+                        self.sub_idx += 1;
+                        if !col.hidden {
+                            self.visible_col_id += 1;
+                        }
+                        return Some(build_tab_col_row(
+                            all,
+                            &t.schema,
+                            &t.name,
+                            col,
+                            self.visible_col_id,
+                        ));
+                    }
+                    self.idx += 1;
+                    self.sub_idx = 0;
+                    self.visible_col_id = 0;
+                    continue;
+                }
+                self.phase = 1;
+                self.idx = 0;
+                self.sub_idx = 0;
+            }
+            let v = self.views.get(self.idx)?;
+            if let Some(col) = v.columns.get(self.sub_idx) {
+                let col_id = self.sub_idx as i64 + 1;
+                self.sub_idx += 1;
+                let synthetic = crate::catalog::ColumnDef {
+                    name: col.name.clone(),
+                    data_type: col.data_type.clone(),
+                    nullable: col.nullable,
+                    hidden: false,
+                    default_sql: col.default_sql.clone(),
+                    spelling: String::new(),
+                };
+                return Some(build_tab_col_row(all, &v.schema, &v.name, &synthetic, col_id));
+            }
+            self.idx += 1;
+            self.sub_idx = 0;
+        }
+    }
+
+    fn next_object(&mut self, all: bool) -> Option<Row> {
+        loop {
+            if self.phase == 0 {
+                if let Some(t) = self.tables.get(self.idx) {
+                    let table_id = i64::from(t.id);
+                    if self.sub_idx == 0 {
+                        self.sub_idx = 1;
+                        return Some(build_object_row(
+                            all,
+                            &t.schema,
+                            &t.name,
+                            (1i64 << 48) | table_id,
+                            "TABLE",
+                        ));
+                    }
+                    if let Some(index) = t.indexes.get(self.sub_idx - 1) {
+                        self.sub_idx += 1;
+                        return Some(build_object_row(
+                            all,
+                            &t.schema,
+                            &index.name,
+                            (2i64 << 48) | (table_id << 24) | i64::from(index.id),
+                            "INDEX",
+                        ));
+                    }
+                    self.idx += 1;
+                    self.sub_idx = 0;
+                    continue;
+                }
+                self.phase = 1;
+                self.idx = 0;
+            }
+            if self.phase == 1 {
+                if let Some(v) = self.views.get(self.idx) {
+                    self.idx += 1;
+                    return Some(build_object_row(
+                        all,
+                        &v.schema,
+                        &v.name,
+                        (3i64 << 48) | i64::from(v.id),
+                        "VIEW",
+                    ));
+                }
+                self.phase = 2;
+                self.idx = 0;
+            }
+            let seq = self.sequences.get(self.idx)?;
+            self.idx += 1;
+            return Some(build_object_row(
+                all,
+                &seq.schema,
+                &seq.name,
+                (4i64 << 48) | i64::from(seq.id),
+                "SEQUENCE",
+            ));
+        }
+    }
+
+    fn advance_constraint_table(&mut self) {
+        self.idx += 1;
+        self.phase = 0;
+        self.sub_idx = 0;
+        self.sub_sub_idx = 0;
+        self.check_cols.clear();
+        self.not_null_cols = self
+            .tables
+            .get(self.idx)
+            .map(|t| non_pk_not_null_columns(t))
+            .unwrap_or_default();
+    }
+
+    fn next_constraint(&mut self, all: bool, catalog: &CatalogState) -> Option<Row> {
+        loop {
+            let t = self.tables.get(self.idx)?;
+            match self.phase {
+                0 => {
+                    if let Some(index) = t.indexes.get(self.sub_idx) {
+                        self.sub_idx += 1;
+                        let Some(provenance) = index.constraint else {
+                            continue;
+                        };
+                        let constraint_type = match provenance {
+                            ConstraintProvenance::PrimaryKey => "P",
+                            ConstraintProvenance::Unique => "U",
+                        };
+                        return Some(build_constraint_row(
+                            all,
+                            &t.schema,
+                            &index.name,
+                            constraint_type,
+                            &t.name,
+                            Value::Null,
+                            Value::Null,
+                            Value::Null,
+                            Value::Null,
+                            Value::Varchar(index.name.clone()),
+                        ));
+                    }
+                    self.phase = 1;
+                    self.sub_idx = 0;
+                }
+                1 => {
+                    if let Some(check) = t.checks.get(self.sub_idx) {
+                        self.sub_idx += 1;
+                        return Some(build_constraint_row(
+                            all,
+                            &t.schema,
+                            &check.name,
+                            "C",
+                            &t.name,
+                            Value::Varchar(check.expr_sql.clone()),
+                            Value::Null,
+                            Value::Null,
+                            Value::Null,
+                            Value::Null,
+                        ));
+                    }
+                    self.phase = 2;
+                    self.sub_idx = 0;
+                }
+                2 => {
+                    if let Some((col_idx, col_name)) = self.not_null_cols.get(self.sub_idx) {
+                        let name = format!("SYS_C{}_NN{}", t.id, col_idx);
+                        let cond = format!("\"{col_name}\" IS NOT NULL");
+                        self.sub_idx += 1;
+                        return Some(build_constraint_row(
+                            all,
+                            &t.schema,
+                            &name,
+                            "C",
+                            &t.name,
+                            Value::Varchar(cond),
+                            Value::Null,
+                            Value::Null,
+                            Value::Null,
+                            Value::Null,
+                        ));
+                    }
+                    self.phase = 3;
+                    self.sub_idx = 0;
+                }
+                _ => {
+                    if let Some(fk) = t.foreign_keys.get(self.sub_idx) {
+                        self.sub_idx += 1;
+                        let r_constraint_name = parent_constraint_name(catalog, fk)
+                            .map(Value::Varchar)
+                            .unwrap_or(Value::Null);
+                        let delete_rule = match fk.on_delete {
+                            DeleteRule::NoAction => "NO ACTION",
+                            DeleteRule::Cascade => "CASCADE",
+                            DeleteRule::SetNull => "SET NULL",
+                        };
+                        return Some(build_constraint_row(
+                            all,
+                            &t.schema,
+                            &fk.name,
+                            "R",
+                            &t.name,
+                            Value::Null,
+                            Value::Varchar(fk.parent_schema.clone()),
+                            r_constraint_name,
+                            Value::Varchar(delete_rule.into()),
+                            Value::Null,
+                        ));
+                    }
+                    self.advance_constraint_table();
                 }
             }
         }
     }
-    Ok(rows)
+
+    fn next_cons_column(&mut self, all: bool) -> Option<Row> {
+        loop {
+            let t = self.tables.get(self.idx)?;
+            match self.phase {
+                0 => {
+                    let Some(index) = t.indexes.get(self.sub_idx) else {
+                        self.phase = 1;
+                        self.sub_idx = 0;
+                        self.sub_sub_idx = 0;
+                        continue;
+                    };
+                    if index.constraint.is_none() {
+                        self.sub_idx += 1;
+                        self.sub_sub_idx = 0;
+                        continue;
+                    }
+                    let Some(index_column) = index.columns.get(self.sub_sub_idx) else {
+                        self.sub_idx += 1;
+                        self.sub_sub_idx = 0;
+                        continue;
+                    };
+                    let pos = self.sub_sub_idx as i64 + 1;
+                    self.sub_sub_idx += 1;
+                    let Some(column) = t.columns.get(index_column.column_idx) else {
+                        continue;
+                    };
+                    return Some(build_cons_column_row(
+                        all,
+                        &t.schema,
+                        &index.name,
+                        &t.name,
+                        &column.name,
+                        Value::Int64(pos),
+                    ));
+                }
+                1 => {
+                    let Some(check) = t.checks.get(self.sub_idx) else {
+                        self.phase = 2;
+                        self.sub_idx = 0;
+                        self.sub_sub_idx = 0;
+                        self.check_cols.clear();
+                        continue;
+                    };
+                    if self.sub_sub_idx == 0 {
+                        self.check_cols = check_constraint_columns(t, check);
+                    }
+                    let Some(col_name) = self.check_cols.get(self.sub_sub_idx) else {
+                        self.sub_idx += 1;
+                        self.sub_sub_idx = 0;
+                        self.check_cols.clear();
+                        continue;
+                    };
+                    self.sub_sub_idx += 1;
+                    return Some(build_cons_column_row(
+                        all,
+                        &t.schema,
+                        &check.name,
+                        &t.name,
+                        col_name,
+                        Value::Null,
+                    ));
+                }
+                2 => {
+                    if let Some((col_idx, col_name)) = self.not_null_cols.get(self.sub_idx) {
+                        let name = format!("SYS_C{}_NN{}", t.id, col_idx);
+                        self.sub_idx += 1;
+                        return Some(build_cons_column_row(
+                            all,
+                            &t.schema,
+                            &name,
+                            &t.name,
+                            col_name,
+                            Value::Null,
+                        ));
+                    }
+                    self.phase = 3;
+                    self.sub_idx = 0;
+                    self.sub_sub_idx = 0;
+                }
+                _ => {
+                    let Some(fk) = t.foreign_keys.get(self.sub_idx) else {
+                        self.advance_constraint_table();
+                        continue;
+                    };
+                    let Some(&col_idx) = fk.columns.get(self.sub_sub_idx) else {
+                        self.sub_idx += 1;
+                        self.sub_sub_idx = 0;
+                        continue;
+                    };
+                    let pos = self.sub_sub_idx as i64 + 1;
+                    self.sub_sub_idx += 1;
+                    let Some(column) = t.columns.get(col_idx) else {
+                        continue;
+                    };
+                    return Some(build_cons_column_row(
+                        all,
+                        &t.schema,
+                        &fk.name,
+                        &t.name,
+                        &column.name,
+                        Value::Int64(pos),
+                    ));
+                }
+            }
+        }
+    }
 }
 
+struct OracleRowStream {
+    catalog: Arc<CatalogState>,
+    cursor: OracleCursor,
+    cancel: crate::cancel::Cancel,
+    polled: usize,
+}
+
+impl Iterator for OracleRowStream {
+    type Item = Result<Row, DbError>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.polled.is_multiple_of(256)
+            && let Err(error) = self.cancel.check()
+        {
+            return Some(Err(error));
+        }
+        self.polled += 1;
+        self.cursor.next_row(&self.catalog).map(Ok)
+    }
+}
 
 /// One Oracle dictionary relation behind the framework trait. Scanning
-/// delegates to the catalog-derived row production above; projections are
-/// applied at output-row construction.
+/// delegates to the lazy catalog-derived cursor above; projections are applied
+/// at output-row construction.
 struct OracleRelation {
     table: VirtualTable,
 }
@@ -1037,15 +1817,28 @@ impl SystemRelation for OracleRelation {
         ctx: &ScanContext<'_>,
         projection: Option<&[usize]>,
     ) -> Result<RowStream, DbError> {
-        let rows = scan_relation_rows(self.table, ctx.catalog, &ctx.session.schema, ctx.txn)?;
-        let projected: Vec<Result<Row, DbError>> = rows
-            .into_iter()
-            .map(|row| {
-                let values = crate::sysrel::project_row(row.values, projection);
-                Ok(Row::new(values))
-            })
-            .collect();
-        Ok(Box::new(projected.into_iter()))
+        let mut cursor = OracleCursor::open(self.table, ctx.catalog, ctx, projection)?;
+        if ctx.explain_only {
+            return Ok(Box::new(std::iter::empty()));
+        }
+        if let Some(pin) = &ctx.catalog_pin {
+            return Ok(Box::new(OracleRowStream {
+                catalog: Arc::clone(pin),
+                cursor,
+                cancel: ctx.cancel.clone(),
+                polled: 0,
+            }));
+        }
+        let mut rows = Vec::new();
+        let mut polled = 0usize;
+        while let Some(row) = cursor.next_row(ctx.catalog) {
+            if polled.is_multiple_of(256) {
+                ctx.cancel.check()?;
+            }
+            polled += 1;
+            rows.push(Ok(row));
+        }
+        Ok(Box::new(rows.into_iter()))
     }
 }
 

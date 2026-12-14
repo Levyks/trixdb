@@ -18,6 +18,155 @@ use crate::Result;
 use crate::backend::TrixdbBackend;
 use crate::convert::{bind_to_value, column_meta, db_error, encode_value};
 
+fn read_only_error() -> Error {
+    db_error(trixdb_core::DbError::InsufficientPrivileges(
+        "connection is read-only".into(),
+    ))
+}
+
+fn is_read_only_statement(statement: &sqlparser::ast::Statement) -> bool {
+    use sqlparser::ast::{Set, Statement};
+    match statement {
+        Statement::Query(_)
+        | Statement::Explain { .. }
+        | Statement::Commit { .. }
+        | Statement::Rollback { .. }
+        | Statement::Savepoint { .. }
+        | Statement::ReleaseSavepoint { .. }
+        | Statement::StartTransaction { .. }
+        | Statement::ShowTables { .. } => true,
+        Statement::Set(Set::SetTransaction { .. }) => true,
+        Statement::Set(Set::SingleAssignment { variable, .. })
+            if variable
+                .0
+                .last()
+                .and_then(|part| part.as_ident())
+                .is_some_and(|ident| ident.value.eq_ignore_ascii_case("autocommit")) =>
+        {
+            true
+        }
+        _ => false,
+    }
+}
+
+fn leading_words(sql: &str) -> (Option<String>, Option<String>) {
+    let bytes = sql.as_bytes();
+    let mut i = 0usize;
+    let mut words = Vec::with_capacity(2);
+    while i < bytes.len() && words.len() < 2 {
+        match bytes[i] {
+            b' ' | b'\t' | b'\r' | b'\n' => i += 1,
+            b'-' if i + 1 < bytes.len() && bytes[i + 1] == b'-' => {
+                while i < bytes.len() && bytes[i] != b'\n' {
+                    i += 1;
+                }
+            }
+            b'/' if i + 1 < bytes.len() && bytes[i + 1] == b'*' => {
+                i += 2;
+                while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                    i += 1;
+                }
+                i = (i + 2).min(bytes.len());
+            }
+            b if b.is_ascii_alphabetic() => {
+                let start = i;
+                while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                    i += 1;
+                }
+                words.push(sql[start..i].to_ascii_uppercase());
+            }
+            _ => break,
+        }
+    }
+    (words.first().cloned(), words.get(1).cloned())
+}
+
+fn looks_mutating_keyword(sql: &str) -> bool {
+    let (first, second) = leading_words(sql);
+    let Some(first) = first else {
+        return false;
+    };
+    if first == "ALTER" {
+        return second.as_deref() != Some("SESSION");
+    }
+    matches!(
+        first.as_str(),
+        "INSERT"
+            | "UPDATE"
+            | "DELETE"
+            | "MERGE"
+            | "CREATE"
+            | "DROP"
+            | "TRUNCATE"
+            | "GRANT"
+            | "REVOKE"
+            | "RENAME"
+            | "REPLACE"
+            | "CALL"
+            | "LOCK"
+            | "COMMENT"
+            | "FLASHBACK"
+            | "PURGE"
+            | "ANALYZE"
+    )
+}
+
+fn check_read_only(sql: &str) -> Result<()> {
+    if crate::backend::alter_session_setting(sql.trim()).is_some() {
+        return Ok(());
+    }
+    if trixdb_sql::plsql::is_plsql_block(sql) {
+        let block = trixdb_sql::plsql::parse_block(sql).map_err(|_| read_only_error())?;
+        for stmt in &block.statements {
+            match stmt {
+                trixdb_sql::plsql::PlsqlStatement::Null
+                | trixdb_sql::plsql::PlsqlStatement::Assign { .. } => {}
+                trixdb_sql::plsql::PlsqlStatement::OpenFor { select_sql, .. } => {
+                    let parsed = trixdb_sql::plsql::parse_open_query(select_sql)
+                        .map_err(|_| read_only_error())?;
+                    if !is_read_only_statement(&parsed) {
+                        return Err(read_only_error());
+                    }
+                }
+                trixdb_sql::plsql::PlsqlStatement::ProcedureCall { name }
+                    if name.eq_ignore_ascii_case("DBMS_STATS.GATHER_TABLE_STATS") => {}
+                trixdb_sql::plsql::PlsqlStatement::ProcedureCall { .. } => {
+                    return Err(read_only_error());
+                }
+            }
+        }
+        return Ok(());
+    }
+    let Ok(statements) = trixdb_sql::parser::split_statements(sql) else {
+        if looks_mutating_keyword(sql) {
+            return Err(read_only_error());
+        }
+        return Ok(());
+    };
+    for stmt in statements {
+        match trixdb_sql::parser::parse_statement(&stmt, trixdb_sql::Dialect::Oracle) {
+            Ok(parsed) => {
+                if let Some(account) = &parsed.account {
+                    if !matches!(
+                        account.as_ref(),
+                        trixdb_sql::account::AccountStatement::AlterSession(_)
+                    ) {
+                        return Err(read_only_error());
+                    }
+                } else if !is_read_only_statement(&parsed.statement) {
+                    return Err(read_only_error());
+                }
+            }
+            Err(_) => {
+                if looks_mutating_keyword(&stmt) {
+                    return Err(read_only_error());
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 fn build_typed_reply<R: AsyncRuntime>(
     outcome: Outcome,
     caps: DescribeCaps,
@@ -195,6 +344,13 @@ impl<R: AsyncRuntime> BackendSession for TrixdbBackend<R> {
         let sql = layout
             .render_with(&request.statement.sql, |slot, _| format!(":{}", slot + 1))
             .map_err(|e| Error::DataConversionError(e.to_string()))?;
+
+        if self.read_only {
+            if matches!(request.input, Input::Batch(_)) {
+                return Err(read_only_error());
+            }
+            check_read_only(&sql)?;
+        }
 
         let describe = request.describe;
         let auto_commit = request.auto_commit;

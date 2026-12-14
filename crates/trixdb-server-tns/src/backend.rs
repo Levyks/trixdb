@@ -10,11 +10,23 @@ use trixdb_sql::{Engine, Session, SessionConfig};
 pub struct TrixdbBackendFactory<R: AsyncRuntime> {
     engine: Engine,
     runtime: R,
+    read_only: bool,
 }
 
 impl<R: AsyncRuntime> TrixdbBackendFactory<R> {
     pub fn with_runtime(engine: Engine, runtime: R) -> Self {
-        Self { engine, runtime }
+        Self {
+            engine,
+            runtime,
+            read_only: false,
+        }
+    }
+
+    /// Enforce a listener-level read-only boundary on sessions created by
+    /// this factory.
+    pub fn read_only(mut self, read_only: bool) -> Self {
+        self.read_only = read_only;
+        self
     }
 }
 
@@ -29,19 +41,32 @@ impl<R: AsyncRuntime> TrixdbBackendFactory<R> {
     /// Open one backend session as the concrete typed `BackendSession`.
     pub async fn open_typed(&self, login: LoginContext) -> Result<Arc<TrixdbBackend<R>>> {
         let mut config = SessionConfig::oracle();
-        // Oracle's USER and default SCHEMA are the same namespace. Preserve
-        // quoted/mixed-case usernames only insofar as the wire client sends
-        // them; unquoted Oracle usernames normally arrive uppercase already.
-        config.schema = login.username.to_ascii_uppercase();
-        let session = self
+        // Oracle's USER and default SCHEMA are the same namespace. Fold
+        // unquoted names to uppercase and enforce `CREATE SESSION` / grants
+        // whenever the user exists as a catalog principal.
+        let username = trixdb_sql::ident::fold_unquoted(
+            login.username.trim(),
+            trixdb_sql::Dialect::Oracle,
+        );
+        config.schema = username.clone();
+        let is_catalog_user = self
             .engine
-            .login(config)
-            .map_err(crate::convert::db_error)?;
+            .catalog()
+            .pin()
+            .principal(&username)
+            .is_some_and(|p| p.kind == trixdb_sql::security::PrincipalKind::User);
+        let session = if is_catalog_user {
+            self.engine.login_user(config)
+        } else {
+            self.engine.login(config)
+        }
+        .map_err(crate::convert::db_error)?;
         let cancellation = session.cancellation();
         Ok(Arc::new(TrixdbBackend {
             session: Arc::new(StdMutex::new(session)),
             cancellation,
             runtime: self.runtime.clone(),
+            read_only: self.read_only,
         }))
     }
 }
@@ -67,6 +92,7 @@ pub struct TrixdbBackend<R: AsyncRuntime> {
     /// that `execute` holds for the whole statement (W1.2).
     cancellation: trixdb_sql::cancel::CancelHandle,
     pub(crate) runtime: R,
+    pub(crate) read_only: bool,
 }
 
 impl<R: AsyncRuntime> TrixdbBackend<R> {

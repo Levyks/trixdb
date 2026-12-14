@@ -58,7 +58,7 @@ use std::path::Path;
 
 pub use trixdb_core::{ColumnMeta, DataType, DbError, Row, Value};
 #[cfg(any(feature = "tns", feature = "tns-smol"))]
-pub use trixdb_server_tns::{AsyncRuntime, TnsError, TnsHandle, TnsOptions};
+pub use trixdb_server_tns::{AsyncRuntime, Credentials, TnsError, TnsHandle, TnsOptions};
 #[cfg(feature = "tns-smol")]
 pub use trixdb_server_tns::SmolRuntime;
 #[cfg(feature = "tns")]
@@ -200,6 +200,39 @@ impl Database {
     /// with `CREATE USER` is subject to its grants; see [`Engine::login`].
     pub fn login(&self, config: SessionConfig) -> Result<Session, DbError> {
         self.engine.login(config)
+    }
+
+    /// Create a bootstrap `DBA` user with `password` if `user` does not yet
+    /// exist in the catalog. Existing users (including rotated passwords) are
+    /// never overwritten.
+    pub fn ensure_bootstrap_admin(&self, user: &str, password: &str) -> Result<(), DbError> {
+        let trimmed = user.trim();
+        if trimmed.is_empty() {
+            return Err(DbError::Syntax(
+                "bootstrap admin username cannot be empty".into(),
+            ));
+        }
+        if password.is_empty() {
+            return Err(DbError::Syntax(
+                "bootstrap admin password cannot be empty".into(),
+            ));
+        }
+        let normalized = trixdb_sql::ident::fold_unquoted(trimmed, Dialect::Oracle);
+        if let Some(existing) = self.engine.catalog().pin().principal(&normalized) {
+            return match existing.kind {
+                trixdb_sql::security::PrincipalKind::User => Ok(()),
+                trixdb_sql::security::PrincipalKind::Role => Err(DbError::NameConflict(normalized)),
+            };
+        }
+        let mut session = self.session();
+        let quoted_user = format!("\"{}\"", normalized.replace('"', "\"\""));
+        let quoted_password = format!("\"{}\"", password.replace('"', "\"\""));
+        session.execute(
+            &format!("CREATE USER {quoted_user} IDENTIFIED BY {quoted_password}"),
+            &[],
+        )?;
+        session.execute(&format!("GRANT DBA TO {quoted_user}"), &[])?;
+        Ok(())
     }
 
     /// Start an Oracle-compatible TNS/TTI listener sharing this exact embedded

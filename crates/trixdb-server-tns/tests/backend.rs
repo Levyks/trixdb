@@ -365,3 +365,115 @@ async fn wire_extras_are_truncated_at_the_adapter() {
     let rows = cursor.next_batch(10).await.unwrap();
     assert_eq!(rows.len(), 2, "both batch rows inserted exactly once");
 }
+
+#[tokio::test]
+async fn read_only_backend_permits_reads_and_blocks_mutations_with_ora_01031() {
+    let engine = Engine::in_memory().unwrap();
+    {
+        let mut s = engine.session(trixdb_sql::SessionConfig {
+            schema: "SCOTT".into(),
+            ..trixdb_sql::SessionConfig::oracle()
+        });
+        s.execute("CREATE TABLE ro_items (id NUMBER PRIMARY KEY, v NUMBER)", &[])
+            .unwrap();
+        s.execute("INSERT INTO ro_items VALUES (1, 10)", &[])
+            .unwrap();
+        s.execute("CREATE VIEW ro_view AS SELECT id, v FROM ro_items", &[])
+            .unwrap();
+        s.commit().unwrap();
+    }
+
+    let backend = TrixdbBackendFactory::new(engine)
+        .read_only(true)
+        .open_typed(login())
+        .await
+        .unwrap();
+    let typed: &dyn BackendSession = backend.as_ref();
+
+    // Permitted read-only / session-control / transaction statements.
+    for sql in [
+        "SELECT id, v FROM ro_view",
+        "WITH cte AS (SELECT id FROM ro_view) SELECT * FROM cte",
+        "EXPLAIN PLAN FOR SELECT id FROM ro_view",
+        "ALTER SESSION SET NLS_DATE_FORMAT = 'YYYY-MM-DD'",
+        "SAVEPOINT sp_ro",
+        "ROLLBACK TO SAVEPOINT sp_ro",
+        "COMMIT",
+        "ROLLBACK",
+        "BEGIN NULL; END;",
+        "DECLARE rc SYS_REFCURSOR; BEGIN OPEN rc FOR SELECT id FROM ro_view; :1 := rc; END;",
+    ] {
+        let stmt = Statement::new(sql);
+        let reply = typed
+            .execute(typed_request(&stmt, Input::Single(&[]), false))
+            .await
+            .unwrap_or_else(|e| panic!("expected read-only statement to succeed `{sql}`: {e}"));
+        if let Reply::Rows(mut cursor) = reply {
+            let _ = cursor.next_batch(10).await.unwrap();
+        }
+    }
+
+    // Blocked mutating / DDL / DCL / batch statements.
+    for sql in [
+        "INSERT INTO ro_items VALUES (2, 20)",
+        "UPDATE ro_items SET v = 99 WHERE id = 1",
+        "DELETE FROM ro_items WHERE id = 1",
+        "MERGE INTO ro_items dst USING (SELECT 1 id FROM DUAL) src ON (dst.id = src.id) WHEN MATCHED THEN UPDATE SET v = 2",
+        "CREATE TABLE ro_new (id NUMBER)",
+        "ALTER TABLE ro_items ADD (extra NUMBER)",
+        "DROP TABLE ro_items",
+        "TRUNCATE TABLE ro_items",
+        "CREATE USER ro_u IDENTIFIED BY pw",
+        "GRANT SELECT ON ro_view TO PUBLIC",
+        "BEGIN INSERT INTO ro_items VALUES (2, 20); END;",
+    ] {
+        let stmt = Statement::new(sql);
+        let err = typed
+            .execute(typed_request(&stmt, Input::Single(&[]), true))
+            .await
+            .expect_err(&format!("expected read-only rejection for `{sql}`"));
+        match err {
+            Error::Ora { code, .. } => assert_eq!(code, 1031, "`{sql}` got ORA-{code:05}"),
+            other => panic!("expected ORA-01031 for `{sql}`, got {other}"),
+        }
+    }
+
+    // Batch execution is also rejected with ORA-01031.
+    let batch_stmt = Statement::new("INSERT INTO ro_items VALUES (:1, :2)");
+    let batch_rows = vec![vec![BindValue::Number("2".into()), BindValue::Number("20".into())]];
+    let err = typed
+        .execute(typed_request(&batch_stmt, Input::Batch(&batch_rows), true))
+        .await
+        .expect_err("expected batch rejection in read-only mode");
+    match err {
+        Error::Ora { code, .. } => assert_eq!(code, 1031),
+        other => panic!("expected ORA-01031 for batch, got {other}"),
+    }
+}
+
+#[tokio::test]
+async fn catalog_user_lacking_create_session_is_denied_ora_01045() {
+    let engine = Engine::in_memory().unwrap();
+    {
+        let mut s = engine.session(trixdb_sql::SessionConfig::oracle());
+        s.execute("CREATE USER locked_u IDENTIFIED BY pw", &[]).unwrap();
+    }
+    let err = match TrixdbBackendFactory::new(engine)
+        .open_typed(LoginContext {
+            username: "locked_u".into(),
+            password: String::new(),
+            peer_addr: SocketAddr::from(([127, 0, 0, 1], 49_001)),
+            oracle_version: OracleVersion::V19c,
+            session_id: 2,
+            profile: WireProfile::default(),
+        })
+        .await
+    {
+        Err(e) => e,
+        Ok(_) => panic!("user without CREATE SESSION must fail login_user"),
+    };
+    match err {
+        Error::Ora { code, .. } => assert_eq!(code, 1045, "got ORA-{code:05}"),
+        other => panic!("expected ORA-01045, got {other}"),
+    }
+}

@@ -180,3 +180,51 @@ fn oracle_date_still_keeps_seconds() {
     assert_eq!(v % 1_000_000, 0, "Oracle DATE truncates to seconds");
     assert_ne!(v % 86_400_000_000, 0, "Oracle DATE keeps time-of-day");
 }
+
+#[test]
+fn mysql_show_columns_works_for_views_and_show_create_renders_fk_and_check() {
+    let engine = Engine::in_memory().unwrap();
+    let mut session = engine.session(SessionConfig::mysql());
+    session
+        .execute(
+            "CREATE TABLE parent_t (id INT PRIMARY KEY, name VARCHAR(20) NOT NULL)",
+            &[],
+        )
+        .unwrap();
+    session
+        .execute(
+            "CREATE TABLE child_t (\
+             id INT PRIMARY KEY, \
+             pid INT, \
+             qty INT, \
+             CONSTRAINT chk_qty CHECK (qty > 0), \
+             CONSTRAINT fk_pid FOREIGN KEY (pid) REFERENCES parent_t(id) ON DELETE SET NULL)",
+            &[],
+        )
+        .unwrap();
+    session
+        .execute(
+            "CREATE VIEW v_child AS SELECT id, CAST(qty AS DECIMAL(10, 2)) AS qty_dec FROM child_t",
+            &[],
+        )
+        .unwrap();
+    session.commit().unwrap();
+
+    let view_cols = rows_of(&mut session, "SHOW COLUMNS FROM v_child");
+    assert_eq!(view_cols.len(), 2);
+    assert_eq!(view_cols[1][0], Value::Varchar("QTY_DEC".into()));
+    assert_eq!(view_cols[1][1], Value::Varchar("decimal(10,2)".into()));
+
+    let ddl_rows = rows_of(&mut session, "SHOW CREATE TABLE child_t");
+    let Value::Varchar(ddl) = &ddl_rows[0][1] else {
+        panic!("ddl text expected");
+    };
+    assert!(
+        ddl.contains("CONSTRAINT `FK_PID` FOREIGN KEY (`pid`) REFERENCES `parent_t` (`id`) ON DELETE SET NULL"),
+        "missing FK in SHOW CREATE TABLE: {ddl}"
+    );
+    assert!(
+        ddl.contains("CONSTRAINT `CHK_QTY` CHECK (qty > 0)"),
+        "missing CHECK in SHOW CREATE TABLE: {ddl}"
+    );
+}

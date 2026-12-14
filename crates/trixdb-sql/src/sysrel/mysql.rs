@@ -16,10 +16,13 @@
 use std::sync::Arc;
 
 use trixdb_core::{ColumnMeta, DataType, DbError, Row, Value};
-use trixdb_storage::Transaction;
 
-use crate::catalog::CatalogState;
-use crate::sysrel::{ResolvedSystemRelation, RowStream, ScanContext, SystemRelation, SystemRelationProvider};
+use crate::catalog::{CatalogState, ConstraintProvenance, DeleteRule, TableDef, ViewDef};
+use crate::security::{Access, ObjectClass, ObjectRef};
+use crate::sysrel::{
+    ResolvedSystemRelation, RowStream, ScanContext, SystemRelation, SystemRelationProvider,
+    project_row, session_user,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum IsTable {
@@ -122,6 +125,9 @@ fn schema(table: IsTable) -> Vec<ColumnMeta> {
             meta("TABLE_NAME", varchar()),
             meta("COLUMN_NAME", varchar()),
             meta("ORDINAL_POSITION", int()),
+            meta("REFERENCED_TABLE_SCHEMA", varchar()),
+            meta("REFERENCED_TABLE_NAME", varchar()),
+            meta("REFERENCED_COLUMN_NAME", varchar()),
         ],
         IsTable::Views => vec![
             meta("TABLE_CATALOG", varchar()),
@@ -134,11 +140,7 @@ fn schema(table: IsTable) -> Vec<ColumnMeta> {
     }
 }
 
-/// Canonical-type to MySQL type-name mapping. APPROXIMATION (tracked in
-/// A0.5): the canonical catalog does not yet record the declared type text,
-/// so Oracle NUMBER and MySQL INT both arrive as canonical integers and the
-/// mapping is one-directional. Declared-type preservation is the designed
-/// fix, mandated by invariant 2.
+/// Canonical-type to MySQL type-name mapping.
 fn mysql_type_name(data_type: &DataType) -> &'static str {
     match data_type {
         DataType::Int64 => "bigint",
@@ -168,266 +170,561 @@ fn mysql_column_type(data_type: &DataType) -> String {
             (Some(p), None) => format!("decimal({p})"),
             _ => "decimal(10,0)".to_string(),
         },
+        DataType::Timestamp { precision } if *precision > 0 => format!("datetime({precision})"),
+        DataType::TimestampTz { precision } if *precision > 0 => {
+            format!("timestamp({precision})")
+        }
+        DataType::Time { precision } if *precision > 0 => format!("time({precision})"),
         DataType::Bytes => "varbinary(65535)".to_string(),
         other => mysql_type_name(other).to_string(),
     }
-}
-
-/// Collect the distinct object namespaces visible in the catalog. MySQL
-/// schemata are namespaces, NOT users — the canonical catalog already keys
-/// objects by namespace without assuming schema-equals-user.
-fn distinct_schemas(catalog: &CatalogState) -> Vec<String> {
-    let mut schemas: Vec<String> = Vec::new();
-    for table in catalog.tables() {
-        if !schemas.contains(&table.schema) {
-            schemas.push(table.schema.clone());
-        }
-    }
-    for view in catalog.views() {
-        if !schemas.contains(&view.schema) {
-            schemas.push(view.schema.clone());
-        }
-    }
-    schemas.sort();
-    schemas
 }
 
 fn v(text: impl Into<String>) -> Value {
     Value::Varchar(text.into())
 }
 
-fn scan_rows(
-    table: IsTable,
+fn can_see(
+    user: &str,
+    access: Option<&Access<'_>>,
+    class: ObjectClass,
+    id: u32,
+    owner: &str,
+    name: &str,
+) -> bool {
+    if owner == user {
+        return true;
+    }
+    match access {
+        None => true,
+        Some(acc) => acc.sees(&ObjectRef {
+            class,
+            id,
+            owner: owner.to_string(),
+            name: name.to_string(),
+        }),
+    }
+}
+
+fn visible_tables(
     catalog: &CatalogState,
+    user: &str,
+    access: Option<&Access<'_>>,
+) -> Vec<Arc<TableDef>> {
+    catalog
+        .tables()
+        .filter(|t| can_see(user, access, ObjectClass::Table, t.id, &t.schema, &t.name))
+        .cloned()
+        .collect()
+}
+
+fn visible_views(
+    catalog: &CatalogState,
+    user: &str,
+    access: Option<&Access<'_>>,
+) -> Vec<Arc<ViewDef>> {
+    catalog
+        .views()
+        .filter(|v| can_see(user, access, ObjectClass::View, v.id, &v.schema, &v.name))
+        .cloned()
+        .collect()
+}
+
+fn visible_schemas(
+    catalog: &CatalogState,
+    user: &str,
     session_schema: &str,
-) -> Result<Vec<Row>, DbError> {
-    let mut rows = Vec::new();
-    match table {
-        IsTable::Schemata => {
-            let mut schemas = distinct_schemas(catalog);
-            // The session schema exists as a namespace even when empty —
-            // MySQL shows created databases whether or not they hold tables.
-            if !schemas.iter().any(|s| s == session_schema) {
-                schemas.push(session_schema.to_string());
-                schemas.sort();
+    access: Option<&Access<'_>>,
+) -> Vec<String> {
+    let mut schemas: Vec<String> = Vec::new();
+    for table in catalog.tables() {
+        if can_see(
+            user,
+            access,
+            ObjectClass::Table,
+            table.id,
+            &table.schema,
+            &table.name,
+        ) && !schemas.contains(&table.schema)
+        {
+            schemas.push(table.schema.clone());
+        }
+    }
+    for view in catalog.views() {
+        if can_see(
+            user,
+            access,
+            ObjectClass::View,
+            view.id,
+            &view.schema,
+            &view.name,
+        ) && !schemas.contains(&view.schema)
+        {
+            schemas.push(view.schema.clone());
+        }
+    }
+    if !schemas.iter().any(|s| s == session_schema) {
+        schemas.push(session_schema.to_string());
+    }
+    schemas.sort();
+    schemas
+}
+
+fn build_column_row(
+    schema_name: &str,
+    object_spelling: &str,
+    column: &crate::catalog::ColumnDef,
+    ordinal: i64,
+    key: &str,
+) -> Row {
+    Row::new(vec![
+        v("def"),
+        v(schema_name),
+        v(object_spelling),
+        v(column.display_spelling()),
+        Value::Int64(ordinal),
+        column
+            .default_sql
+            .as_ref()
+            .map(|d| v(d.clone()))
+            .unwrap_or(Value::Null),
+        v(if column.nullable { "YES" } else { "NO" }),
+        v(mysql_type_name(&column.data_type)),
+        match column.data_type {
+            DataType::Varchar { max_len: Some(len) } => Value::Int64(i64::from(len)),
+            _ => Value::Null,
+        },
+        match column.data_type {
+            DataType::Int64 => Value::Int64(19),
+            DataType::Decimal {
+                precision: Some(p), ..
+            } => Value::Int64(i64::from(p)),
+            _ => Value::Null,
+        },
+        match column.data_type {
+            DataType::Decimal { scale: Some(s), .. } => Value::Int64(i64::from(s)),
+            _ => Value::Null,
+        },
+        v(mysql_column_type(&column.data_type)),
+        v(key),
+        v(""),
+    ])
+}
+
+fn index_display_name(index: &crate::catalog::IndexDef) -> String {
+    if index.is_primary_alias() && index.spelling.is_empty() {
+        "PRIMARY".to_string()
+    } else if index.spelling.is_empty() {
+        index.name.clone()
+    } else {
+        index.spelling.clone()
+    }
+}
+
+fn constraint_index_name(index: &crate::catalog::IndexDef) -> String {
+    if index.is_primary_alias() {
+        "PRIMARY".to_string()
+    } else if index.spelling.is_empty() {
+        index.name.clone()
+    } else {
+        index.spelling.clone()
+    }
+}
+
+struct MysqlCursor {
+    table: IsTable,
+    projection: Option<Vec<usize>>,
+    tables: Vec<Arc<TableDef>>,
+    views: Vec<Arc<ViewDef>>,
+    static_rows: std::vec::IntoIter<Row>,
+    phase: u8,
+    idx: usize,
+    sub_idx: usize,
+    sub_sub_idx: usize,
+    ordinal: i64,
+}
+
+impl MysqlCursor {
+    fn open(
+        table: IsTable,
+        catalog: &CatalogState,
+        ctx: &ScanContext<'_>,
+        projection: Option<&[usize]>,
+    ) -> Self {
+        let proj = projection.map(|p| p.to_vec());
+        if ctx.explain_only {
+            return Self::empty(table, proj);
+        }
+        let user = session_user(ctx.session);
+        let access = Access::of(catalog, user);
+        let access_ref = access.as_ref();
+
+        let mut tables = Vec::new();
+        let mut views = Vec::new();
+        let mut static_rows = Vec::new();
+
+        match table {
+            IsTable::Schemata => {
+                for schema_name in visible_schemas(catalog, user, &ctx.session.schema, access_ref) {
+                    static_rows.push(Row::new(vec![
+                        v("def"),
+                        v(schema_name),
+                        v("utf8mb4"),
+                        v("utf8mb4_0900_ai_ci"),
+                        Value::Null,
+                    ]));
+                }
             }
-            for schema in schemas {
-                rows.push(Row::new(vec![
-                    v("def"),
-                    v(schema),
-                    v("utf8mb4"),
-                    v("utf8mb4_0900_ai_ci"),
-                    Value::Null,
-                ]));
+            IsTable::Tables | IsTable::Columns => {
+                tables = visible_tables(catalog, user, access_ref);
+                views = visible_views(catalog, user, access_ref);
+            }
+            IsTable::Statistics | IsTable::TableConstraints | IsTable::KeyColumnUsage => {
+                tables = visible_tables(catalog, user, access_ref);
+            }
+            IsTable::Views => {
+                views = visible_views(catalog, user, access_ref);
             }
         }
-        IsTable::Tables => {
-            for table in catalog.tables() {
-                rows.push(Row::new(vec![
-                    v("def"),
-                    v(table.schema.clone()),
-                    // MySQL representations display the declared spelling —
-                    // the canonical key is only a resolution artifact.
-                    v(table.display_spelling().to_string()),
-                    v("BASE TABLE"),
-                    v("TrixDB"),
-                    Value::Null,
-                    Value::Null,
-                ]));
-            }
-            for view in catalog.views() {
-                rows.push(Row::new(vec![
+
+        Self {
+            table,
+            projection: proj,
+            tables,
+            views,
+            static_rows: static_rows.into_iter(),
+            phase: 0,
+            idx: 0,
+            sub_idx: 0,
+            sub_sub_idx: 0,
+            ordinal: 0,
+        }
+    }
+
+    fn empty(table: IsTable, projection: Option<Vec<usize>>) -> Self {
+        Self {
+            table,
+            projection,
+            tables: Vec::new(),
+            views: Vec::new(),
+            static_rows: Vec::new().into_iter(),
+            phase: 0,
+            idx: 0,
+            sub_idx: 0,
+            sub_sub_idx: 0,
+            ordinal: 0,
+        }
+    }
+
+    fn project(&self, row: Row) -> Row {
+        if self.projection.is_none() {
+            row
+        } else {
+            Row::new(project_row(row.values, self.projection.as_deref()))
+        }
+    }
+
+    fn next_row(&mut self, catalog: &CatalogState) -> Option<Row> {
+        let row = match self.table {
+            IsTable::Schemata => self.static_rows.next(),
+            IsTable::Tables => {
+                if self.phase == 0 {
+                    if let Some(table) = self.tables.get(self.idx) {
+                        self.idx += 1;
+                        return Some(self.project(Row::new(vec![
+                            v("def"),
+                            v(table.schema.clone()),
+                            v(table.display_spelling()),
+                            v("BASE TABLE"),
+                            v("TrixDB"),
+                            Value::Null,
+                            Value::Null,
+                        ])));
+                    }
+                    self.phase = 1;
+                    self.idx = 0;
+                }
+                let view = self.views.get(self.idx)?;
+                self.idx += 1;
+                Some(Row::new(vec![
                     v("def"),
                     v(view.schema.clone()),
-                    v(view.display_spelling().to_string()),
+                    v(view.display_spelling()),
                     v("VIEW"),
                     Value::Null,
                     Value::Null,
                     Value::Null,
-                ]));
+                ]))
             }
-        }
-        IsTable::Columns => {
-            for table in catalog.tables() {
-                let pk_columns: Vec<usize> = table.primary_key.clone();
-                let mut ordinal = 0i64;
-                for (idx, column) in table.columns.iter().filter(|c| !c.hidden).enumerate() {
-                    ordinal += 1;
-                    let key = if pk_columns.contains(&idx) {
-                        "PRI"
-                    } else if table.indexes.iter().any(|i| {
-                        i.unique && i.columns.len() == 1 && i.columns[0].column_idx == idx
-                    }) {
-                        "UNI"
-                    } else {
-                        ""
-                    };
-                    rows.push(Row::new(vec![
-                        v("def"),
-                        v(table.schema.clone()),
-                        v(table.display_spelling().to_string()),
-                        v(column.display_spelling().to_string()),
-                        Value::Int64(ordinal),
-                        column
-                            .default_sql
-                            .as_ref()
-                            .map(|d| v(d.clone()))
-                            .unwrap_or(Value::Null),
-                        v(if column.nullable { "YES" } else { "NO" }),
-                        v(mysql_type_name(&column.data_type)),
-                        match column.data_type {
-                            DataType::Varchar { max_len: Some(len) } => Value::Int64(i64::from(len)),
-                            _ => Value::Null,
-                        },
-                        match column.data_type {
-                            DataType::Int64 => Value::Int64(19),
-                            DataType::Decimal { precision: Some(p), .. } => Value::Int64(i64::from(p)),
-                            _ => Value::Null,
-                        },
-                        match column.data_type {
-                            DataType::Decimal { scale: Some(s), .. } => Value::Int64(i64::from(s)),
-                            _ => Value::Null,
-                        },
-                        v(mysql_column_type(&column.data_type)),
-                        v(key),
-                        v(""),
-                    ]));
-                }
-            }
-            // MySQL information_schema.COLUMNS includes view columns. View
-            // definitions carry their resolved column list, so the rows are
-            // real rather than fabricated — the audit-b10419b gap.
-            for view in catalog.views() {
-                let mut ordinal = 0i64;
-                for column in &view.columns {
-                    ordinal += 1;
-                    rows.push(Row::new(vec![
-                        v("def"),
-                        v(view.schema.clone()),
-                        v(view.display_spelling().to_string()),
-                        v(column.display_spelling().to_string()),
-                        Value::Int64(ordinal),
-                        column
-                            .default_sql
-                            .as_ref()
-                            .map(|d| v(d.clone()))
-                            .unwrap_or(Value::Null),
-                        v(if column.nullable { "YES" } else { "NO" }),
-                        v(mysql_type_name(&column.data_type)),
-                        Value::Null,
-                        Value::Null,
-                        Value::Null,
-                        v(mysql_column_type(&column.data_type)),
-                        v(""),
-                        v(""),
-                    ]));
-                }
-            }
-        }
-        IsTable::Statistics => {
-            for table in catalog.tables() {
-                for index in &table.indexes {
-                    for (seq, index_column) in index.columns.iter().enumerate() {
-                        let column = &table.columns[index_column.column_idx];
-                        rows.push(Row::new(vec![
-                            v("def"),
-                            v(table.schema.clone()),
-                            v(table.display_spelling().to_string()),
-                            Value::Int64(if index.unique { 0 } else { 1 }),
-                            v(table.schema.clone()),
-                            v(if index.spelling.is_empty() {
-                                // PRIMARY is MySQL's canonical name for the
-                                // primary key index; other synthetic names
-                                // surface as their canonical key.
-                                if index.is_primary_alias() {
-                                    "PRIMARY".to_string()
-                                } else {
-                                    index.name.clone()
-                                }
-                            } else {
-                                index.spelling.clone()
-                            }),
-                            Value::Int64(seq as i64 + 1),
-                            v(column.display_spelling().to_string()),
-                            v(if index_column.desc { "D" } else { "A" }),
-                            v("BTREE"),
-                        ]));
-                    }
-                }
-            }
-        }
-        IsTable::TableConstraints => {
-            // Same provenance rule as the Oracle dictionary: only indexes
-            // backing declared constraints appear — a standalone CREATE
-            // UNIQUE INDEX is not a constraint in MySQL either.
-            for table in catalog.tables() {
-                for index in &table.indexes {
-                    let Some(provenance) = index.constraint else {
-                        continue;
-                    };
-                    let constraint_type = match provenance {
-                        crate::catalog::ConstraintProvenance::PrimaryKey => "PRIMARY KEY",
-                        crate::catalog::ConstraintProvenance::Unique => "UNIQUE",
-                    };
-                    rows.push(Row::new(vec![
-                        v("def"),
-                        v(table.schema.clone()),
-                        v(if index.is_primary_alias() {
-                            "PRIMARY".to_string()
-                        } else if index.spelling.is_empty() {
-                            index.name.clone()
-                        } else {
-                            index.spelling.clone()
-                        }),
-                        v(table.schema.clone()),
-                        v(table.display_spelling().to_string()),
-                        v(constraint_type),
-                    ]));
-                }
-            }
-        }
-        IsTable::KeyColumnUsage => {
-            for table in catalog.tables() {
-                for index in &table.indexes {
-                    if index.constraint.is_none() {
-                        continue;
-                    }
-                    for (ordinal, index_column) in index.columns.iter().enumerate() {
-                        let column = &table.columns[index_column.column_idx];
-                        rows.push(Row::new(vec![
-                            v("def"),
-                            v(table.schema.clone()),
-                            v(if index.is_primary_alias() {
-                                "PRIMARY".to_string()
-                            } else if index.spelling.is_empty() {
-                                index.name.clone()
-                            } else {
-                                index.spelling.clone()
-                            }),
-                            v("def"),
-                            v(table.schema.clone()),
-                            v(table.display_spelling().to_string()),
-                            v(column.display_spelling().to_string()),
-                            Value::Int64(ordinal as i64 + 1),
-                        ]));
-                    }
-                }
-            }
-        }
-        IsTable::Views => {
-            for view in catalog.views() {
-                rows.push(Row::new(vec![
+            IsTable::Views => {
+                let view = self.views.get(self.idx)?;
+                self.idx += 1;
+                Some(Row::new(vec![
                     v("def"),
                     v(view.schema.clone()),
-                    v(view.display_spelling().to_string()),
+                    v(view.display_spelling()),
                     v(view.query_sql.clone()),
                     v("NONE"),
                     v("YES"),
-                ]));
+                ]))
+            }
+            IsTable::Columns => self.next_column(),
+            IsTable::Statistics => self.next_statistic(),
+            IsTable::TableConstraints => self.next_table_constraint(),
+            IsTable::KeyColumnUsage => self.next_key_column_usage(catalog),
+        }?;
+        Some(self.project(row))
+    }
+
+    fn next_column(&mut self) -> Option<Row> {
+        loop {
+            if self.phase == 0 {
+                if let Some(table) = self.tables.get(self.idx) {
+                    if let Some(column) = table.columns.get(self.sub_idx) {
+                        let col_idx = self.sub_idx;
+                        self.sub_idx += 1;
+                        if column.hidden {
+                            continue;
+                        }
+                        self.ordinal += 1;
+                        let key = if table.primary_key.contains(&col_idx) {
+                            "PRI"
+                        } else if table.indexes.iter().any(|i| {
+                            i.unique && i.columns.len() == 1 && i.columns[0].column_idx == col_idx
+                        }) {
+                            "UNI"
+                        } else {
+                            ""
+                        };
+                        return Some(build_column_row(
+                            &table.schema,
+                            table.display_spelling(),
+                            column,
+                            self.ordinal,
+                            key,
+                        ));
+                    }
+                    self.idx += 1;
+                    self.sub_idx = 0;
+                    self.ordinal = 0;
+                    continue;
+                }
+                self.phase = 1;
+                self.idx = 0;
+                self.sub_idx = 0;
+                self.ordinal = 0;
+            }
+            let view = self.views.get(self.idx)?;
+            if let Some(column) = view.columns.get(self.sub_idx) {
+                self.sub_idx += 1;
+                self.ordinal += 1;
+                return Some(build_column_row(
+                    &view.schema,
+                    view.display_spelling(),
+                    column,
+                    self.ordinal,
+                    "",
+                ));
+            }
+            self.idx += 1;
+            self.sub_idx = 0;
+            self.ordinal = 0;
+        }
+    }
+
+    fn next_statistic(&mut self) -> Option<Row> {
+        loop {
+            let table = self.tables.get(self.idx)?;
+            let Some(index) = table.indexes.get(self.sub_idx) else {
+                self.idx += 1;
+                self.sub_idx = 0;
+                self.sub_sub_idx = 0;
+                continue;
+            };
+            let Some(index_column) = index.columns.get(self.sub_sub_idx) else {
+                self.sub_idx += 1;
+                self.sub_sub_idx = 0;
+                continue;
+            };
+            let seq = self.sub_sub_idx as i64 + 1;
+            self.sub_sub_idx += 1;
+            let column = &table.columns[index_column.column_idx];
+            return Some(Row::new(vec![
+                v("def"),
+                v(table.schema.clone()),
+                v(table.display_spelling()),
+                Value::Int64(if index.unique { 0 } else { 1 }),
+                v(table.schema.clone()),
+                v(index_display_name(index)),
+                Value::Int64(seq),
+                v(column.display_spelling()),
+                v(if index_column.desc { "D" } else { "A" }),
+                v("BTREE"),
+            ]));
+        }
+    }
+
+    fn next_table_constraint(&mut self) -> Option<Row> {
+        loop {
+            let table = self.tables.get(self.idx)?;
+            match self.phase {
+                0 => {
+                    if let Some(index) = table.indexes.get(self.sub_idx) {
+                        self.sub_idx += 1;
+                        let Some(provenance) = index.constraint else {
+                            continue;
+                        };
+                        let constraint_type = match provenance {
+                            ConstraintProvenance::PrimaryKey => "PRIMARY KEY",
+                            ConstraintProvenance::Unique => "UNIQUE",
+                        };
+                        return Some(Row::new(vec![
+                            v("def"),
+                            v(table.schema.clone()),
+                            v(constraint_index_name(index)),
+                            v(table.schema.clone()),
+                            v(table.display_spelling()),
+                            v(constraint_type),
+                        ]));
+                    }
+                    self.phase = 1;
+                    self.sub_idx = 0;
+                }
+                1 => {
+                    if let Some(check) = table.checks.get(self.sub_idx) {
+                        self.sub_idx += 1;
+                        return Some(Row::new(vec![
+                            v("def"),
+                            v(table.schema.clone()),
+                            v(check.name.clone()),
+                            v(table.schema.clone()),
+                            v(table.display_spelling()),
+                            v("CHECK"),
+                        ]));
+                    }
+                    self.phase = 2;
+                    self.sub_idx = 0;
+                }
+                _ => {
+                    if let Some(fk) = table.foreign_keys.get(self.sub_idx) {
+                        self.sub_idx += 1;
+                        return Some(Row::new(vec![
+                            v("def"),
+                            v(table.schema.clone()),
+                            v(fk.name.clone()),
+                            v(table.schema.clone()),
+                            v(table.display_spelling()),
+                            v("FOREIGN KEY"),
+                        ]));
+                    }
+                    self.idx += 1;
+                    self.phase = 0;
+                    self.sub_idx = 0;
+                }
             }
         }
     }
-    Ok(rows)
+
+    fn next_key_column_usage(&mut self, catalog: &CatalogState) -> Option<Row> {
+        loop {
+            let table = self.tables.get(self.idx)?;
+            if self.phase == 0 {
+                let Some(index) = table.indexes.get(self.sub_idx) else {
+                    self.phase = 1;
+                    self.sub_idx = 0;
+                    self.sub_sub_idx = 0;
+                    continue;
+                };
+                if index.constraint.is_none() {
+                    self.sub_idx += 1;
+                    self.sub_sub_idx = 0;
+                    continue;
+                }
+                let Some(index_column) = index.columns.get(self.sub_sub_idx) else {
+                    self.sub_idx += 1;
+                    self.sub_sub_idx = 0;
+                    continue;
+                };
+                let pos = self.sub_sub_idx as i64 + 1;
+                self.sub_sub_idx += 1;
+                let column = &table.columns[index_column.column_idx];
+                return Some(Row::new(vec![
+                    v("def"),
+                    v(table.schema.clone()),
+                    v(constraint_index_name(index)),
+                    v("def"),
+                    v(table.schema.clone()),
+                    v(table.display_spelling()),
+                    v(column.display_spelling()),
+                    Value::Int64(pos),
+                    Value::Null,
+                    Value::Null,
+                    Value::Null,
+                ]));
+            }
+            let Some(fk) = table.foreign_keys.get(self.sub_idx) else {
+                self.idx += 1;
+                self.phase = 0;
+                self.sub_idx = 0;
+                self.sub_sub_idx = 0;
+                continue;
+            };
+            let Some(&col_idx) = fk.columns.get(self.sub_sub_idx) else {
+                self.sub_idx += 1;
+                self.sub_sub_idx = 0;
+                continue;
+            };
+            let pos = self.sub_sub_idx as i64 + 1;
+            let parent_col_idx = fk.parent_columns.get(self.sub_sub_idx).copied();
+            self.sub_sub_idx += 1;
+            let column = &table.columns[col_idx];
+            let parent = catalog.table(&fk.parent_schema, &fk.parent_table);
+            let parent_table_spelling = parent
+                .as_ref()
+                .map(|p| p.display_spelling().to_string())
+                .unwrap_or_else(|| fk.parent_table.clone());
+            let parent_col_spelling = parent
+                .as_ref()
+                .zip(parent_col_idx)
+                .and_then(|(p, idx)| p.columns.get(idx))
+                .map(|c| v(c.display_spelling()))
+                .unwrap_or(Value::Null);
+            return Some(Row::new(vec![
+                v("def"),
+                v(table.schema.clone()),
+                v(fk.name.clone()),
+                v("def"),
+                v(table.schema.clone()),
+                v(table.display_spelling()),
+                v(column.display_spelling()),
+                Value::Int64(pos),
+                v(fk.parent_schema.clone()),
+                v(parent_table_spelling),
+                parent_col_spelling,
+            ]));
+        }
+    }
+}
+
+struct MysqlRowStream {
+    catalog: Arc<CatalogState>,
+    cursor: MysqlCursor,
+    cancel: crate::cancel::Cancel,
+    polled: usize,
+}
+
+impl Iterator for MysqlRowStream {
+    type Item = Result<Row, DbError>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.polled.is_multiple_of(256)
+            && let Err(error) = self.cancel.check()
+        {
+            return Some(Err(error));
+        }
+        self.polled += 1;
+        self.cursor.next_row(&self.catalog).map(Ok)
+    }
 }
 
 struct IsRelation {
@@ -444,15 +741,28 @@ impl SystemRelation for IsRelation {
         ctx: &ScanContext<'_>,
         projection: Option<&[usize]>,
     ) -> Result<RowStream, DbError> {
-        let rows = scan_rows(self.table, ctx.catalog, &ctx.session.schema)?;
-        let projected: Vec<Result<Row, DbError>> = rows
-            .into_iter()
-            .map(|row| {
-                let values = crate::sysrel::project_row(row.values, projection);
-                Ok(Row::new(values))
-            })
-            .collect();
-        Ok(Box::new(projected.into_iter()))
+        let mut cursor = MysqlCursor::open(self.table, ctx.catalog, ctx, projection);
+        if ctx.explain_only {
+            return Ok(Box::new(std::iter::empty()));
+        }
+        if let Some(pin) = &ctx.catalog_pin {
+            return Ok(Box::new(MysqlRowStream {
+                catalog: Arc::clone(pin),
+                cursor,
+                cancel: ctx.cancel.clone(),
+                polled: 0,
+            }));
+        }
+        let mut rows = Vec::new();
+        let mut polled = 0usize;
+        while let Some(row) = cursor.next_row(ctx.catalog) {
+            if polled.is_multiple_of(256) {
+                ctx.cancel.check()?;
+            }
+            polled += 1;
+            rows.push(Ok(row));
+        }
+        Ok(Box::new(rows.into_iter()))
     }
 }
 
@@ -480,15 +790,6 @@ impl SystemRelationProvider for MySqlSystemRelations {
             qualifier: format!("information_schema.{name}"),
         })
     }
-}
-
-// Transaction is part of the scan context contract; the proof provider's
-// rows derive from the immutable committed catalog state, which is itself
-// transaction-consistent. The binding is retained for providers whose
-// content depends on uncommitted transactional state.
-#[allow(dead_code)]
-fn _assert_txn_in_context<'a>(ctx: &ScanContext<'a>) -> &'a Transaction {
-    ctx.txn
 }
 
 // ---------------------------------------------------------------------------
@@ -538,9 +839,7 @@ fn unsupported_show(detail: &str) -> DbError {
     ))
 }
 
-fn show_table_key(
-    name: &sqlparser::ast::ObjectName,
-) -> String {
+fn show_table_key(name: &sqlparser::ast::ObjectName) -> String {
     name.0
         .iter()
         .filter_map(|part| part.as_ident())
@@ -635,9 +934,6 @@ pub fn execute_show(
                 return Err(DbError::Syntax("SHOW COLUMNS requires a table name".into()));
             };
             let filter = like_filter(show_options)?;
-            let table = catalog
-                .table(session_schema, &table_key)
-                .ok_or_else(|| DbError::TableNotFound(format!("{session_schema}.{table_key}")))?;
             let columns = vec![
                 meta("Field", varchar()),
                 meta("Type", varchar()),
@@ -647,33 +943,59 @@ pub fn execute_show(
                 meta("Extra", varchar()),
             ];
             let mut rows = Vec::new();
-            for (idx, column) in table.columns.iter().enumerate().filter(|(_, c)| !c.hidden) {
-                if let Some(pattern) = &filter
-                    && !like_matches(pattern, column.display_spelling())
-                {
-                    continue;
+            if let Some(table) = catalog.table(session_schema, &table_key) {
+                for (idx, column) in table.columns.iter().enumerate().filter(|(_, c)| !c.hidden) {
+                    if let Some(pattern) = &filter
+                        && !like_matches(pattern, column.display_spelling())
+                    {
+                        continue;
+                    }
+                    let key = if table.primary_key.contains(&idx) {
+                        "PRI"
+                    } else if table.indexes.iter().any(|i| {
+                        i.unique && i.columns.len() == 1 && i.columns[0].column_idx == idx
+                    }) {
+                        "UNI"
+                    } else {
+                        ""
+                    };
+                    rows.push(Row::new(vec![
+                        v(column.display_spelling()),
+                        v(mysql_column_type(&column.data_type)),
+                        v(if column.nullable { "YES" } else { "NO" }),
+                        v(key),
+                        column
+                            .default_sql
+                            .as_ref()
+                            .map(|d| v(d.clone()))
+                            .unwrap_or(Value::Null),
+                        v(""),
+                    ]));
                 }
-                let key = if table.primary_key.contains(&idx) {
-                    "PRI"
-                } else if table.indexes.iter().any(|i| {
-                    i.unique && i.columns.len() == 1 && i.columns[0].column_idx == idx
-                }) {
-                    "UNI"
-                } else {
-                    ""
-                };
-                rows.push(Row::new(vec![
-                    v(column.display_spelling().to_string()),
-                    v(mysql_column_type(&column.data_type)),
-                    v(if column.nullable { "YES" } else { "NO" }),
-                    v(key),
-                    column
-                        .default_sql
-                        .as_ref()
-                        .map(|d| v(d.clone()))
-                        .unwrap_or(Value::Null),
-                    v(""),
-                ]));
+            } else if let Some(view) = catalog.view(session_schema, &table_key) {
+                for column in &view.columns {
+                    if let Some(pattern) = &filter
+                        && !like_matches(pattern, column.display_spelling())
+                    {
+                        continue;
+                    }
+                    rows.push(Row::new(vec![
+                        v(column.display_spelling()),
+                        v(mysql_column_type(&column.data_type)),
+                        v(if column.nullable { "YES" } else { "NO" }),
+                        v(""),
+                        column
+                            .default_sql
+                            .as_ref()
+                            .map(|d| v(d.clone()))
+                            .unwrap_or(Value::Null),
+                        v(""),
+                    ]));
+                }
+            } else {
+                return Err(DbError::TableNotFound(format!(
+                    "{session_schema}.{table_key}"
+                )));
             }
             Ok((columns, rows))
         }
@@ -734,31 +1056,60 @@ pub fn execute_show(
                     })
                     .collect();
                 let keyword = if index.unique { "UNIQUE KEY" } else { "KEY" };
-                // MySQL displays the declared spelling, never the canonical
-                // resolution key — exactly why spelling is captured.
                 let display = if index.spelling.is_empty() {
                     &index.name
                 } else {
                     &index.spelling
                 };
-                lines.push(format!(
-                    "  {} `{}` ({})",
-                    keyword,
-                    display,
-                    cols.join(",")
-                ));
+                lines.push(format!("  {} `{}` ({})", keyword, display, cols.join(",")));
+            }
+            for fk in &table.foreign_keys {
+                let cols: Vec<String> = fk
+                    .columns
+                    .iter()
+                    .map(|&idx| format!("`{}`", table.columns[idx].display_spelling()))
+                    .collect();
+                let parent = catalog.table(&fk.parent_schema, &fk.parent_table);
+                let parent_name = parent
+                    .as_ref()
+                    .map(|p| p.display_spelling().to_string())
+                    .unwrap_or_else(|| fk.parent_table.clone());
+                let parent_cols: Vec<String> = fk
+                    .parent_columns
+                    .iter()
+                    .map(|&idx| {
+                        let col = parent
+                            .as_ref()
+                            .and_then(|p| p.columns.get(idx))
+                            .map(|c| c.display_spelling())
+                            .unwrap_or("");
+                        format!("`{col}`")
+                    })
+                    .collect();
+                let mut line = format!(
+                    "  CONSTRAINT `{}` FOREIGN KEY ({}) REFERENCES `{}` ({})",
+                    fk.name,
+                    cols.join(","),
+                    parent_name,
+                    parent_cols.join(","),
+                );
+                match fk.on_delete {
+                    DeleteRule::NoAction => {}
+                    DeleteRule::Cascade => line.push_str(" ON DELETE CASCADE"),
+                    DeleteRule::SetNull => line.push_str(" ON DELETE SET NULL"),
+                }
+                lines.push(line);
+            }
+            for check in &table.checks {
+                lines.push(format!("  CONSTRAINT `{}` CHECK ({})", check.name, check.expr_sql));
             }
             ddl.push_str(&lines.join(",\n"));
             ddl.push_str("\n) ENGINE=TrixDB");
             Ok((
                 columns,
-                vec![Row::new(vec![
-                    v(table.display_spelling().to_string()),
-                    v(ddl),
-                ])],
+                vec![Row::new(vec![v(table.display_spelling()), v(ddl)])],
             ))
         }
         _ => Err(unsupported_show("unknown SHOW statement")),
     }
 }
-

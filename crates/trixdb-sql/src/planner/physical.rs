@@ -230,9 +230,15 @@ fn build_node(plan: PhysicalPlan, ctx: &ReadContext<'_, '_>) -> Result<Box<dyn E
                 catalog: ctx.catalog,
                 txn: ctx.txn,
                 session: ctx.config,
+                catalog_pin: ctx.catalog_pin.clone(),
+                cancel: ctx.cancel.clone(),
+                explain_only: ctx.explain_only,
             };
             let rows = resolved.relation.scan(&scan_ctx, None)?;
-            Box::new(crate::sysrel::SystemRelationExec::new(columns, rows))
+            Box::new(
+                crate::sysrel::SystemRelationExec::new(columns, rows)
+                    .with_cancel(ctx.cancel.clone()),
+            )
         }
         PhysicalPlan::Filter {
             input, predicate, ..

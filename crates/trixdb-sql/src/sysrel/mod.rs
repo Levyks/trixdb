@@ -41,12 +41,23 @@ use crate::config::{Dialect, SessionConfig};
 
 /// What the engine offers a system relation at scan time. `txn` is the
 /// transaction-consistent read position — the same frozen snapshot storage
-/// scans read through. `session` carries dialect, current schema and future
+/// scans read through. `session` carries dialect, current schema and
 /// identity/authorization state for visibility and privilege filtering.
 pub struct ScanContext<'a> {
     pub catalog: &'a CatalogState,
     pub txn: &'a Transaction,
     pub session: &'a SessionConfig,
+    pub catalog_pin: Option<Arc<CatalogState>>,
+    pub cancel: crate::cancel::Cancel,
+    pub explain_only: bool,
+}
+
+pub(crate) fn session_user(session: &SessionConfig) -> &str {
+    if session.user.is_empty() {
+        &session.schema
+    } else {
+        &session.user
+    }
 }
 
 /// Streaming row production. Rows arrive in schema order (or projected
@@ -119,11 +130,23 @@ pub fn resolve(
 pub struct SystemRelationExec {
     schema: Vec<ColumnMeta>,
     rows: RowStream,
+    cancel: crate::cancel::Cancel,
+    poll_counter: usize,
 }
 
 impl SystemRelationExec {
     pub fn new(schema: Vec<ColumnMeta>, rows: RowStream) -> Self {
-        Self { schema, rows }
+        Self {
+            schema,
+            rows,
+            cancel: crate::cancel::Cancel::never(),
+            poll_counter: 0,
+        }
+    }
+
+    pub fn with_cancel(mut self, cancel: crate::cancel::Cancel) -> Self {
+        self.cancel = cancel;
+        self
     }
 }
 
@@ -133,6 +156,10 @@ impl crate::executor::Executor for SystemRelationExec {
     }
 
     fn next_into(&mut self, out: &mut crate::executor::RowBuf) -> Result<bool, DbError> {
+        if self.poll_counter.is_multiple_of(256) {
+            self.cancel.check()?;
+        }
+        self.poll_counter += 1;
         match self.rows.next() {
             Some(Ok(row)) => {
                 *out.values_mut() = row.values;
