@@ -628,8 +628,10 @@ pub(super) fn format_number(value: Decimal, format: &str) -> Result<String, DbEr
     body.reverse();
     let mut body: String = body.into_iter().collect();
     if !fraction.is_empty() {
-        let scaled = format!("{rounded:.*}", fraction.len());
-        let mut decimals = scaled.split('.').nth(1).unwrap_or("").to_string();
+        // `Number` displays without trailing zeros; the model sets the width.
+        let text = rounded.to_string();
+        let digits = text.split_once('.').map_or("", |(_, digits)| digits);
+        let mut decimals = format!("{digits:0<width$}", width = fraction.len());
         if fill {
             let keep = fraction.rfind('0').map_or(0, |at| at + 1);
             while decimals.len() > keep && decimals.ends_with('0') {

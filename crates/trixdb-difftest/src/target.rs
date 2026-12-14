@@ -146,6 +146,11 @@ fn embedded_value(value: &Value) -> String {
         Value::Varchar(s) => s.clone(),
         Value::Bytes(b) => format!("0x{}", hex(b)),
         Value::Timestamp(micros) => micros_text(*micros),
+        // Same text as the wire targets: the local reading, without the zone.
+        Value::TimestampTz {
+            utc_micros,
+            offset_minutes,
+        } => micros_text(utc_micros + i64::from(*offset_minutes) * 60_000_000),
         #[allow(unreachable_patterns)]
         other => number(&match other {
             Value::Decimal(d) => d.to_string(),

@@ -727,6 +727,13 @@ fn eval_to_char(
         };
         let text = match value {
             Value::Timestamp(micros) => oracle::format_datetime(micros, &format)?,
+            Value::TimestampTz {
+                utc_micros,
+                offset_minutes,
+            } => oracle::format_datetime(
+                crate::datetime::local_micros(utc_micros, offset_minutes),
+                &format,
+            )?,
             Value::Int64(n) => oracle::format_number(Decimal::from(n), &format)?,
             Value::Decimal(d) => oracle::format_number(d, &format)?,
             other => {
