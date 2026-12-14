@@ -174,15 +174,6 @@ impl TextCache {
     }
 }
 
-
-/// Statement-path section timing (E9 diagnostics): thread-local nanosecond
-/// counters over the fixed per-statement sections, following the same
-/// always-on cheap-counters idiom as the storage commit metrics. Read with
-/// [`stmt_section_times`] around measured sections; resets with
-/// [`reset_stmt_section_times`]. Overhead is one TLS read plus one addition
-/// per section per statement â€” nanoseconds next to the work measured.
-#[cfg(feature = "test-support")]
-
 impl Session {
     pub(super) fn parse_statement_cached(
         &mut self,
@@ -239,9 +230,6 @@ impl Session {
                 instr.stats.count(&instr.stats.simple_plan_cache_hits, 1);
             })
     }
-
-    /// Fold additively created interval partitions into the transaction pin
-    /// (C3) â€” see CatalogState::merge_additive_partitions.
 
     pub fn prepare(&mut self, sql: &str) -> Result<crate::prepared::Prepared, DbError> {
         use crate::prepared::{

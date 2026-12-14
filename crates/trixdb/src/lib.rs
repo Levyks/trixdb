@@ -57,8 +57,12 @@
 use std::path::Path;
 
 pub use trixdb_core::{ColumnMeta, DataType, DbError, Row, Value};
+#[cfg(any(feature = "tns", feature = "tns-smol"))]
+pub use trixdb_server_tns::{AsyncRuntime, TnsError, TnsHandle, TnsOptions};
+#[cfg(feature = "tns-smol")]
+pub use trixdb_server_tns::SmolRuntime;
 #[cfg(feature = "tns")]
-pub use trixdb_server_tns::{TnsError, TnsHandle, TnsOptions};
+pub use trixdb_server_tns::TokioRuntime;
 pub use trixdb_sql::{
     Dialect, EngineOptions, Execution, MutationResult, Outcome, QueryCursor, Session,
     SessionConfig, StatementKind,
@@ -210,6 +214,30 @@ impl Database {
         options: TnsOptions,
     ) -> Result<TnsHandle, TnsError> {
         trixdb_server_tns::serve(self.engine.clone(), listen_addr, options).await
+    }
+
+    /// Start an Oracle-compatible TNS/TTI listener using an explicit [`AsyncRuntime`]
+    /// (for example `TokioRuntime` or `SmolRuntime`).
+    #[cfg(any(feature = "tns", feature = "tns-smol"))]
+    pub async fn serve_tns_with_runtime<R: AsyncRuntime>(
+        &self,
+        listen_addr: &str,
+        runtime: R,
+    ) -> Result<TnsHandle, TnsError> {
+        self.serve_tns_with_options_and_runtime(listen_addr, TnsOptions::default(), runtime)
+            .await
+    }
+
+    /// Start an Oracle-compatible TNS/TTI listener with explicit options and [`AsyncRuntime`].
+    #[cfg(any(feature = "tns", feature = "tns-smol"))]
+    pub async fn serve_tns_with_options_and_runtime<R: AsyncRuntime>(
+        &self,
+        listen_addr: &str,
+        options: TnsOptions,
+        runtime: R,
+    ) -> Result<TnsHandle, TnsError> {
+        trixdb_server_tns::serve_with_runtime(self.engine.clone(), listen_addr, options, runtime)
+            .await
     }
 
     /// Flush backend-level volatile committed state. With default immediate

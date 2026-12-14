@@ -112,7 +112,7 @@ fn lower_node(
             scan_ordering: None,
             scan_enforced_selection: false,
         }),
-        LogicalPlan::TableScan(scan) => lower_table_scan(scan, ctx),
+        LogicalPlan::TableScan(scan) => lower_table_scan(*scan, ctx),
         LogicalPlan::SysRelScan(sys) => Ok(LoweredNode {
             plan: PhysicalPlan::SysRel {
                 parts: sys.parts,

@@ -185,7 +185,7 @@ impl OrderedKv for PauseKv {
             .compare_exchange(4, 0, Ordering::SeqCst, Ordering::SeqCst)
             .is_ok()
         {
-            return Err(DbError::SerializationConflict);
+            return Err(DbError::Storage("injected write failure".into()));
         }
         self.inner.apply_batch(writes)?;
         if writes.iter().any(|(_, ops)| {

@@ -1,3 +1,5 @@
+#![cfg(feature = "runtime-tokio")]
+
 use std::net::SocketAddr;
 use std::sync::Arc;
 
@@ -6,8 +8,10 @@ use tnswire::error::Error;
 use tnswire::profile::WireProfile;
 use tnswire::server::OracleVersion;
 use tnswire::wire::BindValue;
-use trixdb_server_tns::TrixdbBackendFactory;
+use trixdb_server_tns::{TokioRuntime, TrixdbBackend, TrixdbBackendFactory};
 use trixdb_sql::Engine;
+
+type TestBackend = TrixdbBackend<TokioRuntime>;
 
 use tnswire::contract::{BackendSession, CancelToken, Input, Reply, Request, Statement};
 
@@ -22,7 +26,7 @@ fn login() -> LoginContext {
     }
 }
 
-async fn open_typed_backend() -> Arc<trixdb_server_tns::TrixdbBackend> {
+async fn open_typed_backend() -> Arc<TestBackend> {
     let engine = Engine::in_memory().unwrap();
     TrixdbBackendFactory::new(engine)
         .open_typed(login())
@@ -41,7 +45,7 @@ fn typed_request<'a>(statement: &'a Statement, input: Input<'a>, auto_commit: bo
 }
 
 /// Execute one typed statement with no binds — the setup/test convenience.
-async fn run(backend: &Arc<trixdb_server_tns::TrixdbBackend>, sql: &str) -> Reply {
+async fn run(backend: &Arc<TestBackend>, sql: &str) -> Reply {
     let typed: &dyn BackendSession = backend.as_ref();
     let stmt = Statement::new(sql);
     typed
@@ -53,7 +57,7 @@ async fn run(backend: &Arc<trixdb_server_tns::TrixdbBackend>, sql: &str) -> Repl
 async fn typed_backend_with_row(
     initial_a: i64,
     initial_b: i64,
-) -> Arc<trixdb_server_tns::TrixdbBackend> {
+) -> Arc<TestBackend> {
     let backend = open_typed_backend().await;
     run(&backend, "CREATE TABLE bind_test (a NUMBER, b NUMBER)").await;
     run(
@@ -66,7 +70,7 @@ async fn typed_backend_with_row(
 }
 
 async fn fetch_single_number_typed(
-    backend: &Arc<trixdb_server_tns::TrixdbBackend>,
+    backend: &Arc<TestBackend>,
     sql: &str,
 ) -> Option<Vec<u8>> {
     let mut cursor = match run(backend, sql).await {

@@ -17,6 +17,11 @@ pub use backend::{TrixdbBackend, TrixdbBackendFactory};
 use tnswire::credentials::Credentials;
 pub use tnswire::error::Error as TnsError;
 use tnswire::error::Result;
+pub use tnswire::runtime::{AsyncRuntime, AsyncTcpListener};
+#[cfg(feature = "runtime-smol")]
+pub use tnswire::runtime::SmolRuntime;
+#[cfg(feature = "runtime-tokio")]
+pub use tnswire::runtime::TokioRuntime;
 use tnswire::server::{OracleVersion, Server, ServerConfig};
 use trixdb_sql::Engine;
 
@@ -85,20 +90,24 @@ impl TnsHandle {
     }
 }
 
-/// Start an Oracle-compatible TNS/TTI listener on an already shared [`Engine`].
-///
-/// The listener is a background Tokio task. Use `127.0.0.1:0` in tests to ask
-/// the operating system for a free port, then read [`TnsHandle::local_addr`].
-pub async fn serve(engine: Engine, listen_addr: &str, options: TnsOptions) -> Result<TnsHandle> {
-    let listener = tokio::net::TcpListener::bind(listen_addr).await?;
-    serve_with_listener(engine, listener, options).await
+/// Start an Oracle-compatible TNS/TTI listener on an already shared [`Engine`]
+/// using an explicit [`AsyncRuntime`].
+pub async fn serve_with_runtime<R: AsyncRuntime>(
+    engine: Engine,
+    listen_addr: &str,
+    options: TnsOptions,
+    runtime: R,
+) -> Result<TnsHandle> {
+    let listener = runtime.bind(listen_addr).await?;
+    serve_with_listener_and_runtime(engine, listener, options, runtime).await
 }
 
-/// Start a TNS listener on a pre-bound socket.
-pub async fn serve_with_listener(
+/// Start a TNS listener on a pre-bound runtime listener using an explicit [`AsyncRuntime`].
+pub async fn serve_with_listener_and_runtime<R: AsyncRuntime>(
     engine: Engine,
-    listener: tokio::net::TcpListener,
+    listener: R::Listener,
     options: TnsOptions,
+    runtime: R,
 ) -> Result<TnsHandle> {
     let local_addr = listener.local_addr()?;
     let config = ServerConfig {
@@ -111,10 +120,36 @@ pub async fn serve_with_listener(
         service_name: options.service_name,
         ..Default::default()
     };
-    let factory = Arc::new(TrixdbBackendFactory::new(engine));
+    let factory = Arc::new(TrixdbBackendFactory::with_runtime(engine, runtime.clone()));
     let server = Server::new(config, factory);
-    let handle = server.start_with_listener(listener).await?;
+    let handle = server.start_with_listener_and_runtime(listener, runtime).await?;
     Ok(TnsHandle {
         server: Some(handle),
     })
+}
+
+/// Start an Oracle-compatible TNS/TTI listener on an already shared [`Engine`]
+/// using the default Tokio runtime.
+///
+/// Use `127.0.0.1:0` in tests to ask the operating system for a free port,
+/// then read [`TnsHandle::local_addr`].
+#[cfg(feature = "runtime-tokio")]
+pub async fn serve(engine: Engine, listen_addr: &str, options: TnsOptions) -> Result<TnsHandle> {
+    serve_with_runtime(engine, listen_addr, options, TokioRuntime).await
+}
+
+/// Start a TNS listener on a pre-bound Tokio socket.
+#[cfg(feature = "runtime-tokio")]
+pub async fn serve_with_listener(
+    engine: Engine,
+    listener: tokio::net::TcpListener,
+    options: TnsOptions,
+) -> Result<TnsHandle> {
+    serve_with_listener_and_runtime(
+        engine,
+        tnswire::runtime::TokioTcpListener::new(listener),
+        options,
+        TokioRuntime,
+    )
+    .await
 }

@@ -15,6 +15,7 @@ optional = true
 
 [dev-dependencies]
 tokio.workspace = true
+smol = "2"
 tempfile = "3"
 chrono.workspace = true
 oracle-rs = "0.1"
@@ -22,7 +23,8 @@ oracle-rs = "0.1"
 [features]
 default = []
 # Oracle TNS/TTI listener. Default builds are embedded-only.
-tns = ["dep:trixdb-server-tns"]
+tns = ["dep:trixdb-server-tns", "trixdb-server-tns/runtime-tokio"]
+tns-smol = ["dep:trixdb-server-tns", "trixdb-server-tns/runtime-smol"]
 
 [[example]]
 name = "serve"

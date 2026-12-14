@@ -61,9 +61,6 @@ pub(crate) struct StatementEnv<'a> {
     pub(crate) cancel: crate::cancel::Cancel,
 }
 
-/// Clears the session's cancellation slot when the statement boundary exits
-/// by any path, so a later break can never cancel a finished generation.
-
 impl Session {
     pub fn execute(
         &mut self,

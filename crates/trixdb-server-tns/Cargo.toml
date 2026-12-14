@@ -7,9 +7,17 @@ license.workspace = true
 [dependencies]
 trixdb-core.workspace = true
 trixdb-sql.workspace = true
-tnswire.workspace = true
+tnswire = { workspace = true, features = ["tcps"] }
 async-trait.workspace = true
 chrono.workspace = true
 rust_decimal.workspace = true
-tokio.workspace = true
+tokio = { workspace = true, optional = true }
 tracing.workspace = true
+
+[dev-dependencies]
+tokio.workspace = true
+
+[features]
+default = ["runtime-tokio"]
+runtime-tokio = ["tnswire/runtime-tokio", "dep:tokio"]
+runtime-smol = ["tnswire/runtime-smol"]

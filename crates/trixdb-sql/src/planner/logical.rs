@@ -111,7 +111,7 @@ pub(crate) enum LogicalPlan {
     Dual {
         output_schema: Vec<ColumnMeta>,
     },
-    TableScan(LogicalTableScan),
+    TableScan(Box<LogicalTableScan>),
     SysRelScan(LogicalSysRelScan),
     Derived {
         query: Box<LogicalQuery>,

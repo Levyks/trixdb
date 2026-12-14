@@ -1614,7 +1614,7 @@ fn bind_table_factor<'t>(
             scan_schema.pop();
         }
         return Ok(BoundRelation {
-            plan: LogicalPlan::TableScan(LogicalTableScan {
+            plan: LogicalPlan::TableScan(Box::new(LogicalTableScan {
                 table,
                 qualifier,
                 scope: scope.clone(),
@@ -1627,7 +1627,7 @@ fn bind_table_factor<'t>(
                 desc_order_hint: mode.desc_order_hint,
                 needed_columns,
                 output_reachable,
-            }),
+            })),
             scope,
             filter: bound_filter,
             output_schema: scan_schema,

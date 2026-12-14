@@ -79,3 +79,29 @@ Architecture change replacing eager appended-column evaluation:
 - Known follow-up: AND/OR do not short-circuit (legal — SQL predicate order
   undefined); recorded as optional optimization, not a correctness defect.
 - Clippy trixdb-sql clean. Full sql-crate sweep running at commit time.
+
+## Goal 1 Architecture & Dialect Wave 1 — COMPLETED
+
+Program spec: `review/program/GOAL_1_ARCHITECTURE.md` + `review/program/DIALECTS_TYPES_AND_FUNCTIONS.md` (Part 1 Wave 1).
+
+### Commits (local `master`, unpushed)
+
+- `../tnswire` `5115e29`: runtime-agnostic `AsyncRuntime` abstraction (`TokioRuntime`, `SmolRuntime`, `runtime-tokio` / `runtime-smol` features, TLS on both runtimes).
+- `26c55dd`: Stage 1.0c correlated subquery `OuterRef` bind-once plan caching, `[profile.dev]` `incremental = false` build optimization, and `review/program/DIALECTS_TYPES_AND_FUNCTIONS.md`.
+- `8d40908`: Stage 1.1 synchronous core (`trixdb-storage`, `trixdb-sql`, embedded `trixdb` free of `tokio` / `async`).
+- `e45d3a9`: Stage 1.2 modular split (`expr/`, `rowstore/`, `executor/`, `session/`, `planner/` explicit `AST -> LogicalQuery -> optimize_logical -> PhysicalQuery -> build_query_executor` pipeline) + Dialect Part 1 Wave 1 type aliases and shared scalar functions.
+- `b75b847`: Stage 1.3 `RowBuf` / `Executor::next_into` / `decode_projected_into` buffer reuse across all executor operators.
+- Stage 1.4b + Goal 1 verification fixes (this commit): runtime-agnostic `trixdb-server-tns` (`TrixdbBackend<R>`, `serve_with_runtime`, `runtime-tokio` + `runtime-smol`), `trixdb` `tns-smol` (`Database::serve_tns_with_runtime`), `network_smol_oracle_rs`, `txn.rs` lease-release ordering before commit wakeup, `datetime.rs` `.FF` chrono format fix, `release_p0.rs` PauseKv mode 4 `DbError::Storage` injection, clippy cleanups, and this ledger entry.
+
+### Final Verification Sweep
+
+- `cargo test -p trixdb-core`: **4 passed, 0 failed**.
+- `cargo test -p trixdb-storage --features fault-injection`: **131 passed, 0 failed** (`lib` 37, `format_marker` 8, `frozen_read_view` 5, `inline_commit` 7, `key_codec_property` 11, `memory_tree` 12, `recovery_matrix` 13, `redb_kv` 9, `scan_visit` 7, `scan_visit_reverse` 5, `storage_matrix` 5, `txn` 12).
+- `cargo test -p trixdb-sql --features test-support`: **689 passed, 0 failed, 1 pre-existing ignored** (`lib` 52/52; `integration` 534 passed, 0 failed, 1 ignored `z_ablation::scan_ablation`; `integration_test_support` 103/103).
+- `cargo test -p trixdb-server-tns`: **15 passed, 0 failed** (`lib` 6, `tests/backend.rs` 9).
+- `cargo test -p trixdb --no-default-features`: **29 passed, 0 failed** (`embedded` 14, `memory_template` 12, `memory_template_lifetime` 1, `stable_ids_fork` 1, doctests 1).
+- `cargo test -p trixdb --features "tns,tns-smol" --test network_oracle_rs --test network_smol_oracle_rs --test acceptance --test embedded --test memory_template --test memory_template_lifetime --test stable_ids_fork`: **37 passed, 0 failed** (`acceptance` 2, `embedded` 14, `memory_template` 12, `memory_template_lifetime` 1, `network_oracle_rs` 6, `network_smol_oracle_rs` 1, `stable_ids_fork` 1).
+- `cargo clippy --workspace --all-targets --features "trixdb-sql/test-support,trixdb/tns,trixdb/tns-smol" -- -D warnings`: **exit 0, 0 warnings**.
+- Zero-`tokio` non-dev dependency proof (`cargo tree ... -e no-dev` matching `"tokio"` = **0 matches**): `trixdb-storage`, `trixdb-sql`, `trixdb --no-default-features`, `trixdb-server-tns --no-default-features --features runtime-smol`, `trixdb --no-default-features --features tns-smol`, and `../tnswire --no-default-features --features runtime-smol`.
+- Note: external-driver network tests (`network_jdbc`, `network_dotnet_odp`, `network_python_oracledb`, `z_py_stream`) were not run in this sweep; pure-Rust `network_oracle_rs` and `network_smol_oracle_rs` were run and passed.
+

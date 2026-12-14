@@ -418,6 +418,7 @@ impl CoordinatorState {
                 )
             });
             if has_write_conflict || has_lock_conflict {
+                drop(req.lease);
                 let _ = req.reply.send(Err(DbError::SerializationConflict));
                 continue;
             }
@@ -481,17 +482,24 @@ impl CoordinatorState {
                 // Only actual writes become committed versions. Lock-only keys
                 // validate against committed writes but never create a version.
                 let mut batch_keys = Vec::new();
+                let mut replies = Vec::with_capacity(accepted.len());
                 for (reply, keys, _) in accepted {
                     for key in keys {
                         batch_keys.push(key.clone());
                         self.committed_writers.insert(key, new_seq);
                     }
-                    bump(&CM_REPLIES, 1);
-                    let _ = reply.send(Ok(new_seq));
+                    replies.push(reply);
                 }
                 bump(&CM_HISTORY_KEYS_RETAINED, batch_keys.len() as u64);
                 self.write_history.push_back((new_seq, batch_keys));
+                // Release batch leases before waking callers or sweeping history
+                // so `commit()` returns with the lease already unregistered.
+                drop(held_leases);
                 self.gc_conflict_history();
+                for reply in replies {
+                    bump(&CM_REPLIES, 1);
+                    let _ = reply.send(Ok(new_seq));
+                }
             }
             Err(error) => {
                 // Preserve the structured outcome for every accepted member:
@@ -501,6 +509,7 @@ impl CoordinatorState {
                 // outcome no sequence is published and no writer history is
                 // recorded: whether the batch applied is not decidable in
                 // this process, so speculative state is forbidden.
+                drop(held_leases);
                 for (reply, _, _) in accepted {
                     let _ = reply.send(Err(error.clone()));
                 }

@@ -204,18 +204,18 @@ pub(crate) fn fold_constants(expr: BoundExpr) -> BoundExpr {
         return expr;
     };
 
-    if is_pure_constant(&folded) {
-        if let Ok(value) = folded.eval(&Row::new(Vec::new()), None) {
-            match &value {
-                Value::Bool(_) | Value::Int64(_) | Value::Float64(_) | Value::Decimal(_) => {
-                    let is_null = value.is_null();
-                    let lit = BoundExpr::Literal(value);
-                    if is_null || lit.data_type() == folded.data_type() {
-                        return lit;
-                    }
+    if is_pure_constant(&folded)
+        && let Ok(value) = folded.eval(&Row::new(Vec::new()), None)
+    {
+        match &value {
+            Value::Bool(_) | Value::Int64(_) | Value::Float64(_) | Value::Decimal(_) => {
+                let is_null = value.is_null();
+                let lit = BoundExpr::Literal(value);
+                if is_null || lit.data_type() == folded.data_type() {
+                    return lit;
                 }
-                _ => {}
             }
+            _ => {}
         }
     }
     folded

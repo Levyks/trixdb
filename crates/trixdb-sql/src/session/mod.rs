@@ -601,14 +601,6 @@ pub enum IsolationLevel {
     Snapshot,
 }
 
-/// One bounded per-session text cache (P2): parse output, column usage and
-/// the compiled simple plan for one SQL text live in one entry, so a text
-/// statement pays at most one lookup per stage and eviction is least-
-/// recently-used rather than clear-all. Both the entry-count limit (128)
-/// and the estimated-byte limit (2 MiB) are enforced; oversized keys are
-/// skipped rather than cached. Entries carry a monotone tick for LRU order;
-/// hits update the tick in O(1) and only eviction scans.
-
 pub struct StmtSectionTimes {
     pub entry_nanos: u64,
     pub plan_nanos: u64,

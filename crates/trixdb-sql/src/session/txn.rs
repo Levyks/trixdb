@@ -43,12 +43,6 @@ impl Session {
         Ok(())
     }
 
-    /// Execute one statement through the single execution pipeline (E4):
-    /// text shares the prepared outcome shape exactly. Row production is a
-    /// cursor â€” streaming for generic planned queries, materialized for the
-    /// simple fast path and sequence-deferred projections â€” and mutations
-    /// report typed counts. Session status rides alongside the outcome.
-
     /// Repair a statement frame left behind by a cancelled execution and
     /// enforce the poisoned-session contract. Runs synchronously at the entry
     /// of every session operation so no partial write can be observed or
@@ -203,10 +197,6 @@ impl Session {
         // future is dropped, so no operation can observe stale suppression.
         self.config.autocommit && self.txn_scope != TxnScope::Explicit && self.batch_scope.is_none()
     }
-
-    /// The isolation level every transaction on this session runs under
-    /// (C4.3). Always `IsolationLevel::Snapshot` â€” see the type
-    /// documentation for the exact guarantees and the write-skew caveat.
 
     pub fn commit(&mut self) -> Result<(), DbError> {
         self.repair_pending_statement()?;

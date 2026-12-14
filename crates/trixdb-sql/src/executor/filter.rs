@@ -177,7 +177,7 @@ impl Executor for ProjectExec {
             values.push(expression.eval(self.scratch.as_row(), None)?);
         }
         if self.append_input_row {
-            values.extend(self.scratch.values_mut().drain(..));
+            values.append(self.scratch.values_mut());
         }
         Ok(true)
     }
@@ -472,32 +472,6 @@ impl Executor for LimitExec {
         }
     }
 }
-
-/// Oracle hierarchical-query operator (CONNECT BY). The input row stream is
-/// the base relation — hierarchy construction precedes WHERE filtering in
-/// Oracle semantics, so this operator sits directly on the scan below every
-/// filter. Execution is blocking by nature: the base rows are materialized
-/// once (budget-charged), roots are the rows satisfying START WITH (every row
-/// when absent), and descendants are found per parent by testing the connect
-/// condition — with PRIOR references bound against the parent's values —
-/// over all base rows. Rows emit in depth-first pre-order, siblings in scan
-/// order, each appended with its one-based LEVEL as the final column.
-///
-/// The connect condition evaluates against a concatenated layout
-/// `[child columns..., child LEVEL, parent columns..., parent LEVEL]`; the
-/// planner binds ordinary references into the child half and PRIOR-shifted
-/// references into the parent half, so evaluation here is ordinary
-/// single-row evaluation over the concatenation. The candidate child's
-/// prospective level (parent + 1) is what LEVEL means inside the condition —
-/// that is what makes the row-generator idiom `CONNECT BY LEVEL <= n`
-/// terminate at exactly n rows.
-///
-/// Cycle detection tracks the ancestor path by materialized-row identity
-/// (position), Oracle's ROWID-equivalent: reaching a row already on its own
-/// path is a loop. NOCYCLE cuts the edge — the row is not emitted again and
-/// not expanded — otherwise the traversal raises ORA-01436. A row reached
-/// through two disjoint paths (a diamond) is not a loop and emits once per
-/// path, matching Oracle.
 
 /// Appends Oracle's hidden one-based ROWNUM pseudo-column. It is intentionally
 /// part of the internal row, not the public projection unless explicitly

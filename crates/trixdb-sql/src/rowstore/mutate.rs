@@ -122,11 +122,6 @@ fn create_interval_partition_committed(
     Ok(partition)
 }
 
-/// Scan a table using the best deterministic access path available for the
-/// predicate: full-PK point lookup, PK prefix/range, secondary-index range, or
-/// row-order sequential scan. Rows returned may be a superset of the predicate;
-/// the executor always evaluates the residual SQL filter.
-
 pub fn write_row_and_indexes(
     txn: &mut Transaction,
     table: &TableDef,

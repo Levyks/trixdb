@@ -87,11 +87,6 @@ impl Executor for DistinctExec {
     }
 }
 
-/// Per-column value coercion applied to a set-operation branch whose column
-/// types are numeric-compatible with but narrower than the unified output
-/// type. Only widening numeric conversions exist here — the planner rejects
-/// every other pairing before construction. NULL passes through untouched.
-
 /// Which binary set operation a [`SetOpExec`] implements. Both share the
 /// "materialize the right keys, then stream-dedupe the left" shape; they
 /// differ only in the membership test.

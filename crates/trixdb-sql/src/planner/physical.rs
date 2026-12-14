@@ -29,6 +29,7 @@ pub(crate) struct PhysicalScanSpec {
     pub(crate) schema: Vec<ColumnMeta>,
 }
 
+#[allow(clippy::large_enum_variant)]
 pub(crate) enum PhysicalPlan {
     Dual {
         output_schema: Vec<ColumnMeta>,
