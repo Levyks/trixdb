@@ -203,3 +203,35 @@ yet). scoping probe: `CREATE TABLE nne (id NUMBER NOT NULL ENABLE)` ->
   result: entry 0.07µs / execute_statement ~85-90% / close 0.12µs of the
   ~2µs per-statement floor (memory backend, point select prepared).
   Wrote review/oracle/ artifact set. Next: P0.2 harness + P1.1 reproduction.
+
+## Session 2 — P2.1 COMPLETE: constraint-state DDL accepted (trixdb 3fe207a)
+
+- HEAD trixdb `3fe207a` (+ ec8a7e6 clippy-1.98 lint fallout, workspace green again).
+- Decision recorded: upstream sqlparser main (post-0.62) has ZERO Oracle
+  constraint-state support (verified by sparse-checkout grep of
+  apache/datafusion-sqlparser-rs) — preprocessing was the only path.
+- Implementation: `neutralize_constraint_states` in trixdb-sql/src/parser.rs —
+  lexical DDL word scanner (strings/comments/quoted idents safe), comma-item
+  splitting at paren depth <=1, per-item constraint-anchor detection
+  (NOT NULL/PRIMARY KEY/UNIQUE/CHECK/REFERENCES/FOREIGN KEY/CONSTRAINT).
+  ENABLE/VALIDATE blanked position-preservingly inside anchored items only;
+  DISABLE/NOVALIDATE/DEFERRABLE/RELY/NORELY -> explicit DbError::Unsupported.
+  Runs as retry after first parse failure, CREATE/ALTER + Oracle dialect only.
+- Unit tests: 5 new in parser.rs (anchored acceptance incl. ALTER TABLE ADD
+  CONSTRAINT, rejection honesty, string/quoted-ident safety, unanchored
+  failure preservation). trixdb-sql full suite green; clippy -D warnings clean.
+- DRIVER-VERIFIED: ojdbc8 21.1.0.0 ErrMatrix `ddl-not-null-enable` ->
+  `ok rows/upd=0` + `reuse-ok` against rebuilt listener.
+- KNOWN LIMIT (document, do not hide): blanking is heuristic-positioned, so a
+  small class of invalid Oracle (ENABLE after bare type lists in anchored
+  items) may parse. Retry-only scope makes this unreachable for valid SQL.
+- Rust toolchain advanced to 1.98 mid-program: new lint fallout fixed in
+  ec8a7e6 (dml counter loops now enumerate; semantics identical).
+
+## Next actions (in order)
+1. P4.1/P4.2 dictionary core: ALL_TABLES/ALL_TAB_COLUMNS/ALL_USERS/
+   ALL_CONSTRAINTS/ALL_CONS_COLUMNS as real catalog-backed relations through
+   the normal binder/executor. Prerequisite for ojdbc metadata (which needs
+   P7 `open rc for SELECT` blocks after that).
+2. Then P7 refcursor idiom -> MetaProbe getColumns verification.
+3. Wire matrix completion (oracledb-python/ODP.NET lanes) when context allows.
