@@ -235,3 +235,40 @@ yet). scoping probe: `CREATE TABLE nne (id NUMBER NOT NULL ENABLE)` ->
    P7 `open rc for SELECT` blocks after that).
 2. Then P7 refcursor idiom -> MetaProbe getColumns verification.
 3. Wire matrix completion (oracledb-python/ODP.NET lanes) when context allows.
+
+## Session 2 late — P4.1 dictionary slice 1 COMPLETE (trixdb, committed)
+
+- New relations (catalog-backed, reference layouts, normal executor path):
+  ALL_USERS/USER_USERS, ALL_OBJECTS/USER_OBJECTS, ALL_SEQUENCES/USER_SEQUENCES,
+  ALL_IND_COLUMNS/USER_IND_COLUMNS. Tagged composite OBJECT_ID encoding
+  documented in code (type<<48 | scoped ids) — counters are per-type/per-table
+  in storage but Oracle requires database-wide uniqueness.
+- Resolution fix in planner.rs: public-synonym semantics (unqualified resolves
+  anywhere, SYS-qualified resolves, other-schema does not; user objects shadow).
+- DRIVER-VERIFIED ojdbc8 21.1.0.0 MetaProbe: **getSchemas PASSES end-to-end**
+  (rows=1, TABLE_SCHEM=SCOTT, reuse-ok) — first green DatabaseMetaData op.
+  Current honest failure frontier: getTables/getTypeInfo = PL/SQL block parse
+  ("only plain SELECT query bodies"); getColumns = SYS_REFCURSOR; getPrimaryKeys
+  = ALL_CONS_COLUMNS missing; getIndexInfo = ANALYZE TABLE unsupported.
+- 8 integration tests tests/dictionary.rs; full trixdb-sql suite green (67 ok
+  suites, 0 failures).
+
+## CRITICAL-PATH ANALYSIS for next session (P7 is now the blocker)
+
+Every remaining metadata operation except getPrimaryKeys is blocked on the
+PL/SQL anonymous-block + SYS_REFCURSOR idiom, not on dictionary coverage:
+  declare rc sys_refcursor; begin open rc for SELECT ...; :out := rc; end;
+Components needed (dependency order):
+  1. PL/SQL block lexer/parser: sqlparser cannot parse blocks — needs a
+     proprietary minimal recognizer in parser.rs (DECLARE vars, BEGIN...
+     END, OPEN rc FOR <query>, assignments, bind-out assignments).
+  2. trixdb-sql block executor: variable scope, execute the SELECT, expose
+     the cursor as a refcursor-typed out-bind value.
+  3. tnswire: type-102 OUT bind encode path — cursor-id allocation and the
+     refcursor result frames back to the driver (decode side already errors
+     honestly since bac53d0; the encode/server side is the work).
+  4. Then ALL_CONSTRAINTS/ALL_CONS_COLUMNS (constraint catalog extension in
+     ddl.rs — PKs/FKs/CHECKs are not currently cataloged as named objects)
+     unblocks getPrimaryKeys/getImportedKeys/getExportedKeys.
+Also queued: ANALYZE TABLE no-op-vs-honest decision for getIndexInfo;
+ALL_TABLES/ALL_TAB_COLUMNS full reference column expansion for IDEs.

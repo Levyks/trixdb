@@ -11,7 +11,7 @@ claim of coverage.
 
 | ID | feature | status | evidence/notes |
 |---|---|---|---|
-| DDL-NN-ENABLE | `NOT NULL ENABLE` constraint syntax | partial | accepted in some forms per prior work; exact Oracle constraint state syntax (ENABLE/DISABLE VALIDATE/NOVALIDATE) unimplemented — verify |
+| DDL-NN-ENABLE | `NOT NULL ENABLE` / `ENABLE VALIDATE` constraint-state suffixes | implemented-unverified | trixdb 3fe207a: ENABLE/VALIDATE blanked position-preservingly in anchored DDL items, retry-parse; semantically exact (always-enforced). DISABLE/NOVALIDATE/DEFERRABLE/RELY fail honest unsupported. Driver-verified ojdbc8 ErrMatrix ddl-not-null-enable. Unit tests parser.rs; known limit: invalid-Oracle false-accept possible in anchored items (documented) |
 | DDL-NAMED-CONS | named constraints all types | implemented-unverified | |
 | DDL-ALTERTABLE | ALTER TABLE variants | partial | |
 | DDL-VIEW-REPLACE | CREATE OR REPLACE VIEW | implemented-unverified | |
@@ -66,6 +66,14 @@ claim of coverage.
 
 | ID | feature | status | evidence/notes |
 |---|---|---|---|
+| DICT-USERS | ALL_USERS / USER_USERS | partial | trixdb session-2: users derive from schemas owning objects + session user (implicit-schema model, documented); sorted-ordinal user ids; ACCOUNT_STATUS=OPEN real for connected user; CREATED/tablespaces NULL (no infra). DRIVER-VERIFIED: ojdbc8 getSchemas passes end-to-end. tests/dictionary.rs |
+| DICT-OBJECTS | ALL_OBJECTS / USER_OBJECTS | partial | real objects: tables/indexes/views/sequences with tagged composite OBJECT_ID (documented encoding: type<<48|scoped bits — storage counters are per-type); STATUS=VALID real; CREATED/LAST_DDL_TIME/TIMESTAMP NULL pending catalog extension. 11g-core column subset only |
+| DICT-SEQUENCES | ALL_SEQUENCES / USER_SEQUENCES | partial | real increment/min/max/cycle; CACHE_SIZE=0/ORDER_FLAG=N honest; LAST_NUMBER NULL — needs runtime sequence store wiring (next action) |
+| DICT-IND-COLUMNS | ALL_IND_COLUMNS / USER_IND_COLUMNS | partial | real positions/columns/ASC-DESC/CHAR_LENGTH; tested |
+| DICT-RESOLUTION | dictionary name resolution | implemented-unverified | public-synonym semantics: unqualified resolves from any schema, SYS.xxx qualified resolves, other-schema does not; user objects shadow |
+| DICT-CONSTRAINTS | ALL_CONSTRAINTS / ALL_CONS_COLUMNS (+USER_) | infrastructure-blocked | needs named-constraint catalog (trixdb PKs/FKs/CHECKs not cataloged as named objects) — next dictionary slice; blocks getPrimaryKeys/getImportedKeys |
+| DICT-TAB-COLUMNS-FULL | full reference column set for ALL_TAB_COLUMNS (DATA_PRECISION/SCALE, DATA_DEFAULT, CHAR semantics) | partial | 7-column subset exists; expansion needed for IDE introspection |
+| DICT-TABLES-FULL | full reference column set for ALL_TABLES (~50 cols) | partial | 3-column subset exists; SELECT-column references from IDEs will fail on missing columns |
 | D-CORE | USER_/ALL_ TABLES,COLUMNS,OBJECTS,INDEXES,CONSTRAINTS,SEQUENCES,VIEWS | partial | virtual tables exist, small set; relational provider required (goal §5) |
 | D-V$ | V$VERSION/V$DATABASE/V$INSTANCE/V$SESSION/V$PARAMETER | unsupported | |
 | D-MISC | DUAL, DICT, CAT, PRODUCT_COMPONENT_VERSION, NLS_*, GLOBAL_NAME, SESSION_PRIVS/ROLES | partial | DUAL exists |
