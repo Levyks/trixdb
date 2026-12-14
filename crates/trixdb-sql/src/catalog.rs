@@ -306,6 +306,20 @@ impl CatalogState {
     /// change, and dropped partitions remain visible in the pin for the
     /// transaction's lifetime. Returns None when nothing changed.
     pub fn merge_additive_partitions(&self, live: &CatalogState) -> Option<CatalogState> {
+        // Cheap negative proof first (E9): this runs after EVERY successful
+        // statement, and the overwhelming common case is that nothing was
+        // added — cloning the whole partition map before discovering that
+        // was measurable per-statement overhead. The scan compares ids only;
+        // the clone happens only when a merge is actually needed.
+        let anything_new = live.partitions.iter().any(|(table_id, parts)| {
+            let entry = self.partitions.get(table_id);
+            parts
+                .iter()
+                .any(|part| entry.is_none_or(|e| !e.iter().any(|p| p.id == part.id)))
+        });
+        if !anything_new {
+            return None;
+        }
         let mut merged = self.partitions.clone();
         let mut changed = false;
         for (table_id, parts) in &live.partitions {
