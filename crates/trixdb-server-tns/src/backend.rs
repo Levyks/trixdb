@@ -3,7 +3,7 @@ use std::sync::{Arc, Mutex as StdMutex};
 use tnswire::backend::{LoginContext, OracleBackendFactory};
 use tnswire::error::Result;
 use tnswire::runtime::AsyncRuntime;
-use trixdb_sql::{Engine, Session, SessionConfig};
+use trixdb_engine::{Engine, Session, SessionConfig};
 
 /// Factory bridging one authenticated wire connection to one embedded SQL session.
 #[derive(Clone)]
@@ -11,7 +11,8 @@ pub struct TrixdbBackendFactory<R: AsyncRuntime> {
     engine: Engine,
     runtime: R,
     read_only: bool,
-    auth: trixdb_sql::auth::ListenerAuth,
+    auth: trixdb_engine::ListenerAuth,
+    active_workers: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 impl<R: AsyncRuntime> TrixdbBackendFactory<R> {
@@ -20,21 +21,23 @@ impl<R: AsyncRuntime> TrixdbBackendFactory<R> {
             engine,
             runtime,
             read_only: false,
-            auth: trixdb_sql::auth::ListenerAuth::CatalogOnly,
+            auth: trixdb_engine::ListenerAuth::CatalogOnly,
+            active_workers: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         }
     }
 
-    /// Enforce a listener-level read-only boundary on sessions created by
-    /// this factory.
     pub fn read_only(mut self, read_only: bool) -> Self {
         self.read_only = read_only;
         self
     }
 
-    /// Set the listener authentication policy (G04).
-    pub fn auth(mut self, auth: trixdb_sql::auth::ListenerAuth) -> Self {
+    pub fn auth(mut self, auth: trixdb_engine::ListenerAuth) -> Self {
         self.auth = auth;
         self
+    }
+
+    pub fn active_workers(&self) -> Arc<std::sync::atomic::AtomicUsize> {
+        Arc::clone(&self.active_workers)
     }
 }
 
@@ -95,6 +98,7 @@ impl<R: AsyncRuntime> TrixdbBackendFactory<R> {
             cancellation,
             runtime: self.runtime.clone(),
             read_only: self.read_only,
+            active_workers: Arc::clone(&self.active_workers),
         }))
     }
 }
@@ -121,6 +125,7 @@ pub struct TrixdbBackend<R: AsyncRuntime> {
     cancellation: trixdb_core::cancel::CancelHandle,
     pub(crate) runtime: R,
     pub(crate) read_only: bool,
+    pub(crate) active_workers: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 impl<R: AsyncRuntime> TrixdbBackend<R> {

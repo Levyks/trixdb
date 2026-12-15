@@ -6,6 +6,8 @@ license.workspace = true
 
 [dependencies]
 trixdb-core.workspace = true
+trixdb-engine.workspace = true
+trixdb-dialect-mysql.workspace = true
 trixdb-sql.workspace = true
 async-trait.workspace = true
 chrono.workspace = true

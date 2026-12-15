@@ -5,7 +5,10 @@
 //! the layout renders occurrences as dense numeric placeholders exactly once
 //! per input shape, replacing the legacy textual re-normalization.
 
-use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex as StdMutex};
+
+use trixdb_engine::{FetchLimits, QueryCursor};
 
 use tnswire::backend::{DescribeCaps, OracleCursor};
 use tnswire::contract::{BackendSession, Input, Reply, Request};
@@ -147,6 +150,7 @@ fn build_typed_reply<R: AsyncRuntime>(
     bind_count: usize,
     labels: &[(usize, String)],
     runtime: &R,
+    active_workers: &Arc<AtomicUsize>,
 ) -> Result<Reply> {
     match outcome {
         Outcome::Mutation(mutation) => Ok(Reply::Affected(mutation.affected)),
@@ -164,7 +168,8 @@ fn build_typed_reply<R: AsyncRuntime>(
                 .collect();
             Ok(Reply::Rows(Box::new(TypedCursor {
                 columns,
-                cursor: Some(cursor),
+                cursor: Arc::new(StdMutex::new(Some(cursor))),
+                active_workers: Arc::clone(active_workers),
                 caps,
                 exhausted: false,
                 runtime: runtime.clone(),
@@ -216,7 +221,8 @@ fn build_typed_reply<R: AsyncRuntime>(
                             .collect();
                         tnswire::contract::PlsqlOutValue::Cursor(Box::new(TypedCursor {
                             columns,
-                            cursor: Some(cursor),
+                            cursor: Arc::new(StdMutex::new(Some(cursor))),
+                            active_workers: Arc::clone(active_workers),
                             caps,
                             exhausted: false,
                             runtime: runtime.clone(),
@@ -233,10 +239,33 @@ fn build_typed_reply<R: AsyncRuntime>(
     }
 }
 
-/// Lazy wire cursor over the engine's streaming query cursor (P3.1.3).
+/// Soft byte budget per TNS wire fetch batch (2 MiB, bounded — G20.B).
+const TNS_BATCH_BYTES: usize = 2 * 1024 * 1024;
+
+/// RAII guard tracking active blocking TNS workers so shutdown accounting never
+/// claims completion while a blocking fetch is still running (G20.C).
+struct WorkerActiveGuard(Arc<AtomicUsize>);
+impl WorkerActiveGuard {
+    fn enter(counter: &Arc<AtomicUsize>) -> Self {
+        counter.fetch_add(1, Ordering::AcqRel);
+        Self(Arc::clone(counter))
+    }
+}
+impl Drop for WorkerActiveGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// Lazy wire cursor over the engine's streaming query cursor (P3.1.3, G20.B/C).
+///
+/// The cursor lives behind an `Arc<StdMutex<Option<QueryCursor>>>` rather than
+/// being moved out and restored across an await boundary, so dropping/cancelling
+/// an in-flight fetch future never loses the cursor or panics on subsequent calls.
 struct TypedCursor<R: AsyncRuntime> {
     columns: Vec<ColumnMeta>,
-    cursor: Option<trixdb_sql::prepared::QueryCursor>,
+    cursor: Arc<StdMutex<Option<QueryCursor>>>,
+    active_workers: Arc<AtomicUsize>,
     caps: DescribeCaps,
     exhausted: bool,
     runtime: R,
@@ -253,30 +282,43 @@ impl<R: AsyncRuntime> OracleCursor for TypedCursor<R> {
     }
 
     async fn next_batch(&mut self, n: usize) -> Result<Vec<Vec<Option<Vec<u8>>>>> {
-        if self.exhausted || n == 0 {
+        let Some(nz) = std::num::NonZeroUsize::new(n) else {
+            return Ok(Vec::new());
+        };
+        if self.exhausted {
             return Ok(Vec::new());
         }
-        let mut cursor = self.cursor.take().expect("cursor present outside fetch");
-        let fetched = self
+        let cursor_arc = Arc::clone(&self.cursor);
+        let workers = Arc::clone(&self.active_workers);
+        let batch = self
             .runtime
             .spawn_blocking(move || {
-                let result = cursor.fetch(n, usize::MAX);
-                (cursor, result)
+                let _active = WorkerActiveGuard::enter(&workers);
+                let mut guard = cursor_arc
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                let Some(cursor) = guard.as_mut() else {
+                    return Ok(trixdb_engine::FetchedBatch {
+                        rows: Vec::new(),
+                        bytes: 0,
+                        eof: true,
+                    });
+                };
+                cursor.fetch_bounded(FetchLimits::new(nz, TNS_BATCH_BYTES))
             })
             .await
             .map_err(|join| {
                 db_error(trixdb_core::DbError::Internal(format!(
                     "fetch worker join: {join}"
                 )))
-            })?;
-        let (cursor_back, result) = fetched;
-        self.cursor = Some(cursor_back);
-        let rows = result.map_err(db_error)?;
-        if rows.len() < n {
+            })?
+            .map_err(db_error)?;
+        // Explicit EOF from FetchedBatch — a short byte-capped batch is NOT EOF (G19.D, G20.B).
+        if batch.eof {
             self.exhausted = true;
         }
-        let mut out = Vec::with_capacity(rows.len());
-        for row in rows {
+        let mut out = Vec::with_capacity(batch.rows.len());
+        for row in batch.rows {
             let mut encoded = Vec::with_capacity(self.columns.len());
             for (i, value) in row.values.iter().enumerate() {
                 let oracle_type = self.columns.get(i).map(|c| c.oracle_type).unwrap_or(1);
@@ -289,6 +331,14 @@ impl<R: AsyncRuntime> OracleCursor for TypedCursor<R> {
 
     async fn finish(&mut self) {
         self.exhausted = true;
+        if let Some(cursor) = self
+            .cursor
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take()
+        {
+            let _ = cursor.close();
+        }
     }
 }
 
@@ -380,8 +430,10 @@ impl<R: AsyncRuntime> BackendSession for TrixdbBackend<R> {
                     .map(bind_to_value)
                     .collect::<Result<Vec<_>>>()?;
                 let runtime_for_reply = runtime.clone();
+                let active_workers = Arc::clone(&self.active_workers);
                 runtime
                     .spawn_blocking(move || {
+                        let _active = WorkerActiveGuard::enter(&active_workers);
                         let mut session = session.lock().unwrap_or_else(|e| e.into_inner());
                         let reply = match session.execute(&sql, &values).map_err(db_error) {
                             Ok(execution) => build_typed_reply(
@@ -390,6 +442,7 @@ impl<R: AsyncRuntime> BackendSession for TrixdbBackend<R> {
                                 client_bind_count,
                                 &bind_labels,
                                 &runtime_for_reply,
+                                &active_workers,
                             ),
                             Err(e) => Err(e),
                         };

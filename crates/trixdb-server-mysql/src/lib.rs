@@ -9,14 +9,35 @@ mod convert;
 mod session;
 
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
 use tokio::net::TcpListener;
 use tokio::sync::{Notify, Semaphore};
-use trixdb_sql::Engine;
+use trixdb_engine::Engine;
 
 pub use session::TrixdbShim;
+
+/// Accountable shutdown report for the MySQL listener (G20.C).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct MysqlShutdownReport {
+    pub accepted: u64,
+    pub drained: u64,
+    pub cancelled: u64,
+    pub outstanding_workers: usize,
+    pub timed_out: bool,
+    pub errors: u64,
+}
+
+#[derive(Default)]
+pub(crate) struct WorkerAccounting {
+    pub accepted: AtomicU64,
+    pub drained: AtomicU64,
+    pub cancelled: AtomicU64,
+    pub active_workers: AtomicUsize,
+    pub errors: AtomicU64,
+}
 
 /// Options for an embedded MySQL listener.
 ///
@@ -35,17 +56,23 @@ pub struct MysqlOptions {
     pub server_version: String,
     /// Reject statements that change data or schema with error 1290.
     pub read_only: bool,
-    /// Maximum concurrent connections.
+    /// Maximum concurrent connections (bounded by default — G20.A).
     pub max_sessions: Option<usize>,
+    /// Maximum open prepared statements per connection (G20.A).
+    pub max_statements_per_conn: usize,
+    /// Soft byte budget per streamed result batch (G20.B).
+    pub max_batch_bytes: usize,
 }
 
 impl Default for MysqlOptions {
     fn default() -> Self {
         Self {
-            auth: trixdb_sql::auth::ListenerAuth::CatalogOnly,
+            auth: trixdb_engine::ListenerAuth::CatalogOnly,
             server_version: "8.4.0-trixdb".into(),
             read_only: false,
-            max_sessions: None,
+            max_sessions: Some(256),
+            max_statements_per_conn: 1024,
+            max_batch_bytes: 256 * 1024,
         }
     }
 }
@@ -70,7 +97,7 @@ impl MysqlOptions {
         password: impl Into<String>,
     ) -> Result<Self, trixdb_core::DbError> {
         Ok(Self {
-            auth: trixdb_sql::auth::ListenerAuth::development_loopback(password)?,
+            auth: trixdb_engine::ListenerAuth::development_loopback(password)?,
             ..Self::default()
         })
     }
@@ -80,6 +107,7 @@ impl MysqlOptions {
 pub struct MysqlHandle {
     addr: SocketAddr,
     stop: Arc<Notify>,
+    accounting: Arc<WorkerAccounting>,
     task: tokio::task::JoinHandle<()>,
 }
 
@@ -88,11 +116,31 @@ impl MysqlHandle {
         self.addr
     }
 
-    /// Stop accepting and drop the live connections.
-    pub async fn stop(self) {
+    /// Number of blocking engine workers currently in flight (G20.C).
+    pub fn outstanding_workers(&self) -> usize {
+        self.accounting.active_workers.load(Ordering::Acquire)
+    }
+
+    /// Orderly shutdown: stop accepting, wait up to `grace` for active
+    /// connections and blocking workers to settle, and return an honest
+    /// accounting report (G20.C).
+    pub async fn shutdown(self, grace: Duration) -> MysqlShutdownReport {
         self.stop.notify_waiters();
         self.stop.notify_one();
-        let _ = tokio::time::timeout(Duration::from_secs(5), self.task).await;
+        let timed_out = tokio::time::timeout(grace, self.task).await.is_err();
+        MysqlShutdownReport {
+            accepted: self.accounting.accepted.load(Ordering::Acquire),
+            drained: self.accounting.drained.load(Ordering::Acquire),
+            cancelled: self.accounting.cancelled.load(Ordering::Acquire),
+            outstanding_workers: self.accounting.active_workers.load(Ordering::Acquire),
+            timed_out,
+            errors: self.accounting.errors.load(Ordering::Acquire),
+        }
+    }
+
+    /// Stop accepting and wait up to 5 seconds for live connections to settle.
+    pub async fn stop(self) {
+        let _ = self.shutdown(Duration::from_secs(5)).await;
     }
 }
 
@@ -126,12 +174,14 @@ pub async fn serve_with_listener(
     options: MysqlOptions,
 ) -> std::io::Result<MysqlHandle> {
     let addr = listener.local_addr()?;
-    trixdb_sql::auth::validate_listener_bind(addr, &options.auth)
+    trixdb_engine::validate_listener_bind(addr, &options.auth)
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::PermissionDenied, e.to_string()))?;
     let stop = Arc::new(Notify::new());
+    let accounting = Arc::new(WorkerAccounting::default());
     let limit = options.max_sessions.map(|n| Arc::new(Semaphore::new(n)));
     let options = Arc::new(options);
     let accept_stop = Arc::clone(&stop);
+    let accept_accounting = Arc::clone(&accounting);
     let task = tokio::spawn(async move {
         let mut connections = tokio::task::JoinSet::new();
         let mut next_id: u32 = 0;
@@ -150,7 +200,14 @@ pub async fn serve_with_listener(
                         None => None,
                     };
                     next_id = next_id.wrapping_add(1);
-                    let shim = TrixdbShim::new(engine.clone(), Arc::clone(&options), next_id);
+                    accept_accounting.accepted.fetch_add(1, Ordering::AcqRel);
+                    let shim = TrixdbShim::new(
+                        engine.clone(),
+                        Arc::clone(&options),
+                        Arc::clone(&accept_accounting),
+                        next_id,
+                    );
+                    let conn_acc = Arc::clone(&accept_accounting);
                     let _ = stream.set_nodelay(true);
                     connections.spawn(async move {
                         let (reader, writer) = stream.into_split();
@@ -164,8 +221,14 @@ pub async fn serve_with_listener(
                             },
                         )
                         .await;
-                        if let Err(error) = result {
-                            tracing::debug!(%error, "mysql connection ended");
+                        match result {
+                            Ok(()) => {
+                                conn_acc.drained.fetch_add(1, Ordering::AcqRel);
+                            }
+                            Err(error) => {
+                                conn_acc.errors.fetch_add(1, Ordering::AcqRel);
+                                tracing::debug!(%error, "mysql connection ended");
+                            }
                         }
                         drop(permit);
                     });
@@ -175,5 +238,10 @@ pub async fn serve_with_listener(
         connections.abort_all();
         while connections.join_next().await.is_some() {}
     });
-    Ok(MysqlHandle { addr, stop, task })
+    Ok(MysqlHandle {
+        addr,
+        stop,
+        accounting,
+        task,
+    })
 }

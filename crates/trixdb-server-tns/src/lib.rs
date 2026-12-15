@@ -26,7 +26,7 @@ pub use tnswire::runtime::{SmolRuntime, SmolTcpListener};
 #[cfg(feature = "runtime-tokio")]
 pub use tnswire::runtime::{TokioRuntime, TokioTcpListener};
 use tnswire::server::{OracleVersion, Server, ServerConfig};
-use trixdb_sql::Engine;
+use trixdb_engine::Engine;
 
 /// Options for an embedded TNS listener.
 ///
@@ -42,13 +42,19 @@ pub struct TnsOptions {
     /// catalog users with a stored verifier and `CREATE SESSION` log in.
     /// `DevelopmentLoopback` is an explicit opt-in and is refused unless the
     /// socket is actually bound to a loopback address.
-    pub auth: trixdb_sql::auth::ListenerAuth,
+    pub auth: trixdb_engine::ListenerAuth,
     /// Oracle release persona presented to clients.
     pub oracle_version: OracleVersion,
     /// Idle frame-read timeout for clients.
     pub idle_timeout: Option<Duration>,
     /// Maximum concurrent wire sessions.
     pub max_sessions: Option<usize>,
+    /// Maximum open cursors per TNS wire session (G20.A).
+    pub max_cursors_per_session: usize,
+    /// Maximum cached statements per TNS wire session (G20.A).
+    pub max_cached_statements: usize,
+    /// Maximum pending output bytes buffered per TNS wire session (G20.B).
+    pub max_pending_output_bytes: usize,
     /// Presentational database unique name sent during Oracle authentication.
     pub db_unique_name: String,
     /// Presentational service name sent during Oracle authentication.
@@ -65,10 +71,13 @@ pub struct TnsOptions {
 impl Default for TnsOptions {
     fn default() -> Self {
         Self {
-            auth: trixdb_sql::auth::ListenerAuth::CatalogOnly,
+            auth: trixdb_engine::ListenerAuth::CatalogOnly,
             oracle_version: OracleVersion::V19c,
             idle_timeout: Some(Duration::from_secs(15 * 60)),
-            max_sessions: None,
+            max_sessions: Some(256),
+            max_cursors_per_session: 64,
+            max_cached_statements: 256,
+            max_pending_output_bytes: 4 * 1024 * 1024,
             db_unique_name: "TRIXDB".into(),
             service_name: "TRIXDB".into(),
             read_only: false,
@@ -101,7 +110,7 @@ impl TnsOptions {
         password: impl Into<String>,
     ) -> std::result::Result<Self, trixdb_core::DbError> {
         Ok(Self {
-            auth: trixdb_sql::auth::ListenerAuth::development_loopback(password)?,
+            auth: trixdb_engine::ListenerAuth::development_loopback(password)?,
             ..Self::default()
         })
     }
@@ -205,9 +214,14 @@ impl CredentialSource for TrixdbCredentialSource {
 /// Handle for a background TNS listener sharing an embedded engine.
 pub struct TnsHandle {
     server: Option<tnswire::server::ServerHandle>,
+    active_workers: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 impl TnsHandle {
+    /// Number of blocking engine workers currently running on this listener (G20.C).
+    pub fn outstanding_workers(&self) -> usize {
+        self.active_workers.load(std::sync::atomic::Ordering::Acquire)
+    }
     pub fn local_addr(&self) -> SocketAddr {
         self.server
             .as_ref()
@@ -254,15 +268,15 @@ pub async fn serve_with_listener_and_runtime<R: AsyncRuntime>(
     runtime: R,
 ) -> Result<TnsHandle> {
     let local_addr = listener.local_addr()?;
-    trixdb_sql::auth::validate_listener_bind(local_addr, &options.auth)
+    trixdb_engine::validate_listener_bind(local_addr, &options.auth)
         .map_err(crate::convert::db_error)?;
     if let Some((admin_user, admin_password)) = &options.bootstrap_admin {
         ensure_bootstrap_admin(&engine, admin_user, admin_password)
             .map_err(crate::convert::db_error)?;
     }
     let fallback = match &options.auth {
-        trixdb_sql::auth::ListenerAuth::CatalogOnly => Credentials::default(),
-        trixdb_sql::auth::ListenerAuth::DevelopmentLoopback(dev) => {
+        trixdb_engine::ListenerAuth::CatalogOnly => Credentials::default(),
+        trixdb_engine::ListenerAuth::DevelopmentLoopback(dev) => {
             Credentials::with_fallback(dev.secret_str())
         }
     };
@@ -285,10 +299,12 @@ pub async fn serve_with_listener_and_runtime<R: AsyncRuntime>(
             .read_only(options.read_only)
             .auth(options.auth),
     );
+    let active_workers = factory.active_workers();
     let server = Server::new(config, factory);
     let handle = server.start_with_listener_and_runtime(listener, runtime).await?;
     Ok(TnsHandle {
         server: Some(handle),
+        active_workers,
     })
 }
 

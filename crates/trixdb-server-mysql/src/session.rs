@@ -3,6 +3,8 @@
 
 use std::collections::HashMap;
 use std::io;
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
@@ -12,11 +14,10 @@ use opensrv_mysql::{
 };
 use rand::RngCore;
 use tokio::io::AsyncWrite;
-use trixdb_core::{DbError, Fault, FaultContext, Phase, Row, Value};
-use trixdb_sql::prepared::{Outcome, Prepared};
-use trixdb_sql::{Engine, Session, SessionConfig};
+use trixdb_core::{DbError, Fault, FaultContext, Phase, Value};
+use trixdb_engine::{Engine, FetchLimits, Outcome, Prepared, Session, SessionConfig};
 
-use crate::MysqlOptions;
+use crate::{MysqlOptions, WorkerAccounting};
 use crate::convert::{Cell, cell, column, param_value, wire_error, wire_fault};
 
 const MYSQL_NATIVE_PASSWORD: &str = "mysql_native_password";
@@ -25,11 +26,13 @@ const MYSQL_NATIVE_PASSWORD: &str = "mysql_native_password";
 pub struct TrixdbShim {
     engine: Engine,
     options: Arc<MysqlOptions>,
+    accounting: Arc<WorkerAccounting>,
     connection_id: u32,
     salt: [u8; 20],
-    authenticated: Mutex<Option<trixdb_sql::auth::AuthenticatedIdentity>>,
+    authenticated: Mutex<Option<trixdb_engine::AuthenticatedIdentity>>,
     database: Mutex<Option<String>>,
     session: Option<Arc<Mutex<Session>>>,
+    cancel_handle: Option<trixdb_core::cancel::CancelHandle>,
     prepared: HashMap<u32, Prepared>,
     next_statement: u32,
 }
@@ -39,17 +42,46 @@ const STREAM_BATCH_ROWS: usize = 256;
 /// Maximum queued batches in flight per connection (1 queued + 1 writing).
 const STREAM_MAX_PENDING_BATCHES: usize = 2;
 
+/// Explicit streaming events: a closed channel without [`StreamEvent::Eof`]
+/// indicates a worker panic or abnormal termination and NEVER terminates the
+/// wire result as a successful EOF (G20.B).
+enum StreamEvent {
+    Batch(Vec<Vec<Cell>>),
+    Eof,
+    Failed(DbError),
+}
+
+/// RAII guard decrementing `active_workers` even on panic.
+struct ActiveWorkerGuard(Arc<WorkerAccounting>);
+impl ActiveWorkerGuard {
+    fn enter(accounting: &Arc<WorkerAccounting>) -> Self {
+        accounting.active_workers.fetch_add(1, Ordering::AcqRel);
+        Self(Arc::clone(accounting))
+    }
+}
+impl Drop for ActiveWorkerGuard {
+    fn drop(&mut self) {
+        self.0.active_workers.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
 /// What running one statement produced, ready to be written.
 enum Reply {
     Rows {
         columns: Vec<Column>,
-        rx: tokio::sync::mpsc::Receiver<Result<Vec<Vec<Cell>>, DbError>>,
+        rx: tokio::sync::mpsc::Receiver<StreamEvent>,
+        cancel: Option<trixdb_core::cancel::CancelHandle>,
     },
     Ok(OkResponse),
 }
 
 impl TrixdbShim {
-    pub(crate) fn new(engine: Engine, options: Arc<MysqlOptions>, connection_id: u32) -> Self {
+    pub(crate) fn new(
+        engine: Engine,
+        options: Arc<MysqlOptions>,
+        accounting: Arc<WorkerAccounting>,
+        connection_id: u32,
+    ) -> Self {
         let mut salt = [0u8; 20];
         rand::thread_rng().fill_bytes(&mut salt);
         // The protocol cannot carry a NUL (or `$`) in the scramble.
@@ -62,11 +94,13 @@ impl TrixdbShim {
         Self {
             engine,
             options,
+            accounting,
             connection_id,
             salt,
             authenticated: Mutex::new(None),
             database: Mutex::new(None),
             session: None,
+            cancel_handle: None,
             prepared: HashMap::new(),
             next_statement: 0,
         }
@@ -91,6 +125,7 @@ impl TrixdbShim {
         // identity is refused once its name is a principal.
         let mut session = self.engine.open_session(identity, config)?;
         session.set_read_only(self.options.read_only);
+        self.cancel_handle = Some(session.cancellation());
         let session = Arc::new(Mutex::new(session));
         self.session = Some(Arc::clone(&session));
         Ok(session)
@@ -125,50 +160,79 @@ fn ok_response(
     }
 }
 
-/// Stream rows from `outcome` in bounded batches of `STREAM_BATCH_ROWS` over a
-/// bounded channel (`STREAM_MAX_PENDING_BATCHES`), so slow readers never cause
-/// unbounded buffering and client disconnect stops the worker immediately (G20).
+/// Stream rows from `outcome` in byte- and row-bounded batches (`FetchLimits`)
+/// over a bounded channel (`STREAM_MAX_PENDING_BATCHES`) with explicit terminal
+/// [`StreamEvent::Eof`] and panic safety (`catch_unwind`), so slow readers stay
+/// memory-bounded, worker panics surface as errors rather than truncated EOFs,
+/// and client disconnects cancel and settle the worker promptly (G20.B/C).
 fn stream_outcome(
     outcome: Outcome,
     in_transaction: bool,
     autocommit: bool,
+    max_batch_bytes: usize,
+    accounting: Arc<WorkerAccounting>,
+    cancel: Option<trixdb_core::cancel::CancelHandle>,
 ) -> Result<Reply, DbError> {
     match outcome {
         Outcome::Rows(mut cursor) => {
             let schema = cursor.schema().to_vec();
             let columns = schema.iter().map(column).collect();
             let (tx, rx) = tokio::sync::mpsc::channel(STREAM_MAX_PENDING_BATCHES);
+            let nz = std::num::NonZeroUsize::new(STREAM_BATCH_ROWS).expect("nonzero batch rows");
+            let limits = FetchLimits::new(nz, max_batch_bytes.max(1024));
+            let worker_cancel = cancel.clone();
             tokio::task::spawn_blocking(move || {
-                loop {
-                    let mut batch = Vec::with_capacity(STREAM_BATCH_ROWS);
-                    for _ in 0..STREAM_BATCH_ROWS {
-                        match cursor.next_row() {
-                            Ok(Some(Row { values })) => {
-                                batch.push(
-                                    values
+                let _active = ActiveWorkerGuard::enter(&accounting);
+                let run = catch_unwind(AssertUnwindSafe(|| {
+                    loop {
+                        match cursor.fetch_bounded(limits) {
+                            Ok(fetched) => {
+                                if !fetched.rows.is_empty() {
+                                    let encoded: Vec<Vec<Cell>> = fetched
+                                        .rows
                                         .into_iter()
-                                        .zip(&schema)
-                                        .map(|(value, meta)| cell(value, &meta.data_type))
-                                        .collect(),
-                                );
+                                        .map(|row| {
+                                            row.values
+                                                .into_iter()
+                                                .zip(&schema)
+                                                .map(|(value, meta)| cell(value, &meta.data_type))
+                                                .collect()
+                                        })
+                                        .collect();
+                                    if tx.blocking_send(StreamEvent::Batch(encoded)).is_err() {
+                                        accounting.cancelled.fetch_add(1, Ordering::AcqRel);
+                                        if let Some(c) = &worker_cancel {
+                                            c.cancel();
+                                        }
+                                        let _ = cursor.close();
+                                        return;
+                                    }
+                                }
+                                if fetched.eof {
+                                    let _ = tx.blocking_send(StreamEvent::Eof);
+                                    let _ = cursor.close();
+                                    return;
+                                }
                             }
-                            Ok(None) => break,
                             Err(err) => {
-                                let _ = tx.blocking_send(Err(err));
+                                let _ = tx.blocking_send(StreamEvent::Failed(err));
+                                let _ = cursor.close();
                                 return;
                             }
                         }
                     }
-                    if batch.is_empty() {
-                        break;
-                    }
-                    if tx.blocking_send(Ok(batch)).is_err() {
-                        // Receiver dropped (client disconnected); settle and exit.
-                        break;
-                    }
+                }));
+                if run.is_err() {
+                    let _ = tx.blocking_send(StreamEvent::Failed(DbError::Internal(
+                        "mysql streaming worker panicked".into(),
+                    )));
                 }
             });
-            Ok(Reply::Rows { columns, rx })
+            Ok(Reply::Rows {
+                columns,
+                rx,
+                cancel,
+            })
         }
         Outcome::Mutation(mutation) => Ok(Reply::Ok(ok_response(
             mutation.affected,
@@ -209,23 +273,47 @@ async fn send<W: AsyncWrite + Send + Unpin>(
 ) -> io::Result<()> {
     match reply {
         Ok(Reply::Ok(ok)) => results.completed(ok).await,
-        Ok(Reply::Rows { columns, mut rx }) => {
+        Ok(Reply::Rows {
+            columns,
+            mut rx,
+            cancel,
+        }) => {
             let mut writer = results.start(&columns).await?;
-            while let Some(batch) = rx.recv().await {
-                match batch {
-                    Ok(rows) => {
+            let mut saw_eof = false;
+            while let Some(event) = rx.recv().await {
+                match event {
+                    StreamEvent::Batch(rows) => {
                         for row in rows {
                             for cell in row {
                                 writer.write_col(cell)?;
                             }
-                            writer.end_row().await?;
+                            if let Err(io_err) = writer.end_row().await {
+                                if let Some(c) = &cancel {
+                                    c.cancel();
+                                }
+                                return Err(io_err);
+                            }
                         }
                     }
-                    Err(error) => {
+                    StreamEvent::Eof => {
+                        saw_eof = true;
+                        break;
+                    }
+                    StreamEvent::Failed(error) => {
                         let (kind, text) = wire_error(&error, trixdb_core::Phase::Fetch);
                         return writer.finish_error(kind, &text).await;
                     }
                 }
+            }
+            if !saw_eof {
+                // Sender closed without explicit Eof (worker crashed or aborted):
+                // NEVER finish cleanly on a truncated result set (G20.B).
+                return writer
+                    .finish_error(
+                        ErrorKind::ER_UNKNOWN_ERROR,
+                        b"query stream terminated before EOF",
+                    )
+                    .await;
             }
             writer.finish().await
         }
@@ -296,6 +384,14 @@ impl<W: AsyncWrite + Send + Unpin> AsyncMysqlShim<W> for TrixdbShim {
         query: &'a str,
         info: StatementMetaWriter<'a, W>,
     ) -> io::Result<()> {
+        if self.prepared.len() >= self.options.max_statements_per_conn {
+            return info
+                .error(
+                    ErrorKind::ER_MAX_PREPARED_STMT_COUNT_REACHED,
+                    b"Can't create more than max_prepared_stmt_count statements",
+                )
+                .await;
+        }
         let prepared = match self.session() {
             Ok(session) => {
                 let sql = query.to_string();
@@ -305,7 +401,7 @@ impl<W: AsyncWrite + Send + Unpin> AsyncMysqlShim<W> for TrixdbShim {
         };
         match prepared {
             Ok(prepared) => {
-                self.next_statement += 1;
+                self.next_statement = self.next_statement.wrapping_add(1).max(1);
                 let id = self.next_statement;
                 let description = prepared.describe();
                 let params: Vec<Column> = description
@@ -345,11 +441,21 @@ impl<W: AsyncWrite + Send + Unpin> AsyncMysqlShim<W> for TrixdbShim {
         let binds: Result<Vec<Value>, DbError> = params.into_iter().map(param_value).collect();
         let reply = match (binds, self.session()) {
             (Ok(binds), Ok(session)) => {
+                let max_batch_bytes = self.options.max_batch_bytes;
+                let accounting = Arc::clone(&self.accounting);
+                let cancel = self.cancel_handle.clone();
                 blocking(session, move |s| {
                     let execution = s.execute_prepared(&prepared, &binds)?;
                     let in_transaction = execution.status.in_transaction;
                     let autocommit = s.config().autocommit;
-                    stream_outcome(execution.outcome, in_transaction, autocommit)
+                    stream_outcome(
+                        execution.outcome,
+                        in_transaction,
+                        autocommit,
+                        max_batch_bytes,
+                        accounting,
+                        cancel,
+                    )
                 })
                 .await
             }
@@ -373,11 +479,21 @@ impl<W: AsyncWrite + Send + Unpin> AsyncMysqlShim<W> for TrixdbShim {
         let reply = match self.session() {
             Ok(session) => {
                 let sql = query.to_string();
+                let max_batch_bytes = self.options.max_batch_bytes;
+                let accounting = Arc::clone(&self.accounting);
+                let cancel = self.cancel_handle.clone();
                 blocking(session, move |s| {
                     let execution = s.execute(&sql, &[])?;
                     let in_transaction = execution.status.in_transaction;
                     let autocommit = s.config().autocommit;
-                    stream_outcome(execution.outcome, in_transaction, autocommit)
+                    stream_outcome(
+                        execution.outcome,
+                        in_transaction,
+                        autocommit,
+                        max_batch_bytes,
+                        accounting,
+                        cancel,
+                    )
                 })
                 .await
             }
@@ -429,7 +545,12 @@ mod tests {
 
     fn shim(engine: &Engine, auth: ListenerAuth) -> TrixdbShim {
         let options = MysqlOptions { auth, ..MysqlOptions::default() };
-        TrixdbShim::new(engine.clone(), Arc::new(options), 1)
+        TrixdbShim::new(
+            engine.clone(),
+            Arc::new(options),
+            Arc::new(WorkerAccounting::default()),
+            1,
+        )
     }
 
     fn dev() -> ListenerAuth {
