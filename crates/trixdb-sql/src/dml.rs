@@ -71,21 +71,25 @@ pub(crate) fn acquire_dml_row_lock(
     storage: &Storage,
     partition: trixdb_core::PartitionId,
     key: &[u8],
-    expected_bytes: Option<&[u8]>,
+    expected_values: Option<&[Value]>,
     snapshot_seq: u64,
     retry_flag: Option<&std::sync::atomic::AtomicBool>,
 ) -> Result<(), DbError> {
+    let key_owned = key.to_vec();
     txn.lock_key(
-        (partition, key.to_vec()),
+        (partition, key_owned.clone()),
         trixdb_storage::LockMode::Exclusive,
         trixdb_storage::LockWait::Wait(std::time::Duration::from_secs(5)),
     )?;
-    if !txn.context().write_buf.contains_key(&(partition, key.to_vec())) {
+    if storage.current_seq() <= snapshot_seq {
+        return Ok(());
+    }
+    if !txn.context().write_buf.contains_key(&(partition, key_owned)) {
         let (latest_seq, latest_bytes) = storage.committed_get(partition, key)?;
         // Without an expected image (an insert), the key conflicts only if it
         // differs from what this transaction's snapshot holds.
-        let seen = match expected_bytes {
-            Some(bytes) => Some(bytes.to_vec()),
+        let seen = match expected_values {
+            Some(values) => Some(key_codec::encode_row(values)?),
             None => txn.snapshot_raw_get(partition, key)?,
         };
         if latest_seq > snapshot_seq && latest_bytes != seen {
@@ -414,6 +418,31 @@ impl InsertProgram {
         rowid: Option<i64>,
         sequence_currval: &mut crate::seqproj::SequenceCurrval,
     ) -> Result<Vec<Value>, DbError> {
+        let mut assign_buf = Vec::new();
+        let mut row = Vec::new();
+        self.prepare_row_into(
+            storage,
+            catalog,
+            input,
+            rowid,
+            sequence_currval,
+            &mut assign_buf,
+            &mut row,
+        )?;
+        Ok(row)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn prepare_row_into(
+        &self,
+        storage: &Storage,
+        catalog: &crate::catalog::CatalogState,
+        input: &[InputCell],
+        rowid: Option<i64>,
+        sequence_currval: &mut crate::seqproj::SequenceCurrval,
+        assignments: &mut Vec<InputCell>,
+        row: &mut Vec<Value>,
+    ) -> Result<(), DbError> {
         let table = &self.table;
         if input.len() != self.target_columns.len() {
             return Err(DbError::TypeMismatch(format!(
@@ -425,11 +454,13 @@ impl InsertProgram {
         // Build the assignment map once: every non-hidden column is either
         // supplied or omitted. Defaults apply only to omitted columns and the
         // DEFAULT keyword — never to a supplied NULL (Q2.1).
-        let mut assignments: Vec<InputCell> = vec![InputCell::Omitted; table.columns.len()];
+        assignments.clear();
+        assignments.resize(table.columns.len(), InputCell::Omitted);
         for (column_idx, cell) in self.target_columns.iter().zip(input) {
             assignments[*column_idx] = cell.clone();
         }
-        let mut row = vec![Value::Null; table.columns.len()];
+        row.clear();
+        row.resize(table.columns.len(), Value::Null);
         for (index, column) in table.columns.iter().enumerate() {
             if column.hidden {
                 continue;
@@ -495,9 +526,9 @@ impl InsertProgram {
                 })?);
             }
         }
-        self.virtuals.apply(table, &mut row)?;
-        validate_not_null(table, &row)?;
-        Ok(row)
+        self.virtuals.apply(table, row)?;
+        validate_not_null(table, row)?;
+        Ok(())
     }
 }
 
@@ -865,13 +896,12 @@ pub(crate) fn update_tracked(
             }
         }
         if env.row_locks(table.id) {
-            let orig_bytes = key_codec::encode_row(&located.values)?;
             acquire_dml_row_lock(
                 txn,
                 storage,
                 located.partition,
                 &located.key,
-                Some(orig_bytes.as_slice()),
+                Some(&located.values),
                 env.snapshot_seq,
                 env.retry_flag,
             )?;
@@ -1035,13 +1065,12 @@ pub(crate) fn delete_tracked(
         if let Some((rc_storage, snapshot_seq, retry_flag)) = read_committed_ctx
             && catalog.temporary_scope(table.id).is_none()
         {
-            let orig_bytes = key_codec::encode_row(&located.values)?;
             acquire_dml_row_lock(
                 txn,
                 rc_storage,
                 located.partition,
                 &located.key,
-                Some(orig_bytes.as_slice()),
+                Some(&located.values),
                 snapshot_seq,
                 Some(retry_flag),
             )?;
@@ -2204,13 +2233,12 @@ pub(crate) fn merge_tracked(
                         return Err(unstable());
                     }
                     if env.row_locks(table.id) {
-                        let orig_bytes = key_codec::encode_row(&t_loc.values)?;
                         acquire_dml_row_lock(
                             txn,
                             env.storage,
                             t_loc.partition,
                             &t_loc.key,
-                            Some(orig_bytes.as_slice()),
+                            Some(&t_loc.values),
                             env.snapshot_seq,
                             env.retry_flag,
                         )?;
@@ -2313,13 +2341,12 @@ pub(crate) fn merge_tracked(
                         return Err(unstable());
                     }
                     if env.row_locks(table.id) {
-                        let orig_bytes = key_codec::encode_row(&t_loc.values)?;
                         acquire_dml_row_lock(
                             txn,
                             env.storage,
                             t_loc.partition,
                             &t_loc.key,
-                            Some(orig_bytes.as_slice()),
+                            Some(&t_loc.values),
                             env.snapshot_seq,
                             env.retry_flag,
                         )?;

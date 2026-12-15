@@ -1043,6 +1043,119 @@ impl Session {
         self.cancel_handle.install(signal);
         let _slot_guard = CancelSlotGuard(Some(self.cancel_handle.clone()));
         let has_sequence = insert_values_has_sequence(insert);
+        if !has_sequence
+            && let Some(batch_cells) = compile_batch_insert_cells(
+                insert,
+                program.target_columns.len(),
+                &self.config,
+                layout,
+            )
+        {
+            use crate::dml::InputCell;
+            let mut constraints = crate::constraints::Statement::new(&pinned, &program.table)
+                .map_err(|error| crate::prepared::BatchFailure { row: 0, error })?;
+            let has_partitions = program.table.partition.is_some();
+            let empty_as_null = self.config.empty_string_as_null;
+            let mut input: Vec<InputCell> = Vec::with_capacity(batch_cells.len());
+            let mut assign_buf: Vec<InputCell> = Vec::new();
+            let mut row_buf: Vec<Value> = Vec::new();
+            let mut affected = 0u64;
+            for (index, args) in rows.iter().enumerate() {
+                if index % 256 == 0 {
+                    cancel
+                        .check()
+                        .map_err(|error| crate::prepared::BatchFailure { row: index, error })?;
+                    if index != 0 {
+                        std::thread::yield_now();
+                    }
+                }
+                let row_result = (|| {
+                    if args
+                        .iter()
+                        .any(|value| matches!(value, Value::Float64(v) if !v.is_finite()))
+                    {
+                        return Err(DbError::TypeMismatch(
+                            "non-finite FLOAT bind values are not supported".to_string(),
+                        ));
+                    }
+                    input.clear();
+                    for cell in &batch_cells {
+                        match cell {
+                            BatchInsertCell::DefaultKeyword => {
+                                input.push(InputCell::DefaultKeyword);
+                            }
+                            BatchInsertCell::Static(val) => {
+                                input.push(InputCell::Supplied(val.clone()));
+                            }
+                            BatchInsertCell::BindSlot(slot) => {
+                                let Some(val) = args.get(*slot) else {
+                                    return Err(DbError::TypeMismatch(format!(
+                                        "bind slot {slot} requires value, but only {} values were supplied",
+                                        args.len()
+                                    )));
+                                };
+                                let normalized = match val {
+                                    Value::Varchar(s) if empty_as_null && s.is_empty() => {
+                                        Value::Null
+                                    }
+                                    other => other.clone(),
+                                };
+                                input.push(InputCell::Supplied(normalized));
+                            }
+                        }
+                    }
+                    let rowid = first_rowid
+                        .map(|first| {
+                            first
+                                .checked_add(
+                                    i64::try_from(index).expect("batch row index fits i64"),
+                                )
+                                .ok_or_else(|| DbError::Internal("rowid counter overflow".into()))
+                        })
+                        .transpose()?;
+                    program.prepare_row_into(
+                        &self.engine.inner.storage,
+                        &pinned,
+                        &input,
+                        rowid,
+                        &mut self.sequence_currval,
+                        &mut assign_buf,
+                        &mut row_buf,
+                    )?;
+                    let txn = self.txn.as_mut().expect("batch transaction ensured");
+                    let partition = crate::rowstore::find_or_create_partition(
+                        txn,
+                        &self.engine.inner.storage,
+                        &pinned,
+                        self.engine.inner.catalog.as_ref(),
+                        &program.table,
+                        &row_buf,
+                    )?;
+                    constraints.row_written(&row_buf)?;
+                    crate::rowstore::write_row_and_indexes_visible(
+                        txn,
+                        &pinned,
+                        &program.table,
+                        partition.id,
+                        &row_buf,
+                    )?;
+                    constraints.finish(txn, &cancel)
+                })();
+                match row_result {
+                    Ok(()) => affected += 1,
+                    Err(error) => {
+                        return Err(crate::prepared::BatchFailure { row: index, error });
+                    }
+                }
+                if has_partitions {
+                    self.merge_additive_partitions();
+                }
+            }
+            if affected > 0 {
+                *self.pending_stat_churn.entry(program.table.id).or_default() += affected;
+            }
+            return Ok(affected);
+        }
         let mut constraints = crate::constraints::Statement::new(&pinned, &program.table)
             .map_err(|error| crate::prepared::BatchFailure { row: 0, error })?;
         let mut affected = 0u64;
@@ -1832,6 +1945,62 @@ const MAX_READ_COMMITTED_RESTARTS: usize = 256;
 /// newer snapshot cannot hide a competing commit. Returns whether one of the
 /// keys written by the statement was already committed by someone else after
 /// its snapshot, in which case the statement must run again.
+enum BatchInsertCell {
+    DefaultKeyword,
+    BindSlot(usize),
+    Static(Value),
+}
+
+fn compile_batch_insert_cells(
+    insert: &sqlparser::ast::Insert,
+    target_width: usize,
+    config: &SessionConfig,
+    layout: &crate::params::BindLayout,
+) -> Option<Vec<BatchInsertCell>> {
+    let source = insert.source.as_ref()?;
+    let sqlparser::ast::SetExpr::Values(values) = source.body.as_ref() else {
+        return None;
+    };
+    if values.rows.len() != 1 {
+        return None;
+    }
+    let ast_row = &values.rows[0];
+    if ast_row.content.len() != target_width {
+        return None;
+    }
+    let mut compiled = Vec::with_capacity(ast_row.content.len());
+    let empty_binds: [Value; 0] = [];
+    let mut binder = crate::expr::Binder::new(&empty_binds, config, layout);
+    let empty_scope = crate::expr::Scope::default();
+    let empty_row = Row::new(Vec::new());
+    for expr in &ast_row.content {
+        if let sqlparser::ast::Expr::Identifier(ident) = expr
+            && ident.quote_style.is_none()
+            && ident.value.eq_ignore_ascii_case("DEFAULT")
+        {
+            compiled.push(BatchInsertCell::DefaultKeyword);
+            continue;
+        }
+        if let sqlparser::ast::Expr::Value(v) = expr
+            && let sqlparser::ast::Value::Placeholder(text) = &v.value
+            && let Some(id) = crate::params::BindLayout::decode_internal(text)
+            && let Some(occ) = layout.occurrence(id)
+        {
+            compiled.push(BatchInsertCell::BindSlot(occ.slot as usize));
+            continue;
+        }
+        if let sqlparser::ast::Expr::Value(_) = expr
+            && let Ok(bound) = binder.bind(expr, &empty_scope)
+            && let Ok(val) = bound.eval(&empty_row, None)
+        {
+            compiled.push(BatchInsertCell::Static(val));
+            continue;
+        }
+        return None;
+    }
+    Some(compiled)
+}
+
 fn lock_new_writes(
     txn: &mut Transaction,
     engine: &crate::session::EngineInner,
@@ -1863,7 +2032,7 @@ fn lock_new_writes(
             trixdb_storage::LockMode::Exclusive,
             trixdb_storage::LockWait::Wait(std::time::Duration::from_secs(5)),
         )?;
-        if engine.storage.committed_seq() > txn.snapshot_seq() {
+        if engine.storage.current_seq() > txn.snapshot_seq() {
             let (_, committed) = engine.storage.committed_get(key.0, &key.1)?;
             stale |= committed != txn.snapshot_raw_get(key.0, &key.1)?;
         }

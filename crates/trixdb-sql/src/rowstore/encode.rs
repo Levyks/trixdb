@@ -87,31 +87,72 @@ pub(super) fn decode_scanned_row(
 pub type RowAndIndexKeys = (Vec<u8>, Vec<(Vec<u8>, bool)>);
 
 pub fn row_and_index_keys(table: &TableDef, row: &[Value]) -> Result<RowAndIndexKeys, DbError> {
-    let pk_values = table.pk_values(row);
-    if pk_values.iter().any(Value::is_null) {
-        return Err(DbError::Constraint(
-            "primary key columns cannot contain NULL".into(),
-        ));
-    }
     // Keys are schema-directed canonical forms: a NUMBER column physically
     // mixing Int64 fast-path and Decimal row payloads must still produce one
     // key per numeric value, or probes, guards and ordering could each cover
     // only one representation. Payloads keep their representation; keys
     // canonicalize.
-    let pk_values = key_codec::canonical_key_tuple(&table.pk_types(), &pk_values)?;
-    let row_key = key_codec::row_key(table.id, &pk_values);
+    let mut pk_buf = Vec::new();
+    let pk_single: [Value; 1];
+    let pk_values: &[Value] = if let [pk_idx] = table.primary_key.as_slice() {
+        let v = &row[*pk_idx];
+        if v.is_null() {
+            return Err(DbError::Constraint(
+                "primary key columns cannot contain NULL".into(),
+            ));
+        }
+        pk_single = [key_codec::canonical_key_value(
+            &table.columns[*pk_idx].data_type,
+            v,
+        )?];
+        &pk_single
+    } else {
+        pk_buf.reserve(table.primary_key.len());
+        for &col_idx in &table.primary_key {
+            let v = &row[col_idx];
+            if v.is_null() {
+                return Err(DbError::Constraint(
+                    "primary key columns cannot contain NULL".into(),
+                ));
+            }
+            pk_buf.push(key_codec::canonical_key_value(
+                &table.columns[col_idx].data_type,
+                v,
+            )?);
+        }
+        &pk_buf
+    };
+    let row_key = key_codec::row_key(table.id, pk_values);
     let mut indexes = Vec::new();
+    let mut idx_values = Vec::new();
+    let mut desc = Vec::new();
     for index in table.physical_indexes() {
-        let index_values = table.index_values(index, row);
-        let index_values =
-            key_codec::canonical_key_tuple(&table.index_types(index), &index_values)?;
-        let desc = index
-            .columns
-            .iter()
-            .map(|column| column.desc)
-            .collect::<Vec<_>>();
+        if let [col] = index.columns.as_slice() {
+            let canon = key_codec::canonical_key_value(
+                &table.columns[col.column_idx].data_type,
+                &row[col.column_idx],
+            )?;
+            let key = key_codec::index_key(
+                table.id,
+                index.id,
+                std::slice::from_ref(&canon),
+                std::slice::from_ref(&col.desc),
+                pk_values,
+            );
+            indexes.push((key, index.unique));
+            continue;
+        }
+        idx_values.clear();
+        desc.clear();
+        for column in &index.columns {
+            idx_values.push(key_codec::canonical_key_value(
+                &table.columns[column.column_idx].data_type,
+                &row[column.column_idx],
+            )?);
+            desc.push(column.desc);
+        }
         indexes.push((
-            key_codec::index_key(table.id, index.id, &index_values, &desc, &pk_values),
+            key_codec::index_key(table.id, index.id, &idx_values, &desc, pk_values),
             index.unique,
         ));
     }

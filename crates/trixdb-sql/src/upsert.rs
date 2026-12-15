@@ -9,7 +9,7 @@ use sqlparser::ast::{
     OnInsert, visit_expressions_mut,
 };
 use trixdb_core::{DbError, Row, Value};
-use trixdb_storage::{Transaction, key_codec};
+use trixdb_storage::Transaction;
 
 use crate::catalog::TableDef;
 use crate::config::SessionConfig;
@@ -131,13 +131,12 @@ pub(crate) fn apply(
 ) -> Result<Option<u64>, DbError> {
     while let Some(found) = find_conflicting_row(txn, env.catalog, table, partition, row)? {
         if env.row_locks(table.id) {
-            let bytes = key_codec::encode_row(&found.values)?;
             acquire_dml_row_lock(
                 txn,
                 env.storage,
                 found.partition,
                 &found.key,
-                Some(&bytes),
+                Some(&found.values),
                 env.snapshot_seq,
                 env.retry_flag,
             )?;

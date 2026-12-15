@@ -1034,6 +1034,7 @@ impl Executor for ForUpdateExec {
                 continue;
             }
             if matches!(self.wait, trixdb_storage::LockWait::Wait(_))
+                && self.storage.current_seq() > self.snapshot_seq
                 && !self.own_write_keys.contains(&(partition, row_key.clone()))
             {
                 let (cur_seq, cur_raw) = self.storage.committed_get(partition, &row_key)?;
