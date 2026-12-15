@@ -115,6 +115,17 @@ pub fn load_report(path: &Path) -> Result<Report, CompareError> {
         if s.latency.count != s.ops {
             return Err(CompareError::Corrupt(path.into(), format!("{}: latency count {} != ops {}", sample_key(s), s.latency.count, s.ops)));
         }
+        if !s.latency.raw_ns.is_empty() && s.latency.raw_ns.len() as u64 != s.latency.count {
+            return Err(CompareError::Corrupt(
+                path.clone(),
+                format!(
+                    "{}: truncated raw_ns histogram ({} samples vs count {})",
+                    sample_key(s),
+                    s.latency.raw_ns.len(),
+                    s.latency.count
+                ),
+            ));
+        }
         if let Some(re) = s.latency.recomputed()
             && (re.p50_ns != s.latency.p50_ns || re.p95_ns != s.latency.p95_ns || re.p99_ns != s.latency.p99_ns || re.max_ns != s.latency.max_ns)
         {

@@ -135,6 +135,11 @@ pub fn run(spec: &RunSpec, workers: Vec<Box<dyn Worker>>) -> Result<RunResult> {
     assert!(threads > 0);
     let warm = Arc::new(Barrier::new(threads + 1));
     let start = Arc::new(Barrier::new(threads + 1));
+    if let Some(r) = spec.pace_ops_per_s
+        && (!r.is_finite() || r <= 0.0)
+    {
+        anyhow::bail!("--pace must be a finite positive number of ops/s, got {r}");
+    }
     let per_thread_rate = spec.pace_ops_per_s.map(|r| r / threads as f64);
     let (warmup, ops) = (spec.warmup, spec.ops);
     type Out = (Vec<u64>, Vec<u64>, Vec<u64>, u64, u64, u64, Option<String>, Instant, Instant, WorkerExtra);

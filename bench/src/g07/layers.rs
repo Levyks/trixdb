@@ -1012,6 +1012,7 @@ pub fn write_run(env: &Env, layer: Layer, e2e: bool, txn_rows: usize, sets: Arc<
 pub fn wire_write_run(env: &Env, txn_rows: usize, sets: Arc<Vec<WriteSet>>, e2e: bool) -> Result<WriteRun> {
     use crate::fixture::wire::WireFixture;
     let fix = Arc::new(WireFixture::start(env.file)?);
+    crate::alloc::set_role(crate::alloc::Role::Client(0));
     let mut loader = fix.loader(IsolationLevel::ReadCommitted, true)?;
     ddl(&mut loader, &write_ddl_vec())?;
     let conn = if e2e { None } else { Some(fix.connect()?) };

@@ -57,3 +57,24 @@ index ebb691e..ef8a255 100644
          }
          let mut session = self.session(config);
          session.restricted = true;
+diff --git a/crates/trixdb-server-tns/src/lib.rs b/crates/trixdb-server-tns/src/lib.rs
+--- a/crates/trixdb-server-tns/src/lib.rs
++++ b/crates/trixdb-server-tns/src/lib.rs
+@@ -58,7 +58,7 @@ impl Default for TnsOptions {
+     fn default() -> Self {
+         Self {
+             auth: trixdb_sql::auth::ListenerAuth::CatalogOnly,
+-            credentials: Credentials::empty(),
++            credentials: Credentials::default(),
+             oracle_version: OracleVersion::V19c,
+             idle_timeout: Some(Duration::from_secs(15 * 60)),
+             max_sessions: None,
+@@ -196,7 +196,7 @@ pub async fn serve_with_listener_and_runtime<R: AsyncRuntime>(
+             .map_err(crate::convert::db_error)?;
+     }
+     let fallback = match &options.auth {
+-        trixdb_sql::auth::ListenerAuth::CatalogOnly => Credentials::empty(),
++        trixdb_sql::auth::ListenerAuth::CatalogOnly => Credentials::default(),
+         trixdb_sql::auth::ListenerAuth::DevelopmentLoopback(dev) => {
+             Credentials::with_fallback(dev.secret_str())
+         }

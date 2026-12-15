@@ -96,7 +96,7 @@ pub fn size_point(ctx: &mut Ctx, rows: u64) -> Result<()> {
     let extra = params(&[("axis_size", rows.to_string())]);
     pk_matrix(ctx, rows, &ALL_LAYERS, &[Variant::Close, Variant::EndToEnd], &extra)?;
     let proj: Vec<usize> = vec![0, 2, 3];
-    scan_matrix(ctx, 12, rows.min(100_000), &proj, 10, &SQL_LAYERS, &[Variant::Close], &extra)
+    scan_matrix(ctx, 12, rows, &proj, 10, &SQL_LAYERS, &[Variant::Close], &extra)
 }
 
 // ---------------- projection ----------------
