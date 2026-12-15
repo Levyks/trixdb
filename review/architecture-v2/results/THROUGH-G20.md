@@ -2,7 +2,7 @@
 
 [Supervisor instructions](../SUPERVISOR.md) · [Opening work](RECOVERY-G04.md) · [Light verification](../THROUGH-G20.md)
 
-**Resume here** — Starting source `4562a06`. R1 already completed. Dispatch the opening reviews and keep the current code. The Sonnet recorder updates this line with the latest integrated revision, active owners, outstanding findings and next dispatch.
+**Resume here** — Base `8edfd1c` on `v2` (no integrated work yet; D5: `trixdb-sql` does not compile at this base, so the pre-G08 baseline is `b773fc0` plus one build-only patch plus the bench overlay). Audit input: [EXTRACTION-MAP.md](EXTRACTION-MAP.md). Active: AUD-A (G03/G05, read-only), G04-W1, G06-W1, G07-W1, G08-W1, G09-W1 (all in isolated worktrees, no candidate yet). Findings: AUD-B, AUD-C, AUD-D, AUD-E returned REWORK for every ID in scope. Blockers: tnswire sibling carries an uncommitted edit in `src/wire.rs` and local branch `trixdb-login-proof` awaits integration. Next dispatch: see below.
 
 The earlier completion claim is withdrawn. The previous record is available with `git show 4562a06:review/architecture-v2/results/THROUGH-G20.md`. Its first round reported 29 tests. The second reported three tests but lacked an actual index path observation. The third reported one embedded test and two server compilation checks. Neither socket was exercised in that round. Reuse applicable observations only after reviewing their source and scope.
 
@@ -12,6 +12,25 @@ Use the original goal specifications. A box represents the full implementation o
 
 | Assignment | Owned paths | Base | State | Candidate | Independent verdict |
 |---|---|---|---|---|---|
+| AUD-A G03/G05 audit | read-only | `8edfd1c` | running | none | pending |
+| AUD-B G04 audit | read-only | `8edfd1c` | done | report | all IDs REWORK |
+| AUD-C G06-G07 audit | read-only | `8edfd1c` | done | report | all IDs REWORK |
+| AUD-D G08-G17 map | read-only | `8edfd1c` | done | report (EXTRACTION-MAP.md) | all IDs REWORK |
+| AUD-E G18-G20 audit | read-only | `8edfd1c` | done | report | all IDs REWORK |
+| G04-W1 (4B, 4D, part of 4A) | worktree trixdb-eng/trixdb branch `eng-g04`; trixdb-eng/tnswire branch `trixdb-login-proof` | `8edfd1c` | running | none | pending |
+| G06-W1 | worktree trixdb-wt-difftest branch `g06-typed`; `crates/trixdb-difftest` | `8edfd1c` | running | none | pending |
+| G07-W1 | worktree trixdb-wt-bench branch `g07-bench`; `bench/` | `8edfd1c` | running | none | pending |
+| G08-W1 | worktree trixdb-wt-graph branch `g08-graph`; review/roadmap graph tool | `8edfd1c` | running | none | pending |
+| G09-W1 | worktree trixdb-wt-diag branch `g09-diag`; core errors, renderers, producers except plsql/ddl/account | `8edfd1c` | running | none | pending |
+
+**Next dispatch**
+
+- Independent review of each W1 candidate by a different Sonnet reviewer.
+- G03 and G05 writers after AUD-A returns.
+- G04-W2: 4A, 4C and 4E policy, protection modes, fixtures, consumers and docs.
+- G06-W2: reference profiles, variants and shrinking.
+- G07-W2: engine spans.
+- T2 and T3 leaf moves after G04, G03 and G05 integrate, then T5 onward (see EXTRACTION-MAP.md).
 
 ## [G05 — Fix plan validity and session values](../G05.md)
 
