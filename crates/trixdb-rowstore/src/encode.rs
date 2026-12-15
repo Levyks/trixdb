@@ -2,7 +2,7 @@
 
 
 use trixdb_catalog::{ColumnDef, TableDef};
-use trixdb_core::{DbError, Value};
+use trixdb_core::{DataType, DbError, Value};
 use trixdb_ir::controls::PlanInstrumentation;
 use trixdb_storage::key_codec;
 
@@ -240,6 +240,72 @@ pub fn row_key_for_pk_values(table: &TableDef, pk_values: &[Value]) -> Result<Ve
     let mut key = Vec::new();
     key_codec::row_key_into(table.id, &canonical, &mut key);
     Ok(key)
+}
+
+/// Whether a literal probe can be used as an exact key constraint for the
+/// column: the SQL comparison domain for the pair must coincide with key
+/// equality of the type-directed conversion.
+fn probe_exactly_comparable(column_type: &DataType, probe: &Value) -> bool {
+    match column_type {
+        DataType::Unsigned { .. } => matches!(probe, Value::Int64(_) | Value::Decimal(_)),
+        DataType::Uuid => matches!(probe, Value::Varchar(_)),
+        DataType::Json | DataType::Enum { .. } | DataType::TimestampLtz { .. } => false,
+        DataType::Int64 | DataType::Decimal { .. } => {
+            matches!(probe, Value::Int64(_) | Value::Decimal(_))
+        }
+        DataType::Float64 => matches!(
+            probe,
+            Value::Int64(_) | Value::Decimal(_) | Value::Float64(_)
+        ),
+        DataType::Varchar { .. } => matches!(probe, Value::Varchar(_)),
+        DataType::Timestamp { .. } | DataType::Date | DataType::DateOnly => {
+            matches!(probe, Value::Timestamp(_))
+        }
+        DataType::TimestampTz { .. } => matches!(probe, Value::TimestampTz { .. }),
+        DataType::Time { .. } => matches!(probe, Value::Time(_)),
+        DataType::IntervalYm { .. } => matches!(probe, Value::IntervalYm(_)),
+        DataType::IntervalDs { .. } => matches!(probe, Value::IntervalDs(_)),
+        DataType::Bool => matches!(probe, Value::Bool(_)),
+        DataType::Bytes => matches!(probe, Value::Bytes(_)),
+    }
+}
+
+/// Exact probe key conversion for a catalog column, without assignment
+/// rounding. Used by compiled program access operators (PkGet/UniqueGet/
+/// IndexRange) so their keys match the rowstore write codec while preserving
+/// comparison semantics. Returns `None` when the probe is not exactly
+/// representable and the caller must fall back to a scan.
+pub fn probe_column_key(column: &ColumnDef, probe: &Value) -> Option<Value> {
+    if probe.is_null() || !probe_exactly_comparable(&column.data_type, probe) {
+        return None;
+    }
+    let domain = if column.declared.is_empty() {
+        trixdb_core::Domain::from_data_type(&column.data_type)
+    } else {
+        trixdb_core::Domain::from_data_type_and_declared(&column.data_type, &column.declared)
+    };
+    let prepared = match (&domain, probe) {
+        (trixdb_core::Domain::Signed { .. } | trixdb_core::Domain::Year { .. }, Value::Decimal(v)) => {
+            if !v.fract().is_zero() {
+                return None;
+            }
+            Value::Int64(v.to_i64()?)
+        }
+        (trixdb_core::Domain::BinaryFloat { .. }, Value::Int64(v)) => Value::Float64(*v as f64),
+        (trixdb_core::Domain::BinaryFloat { .. }, Value::Decimal(v)) => {
+            let converted = v.to_f64();
+            if !converted.is_finite() {
+                return None;
+            }
+            Value::Float64(converted)
+        }
+        (trixdb_core::Domain::Uuid, Value::Varchar(v)) => Value::Varchar(v.to_ascii_lowercase()),
+        _ => probe.clone(),
+    };
+    domain
+        .canonical_key(&prepared)
+        .ok()
+        .filter(|value| !value.is_null())
 }
 
 /// Decode only the specified `col_indices` (in the requested order) into `out`,

@@ -82,6 +82,7 @@ impl Session {
                     self.language
                         .set_system_variable(name, Value::Varchar("utf8mb4".into()));
                 }
+                self.clear_plan_caches();
                 Ok(Some(self.session_done()))
             }
             Statement::Use(Use::Object(name) | Use::Database(name) | Use::Schema(name)) => {
@@ -90,8 +91,8 @@ impl Session {
                     return Err(DbError::UnknownSchema(schema));
                 }
                 self.language.schema = schema;
+                self.clear_plan_caches();
                 self.namespace_ensured = None;
-                self.text_cache = super::TextCache::new();
                 Ok(Some(self.session_done()))
             }
             Statement::ShowDatabases { show_options, .. } => {
@@ -184,9 +185,11 @@ impl Session {
         let evaluated = self.scalar_of(&value.to_string())?;
         if let Some(user) = name.strip_prefix('@').filter(|n| !n.starts_with('@')) {
             self.language.set_user_variable(user, evaluated);
+            self.clear_plan_caches();
             return Ok(());
         }
         self.language.set_system_variable(name, evaluated);
+        self.clear_plan_caches();
         Ok(())
     }
 
@@ -265,8 +268,8 @@ impl Session {
         }
         if self.language.schema == schema {
             self.language.schema = "DEFAULT".into();
+            self.clear_plan_caches();
             self.namespace_ensured = None;
-            self.text_cache = super::TextCache::new();
         }
         self.note(AdmissionEvent::FirstEffect);
         crate::catalog::commit_metadata_mutation(self.engine.storage(), Some(self.engine.catalog()), |txn| {

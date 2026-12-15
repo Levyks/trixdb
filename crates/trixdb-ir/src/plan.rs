@@ -60,6 +60,9 @@ pub enum ExprOp {
     Unary { op: UnaryOp, expr: ExprId },
     Binary { op: BinaryOp, left: ExprId, right: ExprId },
     Compare { op: CompareOp, cmp: Comparison, left: ExprId, right: ExprId },
+    /// `expr IS NULL` / `expr IS NOT NULL`. Used by runtime access guards so
+    /// a NULL probe takes the generic scan instead of encoding a key.
+    IsNull { expr: ExprId, negated: bool },
     Cast { expr: ExprId, target: Domain },
     LazyCase { branches: Vec<(ExprId, ExprId)>, else_expr: Option<ExprId> },
     Builtin { name: String, args: Vec<ExprId> },
@@ -300,7 +303,9 @@ pub fn verify_plan(plan: &Plan) -> Result<(), DbError> {
     }
     for expr in plan.exprs.iter() {
         match &expr.op {
-            ExprOp::Unary { expr, .. } | ExprOp::Cast { expr, .. } => check_expr(*expr)?,
+            ExprOp::Unary { expr, .. }
+            | ExprOp::Cast { expr, .. }
+            | ExprOp::IsNull { expr, .. } => check_expr(*expr)?,
             ExprOp::Binary { left, right, .. } | ExprOp::Compare { left, right, .. } => {
                 check_expr(*left)?;
                 check_expr(*right)?;
@@ -330,6 +335,13 @@ pub fn verify_plan(plan: &Plan) -> Result<(), DbError> {
     Ok(())
 }
 
+/// One inclusive or exclusive bound of a typed index range (G16.B/C).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RangeBoundProgram {
+    pub expr: ExprId,
+    pub inclusive: bool,
+}
+
 /// Physical operator inside a reusable immutable [`Program`] (G16.A/B/C).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum ProgramOp {
@@ -350,6 +362,9 @@ pub enum ProgramOp {
         covering: bool,
         projection: Vec<usize>,
         residual: Option<ExprId>,
+        eq: Option<ExprId>,
+        lower: Option<RangeBoundProgram>,
+        upper: Option<RangeBoundProgram>,
     },
     Scan {
         table_id: u32,

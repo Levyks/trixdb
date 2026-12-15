@@ -860,6 +860,14 @@ impl Session {
         &self.language
     }
 
+    /// Invalidate every per-session compiled artifact after a binding-affecting
+    /// setting change (G05.B). Text, normalized and simple-plan entries share
+    /// this one bounded cache, and prepared handles revalidate their own
+    /// immutable validity proof against the execution's pinned cut.
+    pub(crate) fn clear_plan_caches(&mut self) {
+        self.text_cache = TextCache::new();
+    }
+
     /// Refuse statements that change data or definitions, including those
     /// reached from inside PL/SQL blocks.
     pub fn set_read_only(&mut self, read_only: bool) {

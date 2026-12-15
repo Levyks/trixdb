@@ -276,7 +276,7 @@ impl Session {
         self.read_only = false;
         self.last_fault_row = None;
         self.cancel_handle.reset_generation();
-        self.text_cache = TextCache::new();
+        self.clear_plan_caches();
         let instrumentation = std::sync::Arc::get_mut(&mut self.instrumentation)
             .expect("strong count checked before state mutation");
         instrumentation.controls = crate::controls::PlanControls::default();
@@ -360,8 +360,7 @@ impl Session {
                 self.session_isolation = IsolationLevel::ReadCommitted;
             }
         }
-        // Cached plans bake session values and resolved names.
-        self.text_cache = TextCache::new();
+        self.clear_plan_caches();
         Ok(())
     }
 
