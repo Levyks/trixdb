@@ -3,7 +3,8 @@ use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
-use trixdb::Database;
+#[path = "support/facade.rs"]
+mod facade;
 
 const OJDBC_VERSION: &str = "23.5.0.24.07";
 const OJDBC_URL: &str = "https://repo1.maven.org/maven2/com/oracle/database/jdbc/ojdbc11/23.5.0.24.07/ojdbc11-23.5.0.24.07.jar";
@@ -162,7 +163,7 @@ async fn jdbc_thin_connects_and_executes_over_tns() {
         String::from_utf8_lossy(&compile.stderr)
     );
 
-    let db = Database::in_memory().unwrap();
+    let db = facade::developer_database();
     let listener = db.serve_tns("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().port();
     let separator = if cfg!(windows) { ";" } else { ":" };
@@ -179,6 +180,8 @@ async fn jdbc_thin_connects_and_executes_over_tns() {
             classpath,
             "JdbcProbe".to_string(),
             port.to_string(),
+            facade::accounts::DEVELOPER.to_string(),
+            facade::accounts::DEVELOPER_PASSWORD.to_string(),
         ],
         Duration::from_secs(35),
     )

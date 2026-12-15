@@ -218,8 +218,10 @@ the whole `integration` binary with `--test-threads=4` (605 passed). `clippy
 Not complete. What exists and what was measured:
 
 - `crates/trixdb-server-mysql`: MySQL protocol over `opensrv-mysql` 0.7 on
-  Tokio, `mysql_native_password` against the stored `PasswordVerifiers` (a
-  development fallback password for names never created with `CREATE USER`),
+  Tokio, `mysql_native_password` against the stored `PasswordVerifiers`
+  (catalog-only by default; a shared development password for names that are
+  not catalog principals exists only when `MysqlOptions::development_loopback`
+  is requested, and only on a loopback socket),
   text and prepared statements, read-only option, connection limit.
   `Database::serve_mysql` behind the `mysql` feature. Driver test:
   `check.py root 900 test -p trixdb-server-mysql` with `mysql_async` (wrong

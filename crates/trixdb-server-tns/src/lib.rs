@@ -14,29 +14,35 @@ use std::sync::Arc;
 use std::time::Duration;
 
 pub use backend::{TrixdbBackend, TrixdbBackendFactory};
-pub use tnswire::credentials::Credentials;
 use tnswire::credentials::{
-    AuthProof, AuthSecret, CredentialSource, PasswordVerification, PasswordVerifier, ResolvedAuth,
+    AuthProof, AuthSecret, CredentialSource, Credentials, PasswordVerification, PasswordVerifier,
+    ResolvedAuth,
 };
 pub use tnswire::error::Error as TnsError;
 use tnswire::error::Result;
 pub use tnswire::runtime::{AsyncRuntime, AsyncTcpListener};
 #[cfg(feature = "runtime-smol")]
-pub use tnswire::runtime::SmolRuntime;
+pub use tnswire::runtime::{SmolRuntime, SmolTcpListener};
 #[cfg(feature = "runtime-tokio")]
-pub use tnswire::runtime::TokioRuntime;
+pub use tnswire::runtime::{TokioRuntime, TokioTcpListener};
 use tnswire::server::{OracleVersion, Server, ServerConfig};
 use trixdb_sql::Engine;
 
 /// Options for an embedded TNS listener.
+///
+/// The listener is plaintext: it does not terminate TLS and answers Oracle
+/// Native Network Encryption / checksum negotiation with the null adapters.
+/// A client that demands encryption or checksumming (`REQUIRED`) is refused
+/// with ORA-12660 and a `tcps` client with a TLS alert. Run it on loopback or
+/// behind a tunnel.
 #[derive(Clone)]
 pub struct TnsOptions {
-    /// Listener authentication policy (G04). Defaults to `CatalogOnly`;
-    /// `DevelopmentLoopback` is only permitted on loopback sockets.
+    /// Listener authentication policy. Defaults to
+    /// [`ListenerAuth::CatalogOnly`](trixdb_sql::auth::ListenerAuth): only
+    /// catalog users with a stored verifier and `CREATE SESSION` log in.
+    /// `DevelopmentLoopback` is an explicit opt-in and is refused unless the
+    /// socket is actually bound to a loopback address.
     pub auth: trixdb_sql::auth::ListenerAuth,
-    /// Credential store used by Oracle challenge/response authentication for
-    /// non-catalog fallback schemas when `DevelopmentLoopback` is active.
-    pub credentials: Credentials,
     /// Oracle release persona presented to clients.
     pub oracle_version: OracleVersion,
     /// Idle frame-read timeout for clients.
@@ -60,7 +66,6 @@ impl Default for TnsOptions {
     fn default() -> Self {
         Self {
             auth: trixdb_sql::auth::ListenerAuth::CatalogOnly,
-            credentials: Credentials::default(),
             oracle_version: OracleVersion::V19c,
             idle_timeout: Some(Duration::from_secs(15 * 60)),
             max_sessions: None,
@@ -72,18 +77,33 @@ impl Default for TnsOptions {
     }
 }
 
+impl std::fmt::Debug for TnsOptions {
+    /// Never prints the development password or the bootstrap password.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TnsOptions")
+            .field("auth", &self.auth)
+            .field("idle_timeout", &self.idle_timeout)
+            .field("max_sessions", &self.max_sessions)
+            .field("read_only", &self.read_only)
+            .field(
+                "bootstrap_admin",
+                &self.bootstrap_admin.as_ref().map(|(user, _)| user),
+            )
+            .finish_non_exhaustive()
+    }
+}
+
 impl TnsOptions {
-    /// Opt into loopback-only development fallback credentials.
-    pub fn development_loopback(password: impl Into<String>) -> Self {
-        let password = password.into();
-        let auth = trixdb_sql::auth::DevCredentials::new(password.clone())
-            .map(trixdb_sql::auth::ListenerAuth::DevelopmentLoopback)
-            .unwrap_or(trixdb_sql::auth::ListenerAuth::CatalogOnly);
-        Self {
-            auth,
-            credentials: Credentials::with_fallback(&password),
+    /// Opt into loopback-only development authentication with the shared
+    /// `password`. An empty password is an error, never a silent fallback to
+    /// catalog-only.
+    pub fn development_loopback(
+        password: impl Into<String>,
+    ) -> std::result::Result<Self, trixdb_core::DbError> {
+        Ok(Self {
+            auth: trixdb_sql::auth::ListenerAuth::development_loopback(password)?,
             ..Self::default()
-        }
+        })
     }
 }
 
@@ -296,6 +316,19 @@ pub async fn serve_with_listener(
         TokioRuntime,
     )
     .await
+}
+
+/// Start a TNS listener on a pre-bound standard-library socket (converted to
+/// Tokio). The bound address is validated against `options.auth` before any
+/// connection is accepted.
+#[cfg(feature = "runtime-tokio")]
+pub async fn serve_with_std_listener(
+    engine: Engine,
+    listener: std::net::TcpListener,
+    options: TnsOptions,
+) -> Result<TnsHandle> {
+    listener.set_nonblocking(true)?;
+    serve_with_listener(engine, tokio::net::TcpListener::from_std(listener)?, options).await
 }
 
 #[cfg(all(test, feature = "runtime-tokio"))]

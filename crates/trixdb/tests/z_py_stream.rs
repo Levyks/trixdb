@@ -1,5 +1,6 @@
 #![cfg(feature = "tns")]
-use trixdb::Database;
+#[path = "support/facade.rs"]
+mod facade;
 
 /// Wire-streaming proof with the reference thin driver (P3.1.3 end-to-end):
 /// python-oracledb fetches a 1000-row result in exact 100-row round-trips
@@ -7,7 +8,7 @@ use trixdb::Database;
 /// gracefully where python/oracledb is unavailable.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn python_oracledb_streams_many_rows() {
-    let db = Database::in_memory().unwrap();
+    let db = facade::developer_database();
     let listener = db.serve_tns("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().port();
     let output = std::process::Command::new("python")
@@ -16,6 +17,8 @@ async fn python_oracledb_streams_many_rows() {
             "/tests/py_stream_probe.py"
         ))
         .arg(port.to_string())
+        .arg(facade::accounts::DEVELOPER)
+        .arg(facade::accounts::DEVELOPER_PASSWORD)
         .output();
     let Ok(output) = output else {
         eprintln!("python not available — skipping");

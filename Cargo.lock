@@ -2681,6 +2681,7 @@ name = "trixdb"
 version = "0.1.0"
 dependencies = [
  "chrono",
+ "mysql_async",
  "oracle-rs",
  "smol",
  "tempfile",

@@ -120,13 +120,22 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     ] {
         show(&mut c, sql, &[]).await;
     }
+    // The listener authenticates against the catalog: provision the account
+    // the client below logs in with.
+    let mut owner = db.oracle_session();
+    for sql in [
+        "CREATE USER scott IDENTIFIED BY \"fixture-scott-pw\"",
+        "GRANT DBA TO scott",
+    ] {
+        owner.execute(sql, &[]).await?;
+    }
     let handle = db.serve_tns("127.0.0.1:0").await?;
     let conn = Connection::connect_with_config(Config::new(
         "127.0.0.1",
         handle.local_addr().port(),
         "TRIXDB",
         "scott",
-        "trixdb",
+        "fixture-scott-pw",
     ))
     .await?;
     for sql in ["SELECT 1 FROM DUAL", "/* trace */ SELECT 1 FROM DUAL"] {

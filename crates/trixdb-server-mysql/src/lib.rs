@@ -19,10 +19,17 @@ use trixdb_sql::Engine;
 pub use session::TrixdbShim;
 
 /// Options for an embedded MySQL listener.
+///
+/// The listener is plaintext: SSL is not advertised, so a client that insists
+/// on TLS cannot complete the handshake. Run it on loopback or behind a
+/// tunnel.
 #[derive(Clone)]
 pub struct MysqlOptions {
-    /// Listener authentication policy (G04). Defaults to `CatalogOnly`;
-    /// `DevelopmentLoopback` is only permitted on loopback sockets.
+    /// Listener authentication policy. Defaults to
+    /// [`ListenerAuth::CatalogOnly`](trixdb_sql::auth::ListenerAuth): only
+    /// catalog users with a stored verifier and `CREATE SESSION` log in.
+    /// `DevelopmentLoopback` is an explicit opt-in and is refused unless the
+    /// socket is actually bound to a loopback address.
     pub auth: trixdb_sql::auth::ListenerAuth,
     /// The version string clients see in the handshake.
     pub server_version: String,
@@ -43,17 +50,29 @@ impl Default for MysqlOptions {
     }
 }
 
+impl std::fmt::Debug for MysqlOptions {
+    /// Never prints the development password (`ListenerAuth` redacts it).
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MysqlOptions")
+            .field("auth", &self.auth)
+            .field("server_version", &self.server_version)
+            .field("read_only", &self.read_only)
+            .field("max_sessions", &self.max_sessions)
+            .finish()
+    }
+}
+
 impl MysqlOptions {
-    /// Opt into loopback-only development fallback credentials.
-    pub fn development_loopback(password: impl Into<String>) -> Self {
-        let password = password.into();
-        let auth = trixdb_sql::auth::DevCredentials::new(password)
-            .map(trixdb_sql::auth::ListenerAuth::DevelopmentLoopback)
-            .unwrap_or(trixdb_sql::auth::ListenerAuth::CatalogOnly);
-        Self {
-            auth,
+    /// Opt into loopback-only development authentication with the shared
+    /// `password`. An empty password is an error, never a silent fallback to
+    /// catalog-only.
+    pub fn development_loopback(
+        password: impl Into<String>,
+    ) -> Result<Self, trixdb_core::DbError> {
+        Ok(Self {
+            auth: trixdb_sql::auth::ListenerAuth::development_loopback(password)?,
             ..Self::default()
-        }
+        })
     }
 }
 
@@ -86,6 +105,18 @@ pub async fn serve(
 ) -> std::io::Result<MysqlHandle> {
     let listener = TcpListener::bind(listen_addr).await?;
     serve_with_listener(engine, listener, options).await
+}
+
+/// Start a MySQL listener on a pre-bound standard-library socket (converted
+/// to Tokio). The bound address is validated against `options.auth` before
+/// any connection is accepted.
+pub async fn serve_with_std_listener(
+    engine: Engine,
+    listener: std::net::TcpListener,
+    options: MysqlOptions,
+) -> std::io::Result<MysqlHandle> {
+    listener.set_nonblocking(true)?;
+    serve_with_listener(engine, TcpListener::from_std(listener)?, options).await
 }
 
 /// Start a MySQL listener on a pre-bound socket.
