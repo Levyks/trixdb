@@ -128,12 +128,15 @@ impl Session {
     fn alter_session(&mut self, setting: &SessionSetting) -> Result<(), DbError> {
         match setting {
             SessionSetting::CurrentSchema(schema) => {
-                if self
-                    .engine
-                    .catalog()
-                    .pin()
-                    .namespace_user_id(schema)
-                    .is_none()
+                // SYS owns the data dictionary, which this engine serves as
+                // virtual views, so the schema always exists (and is empty).
+                if schema != "SYS"
+                    && self
+                        .engine
+                        .catalog()
+                        .pin()
+                        .namespace_user_id(schema)
+                        .is_none()
                 {
                     return Err(DbError::UnknownSchema(schema.clone()));
                 }

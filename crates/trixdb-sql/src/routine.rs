@@ -71,15 +71,6 @@ pub(crate) fn lower_query<'a>(
     ctx: &ReadContext<'_, '_>,
 ) -> Result<Cow<'a, Query>, DbError> {
     if ctx.config.dialect != Dialect::Oracle
-        || !ctx
-            .catalog
-            .program_units()
-            .any(|unit| {
-                matches!(
-                    unit.kind,
-                    ProgramUnitKind::Function | ProgramUnitKind::PackageBody
-                )
-            })
         || !mentions_stored_function(query, ctx.catalog, ctx.config)
     {
         return Ok(Cow::Borrowed(query));
@@ -233,6 +224,9 @@ fn is_function(code: &StoredCode, name: &str) -> bool {
     crate::plsql::stored_return_type(code, name).is_ok()
 }
 
+/// `DBMS_METADATA.GET_DDL`, served from the dictionary views.
+const GET_DDL: &str = "DBMS_METADATA.GET_DDL";
+
 /// The qualified call name of a function the expression `schema.name` or
 /// `package.member` denotes, if it is one.
 fn function_target(
@@ -242,6 +236,9 @@ fn function_target(
     parts: &[String],
 ) -> Option<String> {
     let name = parts.join(".");
+    if name == GET_DDL {
+        return Some(name);
+    }
     if let [bare] = parts
         && let Some(package) = package
     {
@@ -262,6 +259,9 @@ pub(crate) fn return_type(
     config: &crate::SessionConfig,
     qualified: &str,
 ) -> Result<trixdb_core::DataType, DbError> {
+    if qualified == GET_DDL {
+        return Ok(trixdb_core::DataType::Varchar { max_len: None });
+    }
     let code = resolve_callable(catalog, &config.schema, qualified)
         .ok_or_else(|| DbError::Internal(format!("stored function {qualified} disappeared")))?;
     let text = crate::plsql::stored_return_type(&code, qualified)?;
@@ -310,6 +310,20 @@ pub(crate) fn call_function(
         txn,
         output: DbmsOutputBuffer::new(),
     };
+    if qualified == GET_DDL {
+        let text = |index: usize| -> Option<String> {
+            match args.get(index) {
+            Some(Value::Null) | None => None,
+            Some(Value::Varchar(text)) => Some(text.clone()),
+            Some(other) => Some(format!("{other:?}")),
+            }
+        };
+        let (Some(kind), Some(name)) = (text(0), text(1)) else {
+            return Ok(Value::Null);
+        };
+        let ddl = crate::plsql::try_dbms_metadata_get_ddl(&mut host, &kind, &name, text(2).as_deref())?;
+        return Ok(Value::Varchar(ddl));
+    }
     crate::plsql::call_function_with_host(&mut host, qualified, args)
 }
 

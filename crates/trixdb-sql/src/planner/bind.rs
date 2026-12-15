@@ -1676,6 +1676,13 @@ fn bind_table_with_joins<'t>(
                     let mut common = merged_scope.columns[*left_index].clone();
                     common.qualifier = None;
                     common.hidden = false;
+                    // Oracle rejects a qualified NATURAL join key (ORA-25155); other
+                    // dialects, and USING here, accept it.
+                    if ctx.config.dialect == crate::Dialect::Oracle
+                        && matches!(constraint, JoinConstraint::Natural)
+                    {
+                        common.join_key = Some(true);
+                    }
                     columns.push(common);
                 }
                 let mut physical = merged_scope.columns[index].clone();

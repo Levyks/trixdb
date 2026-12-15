@@ -1,4 +1,3 @@
-ansi_joins::natural_join  # [memory] outcome differs: want ORA-25155 at Execute: ORA-25155: column used in NATURAL join cannot have qualifier
 binds::date_bind_roundtrip  # [memory] columns differ: want [(":1", "DATE")] got [(":1", "TIMESTAMP")]
 binds::named_bind_reused_twice  # [tns] columns differ: want [(":P+:P", "NUMBER")] got [(":1+:1", "NUMBER")]
 cte::with_referenced_twice  # [memory] columns differ: want [("(SELECTCOUNT(*)FROMT)+(SELECTMAX(ID)FROMT)", "NUMBER")] got [("(SELECTCOUNT(*)FROM(SELECTIDFROMPEOPLE)T)+(S
@@ -14,7 +13,6 @@ oracle_dates::months_between_shape  # [memory] rows differ: want
 oracle_dates::sysdate_returns_a_value  # [memory] columns differ: want [("SYSDATE", "DATE")] got [("SYSDATE", "TIMESTAMP")]
 oracle_dialect::parenthesised_union  # [tns] rows differ: want
 oracle_nvl_decode::nanvl_replaces_nan  # [memory] outcome differs: want rows:
-pseudocolumns_session::alter_session_current_schema_changes_userenv  # [memory] setup `ALTER SESSION SET CURRENT_SCHEMA = SYS`: user does not exist: SYS
 quoting_identifiers::nq_quote  # [memory] columns differ: want [("NQ'[UNICODEOK]'", "CHAR")] got [("N'UNICODEOK'", "CHAR")]
 quoting_identifiers::q_quote_angle  # [memory] columns differ: want [("Q'<A'B'C>'", "CHAR")] got [("'A''B''C'", "CHAR")]
 quoting_identifiers::q_quote_braces  # [memory] columns differ: want [("Q'{IT'SATEST}'", "CHAR")] got [("'IT''SATEST'", "CHAR")]
@@ -24,7 +22,6 @@ quoting_identifiers::q_quote_custom_delimiter  # [memory] columns differ: want [
 quoting_identifiers::q_quote_nested_braces  # [memory] columns differ: want [("Q'{OUTER{INNER}OUTER}'", "CHAR")] got [("'OUTER{INNER}OUTER'", "CHAR")]
 quoting_identifiers::q_quote_parens  # [memory] columns differ: want [("Q'(DON'TSTOP)'", "CHAR")] got [("'DON''TSTOP'", "CHAR")]
 quoting_identifiers::q_quote_uppercase_Q  # [memory] columns differ: want [("Q'[UP]'", "CHAR")] got [("'UP'", "CHAR")]
-schemas::get_ddl_resolves_in_the_user_schema  # [memory] outcome differs: want rows:
 transactions_concurrency::read_only_transaction_rejects_writes  # [memory] uncommitted state of cc_ro differs: want ORA-01466 at Execute:  got rows: (no rows)
 translator_review::comment_with_apostrophe  # [memory] columns differ: want [("1/*IT'S(+)*/", "NUMBER")] got [("1", "NUMBER")]
 translator_review::outer_join_marker_with_or_is_ora_01719  # [oracle] corpus disagrees with Oracle: expected error ORA-01719; got ORA-25556 at Execute: ORA-25556: A predicate without outer join operato

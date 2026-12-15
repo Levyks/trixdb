@@ -25,6 +25,9 @@ pub struct ScopeColumn {
     pub qualifier: Option<String>,
     pub data_type: DataType,
     pub hidden: bool,
+    /// Set on the common column a USING or NATURAL join exposes: a qualified
+    /// reference to a key of such a join is an error. `true` for NATURAL.
+    pub join_key: Option<bool>,
 }
 
 impl ScopeColumn {
@@ -39,6 +42,7 @@ impl ScopeColumn {
             qualifier,
             data_type,
             hidden,
+            join_key: None,
         }
     }
 }
@@ -86,6 +90,24 @@ impl Scope {
         } else {
             &matches
         };
+        if qualifier.is_some()
+            && effective.len() == 1
+            && self.columns[effective[0]].hidden
+            && let Some(key) = self
+                .columns
+                .iter()
+                .find(|c| c.name == name && !c.hidden && c.qualifier.is_none())
+                .and_then(|c| c.join_key)
+        {
+            return Err(DbError::Oracle {
+                code: if key { 25155 } else { 25154 },
+                message: if key {
+                    "column used in NATURAL join cannot have qualifier".into()
+                } else {
+                    "column part of USING clause cannot have qualifier".into()
+                },
+            });
+        }
         match effective.len() {
             0 => Err(DbError::ColumnNotFound(match qualifier {
                 Some(q) => format!("{q}.{name}"),
