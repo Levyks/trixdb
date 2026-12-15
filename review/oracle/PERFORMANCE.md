@@ -229,3 +229,14 @@ them.
 | P8.12 final comparison | partial: one paired run; no extra candidate implemented |
 | P8.13 metadata workloads | not done |
 | P8.14 feature cost | not done |
+
+### After merging to master (2026-12-15)
+
+The merge exposed a wrong-result bug: a view, derived table or `WITH` query
+over a lookup join returned NULL for the joined table's columns (fixed in
+`46f8e9b`). The full comparison was then rerun on an otherwise idle build
+machine: [merged run](goal1-bench/goal3-merged.md), no result mismatches, CPU
+performance limit 100% in all four samples taken during it. A second run of the
+same build agreed closely on most ratios. In-memory `insert_batch_1000` was
+7.0x and 7.2x against 5.6x at baseline, a possible regression that has not been
+investigated.
