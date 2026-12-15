@@ -113,6 +113,58 @@ Implemented Ideas 1–5 across storage, planner, execution, and statement cachin
 | `mixed_80_20_t4` | 1.97x / 0.38x | 2.00x / 0.72x |
 | `mixed_80_20_t8` | 1.66x / 0.25x | **1.48x** / 0.29x |
 
+## Goal 3 Pass 3 (Profiler-Backed Passes A–D, `goal3-pass3.md`)
+
+Executed profiler-backed optimization passes **A–D** (`d01fa17`, `330ad58`, `830d83c`, `bc76cce`, `33a42e5`) using the added `bench/src/bin/profile_hotpaths.rs` (`CountingAlloc` + section timing + `trixdb_storage::profile`), keeping `redb` intact:
+
+- **Pass A (`d01fa17`):** Zero-alloc direct-slice predicate pushdown on `ROW_FORMAT_V2` (`RawV2Row`, `RawCol<T>`, `RawSlicePred` in `key_codec.rs` and `rowstore/scan.rs`).
+- **Pass B (`330ad58`):** Zero-copy `KvSnapshot::get_with` (`InMemorySnapshot`, `RedbSnapshot`, `Transaction::get_with`, `FrozenReadView::get_with`), shared `empty_write_buf()`, `Storage::read_snapshot_with` (no `Transaction` or `WriterLease` for read-only autocommit queries), stack `row_key_i64_buf` + `index_key_pk_suffix_slice`, constant `LIMIT`/`FETCH FIRST` + `DirectIndexRangeSpec` + E4 streaming `SimpleIndexExec`, and zero-alloc `eval_simple_cmp_raw`.
+- **Pass C (`830d83c`, `33a42e5`):** Partitioned write overlay (`PartitionWriteOverlay = BTreeMap<PartitionId, BTreeMap<Vec<u8>, WriteOp>>`), zero-alloc `Transaction::contains_key`, `Transaction::set_suppress_statement_undo` for fresh non-READ-COMMITTED autocommit batches, `key_codec::encode_row_into` + `WriteScratch`, early return in `enforce_unique_indexes_impl` when a table has no unique indexes, and skipped unused guard-owner encoding.
+- **Pass D (`bc76cce`):** Intrusive `JoinHashIndex` (`BucketSpan { head, tail }` + `next_build_row: Vec<u32>` eliminating per-bucket `Vec<usize>` and probe candidate copies), pre-combine 3-valued `eval_split_truth` residual evaluation and `drain` implementations on `HashJoinExec` and `LookupJoinExec`, and `ProjectExec::drain` `RowBuf` reuse.
+
+### Profiled per-op allocation & timing improvements (`profile_hotpaths`, mem / file)
+- `point_pk_prepared`: `2.50 µs` (`21` allocs) -> **`1.51 µs` (`12.0` allocs)** mem; `4.40 µs` (`30` allocs) -> **`3.90 µs` (`21.0` allocs)** file.
+- `secondary_unique_lookup`: `3.31 µs` (`32` allocs) -> **`1.66 µs` (`19.0` allocs)** mem; `4.46 µs` (`42.9` allocs) -> **`3.24 µs` (`29.9` allocs)** file.
+- `secondary_multi_lookup`: `18.43 µs` (`198.9` allocs) -> **`5.86 µs` (`45.0` allocs)** mem; `25.27 µs` (`210` allocs) -> **`8.30 µs` (`56.1` allocs)** file.
+- `topk_range_filter`: `64.51 µs` (`683` allocs) -> **`21.99 µs` (`66.0` allocs)** mem; `67.87 µs` (`697` allocs) -> **`27.01 µs` (`77.0` allocs)** file.
+- `report_leftjoin_groupby_having`: `8,019.91 µs` (`46,117` allocs) -> **`7,270.27 µs` (`37,397` allocs)** mem; `8,293.30 µs` (`46,803` allocs) -> `8,496.41 µs` (`38,072` allocs) file.
+- `insert_batch_1000`: `57,720` allocs (`4,095` reallocs) -> **`47,725` allocs (`89` reallocs)** mem (`47,410` allocs / `80` reallocs file).
+
+### Verified checks (Post-Pass-D, `33a42e5`)
+- `cargo test --workspace`: all workspace test targets passed with 0 failures (`trixdb` 44 integration tests + 1 doctest, `trixdb-core` 13, `trixdb-difftest` 5, `trixdb-server-tns` 8+11, `trixdb-sql` 76 unit + 613 integration with 1 ignored `z_ablation::scan_ablation` + 109 `integration_test_support`, `trixdb-storage` 42 unit + 65 default-feature integration tests).
+- `cargo test -p trixdb-storage --features fault-injection`: 137 passed, 0 failed (adds `recovery_matrix` 13 passed).
+- `cargo test -p trixdb --features "tns,tns-smol"`: 45 integration tests + 1 doctest passed, 0 failed (adds `smol_runtime_serves_oracle_rs_end_to_end`).
+- `cargo clippy --workspace --all-targets -- -D warnings`: clean (0 warnings); `cargo clippy --manifest-path bench/Cargo.toml --bin profile_hotpaths --bin sqlite_vs_trixdb -- -D warnings`: clean (0 warnings).
+- `../tnswire` `cargo test --workspace`: 98 passed (79 unit, 11 `end_to_end`, 4 `frame_repro`, 3 `typed_session`, 1 doc-test), 0 failed.
+
+### Full 4-run SQLite comparison (`goal3-pass2.md` -> `goal3-pass3.md`, p50 ratio mem / file)
+| Workload | `goal3-pass2` | `goal3-pass3` | p50 µs (trix mem / file) |
+|---|---:|---:|---:|
+| `point_pk_prepared` | 3.58x / 1.23x | **2.37x / 0.91x** | 1.86 / 2.51 |
+| `point_pk_text` | 3.71x / 1.32x | **2.49x / 0.96x** | 1.98 / 2.70 |
+| `point_pk_literal_text` | 1.85x / 1.18x | **1.49x / 0.96x** | 3.85 / 4.47 |
+| `secondary_unique_lookup` | 3.17x / 1.54x | **2.06x / 1.14x** | 2.24 / 3.61 |
+| `secondary_multi_lookup` | 5.30x / 3.47x | **2.58x / 1.67x** | 9.61 / 10.06 |
+| `topk_range_filter` | 5.59x / 5.00x | **2.23x / 2.21x** | 25.61 / 30.41 |
+| `wide_projected_scan` | 4.43x / 5.63x | 4.49x / 6.14x | 1931.40 / 2638.60 |
+| `join_selective_topk` | 3.64x / 4.80x | **3.25x / 4.60x** | 385.20 / 516.10 |
+| `join_10k_x_2k` | 2.33x / 2.46x | 2.35x / 2.52x | 7111.90 / 7719.40 |
+| `report_leftjoin_groupby_having` | 2.39x / 2.65x | **1.96x / 2.24x** | 6899.30 / 7705.50 |
+| `exists_semijoin` | 1.15x / 1.52x | 1.17x / 1.64x | 2183.50 / 3044.20 |
+| `window_row_number` | 0.99x / 1.02x | **0.94x / 1.01x** | 5332.50 / 5628.10 |
+| `window_top3_per_group` | 0.95x / 1.05x | **0.90x / 1.07x** | 5078.60 / 5883.80 |
+| `insert_single` | 3.49x / 1.54x | **3.40x / 1.52x** | 18.14 / 1264.11 |
+| `insert_single_read_committed` | 4.05x / 1.55x | **3.32x / 1.50x** | 18.87 / 1118.35 |
+| `insert_batch_1000` | 6.11x / 7.17x | **5.60x** / 7.95x | 7.60 / 41.61 |
+| `update_nonindexed` | 5.34x / 1.43x | **4.42x** / 2.09x | 20.12 / 2054.46 |
+| `update_indexed` | 5.83x / 1.76x | **4.72x / 1.50x** | 35.43 / 4035.95 |
+| `delete_indexed_range` | 3.59x / 1.26x | 3.75x / 1.66x | 200.55 / 5389.20 |
+| `mixed_80_20_t1` | 2.57x / 1.60x | 2.71x / **1.54x** | 4.03 / 269.83 |
+| `mixed_80_20_t4` | 2.00x / 0.72x | **1.65x / 0.56x** | 4.23 / 198.21 |
+| `mixed_80_20_t8` | 1.48x / 0.29x | 1.50x / 0.30x | 5.27 / 176.29 |
+
+0 failures and 0 mismatches across all 22 workloads x 4 engines.
+
 ## New tests (32)
 
 | Suite | Test | Before | Now |

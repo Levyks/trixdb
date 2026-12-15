@@ -10,6 +10,9 @@ default-run = "trixdb-bench"
 # benchmark dependencies never become dependencies of the embedded trixdb crates.
 [workspace]
 
+[features]
+join-profile = ["trixdb-sql/join-profile"]
+
 [profile.dev]
 incremental = false
 
