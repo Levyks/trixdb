@@ -1768,7 +1768,7 @@ impl CatalogDiff {
     ) -> Result<Option<CatalogDiff>, DbError> {
         let mut diff = CatalogDiff::default();
         let Some(part0) = write_buf.get(&0) else {
-            return Ok(Some(diff));
+            return Ok(None);
         };
         for (key, op) in part0 {
             let tag = key[0];
