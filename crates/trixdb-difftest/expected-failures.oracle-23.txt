@@ -29,7 +29,6 @@ plsql::function_param_anchored_type  # [memory] setup `CREATE OR REPLACE FUNCTIO
 pseudocolumns_session::alter_session_current_schema_changes_userenv  # [memory] setup `ALTER SESSION SET CURRENT_SCHEMA = SYS`: user does not exist: SYS
 pseudocolumns_session::harmless_alter_session_setting_is_accepted  # [memory] setup `ALTER SESSION SET SQL_TRACE = TRUE`: unsupported operation: ALTER SESSION SET SQL_TRACE is not supported
 pseudocolumns_session::rowid_pseudocolumn  # [memory] outcome differs: want rows:
-pseudocolumns_session::uid_is_numeric  # [memory] outcome differs: want rows:
 quoting_identifiers::nq_quote  # [memory] columns differ: want [("NQ'[UNICODEOK]'", "CHAR")] got [("N'UNICODEOK'", "CHAR")]
 quoting_identifiers::q_quote_angle  # [memory] columns differ: want [("Q'<A'B'C>'", "CHAR")] got [("'A''B''C'", "CHAR")]
 quoting_identifiers::q_quote_braces  # [memory] columns differ: want [("Q'{IT'SATEST}'", "CHAR")] got [("'IT''SATEST'", "CHAR")]
