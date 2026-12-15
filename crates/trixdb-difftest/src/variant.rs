@@ -185,9 +185,11 @@ pub fn evaluate(claim: Claim, ctx: &CaseCtx, c: &PathCounts) -> Verdict {
         Claim::CacheOff => {
             if c.sum(&[PARSE_HITS, PLAN_HITS]) > 0 {
                 Violated(format!("{} cache hit(s) with the caches bypassed", c.sum(&[PARSE_HITS, PLAN_HITS])))
-            } else {
-                // Absence of hits, a statement that could have hit one ran.
+            } else if ctx.query && c.sum(&[TEXT_RUNS, PREPARED_RUNS]) > 0 {
+                // Absence of hits, a query that could have hit one ran.
                 Exercised
+            } else {
+                none("no query reached the engine, so no cache could have been used")
             }
         }
         Claim::ForcedBaseScan => {
@@ -605,6 +607,9 @@ mod tests {
         assert!(matches!(evaluate(Claim::Index, &ctx, &counts(&[(FULL_SCANS, 1)])), Verdict::NotExercised(_)));
         // cache off with a hit
         assert!(matches!(evaluate(Claim::CacheOff, &ctx, &counts(&[(PARSE_HITS, 1)])), Verdict::Violated(_)));
+        assert!(matches!(evaluate(Claim::CacheOff, &ctx, &counts(&[])), Verdict::NotExercised(_)));
+        assert_eq!(evaluate(Claim::CacheOff, &ctx, &counts(&[(TEXT_RUNS, 1)])), Verdict::Exercised);
+        assert!(matches!(evaluate(Claim::CacheOff, &CaseCtx::default(), &counts(&[(TEXT_RUNS, 1)])), Verdict::NotExercised(_)));
         // text variant that prepared; prepared variant that fell back
         assert!(matches!(evaluate(Claim::Text, &ctx, &counts(&[(PREPARED_RUNS, 1)])), Verdict::Violated(_)));
         assert!(matches!(evaluate(Claim::Prepared, &ctx, &counts(&[(PREPARE_FALLBACKS, 1), (TEXT_RUNS, 1)])), Verdict::NotExercised(_)));

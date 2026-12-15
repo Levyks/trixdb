@@ -67,6 +67,13 @@ SELECT SYSTIMESTAMP FROM DUAL
 -- ok
 -- end
 
+-- case: systimestamp_format_model
+-- source: pseudocolumns_session::systimestamp_shape
+SELECT CASE WHEN TO_CHAR(SYSTIMESTAMP, 'YYYY-MM-DD"T"HH24:MI:SS') LIKE '____-__-__T__:__:__' THEN 'ok' END FROM dual
+-- expect:
+ok
+-- end
+
 -- case: rowid_pseudocolumn
 -- source: pseudocolumns_session::rowid_pseudocolumn
 # known-gap (mariadb): expected-failures.mariadb — no ROWID (no id-column shim)

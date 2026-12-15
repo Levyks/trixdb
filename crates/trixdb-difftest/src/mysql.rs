@@ -382,6 +382,15 @@ impl Target for MysqlWire {
 // The reference server (MariaDB or MySQL)
 // ---------------------------------------------------------------------------
 
+/// The message of a failed setup or seed statement: a server error or a
+/// harness fault, both of which stop the run.
+fn failure_message(outcome: &Outcome) -> Option<String> {
+    match outcome {
+        Outcome::Error { message, .. } | Outcome::Fault { message, .. } => Some(message.clone()),
+        _ => None,
+    }
+}
+
 pub struct Reference {
     server: Arc<tokio::sync::Mutex<OwnedServer>>,
     name: &'static str,
@@ -490,7 +499,7 @@ impl Env for ReferenceEnv {
         let mut conn = connect(self.options.clone(), false).await.map_err(|e| self.redact(e))?;
         // Mirror the session settings TrixDB's MySQL dialect runs with.
         for sql in ["SET time_zone = '+00:00'".to_string(), format!("SET sql_mode = '{}'", SQL_MODES.join(","))] {
-            if let Outcome::Error { message, .. } = conn.run(&sql, &[]).await {
+            if let Some(message) = failure_message(&conn.run(&sql, &[]).await) {
                 return Err(format!("`{sql}`: {message}"));
             }
         }
@@ -535,11 +544,11 @@ impl Target for Reference {
         let mut env = ReferenceEnv { options, connections: self.connections.clone(), secret };
         let mut conn = env.connect().await?;
         for sql in &self.seed {
-            if let Outcome::Error { message, .. } = conn.run(sql, &[]).await {
+            if let Some(message) = failure_message(&conn.run(sql, &[]).await) {
                 return Err(format!("seed `{sql}`: {message}"));
             }
         }
-        if let Outcome::Error { message, .. } = conn.run("COMMIT", &[]).await {
+        if let Some(message) = failure_message(&conn.run("COMMIT", &[]).await) {
             return Err(format!("seed commit: {message}"));
         }
         Ok(Box::new(env))
@@ -549,6 +558,14 @@ impl Target for Reference {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn setup_and_seed_stop_on_faults_as_well_as_errors() {
+        let error = Outcome::Error { code: 1064, message: "e".into(), stage: Stage::Execute, rows_before: 0 };
+        assert!(failure_message(&error).is_some());
+        assert!(failure_message(&Outcome::failure(Stage::Execute, "timeout")).is_some());
+        assert!(failure_message(&Outcome::Done).is_none() && failure_message(&Outcome::Affected(1)).is_none());
+    }
 
     #[test]
     fn text_protocol_values_are_read_by_column_type() {
