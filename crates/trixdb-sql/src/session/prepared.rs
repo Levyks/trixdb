@@ -15,11 +15,15 @@ use crate::planner::{
 use crate::simple_plan::{SimpleSelectPlan, compile_simple_select};
 use super::*;
 
+pub(crate) type ExactProbeHit = (Arc<ParsedStatement>, Arc<str>, Option<Arc<[Value]>>);
+
 pub(crate) struct TextCacheEntry {
     parsed: Arc<ParsedStatement>,
     /// The validated single-statement text of the cached form, shared
     /// allocation-free on hits so hot text execution never copies the SQL.
     text: Arc<str>,
+    /// Bound literals extracted when an exact text entry aliases a normalized template.
+    norm_binds: Option<Arc<[Value]>>,
     usage: Option<Arc<QueryColumnUsage>>,
     simple_plan: Option<(u64, Arc<SimpleSelectPlan>)>,
     logical_template: Option<(u64, Option<Arc<CompiledQueryTemplate>>)>,
@@ -30,6 +34,7 @@ pub(crate) struct TextCacheEntry {
 #[derive(Default)]
 pub(crate) struct TextCache {
     entries: HashMap<String, TextCacheEntry>,
+    norm_entries: HashMap<String, TextCacheEntry>,
     total_bytes: usize,
     tick: u64,
     hits: u64,
@@ -57,6 +62,8 @@ impl TextCache {
         let tick = self.tick;
         if let Some(entry) = self.entries.get_mut(key) {
             entry.tick = tick;
+        } else if let Some(entry) = self.norm_entries.get_mut(key) {
+            entry.tick = tick;
         }
     }
 
@@ -67,15 +74,116 @@ impl TextCache {
     /// One hash lookup per probe: parse output and validated statement text
     /// ride the same entry, recency updates through the same mutable visit.
     pub(super) fn probe(&mut self, sql: &str) -> Option<(Arc<ParsedStatement>, Arc<str>)> {
+        self.probe_with_binds(sql).map(|(p, t, _)| (p, t))
+    }
+
+    pub(super) fn probe_with_binds(&mut self, sql: &str) -> Option<ExactProbeHit> {
         self.tick += 1;
         let tick = self.tick;
         if let Some(entry) = self.entries.get_mut(sql) {
             self.hits += 1;
             entry.tick = tick;
-            return Some((Arc::clone(&entry.parsed), Arc::clone(&entry.text)));
+            return Some((
+                Arc::clone(&entry.parsed),
+                Arc::clone(&entry.text),
+                entry.norm_binds.clone(),
+            ));
         }
         self.misses += 1;
         None
+    }
+
+    pub(super) fn probe_norm(&mut self, norm_sql: &str) -> Option<(Arc<ParsedStatement>, Arc<str>)> {
+        self.tick += 1;
+        let tick = self.tick;
+        if let Some(entry) = self.norm_entries.get_mut(norm_sql) {
+            entry.tick = tick;
+            return Some((Arc::clone(&entry.parsed), Arc::clone(&entry.text)));
+        }
+        None
+    }
+
+    pub(super) fn insert_norm(
+        &mut self,
+        norm_sql: &str,
+        parsed: &Arc<ParsedStatement>,
+    ) -> Arc<str> {
+        let text: Arc<str> = Arc::from(norm_sql);
+        let estimated = Self::estimate(norm_sql);
+        if estimated > Self::MAX_BYTES {
+            return text;
+        }
+        self.compilations += 1;
+        self.tick += 1;
+        let tick = self.tick;
+        if let Some(existing) = self.norm_entries.get_mut(norm_sql) {
+            existing.parsed = Arc::clone(parsed);
+            existing.text = Arc::clone(&text);
+            existing.tick = tick;
+            return text;
+        }
+        self.norm_entries.insert(
+            norm_sql.to_string(),
+            TextCacheEntry {
+                parsed: Arc::clone(parsed),
+                text: Arc::clone(&text),
+                norm_binds: None,
+                usage: None,
+                simple_plan: None,
+                logical_template: None,
+                tick,
+                estimated_bytes: estimated,
+            },
+        );
+        while self.norm_entries.len() > Self::MAX_ENTRIES {
+            let Some(victim) = self
+                .norm_entries
+                .iter()
+                .min_by_key(|(_, entry)| entry.tick)
+                .map(|(key, _)| key.clone())
+            else {
+                break;
+            };
+            self.norm_entries.remove(&victim);
+        }
+        text
+    }
+
+    pub(super) fn insert_normalized_exact(
+        &mut self,
+        exact_sql: &str,
+        norm_text: Arc<str>,
+        parsed: &Arc<ParsedStatement>,
+        norm_binds: Arc<[Value]>,
+    ) {
+        let estimated = Self::estimate(exact_sql);
+        if estimated > Self::MAX_BYTES {
+            return;
+        }
+        self.tick += 1;
+        let tick = self.tick;
+        if let Some(existing) = self.entries.get_mut(exact_sql) {
+            existing.parsed = Arc::clone(parsed);
+            existing.text = norm_text;
+            existing.norm_binds = Some(norm_binds);
+            existing.tick = tick;
+            return;
+        }
+        self.total_bytes += estimated;
+        self.entries.insert(
+            exact_sql.to_string(),
+            TextCacheEntry {
+                parsed: Arc::clone(parsed),
+                text: norm_text,
+                norm_binds: Some(norm_binds),
+                usage: None,
+                simple_plan: None,
+                logical_template: None,
+                tick,
+                estimated_bytes: estimated,
+            },
+        );
+        self.evict_within_limits();
     }
 
     pub(super) fn insert(&mut self, sql: &str, text: Arc<str>, parsed: &Arc<ParsedStatement>) {
@@ -89,6 +197,7 @@ impl TextCache {
         if let Some(existing) = self.entries.get_mut(sql) {
             existing.parsed = Arc::clone(parsed);
             existing.text = text;
+            existing.norm_binds = None;
             existing.tick = tick;
             return;
         }
@@ -98,6 +207,7 @@ impl TextCache {
             TextCacheEntry {
                 parsed: Arc::clone(parsed),
                 text,
+                norm_binds: None,
                 usage: None,
                 simple_plan: None,
                 logical_template: None,
@@ -130,7 +240,7 @@ impl TextCache {
         query: &sqlparser::ast::Query,
         config: &SessionConfig,
     ) -> Arc<QueryColumnUsage> {
-        if let Some(entry) = self.entries.get(sql)
+        if let Some(entry) = self.entries.get(sql).or_else(|| self.norm_entries.get(sql))
             && let Some(usage) = &entry.usage
         {
             let usage = Arc::clone(usage);
@@ -139,7 +249,7 @@ impl TextCache {
         }
         let usage = Arc::new(analyze_query_column_usage(query, config.dialect));
         self.compilations += 1;
-        if let Some(entry) = self.entries.get_mut(sql) {
+        if let Some(entry) = self.entries.get_mut(sql).or_else(|| self.norm_entries.get_mut(sql)) {
             entry.usage = Some(Arc::clone(&usage));
         }
         usage
@@ -157,6 +267,7 @@ impl TextCache {
         let cached = self
             .entries
             .get(sql)
+            .or_else(|| self.norm_entries.get(sql))
             .and_then(|entry| entry.simple_plan.clone());
         if let Some((plan_generation, plan)) = cached {
             if plan_generation == generation {
@@ -164,13 +275,13 @@ impl TextCache {
                 return Some(plan);
             }
             self.invalidations += 1;
-            if let Some(entry) = self.entries.get_mut(sql) {
+            if let Some(entry) = self.entries.get_mut(sql).or_else(|| self.norm_entries.get_mut(sql)) {
                 entry.simple_plan = None;
             }
         }
         let plan = compile_simple_select(query, &catalog.pin(), config, layout).map(Arc::new)?;
         self.compilations += 1;
-        if let Some(entry) = self.entries.get_mut(sql) {
+        if let Some(entry) = self.entries.get_mut(sql).or_else(|| self.norm_entries.get_mut(sql)) {
             entry.simple_plan = Some((generation, Arc::clone(&plan)));
         }
         Some(plan)
@@ -184,6 +295,7 @@ impl TextCache {
         let cached = self
             .entries
             .get(sql)
+            .or_else(|| self.norm_entries.get(sql))
             .and_then(|entry| entry.logical_template.clone());
         if let Some((tpl_generation, tpl)) = cached {
             if tpl_generation == generation {
@@ -191,7 +303,7 @@ impl TextCache {
                 return Some(tpl);
             }
             self.invalidations += 1;
-            if let Some(entry) = self.entries.get_mut(sql) {
+            if let Some(entry) = self.entries.get_mut(sql).or_else(|| self.norm_entries.get_mut(sql)) {
                 entry.logical_template = None;
             }
         }
@@ -205,7 +317,7 @@ impl TextCache {
         tpl: Option<Arc<CompiledQueryTemplate>>,
     ) {
         self.compilations += 1;
-        if let Some(entry) = self.entries.get_mut(sql) {
+        if let Some(entry) = self.entries.get_mut(sql).or_else(|| self.norm_entries.get_mut(sql)) {
             entry.logical_template = Some((generation, tpl));
         }
     }

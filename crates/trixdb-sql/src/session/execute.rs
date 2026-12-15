@@ -163,10 +163,16 @@ impl Session {
     ) -> Result<PreparedExecution<'b>, DbError> {
         use std::borrow::Cow;
         if !self.instrumentation.controls.disable_cache {
-            if let Some((parsed, text)) = self.text_cache.probe(sql) {
+            if let Some((parsed, text, norm_binds)) = self.text_cache.probe_with_binds(sql) {
                 self.instrumentation
                     .stats
                     .count(&self.instrumentation.stats.parse_cache_hits, 1);
+                if let Some(nb) = norm_binds
+                    && binds.is_empty()
+                {
+                    self.repair_pending_statement()?;
+                    return Ok((text, parsed, Cow::Owned(nb.to_vec())));
+                }
                 if binds.len() < parsed.bind_layout.arity {
                     return Err(DbError::TypeMismatch(format!(
                         "statement requires {} bind values, but only {} were supplied",
@@ -192,16 +198,24 @@ impl Session {
                     self.config.empty_string_as_null,
                 )
             {
-                if let Some((parsed, text)) = self.text_cache.probe(&norm_sql) {
-                    self.instrumentation
-                        .stats
-                        .count(&self.instrumentation.stats.parse_cache_hits, 1);
-                    self.repair_pending_statement()?;
-                    return Ok((text, parsed, Cow::Owned(norm_binds)));
-                }
                 self.repair_pending_statement()?;
-                let parsed = self.parse_statement_cached(&norm_sql, &norm_sql)?;
-                return Ok((Arc::from(norm_sql.as_str()), parsed, Cow::Owned(norm_binds)));
+                let (parsed, norm_text) = if let Some(hit) = self.text_cache.probe_norm(&norm_sql) {
+                    hit
+                } else {
+                    let parsed = Arc::new(crate::parser::parse_statement(&norm_sql, self.config.dialect)?);
+                    let text = if parsed.account.is_none() {
+                        self.text_cache.insert_norm(&norm_sql, &parsed)
+                    } else {
+                        Arc::from(norm_sql.as_str())
+                    };
+                    (parsed, text)
+                };
+                let nb: Arc<[Value]> = Arc::from(norm_binds.clone());
+                if parsed.account.is_none() {
+                    self.text_cache
+                        .insert_normalized_exact(sql, Arc::clone(&norm_text), &parsed, nb);
+                }
+                return Ok((norm_text, parsed, Cow::Owned(norm_binds)));
             }
         }
         let (text, parsed) = self.prepare_execution(sql, binds)?;
