@@ -7,6 +7,9 @@
 //! enums: the single parser-to-IR conversion lives in expression binding, which
 //! rejects any operator the engine cannot evaluate.
 
+pub mod scope;
+pub use scope::{Scope, ScopeColumn};
+
 use std::collections::HashMap;
 use std::sync::Arc;
 

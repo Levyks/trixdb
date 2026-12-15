@@ -726,7 +726,7 @@ fn open_envelope(data: &[u8], expected_kind: u8) -> Result<&[u8], DbError> {
     Ok(&data[2..])
 }
 
-fn encode_creation(creation: &crate::config::CreationContext) -> Vec<u8> {
+fn encode_creation(creation: &crate::creation::CreationContext) -> Vec<u8> {
     let mut w = TlvWriter::default();
     w.raw(
         1,
@@ -740,7 +740,7 @@ fn encode_creation(creation: &crate::config::CreationContext) -> Vec<u8> {
     w.out
 }
 
-fn decode_creation(data: &[u8]) -> Result<crate::config::CreationContext, DbError> {
+fn decode_creation(data: &[u8]) -> Result<crate::creation::CreationContext, DbError> {
     let r = TlvReader::parse(data)?;
     r.reject_unknown(&[1, 2, 3])?;
     let dialect = match r.required(1)? {
@@ -758,7 +758,7 @@ fn decode_creation(data: &[u8]) -> Result<crate::config::CreationContext, DbErro
         [1] => true,
         _ => return Err(corrupt("malformed empty-string policy byte")),
     };
-    Ok(crate::config::CreationContext {
+    Ok(crate::creation::CreationContext {
         dialect,
         schema: r.strf(2)?,
         empty_string_as_null,

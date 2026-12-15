@@ -1,12 +1,12 @@
 //! SQL parser, binder, planner, executor, catalog, and partitioning.
 
+pub use trixdb_catalog::catalog;
+pub use trixdb_catalog::catalog_codec;
 pub use trixdb_ir as ir;
 
 pub mod auth;
 pub mod account;
 pub mod password;
-pub mod catalog;
-pub mod catalog_codec;
 pub mod config;
 #[cfg(feature = "test-support")]
 pub mod consistency;

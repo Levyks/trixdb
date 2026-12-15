@@ -1,24 +1,17 @@
 //! Session dialect configuration.
 
 use trixdb_core::Dialect;
+pub use trixdb_catalog::CreationContext;
 
-/// The language context under which a stored object was created (D3.5).
-/// Persisted with views and tables so stored expressions — view query text
-/// and column defaults — always re-parse and re-bind under their definition
-/// context rather than silently adopting the caller's dialect, schema or
-/// empty-string policy. Collation and conversion policy are not separate
-/// knobs in the current subset; the dialect field carries the whole
-/// language decision, and extending this struct is a catalog-format
-/// version decision owned by K1.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub struct CreationContext {
-    pub dialect: Dialect,
-    pub schema: String,
-    pub empty_string_as_null: bool,
+/// Build a [`CreationContext`] from a [`SessionConfig`] or rebuild a
+/// binding-only [`SessionConfig`] from a persisted [`CreationContext`] (T3).
+pub trait CreationContextExt {
+    fn capture(config: &SessionConfig) -> Self;
+    fn binding_config(&self) -> SessionConfig;
 }
 
-impl CreationContext {
-    pub fn capture(config: &SessionConfig) -> Self {
+impl CreationContextExt for CreationContext {
+    fn capture(config: &SessionConfig) -> Self {
         Self {
             dialect: config.dialect,
             schema: config.schema.clone(),
@@ -26,10 +19,7 @@ impl CreationContext {
         }
     }
 
-    /// Rebuild the session-equivalent configuration for re-binding stored
-    /// expressions. Caller authorization and transaction behavior stay with
-    /// the calling session; only the language context comes from here.
-    pub fn binding_config(&self) -> SessionConfig {
+    fn binding_config(&self) -> SessionConfig {
         SessionConfig {
             dialect: self.dialect,
             schema: self.schema.clone(),
@@ -43,8 +33,6 @@ impl CreationContext {
             autocommit: false,
             last_insert_id: 0,
             row_count: -1,
-            // CreationContext is language-only; rebinding stored expressions
-            // uses the stock operator budget.
             operator_budget_bytes: 1 << 30,
             routine_package: None,
         }

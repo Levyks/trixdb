@@ -1,0 +1,23 @@
+//! Versioned immutable catalog, persisted metadata, principals, statistics,
+//! creation contexts, and copy-based upgrades for TrixDB (T3, T5, G11, G13).
+
+pub mod catalog;
+pub mod catalog_codec;
+pub mod creation;
+pub mod principal;
+pub mod statistics;
+pub mod upgrade;
+
+pub use catalog::*;
+pub use creation::{CreationContext, Definition, DefinitionKind, Dependency, RightsPolicy};
+pub use principal::{
+    Action, BUILTIN_ROLES, CONNECT_ID, DBA_ID, GrantKey, META_GRANT, META_PRINCIPAL, ObjectClass,
+    PUBLIC_ID, Principal, PrincipalKind, Privilege, RESOURCE_ID, SYS_ID, SYSTEM_PRIVILEGES,
+    builtin_role_id, decode_grant_key, decode_principal, encode_principal, grant_key,
+    principal_key,
+};
+pub use statistics::{COMMON_VALUES, ColumnStats, StatisticsStore, TableStats};
+pub use upgrade::{
+    CATALOG_MAJOR, CATALOG_MINOR, CatalogHeader, CatalogInspection, FeatureBits, inspect_catalog,
+    tag_registry, upgrade_catalog_copy,
+};

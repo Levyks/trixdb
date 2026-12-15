@@ -4,6 +4,7 @@ members = [
     "crates/trixdb-core",
     "crates/trixdb-ir",
     "crates/trixdb-storage",
+    "crates/trixdb-catalog",
     "crates/trixdb-sql",
     "crates/trixdb-server-tns",
     "crates/trixdb-server-mysql",
@@ -21,6 +22,7 @@ repository = "https://github.com/Levyks/trixdb"
 trixdb-core = { version = "0.1.0", path = "crates/trixdb-core" }
 trixdb-ir = { version = "0.1.0", path = "crates/trixdb-ir" }
 trixdb-storage = { version = "0.1.0", path = "crates/trixdb-storage", default-features = false }
+trixdb-catalog = { version = "0.1.0", path = "crates/trixdb-catalog" }
 trixdb-sql = { version = "0.1.0", path = "crates/trixdb-sql", default-features = false }
 trixdb-server-tns = { version = "0.1.0", path = "crates/trixdb-server-tns", default-features = false }
 trixdb-server-mysql = { version = "0.1.0", path = "crates/trixdb-server-mysql" }

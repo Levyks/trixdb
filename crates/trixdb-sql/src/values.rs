@@ -237,14 +237,20 @@ pub(crate) fn localize(
     })
 }
 
-/// Coerce to the column's canonical type, then hold the result to the type a
-/// MySQL client declared for it (integer width, `FLOAT`, `YEAR`).
+/// Coerce to the column's canonical type, then enforce its typed [`trixdb_core::domain::Domain`]
+/// (checked integer widths, `FLOAT`, `YEAR`, text length limits) without re-parsing
+/// display strings on every write (G10.B).
 pub fn coerce_column(
     value: Value,
     column: &crate::catalog::ColumnDef,
 ) -> Result<Value, DbError> {
     let value = coerce_value(value, &column.data_type)
         .map_err(|error| error.with_column(column.display_spelling()))?;
+    let domain = trixdb_core::domain::Domain::from_data_type_and_declared(
+        &column.data_type,
+        &column.declared,
+    );
+    let value = domain.enforce(column.display_spelling(), value)?;
     crate::mysql_type::enforce(&column.declared, column.display_spelling(), value)
 }
 

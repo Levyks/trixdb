@@ -3,6 +3,7 @@
 pub mod cancel;
 pub mod datetime;
 mod dialect;
+pub mod domain;
 mod error;
 mod number;
 pub mod numeric;

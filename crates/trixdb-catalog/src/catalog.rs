@@ -9,7 +9,7 @@ use trixdb_core::{DataType, DbError, PartitionMeta, PartitionSpec};
 use trixdb_storage::key_codec;
 use trixdb_storage::{Storage, Transaction};
 
-use crate::expr::{Scope, ScopeColumn};
+use trixdb_ir::{Scope, ScopeColumn};
 
 /// Catalog key namespace extensions used for internal counters and namespace
 /// guards. The storage codec reserves `0x10..=0x14`; `0x15`, `0x16`, `0x18`,
@@ -206,7 +206,7 @@ pub struct TableDef {
     pub partition: Option<PartitionSpec>,
     /// Language context the table was created under (D3.5). Column defaults
     /// re-bind against this context, never the caller's dialect.
-    pub creation: crate::config::CreationContext,
+    pub creation: crate::creation::CreationContext,
     pub checks: Vec<CheckDef>,
     pub foreign_keys: Vec<ForeignKeyDef>,
 }
@@ -346,7 +346,7 @@ pub struct ViewDef {
     /// Language context the view was created under (D3.5). The stored query
     /// text re-parses and re-binds against this context at every use, never
     /// the caller's dialect.
-    pub creation: crate::config::CreationContext,
+    pub creation: crate::creation::CreationContext,
 }
 
 impl ViewDef {
@@ -418,7 +418,7 @@ pub enum ProgramUnitKind {
 }
 
 impl ProgramUnitKind {
-    pub(crate) fn tag(self) -> u8 {
+    pub fn tag(self) -> u8 {
         match self {
             Self::Procedure => 1,
             Self::Function => 2,
@@ -428,7 +428,7 @@ impl ProgramUnitKind {
         }
     }
 
-    pub(crate) fn from_tag(tag: u8) -> Option<Self> {
+    pub fn from_tag(tag: u8) -> Option<Self> {
         Some(match tag {
             1 => Self::Procedure,
             2 => Self::Function,
@@ -554,9 +554,9 @@ pub struct CatalogState {
     /// keyspace. Oracle user ids are arbitrary unique integers; allocation
     /// order, not name order, decides them.
     namespaces: Arc<BTreeMap<String, u64>>,
-    principals: Arc<BTreeMap<String, crate::security::Principal>>,
+    principals: Arc<BTreeMap<String, crate::principal::Principal>>,
     /// Grant records and whether each carries its grant or admin option.
-    grants: Arc<BTreeMap<crate::security::GrantKey, bool>>,
+    grants: Arc<BTreeMap<crate::principal::GrantKey, bool>>,
     /// Table/view/column comments (`COMMENT ON TABLE / COLUMN`).
     comments: Arc<BTreeMap<CommentTarget, String>>,
     /// Oracle synonyms (`CREATE [OR REPLACE] [PUBLIC] SYNONYM`).
@@ -576,11 +576,11 @@ pub struct CatalogState {
 }
 
 impl CatalogState {
-    pub(crate) fn statistics(&self) -> &crate::statistics::StatisticsStore {
+    pub fn statistics(&self) -> &crate::statistics::StatisticsStore {
         &self.statistics
     }
 
-    pub(crate) fn with_forked_statistics(&self) -> Self {
+    pub fn with_forked_statistics(&self) -> Self {
         Self {
             tables: self.tables.clone(),
             views: self.views.clone(),
@@ -671,7 +671,7 @@ impl CatalogState {
     }
 
     /// This state's objects with `live`'s users, roles and grants.
-    pub(crate) fn with_security_of(&self, live: &CatalogState) -> CatalogState {
+    pub fn with_security_of(&self, live: &CatalogState) -> CatalogState {
         CatalogState {
             tables: self.tables.clone(),
             views: self.views.clone(),
@@ -690,17 +690,17 @@ impl CatalogState {
     }
 
     /// The user or role record called `name`.
-    pub fn principal(&self, name: &str) -> Option<crate::security::Principal> {
+    pub fn principal(&self, name: &str) -> Option<crate::principal::Principal> {
         self.principals.get(name).copied()
     }
 
     /// Every user and role.
-    pub fn principals(&self) -> impl Iterator<Item = (&str, crate::security::Principal)> + '_ {
+    pub fn principals(&self) -> impl Iterator<Item = (&str, crate::principal::Principal)> + '_ {
         self.principals.iter().map(|(name, p)| (name.as_str(), *p))
     }
 
     /// Every grant with whether it carries its grant or admin option.
-    pub fn grants(&self) -> impl Iterator<Item = (&crate::security::GrantKey, bool)> + '_ {
+    pub fn grants(&self) -> impl Iterator<Item = (&crate::principal::GrantKey, bool)> + '_ {
         self.grants.iter().map(|(grant, option)| (grant, *option))
     }
 
@@ -968,14 +968,14 @@ impl Catalog {
             namespaces.insert(schema, u64::from_be_bytes(raw));
         }
         let mut principals = BTreeMap::new();
-        for (key, value) in scan_prefix(txn, 0, &[crate::security::META_PRINCIPAL])? {
+        for (key, value) in scan_prefix(txn, 0, &[crate::principal::META_PRINCIPAL])? {
             let name = String::from_utf8_lossy(&key[1..]).into_owned();
-            principals.insert(name, crate::security::decode_principal(&value)?);
+            principals.insert(name, crate::principal::decode_principal(&value)?);
         }
         let mut grants = BTreeMap::new();
-        for (key, value) in scan_prefix(txn, 0, &[crate::security::META_GRANT])? {
+        for (key, value) in scan_prefix(txn, 0, &[crate::principal::META_GRANT])? {
             grants.insert(
-                crate::security::decode_grant_key(&key)?,
+                crate::principal::decode_grant_key(&key)?,
                 value.first() == Some(&1),
             );
         }
@@ -1560,19 +1560,19 @@ pub fn ensure_namespace_in_txn(txn: &mut Transaction, schema: &str) -> Result<()
 }
 
 /// The id of a namespace registered in this transaction or before it.
-pub(crate) fn namespace_id_in_txn(txn: &Transaction, schema: &str) -> Result<u64, DbError> {
+pub fn namespace_id_in_txn(txn: &Transaction, schema: &str) -> Result<u64, DbError> {
     txn.get(0, &namespace_catalog_key(schema))?
         .and_then(|bytes| bytes.try_into().ok())
         .map(u64::from_be_bytes)
         .ok_or_else(|| DbError::Storage("missing namespace catalog entry".into()))
 }
 
-pub(crate) fn delete_namespace_in_txn(txn: &mut Transaction, schema: &str) {
+pub fn delete_namespace_in_txn(txn: &mut Transaction, schema: &str) {
     txn.delete(0, namespace_catalog_key(schema));
 }
 
 /// An id for a role, from the counter user ids come from.
-pub(crate) fn allocate_principal_id(txn: &mut Transaction) -> Result<u64, DbError> {
+pub fn allocate_principal_id(txn: &mut Transaction) -> Result<u64, DbError> {
     let key = counter_key("USER_ID");
     let next = match txn.get(0, &key)? {
         Some(bytes) => u64::from_be_bytes(
@@ -1644,7 +1644,7 @@ pub fn ensure_namespace_registered(
 /// internally. Allocation and sequence state are deliberately kept out of the
 /// caller's transaction: rolling back user work must neither reuse already
 /// handed-out values nor make unrelated sessions conflict on a shared counter.
-pub(crate) fn commit_metadata_mutation<T>(
+pub fn commit_metadata_mutation<T>(
     storage: &Storage,
     catalog: Option<&Catalog>,
     mut mutate: impl FnMut(&mut Transaction) -> Result<T, DbError>,
@@ -1823,7 +1823,7 @@ pub fn next_sequence_value_committed(
 }
 
 /// Make `sequence` continue after `value` if it has not passed it already.
-pub(crate) fn advance_sequence_past(
+pub fn advance_sequence_past(
     storage: &Storage,
     sequence: &SequenceDef,
     value: i64,
@@ -1884,13 +1884,13 @@ pub fn delete_partition_bucket_guard(
 /// (C3). Diff construction is fallible and happens before commit; applying
 /// the diff inside the publication completion is infallible.
 #[derive(Debug)]
-pub(crate) enum CatalogDiffOp {
+pub enum CatalogDiffOp {
     PutNamespace(String, u64),
     DropNamespace(String),
-    PutPrincipal(String, crate::security::Principal),
+    PutPrincipal(String, crate::principal::Principal),
     DropPrincipal(String),
-    PutGrant(crate::security::GrantKey, bool),
-    DropGrant(crate::security::GrantKey),
+    PutGrant(crate::principal::GrantKey, bool),
+    DropGrant(crate::principal::GrantKey),
     PutTable(Arc<TableDef>),
     DropTable(u32),
     PutView(Arc<ViewDef>),
@@ -1912,7 +1912,7 @@ pub(crate) enum CatalogDiffOp {
 /// Decoded catalog diff of one transaction. Empty diffs carry no publication
 /// work — pure DML commits never build one.
 #[derive(Debug, Default)]
-pub(crate) struct CatalogDiff {
+pub struct CatalogDiff {
     ops: Vec<CatalogDiffOp>,
 }
 
@@ -1930,7 +1930,7 @@ impl CatalogDiff {
     /// index, sequence runtime values, two-phase WAL, uniqueness guards,
     /// counters — are not catalog state and are ignored here; their presence
     /// never makes a commit catalog-bearing.
-    pub(crate) fn from_write_buf(
+    pub fn from_write_buf(
         write_buf: &trixdb_storage::PartitionWriteOverlay,
     ) -> Result<Option<CatalogDiff>, DbError> {
         let mut diff = CatalogDiff::default();
@@ -2003,17 +2003,17 @@ impl CatalogDiff {
                         diff.ops.push(CatalogDiffOp::DropNamespace(schema));
                     }
                 }
-            } else if tag == crate::security::META_PRINCIPAL {
+            } else if tag == crate::principal::META_PRINCIPAL {
                 let name = String::from_utf8_lossy(&key[1..]).into_owned();
                 diff.ops.push(match op {
                     trixdb_storage::WriteOp::Put(payload) => CatalogDiffOp::PutPrincipal(
                         name,
-                        crate::security::decode_principal(payload)?,
+                        crate::principal::decode_principal(payload)?,
                     ),
                     trixdb_storage::WriteOp::Delete => CatalogDiffOp::DropPrincipal(name),
                 });
-            } else if tag == crate::security::META_GRANT {
-                let grant = crate::security::decode_grant_key(key)?;
+            } else if tag == crate::principal::META_GRANT {
+                let grant = crate::principal::decode_grant_key(key)?;
                 diff.ops.push(match op {
                     trixdb_storage::WriteOp::Put(payload) => {
                         CatalogDiffOp::PutGrant(grant, payload.first() == Some(&1))
@@ -2247,7 +2247,7 @@ impl Catalog {
     /// the coordinator's publication critical section: applies the diff onto
     /// whatever state is current — never a stale prebuild — assigns the next
     /// generation and swaps the cell in one infallible step.
-    pub(crate) fn publish_diff(&self, diff: CatalogDiff) {
+    pub fn publish_diff(&self, diff: CatalogDiff) {
         let generation = self.next_generation.fetch_add(1, Ordering::AcqRel);
         let mut cell = self.state.write().unwrap_or_else(|e| e.into_inner());
         let next = diff.apply(&cell, generation);
@@ -2360,9 +2360,9 @@ mod shared_maps {
         let mut live = CatalogState::default();
         Arc::make_mut(&mut live.principals).insert(
             "BOB".into(),
-            crate::security::Principal {
+            crate::principal::Principal {
                 id: 1,
-                kind: crate::security::PrincipalKind::User,
+                kind: crate::principal::PrincipalKind::User,
             },
         );
         live.generation = 7;
