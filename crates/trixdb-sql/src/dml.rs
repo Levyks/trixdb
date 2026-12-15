@@ -765,11 +765,13 @@ pub(crate) fn update_tracked(
 
     let scan_predicate = predicate.as_ref().and_then(strip_subquery_conjuncts);
     let partitions = partitions_for_scan(txn, catalog, &table, scan_predicate.as_ref())?;
-    let frozen = std::sync::Arc::new(FrozenReadView::capture(txn));
-    let mut subq_eval = if captures.is_empty() {
-        None
-    } else {
-        Some(DmlSubqueryEval::new(
+    // Only subqueries keep a view alive across the writes below: a live view
+    // makes the first write copy the transaction's write buffer.
+    let frozen = (!captures.is_empty())
+        .then(|| std::sync::Arc::new(FrozenReadView::capture(txn)));
+    let mut subq_eval = match &frozen {
+        None => None,
+        Some(frozen) => Some(DmlSubqueryEval::new(
             &captures,
             txn,
             &frozen,
@@ -779,15 +781,26 @@ pub(crate) fn update_tracked(
             binds,
             layout,
             &env.cancel,
-        )?)
+        )?),
     };
-    let rows = scan_table_rows(
-        &frozen,
-        &table,
-        &partitions,
-        scan_predicate.as_ref(),
-        &env.cancel,
-    )?;
+    // A view of its own, released before the first write.
+    let rows = {
+        let own_view;
+        let view: &FrozenReadView = match &frozen {
+            Some(frozen) => frozen,
+            None => {
+                own_view = FrozenReadView::capture(txn);
+                &own_view
+            }
+        };
+        scan_table_rows(
+            view,
+            &table,
+            &partitions,
+            scan_predicate.as_ref(),
+            &env.cancel,
+        )?
+    };
     let mut constraints = crate::constraints::Statement::new(catalog, &table)?;
     let mut affected = 0u64;
     for (visited, located) in rows.into_iter().enumerate() {
@@ -919,11 +932,13 @@ pub(crate) fn delete_tracked(
     let captures = std::mem::take(&mut binder.scalar_subqueries);
     let scan_predicate = predicate.as_ref().and_then(strip_subquery_conjuncts);
     let partitions = partitions_for_scan(txn, catalog, &table, scan_predicate.as_ref())?;
-    let frozen = std::sync::Arc::new(FrozenReadView::capture(txn));
-    let mut subq_eval = if captures.is_empty() {
-        None
-    } else {
-        Some(DmlSubqueryEval::new(
+    // Only subqueries keep a view alive across the writes below: a live view
+    // makes the first write copy the transaction's write buffer.
+    let frozen = (!captures.is_empty())
+        .then(|| std::sync::Arc::new(FrozenReadView::capture(txn)));
+    let mut subq_eval = match &frozen {
+        None => None,
+        Some(frozen) => Some(DmlSubqueryEval::new(
             &captures,
             txn,
             &frozen,
@@ -933,15 +948,26 @@ pub(crate) fn delete_tracked(
             binds,
             layout,
             cancel,
-        )?)
+        )?),
     };
-    let rows = scan_table_rows(
-        &frozen,
-        &table,
-        &partitions,
-        scan_predicate.as_ref(),
-        cancel,
-    )?;
+    // A view of its own, released before the first write.
+    let rows = {
+        let own_view;
+        let view: &FrozenReadView = match &frozen {
+            Some(frozen) => frozen,
+            None => {
+                own_view = FrozenReadView::capture(txn);
+                &own_view
+            }
+        };
+        scan_table_rows(
+            view,
+            &table,
+            &partitions,
+            scan_predicate.as_ref(),
+            cancel,
+        )?
+    };
     let mut constraints = crate::constraints::Statement::new(catalog, &table)?;
     let mut affected = 0u64;
     for (visited, located) in rows.into_iter().enumerate() {
