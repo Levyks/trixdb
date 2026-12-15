@@ -608,3 +608,20 @@ fn function_based_index_is_maintained_and_enforces_uniqueness() {
     );
     run(&mut session, "INSERT INTO fbi_t VALUES (4, 'ADA@x.com')");
 }
+
+/// A disabled NOT NULL constraint is not enforced; an enabled one still is.
+#[test]
+fn disabled_not_null_is_not_enforced() {
+    let engine = Engine::in_memory().unwrap();
+    let mut session = engine.session(SessionConfig::oracle());
+    run(
+        &mut session,
+        "CREATE TABLE nn_t (id NUMBER, a VARCHAR2(8) NOT NULL ENABLE, b VARCHAR2(8) NOT NULL DISABLE)",
+    );
+    run(&mut session, "INSERT INTO nn_t (id, a, b) VALUES (1, 'x', NULL)");
+    assert!(
+        session
+            .execute("INSERT INTO nn_t (id, a, b) VALUES (2, NULL, 'y')", &[])
+            .is_err()
+    );
+}

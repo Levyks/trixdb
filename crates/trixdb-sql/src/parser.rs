@@ -637,8 +637,31 @@ fn neutralize_constraint_states(sql: &str) -> Result<Option<String>, DbError> {
         if !ddl_item_has_constraint_anchor(item) {
             continue;
         }
+        // An unnamed `NOT NULL DISABLE` is no constraint at all: blank the
+        // whole clause so the column is simply nullable.
+        let has_name = item.iter().any(|w| !w.quoted && w.upper == "CONSTRAINT");
+        let mut disabled_not_null: Vec<usize> = Vec::new();
+        if !has_name {
+            for pair in item.windows(3) {
+                if !pair[0].quoted
+                    && pair[0].upper == "NOT"
+                    && !pair[1].quoted
+                    && pair[1].upper == "NULL"
+                    && !pair[2].quoted
+                    && pair[2].upper == "DISABLE"
+                {
+                    disabled_not_null.push(pair[2].start);
+                    for w in pair {
+                        for byte in bytes.iter_mut().take(w.end).skip(w.start) {
+                            *byte = b' ';
+                        }
+                    }
+                    blanked = true;
+                }
+            }
+        }
         for w in item {
-            if w.quoted {
+            if w.quoted || disabled_not_null.contains(&w.start) {
                 continue;
             }
             if CONSTRAINT_STATE_NOOP.contains(&w.upper.as_str()) {
