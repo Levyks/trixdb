@@ -742,7 +742,10 @@ pub(crate) fn parse_default_expr(sql: &str, config: &SessionConfig) -> Result<Ex
     let SetExpr::Select(select) = query.body.as_ref() else {
         return Err(DbError::Internal("default did not parse as SELECT".into()));
     };
-    let Some(SelectItem::UnnamedExpr(expr)) = select.projection.first() else {
+    // A MySQL heading pin wraps the expression in an alias.
+    let Some(SelectItem::UnnamedExpr(expr) | SelectItem::ExprWithAlias { expr, .. }) =
+        select.projection.first()
+    else {
         return Err(DbError::Unsupported(
             "default expression must be a single scalar expression".into(),
         ));

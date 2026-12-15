@@ -18,6 +18,17 @@ use crate::case::{Bind, is_query};
 /// The one user/schema every target runs cases as; goldens name it.
 pub const SCHEMA: &str = "CORPUS";
 
+static MYSQL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether this run compares the MySQL dialect rather than Oracle.
+pub fn is_mysql() -> bool {
+    MYSQL.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+pub fn set_mysql(on: bool) {
+    MYSQL.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
 /// Where a failure surfaced.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Phase {
@@ -90,9 +101,13 @@ struct Embedded {
 
 impl Embedded {
     fn new(db: &Database, style: Style) -> Self {
-        let mut session = db.session_with(SessionConfig {
-            schema: SCHEMA.to_string(),
-            ..SessionConfig::oracle()
+        let mut session = db.session_with(if is_mysql() {
+            SessionConfig::mysql()
+        } else {
+            SessionConfig {
+                schema: SCHEMA.to_string(),
+                ..SessionConfig::oracle()
+            }
         });
         if style == Style::Unoptimized {
             session.set_plan_controls(trixdb_sql::controls::PlanControls {
@@ -114,13 +129,20 @@ impl Embedded {
 
 fn db_error(e: &DbError, phase: Phase) -> Outcome {
     Outcome::Error {
-        code: trixdb_core::codes::oracle(e),
+        code: if is_mysql() {
+            u32::from(trixdb_core::codes::mysql(e))
+        } else {
+            trixdb_core::codes::oracle(e)
+        },
         message: e.to_string(),
         phase,
     }
 }
 
 fn family(data_type: &DataType) -> &'static str {
+    if is_mysql() {
+        return crate::mysql::embedded_family(data_type);
+    }
     match data_type {
         DataType::Decimal { .. } | DataType::Int64 | DataType::Float64 => "NUMBER",
         DataType::Varchar { .. } => "CHAR",
@@ -145,7 +167,10 @@ pub fn interval_ds(micros: i64) -> String {
     }
 }
 
-fn embedded_value(value: &Value) -> String {
+fn embedded_value(value: &Value, data_type: &DataType) -> String {
+    if is_mysql() {
+        return crate::mysql::embedded_value(value, data_type);
+    }
     match value {
         Value::Null => "NULL".into(),
         Value::Bool(b) => b.to_string(),
@@ -210,6 +235,7 @@ fn run_embedded(session: &mut Session, style: Style, sql: &str, binds: &[Value])
                 .iter()
                 .map(|c| (c.name.clone(), family(&c.data_type)))
                 .collect();
+            let types: Vec<DataType> = cursor.schema().iter().map(|c| c.data_type.clone()).collect();
             let chunk = if style == Style::Prepared { 1 } else { 1024 };
             let mut rows = Vec::new();
             loop {
@@ -219,7 +245,8 @@ fn run_embedded(session: &mut Session, style: Style, sql: &str, binds: &[Value])
                         rows.extend(batch.iter().map(|r| {
                             r.values
                                 .iter()
-                                .map(embedded_value)
+                                .zip(&types)
+                                .map(|(v, t)| embedded_value(v, t))
                                 .collect::<Vec<_>>()
                                 .join(" | ")
                         }));
@@ -268,7 +295,7 @@ impl Conn for Embedded {
 
 pub const CASE_TIMEOUT: Duration = Duration::from_secs(20);
 
-fn crash(message: String) -> Outcome {
+pub(crate) fn crash(message: String) -> Outcome {
     Outcome::Error {
         code: 0,
         message,
@@ -660,7 +687,7 @@ pub fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-fn datetime(y: i32, mo: u8, d: u8, h: u8, mi: u8, s: u8, micros: u32) -> String {
+pub(crate) fn datetime(y: i32, mo: u8, d: u8, h: u8, mi: u8, s: u8, micros: u32) -> String {
     let mut out = format!("{y:04}-{mo:02}-{d:02}");
     if h != 0 || mi != 0 || s != 0 || micros != 0 {
         out.push_str(&format!(" {h:02}:{mi:02}:{s:02}"));
@@ -696,7 +723,7 @@ fn timestamp(t: &OracleTimestamp) -> String {
     out
 }
 
-fn micros_text(micros: i64) -> String {
+pub(crate) fn micros_text(micros: i64) -> String {
     let secs = micros.div_euclid(1_000_000);
     let frac = micros.rem_euclid(1_000_000) as u32;
     let (y, mo, d) = civil_from_days(secs.div_euclid(86_400));
@@ -712,7 +739,7 @@ fn micros_text(micros: i64) -> String {
     )
 }
 
-fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
+pub(crate) fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
     let y = if m <= 2 { y - 1 } else { y };
     let era = y.div_euclid(400);
     let yoe = y - era * 400;

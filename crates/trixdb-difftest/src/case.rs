@@ -107,7 +107,10 @@ pub fn first_word(sql: &str) -> String {
 pub fn is_query(sql: &str) -> bool {
     // `(SELECT ...) UNION (SELECT ...)` is a query too.
     let body = sql.trim_start_matches(|c: char| c == '(' || c.is_whitespace());
-    matches!(first_word(body).as_str(), "SELECT" | "WITH")
+    matches!(
+        first_word(body).as_str(),
+        "SELECT" | "WITH" | "SHOW" | "DESCRIBE"
+    )
 }
 
 /// `ORDER [SIBLINGS] BY` outside parentheses, literals and comments.

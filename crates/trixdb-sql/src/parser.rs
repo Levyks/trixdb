@@ -1219,8 +1219,9 @@ pub fn parse_statement(sql: &str, dialect: Dialect) -> Result<ParsedStatement, D
         )));
     }
     let mut statement = statements.remove(0);
-    if dialect == Dialect::Oracle {
-        pin_source_headings(&mut statement, original);
+    match dialect {
+        Dialect::Oracle => pin_source_headings(&mut statement, original),
+        Dialect::MySql => pin_mysql_headings(&mut statement, original),
     }
     Ok(ParsedStatement {
         statement,
@@ -1429,6 +1430,90 @@ fn pin_source_headings(statement: &mut Statement, sql: &str) {
             };
         }
     }
+}
+
+/// MySQL heads a result column with the text the client wrote: a column
+/// reference keeps its spelling, an expression is its source text. The
+/// engine's resolution keys are case-folded, so pin the written heading as an
+/// alias (quoted, hence kept exactly).
+fn pin_mysql_headings(statement: &mut Statement, sql: &str) {
+    use sqlparser::ast::{Ident, SelectItem, SetExpr};
+    drop_from_dual(statement);
+    let Statement::Query(query) = statement else {
+        return;
+    };
+    let mut body = query.body.as_mut();
+    while let SetExpr::SetOperation { left, .. } = body {
+        body = left.as_mut();
+    }
+    let SetExpr::Select(select) = body else {
+        return;
+    };
+    let sources = select_item_sources(sql).filter(|items| items.len() == select.projection.len());
+    for (at, item) in select.projection.iter_mut().enumerate() {
+        let SelectItem::UnnamedExpr(expr) = item else {
+            continue;
+        };
+        let heading = match expr {
+            Expr::Identifier(ident) => ident.value.clone(),
+            Expr::CompoundIdentifier(parts) => match parts.last() {
+                Some(last) => last.value.clone(),
+                None => continue,
+            },
+            _ => match sources.as_ref().map(|items| items[at].clone()) {
+                Some(source) if !source.is_empty() => source,
+                _ => continue,
+            },
+        };
+        *item = SelectItem::ExprWithAlias {
+            expr: expr.clone(),
+            alias: Ident::with_quote('"', heading),
+        };
+    }
+}
+
+/// MySQL accepts `FROM DUAL` as the absence of a table, but only where a
+/// column list does not need one (`SELECT * FROM DUAL` is still an error), so
+/// the clause is dropped from every select whose only source is `DUAL`.
+fn drop_from_dual(statement: &mut Statement) {
+    use sqlparser::ast::{SetExpr, TableFactor, VisitMut, VisitorMut};
+    struct Dual;
+    impl VisitorMut for Dual {
+        type Break = ();
+        fn post_visit_query(&mut self, query: &mut sqlparser::ast::Query) -> std::ops::ControlFlow<()> {
+            fn walk(set: &mut SetExpr) {
+                match set {
+                    SetExpr::Select(select) => {
+                        let only_dual = matches!(
+                            select.from.as_slice(),
+                            [from] if from.joins.is_empty()
+                                && matches!(&from.relation, TableFactor::Table { name, alias: None, .. }
+                                    if name.0.len() == 1
+                                        && name.to_string().eq_ignore_ascii_case("DUAL"))
+                        );
+                        let star = select.projection.iter().any(|item| {
+                            matches!(
+                                item,
+                                sqlparser::ast::SelectItem::Wildcard(_)
+                                    | sqlparser::ast::SelectItem::QualifiedWildcard(..)
+                            )
+                        });
+                        if only_dual && !star {
+                            select.from.clear();
+                        }
+                    }
+                    SetExpr::SetOperation { left, right, .. } => {
+                        walk(left);
+                        walk(right);
+                    }
+                    _ => {}
+                }
+            }
+            walk(&mut query.body);
+            std::ops::ControlFlow::Continue(())
+        }
+    }
+    let _ = statement.visit(&mut Dual);
 }
 
 /// Extract Oracle's `FOR UPDATE ... WAIT <n>` timeout (outside literals/comments)

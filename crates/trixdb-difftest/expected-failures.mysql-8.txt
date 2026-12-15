@@ -1,0 +1,126 @@
+datetime::add_months_edge  # [mysql] rows differ: want
+datetime::date_add_sub  # [mysql] outcome differs: want rows:
+datetime::date_add_units  # [mysql] rows differ: want
+datetime::date_fn_on_datetime  # [mysql] outcome differs: want rows:
+datetime::date_literals  # [mysql] rows differ: want
+datetime::date_parts  # [mysql] outcome differs: want rows:
+datetime::datetime_fraction  # [mysql-wire] rows differ: want
+datetime::dayofweek_fns  # [mysql] outcome differs: want rows:
+datetime::extract_fn  # [mysql] outcome differs: want rows:
+datetime::get_format  # [mysql] outcome differs: want rows:
+datetime::invalid_date  # [mysql] outcome differs: want rows:
+datetime::makedate_maketime  # [mysql] outcome differs: want rows:
+datetime::now_shape  # [mysql] outcome differs: want rows:
+datetime::period_fns  # [mysql] outcome differs: want rows:
+datetime::quarter_week  # [mysql] outcome differs: want rows:
+datetime::str_to_date  # [mysql] rows differ: want
+datetime::time_arith  # [mysql] outcome differs: want rows:
+datetime::time_parts  # [mysql] outcome differs: want rows:
+datetime::time_to_sec  # [mysql] outcome differs: want rows:
+datetime::timestampadd  # [mysql] outcome differs: want rows:
+datetime::to_days  # [mysql] outcome differs: want rows:
+datetime::unix_timestamp  # [mysql] rows differ: want
+ddl::alter_add_column  # [mysql] columns differ: want [("id", "NUMBER"), ("name", "CHAR"), ("note", "CHAR")] got [("ID", "NUMBER"), ("NAME", "CHAR"), ("NOTE", "CHAR"
+ddl::alter_drop_column  # [mysql] columns differ: want [("id", "NUMBER")] got [("ID", "NUMBER")]
+ddl::alter_modify_column  # [mysql] columns differ: want [("id", "NUMBER"), ("name", "CHAR")] got [("ID", "NUMBER"), ("NAME", "CHAR")]
+ddl::check_constraint  # [mysql] error code differs: want ERR-4025 got ERR-1105
+ddl::column_comment_unsigned  # [mysql] columns differ: want [("a", "NUMBER"), ("b", "NUMBER")] got [("A", "NUMBER"), ("B", "NUMBER")]
+ddl::composite_primary_key  # [mysql] columns differ: want [("a", "NUMBER"), ("b", "NUMBER")] got [("A", "NUMBER"), ("B", "NUMBER")]
+ddl::create_or_replace_view  # [mysql] columns differ: want [("id", "NUMBER"), ("name", "CHAR")] got [("ID", "NUMBER"), ("NAME", "CHAR")]
+ddl::create_table_as_select  # [mysql] columns differ: want [("id", "NUMBER"), ("name", "CHAR")] got [("ID", "NUMBER"), ("NAME", "CHAR")]
+ddl::create_table_if_not_exists  # [mysql] uncommitted state of if differs: want ERR-1064 at Execute:  got ERR-1146 at Execute: 
+ddl::create_table_like  # [mysql] setup `CREATE TABLE teams2 LIKE teams`: unsupported operation: unsupported CREATE TABLE form for embedded Oracle v1
+ddl::create_view  # [mysql] columns differ: want [("id", "NUMBER"), ("name", "CHAR")] got [("ID", "NUMBER"), ("NAME", "CHAR")]
+ddl::drop_missing  # [mysql] error code differs: want ERR-1051 got ERR-1146
+ddl::drop_referenced_table  # [mysql] error code differs: want ERR-1451 got ERR-1105
+ddl::rename_table  # [mysql] setup `RENAME TABLE teams TO squads`: unsupported operation: unsupported SQL statement `RENAME TABLE teams TO squads`
+ddl::temporary_table  # [mysql] rows differ: want
+dml::auto_increment  # [mysql] columns differ: want [("id", "NUMBER"), ("v", "CHAR")] got [("ID", "NUMBER"), ("V", "CHAR")]
+dml::auto_increment_explicit  # [mysql] columns differ: want [("id", "NUMBER"), ("v", "CHAR")] got [("ID", "NUMBER"), ("V", "CHAR")]
+dml::delete_limit  # [mysql] outcome differs: want 1 rows affected
+dml::fk_restrict_delete  # [mysql] error code differs: want ERR-1451 got ERR-1105
+dml::fk_violation  # [mysql] error code differs: want ERR-1452 got ERR-1105
+dml::insert_set_syntax  # [mysql] outcome differs: want 1 rows affected
+dml::insert_wrong_column_count  # [mysql] error code differs: want ERR-1136 got ERR-1366
+dml::replace_into  # [mysql] outcome differs: want ERR-1451 at Execute: Cannot delete or update a parent row: a foreign key constraint fails (`corpus`.`people`, 
+dml::row_count_after_update  # [mysql] outcome differs: want rows:
+dml::update_join  # [mysql] outcome differs: want 1 rows affected
+dml::update_no_change_count  # [mysql] outcome differs: want 0 rows affected
+dml::update_order_limit  # [mysql] outcome differs: want 2 rows affected
+functions::ascii_char  # [mysql] outcome differs: want rows:
+functions::bit_ops  # [mysql] outcome differs: want rows:
+functions::cast_signed  # [mysql] outcome differs: want rows:
+functions::coalesce_ifnull  # [mysql] columns differ: want [("COALESCE(NULL, NULL, 3)", "NUMBER"), ("IFNULL(NULL, 'x')", "CHAR"), ("IFNULL(1, 2)", "NUMBER"), ("NULLIF(1, 
+functions::comparison_types  # [mysql] rows differ: want
+functions::concat  # [mysql] outcome differs: want rows:
+functions::convert_fn  # [mysql] outcome differs: want rows:
+functions::division_by_zero  # [mysql] outcome differs: want rows:
+functions::elt_field  # [mysql] outcome differs: want rows:
+functions::format_hex  # [mysql] outcome differs: want rows:
+functions::implicit_string_to_number  # [mysql] outcome differs: want rows:
+functions::insert_fn  # [mysql] outcome differs: want rows:
+functions::integer_division_zero  # [mysql] outcome differs: want rows:
+functions::interval_fn  # [mysql] error code differs: want ERR-1630 got ERR-1235
+functions::is_true  # [mysql] outcome differs: want rows:
+functions::json_object_array  # [mysql] outcome differs: want rows:
+functions::json_valid_type  # [mysql] outcome differs: want rows:
+functions::length_char_length  # [mysql] outcome differs: want rows:
+functions::logical_ops  # [mysql] outcome differs: want rows:
+functions::math_funcs  # [mysql] outcome differs: want rows:
+functions::md5_sha  # [mysql] outcome differs: want rows:
+functions::mod_zero  # [mysql] outcome differs: want rows:
+functions::quote_fn  # [mysql] outcome differs: want rows:
+functions::regexp  # [mysql] error code differs: want ERR-1305 got ERR-1235
+functions::replace_instr  # [mysql] outcome differs: want rows:
+functions::reverse_repeat  # [mysql] outcome differs: want rows:
+functions::round_trunc  # [mysql] outcome differs: want rows:
+functions::strcmp  # [mysql] outcome differs: want rows:
+functions::trig  # [mysql] outcome differs: want rows:
+functions::upper_lower  # [mysql] outcome differs: want rows:
+meta::connection_id  # [mysql] outcome differs: want rows:
+meta::create_database  # [mariadb] setup `CREATE DATABASE extra`: Can't create database 'extra'; database exists
+meta::describe  # [mysql] outcome differs: want rows:
+meta::information_schema_columns  # [mysql] outcome differs: want rows:
+meta::information_schema_key_usage  # [mysql] outcome differs: want rows:
+meta::information_schema_schemata  # [mysql] outcome differs: want rows:
+meta::information_schema_tables  # [mysql] outcome differs: want rows:
+meta::select_database  # [mysql] outcome differs: want rows:
+meta::select_user_fn  # [mysql] outcome differs: want rows:
+meta::select_version_prefix  # [mysql] outcome differs: want rows:
+meta::session_set_sql_mode  # [mysql] setup `SET SESSION sql_mode = ''`: unsupported operation: unsupported SQL statement `SET SESSION sql_mode = ''`
+meta::set_names  # [mysql] setup `SET NAMES utf8mb4`: unsupported operation: unsupported SQL statement `SET NAMES utf8mb4`
+meta::show_columns  # [mysql] rows differ: want
+meta::show_tables  # [mysql] columns differ: want [("Tables_in_corpus", "CHAR")] got [("Tables_in_DEFAULT", "CHAR")]
+meta::system_var_unknown  # [mysql] error code differs: want ERR-1193 got ERR-1105
+meta::use_database  # [mysql] setup `USE corpus`: unsupported operation: unsupported SQL statement `USE corpus`
+meta::use_unknown_database  # [mysql] error code differs: want ERR-1049 got ERR-1235
+meta::user_variable  # [mysql] setup `SET @x = 5`: unsupported operation: unsupported SQL statement `SET @x = 5`
+meta::user_variable_expr  # [mysql] setup `SET @x = 5`: unsupported operation: unsupported SQL statement `SET @x = 5`
+select::column_alias_order  # [mysql] columns differ: want [("n", "CHAR")] got [("N", "CHAR")]
+select::comments  # [mysql] columns differ: want [("1", "NUMBER")] got [("1 -- trailing", "NUMBER")]
+select::cte  # [mysql] columns differ: want [("team_id", "NUMBER"), ("c", "NUMBER")] got [("TEAM_ID", "NUMBER"), ("C", "NUMBER")]
+select::group_by_having  # [mysql] columns differ: want [("team_id", "NUMBER"), ("c", "NUMBER")] got [("team_id", "NUMBER"), ("C", "NUMBER")]
+select::like_case_insensitive  # [mysql] rows differ: want
+select::literal_arithmetic  # [mysql] outcome differs: want rows:
+select::null_safe_equal  # [mysql] outcome differs: want rows:
+select::select_without_from  # [mysql] columns differ: want [("one", "NUMBER"), ("letter", "CHAR")] got [("ONE", "NUMBER"), ("LETTER", "CHAR")]
+select::string_literals  # [mysql] columns differ: want [("abc", "CHAR"), ("dq", "CHAR"), ("it's", "CHAR"), ("a\\nb", "CHAR")] got [("'abc'", "CHAR"), ("\"dq\"", "CHAR
+select::union_all  # [mysql] outcome differs: want rows:
+types::blob_roundtrip  # [mysql] columns differ: want [("a", "RAW")] got [("A", "RAW")]
+types::bool_alias  # [mysql] columns differ: want [("a", "NUMBER")] got [("A", "NUMBER")]
+types::char_padding  # [mysql] columns differ: want [("a", "CHAR")] got [("A", "CHAR")]
+types::date_column  # [mysql] columns differ: want [("a", "DATE"), ("b", "DATETIME"), ("c", "DATETIME")] got [("A", "DATE"), ("B", "DATETIME"), ("C", "DATETIME")]
+types::decimal_overflow  # [mysql] error code differs: want ERR-1264 got ERR-1105
+types::decimal_scale  # [mysql] columns differ: want [("a", "NUMBER")] got [("A", "NUMBER")]
+types::default_values  # [mysql] columns differ: want [("a", "NUMBER"), ("b", "CHAR"), ("c", "NUMBER")] got [("A", "NUMBER"), ("B", "CHAR"), ("C", "NUMBER")]
+types::double_float  # [mysql] columns differ: want [("a", "NUMBER"), ("b", "NUMBER")] got [("A", "NUMBER"), ("B", "NUMBER")]
+types::enum_column  # [mysql] columns differ: want [("a", "CHAR")] got [("A", "CHAR")]
+types::enum_invalid  # [mysql] error code differs: want ERR-1265 got ERR-1366
+types::int_widths  # [mysql] columns differ: want [("a", "NUMBER"), ("b", "NUMBER"), ("c", "NUMBER"), ("d", "NUMBER"), ("e", "NUMBER")] got [("A", "NUMBER"), ("B
+types::text_roundtrip  # [mysql] columns differ: want [("a", "CHAR")] got [("A", "CHAR")]
+types::time_column  # [mysql] columns differ: want [("a", "TIME")] got [("A", "TIME")]
+types::tinyint_overflow  # [mysql] outcome differs: want ERR-1264 at Execute: Out of range value for column 'a' at row 1
+types::tinyint_range  # [mysql] columns differ: want [("a", "NUMBER")] got [("A", "NUMBER")]
+types::unsigned_max  # [mysql] columns differ: want [("a", "NUMBER")] got [("A", "NUMBER")]
+types::unsigned_negative  # [mysql] error code differs: want ERR-1264 got ERR-1105
+types::varchar_too_long  # [mysql] error code differs: want ERR-1406 got ERR-1105

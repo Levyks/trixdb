@@ -5,6 +5,7 @@
 
 mod case;
 mod r#gen;
+mod mysql;
 mod oracle;
 mod run;
 mod target;
@@ -71,6 +72,18 @@ fn args() -> Result<Args, String> {
         match flag.as_str() {
             "--targets" => out.targets = value.split(',').map(str::to_string).collect(),
             "--corpus" => out.corpus = value.into(),
+            "--dialect" => match value.as_str() {
+                "mysql" => {
+                    target::set_mysql(true);
+                    out.corpus = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("corpus/mysql");
+                    out.targets = vec!["mysql".into(), "mysql-wire".into()];
+                    if std::env::var_os("TRIXDB_MYSQL").is_some() {
+                        out.targets.push("mariadb".into());
+                    }
+                }
+                "oracle" => {}
+                other => return Err(format!("unknown dialect `{other}`")),
+            },
             "--filter" => out.filter = value,
             "--ledger" => out.ledger = Some(value.into()),
             "--write-ledger" => out.write_ledger = Some(value.into()),
@@ -92,6 +105,21 @@ fn targets(names: &[String]) -> Result<Vec<Box<dyn Target>>, String> {
             "memory-unopt" => Box::new(Memory::new(name, Style::Unoptimized)),
             "redb" => Box::new(Redb::new()),
             "tns" => Box::new(Tns::new()),
+            "mysql" => Box::new(Memory::new(name, Style::Text)),
+            "mysql-wire" => Box::new(mysql::MysqlWire::new()),
+            "mariadb" | "mysql-reference" => {
+                if std::env::var("TRIXDB_MYSQL_DISPOSABLE").as_deref() != Ok("1") {
+                    return Err(
+                        "target mariadb drops and recreates database corpus; set \
+                         TRIXDB_MYSQL_DISPOSABLE=1 only for a throwaway server"
+                            .into(),
+                    );
+                }
+                let address = std::env::var("TRIXDB_MYSQL")
+                    .map_err(|_| "target mariadb needs TRIXDB_MYSQL=host:port".to_string())?;
+                let admin = std::env::var("TRIXDB_MYSQL_ADMIN").unwrap_or_else(|_| "root/root".into());
+                Box::new(mysql::Reference::new(&address, &admin)?)
+            }
             "oracle" => {
                 if std::env::var("TRIXDB_ORACLE_DISPOSABLE").as_deref() != Ok("1") {
                     return Err(

@@ -6,7 +6,7 @@ use crate::case::{Case, Expect, Group, Step};
 use crate::target::{Conn, Env, Outcome, Target};
 
 /// Tables every group gets, with the rows the source corpus assumes.
-pub const BASELINE: &[&str] = &[
+const BASELINE_ORACLE: &[&str] = &[
     "CREATE TABLE teams (id NUMBER PRIMARY KEY, name VARCHAR2(255) NOT NULL)",
     "CREATE TABLE people (id NUMBER PRIMARY KEY, name VARCHAR2(255) NOT NULL, team_id NUMBER REFERENCES teams(id))",
     "INSERT INTO teams (id, name) VALUES (1, 'Engineering')",
@@ -17,6 +17,36 @@ pub const BASELINE: &[&str] = &[
     "INSERT INTO people (id, name, team_id) VALUES (3, 'Linus', 2)",
     "INSERT INTO people (id, name, team_id) VALUES (4, 'Margaret', NULL)",
 ];
+
+const BASELINE_MYSQL: &[&str] = &[
+    "CREATE TABLE teams (id INT PRIMARY KEY, name VARCHAR(255) NOT NULL)",
+    "CREATE TABLE people (id INT PRIMARY KEY, name VARCHAR(255) NOT NULL, team_id INT, FOREIGN KEY (team_id) REFERENCES teams(id))",
+    "INSERT INTO teams (id, name) VALUES (1, 'Engineering')",
+    "INSERT INTO teams (id, name) VALUES (2, 'Sales')",
+    "INSERT INTO teams (id, name) VALUES (3, 'Marketing')",
+    "INSERT INTO people (id, name, team_id) VALUES (1, 'Ada', 1)",
+    "INSERT INTO people (id, name, team_id) VALUES (2, 'Grace', 1)",
+    "INSERT INTO people (id, name, team_id) VALUES (3, 'Linus', 2)",
+    "INSERT INTO people (id, name, team_id) VALUES (4, 'Margaret', NULL)",
+];
+
+/// The tables every group starts with, in the dialect under test.
+#[allow(non_snake_case)]
+pub fn BASELINE() -> &'static [&'static str] {
+    if crate::target::is_mysql() {
+        BASELINE_MYSQL
+    } else {
+        BASELINE_ORACLE
+    }
+}
+
+fn error_label(code: u32) -> String {
+    if crate::target::is_mysql() {
+        format!("ERR-{code}")
+    } else {
+        format!("ORA-{code:05}")
+    }
+}
 
 type State = BTreeMap<String, Outcome>;
 
@@ -37,7 +67,7 @@ fn tables(group: &Group, case: &Case) -> BTreeSet<String> {
         .fixtures
         .iter()
         .map(String::as_str)
-        .chain(BASELINE.iter().copied())
+        .chain(BASELINE().iter().copied())
         .chain(case.setup.iter().map(|s| match s {
             Step::Run(s) | Step::Tolerated(s) | Step::Concurrent(s) => s.as_str(),
         }))
@@ -178,7 +208,7 @@ fn describe(outcome: &Outcome) -> String {
             code,
             message,
             phase,
-        } => format!("ORA-{code:05} at {phase:?}: {message}"),
+        } => format!("{} at {phase:?}: {message}", error_label(*code)),
     }
 }
 
@@ -218,7 +248,10 @@ pub fn check_expectation(case: &Case, seen: &Observation) -> Vec<String> {
         (Expect::RowCount(n), _) => out = fail(format!("{n} rows affected")),
         (Expect::Error(token), Outcome::Error { code, message, .. }) => {
             let token = token.split(" ~ ").next().unwrap_or(token).trim();
-            let matched = match token.strip_prefix("ORA-").and_then(|d| d.parse::<u32>().ok()) {
+            let matched = match token
+                .strip_prefix("ORA-")
+                .or_else(|| token.strip_prefix("ERR-"))
+                .and_then(|d| d.parse::<u32>().ok()) {
                 Some(want) => want == *code,
                 None => message
                     .to_ascii_lowercase()
@@ -318,7 +351,11 @@ pub fn diff(case: &Case, want: &Observation, got: &Observation, strict: bool) ->
             },
         ) => {
             if wc != gc {
-                out.push(format!("error code differs: want ORA-{wc:05} got ORA-{gc:05}"));
+                out.push(format!(
+                    "error code differs: want {} got {}",
+                    error_label(*wc),
+                    error_label(*gc)
+                ));
             }
             if strict && wp != gp {
                 out.push(format!("failure phase differs: want {wp:?} got {gp:?}"));
@@ -359,7 +396,7 @@ pub async fn run_group(
     group: &Group,
     cases: &[&Case],
 ) -> Result<Vec<CaseReport>, String> {
-    let seed: Vec<String> = BASELINE
+    let seed: Vec<String> = BASELINE()
         .iter()
         .map(|s| s.to_string())
         .chain(group.fixtures.iter().cloned())
