@@ -1,4 +1,10 @@
-//! Oracle `ROWID` pseudo-column, lowered before binding.
+//! Oracle `ROWID` pseudo-column and function-based index matching, lowered
+//! before binding.
+//!
+//! An expression equal to one a function-based index was built over becomes
+//! a reference to the index's hidden key column, so the ordinary access path
+//! selection can use the index.
+//!
 //!
 //! A row's `ROWID` is the encoding of its primary key (or the hidden row
 //! counter of key-less tables), so it is stable and survives a round trip
@@ -36,11 +42,19 @@ fn mentions_rowid(query: &Query) -> bool {
     .is_break()
 }
 
+fn has_call(query: &Query) -> bool {
+    visit_expressions(query, |expr| match expr {
+        Expr::Function(_) => ControlFlow::Break(()),
+        _ => ControlFlow::Continue(()),
+    })
+    .is_break()
+}
+
 pub(crate) fn lower_query<'a>(
     query: &'a Query,
     ctx: &ReadContext<'_, '_>,
 ) -> Result<Cow<'a, Query>, DbError> {
-    if ctx.config.dialect != Dialect::Oracle || !mentions_rowid(query) {
+    if ctx.config.dialect != Dialect::Oracle || !(mentions_rowid(query) || has_call(query)) {
         return Ok(Cow::Borrowed(query));
     }
     let mut owned = query.clone();
@@ -55,6 +69,8 @@ pub(crate) fn lower_query<'a>(
 struct Frame {
     qualifiers: Vec<String>,
     key: Vec<String>,
+    /// Normalised expression text and the hidden column holding it.
+    indexed: Vec<(String, String)>,
 }
 
 struct Lowering<'a, 'c, 't> {
@@ -109,14 +125,33 @@ impl Lowering<'_, '_, '_> {
                 .map(|&i| def.columns[i].name.clone())
                 .collect()
         };
-        if key.is_empty() {
+        let indexed: Vec<(String, String)> = def
+            .columns
+            .iter()
+            .filter(|c| c.hidden && c.name.starts_with(crate::ddl::FUNCTION_INDEX_PREFIX))
+            .filter_map(|c| {
+                let sql = self.ctx.catalog.column_generated_expr(def.id, &c.name)?;
+                Some((
+                    sql.chars()
+                        .filter(|ch| !ch.is_whitespace())
+                        .flat_map(char::to_uppercase)
+                        .collect(),
+                    c.name.clone(),
+                ))
+            })
+            .collect();
+        if key.is_empty() && indexed.is_empty() {
             return None;
         }
         let mut qualifiers = vec![def.name.clone()];
         if let Some(alias) = alias {
             qualifiers.push(normalize_ident(&alias.name, self.ctx.config.dialect));
         }
-        Some(Frame { qualifiers, key })
+        Some(Frame {
+            qualifiers,
+            key,
+            indexed,
+        })
     }
 
     fn is_rowid_ref(&self, expr: &Expr) -> bool {
@@ -152,6 +187,21 @@ impl VisitorMut for Lowering<'_, '_, '_> {
         let Some(Some(frame)) = self.frames.last() else {
             return ControlFlow::Continue(());
         };
+        if !frame.indexed.is_empty() && matches!(expr, Expr::Function(_) | Expr::BinaryOp { .. }) {
+            let text: String = expr
+                .to_string()
+                .chars()
+                .filter(|ch| !ch.is_whitespace())
+                .flat_map(char::to_uppercase)
+                .collect();
+            if let Some((_, column)) = frame.indexed.iter().find(|(wanted, _)| *wanted == text) {
+                *expr = Expr::Identifier(Ident::with_quote('"', column.clone()));
+                return ControlFlow::Continue(());
+            }
+        }
+        if frame.key.is_empty() {
+            return ControlFlow::Continue(());
+        }
         let key: Vec<String> = frame.key.iter().map(|k| quoted(k)).collect();
         if let Expr::BinaryOp {
             left,

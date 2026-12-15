@@ -813,6 +813,12 @@ pub(crate) fn analyze_query_column_usage(
     usage
 }
 
+/// Hidden key columns of function-based indexes are always read, because the
+/// lowering that points expressions at them runs after usage analysis.
+fn is_function_index_column(column: &crate::catalog::ColumnDef) -> bool {
+    column.hidden && column.name.starts_with(crate::ddl::FUNCTION_INDEX_PREFIX)
+}
+
 pub(crate) fn output_reachability_for_table(
     table: &crate::catalog::TableDef,
     qualifier: &str,
@@ -827,7 +833,8 @@ pub(crate) fn output_reachability_for_table(
         .columns
         .iter()
         .map(|column| {
-            usage.output_unqualified.contains(&column.name)
+            is_function_index_column(column)
+                || usage.output_unqualified.contains(&column.name)
                 || qualifiers.iter().any(|qualifier| {
                     usage
                         .output_qualified
@@ -851,7 +858,8 @@ pub(crate) fn needed_columns_for_table(
         .columns
         .iter()
         .map(|column| {
-            usage.unqualified.contains(&column.name)
+            is_function_index_column(column)
+                || usage.unqualified.contains(&column.name)
                 || qualifiers.iter().any(|qualifier| {
                     usage
                         .qualified

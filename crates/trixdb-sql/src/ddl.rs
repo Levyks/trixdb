@@ -1511,7 +1511,30 @@ pub fn create_index(
             "index {schema}.{index_name}"
         )));
     }
-    let columns = resolve_index_columns_with_direction(&table, &create.columns, config)?;
+    let mut lowered_columns = create.columns.clone();
+    let mut extras = catalog.table_extras(table.id).cloned().unwrap_or_default();
+    let mut extras_changed = false;
+    for index_column in &mut lowered_columns {
+        if matches!(
+            &index_column.column.expr,
+            Expr::Identifier(_) | Expr::CompoundIdentifier(_)
+        ) {
+            continue;
+        }
+        let hidden = function_index_column(
+            txn,
+            config,
+            &mut table,
+            &mut extras,
+            &index_column.column.expr,
+        )?;
+        extras_changed = true;
+        index_column.column.expr = Expr::Identifier(Ident::with_quote('"', hidden));
+    }
+    if extras_changed {
+        persist_table_extras(txn, table.id, &extras);
+    }
+    let columns = resolve_index_columns_with_direction(&table, &lowered_columns, config)?;
     if create.unique {
         reject_zoned_key(&table.columns, columns.iter().map(|c| c.column_idx))?;
     }
@@ -1600,6 +1623,79 @@ pub fn create_index(
     Ok(Some((table, index)))
 }
 
+/// Name prefix of the hidden virtual columns that back function-based indexes.
+pub(crate) const FUNCTION_INDEX_PREFIX: &str = "SYS_NC";
+
+fn normalized_expr_text(expr: &str) -> String {
+    expr.chars()
+        .filter(|c| !c.is_whitespace())
+        .flat_map(char::to_uppercase)
+        .collect()
+}
+
+/// A function-based index key is a hidden virtual column holding the
+/// expression, recomputed by every write, with an ordinary secondary index
+/// over it. Returns the hidden column's name, reusing an identical one.
+fn function_index_column(
+    txn: &mut Transaction,
+    config: &SessionConfig,
+    table: &mut TableDef,
+    extras: &mut TableExtras,
+    expr: &Expr,
+) -> Result<String, DbError> {
+    let wanted = normalized_expr_text(&expr.to_string());
+    for column in &table.columns {
+        if column.hidden
+            && column.name.starts_with(FUNCTION_INDEX_PREFIX)
+            && extras
+                .columns
+                .get(&column.name)
+                .and_then(|ext| ext.generated_expr_sql.as_deref())
+                .is_some_and(|sql| normalized_expr_text(sql) == wanted)
+        {
+            return Ok(column.name.clone());
+        }
+    }
+    let scope = table.scope(None);
+    validate_virtual_expr(expr, &scope, config)?;
+    let mut binder = Binder::new(&[], config, crate::params::BindLayout::empty());
+    let bound = binder.bind(expr, &scope)?;
+    let data_type = bound.data_type();
+    let name = format!("{FUNCTION_INDEX_PREFIX}{:05}$", table.columns.len() + 1);
+    let insert_pos = if table
+        .columns
+        .last()
+        .is_some_and(|c| c.hidden && c.name == "_ROWID")
+    {
+        table.columns.len() - 1
+    } else {
+        table.columns.len()
+    };
+    extras
+        .columns
+        .entry(name.clone())
+        .or_default()
+        .generated_expr_sql = Some(expr.to_string());
+    shift_slots_for_insert(table, insert_pos);
+    let mut column = ColumnDef::visible(name.clone(), data_type, true);
+    column.hidden = true;
+    table.columns.insert(insert_pos, column);
+    if table_has_any_rows(txn, table)? {
+        let rows = scan_all_table_rows_raw(txn, table)?;
+        for (part_id, row_key, mut values) in rows {
+            let mut padded = values.clone();
+            padded.insert(insert_pos, Value::Null);
+            let computed = bound.eval(&Row::new(padded), None)?;
+            values.insert(
+                insert_pos,
+                coerce_value(computed, &table.columns[insert_pos].data_type)?,
+            );
+            txn.put(part_id, row_key, key_codec::encode_row(&values)?);
+        }
+    }
+    Ok(name)
+}
+
 fn resolve_index_columns_with_direction(
     table: &TableDef,
     index_columns: &[IndexColumn],
@@ -1621,7 +1717,9 @@ fn resolve_index_columns_with_direction(
         let column_idx = table
             .column_index(&name)
             .ok_or_else(|| DbError::ColumnNotFound(name.clone()))?;
-        if table.columns[column_idx].hidden {
+        if table.columns[column_idx].hidden
+            && !table.columns[column_idx].name.starts_with(FUNCTION_INDEX_PREFIX)
+        {
             return Err(DbError::Unsupported(
                 "indexes on hidden rowid columns are not supported".into(),
             ));

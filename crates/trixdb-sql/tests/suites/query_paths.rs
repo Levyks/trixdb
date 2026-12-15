@@ -575,3 +575,36 @@ fn prepared_statements_run_subqueries() {
         assert_eq!(got, expected, "floor {floor}");
     }
 }
+
+/// A function-based index is maintained by every write, enforces
+/// uniqueness over its expression, and the expression still evaluates
+/// correctly when a predicate is answered through the index.
+#[test]
+fn function_based_index_is_maintained_and_enforces_uniqueness() {
+    let engine = Engine::in_memory().unwrap();
+    let mut session = engine.session(SessionConfig::oracle());
+    run(&mut session, "CREATE TABLE fbi_t (id NUMBER PRIMARY KEY, email VARCHAR2(40))");
+    run(&mut session, "INSERT INTO fbi_t VALUES (1, 'Ada@X.com')");
+    run(&mut session, "INSERT INTO fbi_t VALUES (2, 'Bob@X.com')");
+    run(&mut session, "CREATE UNIQUE INDEX fbi_email ON fbi_t (LOWER(email))");
+    run(&mut session, "INSERT INTO fbi_t VALUES (3, 'Cy@X.com')");
+    assert_eq!(
+        query(&mut session, "SELECT id FROM fbi_t WHERE LOWER(email) = 'cy@x.com'"),
+        vec![vec!["3".to_string()]]
+    );
+    assert!(
+        session
+            .execute("INSERT INTO fbi_t VALUES (4, 'ADA@x.com')", &[])
+            .is_err(),
+        "a case-variant duplicate must violate the unique function-based index"
+    );
+    run(&mut session, "UPDATE fbi_t SET email = 'Zed@X.com' WHERE id = 1");
+    assert_eq!(
+        query(&mut session, "SELECT id FROM fbi_t WHERE LOWER(email) = 'zed@x.com'"),
+        vec![vec!["1".to_string()]]
+    );
+    assert!(
+        query(&mut session, "SELECT id FROM fbi_t WHERE LOWER(email) = 'ada@x.com'").is_empty()
+    );
+    run(&mut session, "INSERT INTO fbi_t VALUES (4, 'ADA@x.com')");
+}

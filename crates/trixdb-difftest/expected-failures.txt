@@ -8,11 +8,8 @@ intervals::interval_day_to_second_result_column  # TNS target only: the harness 
 intervals::interval_year_to_month_result_column  # TNS target only: the harness client (oracle-rs 0.1.7) cannot decode INTERVAL columns; embedded targets pass, wire bytes unverified against Oracle
 intervals::negative_interval_result_column  # TNS target only: the harness client (oracle-rs 0.1.7) cannot decode INTERVAL columns; embedded targets pass, wire bytes unverified against Oracle
 mariadb_oracle_mode::oracle_package_function  # stored program units (CREATE FUNCTION/PROCEDURE/PACKAGE) are not implemented
-oracle_ddl::function_based_index_expression  # function-based (expression) indexes are not implemented
-oracle_ddl::function_based_index_upper  # function-based (expression) indexes are not implemented
 oracle_ddl::materialized_view_build_and_refresh  # materialized views are not implemented
 oracle_ddl::not_null_enable_inline_constraint  # NOT NULL DISABLE is rejected: disabled constraints cannot be recorded
-oracle_ddl::unique_function_based_index  # function-based (expression) indexes are not implemented
 oracle_dialect::parenthesised_union  # TNS target only: tnswire classifies a statement starting with "(" as not a query (sibling repository)
 oracle_nvl_decode::nanvl_replaces_nan  # non-finite BINARY_FLOAT/DOUBLE values are not representable
 plsql::create_and_call_function  # stored program units (CREATE FUNCTION/PROCEDURE/PACKAGE) are not implemented
