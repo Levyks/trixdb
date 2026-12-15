@@ -19,6 +19,7 @@ use crate::config::SessionConfig;
 use crate::expr::{Binder, BoundExpr, ScalarSubqueryCapture, Scope, ScopeColumn};
 use crate::ident::normalize_ident;
 use crate::parser::parse_statement;
+use crate::plsql::{TriggerEvent, TriggerTiming};
 use crate::planner::{
     ReadContext, analyze_query_column_usage, collect_planned_maybe_deferred, object_name_parts,
     plan_query_with_column_usage, resolve_schema_name,
@@ -56,6 +57,8 @@ pub struct WriteEnv<'a> {
     pub read_committed: bool,
     pub snapshot_seq: u64,
     pub retry_flag: Option<&'a std::sync::atomic::AtomicBool>,
+    /// Runs trigger bodies; `None` where triggers do not apply.
+    pub(crate) triggers: Option<&'a dyn crate::trigger::TriggerDriver>,
 }
 
 impl WriteEnv<'_> {
@@ -205,6 +208,10 @@ pub(crate) fn insert_tracked(
 
     let mut constraints = crate::constraints::Statement::new(catalog, &table)?;
     let upsert = crate::upsert::compile(insert, &table, config, inputs)?;
+    let triggers = crate::trigger::TableTriggers::for_table(env.triggers, catalog, &table)?;
+    if let Some(triggers) = &triggers {
+        triggers.statement(txn, &table, TriggerTiming::Before, TriggerEvent::Insert, &[])?;
+    }
     let mut affected = 0u64;
     for (row_number, input) in rows.into_iter().enumerate() {
         // Cooperative cancellation + executor fairness in long batches (G):
@@ -229,8 +236,19 @@ pub(crate) fn insert_tracked(
             }
             None => None,
         };
-        let row = program
+        let mut row = program
             .prepare_row(storage, catalog, &input, rowid, sequence_currval)?;
+        if let Some(triggers) = &triggers {
+            triggers.row(
+                txn,
+                &table,
+                TriggerTiming::Before,
+                TriggerEvent::Insert,
+                &[],
+                None,
+                Some(&mut row),
+            )?;
+        }
         let partition =
             find_or_create_partition(txn, storage, catalog, live_catalog, &table, &row)?;
         if let Some(upsert) = &upsert
@@ -266,9 +284,23 @@ pub(crate) fn insert_tracked(
         }
         constraints.row_written(&row)?;
         write_row_and_indexes_visible(txn, catalog, &table, partition.id, &row)?;
+        if let Some(triggers) = &triggers {
+            triggers.row(
+                txn,
+                &table,
+                TriggerTiming::After,
+                TriggerEvent::Insert,
+                &[],
+                None,
+                Some(&mut row.clone()),
+            )?;
+        }
         affected += 1;
     }
     constraints.finish(txn, &env.cancel)?;
+    if let Some(triggers) = &triggers {
+        triggers.statement(txn, &table, TriggerTiming::After, TriggerEvent::Insert, &[])?;
+    }
     Ok((table.id, affected))
 }
 
@@ -836,9 +868,13 @@ pub(crate) fn update_tracked(
             dependencies.insert(column.column_idx);
         }
     }
-    let in_place = assignments
-        .iter()
-        .all(|(column_idx, _)| !dependencies.contains(column_idx))
+    let triggers = crate::trigger::TableTriggers::for_table(env.triggers, catalog, &table)?;
+    let changed: Vec<usize> = assignments.iter().map(|(index, _)| *index).collect();
+    // A BEFORE trigger may rewrite any column, so only the generic path is safe.
+    let in_place = triggers.is_none()
+        && assignments
+            .iter()
+            .all(|(column_idx, _)| !dependencies.contains(column_idx))
         && !virtuals.0.iter().any(|(index, _)| dependencies.contains(index));
 
     let scan_predicate = predicate.as_ref().and_then(strip_subquery_conjuncts);
@@ -880,6 +916,9 @@ pub(crate) fn update_tracked(
         )?
     };
     let mut constraints = crate::constraints::Statement::new(catalog, &table)?;
+    if let Some(triggers) = &triggers {
+        triggers.statement(txn, &table, TriggerTiming::Before, TriggerEvent::Update, &changed)?;
+    }
     let mut affected = 0u64;
     for (visited, located) in rows.into_iter().enumerate() {
         // Same cooperative contract as the insert loop (G): long updates
@@ -925,6 +964,17 @@ pub(crate) fn update_tracked(
             let value = localize(value, data_type, config.time_zone_minutes)?;
             new_values[*column_idx] = coerce_value(value, data_type)?;
         }
+        if let Some(triggers) = &triggers {
+            triggers.row(
+                txn,
+                &table,
+                TriggerTiming::Before,
+                TriggerEvent::Update,
+                &changed,
+                Some(&located.values),
+                Some(&mut new_values),
+            )?;
+        }
         virtuals.apply(&table, &mut new_values)?;
         validate_not_null(&table, &new_values)?;
         constraints.row_written(&new_values)?;
@@ -949,9 +999,23 @@ pub(crate) fn update_tracked(
             )?;
             write_row_and_indexes_visible(txn, catalog, &table, target_partition.id, &new_values)?;
         }
+        if let Some(triggers) = &triggers {
+            triggers.row(
+                txn,
+                &table,
+                TriggerTiming::After,
+                TriggerEvent::Update,
+                &changed,
+                Some(&located.values),
+                Some(&mut new_values.clone()),
+            )?;
+        }
         affected += 1;
     }
     constraints.finish(txn, &env.cancel)?;
+    if let Some(triggers) = &triggers {
+        triggers.statement(txn, &table, TriggerTiming::After, TriggerEvent::Update, &changed)?;
+    }
     Ok((table.id, affected))
 }
 
@@ -964,11 +1028,12 @@ pub fn delete(
     cancel: &crate::cancel::Cancel,
 ) -> Result<u64, DbError> {
     let (table_id, affected) =
-        delete_tracked(txn, catalog, config, inputs, delete, cancel, None)?;
+        delete_tracked(txn, catalog, config, inputs, delete, cancel, None, None)?;
     catalog.statistics().note_churn(table_id, affected);
     Ok(affected)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn delete_tracked(
     txn: &mut Transaction,
     catalog: &crate::catalog::CatalogState,
@@ -977,6 +1042,7 @@ pub(crate) fn delete_tracked(
     delete: &Delete,
     cancel: &crate::cancel::Cancel,
     read_committed_ctx: Option<(&Storage, u64, &std::sync::atomic::AtomicBool)>,
+    trigger_driver: Option<&dyn crate::trigger::TriggerDriver>,
 ) -> Result<(u32, u64), DbError> {
     let binds = inputs.values;
     let layout = inputs.layout;
@@ -1048,6 +1114,10 @@ pub(crate) fn delete_tracked(
         )?
     };
     let mut constraints = crate::constraints::Statement::new(catalog, &table)?;
+    let triggers = crate::trigger::TableTriggers::for_table(trigger_driver, catalog, &table)?;
+    if let Some(triggers) = &triggers {
+        triggers.statement(txn, &table, TriggerTiming::Before, TriggerEvent::Delete, &[])?;
+    }
     let mut affected = 0u64;
     for (visited, located) in rows.into_iter().enumerate() {
         // Cancellation polling at the write cadence; this function is
@@ -1080,11 +1150,36 @@ pub(crate) fn delete_tracked(
                 Some(retry_flag),
             )?;
         }
+        if let Some(triggers) = &triggers {
+            triggers.row(
+                txn,
+                &table,
+                TriggerTiming::Before,
+                TriggerEvent::Delete,
+                &[],
+                Some(&located.values),
+                None,
+            )?;
+        }
         delete_row_and_indexes(txn, &table, located.partition, located.key, &located.values)?;
         constraints.row_removed(&located.values);
+        if let Some(triggers) = &triggers {
+            triggers.row(
+                txn,
+                &table,
+                TriggerTiming::After,
+                TriggerEvent::Delete,
+                &[],
+                Some(&located.values),
+                None,
+            )?;
+        }
         affected += 1;
     }
     constraints.finish(txn, cancel)?;
+    if let Some(triggers) = &triggers {
+        triggers.statement(txn, &table, TriggerTiming::After, TriggerEvent::Delete, &[])?;
+    }
     Ok((table.id, affected))
 }
 
@@ -1927,6 +2022,11 @@ pub(crate) fn merge_tracked(
     };
     let table_arc = resolve_table_by_name(target_name, env.catalog, config)?;
     let table = table_arc.as_ref().clone();
+    if crate::trigger::TableTriggers::for_table(env.triggers, env.catalog, &table)?.is_some() {
+        return Err(DbError::Unsupported(
+            "MERGE into a table with triggers is not supported".into(),
+        ));
+    }
     let target_qualifier = target_alias
         .as_ref()
         .map(|a| normalize_ident(&a.name, config.dialect))
@@ -2799,6 +2899,11 @@ pub(crate) fn try_execute_insert_all(
     let Some((ast, scanned_layout)) = parse_multi_table_insert_all(sql, config.dialect)? else {
         return Ok(None);
     };
+    if crate::trigger::any_triggers(env.catalog) {
+        return Err(DbError::Unsupported(
+            "multitable INSERT is not supported while triggers exist".into(),
+        ));
+    }
     let effective_layout = if layout.arity == 0 && !scanned_layout.occurrences.is_empty() {
         &scanned_layout
     } else {

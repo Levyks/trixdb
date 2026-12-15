@@ -829,3 +829,88 @@ fn stored_functions_are_callable_from_sql() {
     assert!(error.is_err(), "{error:?}");
     assert_eq!(query(&mut session, "SELECT COUNT(*) FROM sf_t")[0][0], "2");
 }
+
+/// Row and statement triggers fire inside the triggering statement: BEFORE
+/// triggers rewrite `:NEW`, AFTER triggers run more DML, WHEN filters, and a
+/// raised error undoes the statement.
+#[test]
+fn row_triggers_fire_in_the_statement() {
+    let engine = Engine::in_memory().unwrap();
+    let mut session = engine.session(SessionConfig::oracle());
+    run(&mut session, "CREATE TABLE tg_people (id NUMBER(10), name VARCHAR2(50), team_id NUMBER(10))");
+    run(&mut session, "CREATE TABLE tg_audit (op VARCHAR2(50))");
+    run(
+        &mut session,
+        "CREATE OR REPLACE TRIGGER tg_upper BEFORE INSERT OR UPDATE ON tg_people \
+         FOR EACH ROW BEGIN :NEW.name := UPPER(:NEW.name); \
+         IF :NEW.team_id IS NULL THEN :NEW.team_id := 0; END IF; END;",
+    );
+    run(
+        &mut session,
+        "CREATE OR REPLACE TRIGGER tg_aud AFTER INSERT OR DELETE ON tg_people FOR EACH ROW \
+         BEGIN IF INSERTING THEN INSERT INTO tg_audit (op) VALUES ('inserted ' || :NEW.id); \
+         ELSE INSERT INTO tg_audit (op) VALUES ('deleted ' || :OLD.id); END IF; END;",
+    );
+    run(
+        &mut session,
+        "CREATE OR REPLACE TRIGGER tg_guard BEFORE UPDATE ON tg_people FOR EACH ROW \
+         WHEN (OLD.team_id = 7) BEGIN :NEW.team_id := :OLD.team_id; END;",
+    );
+    run(
+        &mut session,
+        "CREATE OR REPLACE TRIGGER tg_no_del BEFORE DELETE ON tg_people FOR EACH ROW \
+         WHEN (OLD.id = 4) BEGIN RAISE_APPLICATION_ERROR(-20001, 'deletes disabled'); END;",
+    );
+    run(&mut session, "INSERT INTO tg_people (id, name) VALUES (1, 'alice')");
+    run(&mut session, "INSERT INTO tg_people (id, name, team_id) VALUES (3, 'carl', 7)");
+    run(&mut session, "INSERT INTO tg_people (id, name) VALUES (4, 'dora')");
+    assert_eq!(query(&mut session, "SELECT name, team_id FROM tg_people WHERE id = 1")[0], ["Varchar(\"ALICE\")", "0"]);
+    assert_eq!(query(&mut session, "SELECT COUNT(*) FROM tg_audit")[0][0], "3");
+    run(&mut session, "UPDATE tg_people SET team_id = 99 WHERE id IN (1, 3)");
+    assert_eq!(query(&mut session, "SELECT team_id FROM tg_people WHERE id = 1")[0][0], "99");
+    assert_eq!(query(&mut session, "SELECT team_id FROM tg_people WHERE id = 3")[0][0], "7");
+    // A raised error fails the statement and keeps the row.
+    let error = session.execute("DELETE FROM tg_people WHERE id IN (1, 4)", &[]);
+    assert!(error.is_err());
+    assert!(format!("{error:?}").contains("deletes disabled"), "{error:?}");
+    assert_eq!(query(&mut session, "SELECT COUNT(*) FROM tg_people")[0][0], "3");
+    run(&mut session, "DROP TRIGGER tg_no_del");
+    run(&mut session, "DELETE FROM tg_people WHERE id = 4");
+    assert_eq!(query(&mut session, "SELECT COUNT(*) FROM tg_people")[0][0], "2");
+    assert_eq!(query(&mut session, "SELECT op FROM tg_audit WHERE op LIKE 'deleted%'")[0][0], "Varchar(\"deleted 4\")");
+}
+
+/// An INSTEAD OF INSERT trigger turns an insert into a view into whatever its
+/// body does, and the dictionary lists stored units and triggers.
+#[test]
+fn instead_of_trigger_and_dictionary_views() {
+    let engine = Engine::in_memory().unwrap();
+    let mut session = engine.session(SessionConfig::oracle());
+    run(&mut session, "CREATE TABLE io_base (id NUMBER, name VARCHAR2(30))");
+    run(&mut session, "CREATE VIEW io_v AS SELECT id, name FROM io_base");
+    run(
+        &mut session,
+        "CREATE OR REPLACE TRIGGER io_trg INSTEAD OF INSERT ON io_v FOR EACH ROW \
+         BEGIN INSERT INTO io_base (id, name) VALUES (:NEW.id, UPPER(:NEW.name)); END;",
+    );
+    run(&mut session, "INSERT INTO io_v (id, name) VALUES (1, 'ada')");
+    assert_eq!(query(&mut session, "SELECT name FROM io_base WHERE id = 1")[0][0], "Varchar(\"ADA\")");
+    run(&mut session, "CREATE OR REPLACE FUNCTION io_f RETURN NUMBER IS BEGIN RETURN 1; END;");
+    let triggers = query(
+        &mut session,
+        "SELECT trigger_name, trigger_type, triggering_event, table_name, status FROM user_triggers",
+    );
+    assert_eq!(
+        triggers,
+        [["Varchar(\"IO_TRG\")", "Varchar(\"INSTEAD OF\")", "Varchar(\"INSERT\")", "Varchar(\"IO_V\")", "Varchar(\"ENABLED\")"]]
+    );
+    let objects = query(
+        &mut session,
+        "SELECT object_name, object_type FROM user_objects WHERE object_type IN ('FUNCTION', 'TRIGGER') ORDER BY 1",
+    );
+    assert_eq!(objects.len(), 2);
+    assert!(!query(&mut session, "SELECT text FROM user_source WHERE name = 'IO_F'").is_empty());
+    // Dropping the table drops its triggers; a view's trigger goes with DROP TRIGGER.
+    run(&mut session, "DROP TRIGGER io_trg");
+    assert!(session.execute("INSERT INTO io_v (id, name) VALUES (2, 'x')", &[]).is_err());
+}

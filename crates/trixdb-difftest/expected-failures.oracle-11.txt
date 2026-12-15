@@ -38,12 +38,5 @@ sequences::identity_column_autofills  # [oracle] setup `CREATE TABLE id_tbl (id 
 transactions_concurrency::read_only_transaction_rejects_writes  # [memory] uncommitted state of cc_ro differs: want ORA-01466 at Execute:  got rows: (no rows)
 translator_review::comment_with_apostrophe  # [memory] columns differ: want [("1/*IT'S(+)*/", "NUMBER")] got [("1", "NUMBER")]
 translator_review::desc_nulls_first_with_fetch  # [oracle] corpus disagrees with Oracle: expected rows:
-triggers::after_insert_trigger_writes_audit_row  # [memory] setup `CREATE OR REPLACE TRIGGER trg_aud AFTER INSERT ON trg_people FOR EACH ROW BEGIN INSERT INTO trg_audit (op) VALUES ('inserted
-triggers::before_insert_row_trigger_modifies_new  # [memory] setup `CREATE OR REPLACE TRIGGER trg_upper BEFORE INSERT ON trg_people FOR EACH ROW BEGIN :NEW.name := UPPER(:NEW.name); END;`: syn
-triggers::before_insert_trigger_multi_event  # [memory] setup `CREATE OR REPLACE TRIGGER trg_multi BEFORE INSERT OR UPDATE ON trg_multi_people FOR EACH ROW BEGIN :NEW.name := TRIM(:NEW.na
-triggers::before_update_trigger_with_when_clause  # [oracle] setup `UPDATE trg_people SET team_id = 99 WHERE id = 3`: ORA-04098: trigger 'CORPUS.TRG_GUARD' is invalid and failed re-validation
-triggers::instead_of_trigger_on_view_redirects_insert  # [memory] setup `CREATE OR REPLACE TRIGGER trg_io INSTEAD OF INSERT ON trg_v FOR EACH ROW BEGIN INSERT INTO trg_base (id, name) VALUES (:NEW.
-triggers::raise_application_error_in_trigger_blocks_dml  # [memory] setup `CREATE OR REPLACE TRIGGER trg_no_del BEFORE DELETE ON trg_people FOR EACH ROW BEGIN RAISE_APPLICATION_ERROR(-20001, 'deletes
-triggers::trigger_body_with_if_statement  # [memory] setup `CREATE OR REPLACE TRIGGER trg_if BEFORE INSERT ON trg_people FOR EACH ROW BEGIN IF :NEW.team_id IS NULL THEN :NEW.team_id :=
-triggers::trigger_referencing_clause_custom_alias  # [memory] setup `CREATE OR REPLACE TRIGGER trg_ref BEFORE INSERT ON trg_people REFERENCING NEW AS n FOR EACH ROW BEGIN :n.name := UPPER(:n.na
 types::dbms_lob_substr  # [memory] columns differ: want [("DBMS_LOB.SUBSTR(TO_CLOB('ABCDEFGH'),3,2)", "CHAR")] got [("DBMS_LOB.\"SUBSTR\"(TO_CLOB('ABCDEFGH'),3,2)", "
+triggers::before_update_trigger_with_when_clause  # [oracle] setup `UPDATE trg_people SET team_id = 99 WHERE id = 3`: ORA-04098: trigger 'CORPUS.TRG_GUARD' is invalid and failed re-validation

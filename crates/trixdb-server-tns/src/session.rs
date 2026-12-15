@@ -306,9 +306,15 @@ impl<R: AsyncRuntime> BackendSession for TrixdbBackend<R> {
             .statement
             .layout(value_count)
             .map_err(|e| Error::DataConversionError(e.to_string()))?;
-        let sql = layout
-            .render_with(&request.statement.sql, |slot, _| format!(":{}", slot + 1))
-            .map_err(|e| Error::DataConversionError(e.to_string()))?;
+        // The `:NEW`/`:OLD` references of a stored program unit's body are not
+        // binds; its text is kept as written.
+        let sql = if trixdb_sql::parser::is_program_unit_ddl(&request.statement.sql) {
+            request.statement.sql.to_string()
+        } else {
+            layout
+                .render_with(&request.statement.sql, |slot, _| format!(":{}", slot + 1))
+                .map_err(|e| Error::DataConversionError(e.to_string()))?
+        };
 
         if self.read_only {
             if matches!(request.input, Input::Batch(_)) {

@@ -31,6 +31,7 @@ pub mod session;
 pub mod statistics;
 mod simple_plan;
 pub(crate) mod routine;
+pub(crate) mod trigger;
 mod upsert;
 pub mod values;
 pub mod security;

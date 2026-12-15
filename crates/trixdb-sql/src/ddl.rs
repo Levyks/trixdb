@@ -1980,6 +1980,14 @@ pub fn drop_object(
                     });
                     persist_table(txn, &child)?;
                 }
+                for trigger in crate::trigger::triggers_on(catalog, &table.schema, &table.name) {
+                    crate::catalog::delete_program_unit(
+                        txn,
+                        &trigger.schema,
+                        crate::catalog::ProgramUnitKind::Trigger,
+                        &trigger.name,
+                    );
+                }
                 let physical_partitions = drop_table(txn, catalog, &table)?;
                 crate::security::purge_object_grants(
                     txn,
@@ -4478,15 +4486,51 @@ pub fn execute_oracle_ddl_command(
             name,
             source,
         } => {
-            if !matches!(
+            if matches!(
                 kind,
-                crate::catalog::ProgramUnitKind::Procedure
-                    | crate::catalog::ProgramUnitKind::Function
+                crate::catalog::ProgramUnitKind::PackageSpec
+                    | crate::catalog::ProgramUnitKind::PackageBody
             ) {
                 return Err(DbError::Unsupported(format!(
                     "CREATE {} is not implemented",
                     kind.object_type()
                 )));
+            }
+            if *kind == crate::catalog::ProgramUnitKind::Trigger {
+                let header = crate::plsql::parse_trigger(source)?;
+                let (table_schema, table_name) = match header.table.as_slice() {
+                    [table] => (config.schema.clone(), table.clone()),
+                    [schema, table] => (schema.clone(), table.clone()),
+                    _ => {
+                        return Err(DbError::Syntax("invalid trigger table name".into()));
+                    }
+                };
+                let (table_schema, table_name) =
+                    catalog.resolve_object_name(&table_schema, &table_name);
+                let on_view = catalog.view(&table_schema, &table_name).is_some();
+                if catalog.table(&table_schema, &table_name).is_none() && !on_view {
+                    return Err(DbError::TableNotFound(format!("{table_schema}.{table_name}")));
+                }
+                if on_view != (header.timing == crate::plsql::TriggerTiming::InsteadOf) {
+                    return Err(DbError::Oracle {
+                        code: if on_view { 25001 } else { 25000 },
+                        message: if on_view {
+                            "cannot create this trigger type on views".into()
+                        } else {
+                            "INSTEAD OF triggers may only be defined on views".into()
+                        },
+                    });
+                }
+                if header.timing == crate::plsql::TriggerTiming::InsteadOf
+                    && header
+                        .events
+                        .iter()
+                        .any(|(event, _)| *event != crate::plsql::TriggerEvent::Insert)
+                {
+                    return Err(DbError::Unsupported(
+                        "INSTEAD OF triggers are supported for INSERT only".into(),
+                    ));
+                }
             }
             let parts = object_name_parts(name, config)?;
             let (schema, name) = resolve_schema_name(&parts, config);

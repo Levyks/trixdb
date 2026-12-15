@@ -58,7 +58,39 @@ pub fn call_statement_as_block(sql: &str) -> Option<String> {
 }
 
 /// The text of the `RETURN type` clause of a stored function's `CREATE` text.
-pub(crate) use staged::{call_function_with_host, stored_return_type};
+pub(crate) use staged::{call_function_with_host, parse_trigger, run_trigger, stored_return_type};
+
+/// When a trigger fires relative to its triggering statement or row.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TriggerTiming {
+    Before,
+    After,
+    InsteadOf,
+}
+
+/// The data-change event a trigger fires on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TriggerEvent {
+    Insert,
+    Update,
+    Delete,
+}
+
+/// A parsed `CREATE TRIGGER`.
+#[derive(Debug, Clone)]
+pub(crate) struct TriggerHeader {
+    pub timing: TriggerTiming,
+    /// Each event with the `UPDATE OF` columns that restrict it (empty: any).
+    pub events: Vec<(TriggerEvent, Vec<String>)>,
+    /// The `ON` object name parts.
+    pub table: Vec<String>,
+    pub old_alias: String,
+    pub new_alias: String,
+    pub for_each_row: bool,
+    pub when: Option<String>,
+    /// The `DECLARE`/`BEGIN` block that runs.
+    pub body: String,
+}
 
 /// A variable value during block execution. Cursor values hold the streaming
 /// query cursor produced by OPEN FOR.
@@ -102,7 +134,7 @@ mod staged {
     use sqlparser::tokenizer::Span;
     use trixdb_core::{ColumnMeta, DbError, Decimal, Row, Value};
 
-    use super::{PlsqlOutBind, VarValue, is_word_byte, utf8_len};
+    use super::{PlsqlOutBind, TriggerEvent, TriggerHeader, TriggerTiming, VarValue, is_word_byte, utf8_len};
     use crate::prepared::QueryCursor;
 
     // ------------------------------------------------------------------------
@@ -3438,6 +3470,273 @@ mod staged {
             Err(ExecSignal::CompileErr(e)) => Err(e),
             Err(ExecSignal::RuntimeErr(active)) => Err(active.error),
         }
+    }
+
+    pub(crate) fn parse_trigger(source: &str) -> Result<TriggerHeader, DbError> {
+        let mut p = StagedParser::new(source)?;
+        p.expect_word("CREATE")?;
+        if p.eat_word("OR") {
+            p.expect_word("REPLACE")?;
+        }
+        if !p.eat_word("EDITIONABLE") {
+            p.eat_word("NONEDITIONABLE");
+        }
+        p.expect_word("TRIGGER")?;
+        p.next_ident()?;
+        while matches!(p.peek().map(|t| &t.kind), Some(STokKind::Dot)) {
+            p.pos += 1;
+            p.next_ident()?;
+        }
+        let timing = if p.eat_word("BEFORE") {
+            TriggerTiming::Before
+        } else if p.eat_word("AFTER") {
+            TriggerTiming::After
+        } else {
+            p.expect_word("INSTEAD")?;
+            p.expect_word("OF")?;
+            TriggerTiming::InsteadOf
+        };
+        let mut events = Vec::new();
+        loop {
+            let event = if p.eat_word("INSERT") {
+                TriggerEvent::Insert
+            } else if p.eat_word("DELETE") {
+                TriggerEvent::Delete
+            } else {
+                p.expect_word("UPDATE")?;
+                TriggerEvent::Update
+            };
+            let mut columns = Vec::new();
+            if event == TriggerEvent::Update && p.eat_word("OF") {
+                loop {
+                    columns.push(p.next_ident()?);
+                    if matches!(p.peek().map(|t| &t.kind), Some(STokKind::Comma)) {
+                        p.pos += 1;
+                    } else {
+                        break;
+                    }
+                }
+            }
+            events.push((event, columns));
+            if !p.eat_word("OR") {
+                break;
+            }
+        }
+        p.expect_word("ON")?;
+        let mut table = vec![p.next_ident()?];
+        while matches!(p.peek().map(|t| &t.kind), Some(STokKind::Dot)) {
+            p.pos += 1;
+            table.push(p.next_ident()?);
+        }
+        let mut old_alias = "OLD".to_string();
+        let mut new_alias = "NEW".to_string();
+        let mut for_each_row = false;
+        let mut when = None;
+        loop {
+            if p.eat_word("REFERENCING") {
+                while p.is_word("OLD") || p.is_word("NEW") || p.is_word("PARENT") {
+                    let which = p.next_ident()?;
+                    p.eat_word("AS");
+                    let alias = p.next_ident()?;
+                    match which.as_str() {
+                        "OLD" => old_alias = alias,
+                        "NEW" => new_alias = alias,
+                        _ => {}
+                    }
+                }
+            } else if p.eat_word("FOR") {
+                p.expect_word("EACH")?;
+                p.expect_word("ROW")?;
+                for_each_row = true;
+            } else if p.eat_word("WHEN") {
+                if !matches!(p.peek().map(|t| &t.kind), Some(STokKind::LParen)) {
+                    return Err(DbError::Syntax("expected `(` after WHEN".into()));
+                }
+                p.pos += 1;
+                let start = p.pos;
+                let mut depth = 1usize;
+                while let Some(tok) = p.peek() {
+                    match tok.kind {
+                        STokKind::LParen => depth += 1,
+                        STokKind::RParen => {
+                            depth -= 1;
+                            if depth == 0 {
+                                break;
+                            }
+                        }
+                        _ => {}
+                    }
+                    p.pos += 1;
+                }
+                when = Some(p.slice_sql(start, p.pos));
+                p.pos += 1;
+            } else if p.eat_word("ENABLE") || p.eat_word("DISABLE") {
+            } else if p.eat_word("FOLLOWS") || p.eat_word("PRECEDES") {
+                p.next_ident()?;
+            } else {
+                break;
+            }
+        }
+        let Some(start) = p.peek().map(|t| t.start) else {
+            return Err(DbError::Syntax("trigger has no body".into()));
+        };
+        Ok(TriggerHeader {
+            timing,
+            events,
+            table,
+            old_alias,
+            new_alias,
+            for_each_row,
+            when,
+            body: source[start..].trim().to_string(),
+        })
+    }
+
+    /// `:alias.` references to the row become plain record references.
+    fn strip_row_colons(body: &str, aliases: &[&str]) -> String {
+        let bytes = body.as_bytes();
+        let mut out = String::with_capacity(body.len());
+        let mut i = 0;
+        while i < bytes.len() {
+            let ch = bytes[i];
+            match ch {
+                b'\'' => {
+                    let start = i;
+                    i += 1;
+                    while i < bytes.len() {
+                        if bytes[i] == b'\'' {
+                            if bytes.get(i + 1) == Some(&b'\'') {
+                                i += 2;
+                                continue;
+                            }
+                            i += 1;
+                            break;
+                        }
+                        i += 1;
+                    }
+                    out.push_str(&body[start..i]);
+                }
+                b'-' if bytes.get(i + 1) == Some(&b'-') => {
+                    let start = i;
+                    while i < bytes.len() && bytes[i] != b'\n' {
+                        i += 1;
+                    }
+                    out.push_str(&body[start..i]);
+                }
+                b':' => {
+                    let rest = &body[i + 1..];
+                    let word_len = rest
+                        .bytes()
+                        .take_while(|b| b.is_ascii_alphanumeric() || *b == b'_' || *b == b'$')
+                        .count();
+                    let word = &rest[..word_len];
+                    if word_len > 0
+                        && rest.as_bytes().get(word_len) == Some(&b'.')
+                        && aliases.iter().any(|alias| alias.eq_ignore_ascii_case(word))
+                    {
+                        // Drop the sigil; the alias and the rest follow.
+                        i += 1;
+                    } else {
+                        out.push(':');
+                        i += 1;
+                    }
+                }
+                _ => {
+                    let width = utf8_len(ch);
+                    out.push_str(&body[i..i + width]);
+                    i += width;
+                }
+            }
+        }
+        out
+    }
+
+    /// Run a trigger body. `old` and `new` are the row images as
+    /// `(COLUMN, value)` pairs; the possibly modified `new` image comes back.
+    pub(crate) fn run_trigger(
+        host: &mut dyn PlsqlHost,
+        header: &TriggerHeader,
+        event: TriggerEvent,
+        old: Option<Vec<(String, Value)>>,
+        new: Option<Vec<(String, Value)>>,
+    ) -> Result<Option<Vec<(String, Value)>>, DbError> {
+        let aliases = [header.old_alias.as_str(), header.new_alias.as_str()];
+        let body = strip_row_colons(&header.body, &aliases);
+        let body = body.trim_end().trim_end_matches(';');
+        let text = match &header.when {
+            Some(when) => format!("BEGIN IF ({when}) THEN {body}; END IF; END;"),
+            None => format!("{body};"),
+        };
+        let mut parser = StagedParser::new(&text)?;
+        let block = parser.parse_top_block()?;
+        let mut wco_cursors = HashSet::new();
+        collect_wco_cursors(&block.statements, &mut wco_cursors);
+        let mut frame = ScopeFrame::default();
+        let mut record = |alias: &str, image: Option<Vec<(String, Value)>>| {
+            if let Some(image) = image {
+                let mut rec = RecordVal::new(image.iter().map(|(name, _)| name.clone()).collect());
+                for (name, value) in image {
+                    rec.fields.insert(name, value);
+                }
+                frame.vars.insert(
+                    alias.to_string(),
+                    VarSlot {
+                        val: RuntimeVal::Record(rec),
+                        is_constant: false,
+                        not_null: false,
+                    },
+                );
+            }
+        };
+        record(&header.old_alias, old);
+        record(&header.new_alias, new);
+        // The `INSERTING`, `UPDATING` and `DELETING` event predicates.
+        for (name, wanted) in [
+            ("INSERTING", TriggerEvent::Insert),
+            ("UPDATING", TriggerEvent::Update),
+            ("DELETING", TriggerEvent::Delete),
+        ] {
+            frame.vars.insert(
+                name.to_string(),
+                VarSlot {
+                    val: RuntimeVal::Scalar(Value::Bool(event == wanted)),
+                    is_constant: true,
+                    not_null: false,
+                },
+            );
+        }
+        let mut rt = PlsqlRuntime {
+            host,
+            binds: &[],
+            scopes: vec![frame],
+            out_binds: Vec::new(),
+            active_exception: None,
+            last_sql_rowcount: None,
+            next_user_exc_id: 1,
+            wco_cursors,
+            return_value: None,
+            call_depth: 0,
+            subprograms: HashMap::new(),
+        };
+        match rt.exec_block(&block) {
+            Ok(_) => {}
+            Err(ExecSignal::CompileErr(e)) => return Err(e),
+            Err(ExecSignal::RuntimeErr(active)) => return Err(active.error),
+        }
+        let new_image = rt
+            .scopes
+            .first()
+            .and_then(|frame| frame.vars.get(&header.new_alias))
+            .and_then(|slot| match &slot.val {
+                RuntimeVal::Record(rec) => Some(
+                    rec.field_order
+                        .iter()
+                        .map(|name| (name.clone(), rec.fields[name].clone()))
+                        .collect(),
+                ),
+                _ => None,
+            });
+        Ok(new_image)
     }
 
     pub(crate) fn stored_return_type(source: &str) -> Result<String, DbError> {

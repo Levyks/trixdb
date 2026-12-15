@@ -1,6 +1,6 @@
 ansi_joins::natural_join  # Oracle refuses a qualified NATURAL JOIN column (ORA-25155); TrixDB accepts it
 binds::named_bind_reused_twice  # tns only: the listener renumbers placeholders, so an unaliased heading reads :1+:1
-data_dictionary::all_triggers_reports_timing_event_action_type  # row and INSTEAD OF triggers are not implemented (CREATE TRIGGER is rejected)
+data_dictionary::all_triggers_reports_timing_event_action_type  # BEFORE_ROW and the other per-part flags are reported as NULL; the corpus expects NO, which real Oracle disagrees with
 intervals::interval_day_to_second_result_column  # TNS target only: the harness client (oracle-rs 0.1.7) cannot decode INTERVAL columns; embedded targets pass, wire bytes unverified against Oracle
 intervals::interval_year_to_month_result_column  # TNS target only: the harness client (oracle-rs 0.1.7) cannot decode INTERVAL columns; embedded targets pass, wire bytes unverified against Oracle
 intervals::negative_interval_result_column  # TNS target only: the harness client (oracle-rs 0.1.7) cannot decode INTERVAL columns; embedded targets pass, wire bytes unverified against Oracle
@@ -9,11 +9,3 @@ oracle_dialect::parenthesised_union  # TNS target only: tnswire classifies a sta
 oracle_nvl_decode::nanvl_replaces_nan  # non-finite BINARY_FLOAT/DOUBLE values are not representable
 pseudocolumns_session::alter_session_current_schema_changes_userenv  # there is no SYS user; CURRENT_SCHEMA can only name an existing user
 schemas::get_ddl_resolves_in_the_user_schema  # DBMS_METADATA.GET_DDL is not callable as a SQL function
-triggers::after_insert_trigger_writes_audit_row  # row and INSTEAD OF triggers are not implemented (CREATE TRIGGER is rejected)
-triggers::before_insert_row_trigger_modifies_new  # row and INSTEAD OF triggers are not implemented (CREATE TRIGGER is rejected)
-triggers::before_insert_trigger_multi_event  # row and INSTEAD OF triggers are not implemented (CREATE TRIGGER is rejected)
-triggers::before_update_trigger_with_when_clause  # row and INSTEAD OF triggers are not implemented (CREATE TRIGGER is rejected)
-triggers::instead_of_trigger_on_view_redirects_insert  # row and INSTEAD OF triggers are not implemented (CREATE TRIGGER is rejected)
-triggers::raise_application_error_in_trigger_blocks_dml  # row and INSTEAD OF triggers are not implemented (CREATE TRIGGER is rejected)
-triggers::trigger_body_with_if_statement  # row and INSTEAD OF triggers are not implemented (CREATE TRIGGER is rejected)
-triggers::trigger_referencing_clause_custom_alias  # row and INSTEAD OF triggers are not implemented (CREATE TRIGGER is rejected)

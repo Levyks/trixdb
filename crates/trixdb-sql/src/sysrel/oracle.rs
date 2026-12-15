@@ -85,6 +85,12 @@ pub(crate) enum VirtualTable {
     UserSynonyms,
     AllSynonyms,
     DbaSynonyms,
+    UserTriggers,
+    AllTriggers,
+    DbaTriggers,
+    UserSource,
+    AllSource,
+    DbaSource,
     NlsSessionParameters,
     GlobalName,
 }
@@ -114,7 +120,9 @@ impl VirtualTable {
             | Self::UserTabPrivs
             | Self::UserTabComments
             | Self::UserColComments
-            | Self::UserSynonyms => ViewScope::User,
+            | Self::UserSynonyms
+            | Self::UserTriggers
+            | Self::UserSource => ViewScope::User,
             Self::DbaTables
             | Self::DbaViews
             | Self::DbaTabColumns
@@ -130,7 +138,9 @@ impl VirtualTable {
             | Self::DbaTabPrivs
             | Self::DbaTabComments
             | Self::DbaColComments
-            | Self::DbaSynonyms => ViewScope::Dba,
+            | Self::DbaSynonyms
+            | Self::DbaTriggers
+            | Self::DbaSource => ViewScope::Dba,
             _ => ViewScope::All,
         }
     }
@@ -200,6 +210,12 @@ fn virtual_table_for_name(name: &str) -> Option<VirtualTable> {
         "USER_SYNONYMS" => Some(VirtualTable::UserSynonyms),
         "ALL_SYNONYMS" => Some(VirtualTable::AllSynonyms),
         "DBA_SYNONYMS" => Some(VirtualTable::DbaSynonyms),
+        "USER_TRIGGERS" => Some(VirtualTable::UserTriggers),
+        "ALL_TRIGGERS" => Some(VirtualTable::AllTriggers),
+        "DBA_TRIGGERS" => Some(VirtualTable::DbaTriggers),
+        "USER_SOURCE" => Some(VirtualTable::UserSource),
+        "ALL_SOURCE" => Some(VirtualTable::AllSource),
+        "DBA_SOURCE" => Some(VirtualTable::DbaSource),
         _ => None,
     }
 }
@@ -339,6 +355,39 @@ fn virtual_schema(table: VirtualTable) -> Vec<ColumnMeta> {
                 "OWNER",
                 &["SYNONYM_NAME", "TABLE_OWNER", "TABLE_NAME", "DB_LINK"],
             )
+        }
+        VirtualTable::UserTriggers | VirtualTable::AllTriggers | VirtualTable::DbaTriggers => {
+            owned_columns(
+                all,
+                "OWNER",
+                &[
+                    "TRIGGER_NAME",
+                    "TRIGGER_TYPE",
+                    "TRIGGERING_EVENT",
+                    "TABLE_OWNER",
+                    "BASE_OBJECT_TYPE",
+                    "TABLE_NAME",
+                    "COLUMN_NAME",
+                    "REFERENCING_NAMES",
+                    "WHEN_CLAUSE",
+                    "STATUS",
+                    "DESCRIPTION",
+                    "ACTION_TYPE",
+                    "TRIGGER_BODY",
+                    "CROSSEDITION",
+                    "BEFORE_STATEMENT",
+                    "BEFORE_ROW",
+                    "AFTER_ROW",
+                    "AFTER_STATEMENT",
+                    "INSTEAD_OF_ROW",
+                ],
+            )
+        }
+        VirtualTable::UserSource | VirtualTable::AllSource | VirtualTable::DbaSource => {
+            let mut cols = owned_columns(all, "OWNER", &["NAME", "TYPE"]);
+            cols.push(meta("LINE", int()));
+            cols.push(meta("TEXT", varchar()));
+            cols
         }
         // NUM_ROWS/BLOCKS are optimizer statistics: this engine gathers
         // none (ANALYZE is a documented no-op), so rows honestly report
@@ -743,6 +792,40 @@ fn owned_row(all: bool, owner: &str, values: [Option<&str>; 3]) -> Row {
             .map(|value| value.map_or(Value::Null, |text| Value::Varchar(text.to_string())))
             .collect(),
     )
+}
+
+/// The stored program units a dictionary scope shows. Execute privileges on
+/// routines are not modelled, so a user sees its own and the others'
+/// definitions through the `ALL_` and `DBA_` views alike.
+fn visible_program_units(
+    catalog: &CatalogState,
+    scope: ViewScope,
+    user: &str,
+) -> Vec<Arc<crate::catalog::ProgramUnitDef>> {
+    let mut units: Vec<_> = catalog
+        .program_units()
+        .filter(|unit| scope != ViewScope::User || unit.schema == user)
+        .cloned()
+        .collect();
+    units.sort_by(|a, b| (&a.schema, &a.name, a.kind).cmp(&(&b.schema, &b.name, b.kind)));
+    units
+}
+
+/// `CREATE [OR REPLACE] [EDITIONABLE] <rest>` without the leading words.
+fn strip_create(line: &str) -> String {
+    let mut words = line.split_whitespace().peekable();
+    let mut rest = line;
+    for expected in ["CREATE", "OR", "REPLACE", "EDITIONABLE", "NONEDITIONABLE"] {
+        if words
+            .peek()
+            .is_some_and(|word| word.eq_ignore_ascii_case(expected))
+        {
+            let word = words.next().unwrap_or_default();
+            rest = rest.trim_start();
+            rest = rest[word.len()..].trim_start();
+        }
+    }
+    rest.to_string()
 }
 
 /// Synonyms the scope shows: a public one is visible to everyone, another
@@ -1277,8 +1360,120 @@ impl OracleCursor {
             }
             VirtualTable::AllTypes
             | VirtualTable::AllTriggerCols
-            | VirtualTable::AllProcedures
             | VirtualTable::AllArguments => {}
+            VirtualTable::AllProcedures => {
+                for (index, unit) in visible_program_units(catalog, scope, user)
+                    .iter()
+                    .filter(|unit| {
+                        matches!(
+                            unit.kind,
+                            crate::catalog::ProgramUnitKind::Procedure
+                                | crate::catalog::ProgramUnitKind::Function
+                        )
+                    })
+                    .enumerate()
+                {
+                    static_rows.push(Row::new(vec![
+                        Value::Varchar(unit.schema.clone()),
+                        Value::Varchar(unit.name.clone()),
+                        Value::Null,
+                        Value::Int64((6i64 << 48) | index as i64),
+                        Value::Int64(1),
+                        Value::Null,
+                    ]));
+                }
+            }
+            VirtualTable::UserTriggers | VirtualTable::AllTriggers | VirtualTable::DbaTriggers => {
+                let all = table.includes_owner();
+                for unit in visible_program_units(catalog, scope, user)
+                    .iter()
+                    .filter(|unit| unit.kind == crate::catalog::ProgramUnitKind::Trigger)
+                {
+                    let Ok(header) = crate::plsql::parse_trigger(&unit.source) else {
+                        continue;
+                    };
+                    let (table_owner, table_name) = match header.table.as_slice() {
+                        [name] => (unit.schema.clone(), name.clone()),
+                        [owner, name] => (owner.clone(), name.clone()),
+                        _ => continue,
+                    };
+                    let on_view = catalog.view(&table_owner, &table_name).is_some();
+                    let timing = match header.timing {
+                        crate::plsql::TriggerTiming::Before => "BEFORE",
+                        crate::plsql::TriggerTiming::After => "AFTER",
+                        crate::plsql::TriggerTiming::InsteadOf => "INSTEAD OF",
+                    };
+                    let level = if header.timing == crate::plsql::TriggerTiming::InsteadOf {
+                        ""
+                    } else if header.for_each_row {
+                        " EACH ROW"
+                    } else {
+                        " STATEMENT"
+                    };
+                    let events = header
+                        .events
+                        .iter()
+                        .map(|(event, _)| match event {
+                            crate::plsql::TriggerEvent::Insert => "INSERT",
+                            crate::plsql::TriggerEvent::Update => "UPDATE",
+                            crate::plsql::TriggerEvent::Delete => "DELETE",
+                        })
+                        .collect::<Vec<_>>()
+                        .join(" OR ");
+                    let referencing = format!(
+                        "REFERENCING NEW AS {} OLD AS {}",
+                        header.new_alias, header.old_alias
+                    );
+                    let mut values = Vec::new();
+                    if all {
+                        values.push(Value::Varchar(unit.schema.clone()));
+                    }
+                    values.extend([
+                        Value::Varchar(unit.name.clone()),
+                        Value::Varchar(format!("{timing}{level}")),
+                        Value::Varchar(events.clone()),
+                        Value::Varchar(table_owner),
+                        Value::Varchar(if on_view { "VIEW" } else { "TABLE" }.into()),
+                        Value::Varchar(table_name),
+                        Value::Null,
+                        Value::Varchar(referencing),
+                        header.when.clone().map_or(Value::Null, Value::Varchar),
+                        Value::Varchar("ENABLED".into()),
+                        Value::Varchar(format!("{} {timing} {events}", unit.name)),
+                        Value::Varchar("PL/SQL".into()),
+                        Value::Varchar(header.body.clone()),
+                        Value::Varchar("NONEDITIONABLE".into()),
+                        // The per-part flags are not reported; NULL says so.
+                        Value::Null,
+                        Value::Null,
+                        Value::Null,
+                        Value::Null,
+                        Value::Null,
+                    ]);
+                    static_rows.push(Row::new(values));
+                }
+            }
+            VirtualTable::UserSource | VirtualTable::AllSource | VirtualTable::DbaSource => {
+                let all = table.includes_owner();
+                for unit in visible_program_units(catalog, scope, user) {
+                    for (index, line) in unit.source.lines().enumerate() {
+                        let mut values = Vec::new();
+                        if all {
+                            values.push(Value::Varchar(unit.schema.clone()));
+                        }
+                        // The stored text is the full `CREATE` statement; the
+                        // dictionary shows it without the `CREATE [OR REPLACE]`.
+                        let text = if index == 0 { strip_create(line) } else { line.to_string() };
+                        values.extend([
+                            Value::Varchar(unit.name.clone()),
+                            Value::Varchar(unit.kind.object_type().into()),
+                            Value::Int64(index as i64 + 1),
+                            Value::Varchar(format!("{text}\n")),
+                        ]);
+                        static_rows.push(Row::new(values));
+                    }
+                }
+            }
             VirtualTable::UserTabComments
             | VirtualTable::AllTabComments
             | VirtualTable::DbaTabComments => {
@@ -1394,6 +1589,18 @@ impl OracleCursor {
                         "SYNONYM",
                     ));
                 }
+                for (index, unit) in visible_program_units(catalog, scope, user)
+                    .iter()
+                    .enumerate()
+                {
+                    static_rows.push(build_object_row(
+                        all,
+                        &unit.schema,
+                        &unit.name,
+                        (6i64 << 48) | index as i64,
+                        unit.kind.object_type(),
+                    ));
+                }
             }
             VirtualTable::UserSequences
             | VirtualTable::AllSequences
@@ -1491,6 +1698,12 @@ impl OracleCursor {
             | VirtualTable::AllTriggerCols
             | VirtualTable::AllProcedures
             | VirtualTable::AllArguments
+            | VirtualTable::UserTriggers
+            | VirtualTable::AllTriggers
+            | VirtualTable::DbaTriggers
+            | VirtualTable::UserSource
+            | VirtualTable::AllSource
+            | VirtualTable::DbaSource
             | VirtualTable::UserTabComments
             | VirtualTable::AllTabComments
             | VirtualTable::DbaTabComments

@@ -71,6 +71,139 @@ pub(crate) struct StatementEnv<'a> {
     pub(crate) read_committed: bool,
     pub(crate) snapshot_seq: u64,
     pub(crate) rc_retry: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// Nesting of trigger bodies that issued DML which fired further triggers.
+    pub(crate) trigger_depth: std::cell::Cell<usize>,
+}
+
+/// Runs trigger bodies for one statement: each body's SQL executes through
+/// [`Session::execute_statement`] in the triggering statement's transaction.
+struct SessionTriggers<'a, 'e> {
+    env: &'a StatementEnv<'e>,
+}
+
+impl crate::trigger::TriggerDriver for SessionTriggers<'_, '_> {
+    fn run(
+        &self,
+        txn: &mut Transaction,
+        header: &crate::plsql::TriggerHeader,
+        event: crate::plsql::TriggerEvent,
+        old: Option<Vec<(String, Value)>>,
+        new: Option<Vec<(String, Value)>>,
+    ) -> Result<Option<Vec<(String, Value)>>, DbError> {
+        const MAX_DEPTH: usize = 32;
+        let depth = self.env.trigger_depth.get();
+        if depth >= MAX_DEPTH {
+            return Err(DbError::Oracle {
+                code: 36,
+                message: format!("maximum number of recursive SQL levels ({MAX_DEPTH}) exceeded"),
+            });
+        }
+        self.env.trigger_depth.set(depth + 1);
+        let mut host = TriggerHost {
+            env: self.env,
+            txn,
+            sequence_currval: crate::seqproj::SequenceCurrval::default(),
+            output: crate::plsql::DbmsOutputBuffer::new(),
+            instr: Arc::new(crate::controls::PlanInstrumentation::new()),
+        };
+        let result = crate::plsql::run_trigger(&mut host, header, event, old, new);
+        self.env.trigger_depth.set(depth);
+        result
+    }
+}
+
+/// The SQL a trigger body issues runs as nested statements of the same transaction.
+struct TriggerHost<'a, 'e> {
+    env: &'a StatementEnv<'e>,
+    txn: &'a mut Transaction,
+    sequence_currval: crate::seqproj::SequenceCurrval,
+    output: crate::plsql::DbmsOutputBuffer,
+    instr: Arc<crate::controls::PlanInstrumentation>,
+}
+
+impl TriggerHost<'_, '_> {
+    fn run(&mut self, sql: &str, binds: &[Value]) -> Result<StatementOutput, DbError> {
+        let parsed = crate::parser::parse_statement(sql, self.env.config.dialect)?;
+        let mut compiled = None;
+        let mut churn = Vec::new();
+        let (output, _) = Session::execute_statement(
+            self.env,
+            &mut *self.txn,
+            &mut self.sequence_currval,
+            &parsed,
+            binds,
+            PreparedQuery {
+                column_usage: None,
+                simple_plan: None,
+                logical_template: None,
+                compile_template: false,
+                compiled_template_out: &mut compiled,
+                instr: &self.instr,
+            },
+            &mut churn,
+        )?;
+        Ok(output)
+    }
+}
+
+impl crate::plsql::PlsqlHost for TriggerHost<'_, '_> {
+    fn query_rows(
+        &mut self,
+        sql: &str,
+        binds: &[Value],
+    ) -> Result<(Vec<ColumnMeta>, Vec<Row>), DbError> {
+        match self.run(sql, binds)? {
+            StatementOutput::Done(DoneOutput::Rows { schema, rows }) => Ok((schema, rows)),
+            StatementOutput::Done(DoneOutput::Affected(_)) => Ok((Vec::new(), Vec::new())),
+            StatementOutput::Stream {
+                mut exec, schema, ..
+            } => {
+                let mut rows = Vec::new();
+                while let Some(row) = exec.next_row()? {
+                    rows.push(row);
+                }
+                Ok((schema, rows))
+            }
+        }
+    }
+
+    fn execute_sql(&mut self, sql: &str, binds: &[Value]) -> Result<u64, DbError> {
+        match self.run(sql, binds)? {
+            StatementOutput::Done(DoneOutput::Affected(n)) => Ok(n),
+            StatementOutput::Done(DoneOutput::Rows { rows, .. }) => Ok(rows.len() as u64),
+            StatementOutput::Stream { mut exec, .. } => {
+                let mut n = 0;
+                while exec.next_row()?.is_some() {
+                    n += 1;
+                }
+                Ok(n)
+            }
+        }
+    }
+
+    fn dbms_output(&mut self) -> &mut crate::plsql::DbmsOutputBuffer {
+        &mut self.output
+    }
+
+    fn check_cancel(&mut self) -> Result<(), DbError> {
+        self.env.cancel.check()
+    }
+
+    fn schema_name(&self) -> &str {
+        &self.env.config.schema
+    }
+
+    fn stored_subprogram(&mut self, name: &str) -> Result<Option<String>, DbError> {
+        use crate::catalog::ProgramUnitKind::{Function, Procedure};
+        let (schema, object) = match name.split_once('.') {
+            Some((schema, object)) => (schema.to_uppercase(), object.to_uppercase()),
+            None => (self.env.config.schema.clone(), name.to_uppercase()),
+        };
+        Ok([Procedure, Function]
+            .into_iter()
+            .find_map(|kind| self.env.catalog.program_unit(&schema, kind, &object))
+            .map(|unit| unit.source.clone()))
+    }
 }
 
 impl Session {
@@ -675,6 +808,7 @@ impl Session {
                         read_committed: is_read_committed,
                         snapshot_seq,
                         rc_retry: std::sync::Arc::clone(&rc_retry),
+                        trigger_depth: std::cell::Cell::new(0),
                     },
                     txn,
                     sequence_currval,
@@ -1060,8 +1194,16 @@ impl Session {
         // default expressions compile once, and rows share one statement
         // scope instead of a full prepared dispatch per row. Eligibility is
         // exact; every other shape falls back to per-row dispatch.
+        let has_triggers = crate::trigger::any_triggers(
+            &self
+                .pinned_catalog
+                .clone()
+                .unwrap_or_else(|| self.engine.inner.catalog.pin()),
+        );
         let insert_ast = match &stmt.inner.parsed.statement {
-            Statement::Insert(insert) if batch_insert_eligible(insert) => Some(insert.clone()),
+            Statement::Insert(insert) if !has_triggers && batch_insert_eligible(insert) => {
+                Some(insert.clone())
+            }
             _ => None,
         };
         if let Some(insert) = insert_ast {
@@ -1537,6 +1679,7 @@ impl Session {
         // branch so the simple OLTP fast path (which scans directly) does not
         // pay for it. Writes the statement itself performs never feed back
         // into its scans.
+        let triggers = SessionTriggers { env };
         let write_env = crate::dml::WriteEnv {
             storage: &engine.inner.storage,
             catalog: catalog_state,
@@ -1545,6 +1688,7 @@ impl Session {
             read_committed: env.read_committed,
             snapshot_seq: env.snapshot_seq,
             retry_flag: Some(env.rc_retry.as_ref()),
+            triggers: Some(&triggers),
         };
         match parsed.extension.as_deref() {
             Some(StatementExtension::Ddl(command)) => {
@@ -1893,6 +2037,25 @@ impl Session {
                     Vec::new(),
                 ))
             }
+            Statement::Insert(statement)
+                if instead_of_targets(catalog_state, config, statement)?.is_some() =>
+            {
+                let (view_schema, view_name) = instead_of_targets(catalog_state, config, statement)?
+                    .expect("checked above");
+                let affected = instead_of_insert(
+                    env,
+                    &triggers,
+                    txn,
+                    statement,
+                    (&view_schema, &view_name),
+                    &parsed.bind_layout,
+                    binds,
+                )?;
+                Ok((
+                    StatementOutput::Done(DoneOutput::Affected(affected)),
+                    Vec::new(),
+                ))
+            }
             Statement::Insert(statement) => {
                 let (table_id, affected) = insert_tracked(
                     txn,
@@ -1936,6 +2099,7 @@ impl Session {
                         env.snapshot_seq,
                         env.rc_retry.as_ref(),
                     )),
+                    Some(&triggers),
                 )?;
                 stat_churn_out.push((table_id, affected));
                 Ok((
@@ -2307,4 +2471,147 @@ fn lock_new_writes(
         }
     }
     Ok(stale)
+}
+
+/// The view an `INSERT` targets when an `INSTEAD OF INSERT` trigger handles it.
+fn instead_of_targets(
+    catalog: &crate::catalog::CatalogState,
+    config: &SessionConfig,
+    insert: &sqlparser::ast::Insert,
+) -> Result<Option<(String, String)>, DbError> {
+    if !crate::trigger::any_triggers(catalog) {
+        return Ok(None);
+    }
+    let sqlparser::ast::TableObject::TableName(name) = &insert.table else {
+        return Ok(None);
+    };
+    let parts = crate::planner::object_name_parts(name, config)?;
+    let (schema, object) = crate::planner::resolve_schema_name(&parts, config);
+    let (schema, object) = catalog.resolve_object_name(&schema, &object);
+    if catalog.view(&schema, &object).is_none() {
+        return Ok(None);
+    }
+    let handled = crate::trigger::triggers_on(catalog, &schema, &object)
+        .iter()
+        .filter_map(|unit| crate::plsql::parse_trigger(&unit.source).ok())
+        .any(|header| {
+            header.timing == crate::plsql::TriggerTiming::InsteadOf
+                && header
+                    .events
+                    .iter()
+                    .any(|(event, _)| *event == crate::plsql::TriggerEvent::Insert)
+        });
+    Ok(handled.then_some((schema, object)))
+}
+
+/// `INSERT` into a view with `INSTEAD OF INSERT` triggers: each source row
+/// becomes the `:NEW` image of one trigger run, and nothing is written to the
+/// view itself.
+fn instead_of_insert(
+    env: &StatementEnv<'_>,
+    triggers: &SessionTriggers<'_, '_>,
+    txn: &mut Transaction,
+    insert: &sqlparser::ast::Insert,
+    (schema, name): (&str, &str),
+    layout: &crate::params::BindLayout,
+    binds: &[Value],
+) -> Result<u64, DbError> {
+    use crate::trigger::TriggerDriver;
+    let view = env
+        .catalog
+        .view(schema, name)
+        .ok_or_else(|| DbError::TableNotFound(format!("{schema}.{name}")))?;
+    let targets: Vec<usize> = if insert.columns.is_empty() {
+        (0..view.columns.len()).collect()
+    } else {
+        insert
+            .columns
+            .iter()
+            .map(|ident| {
+                let parts = crate::planner::object_name_parts(ident, env.config)?;
+                let wanted = parts.last().cloned().unwrap_or_default();
+                view.columns
+                    .iter()
+                    .position(|column| column.name == wanted)
+                    .ok_or(DbError::ColumnNotFound(wanted))
+            })
+            .collect::<Result<_, _>>()?
+    };
+    let Some(source) = &insert.source else {
+        return Err(DbError::Unsupported("INSERT ... DEFAULT VALUES into a view".into()));
+    };
+    let source_rows: Vec<Vec<Value>> = match source.body.as_ref() {
+        sqlparser::ast::SetExpr::Values(values) => {
+            let mut binder = crate::expr::Binder::new(binds, env.config, layout);
+            let scope = crate::expr::Scope::default();
+            let empty = Row::new(Vec::new());
+            values
+                .rows
+                .iter()
+                .map(|row| {
+                    row.iter()
+                        .map(|expr| binder.bind(expr, &scope)?.eval(&empty, None))
+                        .collect::<Result<Vec<_>, DbError>>()
+                })
+                .collect::<Result<_, _>>()?
+        }
+        _ => {
+            let frozen = Arc::new(trixdb_storage::FrozenReadView::capture(txn));
+            let ctx = ReadContext {
+                txn,
+                frozen: &frozen,
+                catalog: env.catalog,
+                config: env.config,
+                binds,
+                layout,
+                partition_trace: None,
+                explain_only: false,
+                view_path: &[],
+                instr: None,
+                cancel: env.cancel.clone(),
+                subquery_outer: None,
+                outer_used_out: None,
+                storage: None,
+                catalog_pin: None,
+                pending_stat_churn: None,
+                for_update: None,
+                cte_rows: &[],
+            };
+            let (_, rows) = crate::planner::collect_planned(source, &ctx)?;
+            rows.into_iter().map(|row| row.values).collect()
+        }
+    };
+    let headers: Vec<_> = crate::trigger::triggers_on(env.catalog, schema, name)
+        .iter()
+        .filter_map(|unit| crate::plsql::parse_trigger(&unit.source).ok())
+        .filter(|header| {
+            header.timing == crate::plsql::TriggerTiming::InsteadOf
+                && header
+                    .events
+                    .iter()
+                    .any(|(event, _)| *event == crate::plsql::TriggerEvent::Insert)
+        })
+        .collect();
+    let mut affected = 0u64;
+    for values in source_rows {
+        if values.len() != targets.len() {
+            return Err(DbError::Oracle {
+                code: 913,
+                message: "too many values".into(),
+            });
+        }
+        let mut image: Vec<(String, Value)> = view
+            .columns
+            .iter()
+            .map(|column| (column.name.to_uppercase(), Value::Null))
+            .collect();
+        for (index, value) in targets.iter().zip(values) {
+            image[*index].1 = crate::values::coerce_value(value, &view.columns[*index].data_type)?;
+        }
+        for header in &headers {
+            triggers.run(txn, header, crate::plsql::TriggerEvent::Insert, None, Some(image.clone()))?;
+        }
+        affected += 1;
+    }
+    Ok(affected)
 }
