@@ -1754,7 +1754,10 @@ impl<'a> Binder<'a> {
             )));
         }
         match def.kind {
-            BuiltinKind::StatementTimestamp => Ok(self.statement_timestamp()),
+            BuiltinKind::StatementTimestamp => {
+                let now = self.statement_timestamp();
+                Ok(self.oracle_date(now, matches!(name.as_str(), "CURRENT_DATE" | "SYSDATE")))
+            }
             BuiltinKind::Scalar(func) => Ok(BoundExpr::Scalar { func, args }),
             BuiltinKind::Nvl2 => {
                 let mut iter = args.into_iter();

@@ -5,7 +5,6 @@ data_dictionary::v_version_banner  # [memory] rows differ: want
 intervals::interval_day_to_second_result_column  # [tns] rows differ: want
 intervals::interval_year_to_month_result_column  # [tns] rows differ: want
 intervals::negative_interval_result_column  # [tns] rows differ: want
-oracle_dates::current_date_returns_a_value  # [memory] columns differ: want [("CURRENT_DATE", "DATE")] got [("CURRENT_DATE", "TIMESTAMP")]
 oracle_dates::months_between_shape  # [memory] rows differ: want
 oracle_dialect::parenthesised_union  # [tns] rows differ: want
 oracle_nvl_decode::nanvl_replaces_nan  # [memory] outcome differs: want rows:

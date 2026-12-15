@@ -967,3 +967,15 @@ fn source_headings_keep_comments_and_q_literals() {
     assert_eq!(heading(&mut session, "SELECT q'[O'Reilly]' FROM DUAL"), "Q'[O'REILLY]'");
     assert_eq!(heading(&mut session, "SELECT 1 /* it's */ FROM DUAL"), "1/*IT'S*/");
 }
+
+#[test]
+fn oracle_date_expressions_describe_as_date() {
+    let engine = Engine::in_memory().unwrap();
+    let mut session = engine.session(SessionConfig::oracle());
+    for sql in ["SELECT CURRENT_DATE FROM DUAL", "SELECT SYSDATE FROM DUAL", "SELECT DATE '2024-01-02' FROM DUAL"] {
+        let Outcome::Rows(cursor) = session.execute(sql, &[]).unwrap().outcome else {
+            panic!("rows expected");
+        };
+        assert_eq!(cursor.schema()[0].data_type, trixdb_core::DataType::Date, "{sql}");
+    }
+}

@@ -6,7 +6,6 @@ data_dictionary::v_version_banner  # [memory] rows differ: want
 intervals::interval_day_to_second_result_column  # [tns] rows differ: want
 intervals::interval_year_to_month_result_column  # [tns] rows differ: want
 intervals::negative_interval_result_column  # [tns] rows differ: want
-oracle_dates::current_date_returns_a_value  # [memory] columns differ: want [("CURRENT_DATE", "DATE")] got [("CURRENT_DATE", "TIMESTAMP")]
 oracle_dates::date_literal_roundtrip  # [memory] columns differ: want [("DATE'2024-02-29'", "DATE")] got [("DATE'2024-02-29'", "TIMESTAMP")]
 oracle_dates::date_plus_integer  # [memory] columns differ: want [("DATE'2024-01-02'+1", "DATE")] got [("DATE'2024-01-02'+1", "TIMESTAMP")]
 oracle_dates::months_between_shape  # [memory] rows differ: want
