@@ -82,6 +82,8 @@ pub(crate) struct StatementEnv<'a> {
     pub(crate) rc_retry: std::sync::Arc<std::sync::atomic::AtomicBool>,
     /// Nesting of trigger bodies that issued DML which fired further triggers.
     pub(crate) trigger_depth: std::cell::Cell<usize>,
+    /// The principal id the statement is authorized as (see `ReadContext`).
+    pub(crate) principal: Option<u64>,
 }
 
 /// Runs trigger bodies for one statement: each body's SQL executes through
@@ -568,7 +570,14 @@ impl Session {
         if !self.restricted() {
             self.register_namespace(permit)?;
         }
-        self.require_live_principal()?;
+        // A full ROLLBACK and COMMIT reach their own checks (commit() applies
+        // the identity rule under the commit's own schema admission).
+        if !matches!(
+            parsed.statement,
+            Statement::Commit { .. } | Statement::Rollback { savepoint: None, .. }
+        ) {
+            self.require_live_identity()?;
+        }
         // SQL transaction-control statements are session operations rather
         // than ordinary savepoint-wrapped work (D3.6). They dispatch before
         // ensure_txn: control flow must never open a storage snapshot just
@@ -904,6 +913,7 @@ impl Session {
                         snapshot_seq,
                         rc_retry: std::sync::Arc::clone(&rc_retry),
                         trigger_depth: std::cell::Cell::new(0),
+                        principal: authorized.principal(),
                     },
                     authorized,
                     txn,
@@ -2039,6 +2049,7 @@ impl Session {
                     layout: &parsed.bind_layout,
                     partition_trace: None,
                     explain_only: false,
+                    principal: env.principal,
                     view_path: &[],
                     instr: Some(std::sync::Arc::clone(instr)),
                     cancel: env.cancel.clone(),
@@ -2190,6 +2201,7 @@ impl Session {
                         layout: &parsed.bind_layout,
                         partition_trace: Some(&trace),
                         explain_only: true,
+                    principal: env.principal,
                         view_path: &[],
                         instr: Some(std::sync::Arc::clone(prepared_query.instr)),
                         cancel: env.cancel.clone(),
@@ -2774,6 +2786,7 @@ fn instead_of_insert(
                 layout,
                 partition_trace: None,
                 explain_only: false,
+                    principal: env.principal,
                 view_path: &[],
                 instr: None,
                 cancel: env.cancel.clone(),

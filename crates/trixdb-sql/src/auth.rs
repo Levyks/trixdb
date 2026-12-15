@@ -142,7 +142,9 @@ impl LoginTicket {
     }
 
     /// The verifier an Oracle wire implementation proves the client's
-    /// O5LOGON response against.
+    /// O5LOGON response against. The wire recovers the plaintext password from
+    /// that exchange; [`LoginTicket::verify_password`] on it then yields the
+    /// lease, so no lease is made without the engine checking the password.
     pub fn oracle_verifier(&self) -> OracleVerifier {
         OracleVerifier {
             salt_11g: self.verifiers.salt_11g,
@@ -151,14 +153,6 @@ impl LoginTicket {
             rounds_12c: self.verifiers.rounds_12c,
             key_12c: self.verifiers.key_12c(),
         }
-    }
-
-    /// The lease for a client whose O5LOGON response was verified against
-    /// [`LoginTicket::oracle_verifier`] of this very ticket. The challenge
-    /// mathematics lives in the wire crate, so the engine cannot repeat it:
-    /// call this only after that verification succeeded.
-    pub fn into_lease_after_oracle_verification(self) -> PrincipalLease {
-        self.lease()
     }
 }
 

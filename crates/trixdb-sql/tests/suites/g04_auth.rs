@@ -391,37 +391,246 @@ fn concurrent_bootstrap_initializers_both_succeed_and_exactly_one_creates() {
     }
 }
 
+/// Whole or nothing: no principal, namespace, verifier or grant at all, or a
+/// complete DBA with its password. Never a user without its grant.
+fn assert_whole_or_absent(engine: &Engine, label: &str) -> bool {
+    let catalog = engine.catalog().pin();
+    let Some(principal) = catalog.principal("BOSS") else {
+        assert!(catalog.namespace_user_id("BOSS").is_none(), "{label}: namespace");
+        assert!(engine.verifiers("BOSS").unwrap().is_none(), "{label}: verifier");
+        assert!(catalog.grants().next().is_none(), "{label}: grant");
+        return false;
+    };
+    assert_eq!(catalog.grants().filter(|(g, _)| g.grantee == principal.id).count(), 1, "{label}");
+    assert!(is_dba(engine, "BOSS"), "{label}: DBA");
+    assert!(engine.verify_password("BOSS", "pw").unwrap(), "{label}: password");
+    true
+}
+
 #[test]
-fn bootstrap_commit_failure_leaves_no_user_and_a_retry_succeeds() {
-    // The installation is one catalog batch, so a failed commit leaves no
-    // user at all - not a user without its DBA grant, which the earlier
-    // two-commit installation left behind. Retry on the same engine and on a
-    // reopened file.
-    for reopen in [false, true] {
-        let dir = tempfile::tempdir().unwrap();
-        let kv = Arc::new(RedbKv::open(dir.path()).unwrap());
-        let mut engine = Engine::new(Storage::new(kv.clone()).unwrap()).unwrap();
-        kv.arm_fault(FaultPoint::BeforeSingleFileCommit, FaultMode::Error);
-        let error = engine.ensure_bootstrap_admin("boss", "pw").unwrap_err();
-        assert!(matches!(error, DbError::Storage(_)), "{error:?}");
-        assert!(engine.catalog().pin().principal("BOSS").is_none());
-        if reopen {
+fn bootstrap_is_one_physical_commit() {
+    let dir = tempfile::tempdir().unwrap();
+    let kv = Arc::new(RedbKv::open(dir.path()).unwrap());
+    let engine = Engine::new(Storage::new(kv.clone()).unwrap()).unwrap();
+    let before = kv.physical_commits();
+    engine.ensure_bootstrap_admin("boss", "pw").unwrap();
+    // The old installation was CREATE USER and GRANT DBA: two commits.
+    assert_eq!(kv.physical_commits() - before, 1);
+    // An existing user writes nothing at all.
+    engine.ensure_bootstrap_admin("boss", "other").unwrap();
+    assert_eq!(kv.physical_commits() - before, 1);
+}
+
+#[test]
+fn bootstrap_failure_at_any_commit_leaves_the_administrator_whole_or_absent() {
+    // Fail the first and the second physical commit of the installation
+    // (the second exists only if the installation were split in two), with an
+    // ordinary failure and with a lost acknowledgement of a durable commit.
+    for point in [FaultPoint::BeforeSingleFileCommit, FaultPoint::SingleFileCommitAcknowledgement] {
+        for failing_commit in [1u32, 2] {
+            let label = format!("{point:?} commit {failing_commit}");
+            let dir = tempfile::tempdir().unwrap();
+            let outcome = {
+                let kv = Arc::new(RedbKv::open(dir.path()).unwrap());
+                let engine = Engine::new(Storage::new(kv.clone()).unwrap()).unwrap();
+                kv.arm_fault_after(point, FaultMode::Error, failing_commit - 1);
+                engine.ensure_bootstrap_admin("boss", "pw")
+            };
+            // The one commit is the first; a second never happens.
+            match (&outcome, failing_commit) {
+                (Err(DbError::Storage(_)), 1) => assert_eq!(point, FaultPoint::BeforeSingleFileCommit),
+                (Err(DbError::CommitOutcomeUnknown { .. }), 1) => {
+                    assert_eq!(point, FaultPoint::SingleFileCommitAcknowledgement)
+                }
+                (Ok(()), 2) => {}
+                other => panic!("{label}: {other:?}"),
+            }
+            let engine = Engine::open(dir.path()).unwrap();
+            let present = assert_whole_or_absent(&engine, &label);
+            // A lost acknowledgement of a durable commit recovers whole; a
+            // refused commit leaves nothing.
+            assert_eq!(
+                present,
+                outcome.is_ok() || point == FaultPoint::SingleFileCommitAcknowledgement,
+                "{label}"
+            );
+            // Retrying finds or completes the administrator, on the same file.
+            engine.ensure_bootstrap_admin("boss", "pw").unwrap();
+            assert!(assert_whole_or_absent(&engine, &label), "{label}");
             drop(engine);
-            drop(kv);
-            engine = Engine::open(dir.path()).unwrap();
+            let engine = Engine::open(dir.path()).unwrap();
+            assert!(assert_whole_or_absent(&engine, &label), "{label}: durable");
         }
-        let catalog = engine.catalog().pin();
-        assert!(catalog.principal("BOSS").is_none());
-        assert!(catalog.namespace_user_id("BOSS").is_none());
-        assert!(engine.verifiers("BOSS").unwrap().is_none());
-        assert!(catalog.grants().next().is_none());
-        drop(catalog);
-        engine.ensure_bootstrap_admin("boss", "pw").unwrap();
-        assert!(is_dba(&engine, "BOSS"));
-        assert!(engine.verify_password("BOSS", "pw").unwrap());
-        // The whole installation is durable across another reopen.
-        drop(engine);
-        let engine = Engine::open(dir.path()).unwrap();
-        assert!(is_dba(&engine, "BOSS"));
     }
+}
+
+#[test]
+fn bootstrap_retry_on_the_same_engine_after_a_refused_commit() {
+    let dir = tempfile::tempdir().unwrap();
+    let kv = Arc::new(RedbKv::open(dir.path()).unwrap());
+    let engine = Engine::new(Storage::new(kv.clone()).unwrap()).unwrap();
+    kv.arm_fault(FaultPoint::BeforeSingleFileCommit, FaultMode::Error);
+    assert!(matches!(
+        engine.ensure_bootstrap_admin("boss", "pw"),
+        Err(DbError::Storage(_))
+    ));
+    assert!(!assert_whole_or_absent(&engine, "after refusal"));
+    engine.ensure_bootstrap_admin("boss", "pw").unwrap();
+    assert!(assert_whole_or_absent(&engine, "retry"));
+}
+
+// ---- a dead identity: one rule for transactions and statements ----------
+
+/// SCOTT owns `emp(1, 10)`; ALICE may use it. ALICE (in `config`'s dialect)
+/// has updated row 1 and inserted row 2 in an open transaction, holding the
+/// row lock; then her account is dropped.
+fn dead_alice(config: SessionConfig) -> (Engine, Session, Session) {
+    let engine = Engine::in_memory().unwrap();
+    let mut admin = engine.session(SessionConfig { schema: "SCOTT".into(), ..SessionConfig::oracle() });
+    for sql in [
+        "CREATE TABLE emp (id INTEGER PRIMARY KEY, v INTEGER)",
+        "INSERT INTO emp VALUES (1, 10)",
+        "COMMIT",
+        "CREATE USER alice IDENTIFIED BY \"pw\"",
+        "GRANT CREATE SESSION, CREATE TABLE TO alice",
+        "GRANT SELECT, INSERT, UPDATE ON emp TO alice",
+    ] {
+        run(&mut admin, sql);
+    }
+    let mut alice = crate::support::login_as(&engine, "ALICE", "pw", config).unwrap();
+    run_ok(&mut alice, "UPDATE scott.emp SET v = 99 WHERE id = 1");
+    run_ok(&mut alice, "INSERT INTO scott.emp VALUES (2, 20)");
+    run(&mut admin, "DROP USER alice");
+    (engine, admin, alice)
+}
+
+fn run_ok(session: &mut Session, sql: &str) {
+    let _ = session.execute(sql, &[]).unwrap_or_else(|e| panic!("{sql}: {e}"));
+}
+
+/// The transaction is gone: the row lock is free and nothing was written.
+fn assert_rolled_back(admin: &mut Session, label: &str) {
+    let locked = admin.execute("SELECT v FROM scott.emp WHERE id = 1 FOR UPDATE NOWAIT", &[]);
+    assert!(locked.is_ok(), "{label}: lock still held: {:?}", locked.err());
+    let seen = rows(admin.execute("SELECT id, v FROM scott.emp ORDER BY id", &[]).unwrap());
+    assert_eq!(seen, vec![vec![Value::Int64(1), Value::Int64(10)]], "{label}: data");
+    admin.execute("ROLLBACK", &[]).unwrap();
+}
+
+fn refused(result: Result<impl std::fmt::Debug, DbError>, label: &str) {
+    assert!(matches!(result, Err(DbError::InsufficientPrivileges(_))), "{label}: {result:?}");
+}
+
+#[test]
+fn a_dead_principal_can_only_roll_back_and_every_commit_route_rolls_back_and_refuses() {
+    let exec = |sql: &'static str| move |s: &mut Session| s.execute(sql, &[]).map(|_| ());
+    let oracle: Vec<(&str, Box<dyn Fn(&mut Session) -> Result<(), DbError>>)> = vec![
+        ("SQL COMMIT", Box::new(exec("COMMIT"))),
+        ("Session::commit", Box::new(|s| s.commit())),
+        ("DDL pre-commit", Box::new(exec("CREATE TABLE made (id INTEGER)"))),
+        ("SELECT", Box::new(exec("SELECT 1 FROM dual"))),
+        ("ALTER SESSION", Box::new(exec("ALTER SESSION SET CURRENT_SCHEMA = scott"))),
+        ("SAVEPOINT", Box::new(exec("SAVEPOINT s1"))),
+        ("block without SQL", Box::new(exec("BEGIN NULL; END;"))),
+        ("DML", Box::new(exec("UPDATE scott.emp SET v = 1"))),
+    ];
+    for (label, route) in &oracle {
+        let (_engine, mut admin, mut alice) = dead_alice(SessionConfig::oracle());
+        refused(route(&mut alice), label);
+        assert_rolled_back(&mut admin, label);
+        // Everything stays refused afterwards; only ROLLBACK works.
+        refused(alice.execute("SELECT 1 FROM dual", &[]), label);
+        alice.execute("ROLLBACK", &[]).unwrap();
+        alice.rollback().unwrap();
+    }
+    let mysql: Vec<(&str, Box<dyn Fn(&mut Session) -> Result<(), DbError>>)> = vec![
+        ("MySQL START TRANSACTION", Box::new(exec("START TRANSACTION"))),
+        ("MySQL SET autocommit=1", Box::new(exec("SET autocommit = 1"))),
+        ("MySQL SET autocommit=0", Box::new(exec("SET autocommit = 0"))),
+        ("MySQL COMMIT", Box::new(exec("COMMIT"))),
+        ("MySQL CREATE DATABASE", Box::new(exec("CREATE DATABASE other"))),
+        ("MySQL DROP DATABASE", Box::new(exec("DROP DATABASE IF EXISTS other"))),
+        ("MySQL USE", Box::new(exec("USE scott"))),
+        ("MySQL SET @v", Box::new(exec("SET @v = 1"))),
+        ("MySQL SHOW", Box::new(exec("SHOW DATABASES"))),
+    ];
+    for (label, route) in &mysql {
+        let (_engine, mut admin, mut alice) =
+            dead_alice(SessionConfig { autocommit: false, ..SessionConfig::mysql() });
+        refused(route(&mut alice), label);
+        assert_rolled_back(&mut admin, label);
+        alice.execute("ROLLBACK", &[]).unwrap();
+    }
+}
+
+#[test]
+fn a_dead_principal_can_roll_back_and_open_cursors_keep_their_snapshot() {
+    let (_engine, mut admin, mut alice) = dead_alice(SessionConfig::oracle());
+    alice.execute("ROLLBACK", &[]).unwrap();
+    assert_rolled_back(&mut admin, "ROLLBACK");
+
+    // A cursor opened while the account lived still reads its frozen cut.
+    let (engine, mut admin, mut alice) = {
+        let (engine, mut admin, alice) = dead_alice(SessionConfig::oracle());
+        run(&mut admin, "ROLLBACK");
+        (engine, admin, alice)
+    };
+    let _ = (&engine, &mut admin);
+    refused(alice.query("SELECT v FROM scott.emp", &[]), "query after drop");
+    let (_engine, mut admin, mut alice) = {
+        let engine = Engine::in_memory().unwrap();
+        let mut admin = engine.session(SessionConfig { schema: "SCOTT".into(), ..SessionConfig::oracle() });
+        for sql in [
+            "CREATE TABLE emp (id INTEGER PRIMARY KEY, v INTEGER)",
+            "INSERT INTO emp VALUES (1, 10)",
+            "COMMIT",
+            "CREATE USER alice IDENTIFIED BY \"pw\"",
+            "GRANT CREATE SESSION TO alice",
+            "GRANT SELECT ON emp TO alice",
+        ] {
+            run(&mut admin, sql);
+        }
+        let alice = crate::support::login_as(&engine, "ALICE", "pw", SessionConfig::oracle()).unwrap();
+        (engine, admin, alice)
+    };
+    let mut cursor = alice.query("SELECT v FROM scott.emp", &[]).unwrap();
+    run(&mut admin, "DROP USER alice");
+    assert_eq!(cursor.next_row().unwrap().unwrap().values, vec![Value::Int64(10)]);
+}
+
+#[test]
+fn a_development_session_dies_when_its_name_becomes_an_account_and_reset_keeps_identities() {
+    let engine = Engine::in_memory().unwrap();
+    let mut admin = engine.session(SessionConfig::oracle());
+    let dev = |user: &str| AuthenticatedIdentity::DevelopmentLoopback { user: user.into() };
+    let own = SessionConfig { schema: "ZED".into(), ..SessionConfig::oracle() };
+    let mut zed = engine.open_session(dev("zed"), own).unwrap();
+    run(&mut zed, "CREATE TABLE mine (id INTEGER)");
+    run(&mut zed, "INSERT INTO mine VALUES (1)");
+    run(&mut zed, "COMMIT");
+    zed.reset().unwrap();
+    assert_eq!(count(&mut zed, "SELECT COUNT(*) FROM mine"), 1);
+
+    // The name becomes an account: the open development session loses its
+    // owner rights over it. Its transaction rolls back at the first refusal.
+    run(&mut zed, "INSERT INTO mine VALUES (2)");
+    run(&mut admin, "CREATE USER zed IDENTIFIED BY \"pw\"");
+    refused(zed.execute("INSERT INTO mine VALUES (3)", &[]), "DML");
+    refused(zed.execute("SELECT 1 FROM dual", &[]), "SELECT");
+    refused(zed.commit().map(|()| ()), "commit");
+    zed.reset().unwrap();
+    refused(zed.execute("SELECT 1 FROM dual", &[]), "after reset");
+    zed.execute("ROLLBACK", &[]).unwrap();
+    assert_eq!(count(&mut admin, "SELECT COUNT(*) FROM zed.mine"), 1);
+
+    // A principal session keeps its identity across reset too.
+    run(&mut admin, "GRANT CREATE SESSION TO zed");
+    let lease = engine.authenticate("ZED", "pw").unwrap();
+    let mut open = engine.open_authenticated(lease, SessionConfig::oracle()).unwrap();
+    open.reset().unwrap();
+    assert_eq!(count(&mut open, "SELECT 1 FROM dual"), 1);
+    assert!(open.execute("CREATE TABLE t (id INTEGER)", &[]).is_err(), "still restricted");
+    run(&mut admin, "DROP USER zed CASCADE");
+    open.reset().unwrap();
+    refused(open.execute("SELECT 1 FROM dual", &[]), "dropped after reset");
 }

@@ -17,6 +17,9 @@ impl Session {
         binds: &[Value],
     ) -> Result<Execution, DbError> {
         self.repair_pending_statement()?;
+        // A block that runs no SQL reaches no privilege check; the identity
+        // rule refuses it here.
+        self.require_live_identity()?;
         // One cancellation generation covers the whole block; a block run by
         // EXECUTE IMMEDIATE shares its caller's.
         let outer = self.block_cancel.clone();

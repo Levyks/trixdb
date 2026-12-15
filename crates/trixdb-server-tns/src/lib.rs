@@ -16,7 +16,7 @@ use std::time::Duration;
 pub use backend::{TrixdbBackend, TrixdbBackendFactory};
 pub use tnswire::credentials::Credentials;
 use tnswire::credentials::{
-    AuthProof, AuthSecret, CredentialSource, PasswordVerifier, ResolvedAuth,
+    AuthProof, AuthSecret, CredentialSource, PasswordVerification, PasswordVerifier, ResolvedAuth,
 };
 pub use tnswire::error::Error as TnsError;
 use tnswire::error::Result;
@@ -103,9 +103,9 @@ pub fn ensure_bootstrap_admin(
 /// instead of looking the user name up again.
 #[derive(Debug, Clone)]
 pub enum TnsLoginProof {
-    /// The login is verified against the stored verifiers of this catalog
-    /// ticket, read once when the handshake began.
-    Catalog(trixdb_sql::auth::LoginTicket),
+    /// The engine verified the client's password against the stored verifiers
+    /// of a ticket read when the handshake began, and issued this lease.
+    Catalog(trixdb_sql::auth::PrincipalLease),
     /// The login is verified against the development credential. The name
     /// was not a catalog principal then; opening refuses it if it is one by
     /// then.
@@ -116,6 +116,18 @@ impl TnsLoginProof {
     /// Evidence of a development-credential login of `user`.
     pub fn development(user: impl Into<String>) -> Self {
         Self::Development { user: user.into() }
+    }
+}
+
+/// Runs the recovered plaintext password through the engine's check of the
+/// ticket the wire's secret was taken from.
+struct TicketVerification(trixdb_sql::auth::LoginTicket);
+
+impl PasswordVerification for TicketVerification {
+    fn verify(&self, password: &[u8]) -> Option<AuthProof> {
+        let password = std::str::from_utf8(password).ok()?;
+        let lease = self.0.verify_password(password).ok()?;
+        Some(AuthProof::new(TnsLoginProof::Catalog(lease)))
     }
 }
 
@@ -149,12 +161,14 @@ impl CredentialSource for TrixdbCredentialSource {
                         rounds_12c: v.rounds_12c,
                         key_12c: v.key_12c,
                     }),
-                    proof: Some(AuthProof::new(TnsLoginProof::Catalog(ticket))),
+                    proof: None,
+                    verification: Some(Arc::new(TicketVerification(ticket))),
                 })
             }
             Ok(None) => self.fallback.secret_for(user).map(|secret| ResolvedAuth {
                 secret,
                 proof: Some(AuthProof::new(TnsLoginProof::development(normalized))),
+                verification: None,
             }),
             Err(err) => {
                 tracing::warn!(user = %normalized, %err, "failed to load login ticket");
@@ -314,8 +328,22 @@ mod tests {
     }
 
     /// What the wire hands the factory once the client's proof verified.
-    fn handshake(engine: &Engine, auth: &ListenerAuth, user: &str) -> (AuthSecret, LoginContext) {
-        let resolved = source(engine, auth).resolve(user).expect("credential resolved");
+    /// The wire recovers the plaintext password after its challenge/response
+    /// and a verifying source turns it into the proof.
+    fn handshake(
+        engine: &Engine,
+        auth: &ListenerAuth,
+        user: &str,
+        password: &str,
+    ) -> (AuthSecret, LoginContext) {
+        let mut resolved = source(engine, auth).resolve(user).expect("credential resolved");
+        if let Some(verification) = resolved.verification.take() {
+            resolved.proof = Some(
+                verification
+                    .verify(password.as_bytes())
+                    .expect("the password verifies against the ticket"),
+            );
+        }
         let context = LoginContext {
             username: user.into(),
             password: String::new(),
@@ -371,19 +399,28 @@ mod tests {
     #[test]
     fn the_secret_and_the_proof_come_from_one_read() {
         let engine = engine_with_alice();
-        let (secret, context) = handshake(&engine, &dev(), "alice");
+        let (secret, context) = handshake(&engine, &dev(), "alice", "secret1");
         let AuthSecret::Verifier(verifier) = secret else {
             panic!("a catalog user is verified against its stored verifiers");
         };
         let proof = context.proof.as_ref().unwrap().downcast_ref::<TnsLoginProof>().unwrap();
-        let TnsLoginProof::Catalog(ticket) = proof else {
+        let TnsLoginProof::Catalog(lease) = proof else {
             panic!("catalog proof");
         };
+        assert_eq!(lease.user(), "ALICE");
+        let ticket = engine.login_ticket("ALICE").unwrap().unwrap();
         assert_eq!(ticket.oracle_verifier().key_12c, verifier.key_12c);
+        // The verification the wire runs rejects a wrong or non-text password
+        // and answers with no proof.
+        let resolved = source(&engine, &dev()).resolve("alice").unwrap();
+        let verification = resolved.verification.unwrap();
+        assert!(verification.verify(b"wrong").is_none());
+        assert!(verification.verify(&[0xff, 0xfe]).is_none());
+        assert!(verification.verify(b"secret1").is_some());
         assert!(!format!("{context:?}").contains("secret1"));
         // An unknown name has a secret only under the development listener.
         assert!(source(&engine, &ListenerAuth::CatalogOnly).resolve("zed").is_none());
-        let (secret, context) = handshake(&engine, &dev(), "zed");
+        let (secret, context) = handshake(&engine, &dev(), "zed", "dev-pw");
         assert!(matches!(secret, AuthSecret::Password(_)));
         assert!(matches!(
             context.proof.unwrap().downcast_ref::<TnsLoginProof>(),
@@ -396,7 +433,7 @@ mod tests {
         let engine = engine_with_alice();
         let auth = ListenerAuth::CatalogOnly;
         // Verified and still current: a restricted session of ALICE.
-        let (_, context) = handshake(&engine, &auth, "alice");
+        let (_, context) = handshake(&engine, &auth, "alice", "secret1");
         let backend = open(&engine, &auth, context).unwrap();
         assert_eq!(backend.session.lock().unwrap().user(), "ALICE");
         assert!(!session_runs(&backend, "CREATE TABLE t (id INTEGER)"));
@@ -404,21 +441,22 @@ mod tests {
         // Dropped between handshake and open - also under a development
         // listener, where the name then looks unregistered - is refused.
         for auth in [ListenerAuth::CatalogOnly, dev()] {
-            let (_, context) = handshake(&engine, &auth, "alice");
+            let (_, context) = handshake(&engine, &auth, "alice", "secret1");
             admin(&engine, "DROP USER alice");
             refused(open(&engine, &auth, context));
             // Dropped and created again: another principal, refused.
             admin(&engine, "CREATE USER alice IDENTIFIED BY secret1");
             admin(&engine, "GRANT CREATE SESSION TO alice");
-            let (_, context) = handshake(&engine, &auth, "alice");
+            let (_, context) = handshake(&engine, &auth, "alice", "secret1");
             admin(&engine, "DROP USER alice");
             admin(&engine, "CREATE USER alice IDENTIFIED BY secret1");
             admin(&engine, "GRANT CREATE SESSION TO alice");
             refused(open(&engine, &auth, context));
             // Rotated in between: refused.
-            let (_, context) = handshake(&engine, &auth, "alice");
+            let (_, context) = handshake(&engine, &auth, "alice", "secret1");
             admin(&engine, "ALTER USER alice IDENTIFIED BY secret2");
             refused(open(&engine, &auth, context));
+            admin(&engine, "ALTER USER alice IDENTIFIED BY secret1");
         }
     }
 
@@ -427,17 +465,17 @@ mod tests {
         let engine = engine_with_alice();
         let auth = dev();
         // An unregistered name keeps the unrestricted development session.
-        let (_, context) = handshake(&engine, &auth, "zed");
+        let (_, context) = handshake(&engine, &auth, "zed", "dev-pw");
         let backend = open(&engine, &auth, context).unwrap();
         assert!(session_runs(&backend, "CREATE TABLE mine (id INTEGER)"));
         // The name becomes a catalog user (with CREATE SESSION) after the
         // development handshake: refused, not given that user's session.
-        let (_, context) = handshake(&engine, &auth, "yan");
+        let (_, context) = handshake(&engine, &auth, "yan", "dev-pw");
         admin(&engine, "CREATE USER yan IDENTIFIED BY pw");
         admin(&engine, "GRANT CREATE SESSION TO yan");
         refused(open(&engine, &auth, context));
         // The same for a role.
-        let (_, context) = handshake(&engine, &auth, "staff");
+        let (_, context) = handshake(&engine, &auth, "staff", "dev-pw");
         admin(&engine, "CREATE ROLE staff");
         refused(open(&engine, &auth, context));
     }
@@ -445,7 +483,7 @@ mod tests {
     #[test]
     fn a_login_without_matching_evidence_opens_nothing() {
         let engine = engine_with_alice();
-        let (_, mut context) = handshake(&engine, &dev(), "zed");
+        let (_, mut context) = handshake(&engine, &dev(), "zed", "dev-pw");
         // Evidence for another name, development evidence on a catalog-only
         // listener, and no evidence at all.
         let other = LoginContext { username: "alice".into(), ..context.clone() };

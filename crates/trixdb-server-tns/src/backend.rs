@@ -64,10 +64,8 @@ impl<R: AsyncRuntime> TrixdbBackendFactory<R> {
             .as_ref()
             .and_then(|proof| proof.downcast_ref::<crate::TnsLoginProof>())
         {
-            Some(crate::TnsLoginProof::Catalog(ticket)) if ticket.user() == username => {
-                trixdb_sql::auth::AuthenticatedIdentity::Catalog(
-                    ticket.clone().into_lease_after_oracle_verification(),
-                )
+            Some(crate::TnsLoginProof::Catalog(lease)) if lease.user() == username => {
+                trixdb_sql::auth::AuthenticatedIdentity::Catalog(lease.clone())
             }
             Some(crate::TnsLoginProof::Development { user })
                 if *user == username

@@ -469,7 +469,7 @@ async fn catalog_user_lacking_create_session_is_denied_ora_01045() {
         let mut s = engine.session(trixdb_sql::SessionConfig::oracle());
         s.execute("CREATE USER locked_u IDENTIFIED BY pw", &[]).unwrap();
     }
-    let ticket = engine.login_ticket("LOCKED_U").unwrap().unwrap();
+    let lease = engine.authenticate("LOCKED_U", "pw").unwrap();
     let err = match TrixdbBackendFactory::new(engine)
         .open_typed(LoginContext {
             username: "locked_u".into(),
@@ -478,7 +478,7 @@ async fn catalog_user_lacking_create_session_is_denied_ora_01045() {
             oracle_version: OracleVersion::V19c,
             session_id: 2,
             profile: WireProfile::default(),
-            proof: Some(AuthProof::new(TnsLoginProof::Catalog(ticket))),
+            proof: Some(AuthProof::new(TnsLoginProof::Catalog(lease))),
         })
         .await
     {

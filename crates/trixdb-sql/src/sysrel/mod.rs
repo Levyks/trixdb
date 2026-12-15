@@ -50,6 +50,30 @@ pub struct ScanContext<'a> {
     pub catalog_pin: Option<Arc<CatalogState>>,
     pub cancel: crate::cancel::Cancel,
     pub explain_only: bool,
+    /// The principal id the statement was authorized as, when it is a created
+    /// user: dictionary visibility must be that principal's, not whatever
+    /// user the session name denotes by now.
+    pub principal: Option<u64>,
+}
+
+/// The access of the statement's user on `catalog`. A statement run for a
+/// created user carries that principal's id, so a user dropped and created
+/// again under the same name is refused instead of being read as "no access
+/// record", which dictionary views treat as the unrestricted owner.
+pub(crate) fn scan_access<'a>(
+    catalog: &'a CatalogState,
+    user: &'a str,
+    principal: Option<u64>,
+) -> Result<Option<crate::security::Access<'a>>, DbError> {
+    match principal {
+        None => Ok(crate::security::Access::of(catalog, user)),
+        Some(id) => crate::security::Access::of_subject(
+            catalog,
+            crate::security::Subject { name: user, id: Some(id) },
+        )
+        .map(Some)
+        .ok_or_else(|| DbError::InsufficientPrivileges(format!("user {user} no longer exists"))),
+    }
 }
 
 pub(crate) fn session_user(session: &SessionConfig) -> &str {

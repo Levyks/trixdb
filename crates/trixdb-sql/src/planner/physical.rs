@@ -291,6 +291,7 @@ fn build_node(
                 catalog_pin: ctx.catalog_pin.clone(),
                 cancel: ctx.cancel.clone(),
                 explain_only: ctx.explain_only,
+                principal: ctx.principal,
             };
             let rows = resolved.relation.scan(&scan_ctx, None)?;
             Box::new(
