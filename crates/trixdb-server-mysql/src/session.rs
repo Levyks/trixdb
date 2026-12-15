@@ -28,7 +28,7 @@ pub struct TrixdbShim {
     options: Arc<MysqlOptions>,
     connection_id: u32,
     salt: [u8; 20],
-    user: Mutex<String>,
+    authenticated: Mutex<Option<trixdb_sql::auth::AuthenticatedIdentity>>,
     database: Mutex<Option<String>>,
     session: Option<Arc<Mutex<Session>>>,
     prepared: HashMap<u32, Prepared>,
@@ -57,7 +57,7 @@ impl TrixdbShim {
             options,
             connection_id,
             salt,
-            user: Mutex::new(String::new()),
+            authenticated: Mutex::new(None),
             database: Mutex::new(None),
             session: None,
             prepared: HashMap::new(),
@@ -65,29 +65,29 @@ impl TrixdbShim {
         }
     }
 
-    /// The session of this connection, opened on first use as the user that
-    /// authenticated.
+    /// The session of this connection, opened on first use from the verified
+    /// identity proof captured during the handshake (G04).
     fn session(&mut self) -> Result<Arc<Mutex<Session>>, DbError> {
         if let Some(session) = &self.session {
             return Ok(Arc::clone(session));
         }
-        let user = lock(&self.user).clone();
-        let key = trixdb_sql::ident::fold_unquoted(&user, trixdb_sql::Dialect::Oracle);
+        let identity = lock(&self.authenticated)
+            .clone()
+            .ok_or_else(|| DbError::InsufficientPrivileges("connection not authenticated".into()))?;
         let mut config = SessionConfig::mysql();
-        config.user = key.clone();
         if let Some(database) = lock(&self.database).clone() {
-            config.schema = trixdb_sql::ident::fold_unquoted(&database, trixdb_sql::Dialect::Oracle);
+            config.schema =
+                trixdb_sql::ident::fold_unquoted(&database, trixdb_sql::Dialect::Oracle);
         }
-        let is_catalog_user = self
-            .engine
-            .catalog()
-            .pin()
-            .principal(&key)
-            .is_some_and(|p| p.kind == trixdb_sql::security::PrincipalKind::User);
-        let mut session = if is_catalog_user {
-            self.engine.login_user(config)?
-        } else {
-            self.engine.login(config)?
+        let mut session = match identity {
+            trixdb_sql::auth::AuthenticatedIdentity::Catalog(lease) => {
+                self.engine.open_authenticated(lease, config)?
+            }
+            trixdb_sql::auth::AuthenticatedIdentity::DevelopmentLoopback { user } => {
+                config.user =
+                    trixdb_sql::ident::fold_unquoted(&user, trixdb_sql::Dialect::Oracle);
+                self.engine.login(config)?
+            }
         };
         session.set_read_only(self.options.read_only);
         let session = Arc::new(Mutex::new(session));
@@ -221,26 +221,43 @@ impl<W: AsyncWrite + Send + Unpin> AsyncMysqlShim<W> for TrixdbShim {
             return false;
         };
         let key = trixdb_sql::ident::fold_unquoted(user, trixdb_sql::Dialect::Oracle);
-        let stored: Option<[u8; 20]> = if self.engine.catalog().pin().principal(&key).is_some() {
-            match self.engine.verifiers(&key) {
+        if self.engine.catalog().pin().principal(&key).is_some() {
+            let stored = match self.engine.verifiers(&key) {
                 Ok(Some(verifiers)) => Some(verifiers.mysql_native),
                 Ok(None) => None,
                 Err(error) => {
                     tracing::warn!(user = %key, %error, "failed to load password verifiers");
                     None
                 }
+            };
+            let accepted =
+                stored.is_some_and(|stored| native_password_matches(&stored, salt, auth_data));
+            if accepted
+                && let Ok(lease) = self.engine.issue_verified_lease(&key)
+            {
+                *lock(&self.authenticated) =
+                    Some(trixdb_sql::auth::AuthenticatedIdentity::Catalog(lease));
+                return true;
             }
-        } else {
-            self.options
-                .fallback_password
-                .as_ref()
-                .map(|password| Sha1::digest(Sha1::digest(password.as_bytes())).into())
-        };
-        let accepted = stored.is_some_and(|stored| native_password_matches(&stored, salt, auth_data));
-        if accepted {
-            *lock(&self.user) = user.to_string();
+            return false;
         }
-        accepted
+        match &self.options.auth {
+            trixdb_sql::auth::ListenerAuth::CatalogOnly => false,
+            trixdb_sql::auth::ListenerAuth::DevelopmentLoopback(dev) => {
+                let stored: [u8; 20] =
+                    Sha1::digest(Sha1::digest(dev.secret_str().as_bytes())).into();
+                if native_password_matches(&stored, salt, auth_data) {
+                    *lock(&self.authenticated) = Some(
+                        trixdb_sql::auth::AuthenticatedIdentity::DevelopmentLoopback {
+                            user: user.to_string(),
+                        },
+                    );
+                    true
+                } else {
+                    false
+                }
+            }
+        }
     }
 
     async fn on_prepare<'a>(

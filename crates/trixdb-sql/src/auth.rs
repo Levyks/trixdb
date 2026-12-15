@@ -111,6 +111,15 @@ impl fmt::Debug for DevCredentials {
     }
 }
 
+/// Verified identity carried from a protocol handshake into session creation (G04).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AuthenticatedIdentity {
+    /// Catalog user verified against stored verifiers.
+    Catalog(PrincipalLease),
+    /// Loopback-only development user verified against `DevCredentials`.
+    DevelopmentLoopback { user: String },
+}
+
 /// Listener authentication policy.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub enum ListenerAuth {

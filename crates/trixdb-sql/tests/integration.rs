@@ -91,6 +91,8 @@ mod input_cells;
 mod g02_namespace;
 #[path = "suites/g03_admission.rs"]
 mod g03_admission;
+#[path = "suites/g04_auth.rs"]
+mod g04_auth;
 #[path = "suites/mysql_audit.rs"]
 mod mysql_audit;
 #[path = "suites/oracle_ddl_ext.rs"]

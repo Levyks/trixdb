@@ -92,35 +92,7 @@ pub fn ensure_bootstrap_admin(
     user: &str,
     password: &str,
 ) -> std::result::Result<(), trixdb_core::DbError> {
-    let trimmed = user.trim();
-    if trimmed.is_empty() {
-        return Err(trixdb_core::DbError::Syntax(
-            "bootstrap admin username cannot be empty".into(),
-        ));
-    }
-    if password.is_empty() {
-        return Err(trixdb_core::DbError::Syntax(
-            "bootstrap admin password cannot be empty".into(),
-        ));
-    }
-    let normalized = trixdb_sql::ident::fold_unquoted(trimmed, trixdb_sql::Dialect::Oracle);
-    if let Some(existing) = engine.catalog().pin().principal(&normalized) {
-        return match existing.kind {
-            trixdb_sql::security::PrincipalKind::User => Ok(()),
-            trixdb_sql::security::PrincipalKind::Role => {
-                Err(trixdb_core::DbError::NameConflict(normalized))
-            }
-        };
-    }
-    let mut session = engine.session(trixdb_sql::SessionConfig::oracle());
-    let quoted_user = format!("\"{}\"", normalized.replace('"', "\"\""));
-    let quoted_password = format!("\"{}\"", password.replace('"', "\"\""));
-    session.execute(
-        &format!("CREATE USER {quoted_user} IDENTIFIED BY {quoted_password}"),
-        &[],
-    )?;
-    session.execute(&format!("GRANT DBA TO {quoted_user}"), &[])?;
-    Ok(())
+    engine.ensure_bootstrap_admin(user, password)
 }
 
 struct TrixdbCredentialSource {
@@ -216,16 +188,22 @@ pub async fn serve_with_listener_and_runtime<R: AsyncRuntime>(
     options: TnsOptions,
     runtime: R,
 ) -> Result<TnsHandle> {
+    let local_addr = listener.local_addr()?;
+    trixdb_sql::auth::validate_listener_bind(local_addr, &options.auth)
+        .map_err(crate::convert::db_error)?;
     if let Some((admin_user, admin_password)) = &options.bootstrap_admin {
         ensure_bootstrap_admin(&engine, admin_user, admin_password)
             .map_err(crate::convert::db_error)?;
     }
-    let local_addr = listener.local_addr()?;
-    trixdb_sql::auth::validate_listener_bind(local_addr, &options.auth)
-        .map_err(crate::convert::db_error)?;
+    let fallback = match &options.auth {
+        trixdb_sql::auth::ListenerAuth::CatalogOnly => Credentials::empty(),
+        trixdb_sql::auth::ListenerAuth::DevelopmentLoopback(dev) => {
+            Credentials::with_fallback(dev.secret_str())
+        }
+    };
     let credentials: Arc<dyn CredentialSource> = Arc::new(TrixdbCredentialSource {
         engine: engine.clone(),
-        fallback: options.credentials,
+        fallback,
     });
     let config = ServerConfig {
         listen_addr: local_addr.to_string(),
@@ -238,7 +216,9 @@ pub async fn serve_with_listener_and_runtime<R: AsyncRuntime>(
         ..Default::default()
     };
     let factory = Arc::new(
-        TrixdbBackendFactory::with_runtime(engine, runtime.clone()).read_only(options.read_only),
+        TrixdbBackendFactory::with_runtime(engine, runtime.clone())
+            .read_only(options.read_only)
+            .auth(options.auth),
     );
     let server = Server::new(config, factory);
     let handle = server.start_with_listener_and_runtime(listener, runtime).await?;

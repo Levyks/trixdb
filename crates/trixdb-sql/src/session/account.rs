@@ -130,6 +130,55 @@ impl Engine {
         Ok(session)
     }
 
+    /// Atomically and idempotently create a bootstrap `DBA` user if it does
+    /// not yet exist. Existing users (including non-admins and rotated
+    /// passwords) are untouched; a same-name role returns `NameConflict`.
+    pub fn ensure_bootstrap_admin(&self, user: &str, password: &str) -> Result<(), DbError> {
+        let trimmed = user.trim();
+        if trimmed.is_empty() {
+            return Err(DbError::Syntax(
+                "bootstrap admin username cannot be empty".into(),
+            ));
+        }
+        if password.is_empty() {
+            return Err(DbError::Syntax(
+                "bootstrap admin password cannot be empty".into(),
+            ));
+        }
+        let normalized = crate::ident::fold_unquoted(trimmed, crate::Dialect::Oracle);
+        let _gate = self.inner.schema_admission.write_owned();
+        if let Some(existing) = self.catalog().pin().principal(&normalized) {
+            return match existing.kind {
+                PrincipalKind::User => Ok(()),
+                PrincipalKind::Role => Err(DbError::NameConflict(normalized)),
+            };
+        }
+        // Release the write gate before running the session DDL statements
+        // (which acquire the gate internally), while serializing concurrent
+        // bootstrap calls via retention_lock.
+        drop(_gate);
+        let _boot_lock = self
+            .inner
+            .retention_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(existing) = self.catalog().pin().principal(&normalized) {
+            return match existing.kind {
+                PrincipalKind::User => Ok(()),
+                PrincipalKind::Role => Err(DbError::NameConflict(normalized)),
+            };
+        }
+        let mut session = self.session(SessionConfig::oracle());
+        let quoted_user = format!("\"{}\"", normalized.replace('"', "\"\""));
+        let quoted_password = format!("\"{}\"", password.replace('"', "\"\""));
+        session.execute(
+            &format!("CREATE USER {quoted_user} IDENTIFIED BY {quoted_password}"),
+            &[],
+        )?;
+        session.execute(&format!("GRANT DBA TO {quoted_user}"), &[])?;
+        Ok(())
+    }
+
     /// [`Engine::login`] for someone who authenticated as a database user:
     /// refused unless that user still exists, so dropping it between the
     /// password check and here never yields an unrestricted session.

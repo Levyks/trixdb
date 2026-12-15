@@ -11,6 +11,7 @@ pub struct TrixdbBackendFactory<R: AsyncRuntime> {
     engine: Engine,
     runtime: R,
     read_only: bool,
+    auth: trixdb_sql::auth::ListenerAuth,
 }
 
 impl<R: AsyncRuntime> TrixdbBackendFactory<R> {
@@ -19,6 +20,7 @@ impl<R: AsyncRuntime> TrixdbBackendFactory<R> {
             engine,
             runtime,
             read_only: false,
+            auth: trixdb_sql::auth::ListenerAuth::CatalogOnly,
         }
     }
 
@@ -26,6 +28,12 @@ impl<R: AsyncRuntime> TrixdbBackendFactory<R> {
     /// this factory.
     pub fn read_only(mut self, read_only: bool) -> Self {
         self.read_only = read_only;
+        self
+    }
+
+    /// Set the listener authentication policy (G04).
+    pub fn auth(mut self, auth: trixdb_sql::auth::ListenerAuth) -> Self {
+        self.auth = auth;
         self
     }
 }
@@ -49,6 +57,7 @@ impl<R: AsyncRuntime> TrixdbBackendFactory<R> {
             trixdb_sql::Dialect::Oracle,
         );
         config.schema = username.clone();
+        config.user = username.clone();
         let is_catalog_user = self
             .engine
             .catalog()
@@ -56,9 +65,20 @@ impl<R: AsyncRuntime> TrixdbBackendFactory<R> {
             .principal(&username)
             .is_some_and(|p| p.kind == trixdb_sql::security::PrincipalKind::User);
         let mut session = if is_catalog_user {
-            self.engine.login_user(config)
+            let lease = self
+                .engine
+                .issue_verified_lease(&username)
+                .map_err(crate::convert::db_error)?;
+            self.engine.open_authenticated(lease, config)
         } else {
-            self.engine.login(config)
+            match &self.auth {
+                trixdb_sql::auth::ListenerAuth::CatalogOnly => Err(
+                    trixdb_core::DbError::UnknownPrincipal(username.clone()),
+                ),
+                trixdb_sql::auth::ListenerAuth::DevelopmentLoopback(_) => {
+                    self.engine.login(config)
+                }
+            }
         }
         .map_err(crate::convert::db_error)?;
         session.set_read_only(self.read_only);

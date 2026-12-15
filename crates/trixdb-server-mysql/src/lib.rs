@@ -24,10 +24,6 @@ pub struct MysqlOptions {
     /// Listener authentication policy (G04). Defaults to `CatalogOnly`;
     /// `DevelopmentLoopback` is only permitted on loopback sockets.
     pub auth: trixdb_sql::auth::ListenerAuth,
-    /// Password accepted for a user that was never created with `CREATE
-    /// USER` (the development fallback). `None` refuses such users; catalog
-    /// users always authenticate against their stored verifiers.
-    pub fallback_password: Option<String>,
     /// The version string clients see in the handshake.
     pub server_version: String,
     /// Reject statements that change data or schema with error 1290.
@@ -40,7 +36,6 @@ impl Default for MysqlOptions {
     fn default() -> Self {
         Self {
             auth: trixdb_sql::auth::ListenerAuth::CatalogOnly,
-            fallback_password: None,
             server_version: "8.4.0-trixdb".into(),
             read_only: false,
             max_sessions: None,
@@ -52,12 +47,11 @@ impl MysqlOptions {
     /// Opt into loopback-only development fallback credentials.
     pub fn development_loopback(password: impl Into<String>) -> Self {
         let password = password.into();
-        let auth = trixdb_sql::auth::DevCredentials::new(password.clone())
+        let auth = trixdb_sql::auth::DevCredentials::new(password)
             .map(trixdb_sql::auth::ListenerAuth::DevelopmentLoopback)
             .unwrap_or(trixdb_sql::auth::ListenerAuth::CatalogOnly);
         Self {
             auth,
-            fallback_password: Some(password),
             ..Self::default()
         }
     }
