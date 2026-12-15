@@ -2,7 +2,7 @@
 
 [Current plan](../THROUGH-G20.md) · [Production paths](INTEGRATION.md) · [Opening record](RECOVERY-G04.md) · [Extraction map](EXTRACTION-MAP.md)
 
-**Resume here** — Latest commit `8b50101`. `Session` scope transitions call `trixdb_core::TxnState` (`24d8a53` operators, `48bc187` payload rewrite). `compile_and_execute_plan` is still unused. `simple_plan` stays until a program path has the same semantics. Next: connect SQL savepoints and pool `reset` to that state machine, and keep G10 domain checks on the real coerce/compare/key paths. Checked boxes remain 24 of 70. G12, G16, and G17 stay open.
+**Resume here** — Latest commit `c5e8128`. SQL savepoints and `Session::reset` go through `trixdb_core::TxnState` (`8b50101` scope, `24d8a53` operators, `48bc187` payload rewrite). `compile_and_execute_plan` is still unused. `simple_plan` stays. Next: route every stored-value comparison, hash, and key encode through the same domain the column was coerced with. Checked boxes remain 24 of 70. G10, G12, G16, and G17 stay open.
 
 18 items remain accepted. The 52 later self-assessments are reopened for source review. The implementation remains in the checkout. Reuse valid changes. Retrieve the prior claims with `git show 6e61bfe:review/architecture-v2/results/THROUGH-G20.md`. The old F1 trace is contradicted by the absence of callers of `compile_and_execute_plan` and `execute_unified_insert` at that revision.
 
