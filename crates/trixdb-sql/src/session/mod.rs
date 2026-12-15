@@ -293,7 +293,7 @@ impl Engine {
         Session {
             engine: self.clone(),
             opened_with: config.clone(),
-            restricted: false,
+            principal: None,
             config,
             txn: None,
             pending_statement_frame: None,
@@ -766,8 +766,12 @@ pub struct Session {
     pub(super) config: SessionConfig,
     /// The configuration `reset` returns to.
     pub(super) opened_with: SessionConfig,
-    /// A created user, checked against its grants before every statement.
-    pub(super) restricted: bool,
+    /// The stable principal id of the created user this session was opened
+    /// for. Such a session is checked against that principal's live grants
+    /// before every statement; once the principal is dropped every statement
+    /// is refused, even if another user now has the same name. `None` for the
+    /// unrestricted embedded owner and for development identities.
+    pub(super) principal: Option<u64>,
     pub(super) txn_scope: TxnScope,
     pub(super) txn: Option<Transaction>,
     /// Proof token of a statement frame left behind when an execute future is

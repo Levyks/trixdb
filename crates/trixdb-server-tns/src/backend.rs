@@ -50,37 +50,48 @@ impl<R: AsyncRuntime> TrixdbBackendFactory<R> {
     pub async fn open_typed(&self, login: LoginContext) -> Result<Arc<TrixdbBackend<R>>> {
         let mut config = SessionConfig::oracle();
         // Oracle's USER and default SCHEMA are the same namespace. Fold
-        // unquoted names to uppercase and enforce `CREATE SESSION` / grants
-        // whenever the user exists as a catalog principal.
+        // unquoted names to uppercase.
         let username = trixdb_sql::ident::fold_unquoted(
             login.username.trim(),
             trixdb_sql::Dialect::Oracle,
         );
         config.schema = username.clone();
         config.user = username.clone();
-        let is_catalog_user = self
-            .engine
-            .catalog()
-            .pin()
-            .principal(&username)
-            .is_some_and(|p| p.kind == trixdb_sql::security::PrincipalKind::User);
-        let mut session = if is_catalog_user {
-            let lease = self
-                .engine
-                .issue_verified_lease(&username)
-                .map_err(crate::convert::db_error)?;
-            self.engine.open_authenticated(lease, config)
-        } else {
-            match &self.auth {
-                trixdb_sql::auth::ListenerAuth::CatalogOnly => Err(
-                    trixdb_core::DbError::UnknownPrincipal(username.clone()),
-                ),
-                trixdb_sql::auth::ListenerAuth::DevelopmentLoopback(_) => {
-                    self.engine.login(config)
+        // The session is opened for the identity the handshake verified, never
+        // for whatever the name means in the catalog by now.
+        let identity = match login
+            .proof
+            .as_ref()
+            .and_then(|proof| proof.downcast_ref::<crate::TnsLoginProof>())
+        {
+            Some(crate::TnsLoginProof::Catalog(ticket)) if ticket.user() == username => {
+                trixdb_sql::auth::AuthenticatedIdentity::Catalog(
+                    ticket.clone().into_lease_after_oracle_verification(),
+                )
+            }
+            Some(crate::TnsLoginProof::Development { user })
+                if *user == username
+                    && matches!(
+                        self.auth,
+                        trixdb_sql::auth::ListenerAuth::DevelopmentLoopback(_)
+                    ) =>
+            {
+                trixdb_sql::auth::AuthenticatedIdentity::DevelopmentLoopback {
+                    user: user.clone(),
                 }
             }
-        }
-        .map_err(crate::convert::db_error)?;
+            _ => {
+                return Err(crate::convert::db_error(
+                    trixdb_core::DbError::InsufficientPrivileges(
+                        "login carries no verified identity for this listener".into(),
+                    ),
+                ));
+            }
+        };
+        let mut session = self
+            .engine
+            .open_session(identity, config)
+            .map_err(crate::convert::db_error)?;
         session.set_read_only(self.read_only);
         let cancellation = session.cancellation();
         Ok(Arc::new(TrixdbBackend {

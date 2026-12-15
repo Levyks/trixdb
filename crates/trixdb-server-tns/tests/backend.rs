@@ -8,8 +8,16 @@ use tnswire::error::Error;
 use tnswire::profile::WireProfile;
 use tnswire::server::OracleVersion;
 use tnswire::wire::BindValue;
-use trixdb_server_tns::{TokioRuntime, TrixdbBackend, TrixdbBackendFactory};
+use tnswire::credentials::AuthProof;
+use trixdb_server_tns::{TnsLoginProof, TokioRuntime, TrixdbBackend, TrixdbBackendFactory};
 use trixdb_sql::Engine;
+use trixdb_sql::auth::{DevCredentials, ListenerAuth};
+
+/// A factory for a listener that accepts the development credential.
+fn dev_factory(engine: Engine) -> TrixdbBackendFactory<TokioRuntime> {
+    TrixdbBackendFactory::new(engine)
+        .auth(ListenerAuth::DevelopmentLoopback(DevCredentials::new("trixdb").unwrap()))
+}
 
 type TestBackend = TrixdbBackend<TokioRuntime>;
 
@@ -23,12 +31,13 @@ fn login() -> LoginContext {
         oracle_version: OracleVersion::V19c,
         session_id: 1,
         profile: WireProfile::default(),
+        proof: Some(AuthProof::new(TnsLoginProof::development("SCOTT"))),
     }
 }
 
 async fn open_typed_backend() -> Arc<TestBackend> {
     let engine = Engine::in_memory().unwrap();
-    TrixdbBackendFactory::new(engine)
+    dev_factory(engine)
         .open_typed(login())
         .await
         .unwrap()
@@ -385,7 +394,7 @@ async fn read_only_backend_permits_reads_and_blocks_mutations_with_ora_01031() {
         s.commit().unwrap();
     }
 
-    let backend = TrixdbBackendFactory::new(engine)
+    let backend = dev_factory(engine)
         .read_only(true)
         .open_typed(login())
         .await
@@ -460,6 +469,7 @@ async fn catalog_user_lacking_create_session_is_denied_ora_01045() {
         let mut s = engine.session(trixdb_sql::SessionConfig::oracle());
         s.execute("CREATE USER locked_u IDENTIFIED BY pw", &[]).unwrap();
     }
+    let ticket = engine.login_ticket("LOCKED_U").unwrap().unwrap();
     let err = match TrixdbBackendFactory::new(engine)
         .open_typed(LoginContext {
             username: "locked_u".into(),
@@ -468,11 +478,12 @@ async fn catalog_user_lacking_create_session_is_denied_ora_01045() {
             oracle_version: OracleVersion::V19c,
             session_id: 2,
             profile: WireProfile::default(),
+            proof: Some(AuthProof::new(TnsLoginProof::Catalog(ticket))),
         })
         .await
     {
         Err(e) => e,
-        Ok(_) => panic!("user without CREATE SESSION must fail login_user"),
+        Ok(_) => panic!("user without CREATE SESSION must be refused at open"),
     };
     match err {
         Error::Ora { code, .. } => assert_eq!(code, 1045, "got ORA-{code:05}"),

@@ -565,9 +565,10 @@ impl Session {
         // transactions exactly like counter allocation), so dictionary user
         // ids never renumber when unrelated schemas appear. A restricted user
         // registers only after its statement was authorized, below.
-        if !self.restricted {
+        if !self.restricted() {
             self.register_namespace(permit)?;
         }
+        self.require_live_principal()?;
         // SQL transaction-control statements are session operations rather
         // than ordinary savepoint-wrapped work (D3.6). They dispatch before
         // ensure_txn: control flow must never open a storage snapshot just
@@ -677,7 +678,7 @@ impl Session {
         let scope_was_idle = self.txn.is_none();
         if scope_was_idle
             && self.effective_autocommit()
-            && !self.restricted
+            && !self.restricted()
             && self.temp_rows.is_empty()
             && self.batch_scope.is_none()
             && !in_block
@@ -850,7 +851,7 @@ impl Session {
                     }
                 },
             };
-            if self.restricted {
+            if self.restricted() {
                 self.register_namespace(permit)?;
             }
             let frame_token = self

@@ -595,6 +595,10 @@ pub enum FaultPoint {
     /// Fail before the WAL record write begins: ordinary failure, nothing
     /// can be durable, backend stays usable.
     BeforeWalWrite,
+    /// Fail a single-file commit (one data partition, or catalog metadata
+    /// only) before its redb transaction begins: ordinary failure, nothing
+    /// durable, backend stays usable.
+    BeforeSingleFileCommit,
     /// Fail the WAL record commit itself: outcome uncertain.
     WalCommit,
     /// Fail the first data-file commit after a durable WAL intent.
@@ -1562,6 +1566,11 @@ impl OrderedKv for RedbKv {
             // A single redb transaction is already atomic. This fast path
             // covers ordinary unpartitioned/metadata-only commits and writes
             // to one already-live data partition.
+            if self.fault_fires(FaultPoint::BeforeSingleFileCommit) {
+                return Err(DbError::Storage(
+                    "injected fault before single-file commit".into(),
+                ));
+            }
             if let Some((partition, ops)) = data_writes.first() {
                 let handle = handles
                     .get(partition)

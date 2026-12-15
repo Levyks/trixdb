@@ -15,7 +15,9 @@ use std::time::Duration;
 
 pub use backend::{TrixdbBackend, TrixdbBackendFactory};
 pub use tnswire::credentials::Credentials;
-use tnswire::credentials::{AuthSecret, CredentialSource, PasswordVerifier};
+use tnswire::credentials::{
+    AuthProof, AuthSecret, CredentialSource, PasswordVerifier, ResolvedAuth,
+};
 pub use tnswire::error::Error as TnsError;
 use tnswire::error::Result;
 pub use tnswire::runtime::{AsyncRuntime, AsyncTcpListener};
@@ -95,41 +97,70 @@ pub fn ensure_bootstrap_admin(
     engine.ensure_bootstrap_admin(user, password)
 }
 
+/// What the credential source proved for one login attempt. It travels with
+/// the secret through the wire handshake (`tnswire::AuthProof`) to the
+/// backend factory, which opens the session for exactly this identity
+/// instead of looking the user name up again.
+#[derive(Debug, Clone)]
+pub enum TnsLoginProof {
+    /// The login is verified against the stored verifiers of this catalog
+    /// ticket, read once when the handshake began.
+    Catalog(trixdb_sql::auth::LoginTicket),
+    /// The login is verified against the development credential. The name
+    /// was not a catalog principal then; opening refuses it if it is one by
+    /// then.
+    Development { user: String },
+}
+
+impl TnsLoginProof {
+    /// Evidence of a development-credential login of `user`.
+    pub fn development(user: impl Into<String>) -> Self {
+        Self::Development { user: user.into() }
+    }
+}
+
 struct TrixdbCredentialSource {
     engine: Engine,
     fallback: Credentials,
 }
 
 impl CredentialSource for TrixdbCredentialSource {
-    fn password_for(&self, user: &str) -> Option<String> {
-        let normalized =
-            trixdb_sql::ident::fold_unquoted(user.trim(), trixdb_sql::Dialect::Oracle);
-        if self.engine.catalog().pin().principal(&normalized).is_some() {
-            return None;
-        }
-        self.fallback.password_for(user).map(str::to_owned)
+    /// Secrets are resolved only through [`CredentialSource::resolve`], which
+    /// attaches the identity they belong to; a bare password has none.
+    fn password_for(&self, _user: &str) -> Option<String> {
+        None
     }
 
     fn secret_for(&self, user: &str) -> Option<AuthSecret> {
+        self.resolve(user).map(|resolved| resolved.secret)
+    }
+
+    fn resolve(&self, user: &str) -> Option<ResolvedAuth> {
         let normalized =
             trixdb_sql::ident::fold_unquoted(user.trim(), trixdb_sql::Dialect::Oracle);
-        if self.engine.catalog().pin().principal(&normalized).is_some() {
-            return match self.engine.verifiers(&normalized) {
-                Ok(Some(v)) => Some(AuthSecret::Verifier(PasswordVerifier {
-                    salt_11g: v.salt_11g,
-                    hash_11g: v.hash_11g,
-                    salt_12c: v.salt_12c,
-                    rounds_12c: v.rounds_12c,
-                    key_12c: v.key_12c(),
-                })),
-                Ok(None) => None,
-                Err(err) => {
-                    tracing::warn!(user = %normalized, %err, "failed to load password verifiers");
-                    None
-                }
-            };
+        match self.engine.login_ticket(&normalized) {
+            Ok(Some(ticket)) => {
+                let v = ticket.oracle_verifier();
+                Some(ResolvedAuth {
+                    secret: AuthSecret::Verifier(PasswordVerifier {
+                        salt_11g: v.salt_11g,
+                        hash_11g: v.hash_11g,
+                        salt_12c: v.salt_12c,
+                        rounds_12c: v.rounds_12c,
+                        key_12c: v.key_12c,
+                    }),
+                    proof: Some(AuthProof::new(TnsLoginProof::Catalog(ticket))),
+                })
+            }
+            Ok(None) => self.fallback.secret_for(user).map(|secret| ResolvedAuth {
+                secret,
+                proof: Some(AuthProof::new(TnsLoginProof::development(normalized))),
+            }),
+            Err(err) => {
+                tracing::warn!(user = %normalized, %err, "failed to load login ticket");
+                None
+            }
         }
-        self.fallback.secret_for(user)
     }
 
     fn is_development_fallback(&self) -> bool {
@@ -251,4 +282,176 @@ pub async fn serve_with_listener(
         TokioRuntime,
     )
     .await
+}
+
+#[cfg(all(test, feature = "runtime-tokio"))]
+mod tests {
+    //! The handshake (`CredentialSource::resolve`) and the backend open
+    //! (`TrixdbBackendFactory::open_typed`) are the two real steps a login
+    //! passes; the races between them are driven here through both.
+
+    use std::net::SocketAddr;
+
+    use tnswire::backend::LoginContext;
+    use tnswire::profile::WireProfile;
+    use trixdb_sql::SessionConfig;
+    use trixdb_sql::auth::{DevCredentials, ListenerAuth};
+
+    use super::*;
+
+    fn dev() -> ListenerAuth {
+        ListenerAuth::DevelopmentLoopback(DevCredentials::new("dev-pw").unwrap())
+    }
+
+    fn source(engine: &Engine, auth: &ListenerAuth) -> TrixdbCredentialSource {
+        TrixdbCredentialSource {
+            engine: engine.clone(),
+            fallback: match auth {
+                ListenerAuth::CatalogOnly => Credentials::default(),
+                ListenerAuth::DevelopmentLoopback(dev) => Credentials::with_fallback(dev.secret_str()),
+            },
+        }
+    }
+
+    /// What the wire hands the factory once the client's proof verified.
+    fn handshake(engine: &Engine, auth: &ListenerAuth, user: &str) -> (AuthSecret, LoginContext) {
+        let resolved = source(engine, auth).resolve(user).expect("credential resolved");
+        let context = LoginContext {
+            username: user.into(),
+            password: String::new(),
+            peer_addr: SocketAddr::from(([127, 0, 0, 1], 49_000)),
+            oracle_version: OracleVersion::V19c,
+            session_id: 1,
+            profile: WireProfile::default(),
+            proof: resolved.proof,
+        };
+        (resolved.secret, context)
+    }
+
+    fn engine_with_alice() -> Engine {
+        let engine = Engine::in_memory().unwrap();
+        let mut admin = engine.session(SessionConfig::oracle());
+        for sql in [
+            "CREATE USER alice IDENTIFIED BY secret1",
+            "GRANT CREATE SESSION TO alice",
+        ] {
+            admin.execute(sql, &[]).unwrap();
+        }
+        engine
+    }
+
+    fn admin(engine: &Engine, sql: &str) {
+        engine.session(SessionConfig::oracle()).execute(sql, &[]).unwrap();
+    }
+
+    fn open(
+        engine: &Engine,
+        auth: &ListenerAuth,
+        login: LoginContext,
+    ) -> std::result::Result<Arc<TrixdbBackend<TokioRuntime>>, TnsError> {
+        let factory = TrixdbBackendFactory::new(engine.clone()).auth(auth.clone());
+        futures_lite_block(async move { factory.open_typed(login).await })
+    }
+
+    fn futures_lite_block<T>(future: impl std::future::Future<Output = T>) -> T {
+        tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap()
+            .block_on(future)
+    }
+
+    fn refused(result: std::result::Result<Arc<TrixdbBackend<TokioRuntime>>, TnsError>) {
+        assert!(matches!(result, Err(TnsError::Ora { .. })), "expected an ORA refusal");
+    }
+
+    fn session_runs(backend: &TrixdbBackend<TokioRuntime>, sql: &str) -> bool {
+        backend.session.lock().unwrap().execute(sql, &[]).is_ok()
+    }
+
+    #[test]
+    fn the_secret_and_the_proof_come_from_one_read() {
+        let engine = engine_with_alice();
+        let (secret, context) = handshake(&engine, &dev(), "alice");
+        let AuthSecret::Verifier(verifier) = secret else {
+            panic!("a catalog user is verified against its stored verifiers");
+        };
+        let proof = context.proof.as_ref().unwrap().downcast_ref::<TnsLoginProof>().unwrap();
+        let TnsLoginProof::Catalog(ticket) = proof else {
+            panic!("catalog proof");
+        };
+        assert_eq!(ticket.oracle_verifier().key_12c, verifier.key_12c);
+        assert!(!format!("{context:?}").contains("secret1"));
+        // An unknown name has a secret only under the development listener.
+        assert!(source(&engine, &ListenerAuth::CatalogOnly).resolve("zed").is_none());
+        let (secret, context) = handshake(&engine, &dev(), "zed");
+        assert!(matches!(secret, AuthSecret::Password(_)));
+        assert!(matches!(
+            context.proof.unwrap().downcast_ref::<TnsLoginProof>(),
+            Some(TnsLoginProof::Development { user }) if user == "ZED"
+        ));
+    }
+
+    #[test]
+    fn catalog_identity_is_kept_and_never_falls_back_to_an_owner_session() {
+        let engine = engine_with_alice();
+        let auth = ListenerAuth::CatalogOnly;
+        // Verified and still current: a restricted session of ALICE.
+        let (_, context) = handshake(&engine, &auth, "alice");
+        let backend = open(&engine, &auth, context).unwrap();
+        assert_eq!(backend.session.lock().unwrap().user(), "ALICE");
+        assert!(!session_runs(&backend, "CREATE TABLE t (id INTEGER)"));
+
+        // Dropped between handshake and open - also under a development
+        // listener, where the name then looks unregistered - is refused.
+        for auth in [ListenerAuth::CatalogOnly, dev()] {
+            let (_, context) = handshake(&engine, &auth, "alice");
+            admin(&engine, "DROP USER alice");
+            refused(open(&engine, &auth, context));
+            // Dropped and created again: another principal, refused.
+            admin(&engine, "CREATE USER alice IDENTIFIED BY secret1");
+            admin(&engine, "GRANT CREATE SESSION TO alice");
+            let (_, context) = handshake(&engine, &auth, "alice");
+            admin(&engine, "DROP USER alice");
+            admin(&engine, "CREATE USER alice IDENTIFIED BY secret1");
+            admin(&engine, "GRANT CREATE SESSION TO alice");
+            refused(open(&engine, &auth, context));
+            // Rotated in between: refused.
+            let (_, context) = handshake(&engine, &auth, "alice");
+            admin(&engine, "ALTER USER alice IDENTIFIED BY secret2");
+            refused(open(&engine, &auth, context));
+        }
+    }
+
+    #[test]
+    fn development_identity_never_turns_into_a_catalog_session() {
+        let engine = engine_with_alice();
+        let auth = dev();
+        // An unregistered name keeps the unrestricted development session.
+        let (_, context) = handshake(&engine, &auth, "zed");
+        let backend = open(&engine, &auth, context).unwrap();
+        assert!(session_runs(&backend, "CREATE TABLE mine (id INTEGER)"));
+        // The name becomes a catalog user (with CREATE SESSION) after the
+        // development handshake: refused, not given that user's session.
+        let (_, context) = handshake(&engine, &auth, "yan");
+        admin(&engine, "CREATE USER yan IDENTIFIED BY pw");
+        admin(&engine, "GRANT CREATE SESSION TO yan");
+        refused(open(&engine, &auth, context));
+        // The same for a role.
+        let (_, context) = handshake(&engine, &auth, "staff");
+        admin(&engine, "CREATE ROLE staff");
+        refused(open(&engine, &auth, context));
+    }
+
+    #[test]
+    fn a_login_without_matching_evidence_opens_nothing() {
+        let engine = engine_with_alice();
+        let (_, mut context) = handshake(&engine, &dev(), "zed");
+        // Evidence for another name, development evidence on a catalog-only
+        // listener, and no evidence at all.
+        let other = LoginContext { username: "alice".into(), ..context.clone() };
+        refused(open(&engine, &dev(), other));
+        refused(open(&engine, &ListenerAuth::CatalogOnly, context.clone()));
+        context.proof = None;
+        refused(open(&engine, &dev(), context));
+    }
 }
