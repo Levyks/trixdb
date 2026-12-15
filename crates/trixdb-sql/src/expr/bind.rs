@@ -824,6 +824,15 @@ impl<'a> Binder<'a> {
                 "CURRENT_TIMESTAMP" => {
                     return Ok(self.zoned_timestamp(self.config.time_zone_minutes));
                 }
+                // A stable numeric id derived from the session user.
+                "UID" if scope.resolve(None, &name).is_err() => {
+                    let id = self
+                        .config
+                        .user
+                        .bytes()
+                        .fold(0_i64, |acc, b| (acc * 31 + i64::from(b)) % 60_000);
+                    return Ok(BoundExpr::Literal(Value::Int64(100 + id)));
+                }
                 "USER" if scope.resolve(None, &name).is_err() => {
                     return Ok(BoundExpr::Literal(Value::Varchar(self.config.user.clone())));
                 }
