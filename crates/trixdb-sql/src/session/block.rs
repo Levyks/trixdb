@@ -193,23 +193,21 @@ impl PlsqlHost for SessionHost<'_> {
         self.session.gather_table_stats(schema, table)
     }
 
-    fn stored_subprogram(&mut self, name: &str) -> Result<Option<String>, DbError> {
-        use crate::catalog::ProgramUnitKind::{Function, Procedure};
+    fn enter_package(&mut self, package: Option<String>) -> Option<String> {
+        std::mem::replace(&mut self.session.config.routine_package, package)
+    }
+
+    fn stored_subprogram(&mut self, name: &str) -> Result<Option<crate::plsql::StoredCode>, DbError> {
         let catalog = self
             .session
             .pinned_catalog
             .clone()
             .unwrap_or_else(|| self.session.engine.inner.catalog.pin());
-        let parts: Vec<&str> = name.split('.').collect();
-        let (schema, object) = match parts.as_slice() {
-            [object] => (self.session.config.schema.clone(), (*object).to_uppercase()),
-            [schema, object] => ((*schema).to_uppercase(), (*object).to_uppercase()),
-            _ => return Ok(None),
-        };
-        Ok([Procedure, Function]
-            .into_iter()
-            .find_map(|kind| catalog.program_unit(&schema, kind, &object))
-            .map(|unit| unit.source.clone()))
+        Ok(crate::routine::resolve_callable(
+            &catalog,
+            &self.session.config.schema,
+            &name.to_uppercase(),
+        ))
     }
 
     fn materialized_view(&mut self, name: &str) -> Result<(String, String), DbError> {

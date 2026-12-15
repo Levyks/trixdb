@@ -69,6 +69,7 @@ impl CreationContext {
             // CreationContext is language-only; rebinding stored expressions
             // uses the stock operator budget.
             operator_budget_bytes: 1 << 30,
+            routine_package: None,
         }
     }
 }
@@ -107,6 +108,9 @@ pub struct SessionConfig {
     /// memory, until spilling is implemented. The estimate counts value
     /// payload bytes plus per-row overhead and is deliberately conservative.
     pub operator_budget_bytes: u64,
+    /// The qualifier of the package whose member is running SQL, so a bare
+    /// function name in that SQL resolves to a sibling member first.
+    pub routine_package: Option<String>,
 }
 
 /// The offset in minutes east of UTC that the IANA region `name` has at
@@ -142,6 +146,7 @@ impl SessionConfig {
             autocommit: false,
             last_insert_id: 0,
             operator_budget_bytes: 1 << 30,
+            routine_package: None,
         }
     }
 
@@ -159,6 +164,7 @@ impl SessionConfig {
             autocommit: true,
             last_insert_id: 0,
             operator_budget_bytes: 1 << 30,
+            routine_package: None,
         }
     }
 }

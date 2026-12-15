@@ -21,14 +21,14 @@ use trixdb_core::{ColumnMeta, DbError, Row, Value};
 use crate::catalog::{CatalogState, ProgramUnitKind};
 use crate::executor::ScalarSubqueryRuntime;
 use crate::planner::ReadContext;
-use crate::plsql::{DbmsOutputBuffer, PlsqlHost};
+use crate::plsql::{DbmsOutputBuffer, PlsqlHost, StoredCode};
 use crate::Dialect;
 
 /// Alias of the first projection item of a lowered routine call; it carries
 /// the routine's qualified name as a string literal.
 pub(crate) const MARKER: &str = "TRIXDB$ROUTINE";
 
-fn function_name(expr: &Expr, config: &crate::SessionConfig) -> Option<(String, String)> {
+fn function_name(expr: &Expr, config: &crate::SessionConfig) -> Option<Vec<String>> {
     let Expr::Function(function) = expr else {
         return None;
     };
@@ -49,11 +49,7 @@ fn function_name(expr: &Expr, config: &crate::SessionConfig) -> Option<(String, 
             _ => String::new(),
         })
         .collect();
-    match parts.as_slice() {
-        [name] => Some((config.schema.clone(), name.clone())),
-        [schema, name] => Some((schema.clone(), name.clone())),
-        _ => None,
-    }
+    (1..=3).contains(&parts.len()).then_some(parts)
 }
 
 fn mentions_stored_function(
@@ -62,11 +58,7 @@ fn mentions_stored_function(
     config: &crate::SessionConfig,
 ) -> bool {
     visit_expressions(query, |expr| match function_name(expr, config) {
-        Some((schema, name))
-            if catalog
-                .program_unit(&schema, ProgramUnitKind::Function, &name)
-                .is_some() =>
-        {
+        Some(parts) if function_target(catalog, &config.schema, config.routine_package.as_deref(), &parts).is_some() => {
             ControlFlow::Break(())
         }
         _ => ControlFlow::Continue(()),
@@ -82,7 +74,12 @@ pub(crate) fn lower_query<'a>(
         || !ctx
             .catalog
             .program_units()
-            .any(|unit| unit.kind == ProgramUnitKind::Function)
+            .any(|unit| {
+                matches!(
+                    unit.kind,
+                    ProgramUnitKind::Function | ProgramUnitKind::PackageBody
+                )
+            })
         || !mentions_stored_function(query, ctx.catalog, ctx.config)
     {
         return Ok(Cow::Borrowed(query));
@@ -101,17 +98,19 @@ impl VisitorMut for Lowering<'_, '_, '_> {
     type Break = ();
 
     fn post_visit_expr(&mut self, expr: &mut Expr) -> ControlFlow<()> {
-        let Some((schema, name)) = function_name(expr, self.ctx.config) else {
+        let Some(parts) = function_name(expr, self.ctx.config) else {
             return ControlFlow::Continue(());
         };
-        if self
-            .ctx
-            .catalog
-            .program_unit(&schema, ProgramUnitKind::Function, &name)
-            .is_none()
-        {
+        let Some(qualified) =
+            function_target(
+                self.ctx.catalog,
+                &self.ctx.config.schema,
+                self.ctx.config.routine_package.as_deref(),
+                &parts,
+            )
+        else {
             return ControlFlow::Continue(());
-        }
+        };
         let Expr::Function(function) = expr else {
             return ControlFlow::Continue(());
         };
@@ -125,7 +124,7 @@ impl VisitorMut for Lowering<'_, '_, '_> {
                 }
             }
         }
-        let qualified = format!("{schema}.{name}").replace('\'', "''");
+        let qualified = qualified.replace('\'', "''");
         let marker = format!("SELECT '{qualified}' AS \"{MARKER}\" FROM DUAL");
         let Ok(mut query) = Parser::new(&GenericDialect)
             .try_with_sql(&marker)
@@ -145,6 +144,22 @@ impl VisitorMut for Lowering<'_, '_, '_> {
 
 /// The routine a lowered scalar subquery calls and the argument query that
 /// remains once the marker is removed, or `None` for an ordinary subquery.
+/// Alias of the placeholder column a call with no arguments is given so its
+/// argument query still yields one row.
+const NO_ARGS: &str = "TRIXDB$NOARGS";
+
+/// Whether the argument query of a routine call is the no-argument placeholder.
+pub(crate) fn has_no_args(args: &Query) -> bool {
+    matches!(
+        args.body.as_ref(),
+        SetExpr::Select(select)
+            if matches!(
+                select.projection.as_slice(),
+                [SelectItem::ExprWithAlias { alias, .. }] if alias.value == NO_ARGS
+            )
+    )
+}
+
 pub(crate) fn split_marker(query: &Query) -> Option<(String, Query)> {
     let SetExpr::Select(select) = query.body.as_ref() else {
         return None;
@@ -168,7 +183,7 @@ pub(crate) fn split_marker(query: &Query) -> Option<(String, Query)> {
         if select.projection.is_empty() {
             // A call with no arguments still needs one row from DUAL.
             let Ok(mut one) = Parser::new(&GenericDialect)
-                .try_with_sql("SELECT 1 FROM DUAL")
+                .try_with_sql(&format!("SELECT 1 AS \"{NO_ARGS}\" FROM DUAL"))
                 .and_then(|mut parser| parser.parse_query())
             else {
                 return None;
@@ -181,9 +196,64 @@ pub(crate) fn split_marker(query: &Query) -> Option<(String, Query)> {
     Some((name.clone(), args))
 }
 
-/// Split a qualified `SCHEMA.NAME` call name.
-fn split_name(qualified: &str) -> (&str, &str) {
-    qualified.split_once('.').unwrap_or(("", qualified))
+/// What the call name `name` refers to, resolved the way Oracle does: a
+/// standalone unit, else a package member (`PACKAGE.MEMBER` in the current
+/// schema, or `SCHEMA.PACKAGE.MEMBER`).
+pub(crate) fn resolve_callable(
+    catalog: &CatalogState,
+    current_schema: &str,
+    name: &str,
+) -> Option<StoredCode> {
+    let standalone = |schema: &str, object: &str| {
+        [ProgramUnitKind::Procedure, ProgramUnitKind::Function]
+            .into_iter()
+            .find_map(|kind| catalog.program_unit(schema, kind, object))
+            .map(|unit| StoredCode::Sub(unit.source.clone()))
+    };
+    let package = |schema: &str, package: &str, qualifier: String| {
+        catalog
+            .program_unit(schema, ProgramUnitKind::PackageBody, package)
+            .map(|body| StoredCode::Package {
+                qualifier,
+                source: body.source.clone(),
+            })
+    };
+    let parts: Vec<&str> = name.split('.').collect();
+    match parts.as_slice() {
+        [object] => standalone(current_schema, object),
+        [first, second] => standalone(first, second)
+            .or_else(|| package(current_schema, first, (*first).to_string())),
+        [schema, pkg, _] => package(schema, pkg, format!("{schema}.{pkg}")),
+        _ => None,
+    }
+}
+
+/// The unit of the callable `name` when it is a function.
+fn is_function(code: &StoredCode, name: &str) -> bool {
+    crate::plsql::stored_return_type(code, name).is_ok()
+}
+
+/// The qualified call name of a function the expression `schema.name` or
+/// `package.member` denotes, if it is one.
+fn function_target(
+    catalog: &CatalogState,
+    current_schema: &str,
+    package: Option<&str>,
+    parts: &[String],
+) -> Option<String> {
+    let name = parts.join(".");
+    if let [bare] = parts
+        && let Some(package) = package
+    {
+        let member = format!("{package}.{bare}");
+        if let Some(code) = resolve_callable(catalog, current_schema, &member)
+            && is_function(&code, &member)
+        {
+            return Some(member);
+        }
+    }
+    let code = resolve_callable(catalog, current_schema, &name)?;
+    is_function(&code, &name).then_some(name)
 }
 
 /// The SQL type a stored function returns, from its `RETURN type` clause.
@@ -192,11 +262,9 @@ pub(crate) fn return_type(
     config: &crate::SessionConfig,
     qualified: &str,
 ) -> Result<trixdb_core::DataType, DbError> {
-    let (schema, name) = split_name(qualified);
-    let unit = catalog
-        .program_unit(schema, ProgramUnitKind::Function, name)
+    let code = resolve_callable(catalog, &config.schema, qualified)
         .ok_or_else(|| DbError::Internal(format!("stored function {qualified} disappeared")))?;
-    let text = crate::plsql::stored_return_type(&unit.source)?;
+    let text = crate::plsql::stored_return_type(&code, qualified)?;
     // `table.column%TYPE` takes the column's type.
     if let Some(anchor) = text.strip_suffix("%TYPE").or_else(|| text.strip_suffix("%type")) {
         let parts: Vec<String> = anchor
@@ -308,14 +376,11 @@ impl PlsqlHost for ReadOnlyHost<'_> {
         &self.runtime.config.schema
     }
 
-    fn stored_subprogram(&mut self, name: &str) -> Result<Option<String>, DbError> {
-        let (schema, object) = match name.split_once('.') {
-            Some((schema, object)) => (schema.to_uppercase(), object.to_uppercase()),
-            None => (self.runtime.config.schema.clone(), name.to_uppercase()),
-        };
-        Ok([ProgramUnitKind::Procedure, ProgramUnitKind::Function]
-            .into_iter()
-            .find_map(|kind| self.runtime.catalog.program_unit(&schema, kind, &object))
-            .map(|unit| unit.source.clone()))
+    fn stored_subprogram(&mut self, name: &str) -> Result<Option<StoredCode>, DbError> {
+        Ok(resolve_callable(
+            &self.runtime.catalog,
+            &self.runtime.config.schema,
+            &name.to_uppercase(),
+        ))
     }
 }

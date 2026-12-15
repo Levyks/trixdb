@@ -58,7 +58,19 @@ pub fn call_statement_as_block(sql: &str) -> Option<String> {
 }
 
 /// The text of the `RETURN type` clause of a stored function's `CREATE` text.
-pub(crate) use staged::{call_function_with_host, parse_trigger, run_trigger, stored_return_type};
+pub(crate) use staged::{
+    call_function_with_host, parse_trigger, validate_package_body, run_trigger, stored_return_type,
+};
+
+/// Source a call name resolves to.
+#[derive(Debug, Clone)]
+pub enum StoredCode {
+    /// The `CREATE` text of a standalone procedure or function.
+    Sub(String),
+    /// The `CREATE PACKAGE BODY` text of the package the call names a member
+    /// of, with the qualifier a sibling call is prefixed by.
+    Package { qualifier: String, source: String },
+}
 
 /// When a trigger fires relative to its triggering statement or row.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -304,7 +316,13 @@ mod staged {
 
         /// The `CREATE` text of the stored procedure or function `name` names,
         /// or `None` when there is none.
-        fn stored_subprogram(&mut self, _name: &str) -> Result<Option<String>, DbError> {
+        /// Make `package` the package bare function names in SQL resolve
+        /// against; returns the previous one.
+        fn enter_package(&mut self, _package: Option<String>) -> Option<String> {
+            None
+        }
+
+        fn stored_subprogram(&mut self, _name: &str) -> Result<Option<super::StoredCode>, DbError> {
             Ok(None)
         }
 
@@ -905,6 +923,8 @@ mod staged {
         params: Vec<ParamDef>,
         return_type: Option<String>,
         block: StagedBlock,
+        /// The package qualifier of a package member.
+        package: Option<String>,
     }
 
     #[derive(Debug, Clone)]
@@ -1432,6 +1452,7 @@ mod staged {
                 params,
                 return_type,
                 block: block?,
+                package: None,
             })
         }
 
@@ -3460,6 +3481,8 @@ mod staged {
             return_value: None,
             call_depth: 0,
             subprograms: HashMap::new(),
+            packages: HashMap::new(),
+            current_package: None,
         };
 
         match rt.exec_block(&block) {
@@ -3717,6 +3740,8 @@ mod staged {
             return_value: None,
             call_depth: 0,
             subprograms: HashMap::new(),
+            packages: HashMap::new(),
+            current_package: None,
         };
         match rt.exec_block(&block) {
             Ok(_) => {}
@@ -3739,11 +3764,101 @@ mod staged {
         Ok(new_image)
     }
 
-    pub(crate) fn stored_return_type(source: &str) -> Result<String, DbError> {
-        let mut parser = StagedParser::new(source)?;
-        let sub = parser.parse_stored_sub()?;
+    /// The `RETURN` type text of the function `name` of `code`.
+    pub(crate) fn stored_return_type(
+        code: &super::StoredCode,
+        name: &str,
+    ) -> Result<String, DbError> {
+        let sub = match code {
+            super::StoredCode::Sub(source) => StagedParser::new(source)?.parse_stored_sub()?,
+            super::StoredCode::Package { qualifier, source } => {
+                let member = name.rsplit('.').next().unwrap_or(name);
+                parse_package_body(source, qualifier)?
+                    .1
+                    .into_iter()
+                    .find(|sub| sub.name == member)
+                    .ok_or_else(|| DbError::Syntax(format!("`{name}` is not in the package")))?
+            }
+        };
         sub.return_type
             .ok_or_else(|| DbError::Syntax("a procedure has no return type".into()))
+    }
+
+    /// Check that a package body parses into subprograms the interpreter runs.
+    pub(crate) fn validate_package_body(source: &str) -> Result<(), DbError> {
+        parse_package_body(source, "").map(|_| ())
+    }
+
+    /// Parse a `CREATE PACKAGE BODY` into its subprograms. Only subprograms
+    /// are supported: package-level variables, cursors and initialisation
+    /// sections would need state that outlives a call.
+    fn parse_package_body(
+        source: &str,
+        qualifier: &str,
+    ) -> Result<(String, Vec<StoredSub>), DbError> {
+        let mut p = StagedParser::new(source)?;
+        p.expect_word("CREATE")?;
+        if p.eat_word("OR") {
+            p.expect_word("REPLACE")?;
+        }
+        if !p.eat_word("EDITIONABLE") {
+            p.eat_word("NONEDITIONABLE");
+        }
+        p.expect_word("PACKAGE")?;
+        p.expect_word("BODY")?;
+        let mut name = p.next_ident()?;
+        while matches!(p.peek().map(|t| &t.kind), Some(STokKind::Dot)) {
+            p.pos += 1;
+            name = p.next_ident()?;
+        }
+        if !p.eat_word("IS") {
+            p.expect_word("AS")?;
+        }
+        let mut subs = Vec::new();
+        loop {
+            let is_function = if p.eat_word("FUNCTION") {
+                true
+            } else if p.eat_word("PROCEDURE") {
+                false
+            } else if p.is_word("END") {
+                break;
+            } else {
+                return Err(DbError::Unsupported(format!(
+                    "package bodies may contain only procedures and functions (at {:?})",
+                    p.peek().map(|t| &t.kind)
+                )));
+            };
+            // A forward declaration ends in `;` before any `IS`/`AS`.
+            let mut ahead = p.pos;
+            let mut depth = 0usize;
+            let mut forward = false;
+            while let Some(tok) = p.tokens.get(ahead) {
+                match &tok.kind {
+                    STokKind::LParen => depth += 1,
+                    STokKind::RParen => depth = depth.saturating_sub(1),
+                    STokKind::Semicolon if depth == 0 => {
+                        forward = true;
+                        break;
+                    }
+                    STokKind::Word { upper, .. } if depth == 0 && (upper == "IS" || upper == "AS") => {
+                        break;
+                    }
+                    _ => {}
+                }
+                ahead += 1;
+            }
+            if forward {
+                p.pos = ahead + 1;
+                continue;
+            }
+            let mut sub = p.parse_subprogram(is_function)?;
+            sub.package = Some(qualifier.to_string());
+            subs.push(sub);
+            if matches!(p.peek().map(|t| &t.kind), Some(STokKind::Semicolon)) {
+                p.pos += 1;
+            }
+        }
+        Ok((name, subs))
     }
 
     pub(crate) fn call_function_with_host(
@@ -3780,6 +3895,8 @@ mod staged {
             return_value: None,
             call_depth: 0,
             subprograms: HashMap::new(),
+            packages: HashMap::new(),
+            current_package: None,
         };
         match rt.call_stored(name, &call_args, true) {
             Ok(Some(value)) => Ok(value),
@@ -3811,6 +3928,10 @@ mod staged {
         call_depth: usize,
         /// Parsed stored subprograms by call name; `None` records a miss.
         subprograms: HashMap<String, Option<std::sync::Arc<StoredSub>>>,
+        /// Parsed package bodies by qualifier.
+        packages: HashMap<String, std::sync::Arc<Vec<std::sync::Arc<StoredSub>>>>,
+        /// The package whose member is running, for sibling calls.
+        current_package: Option<String>,
     }
 
     impl<'a> PlsqlRuntime<'a> {
@@ -5434,19 +5555,48 @@ mod staged {
             &mut self,
             name: &str,
         ) -> Result<Option<std::sync::Arc<StoredSub>>, ExecSignal> {
+            // Inside a package a bare name means a sibling member first.
+            if let Some(package) = self.current_package.clone()
+                && !name.contains('.')
+                && let Some(sibling) = self.load_subprogram_exact(&format!("{package}.{name}"))?
+            {
+                return Ok(Some(sibling));
+            }
+            self.load_subprogram_exact(name)
+        }
+
+        fn load_subprogram_exact(
+            &mut self,
+            name: &str,
+        ) -> Result<Option<std::sync::Arc<StoredSub>>, ExecSignal> {
             if let Some(cached) = self.subprograms.get(name) {
                 return Ok(cached.clone());
             }
-            let source = self
+            let code = self
                 .host
                 .stored_subprogram(name)
                 .map_err(ExecSignal::CompileErr)?;
-            let parsed = match source {
+            let parsed = match code {
                 None => None,
-                Some(source) => {
+                Some(super::StoredCode::Sub(source)) => {
                     let mut parser = StagedParser::new(&source).map_err(ExecSignal::CompileErr)?;
                     let sub = parser.parse_stored_sub().map_err(ExecSignal::CompileErr)?;
                     Some(std::sync::Arc::new(sub))
+                }
+                Some(super::StoredCode::Package { qualifier, source }) => {
+                    if !self.packages.contains_key(&qualifier) {
+                        let (_, subs) =
+                            parse_package_body(&source, &qualifier).map_err(ExecSignal::CompileErr)?;
+                        self.packages.insert(
+                            qualifier.clone(),
+                            std::sync::Arc::new(subs.into_iter().map(std::sync::Arc::new).collect()),
+                        );
+                    }
+                    let member = name.rsplit('.').next().unwrap_or(name);
+                    self.packages[&qualifier]
+                        .iter()
+                        .find(|sub| sub.name == member)
+                        .cloned()
                 }
             };
             self.subprograms.insert(name.to_string(), parsed.clone());
@@ -5554,9 +5704,13 @@ mod staged {
             let saved_scopes = std::mem::replace(&mut self.scopes, vec![frame]);
             let saved_exception = self.active_exception.take();
             let saved_return = self.return_value.take();
+            let saved_package = std::mem::replace(&mut self.current_package, sub.package.clone());
+            let host_package = self.host.enter_package(sub.package.clone());
             self.call_depth += 1;
             let flow = self.exec_block(&sub.block);
             self.call_depth -= 1;
+            self.host.enter_package(host_package);
+            self.current_package = saved_package;
             let outs: Vec<Value> = copy_back
                 .iter()
                 .map(|(param, _)| match self.scopes.first().and_then(|f| f.vars.get(param)) {

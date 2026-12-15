@@ -4,7 +4,6 @@ data_dictionary::all_triggers_reports_timing_event_action_type  # BEFORE_ROW and
 intervals::interval_day_to_second_result_column  # TNS target only: the harness client (oracle-rs 0.1.7) cannot decode INTERVAL columns; embedded targets pass, wire bytes unverified against Oracle
 intervals::interval_year_to_month_result_column  # TNS target only: the harness client (oracle-rs 0.1.7) cannot decode INTERVAL columns; embedded targets pass, wire bytes unverified against Oracle
 intervals::negative_interval_result_column  # TNS target only: the harness client (oracle-rs 0.1.7) cannot decode INTERVAL columns; embedded targets pass, wire bytes unverified against Oracle
-mariadb_oracle_mode::oracle_package_function  # stored program units (CREATE FUNCTION/PROCEDURE/PACKAGE) are not implemented
 oracle_dialect::parenthesised_union  # TNS target only: tnswire classifies a statement starting with "(" as not a query (sibling repository)
 oracle_nvl_decode::nanvl_replaces_nan  # non-finite BINARY_FLOAT/DOUBLE values are not representable
 pseudocolumns_session::alter_session_current_schema_changes_userenv  # there is no SYS user; CURRENT_SCHEMA can only name an existing user

@@ -4486,15 +4486,21 @@ pub fn execute_oracle_ddl_command(
             name,
             source,
         } => {
-            if matches!(
-                kind,
-                crate::catalog::ProgramUnitKind::PackageSpec
-                    | crate::catalog::ProgramUnitKind::PackageBody
-            ) {
-                return Err(DbError::Unsupported(format!(
-                    "CREATE {} is not implemented",
-                    kind.object_type()
-                )));
+            if *kind == crate::catalog::ProgramUnitKind::PackageBody {
+                // Parsing rejects what the interpreter cannot run (package
+                // variables, cursors, initialisation blocks) at creation.
+                crate::plsql::validate_package_body(source)?;
+                let parts = object_name_parts(name, config)?;
+                let (schema, package) = resolve_schema_name(&parts, config);
+                if catalog
+                    .program_unit(&schema, crate::catalog::ProgramUnitKind::PackageSpec, &package)
+                    .is_none()
+                {
+                    return Err(DbError::Oracle {
+                        code: 4067,
+                        message: format!("package {package} has no specification"),
+                    });
+                }
             }
             if *kind == crate::catalog::ProgramUnitKind::Trigger {
                 let header = crate::plsql::parse_trigger(source)?;

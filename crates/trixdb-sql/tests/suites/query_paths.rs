@@ -914,3 +914,43 @@ fn instead_of_trigger_and_dictionary_views() {
     run(&mut session, "DROP TRIGGER io_trg");
     assert!(session.execute("INSERT INTO io_v (id, name) VALUES (2, 'x')", &[]).is_err());
 }
+
+/// Packages: members are callable from blocks and SQL, siblings call each
+/// other without a qualifier, and a body needs its specification.
+#[test]
+fn packages_expose_procedures_and_functions() {
+    let engine = Engine::in_memory().unwrap();
+    let mut session = engine.session(SessionConfig::oracle());
+    run(&mut session, "CREATE TABLE pk_log (n NUMBER)");
+    assert!(session
+        .execute("CREATE PACKAGE BODY pk AS FUNCTION f RETURN NUMBER IS BEGIN RETURN 1; END; END pk;", &[])
+        .is_err());
+    run(
+        &mut session,
+        "CREATE OR REPLACE PACKAGE pk AS FUNCTION twice(x NUMBER) RETURN NUMBER; \
+         PROCEDURE log_it(x NUMBER); END pk;",
+    );
+    run(
+        &mut session,
+        "CREATE OR REPLACE PACKAGE BODY pk AS \
+         FUNCTION twice(x NUMBER) RETURN NUMBER IS BEGIN RETURN x * 2; END twice; \
+         PROCEDURE log_it(x NUMBER) IS BEGIN INSERT INTO pk_log SELECT twice(x) FROM DUAL; END log_it; \
+         END pk;",
+    );
+    run(&mut session, "BEGIN pk.log_it(21); END;");
+    assert_eq!(query(&mut session, "SELECT n FROM pk_log")[0][0], "42");
+    assert_eq!(query(&mut session, "SELECT pk.twice(4) FROM DUAL")[0][0], "8");
+    run(&mut session, "CALL pk.log_it(1)");
+    assert_eq!(query(&mut session, "SELECT COUNT(*) FROM pk_log")[0][0], "2");
+    run(&mut session, "DROP PACKAGE pk");
+    assert!(session.execute("BEGIN pk.log_it(1); END;", &[]).is_err());
+}
+
+#[test]
+fn zero_argument_package_function() {
+    let engine = Engine::in_memory().unwrap();
+    let mut session = engine.session(SessionConfig::oracle());
+    run(&mut session, "CREATE OR REPLACE PACKAGE dbsaci_pkg AS FUNCTION answer RETURN NUMBER; END;");
+    run(&mut session, "CREATE OR REPLACE PACKAGE BODY dbsaci_pkg AS FUNCTION answer RETURN NUMBER AS BEGIN RETURN 42; END; END;");
+    assert_eq!(query(&mut session, "SELECT dbsaci_pkg.answer() FROM DUAL")[0][0], "42");
+}

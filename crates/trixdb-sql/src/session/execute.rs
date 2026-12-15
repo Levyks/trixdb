@@ -193,16 +193,12 @@ impl crate::plsql::PlsqlHost for TriggerHost<'_, '_> {
         &self.env.config.schema
     }
 
-    fn stored_subprogram(&mut self, name: &str) -> Result<Option<String>, DbError> {
-        use crate::catalog::ProgramUnitKind::{Function, Procedure};
-        let (schema, object) = match name.split_once('.') {
-            Some((schema, object)) => (schema.to_uppercase(), object.to_uppercase()),
-            None => (self.env.config.schema.clone(), name.to_uppercase()),
-        };
-        Ok([Procedure, Function]
-            .into_iter()
-            .find_map(|kind| self.env.catalog.program_unit(&schema, kind, &object))
-            .map(|unit| unit.source.clone()))
+    fn stored_subprogram(&mut self, name: &str) -> Result<Option<crate::plsql::StoredCode>, DbError> {
+        Ok(crate::routine::resolve_callable(
+            self.env.catalog,
+            &self.env.config.schema,
+            &name.to_uppercase(),
+        ))
     }
 }
 
