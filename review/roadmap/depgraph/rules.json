@@ -352,6 +352,7 @@
       "trixdb_core::ColumnMeta",
       "trixdb_core::DataType",
       "trixdb_core::DbError",
+      "trixdb_core::Dialect",
       "trixdb_core::Row",
       "trixdb_core::Value"
     ],
@@ -437,6 +438,7 @@
       "plsql": "dialect-oracle",
       "prepared": "engine",
       "routine": "engine",
+      "rights": "engine",
       "rowstore": "rowstore",
       "security": "engine",
       "seqproj": "executor",
@@ -444,6 +446,7 @@
       "session::mysql_stmt": "dialect-mysql",
       "simple_plan": "executor",
       "statistics": "catalog",
+      "subquery_runner": "engine",
       "sysrel": "engine",
       "sysrel::mysql": "dialect-mysql",
       "sysrel::oracle": "dialect-oracle",
