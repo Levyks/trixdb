@@ -92,11 +92,11 @@ pub(crate) fn analyze_predicate(
 }
 
 fn collect_predicate(expr: &BoundExpr, table: &TableDef, out: &mut PredicateAnalysis) {
-    use sqlparser::ast::BinaryOperator;
+    use trixdb_ir::BinaryOp;
     match expr {
         BoundExpr::Binary {
             left,
-            op: BinaryOperator::And,
+            op: BinaryOp::And,
             right,
         } => {
             collect_predicate(left, table, out);
@@ -104,11 +104,11 @@ fn collect_predicate(expr: &BoundExpr, table: &TableDef, out: &mut PredicateAnal
         }
         BoundExpr::Binary { left, op, right } => {
             let base = match op {
-                BinaryOperator::Eq => RangeOp::Eq,
-                BinaryOperator::Gt => RangeOp::Gt,
-                BinaryOperator::GtEq => RangeOp::Gte,
-                BinaryOperator::Lt => RangeOp::Lt,
-                BinaryOperator::LtEq => RangeOp::Lte,
+                BinaryOp::Eq => RangeOp::Eq,
+                BinaryOp::Gt => RangeOp::Gt,
+                BinaryOp::GtEq => RangeOp::Gte,
+                BinaryOp::Lt => RangeOp::Lt,
+                BinaryOp::LtEq => RangeOp::Lte,
                 _ => return,
             };
             if let Some((column, literal, range_op)) = normalize_bound_comparison(left, base, right)
@@ -286,11 +286,11 @@ fn collect_exact_covering_predicate(
     table: &TableDef,
     stats: &mut ExactPredicateStats,
 ) -> bool {
-    use sqlparser::ast::BinaryOperator;
+    use trixdb_ir::BinaryOp;
     match expr {
         BoundExpr::Binary {
             left,
-            op: BinaryOperator::And,
+            op: BinaryOp::And,
             right,
         } => {
             collect_exact_covering_predicate(left, table, stats)
@@ -298,11 +298,11 @@ fn collect_exact_covering_predicate(
         }
         BoundExpr::Binary { left, op, right } => {
             let base = match op {
-                BinaryOperator::Eq => RangeOp::Eq,
-                BinaryOperator::Gt => RangeOp::Gt,
-                BinaryOperator::GtEq => RangeOp::Gte,
-                BinaryOperator::Lt => RangeOp::Lt,
-                BinaryOperator::LtEq => RangeOp::Lte,
+                BinaryOp::Eq => RangeOp::Eq,
+                BinaryOp::Gt => RangeOp::Gt,
+                BinaryOp::GtEq => RangeOp::Gte,
+                BinaryOp::Lt => RangeOp::Lt,
+                BinaryOp::LtEq => RangeOp::Lte,
                 _ => return false,
             };
             if let (BoundExpr::Column { index, .. }, BoundExpr::Literal(value)) =
@@ -1347,31 +1347,6 @@ struct ChunkRow {
 }
 
 #[derive(Debug, Clone)]
-pub(crate) enum RawCmpOp {
-    Eq,
-    NotEq,
-    Lt,
-    LtEq,
-    Gt,
-    GtEq,
-}
-
-impl RawCmpOp {
-    #[inline]
-    pub(crate) fn matches_ord(&self, ord: std::cmp::Ordering) -> bool {
-        use std::cmp::Ordering;
-        match self {
-            Self::Eq => ord == Ordering::Equal,
-            Self::NotEq => ord != Ordering::Equal,
-            Self::Lt => ord == Ordering::Less,
-            Self::LtEq => ord != Ordering::Greater,
-            Self::Gt => ord == Ordering::Greater,
-            Self::GtEq => ord != Ordering::Less,
-        }
-    }
-}
-
-#[derive(Debug, Clone)]
 pub(crate) enum RawSlicePred {
     AlwaysFalse,
     IsNull {
@@ -1380,27 +1355,27 @@ pub(crate) enum RawSlicePred {
     },
     Int64 {
         col: usize,
-        op: RawCmpOp,
+        op: CompareOp,
         rhs: i64,
     },
     Timestamp {
         col: usize,
-        op: RawCmpOp,
+        op: CompareOp,
         rhs: i64,
     },
     Varchar {
         col: usize,
-        op: RawCmpOp,
+        op: CompareOp,
         rhs: String,
     },
     Bool {
         col: usize,
-        op: RawCmpOp,
+        op: CompareOp,
         rhs: bool,
     },
     Float64 {
         col: usize,
-        op: RawCmpOp,
+        op: CompareOp,
         rhs: f64,
     },
 }
@@ -1413,34 +1388,16 @@ pub(crate) enum RawEvalResult {
 }
 
 fn compile_raw_preds(expr: &BoundExpr) -> Option<Vec<RawSlicePred>> {
-    fn flip_op(op: &sqlparser::ast::BinaryOperator) -> Option<RawCmpOp> {
-        use sqlparser::ast::BinaryOperator;
-        match op {
-            BinaryOperator::Eq => Some(RawCmpOp::Eq),
-            BinaryOperator::NotEq => Some(RawCmpOp::NotEq),
-            BinaryOperator::Lt => Some(RawCmpOp::Gt),
-            BinaryOperator::LtEq => Some(RawCmpOp::GtEq),
-            BinaryOperator::Gt => Some(RawCmpOp::Lt),
-            BinaryOperator::GtEq => Some(RawCmpOp::LtEq),
-            _ => None,
-        }
+    fn flip_op(op: &trixdb_ir::BinaryOp) -> Option<CompareOp> {
+        op.comparison().map(CompareOp::flip)
     }
-    fn norm_op(op: &sqlparser::ast::BinaryOperator) -> Option<RawCmpOp> {
-        use sqlparser::ast::BinaryOperator;
-        match op {
-            BinaryOperator::Eq => Some(RawCmpOp::Eq),
-            BinaryOperator::NotEq => Some(RawCmpOp::NotEq),
-            BinaryOperator::Lt => Some(RawCmpOp::Lt),
-            BinaryOperator::LtEq => Some(RawCmpOp::LtEq),
-            BinaryOperator::Gt => Some(RawCmpOp::Gt),
-            BinaryOperator::GtEq => Some(RawCmpOp::GtEq),
-            _ => None,
-        }
+    fn norm_op(op: &trixdb_ir::BinaryOp) -> Option<CompareOp> {
+        op.comparison()
     }
     fn push_cmp(
         col: usize,
         ty: &DataType,
-        op: RawCmpOp,
+        op: CompareOp,
         val: &Value,
         out: &mut Vec<RawSlicePred>,
     ) -> bool {
@@ -1480,7 +1437,7 @@ fn compile_raw_preds(expr: &BoundExpr) -> Option<Vec<RawSlicePred>> {
         match e {
             BoundExpr::Binary {
                 left,
-                op: sqlparser::ast::BinaryOperator::And,
+                op: trixdb_ir::BinaryOp::And,
                 right,
             } => collect(left, out) && collect(right, out),
             BoundExpr::IsNull { expr, negated } => {
@@ -1523,8 +1480,8 @@ fn compile_raw_preds(expr: &BoundExpr) -> Option<Vec<RawSlicePred>> {
                     BoundExpr::Literal(hi),
                 ) = (expr.as_ref(), low.as_ref(), high.as_ref())
                 {
-                    push_cmp(*index, data_type, RawCmpOp::GtEq, lo, out)
-                        && push_cmp(*index, data_type, RawCmpOp::LtEq, hi, out)
+                    push_cmp(*index, data_type, CompareOp::GtEq, lo, out)
+                        && push_cmp(*index, data_type, CompareOp::LtEq, hi, out)
                 } else {
                     false
                 }
@@ -1552,28 +1509,28 @@ pub(crate) fn eval_raw_preds(
             RawSlicePred::IsNull { col, negated } => raw.col_is_null(*col)? != *negated,
             RawSlicePred::Int64 { col, op, rhs } => match raw.col_i64(*col)? {
                 RawCol::Null => false,
-                RawCol::Value(v) => op.matches_ord(v.cmp(rhs)),
+                RawCol::Value(v) => op.holds(v.cmp(rhs)),
                 RawCol::Fallback => return Ok(RawEvalResult::Fallback),
             },
             RawSlicePred::Timestamp { col, op, rhs } => match raw.col_timestamp(*col)? {
                 RawCol::Null => false,
-                RawCol::Value(v) => op.matches_ord(v.cmp(rhs)),
+                RawCol::Value(v) => op.holds(v.cmp(rhs)),
                 RawCol::Fallback => return Ok(RawEvalResult::Fallback),
             },
             RawSlicePred::Varchar { col, op, rhs } => match raw.col_str(*col)? {
                 RawCol::Null => false,
-                RawCol::Value(v) => op.matches_ord(v.cmp(rhs.as_str())),
+                RawCol::Value(v) => op.holds(v.cmp(rhs.as_str())),
                 RawCol::Fallback => return Ok(RawEvalResult::Fallback),
             },
             RawSlicePred::Bool { col, op, rhs } => match raw.col_bool(*col)? {
                 RawCol::Null => false,
-                RawCol::Value(v) => op.matches_ord(v.cmp(rhs)),
+                RawCol::Value(v) => op.holds(v.cmp(rhs)),
                 RawCol::Fallback => return Ok(RawEvalResult::Fallback),
             },
             RawSlicePred::Float64 { col, op, rhs } => match raw.col_f64(*col)? {
                 RawCol::Null => false,
                 RawCol::Value(v) => match v.partial_cmp(rhs) {
-                    Some(ord) => op.matches_ord(ord),
+                    Some(ord) => op.holds(ord),
                     None => return Ok(RawEvalResult::Fallback),
                 },
                 RawCol::Fallback => return Ok(RawEvalResult::Fallback),
@@ -1874,7 +1831,7 @@ impl LazyScan {
         let predicate = match self.filter.take() {
             Some(filter) => BoundExpr::Binary {
                 left: Box::new(filter.predicate),
-                op: sqlparser::ast::BinaryOperator::And,
+                op: trixdb_ir::BinaryOp::And,
                 right: Box::new(predicate),
             },
             None => predicate,

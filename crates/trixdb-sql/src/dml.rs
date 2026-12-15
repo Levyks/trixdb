@@ -1393,7 +1393,7 @@ fn strip_subquery_conjuncts(expr: &BoundExpr) -> Option<BoundExpr> {
     match expr {
         BoundExpr::Binary {
             left,
-            op: sqlparser::ast::BinaryOperator::And,
+            op: trixdb_ir::BinaryOp::And,
             right,
         } => match (
             strip_subquery_conjuncts(left),
@@ -1401,7 +1401,7 @@ fn strip_subquery_conjuncts(expr: &BoundExpr) -> Option<BoundExpr> {
         ) {
             (Some(l), Some(r)) => Some(BoundExpr::Binary {
                 left: Box::new(l),
-                op: sqlparser::ast::BinaryOperator::And,
+                op: trixdb_ir::BinaryOp::And,
                 right: Box::new(r),
             }),
             (Some(l), None) => Some(l),
@@ -1698,7 +1698,7 @@ impl<'a> DmlSubqueryEval<'a> {
             }
             BoundExpr::Binary {
                 left,
-                op: sqlparser::ast::BinaryOperator::And,
+                op: trixdb_ir::BinaryOp::And,
                 right,
             } => {
                 let l = self.eval(txn, left, row)?;
@@ -1714,7 +1714,7 @@ impl<'a> DmlSubqueryEval<'a> {
             }
             BoundExpr::Binary {
                 left,
-                op: sqlparser::ast::BinaryOperator::Or,
+                op: trixdb_ir::BinaryOp::Or,
                 right,
             } => {
                 let l = self.eval(txn, left, row)?;

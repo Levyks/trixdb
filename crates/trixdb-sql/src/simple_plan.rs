@@ -14,6 +14,7 @@ use sqlparser::ast::{
     SelectItem, SetExpr, TableFactor, Value as AstValue,
 };
 use trixdb_core::{ColumnMeta, DataType, DbError, Row, Value};
+use trixdb_ir::{BinaryOp, CompareOp};
 use trixdb_storage::{FrozenReadView, KvSnapshot, Transaction, key_codec};
 
 use crate::catalog::TableDef;
@@ -23,7 +24,7 @@ use crate::executor::{Executor, RowBuf, compare_values_for_sort};
 use crate::expr::{BoundExpr, Scope};
 use crate::ident::normalize_ident;
 use crate::planner::{object_name_parts, resolve_schema_name};
-use crate::rowstore::{RawCmpOp, RawEvalResult, scan_table_rows_projected};
+use crate::rowstore::{RawEvalResult, scan_table_rows_projected};
 
 const MAX_MATERIALIZED_SIMPLE_LIMIT: usize = 1024;
 
@@ -156,7 +157,7 @@ enum SimpleProjection {
 #[derive(Debug, Clone)]
 struct SimpleComparison {
     left: SimpleOperand,
-    op: BinaryOperator,
+    op: CompareOp,
     right: SimpleOperand,
 }
 
@@ -190,7 +191,7 @@ enum SimpleOperand {
 fn uniquely_bounded_by_equality(table: &TableDef, predicate: &[SimpleComparison]) -> bool {
     let mut equality_columns = std::collections::BTreeSet::new();
     for comparison in predicate {
-        if comparison.op != BinaryOperator::Eq {
+        if comparison.op != CompareOp::Eq {
             continue;
         }
         for operand in [&comparison.left, &comparison.right] {
@@ -437,17 +438,15 @@ fn compile_simple_select_internal(
             let Expr::BinaryOp { left, op, right } = conjunct else {
                 return None;
             };
-            if !matches!(
-                op,
-                BinaryOperator::Eq
-                    | BinaryOperator::NotEq
-                    | BinaryOperator::Gt
-                    | BinaryOperator::GtEq
-                    | BinaryOperator::Lt
-                    | BinaryOperator::LtEq
-            ) {
-                return None;
-            }
+            let op = match op {
+                BinaryOperator::Eq => CompareOp::Eq,
+                BinaryOperator::NotEq => CompareOp::NotEq,
+                BinaryOperator::Gt => CompareOp::Gt,
+                BinaryOperator::GtEq => CompareOp::GtEq,
+                BinaryOperator::Lt => CompareOp::Lt,
+                BinaryOperator::LtEq => CompareOp::LtEq,
+                _ => return None,
+            };
             let left = simple_operand(left, &table, &qualifier, config, layout, outer_scope)?;
             let right = simple_operand(right, &table, &qualifier, config, layout, outer_scope)?;
             for operand in [&left, &right] {
@@ -457,7 +456,7 @@ fn compile_simple_select_internal(
             }
             predicate.push(SimpleComparison {
                 left,
-                op: op.clone(),
+                op,
                 right,
             });
         }
@@ -579,31 +578,31 @@ fn build_direct_index_range_spec(
                     if *c == col_idx && !operand_has_outer(other) =>
                 {
                     match cmp.op {
-                        BinaryOperator::Eq => {
+                        CompareOp::Eq => {
                             any_strict_cmp = true;
                             if eq_match.is_none() {
                                 eq_match = Some((pred_idx, other.clone()));
                             }
                         }
-                        BinaryOperator::Gt => {
+                        CompareOp::Gt => {
                             any_strict_cmp = true;
                             if lower_match.is_none() {
                                 lower_match = Some((pred_idx, other.clone(), false));
                             }
                         }
-                        BinaryOperator::GtEq => {
+                        CompareOp::GtEq => {
                             any_strict_cmp = true;
                             if lower_match.is_none() {
                                 lower_match = Some((pred_idx, other.clone(), true));
                             }
                         }
-                        BinaryOperator::Lt => {
+                        CompareOp::Lt => {
                             any_strict_cmp = true;
                             if upper_match.is_none() {
                                 upper_match = Some((pred_idx, other.clone(), false));
                             }
                         }
-                        BinaryOperator::LtEq => {
+                        CompareOp::LtEq => {
                             any_strict_cmp = true;
                             if upper_match.is_none() {
                                 upper_match = Some((pred_idx, other.clone(), true));
@@ -616,31 +615,31 @@ fn build_direct_index_range_spec(
                     if *c == col_idx && !operand_has_outer(other) =>
                 {
                     match cmp.op {
-                        BinaryOperator::Eq => {
+                        CompareOp::Eq => {
                             any_strict_cmp = true;
                             if eq_match.is_none() {
                                 eq_match = Some((pred_idx, other.clone()));
                             }
                         }
-                        BinaryOperator::Lt => {
+                        CompareOp::Lt => {
                             any_strict_cmp = true;
                             if lower_match.is_none() {
                                 lower_match = Some((pred_idx, other.clone(), false));
                             }
                         }
-                        BinaryOperator::LtEq => {
+                        CompareOp::LtEq => {
                             any_strict_cmp = true;
                             if lower_match.is_none() {
                                 lower_match = Some((pred_idx, other.clone(), true));
                             }
                         }
-                        BinaryOperator::Gt => {
+                        CompareOp::Gt => {
                             any_strict_cmp = true;
                             if upper_match.is_none() {
                                 upper_match = Some((pred_idx, other.clone(), false));
                             }
                         }
-                        BinaryOperator::GtEq => {
+                        CompareOp::GtEq => {
                             any_strict_cmp = true;
                             if upper_match.is_none() {
                                 upper_match = Some((pred_idx, other.clone(), true));
@@ -750,7 +749,7 @@ fn build_direct_point_spec(
 ) -> Option<DirectPointSpec> {
     let find_eq = |col_idx: usize| -> Option<(usize, SimpleOperand)> {
         predicate.iter().enumerate().find_map(|(pred_idx, cmp)| {
-            if cmp.op != BinaryOperator::Eq {
+            if cmp.op != CompareOp::Eq {
                 return None;
             }
             match (&cmp.left, &cmp.right) {
@@ -1112,14 +1111,14 @@ fn instantiate_predicate(
     for comparison in &plan.predicate {
         let comparison = BoundExpr::Binary {
             left: Box::new(operand_bound(&comparison.left, binds, outer_row, config)?),
-            op: comparison.op.clone(),
+            op: comparison.op.into(),
             right: Box::new(operand_bound(&comparison.right, binds, outer_row, config)?),
         };
         predicate = Some(match predicate {
             None => comparison,
             Some(existing) => BoundExpr::Binary {
                 left: Box::new(existing),
-                op: BinaryOperator::And,
+                op: BinaryOp::And,
                 right: Box::new(comparison),
             },
         });
@@ -1445,44 +1444,10 @@ fn eval_simple_comparison_on_row(
     let Some(ord) = crate::expr::compare_sql_values(&left, &right)? else {
         return Ok(false);
     };
-    Ok(match cmp.op {
-        BinaryOperator::Eq => ord == std::cmp::Ordering::Equal,
-        BinaryOperator::NotEq => ord != std::cmp::Ordering::Equal,
-        BinaryOperator::Gt => ord == std::cmp::Ordering::Greater,
-        BinaryOperator::GtEq => ord != std::cmp::Ordering::Less,
-        BinaryOperator::Lt => ord == std::cmp::Ordering::Less,
-        BinaryOperator::LtEq => ord != std::cmp::Ordering::Greater,
-        _ => return Ok(false),
-    })
+    Ok(cmp.op.holds(ord))
 }
 
 type DirectQueryRows = (Vec<ColumnMeta>, Vec<Row>);
-
-#[inline]
-fn raw_op_norm(op: &BinaryOperator) -> Option<RawCmpOp> {
-    match op {
-        BinaryOperator::Eq => Some(RawCmpOp::Eq),
-        BinaryOperator::NotEq => Some(RawCmpOp::NotEq),
-        BinaryOperator::Lt => Some(RawCmpOp::Lt),
-        BinaryOperator::LtEq => Some(RawCmpOp::LtEq),
-        BinaryOperator::Gt => Some(RawCmpOp::Gt),
-        BinaryOperator::GtEq => Some(RawCmpOp::GtEq),
-        _ => None,
-    }
-}
-
-#[inline]
-fn raw_op_flip(op: &BinaryOperator) -> Option<RawCmpOp> {
-    match op {
-        BinaryOperator::Eq => Some(RawCmpOp::Eq),
-        BinaryOperator::NotEq => Some(RawCmpOp::NotEq),
-        BinaryOperator::Lt => Some(RawCmpOp::Gt),
-        BinaryOperator::LtEq => Some(RawCmpOp::GtEq),
-        BinaryOperator::Gt => Some(RawCmpOp::Lt),
-        BinaryOperator::GtEq => Some(RawCmpOp::LtEq),
-        _ => None,
-    }
-}
 
 #[inline]
 fn eval_simple_cmp_raw(
@@ -1494,16 +1459,10 @@ fn eval_simple_cmp_raw(
     use key_codec::RawCol;
     let (col_idx, col_ty, raw_op, other) = match (&cmp.left, &cmp.right) {
         (SimpleOperand::Column { index, data_type }, other) => {
-            let Some(op) = raw_op_norm(&cmp.op) else {
-                return Ok(RawEvalResult::Fallback);
-            };
-            (*index, data_type, op, other)
+            (*index, data_type, cmp.op, other)
         }
         (other, SimpleOperand::Column { index, data_type }) => {
-            let Some(op) = raw_op_flip(&cmp.op) else {
-                return Ok(RawEvalResult::Fallback);
-            };
-            (*index, data_type, op, other)
+            (*index, data_type, cmp.op.flip(), other)
         }
         _ => return Ok(RawEvalResult::Fallback),
     };
@@ -1517,7 +1476,7 @@ fn eval_simple_cmp_raw(
     match (col_ty, rhs.as_ref()) {
         (DataType::Int64, Value::Int64(r)) => match raw.col_i64(col_idx)? {
             RawCol::Null => Ok(RawEvalResult::Reject),
-            RawCol::Value(v) => Ok(if raw_op.matches_ord(v.cmp(r)) {
+            RawCol::Value(v) => Ok(if raw_op.holds(v.cmp(r)) {
                 RawEvalResult::Accept
             } else {
                 RawEvalResult::Reject
@@ -1527,7 +1486,7 @@ fn eval_simple_cmp_raw(
         (DataType::Timestamp { .. } | DataType::Date, Value::Timestamp(r)) => {
             match raw.col_timestamp(col_idx)? {
                 RawCol::Null => Ok(RawEvalResult::Reject),
-                RawCol::Value(v) => Ok(if raw_op.matches_ord(v.cmp(r)) {
+                RawCol::Value(v) => Ok(if raw_op.holds(v.cmp(r)) {
                     RawEvalResult::Accept
                 } else {
                     RawEvalResult::Reject
@@ -1537,7 +1496,7 @@ fn eval_simple_cmp_raw(
         }
         (DataType::Varchar { .. }, Value::Varchar(r)) => match raw.col_str(col_idx)? {
             RawCol::Null => Ok(RawEvalResult::Reject),
-            RawCol::Value(v) => Ok(if raw_op.matches_ord(v.cmp(r.as_str())) {
+            RawCol::Value(v) => Ok(if raw_op.holds(v.cmp(r.as_str())) {
                 RawEvalResult::Accept
             } else {
                 RawEvalResult::Reject
@@ -1546,7 +1505,7 @@ fn eval_simple_cmp_raw(
         },
         (DataType::Bool, Value::Bool(r)) => match raw.col_bool(col_idx)? {
             RawCol::Null => Ok(RawEvalResult::Reject),
-            RawCol::Value(v) => Ok(if raw_op.matches_ord(v.cmp(r)) {
+            RawCol::Value(v) => Ok(if raw_op.holds(v.cmp(r)) {
                 RawEvalResult::Accept
             } else {
                 RawEvalResult::Reject
@@ -1556,7 +1515,7 @@ fn eval_simple_cmp_raw(
         (DataType::Float64, Value::Float64(r)) if r.is_finite() => match raw.col_f64(col_idx)? {
             RawCol::Null => Ok(RawEvalResult::Reject),
             RawCol::Value(v) => Ok(match v.partial_cmp(r) {
-                Some(ord) if raw_op.matches_ord(ord) => RawEvalResult::Accept,
+                Some(ord) if raw_op.holds(ord) => RawEvalResult::Accept,
                 Some(_) => RawEvalResult::Reject,
                 None => RawEvalResult::Fallback,
             }),

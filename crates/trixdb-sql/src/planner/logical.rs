@@ -30,7 +30,7 @@ pub(crate) struct LogicalLockSpec {
 #[derive(Debug, Clone)]
 pub(crate) struct LogicalQuery {
     pub(crate) body: Box<LogicalPlan>,
-    pub(crate) order_by: Option<Vec<LogicalSortKey>>,
+    pub(crate) order_by: Option<Vec<SortKey>>,
     pub(crate) carry_input_for_order: bool,
     pub(crate) output_schema: Vec<ColumnMeta>,
     pub(crate) projection: Vec<BoundExpr>,
@@ -44,12 +44,7 @@ pub(crate) struct LogicalQuery {
     pub(crate) locks: Option<LogicalLockSpec>,
 }
 
-#[derive(Debug, Clone)]
-pub(crate) struct LogicalSortKey {
-    pub(crate) expr: BoundExpr,
-    pub(crate) desc: bool,
-    pub(crate) nulls_first: bool,
-}
+pub(crate) use crate::expr::SortKey;
 
 /// Subquery captures waiting to be lowered into demand-driven runtime evaluators.
 #[derive(Debug, Clone)]

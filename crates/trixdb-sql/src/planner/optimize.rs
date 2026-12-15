@@ -3,7 +3,7 @@
 //! Includes constant folding over closed literal subexpressions, trivial
 //! filter elimination (`WHERE TRUE`), and local predicate pushdown where safe.
 
-use sqlparser::ast::BinaryOperator;
+use trixdb_ir::BinaryOp;
 use trixdb_core::{Row, Value};
 
 use crate::expr::BoundExpr;
@@ -239,7 +239,7 @@ fn is_pure_constant(expr: &BoundExpr) -> bool {
         BoundExpr::Literal(_) => true,
         BoundExpr::Unary { expr, .. } => is_pure_constant(expr),
         BoundExpr::Binary { left, op, right } => {
-            !matches!(op, BinaryOperator::Divide | BinaryOperator::Modulo)
+            !matches!(op, BinaryOp::Divide | BinaryOp::Modulo)
                 && is_pure_constant(left)
                 && is_pure_constant(right)
         }

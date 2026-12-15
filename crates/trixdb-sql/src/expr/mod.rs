@@ -17,7 +17,10 @@ pub use bind::*;
 pub use coerce::*;
 pub use eval::*;
 
-use sqlparser::ast::{BinaryOperator, UnaryOperator};
+pub use trixdb_ir::{BinaryOp, UnaryOp};
+
+/// The one resolved ORDER BY key shared by the planner and the executor.
+pub type SortKey = trixdb_ir::SortSpec<BoundExpr>;
 use trixdb_core::{DataType, DbError, Value};
 
 /// A column visible to the binder. Column ordering is row ordering.
@@ -261,12 +264,12 @@ pub enum BoundExpr {
         negated: bool,
     },
     Unary {
-        op: UnaryOperator,
+        op: UnaryOp,
         expr: Box<BoundExpr>,
     },
     Binary {
         left: Box<BoundExpr>,
-        op: BinaryOperator,
+        op: BinaryOp,
         right: Box<BoundExpr>,
     },
     IsNull {
