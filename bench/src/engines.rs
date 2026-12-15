@@ -766,11 +766,13 @@ where
 
 // ---------- DuckDB ----------
 
+#[cfg(feature = "duckdb")]
 struct DuckdbEngine {
     conn: duckdb::Connection,
     memory: bool,
 }
 
+#[cfg(feature = "duckdb")]
 impl DuckdbEngine {
     fn new(memory: bool, path: Option<&Path>) -> Result<Self> {
         let conn = if memory {
@@ -801,6 +803,7 @@ impl DuckdbEngine {
     }
 }
 
+#[cfg(feature = "duckdb")]
 fn bench_value_from_duckdb(value: &duckdb::types::Value) -> Result<BenchValue> {
     use duckdb::types::Value as V;
     Ok(match value {
@@ -824,6 +827,7 @@ fn bench_value_from_duckdb(value: &duckdb::types::Value) -> Result<BenchValue> {
     })
 }
 
+#[cfg(feature = "duckdb")]
 impl BenchEngine for DuckdbEngine {
     fn name(&self) -> &'static str {
         if self.memory {
@@ -1159,6 +1163,216 @@ impl BenchEngine for TursoEngine {
     }
 }
 
+// ---------- Stoolap ----------
+
+struct StoolapEngine {
+    db: stoolap::Database,
+    tx: Option<stoolap::api::Transaction>,
+    stmts: std::collections::HashMap<&'static str, stoolap::Statement>,
+    memory: bool,
+    name: &'static str,
+}
+
+impl StoolapEngine {
+    fn new(memory: bool, path: Option<&Path>) -> Result<Self> {
+        let db = if memory {
+            stoolap::Database::open_in_memory()
+                .map_err(|error| anyhow!("stoolap open_in_memory: {error}"))?
+        } else {
+            let p = path.expect("persistent stoolap path");
+            let dsn = format!("file://{}", p.to_string_lossy().replace('\\', "/"));
+            stoolap::Database::open(&dsn)
+                .map_err(|error| anyhow!("stoolap open `{dsn}`: {error}"))?
+        };
+        Ok(Self {
+            db,
+            tx: None,
+            stmts: std::collections::HashMap::new(),
+            memory,
+            name: if memory {
+                "stoolap-memory"
+            } else {
+                "stoolap-file"
+            },
+        })
+    }
+
+    fn prepare_cached(&mut self, sql: &'static str) -> Result<()> {
+        if !self.stmts.contains_key(sql) {
+            let stmt = self
+                .db
+                .prepare(sql)
+                .map_err(|error| anyhow!("stoolap prepare `{sql}`: {error}"))?;
+            self.stmts.insert(sql, stmt);
+        }
+        Ok(())
+    }
+
+    fn execute_cached<P: stoolap::Params>(&mut self, sql: &'static str, params: P) -> Result<u64> {
+        self.prepare_cached(sql)?;
+        let stmt = &self.stmts[sql];
+        let affected = if let Some(tx) = &mut self.tx {
+            stmt.execute_in(tx, params)
+        } else {
+            stmt.execute(params)
+        }
+        .map_err(|error| anyhow!("stoolap execute `{sql}`: {error}"))?;
+        validate_affected(affected.max(0) as u64)
+    }
+
+    fn query_rows<P: stoolap::Params>(
+        &mut self,
+        sql: &'static str,
+        params: P,
+    ) -> Result<Vec<BenchRow>> {
+        self.prepare_cached(sql)?;
+        let stmt = &self.stmts[sql];
+        let rows = if let Some(tx) = &mut self.tx {
+            stmt.query_in(tx, params)
+        } else {
+            stmt.query(params)
+        }
+        .map_err(|error| anyhow!("stoolap query `{sql}`: {error}"))?;
+        let mut out = Vec::new();
+        for row in rows {
+            let row = row.map_err(|error| anyhow!("stoolap row `{sql}`: {error}"))?;
+            let len = row.len();
+            let mut vals = Vec::with_capacity(len);
+            for i in 0..len {
+                let val = row
+                    .get_value(i)
+                    .ok_or_else(|| anyhow!("stoolap missing column {i}"))?;
+                vals.push(bench_value_from_stoolap(val)?);
+            }
+            out.push(vals);
+        }
+        Ok(out)
+    }
+}
+
+fn bench_value_from_stoolap(value: &stoolap::Value) -> Result<BenchValue> {
+    Ok(match value {
+        stoolap::Value::Null(_) => BenchValue::Null,
+        stoolap::Value::Integer(v) => BenchValue::Int(*v),
+        stoolap::Value::Boolean(v) => BenchValue::Int(i64::from(*v)),
+        stoolap::Value::Float(v) if v.fract() == 0.0 => BenchValue::Int(*v as i64),
+        stoolap::Value::Text(s) => BenchValue::Text(s.to_string()),
+        other => return Err(anyhow!("unsupported stoolap value in benchmark: {other:?}")),
+    })
+}
+
+impl BenchEngine for StoolapEngine {
+    fn name(&self) -> &'static str {
+        self.name
+    }
+
+    fn notes(&self) -> &'static str {
+        if self.memory {
+            "in-memory stoolap; MVCC; cached prepared statements"
+        } else {
+            "file stoolap; MVCC; cached prepared statements"
+        }
+    }
+
+    fn setup(&mut self) -> Result<()> {
+        for sql in setup_sql() {
+            self.db
+                .execute(sql, ())
+                .map_err(|error| anyhow!("stoolap setup `{sql}`: {error}"))?;
+        }
+        Ok(())
+    }
+
+    fn begin(&mut self) -> Result<()> {
+        self.tx = Some(
+            self.db
+                .begin()
+                .map_err(|error| anyhow!("stoolap begin: {error}"))?,
+        );
+        Ok(())
+    }
+
+    fn commit(&mut self) -> Result<()> {
+        if let Some(mut tx) = self.tx.take() {
+            tx.commit()
+                .map_err(|error| anyhow!("stoolap commit: {error}"))?;
+        }
+        Ok(())
+    }
+
+    fn rollback(&mut self) -> Result<()> {
+        if let Some(mut tx) = self.tx.take() {
+            tx.rollback()
+                .map_err(|error| anyhow!("stoolap rollback: {error}"))?;
+        }
+        Ok(())
+    }
+
+    fn insert_account(&mut self, row: &AccountRow) -> Result<u64> {
+        self.execute_cached(
+            "INSERT INTO bench_accounts(id, branch, balance_cents, name) VALUES ($1, $2, $3, $4)",
+            (row.id, row.branch, row.balance_cents, row.name.as_str()),
+        )
+    }
+
+    fn insert_audit(&mut self, id: i64, account_id: i64, amount_cents: i64) -> Result<u64> {
+        self.execute_cached(
+            "INSERT INTO bench_audit(id, account_id, amount_cents) VALUES ($1, $2, $3)",
+            (id, account_id, amount_cents),
+        )
+    }
+
+    fn update_balance(&mut self, id: i64, delta_cents: i64) -> Result<u64> {
+        self.execute_cached(
+            "UPDATE bench_accounts SET balance_cents = balance_cents + $1 WHERE id = $2",
+            (delta_cents, id),
+        )
+    }
+
+    fn point_select(&mut self, id: i64) -> Result<Vec<BenchRow>> {
+        self.query_rows(
+            "SELECT id, branch, balance_cents, name FROM bench_accounts WHERE id = $1",
+            (id,),
+        )
+    }
+
+    fn range_scan(&mut self, start_id: i64, end_id: i64) -> Result<Vec<BenchRow>> {
+        self.query_rows(
+            "SELECT id, branch, balance_cents, name FROM bench_accounts WHERE id >= $1 AND id < $2 ORDER BY id",
+            (start_id, end_id),
+        )
+    }
+
+    fn branch_scan(&mut self, branch: i64) -> Result<Vec<BenchRow>> {
+        self.query_rows(
+            "SELECT id, branch, balance_cents, name FROM bench_accounts WHERE branch = $1",
+            (branch,),
+        )
+    }
+
+    fn aggregate_accounts(&mut self) -> Result<Vec<BenchRow>> {
+        self.query_rows(
+            "SELECT branch, COUNT(*), SUM(balance_cents) FROM bench_accounts GROUP BY branch ORDER BY branch",
+            (),
+        )
+    }
+
+    fn join_audit_count(&mut self, branch: i64) -> Result<Vec<BenchRow>> {
+        self.query_rows(
+            "SELECT COUNT(*) FROM bench_accounts a JOIN bench_audit t ON t.account_id = a.id WHERE a.branch = $1",
+            (branch,),
+        )
+    }
+
+    fn export_accounts(&mut self) -> Result<Vec<AccountRow>> {
+        accounts_from_rows(&self.query_rows(EXPORT_ACCOUNTS_SQL, ())?)
+    }
+
+    fn export_audit(&mut self) -> Result<Vec<AuditRow>> {
+        audit_from_rows(&self.query_rows(EXPORT_AUDIT_SQL, ())?)
+    }
+}
+
 // ---------- construction ----------
 
 pub fn available_engines() -> &'static [&'static str] {
@@ -1175,6 +1389,8 @@ pub fn available_engines() -> &'static [&'static str] {
         "duckdb-memory",
         "turso-file",
         "turso-memory",
+        "stoolap-file",
+        "stoolap-memory",
     ]
 }
 
@@ -1227,16 +1443,23 @@ pub fn create_engine(kind: &str, root: &Path) -> Result<Box<dyn BenchEngine>> {
             let storage = gluesql::gluesql_memory_storage::MemoryStorage::default();
             Ok(Box::new(GlueEngine::new(storage, true, "gluesql-memory")))
         }
+        #[cfg(feature = "duckdb")]
         "duckdb-file" => Ok(Box::new(DuckdbEngine::new(
             false,
             Some(&root.join("duckdb.db")),
         )?)),
+        #[cfg(feature = "duckdb")]
         "duckdb-memory" => Ok(Box::new(DuckdbEngine::new(true, None)?)),
         "turso-file" => Ok(Box::new(TursoEngine::new(
             false,
             Some(&root.join("turso.db")),
         )?)),
         "turso-memory" => Ok(Box::new(TursoEngine::new(true, None)?)),
+        "stoolap-file" => Ok(Box::new(StoolapEngine::new(
+            false,
+            Some(&root.join("stoolap")),
+        )?)),
+        "stoolap-memory" => Ok(Box::new(StoolapEngine::new(true, None)?)),
         other => Err(anyhow!(
             "unknown engine `{other}`; available: {}",
             available_engines().join(",")

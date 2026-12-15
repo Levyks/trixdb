@@ -12,6 +12,9 @@ default-run = "trixdb-bench"
 
 [features]
 join-profile = ["trixdb-sql/join-profile"]
+duckdb = ["dep:duckdb"]
+jemalloc = ["dep:tikv-jemallocator"]
+mimalloc = ["dep:mimalloc"]
 
 [profile.dev]
 incremental = false
@@ -25,7 +28,9 @@ trixdb-sql = { path = "../crates/trixdb-sql", features = ["test-support"] }
 trixdb-core = { path = "../crates/trixdb-core" }
 trixdb-storage = { path = "../crates/trixdb-storage" }
 anyhow = "1"
-duckdb = "1.20001.0"
+duckdb = { version = "1.20001.0", optional = true }
+tikv-jemallocator = { version = "0.6", optional = true }
+mimalloc = { version = "0.1", optional = true }
 gluesql = { version = "0.21.0", default-features = false, features = [
     "gluesql_memory_storage",
     "gluesql-redb-storage",
@@ -35,7 +40,8 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tempfile = "3"
 tokio = { version = "1", features = ["rt-multi-thread"] }
-turso = "0.8.4"
+turso = { version = "0.8.4", default-features = false }
+stoolap = { version = "0.5.2", default-features = false, features = ["parallel"] }
 
 [[bin]]
 name = "payload_probe"
