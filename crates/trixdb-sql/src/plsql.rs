@@ -101,9 +101,25 @@ pub struct UnitIdentity {
     pub owner: String,
     /// The unit's name: the procedure or function, or the package.
     pub name: String,
+    /// Persisted creation language/schema/settings (G13.A/B).
+    pub creation: trixdb_catalog::CreationContext,
+    /// Persisted rights policy (`AUTHID`); triggers are always definer rights.
+    pub rights: trixdb_catalog::RightsPolicy,
+    /// Stable owner/principal id at creation.
+    pub owner_id: u64,
+    /// Stable definition id and revision.
+    pub id: u64,
+    pub version: u64,
+    /// Recorded dependencies validated before the unit runs.
+    pub references: std::sync::Arc<[trixdb_catalog::Dependency]>,
+}
+
+impl UnitIdentity {
     /// `AUTHID CURRENT_USER`: the unit runs with its caller's rights instead
     /// of its owner's.
-    pub invoker_rights: bool,
+    pub fn invoker_rights(&self) -> bool {
+        self.rights == trixdb_catalog::RightsPolicy::CurrentUser
+    }
 }
 
 /// Source a call name resolves to.
@@ -985,6 +1001,37 @@ mod staged {
         declarations: Vec<StagedDecl>,
         statements: Vec<StagedStmt>,
         handlers: Vec<ExceptionHandler>,
+    }
+
+    /// Bound the nested-definition cause chain carried in diagnostics for the
+    /// outer caller (G13.C). The error variant and vendor code are preserved;
+    /// only the message gains the innermost definition context up to a fixed
+    /// bound of eight frames.
+    const MAX_DEFINITION_CAUSE_CHAIN: usize = 8;
+
+    fn with_definition_cause(error: DbError, owner: &str, name: &str) -> DbError {
+        let label = format!("{owner}.{name}");
+        match error {
+            DbError::PlsqlCompile(message)
+                if message.matches(" in definition ").count() < MAX_DEFINITION_CAUSE_CHAIN =>
+            {
+                DbError::PlsqlCompile(format!("{message} in definition {label}"))
+            }
+            DbError::Oracle { code, message }
+                if message.matches(" in definition ").count() < MAX_DEFINITION_CAUSE_CHAIN =>
+            {
+                DbError::Oracle {
+                    code,
+                    message: format!("{message} in definition {label}"),
+                }
+            }
+            DbError::InvalidObject(message)
+                if message.matches(" in definition ").count() < MAX_DEFINITION_CAUSE_CHAIN =>
+            {
+                DbError::InvalidObject(format!("{message} in definition {label}"))
+            }
+            other => other,
+        }
     }
 
     #[derive(Debug, Clone)]
@@ -5593,8 +5640,16 @@ crate::dialect::oracle::raise::user_exception_with_code(code, exc_name)
             let parsed = match code {
                 None => None,
                 Some(super::StoredCode::Sub { source, unit }) => {
-                    let mut parser = StagedParser::new(&source).map_err(ExecSignal::CompileErr)?;
-                    let mut sub = parser.parse_stored_sub().map_err(ExecSignal::CompileErr)?;
+                    let mut parser = StagedParser::new(&source).map_err(|error| {
+                        ExecSignal::CompileErr(with_definition_cause(
+                            error, &unit.owner, &unit.name,
+                        ))
+                    })?;
+                    let mut sub = parser.parse_stored_sub().map_err(|error| {
+                        ExecSignal::CompileErr(with_definition_cause(
+                            error, &unit.owner, &unit.name,
+                        ))
+                    })?;
                     sub.unit = Some(unit);
                     Some(std::sync::Arc::new(sub))
                 }
@@ -5604,8 +5659,13 @@ crate::dialect::oracle::raise::user_exception_with_code(code, exc_name)
                     unit,
                 }) => {
                     if !self.packages.contains_key(&qualifier) {
-                        let (_, mut subs) =
-                            parse_package_body(&source, &qualifier).map_err(ExecSignal::CompileErr)?;
+                        let (_, mut subs) = parse_package_body(&source, &qualifier).map_err(
+                            |error| {
+                                ExecSignal::CompileErr(with_definition_cause(
+                                    error, &unit.owner, &unit.name,
+                                ))
+                            },
+                        )?;
                         for sub in &mut subs {
                             sub.unit = Some(unit.clone());
                         }
@@ -5721,6 +5781,16 @@ crate::dialect::oracle::raise::user_exception_with_code(code, exc_name)
             self.call_depth += 1;
             let flow = self.exec_block(&sub.block);
             self.call_depth -= 1;
+            let flow = match flow {
+                Err(ExecSignal::RuntimeErr(mut active)) => {
+                    if let Some(unit) = &sub.unit {
+                        active.error =
+                            with_definition_cause(active.error, &unit.owner, &unit.name);
+                    }
+                    Err(ExecSignal::RuntimeErr(active))
+                }
+                other => other,
+            };
             self.host.enter_package(host_package);
             if sub.unit.is_some() {
                 self.host.leave_routine();

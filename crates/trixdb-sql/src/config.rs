@@ -16,6 +16,12 @@ impl CreationContextExt for CreationContext {
             dialect: config.dialect,
             schema: config.schema.clone(),
             empty_string_as_null: config.empty_string_as_null,
+            settings: trixdb_catalog::BindSettings {
+                date_format: config.date_format.clone(),
+                timestamp_format: config.timestamp_format.clone(),
+                time_zone_minutes: config.time_zone_minutes,
+                time_zone_region: config.time_zone_region.clone(),
+            },
         }
     }
 
@@ -24,10 +30,10 @@ impl CreationContextExt for CreationContext {
             dialect: self.dialect,
             schema: self.schema.clone(),
             user: self.schema.clone(),
-            date_format: None,
-            timestamp_format: None,
-            time_zone_minutes: 0,
-            time_zone_region: None,
+            date_format: self.settings.date_format.clone(),
+            timestamp_format: self.settings.timestamp_format.clone(),
+            time_zone_minutes: self.settings.time_zone_minutes,
+            time_zone_region: self.settings.time_zone_region.clone(),
             session_params: std::collections::BTreeMap::new(),
             empty_string_as_null: self.empty_string_as_null,
             autocommit: false,

@@ -83,6 +83,11 @@ pub struct EffectiveRights {
     pub(crate) read_only: bool,
     /// The open transaction is `READ ONLY`.
     pub(crate) txn_read_only: bool,
+    /// Immutable language/name-scope context of the stored definition whose
+    /// frame is running (G13.B/C). It is independent of the rights basis: an
+    /// `AUTHID CURRENT_USER` unit still resolves unqualified names in its
+    /// definition schema and dialect, only privileges follow the caller.
+    pub(crate) definition: Option<CreationContext>,
 }
 
 impl EffectiveRights {
@@ -93,6 +98,7 @@ impl EffectiveRights {
             basis: RightsBasis::Caller,
             read_only,
             txn_read_only,
+            definition: None,
         }
     }
 
@@ -108,7 +114,29 @@ impl EffectiveRights {
             basis: RightsBasis::Definer(owner.to_string()),
             read_only: self.read_only,
             txn_read_only: self.txn_read_only,
+            definition: None,
         }
+    }
+
+    /// The same rights framed by a stored definition's creation context.
+    pub(crate) fn with_definition(mut self, creation: CreationContext) -> Self {
+        self.definition = Some(creation);
+        self
+    }
+
+    /// The definition context currently framing this statement, if any.
+    pub(crate) fn definition(&self) -> Option<&CreationContext> {
+        self.definition.as_ref()
+    }
+
+    /// The schema unqualified names resolve in for this frame: the definition
+    /// schema when a stored definition is running, else the definer owner or
+    /// caller's current schema.
+    pub(crate) fn name_scope_schema(&self) -> Option<&str> {
+        self.definition
+            .as_ref()
+            .map(|creation| creation.schema.as_str())
+            .or_else(|| self.frame_schema())
     }
 
     /// The schema unqualified names resolve in while these rights run: the
@@ -126,6 +154,30 @@ impl EffectiveRights {
     /// session identity fields are not touched. This is the one place the
     /// frame decides name resolution.
     pub(crate) fn scoped_config<'a>(&self, config: &'a SessionConfig) -> Cow<'a, SessionConfig> {
+        if let Some(definition) = &self.definition {
+            // Definition language, schema and creation-captured binding
+            // settings replace the caller's; caller identity, session
+            // parameters and statement-local options stay the caller's.
+            let differs = definition.dialect != config.dialect
+                || definition.schema != config.schema
+                || definition.empty_string_as_null != config.empty_string_as_null
+                || definition.settings.date_format != config.date_format
+                || definition.settings.timestamp_format != config.timestamp_format
+                || definition.settings.time_zone_minutes != config.time_zone_minutes
+                || definition.settings.time_zone_region != config.time_zone_region;
+            if differs {
+                let mut scoped = config.clone();
+                scoped.dialect = definition.dialect;
+                scoped.schema = definition.schema.clone();
+                scoped.empty_string_as_null = definition.empty_string_as_null;
+                scoped.date_format = definition.settings.date_format.clone();
+                scoped.timestamp_format = definition.settings.timestamp_format.clone();
+                scoped.time_zone_minutes = definition.settings.time_zone_minutes;
+                scoped.time_zone_region = definition.settings.time_zone_region.clone();
+                return Cow::Owned(scoped);
+            }
+            return Cow::Borrowed(config);
+        }
         match self.frame_schema() {
             Some(schema) if schema != config.schema => {
                 let mut scoped = config.clone();
@@ -257,19 +309,63 @@ impl RightsContext {
         })
     }
 
-    /// The context a unit enters: the owner's, or the caller's under
-    /// `AUTHID CURRENT_USER`, after `EXECUTE` was checked against the caller.
+    /// The context of code owned by `owner` run with a persisted definition's
+    /// language/name-scope context (views, triggers).
+    pub(crate) fn definer_with_definition(
+        &self,
+        owner: &str,
+        creation: CreationContext,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            rights: self
+                .rights
+                .definer(owner, &self.security)
+                .with_definition(creation),
+            security: Arc::clone(&self.security),
+        })
+    }
+
+    /// The context a unit enters: dependencies and `EXECUTE` are validated
+    /// against the caller, then the unit runs with the owner's principal
+    /// (definer, verified by stable owner id) or the caller's (current-user)
+    /// while switching only its persisted language/name-scope context.
     pub(crate) fn enter(
         self: &Arc<Self>,
         unit: &crate::plsql::UnitIdentity,
     ) -> Result<Arc<Self>, DbError> {
+        for reference in unit.references.iter() {
+            if !reference.is_valid(&self.security) {
+                return Err(DbError::InvalidObject(format!(
+                    "stored unit {}.{} was compiled against {}.{} which changed, was dropped or was recreated",
+                    unit.owner, unit.name, reference.target_schema, reference.target_name
+                )));
+            }
+        }
         self.rights
             .check_execute(&self.security, &unit.owner, &unit.name)?;
-        Ok(if unit.invoker_rights {
-            Arc::clone(self)
-        } else {
-            self.definer(&unit.owner)
-        })
+        if unit.rights == trixdb_catalog::RightsPolicy::CurrentUser {
+            return Ok(Arc::new(Self {
+                rights: self.rights.clone().with_definition(unit.creation.clone()),
+                security: Arc::clone(&self.security),
+            }));
+        }
+        // A user dropped and recreated under the same name is a different
+        // principal; a persisted owner id pins the definer identity.
+        if unit.owner_id != 0 {
+            let owner = self.security.principal(&unit.owner).ok_or_else(|| {
+                no_longer_exists(&unit.owner)
+            })?;
+            if owner.id != unit.owner_id {
+                return Err(no_longer_exists(&unit.owner));
+            }
+        }
+        Ok(Arc::new(Self {
+            rights: self
+                .rights
+                .definer(&unit.owner, &self.security)
+                .with_definition(unit.creation.clone()),
+            security: Arc::clone(&self.security),
+        }))
     }
 }
 
@@ -291,8 +387,13 @@ impl Frames {
     }
 
     /// Enter `unit`: `EXECUTE` is checked against the current frame, then the
-    /// unit's own frame is pushed.
+    /// unit's own frame is pushed. Nesting is bounded so self-recursive and
+    /// mutually recursive definitions fail explicitly instead of exhausting
+    /// the host stack (G13.B).
     pub(crate) fn enter(&mut self, unit: &crate::plsql::UnitIdentity) -> Result<(), DbError> {
+        if self.stack.len() >= 32 {
+            return Err(crate::dialect::oracle::raise::recursive_sql_depth(32));
+        }
         let next = self.current().enter(unit)?;
         self.stack.push(next);
         Ok(())
@@ -307,7 +408,10 @@ impl Frames {
 
     /// The schema names resolve in now.
     pub(crate) fn schema<'a>(&'a self, session_schema: &'a str) -> &'a str {
-        self.current().rights.frame_schema().unwrap_or(session_schema)
+        self.current()
+            .rights
+            .name_scope_schema()
+            .unwrap_or(session_schema)
     }
 
     /// The session configuration as the current frame sees it.

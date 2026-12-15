@@ -154,8 +154,25 @@ fn sequence_and_view_roundtrips() {
         query_sql: "SELECT 1 FROM DUAL".into(),
         creation: trixdb_sql::config::CreationContext::capture(&trixdb_sql::SessionConfig::oracle()),
         columns: vec![ColumnDef::visible("X", DataType::Bool, true)],
+        references: std::sync::Arc::from(Vec::new().into_boxed_slice()),
     };
     assert_eq!(decode_view(&encode_view(&view)).unwrap(), view);
+}
+
+#[test]
+fn legacy_program_unit_source_decodes_with_oracle_context_and_roundtrips() {
+    use trixdb_sql::catalog::ProgramUnitKind;
+    use trixdb_sql::catalog_codec::{decode_program_unit, encode_program_unit};
+    let legacy = b"CREATE OR REPLACE PROCEDURE P IS BEGIN NULL; END;";
+    let unit = decode_program_unit(legacy, "APP", ProgramUnitKind::Procedure, "P").unwrap();
+    assert_eq!(unit.source.as_bytes(), legacy);
+    assert_eq!(unit.creation.dialect, trixdb_core::Dialect::Oracle);
+    assert_eq!(unit.creation.schema, "APP");
+    assert_eq!(unit.rights, trixdb_sql::catalog::RightsPolicy::Definer);
+    assert_eq!(unit.version, 0);
+    let encoded = encode_program_unit(&unit);
+    let decoded = decode_program_unit(&encoded, "APP", ProgramUnitKind::Procedure, "P").unwrap();
+    assert_eq!(decoded, unit);
 }
 
 #[test]

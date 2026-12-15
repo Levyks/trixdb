@@ -1,9 +1,12 @@
 //! SQL statement splitting, sqlparser integration, and Oracle clause extensions.
 
+use std::sync::Arc;
+
 use sqlparser::ast::{BinaryOperator, Expr, Ident, ObjectName, Statement, Value};
 use sqlparser::dialect::{MySqlDialect, OracleDialect};
 use sqlparser::parser::Parser;
 use trixdb_core::{DbError, IntervalUnit};
+use trixdb_core::sqltext::OriginMap;
 
 use trixdb_core::Dialect;
 use trixdb_core::datetime::parse_timestamp;
@@ -31,7 +34,12 @@ pub struct PartitionClause {
 pub struct ParsedStatement {
     pub statement: Statement,
     pub partition_clause: Option<PartitionClause>,
-    pub original_sql: String,
+    /// Immutable original source text as sent (after leading comments), never
+    /// rewritten or reconstructed from a formatted AST (G14.C).
+    pub original_sql: Arc<str>,
+    /// Byte-accurate origin map from frontend nodes/extensions to the original
+    /// source spans (G14.A/C).
+    pub origin: OriginMap,
     /// Lexical bind-slot assignment fixed at parse time. Every placeholder
     /// occurrence in `statement` is an internal occurrence token resolvable
     /// through this layout; slots can never depend on visitation order.
@@ -178,12 +186,15 @@ impl ParsedStatement {
         bind_layout: crate::params::BindLayout,
         extension: Option<StatementExtension>,
     ) -> Self {
+        let mut origin = OriginMap::default();
+        let _ = origin.record(0, 0, sql.len(), sql.len());
         Self {
             statement: Statement::Discard {
                 object_type: sqlparser::ast::DiscardObject::ALL,
             },
             partition_clause: None,
-            original_sql: sql.to_string(),
+            original_sql: Arc::from(sql),
+            origin,
             bind_layout,
             account: None,
             for_update_wait: None,
@@ -1098,7 +1109,10 @@ fn is_plain_statement(sql: &str) -> bool {
 
 pub fn parse_statement(sql: &str, dialect: Dialect) -> Result<ParsedStatement, DbError> {
     let sql = skip_leading_comments(sql);
-    if crate::security::account_dialect(dialect)
+    // Closed frontend dispatch happens once here, at statement compilation
+    // entry (G14.B). The rest of parsing and binding receives one frontend.
+    let frontend = crate::dialect::Frontend::for_dialect(dialect);
+    if frontend.supports_account_statements()
         && let Some(account) = crate::account::parse(sql)
     {
         return Ok(ParsedStatement {
@@ -1167,11 +1181,11 @@ pub fn parse_statement(sql: &str, dialect: Dialect) -> Result<ParsedStatement, D
     // the planner ever visits an expression.
     let parse_with = |text: &str| -> Result<(Vec<Statement>, crate::params::BindLayout), DbError> {
         let scanned = crate::params::scan_statement(text, dialect)?;
-        let parsed = match dialect {
-            Dialect::Oracle => Parser::new(&OracleDialect {})
+        let parsed = match &frontend {
+            crate::dialect::Frontend::Oracle(_) => Parser::new(&OracleDialect {})
                 .with_tokens_with_locations(scanned.tokens)
                 .parse_statements(),
-            Dialect::MySql => Parser::new(&MySqlDialect {})
+            crate::dialect::Frontend::MySql(_) => Parser::new(&MySqlDialect {})
                 .with_tokens_with_locations(scanned.tokens)
                 .parse_statements(),
         };
@@ -1266,14 +1280,17 @@ pub fn parse_statement(sql: &str, dialect: Dialect) -> Result<ParsedStatement, D
         )));
     }
     let mut statement = statements.remove(0);
-    match dialect {
-        Dialect::Oracle => pin_source_headings(&mut statement, original),
-        Dialect::MySql => pin_mysql_headings(&mut statement, original),
+    match &frontend {
+        crate::dialect::Frontend::Oracle(_) => pin_source_headings(&mut statement, original),
+        crate::dialect::Frontend::MySql(_) => pin_mysql_headings(&mut statement, original),
     }
+    let mut origin = OriginMap::default();
+    origin.record(0, 0, original.len(), original.len())?;
     Ok(ParsedStatement {
         statement,
         partition_clause,
-        original_sql: original.to_string(),
+        original_sql: Arc::from(original),
+        origin,
         bind_layout,
         account: None,
         for_update_wait,
@@ -2699,7 +2716,7 @@ mod tests {
     fn parse_statement_preserves_unicode_sql_text() {
         let sql = "select 'café 🚀 ' as txt from dual";
         let parsed = parse_statement(sql, Dialect::Oracle).unwrap();
-        assert_eq!(parsed.original_sql, sql);
+        assert_eq!(&*parsed.original_sql, sql);
     }
 
     #[test]

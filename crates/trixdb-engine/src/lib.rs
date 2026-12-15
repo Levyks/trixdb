@@ -17,7 +17,7 @@ use trixdb_core::{DbError, Diagnostic, Dialect, Fault, Row, Value};
 use trixdb_storage::{Storage, Transaction};
 
 pub use classify::{GuardSqlClass, classify_for_guard, enforce_guard_sql};
-pub use invocation::{Invocation, MAX_NESTED_INVOCATION_DEPTH};
+pub use invocation::{Invocation, MAX_CAUSE_CHAIN, MAX_NESTED_INVOCATION_DEPTH};
 pub use lifecycle::{LanguageState, LastResult, OpenOptions, Scope, ScopeId, TxnState};
 
 // Re-export the engine runtime types owned by the engine layer.

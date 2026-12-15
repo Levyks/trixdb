@@ -389,6 +389,85 @@ fn relations(statement: &Statement, context: &CreationContext) -> Vec<(String, S
     found
 }
 
+/// Record concrete catalog dependency identities for a stored view definition
+/// at creation time (G13.B). Only targets that exist now become edges; each
+/// edge records the object id/version so drop/recreate/change invalidates.
+pub(crate) fn collect_view_dependencies(
+    catalog: &CatalogState,
+    statement: &Statement,
+    context: &CreationContext,
+) -> Result<Vec<trixdb_catalog::Dependency>, DbError> {
+    use trixdb_catalog::{Dependency, DependencyKind};
+    let mut dependencies: Vec<Dependency> = Vec::new();
+    let mut add = |dep: Dependency| {
+        if !dependencies.iter().any(|existing| {
+            existing.target_schema == dep.target_schema
+                && existing.target_name == dep.target_name
+                && existing.kind == dep.kind
+        }) {
+            dependencies.push(dep);
+        }
+    };
+    let mut seen_relations = BTreeSet::new();
+    for (schema, name) in relations(statement, context) {
+        let (schema, name) = catalog.resolve_object_name(&schema, &name);
+        if !seen_relations.insert((schema.clone(), name.clone())) {
+            continue;
+        }
+        if let Some(table) = catalog.table(&schema, &name) {
+            add(Dependency {
+                target_schema: schema,
+                target_name: name,
+                target_id: Some(table.id),
+                target_version: u64::from(table.id),
+                kind: DependencyKind::Table,
+            });
+        } else if let Some(view) = catalog.view(&schema, &name) {
+            add(Dependency {
+                target_schema: schema,
+                target_name: name,
+                target_id: Some(view.id),
+                target_version: u64::from(view.id),
+                kind: DependencyKind::View,
+            });
+        }
+    }
+    for (schema, name) in sequences(statement, context) {
+        let (schema, name) = catalog.resolve_object_name(&schema, &name);
+        if let Some(sequence) = catalog.sequence(&schema, &name) {
+            add(Dependency {
+                target_schema: schema,
+                target_name: name,
+                target_id: Some(sequence.id),
+                target_version: u64::from(sequence.id),
+                kind: DependencyKind::Sequence,
+            });
+        }
+    }
+    for (owner, unit_name) in crate::routine::called_units(
+        statement,
+        catalog,
+        context.dialect,
+        &context.schema,
+        None,
+    ) {
+        use crate::catalog::ProgramUnitKind as Kind;
+        for kind in [Kind::Function, Kind::Procedure, Kind::PackageSpec] {
+            if let Some(unit) = catalog.program_unit(&owner, kind, &unit_name) {
+                add(Dependency {
+                    target_schema: unit.schema.clone(),
+                    target_name: unit.name.clone(),
+                    target_id: Some(unit.id as u32),
+                    target_version: unit.version,
+                    kind: DependencyKind::ProgramUnit,
+                });
+                break;
+            }
+        }
+    }
+    Ok(dependencies)
+}
+
 fn sequences(statement: &Statement, context: &CreationContext) -> Vec<(String, String)> {
     let mut found = Vec::new();
     let _ = visit_expressions(statement, |expr| {
@@ -746,7 +825,7 @@ fn trigger_table_schema(
 
 /// Whether statements in this dialect can carry account syntax.
 pub(crate) fn account_dialect(dialect: Dialect) -> bool {
-    dialect == Dialect::Oracle
+    crate::dialect::Frontend::for_dialect(dialect).supports_account_statements()
 }
 
 /// The system privileges that create a program unit in the user's own schema,

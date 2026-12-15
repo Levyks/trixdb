@@ -4,6 +4,8 @@ use trixdb_catalog::{CreationContext, Definition, RightsPolicy};
 use trixdb_core::DbError;
 
 pub const MAX_NESTED_INVOCATION_DEPTH: u32 = 32;
+/// Bound on nested diagnostic cause entries rendered for the outer caller.
+pub const MAX_CAUSE_CHAIN: usize = 8;
 
 /// One nested execution frame for a persisted stored object (view, default,
 /// generated column, check, trigger, procedure, function, package).
@@ -17,6 +19,7 @@ pub struct Invocation<'a> {
     pub caller_user: &'a str,
     pub caller_read_only: bool,
     pub depth: u32,
+    cause_chain: Vec<String>,
 }
 
 impl<'a> Invocation<'a> {
@@ -39,7 +42,35 @@ impl<'a> Invocation<'a> {
             caller_user,
             caller_read_only,
             depth,
+            cause_chain: Vec::new(),
         })
+    }
+
+    /// Enter after validating recorded dependency versions on the current
+    /// catalog cut, so a dropped/recreated dependency never runs stale code
+    /// (G13.B).
+    pub fn enter_checked(
+        definition: &'a Definition,
+        caller_user: &'a str,
+        caller_read_only: bool,
+        parent_depth: u32,
+        catalog: &trixdb_catalog::CatalogState,
+    ) -> Result<Self, DbError> {
+        definition.validate_dependencies(catalog)?;
+        Self::enter(definition, caller_user, caller_read_only, parent_depth)
+    }
+
+    /// Record one bounded cause entry for diagnostics rendered for the outer
+    /// caller (G13.C). Existing entries are preserved up to [`MAX_CAUSE_CHAIN`].
+    pub fn record_cause(&mut self, cause: impl Into<String>) {
+        if self.cause_chain.len() < MAX_CAUSE_CHAIN {
+            self.cause_chain.push(cause.into());
+        }
+    }
+
+    /// The bounded nested cause chain (outer -> inner).
+    pub fn cause_chain(&self) -> &[String] {
+        &self.cause_chain
     }
 
     /// Effective schema / language context used to parse and bind unqualified

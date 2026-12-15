@@ -202,9 +202,13 @@ pub(super) fn builtin_def(dialect: Dialect, name: &str) -> Option<BuiltinDef> {
             "SQRT" => Some(scalar(ScalarFunc::Sqrt(SqrtNegativeMode::ReturnNull), 1, 1)),
             "UCASE" => Some(scalar(ScalarFunc::Upper, 1, 1)),
             "LCASE" => Some(scalar(ScalarFunc::Lower, 1, 1)),
-            name if super::mysql_basic::Basic::lookup(name).is_some() => {
-                let (basic, min_args, max_args) = super::mysql_basic::Basic::lookup(name)?;
-                Some(scalar(ScalarFunc::MySql(MySqlFunc::Basic(basic)), min_args, max_args))
+            name if trixdb_dialect_mysql::functions::lookup_basic(name).is_some() => {
+                let (basic, sig) = trixdb_dialect_mysql::functions::lookup_basic(name)?;
+                Some(scalar(
+                    ScalarFunc::MySql(MySqlFunc::Basic(basic)),
+                    sig.min_args,
+                    sig.max_args,
+                ))
             }
             "LAST_DAY" => Some(scalar(ScalarFunc::LastDay { strip_time: true }, 1, 1)),
             _ => None,
@@ -282,7 +286,7 @@ pub(super) fn scalar_data_type(func: ScalarFunc, args: &[BoundExpr]) -> DataType
                 DataType::Varchar { max_len: None }
             }
             MySqlFunc::UuidToBin => DataType::Bytes,
-            MySqlFunc::Basic(basic) => basic.data_type(),
+            MySqlFunc::Basic(basic) => super::mysql_basic::basic_data_type(basic),
         },
         ScalarFunc::LastDay { strip_time } => {
             if strip_time {

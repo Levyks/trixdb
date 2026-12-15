@@ -25,19 +25,16 @@ use trixdb_core::Dialect;
 /// object resolution is a future resolution-policy variant — it requires
 /// per-dialect resolution keys, which the spelling-preserving catalog makes
 /// representable but the parse-fold alone cannot express.
-pub fn normalize_ident(ident: &Ident, _dialect: Dialect) -> String {
-    match ident.quote_style {
-        Some('"') => ident.value.clone(),
-        _ => ident.value.to_uppercase(),
-    }
+pub fn normalize_ident(ident: &Ident, dialect: Dialect) -> String {
+    crate::dialect::Frontend::for_dialect(dialect).normalize_ident(ident)
 }
 
 /// Normalize an already available identifier string to its canonical lookup
 /// key. Use this only for names synthesized internally or supplied through
 /// session configuration; these are always treated as ordinary unquoted
 /// spellings.
-pub fn fold_unquoted(name: &str, _dialect: Dialect) -> String {
-    name.to_uppercase()
+pub fn fold_unquoted(name: &str, dialect: Dialect) -> String {
+    crate::dialect::Frontend::for_dialect(dialect).fold_unquoted(name)
 }
 
 /// Convert a possibly qualified object name to `(schema, object)`.

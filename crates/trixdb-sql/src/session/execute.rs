@@ -88,6 +88,8 @@ pub(crate) struct StatementEnv<'a> {
     /// Session values captured once for this statement. Nested statements
     /// receive their own frame.
     pub(crate) slots: &'a trixdb_ir::RuntimeSlotFrame,
+    /// Session-owned compiled trigger headers keyed by version/dependencies.
+    pub(crate) trigger_cache: &'a crate::trigger::TriggerHeaderCache,
 }
 
 impl<'a> StatementEnv<'a> {
@@ -107,6 +109,7 @@ impl<'a> StatementEnv<'a> {
             trigger_depth: std::cell::Cell::new(self.trigger_depth.get()),
             fault_row: std::cell::Cell::new(None),
             slots: self.slots,
+            trigger_cache: self.trigger_cache,
         }
     }
 }
@@ -124,7 +127,7 @@ impl crate::trigger::TriggerDriver for SessionTriggers<'_, '_> {
     fn run(
         &self,
         txn: &mut Transaction,
-        owner: &str,
+        unit: &crate::catalog::ProgramUnitDef,
         header: &crate::plsql::TriggerHeader,
         event: crate::plsql::TriggerEvent,
         old: Option<Vec<(String, Value)>>,
@@ -135,11 +138,17 @@ impl crate::trigger::TriggerDriver for SessionTriggers<'_, '_> {
         if depth >= MAX_DEPTH {
             return Err(crate::dialect::oracle::raise::recursive_sql_depth(MAX_DEPTH));
         }
+        // Validate recorded dependencies against the statement's cut before
+        // any trigger effect (G13.B).
+        unit.definition().validate_dependencies(self.env.catalog)?;
         self.env.trigger_depth.set(depth + 1);
         // A trigger body always runs with the rights of the schema that owns
-        // the trigger, whoever fired it, on the security view of the firing
-        // statement. Session restrictions carry over.
-        let frame = self.authorized.context().definer(owner);
+        // the trigger, under its persisted creation context, on the security
+        // view of the firing statement. Session restrictions carry over.
+        let frame = self
+            .authorized
+            .context()
+            .definer_with_definition(&unit.schema, unit.creation.clone());
         let mut host = TriggerHost {
             env: self.env,
             authorized: self.authorized,
@@ -152,6 +161,13 @@ impl crate::trigger::TriggerDriver for SessionTriggers<'_, '_> {
         let result = crate::plsql::run_trigger(&mut host, header, event, old, new);
         self.env.trigger_depth.set(depth);
         result
+    }
+
+    fn cached_trigger_header(
+        &self,
+        unit: &crate::catalog::ProgramUnitDef,
+    ) -> Result<Arc<crate::plsql::TriggerHeader>, DbError> {
+        self.env.trigger_cache.header(unit)
     }
 }
 
@@ -171,14 +187,11 @@ struct TriggerHost<'a, 'e> {
 
 impl TriggerHost<'_, '_> {
     fn run(&mut self, sql: &str, binds: &[Value]) -> Result<StatementOutput, DbError> {
-        // Trigger bodies always parse and bind under their persisted definition
-        // language context (Oracle PL/SQL triggers keep Oracle dialect & owner
-        // schema even when fired by a MySQL caller — G13.B/C).
-        let def_dialect = trixdb_core::Dialect::Oracle;
-        let parsed = crate::parser::parse_statement(sql, def_dialect)?;
-        let mut def_config = self.frames.current().scoped_config(self.env.config).into_owned();
-        def_config.dialect = def_dialect;
-        def_config.empty_string_as_null = true;
+        // Trigger bodies parse and bind under their persisted definition
+        // language/schema/settings context, independent of the firing caller's
+        // dialect (G13.B/C).
+        let def_config = self.frames.config(self.env.config).into_owned();
+        let parsed = crate::parser::parse_statement(sql, def_config.dialect)?;
         let nested = Authorized::authorize_nested(
             self.authorized,
             self.frames.current(),
@@ -199,6 +212,7 @@ impl TriggerHost<'_, '_> {
             trigger_depth: std::cell::Cell::new(self.env.trigger_depth.get()),
             fault_row: std::cell::Cell::new(None),
             slots: &nested_slots,
+            trigger_cache: self.env.trigger_cache,
         };
         let mut compiled = None;
         let mut churn = Vec::new();
@@ -998,6 +1012,7 @@ impl Session {
                     trigger_depth: std::cell::Cell::new(0),
                     fault_row: std::cell::Cell::new(None),
                     slots: &statement_slots,
+                    trigger_cache: &self.trigger_cache,
                 };
                 let outcome = Self::execute_statement(
                     &env,
@@ -3105,9 +3120,10 @@ fn instead_of_insert(
     let headers: Vec<_> = crate::trigger::triggers_on(env.catalog, schema, name)
         .iter()
         .filter_map(|unit| {
-            crate::plsql::parse_trigger(&unit.source)
+            env.trigger_cache
+                .header(unit)
                 .ok()
-                .map(|header| (header, unit.schema.clone()))
+                .map(|header| (header, std::sync::Arc::clone(unit)))
         })
         .filter(|(header, _)| {
             header.timing == crate::plsql::TriggerTiming::InsteadOf
@@ -3133,10 +3149,10 @@ fn instead_of_insert(
         for (index, value) in targets.iter().zip(values) {
             image[*index].1 = crate::values::coerce_value(value, &view.columns[*index].data_type)?;
         }
-        for (header, owner) in &headers {
+        for (header, unit) in &headers {
             triggers.run(
                 txn,
-                owner,
+                unit,
                 header,
                 crate::plsql::TriggerEvent::Insert,
                 None,

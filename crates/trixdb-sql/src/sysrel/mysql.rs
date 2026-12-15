@@ -824,11 +824,9 @@ impl SystemRelationProvider for MySqlSystemRelations {
         parts: &[String],
         _session: &crate::config::SessionConfig,
     ) -> Option<ResolvedSystemRelation> {
-        let name = match parts {
-            [schema, name] if schema == "INFORMATION_SCHEMA" => name.clone(),
-            _ => return None,
-        };
-        let table = relation_for_name(&name)?;
+        // Qualification and name rules are owned by the MySQL frontend (G14.B/D).
+        let name = trixdb_dialect_mysql::relations::resolve_virtual_relation(parts)?;
+        let table = relation_for_name(name)?;
         Some(ResolvedSystemRelation {
             relation: Arc::new(IsRelation { table }),
             qualifier: format!("information_schema.{name}"),

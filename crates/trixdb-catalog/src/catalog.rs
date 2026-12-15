@@ -39,6 +39,11 @@ const META_TABLE_EXT_CATALOG: u8 = 0x21;
 /// Key layout: [0x22, kind, schema..., 0, name...], Value: the source text.
 const META_PROGRAM_UNIT_CATALOG: u8 = 0x22;
 
+pub use crate::creation::{
+    BindSettings, CreationContext, Definition, DefinitionKind, Dependency, DependencyKind,
+    RightsPolicy,
+};
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ColumnDef {
     pub name: String,
@@ -49,7 +54,7 @@ pub struct ColumnDef {
     /// time so deterministic literals and SYSDATE-style defaults both work.
     pub default_sql: Option<String>,
     /// Declared spelling exactly as written in the creating DDL (quotes
-    /// stripped), captured per architecture invariant 2 — the canonical
+    /// stripped), captured per architecture invariant 2 - the canonical
     /// `name` is the case-insensitive resolution key, never the identity.
     /// Empty means the spelling is the canonical key itself (older catalog
     /// objects predating capture, internal synthetic columns).
@@ -59,6 +64,11 @@ pub struct ColumnDef {
     /// The canonical `data_type` stays dialect-free; this is what MySQL
     /// clients are shown and held to. See `crate::mysql_type`.
     pub declared: String,
+    /// Creation context of this column's default expression (G13.A). The
+    /// column's CREATE TABLE context when the table was created, or the ALTER
+    /// context that added/replaced the default. `None` on legacy objects means
+    /// the owning table's creation context applies.
+    pub default_creation: Option<crate::creation::CreationContext>,
 }
 
 impl ColumnDef {
@@ -71,6 +81,7 @@ impl ColumnDef {
             default_sql: None,
             spelling: String::new(),
             declared: String::new(),
+            default_creation: None,
         }
     }
 
@@ -94,6 +105,7 @@ impl ColumnDef {
             default_sql: None,
             spelling: String::new(),
             declared: String::new(),
+            default_creation: None,
         }
     }
 }
@@ -217,6 +229,9 @@ pub struct TableDef {
 pub struct CheckDef {
     pub name: String,
     pub expr_sql: String,
+    /// Context of the DDL that added this CHECK (G13.A); `None` on legacy
+    /// objects means the owning table's creation context.
+    pub creation: Option<crate::creation::CreationContext>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -348,11 +363,30 @@ pub struct ViewDef {
     /// text re-parses and re-binds against this context at every use, never
     /// the caller's dialect.
     pub creation: crate::creation::CreationContext,
+    /// Recorded dependency identities/versions for dropped/recreated object
+    /// invalidation (G13.B). Legacy views decode with no recorded edges.
+    #[serde(default)]
+    pub references: Arc<[crate::creation::Dependency]>,
 }
 
 impl ViewDef {
     pub fn qualified_name(&self) -> String {
         format!("{}.{}", self.schema, self.name)
+    }
+
+    /// Validate recorded view dependencies against `catalog` (G13.B).
+    pub fn validate_dependencies(&self, catalog: &CatalogState) -> Result<(), DbError> {
+        for reference in self.references.iter() {
+            if !reference.is_valid(catalog) {
+                return Err(DbError::InvalidObject(format!(
+                    "{} has errors: referenced {}.{} changed, was dropped or was recreated",
+                    self.qualified_name(),
+                    reference.target_schema,
+                    reference.target_name
+                )));
+            }
+        }
+        Ok(())
     }
 
     /// The declared spelling when captured, else the canonical key.
@@ -454,13 +488,53 @@ impl ProgramUnitKind {
 }
 
 /// A stored PL/SQL program unit. The source is the full `CREATE` text; it is
-/// parsed when the unit runs, so replacing a unit takes effect immediately.
+/// parsed under the persisted creation context, so replacing a unit takes
+/// effect immediately and callers in another dialect never rebind it under
+/// their own language.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProgramUnitDef {
     pub schema: String,
     pub name: String,
     pub kind: ProgramUnitKind,
     pub source: String,
+    /// Stable definition identity (G13.A).
+    pub id: u64,
+    /// Captured creation language/schema/settings (G13.A).
+    pub creation: crate::creation::CreationContext,
+    /// Effective rights policy (`AUTHID`); triggers are always definer rights.
+    pub rights: crate::creation::RightsPolicy,
+    /// Stable owner/principal id at creation (G13.A). Zero for legacy units
+    /// or schemas without a registered namespace identity.
+    pub owner_id: u64,
+    /// Revision counter incremented on every CREATE OR REPLACE (G13.B).
+    pub version: u64,
+    /// Recorded dependencies used to validate and invalidate compiled code.
+    pub references: Arc<[crate::creation::Dependency]>,
+}
+
+impl ProgramUnitDef {
+    pub fn definition_kind(&self) -> crate::creation::DefinitionKind {
+        use crate::creation::DefinitionKind;
+        use ProgramUnitKind as Kind;
+        match self.kind {
+            Kind::Procedure => DefinitionKind::Procedure,
+            Kind::Function => DefinitionKind::Function,
+            Kind::PackageSpec | Kind::PackageBody => DefinitionKind::Package,
+            Kind::Trigger => DefinitionKind::Trigger,
+        }
+    }
+
+    pub fn definition(&self) -> crate::creation::Definition {
+        crate::creation::Definition {
+            id: self.id,
+            kind: self.definition_kind(),
+            source: Arc::from(self.source.as_str()),
+            creation: self.creation.clone(),
+            rights: self.rights,
+            owner_id: self.owner_id,
+            references: Arc::clone(&self.references),
+        }
+    }
 }
 
 /// Persistent definition of an Oracle synonym (`CREATE SYNONYM`).
@@ -507,11 +581,18 @@ pub struct ColumnExtras {
     pub generated_expr_sql: Option<String>,
     #[serde(default)]
     pub identity: Option<IdentityDef>,
+    /// Context of the DDL that added the generated expression (G13.A); `None`
+    /// on legacy objects means the owning table's creation context.
+    #[serde(default)]
+    pub generated_creation: Option<crate::creation::CreationContext>,
 }
 
 impl ColumnExtras {
     pub fn is_empty(&self) -> bool {
-        !self.default_on_null && self.generated_expr_sql.is_none() && self.identity.is_none()
+        !self.default_on_null
+            && self.generated_expr_sql.is_none()
+            && self.identity.is_none()
+            && self.generated_creation.is_none()
     }
 }
 
@@ -1469,21 +1550,15 @@ fn decode_program_unit_key(key: &[u8]) -> Result<(String, ProgramUnitKind, Strin
 
 fn decode_program_unit_entry(key: &[u8], value: &[u8]) -> Result<ProgramUnitDef, DbError> {
     let (schema, kind, name) = decode_program_unit_key(key)?;
-    let source = String::from_utf8(value.to_vec())
-        .map_err(|_| DbError::Storage("invalid UTF-8 in program unit source".into()))?;
-    Ok(ProgramUnitDef {
-        schema,
-        name,
-        kind,
-        source,
-    })
+    crate::catalog_codec::decode_program_unit(value, &schema, kind, &name)
 }
 
 pub fn persist_program_unit(txn: &mut Transaction, unit: &ProgramUnitDef) {
+    let payload = crate::catalog_codec::encode_program_unit(unit);
     txn.put(
         0,
         program_unit_catalog_key(&unit.schema, unit.kind, &unit.name),
-        unit.source.as_bytes().to_vec(),
+        payload,
     );
 }
 

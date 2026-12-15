@@ -9,7 +9,10 @@ pub mod statistics;
 pub mod upgrade;
 
 pub use catalog::*;
-pub use creation::{CreationContext, Definition, DefinitionKind, Dependency, RightsPolicy};
+pub use creation::{
+    BindSettings, CreationContext, Definition, DefinitionKind, Dependency, DependencyKind,
+    RightsPolicy,
+};
 pub use principal::{
     Action, BUILTIN_ROLES, CONNECT_ID, DBA_ID, GrantKey, META_GRANT, META_PRINCIPAL, ObjectClass,
     PUBLIC_ID, Principal, PrincipalKind, Privilege, RESOURCE_ID, SYS_ID, SYSTEM_PRIVILEGES,

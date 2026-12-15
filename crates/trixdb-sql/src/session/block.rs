@@ -250,7 +250,11 @@ impl PlsqlHost for SessionHost<'_> {
     fn enter_routine(&mut self, unit: &crate::plsql::UnitIdentity) -> Result<(), DbError> {
         // EXECUTE is checked for the rights running now, on the grants current
         // now; the unit then runs with its owner's rights (or the caller's
-        // under AUTHID CURRENT_USER). USER stays the session's user.
+        // under AUTHID CURRENT_USER), in its persisted language/name scope.
+        // USER stays the session's user. Nesting is bounded (G13.B).
+        if self.session.definer_frames.len() >= 32 {
+            return Err(crate::dialect::oracle::raise::recursive_sql_depth(32));
+        }
         let cut = self
             .session
             .pinned_catalog

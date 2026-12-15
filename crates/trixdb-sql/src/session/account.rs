@@ -255,6 +255,7 @@ impl Session {
         self.last_fault_row = None;
         self.cancel_handle.clear();
         self.text_cache = TextCache::new();
+        self.trigger_cache.clear();
         self.instrumentation.controls = crate::controls::PlanControls::default();
         self.instrumentation.stats.reset();
         self.sequence_currval = crate::seqproj::SequenceCurrval::new();
