@@ -194,9 +194,12 @@ impl Executor for ProjectExec {
         let direct = self.direct_projection.clone();
         let expressions = &self.expressions;
         let append_input_row = self.append_input_row;
+        let width = self.schema.len();
+        let mut projected = RowBuf::with_capacity(width);
         self.input.drain(&mut |row| {
-            let mut projected = if let Some(indexes) = &direct {
-                let mut values = Vec::with_capacity(indexes.len());
+            let values = projected.values_mut();
+            values.clear();
+            if let Some(indexes) = &direct {
                 for index in indexes {
                     let Some(value) = row.values.get(*index) else {
                         return Err(DbError::Internal(format!(
@@ -205,18 +208,15 @@ impl Executor for ProjectExec {
                     };
                     values.push(value.clone());
                 }
-                Row::new(values)
             } else {
-                let mut values = Vec::with_capacity(expressions.len());
                 for expression in expressions {
                     values.push(expression.eval(row, None)?);
                 }
                 if append_input_row {
                     values.extend(row.values.iter().cloned());
                 }
-                Row::new(values)
-            };
-            sink(&mut projected)
+            }
+            sink(projected.as_row_mut())
         })
     }
 }

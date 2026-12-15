@@ -1308,20 +1308,162 @@ impl Executor for MergeJoinExec {
     }
 }
 
+const EMPTY_BUCKET: u32 = u32::MAX;
+
+#[derive(Clone, Copy)]
+struct BucketSpan {
+    head: u32,
+    tail: u32,
+}
+
 enum JoinHashIndex {
-    Int(FxHashMap<i64, Vec<usize>>),
-    Str(FxHashMap<String, Vec<usize>>),
-    Generic(FxHashMap<u64, Vec<usize>>),
+    Int(FxHashMap<i64, BucketSpan>),
+    Str(FxHashMap<String, BucketSpan>),
+    Generic(FxHashMap<u64, BucketSpan>),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SplitTruth {
+    Bool(bool),
+    Null,
+    Fallback,
+}
+
+#[inline]
+fn split_col_or_lit<'a>(
+    expr: &'a BoundExpr,
+    left: &'a [Value],
+    right: &'a [Value],
+) -> Option<&'a Value> {
+    match expr {
+        BoundExpr::Column { index, .. } => {
+            if *index < left.len() {
+                left.get(*index)
+            } else {
+                right.get(*index - left.len())
+            }
+        }
+        BoundExpr::Literal(v) => Some(v),
+        _ => None,
+    }
+}
+
+#[inline]
+fn eval_split_truth(
+    expr: &BoundExpr,
+    left: &[Value],
+    right: &[Value],
+) -> Result<SplitTruth, DbError> {
+    use sqlparser::ast::BinaryOperator;
+    match expr {
+        BoundExpr::IsNull { expr, negated } => {
+            let Some(v) = split_col_or_lit(expr, left, right) else {
+                return Ok(SplitTruth::Fallback);
+            };
+            Ok(SplitTruth::Bool(if *negated {
+                !v.is_null()
+            } else {
+                v.is_null()
+            }))
+        }
+        BoundExpr::Binary {
+            left: a,
+            op: BinaryOperator::And,
+            right: b,
+        } => {
+            let ta = eval_split_truth(a, left, right)?;
+            if ta == SplitTruth::Fallback {
+                return Ok(SplitTruth::Fallback);
+            }
+            let tb = eval_split_truth(b, left, right)?;
+            if tb == SplitTruth::Fallback {
+                return Ok(SplitTruth::Fallback);
+            }
+            Ok(match (ta, tb) {
+                (SplitTruth::Bool(false), _) | (_, SplitTruth::Bool(false)) => {
+                    SplitTruth::Bool(false)
+                }
+                (SplitTruth::Bool(true), SplitTruth::Bool(true)) => SplitTruth::Bool(true),
+                _ => SplitTruth::Null,
+            })
+        }
+        BoundExpr::Binary {
+            left: a,
+            op: BinaryOperator::Or,
+            right: b,
+        } => {
+            let ta = eval_split_truth(a, left, right)?;
+            if ta == SplitTruth::Fallback {
+                return Ok(SplitTruth::Fallback);
+            }
+            let tb = eval_split_truth(b, left, right)?;
+            if tb == SplitTruth::Fallback {
+                return Ok(SplitTruth::Fallback);
+            }
+            Ok(match (ta, tb) {
+                (SplitTruth::Bool(true), _) | (_, SplitTruth::Bool(true)) => {
+                    SplitTruth::Bool(true)
+                }
+                (SplitTruth::Bool(false), SplitTruth::Bool(false)) => SplitTruth::Bool(false),
+                _ => SplitTruth::Null,
+            })
+        }
+        BoundExpr::Binary { left: a, op, right: b }
+            if matches!(
+                op,
+                BinaryOperator::Eq
+                    | BinaryOperator::NotEq
+                    | BinaryOperator::Lt
+                    | BinaryOperator::LtEq
+                    | BinaryOperator::Gt
+                    | BinaryOperator::GtEq
+            ) =>
+        {
+            let (Some(va), Some(vb)) = (
+                split_col_or_lit(a, left, right),
+                split_col_or_lit(b, left, right),
+            ) else {
+                return Ok(SplitTruth::Fallback);
+            };
+            let Some(ord) = crate::expr::compare_sql_values(va, vb)? else {
+                return Ok(SplitTruth::Null);
+            };
+            let matched = match op {
+                BinaryOperator::Eq => ord == std::cmp::Ordering::Equal,
+                BinaryOperator::NotEq => ord != std::cmp::Ordering::Equal,
+                BinaryOperator::Lt => ord == std::cmp::Ordering::Less,
+                BinaryOperator::LtEq => ord != std::cmp::Ordering::Greater,
+                BinaryOperator::Gt => ord == std::cmp::Ordering::Greater,
+                BinaryOperator::GtEq => ord != std::cmp::Ordering::Less,
+                _ => unreachable!(),
+            };
+            Ok(SplitTruth::Bool(matched))
+        }
+        _ => Ok(SplitTruth::Fallback),
+    }
+}
+
+fn push_bucket(span_opt: Option<&mut BucketSpan>, next: &mut [u32], row_u32: u32) -> Option<BucketSpan> {
+    if let Some(span) = span_opt {
+        next[span.tail as usize] = row_u32;
+        span.tail = row_u32;
+        None
+    } else {
+        Some(BucketSpan {
+            head: row_u32,
+            tail: row_u32,
+        })
+    }
 }
 
 pub struct HashJoinExec {
     left: Box<dyn Executor>,
     right: Option<Box<dyn Executor>>,
     right_rows: Vec<Row>,
+    next_build_row: Vec<u32>,
     hash_index: JoinHashIndex,
     exact_bucket_match: bool,
-    probe_candidates: Vec<usize>,
-    probe_index: usize,
+    probe_cursor: u32,
     current_left_present: bool,
     left_scratch: RowBuf,
     left_width: usize,
@@ -1392,10 +1534,10 @@ impl HashJoinExec {
             left,
             right: Some(right),
             right_rows: Vec::new(),
+            next_build_row: Vec::new(),
             hash_index,
             exact_bucket_match,
-            probe_candidates: Vec::new(),
-            probe_index: 0,
+            probe_cursor: EMPTY_BUCKET,
             current_left_present: false,
             left_scratch: RowBuf::with_capacity(left_width),
             left_width,
@@ -1438,12 +1580,18 @@ impl HashJoinExec {
             self.limits
                 .account_row(self.examined, buf.as_row(), "hash join build")?;
             let row_index = self.right_rows.len();
+            let row_u32 = u32::try_from(row_index).map_err(|_| {
+                DbError::ResourceExceeded("hash join build side exceeds u32 index limit".into())
+            })?;
+            self.next_build_row.push(EMPTY_BUCKET);
             match &mut self.hash_index {
                 JoinHashIndex::Int(int_map) => {
                     let col = self.right_keys[0];
                     match &buf.values()[col] {
                         Value::Int64(k) => {
-                            int_map.entry(*k).or_default().push(row_index);
+                            if let Some(span) = push_bucket(int_map.get_mut(k), &mut self.next_build_row, row_u32) {
+                                int_map.insert(*k, span);
+                            }
                         }
                         Value::Null => {}
                         other => {
@@ -1455,16 +1603,10 @@ impl HashJoinExec {
                 }
                 JoinHashIndex::Str(str_map) => {
                     let col = self.right_keys[0];
-                    match &buf.values()[col] {
-                        Value::Varchar(s) => {
-                            if let Some(bucket) = str_map.get_mut(s.as_str()) {
-                                bucket.push(row_index);
-                            } else {
-                                str_map.insert(s.clone(), vec![row_index]);
-                            }
-                        }
-                        Value::Null => {}
-                        _ => {}
+                    if let Value::Varchar(s) = &buf.values()[col]
+                        && let Some(span) = push_bucket(str_map.get_mut(s.as_str()), &mut self.next_build_row, row_u32)
+                    {
+                        str_map.insert(s.clone(), span);
                     }
                 }
                 JoinHashIndex::Generic(hash_table) => {
@@ -1477,7 +1619,9 @@ impl HashJoinExec {
                     let has_null_key = coerced.iter().any(Value::is_null);
                     if !has_null_key {
                         let hash = hash_key_row(&coerced, &self.key_domains);
-                        hash_table.entry(hash).or_default().push(row_index);
+                        if let Some(span) = push_bucket(hash_table.get_mut(&hash), &mut self.next_build_row, row_u32) {
+                            hash_table.insert(hash, span);
+                        }
                     }
                     self.right_keys_coerced
                         .push((!has_null_key).then_some(coerced));
@@ -1510,73 +1654,86 @@ impl HashJoinExec {
         Row::new(values)
     }
 
-    fn key_matches(&self, right_index: usize) -> bool {
-        if self.exact_bucket_match {
+    fn key_matches_with(
+        exact_bucket_match: bool,
+        probe_key_values: Option<&[Value]>,
+        right_keys_coerced: &[Option<Vec<Value>>],
+        key_domains: &[Option<NumericDomain>],
+        right_index: usize,
+    ) -> bool {
+        if exact_bucket_match {
             return true;
         }
-        let Some(probe) = &self.probe_key_values else {
+        let Some(probe) = probe_key_values else {
             return false;
         };
-        let Some(Some(build)) = self.right_keys_coerced.get(right_index) else {
+        let Some(Some(build)) = right_keys_coerced.get(right_index) else {
             return false;
         };
-        key_rows_equal(probe, build, &self.key_domains)
+        key_rows_equal(probe, build, key_domains)
     }
 
-    fn residual_matches(&self, row: &Row) -> Result<bool, DbError> {
-        match &self.residual {
-            Some(predicate) => Ok(predicate.eval(row, None)?.truthy() == Some(true)),
-            None => Ok(true),
+    fn key_matches(&self, right_index: usize) -> bool {
+        Self::key_matches_with(
+            self.exact_bucket_match,
+            self.probe_key_values.as_deref(),
+            &self.right_keys_coerced,
+            &self.key_domains,
+            right_index,
+        )
+    }
+
+    fn probe_row(
+        hash_index: &JoinHashIndex,
+        left_keys: &[usize],
+        key_domains: &[Option<NumericDomain>],
+        left: &[Value],
+        probe_key_values: &mut Option<Vec<Value>>,
+    ) -> Result<u32, DbError> {
+        *probe_key_values = None;
+        match hash_index {
+            JoinHashIndex::Int(int_map) => {
+                let col = left_keys[0];
+                match &left[col] {
+                    Value::Int64(k) => Ok(int_map.get(k).map_or(EMPTY_BUCKET, |s| s.head)),
+                    Value::Null => Ok(EMPTY_BUCKET),
+                    other => Err(DbError::TypeMismatch(format!(
+                        "comparison domain integer input got {other:?}"
+                    ))),
+                }
+            }
+            JoinHashIndex::Str(str_map) => {
+                let col = left_keys[0];
+                Ok(if let Value::Varchar(s) = &left[col] {
+                    str_map.get(s.as_str()).map_or(EMPTY_BUCKET, |span| span.head)
+                } else {
+                    EMPTY_BUCKET
+                })
+            }
+            JoinHashIndex::Generic(hash_table) => {
+                let key_values = left_keys
+                    .iter()
+                    .map(|index| left[*index].clone())
+                    .collect::<Vec<_>>();
+                let coerced = coerce_key_row(&key_values, key_domains)?;
+                if coerced.iter().any(Value::is_null) {
+                    return Ok(EMPTY_BUCKET);
+                }
+                let hash = hash_key_row(&coerced, key_domains);
+                *probe_key_values = Some(coerced);
+                Ok(hash_table.get(&hash).map_or(EMPTY_BUCKET, |s| s.head))
+            }
         }
     }
 
     fn load_probe_candidates(&mut self) -> Result<(), DbError> {
-        self.probe_candidates.clear();
-        self.probe_index = 0;
-        self.probe_key_values = None;
-        let left = self.left_scratch.values();
-        match &self.hash_index {
-            JoinHashIndex::Int(int_map) => {
-                let col = self.left_keys[0];
-                match &left[col] {
-                    Value::Int64(k) => {
-                        if let Some(candidates) = int_map.get(k) {
-                            self.probe_candidates.extend_from_slice(candidates);
-                        }
-                    }
-                    Value::Null => {}
-                    other => {
-                        return Err(DbError::TypeMismatch(format!(
-                            "comparison domain integer input got {other:?}"
-                        )))
-                    }
-                }
-            }
-            JoinHashIndex::Str(str_map) => {
-                let col = self.left_keys[0];
-                if let Value::Varchar(s) = &left[col]
-                    && let Some(candidates) = str_map.get(s.as_str())
-                {
-                    self.probe_candidates.extend_from_slice(candidates);
-                }
-            }
-            JoinHashIndex::Generic(hash_table) => {
-                let key_values = self
-                    .left_keys
-                    .iter()
-                    .map(|index| left[*index].clone())
-                    .collect::<Vec<_>>();
-                let coerced = coerce_key_row(&key_values, &self.key_domains)?;
-                if coerced.iter().any(Value::is_null) {
-                    return Ok(());
-                }
-                let hash = hash_key_row(&coerced, &self.key_domains);
-                self.probe_key_values = Some(coerced);
-                if let Some(candidates) = hash_table.get(&hash) {
-                    self.probe_candidates.extend(candidates.iter().copied());
-                }
-            }
-        }
+        self.probe_cursor = Self::probe_row(
+            &self.hash_index,
+            &self.left_keys,
+            &self.key_domains,
+            self.left_scratch.values(),
+            &mut self.probe_key_values,
+        )?;
         Ok(())
     }
 }
@@ -1594,8 +1751,7 @@ impl Executor for HashJoinExec {
                 return Ok(true);
             }
             if !self.current_left_present {
-                self.probe_candidates.clear();
-                self.probe_index = 0;
+                self.probe_cursor = EMPTY_BUCKET;
                 self.current_left_matched = false;
                 self.emitted_left_null = false;
                 if self.left.next_into(&mut self.left_scratch)? {
@@ -1619,7 +1775,7 @@ impl Executor for HashJoinExec {
                 }
             }
 
-            if self.probe_index >= self.probe_candidates.len() {
+            if self.probe_cursor == EMPTY_BUCKET {
                 self.current_left_present = false;
                 if matches!(self.join_type, JoinType::Left | JoinType::Full)
                     && !self.current_left_matched
@@ -1632,19 +1788,161 @@ impl Executor for HashJoinExec {
                 continue;
             }
 
-            let right_index = self.probe_candidates[self.probe_index];
-            self.probe_index += 1;
+            let right_index = self.probe_cursor as usize;
+            self.probe_cursor = self.next_build_row[right_index];
             let right = &self.right_rows[right_index];
             if !self.key_matches(right_index) {
                 continue;
             }
-            Self::combine_into(self.left_scratch.as_row(), right, out.values_mut());
-            if self.residual_matches(out.as_row())? {
-                self.current_left_matched = true;
-                self.matched_right[right_index] = true;
-                return Ok(true);
+            match &self.residual {
+                None => {
+                    Self::combine_into(self.left_scratch.as_row(), right, out.values_mut());
+                    self.current_left_matched = true;
+                    self.matched_right[right_index] = true;
+                    return Ok(true);
+                }
+                Some(pred) => {
+                    match eval_split_truth(pred, self.left_scratch.values(), &right.values)? {
+                        SplitTruth::Bool(false) | SplitTruth::Null => continue,
+                        SplitTruth::Bool(true) => {
+                            Self::combine_into(self.left_scratch.as_row(), right, out.values_mut());
+                            self.current_left_matched = true;
+                            self.matched_right[right_index] = true;
+                            return Ok(true);
+                        }
+                        SplitTruth::Fallback => {
+                            Self::combine_into(self.left_scratch.as_row(), right, out.values_mut());
+                            if pred.eval(out.as_row(), None)?.truthy() == Some(true) {
+                                self.current_left_matched = true;
+                                self.matched_right[right_index] = true;
+                                return Ok(true);
+                            }
+                        }
+                    }
+                }
             }
         }
+    }
+
+    fn drain(
+        &mut self,
+        sink: &mut dyn FnMut(&mut Row) -> Result<(), DbError>,
+    ) -> Result<(), DbError> {
+        // Flush any buffered residual state first via next_into so resuming
+        // mid-iteration after a partial pull stays exact.
+        if self.current_left_present || !self.unmatched_right.is_empty() {
+            let mut buf = RowBuf::with_capacity(self.schema.len());
+            while self.next_into(&mut buf)? {
+                sink(buf.as_row_mut())?;
+            }
+            return Ok(());
+        }
+        self.initialize_right()?;
+        let hash_index = &self.hash_index;
+        let left_keys = &self.left_keys;
+        let key_domains = &self.key_domains;
+        let right_rows = &self.right_rows;
+        let next_build_row = &self.next_build_row;
+        let right_keys_coerced = &self.right_keys_coerced;
+        let exact_bucket_match = self.exact_bucket_match;
+        let residual = &self.residual;
+        let join_type = self.join_type;
+        let left_width = self.left_width;
+        let right_width = self.right_width;
+        let matched_right = &mut self.matched_right;
+        let mut probe_key_values: Option<Vec<Value>> = None;
+        let mut out = RowBuf::with_capacity(self.schema.len());
+
+        self.left.drain(&mut |left_row| {
+            let mut cursor = Self::probe_row(
+                hash_index,
+                left_keys,
+                key_domains,
+                &left_row.values,
+                &mut probe_key_values,
+            )?;
+            let mut left_matched = false;
+            let mut left_loaded = false;
+            while cursor != EMPTY_BUCKET {
+                let right_index = cursor as usize;
+                cursor = next_build_row[right_index];
+                if !Self::key_matches_with(
+                    exact_bucket_match,
+                    probe_key_values.as_deref(),
+                    right_keys_coerced,
+                    key_domains,
+                    right_index,
+                ) {
+                    continue;
+                }
+                let right = &right_rows[right_index];
+                let accept = match residual {
+                    None => true,
+                    Some(pred) => match eval_split_truth(pred, &left_row.values, &right.values)? {
+                        SplitTruth::Bool(b) => b,
+                        SplitTruth::Null => false,
+                        SplitTruth::Fallback => {
+                            let vals = out.values_mut();
+                            if !left_loaded {
+                                vals.clear();
+                                vals.extend_from_slice(&left_row.values);
+                                left_loaded = true;
+                            } else {
+                                vals.truncate(left_width);
+                            }
+                            vals.extend_from_slice(&right.values);
+                            let matched = pred.eval(out.as_row(), None)?.truthy() == Some(true);
+                            if matched {
+                                left_matched = true;
+                                matched_right[right_index] = true;
+                                sink(out.as_row_mut())?;
+                            }
+                            continue;
+                        }
+                    },
+                };
+                if accept {
+                    let vals = out.values_mut();
+                    if !left_loaded {
+                        vals.clear();
+                        vals.extend_from_slice(&left_row.values);
+                        left_loaded = true;
+                    } else {
+                        vals.truncate(left_width);
+                    }
+                    vals.extend_from_slice(&right.values);
+                    left_matched = true;
+                    matched_right[right_index] = true;
+                    sink(out.as_row_mut())?;
+                }
+            }
+            if !left_matched && matches!(join_type, JoinType::Left | JoinType::Full) {
+                let vals = out.values_mut();
+                vals.clear();
+                vals.reserve(left_width + right_width);
+                vals.extend_from_slice(&left_row.values);
+                vals.extend(std::iter::repeat_n(Value::Null, right_width));
+                sink(out.as_row_mut())?;
+            }
+            Ok(())
+        })?;
+
+        if matches!(join_type, JoinType::Right | JoinType::Full)
+            && !self.emitted_unmatched_right
+        {
+            self.emitted_unmatched_right = true;
+            for (index, right) in right_rows.iter().enumerate() {
+                if !matched_right[index] {
+                    let vals = out.values_mut();
+                    vals.clear();
+                    vals.reserve(left_width + right.values.len());
+                    vals.extend(std::iter::repeat_n(Value::Null, left_width));
+                    vals.extend_from_slice(&right.values);
+                    sink(out.as_row_mut())?;
+                }
+            }
+        }
+        Ok(())
     }
 }
 
@@ -1656,59 +1954,34 @@ impl Executor for HashJoinExec {
 /// so a small inner table is read once however many outer rows reference it.
 pub(crate) struct LookupJoinExec {
     left: Box<dyn Executor>,
+    state: LookupProbeState,
+    keep_unmatched: bool,
+    inner_width: usize,
+    schema: Vec<ColumnMeta>,
+    limits: OperatorLimits,
+    examined: u64,
+}
+
+struct LookupProbeState {
     probe: crate::rowstore::UniqueProbe,
     /// Outer column supplying each key column of the probe, in key order.
     left_keys: Vec<usize>,
     residual: Option<BoundExpr>,
-    keep_unmatched: bool,
-    inner_width: usize,
-    schema: Vec<ColumnMeta>,
     cache: FxHashMap<Vec<u8>, Option<Box<[Value]>>>,
     cache_bytes: u64,
     key: Vec<u8>,
     inner: Vec<Value>,
-    limits: OperatorLimits,
-    examined: u64,
 }
 
 /// Bytes of probed inner rows one join keeps.
 const LOOKUP_CACHE_BYTES: u64 = 4 * 1024 * 1024;
 
-impl LookupJoinExec {
-    pub(crate) fn new(
-        left: Box<dyn Executor>,
-        probe: crate::rowstore::UniqueProbe,
-        left_keys: Vec<usize>,
-        residual: Option<BoundExpr>,
-        keep_unmatched: bool,
-        inner_width: usize,
-        schema: Vec<ColumnMeta>,
-    ) -> Self {
-        Self {
-            left,
-            probe,
-            left_keys,
-            residual,
-            keep_unmatched,
-            inner_width,
-            schema,
-            cache: FxHashMap::default(),
-            cache_bytes: 0,
-            key: Vec::new(),
-            inner: Vec::new(),
-            limits: OperatorLimits::default(),
-            examined: 0,
-        }
-    }
-
-    pub(crate) fn with_limits(mut self, limits: OperatorLimits) -> Self {
-        self.limits = limits;
-        self
-    }
-
-    /// Append the inner row matching the outer values in `values`; false if
-    /// there is none.
-    fn append_match(&mut self, values: &mut Vec<Value>) -> Result<bool, DbError> {
+impl LookupProbeState {
+    /// Probe the inner table/cache for the outer values in `values`, checking
+    /// any pre-combine residual predicate BEFORE extending `values` with cloned
+    /// inner strings. Returns `true` when both match & residual succeed.
+    fn probe_and_match(&mut self, values: &mut Vec<Value>, cache_limit: u64) -> Result<bool, DbError> {
+        let outer_width = values.len();
         let mut keys = [&Value::Null; 4];
         let spilled;
         let keys: &[&Value] = if self.left_keys.len() <= keys.len() {
@@ -1727,20 +2000,46 @@ impl LookupJoinExec {
         if !self.probe.encode(keys, &mut self.key) {
             return Ok(false);
         }
-        if let Some(cached) = self.cache.get(&self.key) {
-            return Ok(match cached {
-                Some(row) => {
-                    values.extend_from_slice(row);
-                    true
+        let check_and_append =
+            |residual: Option<&BoundExpr>, values: &mut Vec<Value>, inner: &[Value]| -> Result<bool, DbError> {
+                match residual {
+                    None => {
+                        values.extend_from_slice(inner);
+                        Ok(true)
+                    }
+                    Some(pred) => match eval_split_truth(pred, values, inner)? {
+                        SplitTruth::Bool(false) | SplitTruth::Null => Ok(false),
+                        SplitTruth::Bool(true) => {
+                            values.extend_from_slice(inner);
+                            Ok(true)
+                        }
+                        SplitTruth::Fallback => {
+                            values.extend_from_slice(inner);
+                            let row = Row::new(std::mem::take(values));
+                            let ok = pred.eval(&row, None)?.truthy() == Some(true);
+                            *values = row.values;
+                            if !ok {
+                                values.truncate(outer_width);
+                            }
+                            Ok(ok)
+                        }
+                    },
                 }
-                None => false,
-            });
+            };
+
+        if let Some(cached) = self.cache.get(&self.key) {
+            return match cached {
+                Some(row) => check_and_append(self.residual.as_ref(), values, row),
+                None => Ok(false),
+            };
         }
         let found = self.probe.fetch(&self.key, &mut self.inner)?;
-        if found {
-            values.extend_from_slice(&self.inner);
-        }
-        if self.cache_bytes < LOOKUP_CACHE_BYTES.min(self.limits.budget_bytes / 4) {
+        let accepted = if found {
+            check_and_append(self.residual.as_ref(), values, &self.inner)?
+        } else {
+            false
+        };
+        if self.cache_bytes < cache_limit {
             let row = found.then(|| Row::new(std::mem::take(&mut self.inner)));
             self.cache_bytes +=
                 self.key.len() as u64 + row.as_ref().map_or(8, estimate_row_bytes);
@@ -1749,7 +2048,42 @@ impl LookupJoinExec {
                 row.map(|row| row.values.into_boxed_slice()),
             );
         }
-        Ok(found)
+        Ok(accepted)
+    }
+}
+
+impl LookupJoinExec {
+    pub(crate) fn new(
+        left: Box<dyn Executor>,
+        probe: crate::rowstore::UniqueProbe,
+        left_keys: Vec<usize>,
+        residual: Option<BoundExpr>,
+        keep_unmatched: bool,
+        inner_width: usize,
+        schema: Vec<ColumnMeta>,
+    ) -> Self {
+        Self {
+            left,
+            state: LookupProbeState {
+                probe,
+                left_keys,
+                residual,
+                cache: FxHashMap::default(),
+                cache_bytes: 0,
+                key: Vec::new(),
+                inner: Vec::new(),
+            },
+            keep_unmatched,
+            inner_width,
+            schema,
+            limits: OperatorLimits::default(),
+            examined: 0,
+        }
+    }
+
+    pub(crate) fn with_limits(mut self, limits: OperatorLimits) -> Self {
+        self.limits = limits;
+        self
     }
 }
 
@@ -1759,21 +2093,15 @@ impl Executor for LookupJoinExec {
     }
 
     fn next_into(&mut self, out: &mut RowBuf) -> Result<bool, DbError> {
+        let cache_limit = LOOKUP_CACHE_BYTES.min(self.limits.budget_bytes / 4);
         while self.left.next_into(out)? {
             self.examined += 1;
             if self.examined.is_multiple_of(256) {
                 self.limits.cancel.check()?;
             }
             let outer_width = out.values().len();
-            if self.append_match(out.values_mut())? {
-                match &self.residual {
-                    None => return Ok(true),
-                    Some(residual) => {
-                        if residual.eval(out.as_row(), None)?.truthy() == Some(true) {
-                            return Ok(true);
-                        }
-                    }
-                }
+            if self.state.probe_and_match(out.values_mut(), cache_limit)? {
+                return Ok(true);
             }
             if self.keep_unmatched {
                 let values = out.values_mut();
@@ -1783,6 +2111,36 @@ impl Executor for LookupJoinExec {
             }
         }
         Ok(false)
+    }
+
+    fn drain(
+        &mut self,
+        sink: &mut dyn FnMut(&mut Row) -> Result<(), DbError>,
+    ) -> Result<(), DbError> {
+        let limits = &mut self.limits;
+        let mut examined = self.examined;
+        let cache_limit = LOOKUP_CACHE_BYTES.min(limits.budget_bytes / 4);
+        let left = &mut self.left;
+        let state = &mut self.state;
+        let keep_unmatched = self.keep_unmatched;
+        let inner_width = self.inner_width;
+
+        let res = left.drain(&mut |row| {
+            examined += 1;
+            limits.poll_cancel(examined)?;
+            let outer_width = row.values.len();
+            if state.probe_and_match(&mut row.values, cache_limit)? {
+                return sink(row);
+            }
+            if keep_unmatched {
+                row.values.truncate(outer_width);
+                row.values.resize(outer_width + inner_width, Value::Null);
+                return sink(row);
+            }
+            Ok(())
+        });
+        self.examined = examined;
+        res
     }
 }
 
