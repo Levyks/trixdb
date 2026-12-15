@@ -10,6 +10,10 @@
 //! -- expect: … -- end | -- rows: N | -- rowcount: N | -- ok | -- error: ORA-nnnnn
 //!  | -- expect-regex: <re> | -- differential
 //! -- ordered | -- unordered         (default: ordered iff a top-level ORDER BY)
+//! -- order-keys: 0,1                (partial order: rows with equal keys in
+//!                                    these result columns may permute)
+//! -- clock: 0 | table.column        (projected / stored clock value: checked
+//!                                    against the wall clock, not compared)
 //! -- verify: <SQL> => <scalar>
 //! -- end
 //! ```
@@ -59,6 +63,18 @@ pub enum Expect {
     Differential,
 }
 
+/// A clock-valued field whose value legitimately differs between targets run
+/// one after another. It is checked by relation (within an hour of the
+/// observer's clock), never by equality. Only these named fields are relaxed:
+/// everything else, stored data included, is compared as observed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ClockRef {
+    /// A column of the case's own result set.
+    Result(usize),
+    /// A stored column, read through the state snapshot of that table.
+    Stored { table: String, column: String },
+}
+
 #[derive(Clone, Debug)]
 pub struct Case {
     pub name: String,
@@ -67,6 +83,8 @@ pub struct Case {
     pub sql: String,
     pub expect: Expect,
     pub ordered: Option<bool>,
+    pub order_keys: Option<Vec<usize>>,
+    pub clock: Vec<ClockRef>,
     pub verify: Option<(String, String)>,
     pub skip: bool,
 }
@@ -74,6 +92,15 @@ pub struct Case {
 impl Case {
     pub fn is_ordered(&self) -> bool {
         self.ordered.unwrap_or_else(|| has_top_level_order_by(&self.sql))
+    }
+
+    pub fn order(&self) -> crate::compare::Order {
+        use crate::compare::Order;
+        match (&self.order_keys, self.is_ordered()) {
+            (Some(keys), _) => Order::Partial(keys.clone()),
+            (None, true) => Order::Ordered,
+            (None, false) => Order::Unordered,
+        }
     }
 
     pub fn is_query(&self) -> bool {
@@ -167,6 +194,8 @@ const KEYS: &[&str] = &[
     "-- differential",
     "-- ordered",
     "-- unordered",
+    "-- order-keys:",
+    "-- clock:",
     "-- ok",
     "-- end",
 ];
@@ -214,6 +243,8 @@ pub fn parse_group(name: &str, text: &str) -> Result<Group, String> {
             sql: String::new(),
             expect: Expect::Differential,
             ordered: None,
+            order_keys: None,
+            clock: Vec::new(),
             verify: None,
             skip: false,
         };
@@ -240,6 +271,23 @@ pub fn parse_group(name: &str, text: &str) -> Result<Group, String> {
             } else if let Some(v) = directive(l, "bind") {
                 case.binds.push(parse_bind(v).map_err(|e| format!("{at}: {e}"))?);
             } else if directive(l, "source").is_some() {
+            } else if let Some(v) = directive(l, "order-keys") {
+                case.order_keys = Some(
+                    v.split(',')
+                        .map(|k| k.trim().parse().map_err(|_| format!("{at}: bad order key `{k}`")))
+                        .collect::<Result<_, _>>()?,
+                );
+            } else if let Some(v) = directive(l, "clock") {
+                for r in v.split(',').map(str::trim) {
+                    case.clock.push(match (r.parse::<usize>(), r.split_once('.')) {
+                        (Ok(i), _) => ClockRef::Result(i),
+                        (_, Some((t, c))) if !t.is_empty() && !c.is_empty() => ClockRef::Stored {
+                            table: t.to_ascii_lowercase(),
+                            column: c.to_ascii_lowercase(),
+                        },
+                        _ => return Err(format!("{at}: bad clock reference `{r}`")),
+                    });
+                }
             } else if let Some(v) = directive(l, "tag") {
                 case.skip = v == "skip";
             } else if let Some(v) = directive(l, "verify") {

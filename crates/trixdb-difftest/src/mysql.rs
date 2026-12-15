@@ -9,74 +9,39 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use trixdb::{Database, MemoryTemplate};
-use trixdb_core::{DataType, Value};
+use trixdb_core::DataType;
 
 use crate::case::{Bind, is_query};
 use crate::mysql_sandbox::{Backend, Image, Lessee, OwnedServer, RUNNER_USER, Timing};
-use crate::target::{
-    CASE_TIMEOUT, Conn as DiffConn, Env, Outcome, Phase, Target, crash, datetime, hex, micros_text,
-    number,
-};
+use crate::observe::*;
+use crate::target::{CASE_TIMEOUT, Conn as DiffConn, Env, Target, WIRE_PASSWORD, crash, template_of};
+
+/// The session SQL mode both sides of a MySQL-dialect run use.
+pub const SQL_MODES: [&str; 6] = [
+    "ONLY_FULL_GROUP_BY",
+    "STRICT_TRANS_TABLES",
+    "NO_ZERO_IN_DATE",
+    "NO_ZERO_DATE",
+    "ERROR_FOR_DIVISION_BY_ZERO",
+    "NO_ENGINE_SUBSTITUTION",
+];
 
 // ---------------------------------------------------------------------------
-// Embedded rendering
+// Embedded descriptors
 // ---------------------------------------------------------------------------
 
-pub fn embedded_family(data_type: &DataType) -> &'static str {
+pub fn embedded_family(data_type: &DataType) -> Family {
     match data_type {
         DataType::Decimal { .. }
         | DataType::Int64
         | DataType::Float64
         | DataType::Unsigned { .. }
-        | DataType::Bool => "NUMBER",
-        DataType::DateOnly => "DATE",
-        DataType::Date | DataType::Timestamp { .. } | DataType::TimestampTz { .. } => "DATETIME",
-        DataType::Time { .. } => "TIME",
-        DataType::Bytes => "RAW",
-        _ => "CHAR",
-    }
-}
-
-pub fn time_text(micros: i64) -> String {
-    let sign = if micros < 0 { "-" } else { "" };
-    let micros = micros.unsigned_abs();
-    let (s, f) = (micros / 1_000_000, micros % 1_000_000);
-    let text = format!("{sign}{:02}:{:02}:{:02}", s / 3600, s % 3600 / 60, s % 60);
-    if f == 0 {
-        text
-    } else {
-        format!("{text}.{f:06}").trim_end_matches('0').to_string()
-    }
-}
-
-fn full_datetime(micros: i64) -> String {
-    let text = micros_text(micros);
-    if text.contains(' ') {
-        text
-    } else {
-        format!("{text} 00:00:00")
-    }
-}
-
-pub fn embedded_value(value: &Value, data_type: &DataType) -> String {
-    match value {
-        Value::Null => "NULL".into(),
-        Value::Bool(b) => i32::from(*b).to_string(),
-        Value::Int64(v) => v.to_string(),
-        Value::Float64(v) => number(&v.to_string()),
-        Value::Decimal(n) => number(&n.to_string()),
-        Value::Varchar(s) => s.clone(),
-        Value::Bytes(b) => format!("0x{}", hex(b)),
-        Value::Timestamp(micros) => {
-            if matches!(data_type, DataType::DateOnly) {
-                micros_text(*micros).split(' ').next().unwrap_or_default().to_string()
-            } else {
-                full_datetime(*micros)
-            }
-        }
-        Value::TimestampTz { utc_micros, .. } => full_datetime(*utc_micros),
-        Value::Time(micros) => time_text(*micros),
-        other => format!("{other:?}"),
+        | DataType::Bool => Family::Number,
+        DataType::DateOnly => Family::Date,
+        DataType::Date | DataType::Timestamp { .. } | DataType::TimestampTz { .. } => Family::Datetime,
+        DataType::Time { .. } => Family::Time,
+        DataType::Bytes => Family::Raw,
+        _ => Family::Char,
     }
 }
 
@@ -88,71 +53,72 @@ struct Client {
     conn: Conn,
 }
 
-fn wire_family(kind: ColumnType, flags: ColumnFlags, charset: u16) -> &'static str {
+fn wire_family(kind: ColumnType, flags: ColumnFlags, charset: u16) -> Family {
     use ColumnType::*;
     match kind {
         MYSQL_TYPE_DECIMAL | MYSQL_TYPE_NEWDECIMAL | MYSQL_TYPE_TINY | MYSQL_TYPE_SHORT
         | MYSQL_TYPE_LONG | MYSQL_TYPE_FLOAT | MYSQL_TYPE_DOUBLE | MYSQL_TYPE_LONGLONG
-        | MYSQL_TYPE_INT24 | MYSQL_TYPE_YEAR | MYSQL_TYPE_BIT => "NUMBER",
-        MYSQL_TYPE_DATE | MYSQL_TYPE_NEWDATE => "DATE",
-        MYSQL_TYPE_TIMESTAMP | MYSQL_TYPE_DATETIME | MYSQL_TYPE_TIMESTAMP2
-        | MYSQL_TYPE_DATETIME2 => "DATETIME",
-        MYSQL_TYPE_TIME | MYSQL_TYPE_TIME2 => "TIME",
+        | MYSQL_TYPE_INT24 | MYSQL_TYPE_YEAR | MYSQL_TYPE_BIT => Family::Number,
+        MYSQL_TYPE_DATE | MYSQL_TYPE_NEWDATE => Family::Date,
+        MYSQL_TYPE_TIMESTAMP | MYSQL_TYPE_DATETIME | MYSQL_TYPE_TIMESTAMP2 | MYSQL_TYPE_DATETIME2 => {
+            Family::Datetime
+        }
+        MYSQL_TYPE_TIME | MYSQL_TYPE_TIME2 => Family::Time,
         MYSQL_TYPE_TINY_BLOB | MYSQL_TYPE_MEDIUM_BLOB | MYSQL_TYPE_LONG_BLOB | MYSQL_TYPE_BLOB
         | MYSQL_TYPE_VAR_STRING | MYSQL_TYPE_STRING | MYSQL_TYPE_VARCHAR
             if flags.contains(ColumnFlags::BINARY_FLAG) && charset == 63 =>
         {
-            "RAW"
+            Family::Raw
         }
-        _ => "CHAR",
+        _ => Family::Char,
     }
 }
 
-fn wire_cell(value: &My, family: &str) -> String {
-    match value {
-        My::NULL => "NULL".into(),
-        My::Int(v) => v.to_string(),
-        My::UInt(v) => v.to_string(),
-        My::Float(v) => number(&v.to_string()),
-        My::Double(v) => number(&v.to_string()),
+/// A typed cell from the driver's value. Invalid UTF-8 in a text column or a
+/// malformed DECIMAL is an error of the observation, not replacement text.
+fn wire_cell(value: &My, kind: ColumnType, family: Family) -> Result<Cell, String> {
+    let utf8 = |bytes: &[u8]| {
+        String::from_utf8(bytes.to_vec()).map_err(|e| format!("column text is not valid UTF-8: {e}"))
+    };
+    Ok(match value {
+        My::NULL => Cell::Null,
+        My::Int(v) => Cell::Exact(Decimal::from_i64(*v)),
+        My::UInt(v) => Cell::Exact(Decimal::new(false, &v.to_string(), 0)),
+        My::Float(v) => Cell::Float(Float::f32(*v)),
+        My::Double(v) => Cell::Float(Float::f64(*v)),
         My::Date(y, mo, d, h, mi, s, us) => {
-            if family == "DATE" {
-                format!("{y:04}-{mo:02}-{d:02}")
+            let date = DateParts { year: i32::from(*y), month: *mo, day: *d, hour: *h, minute: *mi, second: *s };
+            if family == Family::Date {
+                Cell::Date(date)
             } else {
-                let mut out = datetime(i32::from(*y), *mo, *d, *h, *mi, *s, *us);
-                if !out.contains(' ') {
-                    out.push_str(" 00:00:00");
-                }
-                out
+                Cell::Timestamp(TimeParts { date, nanos: *us * 1000, offset_minutes: None })
             }
         }
         My::Time(neg, days, h, m, s, us) => {
-            let total = (i64::from(*days) * 24 + i64::from(*h)) * 3600
-                + i64::from(*m) * 60
-                + i64::from(*s);
-            let micros = total * 1_000_000 + i64::from(*us);
-            time_text(if *neg { -micros } else { micros })
+            let total = (i128::from(*days) * 24 + i128::from(*h)) * 3600 + i128::from(*m) * 60 + i128::from(*s);
+            let nanos = total * 1_000_000_000 + i128::from(*us) * 1000;
+            Cell::Time { nanos: if *neg { -nanos } else { nanos } }
         }
         My::Bytes(bytes) => match family {
-            "RAW" => format!("0x{}", hex(bytes)),
-            "NUMBER" => number(&String::from_utf8_lossy(bytes)),
-            _ => String::from_utf8_lossy(bytes).into_owned(),
+            Family::Raw => Cell::Bytes(bytes.clone()),
+            Family::Number if kind == ColumnType::MYSQL_TYPE_BIT => {
+                Cell::Exact(Decimal::new(false, &bytes.iter().fold(0u128, |a, b| (a << 8) | u128::from(*b)).to_string(), 0))
+            }
+            Family::Number => Cell::Exact(Decimal::parse(&utf8(bytes)?)?),
+            _ => Cell::Text(utf8(bytes)?),
         },
-    }
+    })
 }
 
-fn wire_error(error: &mysql_async::Error) -> Outcome {
+fn wire_error(error: &mysql_async::Error, stage: Stage) -> Outcome {
     match error {
         mysql_async::Error::Server(server) => Outcome::Error {
             code: u32::from(server.code),
             message: server.message.clone(),
-            phase: Phase::Execute,
+            stage,
+            rows_before: 0,
         },
-        other => Outcome::Error {
-            code: 0,
-            message: other.to_string(),
-            phase: Phase::Execute,
-        },
+        other => Outcome::Error { code: 0, message: other.to_string(), stage, rows_before: 0 },
     }
 }
 
@@ -181,36 +147,45 @@ async fn finish<P: mysql_async::prelude::Protocol>(
             Outcome::Done
         };
     }
-    let columns = result.columns();
-    let rows: Vec<mysql_async::Row> = match result.collect().await {
-        Ok(rows) => rows,
-        Err(e) => return wire_error(&e),
-    };
-    let columns: Vec<(String, &'static str)> = columns
+    let meta: Vec<(Descriptor, ColumnType)> = result
+        .columns()
         .map(|cols| {
             cols.iter()
                 .map(|c| {
-                    (
-                        c.name_str().into_owned(),
-                        wire_family(c.column_type(), c.flags(), c.character_set()),
-                    )
+                    let family = wire_family(c.column_type(), c.flags(), c.character_set());
+                    let mut d = Descriptor::new(&c.name_str(), family, &format!("{:?}", c.column_type()));
+                    d.scale = Some(i32::from(c.decimals()));
+                    (d, c.column_type())
                 })
                 .collect()
         })
         .unwrap_or_default();
-    let rows = rows
-        .iter()
-        .map(|row| {
-            (0..row.len())
-                .map(|i| {
-                    let family = columns.get(i).map_or("CHAR", |c| c.1);
-                    wire_cell(&row[i], family)
-                })
-                .collect::<Vec<_>>()
-                .join(" | ")
-        })
-        .collect();
-    Outcome::Rows { columns, rows }
+    let rows: Vec<mysql_async::Row> = match result.collect().await {
+        Ok(rows) => rows,
+        Err(e) => return wire_error(&e, Stage::FirstFetch),
+    };
+    let mut typed = Vec::with_capacity(rows.len());
+    for (n, row) in rows.iter().enumerate() {
+        let mut cells = Vec::with_capacity(row.len());
+        for i in 0..row.len() {
+            let Some((d, kind)) = meta.get(i) else {
+                return Outcome::failure(Stage::FirstFetch, format!("row {n} has no descriptor for column {i}"));
+            };
+            match wire_cell(&row[i], *kind, d.family) {
+                Ok(c) => cells.push(c),
+                Err(m) => {
+                    return Outcome::Error {
+                        code: 0,
+                        message: format!("row {n} column {}: {m}", d.name),
+                        stage: Stage::FirstFetch,
+                        rows_before: n,
+                    };
+                }
+            }
+        }
+        typed.push(cells);
+    }
+    Outcome::Rows { columns: meta.into_iter().map(|m| m.0).collect(), rows: typed }
 }
 
 impl Client {
@@ -219,12 +194,12 @@ impl Client {
         if args.is_empty() {
             match self.conn.query_iter(sql).await {
                 Ok(result) => finish(result, sql).await,
-                Err(e) => wire_error(&e),
+                Err(e) => wire_error(&e, Stage::Execute),
             }
         } else {
             match self.conn.exec_iter(sql, args).await {
                 Ok(result) => finish(result, sql).await,
-                Err(e) => wire_error(&e),
+                Err(e) => wire_error(&e, Stage::Execute),
             }
         }
     }
@@ -232,6 +207,10 @@ impl Client {
 
 #[async_trait]
 impl DiffConn for Client {
+    fn caps(&self) -> Caps {
+        // mysql_async prepares, executes and buffers inside one call.
+        Caps::MERGED
+    }
     async fn run(&mut self, sql: &str, binds: &[Bind]) -> Outcome {
         tokio::time::timeout(CASE_TIMEOUT, self.execute(sql, binds))
             .await
@@ -253,11 +232,12 @@ async fn connect(options: OptsBuilder) -> Result<Box<dyn DiffConn>, String> {
 
 pub struct MysqlWire {
     template: Option<MemoryTemplate>,
+    profile: Arc<Profile>,
 }
 
 impl MysqlWire {
-    pub fn new() -> Self {
-        Self { template: None }
+    pub fn new(profile: Arc<Profile>) -> Self {
+        Self { template: None, profile }
     }
 }
 
@@ -279,7 +259,7 @@ impl Env for WireEnv {
                 .tcp_port(address.port())
                 .db_name(Some("corpus"))
                 .user(Some("corpus"))
-                .pass(Some("trixdb")),
+                .pass(Some(WIRE_PASSWORD)),
         )
         .await
     }
@@ -296,16 +276,7 @@ impl Target for MysqlWire {
         "mysql-wire"
     }
     async fn prepare_group(&mut self, _group: &str, seed: &[String]) -> Result<(), String> {
-        let db = Database::in_memory().map_err(|e| e.to_string())?;
-        let mut session = db.session_with(trixdb::SessionConfig::mysql());
-        let setup = ["CREATE DATABASE corpus", "USE corpus"];
-        for sql in setup.into_iter().chain(seed.iter().map(String::as_str)).chain(["COMMIT"]) {
-            session
-                .execute(sql, &[])
-                .map_err(|e| format!("seed `{sql}`: {e}"))?;
-        }
-        drop(session);
-        self.template = Some(db.memory_template().map_err(|e| e.to_string())?);
+        self.template = Some(template_of(seed, &self.profile).await?);
         Ok(())
     }
     async fn env(&mut self, _dirty: bool) -> Result<Box<dyn Env>, String> {
@@ -326,6 +297,7 @@ pub struct Reference {
     name: &'static str,
     seed: Vec<String>,
     connections: Arc<AtomicUsize>,
+    build: ServerBuild,
 }
 
 impl Reference {
@@ -333,12 +305,17 @@ impl Reference {
     /// credential or container name is accepted from the caller.
     pub async fn launch(backend: Box<dyn Backend>, image: Image) -> Result<(Self, Lessee), String> {
         let name = image.target_name();
-        let server = Arc::new(tokio::sync::Mutex::new(
-            OwnedServer::launch(backend, image, Timing::REAL).await?,
-        ));
+        let product = if name == "mariadb" { "mariadb" } else { "mysql" };
+        let owned = OwnedServer::launch(backend, image, Timing::REAL).await?;
+        let build = ServerBuild {
+            product: product.into(),
+            version: if owned.version.is_empty() { "unknown".into() } else { owned.version.clone() },
+            image_digest: Some(owned.image_id.clone()),
+        };
+        let server = Arc::new(tokio::sync::Mutex::new(owned));
         let connections = Arc::new(AtomicUsize::new(0));
         let lessee = Lessee { server: server.clone(), connections: connections.clone() };
-        Ok((Self { server, name, seed: Vec::new(), connections }, lessee))
+        Ok((Self { server, name, seed: Vec::new(), connections, build }, lessee))
     }
 }
 
@@ -360,8 +337,8 @@ impl Env for ReferenceEnv {
         self.connections.fetch_add(1, Ordering::Relaxed);
         let mut conn = connect(self.options.clone()).await.map_err(|e| self.redact(e))?;
         // Mirror the session settings TrixDB's MySQL dialect runs with.
-        for sql in ["SET time_zone = '+00:00'", "SET sql_mode = 'ONLY_FULL_GROUP_BY,STRICT_TRANS_TABLES,NO_ZERO_IN_DATE,NO_ZERO_DATE,ERROR_FOR_DIVISION_BY_ZERO,NO_ENGINE_SUBSTITUTION'"] {
-            if let Outcome::Error { message, .. } = conn.run(sql, &[]).await {
+        for sql in ["SET time_zone = '+00:00'".to_string(), format!("SET sql_mode = '{}'", SQL_MODES.join(","))] {
+            if let Outcome::Error { message, .. } = conn.run(&sql, &[]).await {
                 return Err(format!("`{sql}`: {message}"));
             }
         }
@@ -376,6 +353,9 @@ impl Target for Reference {
     }
     fn is_reference(&self) -> bool {
         true
+    }
+    fn build(&self) -> Option<ServerBuild> {
+        Some(self.build.clone())
     }
     /// Seed capture only; nothing is administered here.
     async fn prepare_group(&mut self, _group: &str, seed: &[String]) -> Result<(), String> {

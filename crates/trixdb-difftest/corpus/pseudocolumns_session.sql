@@ -89,6 +89,7 @@ SELECT TO_CHAR(CURRENT_DATE, 'YYYY-MM-DD') FROM DUAL
 
 -- case: sysdate_used_as_default_audit_column
 -- source: pseudocolumns_session::sysdate_used_as_default_audit_column
+-- clock: audit_demo.created
 -- setup: CREATE TABLE audit_demo (id NUMBER, created DATE DEFAULT SYSDATE, created_by VARCHAR2(30) DEFAULT USER)
 -- setup: INSERT INTO audit_demo (id) VALUES (1)
 SELECT created_by FROM audit_demo WHERE id = 1

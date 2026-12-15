@@ -3,12 +3,26 @@
 //
 // One request per line, fields separated by tabs, text as hex of UTF-8:
 //   O id url user password | C id | R id sql (tag value)*
-// Every reply ends with the line "END".
+// Every reply ends with the line "END". Replies:
+//   DONE [hex product, hex version after an open]
+//   AFFECTED n
+//   ERR code phase(P prepare|E execute|F fetch) hex-message rows-delivered
+//   ROWS (hex name:hex type:precision:scale)*   then one "R" line per row
+// Cells are typed, with lossless payloads; nothing is a rendered string:
+//   N                      NULL
+//   x<hex unscaled>:<scale>  NUMBER/FLOAT exact decimal (unscaled integer in decimal text, hex-encoded)
+//   F<8 hex> / D<16 hex>   BINARY_FLOAT / BINARY_DOUBLE raw IEEE bits
+//   a|s|z y,mo,d,h,mi,s,nanos[,offset-minutes]   DATE | TIMESTAMP | TIMESTAMP WITH TIME ZONE (local reading)
+//   y<months> / i<nanos>   INTERVAL YEAR TO MONTH / DAY TO SECOND
+//   b<hex>                 RAW, LONG RAW, BLOB bytes
+//   B0 / B1                BOOLEAN
+//   t<hex utf8>            everything else, as text
 
 import java.io.BufferedReader;
 import java.io.InputStreamReader;
 import java.io.PrintStream;
 import java.math.BigDecimal;
+import java.math.BigInteger;
 import java.nio.charset.StandardCharsets;
 import java.sql.Connection;
 import java.sql.DriverManager;
@@ -48,9 +62,9 @@ public class OracleBridge {
                     default -> run(OPEN.get(f[1]), text(f[2]), f);
                 }
             } catch (SQLException e) {
-                error(e, "E");
+                error(e, "E", 0);
             } catch (RuntimeException e) {
-                OUT.println("ERR\t0\tE\t" + hex(String.valueOf(e)));
+                OUT.println("ERR\t0\tE\t" + hex(String.valueOf(e)) + "\t0");
             }
             OUT.println("END");
             OUT.flush();
@@ -66,7 +80,9 @@ public class OracleBridge {
         Connection c = DriverManager.getConnection("jdbc:oracle:thin:@//" + url, props);
         c.setAutoCommit(false);
         OPEN.put(id, c);
-        OUT.println("DONE");
+        var meta = c.getMetaData();
+        String version = meta.getDatabaseProductVersion().split("\n")[0];
+        OUT.println("DONE\t" + hex(meta.getDatabaseProductName()) + "\t" + hex(version));
     }
 
     static void run(Connection c, String sql, String[] f) throws SQLException {
@@ -82,7 +98,14 @@ public class OracleBridge {
             OUT.println("DONE");
             return;
         }
-        try (var statement = (OraclePreparedStatement) c.prepareStatement(sql)) {
+        OraclePreparedStatement statement;
+        try {
+            statement = (OraclePreparedStatement) c.prepareStatement(sql);
+        } catch (SQLException e) {
+            error(e, "P", 0);
+            return;
+        }
+        try (statement) {
             statement.setEscapeProcessing(false);
             statement.setQueryTimeout(TIMEOUT_SECONDS);
             for (int at = 3, i = 1; at + 1 < f.length; at += 2, i++) {
@@ -104,8 +127,6 @@ public class OracleBridge {
             }
             try (ResultSet rows = statement.getResultSet()) {
                 fetch(rows);
-            } catch (SQLException e) {
-                error(e, "F");
             }
         }
     }
@@ -116,13 +137,26 @@ public class OracleBridge {
         var reply = new StringBuilder("ROWS");
         for (int i = 1; i <= width; i++) {
             reply.append('\t').append(hex(meta.getColumnName(i)))
-                    .append(':').append(hex(meta.getColumnTypeName(i)));
+                    .append(':').append(hex(meta.getColumnTypeName(i)))
+                    .append(':').append(meta.getPrecision(i))
+                    .append(':').append(meta.getScale(i));
         }
-        while (rows.next()) {
-            reply.append("\nR");
-            for (int i = 1; i <= width; i++) {
-                reply.append('\t').append(cell(rows, i, meta.getColumnTypeName(i)));
+        int delivered = 0;
+        try {
+            while (rows.next()) {
+                var line = new StringBuilder("\nR");
+                for (int i = 1; i <= width; i++) {
+                    line.append('\t').append(cell(rows, i, meta.getColumnTypeName(i)));
+                }
+                reply.append(line);
+                delivered++;
             }
+        } catch (SQLException e) {
+            error(e, "F", delivered);
+            return;
+        } catch (RuntimeException e) {
+            OUT.println("ERR\t0\tF\t" + hex(String.valueOf(e)) + "\t" + delivered);
+            return;
         }
         OUT.println(reply);
     }
@@ -134,56 +168,56 @@ public class OracleBridge {
         switch (type) {
             case "NUMBER", "FLOAT" -> {
                 BigDecimal number = rows.getBigDecimal(i);
-                return "n" + hex(number.toPlainString());
+                return "x" + hex(number.unscaledValue().toString()) + ":" + number.scale();
             }
-            case "BINARY_FLOAT", "BINARY_DOUBLE" -> {
-                return "n" + hex(rows.getString(i));
+            case "BINARY_FLOAT" -> {
+                return String.format("F%08x", Float.floatToRawIntBits(rows.getFloat(i)));
             }
-            case "DATE", "TIMESTAMP", "TIMESTAMP WITH LOCAL TIME ZONE" -> {
-                return "s" + hex(datetime(rows.getObject(i, LocalDateTime.class)));
+            case "BINARY_DOUBLE" -> {
+                return String.format("D%016x", Double.doubleToRawLongBits(rows.getDouble(i)));
+            }
+            case "DATE" -> {
+                return "a" + local(rows.getObject(i, LocalDateTime.class), null);
+            }
+            case "TIMESTAMP", "TIMESTAMP WITH LOCAL TIME ZONE" -> {
+                return "s" + local(rows.getObject(i, LocalDateTime.class), null);
             }
             case "TIMESTAMP WITH TIME ZONE" -> {
-                return "s" + hex(datetime(rows.getObject(i, OffsetDateTime.class).toLocalDateTime()));
+                OffsetDateTime t = rows.getObject(i, OffsetDateTime.class);
+                return "z" + local(t.toLocalDateTime(), t.getOffset().getTotalSeconds() / 60);
             }
             case "INTERVALYM" -> {
                 String text = rows.getString(i);
                 int sign = text.startsWith("-") ? -1 : 1;
                 String[] parts = text.replaceFirst("^[+-]", "").split("-");
-                return "y" + hex(Long.toString(
-                        sign * (Long.parseLong(parts[0]) * 12 + Long.parseLong(parts[1]))));
+                return "y" + (sign * (Long.parseLong(parts[0]) * 12 + Long.parseLong(parts[1])));
             }
             case "INTERVALDS" -> {
                 String text = rows.getString(i);
-                long sign = text.startsWith("-") ? -1 : 1;
+                boolean negative = text.startsWith("-");
                 String[] parts = text.replaceFirst("^[+-]", "").split("[ :]");
-                long seconds = Long.parseLong(parts[0]) * 86_400 + Long.parseLong(parts[1]) * 3600
-                        + Long.parseLong(parts[2]) * 60;
-                long micros = new BigDecimal(parts[3]).movePointRight(6).longValue();
-                return "i" + hex(Long.toString(sign * (seconds * 1_000_000 + micros)));
+                BigInteger seconds = BigInteger.valueOf(Long.parseLong(parts[0]) * 86_400
+                        + Long.parseLong(parts[1]) * 3600 + Long.parseLong(parts[2]) * 60);
+                BigInteger nanos = seconds.multiply(BigInteger.valueOf(1_000_000_000L))
+                        .add(new BigDecimal(parts[3]).movePointRight(9).toBigIntegerExact());
+                return "i" + (negative ? nanos.negate() : nanos);
             }
             case "RAW", "LONG RAW", "BLOB" -> {
-                return "s" + hex("0x" + HexFormat.of().formatHex(rows.getBytes(i)));
+                return "b" + HexFormat.of().formatHex(rows.getBytes(i));
             }
             case "BOOLEAN" -> {
-                return "s" + hex(Boolean.toString(rows.getBoolean(i)));
+                return rows.getBoolean(i) ? "B1" : "B0";
             }
             default -> {
-                return "s" + hex(rows.getString(i));
+                return "t" + hex(rows.getString(i));
             }
         }
     }
 
-    static String datetime(LocalDateTime t) {
-        var out = new StringBuilder(String.format("%04d-%02d-%02d",
-                t.getYear(), t.getMonthValue(), t.getDayOfMonth()));
-        int micros = t.getNano() / 1000;
-        if (t.getHour() != 0 || t.getMinute() != 0 || t.getSecond() != 0 || micros != 0) {
-            out.append(String.format(" %02d:%02d:%02d", t.getHour(), t.getMinute(), t.getSecond()));
-            if (micros != 0) {
-                out.append(String.format(".%06d", micros).replaceAll("0+$", ""));
-            }
-        }
-        return out.toString();
+    static String local(LocalDateTime t, Integer offsetMinutes) {
+        String text = t.getYear() + "," + t.getMonthValue() + "," + t.getDayOfMonth() + ","
+                + t.getHour() + "," + t.getMinute() + "," + t.getSecond() + "," + t.getNano();
+        return offsetMinutes == null ? text : text + "," + offsetMinutes;
     }
 
     static String firstWord(String sql) {
@@ -195,8 +229,9 @@ public class OracleBridge {
         return trimmed.substring(0, end).toUpperCase();
     }
 
-    static void error(SQLException e, String phase) {
-        OUT.println("ERR\t" + e.getErrorCode() + "\t" + phase + "\t" + hex(String.valueOf(e.getMessage())));
+    static void error(SQLException e, String phase, int delivered) {
+        OUT.println("ERR\t" + e.getErrorCode() + "\t" + phase + "\t" + hex(String.valueOf(e.getMessage()))
+                + "\t" + delivered);
     }
 
     static String hex(String text) {

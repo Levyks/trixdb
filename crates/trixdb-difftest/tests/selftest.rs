@@ -76,13 +76,38 @@ fn harness_errors_and_omissions_exit_nonzero() {
     assert!(out.contains("FAIL probe::ok"), "{out}");
 }
 
+const HEADER: &str = "# trixdb-difftest ledger v2\n";
+
+/// The v2 ledger `--write-ledger` produces for a corpus, read back as text.
+fn written_ledger(corpus: &str) -> String {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let out = dir.path().join("written.txt");
+    let (code, text) = run(corpus, &["--write-ledger", out.to_str().expect("utf-8 path")]);
+    assert_eq!(code, 1, "{text}");
+    std::fs::read_to_string(&out).expect("ledger written")
+}
+
 #[test]
-fn ledger_rejects_new_failures_stale_entries_and_fixed_cases() {
+fn ledger_rejects_new_failures_stale_entries_fixed_and_legacy_entries() {
     let bad = "-- case: bad\nSELECT 1 FROM dual\n-- expect:\n2\n-- end\n";
-    assert_eq!(run(bad, &["ledger:probe::bad  # known\n"]).0, 0);
-    assert_eq!(run(bad, &["ledger:\n"]).0, 1);
-    assert_eq!(run(GOOD, &["ledger:probe::ok\n"]).0, 1);
-    assert_eq!(run(GOOD, &["ledger:probe::gone\n"]).0, 1);
+    // The written review artifact, used as the ledger, pins the failures exactly.
+    let pinned = written_ledger(bad);
+    assert!(pinned.starts_with(HEADER) && pinned.contains("probe::bad memory"), "{pinned}");
+    assert_eq!(run(bad, &[&format!("ledger:{pinned}")]).0, 0);
+    // An empty ledger leaves every failure new.
+    assert_eq!(run(bad, &[&format!("ledger:{HEADER}")]).0, 1);
+    // A pinned failure that no longer happens, on a key that was observed, is fixed.
+    let fixed = "golden-oracle probe::ok memory execute rows-differ:0123456789abcdef\n";
+    assert_eq!(run(GOOD, &[&format!("ledger:{HEADER}{fixed}")]).0, 1);
+    // Entries that cannot be judged are rejected as harness errors, never skipped.
+    let stale = "golden-oracle probe::gone memory execute rows-differ:0123456789abcdef\n";
+    assert_eq!(run(GOOD, &[&format!("ledger:{HEADER}{stale}")]).0, 2);
+    let label = "golden-oracle probe::ok nowhere execute rows-differ:0123456789abcdef\n";
+    assert_eq!(run(GOOD, &[&format!("ledger:{HEADER}{label}")]).0, 2);
+    // The old bare-case format is refused with an explanation.
+    let (code, out) = run(bad, &["ledger:probe::bad  # known\n"]);
+    assert_eq!(code, 2, "{out}");
+    assert!(out.contains("historical"), "{out}");
 }
 
 #[test]

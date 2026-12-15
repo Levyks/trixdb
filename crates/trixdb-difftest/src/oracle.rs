@@ -10,7 +10,8 @@ use std::sync::{Arc, Mutex};
 use async_trait::async_trait;
 
 use crate::case::Bind;
-use crate::target::{Conn, Env, Outcome, Phase, SCHEMA, Target, hex, number};
+use crate::observe::*;
+use crate::target::{Conn, Env, SCHEMA, Target, WIRE_PASSWORD};
 
 const PASSWORD: &str = "Difftest1";
 
@@ -81,62 +82,117 @@ impl Pipe {
 
 type Bridge = Arc<Mutex<Pipe>>;
 
-fn text(encoded: &str) -> String {
-    let bytes: Vec<u8> = (0..encoded.len() / 2)
-        .filter_map(|i| u8::from_str_radix(encoded.get(i * 2..i * 2 + 2)?, 16).ok())
-        .collect();
-    String::from_utf8_lossy(&bytes).into_owned()
+fn text(encoded: &str) -> Result<String, String> {
+    String::from_utf8(unhex(encoded)?).map_err(|e| format!("bridge text is not UTF-8: {e}"))
 }
 
-fn cell(encoded: &str) -> String {
+fn ints<const N: usize>(payload: &str) -> Result<[i64; N], String> {
+    let parts: Vec<i64> = payload
+        .split(',')
+        .map(|p| p.parse().map_err(|_| format!("bad bridge integer in {payload:?}")))
+        .collect::<Result<_, _>>()?;
+    parts
+        .try_into()
+        .map_err(|p: Vec<i64>| format!("expected {N} fields, got {} in {payload:?}", p.len()))
+}
+
+/// One typed bridge cell (see the protocol comment in OracleBridge.java).
+fn cell(encoded: &str) -> Result<Cell, String> {
     let Some((tag, value)) = encoded.split_at_checked(1) else {
-        return "?".into();
+        return Err("empty bridge cell".into());
     };
-    let value = text(value);
-    match tag {
-        "N" => "NULL".into(),
-        "n" => number(&value),
-        "y" => value
-            .parse()
-            .map(trixdb_sql::datetime::interval_ym_to_string)
-            .unwrap_or(value),
-        "i" => value.parse().map_or(value, crate::target::interval_ds),
-        _ => value,
+    let bad = |what: &str| format!("bad {what} cell {encoded:?}");
+    Ok(match tag {
+        "N" => Cell::Null,
+        "x" => {
+            let (unscaled, scale) = value.split_once(':').ok_or_else(|| bad("number"))?;
+            let unscaled = text(unscaled)?;
+            let negative = unscaled.starts_with('-');
+            Cell::Exact(Decimal::new(
+                negative,
+                unscaled.trim_start_matches('-'),
+                scale.parse().map_err(|_| bad("number scale"))?,
+            ))
+        }
+        "F" => Cell::Float(Float { bits: u64::from_str_radix(value, 16).map_err(|_| bad("float"))?, single: true }),
+        "D" => Cell::Float(Float { bits: u64::from_str_radix(value, 16).map_err(|_| bad("double"))?, single: false }),
+        "a" | "s" => {
+            let [y, mo, d, h, mi, s, nanos] = ints::<7>(value)?;
+            let date = DateParts { year: y as i32, month: mo as u8, day: d as u8, hour: h as u8, minute: mi as u8, second: s as u8 };
+            if tag == "a" && nanos == 0 {
+                Cell::Date(date)
+            } else {
+                Cell::Timestamp(TimeParts { date, nanos: nanos as u32, offset_minutes: None })
+            }
+        }
+        "z" => {
+            let [y, mo, d, h, mi, s, nanos, off] = ints::<8>(value)?;
+            Cell::Timestamp(TimeParts {
+                date: DateParts { year: y as i32, month: mo as u8, day: d as u8, hour: h as u8, minute: mi as u8, second: s as u8 },
+                nanos: nanos as u32,
+                offset_minutes: Some(off as i16),
+            })
+        }
+        "y" => Cell::Interval(IntervalParts::YearMonth { months: value.parse().map_err(|_| bad("interval"))? }),
+        "i" => Cell::Interval(IntervalParts::DaySecond { nanos: value.parse().map_err(|_| bad("interval"))? }),
+        "b" => Cell::Bytes(unhex(value)?),
+        "B" => Cell::Bool(match value {
+            "1" => true,
+            "0" => false,
+            _ => return Err(bad("boolean")),
+        }),
+        "t" => Cell::Text(text(value)?),
+        _ => return Err(bad("unknown-tag")),
+    })
+}
+
+fn family(type_name: &str) -> Family {
+    match type_name {
+        "NUMBER" | "FLOAT" | "BINARY_FLOAT" | "BINARY_DOUBLE" => Family::Number,
+        "CHAR" | "NCHAR" | "VARCHAR2" | "NVARCHAR2" | "CLOB" | "NCLOB" | "LONG" => Family::Char,
+        "DATE" => Family::Date,
+        "TIMESTAMP" | "TIMESTAMP WITH LOCAL TIME ZONE" => Family::Timestamp,
+        "TIMESTAMP WITH TIME ZONE" => Family::TimestampTz,
+        "INTERVALYM" => Family::IntervalYm,
+        "INTERVALDS" => Family::IntervalDs,
+        "RAW" | "BLOB" => Family::Raw,
+        "BOOLEAN" => Family::Bool,
+        _ => Family::Other,
     }
 }
 
-fn family(type_name: &str) -> &'static str {
-    match type_name {
-        "NUMBER" | "FLOAT" | "BINARY_FLOAT" | "BINARY_DOUBLE" => "NUMBER",
-        "CHAR" | "NCHAR" | "VARCHAR2" | "NVARCHAR2" | "CLOB" | "NCLOB" | "LONG" => "CHAR",
-        "DATE" => "DATE",
-        "TIMESTAMP" | "TIMESTAMP WITH LOCAL TIME ZONE" => "TIMESTAMP",
-        "TIMESTAMP WITH TIME ZONE" => "TIMESTAMP WITH TIME ZONE",
-        "INTERVALYM" => "INTERVAL YEAR TO MONTH",
-        "INTERVALDS" => "INTERVAL DAY TO SECOND",
-        "RAW" | "BLOB" => "RAW",
-        "BOOLEAN" => "BOOL",
-        _ => "OTHER",
+fn stage_of(phase: &str, delivered: usize) -> Stage {
+    match phase {
+        "P" => Stage::Prepare,
+        "F" if delivered == 0 => Stage::FirstFetch,
+        "F" => Stage::LaterFetch,
+        _ => Stage::Execute,
     }
+}
+
+fn column(spec: &str) -> Result<Descriptor, String> {
+    let parts: Vec<&str> = spec.split(':').collect();
+    let [name, kind, precision, scale] = parts[..] else {
+        return Err(format!("bad bridge column {spec:?}"));
+    };
+    let kind = text(kind)?;
+    let mut d = Descriptor::new(&text(name)?, family(&kind), &kind);
+    d.precision = precision.parse().ok();
+    d.scale = scale.parse().ok();
+    Ok(d)
 }
 
 fn outcome(reply: &[String]) -> Outcome {
-    let crash = |message: String| Outcome::Error {
-        code: 0,
-        message,
-        phase: Phase::Execute,
-    };
+    let crash = |message: String| Outcome::failure(Stage::Execute, message);
     // A fetch failure follows whatever was already written.
     if let Some(error) = reply.iter().find(|line| line.starts_with("ERR\t")) {
         let fields: Vec<&str> = error.split('\t').collect();
+        let delivered = fields.get(4).and_then(|c| c.parse().ok()).unwrap_or(0);
         return Outcome::Error {
             code: fields.get(1).and_then(|c| c.parse().ok()).unwrap_or(0),
-            message: fields.get(3).map_or_else(String::new, |m| text(m)),
-            phase: if fields.get(2) == Some(&"F") {
-                Phase::Fetch
-            } else {
-                Phase::Execute
-            },
+            message: fields.get(3).map_or_else(|| Ok(String::new()), |m| text(m)).unwrap_or_else(|e| e),
+            stage: stage_of(fields.get(2).copied().unwrap_or("E"), delivered),
+            rows_before: delivered,
         };
     }
     let Some(head) = reply.first() else {
@@ -149,22 +205,32 @@ fn outcome(reply: &[String]) -> Outcome {
             .next()
             .and_then(|n| n.parse().ok())
             .map_or_else(|| crash(head.clone()), Outcome::Affected),
-        Some("ROWS") => Outcome::Rows {
-            columns: fields
-                .filter_map(|column| column.split_once(':'))
-                .map(|(name, kind)| (text(name), family(&text(kind))))
-                .collect(),
-            rows: reply[1..]
-                .iter()
-                .map(|row| {
-                    row.split('\t')
-                        .skip(1)
-                        .map(cell)
-                        .collect::<Vec<_>>()
-                        .join(" | ")
-                })
-                .collect(),
-        },
+        Some("ROWS") => {
+            let columns: Result<Vec<Descriptor>, String> = fields.map(column).collect();
+            let columns = match columns {
+                Ok(c) => c,
+                Err(e) => return Outcome::failure(Stage::Describe, e),
+            };
+            let mut rows = Vec::with_capacity(reply.len().saturating_sub(1));
+            for (n, line) in reply[1..].iter().enumerate() {
+                let cells: Result<Vec<Cell>, String> = line.split('\t').skip(1).map(cell).collect();
+                match cells {
+                    Ok(c) if c.len() == columns.len() => rows.push(c),
+                    Ok(c) => {
+                        return Outcome::Error {
+                            code: 0,
+                            message: format!("row {n} has {} cells for {} columns", c.len(), columns.len()),
+                            stage: Stage::FirstFetch,
+                            rows_before: n,
+                        };
+                    }
+                    Err(e) => {
+                        return Outcome::Error { code: 0, message: format!("row {n}: {e}"), stage: Stage::FirstFetch, rows_before: n };
+                    }
+                }
+            }
+            Outcome::Rows { columns, rows }
+        }
         _ => crash(head.clone()),
     }
 }
@@ -210,6 +276,8 @@ fn by_occurrence<'a>(sql: &str, binds: &'a [Bind]) -> Vec<&'a Bind> {
 struct Session {
     bridge: Bridge,
     id: u64,
+    /// Product and version the server reported when this session opened.
+    server: Option<(String, String)>,
 }
 
 impl Session {
@@ -225,10 +293,13 @@ impl Session {
         ))?;
         match outcome(&reply) {
             Outcome::Error { message, .. } => Err(format!("connect: {message}")),
-            _ => Ok(Self {
-                bridge: Arc::clone(bridge),
-                id,
-            }),
+            _ => {
+                let server = reply.first().and_then(|head| {
+                    let mut f = head.split('\t').skip(1);
+                    Some((text(f.next()?).ok()?, text(f.next()?).ok()?))
+                });
+                Ok(Self { bridge: Arc::clone(bridge), id, server })
+            }
         }
     }
 
@@ -250,11 +321,7 @@ impl Session {
         let mut pipe = self.bridge.lock().unwrap_or_else(|e| e.into_inner());
         match pipe.call(&request) {
             Ok(reply) => outcome(&reply),
-            Err(message) => Outcome::Error {
-                code: 0,
-                message,
-                phase: Phase::Execute,
-            },
+            Err(message) => Outcome::failure(Stage::Execute, message),
         }
     }
 }
@@ -268,6 +335,12 @@ impl Drop for Session {
 
 #[async_trait]
 impl Conn for Session {
+    fn caps(&self) -> Caps {
+        // JDBC separates prepare and execute; the driver prefetches rows
+        // with the execute and hides fetch boundaries (failures carry the
+        // count of rows delivered, which is all the harness can know).
+        Caps { prepare: true, first_fetch: false, later_fetch: false, fetch_rows: None }
+    }
     async fn run(&mut self, sql: &str, binds: &[Bind]) -> Outcome {
         self.execute(sql, binds)
     }
@@ -308,6 +381,8 @@ pub struct Oracle {
     /// A read-only or serializable transaction refuses a table created within
     /// the last few seconds (ORA-01466), so those groups wait after a rebuild.
     settle: bool,
+    /// Product and version as the server reported them to the JDBC driver.
+    build: Option<ServerBuild>,
 }
 
 impl Oracle {
@@ -323,12 +398,17 @@ impl Oracle {
             seed: Vec::new(),
             stale: true,
             settle: false,
+            build: None,
         })
     }
 
     fn rebuild(&mut self) -> Result<(), String> {
         let server = &self.server;
         let mut admin = Session::open(&server.bridge, &server.url, &self.admin.0, &self.admin.1)?;
+        if let Some((product, version)) = admin.server.clone() {
+            // Not a managed image: recorded as such, not guessed.
+            self.build = Some(ServerBuild { product: "oracle".into(), version: format!("{product} {version}"), image_digest: None });
+        }
         for attempt in 0.. {
             match admin.execute(&format!("DROP USER {SCHEMA} CASCADE"), &[]) {
                 // ORA-01918: no such user, on the first build.
@@ -385,6 +465,9 @@ impl Target for Oracle {
     fn is_reference(&self) -> bool {
         true
     }
+    fn build(&self) -> Option<ServerBuild> {
+        self.build.clone()
+    }
     async fn prepare_group(&mut self, group: &str, seed: &[String]) -> Result<(), String> {
         self.settle = group.starts_with("transactions");
         self.seed = seed.to_vec();
@@ -406,13 +489,15 @@ impl Target for Oracle {
 pub struct TnsJdbc {
     bridge: Bridge,
     template: Option<trixdb::MemoryTemplate>,
+    profile: Arc<Profile>,
 }
 
 impl TnsJdbc {
-    pub fn new() -> Result<Self, String> {
+    pub fn new(profile: Arc<Profile>) -> Result<Self, String> {
         Ok(Self {
             bridge: Arc::new(Mutex::new(Pipe::start()?)),
             template: None,
+            profile,
         })
     }
 }
@@ -438,7 +523,7 @@ impl Env for TnsJdbcEnv {
         let url = format!("{address}/FREEPDB1");
         let bridge = Arc::clone(&self.bridge);
         let session = tokio::task::spawn_blocking(move || {
-            Session::open(&bridge, &url, SCHEMA, "trixdb")
+            Session::open(&bridge, &url, SCHEMA, WIRE_PASSWORD)
         })
         .await
         .map_err(|e| e.to_string())??;
@@ -457,7 +542,7 @@ impl Target for TnsJdbc {
         "tns-jdbc"
     }
     async fn prepare_group(&mut self, _group: &str, seed: &[String]) -> Result<(), String> {
-        self.template = Some(crate::target::template_of(seed).await?);
+        self.template = Some(crate::target::template_of(seed, &self.profile).await?);
         Ok(())
     }
     async fn env(&mut self, _dirty: bool) -> Result<Box<dyn Env>, String> {

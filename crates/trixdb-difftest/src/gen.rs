@@ -138,6 +138,8 @@ pub fn generate(seed: u64, count: usize, holdout: bool) -> Group {
                 expect: Expect::Differential,
                 // Ties make ORDER BY 1 non-total: compare as multisets then.
                 ordered: (i % 7 == 0).then_some(false),
+                order_keys: None,
+                clock: Vec::new(),
                 verify: None,
                 skip: false,
             }

@@ -34,6 +34,7 @@ SELECT n + 1 FROM ddl_num
 
 -- case: date_default_populates
 -- source: oracle_ddl::date_default_populates
+-- clock: ddl_def.created_at
 -- setup: CREATE TABLE ddl_def (id NUMBER PRIMARY KEY, created_at DATE DEFAULT SYSDATE)
 -- setup: INSERT INTO ddl_def (id) VALUES (1)
 SELECT COUNT(*) FROM ddl_def WHERE created_at IS NOT NULL

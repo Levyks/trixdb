@@ -4,20 +4,28 @@
 //! differs from the ledger), 2 the harness itself could not run.
 
 mod case;
+mod compare;
 mod r#gen;
+mod ledger;
 mod mysql;
 mod mysql_sandbox;
+mod observe;
 mod oracle;
+mod render;
 mod run;
 mod target;
+#[cfg(test)]
+mod selftest;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::sync::Arc;
 
 use crate::case::{Case, Group};
 use crate::mysql_sandbox::{Backend, DockerBackend, Image, Lessee, combine};
 use crate::oracle::Oracle;
+use crate::observe::{Dialect, Profile, profile_id};
 use crate::target::{Memory, Redb, Style, Target, Tns};
 
 const USAGE: &str = "difftest [options]
@@ -33,8 +41,12 @@ const USAGE: &str = "difftest [options]
                    existing server: TRIXDB_MYSQL and TRIXDB_MYSQL_ADMIN are refused.
   --corpus DIR     case files (default: the crate's corpus/)
   --filter TEXT    only cases whose group::name contains TEXT
-  --ledger FILE    known failures; fail only when the failure set differs
+  --ledger FILE    known failures (v2 format: profile, case, target, stage and mismatch
+                   signature per line); fail on any new failure, changed signature,
+                   fixed entry or unobservable entry. Old bare-case ledgers are refused.
   --write-ledger FILE
+                   write the current failures as a v2 ledger for review; refuses to
+                   overwrite an existing file and is never read back by the same run
   --generate SEED  run generated workloads instead of the corpus
   --holdout SEED   the held-out generated set
   --count N        cases per generated set (default 200)
@@ -80,11 +92,19 @@ const ORACLE_ONLY: [&str; 3] = ["tns", "tns-jdbc", "oracle"];
 const MYSQL_ONLY: [&str; 4] = ["mysql", "mysql-wire", "mariadb", "mysql-reference"];
 
 fn args() -> Result<Args, String> {
-    let out = parse_args(std::env::args().skip(1), Ambient::from_process())?;
-    if out.mysql {
-        target::set_mysql(true);
+    parse_args(std::env::args().skip(1), Ambient::from_process())
+}
+
+fn dialect_of(args: &Args) -> Dialect {
+    if args.mysql { Dialect::Mysql } else { Dialect::Oracle }
+}
+
+/// Target labels a ledger may name in this dialect.
+fn valid_targets(dialect: Dialect) -> &'static [&'static str] {
+    match dialect {
+        Dialect::Oracle => &["memory", "memory-prepared", "memory-unopt", "redb", "tns", "tns-jdbc", "oracle"],
+        Dialect::Mysql => &["mysql", "mysql-wire", "mariadb", "mysql-reference"],
     }
-    Ok(out)
 }
 
 /// Collect every option first, then resolve: argument order is immaterial.
@@ -214,16 +234,17 @@ type Built = (Vec<Box<dyn Target>>, Option<Lessee>);
 async fn targets(args: &Args, backend: &dyn Fn() -> Box<dyn Backend>) -> Result<Built, String> {
     let mut out: Vec<Box<dyn Target>> = Vec::new();
     let mut lease = None;
+    let profile = Arc::new(Profile::new(dialect_of(args)));
     for name in &args.targets {
         out.push(match name.as_str() {
-            "memory" => Box::new(Memory::new(name, Style::Text)),
-            "memory-prepared" => Box::new(Memory::new(name, Style::Prepared)),
-            "memory-unopt" => Box::new(Memory::new(name, Style::Unoptimized)),
-            "redb" => Box::new(Redb::new()),
-            "tns" => Box::new(Tns::new()),
-            "tns-jdbc" => Box::new(oracle::TnsJdbc::new()?),
-            "mysql" => Box::new(Memory::new(name, Style::Text)),
-            "mysql-wire" => Box::new(mysql::MysqlWire::new()),
+            "memory" => Box::new(Memory::new(name, Style::Text, profile.clone())),
+            "memory-prepared" => Box::new(Memory::new(name, Style::Prepared, profile.clone())),
+            "memory-unopt" => Box::new(Memory::new(name, Style::Unoptimized, profile.clone())),
+            "redb" => Box::new(Redb::new(profile.clone())),
+            "tns" => Box::new(Tns::new(profile.clone())),
+            "tns-jdbc" => Box::new(oracle::TnsJdbc::new(profile.clone())?),
+            "mysql" => Box::new(Memory::new(name, Style::Text, profile.clone())),
+            "mysql-wire" => Box::new(mysql::MysqlWire::new(profile.clone())),
             // Launched below, after every offline target is built.
             alias if REFERENCE_ALIASES.contains(&alias) => continue,
             "oracle" => {
@@ -254,16 +275,6 @@ async fn targets(args: &Args, backend: &dyn Fn() -> Box<dyn Backend>) -> Result<
     Ok((out, lease))
 }
 
-fn read_ledger(path: &PathBuf) -> Result<BTreeSet<String>, String> {
-    let text = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
-    Ok(text
-        .lines()
-        .map(|l| l.split('#').next().unwrap_or("").trim())
-        .filter(|l| !l.is_empty())
-        .map(str::to_string)
-        .collect())
-}
-
 /// Build the targets, compare, then always release what this run owns.
 async fn run(args: Args) -> Result<bool, String> {
     let (mut built, lease) = targets(&args, &|| Box::new(DockerBackend)).await?;
@@ -280,11 +291,15 @@ async fn run(args: Args) -> Result<bool, String> {
     combine(compared, cleanup)
 }
 
+/// Run the corpus (or generated workloads) over the targets and judge the
+/// typed observations and, if given, the ledger.
 async fn compare(args: &Args, targets: &mut [Box<dyn Target>]) -> Result<bool, String> {
     if targets.is_empty() {
         return Err("no targets".into());
     }
-    let has_oracle = targets.iter().any(|t| t.is_reference());
+    let dialect = dialect_of(args);
+    let profile = Profile::new(dialect);
+    let has_reference = targets.iter().any(|t| t.is_reference());
     let groups: Vec<Group> = if args.generate.is_empty() {
         case::load(&args.corpus)?
     } else {
@@ -293,109 +308,128 @@ async fn compare(args: &Args, targets: &mut [Box<dyn Target>]) -> Result<bool, S
             .map(|&(seed, holdout)| r#gen::generate(seed, args.count, holdout))
             .collect()
     };
+    // Every id in the corpus, filtered or not: a ledger entry naming anything
+    // else is stale, and a repeated id would make a key ambiguous.
+    let mut corpus_cases = BTreeSet::new();
+    for group in &groups {
+        for c in &group.cases {
+            if !corpus_cases.insert(format!("{}::{}", group.name, c.name)) {
+                return Err(format!("duplicate case id {}::{}", group.name, c.name));
+            }
+        }
+    }
 
-    let mut failed = BTreeMap::new();
-    let (mut ran, mut skipped) = (BTreeSet::new(), 0);
+    let mut reports: Vec<run::CaseReport> = Vec::new();
+    let mut skipped_cases = 0;
     for group in &groups {
         let cases: Vec<&Case> = group
             .cases
             .iter()
             .filter(|c| format!("{}::{}", group.name, c.name).contains(&args.filter))
             .filter(|c| {
-                skipped += usize::from(c.skip);
+                skipped_cases += usize::from(c.skip);
                 !c.skip
             })
             .collect();
         if cases.is_empty() {
             continue;
         }
-        for report in run::run_group(targets, group, &cases).await? {
-            ran.insert(report.id.clone());
+        for report in run::run_group(targets, group, &cases, &profile).await? {
             if !report.failures.is_empty() {
                 println!("FAIL {}", report.id);
                 for failure in &report.failures {
-                    println!("    {failure}");
+                    println!("    {}", failure.line());
                 }
-                failed.insert(report.id, report.failures);
             }
+            reports.push(report);
         }
     }
-    if ran.is_empty() {
+    if reports.is_empty() {
         return Err("no case ran".into());
     }
+    let build = targets.iter().find(|t| t.is_reference()).and_then(|t| t.build());
+    if has_reference && build.is_none() {
+        return Err("the reference target did not report its server build".into());
+    }
+    let pid = profile_id(dialect, build.as_ref());
+
+    let mut record = ledger::RunRecord { profile: pid.clone(), ..Default::default() };
+    let mut notes = BTreeMap::new();
+    let (mut failed_cases, mut skipped_runs) = (0, 0);
+    let mut conversions: BTreeMap<&'static str, usize> = BTreeMap::new();
+    for r in &reports {
+        failed_cases += usize::from(!r.failures.is_empty());
+        skipped_runs += r.skipped.len();
+        for t in &r.executed {
+            record.executed.insert((r.id.clone(), t.clone()));
+        }
+        for (t, s) in &r.observed {
+            record.observed.insert((r.id.clone(), t.clone(), *s));
+        }
+        for f in &r.failures {
+            record
+                .failures
+                .entry((r.id.clone(), f.target.clone(), f.stage))
+                .or_default()
+                .insert(f.signature.clone());
+            notes.insert(
+                (r.id.clone(), f.target.clone(), f.stage, f.signature.clone()),
+                f.detail.lines().next().unwrap_or("").chars().take(140).collect::<String>(),
+            );
+        }
+        for (name, n) in &r.conversions {
+            *conversions.entry(name).or_default() += n;
+        }
+    }
     println!(
-        "{} cases, {} passed, {} failed, {skipped} skipped; targets: {}",
-        ran.len(),
-        ran.len() - failed.len(),
-        failed.len(),
+        "{} cases, {} passed, {} failed, {skipped_cases} skipped by tag, {skipped_runs} target runs skipped; targets: {}",
+        reports.len(),
+        reports.len() - failed_cases,
+        failed_cases,
         args.targets.join(","),
     );
-    if !has_oracle {
+    println!("profile: {pid} ({}; zone {}; charset {})", profile.driver, profile.zone, profile.charset);
+    if !conversions.is_empty() {
+        for (name, n) in &conversions {
+            let reason = compare::CONVERSIONS.iter().find(|c| c.name == *name).map_or("", |c| c.reason);
+            println!("conversion {name} equated {n} case(s): {reason}");
+        }
+    }
+    if !has_reference {
         println!("oracle: UNVERIFIED (no reference server in this run)");
     }
 
     if let Some(path) = &args.write_ledger {
-        let mut text = String::new();
-        for (id, failures) in &failed {
-            let why: String = failures[0].lines().next().unwrap_or("").chars().take(140).collect();
-            text.push_str(&format!("{id}  # {why}\n"));
+        if Some(path) == args.ledger.as_ref() {
+            return Err("--write-ledger must not name the --ledger file".into());
         }
-        std::fs::write(path, text).map_err(|e| e.to_string())?;
+        let text = ledger::render(&record, &notes);
+        // create_new: a review artifact never replaces an existing file.
+        use std::io::Write as _;
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(path)
+            .and_then(|mut f| f.write_all(text.as_bytes()))
+            .map_err(|e| format!("--write-ledger {}: {e}", path.display()))?;
     }
     let Some(path) = &args.ledger else {
-        return Ok(failed.is_empty());
+        return Ok(record.failures.is_empty());
     };
-    let known = read_ledger(path)?;
-    // A ledger line names a case, covering every target, or `case@target`,
-    // covering one: a gap in one client must not hide a regression in another.
-    let target_of = |failure: &str| -> String {
-        failure
-            .strip_prefix('[')
-            .and_then(|rest| rest.split_once(']'))
-            .map_or_else(String::new, |(target, _)| target.to_string())
-    };
-    let mut unexpected = BTreeSet::new();
-    for (id, failures) in &failed {
-        for failure in failures {
-            let key = format!("{id}@{}", target_of(failure));
-            if !known.contains(id) && !known.contains(&key) {
-                unexpected.insert(key);
-            }
-        }
+    let text = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let parsed = ledger::parse(&text, &path.display().to_string())?;
+    let judged = ledger::judge(&parsed, &record, &corpus_cases, valid_targets(dialect));
+    for message in &judged.rejected {
+        println!("LEDGER rejected: {message}");
     }
-    let unexpected: Vec<String> = unexpected.into_iter().collect();
-    let fixed: Vec<String> = known
-        .iter()
-        .filter(|entry| match entry.split_once('@') {
-            Some((id, target)) => {
-                ran.contains(id)
-                    && !failed
-                        .get(id)
-                        .is_some_and(|f| f.iter().any(|f| target_of(f) == target))
-            }
-            None => ran.contains(*entry) && !failed.contains_key(*entry),
-        })
-        .cloned()
-        .collect();
-    // A ledger line that names no case is an omission, not a pass.
-    let gone: Vec<_> = known
-        .iter()
-        .filter(|entry| {
-            let id = entry.split_once('@').map_or(entry.as_str(), |(id, _)| id);
-            args.filter.is_empty() && !ran.contains(id)
-        })
-        .cloned()
-        .collect::<Vec<String>>();
-    for (label, list) in [
-        ("unexpected failure", &unexpected),
-        ("unexpected pass", &fixed),
-        ("ledger entry that did not run", &gone),
-    ] {
-        for id in list {
-            println!("LEDGER {label}: {id}");
-        }
+    for message in &judged.problems {
+        println!("LEDGER {message}");
     }
-    Ok(unexpected.is_empty() && fixed.is_empty() && gone.is_empty())
+    println!("ledger: {} known failures reproduced, {} entries not exercised by this run", judged.known, judged.unexercised);
+    if !judged.rejected.is_empty() {
+        return Err(format!("ledger {} cannot judge this run", path.display()));
+    }
+    Ok(judged.problems.is_empty())
 }
 
 #[tokio::main(flavor = "multi_thread")]
