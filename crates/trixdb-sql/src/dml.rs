@@ -93,10 +93,10 @@ impl WriteEnv<'_> {
     }
 }
 
-/// One mutation pipeline for inserted rows (G17): partition placement, row
-/// locking under READ COMMITTED, constraint bookkeeping, physical row/index
-/// publication. Text INSERT, prepared batch rows, MERGE insert branches and
-/// multitable INSERT ALL all land here.
+/// Physical effects of one inserted row: partition placement, row locking
+/// under READ COMMITTED, constraint bookkeeping and row/index publication.
+/// [`TableWriter`] adds triggers around this; the compiled batch driver, which
+/// runs only for trigger-free tables, calls it directly.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn insert_row_effects_parts(
     txn: &mut Transaction,
@@ -146,29 +146,6 @@ pub(crate) fn insert_row_effects_parts(
     Ok(partition.id)
 }
 
-/// Shared insert row effects using the session statement environment.
-pub(crate) fn insert_row_effects(
-    txn: &mut Transaction,
-    env: &WriteEnv<'_>,
-    table: &TableDef,
-    row: &[Value],
-    constraints: &mut crate::constraints::Statement<'_>,
-) -> Result<trixdb_core::PartitionId, DbError> {
-    insert_row_effects_parts(
-        txn,
-        env.storage,
-        env.catalog,
-        env.live_catalog,
-        table,
-        row,
-        env.read_committed,
-        env.snapshot_seq,
-        env.retry_flag,
-        constraints,
-        None,
-    )
-}
-
 /// Shared delete row effects: physical row/index removal and foreign-key
 /// removal bookkeeping. DELETE, MERGE delete, REPLACE and cascades share it.
 pub(crate) fn delete_row_effects(
@@ -186,12 +163,11 @@ pub(crate) fn delete_row_effects(
     Ok(())
 }
 
-/// Shared update row effects: validate/check, record old/new images, and
-/// either rewrite the base payload in place or delete+reinsert with indexes
-/// and partition routing. UPDATE, MERGE matched update and upsert update use
-/// this one pipeline.
+/// Physical effects of one updated row: validate, record the old and new
+/// images, then either rewrite the base payload in place or delete and
+/// reinsert with indexes and partition routing.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn update_row_effects(
+fn update_row_effects(
     txn: &mut Transaction,
     env: &WriteEnv<'_>,
     table: &TableDef,
@@ -229,7 +205,7 @@ pub(crate) fn update_row_effects(
 
 /// Dependency columns whose change invalidates base-key, partition, secondary
 /// index or unique-guard entries beyond the base payload.
-pub(crate) fn update_dependency_columns(table: &TableDef) -> std::collections::HashSet<usize> {
+fn update_dependency_columns(table: &TableDef) -> std::collections::HashSet<usize> {
     let mut dependencies = std::collections::HashSet::new();
     dependencies.extend(table.primary_key.iter().copied());
     if let Some(partition_column) = table.partition_column_name()
@@ -243,6 +219,285 @@ pub(crate) fn update_dependency_columns(table: &TableDef) -> std::collections::H
         }
     }
     dependencies
+}
+
+/// The single write pipeline of one statement against one table. Text
+/// INSERT/UPDATE/DELETE, prepared execution of those, MERGE, multitable INSERT
+/// and MySQL conflict handling all apply rows through it, so triggers, virtual
+/// columns, constraints, locks and index maintenance happen in one order.
+///
+/// Callers select candidate rows before the first write. This type never
+/// re-evaluates a predicate over them.
+pub(crate) struct TableWriter<'a> {
+    table: std::sync::Arc<TableDef>,
+    constraints: crate::constraints::Statement<'a>,
+    triggers: Option<crate::trigger::TableTriggers<'a>>,
+    virtuals: VirtualColumns,
+    /// Columns whose assignment rules out an in-place payload rewrite.
+    dependencies: std::collections::HashSet<usize>,
+}
+
+impl<'a> TableWriter<'a> {
+    pub(crate) fn new(
+        env: &WriteEnv<'a>,
+        table: std::sync::Arc<TableDef>,
+    ) -> Result<Self, DbError> {
+        Ok(Self {
+            constraints: crate::constraints::Statement::new(env.catalog, &table)?,
+            triggers: crate::trigger::TableTriggers::for_table(
+                env.triggers,
+                env.catalog,
+                &table,
+                env.trigger_index,
+            )?,
+            virtuals: VirtualColumns::compile(env.catalog, &table)?,
+            dependencies: update_dependency_columns(&table),
+            table,
+        })
+    }
+
+    pub(crate) fn table(&self) -> &std::sync::Arc<TableDef> {
+        &self.table
+    }
+
+    pub(crate) fn before_statement(
+        &self,
+        txn: &mut Transaction,
+        event: TriggerEvent,
+        changed: &[usize],
+    ) -> Result<(), DbError> {
+        match &self.triggers {
+            Some(triggers) => {
+                triggers.statement(txn, &self.table, TriggerTiming::Before, event, changed)
+            }
+            None => Ok(()),
+        }
+    }
+
+    pub(crate) fn after_statement(
+        &self,
+        txn: &mut Transaction,
+        event: TriggerEvent,
+        changed: &[usize],
+    ) -> Result<(), DbError> {
+        match &self.triggers {
+            Some(triggers) => {
+                triggers.statement(txn, &self.table, TriggerTiming::After, event, changed)
+            }
+            None => Ok(()),
+        }
+    }
+
+    /// Run BEFORE INSERT row triggers over a prepared row and revalidate what
+    /// they may have changed.
+    pub(crate) fn before_insert(
+        &self,
+        txn: &mut Transaction,
+        row: &mut Vec<Value>,
+    ) -> Result<(), DbError> {
+        if let Some(triggers) = &self.triggers {
+            triggers.row(
+                txn,
+                &self.table,
+                TriggerTiming::Before,
+                TriggerEvent::Insert,
+                &[],
+                None,
+                Some(&mut *row),
+            )?;
+            self.virtuals.apply(&self.table, row)?;
+            validate_not_null(&self.table, row)?;
+        }
+        Ok(())
+    }
+
+    /// Store a row that passed [`Self::before_insert`] and run AFTER INSERT
+    /// row triggers.
+    pub(crate) fn insert(
+        &mut self,
+        txn: &mut Transaction,
+        env: &WriteEnv<'_>,
+        row: &[Value],
+    ) -> Result<(), DbError> {
+        insert_row_effects_parts(
+            txn,
+            env.storage,
+            env.catalog,
+            env.live_catalog,
+            &self.table,
+            row,
+            env.read_committed,
+            env.snapshot_seq,
+            env.retry_flag,
+            &mut self.constraints,
+            None,
+        )?;
+        if let Some(triggers) = &self.triggers {
+            let mut image = row.to_vec();
+            triggers.row(
+                txn,
+                &self.table,
+                TriggerTiming::After,
+                TriggerEvent::Insert,
+                &[],
+                None,
+                Some(&mut image),
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Lock an already selected row under READ COMMITTED.
+    pub(crate) fn lock_existing(
+        &self,
+        txn: &mut Transaction,
+        env: &WriteEnv<'_>,
+        partition: trixdb_core::PartitionId,
+        key: &[u8],
+        values: &[Value],
+    ) -> Result<(), DbError> {
+        if !env.row_locks(self.table.id) {
+            return Ok(());
+        }
+        acquire_dml_row_lock(
+            txn,
+            env.storage,
+            partition,
+            key,
+            Some(values),
+            env.snapshot_seq,
+            env.retry_flag,
+        )
+    }
+
+    /// The image to mutate for a selected row. A trigger of this statement may
+    /// have rewritten or removed it since selection, and applying the selected
+    /// image then would leave stale index entries. `None` means the row is gone.
+    pub(crate) fn current_image(
+        &self,
+        txn: &Transaction,
+        partition: trixdb_core::PartitionId,
+        key: &[u8],
+        selected: Vec<Value>,
+    ) -> Result<Option<Vec<Value>>, DbError> {
+        if self.triggers.is_none() {
+            return Ok(Some(selected));
+        }
+        txn.get(partition, key)?
+            .map(|bytes| key_codec::decode_row(&bytes))
+            .transpose()
+    }
+
+    /// Apply an update computed from `old`. `assigned` names the columns the
+    /// statement assigned. Returns the stored image.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn update(
+        &mut self,
+        txn: &mut Transaction,
+        env: &WriteEnv<'_>,
+        partition: trixdb_core::PartitionId,
+        key: &[u8],
+        old: &[Value],
+        mut new: Vec<Value>,
+        assigned: &[usize],
+    ) -> Result<Vec<Value>, DbError> {
+        if let Some(triggers) = &self.triggers {
+            triggers.row(
+                txn,
+                &self.table,
+                TriggerTiming::Before,
+                TriggerEvent::Update,
+                assigned,
+                Some(old),
+                Some(&mut new),
+            )?;
+        }
+        self.virtuals.apply(&self.table, &mut new)?;
+        // A BEFORE trigger may rewrite any column, so a triggered table never
+        // takes the in-place path.
+        let in_place = self.triggers.is_none()
+            && assigned
+                .iter()
+                .all(|column| !self.dependencies.contains(column))
+            && !self
+                .virtuals
+                .0
+                .iter()
+                .any(|(column, _)| self.dependencies.contains(column));
+        update_row_effects(
+            txn,
+            env,
+            &self.table,
+            partition,
+            key,
+            old,
+            &new,
+            in_place,
+            &mut self.constraints,
+        )?;
+        if let Some(triggers) = &self.triggers {
+            let mut image = new.clone();
+            triggers.row(
+                txn,
+                &self.table,
+                TriggerTiming::After,
+                TriggerEvent::Update,
+                assigned,
+                Some(old),
+                Some(&mut image),
+            )?;
+        }
+        Ok(new)
+    }
+
+    pub(crate) fn delete(
+        &mut self,
+        txn: &mut Transaction,
+        partition: trixdb_core::PartitionId,
+        key: Vec<u8>,
+        old: &[Value],
+    ) -> Result<(), DbError> {
+        if let Some(triggers) = &self.triggers {
+            triggers.row(
+                txn,
+                &self.table,
+                TriggerTiming::Before,
+                TriggerEvent::Delete,
+                &[],
+                Some(old),
+                None,
+            )?;
+        }
+        delete_row_effects(
+            txn,
+            &self.table,
+            partition,
+            key,
+            old,
+            Some(&mut self.constraints),
+        )?;
+        if let Some(triggers) = &self.triggers {
+            triggers.row(
+                txn,
+                &self.table,
+                TriggerTiming::After,
+                TriggerEvent::Delete,
+                &[],
+                Some(old),
+                None,
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Deferred referential checks and actions for the rows applied so far.
+    pub(crate) fn finish(
+        &mut self,
+        txn: &mut Transaction,
+        cancel: &trixdb_core::cancel::Cancel,
+    ) -> Result<(), DbError> {
+        self.constraints.finish(txn, cancel)
+    }
 }
 
 pub(crate) fn acquire_dml_row_lock(
@@ -284,20 +539,6 @@ pub(crate) fn acquire_dml_row_lock(
         }
     }
     Ok(())
-}
-
-pub fn insert(
-    txn: &mut Transaction,
-    env: &WriteEnv<'_>,
-    config: &LanguageState,
-    inputs: crate::params::BindInputs<'_>,
-    insert: &Insert,
-    sequence_currval: &mut crate::seqproj::SequenceCurrval,
-) -> Result<u64, DbError> {
-    let (table_id, affected) =
-        insert_tracked(txn, env, config, inputs, insert, sequence_currval)?;
-    env.catalog.statistics().note_churn(table_id, affected);
-    Ok(affected)
 }
 
 pub(crate) fn insert_tracked(
@@ -384,12 +625,9 @@ pub(crate) fn insert_tracked(
         None
     };
 
-    let mut constraints = crate::constraints::Statement::new(catalog, &table)?;
     let upsert = crate::upsert::compile(insert, &table, config, inputs)?;
-    let triggers = crate::trigger::TableTriggers::for_table(env.triggers, catalog, &table, Some(env.trigger_index))?;
-    if let Some(triggers) = &triggers {
-        triggers.statement(txn, &table, TriggerTiming::Before, TriggerEvent::Insert, &[])?;
-    }
+    let mut writer = TableWriter::new(env, std::sync::Arc::clone(&table))?;
+    writer.before_statement(txn, TriggerEvent::Insert, &[])?;
     let mut affected = 0u64;
     for (row_number, input) in rows.into_iter().enumerate() {
         // Cooperative cancellation + executor fairness in long batches (G):
@@ -417,62 +655,33 @@ pub(crate) fn insert_tracked(
         };
         let mut row = program
             .prepare_row(storage, catalog, &input, rowid, sequence_currval)?;
-        if let Some(triggers) = &triggers {
-            triggers.row(
-                txn,
-                &table,
-                TriggerTiming::Before,
-                TriggerEvent::Insert,
-                &[],
-                None,
-                Some(&mut row),
-            )?;
-        }
-        let partition =
-            find_or_create_partition(txn, storage, catalog, live_catalog, &table, &row)?;
-        if let Some(upsert) = &upsert
-            && let Some(changed) = crate::upsert::apply(
+        writer.before_insert(txn, &mut row)?;
+        if let Some(upsert) = &upsert {
+            let partition =
+                find_or_create_partition(txn, storage, catalog, live_catalog, &table, &row)?;
+            if let Some(changed) = crate::upsert::apply(
                 upsert,
                 txn,
                 env,
-                &table,
+                &mut writer,
                 partition.id,
                 &row,
-                &mut constraints,
                 &mut affected,
-            )?
-        {
-            affected += changed;
-            continue;
+            )? {
+                affected += changed;
+                continue;
+            }
         }
-        insert_row_effects(txn, env, &table, &row, &mut constraints)?;
-        if let Some(triggers) = &triggers {
-            triggers.row(
-                txn,
-                &table,
-                TriggerTiming::After,
-                TriggerEvent::Insert,
-                &[],
-                None,
-                Some(&mut row.clone()),
-            )?;
-        }
+        writer.insert(txn, env, &row)?;
         affected += 1;
     }
     // Deferred checks and statement triggers are not row failures.
     env.clear_row();
-    constraints.finish(txn, &env.cancel)?;
-    if let Some(triggers) = &triggers {
-        triggers.statement(txn, &table, TriggerTiming::After, TriggerEvent::Insert, &[])?;
-    }
+    writer.finish(txn, &env.cancel)?;
+    writer.after_statement(txn, TriggerEvent::Insert, &[])?;
     Ok((table.id, affected))
 }
 
-/// Compiled immutable insert program (E9d): table resolution, target column
-/// layout and per-column default expressions compile once per statement or
-/// batch under the table's creation context. Per-row work re-evaluates
-/// clocks, sequences and values at the row boundary — compile caching never
-/// caches their RESULTS, only the immutable programs.
 /// DML statement counts (G17.C): matched rows versus rows actually changed
 /// after coercion, and the frontend-chosen affected count.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -482,6 +691,11 @@ pub(crate) struct DmlCounts {
     pub changed: u64,
 }
 
+/// Compiled immutable insert program (E9d): table resolution, target column
+/// layout and per-column default expressions compile once per statement or
+/// batch under the table's creation context. Per-row work re-evaluates
+/// clocks, sequences and values at the row boundary — compile caching never
+/// caches their RESULTS, only the immutable programs.
 pub(crate) struct InsertProgram {
     pub(crate) table: std::sync::Arc<TableDef>,
     pub(crate) target_columns: Vec<usize>,
@@ -932,20 +1146,6 @@ pub(crate) fn validate_not_null(table: &TableDef, row: &[Value]) -> Result<(), D
     Ok(())
 }
 
-pub fn update(
-    txn: &mut Transaction,
-    env: &WriteEnv<'_>,
-    config: &LanguageState,
-    inputs: crate::params::BindInputs<'_>,
-    update: &Update,
-    sequence_currval: &mut crate::seqproj::SequenceCurrval,
-) -> Result<u64, DbError> {
-    let (table_id, counts) =
-        update_tracked(txn, env, config, inputs, update, sequence_currval)?;
-    env.catalog.statistics().note_churn(table_id, counts.affected);
-    Ok(counts.affected)
-}
-
 pub(crate) fn update_tracked(
     txn: &mut Transaction,
     env: &WriteEnv<'_>,
@@ -956,7 +1156,6 @@ pub(crate) fn update_tracked(
 ) -> Result<(u32, DmlCounts), DbError> {
     let storage = env.storage;
     let catalog = env.catalog;
-    let live_catalog = env.live_catalog;
     let binds = inputs.values;
     let layout = inputs.layout;
     if update.from.is_some()
@@ -971,10 +1170,11 @@ pub(crate) fn update_tracked(
         ));
     }
     let (table, scope) = single_write_table(&update.table, catalog, config)?;
+    let table = std::sync::Arc::new(table);
+    let mut writer = TableWriter::new(env, std::sync::Arc::clone(&table))?;
     let mut binder = Binder::new(binds, config, layout);
     binder.allow_sequence_refs = true;
     binder.allow_scalar_subqueries = true;
-    let virtuals = VirtualColumns::compile(catalog, &table)?;
     let mut assignments = Vec::with_capacity(update.assignments.len());
     for assignment in &update.assignments {
         let AssignmentTarget::ColumnName(object) = &assignment.target else {
@@ -988,7 +1188,7 @@ pub(crate) fn update_tracked(
             .column_index(&name)
             .filter(|index| !table.columns[*index].hidden)
             .ok_or_else(|| DbError::ColumnNotFound(name.clone()))?;
-        check_assignable(catalog, &table, &virtuals, column_idx)?;
+        check_assignable(catalog, &table, &writer.virtuals, column_idx)?;
         let expr = binder.bind(&assignment.value, &scope)?;
         assignments.push((column_idx, expr));
     }
@@ -1015,26 +1215,12 @@ pub(crate) fn update_tracked(
         })
         .collect::<Result<Vec<_>, DbError>>()?;
 
-    // P1.1 planned mutation: dependency slots are the columns whose change
-    // would invalidate physical entries beyond the base row payload.
-    let dependencies = update_dependency_columns(&table);
-    let triggers = crate::trigger::TableTriggers::for_table(env.triggers, catalog, &table, Some(env.trigger_index))?;
     let changed: Vec<usize> = assignments.iter().map(|(index, _)| *index).collect();
-    // A BEFORE trigger may rewrite any column, so only the generic path is safe.
-    let in_place = triggers.is_none()
-        && assignments
-            .iter()
-            .all(|(column_idx, _)| !dependencies.contains(column_idx))
-        && !virtuals.0.iter().any(|(index, _)| dependencies.contains(index));
 
-    let use_scan_filter =
-        captures.is_empty() && order_keys.is_empty() && row_limit.is_none() && predicate.is_some();
-    let scan_predicate = if use_scan_filter {
-        predicate.as_ref()
-    } else {
-        None
-    };
-    let partitions = partitions_for_scan(txn, catalog, &table, scan_predicate)?;
+    // Access-path hint only: the scan narrows candidates, it does not filter
+    // them, so the full predicate is still evaluated below.
+    let scan_predicate = predicate.as_ref().and_then(strip_subquery_conjuncts);
+    let partitions = partitions_for_scan(txn, catalog, &table, scan_predicate.as_ref())?;
     // Only subqueries keep a view alive across the writes below: a live view
     // makes the first write copy the transaction's write buffer.
     let frozen = (!captures.is_empty())
@@ -1072,16 +1258,14 @@ pub(crate) fn update_tracked(
             view,
             &table,
             &partitions,
-            scan_predicate,
+            scan_predicate.as_ref(),
             &env.cancel,
         )?;
         for located in scanned {
             if !seen_identities.insert((located.partition, located.key.clone())) {
                 continue;
             }
-            if !use_scan_filter
-                && let Some(predicate) = &predicate
-            {
+            if let Some(predicate) = &predicate {
                 let original = Row::new(located.values.clone());
                 let passed = match &mut subq_eval {
                     Some(eval) => eval.eval(txn, predicate, &original)?,
@@ -1109,10 +1293,7 @@ pub(crate) fn update_tracked(
             row_limit,
         )?
     };
-    let mut constraints = crate::constraints::Statement::new(catalog, &table)?;
-    if let Some(triggers) = &triggers {
-        triggers.statement(txn, &table, TriggerTiming::Before, TriggerEvent::Update, &changed)?;
-    }
+    writer.before_statement(txn, TriggerEvent::Update, &changed)?;
     let mut matched = 0u64;
     let mut changed_rows = 0u64;
     for (visited, located) in rows.into_iter().enumerate() {
@@ -1125,19 +1306,14 @@ pub(crate) fn update_tracked(
                 std::thread::yield_now();
             }
         }
-        let original = Row::new(located.values.clone());
-        if env.row_locks(table.id) {
-            acquire_dml_row_lock(
-                txn,
-                storage,
-                located.partition,
-                &located.key,
-                Some(&located.values),
-                env.snapshot_seq,
-                env.retry_flag,
-            )?;
-        }
-        let mut new_values = located.values.clone();
+        writer.lock_existing(txn, env, located.partition, &located.key, &located.values)?;
+        let Some(old_values) =
+            writer.current_image(txn, located.partition, &located.key, located.values)?
+        else {
+            continue;
+        };
+        let original = Row::new(old_values.clone());
+        let mut new_values = old_values.clone();
         let mut eval_row = original.clone();
         let exprs: Vec<crate::expr::BoundExpr> =
             assignments.iter().map(|(_, expr)| expr.clone()).collect();
@@ -1163,50 +1339,23 @@ pub(crate) fn update_tracked(
                 eval_row.values[*column_idx] = coerced;
             }
         }
-        if let Some(triggers) = &triggers {
-            triggers.row(
-                txn,
-                &table,
-                TriggerTiming::Before,
-                TriggerEvent::Update,
-                &changed,
-                Some(&located.values),
-                Some(&mut new_values),
-            )?;
-        }
-        virtuals.apply(&table, &mut new_values)?;
-        update_row_effects(
+        let stored = writer.update(
             txn,
             env,
-            &table,
             located.partition,
             &located.key,
-            &located.values,
-            &new_values,
-            in_place,
-            &mut constraints,
+            &old_values,
+            new_values,
+            &changed,
         )?;
-        if let Some(triggers) = &triggers {
-            triggers.row(
-                txn,
-                &table,
-                TriggerTiming::After,
-                TriggerEvent::Update,
-                &changed,
-                Some(&located.values),
-                Some(&mut new_values.clone()),
-            )?;
-        }
         matched += 1;
-        if new_values != located.values {
+        if stored != old_values {
             changed_rows += 1;
         }
     }
     env.clear_row();
-    constraints.finish(txn, &env.cancel)?;
-    if let Some(triggers) = &triggers {
-        triggers.statement(txn, &table, TriggerTiming::After, TriggerEvent::Update, &changed)?;
-    }
+    writer.finish(txn, &env.cancel)?;
+    writer.after_statement(txn, TriggerEvent::Update, &changed)?;
     // MySQL reports rows actually changed, Oracle rows matched.
     let affected = if config.dialect == trixdb_core::Dialect::MySql {
         changed_rows
@@ -1223,37 +1372,15 @@ pub(crate) fn update_tracked(
     ))
 }
 
-pub fn delete(
-    txn: &mut Transaction,
-    catalog: &crate::catalog::CatalogState,
-    config: &LanguageState,
-    inputs: crate::params::BindInputs<'_>,
-    delete: &Delete,
-    cancel: &trixdb_core::cancel::Cancel,
-) -> Result<u64, DbError> {
-    // The embedded API has no session behind it: the embedded owner.
-    let rights = crate::rights::RightsContext::trusted(std::sync::Arc::new(
-        catalog.with_security_of(catalog),
-    ));
-    let (table_id, counts) =
-        delete_tracked(txn, catalog, config, inputs, delete, cancel, None, None, None, rights)?;
-    catalog.statistics().note_churn(table_id, counts.affected);
-    Ok(counts.affected)
-}
-
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn delete_tracked(
     txn: &mut Transaction,
-    catalog: &crate::catalog::CatalogState,
+    env: &WriteEnv<'_>,
     config: &LanguageState,
     inputs: crate::params::BindInputs<'_>,
     delete: &Delete,
-    cancel: &trixdb_core::cancel::Cancel,
-    read_committed_ctx: Option<(&Storage, u64, &std::sync::atomic::AtomicBool)>,
-    trigger_driver: Option<&dyn crate::trigger::TriggerDriver>,
-    trigger_index: Option<&crate::trigger::TriggerIndex>,
-    rights: std::sync::Arc<crate::rights::RightsContext>,
 ) -> Result<(u32, DmlCounts), DbError> {
+    let catalog = env.catalog;
+    let cancel = &env.cancel;
     let binds = inputs.values;
     let layout = inputs.layout;
     if delete.returning.is_some()
@@ -1286,14 +1413,10 @@ pub(crate) fn delete_tracked(
     let (order_keys, row_limit) = bind_order_limit(&mut binder, &scope, &delete.order_by, delete.limit.as_ref())?;
     binder.allow_scalar_subqueries = false;
     let captures = std::mem::take(&mut binder.scalar_subqueries);
-    let use_scan_filter =
-        captures.is_empty() && order_keys.is_empty() && row_limit.is_none() && predicate.is_some();
-    let scan_predicate = if use_scan_filter {
-        predicate.as_ref()
-    } else {
-        None
-    };
-    let partitions = partitions_for_scan(txn, catalog, &table, scan_predicate)?;
+    // Access-path hint only: the scan narrows candidates, it does not filter
+    // them, so the full predicate is still evaluated below.
+    let scan_predicate = predicate.as_ref().and_then(strip_subquery_conjuncts);
+    let partitions = partitions_for_scan(txn, catalog, &table, scan_predicate.as_ref())?;
     // Only subqueries keep a view alive across the writes below: a live view
     // makes the first write copy the transaction's write buffer.
     let frozen = (!captures.is_empty())
@@ -1305,12 +1428,12 @@ pub(crate) fn delete_tracked(
             txn,
             frozen,
             catalog,
-            read_committed_ctx.map(|(s, _, _)| s),
+            Some(env.storage),
             config,
             binds,
             layout,
             cancel,
-            rights,
+            env.rights.clone(),
         )?),
     };
     // Candidate selection from the statement-start frozen overlay, once per
@@ -1331,16 +1454,14 @@ pub(crate) fn delete_tracked(
             view,
             &table,
             &partitions,
-            scan_predicate,
+            scan_predicate.as_ref(),
             cancel,
         )?;
         for located in scanned {
             if !seen_identities.insert((located.partition, located.key.clone())) {
                 continue;
             }
-            if !use_scan_filter
-                && let Some(predicate) = &predicate
-            {
+            if let Some(predicate) = &predicate {
                 let row = Row::new(located.values.clone());
                 let passed = match &mut subq_eval {
                     Some(eval) => eval.eval(txn, predicate, &row)?,
@@ -1368,71 +1489,31 @@ pub(crate) fn delete_tracked(
             row_limit,
         )?
     };
-    let mut constraints = crate::constraints::Statement::new(catalog, &table)?;
-    let triggers = crate::trigger::TableTriggers::for_table(trigger_driver, catalog, &table, trigger_index)?;
-    if let Some(triggers) = &triggers {
-        triggers.statement(txn, &table, TriggerTiming::Before, TriggerEvent::Delete, &[])?;
-    }
+    let mut writer = TableWriter::new(env, std::sync::Arc::new(table))?;
+    writer.before_statement(txn, TriggerEvent::Delete, &[])?;
     let mut affected = 0u64;
     for (visited, located) in rows.into_iter().enumerate() {
+        env.note_row(visited);
         // Cancellation polling at the write cadence; this function is
         // synchronous so executor fairness comes from the driving scan -
         // the loop itself can still abort promptly on a break.
         if visited.is_multiple_of(256) {
             cancel.check()?;
         }
-        // Temporary table rows are private: there is nothing to lock.
-        if let Some((rc_storage, snapshot_seq, retry_flag)) = read_committed_ctx
-            && catalog.temporary_scope(table.id).is_none()
-        {
-            acquire_dml_row_lock(
-                txn,
-                rc_storage,
-                located.partition,
-                &located.key,
-                Some(&located.values),
-                snapshot_seq,
-                Some(retry_flag),
-            )?;
-        }
-        if let Some(triggers) = &triggers {
-            triggers.row(
-                txn,
-                &table,
-                TriggerTiming::Before,
-                TriggerEvent::Delete,
-                &[],
-                Some(&located.values),
-                None,
-            )?;
-        }
-        delete_row_effects(
-            txn,
-            &table,
-            located.partition,
-            located.key,
-            &located.values,
-            Some(&mut constraints),
-        )?;
-        if let Some(triggers) = &triggers {
-            triggers.row(
-                txn,
-                &table,
-                TriggerTiming::After,
-                TriggerEvent::Delete,
-                &[],
-                Some(&located.values),
-                None,
-            )?;
-        }
+        writer.lock_existing(txn, env, located.partition, &located.key, &located.values)?;
+        let Some(old_values) =
+            writer.current_image(txn, located.partition, &located.key, located.values)?
+        else {
+            continue;
+        };
+        writer.delete(txn, located.partition, located.key, &old_values)?;
         affected += 1;
     }
-    constraints.finish(txn, cancel)?;
-    if let Some(triggers) = &triggers {
-        triggers.statement(txn, &table, TriggerTiming::After, TriggerEvent::Delete, &[])?;
-    }
+    env.clear_row();
+    writer.finish(txn, cancel)?;
+    writer.after_statement(txn, TriggerEvent::Delete, &[])?;
     Ok((
-        table.id,
+        writer.table().id,
         DmlCounts {
             affected,
             matched: affected,
@@ -1589,6 +1670,32 @@ fn contains_subquery_marker(expr: &BoundExpr) -> bool {
                     .is_some_and(contains_subquery_marker)
         }
         BoundExpr::Aggregate(spec) => spec.inputs().any(contains_subquery_marker),
+    }
+}
+
+/// The part of a predicate that can steer an access path before subqueries
+/// have run.
+fn strip_subquery_conjuncts(expr: &BoundExpr) -> Option<BoundExpr> {
+    match expr {
+        BoundExpr::Binary {
+            left,
+            op: trixdb_ir::BinaryOp::And,
+            right,
+        } => match (
+            strip_subquery_conjuncts(left),
+            strip_subquery_conjuncts(right),
+        ) {
+            (Some(l), Some(r)) => Some(BoundExpr::Binary {
+                left: Box::new(l),
+                op: trixdb_ir::BinaryOp::And,
+                right: Box::new(r),
+            }),
+            (Some(l), None) => Some(l),
+            (None, Some(r)) => Some(r),
+            (None, None) => None,
+        },
+        other if contains_subquery_marker(other) => None,
+        other => Some(other.clone()),
     }
 }
 
@@ -2274,21 +2381,6 @@ fn materialize_merge_source(
     Ok((schema, rows, src_qualifier))
 }
 
-#[allow(dead_code)]
-pub fn merge(
-    txn: &mut Transaction,
-    env: &WriteEnv<'_>,
-    config: &LanguageState,
-    inputs: crate::params::BindInputs<'_>,
-    merge: &Merge,
-    sequence_currval: &mut crate::seqproj::SequenceCurrval,
-) -> Result<u64, DbError> {
-    let (table_id, affected) =
-        merge_tracked(txn, env, config, inputs, merge, sequence_currval)?;
-    env.catalog.statistics().note_churn(table_id, affected);
-    Ok(affected)
-}
-
 pub(crate) fn merge_tracked(
     txn: &mut Transaction,
     env: &WriteEnv<'_>,
@@ -2315,11 +2407,7 @@ pub(crate) fn merge_tracked(
     };
     let table_arc = resolve_table_by_name(target_name, env.catalog, config)?;
     let table = table_arc.as_ref().clone();
-    if crate::trigger::TableTriggers::for_table(env.triggers, env.catalog, &table, Some(env.trigger_index))?.is_some() {
-        return Err(DbError::Unsupported(
-            "MERGE into a table with triggers is not supported".into(),
-        ));
-    }
+    let mut writer = TableWriter::new(env, table_arc.clone())?;
     let target_qualifier = target_alias
         .as_ref()
         .map(|a| normalize_ident(&a.name, config.dialect))
@@ -2383,8 +2471,6 @@ pub(crate) fn merge_tracked(
         });
         columns
     };
-    let virtuals = VirtualColumns::compile(env.catalog, &table)?;
-
     enum BoundMergeClause {
         MatchedUpdate {
             clause_pred: Option<BoundExpr>,
@@ -2428,7 +2514,7 @@ pub(crate) fn merge_tracked(
                     if on_columns.contains(&col_idx) {
                         return Err(DbError::Rule(trixdb_core::Rule::MergeUpdatesJoinColumn(col_name.to_string())));
                     }
-                    check_assignable(env.catalog, &table, &virtuals, col_idx)?;
+                    check_assignable(env.catalog, &table, &writer.virtuals, col_idx)?;
                     let expr = binder.bind(&assignment.value, &combined_scope)?;
                     let expr =
                         crate::seqproj::resolve_dml_sequence_refs(vec![expr], env.catalog)?
@@ -2567,11 +2653,33 @@ pub(crate) fn merge_tracked(
         }
     }
 
-    let mut constraints = crate::constraints::Statement::new(env.catalog, &table)?;
     let mut affected = 0u64;
-
-    // Dependency slots for in-place vs full rewrite on updates.
-    let dependencies = update_dependency_columns(&table);
+    let mut events = Vec::new();
+    let mut assigned_columns = Vec::new();
+    for clause in &clauses {
+        match clause {
+            BoundMergeClause::MatchedUpdate {
+                assignments,
+                delete_pred,
+                ..
+            } => {
+                events.push(TriggerEvent::Update);
+                if delete_pred.is_some() {
+                    events.push(TriggerEvent::Delete);
+                }
+                assigned_columns.extend(assignments.iter().map(|(column, _)| *column));
+            }
+            BoundMergeClause::MatchedDelete { .. } => events.push(TriggerEvent::Delete),
+            BoundMergeClause::NotMatchedInsert { .. } => events.push(TriggerEvent::Insert),
+        }
+    }
+    let events: Vec<TriggerEvent> = [TriggerEvent::Insert, TriggerEvent::Update, TriggerEvent::Delete]
+        .into_iter()
+        .filter(|event| events.contains(event))
+        .collect();
+    for event in &events {
+        writer.before_statement(txn, *event, &assigned_columns)?;
+    }
 
     // Execute WHEN MATCHED clauses.
     let unstable = || DbError::Rule(trixdb_core::Rule::MergeUnstableRows);
@@ -2582,8 +2690,13 @@ pub(crate) fn merge_tracked(
         env.cancel.check()?;
         let t_loc = &target_rows[t_idx];
         let s_row = &source_rows[s_idx];
+        let Some(old_values) =
+            writer.current_image(txn, t_loc.partition, &t_loc.key, t_loc.values.clone())?
+        else {
+            continue;
+        };
         let mut combined = Vec::with_capacity(target_width + s_row.values.len());
-        combined.extend_from_slice(&t_loc.values);
+        combined.extend_from_slice(&old_values);
         combined.extend_from_slice(&s_row.values);
         let combined_row = Row::new(combined);
 
@@ -2616,18 +2729,14 @@ pub(crate) fn merge_tracked(
                     if std::mem::replace(&mut changed, true) {
                         return Err(unstable());
                     }
-                    if env.row_locks(table.id) {
-                        acquire_dml_row_lock(
-                            txn,
-                            env.storage,
-                            t_loc.partition,
-                            &t_loc.key,
-                            Some(&t_loc.values),
-                            env.snapshot_seq,
-                            env.retry_flag,
-                        )?;
-                    }
-                    let mut new_values = t_loc.values.clone();
+                    writer.lock_existing(
+                        txn,
+                        env,
+                        t_loc.partition,
+                        &t_loc.key,
+                        &t_loc.values,
+                    )?;
+                    let mut new_values = old_values.clone();
                     let exprs: Vec<BoundExpr> =
                         assignments.iter().map(|(_, e)| e.clone()).collect();
                     let materialized = crate::seqproj::allocate_for_row_exprs(
@@ -2641,11 +2750,15 @@ pub(crate) fn merge_tracked(
                             Some(eval) => eval.eval(txn, expr, &combined_row)?,
                             None => expr.eval(&combined_row, None)?,
                         };
-                        new_values[*col_idx] =
-                            coerce_column(val, &table.columns[*col_idx])?;
+                        let val = localize(
+                            val,
+                            &table.columns[*col_idx].data_type,
+                            config.time_zone_minutes,
+                        )?;
+                        new_values[*col_idx] = coerce_column(val, &table.columns[*col_idx])?;
                     }
 
-                    virtuals.apply(&table, &mut new_values)?;
+                    writer.virtuals.apply(&table, &mut new_values)?;
 
                     // Check Oracle's UPDATE ... DELETE WHERE <pred> against updated target values.
                     let should_delete = if let Some(dp) = delete_pred {
@@ -2664,29 +2777,18 @@ pub(crate) fn merge_tracked(
                     };
 
                     if should_delete {
-                        delete_row_effects(
-                            txn,
-                            &table,
-                            t_loc.partition,
-                            t_loc.key.clone(),
-                            &t_loc.values,
-                            Some(&mut constraints),
-                        )?;
+                        writer.delete(txn, t_loc.partition, t_loc.key.clone(), &old_values)?;
                     } else {
-                        let in_place = assignments
-                            .iter()
-                            .all(|(col_idx, _)| !dependencies.contains(col_idx))
-                            && !virtuals.0.iter().any(|(i, _)| dependencies.contains(i));
-                        update_row_effects(
+                        let assigned: Vec<usize> =
+                            assignments.iter().map(|(column, _)| *column).collect();
+                        writer.update(
                             txn,
                             env,
-                            &table,
                             t_loc.partition,
                             &t_loc.key,
-                            &t_loc.values,
-                            &new_values,
-                            in_place,
-                            &mut constraints,
+                            &old_values,
+                            new_values,
+                            &assigned,
                         )?;
                     }
                     affected += 1;
@@ -2705,25 +2807,14 @@ pub(crate) fn merge_tracked(
                     if std::mem::replace(&mut changed, true) {
                         return Err(unstable());
                     }
-                    if env.row_locks(table.id) {
-                        acquire_dml_row_lock(
-                            txn,
-                            env.storage,
-                            t_loc.partition,
-                            &t_loc.key,
-                            Some(&t_loc.values),
-                            env.snapshot_seq,
-                            env.retry_flag,
-                        )?;
-                    }
-                    delete_row_effects(
+                    writer.lock_existing(
                         txn,
-                        &table,
+                        env,
                         t_loc.partition,
-                        t_loc.key.clone(),
+                        &t_loc.key,
                         &t_loc.values,
-                        Some(&mut constraints),
                     )?;
+                    writer.delete(txn, t_loc.partition, t_loc.key.clone(), &old_values)?;
                     affected += 1;
                     break;
                 }
@@ -2809,21 +2900,25 @@ pub(crate) fn merge_tracked(
                 } else {
                     None
                 };
-                let new_row = program.prepare_row(
+                let mut new_row = program.prepare_row(
                     env.storage,
                     env.catalog,
                     &input,
                     rowid,
                     sequence_currval,
                 )?;
-                insert_row_effects(txn, env, &table, &new_row, &mut constraints)?;
+                writer.before_insert(txn, &mut new_row)?;
+                writer.insert(txn, env, &new_row)?;
                 affected += 1;
             }
             break;
         }
     }
 
-    constraints.finish(txn, &env.cancel)?;
+    writer.finish(txn, &env.cancel)?;
+    for event in &events {
+        writer.after_statement(txn, *event, &assigned_columns)?;
+    }
     Ok((table.id, affected))
 }
 
@@ -3128,11 +3223,6 @@ pub(crate) fn try_execute_insert_all(
     let Some((ast, scanned_layout)) = parse_multi_table_insert_all(sql, config.dialect)? else {
         return Ok(None);
     };
-    if env.trigger_index.any(env.catalog) {
-        return Err(DbError::Unsupported(
-            "multitable INSERT is not supported while triggers exist".into(),
-        ));
-    }
     let effective_layout = if layout.arity == 0 && !scanned_layout.occurrences.is_empty() {
         &scanned_layout
     } else {
@@ -3276,8 +3366,25 @@ pub(crate) fn try_execute_insert_all(
         )?)
     };
 
-    let mut constraints_by_table: std::collections::BTreeMap<u32, crate::constraints::Statement> =
+    // One writer per distinct target, opened in clause order before the
+    // first source row so statement triggers fire once per table.
+    let targets: Vec<&CompiledMultiInto> = match &plan {
+        CompiledPlan::Unconditional(targets) => targets.iter().collect(),
+        CompiledPlan::Conditional { whens, elses, .. } => whens
+            .iter()
+            .flat_map(|(_, targets)| targets.iter())
+            .chain(elses.iter())
+            .collect(),
+    };
+    let mut writers: std::collections::BTreeMap<u32, TableWriter<'_>> =
         std::collections::BTreeMap::new();
+    for target in targets {
+        let table = &target.program.table;
+        if let std::collections::btree_map::Entry::Vacant(slot) = writers.entry(table.id) {
+            let writer = slot.insert(TableWriter::new(env, std::sync::Arc::clone(table))?);
+            writer.before_statement(txn, TriggerEvent::Insert, &[])?;
+        }
+    }
     let mut counts_by_table: std::collections::BTreeMap<u32, u64> =
         std::collections::BTreeMap::new();
     let mut total_affected = 0u64;
@@ -3296,7 +3403,7 @@ pub(crate) fn try_execute_insert_all(
                         source_row,
                         &mut subq_eval,
                         sequence_currval,
-                        &mut constraints_by_table,
+                        &mut writers,
                         &mut counts_by_table,
                         &mut total_affected,
                     )?;
@@ -3322,7 +3429,7 @@ pub(crate) fn try_execute_insert_all(
                                 source_row,
                                 &mut subq_eval,
                                 sequence_currval,
-                                &mut constraints_by_table,
+                                &mut writers,
                                 &mut counts_by_table,
                                 &mut total_affected,
                             )?;
@@ -3342,7 +3449,7 @@ pub(crate) fn try_execute_insert_all(
                             source_row,
                             &mut subq_eval,
                             sequence_currval,
-                            &mut constraints_by_table,
+                            &mut writers,
                             &mut counts_by_table,
                             &mut total_affected,
                         )?;
@@ -3352,8 +3459,11 @@ pub(crate) fn try_execute_insert_all(
         }
     }
 
-    for (_, mut constraints) in constraints_by_table {
-        constraints.finish(txn, &env.cancel)?;
+    for writer in writers.values_mut() {
+        writer.finish(txn, &env.cancel)?;
+    }
+    for writer in writers.values() {
+        writer.after_statement(txn, TriggerEvent::Insert, &[])?;
     }
 
     Ok(Some((counts_by_table.into_iter().collect(), total_affected)))
@@ -3367,15 +3477,11 @@ fn emit_multi_into_row<'a>(
     source_row: &Row,
     subq_eval: &mut Option<DmlSubqueryEval<'_>>,
     sequence_currval: &mut crate::seqproj::SequenceCurrval,
-    constraints_by_table: &mut std::collections::BTreeMap<u32, crate::constraints::Statement<'a>>,
+    writers: &mut std::collections::BTreeMap<u32, TableWriter<'a>>,
     counts_by_table: &mut std::collections::BTreeMap<u32, u64>,
     total_affected: &mut u64,
 ) -> Result<(), DbError> {
     let table = &target.program.table;
-    if let std::collections::btree_map::Entry::Vacant(slot) = constraints_by_table.entry(table.id)
-    {
-        slot.insert(crate::constraints::Statement::new(env.catalog, table)?);
-    }
     let input = match &target.values {
         None => source_row
             .values
@@ -3420,17 +3526,18 @@ fn emit_multi_into_row<'a>(
     } else {
         None
     };
-    let new_row = target.program.prepare_row(
+    let mut new_row = target.program.prepare_row(
         env.storage,
         env.catalog,
         &input,
         rowid,
         sequence_currval,
     )?;
-    let constraints = constraints_by_table
+    let writer = writers
         .get_mut(&table.id)
-        .expect("inserted above");
-    insert_row_effects(txn, env, table, &new_row, constraints)?;
+        .expect("opened before the first row");
+    writer.before_insert(txn, &mut new_row)?;
+    writer.insert(txn, env, &new_row)?;
     *counts_by_table.entry(table.id).or_insert(0) += 1;
     *total_affected += 1;
     Ok(())

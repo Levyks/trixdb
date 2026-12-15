@@ -266,6 +266,7 @@ impl Session {
             ));
         }
         self.rollback()?;
+        self.txn_scope.apply_event(trixdb_core::TxnEvent::Reset)?;
         // Rebuild every mutable language/identity/display/last-result value
         // from the immutable opening options: schema, zone, NLS formats,
         // package, display params, MySQL user/system variables, autocommit,

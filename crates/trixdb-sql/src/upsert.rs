@@ -13,7 +13,7 @@ use trixdb_storage::Transaction;
 
 use crate::catalog::TableDef;
 use crate::config::LanguageState;
-use crate::dml::{WriteEnv, acquire_dml_row_lock};
+use crate::dml::{TableWriter, WriteEnv};
 use crate::expr::{Binder, BoundExpr};
 use crate::ident::normalize_ident;
 use crate::planner::object_name_parts;
@@ -115,44 +115,26 @@ fn rewrite_values_calls(mut expr: Expr) -> Expr {
 /// MySQL reports when the row was handled here, or `None` when the caller
 /// should insert it (after `REPLACE` removed the rows in its way, with their
 /// number added to `removed`).
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn apply(
     upsert: &Upsert,
     txn: &mut Transaction,
     env: &WriteEnv<'_>,
-    table: &TableDef,
+    writer: &mut TableWriter<'_>,
     partition: trixdb_core::PartitionId,
     row: &[Value],
-    constraints: &mut crate::constraints::Statement<'_>,
     removed: &mut u64,
 ) -> Result<Option<u64>, DbError> {
-    while let Some(found) = find_conflicting_row(txn, env.catalog, table, partition, row)? {
-        if env.row_locks(table.id) {
-            acquire_dml_row_lock(
-                txn,
-                env.storage,
-                found.partition,
-                &found.key,
-                Some(&found.values),
-                env.snapshot_seq,
-                env.retry_flag,
-            )?;
-        }
+    let table = std::sync::Arc::clone(writer.table());
+    while let Some(found) = find_conflicting_row(txn, env.catalog, &table, partition, row)? {
+        writer.lock_existing(txn, env, found.partition, &found.key, &found.values)?;
         match upsert {
             Upsert::Ignore => return Ok(Some(0)),
             Upsert::Replace => {
-                crate::dml::delete_row_effects(
-                    txn,
-                    table,
-                    found.partition,
-                    found.key,
-                    &found.values,
-                    Some(constraints),
-                )?;
+                writer.delete(txn, found.partition, found.key, &found.values)?;
                 *removed += 1;
             }
             Upsert::Update(assignments) => {
-                return update(txn, env, table, found, row, assignments, constraints).map(Some);
+                return update(txn, env, writer, found, row, assignments).map(Some);
             }
         }
     }
@@ -162,12 +144,12 @@ pub(crate) fn apply(
 fn update(
     txn: &mut Transaction,
     env: &WriteEnv<'_>,
-    table: &TableDef,
+    writer: &mut TableWriter<'_>,
     found: ConflictingRow,
     rejected: &[Value],
     assignments: &[(usize, BoundExpr)],
-    constraints: &mut crate::constraints::Statement<'_>,
 ) -> Result<u64, DbError> {
+    let table = std::sync::Arc::clone(writer.table());
     let mut combined = found.values.clone();
     combined.extend_from_slice(rejected);
     let mut combined = Row::new(combined);
@@ -181,20 +163,15 @@ fn update(
     if new_values == found.values {
         return Ok(0);
     }
-    let dependencies = crate::dml::update_dependency_columns(table);
-    let in_place = assignments
-        .iter()
-        .all(|(column, _)| !dependencies.contains(column));
-    crate::dml::update_row_effects(
+    let assigned: Vec<usize> = assignments.iter().map(|(column, _)| *column).collect();
+    writer.update(
         txn,
         env,
-        table,
         found.partition,
         &found.key,
         &found.values,
-        &new_values,
-        in_place,
-        constraints,
+        new_values,
+        &assigned,
     )?;
     Ok(2)
 }

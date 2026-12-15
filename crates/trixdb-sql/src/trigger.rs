@@ -46,13 +46,14 @@ fn parse_header(source: &str) -> Result<Arc<TriggerHeader>, DbError> {
 pub(crate) struct TriggerEntry {
     pub(crate) header: Arc<TriggerHeader>,
     pub(crate) owner: String,
-    pub(crate) unit: Arc<ProgramUnitDef>,
 }
+
+type TriggersByTable = BTreeMap<(String, String), Arc<Vec<TriggerEntry>>>;
 
 #[derive(Default)]
 struct TriggerCache {
     generation: Option<u64>,
-    tables: BTreeMap<(String, String), Arc<Vec<TriggerEntry>>>,
+    tables: Arc<TriggersByTable>,
 }
 
 /// Engine-owned cache of trigger headers keyed by the committed catalog
@@ -68,12 +69,12 @@ impl TriggerIndex {
         Self::default()
     }
 
-    fn index_for(&self, catalog: &CatalogState) -> Result<Arc<BTreeMap<(String, String), Arc<Vec<TriggerEntry>>>>, DbError> {
+    fn index_for(&self, catalog: &CatalogState) -> Result<Arc<TriggersByTable>, DbError> {
         let generation = catalog.generation();
         {
             let cache = self.cache.read().unwrap_or_else(|e| e.into_inner());
             if cache.generation == Some(generation) {
-                return Ok(Arc::new(cache.tables.clone()));
+                return Ok(Arc::clone(&cache.tables));
             }
         }
         let mut tables: BTreeMap<(String, String), Vec<TriggerEntry>> = BTreeMap::new();
@@ -90,25 +91,18 @@ impl TriggerIndex {
             tables.entry((schema, name)).or_default().push(TriggerEntry {
                 header,
                 owner: unit.schema.clone(),
-                unit: Arc::clone(unit),
             });
         }
-        let tables: BTreeMap<(String, String), Arc<Vec<TriggerEntry>>> = tables
-            .into_iter()
-            .map(|(key, value)| (key, Arc::new(value)))
-            .collect();
+        let tables: Arc<TriggersByTable> = Arc::new(
+            tables
+                .into_iter()
+                .map(|(key, value)| (key, Arc::new(value)))
+                .collect(),
+        );
         let mut cache = self.cache.write().unwrap_or_else(|e| e.into_inner());
-        if cache.generation != Some(generation) {
-            cache.generation = Some(generation);
-            cache.tables = tables;
-        }
-        Ok(Arc::new(cache.tables.clone()))
-    }
-
-    pub(crate) fn any(&self, catalog: &CatalogState) -> bool {
-        self.index_for(catalog)
-            .map(|tables| !tables.is_empty())
-            .unwrap_or(true)
+        cache.generation = Some(generation);
+        cache.tables = Arc::clone(&tables);
+        Ok(tables)
     }
 
     pub(crate) fn for_table(
@@ -132,27 +126,19 @@ pub(crate) struct TableTriggers<'a> {
 }
 
 impl<'a> TableTriggers<'a> {
-    /// The triggers on `table`, or `None` when it has none. With a session
-    /// index this is a versioned target lookup; the catalog scan is the
-    /// session-less fallback for embedded direct calls.
+    /// The triggers on `table`, or `None` when it has none or the caller has
+    /// no driver to run them.
     pub(crate) fn for_table(
         driver: Option<&'a dyn TriggerDriver>,
         catalog: &CatalogState,
         table: &TableDef,
-        index: Option<&TriggerIndex>,
+        index: &TriggerIndex,
     ) -> Result<Option<Self>, DbError> {
         let Some(driver) = driver else {
             return Ok(None);
         };
-        let list = match index {
-            Some(index) => index.for_table(catalog, &table.schema, &table.name)?,
-            None => {
-                let entries = trigger_entries(catalog, &table.schema, &table.name)?;
-                (!entries.is_empty()).then(|| Arc::new(entries))
-            }
-        };
-        Ok(list
-            .filter(|list| !list.is_empty())
+        Ok(index
+            .for_table(catalog, &table.schema, &table.name)?
             .map(|list| Self { driver, list }))
     }
 
@@ -251,33 +237,6 @@ impl<'a> TableTriggers<'a> {
     }
 }
 
-fn trigger_entries(
-    catalog: &CatalogState,
-    schema: &str,
-    table: &str,
-) -> Result<Vec<TriggerEntry>, DbError> {
-    let mut out = Vec::new();
-    for unit in catalog
-        .program_units()
-        .filter(|unit| unit.kind == ProgramUnitKind::Trigger)
-    {
-        let header = parse_header(&unit.source)?;
-        let (s, t) = match header.table.as_slice() {
-            [t] => (unit.schema.as_str(), t.as_str()),
-            [s, t] => (s.as_str(), t.as_str()),
-            _ => continue,
-        };
-        if s == schema && t == table {
-            out.push(TriggerEntry {
-                owner: unit.schema.clone(),
-                header,
-                unit: Arc::clone(unit),
-            });
-        }
-    }
-    Ok(out)
-}
-
 /// Trigger definitions attached to `schema.table` for DDL dependency cleanup.
 pub(crate) fn triggers_on(
     catalog: &CatalogState,
@@ -299,13 +258,4 @@ pub(crate) fn triggers_on(
         })
         .cloned()
         .collect()
-}
-
-/// Header-level entries for a view target, used by INSTEAD OF routing.
-pub(crate) fn headers_for(
-    catalog: &CatalogState,
-    schema: &str,
-    table: &str,
-) -> Result<Vec<TriggerEntry>, DbError> {
-    trigger_entries(catalog, schema, table)
 }

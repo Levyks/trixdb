@@ -249,72 +249,18 @@ impl TxnState {
         }
     }
 
-    pub fn begin_explicit(
-        &mut self,
-        scope_id: ScopeId,
-        isolation: IsolationLevel,
-        read_only: bool,
-    ) -> Result<(), DbError> {
-        self.apply_event(TxnEvent::BeginExplicit {
-            scope_id,
-            isolation,
-            read_only,
-        })
-        .map(|_| ())
-    }
-
-    pub fn begin_implicit(
-        &mut self,
-        scope_id: ScopeId,
-        isolation: IsolationLevel,
-    ) -> Result<(), DbError> {
-        self.apply_event(TxnEvent::BeginImplicit {
-            scope_id,
-            isolation,
-        })
-        .map(|_| ())
+    pub fn rollback_to_savepoint(&mut self, name: &str) -> Result<(), DbError> {
+        self.apply_event(TxnEvent::RollbackToSavepoint(name.to_string()))
+            .map(|_| ())
     }
 
     pub fn push_savepoint(&mut self, name: String) -> Result<(), DbError> {
         self.apply_event(TxnEvent::Savepoint(name)).map(|_| ())
     }
 
-    pub fn rollback_to_savepoint(&mut self, name: &str) -> Result<(), DbError> {
-        self.apply_event(TxnEvent::RollbackToSavepoint(name.to_string()))
-            .map(|_| ())
-    }
-
     pub fn release_savepoint(&mut self, name: &str) -> Result<(), DbError> {
         self.apply_event(TxnEvent::ReleaseSavepoint(name.to_string()))
             .map(|_| ())
-    }
-
-    pub fn start_commit(&mut self, commit_token: u64) -> Result<(), DbError> {
-        self.apply_event(TxnEvent::CommitStart { commit_token })
-            .map(|_| ())
-    }
-
-    pub fn settle_commit(&mut self) {
-        if matches!(self, Self::Committing { .. } | Self::Active { .. }) {
-            let _ = self.apply_event(TxnEvent::CommitSettled);
-        }
-    }
-
-    pub fn mark_in_doubt(&mut self, commit_token: u64) {
-        self.mark_in_doubt_with(commit_token, None);
-    }
-
-    pub fn mark_in_doubt_with(&mut self, commit_token: u64, batch_id: Option<u64>) {
-        let _ = self.apply_event(TxnEvent::CommitOutcomeUnknown {
-            commit_token,
-            batch_id,
-        });
-    }
-
-    pub fn settle_rollback(&mut self) {
-        if !matches!(self, Self::Invalidated { .. } | Self::InDoubt { .. }) {
-            let _ = self.apply_event(TxnEvent::Rollback);
-        }
     }
 
     pub fn mark_invalidated(&mut self, reason: impl Into<String>) {
@@ -336,18 +282,6 @@ impl TxnState {
         matches!(self, Self::InDoubt { .. } | Self::Invalidated { .. })
     }
 
-    /// Whether a failed statement or rollback may clear it.
-    pub fn is_recyclable(&self) -> bool {
-        matches!(self, Self::Idle | Self::Active { .. })
-    }
-
-    pub fn active_scope_id(&self) -> Option<ScopeId> {
-        match self {
-            Self::Active { scope_id, .. } => Some(*scope_id),
-            _ => None,
-        }
-    }
-
     pub fn is_idle(&self) -> bool {
         matches!(self, Self::Idle)
     }
@@ -360,39 +294,6 @@ impl TxnState {
                 ..
             }
         )
-    }
-
-    pub fn is_active(&self) -> bool {
-        matches!(self, Self::Active { .. })
-    }
-
-    pub fn is_committing(&self) -> bool {
-        matches!(self, Self::Committing { .. })
-    }
-
-    pub fn active_cut(&self) -> Option<ActiveCut> {
-        match self {
-            Self::Active { cut, .. } => Some(*cut),
-            _ => None,
-        }
-    }
-
-    pub fn isolation(&self) -> Option<IsolationLevel> {
-        match self {
-            Self::Active { isolation, .. } => Some(*isolation),
-            _ => None,
-        }
-    }
-
-    pub fn is_read_only(&self) -> bool {
-        matches!(self, Self::Active { read_only: true, .. })
-    }
-
-    pub fn savepoints(&self) -> &[String] {
-        match self {
-            Self::Active { savepoints, .. } => savepoints,
-            _ => &[],
-        }
     }
 
     /// Apply one event. This is the only place production state transitions
@@ -577,7 +478,11 @@ pub fn transition_table() -> Vec<TransitionRow> {
     let mut table = Vec::new();
     for state in [Idle, Implicit, Explicit] {
         for event in [StatementStart, StatementFailed, Rollback, Reset] {
-            let to = if event == Reset { Idle } else { state };
+            let to = if matches!(event, Reset | Rollback) {
+                Idle
+            } else {
+                state
+            };
             let effect = match (state, event) {
                 (Implicit, StatementStart) | (Explicit, StatementStart) => RefreshStatementCut,
                 (_, Rollback) => ScopeDiscarded,
@@ -606,6 +511,8 @@ pub fn transition_table() -> Vec<TransitionRow> {
         ));
         table.push(allowed(state, ReleaseSavepoint, state, SavepointTruncated));
         table.push(allowed(state, CommitStart, Committing, CommitAccepted));
+        table.push(allowed(state, CommitSettled, Idle, CommitFinished));
+        table.push(allowed(state, CommitRolledBack, Idle, ScopeDiscarded));
         table.push(allowed(state, DdlPrecommit, Idle, CommitFinished));
         table.push(allowed(state, DdlPostcommit, Idle, CommitFinished));
         table.push(allowed(
