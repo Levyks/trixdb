@@ -728,6 +728,30 @@ fn normalize_explain_plan_for(sql: &str) -> String {
     format!("EXPLAIN{}", &sql[pos..])
 }
 
+/// A statement that starts with `SELECT`, `WITH`, `UPDATE`, `DELETE` or a
+/// single-table `INSERT INTO` and mentions no lock `WAIT`. It still goes
+/// through the lexical rewrites of [`preprocess_hidden_rowid`].
+fn is_plain_statement(sql: &str) -> bool {
+    let mut words = sql
+        .split(|c: char| c.is_ascii_whitespace() || c == '(')
+        .filter(|word| !word.is_empty());
+    let Some(first) = words.next() else {
+        return false;
+    };
+    let starts_plain = ["SELECT", "WITH", "UPDATE", "DELETE"]
+        .iter()
+        .any(|keyword| first.eq_ignore_ascii_case(keyword))
+        || (first.eq_ignore_ascii_case("INSERT")
+            && words
+                .next()
+                .is_some_and(|word| word.eq_ignore_ascii_case("INTO")));
+    starts_plain
+        && !sql
+            .as_bytes()
+            .windows(4)
+            .any(|window| window.eq_ignore_ascii_case(b"wait"))
+}
+
 pub fn parse_statement(sql: &str, dialect: Dialect) -> Result<ParsedStatement, DbError> {
     if crate::security::account_dialect(dialect)
         && let Some(account) = crate::account::parse(sql)
@@ -740,7 +764,11 @@ pub fn parse_statement(sql: &str, dialect: Dialect) -> Result<ParsedStatement, D
     let original = sql;
     let mut create_hints = crate::ddl::OracleCreateHints::default();
     let mut rewritten_ddl = None;
-    if dialect == Dialect::Oracle {
+    // The Oracle preprocessing passes below each lex the whole statement, to
+    // find DDL, multitable inserts or clauses a plain query or DML statement
+    // cannot contain.
+    let plain = dialect == Dialect::Oracle && is_plain_statement(sql);
+    if dialect == Dialect::Oracle && !plain {
         if let Some(command) = crate::ddl::parse_oracle_ddl_statement(sql, dialect)? {
             return Ok(ParsedStatement::placeholder(
                 sql,
@@ -767,6 +795,7 @@ pub fn parse_statement(sql: &str, dialect: Dialect) -> Result<ParsedStatement, D
     // reordering are Oracle syntax and must never shape MySQL statements,
     // even when sqlparser's MySQL dialect would accept pieces of them.
     let (sql, partition_clause, for_update_wait) = match dialect {
+        Dialect::Oracle if plain => (preprocess_hidden_rowid(sql), None, None),
         Dialect::Oracle => {
             let sql = normalize_explain_plan_for(sql);
             let sql = preprocess_hidden_rowid(&sql);
