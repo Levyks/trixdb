@@ -390,3 +390,113 @@ byte-comparable key format trixdb deliberately trades away for type
 correctness. DuckDB's OLAP vectorized shape is worst-in-class at this
 OLTP small-scale workload (300µs+ point selects) — engine-shape mismatch,
 not a slowness bug.
+
+## G07 layer harness, workload grid and paired comparison
+
+Sources: `src/g07/` (library `g07`), `src/bin/layer_baseline.rs`, `src/bin/g07_compare.rs`, `build.rs`.
+Cargo is always run through the watchdog from the TrixDB root. Build the two tools by name:
+several legacy probes under `src/bin` (`group_probe`, `join_stats_probe`, `covercheck`, `trixdb_phase_probe`, `outer_join_probe`, ...)
+still call the old async API and do not compile, so a bare `cargo build`/`cargo test` of this package fails independently of G07.
+
+```sh
+python -B review/roadmap/check.py bench 3000 build --release --bin layer_baseline --bin g07_compare
+python -B review/roadmap/check.py bench 3000 test --release --lib            # compare-tool negatives + CLI exit codes (needs g07_compare built)
+python -B review/roadmap/check.py bench 1800 run --release --bin layer_baseline -- --list-grid
+python -B review/roadmap/check.py bench 1800 run --release --bin layer_baseline -- --quick --out <unused-absolute-json-path>
+```
+
+### What a report is
+
+`layer_baseline` writes one sealed JSON report (`schema_version` 1, `kind` `trixdb.g07.layer-report`, SHA-256 `integrity`).
+Never overwrite a committed result: the tool refuses an existing `--out`.
+
+* `manifest`: source revision, `dirty` flag and SHA-256 of `git diff HEAD -- crates Cargo.toml Cargo.lock`, `overlay` (see below),
+  sibling `tnswire` revision/dirty/patch hash, rustc, profile, opt level, cargo features, allocator, OS/arch/CPU/RAM,
+  seed, dataset manifest (rows, DDL, SHA-256 of the generated stream), argv, timer overhead, and `comparable`,
+  the settings two reports must share to be compared.
+* `samples`: one per layer x workload x variant. Fields follow G07.md (`layer, workload, seed, threads, ops, rows, elapsed_ns,
+  allocs, bytes, copied, high_water, latency, counters`) plus `variant` (`close` / `end_to_end`), `params`, `ttfr`, `queue_wait`,
+  offered/achieved rate, `errors`, `contract` (isolation, autocommit, durability, prepared, result ownership, transaction size,
+  sink, which settings were read back), `checksum` (expected from the generator vs observed), and `unavailable`
+  (field -> reason). A field that was not measured is `null` with an entry there; nothing is defaulted to 0.
+* `grid`: a record per grid point (`ran`, `not_selected`, `skipped` with reason, `failed`). `unavailable`: layer/workload
+  combinations that cannot run, with the exact hook needed.
+
+Allocator counts come from `g07::alloc::CountingAlloc` installed as the binary's global allocator: scoped to the timed region,
+per thread (`alloc_threads`: harness, `worker:N`, and `engine_or_runtime` for threads the engine spawned, i.e. the commit
+coordinator and TNS runtime workers). `high_water` is the peak of live bytes inside the scope across all threads. `copied` is the
+commit coordinator's `payload_bytes_cloned` delta on write paths and null elsewhere.
+
+### Layers
+
+PK read (`SELECT grp, v ... WHERE id = :1`, seeded ids, identical projection and sink at every layer) and the write chain
+(identical row, index and unique-guard keys through one immediate commit; key set precomputed through the RowStore path and replayed
+verbatim at Redb / OrderedKv / Transaction, state verified key by key afterwards):
+Redb (raw redb file seeded from the engine's own bytes), OrderedKv (`RedbKv` snapshot / `apply_batch`), Transaction,
+RowStore (`scan_table_rows_projected`, `write_row_and_indexes`), Physical (`planner::plan_query` + executor drain from a parsed AST),
+Session (prepared / unprepared), Wire (loopback `Database::serve_tns` with a catalog user from `bootstrap_admin`, client `oracle-rs`).
+Physical writes are reported unavailable (no public DML entry without a Session). Physical reads cannot separate a cached program
+hit from planning; the sample says so.
+
+### Grid
+
+`--list-grid` prints every axis/value from G07.md with `runnable`, `runnable(heavy)` or `skipped` and the reason.
+Select with `--axis size,projection`, `--point axis=value`, `--grid-all` (all non-heavy), or `--quick` (matrix plus one point
+per axis). Heavy points (1M rows, 1k/10k-row transactions, 1000 partitions) run only when named. `--no-matrix` skips the layer matrix.
+
+### Paired comparison
+
+```sh
+g07_compare run --baseline BASE.exe --candidate CAND.exe --pairs 5 --out-dir <new dir> -- --out-is-added --seed 1 ...layer_baseline args
+g07_compare compare --dir <dir> [--json <new file>] [--fail-on-regression] [--exploratory]
+g07_compare validate REPORT.json...
+```
+
+(`run` appends `--out`, `--pair-index`, `--role`, `--order` itself; do not pass them.) Pair 0 runs baseline first, pair 1 candidate
+first, and so on. `compare` needs at least 5 pairs for a claim (`--exploratory` prints numbers with no claim), keeps raw per-request
+latencies from each run, takes the paired median of per-run ratios (throughput, p50, p95, p99, max) with a 95% bootstrap interval
+over pairs, flags throughput below -5% and p99 above +10% as `regression` only when the interval excludes no-change (`review` when
+it spans it), and refuses a p99 verdict below 1000 requests per run. Exit codes: 0 ok, 2 missing/corrupt/schema/checksum/incomparable
+input, 3 fewer than 5 pairs, 10 credible regression with `--fail-on-regression`, 64 usage.
+
+### Retrospective pre-G08 baseline
+
+The last pre-G08 commit `b773fc0` does not build on its own (`session/account.rs` reads `Principal.name`; the fix is
+`bench/patches/build-fix-principal-name.patch`). The baseline is therefore `b773fc0` + that patch + the bench overlay, and every
+report says so in `manifest.source` (`dirty: true`, `dirty_diff_sha256`, `overlay.base_revision`, `overlay.patches`, file hashes).
+
+```sh
+python -B bench/g07_overlay.py create                 # worktree ../trixdb-wt-prega at b773fc0, patch applied, tools copied
+cd ../trixdb-wt-prega
+python -B review/roadmap/check.py bench 3000 build --release --bin layer_baseline --bin g07_compare
+python -B review/roadmap/check.py bench 1800 run --release --bin layer_baseline -- --quick --out <unused-absolute-json-path>
+python -B bench/g07_overlay.py refresh   # after editing the tools, re-copy them (keeps the built deps)
+python -B bench/g07_overlay.py remove --dir ../trixdb-wt-prega     # from the main tree when finished
+```
+
+For the paired baseline run build both trees, then `g07_compare run --baseline <prega>/bench/target/release/layer_baseline --candidate <new>/bench/target/release/layer_baseline ...`
+with identical flags and seed on the same host. The black-box layers use only `trixdb-storage` / `trixdb-sql` public items that exist
+in both trees (plus `trixdb::Database::{open_with_options,in_memory_with_options,session_with,serve_tns_with_options}` for Wire).
+The pre-G08 same-host measurement itself has not been run by this assignment.
+
+### Status of the G07 harness at integration
+
+Honest state when this branch was merged into `v2`; nothing here is a measurement.
+
+* **Executed at integration:** `build --release --bins` (all binaries compile against the merged engine), `test --release --lib`
+  (19 passed: compare-tool negatives and CLI exit codes) and `layer_baseline --list-grid`. No `layer_baseline` run was made, so
+  no grid point has been measured on the merged tree and no `layer_baseline` result file is committed. Which points the branch
+  author executed before handing over is not recorded in the repository and is not claimed here.
+* **Not executed:** every grid point on the merged tree, the paired comparison (`g07_compare run`/`compare`), the Linux
+  environment point, `exceeds_cache` (no cache-size knob on `RedbKv`), `exceeds_ram` (release-campaign host), and the heavy points
+  (1M rows, 1k/10k-row transactions, 1000 partitions), which run only when named. `p1_touch2` and `p1_touchmany` are skipped
+  by construction.
+* **Pre-G08 baseline procedure is unfinished.** The overlay in `bench/patches/build-fix-principal-name.patch` fixes only the
+  `Principal.name` read. A second hunk is needed for the baseline to build: `Credentials::empty()` must become
+  `Credentials::default()`. Until the overlay carries both hunks, `g07_overlay.py create` does not produce a building tree and no
+  pre-G08 report exists.
+* **Finding from `partition_load_probe` (not fixed here):** within one transaction, every row written to a partition that was
+  created earlier in that same transaction repeats the partition creation path, because `find_or_create_partition` in
+  `crates/trixdb-sql/src/rowstore/mutate.rs` does not see the partition created earlier in the transaction. The probe measured
+  about 92 ms per row for such a partition against about 0.12 ms per row for a plain table. Any partition workload that creates
+  partitions and fills them in one transaction measures this path, not steady-state insert cost.
