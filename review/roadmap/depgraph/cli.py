@@ -8,7 +8,7 @@ import sys
 import tomllib
 from pathlib import Path
 
-from . import cargo_graph, enforce, modules, rustscan
+from . import baseline as bl, cargo_graph, enforce, modules, rustscan
 
 REPO = cargo_graph.REPO
 HERE = Path(__file__).resolve().parent
@@ -121,6 +121,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--only-configs", help="comma separated subset of feature configurations")
     ap.add_argument("--timeout", type=int, default=900, help="watchdog seconds per cargo call")
     ap.add_argument("--out", type=Path, help="write the JSON graph/report here")
+    ap.add_argument("--epoch", type=int, default=1, help="init-exceptions: baseline epoch (>1 needs --reset-reason)")
+    ap.add_argument("--reset-reason", help="init-exceptions: why the ratchet baseline is regenerated")
     ap.add_argument("--limits", action="store_true")
     args = ap.parse_args(argv)
     repo = args.repo.resolve()
@@ -147,8 +149,12 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if args.command == "graph":
-        graph = cargo_graph.collect(make_runner(args), args.manifest_path.parent if args.manifest_path else repo,
-                                    configs=pick_configs(args))
+        try:
+            graph = cargo_graph.collect(make_runner(args), args.manifest_path.parent if args.manifest_path else repo,
+                                        configs=pick_configs(args))
+        except cargo_graph.CargoError as err:
+            print(f"CARGO ERROR: {err}", file=sys.stderr)
+            return 2
         text = cargo_graph.dumps(graph)
         if args.out:
             args.out.write_text(text, encoding="utf-8", newline="\n")
@@ -156,7 +162,11 @@ def main(argv: list[str] | None = None) -> int:
             sys.stdout.write(text)
         return 0
 
-    graph = load_graph(args, repo)
+    try:
+        graph = load_graph(args, repo)
+    except cargo_graph.CargoError as err:
+        print(f"CARGO ERROR: {err}", file=sys.stderr)
+        return 2
     violations, cats, extra = gather(args, repo, rules, graph)
     exceptions = enforce.load_json(args.exceptions) if args.exceptions.exists() else None
 
@@ -168,6 +178,9 @@ def main(argv: list[str] | None = None) -> int:
             print("init-exceptions needs every check enabled", file=sys.stderr)
             return 2
         doc = enforce.new_exceptions_doc(violations, rules)
+        doc["epoch"] = args.epoch
+        if args.epoch > 1:
+            doc["resets"] = [{"epoch": args.epoch, "reason": args.reset_reason or ""}]
         args.exceptions.write_text(json.dumps(doc, indent=1, sort_keys=False) + "\n", encoding="utf-8", newline="\n")
         print(f"wrote {len(doc['exceptions'])} exceptions: {doc['max']}")
         return 0
@@ -176,23 +189,37 @@ def main(argv: list[str] | None = None) -> int:
         if exceptions is None:
             print("no exceptions file", file=sys.stderr)
             return 2
-        live = {v["id"] for v in violations}
+        live = {v["id"]: v for v in violations}
         doc = enforce.shrink(exceptions, live, cats)
         removed = len(exceptions["exceptions"]) - len(doc["exceptions"])
         args.exceptions.write_text(json.dumps(doc, indent=1, sort_keys=False) + "\n", encoding="utf-8", newline="\n")
         print(f"removed {removed} stale exception(s); {doc['max']}")
         return 0
 
-    baseline = None
-    if args.baseline_file:
-        baseline = enforce.load_json(args.baseline_file)
-    elif args.baseline_ref:
-        rel = args.exceptions.resolve().relative_to(repo).as_posix()
-        baseline = git_show(repo, args.baseline_ref, rel)
-        if baseline is None:
-            print(f"note: {args.baseline_ref}:{rel} not found; no ratchet baseline", file=sys.stderr)
+    ratchet_errors: list[str] = []
+    notes: list[str] = []
+    try:
+        if exceptions is None:
+            raise bl.BaselineError(f"{args.exceptions} is missing")
+        if args.baseline_file:
+            ratchet_errors += enforce.ratchet_errors(exceptions, bl._parse(Path(args.baseline_file).read_text(encoding="utf-8"),
+                                                                           str(args.baseline_file)), cats)
+        else:
+            rel = args.exceptions.resolve().relative_to(repo).as_posix()
+            versions = bl.history(repo, rel)
+            e, notes = bl.check_chain(versions, exceptions, cats)
+            ratchet_errors += e
+        if args.baseline_ref:
+            rel = args.exceptions.resolve().relative_to(repo).as_posix()
+            ratchet_errors += enforce.ratchet_errors(exceptions, bl.at_ref(repo, args.baseline_ref, rel), cats)
+    except (bl.BaselineError, OSError, ValueError) as err:
+        print(f"BASELINE ERROR: {err}", file=sys.stderr)
+        return 2
 
-    result = enforce.evaluate(violations, exceptions, cats, baseline)
+    result = enforce.evaluate(violations, exceptions, cats, None)
+    result["errors"] += ratchet_errors
+    for n in notes:
+        print("NOTE:", n)
     if args.out:
         report = {
             "schema": 1,

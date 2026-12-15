@@ -399,6 +399,9 @@ class CrateScan:
     pub_use: list[tuple[str, str, list[str], int]]  # (module, file, path, line) of plain `pub use`; external paths kept as written
     pub_mods: list[tuple[str, str]]  # (module path, visibility) for every `pub mod`
     ext_refs: list[Ref] = field(default_factory=list)  # references to watched external crates
+    gaps: list[tuple[str, str, int]] = field(default_factory=list)  # (kind, file, line): scanner cannot see everything
+    pattern_refs: list[Ref] = field(default_factory=list)  # token patterns such as DbError::Oracle
+    extern_aliases: dict[str, str] = field(default_factory=dict)  # `extern crate x as y` -> {y: x}
 
 
 def _split_mod(mod: str) -> list[str]:
@@ -427,8 +430,25 @@ def _abs_path(cur: list[str], segs: list[str], children_of) -> list[str] | None:
 
 
 def scan_crate(src_root: Path, entry: str = "lib.rs", rel_to: Path | None = None,
-               watch: set[str] | frozenset[str] = frozenset()) -> CrateScan:
+               watch: set[str] | frozenset[str] = frozenset(),
+               patterns: dict[str, list[str]] | None = None) -> CrateScan:
+    """Scan a crate; re-scans once if `extern crate x as y` aliases a watched crate."""
+    scan = _scan_crate(src_root, entry, rel_to, set(watch), patterns or {})
+    extra = {a for a, x in scan.extern_aliases.items() if x in watch and a not in watch}
+    if extra:
+        scan = _scan_crate(src_root, entry, rel_to, set(watch) | extra, patterns or {})
+    if scan.extern_aliases:
+        for r in scan.ext_refs:
+            r.path[0] = scan.extern_aliases.get(r.path[0], r.path[0])
+    return scan
+
+
+def _scan_crate(src_root: Path, entry: str, rel_to: Path | None, watch: set[str],
+                patterns: dict[str, list[str]]) -> CrateScan:
     rel_to = rel_to or src_root
+    gaps: list[tuple[str, str, int]] = []
+    pattern_refs: list[Ref] = []
+    extern_aliases: dict[str, str] = {}
     modules: dict[str, ModuleInfo] = {}
     raw: list[tuple[str, list[UseLeaf], bool, str]] = []  # module, leaves, is_pub, file
     inline_raw: list[tuple[str, list[str], int, str]] = []
@@ -489,8 +509,25 @@ def scan_crate(src_root: Path, entry: str = "lib.rs", rel_to: Path | None = None
                         modules[full] = child_info
                         child_dir = found.parent if found.name == "mod.rs" else found.parent / found.stem
                         visit(found, full, child_dir, ctoks, child_info)
+                else:
+                    gaps.append(("unresolved-mod", relname(file), t.line))
                 i += 2
                 continue
+            if t.kind == "ident" and t.text == "include" and i + 1 < n and toks[i + 1].text == "!":
+                gaps.append(("include", relname(file), t.line))
+            if t.text == "#" and i + 3 < n and toks[i + 1].text == "[" and toks[i + 2].text == "path" \
+                    and toks[i + 3].text == "=":
+                gaps.append(("path-attr", relname(file), t.line))
+            if t.kind == "ident" and t.text == "extern" and i + 2 < n and toks[i + 1].text == "crate" \
+                    and toks[i + 2].kind == "ident":
+                name = toks[i + 2].text
+                alias = name
+                if i + 4 < n and toks[i + 3].text == "as":
+                    alias = toks[i + 4].text
+                extern_aliases[alias] = name
+            for pname, ptoks in patterns.items():
+                if t.text == ptoks[0] and [x.text for x in toks[i : i + len(ptoks)]] == ptoks:
+                    pattern_refs.append(Ref(cur_mod, [pname], t.line, relname(file), "pattern"))
             if t.kind == "ident" and t.text == "use" and prev not in (".", "::", "$"):
                 leaves, nxt = parse_use(toks, i)
                 is_pub = _has_pub(toks, i)
@@ -502,7 +539,7 @@ def scan_crate(src_root: Path, entry: str = "lib.rs", rel_to: Path | None = None
                 and t.text in ("crate", "super", "self")
                 and i + 1 < n
                 and toks[i + 1].text == "::"
-                and prev not in ("::", "$")
+                and (prev != "::" or _leading_colons(toks, i))
                 and not (prev == "in" and i >= 2 and toks[i - 2].text == "(")
             ):
                 segs = [t.text]
@@ -518,7 +555,7 @@ def scan_crate(src_root: Path, entry: str = "lib.rs", rel_to: Path | None = None
                 and t.text in watch
                 and i + 1 < n
                 and toks[i + 1].text == "::"
-                and prev not in ("::", "$", ".")
+                and (prev not in ("::", ".") or (prev == "::" and _leading_colons(toks, i)))
             ):
                 segs = [t.text]
                 j = i + 1
@@ -568,7 +605,12 @@ def scan_crate(src_root: Path, entry: str = "lib.rs", rel_to: Path | None = None
         ap = _abs_path(_split_mod(mod), segs, children_of)
         if ap is not None:
             refs.append(Ref(mod, ap, line, file, "inline"))
-    return CrateScan(modules, refs, pub_use, pub_mods, ext_refs)
+    return CrateScan(modules, refs, pub_use, pub_mods, ext_refs, gaps, pattern_refs, extern_aliases)
+
+
+def _leading_colons(toks: list[Tok], i: int) -> bool:
+    """toks[i-1] is `::`: True when that `::` starts the path (`::sqlparser::x`)."""
+    return i < 2 or (toks[i - 2].kind != "ident" and toks[i - 2].text != ">")
 
 
 def _has_pub(toks: list[Tok], i: int) -> bool:

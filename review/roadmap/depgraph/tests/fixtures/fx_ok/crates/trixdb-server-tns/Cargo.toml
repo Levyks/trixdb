@@ -7,8 +7,8 @@ publish = false
 [dependencies]
 trixdb-core = { path = "../trixdb-core" }
 trixdb-engine = { path = "../trixdb-engine", default-features = false }
-tokio = { path = "../../stubs/tokio", optional = true }
-smol = { path = "../../stubs/smol", optional = true }
+tokio = { path = "../../../stubs/tokio", optional = true }
+smol = { path = "../../../stubs/smol", optional = true }
 [features]
 default = ["runtime-tokio"]
 runtime-tokio = ["dep:tokio"]

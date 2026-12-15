@@ -1,0 +1,71 @@
+"""Mandatory ratchet baseline for graph-exceptions.json.
+
+Default baseline = the committed history of the exceptions file (first-parent).
+Every consecutive pair of committed versions, and the working tree against the
+newest committed version, must satisfy the identity ratchet: no exception added,
+no ceiling raised, no site growth.  This is robust for local linear commits: a
+loosening commit cannot hide behind later commits, and nothing is trusted from
+the working tree.  The only escape is an explicit, loudly printed reset: a
+version whose `epoch` is higher than its predecessor's must carry a matching
+`resets` entry with a reason (used once for the corrected-rules regeneration).
+"""
+from __future__ import annotations
+
+import json
+import subprocess
+from pathlib import Path
+
+from . import enforce
+
+
+class BaselineError(Exception):
+    pass
+
+
+def _git(repo: Path, *args: str) -> str:
+    try:
+        p = subprocess.run(["git", "-C", str(repo), *args], capture_output=True, text=True, encoding="utf-8")
+    except OSError as err:
+        raise BaselineError(f"git unavailable: {err}")
+    if p.returncode != 0:
+        raise BaselineError(f"git {' '.join(args)} failed: {p.stderr.strip()[:300]}")
+    return p.stdout
+
+
+def _parse(text: str, what: str) -> dict:
+    try:
+        doc = json.loads(text)
+        doc["exceptions"]
+        return doc
+    except (ValueError, KeyError, TypeError) as err:
+        raise BaselineError(f"baseline {what} is not a valid exceptions document: {err}")
+
+
+def at_ref(repo: Path, ref: str, rel: str) -> dict:
+    return _parse(_git(repo, "show", f"{ref}:{rel}"), f"{ref}:{rel}")
+
+
+def history(repo: Path, rel: str) -> list[tuple[str, dict]]:
+    shas = _git(repo, "log", "--first-parent", "--reverse", "--format=%H", "--", rel).split()
+    if not shas:
+        raise BaselineError(f"{rel} has no committed history: commit it first (a baseline is mandatory)")
+    return [(s, _parse(_git(repo, "show", f"{s}:{rel}"), f"{s}:{rel}")) for s in shas]
+
+
+def check_chain(versions: list[tuple[str, dict]], working: dict, cats: set[str]) -> tuple[list[str], list[str]]:
+    errors: list[str] = []
+    notes: list[str] = []
+    chain = versions + [("working-tree", working)]
+    for (sa, a), (sb, b) in zip(chain, chain[1:]):
+        if b.get("epoch", 1) > a.get("epoch", 1):
+            reason = next((r.get("reason") for r in b.get("resets", []) if r.get("epoch") == b["epoch"]), None)
+            if not reason:
+                errors.append(f"BASELINE RESET to epoch {b['epoch']} at {sb[:10]} has no reason in `resets`")
+            else:
+                notes.append(f"baseline reset to epoch {b['epoch']} at {sb[:10]}: {reason}")
+            continue
+        if sb == "working-tree" and a == b:
+            continue
+        for err in enforce.ratchet_errors(b, a, cats):
+            errors.append(f"{err} (step {sa[:10]} -> {sb[:10]})")
+    return errors, notes

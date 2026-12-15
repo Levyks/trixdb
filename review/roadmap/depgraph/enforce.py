@@ -13,11 +13,16 @@ CATEGORIES = [
     "c-backed-engine",
     "module-edge",
     "module-external",
+    "scan-gap",
+    "unmapped-package",
     "facade-reexport",
 ]
-CARGO_CATEGORIES = {"package-edge", "external-dependency", "closure-forbidden", "config-closure", "c-backed-engine"}
-MODULE_CATEGORIES = {"module-edge", "module-external"}
+CARGO_CATEGORIES = {"unmapped-package", "package-edge", "external-dependency", "closure-forbidden", "config-closure", "c-backed-engine"}
+MODULE_CATEGORIES = {"module-edge", "module-external", "scan-gap"}
 FACADE_CATEGORIES = {"facade-reexport"}
+
+
+UNMAPPED = "<unmapped>"
 
 
 def load_json(path: Path) -> dict:
@@ -35,17 +40,36 @@ def name_of(node: str) -> str:
 class Rules:
     def __init__(self, doc: dict):
         self.doc = doc
+        self.workspace: set[str] = set()
         self.pkg_comp: dict[str, str] = {}
         for comp, spec in doc["components"].items():
             for p in spec["packages"]:
                 self.pkg_comp[p] = comp
 
     def comp(self, package: str) -> str | None:
-        return self.pkg_comp.get(package)
+        c = self.pkg_comp.get(package)
+        if c is None and package in self.workspace:
+            return UNMAPPED
+        return c
+
+    def transitive_allow(self, a: str) -> set[str]:
+        """Components reachable from `a` through the allow table (a itself included)."""
+        seen, todo = {a}, [a]
+        every = set(self.doc["components"]) | {UNMAPPED}
+        while todo:
+            cur = todo.pop()
+            allow = self.doc["components"].get(cur, {"allow": []})["allow"]
+            for x in (every if "*" in allow else allow):
+                if x not in seen:
+                    seen.add(x)
+                    todo.append(x)
+        return seen
 
     def allowed(self, a: str, b: str) -> bool:
         if a == b:
             return True
+        if UNMAPPED in (a, b):
+            return False
         allow = self.doc["components"][a]["allow"]
         return "*" in allow or b in allow
 
@@ -62,6 +86,24 @@ def package_violations(graph: dict, rules: Rules) -> list[dict]:
     ext = r["external"]
     checked_kinds = r["dependency_kinds_checked"]
     out: dict[str, dict] = {}
+    md0 = graph.get("metadata", {})
+    pkgs = {}
+    for md in md0.values():
+        for key, info in md["packages"].items():
+            pkgs[name_of(key)] = info
+    rules.workspace = {n for n, i in pkgs.items() if i["workspace"]}
+    for n in sorted(pkgs):
+        info = pkgs[n]
+        if info["workspace"] and n not in rules.pkg_comp:
+            out[vid("unmapped-package", n, UNMAPPED)] = {
+                "category": "unmapped-package", "from": n, "to": UNMAPPED, "origins": ["metadata"],
+                "id": vid("unmapped-package", n, UNMAPPED),
+                "detail": "workspace package has no component in rules.json (it is checked as the most restrictive component)"}
+        elif not info["workspace"] and info["source"] != "registry" and n not in r.get("external_path_packages", []):
+            out[vid("unmapped-package", n, UNMAPPED)] = {
+                "category": "unmapped-package", "from": n, "to": UNMAPPED, "origins": ["metadata"],
+                "id": vid("unmapped-package", n, UNMAPPED),
+                "detail": f"{info['source']} dependency outside the workspace needs an entry in external_path_packages"}
 
     # name-level edges per origin, normal+build only
     origins: dict[str, set[tuple[str, str]]] = {}
@@ -80,7 +122,10 @@ def package_violations(graph: dict, rules: Rules) -> list[dict]:
         for a, b in sorted(edges):
             ca, cb = rules.comp(a), rules.comp(b)
             if ca is not None and cb is not None:
-                if not rules.allowed(ca, cb):
+                if ca == cb and a != b and ca in r.get("no_peer_edges", []):
+                    add({"category": "package-edge", "from": a, "to": b, "id": vid("package-edge", a, b),
+                         "detail": f"peer edge between two {ca} packages"}, origin)
+                elif not rules.allowed(ca, cb):
                     add({"category": "package-edge", "from": a, "to": b, "id": vid("package-edge", a, b),
                          "detail": f"{ca} -> {cb} is not an allowed edge"}, origin)
             elif ca is not None:
@@ -115,7 +160,7 @@ def package_violations(graph: dict, rules: Rules) -> list[dict]:
         for node in sorted(prev):
             if node == start:
                 continue
-            bad = node in forbidden or rules.comp(node) in forbidden_comps
+            bad = node in forbidden or rules.comp(node) in forbidden_comps or rules.comp(node) == UNMAPPED
             if not bad:
                 continue
             path, p = [], node
@@ -125,6 +170,33 @@ def package_violations(graph: dict, rules: Rules) -> list[dict]:
             add({"category": "closure-forbidden", "from": start, "to": node,
                  "id": vid("closure-forbidden", start, node),
                  "detail": "reaches via " + " -> ".join(reversed(path))}, "closure")
+
+    # transitive component edges: a path through any package (mapped or not) must end in an allowed component
+    ws_pkgs = sorted(rules.workspace | set(rules.pkg_comp))
+    for start in ws_pkgs:
+        ca = rules.comp(start)
+        if ca is None or ca == "observer" or start not in union_adj:
+            continue
+        ok = rules.transitive_allow(ca)
+        prev = {start: None}
+        q = deque([start])
+        while q:
+            cur = q.popleft()
+            for nxt in sorted(union_adj.get(cur, ())):
+                if nxt not in prev:
+                    prev[nxt] = cur
+                    q.append(nxt)
+        for node in sorted(prev):
+            cb = rules.comp(node)
+            if node == start or cb is None or cb in ok:
+                continue
+            path, p = [], node
+            while p is not None:
+                path.append(p)
+                p = prev[p]
+            if len(path) > 2:  # direct edges are already package-edge violations
+                add({"category": "package-edge", "from": start, "to": node, "id": vid("package-edge", start, node),
+                     "detail": "transitive: " + " -> ".join(reversed(path))}, "closure")
 
     # per-config closure rules
     for rname, rule in sorted(r["config_closure_rules"].items()):
@@ -190,6 +262,10 @@ def assign_owner(v: dict, rules: Rules) -> tuple[str, str] | None:
             if "match_crate" in rule and rule["match_crate"] == v["to"]:
                 return rule["goal"], rule["milestone"]
         return None
+    if v["category"] == "scan-gap":
+        return "G17", "G17 complete: the scanner is replaced by real crate boundaries"
+    if v["category"] == "unmapped-package":
+        return None
     if v["category"] == "facade-reexport":
         return "G18", "G18 complete: facade exposes only the redesigned public API"
     fc, tc = v.get("from_component"), v.get("to_component")
@@ -216,6 +292,7 @@ def new_exceptions_doc(violations: list[dict], rules: Rules) -> dict:
         if owner is None:
             raise ValueError(f"no legacy owner rule for {v['id']}")
         entries.append({"id": v["id"], "category": v["category"], "from": v["from"], "to": v["to"],
+                        **({"sites": v["sites"], "files": v["files"]} if "sites" in v else {}),
                         "owner_goal": owner[0], "removal_milestone": owner[1],
                         "reason": v.get("detail", "").split(";")[0].split(" e.g.")[0]
                         if v["category"] != "facade-reexport" else "public re-export of an internal item"})
@@ -234,9 +311,21 @@ def _finish(entries: list[dict]) -> dict:
     }
 
 
-def shrink(doc: dict, live_ids: set[str], categories: set[str]) -> dict:
-    kept = [e for e in doc["exceptions"] if e["category"] not in categories or e["id"] in live_ids]
-    return _finish(kept)
+def shrink(doc: dict, live: dict[str, dict], categories: set[str]) -> dict:
+    kept = []
+    for e in doc["exceptions"]:
+        if e["category"] in categories and e["id"] not in live:
+            continue
+        v = live.get(e["id"])
+        if v is not None and "sites" in e and "sites" in v and v["sites"] <= e["sites"] \
+                and set(v["files"]) <= set(e["files"]):
+            e = {**e, "sites": v["sites"], "files": v["files"]}
+        kept.append(e)
+    out = _finish(kept)
+    for k in ("epoch", "resets"):
+        if k in doc:
+            out[k] = doc[k]
+    return out
 
 
 def evaluate(violations: list[dict], exceptions: dict | None, categories: set[str],
@@ -267,6 +356,13 @@ def evaluate(violations: list[dict], exceptions: dict | None, categories: set[st
         if i not in by_id:
             errors.append(f"VIOLATION {i}: {v.get('detail', '')}")
     for e in entries:
+        v = live.get(e["id"])
+        if v is not None and "sites" in e and "sites" in v:
+            if v["sites"] > e["sites"] or set(v["files"]) - set(e["files"]):
+                errors.append(f"SITE GROWTH {e['id']}: {v['sites']} site(s) in {v['files']}, recorded {e['sites']} in {e['files']}")
+            elif v["sites"] < e["sites"] or set(e["files"]) - set(v["files"]):
+                errors.append(f"SITES SHRUNK {e['id']}: {v['sites']} < recorded {e['sites']}; run shrink-exceptions")
+    for e in entries:
         if e["category"] in categories and e["id"] not in live:
             errors.append(f"STALE exception (no longer violated; delete it and lower max): {e['id']}")
     for cat in CATEGORIES:
@@ -279,12 +375,25 @@ def evaluate(violations: list[dict], exceptions: dict | None, categories: set[st
         elif n < mx:
             errors.append(f"EXCEPTION CEILING SLACK in {cat}: max {mx} > {n} entries; lower max (shrink-exceptions)")
     if baseline is not None:
-        base_ids = {e["id"] for e in baseline["exceptions"]}
-        for e in entries:
-            if e["category"] in categories and e["id"] not in base_ids:
-                errors.append(f"EXCEPTION ADDED relative to baseline: {e['id']}")
-        for cat in CATEGORIES:
-            if cat in categories and exceptions.get("max", {}).get(cat, 0) > baseline.get("max", {}).get(cat, 0):
-                errors.append(f"EXCEPTION COUNT INCREASE in {cat} relative to baseline: "
-                              f"{exceptions['max'].get(cat, 0)} > {baseline['max'].get(cat, 0)}")
+        errors += ratchet_errors(exceptions, baseline, categories)
     return {"errors": errors, "violations": len(live), "covered": len([i for i in live if i in by_id])}
+
+
+def ratchet_errors(new: dict, old: dict, categories: set[str]) -> list[str]:
+    """Identity-based comparison of two exception documents: nothing may be added or grow."""
+    errors: list[str] = []
+    entries = new["exceptions"]
+    base_ids = {e["id"] for e in old["exceptions"]}
+    base_by = {e["id"]: e for e in old["exceptions"]}
+    for e in entries:
+        if e["category"] in categories and e["id"] not in base_ids:
+            errors.append(f"EXCEPTION ADDED relative to baseline: {e['id']}")
+        b = base_by.get(e["id"])
+        if b and "sites" in e and (e["sites"] > b.get("sites", e["sites"])
+                                   or set(e.get("files", [])) - set(b.get("files", e.get("files", [])))):
+            errors.append(f"SITE GROWTH relative to baseline: {e['id']}")
+    for cat in CATEGORIES:
+        if cat in categories and new.get("max", {}).get(cat, 0) > old.get("max", {}).get(cat, 0):
+            errors.append(f"EXCEPTION COUNT INCREASE in {cat} relative to baseline: "
+                          f"{new['max'].get(cat, 0)} > {old['max'].get(cat, 0)}")
+    return errors

@@ -32,12 +32,21 @@ class Tmp(unittest.TestCase):
     def copy_ws(self) -> Path:
         dst = self.tmp / "ws"
         shutil.copytree(FIX / "fx_ok", dst)
+        shutil.copytree(FIX / "stubs", self.tmp / "stubs")  # registry stand-ins live outside the workspace
         return dst
 
     def cargo_check(self, ws: Path, configs="default,minimal,tns,tns-smol,wasm32,workspace", exc=None):
         exc = exc or self.tmp / "none.json"
+        rules = json.loads(json.dumps(REAL_RULES))
+        rules["external_path_packages"] += ["tokio", "smol", "sqlparser"]  # offline stand-ins for registry crates
+        rules["components"]["core"]["packages"].append("trixdb-glue")  # helper crate of the fixture workspace
+        (self.tmp / "rules.json").write_text(json.dumps(rules), encoding="utf-8")
+        if not exc.exists():
+            exc.write_text(json.dumps({"exceptions": [], "max": {}}), encoding="utf-8")
         return run_cli("check", "--manifest-path", str(ws / "Cargo.toml"), "--offline", "--no-modules",
-                       "--no-facade", "--only-configs", configs, "--exceptions", str(exc))
+                       "--no-facade", "--only-configs", configs, "--exceptions", str(exc),
+                       "--rules", str(self.tmp / "rules.json"),
+                       "--baseline-file", str(exc))
 
 
 class LexerTests(unittest.TestCase):
@@ -98,6 +107,7 @@ class ModuleFixtureTests(Tmp):
             ("module-edge", "low", "high"),       # hidden in nested use group
             ("module-edge", "low", "mid"),        # core -> catalog (plain use)
             ("module-edge", "mid", "high"),       # super:: inline and crate::Thing re-export
+            ("module-edge", "noise", "high"),     # $crate:: path inside a macro body
             ("module-external", "low", "sqlparser"),  # code use only; string/comment/test ignored
         ])
         low_high = next(v for v in rep["violations"] if (v["from"], v["to"]) == ("low", "high"))
@@ -108,6 +118,10 @@ class ModuleFixtureTests(Tmp):
         repo = self.setup_repo()
         base = ["check", "--repo", str(repo), "--rules", str(repo / "rules.json"), "--no-cargo", "--no-facade"]
         exc = repo / "exc.json"
+        empty = {"exceptions": [], "max": {}}
+        exc.write_text(json.dumps(empty), encoding="utf-8")
+        base += ["--baseline-file", str(repo / "base.json")]
+        (repo / "base.json").write_text(json.dumps(empty), encoding="utf-8")
         code, out = run_cli(*base, "--exceptions", str(exc))
         self.assertEqual(code, 1, out)
         self.assertIn("VIOLATION module-edge:low->high", out)
@@ -118,6 +132,7 @@ class ModuleFixtureTests(Tmp):
         rep = self.analyze(repo)
         doc = enforce.new_exceptions_doc(enforce.module_violations(rep), rules)
         exc.write_text(json.dumps(doc), encoding="utf-8")
+        (repo / "base.json").write_text(json.dumps(doc), encoding="utf-8")
         code, out = run_cli(*base, "--exceptions", str(exc))
         self.assertEqual(code, 0, out)
         # fix the nested-group import: its exception becomes stale -> failure
@@ -228,7 +243,7 @@ class CargoFixtureTests(Tmp):
         m = ws / "crates" / "trixdb-ir" / "Cargo.toml"
         m.write_text(m.read_text() + 'trixdb-glue = { path = "../trixdb-glue" }\n')
         g = ws / "crates" / "trixdb-glue" / "Cargo.toml"
-        g.write_text(g.read_text() + 'tokio = { path = "../../stubs/tokio" }\n')
+        g.write_text(g.read_text() + 'tokio = { path = "../../../stubs/tokio" }\n')
         code, out = self.cargo_check(ws)
         self.assertEqual(code, 1, out)
         self.assertIn("VIOLATION closure-forbidden:trixdb-ir->tokio", out)
@@ -256,6 +271,177 @@ class CargoFixtureTests(Tmp):
         self.assertIn(["trixdb@0.1.0", "trixdb-engine@0.1.0"], doc["configs"]["default"]["normal"]["edges"])
         self.assertNotIn("tokio@1.0.0", doc["configs"]["default"]["normal"]["nodes"])
         self.assertIn("tokio@1.0.0", doc["configs"]["tns"]["normal"]["nodes"])
+
+
+class SpecTests(unittest.TestCase):
+    """rules.json allow edges equal G08.md's table, plus the named extras only."""
+
+    G08 = {
+        "core": [], "storage": ["core"], "catalog": ["core", "storage"], "ir": ["core"],
+        "rowstore": ["core", "storage", "catalog", "ir"], "planner": ["core", "ir", "catalog"],
+        "executor": ["core", "ir", "rowstore", "catalog", "storage"],
+        "dialect-oracle": ["core", "ir", "catalog"], "dialect-mysql": ["core", "ir", "catalog"],
+        "engine": ["core", "storage", "catalog", "ir", "rowstore", "planner", "executor", "dialect-oracle", "dialect-mysql"],
+        "server": ["engine", "core"], "facade": ["engine", "core", "server"],
+    }
+    EXTRA_COMPONENTS = {"frontend-support", "sql-monolith", "observer"}
+    EXTRA_EDGES = {("dialect-oracle", "frontend-support"), ("dialect-mysql", "frontend-support"),
+                   ("engine", "frontend-support")}
+
+    def test_rules_equal_g08_table(self):
+        comps = REAL_RULES["components"]
+        self.assertEqual(set(comps), set(self.G08) | self.EXTRA_COMPONENTS)
+        for name, want in self.G08.items():
+            got = set(comps[name]["allow"]) - {b for a, b in self.EXTRA_EDGES if a == name}
+            self.assertEqual(got, set(want), name)
+        self.assertEqual(comps["frontend-support"]["allow"], ["core", "ir", "catalog"])
+        self.assertEqual(comps["observer"]["allow"], ["*"])
+        self.assertNotIn("sql-monolith", [c for v in comps.values() for c in v["allow"]])
+        self.assertIn("server", REAL_RULES["no_peer_edges"])
+
+
+class IncorrectBaselineTests(Tmp):
+    """Mandatory identity ratchet through the real CLI, with a real git history."""
+
+    def git(self, repo, *a):
+        import subprocess
+        subprocess.run(["git", "-C", str(repo), "-c", "user.name=t", "-c", "user.email=t@t", *a], check=True,
+                       capture_output=True)
+
+    def make_repo(self):
+        repo = self.tmp / "gr"
+        repo.mkdir()
+        self.git(repo, "init", "-q")
+        mod = ModuleFixtureTests(methodName="test_unmapped_module_fails")
+        mod.tmp = self.tmp
+        shutil.copytree(FIX / "fx_module" / "src", repo / "src")
+        rules = json.loads(json.dumps(REAL_RULES))
+        rules["module_check"].update({"src": "src", "units": ModuleFixtureTests.UNITS, "ignore_units": ["<root>"]})
+        rules["facade"]["crate_dir"] = "src"
+        (repo / "rules.json").write_text(json.dumps(rules), encoding="utf-8")
+        rep = modules.analyze(repo / "src", rules["module_check"], rules, rel_to=repo)
+        doc = enforce.new_exceptions_doc(enforce.module_violations(rep), enforce.Rules(rules))
+        (repo / "exc.json").write_text(json.dumps(doc, indent=1), encoding="utf-8")
+        self.git(repo, "add", "-A")
+        self.git(repo, "commit", "-q", "-m", "genesis")
+        return repo, doc
+
+    def check(self, repo, *extra):
+        return run_cli("check", "--repo", str(repo), "--rules", str(repo / "rules.json"), "--no-cargo",
+                       "--no-facade", "--exceptions", str(repo / "exc.json"), *extra)
+
+    def test_baseline_is_mandatory_and_identity_based(self):
+        repo, doc = self.make_repo()
+        code, out = self.check(repo)
+        self.assertEqual(code, 0, out)
+        # equal-count swap: replace one real exception by a fake id and swap the code to match
+        swapped = json.loads(json.dumps(doc))
+        victim = next(e for e in swapped["exceptions"] if e["id"] == "module-edge:mid->high")
+        victim.update({"id": "module-edge:noise->mid", "from": "noise", "to": "mid", "sites": 1,
+                       "files": ["src/noise.rs"]})
+        (repo / "exc.json").write_text(json.dumps(swapped), encoding="utf-8")
+        (repo / "src" / "mid.rs").write_text("pub struct Ok1;\npub struct Ok2;\n", encoding="utf-8")
+        noise = repo / "src" / "noise.rs"
+        noise.write_text(noise.read_text(encoding="utf-8") + "pub fn g() { let _ = crate::mid::Ok1; }\n",
+                         encoding="utf-8")
+        code, out = self.check(repo)
+        self.assertEqual(code, 1, out)
+        self.assertIn("EXCEPTION ADDED relative to baseline: module-edge:noise->mid", out)
+        # committing the swap does not launder it: history is compared pairwise
+        self.git(repo, "add", "-A")
+        self.git(repo, "commit", "-q", "-m", "swap")
+        code, out = self.check(repo)
+        self.assertEqual(code, 1, out)
+        self.assertIn("EXCEPTION ADDED relative to baseline", out)
+
+    def test_raised_max_and_invalid_baselines(self):
+        repo, doc = self.make_repo()
+        raised = json.loads(json.dumps(doc))
+        raised["max"]["module-edge"] += 1
+        (repo / "exc.json").write_text(json.dumps(raised), encoding="utf-8")
+        code, out = self.check(repo)
+        self.assertEqual(code, 1, out)
+        self.assertIn("COUNT INCREASE", out)
+        (repo / "exc.json").write_text(json.dumps(doc), encoding="utf-8")
+        code, out = self.check(repo, "--baseline-ref", "no-such-ref")
+        self.assertEqual(code, 2, out)
+        self.assertIn("BASELINE ERROR", out)
+        # a repository with no committed exceptions history has no baseline
+        fresh = self.tmp / "fresh"
+        shutil.copytree(repo, fresh, ignore=shutil.ignore_patterns(".git"))
+        self.git(fresh, "init", "-q")
+        code, out = self.check(fresh)
+        self.assertEqual(code, 2, out)
+        self.assertIn("BASELINE ERROR", out)
+
+    def test_reset_needs_reason(self):
+        repo, doc = self.make_repo()
+        reset = json.loads(json.dumps(doc))
+        reset["epoch"] = 2
+        (repo / "exc.json").write_text(json.dumps(reset), encoding="utf-8")
+        code, out = self.check(repo)
+        self.assertEqual(code, 1, out)
+        self.assertIn("has no reason", out)
+
+    def test_site_growth_per_exception(self):
+        repo, doc = self.make_repo()
+        low = repo / "src" / "low.rs"
+        low.write_text(low.read_text(encoding="utf-8") + "pub fn more() { let _ = crate::high::Other; }\n", encoding="utf-8")
+        code, out = self.check(repo)
+        self.assertEqual(code, 1, out)
+        self.assertIn("SITE GROWTH module-edge:low->high", out)
+
+
+class ScannerHoleTests(Tmp):
+    def test_fail_closed_gaps_leading_colons_and_extern_crate_alias(self):
+        src = self.tmp / "src"
+        src.mkdir()
+        (src / "lib.rs").write_text("mod low;\nmod ghost;\n#[path = \"x.rs\"]\nmod other;\n"
+                                    "extern crate sqlparser as sp;\n", encoding="utf-8")
+        (src / "low.rs").write_text("include!(\"gen.rs\");\npub fn a() { let _ = ::sqlparser::ast::A; }\n"
+                                    "pub fn b() { let _ = sp::ast::B; }\n", encoding="utf-8")
+        rules = json.loads(json.dumps(REAL_RULES))
+        mcfg = rules["module_check"]
+        mcfg["units"] = {"low": "core", "ghost": "core", "other": "core", "<root>": "engine"}
+        rep = modules.analyze(src, mcfg, rules, rel_to=self.tmp)
+        got = sorted((v["category"], v["from"], v["to"], v["sites"]) for v in rep["violations"])
+        self.assertIn(("module-external", "low", "sqlparser", 2), got)  # ::sqlparser and aliased sp
+        kinds = sorted(v["from"] for v in rep["violations"] if v["category"] == "scan-gap")
+        self.assertEqual(kinds, ["include", "path-attr", "unresolved-mod"])
+
+
+class UnmappedPackageTests(Tmp):
+    def test_unmapped_crate_is_a_violation_and_closure_traverses_it(self):
+        ws = self.copy_ws()
+        new = ws / "crates" / "trixdb-newcrate"
+        (new / "src").mkdir(parents=True)
+        (new / "src" / "lib.rs").write_text("")
+        (new / "Cargo.toml").write_text(
+            '[package]\nname = "trixdb-newcrate"\nversion.workspace = true\nedition.workspace = true\n'
+            '[dependencies]\ntrixdb-storage = { path = "../trixdb-storage" }\n'
+            'tokio = { path = "../../../stubs/tokio" }\nsqlparser = { path = "../../../stubs/sqlparser" }\n')
+        m = ws / "crates" / "trixdb-ir" / "Cargo.toml"
+        m.write_text(m.read_text() + 'trixdb-newcrate = { path = "../trixdb-newcrate" }\n')
+        code, out = CargoFixtureTests.cargo_check(self, ws)
+        self.assertEqual(code, 1, out)
+        self.assertIn("VIOLATION unmapped-package:trixdb-newcrate->", out)
+        self.assertIn("VIOLATION external-dependency:trixdb-newcrate->tokio", out)
+        self.assertIn("VIOLATION external-dependency:trixdb-newcrate->sqlparser", out)
+        self.assertIn("VIOLATION package-edge:trixdb-ir->trixdb-storage", out)  # ir -> newcrate -> storage
+        self.assertIn("VIOLATION closure-forbidden:trixdb-ir->tokio", out)
+
+    def test_server_peer_edge_and_cargo_failure(self):
+        ws = self.copy_ws()
+        m = ws / "crates" / "trixdb-server-mysql" / "Cargo.toml"
+        m.write_text(m.read_text() + 'trixdb-server-tns = { path = "../trixdb-server-tns" }\n')
+        code, out = CargoFixtureTests.cargo_check(self, ws)
+        self.assertEqual(code, 1, out)
+        self.assertIn("package-edge:trixdb-server-mysql->trixdb-server-tns", out)
+        code, out = run_cli("check", "--manifest-path", str(self.tmp / "nowhere" / "Cargo.toml"), "--offline",
+                            "--no-modules", "--no-facade", "--only-configs", "default")
+        self.assertEqual(code, 2, out)
+        self.assertIn("CARGO ERROR", out)
+        self.assertNotIn("Traceback", out)
 
 
 if __name__ == "__main__":

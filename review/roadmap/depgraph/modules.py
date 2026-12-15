@@ -36,7 +36,8 @@ def analyze(src_root: Path, mcfg: dict, rules: dict, rel_to: Path | None = None)
     """Return {'violations': [...], 'unmapped': [...], 'edges': {...}, 'stats': {...}}."""
     units: dict[str, str] = mcfg["units"]
     watch = set(mcfg.get("watch_external", []))
-    scan = rustscan.scan_crate(src_root, rel_to=rel_to or src_root, watch=watch)
+    patterns = {k: v for k, v in mcfg.get("patterns", {}).items()}
+    scan = rustscan.scan_crate(src_root, rel_to=rel_to or src_root, watch=watch, patterns=patterns)
     ignore = set(mcfg.get("ignore_units", ["<root>"]))
     unmapped = sorted(m for m in scan.modules if unit_of(m, units) is None)
 
@@ -64,6 +65,7 @@ def analyze(src_root: Path, mcfg: dict, rules: dict, rel_to: Path | None = None)
                 "from_component": ca,
                 "to_component": cb,
                 "sites": len(sites),
+                "files": sorted({x.rsplit(":", 1)[0] for x in sites}),
                 "example": sorted(sites)[0],
             }
         )
@@ -73,7 +75,7 @@ def analyze(src_root: Path, mcfg: dict, rules: dict, rel_to: Path | None = None)
     bad_crates = set(ext.get("crates", []))
     bad_paths = ["::".join(p.split("::")) for p in ext.get("paths", [])]
     seen: dict[tuple[str, str], list[str]] = {}
-    for ref in scan.ext_refs:
+    for ref in list(scan.ext_refs) + list(scan.pattern_refs):
         u = unit_of(ref.module, units)
         if u is None or u in ignore or units[u] not in lower:
             continue
@@ -95,9 +97,17 @@ def analyze(src_root: Path, mcfg: dict, rules: dict, rel_to: Path | None = None)
                 "from_component": units[u],
                 "to_component": "external",
                 "sites": len(sites),
+                "files": sorted({x.rsplit(":", 1)[0] for x in sites}),
                 "example": sorted(sites)[0],
             }
         )
+
+    gap_seen: dict[tuple[str, str], int] = {}
+    for kind, file, _line in scan.gaps:
+        gap_seen[(kind, file)] = gap_seen.get((kind, file), 0) + 1
+    for (kind, file), n in sorted(gap_seen.items()):
+        violations.append({"category": "scan-gap", "from": kind, "to": file, "from_component": "-",
+                           "to_component": "-", "sites": n, "files": [file], "example": file})
 
     pub_mods = sorted(m for m, _ in scan.pub_mods)
     return {
