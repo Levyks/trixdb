@@ -591,6 +591,16 @@ fn multi_row_failures_report_the_failing_row_per_session() {
     provoke(&mut second, "INSERT INTO mr VALUES ('too long')");
     assert_eq!(second.last_fault_context().row, Some(0));
     assert_eq!(first.last_fault_context().row, Some(2));
+    // Errors returned before the statement driver runs carry no stale row.
+    provoke(&mut first, "INSERT INTO mr VALUES ('a'), ('too long')");
+    assert_eq!(first.last_fault_context().row, Some(1));
+    provoke(&mut first, "SELEC nonsense");
+    assert_eq!(first.last_fault_context().row, None, "parse error");
+    provoke(&mut first, "INSERT INTO mr VALUES ('a'), ('too long')");
+    first.set_read_only(true);
+    provoke(&mut first, "INSERT INTO mr VALUES ('a')");
+    assert_eq!(first.last_fault_context().row, None, "admission refusal");
+    first.set_read_only(false);
     // The next statement on the same session clears the row.
     provoke(&mut first, "SELECT * FROM nowhere");
     assert_eq!(first.last_fault_context().row, None);

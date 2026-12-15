@@ -384,6 +384,7 @@ impl Session {
     }
 
     pub fn prepare(&mut self, sql: &str) -> Result<crate::prepared::Prepared, DbError> {
+        self.begin_call();
         use crate::prepared::{
             ContextFingerprint, ParameterMeta, Prepared, ResultColumn, StatementKind,
         };

@@ -231,6 +231,7 @@ impl Session {
         sql: &str,
         binds: &[Value],
     ) -> Result<crate::prepared::Execution, DbError> {
+        self.begin_call();
         // Anonymous PL/SQL blocks route to the procedural executor before any
         // SQL parsing â€” DECLARE/BEGIN never reach sqlparser. Oracle dialect
         // only; the detection is lexical (first significant word).
@@ -324,6 +325,7 @@ impl Session {
         sql: &str,
         binds: &[Value],
     ) -> Result<crate::prepared::QueryCursor, DbError> {
+        self.begin_call();
         let (text, parsed, eff_binds) = self.prepare_execution_with_norm(sql, binds)?;
         if !matches!(parsed.statement, Statement::Query(_)) {
             return Err(DbError::Unsupported(format!(
@@ -1069,7 +1071,11 @@ impl Session {
                         return Err(error);
                     }
                     if autocommit_active {
+                        // The rollback is an entry point of its own and
+                        // clears the row; this failure's row survives it.
+                        let row = self.last_fault_row;
                         self.rollback()?;
+                        self.last_fault_row = row;
                         return Err(error);
                     }
                     match txn.rollback_statement_frame(frame_token) {
@@ -1128,6 +1134,7 @@ impl Session {
         stmt: &crate::prepared::Prepared,
         args: &[Value],
     ) -> Result<crate::prepared::Execution, DbError> {
+        self.begin_call();
         self.repair_pending_statement()?;
         self.execute_prepared_inner(stmt, args)
     }
@@ -1269,6 +1276,7 @@ impl Session {
         stmt: &crate::prepared::Prepared,
         rows: &[Vec<Value>],
     ) -> Result<crate::prepared::MutationResult, crate::prepared::BatchFailure> {
+        self.begin_call();
         use crate::prepared::StatementKind;
         if !matches!(stmt.describe().kind, StatementKind::Mutation) {
             return Err(crate::prepared::BatchFailure {

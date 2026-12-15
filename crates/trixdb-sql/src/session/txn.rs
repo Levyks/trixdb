@@ -221,6 +221,7 @@ impl Session {
     }
 
     pub fn commit(&mut self) -> Result<(), DbError> {
+        self.begin_call();
         self.repair_pending_statement()?;
         self.txn_isolation = None;
         self.txn_read_only = false;
@@ -417,6 +418,7 @@ impl Session {
     }
 
     pub fn rollback(&mut self) -> Result<(), DbError> {
+        self.begin_call();
         if self.invalidated {
             return Err(invalidated_session_error(self.invalidated_batch));
         }
@@ -443,6 +445,7 @@ impl Session {
     }
 
     pub fn savepoint(&mut self, name: &str) -> Result<(), DbError> {
+        self.begin_call();
         self.repair_pending_statement()?;
         self.ensure_txn()?;
         self.txn
@@ -455,6 +458,7 @@ impl Session {
     }
 
     pub fn rollback_to_savepoint(&mut self, name: &str) -> Result<(), DbError> {
+        self.begin_call();
         self.repair_pending_statement()?;
         self.ensure_txn()?;
         self.txn

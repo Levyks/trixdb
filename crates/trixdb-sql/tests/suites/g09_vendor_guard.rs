@@ -31,15 +31,18 @@ const ORACLE_LANGUAGE: &[(&str, usize)] = &[
 /// the frontend `raise` constructors. Every other module is shared and must
 /// raise a structured condition: a `raise` import from shared code would be a
 /// dependency cycle once the frontends are crates.
-const RAISE_USERS: &[&str] = &[
-    "trixdb-sql/src/ddl.rs",
-    "trixdb-sql/src/plsql.rs",
-    "trixdb-sql/src/account.rs",
-    "trixdb-sql/src/mysql_vars.rs",
-    "trixdb-sql/src/session/admission.rs",
-    "trixdb-sql/src/session/block.rs",
-    "trixdb-sql/src/session/execute.rs",
-    "trixdb-sql/src/session/mysql_stmt.rs",
+/// Each carries the number of `raise::` call sites it has today; the count
+/// only goes down, so a new vendor-numbered constructor cannot be used from
+/// these modules unnoticed.
+const RAISE_USERS: &[(&str, usize)] = &[
+    ("trixdb-sql/src/ddl.rs", 12),
+    ("trixdb-sql/src/plsql.rs", 44),
+    ("trixdb-sql/src/account.rs", 1),
+    ("trixdb-sql/src/mysql_vars.rs", 1),
+    ("trixdb-sql/src/session/admission.rs", 1),
+    ("trixdb-sql/src/session/block.rs", 1),
+    ("trixdb-sql/src/session/execute.rs", 2),
+    ("trixdb-sql/src/session/mysql_stmt.rs", 3),
 ];
 
 fn crates_dir() -> PathBuf {
@@ -182,10 +185,17 @@ fn raw_vendor_errors_stay_in_frontends_and_the_enumerated_remainder() {
 fn shared_modules_do_not_depend_on_the_frontend_raise_constructors() {
     let mut failures = Vec::new();
     for (path, text) in all_sources() {
-        if path.starts_with("trixdb-sql/src/dialect/") || RAISE_USERS.contains(&path.as_str()) {
+        if path.starts_with("trixdb-sql/src/dialect/") {
             continue;
         }
         let text = code(&text);
+        if let Some((_, cap)) = RAISE_USERS.iter().find(|(file, _)| *file == path) {
+            let used = text.matches("raise::").count();
+            if used > *cap {
+                failures.push(format!("{path}: {used} raise:: call sites, at most {cap} allowed"));
+            }
+            continue;
+        }
         for needle in ["oracle::raise", "mysql::raise", "raise::"] {
             if text.contains(needle) {
                 failures.push(format!("{path} uses a frontend raise constructor ({needle})"));

@@ -855,6 +855,12 @@ impl Session {
     /// loop knew: the phase and the zero-based row. Valid until the next
     /// statement starts; a servers reads it while it still holds the session
     /// and hands it to a renderer together with the error.
+    /// Entry of every public statement-running call: whatever the call
+    /// returns, it must not carry the previous failure's row.
+    pub(super) fn begin_call(&mut self) {
+        self.last_fault_row = None;
+    }
+
     pub fn last_fault_context(&self) -> trixdb_core::FaultContext {
         let mut context = trixdb_core::FaultContext::in_phase(trixdb_core::Phase::Execute);
         context.row = self.last_fault_row;
