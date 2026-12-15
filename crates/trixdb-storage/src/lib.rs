@@ -11,12 +11,13 @@ pub mod memory_tree;
 pub mod profile;
 mod txn;
 
-#[cfg(feature = "fault-injection")]
+#[cfg(all(feature = "redb", feature = "fault-injection"))]
 pub use kv::FaultMode;
-pub use kv::FaultPoint;
+#[cfg(feature = "redb")]
+pub use kv::{FaultPoint, PartitionHandle, RedbKv};
 pub use kv::{
     FORMAT_MARKER_KEY, FORMAT_MARKER_VALUE, InMemoryKv, KvPair, KvSnapshot, MemoryImage, OrderedKv,
-    PartitionHandle, PartitionWrites, RedbDurability, RedbKv, Visit, Visitor, WriteOp,
+    PartitionWrites, RedbDurability, Visit, Visitor, WriteOp,
 };
 pub use txn::{SIGNAL_CHECK, SIGNAL_PUBLISH};
 pub use txn::{

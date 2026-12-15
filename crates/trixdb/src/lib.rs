@@ -54,6 +54,7 @@
 //! # }
 //! ```
 
+#[cfg(feature = "redb")]
 use std::path::Path;
 
 pub use trixdb_core::{ColumnMeta, DataType, DbError, Row, Value};
@@ -131,6 +132,7 @@ impl MemoryTemplate {
 
 impl Database {
     /// Open or create a persistent database rooted at `path`.
+    #[cfg(feature = "redb")]
     pub fn open(path: impl AsRef<Path>) -> Result<Self, DbError> {
         Ok(Self {
             engine: Engine::open(path)?,
@@ -149,6 +151,7 @@ impl Database {
     }
 
     /// Open or create a persistent database with explicit engine maintenance options.
+    #[cfg(feature = "redb")]
     pub fn open_with_options(
         path: impl AsRef<Path>,
         options: EngineOptions,

@@ -319,11 +319,13 @@ impl LockTable {
         if key.0 == SIGNAL_PUBLISH || key.0 == SIGNAL_CHECK {
             return Ok((true, None));
         }
+        #[cfg(not(target_arch = "wasm32"))]
         let deadline = match wait {
             LockWait::Wait(duration) => Some(std::time::Instant::now() + duration),
             _ => None,
         };
         let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        #[cfg_attr(target_arch = "wasm32", allow(clippy::never_loop))]
         loop {
             let current_mode = guard
                 .keys
@@ -359,27 +361,35 @@ impl LockTable {
                         guard.waiting_for.remove(&txn_id);
                         return Err(DbError::DeadlockDetected);
                     }
-                    let Some(remaining) =
-                        deadline.and_then(|d| d.checked_duration_since(std::time::Instant::now()))
-                    else {
-                        guard.waiting_for.remove(&txn_id);
-                        return Err(DbError::LockWaitTimeout);
-                    };
-                    if remaining.is_zero() {
-                        guard.waiting_for.remove(&txn_id);
-                        return Err(DbError::LockWaitTimeout);
-                    }
-                    guard.waiting_for.insert(txn_id, blockers);
-                    let (next_guard, timeout_res) = self
-                        .cvar
-                        .wait_timeout(guard, remaining)
-                        .unwrap_or_else(|e| e.into_inner());
-                    guard = next_guard;
-                    if timeout_res.timed_out()
-                        && !guard.blockers(&key, txn_id, mode).is_empty()
+                    #[cfg(target_arch = "wasm32")]
                     {
                         guard.waiting_for.remove(&txn_id);
                         return Err(DbError::LockWaitTimeout);
+                    }
+                    #[cfg(not(target_arch = "wasm32"))]
+                    {
+                        let Some(remaining) =
+                            deadline.and_then(|d| d.checked_duration_since(std::time::Instant::now()))
+                        else {
+                            guard.waiting_for.remove(&txn_id);
+                            return Err(DbError::LockWaitTimeout);
+                        };
+                        if remaining.is_zero() {
+                            guard.waiting_for.remove(&txn_id);
+                            return Err(DbError::LockWaitTimeout);
+                        }
+                        guard.waiting_for.insert(txn_id, blockers);
+                        let (next_guard, timeout_res) = self
+                            .cvar
+                            .wait_timeout(guard, remaining)
+                            .unwrap_or_else(|e| e.into_inner());
+                        guard = next_guard;
+                        if timeout_res.timed_out()
+                            && !guard.blockers(&key, txn_id, mode).is_empty()
+                        {
+                            guard.waiting_for.remove(&txn_id);
+                            return Err(DbError::LockWaitTimeout);
+                        }
                     }
                 }
             }
@@ -649,10 +659,13 @@ impl CoordinatorState {
     }
 
     fn process_batch_with_txns(&mut self, batch: Vec<(CommitRequest, TxnId)>) {
+        #[cfg(not(target_arch = "wasm32"))]
+        let validation_start = Some(std::time::Instant::now());
+        #[cfg(target_arch = "wasm32")]
+        let validation_start: Option<()> = None;
         bump(&CM_BATCHES, 1);
         bump(&CM_BATCH_TRANSACTIONS, batch.len() as u64);
         bump(&CM_DEQUEUED, batch.len() as u64);
-        let validation_start = std::time::Instant::now();
         let batch_len = batch.len();
         // Leases stay pinned through validation and publication even when a
         // reply receiver was dropped; they release at the end of processing.
@@ -740,12 +753,18 @@ impl CoordinatorState {
             return;
         }
 
+        #[cfg(not(target_arch = "wasm32"))]
         bump(
             &CM_VALIDATION_NANOS,
-            validation_start.elapsed().as_nanos() as u64,
+            validation_start
+                .map(|s| s.elapsed().as_nanos() as u64)
+                .unwrap_or(0),
         );
+        #[cfg(target_arch = "wasm32")]
+        let _ = validation_start;
         let write_vec = partition_zero_last(merged_writes.into_iter().collect());
-        let apply_start = std::time::Instant::now();
+        #[cfg(not(target_arch = "wasm32"))]
+        let apply_start = Some(std::time::Instant::now());
         bump(&CM_APPLIES, 1);
         // One consistent publication cut (E1): physical application,
         // completion hooks and the sequence bump all happen inside the same
@@ -753,7 +772,8 @@ impl CoordinatorState {
         // pin, destructive generation, memory image — therefore either
         // precedes this commit entirely or observes all of it; the torn
         // intermediate state (applied but unpublished) is unreachable.
-        let publication_start = std::time::Instant::now();
+        #[cfg(not(target_arch = "wasm32"))]
+        let publication_start = Some(std::time::Instant::now());
         let outcome = {
             let mut guard = self.publication.write().unwrap_or_else(|e| e.into_inner());
             match self.kv.apply_batch(&write_vec) {
@@ -777,11 +797,19 @@ impl CoordinatorState {
         };
         match outcome {
             Ok(new_seq) => {
-                bump(&CM_APPLY_NANOS, apply_start.elapsed().as_nanos() as u64);
-                bump(
-                    &CM_PUBLICATION_NANOS,
-                    publication_start.elapsed().as_nanos() as u64,
-                );
+                #[cfg(not(target_arch = "wasm32"))]
+                {
+                    bump(
+                        &CM_APPLY_NANOS,
+                        apply_start.map(|s| s.elapsed().as_nanos() as u64).unwrap_or(0),
+                    );
+                    bump(
+                        &CM_PUBLICATION_NANOS,
+                        publication_start
+                            .map(|s| s.elapsed().as_nanos() as u64)
+                            .unwrap_or(0),
+                    );
+                }
                 // Only actual writes become committed versions. Lock-only keys
                 // validate against committed writes but never create a version.
                 let mut batch_keys = Vec::new();
@@ -849,6 +877,7 @@ pub fn run_commit_coordinator(
 
 /// Coordinator loop used by [`Storage`]. Shutdown is graceful: once signalled,
 /// already queued requests are drained before the dedicated thread exits.
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 fn run_commit_coordinator_with_shutdown(
     kv: Arc<dyn OrderedKv>,
     rx: mpsc::Receiver<CoordinatorMsg>,
@@ -884,6 +913,7 @@ fn run_commit_coordinator_with_shutdown(
     }
 }
 
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 struct CoordinatorHandle {
     shutdown: Arc<AtomicBool>,
     wake_tx: mpsc::SyncSender<CoordinatorMsg>,
@@ -907,6 +937,7 @@ impl CoordinatorHandle {
 /// group-commit coordinator used for redb and custom backends. `Inline` is
 /// the serialized in-process coordinator for built-in memory storage: no
 /// dedicated commit thread per database, serialized directly by a mutex.
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 enum CommitStrategy {
     Group {
         commit_tx: mpsc::SyncSender<CoordinatorMsg>,
@@ -1059,61 +1090,68 @@ impl Storage {
     /// runs the coordinator, so constructors are safe both inside and outside
     /// an application Tokio runtime.
     pub fn new(kv: Arc<dyn OrderedKv>) -> Result<Self, DbError> {
-        let (tx, rx) = mpsc::sync_channel(1024);
-        let shutdown = Arc::new(AtomicBool::new(false));
-        let current_seq = Arc::new(AtomicU64::new(0));
-        let publication = Arc::new(std::sync::RwLock::new(Publication::default()));
-        let leases: SharedLeases = Arc::new(std::sync::Mutex::new(LeaseRegistry::default()));
-        let locks: SharedLockTable = Arc::new(LockTable::default());
-        let coordinator_kv = kv.clone();
-        let coordinator_seq = current_seq.clone();
-        let coordinator_publication = publication.clone();
-        let coordinator_leases = leases.clone();
-        let coordinator_locks = locks.clone();
-        let coordinator_shutdown = shutdown.clone();
-        LIVE_COORDINATORS.fetch_add(1, Ordering::AcqRel);
-        let join = std::thread::Builder::new()
-            .name("trixdb-commit-coordinator".into())
-            .spawn(move || {
-                struct DecrementOnDrop;
-                impl Drop for DecrementOnDrop {
-                    fn drop(&mut self) {
-                        LIVE_COORDINATORS.fetch_sub(1, Ordering::AcqRel);
+        #[cfg(target_arch = "wasm32")]
+        {
+            Ok(Self::inline_memory(kv))
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let (tx, rx) = mpsc::sync_channel(1024);
+            let shutdown = Arc::new(AtomicBool::new(false));
+            let current_seq = Arc::new(AtomicU64::new(0));
+            let publication = Arc::new(std::sync::RwLock::new(Publication::default()));
+            let leases: SharedLeases = Arc::new(std::sync::Mutex::new(LeaseRegistry::default()));
+            let locks: SharedLockTable = Arc::new(LockTable::default());
+            let coordinator_kv = kv.clone();
+            let coordinator_seq = current_seq.clone();
+            let coordinator_publication = publication.clone();
+            let coordinator_leases = leases.clone();
+            let coordinator_locks = locks.clone();
+            let coordinator_shutdown = shutdown.clone();
+            LIVE_COORDINATORS.fetch_add(1, Ordering::AcqRel);
+            let join = std::thread::Builder::new()
+                .name("trixdb-commit-coordinator".into())
+                .spawn(move || {
+                    struct DecrementOnDrop;
+                    impl Drop for DecrementOnDrop {
+                        fn drop(&mut self) {
+                            LIVE_COORDINATORS.fetch_sub(1, Ordering::AcqRel);
+                        }
                     }
-                }
-                let _guard = DecrementOnDrop;
-                run_commit_coordinator_with_shutdown(
-                    coordinator_kv,
-                    rx,
-                    coordinator_seq,
-                    coordinator_publication,
-                    coordinator_leases,
-                    coordinator_locks,
-                    coordinator_shutdown,
-                );
+                    let _guard = DecrementOnDrop;
+                    run_commit_coordinator_with_shutdown(
+                        coordinator_kv,
+                        rx,
+                        coordinator_seq,
+                        coordinator_publication,
+                        coordinator_leases,
+                        coordinator_locks,
+                        coordinator_shutdown,
+                    );
+                })
+                .map_err(|e| {
+                    LIVE_COORDINATORS.fetch_sub(1, Ordering::AcqRel);
+                    DbError::Storage(format!("could not spawn commit coordinator: {e}"))
+                })?;
+            Ok(Self {
+                inner: Arc::new(StorageInner {
+                    kv,
+                    strategy: CommitStrategy::Group {
+                        commit_tx: tx.clone(),
+                        coordinator: Mutex::new(Some(CoordinatorHandle {
+                            shutdown,
+                            wake_tx: tx,
+                            join,
+                        })),
+                    },
+                    current_seq,
+                    publication,
+                    leases,
+                    locks,
+                    next_txn_id: AtomicU64::new(1),
+                }),
             })
-            .map_err(|e| {
-                LIVE_COORDINATORS.fetch_sub(1, Ordering::AcqRel);
-                DbError::Storage(format!("could not spawn commit coordinator: {e}"))
-            })?;
-        Ok(Self {
-            inner: Arc::new(StorageInner {
-                kv,
-                strategy: CommitStrategy::Group {
-                    commit_tx: tx.clone(),
-                    coordinator: Mutex::new(Some(CoordinatorHandle {
-                        shutdown,
-                        wake_tx: tx,
-                        join,
-                    })),
-                },
-                current_seq,
-                publication,
-                leases,
-                locks,
-                next_txn_id: AtomicU64::new(1),
-            }),
-        })
+        }
     }
 
     /// Storage around a built-in memory backend with the serialized inline
@@ -1157,6 +1195,7 @@ impl Storage {
         self.inner.kv.memory_image()
     }
 
+    #[cfg(feature = "redb")]
     pub fn redb(path: impl AsRef<std::path::Path>) -> Result<Self, DbError> {
         Self::new(Arc::new(crate::kv::RedbKv::open(path)?))
     }
@@ -1164,6 +1203,7 @@ impl Storage {
     /// Open persistent redb storage with an explicit ordinary-commit
     /// durability mode. Multi-file atomic commits remain immediately durable;
     /// see [`crate::RedbDurability`] for the exact relaxed-durability contract.
+    #[cfg(feature = "redb")]
     pub fn redb_with_durability(
         path: impl AsRef<std::path::Path>,
         durability: crate::RedbDurability,

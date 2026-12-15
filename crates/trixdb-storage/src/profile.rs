@@ -53,7 +53,7 @@ thread_local! {
 /// Run `work`, attributing its wall time to `phase`.
 #[inline(always)]
 pub fn timed<T>(phase: Phase, work: impl FnOnce() -> T) -> T {
-    #[cfg(feature = "join-profile")]
+    #[cfg(all(feature = "join-profile", not(target_arch = "wasm32")))]
     {
         let start = std::time::Instant::now();
         let out = work();
@@ -65,7 +65,7 @@ pub fn timed<T>(phase: Phase, work: impl FnOnce() -> T) -> T {
         });
         out
     }
-    #[cfg(not(feature = "join-profile"))]
+    #[cfg(not(all(feature = "join-profile", not(target_arch = "wasm32"))))]
     {
         let _ = phase;
         work()
@@ -76,19 +76,19 @@ pub fn timed<T>(phase: Phase, work: impl FnOnce() -> T) -> T {
 /// wrap.
 #[inline(always)]
 pub fn record(phase: Phase, start: std::time::Instant) {
-    #[cfg(feature = "join-profile")]
+    #[cfg(all(feature = "join-profile", not(target_arch = "wasm32")))]
     TOTALS.with(|totals| {
         let cell = &totals[phase as usize];
         let (sum, calls) = cell.get();
         cell.set((sum + start.elapsed().as_nanos() as u64, calls + 1));
     });
-    #[cfg(not(feature = "join-profile"))]
+    #[cfg(not(all(feature = "join-profile", not(target_arch = "wasm32"))))]
     let _ = (phase, start);
 }
 
 /// Take and reset this thread's `(phase, nanos, calls)` totals.
 pub fn take() -> Vec<(Phase, u64, u64)> {
-    #[cfg(feature = "join-profile")]
+    #[cfg(all(feature = "join-profile", not(target_arch = "wasm32")))]
     {
         TOTALS.with(|totals| {
             PHASES
@@ -100,7 +100,7 @@ pub fn take() -> Vec<(Phase, u64, u64)> {
                 .collect()
         })
     }
-    #[cfg(not(feature = "join-profile"))]
+    #[cfg(not(all(feature = "join-profile", not(target_arch = "wasm32"))))]
     {
         Vec::new()
     }

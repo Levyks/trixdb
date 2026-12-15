@@ -17,8 +17,8 @@ repository = "https://github.com/Levyks/trixdb"
 
 [workspace.dependencies]
 trixdb-core = { version = "0.1.0", path = "crates/trixdb-core" }
-trixdb-storage = { version = "0.1.0", path = "crates/trixdb-storage" }
-trixdb-sql = { version = "0.1.0", path = "crates/trixdb-sql" }
+trixdb-storage = { version = "0.1.0", path = "crates/trixdb-storage", default-features = false }
+trixdb-sql = { version = "0.1.0", path = "crates/trixdb-sql", default-features = false }
 trixdb-server-tns = { version = "0.1.0", path = "crates/trixdb-server-tns", default-features = false }
 tnswire = { version = "0.1.0", path = "../tnswire", default-features = false }
 async-trait = "0.1"

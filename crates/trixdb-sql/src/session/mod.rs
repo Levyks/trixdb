@@ -42,6 +42,7 @@ pub(crate) struct EngineInner {
     pub(super) sweep_barrier: std::sync::Arc<SweepBarrierSlot>,
 }
 
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 struct JanitorHandle {
     stop: Arc<(StdMutex<bool>, std::sync::Condvar)>,
     join: std::thread::JoinHandle<()>,
@@ -143,10 +144,12 @@ impl Engine {
         Self::new_with_options(Storage::in_memory()?, options)
     }
 
+    #[cfg(feature = "redb")]
     pub fn open(path: impl AsRef<std::path::Path>) -> Result<Self, DbError> {
         Self::new(Storage::redb(path)?)
     }
 
+    #[cfg(feature = "redb")]
     pub fn open_with_options(
         path: impl AsRef<std::path::Path>,
         options: EngineOptions,
@@ -214,6 +217,7 @@ impl Engine {
             unique_build_budget: options.unique_build_budget,
             sweep_barrier: std::sync::Arc::new(StdMutex::new(None)),
         });
+        #[cfg(not(target_arch = "wasm32"))]
         if let Some(period) = options.retention_janitor_interval {
             let storage = inner.storage.clone();
             let catalog = inner.catalog.clone();
@@ -674,22 +678,22 @@ pub fn stmt_extra_times() -> [u64; 16] {
 }
 
 /// Section clock shared with executor modules â€” same zero-cost gate.
-#[cfg(feature = "test-support")]
+#[cfg(all(feature = "test-support", not(target_arch = "wasm32")))]
 pub(crate) fn st_clock_pub() -> Option<std::time::Instant> {
     Some(std::time::Instant::now())
 }
 
-#[cfg(not(feature = "test-support"))]
+#[cfg(not(all(feature = "test-support", not(target_arch = "wasm32"))))]
 pub(crate) fn st_clock_pub() -> Option<std::time::Instant> {
     None
 }
 
-#[cfg(feature = "test-support")]
+#[cfg(all(feature = "test-support", not(target_arch = "wasm32")))]
 pub(crate) fn st_elapsed_pub(clock: Option<std::time::Instant>) -> u64 {
     clock.map(|c| c.elapsed().as_nanos() as u64).unwrap_or(0)
 }
 
-#[cfg(not(feature = "test-support"))]
+#[cfg(not(all(feature = "test-support", not(target_arch = "wasm32"))))]
 pub(crate) fn st_elapsed_pub(_clock: Option<std::time::Instant>) -> u64 {
     0
 }
@@ -704,22 +708,22 @@ pub(super) fn st_add(_counter: &'static std::thread::LocalKey<std::cell::Cell<u6
 
 /// Start-of-section clock. Compiles to a zero-cost placeholder without the
 /// test-support feature so the production statement path pays nothing.
-#[cfg(feature = "test-support")]
+#[cfg(all(feature = "test-support", not(target_arch = "wasm32")))]
 pub(super) fn st_clock() -> Option<std::time::Instant> {
     Some(std::time::Instant::now())
 }
 
-#[cfg(not(feature = "test-support"))]
+#[cfg(not(all(feature = "test-support", not(target_arch = "wasm32"))))]
 pub(super) fn st_clock() -> Option<std::time::Instant> {
     None
 }
 
-#[cfg(feature = "test-support")]
+#[cfg(all(feature = "test-support", not(target_arch = "wasm32")))]
 pub(super) fn st_elapsed(clock: Option<std::time::Instant>) -> u64 {
     clock.map(|c| c.elapsed().as_nanos() as u64).unwrap_or(0)
 }
 
-#[cfg(not(feature = "test-support"))]
+#[cfg(not(all(feature = "test-support", not(target_arch = "wasm32"))))]
 pub(super) fn st_elapsed(_clock: Option<std::time::Instant>) -> u64 {
     0
 }

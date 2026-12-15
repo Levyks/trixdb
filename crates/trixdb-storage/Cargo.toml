@@ -8,15 +8,17 @@ license.workspace = true
 trixdb-core.workspace = true
 bytes.workspace = true
 postcard.workspace = true
-redb.workspace = true
+redb = { workspace = true, optional = true }
 serde.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
 
 [features]
+default = ["redb"]
+redb = ["dep:redb"]
 # Per-instance commit fault injection for the recovery matrix tests. Never
 # enabled in production builds; arming is per-instance, not global.
-fault-injection = []
+fault-injection = ["redb"]
 # Per-thread phase timers for the join probe (P8.3). Diagnostic builds only.
 join-profile = []
 

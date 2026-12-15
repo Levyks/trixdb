@@ -1,16 +1,26 @@
 //! Ordered key-value storage abstraction with in-memory and redb backends.
 
+#[cfg(feature = "redb")]
 use std::borrow::Cow;
+#[cfg(feature = "redb")]
 use std::collections::btree_map::Entry;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
+#[cfg(feature = "redb")]
+use std::collections::BTreeSet;
+#[cfg(feature = "redb")]
 use std::path::{Path, PathBuf};
+#[cfg(feature = "redb")]
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, RwLock};
+#[cfg(feature = "redb")]
+use std::sync::Mutex;
 
+#[cfg(feature = "redb")]
 use redb::{Database, TableDefinition};
 use serde::{Deserialize, Serialize};
 use trixdb_core::{DbError, PartitionId};
 
+#[cfg(feature = "redb")]
 use crate::key_codec::{META_2PC_WAL, META_PARTITION, meta_2pc_key};
 
 pub type KvPair = (Vec<u8>, Vec<u8>);
@@ -378,6 +388,7 @@ impl OrderedKv for InMemoryKv {
 // RedbKv
 // ---------------------------------------------------------------------------
 
+#[cfg(feature = "redb")]
 pub const KV_TABLE: TableDefinition<&[u8], &[u8]> = TableDefinition::new("kv");
 
 // Storage-private lifecycle metadata lives after the catalog/2PC key kinds
@@ -386,22 +397,26 @@ pub const KV_TABLE: TableDefinition<&[u8], &[u8]> = TableDefinition::new("kv");
 // row keys; they record whether a part_N.redb file is merely an uncommitted
 // creation, a committed live partition, or a committed drop tombstone.
 
+#[cfg(feature = "redb")]
 const WAL_FORMAT_V1: u8 = 1;
 
 /// Durable roll-forward record for one atomic multi-file commit batch. Once
 /// this record commits in partition zero, the batch is logically committed;
 /// recovery replays the idempotent key operations and then applies the
 /// partition-zero operations and WAL deletion in one final redb transaction.
+#[cfg(feature = "redb")]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct MultiPartCommitRecord {
     version: u8,
     writes: Vec<PartitionWrites>,
 }
 
+#[cfg(feature = "redb")]
 fn commit_wal_range() -> ([u8; 1], [u8; 1]) {
     ([META_2PC_WAL], [META_2PC_WAL + 1])
 }
 
+#[cfg(feature = "redb")]
 const STORAGE_PARTITION_LIFECYCLE: u8 = 0x17;
 
 /// First supported format marker: a fixed key in partition zero carrying the
@@ -412,6 +427,32 @@ const STORAGE_PARTITION_LIFECYCLE: u8 = 0x17;
 /// convert anything.
 pub const FORMAT_MARKER_KEY: [u8; 1] = [0x1a];
 pub const FORMAT_MARKER_VALUE: &[u8] = b"TRIXDB";
+/// Durability requested for ordinary redb commits.
+///
+/// `Immediate` is the default and preserves the database contract that a
+/// successful commit is durable when it returns. `Eventual` uses the backend's
+/// weaker sync barrier where one exists; on platforms without a distinct weaker
+/// barrier it is equivalent to `Immediate`. `None` is a volatile mode: ordinary
+/// single-file commits become visible in process without any durability
+/// guarantee and can vanish after a crash or unclean shutdown. `sync` and clean
+/// close perform one immediate empty redb commit per open file, which also
+/// persists preceding volatile redb commits. Multi-partition atomic batches,
+/// recovery records, partition lifecycle transitions that cross files, and
+/// startup/open metadata writes always use immediate durability because
+/// weakening their ordering would endanger atomicity rather than merely
+/// durability.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum RedbDurability {
+    #[default]
+    Immediate,
+    Eventual,
+    None,
+}
+
+#[cfg(feature = "redb")]
+mod redb_backend {
+    use super::*;
+
 const LIFECYCLE_PENDING: u8 = b'P';
 const LIFECYCLE_LIVE: u8 = b'L';
 const LIFECYCLE_DROPPED: u8 = b'D';
@@ -534,30 +575,8 @@ impl Drop for PartitionHandle {
     }
 }
 
-/// Durability requested for ordinary redb commits.
-///
-/// `Immediate` is the default and preserves the database contract that a
-/// successful commit is durable when it returns. `Eventual` uses the backend's
-/// weaker sync barrier where one exists; on platforms without a distinct weaker
-/// barrier it is equivalent to `Immediate`. `None` is a volatile mode: ordinary
-/// single-file commits become visible in process without any durability
-/// guarantee and can vanish after a crash or unclean shutdown. `sync` and clean
-/// close perform one immediate empty redb commit per open file, which also
-/// persists preceding volatile redb commits. Multi-partition atomic batches,
-/// recovery records, partition lifecycle transitions that cross files, and
-/// startup/open metadata writes always use immediate durability because
-/// weakening their ordering would endanger atomicity rather than merely
-/// durability.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum RedbDurability {
-    #[default]
-    Immediate,
-    Eventual,
-    None,
-}
-
 impl RedbDurability {
-    fn redb(self) -> redb::Durability {
+    pub(super) fn redb(self) -> redb::Durability {
         match self {
             Self::Immediate => redb::Durability::Immediate,
             Self::Eventual => redb::Durability::Eventual,
@@ -1816,26 +1835,6 @@ fn storage_error(error: impl std::fmt::Display) -> DbError {
 mod tests {
     use super::*;
 
-    #[test]
-    fn memory_snapshot_is_isolated_and_forked() {
-        let kv = InMemoryKv::default();
-        kv.apply_batch(&[(0, vec![(b"a".to_vec(), WriteOp::Put(b"one".to_vec()))])])
-            .unwrap();
-        let snap = kv.snapshot().unwrap();
-        let fork = kv.fork();
-        kv.apply_batch(&[(0, vec![(b"a".to_vec(), WriteOp::Put(b"two".to_vec()))])])
-            .unwrap();
-        assert_eq!(snap.get(0, b"a").unwrap(), Some(b"one".to_vec()));
-        assert_eq!(
-            fork.snapshot().unwrap().get(0, b"a").unwrap(),
-            Some(b"one".to_vec())
-        );
-        assert_eq!(
-            kv.snapshot().unwrap().get(0, b"a").unwrap(),
-            Some(b"two".to_vec())
-        );
-    }
-
     fn snapshot_value(kv: &RedbKv, partition: PartitionId, key: &[u8]) -> Option<Vec<u8>> {
         kv.snapshot().unwrap().get(partition, key).unwrap()
     }
@@ -1944,6 +1943,37 @@ mod tests {
         let reopened = RedbKv::open(root.path()).unwrap();
         assert_eq!(snapshot_value(&reopened, 1, b"a"), Some(b"one".to_vec()));
         assert_eq!(snapshot_value(&reopened, 2, b"b"), Some(b"two".to_vec()));
+    }
+}
+}
+
+#[cfg(all(feature = "redb", feature = "fault-injection"))]
+pub use redb_backend::FaultMode;
+#[cfg(feature = "redb")]
+pub use redb_backend::{FaultPoint, PartitionHandle, RedbKv};
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn memory_snapshot_is_isolated_and_forked() {
+        let kv = InMemoryKv::default();
+        kv.apply_batch(&[(0, vec![(b"a".to_vec(), WriteOp::Put(b"one".to_vec()))])])
+            .unwrap();
+        let snap = kv.snapshot().unwrap();
+        let fork = kv.fork();
+        kv.apply_batch(&[(0, vec![(b"a".to_vec(), WriteOp::Put(b"two".to_vec()))])])
+            .unwrap();
+        assert_eq!(snap.get(0, b"a").unwrap(), Some(b"one".to_vec()));
+        assert_eq!(
+            fork.snapshot().unwrap().get(0, b"a").unwrap(),
+            Some(b"one".to_vec())
+        );
+        assert_eq!(
+            kv.snapshot().unwrap().get(0, b"a").unwrap(),
+            Some(b"two".to_vec())
+        );
     }
 
     #[test]
