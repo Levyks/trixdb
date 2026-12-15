@@ -4,6 +4,8 @@ When work starts, use the assigned checklist or create `review/architecture-v2/r
 
 ## Implementation tracking during the run through G20
 
+Use the [current SOURCE format](THROUGH-G20.md) for new work. Defer the qualification steps below to stabilization. Preserve the earlier signed-off reviews.
+
 Use [the shared work record](results/THROUGH-G20.md) and its opening checklist. Their boxes record source integration. A trace plus a specific deferred observation can document implementation. It cannot verify runtime behavior. Only the main roadmap boxes require the full standard below. Do not block later implementation on deferred qualification.
 
 ## Qualification rules for every goal

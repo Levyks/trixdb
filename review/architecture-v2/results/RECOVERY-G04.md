@@ -1,8 +1,6 @@
 # Recovery, G03 and G04 progress
 
-[Supervision rules](../SUPERVISOR.md) · [Remaining implementation](THROUGH-G20.md)
-
-R1 is closed. The other claims from `4562a06` are reopened for independent review. Verify existing work first. The Sonnet recorder appends the four evidence lines in SUPERVISOR.md after Opus acceptance. Split partial claims into notes and keep their parent box open.
+All opening items were accepted by `f96a9e6`. Preserve the evidence below and continue with [the live work record](THROUGH-G20.md) using [the current plan](../THROUGH-G20.md).
 
 ## Recovery
 
@@ -65,7 +63,7 @@ R1 is closed. The other claims from `4562a06` are reopened for independent revie
 
 ## Merge state
 
-3A, 3B, 3C, 3D merged as `d8cedde`; 4A, 4C and 4E as `a07c8d0` (with `9ec1067` for the difftest listeners). 4B and 4D were merged earlier at `cee6925`. Feature work was stopped by the user; nothing is pushed.
+3A, 3B, 3C, 3D merged as `d8cedde`; 4A, 4C and 4E as `a07c8d0` (with `9ec1067` for the difftest listeners). 4B and 4D were merged earlier at `cee6925`. These revisions are included in the `f96a9e6` handoff.
 
 ## Verification and continuation
 

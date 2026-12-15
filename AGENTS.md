@@ -18,11 +18,11 @@ TrixDB is a pure-Rust embedded OLTP SQL database with an Oracle-compatible TNS/T
 - Do not hold redb write transactions across `.await` or across SQL statements. Physical writes go through the commit coordinator.
 - The MySQL wire listener is `crates/trixdb-server-mysql` (opensrv-mysql on Tokio, feature `mysql`); see `review/oracle/ACCEPTANCE.md` for what it is verified against.
 
-## Architecture work
+## Current assignment through G20
 
-Read the [current queue](review/architecture-v2/README.md) before starting. The earlier G03–G20 sprint report is superseded. For supervised work through G20, read [SUPERVISOR.md](review/architecture-v2/SUPERVISOR.md) for roles, reviews and acceptance, then [THROUGH-G20.md](review/architecture-v2/THROUGH-G20.md) for scope and lightweight checks. The prototype recovery has already been applied. The [completion rules](review/architecture-v2/EVIDENCE.md) govern full qualification. Replace behavior in place and migrate production callers. Keep one public API. The roadmap name belongs in planning documents only. Internal file formats may carry explicit versions.
+[Source implementation plan](review/architecture-v2/THROUGH-G20.md) and [live record](review/architecture-v2/results/THROUGH-G20.md) control this pass. Gemini implements directly. No Cargo commands, wrappers, metadata, dependency checker, compilers, builds, tests, benchmarks, formatting tools, servers or Docker. Use Git, file edits, source searches and `python -B review/architecture-v2/source_progress.py`. Breaking API changes and temporary build failures are accepted. Preserve real production behavior and replace owners in place. Defer all execution to a separate stabilization assignment.
 
-## Verification
+## Verification after the source pass
 
 For the v2 rewrite, start at [the roadmap](review/architecture-v2/README.md) and follow [the verification schedule](review/architecture-v2/VERIFY.md). On a new host follow [DESKTOP.md](review/architecture-v2/DESKTOP.md) first. Batch related edits and run focused behavioral checks during implementation. Consolidate workspace, strict lint, feature, driver and benchmark sweeps at campaign boundaries. Always test affected integrity, authorization and recovery invariants. Use the watchdog for Cargo from the TrixDB root, including in the separate benchmark workspace.
 

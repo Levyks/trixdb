@@ -1,16 +1,20 @@
 # Implementation record through G20
 
-[Supervisor instructions](../SUPERVISOR.md) · [Opening work](RECOVERY-G04.md) · [Light verification](../THROUGH-G20.md)
+[Current assignment](../THROUGH-G20.md) · [Opening work](RECOVERY-G04.md) · [Extraction map](EXTRACTION-MAP.md)
 
-**Resume here** (cold start)
+**Resume here** — `f96a9e6` on `v2`, 18 accepted and 52 open. Start G05 with `simple_plan_cached`, prepared handle validation and the D10 frame. Keep the existing desktop sibling. Do not run Cargo, build, execute tests or launch the graph checker. Update this paragraph at each milestone.
 
-- **State.** Feature work is stopped by the user. `v2` is at `6a1ccf7` (merges: ext-core `341c10b`, G04-W1 `cee6925`, G08 `6dd90b8`, G04 policy `a07c8d0`, ir-ops `25b7868`, G03 `d8cedde`, G07 `cf37e99`, G06 `9ec1067`, G09 `1aa03a0`; graph epoch 4 at `6a1ccf7`). The tnswire sibling `../tnswire` is on local branch `trixdb-v2` at `78f0860`. Incremental dev builds are re-enabled (`46dff19`). Nothing is pushed. `cat-format` is an empty marker branch and G11 has no code. Checked: R1, 3A-3D, 4A-4E, G06.A-D, G08.A, G09.A-C (18 of 70; no round was run and G05 is unimplemented). Decisions D1-D12 are in [EXTRACTION-MAP.md](EXTRACTION-MAP.md) (that file is audit input as of `8edfd1c` plus the decisions, not evidence). Subagent transcripts live in `C:\Users\Levyks\.claude\projects\C--Users-Levyks-dev-libs-trixdb\bc1ac292-f008-4b34-9458-27ed0e48f444\subagents\` (the `tasks/*.output` files are empty). Before editing, check `.git/MERGE_HEAD` and wait if a merge is in progress.
+For new checks use the four-line SOURCE format in [the current plan](../THROUGH-G20.md). Keep the original 18 approvals, execution history and pending verification rounds. The following notes describe the handoff, not a request to repeat the old campaign.
+
+## Opus handoff at `f96a9e6`
+
+- **State.** Last source revision `6a1ccf7` (merges: ext-core `341c10b`, G04-W1 `cee6925`, G08 `6dd90b8`, G04 policy `a07c8d0`, ir-ops `25b7868`, G03 `d8cedde`, G07 `cf37e99`, G06 `9ec1067`, G09 `1aa03a0`; graph epoch 4 at `6a1ccf7`). The tnswire sibling `../tnswire` is on local branch `trixdb-v2` at `78f0860`. Incremental dev builds are re-enabled (`46dff19`). `cat-format` is an empty marker branch and G11 has no code. Checked: R1, 3A-3D, 4A-4E, G06.A-D, G08.A, G09.A-C (18 of 70; no round was run and G05 is unimplemented). Decisions D1-D12 are in [EXTRACTION-MAP.md](EXTRACTION-MAP.md) (that file is audit input as of `8edfd1c` plus the decisions, not evidence). Before editing, check `.git/MERGE_HEAD` and wait if a merge is in progress.
 - **Partly done but open.**
   - G08.B: core leaves moved (`cancel`, `numeric`, `datetime`, `Dialect`, SQL text helpers in `trixdb-core`); `trixdb-ir` holds operators, the sort spec and the `SubqueryRunner` port. The rest of the crate split (T3, T5, T9-T14) is not done.
   - G08.C: the checker is enforced, with 154 legacy edges tracked in `review/roadmap/graph-exceptions.json` (owners G10-G18); the module-boundary check is interim.
   - G15: executor and rowstore are parser-free; `planner/logical.rs` and `planner/access_path.rs` still hold sqlparser AST.
   - G07: layer harness, grid, `g07_compare` and the overlay tool are merged (`bench/`; `layer_baseline --list-grid`), but no grid point was measured on the merged tree and no pair was compared. REV-G07A (against `7db858f`; `ebe4764` addressed pair-order and revision guards, build identity and `copied` honesty without a re-review) found: stale `source.revision` because `build.rs` lacks `rerun-if-changed` for the source tree and no `Cargo.lock` hash (G07.A); `--backend memory` still opens file-backed redb for the write layers, fold cost inside the timed region, one-sided write verification, `insert_single_read_committed` renamed away from the committed baselines (G07.A); no instrumentation A/B build because `test-support` is unconditional, allocator thread slots never recycled, `Role::Client` unused, harness allocations inside the scope, `--pace 0` panics outside `catch_unwind` (G07.B); pooled latency across roles in `partition_retention`, `long_cursor`, `slow_reader`, wrong `slow_reader` contract, alias points `windows`/`linux`/`allocator_default`, `size=1m` scans 100k rows (G07.C); compare does not enforce `order` alternation, baseline/candidate revision difference, release profile or `quick == false`, and recomputes neither achieved throughput nor truncated histograms (G07.D). Grid points not executed: every point on the merged tree, paired comparison, Linux environment point, `exceeds_cache`, `exceeds_ram`, 1M-row, 1k/10k-row-transaction and 1000-partition points. The pre-G08 baseline overlay (`bench/patches/build-fix-principal-name.patch`) still needs the second hunk `Credentials::empty()` to `Credentials::default()` before `g07_overlay.py create` builds `b773fc0`.
-- **Next in order.**
+- **Original sequencing notes.** The current plan resolves the T3 dependency before completing T9.
   1. G05-W1: one validity key and setter, pinned-cut compile (`simple_plan_cached`), execution slots, byte caps, typed stale handles, from the AUD-A findings in EXTRACTION-MAP.md Part 5 (bind `USER`/`UID`/zone/package context, `LAST_INSERT_ID`, `AUTO_INCREMENT` wipe, `DialectFingerprint`, unbounded prepared maps). G05 is unimplemented.
   2. T9 with decision D10: one `EvalCtx` replaces `aggregate_values`, delivers G05.C's slot frame and moves the `BoundExpr` family to `trixdb-ir`; planner-side instantiation (`planner/mod.rs` `instantiate_*`, `simple_plan.rs` `instantiate_predicate`) is retired.
   3. T3/T5 catalog crate together with G11 (header, tag registry, inspection, copy-based upgrade), then the remaining T order T6-T14 (EXTRACTION-MAP.md section 1.6).
@@ -18,11 +22,7 @@
 - **Unverified suspicions to check first in G18-G20 (AUD-E, source reading only).** `TransactionGuard` lets DDL or `COMMIT` end its scope and still reports rollback success; the MySQL stream ends like EOF when its worker panics.
 - **Open evidence.** See the Open evidence list below; no live Oracle/MySQL/MariaDB reference run happened in this campaign.
 
-The earlier completion claim is withdrawn. The previous record is available with `git show 4562a06:review/architecture-v2/results/THROUGH-G20.md`. Its first round reported 29 tests. The second reported three tests but lacked an actual index path observation. The third reported one embedded test and two server compilation checks. Neither socket was exercised in that round. Reuse applicable observations only after reviewing their source and scope.
-
-Use the original goal specifications. A box represents the full implementation of that checkpoint. For each Opus-approved ID the Sonnet recorder appends Path, Previous, Witness and Review in the [required format](../SUPERVISOR.md). Preserve open IDs until all substantive gaps are resolved. Keep broad qualification in the [main queue](../README.md).
-
-## Dispatch log
+## Historical dispatch log
 
 No assignment is running. Candidates are listed as `branch tip -> merge`; verdicts are those of the independent reviewers.
 
@@ -44,7 +44,7 @@ No assignment is running. Candidates are listed as `branch tip -> merge`; verdic
 | G15-T7 (operators and subquery port, D1) | `ir-ops` | `0a70bd6` | merged `25b7868` (cleanup `2ca3578`) | `d48e021` | ACCEPT (REV-T7); G15 and G08.B open |
 | G11-W1 (catalog format) | `cat-format` | `v2` | abandoned: empty marker, no code | none | none |
 
-**Suites due at integration** (run once on merged `v2`, per D9; extend per assignment)
+**Deferred suites for stabilization**
 
 - `accounts`, `g03_admission`, `dictionary`, `sysrel_cross`
 - trigger, plsql, view and batch suites
@@ -198,7 +198,7 @@ Items that need a live reference run before they can be claimed; until then they
 - [ ] **G20.B** Byte and row backpressure on both protocols
 - [ ] **G20.C** Actual status, cancellation and shutdown settlement
 
-## Focused rounds
+## Focused rounds deferred until stabilization
 
 Use the [actual target observations](../THROUGH-G20.md). Keep one summary line per round. Reference the command log below it. A rerun must retain previous failures, fixes and counts.
 

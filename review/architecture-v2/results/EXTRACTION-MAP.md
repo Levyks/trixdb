@@ -1,5 +1,7 @@
 # Extraction map and audit input
 
+> For the [Gemini source pass](../THROUGH-G20.md), D6 and D9 are suspended. Use the existing checkout. Defer every build, test, graph command and measurement. The old audit sections predate merged work. Consult the [handoff](THROUGH-G20.md) for actual current scope.
+
 **Audit input as of `8edfd1c`. This is not acceptance evidence.** It condenses five read-only audits (AUD-B G04, AUD-C G06-G07, AUD-D G08-G17 map, AUD-E G18-G20, AUD-A G03/G05). Every audit read source only: nothing was built or run. "Verified" means read in source or computed over non-test code; "inferred" means not traced. Paths are relative to `crates/trixdb-sql/src` unless prefixed. Opus decisions are in the Supervisor decisions section; the status of work is in [THROUGH-G20.md](THROUGH-G20.md).
 
 3A is ACCEPT pending two added tests; 3B, 3C, 3D, G05.A-C, all of G04 (4A-4E), G06 (A-D), G07 (A-D) and G18-G20 (A-C/D) were judged REWORK. The G08-G17 audit produced the map and the T1-T14 order below.

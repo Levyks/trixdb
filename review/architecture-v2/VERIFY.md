@@ -1,12 +1,18 @@
 # Verification recipes
 
+**Deferred in full during the [Gemini source pass](THROUGH-G20.md).** No Cargo, tests or verification rounds during that assignment. The [source audit](source_progress.py) is independent of this schedule.
+
+## Separate stabilization assignment after G20
+
+1. Inventory changes from `f96a9e6`, the source record and sibling state. Repair manifests, imports, ownership, feature combinations, lockfiles and consumer builds. Keep source-only claims separate from actual outcomes. Inspect dependency changes. Run the real dependency checker only after Cargo resolution works and reconcile the 154 historical exceptions.
+2. Run G05 admission, identity and cache checks. Run G17 cross-dialect reopen, instrumented indexed versus generic execution and late rollback. Run G20 facade and actual TNS and MySQL sockets, including disconnect and settlement. Record commands, observed paths and counts in [the run log](results/THROUGH-G20.md). The original `audit_progress.py` still checks these rounds.
+3. Apply the deferred campaigns below to the assembled revision. Preserve prior failure lists and provenance. Investigate the partition insertion finding and both reported transaction and streaming risks. Measure G07 on equivalent environments. Live vendor claims still require real references.
+
 All paths below start at the TrixDB root. Use the watchdog for every Cargo command, including metadata and feature checks. PowerShell examples use full command names. Process exit codes matter. Run commands individually, capture exit codes, durations and test counts. If a lockfile legitimately changes, review and record the dependency diff first. Never automatically rewrite a repository lockfile to get past a failure.
 
 ## Fast verification during the rewrite
 
 This policy sets the timing of verification for **all 42 goals**. Letters D, S, N, P, K and W identify recipes. A letter in an exit section selects the relevant checks for that change. Run complete suites at the boundaries below. A small edit, local checkpoint or commit does not trigger the whole recipe. Keep all functional requirements and all eventual qualification work.
-
-**Active exception for the [continuous run through G20](THROUGH-G20.md).** Use three focused rounds after G05, G17 and G20 in place of per-goal runs and the broader checkpoints below. Track source delivery separately from [full qualification](EVIDENCE.md). Carry outstanding checks to consolidation after G20. Resume the standard schedule after that assignment.
 
 ### Inner loop
 

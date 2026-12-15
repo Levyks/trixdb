@@ -1,5 +1,7 @@
 # Opus assignment through G20
 
+> Historical assignment completed at `f96a9e6`. The [current assignment](THROUGH-G20.md) replaces this workflow, including all delegation and verification requirements.
+
 One continuous assignment on branch `v2`. Opus owns scheduling, architectural decisions, review, acceptance and communication. **Delegate all implementation, tests, command execution for builds, integration, documentation edits and commits to Sonnet subagents.** Opus may inspect files, Git history, diffs and the read-only progress audit. When a change is needed, give a Sonnet the finding and acceptance criteria, even for a small fix.
 
 Read [the continuous assignment](THROUGH-G20.md), [the contract](CONTRACT.md), the [opening record](results/RECOVERY-G04.md) and the [remaining record](results/THROUGH-G20.md). The full G03–G20 specifications determine functionality. This file governs delegation, acceptance and continuation. Ignore the individual goal start prompts and earlier completion declarations. Stay within G20 inclusive. Keep the light verification schedule.
