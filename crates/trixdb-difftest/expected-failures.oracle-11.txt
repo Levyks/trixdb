@@ -1,6 +1,5 @@
 ansi_setops::except  # [oracle] corpus disagrees with Oracle: expected rows:
 binds::date_bind_roundtrip  # [memory] columns differ: want [(":1", "DATE")] got [(":1", "TIMESTAMP")]
-binds::named_bind_reused_twice  # [tns] columns differ: want [(":P+:P", "NUMBER")] got [(":1+:1", "NUMBER")]
 cte::with_referenced_twice  # [memory] columns differ: want [("(SELECTCOUNT(*)FROMT)+(SELECTMAX(ID)FROMT)", "NUMBER")] got [("(SELECTCOUNT(*)FROM(SELECTIDFROMPEOPLE)T)+(S
 data_dictionary::all_triggers_reports_timing_event_action_type  # [oracle] corpus disagrees with Oracle: expected rows:
 data_dictionary::v_version_banner  # [memory] rows differ: want

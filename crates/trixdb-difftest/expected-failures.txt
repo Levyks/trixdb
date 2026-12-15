@@ -1,4 +1,3 @@
-binds::named_bind_reused_twice  # tns only: the listener renumbers placeholders, so an unaliased heading reads :1+:1
 data_dictionary::all_triggers_reports_timing_event_action_type  # BEFORE_ROW and the other per-part flags are reported as NULL; the corpus expects NO, which real Oracle disagrees with
 intervals::interval_day_to_second_result_column  # TNS target only: the harness client (oracle-rs 0.1.7) cannot decode INTERVAL columns; embedded targets pass, wire bytes unverified against Oracle
 intervals::interval_year_to_month_result_column  # TNS target only: the harness client (oracle-rs 0.1.7) cannot decode INTERVAL columns; embedded targets pass, wire bytes unverified against Oracle

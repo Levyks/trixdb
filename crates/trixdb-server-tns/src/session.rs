@@ -111,10 +111,41 @@ fn check_read_only(sql: &str) -> Result<()> {
     Ok(())
 }
 
+/// Give a column heading the bind names the client wrote: the engine runs the
+/// statement with positional `:N` placeholders, but Oracle headings an
+/// expression with the original text (`:P+:P`, not `:1+:1`).
+fn restore_bind_names(name: &str, labels: &[(usize, String)]) -> String {
+    if labels.is_empty() || !name.contains(':') {
+        return name.to_string();
+    }
+    let bytes = name.as_bytes();
+    let mut out = String::with_capacity(name.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b':' {
+            let digits = bytes[i + 1..].iter().take_while(|b| b.is_ascii_digit()).count();
+            if digits > 0
+                && let Ok(slot) = name[i + 1..i + 1 + digits].parse::<usize>()
+                && let Some((_, label)) = labels.iter().find(|(s, _)| s + 1 == slot)
+            {
+                out.push(':');
+                out.push_str(label);
+                i += 1 + digits;
+                continue;
+            }
+        }
+        let ch = name[i..].chars().next().unwrap_or(' ');
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
 fn build_typed_reply<R: AsyncRuntime>(
     outcome: Outcome,
     caps: DescribeCaps,
     bind_count: usize,
+    labels: &[(usize, String)],
     runtime: &R,
 ) -> Result<Reply> {
     match outcome {
@@ -125,7 +156,11 @@ fn build_typed_reply<R: AsyncRuntime>(
                 .schema()
                 .iter()
                 .enumerate()
-                .map(|(i, c)| column_meta(c, i + 1, caps))
+                .map(|(i, c)| {
+                    let mut c = c.clone();
+                    c.name = restore_bind_names(&c.name, labels);
+                    column_meta(&c, i + 1, caps)
+                })
                 .collect();
             Ok(Reply::Rows(Box::new(TypedCursor {
                 columns,
@@ -323,6 +358,15 @@ impl<R: AsyncRuntime> BackendSession for TrixdbBackend<R> {
             check_read_only(&sql)?;
         }
 
+        // Named binds only: a numeric label is already what the engine shows.
+        let mut bind_labels: Vec<(usize, String)> = Vec::new();
+        for occurrence in &layout.occurrences {
+            if !occurrence.label.chars().all(|c| c.is_ascii_digit())
+                && !bind_labels.iter().any(|(slot, _)| *slot == occurrence.slot)
+            {
+                bind_labels.push((occurrence.slot, occurrence.label.to_ascii_uppercase()));
+            }
+        }
         let describe = request.describe;
         let auto_commit = request.auto_commit;
         let session = Arc::clone(&self.session);
@@ -344,6 +388,7 @@ impl<R: AsyncRuntime> BackendSession for TrixdbBackend<R> {
                                 execution.outcome,
                                 describe,
                                 client_bind_count,
+                                &bind_labels,
                                 &runtime_for_reply,
                             ),
                             Err(e) => Err(e),
