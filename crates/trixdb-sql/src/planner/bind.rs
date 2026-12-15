@@ -108,6 +108,7 @@ fn bind_query_impl<'t>(
 ) -> Result<Option<LogicalQuery>, DbError> {
     let query = &*super::rewrite::lower_query(query, ctx)?;
     let query = &*super::rowid::lower_query(query, ctx)?;
+    let query = &*crate::routine::lower_query(query, ctx)?;
     if query.for_clause.is_some() || !query.pipe_operators.is_empty() {
         return Err(DbError::Unsupported(
             "FOR XML/JSON and pipe operators are not supported".into(),

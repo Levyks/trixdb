@@ -30,6 +30,7 @@ pub mod seqproj;
 pub mod session;
 pub mod statistics;
 mod simple_plan;
+pub(crate) mod routine;
 mod upsert;
 pub mod values;
 pub mod security;

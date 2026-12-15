@@ -35,6 +35,9 @@ const META_SYNONYM_CATALOG: u8 = 0x20;
 /// columns, DEFAULT ON NULL, virtual generated columns).
 /// Key layout: [0x21, table_id: u32 BE].
 const META_TABLE_EXT_CATALOG: u8 = 0x21;
+/// Stored program units (procedures, functions, packages, triggers).
+/// Key layout: [0x22, kind, schema..., 0, name...], Value: the source text.
+const META_PROGRAM_UNIT_CATALOG: u8 = 0x22;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ColumnDef {
@@ -396,6 +399,60 @@ pub enum CommentTarget {
     },
 }
 
+/// What a stored program unit is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub enum ProgramUnitKind {
+    Procedure,
+    Function,
+    PackageSpec,
+    PackageBody,
+    Trigger,
+}
+
+impl ProgramUnitKind {
+    pub(crate) fn tag(self) -> u8 {
+        match self {
+            Self::Procedure => 1,
+            Self::Function => 2,
+            Self::PackageSpec => 3,
+            Self::PackageBody => 4,
+            Self::Trigger => 5,
+        }
+    }
+
+    pub(crate) fn from_tag(tag: u8) -> Option<Self> {
+        Some(match tag {
+            1 => Self::Procedure,
+            2 => Self::Function,
+            3 => Self::PackageSpec,
+            4 => Self::PackageBody,
+            5 => Self::Trigger,
+            _ => return None,
+        })
+    }
+
+    /// The Oracle `OBJECT_TYPE` name.
+    pub fn object_type(self) -> &'static str {
+        match self {
+            Self::Procedure => "PROCEDURE",
+            Self::Function => "FUNCTION",
+            Self::PackageSpec => "PACKAGE",
+            Self::PackageBody => "PACKAGE BODY",
+            Self::Trigger => "TRIGGER",
+        }
+    }
+}
+
+/// A stored PL/SQL program unit. The source is the full `CREATE` text; it is
+/// parsed when the unit runs, so replacing a unit takes effect immediately.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProgramUnitDef {
+    pub schema: String,
+    pub name: String,
+    pub kind: ProgramUnitKind,
+    pub source: String,
+}
+
 /// Persistent definition of an Oracle synonym (`CREATE SYNONYM`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SynonymDef {
@@ -496,6 +553,8 @@ pub struct CatalogState {
     comments: BTreeMap<CommentTarget, String>,
     /// Oracle synonyms (`CREATE [OR REPLACE] [PUBLIC] SYNONYM`).
     synonyms: BTreeMap<(String, String), Arc<SynonymDef>>,
+    /// Stored procedures, functions, packages and triggers.
+    program_units: BTreeMap<(String, ProgramUnitKind, String), Arc<ProgramUnitDef>>,
     /// Additive per-table / per-column Oracle DDL metadata (GTT scope,
     /// identity columns, DEFAULT ON NULL, virtual generated columns).
     table_extras: BTreeMap<u32, Arc<TableExtras>>,
@@ -524,6 +583,7 @@ impl CatalogState {
             grants: self.grants.clone(),
             comments: self.comments.clone(),
             synonyms: self.synonyms.clone(),
+            program_units: self.program_units.clone(),
             table_extras: self.table_extras.clone(),
             generation: self.generation,
             statistics: Arc::new(self.statistics.fork_snapshot()),
@@ -580,6 +640,7 @@ impl CatalogState {
             grants: self.grants.clone(),
             comments: self.comments.clone(),
             synonyms: self.synonyms.clone(),
+            program_units: self.program_units.clone(),
             table_extras: self.table_extras.clone(),
             generation: self.generation,
             statistics: Arc::clone(&self.statistics),
@@ -613,6 +674,7 @@ impl CatalogState {
             grants: live.grants.clone(),
             comments: self.comments.clone(),
             synonyms: self.synonyms.clone(),
+            program_units: self.program_units.clone(),
             table_extras: self.table_extras.clone(),
             generation: self.generation,
             statistics: Arc::clone(&self.statistics),
@@ -725,6 +787,23 @@ impl CatalogState {
         self.synonyms
             .get(&(schema.to_string(), name.to_string()))
             .cloned()
+    }
+
+    /// A stored program unit of `kind`, if present.
+    pub fn program_unit(
+        &self,
+        schema: &str,
+        kind: ProgramUnitKind,
+        name: &str,
+    ) -> Option<Arc<ProgramUnitDef>> {
+        self.program_units
+            .get(&(schema.to_string(), kind, name.to_string()))
+            .cloned()
+    }
+
+    /// Every stored program unit.
+    pub fn program_units(&self) -> impl Iterator<Item = &Arc<ProgramUnitDef>> + '_ {
+        self.program_units.values()
     }
 
     /// Every registered synonym.
@@ -904,6 +983,14 @@ impl Catalog {
             let syn = decode_synonym_entry(&key, &value)?;
             synonyms.insert((syn.schema.clone(), syn.name.clone()), Arc::new(syn));
         }
+        let mut program_units = BTreeMap::new();
+        for (key, value) in scan_prefix(txn, 0, &[META_PROGRAM_UNIT_CATALOG])? {
+            let unit = decode_program_unit_entry(&key, &value)?;
+            program_units.insert(
+                (unit.schema.clone(), unit.kind, unit.name.clone()),
+                Arc::new(unit),
+            );
+        }
         let mut table_extras = BTreeMap::new();
         for (key, value) in scan_prefix(txn, 0, &[META_TABLE_EXT_CATALOG])? {
             let table_id = parse_prefixed_u32_key(&key, META_TABLE_EXT_CATALOG)
@@ -922,6 +1009,7 @@ impl Catalog {
             grants,
             comments,
             synonyms,
+            program_units,
             table_extras,
             generation: 0,
             statistics: Arc::default(),
@@ -976,6 +1064,7 @@ impl Catalog {
             grants: current.grants.clone(),
             comments: current.comments.clone(),
             synonyms: current.synonyms.clone(),
+            program_units: current.program_units.clone(),
             table_extras: current.table_extras.clone(),
             generation,
             statistics: Arc::clone(&current.statistics),
@@ -1043,6 +1132,15 @@ impl Catalog {
 
     pub fn synonym(&self, schema: &str, name: &str) -> Option<Arc<SynonymDef>> {
         self.pin().synonym(schema, name)
+    }
+
+    pub fn program_unit(
+        &self,
+        schema: &str,
+        kind: ProgramUnitKind,
+        name: &str,
+    ) -> Option<Arc<ProgramUnitDef>> {
+        self.pin().program_unit(schema, kind, name)
     }
 
     pub fn synonyms(&self) -> Vec<SynonymDef> {
@@ -1329,6 +1427,56 @@ fn decode_synonym_entry(key: &[u8], value: &[u8]) -> Result<SynonymDef, DbError>
         target_schema,
         target_name,
     })
+}
+
+fn program_unit_catalog_key(schema: &str, kind: ProgramUnitKind, name: &str) -> Vec<u8> {
+    let mut out = vec![META_PROGRAM_UNIT_CATALOG, kind.tag()];
+    out.extend_from_slice(schema.as_bytes());
+    out.push(0);
+    out.extend_from_slice(name.as_bytes());
+    out
+}
+
+fn decode_program_unit_key(key: &[u8]) -> Result<(String, ProgramUnitKind, String), DbError> {
+    let bad = || DbError::Storage("malformed program unit catalog key".into());
+    if key.len() < 3 || key[0] != META_PROGRAM_UNIT_CATALOG {
+        return Err(bad());
+    }
+    let kind = ProgramUnitKind::from_tag(key[1]).ok_or_else(bad)?;
+    let body = &key[2..];
+    let nul = body.iter().position(|b| *b == 0).ok_or_else(bad)?;
+    let schema = String::from_utf8(body[..nul].to_vec()).map_err(|_| bad())?;
+    let name = String::from_utf8(body[nul + 1..].to_vec()).map_err(|_| bad())?;
+    Ok((schema, kind, name))
+}
+
+fn decode_program_unit_entry(key: &[u8], value: &[u8]) -> Result<ProgramUnitDef, DbError> {
+    let (schema, kind, name) = decode_program_unit_key(key)?;
+    let source = String::from_utf8(value.to_vec())
+        .map_err(|_| DbError::Storage("invalid UTF-8 in program unit source".into()))?;
+    Ok(ProgramUnitDef {
+        schema,
+        name,
+        kind,
+        source,
+    })
+}
+
+pub fn persist_program_unit(txn: &mut Transaction, unit: &ProgramUnitDef) {
+    txn.put(
+        0,
+        program_unit_catalog_key(&unit.schema, unit.kind, &unit.name),
+        unit.source.as_bytes().to_vec(),
+    );
+}
+
+pub fn delete_program_unit(
+    txn: &mut Transaction,
+    schema: &str,
+    kind: ProgramUnitKind,
+    name: &str,
+) {
+    txn.delete(0, program_unit_catalog_key(schema, kind, name));
 }
 
 pub fn persist_synonym(txn: &mut Transaction, synonym: &SynonymDef) -> Result<(), DbError> {
@@ -1744,6 +1892,8 @@ pub(crate) enum CatalogDiffOp {
     DropComment(CommentTarget),
     PutSynonym(Arc<SynonymDef>),
     DropSynonym(String, String),
+    PutProgramUnit(Arc<ProgramUnitDef>),
+    DropProgramUnit(String, ProgramUnitKind, String),
     PutTableExtras(u32, Arc<TableExtras>),
     DropTableExtras(u32),
 }
@@ -1901,6 +2051,18 @@ impl CatalogDiff {
                         diff.ops.push(CatalogDiffOp::DropSynonym(schema, name));
                     }
                 }
+            } else if tag == META_PROGRAM_UNIT_CATALOG {
+                let (schema, kind, name) = decode_program_unit_key(key)?;
+                match op {
+                    trixdb_storage::WriteOp::Put(payload) => {
+                        let unit = decode_program_unit_entry(key, payload)?;
+                        diff.ops.push(CatalogDiffOp::PutProgramUnit(Arc::new(unit)));
+                    }
+                    trixdb_storage::WriteOp::Delete => {
+                        diff.ops
+                            .push(CatalogDiffOp::DropProgramUnit(schema, kind, name));
+                    }
+                }
             } else if tag == META_TABLE_EXT_CATALOG {
                 let table_id = parse_prefixed_u32_key(key, tag)
                     .ok_or_else(|| DbError::Storage("malformed table extras catalog key".into()))?;
@@ -1939,6 +2101,7 @@ impl CatalogDiff {
         let mut grants = base.grants.clone();
         let mut comments = base.comments.clone();
         let mut synonyms = base.synonyms.clone();
+        let mut program_units = base.program_units.clone();
         let mut table_extras = base.table_extras.clone();
         for op in &self.ops {
             match op {
@@ -2033,6 +2196,15 @@ impl CatalogDiff {
                 CatalogDiffOp::DropSynonym(schema, name) => {
                     synonyms.remove(&(schema.clone(), name.clone()));
                 }
+                CatalogDiffOp::PutProgramUnit(unit) => {
+                    program_units.insert(
+                        (unit.schema.clone(), unit.kind, unit.name.clone()),
+                        unit.clone(),
+                    );
+                }
+                CatalogDiffOp::DropProgramUnit(schema, kind, name) => {
+                    program_units.remove(&(schema.clone(), *kind, name.clone()));
+                }
                 CatalogDiffOp::PutTableExtras(table_id, extras) => {
                     table_extras.insert(*table_id, extras.clone());
                 }
@@ -2051,6 +2223,7 @@ impl CatalogDiff {
             grants,
             comments,
             synonyms,
+            program_units,
             table_extras,
             generation,
             statistics: Arc::clone(&base.statistics),

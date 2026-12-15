@@ -176,6 +176,16 @@ pub(crate) fn build_subquery_specs(
     let mut specs = Vec::with_capacity(captures.len());
     let mut slot_types = Vec::with_capacity(captures.len());
     for capture in captures {
+        let routine = crate::routine::split_marker(&capture.query);
+        let capture = &match routine.as_ref() {
+            Some((_, args)) => ScalarSubqueryCapture {
+                query: Box::new(args.clone()),
+                outer_scope: capture.outer_scope.clone(),
+                first_row_only: false,
+                list: false,
+            },
+            None => capture.clone(),
+        };
         if capture.query.body.as_ref().to_string().is_empty() {
             return Err(DbError::Internal("empty scalar subquery".into()));
         }
@@ -203,14 +213,17 @@ pub(crate) fn build_subquery_specs(
         let probe_usage = analyze_query_column_usage(&capture.query, ctx.config.dialect);
         let probe_logical = bind::bind_query(&capture.query, &probe_ctx, &probe_usage)?;
         let probe_schema = probe_logical.output_schema;
-        if !capture.first_row_only && probe_schema.len() != 1 {
+        if routine.is_none() && !capture.first_row_only && probe_schema.len() != 1 {
             return Err(DbError::SubqueryTooManyColumns {
                 found: probe_schema.len(),
             });
         }
-        let data_type = probe_schema[0].data_type.clone();
-        let correlated = used_outer.load(std::sync::atomic::Ordering::Relaxed);
-        let simple_plan = if capture.list || ctx.instr.as_ref().is_some_and(|i| i.controls.force_base_scan) {
+        let data_type = match &routine {
+            Some((name, _)) => crate::routine::return_type(ctx.catalog, ctx.config, name)?,
+            None => probe_schema[0].data_type.clone(),
+        };
+        let correlated = routine.is_some() || used_outer.load(std::sync::atomic::Ordering::Relaxed);
+        let simple_plan = if routine.is_some() || capture.list || ctx.instr.as_ref().is_some_and(|i| i.controls.force_base_scan) {
             None
         } else {
             crate::simple_plan::compile_simple_subquery(
@@ -232,6 +245,7 @@ pub(crate) fn build_subquery_specs(
             list: capture.list,
             column_usage: probe_usage,
             simple_plan,
+            routine: routine.map(|(name, _)| name),
         });
     }
     Ok((specs, slot_types))

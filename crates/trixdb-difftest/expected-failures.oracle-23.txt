@@ -15,9 +15,6 @@ oracle_dates::months_between_shape  # [memory] rows differ: want
 oracle_dates::sysdate_returns_a_value  # [memory] columns differ: want [("SYSDATE", "DATE")] got [("SYSDATE", "TIMESTAMP")]
 oracle_dialect::parenthesised_union  # [tns] rows differ: want
 oracle_nvl_decode::nanvl_replaces_nan  # [memory] outcome differs: want rows:
-plsql::create_and_call_function  # [memory] setup `CREATE OR REPLACE FUNCTION add_one(p NUMBER) RETURN NUMBER IS BEGIN RETURN p + 1; END;`: syntax error: expected one SQL stat
-plsql::create_and_call_procedure  # [memory] setup `CREATE OR REPLACE PROCEDURE log_msg(p VARCHAR2) IS BEGIN INSERT INTO proc_log (msg) VALUES (p); END;`: syntax error: expecte
-plsql::function_param_anchored_type  # [memory] setup `CREATE OR REPLACE FUNCTION plq_name(p_id people.id%TYPE) RETURN VARCHAR2 IS r VARCHAR2(100); BEGIN SELECT name INTO r FROM p
 pseudocolumns_session::alter_session_current_schema_changes_userenv  # [memory] setup `ALTER SESSION SET CURRENT_SCHEMA = SYS`: user does not exist: SYS
 quoting_identifiers::nq_quote  # [memory] columns differ: want [("NQ'[UNICODEOK]'", "CHAR")] got [("N'UNICODEOK'", "CHAR")]
 quoting_identifiers::q_quote_angle  # [memory] columns differ: want [("Q'<A'B'C>'", "CHAR")] got [("'A''B''C'", "CHAR")]

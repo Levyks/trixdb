@@ -738,3 +738,94 @@ fn materialized_view_snapshot_and_refresh() {
     run(&mut session, "DROP MATERIALIZED VIEW mv_k1");
     assert!(session.execute("SELECT id FROM mv_k1", &[]).is_err());
 }
+
+/// Stored procedures and functions: stored in the catalog, run from blocks
+/// and `CALL`, with IN/OUT parameters, defaults, named arguments, recursion
+/// and `RETURN` values.
+#[test]
+fn stored_procedures_and_functions_run_from_blocks() {
+    let engine = Engine::in_memory().unwrap();
+    let mut session = engine.session(SessionConfig::oracle());
+    run(&mut session, "CREATE TABLE sp_log (msg VARCHAR2(100))");
+    run(
+        &mut session,
+        "CREATE OR REPLACE FUNCTION sp_fact(n NUMBER) RETURN NUMBER IS BEGIN \
+         IF n <= 1 THEN RETURN 1; END IF; RETURN n * sp_fact(n - 1); END;",
+    );
+    run(
+        &mut session,
+        "CREATE OR REPLACE PROCEDURE sp_log_it(p VARCHAR2, suffix VARCHAR2 DEFAULT '!') IS \
+         BEGIN INSERT INTO sp_log (msg) VALUES (p || suffix); END;",
+    );
+    run(
+        &mut session,
+        "CREATE OR REPLACE PROCEDURE sp_double(x IN NUMBER, y OUT NUMBER) IS BEGIN y := x * 2; END;",
+    );
+    run(
+        &mut session,
+        "DECLARE r NUMBER; d NUMBER; BEGIN r := sp_fact(5); sp_log_it('fact=' || r); \
+         sp_log_it(suffix => '?', p => 'named'); sp_double(21, d); sp_log_it('d=' || d); END;",
+    );
+    run(&mut session, "CALL sp_log_it('called')");
+    let rows = query(&mut session, "SELECT msg FROM sp_log ORDER BY msg");
+    let msgs: Vec<String> = rows.iter().map(|r| r[0].clone()).collect();
+    assert_eq!(
+        msgs,
+        [
+            "Varchar(\"called!\")",
+            "Varchar(\"d=42!\")",
+            "Varchar(\"fact=120!\")",
+            "Varchar(\"named?\")",
+        ]
+    );
+    // A procedure cannot be used as a function, and a dropped unit is gone.
+    run(&mut session, "DROP PROCEDURE sp_double");
+    assert!(
+        session
+            .execute("BEGIN sp_double(1, :x); END;", &[])
+            .is_err()
+    );
+}
+
+/// A stored function called from SQL runs per row over the statement's own
+/// read view, returns its declared type, and cannot modify data.
+#[test]
+fn stored_functions_are_callable_from_sql() {
+    let engine = Engine::in_memory().unwrap();
+    let mut session = engine.session(SessionConfig::oracle());
+    run(&mut session, "CREATE TABLE sf_t (id NUMBER PRIMARY KEY, name VARCHAR2(20))");
+    run(&mut session, "INSERT INTO sf_t VALUES (1, 'ada')");
+    run(&mut session, "INSERT INTO sf_t VALUES (2, 'grace')");
+    run(
+        &mut session,
+        "CREATE OR REPLACE FUNCTION sf_add_one(p NUMBER) RETURN NUMBER IS BEGIN RETURN p + 1; END;",
+    );
+    run(
+        &mut session,
+        "CREATE OR REPLACE FUNCTION sf_name(p_id sf_t.id%TYPE) RETURN VARCHAR2 IS \
+         r VARCHAR2(100); BEGIN SELECT UPPER(name) INTO r FROM sf_t WHERE id = p_id; RETURN r; END;",
+    );
+    run(
+        &mut session,
+        "CREATE OR REPLACE FUNCTION sf_bad(p NUMBER) RETURN NUMBER IS BEGIN \
+         INSERT INTO sf_t VALUES (99, 'x'); RETURN p; END;",
+    );
+    assert_eq!(query(&mut session, "SELECT sf_add_one(41) FROM DUAL")[0][0], "42");
+    let rows = query(&mut session, "SELECT id, sf_name(id), sf_add_one(id) FROM sf_t ORDER BY id");
+    assert_eq!(rows[1][1], "Varchar(\"GRACE\")");
+    assert_eq!(rows[1][2], "3");
+    // Usable in a predicate.
+    assert_eq!(query(&mut session, "SELECT id FROM sf_t WHERE sf_add_one(id) = 3").len(), 1);
+    // DML inside a function called from a query is refused.
+    let error = session
+        .execute("SELECT sf_bad(1) FROM DUAL", &[])
+        .and_then(|exec| match exec.outcome {
+            Outcome::Rows(mut cursor) => {
+                while cursor.next_row()?.is_some() {}
+                Ok(())
+            }
+            _ => Ok(()),
+        });
+    assert!(error.is_err(), "{error:?}");
+    assert_eq!(query(&mut session, "SELECT COUNT(*) FROM sf_t")[0][0], "2");
+}

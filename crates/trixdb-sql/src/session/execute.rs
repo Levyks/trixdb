@@ -82,8 +82,13 @@ impl Session {
         // Anonymous PL/SQL blocks route to the procedural executor before any
         // SQL parsing â€” DECLARE/BEGIN never reach sqlparser. Oracle dialect
         // only; the detection is lexical (first significant word).
-        if matches!(self.config.dialect, crate::Dialect::Oracle) && crate::plsql::is_plsql_block(sql) {
-            return self.execute_block(sql, binds);
+        if matches!(self.config.dialect, crate::Dialect::Oracle) {
+            if crate::plsql::is_plsql_block(sql) {
+                return self.execute_block(sql, binds);
+            }
+            if let Some(block) = crate::plsql::call_statement_as_block(sql) {
+                return self.execute_block(&block, binds);
+            }
         }
         let (text, parsed, eff_binds) = self.prepare_execution_with_norm(sql, binds)?;
         let result = self

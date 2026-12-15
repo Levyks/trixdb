@@ -871,7 +871,18 @@ impl<'a> Binder<'a> {
                 _ => {}
             }
         }
-        let index = scope.resolve(None, &name)?;
+        let index = match scope.resolve(None, &name) {
+            Ok(index) => index,
+            // An unqualified name the subquery's own tables lack falls to the
+            // enclosing query, as in Oracle.
+            Err(DbError::ColumnNotFound(missing)) => {
+                return match self.resolve_outer(None, &name)? {
+                    Some(bound) => Ok(bound),
+                    None => Err(DbError::ColumnNotFound(missing)),
+                };
+            }
+            Err(other) => return Err(other),
+        };
         Ok(self.column_read(index, scope.columns[index].data_type.clone()))
     }
 

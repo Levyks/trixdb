@@ -193,6 +193,25 @@ impl PlsqlHost for SessionHost<'_> {
         self.session.gather_table_stats(schema, table)
     }
 
+    fn stored_subprogram(&mut self, name: &str) -> Result<Option<String>, DbError> {
+        use crate::catalog::ProgramUnitKind::{Function, Procedure};
+        let catalog = self
+            .session
+            .pinned_catalog
+            .clone()
+            .unwrap_or_else(|| self.session.engine.inner.catalog.pin());
+        let parts: Vec<&str> = name.split('.').collect();
+        let (schema, object) = match parts.as_slice() {
+            [object] => (self.session.config.schema.clone(), (*object).to_uppercase()),
+            [schema, object] => ((*schema).to_uppercase(), (*object).to_uppercase()),
+            _ => return Ok(None),
+        };
+        Ok([Procedure, Function]
+            .into_iter()
+            .find_map(|kind| catalog.program_unit(&schema, kind, &object))
+            .map(|unit| unit.source.clone()))
+    }
+
     fn materialized_view(&mut self, name: &str) -> Result<(String, String), DbError> {
         let catalog = self
             .session

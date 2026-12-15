@@ -2384,6 +2384,19 @@ pub enum OracleDdlCommand {
         options: Vec<AlterSequenceOption>,
     },
     AlterTable(OracleAlterTable),
+    /// `CREATE [OR REPLACE] PROCEDURE | FUNCTION | PACKAGE [BODY] | TRIGGER`.
+    /// The full statement text is the stored definition; it is parsed when the
+    /// unit runs.
+    CreateProgramUnit {
+        or_replace: bool,
+        kind: crate::catalog::ProgramUnitKind,
+        name: ObjectName,
+        source: String,
+    },
+    DropProgramUnit {
+        kind: crate::catalog::ProgramUnitKind,
+        name: ObjectName,
+    },
 }
 
 /// Truncate rows from an `ON COMMIT DELETE ROWS` global temporary table.
@@ -4459,6 +4472,74 @@ pub fn execute_oracle_ddl_command(
         OracleDdlCommand::AlterTable(alter) => {
             alter_table_oracle(txn, storage, catalog, config, alter)
         }
+        OracleDdlCommand::CreateProgramUnit {
+            or_replace,
+            kind,
+            name,
+            source,
+        } => {
+            if !matches!(
+                kind,
+                crate::catalog::ProgramUnitKind::Procedure
+                    | crate::catalog::ProgramUnitKind::Function
+            ) {
+                return Err(DbError::Unsupported(format!(
+                    "CREATE {} is not implemented",
+                    kind.object_type()
+                )));
+            }
+            let parts = object_name_parts(name, config)?;
+            let (schema, name) = resolve_schema_name(&parts, config);
+            if !or_replace && catalog.program_unit(&schema, *kind, &name).is_some() {
+                return Err(DbError::TableAlreadyExists(format!(
+                    "name is already used by an existing object: {schema}.{name}"
+                )));
+            }
+            if matches!(
+                kind,
+                crate::catalog::ProgramUnitKind::Procedure
+                    | crate::catalog::ProgramUnitKind::Function
+            ) && (catalog.table(&schema, &name).is_some()
+                || catalog.view(&schema, &name).is_some())
+            {
+                return Err(DbError::TableAlreadyExists(format!(
+                    "name is already used by an existing object: {schema}.{name}"
+                )));
+            }
+            ensure_namespace_in_txn(txn, &schema)?;
+            crate::catalog::persist_program_unit(
+                txn,
+                &crate::catalog::ProgramUnitDef {
+                    schema,
+                    name,
+                    kind: *kind,
+                    source: source.clone(),
+                },
+            );
+            Ok(Vec::new())
+        }
+        OracleDdlCommand::DropProgramUnit { kind, name } => {
+            let parts = object_name_parts(name, config)?;
+            let (schema, name) = resolve_schema_name(&parts, config);
+            if catalog.program_unit(&schema, *kind, &name).is_none() {
+                return Err(DbError::Oracle {
+                    code: 4043,
+                    message: format!(
+                        "object {name} does not exist"
+                    ),
+                });
+            }
+            crate::catalog::delete_program_unit(txn, &schema, *kind, &name);
+            if *kind == crate::catalog::ProgramUnitKind::PackageSpec {
+                crate::catalog::delete_program_unit(
+                    txn,
+                    &schema,
+                    crate::catalog::ProgramUnitKind::PackageBody,
+                    &name,
+                );
+            }
+            Ok(Vec::new())
+        }
     }
 }
 
@@ -4535,6 +4616,25 @@ pub fn parse_oracle_ddl_statement(
         if tok_is_word(tokens.get(idx), "SYNONYM") {
             return parse_create_synonym(&tokens).map(Some);
         }
+        let or_replace = idx == 3;
+        if tok_is_word(tokens.get(idx), "EDITIONABLE")
+            || tok_is_word(tokens.get(idx), "NONEDITIONABLE")
+        {
+            idx += 1;
+        }
+        if let Some((kind, after)) = program_unit_kind(&tokens, idx) {
+            let mut parser = new_oracle_parser(tokens[after..].to_vec());
+            let name = parser
+                .parse_object_name(false)
+                .map_err(|e| DbError::Syntax(e.to_string()))?;
+            let source = sql.trim().trim_end_matches('/').trim().to_string();
+            return Ok(Some(OracleDdlCommand::CreateProgramUnit {
+                or_replace,
+                kind,
+                name,
+                source,
+            }));
+        }
         return Ok(None);
     }
     if tok_is_kw(tokens.first(), Keyword::DROP) {
@@ -4544,6 +4644,14 @@ pub fn parse_oracle_ddl_statement(
         }
         if tok_is_word(tokens.get(idx), "SYNONYM") {
             return parse_drop_synonym(&tokens).map(Some);
+        }
+        if let Some((kind, after)) = program_unit_kind(&tokens, idx) {
+            let mut parser = new_oracle_parser(tokens[after..].to_vec());
+            let name = parser
+                .parse_object_name(false)
+                .map_err(|e| DbError::Syntax(e.to_string()))?;
+            ensure_eof(&mut parser)?;
+            return Ok(Some(OracleDdlCommand::DropProgramUnit { kind, name }));
         }
         return Ok(None);
     }
@@ -4573,6 +4681,28 @@ fn ensure_eof(parser: &mut Parser<'_>) -> Result<(), DbError> {
             "unexpected token `{}`",
             next.token
         )))
+    }
+}
+
+/// The program-unit kind named at `tokens[idx..]` and the index after it.
+fn program_unit_kind(
+    tokens: &[TokenWithSpan],
+    idx: usize,
+) -> Option<(crate::catalog::ProgramUnitKind, usize)> {
+    use crate::catalog::ProgramUnitKind as Kind;
+    let word = |at: usize, upper: &str| tok_is_word(tokens.get(at), upper);
+    if word(idx, "PROCEDURE") {
+        Some((Kind::Procedure, idx + 1))
+    } else if word(idx, "FUNCTION") {
+        Some((Kind::Function, idx + 1))
+    } else if word(idx, "TRIGGER") {
+        Some((Kind::Trigger, idx + 1))
+    } else if word(idx, "PACKAGE") && word(idx + 1, "BODY") {
+        Some((Kind::PackageBody, idx + 2))
+    } else if word(idx, "PACKAGE") {
+        Some((Kind::PackageSpec, idx + 1))
+    } else {
+        None
     }
 }
 

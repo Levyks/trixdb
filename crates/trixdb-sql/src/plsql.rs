@@ -40,6 +40,26 @@ pub fn is_plsql_block(sql: &str) -> bool {
     false
 }
 
+/// `CALL name(args)` and `EXEC[UTE] name(args)` as the anonymous block that
+/// runs the same call. `None` when `sql` is neither form.
+pub fn call_statement_as_block(sql: &str) -> Option<String> {
+    let rest = crate::parser::skip_leading_comments(sql).trim_end();
+    let rest = rest.trim_end_matches(';').trim_end();
+    let word_end = rest.find(|c: char| c.is_whitespace()).unwrap_or(rest.len());
+    let word = rest[..word_end].to_uppercase();
+    if !matches!(word.as_str(), "CALL" | "EXEC" | "EXECUTE") {
+        return None;
+    }
+    let call = rest[word_end..].trim();
+    if call.is_empty() {
+        return None;
+    }
+    Some(format!("BEGIN {call}; END;"))
+}
+
+/// The text of the `RETURN type` clause of a stored function's `CREATE` text.
+pub(crate) use staged::{call_function_with_host, stored_return_type};
+
 /// A variable value during block execution. Cursor values hold the streaming
 /// query cursor produced by OPEN FOR.
 pub enum VarValue {
@@ -249,6 +269,12 @@ mod staged {
         }
 
         fn schema_name(&self) -> &str;
+
+        /// The `CREATE` text of the stored procedure or function `name` names,
+        /// or `None` when there is none.
+        fn stored_subprogram(&mut self, _name: &str) -> Result<Option<String>, DbError> {
+            Ok(None)
+        }
 
         /// The qualified table name and defining query of a materialized view.
         fn materialized_view(&mut self, _name: &str) -> Result<(String, String), DbError> {
@@ -824,6 +850,31 @@ mod staged {
     // Staged AST
     // ------------------------------------------------------------------------
 
+    /// How a stored subprogram parameter passes its value.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum ParamMode {
+        In,
+        Out,
+        InOut,
+    }
+
+    #[derive(Debug, Clone)]
+    struct ParamDef {
+        name: String,
+        mode: ParamMode,
+        default: Option<PlsqlExpr>,
+    }
+
+    /// A parsed stored procedure or function.
+    #[derive(Debug, Clone)]
+    struct StoredSub {
+        name: String,
+        is_function: bool,
+        params: Vec<ParamDef>,
+        return_type: Option<String>,
+        block: StagedBlock,
+    }
+
     #[derive(Debug, Clone)]
     struct StagedBlock {
         declarations: Vec<StagedDecl>,
@@ -905,6 +956,8 @@ mod staged {
     enum StagedStmt {
         Null,
         Return,
+        /// `RETURN expr;` inside a stored function.
+        ReturnValue(PlsqlExpr),
         Block(Box<StagedBlock>),
         Assign {
             target: StagedTarget,
@@ -1095,12 +1148,19 @@ mod staged {
         sql: &'a str,
         tokens: Vec<STok>,
         pos: usize,
+        /// Set while parsing a stored function body, where `RETURN` carries a value.
+        in_function: bool,
     }
 
     impl<'a> StagedParser<'a> {
         fn new(sql: &'a str) -> Result<Self, DbError> {
             let tokens = s_lex(sql)?;
-            Ok(Self { sql, tokens, pos: 0 })
+            Ok(Self {
+                sql,
+                tokens,
+                pos: 0,
+                in_function: false,
+            })
         }
 
         fn peek(&self) -> Option<&STok> {
@@ -1220,8 +1280,19 @@ mod staged {
             expected_label: Option<&str>,
             require_semi: bool,
         ) -> Result<StagedBlock, DbError> {
+            self.parse_block_impl(expected_label, require_semi, false)
+        }
+
+        /// `implicit_declare`: the declarations follow `IS`/`AS` directly, with
+        /// no `DECLARE` keyword, as in a stored subprogram.
+        fn parse_block_impl(
+            &mut self,
+            expected_label: Option<&str>,
+            require_semi: bool,
+            implicit_declare: bool,
+        ) -> Result<StagedBlock, DbError> {
             let mut declarations = Vec::new();
-            if self.eat_word("DECLARE") {
+            if implicit_declare || self.eat_word("DECLARE") {
                 declarations = self.parse_declare_section()?;
             }
             self.expect_word("BEGIN")?;
@@ -1251,6 +1322,144 @@ mod staged {
                 statements,
                 handlers,
             })
+        }
+
+        /// Parse `CREATE [OR REPLACE] PROCEDURE|FUNCTION name ...` as stored.
+        fn parse_stored_sub(&mut self) -> Result<StoredSub, DbError> {
+            self.expect_word("CREATE")?;
+            if self.eat_word("OR") {
+                self.expect_word("REPLACE")?;
+            }
+            if !self.eat_word("EDITIONABLE") {
+                self.eat_word("NONEDITIONABLE");
+            }
+            let is_function = if self.eat_word("FUNCTION") {
+                true
+            } else {
+                self.expect_word("PROCEDURE")?;
+                false
+            };
+            let sub = self.parse_subprogram(is_function)?;
+            if matches!(self.peek().map(|t| &t.kind), Some(STokKind::Semicolon)) {
+                self.pos += 1;
+            }
+            if matches!(self.peek().map(|t| &t.kind), Some(STokKind::Slash)) {
+                self.pos += 1;
+            }
+            if let Some(tok) = self.peek() {
+                return Err(DbError::Syntax(format!(
+                    "unexpected tokens after the end of the subprogram: {:?}",
+                    tok.kind
+                )));
+            }
+            Ok(sub)
+        }
+
+        /// Parse a subprogram after its `PROCEDURE`/`FUNCTION` keyword: name,
+        /// parameters, `RETURN type`, and `IS|AS` declarations `BEGIN ... END`.
+        fn parse_subprogram(&mut self, is_function: bool) -> Result<StoredSub, DbError> {
+            let mut name = self.next_ident()?;
+            while matches!(self.peek().map(|t| &t.kind), Some(STokKind::Dot)) {
+                self.pos += 1;
+                name = self.next_ident()?;
+            }
+            let params = if matches!(self.peek().map(|t| &t.kind), Some(STokKind::LParen)) {
+                self.parse_param_list()?
+            } else {
+                Vec::new()
+            };
+            let mut return_type = None;
+            if is_function {
+                self.expect_word("RETURN")?;
+                let start = self.pos;
+                while !self.is_word("IS") && !self.is_word("AS") && !self.is_word("DETERMINISTIC")
+                    && !self.is_word("PIPELINED") && !self.is_word("RESULT_CACHE")
+                    && !self.is_word("AUTHID")
+                {
+                    if self.peek().is_none() {
+                        return Err(DbError::Syntax("expected IS or AS".into()));
+                    }
+                    self.pos += 1;
+                }
+                return_type = Some(self.slice_sql(start, self.pos));
+            }
+            // Skip characteristics such as DETERMINISTIC or AUTHID CURRENT_USER.
+            while !self.is_word("IS") && !self.is_word("AS") {
+                if self.peek().is_none() {
+                    return Err(DbError::Syntax("expected IS or AS".into()));
+                }
+                self.pos += 1;
+            }
+            self.pos += 1;
+            let outer = std::mem::replace(&mut self.in_function, is_function);
+            let block = self.parse_block_impl(None, false, true);
+            self.in_function = outer;
+            Ok(StoredSub {
+                name,
+                is_function,
+                params,
+                return_type,
+                block: block?,
+            })
+        }
+
+        fn parse_param_list(&mut self) -> Result<Vec<ParamDef>, DbError> {
+            self.pos += 1; // (
+            let mut params = Vec::new();
+            if matches!(self.peek().map(|t| &t.kind), Some(STokKind::RParen)) {
+                self.pos += 1;
+                return Ok(params);
+            }
+            loop {
+                let name = self.next_ident()?;
+                let mut mode = ParamMode::In;
+                if self.eat_word("IN") {
+                    if self.eat_word("OUT") {
+                        mode = ParamMode::InOut;
+                    }
+                } else if self.eat_word("OUT") {
+                    mode = ParamMode::Out;
+                }
+                self.eat_word("NOCOPY");
+                // The type is not enforced; skip to the default, `,` or `)`.
+                let mut depth = 0usize;
+                while let Some(tok) = self.peek() {
+                    match &tok.kind {
+                        STokKind::LParen => depth += 1,
+                        STokKind::RParen if depth == 0 => break,
+                        STokKind::RParen => depth -= 1,
+                        STokKind::Comma if depth == 0 => break,
+                        STokKind::Assign if depth == 0 => break,
+                        STokKind::Word { upper, .. } if depth == 0 && upper == "DEFAULT" => break,
+                        _ => {}
+                    }
+                    self.pos += 1;
+                }
+                let mut default = None;
+                if matches!(self.peek().map(|t| &t.kind), Some(STokKind::Assign))
+                    || self.is_word("DEFAULT")
+                {
+                    self.pos += 1;
+                    default = Some(self.parse_expr()?);
+                }
+                params.push(ParamDef {
+                    name,
+                    mode,
+                    default,
+                });
+                match self.peek().map(|t| &t.kind) {
+                    Some(STokKind::Comma) => self.pos += 1,
+                    Some(STokKind::RParen) => {
+                        self.pos += 1;
+                        return Ok(params);
+                    }
+                    _ => {
+                        return Err(DbError::Syntax(
+                            "expected `,` or `)` in the parameter list".into(),
+                        ));
+                    }
+                }
+            }
         }
 
         fn parse_declare_section(&mut self) -> Result<Vec<StagedDecl>, DbError> {
@@ -1637,9 +1846,14 @@ mod staged {
 
             if self.eat_word("RETURN") {
                 if !matches!(self.peek().map(|t| &t.kind), Some(STokKind::Semicolon)) {
-                    return Err(DbError::Unsupported(
-                        "RETURN with expression is only valid in stored functions".into(),
-                    ));
+                    if !self.in_function {
+                        return Err(DbError::Unsupported(
+                            "RETURN with expression is only valid in stored functions".into(),
+                        ));
+                    }
+                    let value = self.parse_expr()?;
+                    self.expect_semi()?;
+                    return Ok(StagedStmt::ReturnValue(value));
                 }
                 self.pos += 1;
                 return Ok(StagedStmt::Return);
@@ -3211,6 +3425,9 @@ mod staged {
             last_sql_rowcount: None,
             next_user_exc_id: 1,
             wco_cursors,
+            return_value: None,
+            call_depth: 0,
+            subprograms: HashMap::new(),
         };
 
         match rt.exec_block(&block) {
@@ -3218,6 +3435,59 @@ mod staged {
             Ok(ExecFlow::Exit(_) | ExecFlow::Continue(_)) => Err(DbError::PlsqlCompile(
                 "EXIT or CONTINUE cannot be used outside a loop".into(),
             )),
+            Err(ExecSignal::CompileErr(e)) => Err(e),
+            Err(ExecSignal::RuntimeErr(active)) => Err(active.error),
+        }
+    }
+
+    pub(crate) fn stored_return_type(source: &str) -> Result<String, DbError> {
+        let mut parser = StagedParser::new(source)?;
+        let sub = parser.parse_stored_sub()?;
+        sub.return_type
+            .ok_or_else(|| DbError::Syntax("a procedure has no return type".into()))
+    }
+
+    pub(crate) fn call_function_with_host(
+        host: &mut dyn PlsqlHost,
+        name: &str,
+        args: Vec<Value>,
+    ) -> Result<Value, DbError> {
+        let mut frame = ScopeFrame::default();
+        let mut call_args = Vec::with_capacity(args.len());
+        for (index, value) in args.into_iter().enumerate() {
+            let var = format!("TRIXDB$ARG{index}");
+            frame.vars.insert(
+                var.clone(),
+                VarSlot {
+                    val: RuntimeVal::Scalar(value),
+                    is_constant: true,
+                    not_null: false,
+                },
+            );
+            call_args.push(CallArg {
+                name: None,
+                expr: PlsqlExpr::Var(var),
+            });
+        }
+        let mut rt = PlsqlRuntime {
+            host,
+            binds: &[],
+            scopes: vec![frame],
+            out_binds: Vec::new(),
+            active_exception: None,
+            last_sql_rowcount: None,
+            next_user_exc_id: 1,
+            wco_cursors: HashSet::new(),
+            return_value: None,
+            call_depth: 0,
+            subprograms: HashMap::new(),
+        };
+        match rt.call_stored(name, &call_args, true) {
+            Ok(Some(value)) => Ok(value),
+            Ok(None) => Err(DbError::Oracle {
+                code: 6576,
+                message: format!("not a valid function or procedure name: {name}"),
+            }),
             Err(ExecSignal::CompileErr(e)) => Err(e),
             Err(ExecSignal::RuntimeErr(active)) => Err(active.error),
         }
@@ -3236,6 +3506,12 @@ mod staged {
         last_sql_rowcount: Option<u64>,
         next_user_exc_id: u64,
         wco_cursors: HashSet<String>,
+        /// Value of the `RETURN expr` that ended the running stored function.
+        return_value: Option<Value>,
+        /// Nesting of stored subprogram calls.
+        call_depth: usize,
+        /// Parsed stored subprograms by call name; `None` records a miss.
+        subprograms: HashMap<String, Option<std::sync::Arc<StoredSub>>>,
     }
 
     impl<'a> PlsqlRuntime<'a> {
@@ -3515,6 +3791,11 @@ mod staged {
             match stmt {
                 StagedStmt::Null => Ok(ExecFlow::Normal),
                 StagedStmt::Return => Ok(ExecFlow::Return),
+                StagedStmt::ReturnValue(expr) => {
+                    let value = self.eval_expr(expr)?;
+                    self.return_value = Some(value);
+                    Ok(ExecFlow::Return)
+                }
                 StagedStmt::Block(block) => self.exec_block(block),
                 StagedStmt::Assign { target, expr } => {
                     self.exec_assign(target, expr)?;
@@ -4838,9 +5119,182 @@ mod staged {
                     }
                     Ok(())
                 }
-                other => Err(ExecSignal::CompileErr(DbError::Unsupported(format!(
-                    "PL/SQL procedure `{other}` is not implemented"
-                )))),
+                other => {
+                    if self.call_stored(other, args, false)?.is_some() {
+                        return Ok(());
+                    }
+                    Err(ExecSignal::CompileErr(DbError::Unsupported(format!(
+                        "PL/SQL procedure `{other}` is not implemented"
+                    ))))
+                }
+            }
+        }
+
+        /// Find, parse and cache the stored subprogram a call names.
+        fn load_subprogram(
+            &mut self,
+            name: &str,
+        ) -> Result<Option<std::sync::Arc<StoredSub>>, ExecSignal> {
+            if let Some(cached) = self.subprograms.get(name) {
+                return Ok(cached.clone());
+            }
+            let source = self
+                .host
+                .stored_subprogram(name)
+                .map_err(ExecSignal::CompileErr)?;
+            let parsed = match source {
+                None => None,
+                Some(source) => {
+                    let mut parser = StagedParser::new(&source).map_err(ExecSignal::CompileErr)?;
+                    let sub = parser.parse_stored_sub().map_err(ExecSignal::CompileErr)?;
+                    Some(std::sync::Arc::new(sub))
+                }
+            };
+            self.subprograms.insert(name.to_string(), parsed.clone());
+            Ok(parsed)
+        }
+
+        /// Run the stored subprogram `name`, binding `args` to its parameters
+        /// and copying `OUT` values back. `Ok(None)` means no such subprogram.
+        /// A function yields `Some(value)`; a procedure `Some(Null)`.
+        fn call_stored(
+            &mut self,
+            name: &str,
+            args: &[CallArg],
+            want_value: bool,
+        ) -> Result<Option<Value>, ExecSignal> {
+            let Some(sub) = self.load_subprogram(name)? else {
+                return Ok(None);
+            };
+            if sub.is_function != want_value {
+                return Err(ExecSignal::CompileErr(DbError::Oracle {
+                    code: 6550,
+                    message: format!(
+                        "PLS-00221: '{}' is not a {}",
+                        sub.name,
+                        if want_value { "function" } else { "procedure" }
+                    ),
+                }));
+            }
+            if self.call_depth >= 64 {
+                return Err(ExecSignal::CompileErr(DbError::Oracle {
+                    code: 6512,
+                    message: "PL/SQL: maximum subprogram nesting depth exceeded".into(),
+                }));
+            }
+            // Bind arguments: positional first, then by name.
+            let wrong_args = || {
+                ExecSignal::CompileErr(DbError::Oracle {
+                    code: 6550,
+                    message: format!(
+                        "PLS-00306: wrong number or types of arguments in call to '{}'",
+                        sub.name
+                    ),
+                })
+            };
+            let mut supplied: Vec<Option<&PlsqlExpr>> = vec![None; sub.params.len()];
+            let mut positional = 0usize;
+            for arg in args {
+                let index = match &arg.name {
+                    None => {
+                        let index = positional;
+                        positional += 1;
+                        index
+                    }
+                    Some(name) => sub
+                        .params
+                        .iter()
+                        .position(|p| &p.name == name)
+                        .ok_or_else(wrong_args)?,
+                };
+                *supplied.get_mut(index).ok_or_else(wrong_args)? = Some(&arg.expr);
+            }
+            let mut frame = ScopeFrame::default();
+            let mut copy_back: Vec<(String, StagedTarget)> = Vec::new();
+            for (param, expr) in sub.params.iter().zip(&supplied) {
+                let value = match (param.mode, expr) {
+                    (ParamMode::Out, _) => Value::Null,
+                    (_, Some(expr)) => self.eval_expr(expr)?,
+                    (_, None) => match &param.default {
+                        Some(default) => self.eval_expr(default)?,
+                        None => return Err(wrong_args()),
+                    },
+                };
+                if param.mode != ParamMode::In {
+                    let target = match expr {
+                        Some(PlsqlExpr::Var(var)) => StagedTarget::Var(var.clone()),
+                        Some(PlsqlExpr::Field(rec, col)) => {
+                            StagedTarget::Field(rec.clone(), col.clone())
+                        }
+                        Some(PlsqlExpr::Bind(label)) => StagedTarget::Bind(label.clone()),
+                        _ => {
+                            return Err(ExecSignal::CompileErr(DbError::Oracle {
+                                code: 6550,
+                                message: format!(
+                                    "PLS-00363: expression is not a valid target for the OUT parameter `{}`",
+                                    param.name
+                                ),
+                            }));
+                        }
+                    };
+                    copy_back.push((param.name.clone(), target));
+                }
+                frame.vars.insert(
+                    param.name.clone(),
+                    VarSlot {
+                        val: RuntimeVal::Scalar(value),
+                        is_constant: param.mode == ParamMode::In,
+                        not_null: false,
+                    },
+                );
+            }
+            let mut callee_wco = HashSet::new();
+            collect_wco_cursors(&sub.block.statements, &mut callee_wco);
+            self.wco_cursors.extend(callee_wco);
+            // The callee sees only its own scope: no dynamic access to the caller's.
+            let saved_scopes = std::mem::replace(&mut self.scopes, vec![frame]);
+            let saved_exception = self.active_exception.take();
+            let saved_return = self.return_value.take();
+            self.call_depth += 1;
+            let flow = self.exec_block(&sub.block);
+            self.call_depth -= 1;
+            let outs: Vec<Value> = copy_back
+                .iter()
+                .map(|(param, _)| match self.scopes.first().and_then(|f| f.vars.get(param)) {
+                    Some(VarSlot {
+                        val: RuntimeVal::Scalar(v),
+                        ..
+                    }) => v.clone(),
+                    _ => Value::Null,
+                })
+                .collect();
+            let returned = std::mem::replace(&mut self.return_value, saved_return);
+            self.scopes = saved_scopes;
+            self.active_exception = saved_exception;
+            match flow? {
+                ExecFlow::Normal | ExecFlow::Return => {}
+                ExecFlow::Exit(_) | ExecFlow::Continue(_) => {
+                    return Err(ExecSignal::CompileErr(DbError::PlsqlCompile(
+                        "EXIT or CONTINUE cannot be used outside a loop".into(),
+                    )));
+                }
+            }
+            for ((_, target), value) in copy_back.iter().zip(outs) {
+                self.assign_target_value(target, value)?;
+            }
+            if want_value {
+                match returned {
+                    Some(value) => Ok(Some(value)),
+                    None => Err(ExecSignal::RuntimeErr(ActiveException {
+                        error: DbError::Oracle {
+                            code: 6503,
+                            message: "PL/SQL: Function returned without value".into(),
+                        },
+                        user_exc_id: None,
+                    })),
+                }
+            } else {
+                Ok(Some(Value::Null))
             }
         }
 
@@ -4863,6 +5317,9 @@ mod staged {
                 PlsqlExpr::Bind(label) => eval_bind_value(label, self.binds).map_err(ExecSignal::from),
                 PlsqlExpr::Var(name) => {
                     let Some(slot) = self.lookup_var(name) else {
+                        if let Some(value) = self.call_stored(name, &[], true)? {
+                            return Ok(value);
+                        }
                         return Err(ExecSignal::CompileErr(DbError::PlsqlCompile(format!(
                             "identifier `{name}` must be declared"
                         ))));
@@ -5446,8 +5903,22 @@ mod staged {
                     let b = self.eval_expr(&args[1])?;
                     eval_arith(BinOp::Mod, a, b)
                 }
-                // Fallback: evaluate any remaining Oracle SQL scalar function via `SELECT ... FROM DUAL`
-                _ => self.eval_sql_fallback(raw_sql),
+                _ => {
+                    // A stored function shadows nothing built in: it is tried only
+                    // for names no built-in arm above claimed.
+                    let call: Vec<CallArg> = args
+                        .iter()
+                        .map(|expr| CallArg {
+                            name: None,
+                            expr: expr.clone(),
+                        })
+                        .collect();
+                    if let Some(value) = self.call_stored(name, &call, true)? {
+                        return Ok(value);
+                    }
+                    // Any other Oracle SQL scalar function via `SELECT ... FROM DUAL`.
+                    self.eval_sql_fallback(raw_sql)
+                }
             }
         }
 

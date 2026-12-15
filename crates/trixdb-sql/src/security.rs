@@ -729,6 +729,17 @@ pub(crate) fn authorize_extension(
             OracleDdlCommand::DropSynonym { public: true, .. } => system("DROP PUBLIC SYNONYM"),
             OracleDdlCommand::DropSynonym { name, .. } => own_or(name, "DROP ANY SYNONYM"),
             OracleDdlCommand::AlterSequence { name, .. } => own_or(name, "ALTER ANY SEQUENCE"),
+            OracleDdlCommand::CreateProgramUnit { kind, name, .. } => {
+                let (own, any, _) = program_unit_privileges(*kind);
+                if qualified(name, context).0 == user {
+                    system(own)
+                } else {
+                    system(any)
+                }
+            }
+            OracleDdlCommand::DropProgramUnit { kind, name } => {
+                own_or(name, program_unit_privileges(*kind).2)
+            }
             OracleDdlCommand::AlterTable(alter) => own_or(&alter.table_name, "ALTER ANY TABLE"),
         },
         StatementExtension::InsertAll => {
@@ -752,4 +763,20 @@ pub(crate) fn authorize_extension(
 /// Whether statements in this dialect can carry account syntax.
 pub(crate) fn account_dialect(dialect: Dialect) -> bool {
     dialect == Dialect::Oracle
+}
+
+/// The system privileges that create a program unit in the user's own schema,
+/// create one anywhere, and drop one anywhere.
+fn program_unit_privileges(
+    kind: crate::catalog::ProgramUnitKind,
+) -> (&'static str, &'static str, &'static str) {
+    use crate::catalog::ProgramUnitKind as Kind;
+    match kind {
+        Kind::Procedure => ("CREATE PROCEDURE", "CREATE ANY PROCEDURE", "DROP ANY PROCEDURE"),
+        Kind::Function => ("CREATE PROCEDURE", "CREATE ANY PROCEDURE", "DROP ANY PROCEDURE"),
+        Kind::PackageSpec | Kind::PackageBody => {
+            ("CREATE PROCEDURE", "CREATE ANY PROCEDURE", "DROP ANY PROCEDURE")
+        }
+        Kind::Trigger => ("CREATE TRIGGER", "CREATE ANY TRIGGER", "DROP ANY TRIGGER"),
+    }
 }

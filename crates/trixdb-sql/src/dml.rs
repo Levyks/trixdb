@@ -1290,6 +1290,7 @@ impl<'a> DmlSubqueryEval<'a> {
                 .map(std::sync::Arc::new)
             };
             specs.push(crate::executor::ScalarSubquerySpec {
+                routine: None,
                 query: (*capture.query).clone(),
                 outer_scope: capture.outer_scope.clone(),
                 data_type,

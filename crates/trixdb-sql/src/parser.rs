@@ -160,7 +160,34 @@ pub fn skip_leading_comments(sql: &str) -> &str {
 /// Split input at top-level semicolons while respecting strings, quoted
 /// identifiers, and line/block comments. Comments before a statement are
 /// dropped, so nothing but comments is no statement at all.
+/// Is this `CREATE [OR REPLACE] PROCEDURE|FUNCTION|PACKAGE|TRIGGER ...`? Such
+/// a statement carries a body whose semicolons do not end it.
+pub fn is_program_unit_ddl(sql: &str) -> bool {
+    let rest = skip_leading_comments(sql);
+    let mut words = rest.split_whitespace().map(str::to_ascii_uppercase);
+    if words.next().as_deref() != Some("CREATE") {
+        return false;
+    }
+    let mut next = words.next();
+    if next.as_deref() == Some("OR") {
+        words.next();
+        next = words.next();
+    }
+    if matches!(next.as_deref(), Some("EDITIONABLE" | "NONEDITIONABLE")) {
+        next = words.next();
+    }
+    // The routine name may follow immediately, as in `PROCEDURE p(x NUMBER)`.
+    matches!(
+        next.as_deref(),
+        Some("PROCEDURE" | "FUNCTION" | "PACKAGE" | "TRIGGER")
+    )
+}
+
 pub fn split_statements(sql: &str) -> Result<Vec<String>, DbError> {
+    if is_program_unit_ddl(sql) {
+        let body = sql.trim().trim_end_matches('/').trim();
+        return Ok(vec![body.to_string()]);
+    }
     let mut statements = Vec::new();
     let mut current = String::new();
     let mut chars = sql.chars().peekable();

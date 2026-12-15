@@ -438,6 +438,9 @@ pub struct ScalarSubquerySpec {
     /// Precompiled value-independent plan for simple single-table correlated
     /// or uncorrelated subqueries (zero AST re-analysis or re-planning per row).
     pub(crate) simple_plan: Option<std::sync::Arc<crate::simple_plan::SimpleSelectPlan>>,
+    /// A stored function call: the qualified routine name. `query` then
+    /// selects the call's arguments, and `data_type` is the return type.
+    pub routine: Option<String>,
 }
 
 /// Demand-driven scalar-subquery evaluation context shared by every
@@ -630,6 +633,11 @@ impl ScalarSubqueryEvaluator {
             crate::planner::plan_query_with_column_usage(&spec.query, &ctx, &spec.column_usage)?;
         let mut exec = planned.exec;
         let first = exec.next_row()?;
+        if let Some(routine) = &spec.routine {
+            let args = first.map(|row| row.values).unwrap_or_default();
+            let value = crate::routine::call_function(&self.runtime, txn, routine, args)?;
+            return crate::values::coerce_value(value, &spec.data_type);
+        }
         let value = match first {
             None => Value::Null,
             Some(first_row) => {
