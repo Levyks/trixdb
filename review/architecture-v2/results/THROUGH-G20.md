@@ -18,11 +18,13 @@ Use the original goal specifications. A box represents the full implementation o
 | AUD-D G08-G17 map | read-only | `8edfd1c` | done | report (EXTRACTION-MAP.md) | all IDs REWORK |
 | AUD-E G18-G20 audit | read-only | `8edfd1c` | done | report | all IDs REWORK |
 | G03-W1 (3A-3D) | worktree trixdb-wt-g03 branch `eng-g03`; session/admission, execute, routine, effects, security, block, g03 tests | `6bf51c0` | running | none | pending |
-| G04-W1 (4B, 4D, part of 4A) | worktree trixdb-eng/trixdb branch `eng-g04`; trixdb-eng/tnswire branch `trixdb-login-proof` | `8edfd1c` | running | none | pending |
+| G04-W1 (4B, 4D, part of 4A) | worktree trixdb-eng/trixdb branch `eng-g04`; trixdb-eng/tnswire branch `trixdb-login-proof` | `8edfd1c` | correction running | `e4b8b94` plus tnswire `be887cc` | 4A-identity accepted as a partial finding; 4B and 4D REWORK (REV-G04A) |
 | G06-W1 | worktree trixdb-wt-difftest branch `g06-typed`; `crates/trixdb-difftest` | `8edfd1c` | running | none | pending |
 | G07-W1 | worktree trixdb-wt-bench branch `g07-bench`; `bench/` | `8edfd1c` | running | none | pending |
-| G08-W1 | worktree trixdb-wt-graph branch `g08-graph`; review/roadmap graph tool | `8edfd1c` | running | none | pending |
+| G08-W1 | worktree trixdb-wt-graph branch `g08-graph`; review/roadmap graph tool | `8edfd1c` | correction running | `19546d4` | REWORK (REV-G08A) |
 | G09-W1 | worktree trixdb-wt-diag branch `g09-diag`; core errors, renderers, producers except plsql/ddl/account | `8edfd1c` | running | none | pending |
+| G04-W2 (4A rest, 4C, 4E) | worktree trixdb-pol/trixdb branch `eng-g04-policy`; trixdb-pol/tnswire branch `trixdb-policy` | `e4b8b94` | running | none | pending |
+| G08-T2 (leaf modules to trixdb-core) | worktree trixdb-wt-core branch `ext-core` | `6bf51c0` | running | none | pending |
 
 **Next dispatch**
 
@@ -32,6 +34,13 @@ Use the original goal specifications. A box represents the full implementation o
 - G06-W2: reference profiles, variants and shrinking.
 - G07-W2: engine spans.
 - T2 and T3 leaf moves after G04, G03 and G05 integrate, then T5 onward (see EXTRACTION-MAP.md).
+
+**Suites due at integration** (run once on merged `v2`, per D9; extend per assignment)
+
+- `accounts`, `g03_admission`, `dictionary`, `sysrel_cross`
+- trigger, plsql, view and batch suites
+- `trixdb-server-tns`, `trixdb-server-mysql`
+- `network_auth_readonly` and the migrated network fixtures
 
 ## [G05 — Fix plan validity and session values](../G05.md)
 

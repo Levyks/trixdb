@@ -14,6 +14,7 @@
 - **D6 Concurrent writers.** Concurrent writers use isolated worktrees. `tnswire` changes live on local branch `trixdb-login-proof` until integrated. The supervisor integrates through a designated Sonnet.
 - **D7 Rights of stored code.** Routines and packages run with definer rights of the owning schema's principal; triggers always do. Anonymous blocks run as the caller. Invoking another schema's routine needs EXECUTE. Nested frames inherit read-only restrictions. `AUTHID CURRENT_USER` is honored if already parsed, otherwise explicitly rejected. G13 persists the policy.
 - **D8 Bind arity.** Bind arity is exact on every path (text cache miss, text cache hit, prepared, batch).
+- **D9 Test scope (user-directed).** Tests are written with each change, but a branch runs only its new or changed tests plus a compile; pure moves only compile. Reviewers inspect source and do not rerun suites unless a specific doubt needs it. Affected existing suites are listed per assignment and run once on merged `v2` (see "Suites due at integration" in THROUGH-G20.md). The three rounds (G05, G17, G20) are unchanged.
 
 ## Part 1. AUD-D: G08-G17 extraction map
 
