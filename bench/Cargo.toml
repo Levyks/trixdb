@@ -24,7 +24,7 @@ jemalloc = ["dep:tikv-jemallocator"]
 mimalloc = ["dep:mimalloc"]
 
 [profile.dev]
-incremental = false
+incremental = true
 
 [build-dependencies]
 sha2 = "0.10"
