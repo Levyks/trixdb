@@ -35,9 +35,17 @@ pub struct TrixdbShim {
     next_statement: u32,
 }
 
+/// Bounded batch size for streaming rows from the blocking worker to the socket (G20).
+const STREAM_BATCH_ROWS: usize = 256;
+/// Maximum queued batches in flight per connection (1 queued + 1 writing).
+const STREAM_MAX_PENDING_BATCHES: usize = 2;
+
 /// What running one statement produced, ready to be written.
 enum Reply {
-    Rows { columns: Vec<Column>, rows: Vec<Vec<Cell>> },
+    Rows {
+        columns: Vec<Column>,
+        rx: tokio::sync::mpsc::Receiver<Result<Vec<Vec<Cell>>, DbError>>,
+    },
     Ok(OkResponse),
 }
 
@@ -117,11 +125,17 @@ fn native_password_matches(stored: &[u8; 20], salt: &[u8], scramble: &[u8]) -> b
     check.iter().zip(stored).fold(0, |d, (a, b)| d | (a ^ b)) == 0
 }
 
-fn ok_response(affected_rows: u64, last_insert_id: u64, in_transaction: bool) -> OkResponse {
+fn ok_response(
+    affected_rows: u64,
+    last_insert_id: u64,
+    in_transaction: bool,
+    autocommit: bool,
+) -> OkResponse {
     let mut flags = StatusFlags::empty();
     if in_transaction {
         flags |= StatusFlags::SERVER_STATUS_IN_TRANS;
-    } else {
+    }
+    if autocommit {
         flags |= StatusFlags::SERVER_STATUS_AUTOCOMMIT;
     }
     OkResponse {
@@ -135,29 +149,60 @@ fn ok_response(affected_rows: u64, last_insert_id: u64, in_transaction: bool) ->
     }
 }
 
-fn collect(outcome: Outcome, in_transaction: bool) -> Result<Reply, DbError> {
+/// Stream rows from `outcome` in bounded batches of `STREAM_BATCH_ROWS` over a
+/// bounded channel (`STREAM_MAX_PENDING_BATCHES`), so slow readers never cause
+/// unbounded buffering and client disconnect stops the worker immediately (G20).
+fn stream_outcome(
+    outcome: Outcome,
+    in_transaction: bool,
+    autocommit: bool,
+) -> Result<Reply, DbError> {
     match outcome {
         Outcome::Rows(mut cursor) => {
             let schema = cursor.schema().to_vec();
             let columns = schema.iter().map(column).collect();
-            let mut rows = Vec::new();
-            while let Some(Row { values }) = cursor.next_row()? {
-                rows.push(
-                    values
-                        .into_iter()
-                        .zip(&schema)
-                        .map(|(value, meta)| cell(value, &meta.data_type))
-                        .collect(),
-                );
-            }
-            Ok(Reply::Rows { columns, rows })
+            let (tx, rx) = tokio::sync::mpsc::channel(STREAM_MAX_PENDING_BATCHES);
+            tokio::task::spawn_blocking(move || {
+                loop {
+                    let mut batch = Vec::with_capacity(STREAM_BATCH_ROWS);
+                    for _ in 0..STREAM_BATCH_ROWS {
+                        match cursor.next_row() {
+                            Ok(Some(Row { values })) => {
+                                batch.push(
+                                    values
+                                        .into_iter()
+                                        .zip(&schema)
+                                        .map(|(value, meta)| cell(value, &meta.data_type))
+                                        .collect(),
+                                );
+                            }
+                            Ok(None) => break,
+                            Err(err) => {
+                                let _ = tx.blocking_send(Err(err));
+                                return;
+                            }
+                        }
+                    }
+                    if batch.is_empty() {
+                        break;
+                    }
+                    if tx.blocking_send(Ok(batch)).is_err() {
+                        // Receiver dropped (client disconnected); settle and exit.
+                        break;
+                    }
+                }
+            });
+            Ok(Reply::Rows { columns, rx })
         }
         Outcome::Mutation(mutation) => Ok(Reply::Ok(ok_response(
             mutation.affected,
             mutation.generated_id.unwrap_or(0),
             in_transaction,
+            autocommit,
         ))),
-        Outcome::Command | Outcome::Plsql(_) => Ok(Reply::Ok(ok_response(0, 0, in_transaction))),
+        Outcome::Command | Outcome::Plsql(_) => {
+            Ok(Reply::Ok(ok_response(0, 0, in_transaction, autocommit)))
+        }
     }
 }
 
@@ -177,13 +222,24 @@ async fn send<W: AsyncWrite + Send + Unpin>(
 ) -> io::Result<()> {
     match reply {
         Ok(Reply::Ok(ok)) => results.completed(ok).await,
-        Ok(Reply::Rows { columns, rows }) => {
+        Ok(Reply::Rows { columns, mut rx }) => {
             let mut writer = results.start(&columns).await?;
-            for row in rows {
-                for cell in row {
-                    writer.write_col(cell)?;
+            while let Some(batch) = rx.recv().await {
+                match batch {
+                    Ok(rows) => {
+                        for row in rows {
+                            for cell in row {
+                                writer.write_col(cell)?;
+                            }
+                            writer.end_row().await?;
+                        }
+                    }
+                    Err(error) => {
+                        return writer
+                            .finish_error(error_kind(&error), &error.to_string().into_bytes())
+                            .await;
+                    }
                 }
-                writer.end_row().await?;
             }
             writer.finish().await
         }
@@ -314,7 +370,8 @@ impl<W: AsyncWrite + Send + Unpin> AsyncMysqlShim<W> for TrixdbShim {
                 blocking(session, move |s| {
                     let execution = s.execute_prepared(&prepared, &binds)?;
                     let in_transaction = execution.status.in_transaction;
-                    collect(execution.outcome, in_transaction)
+                    let autocommit = s.config().autocommit;
+                    stream_outcome(execution.outcome, in_transaction, autocommit)
                 })
                 .await
             }
@@ -341,7 +398,8 @@ impl<W: AsyncWrite + Send + Unpin> AsyncMysqlShim<W> for TrixdbShim {
                 blocking(session, move |s| {
                     let execution = s.execute(&sql, &[])?;
                     let in_transaction = execution.status.in_transaction;
-                    collect(execution.outcome, in_transaction)
+                    let autocommit = s.config().autocommit;
+                    stream_outcome(execution.outcome, in_transaction, autocommit)
                 })
                 .await
             }

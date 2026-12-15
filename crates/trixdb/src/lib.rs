@@ -132,7 +132,131 @@ impl MemoryTemplate {
     }
 }
 
+/// Fallible builder for configuring [`Database`] options (G18).
+#[derive(Debug, Clone, Default)]
+pub struct DatabaseBuilder {
+    options: EngineOptions,
+}
+
+impl DatabaseBuilder {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    #[cfg(feature = "redb")]
+    pub fn durability(mut self, durability: trixdb_storage::RedbDurability) -> Self {
+        self.options.redb_durability = durability;
+        self
+    }
+
+    pub fn unique_build_budget(mut self, bytes: usize) -> Self {
+        self.options.unique_build_budget = bytes;
+        self
+    }
+
+    pub fn in_memory(self) -> Result<Database, DbError> {
+        Database::in_memory_with_options(self.options)
+    }
+
+    #[cfg(feature = "redb")]
+    pub fn open(self, path: impl AsRef<Path>) -> Result<Database, DbError> {
+        Database::open_with_options(path, self.options)
+    }
+}
+
+/// Exclusive transaction guard (G18): no `DerefMut` escape to raw `Session`.
+/// Rolls back an active owned scope on drop; never rolls back an already
+/// settled commit.
+pub struct TransactionGuard<'s> {
+    session: &'s mut Session,
+    settled: bool,
+}
+
+impl<'s> TransactionGuard<'s> {
+    pub fn begin(session: &'s mut Session) -> Result<Self, DbError> {
+        let sql = match session.config().dialect {
+            trixdb_sql::Dialect::Oracle => "SET TRANSACTION READ WRITE",
+            trixdb_sql::Dialect::MySql => "START TRANSACTION",
+        };
+        session.execute(sql, &[])?;
+        Ok(Self {
+            session,
+            settled: false,
+        })
+    }
+
+    pub fn execute(&mut self, sql: &str, params: &[Value]) -> Result<Outcome, DbError> {
+        Ok(self.session.execute(sql, params)?.outcome)
+    }
+
+    pub fn query(&mut self, sql: &str, params: &[Value]) -> Result<trixdb_sql::QueryCursor, DbError> {
+        self.session.query(sql, params)
+    }
+
+    pub fn commit(mut self) -> Result<(), DbError> {
+        self.session.commit()?;
+        self.settled = true;
+        Ok(())
+    }
+
+    pub fn rollback(mut self) -> Result<(), DbError> {
+        self.session.rollback()?;
+        self.settled = true;
+        Ok(())
+    }
+}
+
+impl Drop for TransactionGuard<'_> {
+    fn drop(&mut self) {
+        if !self.settled {
+            let _ = self.session.rollback();
+        }
+    }
+}
+
+/// Cardinality-checked query helpers pulling at most 2 rows (G19).
+pub fn query_one(
+    session: &mut Session,
+    sql: &str,
+    params: &[Value],
+) -> Result<(Vec<ColumnMeta>, Row), DbError> {
+    let mut cursor = session.query(sql, params)?;
+    let schema = cursor.schema().to_vec();
+    let Some(first) = cursor.next_row()? else {
+        return Err(DbError::TypeMismatch("query_one returned 0 rows".into()));
+    };
+    if cursor.next_row()?.is_some() {
+        return Err(DbError::TypeMismatch(
+            "query_one returned more than 1 row".into(),
+        ));
+    }
+    Ok((schema, first))
+}
+
+pub fn query_optional(
+    session: &mut Session,
+    sql: &str,
+    params: &[Value],
+) -> Result<(Vec<ColumnMeta>, Option<Row>), DbError> {
+    let mut cursor = session.query(sql, params)?;
+    let schema = cursor.schema().to_vec();
+    let Some(first) = cursor.next_row()? else {
+        return Ok((schema, None));
+    };
+    if cursor.next_row()?.is_some() {
+        return Err(DbError::TypeMismatch(
+            "query_optional returned more than 1 row".into(),
+        ));
+    }
+    Ok((schema, Some(first)))
+}
+
 impl Database {
+    /// Fallible builder for configuring durability and engine options (G18).
+    pub fn builder() -> DatabaseBuilder {
+        DatabaseBuilder::new()
+    }
+
     /// Open or create a persistent database rooted at `path`.
     #[cfg(feature = "redb")]
     pub fn open(path: impl AsRef<Path>) -> Result<Self, DbError> {
