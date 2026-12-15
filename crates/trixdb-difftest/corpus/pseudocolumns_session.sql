@@ -62,8 +62,16 @@ SELECT TO_CHAR(SYSDATE, 'YYYY-MM-DD') FROM DUAL
 
 -- case: systimestamp_shape
 -- source: pseudocolumns_session::systimestamp_shape
-SELECT TO_CHAR(SYSTIMESTAMP, 'YYYY-MM-DD"T"HH24:MI:SS') FROM DUAL
--- expect-regex: ^\d\d\d\d-\d\d-\d\dT\d\d:\d\d:\d\d$
+-- clock: 0
+SELECT SYSTIMESTAMP FROM DUAL
+-- ok
+-- end
+
+-- case: systimestamp_format_model
+-- source: pseudocolumns_session::systimestamp_shape
+SELECT CASE WHEN TO_CHAR(SYSTIMESTAMP, 'YYYY-MM-DD"T"HH24:MI:SS') LIKE '____-__-__T__:__:__' THEN 'ok' END FROM dual
+-- expect:
+ok
 -- end
 
 -- case: rowid_pseudocolumn
@@ -89,6 +97,7 @@ SELECT TO_CHAR(CURRENT_DATE, 'YYYY-MM-DD') FROM DUAL
 
 -- case: sysdate_used_as_default_audit_column
 -- source: pseudocolumns_session::sysdate_used_as_default_audit_column
+-- clock: audit_demo.created
 -- setup: CREATE TABLE audit_demo (id NUMBER, created DATE DEFAULT SYSDATE, created_by VARCHAR2(30) DEFAULT USER)
 -- setup: INSERT INTO audit_demo (id) VALUES (1)
 SELECT created_by FROM audit_demo WHERE id = 1

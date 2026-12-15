@@ -1,60 +1,42 @@
-//! Targets: each one hands out a fresh, seeded database per case and renders
-//! everything it observes into one neutral form.
+//! Targets: each one hands out a fresh, seeded database per case and reports
+//! what it observes as typed [`Outcome`]s built from the source values.
 
+use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use oracle_rs::types::{OracleDate, OracleTimestamp};
+use oracle_rs::types::{LobData, LobValue};
 use oracle_rs::{Config, Connection, Value as WireValue};
 use trixdb::{
     Database, DbError, MemoryTemplate, Outcome as DbOutcome, Session, SessionConfig, TnsHandle,
     Value,
 };
-use trixdb_core::DataType;
+use trixdb_core::{ColumnMeta, DataType};
 
 use crate::case::{Bind, is_query};
+use crate::observe::*;
+use crate::render::{civil_from_days, days_from_civil};
+use crate::variant::{self, Claim, PathCounts, Spec};
 
 /// The one user/schema every target runs cases as; goldens name it.
 pub const SCHEMA: &str = "CORPUS";
+/// Password of the catalog account the wire targets log in with.
+pub const WIRE_PASSWORD: &str = "trixdb";
 
-static MYSQL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
-/// Whether this run compares the MySQL dialect rather than Oracle.
-pub fn is_mysql() -> bool {
-    MYSQL.load(std::sync::atomic::Ordering::Relaxed)
-}
-
-pub fn set_mysql(on: bool) {
-    MYSQL.store(on, std::sync::atomic::Ordering::Relaxed);
-}
-
-/// Where a failure surfaced.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Phase {
-    Execute,
-    Fetch,
-}
-
-#[derive(Clone, Debug, PartialEq)]
-pub enum Outcome {
-    Rows {
-        /// (name, type family)
-        columns: Vec<(String, &'static str)>,
-        rows: Vec<String>,
-    },
-    Affected(u64),
-    Done,
-    Error {
-        code: u32,
-        message: String,
-        phase: Phase,
-    },
-}
+pub const CASE_TIMEOUT: Duration = Duration::from_secs(20);
 
 #[async_trait]
 pub trait Conn: Send {
     async fn run(&mut self, sql: &str, binds: &[Bind]) -> Outcome;
+    /// What this connection's API lets the harness separate.
+    fn caps(&self) -> Caps;
+    /// Counters of the paths statements took since the last reset; empty
+    /// where the connection exposes none.
+    fn paths(&mut self) -> PathCounts {
+        PathCounts::default()
+    }
+    fn reset_paths(&mut self) {}
 }
 
 /// One case's private database.
@@ -75,129 +57,223 @@ pub trait Target: Send {
     fn is_reference(&self) -> bool {
         false
     }
+    /// The exact server build behind a reference target, once known.
+    fn build(&self) -> Option<ServerBuild> {
+        None
+    }
+    /// The session settings the reference server reported, once known.
+    fn settings(&self) -> Option<Settings> {
+        None
+    }
+    /// What this variant claims about the path its statements take.
+    fn claims(&self) -> Vec<Claim> {
+        Vec::new()
+    }
     /// Seed group state; `dirty` says the previous case may have changed it.
     async fn prepare_group(&mut self, group: &str, seed: &[String]) -> Result<(), String>;
     async fn env(&mut self, dirty: bool) -> Result<Box<dyn Env>, String>;
+}
+
+pub(crate) fn crash(message: String) -> Outcome {
+    Outcome::failure(Stage::Execute, message)
 }
 
 // ---------------------------------------------------------------------------
 // Embedded
 // ---------------------------------------------------------------------------
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Style {
-    /// Text execution, materialized fetch.
-    Text,
-    /// Prepared execution, one row per fetch.
-    Prepared,
-    /// Text execution with indexed, cached and fast paths disabled.
-    Unoptimized,
+/// Client-side bookkeeping of one embedded connection.
+#[derive(Default)]
+struct Tally {
+    prepared: u64,
+    text: u64,
+    fallbacks: u64,
+    fetch_calls: u64,
+    overruns: u64,
+}
+
+struct Inner {
+    session: Session,
+    tally: Tally,
 }
 
 struct Embedded {
-    session: Arc<Mutex<Session>>,
-    style: Style,
+    inner: Arc<Mutex<Inner>>,
+    spec: Spec,
+    dialect: Dialect,
+}
+
+/// The one place a case session is opened. It is an owner session of the
+/// corpus schema. When the engine's authenticated open lands, the switch to
+/// a login of the provisioned account happens here and nowhere else.
+fn open_session(db: &Database, dialect: Dialect) -> Session {
+    db.session_with(if dialect.is_mysql() {
+        SessionConfig::mysql()
+    } else {
+        SessionConfig {
+            schema: SCHEMA.to_string(),
+            ..SessionConfig::oracle()
+        }
+    })
 }
 
 impl Embedded {
-    fn new(db: &Database, style: Style) -> Self {
-        let mut session = db.session_with(if is_mysql() {
-            SessionConfig::mysql()
-        } else {
-            SessionConfig {
-                schema: SCHEMA.to_string(),
-                ..SessionConfig::oracle()
-            }
-        });
-        if is_mysql() {
+    fn new(db: &Database, spec: &Spec, profile: &Profile) -> Self {
+        let dialect = profile.dialect;
+        let mut session = open_session(db, dialect);
+        if dialect.is_mysql() {
             // The reference runs in a `corpus` database; so do we.
             for sql in ["CREATE DATABASE IF NOT EXISTS corpus", "USE corpus"] {
                 session.execute(sql, &[]).expect("select the corpus database");
             }
         }
-        if style == Style::Unoptimized {
-            session.set_plan_controls(trixdb_sql::controls::PlanControls {
-                generic_only: true,
-                full_decode: true,
-                force_base_scan: true,
-                disable_join_lookup: true,
-                disable_cache: true,
-                disable_pruning: true,
-                ..Default::default()
-            });
-        }
+        session.set_plan_controls(spec.controls);
         Self {
-            session: Arc::new(Mutex::new(session)),
-            style,
+            inner: Arc::new(Mutex::new(Inner { session, tally: Tally::default() })),
+            spec: spec.clone(),
+            dialect,
         }
     }
 }
 
-fn db_error(e: &DbError, phase: Phase) -> Outcome {
+fn db_error(e: &DbError, stage: Stage, rows_before: usize, dialect: Dialect) -> Outcome {
     Outcome::Error {
-        code: if is_mysql() {
+        code: if dialect.is_mysql() {
             u32::from(trixdb_core::codes::mysql(e))
         } else {
             trixdb_core::codes::oracle(e)
         },
         message: e.to_string(),
-        phase,
+        stage,
+        rows_before,
     }
 }
 
-fn family(data_type: &DataType) -> &'static str {
-    if is_mysql() {
+fn embedded_family(data_type: &DataType, dialect: Dialect) -> Family {
+    if dialect.is_mysql() {
         return crate::mysql::embedded_family(data_type);
     }
     match data_type {
-        DataType::Decimal { .. } | DataType::Int64 | DataType::Float64 => "NUMBER",
-        DataType::Varchar { .. } => "CHAR",
-        DataType::Date | DataType::DateOnly => "DATE",
-        DataType::Timestamp { .. } | DataType::TimestampLtz { .. } => "TIMESTAMP",
+        DataType::Decimal { .. } | DataType::Int64 | DataType::Float64 => Family::Number,
+        DataType::Varchar { .. } => Family::Char,
+        DataType::Date | DataType::DateOnly => Family::Date,
+        DataType::Timestamp { .. } | DataType::TimestampLtz { .. } => Family::Timestamp,
+        DataType::TimestampTz { .. } => Family::TimestampTz,
+        DataType::Time { .. } => Family::Time,
+        DataType::IntervalYm { .. } => Family::IntervalYm,
+        DataType::IntervalDs { .. } => Family::IntervalDs,
+        DataType::Bytes => Family::Raw,
+        DataType::Bool => Family::Bool,
+        #[allow(unreachable_patterns)]
+        _ => Family::Other,
+    }
+}
+
+/// The Oracle type class an engine type describes as; empty where no Oracle
+/// class is modelled for it (reported, not guessed).
+fn embedded_class(data_type: &DataType, dialect: Dialect) -> &'static str {
+    if dialect.is_mysql() {
+        return "";
+    }
+    match data_type {
+        DataType::Decimal { .. } | DataType::Int64 => "NUMBER",
+        DataType::Float64 => "FLOAT64",
+        DataType::Varchar { .. } => "VARCHAR2",
+        DataType::Date => "DATE",
+        DataType::Timestamp { .. } => "TIMESTAMP",
+        DataType::TimestampLtz { .. } => "TIMESTAMP WITH LOCAL TIME ZONE",
         DataType::TimestampTz { .. } => "TIMESTAMP WITH TIME ZONE",
-        DataType::Time { .. } => "TIME",
-        DataType::IntervalYm { .. } => "INTERVAL YEAR TO MONTH",
-        DataType::IntervalDs { .. } => "INTERVAL DAY TO SECOND",
+        DataType::IntervalYm { .. } => "INTERVALYM",
+        DataType::IntervalDs { .. } => "INTERVALDS",
         DataType::Bytes => "RAW",
-        DataType::Bool => "BOOL",
-        #[allow(unreachable_patterns)]
-        _ => "OTHER",
+        DataType::Bool => "BOOLEAN",
+        _ => "",
     }
 }
 
-pub fn interval_ds(micros: i64) -> String {
-    let text = trixdb_core::datetime::interval_ds_to_string(micros);
-    match text.split_once('.') {
-        Some((head, fraction)) => format!("{head}.{fraction:0<6}"),
-        None => format!("{text}.000000"),
+fn embedded_descriptor(c: &ColumnMeta, dialect: Dialect) -> Descriptor {
+    let native = match &c.data_type {
+        DataType::Float64 => "FLOAT64".to_string(),
+        other => format!("{other:?}"),
+    };
+    let mut d = Descriptor::new(&c.name, embedded_family(&c.data_type, dialect), &native)
+        .with_class(embedded_class(&c.data_type, dialect));
+    if let DataType::Decimal { precision, scale } = &c.data_type {
+        d.precision = precision.map(i32::from);
+        d.scale = scale.map(i32::from);
     }
+    d.nullable = Some(c.nullable);
+    d
 }
 
-fn embedded_value(value: &Value, data_type: &DataType) -> String {
-    if is_mysql() {
-        return crate::mysql::embedded_value(value, data_type);
+/// Whole-second civil parts plus the sub-second nanoseconds of an instant
+/// given in microseconds since the epoch (read as a local wall clock).
+pub(crate) fn split_micros(micros: i64) -> (DateParts, u32) {
+    let secs = micros.div_euclid(1_000_000);
+    let frac = micros.rem_euclid(1_000_000) as u32;
+    let (y, mo, d) = civil_from_days(secs.div_euclid(86_400));
+    let t = secs.rem_euclid(86_400);
+    (
+        DateParts {
+            year: y as i32,
+            month: mo as u8,
+            day: d as u8,
+            hour: (t / 3600) as u8,
+            minute: (t / 60 % 60) as u8,
+            second: (t % 60) as u8,
+        },
+        frac * 1000,
+    )
+}
+
+fn embedded_decimal(n: &trixdb_core::Number, data_type: &DataType, dialect: Dialect) -> Decimal {
+    let (negative, coefficient, exp) = n.parts();
+    let (mut digits, mut scale) = (coefficient.to_string(), -exp);
+    // A MySQL DECIMAL(p,s) column reports every value at its declared scale.
+    if dialect.is_mysql()
+        && let DataType::Decimal { scale: Some(declared), .. } = data_type
+    {
+        let declared = i32::from(*declared);
+        while scale < declared {
+            digits.push('0');
+            scale += 1;
+        }
     }
+    Decimal::new(negative, &digits, scale)
+}
+
+fn embedded_cell(value: &Value, data_type: &DataType, dialect: Dialect) -> Cell {
+    let mysql = dialect.is_mysql();
     match value {
-        Value::Null => "NULL".into(),
-        Value::Bool(b) => b.to_string(),
-        Value::Int64(v) => v.to_string(),
-        Value::Float64(v) => number(&v.to_string()),
-        Value::Varchar(s) => s.clone(),
-        Value::Bytes(b) => format!("0x{}", hex(b)),
-        Value::Timestamp(micros) => micros_text(*micros),
-        // Same text as the wire targets: the local reading, without the zone.
-        Value::TimestampTz {
-            utc_micros,
-            offset_minutes,
-        } => micros_text(utc_micros + i64::from(*offset_minutes) * 60_000_000),
-        Value::IntervalYm(months) => trixdb_core::datetime::interval_ym_to_string(*months),
-        // A default-precision interval column shows six fraction digits.
-        Value::IntervalDs(micros) => interval_ds(*micros),
-        #[allow(unreachable_patterns)]
-        other => number(&match other {
-            Value::Decimal(d) => d.to_string(),
-            _ => format!("{other:?}"),
-        }),
+        Value::Null => Cell::Null,
+        Value::Bool(b) => Cell::Bool(*b),
+        Value::Int64(v) => Cell::Exact(Decimal::from_i64(*v)),
+        Value::Float64(v) => Cell::Float(Float::f64(*v)),
+        Value::Decimal(n) => Cell::Exact(embedded_decimal(n, data_type, dialect)),
+        Value::Varchar(s) => Cell::Text(s.clone()),
+        Value::Bytes(b) => Cell::Bytes(b.clone()),
+        Value::Timestamp(micros) => {
+            let (date, nanos) = split_micros(*micros);
+            match data_type {
+                DataType::DateOnly => Cell::Date(date),
+                DataType::Date if !mysql && nanos == 0 => Cell::Date(date),
+                _ => Cell::Timestamp(TimeParts { date, nanos, offset_minutes: None }),
+            }
+        }
+        Value::TimestampTz { utc_micros, offset_minutes } => {
+            if mysql {
+                // MySQL reads the instant in the session zone (UTC here).
+                let (date, nanos) = split_micros(*utc_micros);
+                Cell::Timestamp(TimeParts { date, nanos, offset_minutes: None })
+            } else {
+                let local = utc_micros + i64::from(*offset_minutes) * 60_000_000;
+                let (date, nanos) = split_micros(local);
+                Cell::Timestamp(TimeParts { date, nanos, offset_minutes: Some(*offset_minutes) })
+            }
+        }
+        Value::Time(micros) => Cell::Time { nanos: i128::from(*micros) * 1000 },
+        Value::IntervalYm(months) => Cell::Interval(IntervalParts::YearMonth { months: i64::from(*months) }),
+        Value::IntervalDs(micros) => Cell::Interval(IntervalParts::DaySecond { nanos: i128::from(*micros) * 1000 }),
     }
 }
 
@@ -210,60 +286,70 @@ fn embedded_bind(bind: &Bind) -> Value {
         Bind::Bytes(b) => Value::Bytes(b.clone()),
         Bind::Date(y, mo, d, h, mi, s) => {
             let days = days_from_civil(i64::from(*y), u32::from(*mo), u32::from(*d));
-            let secs = days * 86_400
-                + i64::from(*h) * 3600
-                + i64::from(*mi) * 60
-                + i64::from(*s);
+            let secs = days * 86_400 + i64::from(*h) * 3600 + i64::from(*mi) * 60 + i64::from(*s);
             Value::Timestamp(secs * 1_000_000)
         }
     }
 }
 
-fn run_embedded(session: &mut Session, style: Style, sql: &str, binds: &[Value]) -> Outcome {
-    let execution = if style == Style::Prepared {
-        // Statements the prepare surface does not take run as text.
+fn run_embedded(inner: &mut Inner, spec: &Spec, dialect: Dialect, sql: &str, binds: &[Value]) -> Outcome {
+    let Inner { session, tally } = inner;
+    let execution = if spec.prepared {
+        // Statements the prepare surface does not take run as text, counted
+        // as such so the variant reports it did not exercise its path.
         match session.prepare(sql) {
-            Ok(prepared) => session.execute_prepared(&prepared, binds),
-            Err(DbError::Unsupported(_)) => session.execute(sql, binds),
-            Err(e) => return db_error(&e, Phase::Execute),
+            Ok(prepared) => {
+                tally.prepared += 1;
+                session.execute_prepared(&prepared, binds)
+            }
+            Err(DbError::Unsupported(_)) => {
+                tally.fallbacks += 1;
+                tally.text += 1;
+                session.execute(sql, binds)
+            }
+            Err(e) => return db_error(&e, Stage::Prepare, 0, dialect),
         }
     } else {
+        tally.text += 1;
         session.execute(sql, binds)
     };
     let execution = match execution {
         Ok(e) => e,
-        Err(e) => return db_error(&e, Phase::Execute),
+        Err(e) => return db_error(&e, Stage::Execute, 0, dialect),
     };
     match execution.outcome {
         DbOutcome::Rows(mut cursor) => {
-            let columns = cursor
+            let columns: Vec<Descriptor> = cursor
                 .schema()
                 .iter()
-                .map(|c| (c.name.clone(), family(&c.data_type)))
+                .map(|c| embedded_descriptor(c, dialect))
                 .collect();
             let types: Vec<DataType> = cursor.schema().iter().map(|c| c.data_type.clone()).collect();
-            let chunk = if style == Style::Prepared { 1 } else { 1024 };
-            let mut rows = Vec::new();
+            let chunk = spec.fetch;
+            let mut rows: Vec<Vec<Cell>> = Vec::new();
+            let mut batches = 0usize;
             loop {
+                tally.fetch_calls += 1;
                 match cursor.fetch(chunk, usize::MAX) {
                     Ok(batch) => {
+                        tally.overruns += u64::from(batch.len() > chunk);
                         let done = batch.len() < chunk;
                         rows.extend(batch.iter().map(|r| {
                             r.values
                                 .iter()
                                 .zip(&types)
-                                .map(|(v, t)| embedded_value(v, t))
-                                .collect::<Vec<_>>()
-                                .join(" | ")
+                                .map(|(v, t)| embedded_cell(v, t, dialect))
+                                .collect()
                         }));
+                        batches += 1;
                         if done {
                             break;
                         }
                     }
-                    // Clients prefetch with the execute, so an error before
-                    // the first row is an execution error to them.
-                    Err(e) if rows.is_empty() => return db_error(&e, Phase::Execute),
-                    Err(e) => return db_error(&e, Phase::Fetch),
+                    Err(e) => {
+                        let stage = if batches == 0 { Stage::FirstFetch } else { Stage::LaterFetch };
+                        return db_error(&e, stage, rows.len(), dialect);
+                    }
                 }
             }
             Outcome::Rows { columns, rows }
@@ -275,18 +361,59 @@ fn run_embedded(session: &mut Session, style: Style, sql: &str, binds: &[Value])
 
 #[async_trait]
 impl Conn for Embedded {
+    fn caps(&self) -> Caps {
+        Caps {
+            prepare: self.spec.prepared,
+            first_fetch: true,
+            later_fetch: true,
+            fetch_rows: Some(self.spec.fetch),
+        }
+    }
+    fn paths(&mut self) -> PathCounts {
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let st = inner.session.plan_stats();
+        let mut c = PathCounts::default();
+        for (key, n) in [
+            (variant::SIMPLE_SELECTS, st.simple_selects),
+            (variant::GENERIC_SELECTS, st.generic_selects),
+            (variant::POINT_SCANS, st.point_scans),
+            (variant::INDEX_SCANS, st.index_scans),
+            (variant::COVERING_SCANS, st.covering_index_scans),
+            (variant::FULL_SCANS, st.full_scans),
+            (variant::JOIN_LOOKUPS, st.join_lookup_scans),
+            (variant::PROJECTED_DECODES, st.projected_row_decodes),
+            (variant::FULL_DECODES, st.full_row_decodes),
+            (variant::PARSE_HITS, st.parse_cache_hits),
+            (variant::PLAN_HITS, st.simple_plan_cache_hits),
+            (variant::PRUNED, st.partitions_pruned),
+            (variant::PREPARED_RUNS, inner.tally.prepared),
+            (variant::TEXT_RUNS, inner.tally.text),
+            (variant::PREPARE_FALLBACKS, inner.tally.fallbacks),
+            (variant::FETCH_CALLS, inner.tally.fetch_calls),
+            (variant::FETCH_OVERRUNS, inner.tally.overruns),
+        ] {
+            c.set(key, n);
+        }
+        c
+    }
+    fn reset_paths(&mut self) {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.session.reset_plan_stats();
+        inner.tally = Tally::default();
+    }
     async fn run(&mut self, sql: &str, binds: &[Bind]) -> Outcome {
-        let session = Arc::clone(&self.session);
-        let cancel = session
+        let inner = Arc::clone(&self.inner);
+        let cancel = inner
             .lock()
             .unwrap_or_else(|e| e.into_inner())
+            .session
             .cancellation();
-        let style = self.style;
+        let (spec, dialect) = (self.spec.clone(), self.dialect);
         let sql = sql.to_string();
         let binds: Vec<Value> = binds.iter().map(embedded_bind).collect();
         let work = tokio::task::spawn_blocking(move || {
-            let mut session = session.lock().unwrap_or_else(|e| e.into_inner());
-            run_embedded(&mut session, style, &sql, &binds)
+            let mut inner = inner.lock().unwrap_or_else(|e| e.into_inner());
+            run_embedded(&mut inner, &spec, dialect, &sql, &binds)
         });
         match tokio::time::timeout(CASE_TIMEOUT, work).await {
             Ok(Ok(outcome)) => outcome,
@@ -299,20 +426,45 @@ impl Conn for Embedded {
     }
 }
 
-pub const CASE_TIMEOUT: Duration = Duration::from_secs(20);
+/// What the reference's corpus account is granted, as the one list both the
+/// reference (`oracle::CORPUS_GRANTS`) and the TrixDB wire account use.
+pub use crate::oracle::CORPUS_GRANTS;
 
-pub(crate) fn crash(message: String) -> Outcome {
-    Outcome::Error {
-        code: 0,
-        message,
-        phase: Phase::Execute,
-    }
+/// Statements TrixDB could not run when giving its wire account the
+/// reference's grants, as `statement: error`. Reported at the end of a run.
+static GRANT_GAPS: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
+
+pub fn grant_gaps() -> Vec<String> {
+    GRANT_GAPS.lock().unwrap_or_else(|e| e.into_inner()).iter().cloned().collect()
 }
 
-async fn seed_database(db: &Database, seed: &[String]) -> Result<(), String> {
-    let mut conn = Embedded::new(db, Style::Text);
+/// Give the corpus user a catalog account the wire listeners (which
+/// authenticate against the catalog only) accept, with exactly the grants
+/// the Oracle reference gives its `CORPUS` user, not DBA. A statement the
+/// engine cannot run is recorded as a gap, not hidden by a wider grant.
+fn provision(db: &Database, profile: &Profile) -> Result<(), String> {
+    if profile.dialect.is_mysql() {
+        return db
+            .ensure_bootstrap_admin(SCHEMA, WIRE_PASSWORD)
+            .map_err(|e| format!("provision {SCHEMA}: {e}"));
+    }
+    let mut admin = db.session();
+    let create = format!("CREATE USER \"{SCHEMA}\" IDENTIFIED BY \"{WIRE_PASSWORD}\"");
+    admin.execute(&create, &[]).map_err(|e| format!("provision {SCHEMA}: `{create}`: {e}"))?;
+    for grant in CORPUS_GRANTS {
+        let sql = format!("GRANT {grant} TO \"{SCHEMA}\"");
+        if let Err(e) = admin.execute(&sql, &[]) {
+            GRANT_GAPS.lock().unwrap_or_else(|p| p.into_inner()).insert(format!("{grant}: {e}"));
+        }
+    }
+    Ok(())
+}
+
+async fn seed_database(db: &Database, seed: &[String], profile: &Profile) -> Result<(), String> {
+    provision(db, profile)?;
+    let mut conn = Embedded::new(db, &Spec::text(), profile);
     for sql in seed.iter().map(String::as_str).chain(["COMMIT"]) {
-        if let Outcome::Error { message, .. } = conn.run(sql, &[]).await {
+        if let Outcome::Error { message, .. } | Outcome::Fault { message, .. } = conn.run(sql, &[]).await {
             return Err(format!("seed `{sql}`: {message}"));
         }
     }
@@ -321,15 +473,17 @@ async fn seed_database(db: &Database, seed: &[String]) -> Result<(), String> {
 
 pub struct Memory {
     name: String,
-    style: Style,
+    spec: Spec,
+    profile: Arc<Profile>,
     template: Option<MemoryTemplate>,
 }
 
 impl Memory {
-    pub fn new(name: &str, style: Style) -> Self {
+    pub fn new(name: &str, spec: Spec, profile: Arc<Profile>) -> Self {
         Self {
             name: name.into(),
-            style,
+            spec,
+            profile,
             template: None,
         }
     }
@@ -337,23 +491,24 @@ impl Memory {
 
 struct MemoryEnv {
     db: Database,
-    style: Style,
+    spec: Spec,
+    profile: Arc<Profile>,
 }
 
 #[async_trait]
 impl Env for MemoryEnv {
     async fn connect(&mut self) -> Result<Box<dyn Conn>, String> {
-        Ok(Box::new(Embedded::new(&self.db, self.style)))
+        Ok(Box::new(Embedded::new(&self.db, &self.spec, &self.profile)))
     }
     async fn durable(&mut self) -> Result<Option<Box<dyn Conn>>, String> {
         let fork = self.db.fork_in_memory().map_err(|e| e.to_string())?;
-        Ok(Some(Box::new(Embedded::new(&fork, self.style))))
+        Ok(Some(Box::new(Embedded::new(&fork, &self.spec, &self.profile))))
     }
 }
 
-pub(crate) async fn template_of(seed: &[String]) -> Result<MemoryTemplate, String> {
+pub(crate) async fn template_of(seed: &[String], profile: &Profile) -> Result<MemoryTemplate, String> {
     let db = Database::in_memory().map_err(|e| e.to_string())?;
-    seed_database(&db, seed).await?;
+    seed_database(&db, seed, profile).await?;
     db.memory_template().map_err(|e| e.to_string())
 }
 
@@ -362,45 +517,53 @@ impl Target for Memory {
     fn name(&self) -> &str {
         &self.name
     }
+    fn claims(&self) -> Vec<Claim> {
+        self.spec.claims.clone()
+    }
     async fn prepare_group(&mut self, _group: &str, seed: &[String]) -> Result<(), String> {
-        self.template = Some(template_of(seed).await?);
+        self.template = Some(template_of(seed, &self.profile).await?);
         Ok(())
     }
+    /// Every case gets its own fork of the committed template: a mutation
+    /// can never reach the template or another case.
     async fn env(&mut self, _dirty: bool) -> Result<Box<dyn Env>, String> {
         let template = self.template.as_ref().ok_or("group not prepared")?;
         Ok(Box::new(MemoryEnv {
             db: template.fork().map_err(|e| e.to_string())?,
-            style: self.style,
+            spec: self.spec.clone(),
+            profile: self.profile.clone(),
         }))
     }
 }
 
 pub struct Redb {
+    name: String,
     seed: Vec<String>,
+    profile: Arc<Profile>,
 }
 
 impl Redb {
-    pub fn new() -> Self {
-        Self { seed: Vec::new() }
+    pub fn new(name: &str, profile: Arc<Profile>) -> Self {
+        Self { name: name.into(), seed: Vec::new(), profile }
     }
 }
 
 struct RedbEnv {
     db: Option<Database>,
     dir: tempfile::TempDir,
+    profile: Arc<Profile>,
 }
 
 #[async_trait]
 impl Env for RedbEnv {
     async fn connect(&mut self) -> Result<Box<dyn Conn>, String> {
         let db = self.db.as_ref().ok_or("database closed")?;
-        Ok(Box::new(Embedded::new(db, Style::Text)))
+        Ok(Box::new(Embedded::new(db, &Spec::text(), &self.profile)))
     }
     async fn durable(&mut self) -> Result<Option<Box<dyn Conn>>, String> {
         self.db = None;
-        let db = Database::open(self.dir.path().join("db"))
-            .map_err(|e| format!("reopen: {e}"))?;
-        let conn = Embedded::new(&db, Style::Text);
+        let db = Database::open(self.dir.path().join("db")).map_err(|e| format!("reopen: {e}"))?;
+        let conn = Embedded::new(&db, &Spec::text(), &self.profile);
         self.db = Some(db);
         Ok(Some(Box::new(conn)))
     }
@@ -409,62 +572,106 @@ impl Env for RedbEnv {
 #[async_trait]
 impl Target for Redb {
     fn name(&self) -> &str {
-        "redb"
+        &self.name
+    }
+    fn claims(&self) -> Vec<Claim> {
+        vec![Claim::Reopen]
     }
     async fn prepare_group(&mut self, _group: &str, seed: &[String]) -> Result<(), String> {
         self.seed = seed.to_vec();
         Ok(())
     }
+    /// A file database cannot be forked: each case gets a fresh directory,
+    /// seeded from the same statements, so it is isolated all the same.
     async fn env(&mut self, _dirty: bool) -> Result<Box<dyn Env>, String> {
         let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
         let db = Database::open(dir.path().join("db")).map_err(|e| e.to_string())?;
-        seed_database(&db, &self.seed).await?;
-        Ok(Box::new(RedbEnv { db: Some(db), dir }))
+        seed_database(&db, &self.seed, &self.profile).await?;
+        Ok(Box::new(RedbEnv { db: Some(db), dir, profile: self.profile.clone() }))
     }
 }
 
 // ---------------------------------------------------------------------------
-// Wire (TrixDB listener and Oracle share one client and one renderer)
+// Wire (the TrixDB listener, read by oracle-rs)
 // ---------------------------------------------------------------------------
+
+/// How a TNS wire client is configured for a variant.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WireSpec {
+    /// Statement cache entries (0: every execution is parsed afresh).
+    pub cache: usize,
+    /// Rows requested per later fetch call.
+    pub fetch: usize,
+    /// Execute a query twice on one connection and report the second result
+    /// (a cursor re-execution).
+    pub repeat: bool,
+}
+
+impl WireSpec {
+    /// The unvaried client: default cache, 1000-row fetches.
+    pub const DEFAULT: WireSpec = WireSpec { cache: 20, fetch: 1000, repeat: false };
+
+    pub fn claims(&self) -> Vec<Claim> {
+        let mut out = Vec::new();
+        if self.cache == 0 {
+            out.push(Claim::WireText);
+        }
+        if self.repeat {
+            out.push(Claim::WirePrepared);
+        }
+        if self.fetch != Self::DEFAULT.fetch {
+            out.push(Claim::WireFetch(self.fetch));
+        }
+        out
+    }
+
+    /// The wire variants by suffix after `tns-`.
+    pub fn named(suffix: &str) -> Option<WireSpec> {
+        let d = Self::DEFAULT;
+        match suffix {
+            "" => Some(d),
+            "text" => Some(WireSpec { cache: 0, ..d }),
+            "prepared" => Some(WireSpec { repeat: true, ..d }),
+            other => variant::FETCH_SIZES.iter().find(|(n, _)| *n == other).map(|(_, n)| WireSpec { fetch: *n, ..d }),
+        }
+    }
+}
 
 struct Wire {
     conn: Connection,
+    spec: WireSpec,
+    counts: PathCounts,
 }
 
-async fn wire_connect(address: &str, service: &str, user: &str, pass: &str) -> Result<Wire, String> {
+async fn wire_connect(address: &str, service: &str, user: &str, pass: &str, spec: WireSpec) -> Result<Wire, String> {
     let (host, port) = address.rsplit_once(':').ok_or("address needs host:port")?;
     let port = port.parse().map_err(|_| "bad port".to_string())?;
-    let config = Config::new(host, port, service, user, pass);
+    let config = Config::new(host, port, service, user, pass).stmtcachesize(spec.cache);
     let conn = tokio::time::timeout(CASE_TIMEOUT, Connection::connect_with_config(config))
         .await
         .map_err(|_| "connect timeout".to_string())?
         .map_err(|e| format!("connect: {e}"))?;
-    Ok(Wire { conn })
+    Ok(Wire { conn, spec, counts: PathCounts::default() })
 }
 
-fn wire_error(e: &oracle_rs::Error, phase: Phase) -> Outcome {
+/// A server-reported error carries its ORA code; anything else (transport,
+/// protocol, decoding) is a fault of the harness or its driver.
+fn wire_error(e: &oracle_rs::Error, stage: Stage, rows_before: usize) -> Outcome {
     let message = e.to_string();
     let code = match e {
-        oracle_rs::Error::OracleError { code, .. } => *code,
-        _ => message
-            .split_once("ORA-")
-            .and_then(|(_, rest)| {
-                rest.chars()
-                    .take_while(char::is_ascii_digit)
-                    .collect::<String>()
-                    .parse()
-                    .ok()
-            })
-            .unwrap_or(0),
+        oracle_rs::Error::OracleError { code, .. } => Some(*code),
+        _ => message.split_once("ORA-").and_then(|(_, rest)| {
+            rest.chars().take_while(char::is_ascii_digit).collect::<String>().parse().ok()
+        }),
     };
-    Outcome::Error {
-        code,
-        message,
-        phase,
+    match code {
+        Some(code) if code > 0 => Outcome::Error { code, message, stage, rows_before },
+        _ => Outcome::failure(stage, format!("driver error without an ORA code: {message}")),
     }
 }
 
 fn wire_bind(bind: &Bind) -> WireValue {
+    use oracle_rs::types::OracleDate;
     match bind {
         Bind::Null => WireValue::Null,
         Bind::Int(v) => WireValue::Integer(*v),
@@ -482,121 +689,208 @@ fn wire_bind(bind: &Bind) -> WireValue {
     }
 }
 
-fn wire_family(debug: &str) -> &'static str {
-    let t = debug.to_ascii_lowercase();
-    if t.contains("number") || t.contains("integer") || t.contains("binary") || t.contains("float")
-    {
-        "NUMBER"
-    } else if t.contains("char") || t.contains("clob") || t.contains("long") {
-        "CHAR"
-    } else if t == "timestamptz" {
-        "TIMESTAMP WITH TIME ZONE"
-    } else if t.contains("timestamp") {
-        "TIMESTAMP"
-    } else if t == "intervalym" {
-        "INTERVAL YEAR TO MONTH"
-    } else if t == "intervalds" {
-        "INTERVAL DAY TO SECOND"
-    } else if t == "date" {
-        "DATE"
-    } else if t.contains("raw") || t.contains("blob") {
-        "RAW"
-    } else if t.contains("bool") {
-        "BOOL"
-    } else {
-        "OTHER"
+/// The type class of an oracle-rs column type, by the driver's variant name;
+/// empty for a type this harness has no model of.
+fn wire_class(debug: &str) -> &'static str {
+    match debug {
+        "Varchar" => "VARCHAR2",
+        "Number" => "NUMBER",
+        "Long" => "LONG",
+        "Date" => "DATE",
+        "Raw" => "RAW",
+        "LongRaw" => "LONG RAW",
+        "Char" => "CHAR",
+        "BinaryFloat" => "BINARY_FLOAT",
+        "BinaryDouble" => "BINARY_DOUBLE",
+        "Clob" => "CLOB",
+        "Blob" => "BLOB",
+        "Timestamp" => "TIMESTAMP",
+        "TimestampTz" => "TIMESTAMP WITH TIME ZONE",
+        "TimestampLtz" => "TIMESTAMP WITH LOCAL TIME ZONE",
+        "IntervalYm" => "INTERVALYM",
+        "IntervalDs" => "INTERVALDS",
+        "Boolean" => "BOOLEAN",
+        _ => "",
+    }
+}
+
+/// The comparison family of a type class. An unmodelled class is `Other`,
+/// which the column comparison reports; nothing is defaulted to a family.
+pub(crate) fn class_family(class: &str) -> Family {
+    match class {
+        "NUMBER" | "BINARY_FLOAT" | "BINARY_DOUBLE" => Family::Number,
+        "VARCHAR2" | "CHAR" | "NCHAR" | "NVARCHAR2" | "CLOB" | "NCLOB" | "LONG" => Family::Char,
+        "DATE" => Family::Date,
+        "TIMESTAMP" | "TIMESTAMP WITH LOCAL TIME ZONE" => Family::Timestamp,
+        "TIMESTAMP WITH TIME ZONE" => Family::TimestampTz,
+        "INTERVALYM" => Family::IntervalYm,
+        "INTERVALDS" => Family::IntervalDs,
+        "RAW" | "LONG RAW" | "BLOB" => Family::Raw,
+        "BOOLEAN" => Family::Bool,
+        _ => Family::Other,
     }
 }
 
 impl Wire {
-    async fn value(&self, value: &WireValue) -> String {
-        match value {
-            WireValue::Null => "NULL".into(),
-            WireValue::String(s) => s.clone(),
-            WireValue::Integer(v) => v.to_string(),
-            WireValue::Float(v) => number(&v.to_string()),
-            WireValue::Number(n) => number(n.as_str()),
-            WireValue::Boolean(b) => b.to_string(),
-            WireValue::Bytes(b) => format!("0x{}", hex(b)),
-            WireValue::Date(d) => datetime(d.year, d.month, d.day, d.hour, d.minute, d.second, 0),
-            WireValue::Timestamp(t) => timestamp(t),
-            WireValue::Lob(oracle_rs::types::LobValue::Locator(locator)) => {
-                match self.conn.read_lob(locator).await {
-                    Ok(oracle_rs::types::LobData::String(s)) => s,
-                    Ok(oracle_rs::types::LobData::Bytes(b)) => format!("0x{}", hex(&b)),
-                    Err(e) => format!("<lob read failed: {e}>"),
+    /// A typed cell from the driver's value. An unsupported value or a failed
+    /// LOB read is an error of the whole observation, never cell text.
+    async fn value(&self, value: &WireValue, desc: &Descriptor) -> Result<Cell, String> {
+        Ok(match value {
+            WireValue::Null => Cell::Null,
+            // The driver hands a NUMBER column's value over as its decimal
+            // text when it is declared NUMBER (observed against the TrixDB
+            // listener); the column type, not the text, says it is a number.
+            WireValue::String(s) if desc.class == "NUMBER" => Cell::Exact(
+                Decimal::parse(s).map_err(|e| format!("column {} is NUMBER but its text is not: {e}", desc.name))?,
+            ),
+            WireValue::String(s) => Cell::Text(s.clone()),
+            WireValue::Integer(v) => Cell::Exact(Decimal::from_i64(*v)),
+            WireValue::Float(v) => {
+                if desc.class == "BINARY_FLOAT" {
+                    Cell::Float(Float::f32(*v as f32))
+                } else {
+                    Cell::Float(Float::f64(*v))
                 }
             }
-            other => format!("{other:?}"),
-        }
+            WireValue::Number(n) => Cell::Exact(Decimal::parse(n.as_str())?),
+            WireValue::Boolean(b) => Cell::Bool(*b),
+            WireValue::Bytes(b) => Cell::Bytes(b.clone()),
+            WireValue::Date(d) => Cell::Date(DateParts {
+                year: d.year,
+                month: d.month,
+                day: d.day,
+                hour: d.hour,
+                minute: d.minute,
+                second: d.second,
+            }),
+            WireValue::Timestamp(t) => {
+                let offset = (desc.family == Family::TimestampTz).then(|| {
+                    let sign = if t.tz_hour_offset < 0 || t.tz_minute_offset < 0 { -1 } else { 1 };
+                    sign * (i16::from(t.tz_hour_offset.unsigned_abs()) * 60
+                        + i16::from(t.tz_minute_offset.unsigned_abs()))
+                });
+                Cell::Timestamp(TimeParts {
+                    date: DateParts {
+                        year: t.year,
+                        month: t.month,
+                        day: t.day,
+                        hour: t.hour,
+                        minute: t.minute,
+                        second: t.second,
+                    },
+                    nanos: t.microsecond * 1000,
+                    offset_minutes: offset,
+                })
+            }
+            WireValue::Lob(LobValue::Locator(locator)) => match self.conn.read_lob(locator).await {
+                Ok(LobData::String(s)) => Cell::Text(s),
+                Ok(LobData::Bytes(b)) => Cell::Bytes(b.to_vec()),
+                Err(e) => return Err(format!("lob read failed: {e}")),
+            },
+            other => return Err(format!("unsupported wire value in column {}: {other:?}", desc.name)),
+        })
     }
 
     async fn query(&mut self, sql: &str, binds: &[WireValue]) -> Outcome {
+        self.counts.add(variant::TEXT_RUNS, 1);
         let mut result = match self.conn.query(sql, binds).await {
             Ok(r) => r,
-            Err(e) => return wire_error(&e, Phase::Execute),
+            Err(e) => return wire_error(&e, Stage::Execute, 0),
         };
+        if self.spec.repeat {
+            // Re-execute on the same connection: the second run reuses the
+            // cursor the first one cached. Only the second result is judged.
+            self.counts.add(variant::REEXECUTIONS, 1);
+            result = match self.conn.query(sql, binds).await {
+                Ok(r) => r,
+                Err(e) => return wire_error(&e, Stage::Execute, 0),
+            };
+        }
         let columns = result.columns.clone();
         let mut raw = std::mem::take(&mut result.rows);
         let mut more = result.has_more_rows;
         while more && result.cursor_id != 0 {
-            match self.conn.fetch_more(result.cursor_id, &columns, 1000).await {
+            self.counts.add(variant::FETCH_CALLS, 1);
+            match self.conn.fetch_more(result.cursor_id, &columns, self.spec.fetch as u32).await {
                 Ok(batch) => {
+                    if batch.rows.len() > self.spec.fetch {
+                        self.counts.add(variant::FETCH_OVERRUNS, 1);
+                    }
                     more = batch.has_more_rows;
                     raw.extend(batch.rows);
                 }
-                Err(e) => return wire_error(&e, Phase::Fetch),
+                Err(e) => return wire_error(&e, Stage::LaterFetch, raw.len()),
             }
+        }
+        let descriptors: Vec<Descriptor> = columns
+            .iter()
+            .map(|c| {
+                let native = format!("{:?}", c.oracle_type);
+                let class = wire_class(&native);
+                let mut d = Descriptor::new(&c.name, class_family(class), &native).with_class(class);
+                // Only a constrained NUMBER reports a precision and scale.
+                if class == "NUMBER" && c.precision > 0 {
+                    d.precision = Some(i32::from(c.precision));
+                    d.scale = Some(i32::from(c.scale));
+                }
+                d.nullable = Some(c.nullable);
+                d
+            })
+            .collect();
+        if std::env::var_os("DIFFTEST_DEBUG_WIRE").is_some() {
+            eprintln!("wire columns {:?}; first row {:?}", columns.iter().map(|c| (&c.name, &c.oracle_type)).collect::<Vec<_>>(), raw.first().map(|r| (0..r.len()).map(|i| r.get(i).cloned()).collect::<Vec<_>>()));
         }
         let mut rows = Vec::with_capacity(raw.len());
-        for row in &raw {
+        for (n, row) in raw.iter().enumerate() {
             let mut cells = Vec::with_capacity(row.len());
             for i in 0..row.len() {
-                cells.push(match row.get(i) {
-                    Some(v) => self.value(v).await,
-                    None => "NULL".into(),
-                });
+                let cell = match (row.get(i), descriptors.get(i)) {
+                    (Some(v), Some(d)) => self.value(v, d).await,
+                    _ => Err(format!("row {n} column {i} has no value or descriptor")),
+                };
+                match cell {
+                    Ok(c) => cells.push(c),
+                    Err(m) => return Outcome::failure(Stage::FirstFetch, format!("row {n}: {m}")),
+                }
             }
-            rows.push(cells.join(" | "));
+            rows.push(cells);
         }
-        Outcome::Rows {
-            columns: columns
-                .iter()
-                .map(|c| (c.name.clone(), wire_family(&format!("{:?}", c.oracle_type))))
-                .collect(),
-            rows,
-        }
+        Outcome::Rows { columns: descriptors, rows }
     }
 
     async fn statement(&mut self, sql: &str, binds: &[WireValue]) -> Outcome {
-        match first(sql).as_str() {
+        self.counts.add(variant::TEXT_RUNS, 1);
+        match crate::case::first_word(sql).as_str() {
             "COMMIT" if sql.split_whitespace().count() == 1 => match self.conn.commit().await {
                 Ok(()) => Outcome::Done,
-                Err(e) => wire_error(&e, Phase::Execute),
+                Err(e) => wire_error(&e, Stage::Commit, 0),
             },
-            "ROLLBACK" if sql.split_whitespace().count() == 1 => {
-                match self.conn.rollback().await {
-                    Ok(()) => Outcome::Done,
-                    Err(e) => wire_error(&e, Phase::Execute),
-                }
-            }
+            "ROLLBACK" if sql.split_whitespace().count() == 1 => match self.conn.rollback().await {
+                Ok(()) => Outcome::Done,
+                Err(e) => wire_error(&e, Stage::Rollback, 0),
+            },
             word => match self.conn.execute(sql, binds).await {
-                Ok(r) if matches!(word, "INSERT" | "UPDATE" | "DELETE" | "MERGE") => {
-                    Outcome::Affected(r.rows_affected)
-                }
+                Ok(r) if matches!(word, "INSERT" | "UPDATE" | "DELETE" | "MERGE") => Outcome::Affected(r.rows_affected),
                 Ok(_) => Outcome::Done,
-                Err(e) => wire_error(&e, Phase::Execute),
+                Err(e) => wire_error(&e, Stage::Execute, 0),
             },
         }
     }
-}
-
-fn first(sql: &str) -> String {
-    crate::case::first_word(sql)
 }
 
 #[async_trait]
 impl Conn for Wire {
+    fn caps(&self) -> Caps {
+        // oracle-rs returns the first rows (a fixed prefetch of 100) with
+        // the execute; later fetches are separate calls of the chosen size.
+        Caps { prepare: false, first_fetch: false, later_fetch: true, fetch_rows: Some(self.spec.fetch) }
+    }
+    fn paths(&mut self) -> PathCounts {
+        self.counts.clone()
+    }
+    fn reset_paths(&mut self) {
+        self.counts = PathCounts::default();
+    }
     async fn run(&mut self, sql: &str, binds: &[Bind]) -> Outcome {
         let binds: Vec<WireValue> = binds.iter().map(wire_bind).collect();
         let work = async {
@@ -614,17 +908,21 @@ impl Conn for Wire {
 
 /// TrixDB behind its own TNS listener.
 pub struct Tns {
+    name: String,
+    spec: WireSpec,
     template: Option<MemoryTemplate>,
+    profile: Arc<Profile>,
 }
 
 impl Tns {
-    pub fn new() -> Self {
-        Self { template: None }
+    pub fn new(name: &str, spec: WireSpec, profile: Arc<Profile>) -> Self {
+        Self { name: name.into(), spec, template: None, profile }
     }
 }
 
 struct TnsEnv {
     db: Database,
+    spec: WireSpec,
     handle: Option<TnsHandle>,
 }
 
@@ -632,15 +930,10 @@ struct TnsEnv {
 impl Env for TnsEnv {
     async fn connect(&mut self) -> Result<Box<dyn Conn>, String> {
         if self.handle.is_none() {
-            self.handle = Some(
-                self.db
-                    .serve_tns("127.0.0.1:0")
-                    .await
-                    .map_err(|e| e.to_string())?,
-            );
+            self.handle = Some(self.db.serve_tns("127.0.0.1:0").await.map_err(|e| e.to_string())?);
         }
         let address = self.handle.as_ref().ok_or("no listener")?.local_addr();
-        let wire = wire_connect(&address.to_string(), "FREEPDB1", SCHEMA, "trixdb").await?;
+        let wire = wire_connect(&address.to_string(), "FREEPDB1", SCHEMA, WIRE_PASSWORD, self.spec).await?;
         Ok(Box::new(wire))
     }
     async fn close(&mut self) {
@@ -653,196 +946,21 @@ impl Env for TnsEnv {
 #[async_trait]
 impl Target for Tns {
     fn name(&self) -> &str {
-        "tns"
+        &self.name
+    }
+    fn claims(&self) -> Vec<Claim> {
+        self.spec.claims()
     }
     async fn prepare_group(&mut self, _group: &str, seed: &[String]) -> Result<(), String> {
-        self.template = Some(template_of(seed).await?);
+        self.template = Some(template_of(seed, &self.profile).await?);
         Ok(())
     }
     async fn env(&mut self, _dirty: bool) -> Result<Box<dyn Env>, String> {
         let template = self.template.as_ref().ok_or("group not prepared")?;
         Ok(Box::new(TnsEnv {
             db: template.fork().map_err(|e| e.to_string())?,
+            spec: self.spec,
             handle: None,
         }))
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Rendering shared by all targets
-// ---------------------------------------------------------------------------
-
-/// Canonical decimal text: no trailing fraction zeros, a leading zero.
-pub fn number(text: &str) -> String {
-    let mut s = text.to_string();
-    if s.contains('.') && !s.contains(['e', 'E']) {
-        s.truncate(s.trim_end_matches('0').trim_end_matches('.').len());
-    }
-    if s.starts_with('.') {
-        s.insert(0, '0');
-    } else if s.starts_with("-.") {
-        s.insert(1, '0');
-    }
-    if s.is_empty() || s == "-0" {
-        s = "0".into();
-    }
-    s
-}
-
-pub fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
-}
-
-pub(crate) fn datetime(y: i32, mo: u8, d: u8, h: u8, mi: u8, s: u8, micros: u32) -> String {
-    let mut out = format!("{y:04}-{mo:02}-{d:02}");
-    if h != 0 || mi != 0 || s != 0 || micros != 0 {
-        out.push_str(&format!(" {h:02}:{mi:02}:{s:02}"));
-        if micros != 0 {
-            out.push_str(format!(".{micros:06}").trim_end_matches('0'));
-        }
-    }
-    out
-}
-
-fn timestamp(t: &OracleTimestamp) -> String {
-    let mut out = datetime(
-        t.year,
-        t.month,
-        t.day,
-        t.hour,
-        t.minute,
-        t.second,
-        t.microsecond,
-    );
-    if t.tz_hour_offset != 0 || t.tz_minute_offset != 0 {
-        let sign = if t.tz_hour_offset < 0 || t.tz_minute_offset < 0 {
-            '-'
-        } else {
-            '+'
-        };
-        out.push_str(&format!(
-            " {sign}{:02}:{:02}",
-            t.tz_hour_offset.unsigned_abs(),
-            t.tz_minute_offset.unsigned_abs()
-        ));
-    }
-    out
-}
-
-pub(crate) fn micros_text(micros: i64) -> String {
-    let secs = micros.div_euclid(1_000_000);
-    let frac = micros.rem_euclid(1_000_000) as u32;
-    let (y, mo, d) = civil_from_days(secs.div_euclid(86_400));
-    let t = secs.rem_euclid(86_400);
-    datetime(
-        y as i32,
-        mo as u8,
-        d as u8,
-        (t / 3600) as u8,
-        (t / 60 % 60) as u8,
-        (t % 60) as u8,
-        frac,
-    )
-}
-
-pub(crate) fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
-    let y = if m <= 2 { y - 1 } else { y };
-    let era = y.div_euclid(400);
-    let yoe = y - era * 400;
-    let mp = i64::from((m + 9) % 12);
-    let doy = (153 * mp + 2) / 5 + i64::from(d) - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    era * 146_097 + doe - 719_468
-}
-
-fn civil_from_days(z: i64) -> (i64, u32, u32) {
-    let z = z + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = z - era * 146_097;
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
-    let m = (if mp < 10 { mp + 3 } else { mp - 9 }) as u32;
-    (yoe + era * 400 + i64::from(m <= 2), m, d)
-}
-
-/// Typed cell representation for G06 equivalence checks: preserves NULL vs
-/// literal `"NULL"`, binary bytes, integer vs float bit patterns, and booleans
-/// without lossy string rendering.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub enum TypedCell {
-    Null,
-    Text(String),
-    Bytes(Vec<u8>),
-    Int(i64),
-    FloatBits(u64),
-    Bool(bool),
-}
-
-/// Run-local provenance for one reference server profile (G06).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct RunProfile {
-    pub product: String,
-    pub version: String,
-    pub driver: String,
-    pub sql_modes: Vec<String>,
-}
-
-/// Compare two typed row sets under ordered sequence or multiplicity-preserving
-/// multiset semantics (G06).
-pub fn compare_typed_rows(
-    reference: &[Vec<TypedCell>],
-    candidate: &[Vec<TypedCell>],
-    ordered: bool,
-) -> Result<(), String> {
-    if ordered {
-        if reference != candidate {
-            return Err(format!(
-                "ordered typed rows mismatch: ref={} cand={}",
-                reference.len(),
-                candidate.len()
-            ));
-        }
-        return Ok(());
-    }
-    let mut ref_counts: std::collections::BTreeMap<&[TypedCell], usize> =
-        std::collections::BTreeMap::new();
-    for r in reference {
-        *ref_counts.entry(r.as_slice()).or_insert(0) += 1;
-    }
-    let mut cand_counts: std::collections::BTreeMap<&[TypedCell], usize> =
-        std::collections::BTreeMap::new();
-    for r in candidate {
-        *cand_counts.entry(r.as_slice()).or_insert(0) += 1;
-    }
-    if ref_counts != cand_counts {
-        return Err(format!(
-            "unordered typed multiset mismatch: ref={} cand={}",
-            reference.len(),
-            candidate.len()
-        ));
-    }
-    Ok(())
-}
-
-#[cfg(test)]
-mod g06_typed_tests {
-    use super::*;
-
-    #[test]
-    fn distinguishes_null_from_text_and_respects_multiset_order() {
-        let null_row = vec![vec![TypedCell::Null]];
-        let text_row = vec![vec![TypedCell::Text("NULL".into())]];
-        assert!(compare_typed_rows(&null_row, &text_row, true).is_err());
-
-        let a = vec![vec![TypedCell::Int(1)], vec![TypedCell::Int(2)]];
-        let b = vec![vec![TypedCell::Int(2)], vec![TypedCell::Int(1)]];
-        assert!(compare_typed_rows(&a, &b, true).is_err());
-        assert!(compare_typed_rows(&a, &b, false).is_ok());
-
-        let dup = vec![vec![TypedCell::Int(1)], vec![TypedCell::Int(1)]];
-        let single = vec![vec![TypedCell::Int(1)]];
-        assert!(compare_typed_rows(&dup, &single, false).is_err());
     }
 }
