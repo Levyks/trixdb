@@ -11,28 +11,28 @@ fn main() {
         for audit_rows in [500i64, 5000] {
             let engine = Engine::in_memory().unwrap();
             let mut session = engine.session(SessionConfig::oracle());
-            session.execute("CREATE TABLE bench_accounts(id NUMBER PRIMARY KEY, branch NUMBER, balance NUMBER)", &[]).await.unwrap();
-            session.execute("CREATE INDEX idx_accounts_branch ON bench_accounts(branch)", &[]).await.unwrap();
-            session.execute("CREATE TABLE bench_audit(id NUMBER PRIMARY KEY, account_id NUMBER, amount NUMBER)", &[]).await.unwrap();
-            session.execute("CREATE INDEX idx_audit_account ON bench_audit(account_id)", &[]).await.unwrap();
-            let insert = session.prepare("INSERT INTO bench_accounts VALUES(?, ?, ?)").await.unwrap();
+            session.execute("CREATE TABLE bench_accounts(id NUMBER PRIMARY KEY, branch NUMBER, balance NUMBER)", &[]).unwrap();
+            session.execute("CREATE INDEX idx_accounts_branch ON bench_accounts(branch)", &[]).unwrap();
+            session.execute("CREATE TABLE bench_audit(id NUMBER PRIMARY KEY, account_id NUMBER, amount NUMBER)", &[]).unwrap();
+            session.execute("CREATE INDEX idx_audit_account ON bench_audit(account_id)", &[]).unwrap();
+            let insert = session.prepare("INSERT INTO bench_accounts VALUES(?, ?, ?)").unwrap();
             let batch: Vec<Vec<Value>> = (1..=5000i64).map(|i| vec![Value::Int64(i), Value::Int64((i - 1) % 100 + 1), Value::Int64(i * 3)]).collect();
-            session.execute_many(&insert, &batch).await.unwrap();
-            let insert = session.prepare("INSERT INTO bench_audit VALUES(?, ?, ?)").await.unwrap();
+            session.execute_many(&insert, &batch).unwrap();
+            let insert = session.prepare("INSERT INTO bench_audit VALUES(?, ?, ?)").unwrap();
             let batch: Vec<Vec<Value>> = (1..=audit_rows).map(|i| vec![Value::Int64(i), Value::Int64((i - 1) % 5000 + 1), Value::Int64(i)]).collect();
-            session.execute_many(&insert, &batch).await.unwrap();
-            session.execute("COMMIT", &[]).await.unwrap();
+            session.execute_many(&insert, &batch).unwrap();
+            session.execute("COMMIT", &[]).unwrap();
 
             let sql = "SELECT COUNT(*) FROM bench_accounts a JOIN bench_audit t ON t.account_id = a.id WHERE a.branch = 7";
             // correctness cross-check first
-            let stock = session.execute(sql, &[]).await.unwrap();
+            let stock = session.execute(sql, &[]).unwrap();
             let controls = trixdb_sql::controls::PlanControls {
                 force_merge_join: true,
                 ..Default::default()
             };
             let mut merge_session = engine.session(SessionConfig::oracle());
             merge_session.set_plan_controls(controls);
-            let merged = merge_session.execute(sql, &[]).await.unwrap();
+            let merged = merge_session.execute(sql, &[]).unwrap();
             let extract = |r: trixdb_sql::Execution| match r.outcome {
                 trixdb_sql::Outcome::Rows(rows) => rows.into_rows().unwrap()[0].values[0].clone(),
                 other => panic!("{other:?}"),
@@ -48,13 +48,13 @@ fn main() {
             // compilation only — a vacuous measurement.
             for (name, sess) in [("inl", &mut session), ("merge", &mut merge_session)] {
                 for _ in 0..5 {
-                    let mut cursor = sess.query(sql, &[]).await.unwrap();
+                    let mut cursor = sess.query(sql, &[]).unwrap();
                     while cursor.next_row().unwrap().is_some() {}
                 }
                 let mut times = Vec::new();
                 for _ in 0..25 {
                     let start = Instant::now();
-                    let mut cursor = sess.query(sql, &[]).await.unwrap();
+                    let mut cursor = sess.query(sql, &[]).unwrap();
                     while cursor.next_row().unwrap().is_some() {}
                     times.push(start.elapsed().as_secs_f64() * 1e6);
                 }

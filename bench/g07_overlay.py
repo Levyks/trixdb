@@ -1,0 +1,77 @@
+"""Overlay the G07 bench tools on another revision's worktree (default: the
+last pre-G08 commit b773fc0) so the same tools measure both trees.
+
+    python -B bench/g07_overlay.py create  [--rev b773fc0] [--dir ../trixdb-wt-prega]
+    python -B bench/g07_overlay.py refresh [--dir ...]   # re-copy tool files into an existing overlay worktree
+    python -B bench/g07_overlay.py remove  [--dir ../trixdb-wt-prega]
+
+`create` makes a detached worktree next to the repository (so ../tnswire
+resolves), applies bench/patches/*.patch (build-only fixes, recorded by hash),
+copies the tool files and writes bench/overlay.json in the worktree. build.rs
+embeds that file in every report's manifest, so a report states the base
+revision, the patch hashes and the overlay file hashes explicitly; it never
+claims a clean checkout. bench/Cargo.lock is not copied (the old tree resolves
+its own); build without --locked there the first time.
+"""
+import argparse, hashlib, json, pathlib, shutil, subprocess, sys
+
+ROOT = pathlib.Path(__file__).resolve().parents[1]
+FILES = ["bench/Cargo.toml", "bench/build.rs", "bench/src/bin/layer_baseline.rs", "bench/src/bin/g07_compare.rs"]
+DIRS = ["bench/src/g07"]
+
+
+def sha(path):
+    return hashlib.sha256(pathlib.Path(path).read_bytes()).hexdigest()
+
+
+def git(*args, cwd=ROOT):
+    return subprocess.run(["git", *args], cwd=cwd, check=True, capture_output=True, text=True).stdout.strip()
+
+
+def create(rev, target, refresh=False):
+    if refresh:
+        base = git("rev-parse", "HEAD", cwd=target)
+        patches = [{"file": p.name, "sha256": sha(p)} for p in sorted((ROOT / "bench/patches").glob("*.patch"))]
+    else:
+        if target.exists():
+            sys.exit(f"{target} exists; remove it first")
+        git("worktree", "add", "--detach", str(target), rev)
+        base = git("rev-parse", "HEAD", cwd=target)
+        patches = []
+        for patch in sorted((ROOT / "bench/patches").glob("*.patch")):
+            subprocess.run(["git", "apply", "--whitespace=nowarn", str(patch)], cwd=target, check=True)
+            patches.append({"file": patch.name, "sha256": sha(patch)})
+    files = []
+    srcs = list(FILES)
+    for d in DIRS:
+        srcs += sorted(str(p.relative_to(ROOT)).replace("\\", "/") for p in (ROOT / d).rglob("*") if p.is_file())
+    for rel in srcs:
+        dst = target / rel
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(ROOT / rel, dst)
+        files.append({"path": rel, "sha256": sha(dst)})
+    overlay = {
+        "base_revision": base,
+        "base_note": "clean checkout of base_revision plus the build-only patches below; not a pristine tree",
+        "patches": patches,
+        "overlay_from_revision": git("rev-parse", "HEAD"),
+        "overlay_files": files,
+    }
+    (target / "bench/overlay.json").write_text(json.dumps(overlay, indent=1))
+    print(json.dumps({k: overlay[k] for k in ("base_revision", "patches", "overlay_from_revision")}, indent=1))
+    print(f"\nbuild: python -B review/roadmap/check.py bench 3000 build --release --bin layer_baseline --bin g07_compare   (cwd {target})")
+
+
+def remove(target):
+    git("worktree", "remove", "--force", str(target))
+    print("removed", target)
+
+
+if __name__ == "__main__":
+    ap = argparse.ArgumentParser()
+    ap.add_argument("action", choices=["create", "refresh", "remove"])
+    ap.add_argument("--rev", default="b773fc0")
+    ap.add_argument("--dir", default=str(ROOT.parent / "trixdb-wt-prega"))
+    a = ap.parse_args()
+    d = pathlib.Path(a.dir).resolve()
+    remove(d) if a.action == "remove" else create(a.rev, d, a.action == "refresh")

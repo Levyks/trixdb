@@ -38,8 +38,7 @@ async fn measure(files: usize) -> Result<()> {
             "CREATE TABLE scale_t (id INTEGER PRIMARY KEY, ts TIMESTAMP NOT NULL, payload INTEGER) \
              PARTITION BY RANGE (ts) INTERVAL (NUMTOYMINTERVAL(1, 'MONTH'))",
             &[],
-        )
-        .await?;
+        )?;
 
     // One row per distinct month partition, so every insert activates one
     // more physical file. Months are spaced from 2020 onward.
@@ -53,9 +52,8 @@ async fn measure(files: usize) -> Result<()> {
                     i + 1
                 ),
                 &[],
-            )
-            .await?;
-        session.commit().await?;
+            )?;
+        session.commit()?;
     }
 
     // Begin latency: transaction begin includes the eager cross-file snapshot.
@@ -75,11 +73,10 @@ async fn measure(files: usize) -> Result<()> {
         let mut point_session = engine.session(SessionConfig::oracle());
         let start = Instant::now();
         let result = point_session
-            .execute("SELECT payload FROM scale_t WHERE id = 1", &[])
-            .await?;
+            .execute("SELECT payload FROM scale_t WHERE id = 1", &[])?;
         point_total += start.elapsed().as_micros();
         black_box(&result);
-        point_session.rollback().await?;
+        point_session.rollback()?;
     }
 
     // Pruned read: a range predicate that pruning reduces to one partition.
@@ -91,13 +88,12 @@ async fn measure(files: usize) -> Result<()> {
             .execute(
                 "SELECT payload FROM scale_t WHERE ts = TIMESTAMP '2020-01-15 00:00:00'",
                 &[],
-            )
-            .await?;
+            )?;
         pruned_total += start.elapsed().as_micros();
         if let Outcome::Rows(mut rows) = result.outcome {
             black_box(rows.next_row()?);
         }
-        pruned_session.rollback().await?;
+        pruned_session.rollback()?;
     }
 
     println!(

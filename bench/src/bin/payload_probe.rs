@@ -16,7 +16,6 @@ async fn main() {
             let mut session = db.session();
             session
                 .execute("CREATE TABLE payload_t(id NUMBER PRIMARY KEY, v VARCHAR(5000))", &[])
-                .await
                 .unwrap();
             let value = "x".repeat(size);
             // Warm.
@@ -26,18 +25,16 @@ async fn main() {
                         &format!("INSERT INTO payload_t VALUES({i}, '{}')", &value[..size.min(100)]),
                         &[],
                     )
-                    .await
                     .unwrap();
             }
-            session.execute("COMMIT", &[]).await.unwrap();
+            session.execute("COMMIT", &[]).unwrap();
             let start = Instant::now();
             let n = 200i64;
             for i in 50..50 + n {
                 session
                     .execute(&format!("INSERT INTO payload_t VALUES({i}, '{value}')"), &[])
-                    .await
                     .unwrap();
-                session.execute("COMMIT", &[]).await.unwrap();
+                session.execute("COMMIT", &[]).unwrap();
             }
             let elapsed = start.elapsed();
             println!(

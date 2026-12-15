@@ -5,13 +5,20 @@ edition = "2024"
 license = "Apache-2.0"
 publish = false
 default-run = "trixdb-bench"
+build = "build.rs"
 
 # This benchmark harness is deliberately a separate workspace so database
 # benchmark dependencies never become dependencies of the embedded trixdb crates.
 [workspace]
 
 [features]
+default = ["wire"]
+# TNS client/listener for the Wire layer (self-owned loopback listener + oracle-rs client).
+wire = ["trixdb/tns", "dep:oracle-rs"]
 join-profile = ["trixdb-sql/join-profile"]
+# Statement section clocks (trixdb-sql `test-support`). Off by default so Session numbers carry no section
+# timing; build one binary with and one without it for an instrumentation A/B pair.
+instrument = ["trixdb-sql/test-support"]
 duckdb = ["dep:duckdb"]
 jemalloc = ["dep:tikv-jemallocator"]
 mimalloc = ["dep:mimalloc"]
@@ -19,15 +26,23 @@ mimalloc = ["dep:mimalloc"]
 [profile.dev]
 incremental = false
 
+[build-dependencies]
+sha2 = "0.10"
+
 [dependencies]
 trixdb = { path = "../crates/trixdb" }
 # Explicit benchmark dependencies on the lower-level crates: the embedded
 # facade intentionally does not re-export engine internals, and the harness
 # needs durability modes, the parser and the key codec for microbenchmarks.
-trixdb-sql = { path = "../crates/trixdb-sql", features = ["test-support"] }
+trixdb-sql = { path = "../crates/trixdb-sql" }
 trixdb-core = { path = "../crates/trixdb-core" }
+trixdb-ir = { path = "../crates/trixdb-ir" }
 trixdb-storage = { path = "../crates/trixdb-storage" }
 anyhow = "1"
+redb = "2"
+sqlparser = "0.62"
+sha2 = "0.10"
+oracle-rs = { version = "0.1", optional = true }
 duckdb = { version = "1.20001.0", optional = true }
 tikv-jemallocator = { version = "0.6", optional = true }
 mimalloc = { version = "0.1", optional = true }
@@ -50,3 +65,51 @@ path = "src/bin/payload_probe.rs"
 [[bin]]
 name = "decode_probe"
 path = "src/bin/decode_probe.rs"
+
+[lib]
+name = "g07"
+path = "src/g07/mod.rs"
+
+[[bin]]
+name = "layer_baseline"
+path = "src/bin/layer_baseline.rs"
+
+[[bin]]
+name = "g07_compare"
+path = "src/bin/g07_compare.rs"
+
+
+[[bin]]
+name = "count_scan_probe"
+path = "src/bin/count_scan_probe.rs"
+required-features = ["instrument"]
+
+[[bin]]
+name = "covercheck"
+path = "src/bin/covercheck.rs"
+required-features = ["instrument"]
+
+[[bin]]
+name = "merge_probe"
+path = "src/bin/merge_probe.rs"
+required-features = ["instrument"]
+
+[[bin]]
+name = "probe_stats"
+path = "src/bin/probe_stats.rs"
+required-features = ["instrument"]
+
+[[bin]]
+name = "profile_hotpaths"
+path = "src/bin/profile_hotpaths.rs"
+required-features = ["instrument"]
+
+[[bin]]
+name = "section_probe"
+path = "src/bin/section_probe.rs"
+required-features = ["instrument"]
+
+[[bin]]
+name = "join_stats_probe"
+path = "src/bin/join_stats_probe.rs"
+required-features = ["instrument"]

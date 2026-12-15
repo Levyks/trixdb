@@ -5,16 +5,16 @@ use trixdb_sql::{Engine, SessionConfig};
 
 async fn seed(engine: &trixdb_sql::Engine, rows: i64) -> trixdb_sql::Session {
     let mut s = engine.session(SessionConfig::oracle());
-    s.execute("CREATE TABLE acct (id NUMBER PRIMARY KEY, branch NUMBER)", &[]).await.unwrap();
-    s.execute("CREATE TABLE audit (id NUMBER PRIMARY KEY, account_id NUMBER, amount NUMBER)", &[]).await.unwrap();
-    s.execute("CREATE INDEX idx_audit_acct ON audit (account_id)", &[]).await.unwrap();
-    let stmt = s.prepare("INSERT INTO acct (id, branch) VALUES (?, ?)").await.unwrap();
+    s.execute("CREATE TABLE acct (id NUMBER PRIMARY KEY, branch NUMBER)", &[]).unwrap();
+    s.execute("CREATE TABLE audit (id NUMBER PRIMARY KEY, account_id NUMBER, amount NUMBER)", &[]).unwrap();
+    s.execute("CREATE INDEX idx_audit_acct ON audit (account_id)", &[]).unwrap();
+    let stmt = s.prepare("INSERT INTO acct (id, branch) VALUES (?, ?)").unwrap();
     let batch: Vec<_> = (1..=rows).map(|i| vec![Value::Int64(i), Value::Int64(i % 10)]).collect();
-    s.execute_many(&stmt, &batch).await.unwrap();
-    let stmt = s.prepare("INSERT INTO audit (id, account_id, amount) VALUES (?, ?, ?)").await.unwrap();
+    s.execute_many(&stmt, &batch).unwrap();
+    let stmt = s.prepare("INSERT INTO audit (id, account_id, amount) VALUES (?, ?, ?)").unwrap();
     let batch: Vec<_> = (1..=rows).map(|i| vec![Value::Int64(i), Value::Int64((i % 5000) + 1), Value::Int64(i)]).collect();
-    s.execute_many(&stmt, &batch).await.unwrap();
-    s.commit().await.unwrap();
+    s.execute_many(&stmt, &batch).unwrap();
+    s.commit().unwrap();
     s
 }
 
@@ -33,13 +33,13 @@ async fn main() {
     for (label, s) in [("file", &mut fs), ("memory", &mut ms)] {
         // warmup
         for _ in 0..3 {
-            let r = s.execute(join_sql, &[]).await.unwrap();
+            let r = s.execute(join_sql, &[]).unwrap();
             if let trixdb_sql::prepared::Outcome::Rows(rows) = r.outcome { std::hint::black_box(rows.into_rows()); }
         }
         let start = Instant::now();
         let n = 200;
         for _ in 0..n {
-            let r = s.execute(join_sql, &[]).await.unwrap();
+            let r = s.execute(join_sql, &[]).unwrap();
             if let trixdb_sql::prepared::Outcome::Rows(rows) = r.outcome { std::hint::black_box(rows.into_rows()); }
         }
         println!("{label} join: {:.1}us/op", start.elapsed().as_micros() as f64 / n as f64);
@@ -47,23 +47,23 @@ async fn main() {
     // Decompose: point select on file vs memory — isolates probe-vs-scan.
     let point_sql = "SELECT id, branch FROM acct WHERE id = 100";
     for (label, s) in [("file", &mut fs), ("memory", &mut ms)] {
-        for _ in 0..3 { let r = s.execute(point_sql, &[]).await.unwrap(); drop(r); }
+        for _ in 0..3 { let r = s.execute(point_sql, &[]).unwrap(); drop(r); }
         let start = Instant::now();
         let n = 1000;
-        for _ in 0..n { let r = s.execute(point_sql, &[]).await.unwrap(); drop(r); }
+        for _ in 0..n { let r = s.execute(point_sql, &[]).unwrap(); drop(r); }
         println!("{label} point: {:.2}us/op", start.elapsed().as_micros() as f64 / n as f64);
     }
     // Decompose: pure index scan on file vs memory.
     let scan_sql = "SELECT COUNT(*) FROM audit WHERE account_id = 100";
     for (label, s) in [("file", &mut fs), ("memory", &mut ms)] {
         for _ in 0..3 {
-            let r = s.execute(scan_sql, &[]).await.unwrap();
+            let r = s.execute(scan_sql, &[]).unwrap();
             if let trixdb_sql::prepared::Outcome::Rows(rows) = r.outcome { std::hint::black_box(rows.into_rows()); }
         }
         let start = Instant::now();
         let n = 500;
         for _ in 0..n {
-            let r = s.execute(scan_sql, &[]).await.unwrap();
+            let r = s.execute(scan_sql, &[]).unwrap();
             if let trixdb_sql::prepared::Outcome::Rows(rows) = r.outcome { std::hint::black_box(rows.into_rows()); }
         }
         println!("{label} 1-key index count: {:.2}us/op", start.elapsed().as_micros() as f64 / n as f64);

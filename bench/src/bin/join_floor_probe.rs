@@ -10,24 +10,22 @@ fn main() {
         let engine = Engine::in_memory().unwrap();
         let mut session = engine.session(SessionConfig::oracle());
         session
-            .execute("CREATE TABLE bench_accounts(id NUMBER PRIMARY KEY, branch NUMBER, balance NUMBER)", &[])
-            .await.unwrap();
+            .execute("CREATE TABLE bench_accounts(id NUMBER PRIMARY KEY, branch NUMBER, balance NUMBER)", &[]).unwrap();
         session
-            .execute("CREATE TABLE bench_audit(id NUMBER PRIMARY KEY, account_id NUMBER, amount NUMBER)", &[])
-            .await.unwrap();
-        session.execute("CREATE INDEX idx_accounts_branch ON bench_accounts(branch)", &[]).await.unwrap();
-        session.execute("CREATE INDEX idx_audit_account ON bench_audit(account_id)", &[]).await.unwrap();
-        let ins_a = session.prepare("INSERT INTO bench_accounts VALUES(?, ?, ?)").await.unwrap();
+            .execute("CREATE TABLE bench_audit(id NUMBER PRIMARY KEY, account_id NUMBER, amount NUMBER)", &[]).unwrap();
+        session.execute("CREATE INDEX idx_accounts_branch ON bench_accounts(branch)", &[]).unwrap();
+        session.execute("CREATE INDEX idx_audit_account ON bench_audit(account_id)", &[]).unwrap();
+        let ins_a = session.prepare("INSERT INTO bench_accounts VALUES(?, ?, ?)").unwrap();
         let batch: Vec<Vec<Value>> = (1..=500i64)
             .map(|i| vec![Value::Int64(i), Value::Int64(i % 10), Value::Int64(i * 3)])
             .collect();
-        session.execute_many(&ins_a, &batch).await.unwrap();
-        let ins_t = session.prepare("INSERT INTO bench_audit VALUES(?, ?, ?)").await.unwrap();
+        session.execute_many(&ins_a, &batch).unwrap();
+        let ins_t = session.prepare("INSERT INTO bench_audit VALUES(?, ?, ?)").unwrap();
         let batch: Vec<Vec<Value>> = (1..=500i64)
             .map(|i| vec![Value::Int64(i), Value::Int64((i * 37 % 500) + 1), Value::Int64(i)])
             .collect();
-        session.execute_many(&ins_t, &batch).await.unwrap();
-        session.execute("COMMIT", &[]).await.unwrap();
+        session.execute_many(&ins_t, &batch).unwrap();
+        session.execute("COMMIT", &[]).unwrap();
 
         let cases: Vec<(&str, String)> = vec![
             ("join, no outer rows", "SELECT COUNT(*) FROM bench_accounts a JOIN bench_audit t ON t.account_id = a.id WHERE a.branch = 999".into()),
@@ -41,7 +39,7 @@ fn main() {
             for round in 0..10 {
                 let start = Instant::now();
                 for _ in 0..30 {
-                    let _ = session.execute(sql, &[]).await.unwrap();
+                    let _ = session.execute(sql, &[]).unwrap();
                 }
                 if round >= 2 {
                     times.push(start.elapsed().as_secs_f64() * 1e6 / 30.0);

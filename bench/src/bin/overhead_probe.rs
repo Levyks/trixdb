@@ -7,19 +7,19 @@ use trixdb_sql::{Engine, SessionConfig};
 async fn main() {
     let engine = Engine::in_memory().unwrap();
     let mut s = engine.session(SessionConfig::oracle());
-    s.execute("CREATE TABLE pt (id NUMBER PRIMARY KEY, v NUMBER)", &[]).await.unwrap();
-    let stmt = s.prepare("INSERT INTO pt (id, v) VALUES (?, ?)").await.unwrap();
+    s.execute("CREATE TABLE pt (id NUMBER PRIMARY KEY, v NUMBER)", &[]).unwrap();
+    let stmt = s.prepare("INSERT INTO pt (id, v) VALUES (?, ?)").unwrap();
     let rows: Vec<_> = (1..=100i64).map(|i| vec![Value::Int64(i), Value::Int64(i)]).collect();
-    s.execute_many(&stmt, &rows).await.unwrap();
-    s.commit().await.unwrap();
+    s.execute_many(&stmt, &rows).unwrap();
+    s.commit().unwrap();
 
     let n = 3000u64;
     async fn measure(s: &mut trixdb_sql::Session, label: &str, sql: &str, n: u64) {
-        let q = s.prepare(sql).await.unwrap();
-        for _ in 0..50 { let r = s.execute_prepared(&q, &[]).await.unwrap(); drop(r); }
+        let q = s.prepare(sql).unwrap();
+        for _ in 0..50 { let r = s.execute_prepared(&q, &[]).unwrap(); drop(r); }
         let start = Instant::now();
         for _ in 0..n {
-            let r = s.execute_prepared(&q, &[]).await.unwrap();
+            let r = s.execute_prepared(&q, &[]).unwrap();
             if let trixdb_sql::prepared::Outcome::Rows(rows) = r.outcome {
                 std::hint::black_box(rows.into_rows().unwrap().len());
             }
@@ -33,11 +33,11 @@ async fn main() {
     measure(&mut s, "count whole tiny table", "SELECT COUNT(*) FROM pt", n).await;
 
     // Bind-carrying variant: does bind substitution cost?
-    let q = s.prepare("SELECT id, v FROM pt WHERE id = ?").await.unwrap();
-    for _ in 0..50 { let r = s.execute_prepared(&q, &[Value::Int64(50)]).await.unwrap(); drop(r); }
+    let q = s.prepare("SELECT id, v FROM pt WHERE id = ?").unwrap();
+    for _ in 0..50 { let r = s.execute_prepared(&q, &[Value::Int64(50)]).unwrap(); drop(r); }
     let start = Instant::now();
     for _ in 0..n {
-        let r = s.execute_prepared(&q, &[Value::Int64(50)]).await.unwrap();
+        let r = s.execute_prepared(&q, &[Value::Int64(50)]).unwrap();
         if let trixdb_sql::prepared::Outcome::Rows(rows) = r.outcome {
             std::hint::black_box(rows.into_rows().unwrap().len());
         }

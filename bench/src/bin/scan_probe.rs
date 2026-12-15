@@ -74,7 +74,7 @@ async fn run() -> Result<()> {
                 let value = vec![b'x'; 40];
                 txn.put(1, key, value);
             }
-            txn.commit().await?;
+            txn.commit()?;
         }
         // Measure the merged streaming scan.
         let started = Instant::now();
@@ -103,20 +103,17 @@ async fn run() -> Result<()> {
         .execute(
             "CREATE TABLE probe_big (id NUMBER PRIMARY KEY, amount NUMBER, label VARCHAR2(40))",
             &[],
-        )
-        .await?;
-    session.commit().await?;
+        )?;
+    session.commit()?;
     let insert = session
-        .prepare("INSERT INTO probe_big VALUES (?, ?, ?)")
-        .await?;
+        .prepare("INSERT INTO probe_big VALUES (?, ?, ?)")?;
     let mut base = 1i64;
     while base <= ROWS {
         let rows = batch_rows(base, 1000.min(ROWS - base + 1));
         session
             .execute_many(&insert, &rows)
-            .await
             .map_err(|e| anyhow::anyhow!(e.error.to_string()))?;
-        session.commit().await?;
+        session.commit()?;
         base += 1000;
     }
     println!("seeded {ROWS} rows (file mode)");
@@ -124,8 +121,7 @@ async fn run() -> Result<()> {
     // Layer 2: COUNT(*).
     let ns = measure_min!(ITERS, {
         let outcome = session
-            .execute("SELECT COUNT(*) FROM probe_big", &[])
-            .await?;
+            .execute("SELECT COUNT(*) FROM probe_big", &[])?;
         let Outcome::Rows(rows) = outcome.outcome else {
             panic!()
         };
@@ -136,8 +132,7 @@ async fn run() -> Result<()> {
     // Layer 3: SUM(amount).
     let ns = measure_min!(ITERS, {
         let outcome = session
-            .execute("SELECT SUM(amount) FROM probe_big", &[])
-            .await?;
+            .execute("SELECT SUM(amount) FROM probe_big", &[])?;
         let Outcome::Rows(rows) = outcome.outcome else {
             panic!()
         };
@@ -148,8 +143,7 @@ async fn run() -> Result<()> {
     // Layer 4: full materialization.
     let ns = measure_min!(ITERS, {
         let outcome = session
-            .execute("SELECT amount, label FROM probe_big", &[])
-            .await?;
+            .execute("SELECT amount, label FROM probe_big", &[])?;
         let Outcome::Rows(rows) = outcome.outcome else {
             panic!()
         };
@@ -165,26 +159,22 @@ async fn run() -> Result<()> {
         .execute(
             "CREATE TABLE probe_big (id NUMBER PRIMARY KEY, amount NUMBER, label VARCHAR2(40))",
             &[],
-        )
-        .await?;
-    msession.commit().await?;
+        )?;
+    msession.commit()?;
     let insert = msession
-        .prepare("INSERT INTO probe_big VALUES (?, ?, ?)")
-        .await?;
+        .prepare("INSERT INTO probe_big VALUES (?, ?, ?)")?;
     let mut base = 1i64;
     while base <= ROWS {
         let rows = batch_rows(base, 1000.min(ROWS - base + 1));
         msession
             .execute_many(&insert, &rows)
-            .await
             .map_err(|e| anyhow::anyhow!(e.error.to_string()))?;
-        msession.commit().await?;
+        msession.commit()?;
         base += 1000;
     }
     let ns = measure_min!(ITERS, {
         let outcome = msession
-            .execute("SELECT COUNT(*) FROM probe_big", &[])
-            .await?;
+            .execute("SELECT COUNT(*) FROM probe_big", &[])?;
         let Outcome::Rows(rows) = outcome.outcome else {
             panic!()
         };
@@ -193,8 +183,7 @@ async fn run() -> Result<()> {
     println!("layer5 COUNT(*) memory backend: {ns} ns/row (min)");
     let ns = measure_min!(ITERS, {
         let outcome = msession
-            .execute("SELECT SUM(amount) FROM probe_big", &[])
-            .await?;
+            .execute("SELECT SUM(amount) FROM probe_big", &[])?;
         let Outcome::Rows(rows) = outcome.outcome else {
             panic!()
         };

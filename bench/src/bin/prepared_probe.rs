@@ -20,17 +20,15 @@ async fn run() -> Result<()> {
     let engine = Engine::in_memory()?;
     let mut session = engine.session(SessionConfig::oracle());
     session
-        .execute("CREATE TABLE items (id NUMBER PRIMARY KEY, v NUMBER)", &[])
-        .await?;
+        .execute("CREATE TABLE items (id NUMBER PRIMARY KEY, v NUMBER)", &[])?;
     for index in 0..1000i64 {
         session
             .execute(
                 "INSERT INTO items (id, v) VALUES (?, ?)",
                 &[Value::Int64(index), Value::Int64(index)],
-            )
-            .await?;
+            )?;
     }
-    session.execute("COMMIT", &[]).await?;
+    session.execute("COMMIT", &[])?;
 
     const ROUNDS: u64 = 2000;
 
@@ -39,20 +37,18 @@ async fn run() -> Result<()> {
     for index in 0..ROUNDS {
         let key = (index % 1000) as i64;
         let result = session
-            .execute("SELECT v FROM items WHERE id = ?", &[Value::Int64(key)])
-            .await?;
+            .execute("SELECT v FROM items WHERE id = ?", &[Value::Int64(key)])?;
         debug_assert!(matches!(result.outcome, Outcome::Rows(_)));
     }
     let text_select = start.elapsed().as_micros() as f64 / ROUNDS as f64;
 
     // Prepared-hot point select.
-    let stmt = session.prepare("SELECT v FROM items WHERE id = ?").await?;
+    let stmt = session.prepare("SELECT v FROM items WHERE id = ?")?;
     let start = Instant::now();
     for index in 0..ROUNDS {
         let key = (index % 1000) as i64;
         let execution = session
-            .execute_prepared(&stmt, &[Value::Int64(key)])
-            .await?;
+            .execute_prepared(&stmt, &[Value::Int64(key)])?;
         let Outcome::Rows(mut cursor) = execution.outcome else {
             panic!()
         };
@@ -68,26 +64,23 @@ async fn run() -> Result<()> {
             .execute(
                 "INSERT INTO items (id, v) VALUES (?, ?)",
                 &[Value::Int64(10_000 + index as i64), Value::Int64(1)],
-            )
-            .await?;
+            )?;
     }
-    session.execute("ROLLBACK", &[]).await?;
+    session.execute("ROLLBACK", &[])?;
     let text_insert = start.elapsed().as_micros() as f64 / ROUNDS as f64;
 
     // Prepared point insert.
     let insert = session
-        .prepare("INSERT INTO items (id, v) VALUES (?, ?)")
-        .await?;
+        .prepare("INSERT INTO items (id, v) VALUES (?, ?)")?;
     let start = Instant::now();
     for index in 0..ROUNDS {
         session
             .execute_prepared(
                 &insert,
                 &[Value::Int64(20_000 + index as i64), Value::Int64(1)],
-            )
-            .await?;
+            )?;
     }
-    session.execute("ROLLBACK", &[]).await?;
+    session.execute("ROLLBACK", &[])?;
     let prepared_insert = start.elapsed().as_micros() as f64 / ROUNDS as f64;
 
     println!("workload,text_us,prepared_us,ratio");
