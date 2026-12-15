@@ -143,7 +143,7 @@ impl Engine {
                 "bootstrap admin password cannot be empty".into(),
             ));
         }
-        let normalized = crate::ident::fold_unquoted(trimmed, crate::Dialect::Oracle);
+        let normalized = crate::ident::fold_unquoted(trimmed, trixdb_core::Dialect::Oracle);
         let _gate = self.inner.schema_admission.write_owned();
         if let Some(existing) = self.catalog().pin().principal(&normalized) {
             return match existing.kind {

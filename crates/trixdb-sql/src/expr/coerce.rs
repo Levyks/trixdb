@@ -2,8 +2,8 @@
 
 use trixdb_core::{DataType, DbError, Decimal, Value};
 
-use crate::datetime::{parse_timestamp, parse_timestamp_tz};
-use crate::numeric::parse_exact_decimal;
+use trixdb_core::datetime::{parse_timestamp, parse_timestamp_tz};
+use trixdb_core::numeric::parse_exact_decimal;
 
 use super::BoundExpr;
 

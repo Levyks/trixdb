@@ -199,7 +199,7 @@ pub(crate) fn encode_value(value: &Value, oracle_type: u8, oci: bool) -> Result<
                 encode::encode_oracle_timestamp(local, None)
             }
         }
-        (Value::Time(v), _) => trixdb_sql::datetime::time_to_string(*v).into_bytes(),
+        (Value::Time(v), _) => trixdb_core::datetime::time_to_string(*v).into_bytes(),
         (Value::IntervalYm(v), _) => encode::encode_interval_year_to_month(*v),
         (Value::IntervalDs(v), _) => encode::encode_interval_day_to_second(0, 0, *v),
         (Value::Null, _) => unreachable!(),

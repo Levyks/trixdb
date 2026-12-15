@@ -7,7 +7,8 @@ use std::time::Instant;
 use trixdb_core::{DataType, Row, Value};
 use trixdb_sql::catalog::{Catalog, ColumnDef, TableDef};
 use trixdb_sql::rowstore::{LazyScan, write_row_and_indexes};
-use trixdb_sql::{Dialect, SessionConfig};
+use trixdb_core::Dialect;
+use trixdb_sql::{SessionConfig};
 use trixdb_storage::{Storage, Visit};
 
 const ROWS: i64 = 100_000;

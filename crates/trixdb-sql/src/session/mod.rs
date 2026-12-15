@@ -258,7 +258,7 @@ impl Engine {
                             retention_lock.as_ref(),
                             &schema_admission,
                             &schema_generation,
-                            crate::datetime::now_micros(),
+                            trixdb_core::datetime::now_micros(),
                         ) {
                             tracing::warn!(%error, "background retention pass failed");
                         }
@@ -306,7 +306,7 @@ impl Engine {
             invalidated: false,
             namespace_ensured: false,
             pinned_catalog: None,
-            cancel_handle: crate::cancel::CancelHandle::default(),
+            cancel_handle: trixdb_core::cancel::CancelHandle::default(),
             sequence_currval: crate::seqproj::SequenceCurrval::new(),
             ddl_private_txn: false,
             pending_commit: None,
@@ -332,7 +332,7 @@ impl Engine {
     /// catalog-removal commit succeeds; redb unlinks files when the last old
     /// snapshot handle is dropped.
     pub fn run_retention_now(&self) -> Result<u64, DbError> {
-        self.run_retention_at(crate::datetime::now_micros())
+        self.run_retention_at(trixdb_core::datetime::now_micros())
     }
 
     /// Run one retention pass with an explicit clock reading, in microseconds
@@ -638,10 +638,10 @@ pub enum IsolationLevel {
 impl IsolationLevel {
     /// What a session of `dialect` starts with: Oracle reads committed data
     /// per statement, MySQL (REPEATABLE READ) one cut per transaction.
-    pub(crate) fn default_for(dialect: crate::Dialect) -> Self {
+    pub(crate) fn default_for(dialect: trixdb_core::Dialect) -> Self {
         match dialect {
-            crate::Dialect::Oracle => Self::ReadCommitted,
-            crate::Dialect::MySql => Self::Snapshot,
+            trixdb_core::Dialect::Oracle => Self::ReadCommitted,
+            trixdb_core::Dialect::MySql => Self::Snapshot,
         }
     }
 }
@@ -660,54 +660,6 @@ thread_local! {
     static ST_EXEC: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     static ST_CLOSE: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     static ST_COUNT: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
-    static ST_EXTRA: std::cell::Cell<[u64; 16]> = const { std::cell::Cell::new([0; 16]) };
-}
-
-/// Fine-grained section counters for decomposing executor interiors (P8.1).
-/// Slots are assigned per measurement campaign in the probing binary; the
-/// production build compiles every use away with the test-support gate.
-#[cfg(feature = "test-support")]
-pub(crate) fn st_add_extra(idx: usize, nanos: u64) {
-    ST_EXTRA.with(|c| {
-        let mut v = c.get();
-        v[idx] += nanos;
-        c.set(v);
-    });
-}
-
-#[cfg(not(feature = "test-support"))]
-pub(crate) fn st_add_extra(_idx: usize, _nanos: u64) {}
-
-/// Read the fine-section accumulators on this thread.
-#[cfg(feature = "test-support")]
-pub fn stmt_extra_times() -> [u64; 16] {
-    ST_EXTRA.with(|c| c.get())
-}
-
-#[cfg(not(feature = "test-support"))]
-pub fn stmt_extra_times() -> [u64; 16] {
-    [0; 16]
-}
-
-/// Section clock shared with executor modules â€” same zero-cost gate.
-#[cfg(all(feature = "test-support", not(target_arch = "wasm32")))]
-pub(crate) fn st_clock_pub() -> Option<std::time::Instant> {
-    Some(std::time::Instant::now())
-}
-
-#[cfg(not(all(feature = "test-support", not(target_arch = "wasm32"))))]
-pub(crate) fn st_clock_pub() -> Option<std::time::Instant> {
-    None
-}
-
-#[cfg(all(feature = "test-support", not(target_arch = "wasm32")))]
-pub(crate) fn st_elapsed_pub(clock: Option<std::time::Instant>) -> u64 {
-    clock.map(|c| c.elapsed().as_nanos() as u64).unwrap_or(0)
-}
-
-#[cfg(not(all(feature = "test-support", not(target_arch = "wasm32"))))]
-pub(crate) fn st_elapsed_pub(_clock: Option<std::time::Instant>) -> u64 {
-    0
 }
 
 #[cfg(feature = "test-support")]
@@ -746,7 +698,6 @@ pub fn reset_stmt_section_times() {
     for key in [&ST_ENTRY, &ST_PLAN, &ST_EXEC, &ST_CLOSE, &ST_COUNT] {
         key.with(|c| c.set(0));
     }
-    ST_EXTRA.with(|c| c.set([0; 16]));
 }
 
 /// Read the accumulated statement-section counters on this thread.
@@ -825,7 +776,7 @@ pub struct Session {
     pub(super) pinned_catalog: Option<Arc<crate::catalog::CatalogState>>,
     /// Session-stable cancellation slot: the wire layer holds a clone and
     /// cancels whatever statement generation is in flight right now.
-    pub(super) cancel_handle: crate::cancel::CancelHandle,
+    pub(super) cancel_handle: trixdb_core::cancel::CancelHandle,
     /// Destructive schema generation captured when the current transaction
     /// began. A commit that finds the generation advanced must be rejected:
     /// the transaction's reads and writes were planned against object
@@ -851,7 +802,7 @@ pub struct Session {
     pub(super) dbms_output: crate::plsql::DbmsOutputBuffer,
     /// Set while an anonymous block runs: the token all its statements share.
     /// Autocommit waits until the block ends.
-    pub(super) block_cancel: Option<crate::cancel::Cancel>,
+    pub(super) block_cancel: Option<trixdb_core::cancel::Cancel>,
     /// Refuse every statement that would change data or definitions.
     pub(super) read_only: bool,
     /// `SET TRANSACTION READ ONLY` for the current transaction.
@@ -859,7 +810,7 @@ pub struct Session {
 }
 
 
-pub(super) struct CancelSlotGuard(Option<crate::cancel::CancelHandle>);
+pub(super) struct CancelSlotGuard(Option<trixdb_core::cancel::CancelHandle>);
 impl CancelSlotGuard {
     /// Transfer cancellation ownership out of the statement boundary: used
     /// when a streaming cursor escapes execute â€” the cursor's own guard
@@ -890,7 +841,7 @@ impl Session {
     /// Cancellation handle for the in-flight statement. Cloning shares the
     /// same generation slot; cancelling between statements is a no-op, and a
     /// signal never reaches into a future statement.
-    pub fn cancellation(&self) -> crate::cancel::CancelHandle {
+    pub fn cancellation(&self) -> trixdb_core::cancel::CancelHandle {
         self.cancel_handle.clone()
     }
 

@@ -16,7 +16,7 @@
 pub mod mysql;
 pub mod oracle;
 
-use crate::Dialect;
+use trixdb_core::Dialect;
 
 /// Where NULLs sort relative to non-NULL values.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

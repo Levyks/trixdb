@@ -31,14 +31,4 @@ async fn main() {
     println!("close:    {:.2}us/op", t.close_nanos as f64 / t.statements as f64 / 1000.0);
     let accounted = (t.entry_nanos + t.exec_nanos + t.close_nanos) as f64 / t.statements as f64 / 1000.0;
     println!("accounted: {:.2}us/op", accounted);
-    let e = trixdb_sql::session::stmt_extra_times();
-    let n = t.statements as f64;
-    println!("simple-select interior:");
-    println!("  predicate instantiation: {:.3}us/op", e[0] as f64 / n / 1000.0);
-    println!("  partition resolution:    {:.3}us/op", e[1] as f64 / n / 1000.0);
-    println!("  frozen capture:          {:.3}us/op", e[2] as f64 / n / 1000.0);
-    println!("  scan+decode:             {:.3}us/op", e[3] as f64 / n / 1000.0);
-    println!("  residual+projection:     {:.3}us/op", e[4] as f64 / n / 1000.0);
-    println!("  scan interior: storage get {:.3}us/op, row decode {:.3}us/op", e[5] as f64 / n / 1000.0, e[6] as f64 / n / 1000.0);
-    println!("  scan glue: analyze_pred {:.3}us/op, key encode {:.3}us/op", e[7] as f64 / n / 1000.0, e[8] as f64 / n / 1000.0);
 }

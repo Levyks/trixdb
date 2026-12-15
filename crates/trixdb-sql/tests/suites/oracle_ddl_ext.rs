@@ -14,7 +14,8 @@ use trixdb_sql::ddl::{
 };
 use trixdb_sql::parser::parse_statement;
 use trixdb_sql::prepared::Outcome;
-use trixdb_sql::{Dialect, Engine, SessionConfig};
+use trixdb_core::Dialect;
+use trixdb_sql::{Engine, SessionConfig};
 
 fn rows(session: &mut trixdb_sql::Session, sql: &str) -> Vec<Vec<Value>> {
     let Outcome::Rows(mut cursor) = session

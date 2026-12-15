@@ -3,7 +3,7 @@
 use sqlparser::ast::{Ident, ObjectName, ObjectNamePart};
 use trixdb_core::DbError;
 
-use crate::config::Dialect;
+use trixdb_core::Dialect;
 
 /// Normalize one parsed identifier to its canonical lookup key. Architecture
 /// invariant 2 framing: the uppercase-folded unquoted key is NOT identity —

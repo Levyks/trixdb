@@ -731,8 +731,8 @@ fn encode_creation(creation: &crate::config::CreationContext) -> Vec<u8> {
     w.raw(
         1,
         &[match creation.dialect {
-            crate::config::Dialect::Oracle => 1u8,
-            crate::config::Dialect::MySql => 2u8,
+            trixdb_core::Dialect::Oracle => 1u8,
+            trixdb_core::Dialect::MySql => 2u8,
         }],
     );
     w.strf(2, &creation.schema);
@@ -744,8 +744,8 @@ fn decode_creation(data: &[u8]) -> Result<crate::config::CreationContext, DbErro
     let r = TlvReader::parse(data)?;
     r.reject_unknown(&[1, 2, 3])?;
     let dialect = match r.required(1)? {
-        [1] => crate::config::Dialect::Oracle,
-        [2] => crate::config::Dialect::MySql,
+        [1] => trixdb_core::Dialect::Oracle,
+        [2] => trixdb_core::Dialect::MySql,
         other => {
             return Err(corrupt(format!(
                 "unknown creation dialect tag {}",

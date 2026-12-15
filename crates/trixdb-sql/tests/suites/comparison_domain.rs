@@ -413,7 +413,7 @@ fn cmp_sort_is_a_total_order() {
 fn numeric_domain_equal_values_share_hashes() {
     use trixdb_core::Decimal;
     use std::str::FromStr;
-    use trixdb_sql::numeric::{NumericDomain, coerce_numeric, domain_value_eq, domain_value_hash};
+    use trixdb_core::numeric::{NumericDomain, coerce_numeric, domain_value_eq, domain_value_hash};
     let corpus = algebra_corpus();
     for domain in [
         NumericDomain::Int,

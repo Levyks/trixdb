@@ -154,7 +154,7 @@ pub fn gather(
     txn: &trixdb_storage::Transaction,
     catalog: &crate::catalog::CatalogState,
     table: &Arc<crate::catalog::TableDef>,
-    cancel: &crate::cancel::Cancel,
+    cancel: &trixdb_core::cancel::Cancel,
 ) -> Result<TableStats, DbError> {
     let mut wanted: Vec<usize> = table
         .physical_indexes()

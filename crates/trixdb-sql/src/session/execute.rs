@@ -74,7 +74,7 @@ pub(crate) struct StatementEnv<'a> {
     pub(crate) catalog_pin: &'a std::sync::Arc<crate::catalog::CatalogState>,
     /// Cooperative cancellation token of the executing statement, threaded
     /// into scan and blocking operators.
-    pub(crate) cancel: crate::cancel::Cancel,
+    pub(crate) cancel: trixdb_core::cancel::Cancel,
     /// Uncommitted table churn in this transaction, visible only to the owning session.
     pub(crate) pending_stat_churn: &'a std::collections::BTreeMap<u32, u64>,
     pub(crate) read_committed: bool,
@@ -232,7 +232,7 @@ impl Session {
         // Anonymous PL/SQL blocks route to the procedural executor before any
         // SQL parsing â€” DECLARE/BEGIN never reach sqlparser. Oracle dialect
         // only; the detection is lexical (first significant word).
-        if matches!(self.config.dialect, crate::Dialect::Oracle) {
+        if matches!(self.config.dialect, trixdb_core::Dialect::Oracle) {
             if crate::plsql::is_plsql_block(sql) {
                 return self.execute_block(sql, binds);
             }
@@ -240,7 +240,7 @@ impl Session {
                 return self.execute_block(&block, binds);
             }
         }
-        if matches!(self.config.dialect, crate::Dialect::MySql)
+        if matches!(self.config.dialect, trixdb_core::Dialect::MySql)
             && let Some(execution) = self.try_mysql_session_statement(sql)?
         {
             return Ok(execution);
@@ -555,7 +555,7 @@ impl Session {
         let (cancel, slot_guard) = match &self.block_cancel {
             Some(cancel) => (cancel.clone(), CancelSlotGuard(None)),
             None => {
-                let (cancel, signal) = crate::cancel::Cancel::new();
+                let (cancel, signal) = trixdb_core::cancel::Cancel::new();
                 self.cancel_handle.install(signal);
                 (cancel, CancelSlotGuard(Some(self.cancel_handle.clone())))
             }
@@ -617,7 +617,7 @@ impl Session {
                         ) => {}
                         sqlparser::ast::TransactionMode::AccessMode(
                             sqlparser::ast::TransactionAccessMode::ReadOnly,
-                        ) if self.config.dialect == crate::Dialect::Oracle => {
+                        ) if self.config.dialect == trixdb_core::Dialect::Oracle => {
                             read_only = true;
                         }
                         sqlparser::ast::TransactionMode::IsolationLevel(level) => match level {
@@ -625,7 +625,7 @@ impl Session {
                                 requested_iso = Some(IsolationLevel::ReadCommitted);
                             }
                             sqlparser::ast::TransactionIsolationLevel::Serializable
-                                if self.config.dialect == crate::Dialect::Oracle =>
+                                if self.config.dialect == trixdb_core::Dialect::Oracle =>
                             {
                                 requested_iso = Some(IsolationLevel::Snapshot);
                             }
@@ -1569,7 +1569,7 @@ impl Session {
         } else {
             None
         };
-        let (cancel, signal) = crate::cancel::Cancel::new();
+        let (cancel, signal) = trixdb_core::cancel::Cancel::new();
         self.cancel_handle.install(signal);
         let _slot_guard = CancelSlotGuard(Some(self.cancel_handle.clone()));
         let has_sequence = insert_values_has_sequence(insert);
@@ -1937,7 +1937,7 @@ impl Session {
             // this â€” sqlparser's Oracle dialect does not even produce these
             // statement shapes, and the gate is explicit regardless.
             Statement::ShowTables { .. } | Statement::ShowColumns { .. } | Statement::ShowCreate { .. }
-                if matches!(config.dialect, crate::Dialect::MySql) =>
+                if matches!(config.dialect, trixdb_core::Dialect::MySql) =>
             {
                 let (schema, rows) = crate::sysrel::mysql::execute_show(
                     &parsed.statement,

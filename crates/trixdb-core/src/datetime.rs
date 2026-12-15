@@ -1,7 +1,7 @@
 //! UTC timestamp parsing and formatting helpers.
 
 use chrono::{DateTime, NaiveDate, NaiveDateTime, NaiveTime, Utc};
-use trixdb_core::DbError;
+use crate::DbError;
 
 pub fn now_micros() -> i64 {
     Utc::now().timestamp_micros()

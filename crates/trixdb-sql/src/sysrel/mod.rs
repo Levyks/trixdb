@@ -37,7 +37,8 @@ use trixdb_core::{ColumnMeta, DbError, Row};
 use trixdb_storage::Transaction;
 
 use crate::catalog::CatalogState;
-use crate::config::{Dialect, SessionConfig};
+use trixdb_core::Dialect;
+use crate::config::SessionConfig;
 
 /// What the engine offers a system relation at scan time. `txn` is the
 /// transaction-consistent read position — the same frozen snapshot storage
@@ -48,7 +49,7 @@ pub struct ScanContext<'a> {
     pub txn: &'a Transaction,
     pub session: &'a SessionConfig,
     pub catalog_pin: Option<Arc<CatalogState>>,
-    pub cancel: crate::cancel::Cancel,
+    pub cancel: trixdb_core::cancel::Cancel,
     pub explain_only: bool,
 }
 
@@ -130,7 +131,7 @@ pub fn resolve(
 pub struct SystemRelationExec {
     schema: Vec<ColumnMeta>,
     rows: RowStream,
-    cancel: crate::cancel::Cancel,
+    cancel: trixdb_core::cancel::Cancel,
     poll_counter: usize,
 }
 
@@ -139,12 +140,12 @@ impl SystemRelationExec {
         Self {
             schema,
             rows,
-            cancel: crate::cancel::Cancel::never(),
+            cancel: trixdb_core::cancel::Cancel::never(),
             poll_counter: 0,
         }
     }
 
-    pub fn with_cancel(mut self, cancel: crate::cancel::Cancel) -> Self {
+    pub fn with_cancel(mut self, cancel: trixdb_core::cancel::Cancel) -> Self {
         self.cancel = cancel;
         self
     }

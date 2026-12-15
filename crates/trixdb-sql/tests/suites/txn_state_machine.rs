@@ -223,7 +223,7 @@ fn set_transaction_accepts_only_the_supported_model() {
         // also locks what it reads, which the engine does not do.
         let serializable =
             session.execute("SET TRANSACTION ISOLATION LEVEL SERIALIZABLE", &[]);
-        if engine_dialect == trixdb_sql::Dialect::Oracle {
+        if engine_dialect == trixdb_core::Dialect::Oracle {
             serializable.unwrap();
         } else {
             assert!(serializable.unwrap_err().to_string().contains("not supported"));
@@ -236,7 +236,7 @@ fn set_transaction_accepts_only_the_supported_model() {
             "isolation clause must fail: {err}"
         );
         let read_only = session.execute("SET TRANSACTION READ ONLY", &[]);
-        if engine_dialect == trixdb_sql::Dialect::Oracle {
+        if engine_dialect == trixdb_core::Dialect::Oracle {
             read_only.unwrap();
             session.commit().unwrap();
         } else {

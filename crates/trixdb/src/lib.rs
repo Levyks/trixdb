@@ -66,8 +66,9 @@ pub use trixdb_server_tns::{AsyncRuntime, Credentials, TnsError, TnsHandle, TnsO
 pub use trixdb_server_tns::SmolRuntime;
 #[cfg(feature = "tns")]
 pub use trixdb_server_tns::TokioRuntime;
+pub use trixdb_core::Dialect;
 pub use trixdb_sql::{
-    Dialect, EngineOptions, Execution, MutationResult, Outcome, QueryCursor, Session,
+    EngineOptions, Execution, MutationResult, Outcome, QueryCursor, Session,
     SessionConfig, StatementKind,
 };
 pub use trixdb_sql::prepared;
@@ -175,8 +176,8 @@ pub struct TransactionGuard<'s> {
 impl<'s> TransactionGuard<'s> {
     pub fn begin(session: &'s mut Session) -> Result<Self, DbError> {
         let sql = match session.config().dialect {
-            trixdb_sql::Dialect::Oracle => "SET TRANSACTION READ WRITE",
-            trixdb_sql::Dialect::MySql => "START TRANSACTION",
+            trixdb_core::Dialect::Oracle => "SET TRANSACTION READ WRITE",
+            trixdb_core::Dialect::MySql => "START TRANSACTION",
         };
         session.execute(sql, &[])?;
         Ok(Self {

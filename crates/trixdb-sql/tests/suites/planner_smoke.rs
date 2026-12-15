@@ -5,7 +5,8 @@ use trixdb_sql::executor::collect;
 use trixdb_sql::parser::parse_statement;
 use trixdb_sql::planner::{ReadContext, plan_query};
 use trixdb_sql::rowstore::write_row_and_indexes;
-use trixdb_sql::{Dialect, SessionConfig};
+use trixdb_core::Dialect;
+use trixdb_sql::{SessionConfig};
 use trixdb_storage::Storage;
 
 fn table(id: u32, name: &str, columns: Vec<ColumnDef>, primary_key: Vec<usize>) -> TableDef {
@@ -112,7 +113,7 @@ fn query_rows(storage: &Storage, catalog: &Catalog, sql: &str) -> Vec<Row> {
         explain_only: false,
         view_path: &[],
         instr: None,
-        cancel: trixdb_sql::cancel::Cancel::never(),
+        cancel: trixdb_core::cancel::Cancel::never(),
         subquery_outer: None,
         outer_used_out: None,
         storage: None,

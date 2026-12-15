@@ -23,7 +23,7 @@ impl Session {
         let (cancel, slot_guard) = match &outer {
             Some(cancel) => (cancel.clone(), CancelSlotGuard(None)),
             None => {
-                let (cancel, signal) = crate::cancel::Cancel::new();
+                let (cancel, signal) = trixdb_core::cancel::Cancel::new();
                 self.cancel_handle.install(signal);
                 (cancel, CancelSlotGuard(Some(self.cancel_handle.clone())))
             }
@@ -132,7 +132,7 @@ impl Session {
         let cancel = self
             .block_cancel
             .clone()
-            .unwrap_or_else(crate::cancel::Cancel::never);
+            .unwrap_or_else(trixdb_core::cancel::Cancel::never);
         let txn = self.txn.as_mut().expect("transaction ensured");
         let gathered = crate::statistics::gather(txn, catalog, table, &cancel)?;
         catalog.statistics().publish(table.id, gathered);
@@ -142,7 +142,7 @@ impl Session {
 
 struct SessionHost<'a> {
     session: &'a mut Session,
-    cancel: crate::cancel::Cancel,
+    cancel: trixdb_core::cancel::Cancel,
 }
 
 impl SessionHost<'_> {

@@ -753,7 +753,7 @@ impl MysqlCursor {
 struct MysqlRowStream {
     catalog: Arc<CatalogState>,
     cursor: MysqlCursor,
-    cancel: crate::cancel::Cancel,
+    cancel: trixdb_core::cancel::Cancel,
     polled: usize,
 }
 
@@ -888,7 +888,7 @@ fn show_table_key(name: &sqlparser::ast::ObjectName) -> String {
         .iter()
         .filter_map(|part| part.as_ident())
         .next_back()
-        .map(|ident| crate::ident::normalize_ident(ident, crate::config::Dialect::MySql))
+        .map(|ident| crate::ident::normalize_ident(ident, trixdb_core::Dialect::MySql))
         .unwrap_or_default()
 }
 

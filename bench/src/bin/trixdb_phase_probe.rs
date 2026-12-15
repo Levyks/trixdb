@@ -34,17 +34,17 @@ fn main() -> Result<()> {
 
     timeit("parse point select", 20_000, |_| {
         black_box(
-            trixdb_sql::parser::parse_statement(point_sql, trixdb_sql::Dialect::Oracle).unwrap(),
+            trixdb_sql::parser::parse_statement(point_sql, trixdb_core::Dialect::Oracle).unwrap(),
         );
     });
     timeit("parse insert", 20_000, |_| {
         black_box(
-            trixdb_sql::parser::parse_statement(insert_sql, trixdb_sql::Dialect::Oracle).unwrap(),
+            trixdb_sql::parser::parse_statement(insert_sql, trixdb_core::Dialect::Oracle).unwrap(),
         );
     });
     timeit("parse update", 20_000, |_| {
         black_box(
-            trixdb_sql::parser::parse_statement(update_sql, trixdb_sql::Dialect::Oracle).unwrap(),
+            trixdb_sql::parser::parse_statement(update_sql, trixdb_core::Dialect::Oracle).unwrap(),
         );
     });
 

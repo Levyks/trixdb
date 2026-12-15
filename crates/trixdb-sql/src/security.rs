@@ -16,7 +16,7 @@ use trixdb_storage::Transaction;
 
 use crate::catalog::CatalogState;
 use crate::ident::normalize_ident;
-use crate::Dialect;
+use trixdb_core::Dialect;
 use crate::config::CreationContext;
 
 /// Catalog tags for principal and grant records in partition zero.

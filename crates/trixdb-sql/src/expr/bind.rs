@@ -7,8 +7,9 @@ use sqlparser::ast::{
 };
 use trixdb_core::{DataType, DbError, Value};
 
-use crate::config::{Dialect, SessionConfig};
-use crate::datetime::{
+use trixdb_core::Dialect;
+use crate::config::SessionConfig;
+use trixdb_core::datetime::{
     local_micros, now_micros, parse_interval_ds, parse_interval_ym, parse_timestamp,
     parse_timestamp_tz,
 };
@@ -1105,7 +1106,7 @@ impl<'a> Binder<'a> {
                     if let Ok(v) = text.parse::<i64>() {
                         Value::Int64(v)
                     } else {
-                        Value::Decimal(crate::numeric::parse_exact_decimal(text)?)
+                        Value::Decimal(trixdb_core::numeric::parse_exact_decimal(text)?)
                     }
                 } else {
                     // Exact conversion only: plain parsing rounds input with
@@ -1114,7 +1115,7 @@ impl<'a> Binder<'a> {
                     // index bounds (finding D). Scientific notation is
                     // normalized by exact decimal-point movement, never by
                     // arithmetic that could round.
-                    Value::Decimal(crate::numeric::parse_exact_decimal(text)?)
+                    Value::Decimal(trixdb_core::numeric::parse_exact_decimal(text)?)
                 }
             }
             AstValue::SingleQuotedString(s)
