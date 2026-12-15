@@ -1,0 +1,2 @@
+# Keep the exact unified diff, including blank context lines, across hosts.
+tnswire-wire.patch text eol=lf whitespace=-blank-at-eol,-blank-at-eof

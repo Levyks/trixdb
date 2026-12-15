@@ -20,19 +20,14 @@ TrixDB is a pure-Rust embedded OLTP SQL database with an Oracle-compatible TNS/T
 
 ## Verification
 
-Use targeted package commands while sibling crates are under active development. Always bound test/build invocations with an external timeout or watcher; a hung executor test can otherwise accumulate large amounts of memory:
+For the v2 rewrite, start at [the roadmap](review/architecture-v2/README.md) and follow [the verification schedule](review/architecture-v2/VERIFY.md). On a new host follow [DESKTOP.md](review/architecture-v2/DESKTOP.md) first. Batch related edits and run focused behavioral checks during implementation. Consolidate workspace, strict lint, feature, driver and benchmark sweeps at campaign boundaries. Always test affected integrity, authorization and recovery invariants. Use the watchdog for Cargo from the TrixDB root, including in the separate benchmark workspace.
 
 ```sh
-cargo test -p trixdb-core
-cargo test -p trixdb-storage
-cargo test -p trixdb-sql
-cargo test -p trixdb-server-tns
-cargo test -p trixdb
-cargo clippy --workspace --all-targets -- -D warnings
+python -B review/roadmap/check.py root 1200 test --locked -p trixdb-sql --features test-support --test integration -- cancel_budget:: g02_namespace::
 ```
 
 The network integration tests use `oracle-rs`, Python `oracledb` thin mode, ODP.NET managed, and Oracle JDBC Thin against `Database::serve_tns("127.0.0.1:0")`; they require no Docker or external Oracle server. The JDBC probe uses `JAVA_HOME` or `PATH`, honors `TRIXDB_OJDBC_JAR`, and otherwise downloads pinned `ojdbc11` 23.5.0.24.07 into the ignored workspace `target/` directory. The default development wire password is `trixdb` unless explicit `TnsOptions` credentials are supplied.
 
 ## Benchmarks
 
-Embedded benchmark harnesses live in the separate `bench/` Cargo workspace so SQLite, GlueSQL, and DuckDB never become dependencies of the pure-Rust database crates. Use `cargo run --release -- --quick` from `bench/` for a smoke benchmark, `cargo run --release -- --out results.json` for the default comparison, and `cargo run --release --bin trixdb_phase_probe -- memory|file` for phase-level trixdb timings. See `bench/README.md` for methodology and committed baseline/optimized results.
+Embedded benchmark harnesses live in the separate `bench/` Cargo workspace so SQLite, GlueSQL, and DuckDB never become dependencies of the pure-Rust database crates. Use `python -B review/roadmap/check.py bench 1800 run --locked --release --bin sqlite_vs_trixdb -- --quick --out <unused-absolute-json-path>` for a smoke benchmark. See `bench/README.md` for methodology and committed baseline/optimized results.
