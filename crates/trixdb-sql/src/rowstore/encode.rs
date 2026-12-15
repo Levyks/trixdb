@@ -167,24 +167,7 @@ pub fn decode_projected_into(
     col_indices: &[usize],
     out: &mut crate::executor::RowBuf,
 ) -> Result<(), DbError> {
-    let payload = bytes
-        .strip_prefix(&[key_codec::ROW_FORMAT_V1])
-        .ok_or_else(|| DbError::Storage("invalid or unsupported encoded row header".into()))?;
-    // Decode postcard varint column count (LEB128).
-    let mut col_count = 0usize;
-    let mut shift = 0u32;
-    let mut ok = false;
-    for &byte in payload.iter().take(10) {
-        col_count |= ((byte & 0x7f) as usize) << shift;
-        if (byte & 0x80) == 0 {
-            ok = true;
-            break;
-        }
-        shift += 7;
-    }
-    if !ok || col_count > payload.len() {
-        return Err(DbError::Storage("malformed row column count".into()));
-    }
+    let col_count = key_codec::row_column_count(bytes)?;
     for &idx in col_indices {
         if idx >= col_count {
             return Err(DbError::Internal(format!(

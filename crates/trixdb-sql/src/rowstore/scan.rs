@@ -1435,6 +1435,24 @@ fn decode_accepted(
             }
             return Ok(true);
         }
+        if !instr.is_some_and(|i| i.controls.poison_decode)
+            && key_codec::decode_row_v2_complement_into(
+                bytes,
+                needed,
+                &filter.mask,
+                &filter.scratch.values,
+                out,
+            )?
+        {
+            if let Some(instr) = instr {
+                if needed.is_some() {
+                    instr.stats.count(&instr.stats.projected_row_decodes, 1);
+                } else {
+                    instr.stats.count(&instr.stats.full_row_decodes, 1);
+                }
+            }
+            return Ok(true);
+        }
     }
     decode_scanned_row_into(bytes, needed, instr, out)?;
     Ok(true)

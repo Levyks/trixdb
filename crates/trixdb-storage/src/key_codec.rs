@@ -30,6 +30,7 @@ use trixdb_core::DataType;
 use trixdb_core::{DbError, Decimal, Row, Value};
 
 pub const ROW_FORMAT_V1: u8 = 0x01;
+pub const ROW_FORMAT_V2: u8 = 0x02;
 pub const KIND_ROW: u8 = 0x01;
 pub const KIND_INDEX: u8 = 0x02;
 /// Alias using namespace terminology from the storage specification.
@@ -308,14 +309,333 @@ fn prefixed_u32(tag: u8, value: u32) -> Vec<u8> {
     out
 }
 
-/// Encode a full row value.
+/// Encode a full row value using `ROW_FORMAT_V2`:
+/// `[0x02][col_count: u16 LE][offsets: (col_count + 1) * u32 LE][payload]`.
 pub fn encode_row(values: &[Value]) -> Result<Vec<u8>, DbError> {
+    if values.len() > u16::MAX as usize {
+        return Err(DbError::Storage(format!(
+            "row has {} columns, exceeding maximum {}",
+            values.len(),
+            u16::MAX
+        )));
+    }
+    let col_count = values.len();
+    let header_len = 1 + 2 + (col_count + 1) * 4;
+    let mut out = Vec::with_capacity(header_len + col_count * 12);
+    out.resize(header_len, 0);
+    out[0] = ROW_FORMAT_V2;
+    out[1..3].copy_from_slice(&(col_count as u16).to_le_bytes());
+    for (i, val) in values.iter().enumerate() {
+        let rel = u32::try_from(out.len() - header_len).map_err(|_| {
+            DbError::Storage("encoded row exceeds u32 column offset limit".into())
+        })?;
+        let slot = 3 + i * 4;
+        out[slot..slot + 4].copy_from_slice(&rel.to_le_bytes());
+        encode_value_into(val, &mut out);
+    }
+    let end_rel = u32::try_from(out.len() - header_len)
+        .map_err(|_| DbError::Storage("encoded row exceeds u32 payload size limit".into()))?;
+    let end_slot = 3 + col_count * 4;
+    out[end_slot..end_slot + 4].copy_from_slice(&end_rel.to_le_bytes());
+    Ok(out)
+}
+
+#[cfg(test)]
+fn encode_row_v1(values: &[Value]) -> Result<Vec<u8>, DbError> {
     let payload = postcard::to_allocvec(values)
         .map_err(|e| DbError::Storage(format!("row value encoding failed: {e}")))?;
     let mut out = Vec::with_capacity(payload.len() + 1);
     out.push(ROW_FORMAT_V1);
     out.extend_from_slice(&payload);
     Ok(out)
+}
+
+#[inline]
+fn push_varint_u64(out: &mut Vec<u8>, mut n: u64) {
+    loop {
+        let byte = (n & 0x7f) as u8;
+        n >>= 7;
+        if n == 0 {
+            out.push(byte);
+            break;
+        }
+        out.push(byte | 0x80);
+    }
+}
+
+#[inline]
+fn push_zigzag_i64(out: &mut Vec<u8>, n: i64) {
+    let zz = ((n << 1) ^ (n >> 63)) as u64;
+    push_varint_u64(out, zz);
+}
+
+fn encode_value_into(val: &Value, out: &mut Vec<u8>) {
+    use std::fmt::Write;
+    struct StackStr {
+        buf: [u8; 128],
+        len: usize,
+        overflow: Option<String>,
+    }
+    impl StackStr {
+        fn new() -> Self {
+            Self {
+                buf: [0u8; 128],
+                len: 0,
+                overflow: None,
+            }
+        }
+        fn as_bytes(&self) -> &[u8] {
+            match &self.overflow {
+                Some(s) => s.as_bytes(),
+                None => &self.buf[..self.len],
+            }
+        }
+    }
+    impl std::fmt::Write for StackStr {
+        fn write_str(&mut self, s: &str) -> std::fmt::Result {
+            if let Some(ov) = &mut self.overflow {
+                ov.push_str(s);
+                return Ok(());
+            }
+            let bytes = s.as_bytes();
+            if self.len + bytes.len() <= self.buf.len() {
+                self.buf[self.len..self.len + bytes.len()].copy_from_slice(bytes);
+                self.len += bytes.len();
+            } else {
+                let mut ov = String::with_capacity(self.len + bytes.len());
+                // Safety invariant: everything written so far came from valid UTF-8 `s`.
+                let prefix = std::str::from_utf8(&self.buf[..self.len]).map_err(|_| std::fmt::Error)?;
+                ov.push_str(prefix);
+                ov.push_str(s);
+                self.overflow = Some(ov);
+            }
+            Ok(())
+        }
+    }
+
+    match val {
+        Value::Null => out.push(0),
+        Value::Bool(b) => {
+            out.push(1);
+            out.push(u8::from(*b));
+        }
+        Value::Int64(n) => {
+            out.push(2);
+            push_zigzag_i64(out, *n);
+        }
+        Value::Float64(f) => {
+            out.push(3);
+            out.extend_from_slice(&f.to_le_bytes());
+        }
+        Value::Decimal(d) => {
+            out.push(4);
+            let mut writer = StackStr::new();
+            let _ = write!(&mut writer, "{d}");
+            let bytes = writer.as_bytes();
+            push_varint_u64(out, bytes.len() as u64);
+            out.extend_from_slice(bytes);
+        }
+        Value::Varchar(s) => {
+            out.push(5);
+            let bytes = s.as_bytes();
+            push_varint_u64(out, bytes.len() as u64);
+            out.extend_from_slice(bytes);
+        }
+        Value::Timestamp(v) => {
+            out.push(6);
+            push_zigzag_i64(out, *v);
+        }
+        Value::Bytes(b) => {
+            out.push(7);
+            push_varint_u64(out, b.len() as u64);
+            out.extend_from_slice(b);
+        }
+        Value::TimestampTz {
+            utc_micros,
+            offset_minutes,
+        } => {
+            out.push(8);
+            push_zigzag_i64(out, *utc_micros);
+            push_zigzag_i64(out, i64::from(*offset_minutes));
+        }
+        Value::Time(v) => {
+            out.push(9);
+            push_zigzag_i64(out, *v);
+        }
+        Value::IntervalYm(m) => {
+            out.push(10);
+            push_zigzag_i64(out, i64::from(*m));
+        }
+        Value::IntervalDs(v) => {
+            out.push(11);
+            push_zigzag_i64(out, *v);
+        }
+    }
+}
+
+struct V2RowView<'a> {
+    col_count: usize,
+    offsets: &'a [u8],
+    data: &'a [u8],
+}
+
+impl<'a> V2RowView<'a> {
+    fn parse(payload: &'a [u8]) -> Result<Self, DbError> {
+        if payload.len() < 2 {
+            return Err(DbError::Storage("truncated v2 row header".into()));
+        }
+        let col_count = u16::from_le_bytes([payload[0], payload[1]]) as usize;
+        let offsets_len = (col_count + 1) * 4;
+        let data_start = 2usize
+            .checked_add(offsets_len)
+            .ok_or_else(|| DbError::Storage("v2 row header overflow".into()))?;
+        if payload.len() < data_start {
+            return Err(DbError::Storage(format!(
+                "truncated v2 row offset table for {col_count} columns in {} payload bytes",
+                payload.len()
+            )));
+        }
+        let offsets = &payload[2..data_start];
+        let data = &payload[data_start..];
+        if Self::offset_at(offsets, 0) != 0 {
+            return Err(DbError::Storage("v2 row initial offset must be 0".into()));
+        }
+        let mut prev = 0usize;
+        for i in 1..=col_count {
+            let next = Self::offset_at(offsets, i);
+            if next < prev || next > data.len() {
+                return Err(DbError::Storage("corrupt v2 row column offset".into()));
+            }
+            prev = next;
+        }
+        if prev != data.len() {
+            return Err(DbError::Storage(format!(
+                "v2 row value has {} trailing bytes",
+                data.len() - prev
+            )));
+        }
+        Ok(Self {
+            col_count,
+            offsets,
+            data,
+        })
+    }
+
+    #[inline]
+    fn offset_at(offsets: &[u8], idx: usize) -> usize {
+        let base = idx * 4;
+        u32::from_le_bytes([
+            offsets[base],
+            offsets[base + 1],
+            offsets[base + 2],
+            offsets[base + 3],
+        ]) as usize
+    }
+
+    #[inline]
+    fn col_slice(&self, idx: usize) -> &'a [u8] {
+        let start = Self::offset_at(self.offsets, idx);
+        let end = Self::offset_at(self.offsets, idx + 1);
+        &self.data[start..end]
+    }
+}
+
+fn decode_v2_column(slice: &[u8]) -> Result<Value, DbError> {
+    let mut cursor = PostcardValueCursor {
+        bytes: slice,
+        pos: 0,
+    };
+    let val = cursor.value(true)?;
+    if cursor.pos != slice.len() {
+        return Err(DbError::Storage(format!(
+            "v2 column value has {} trailing bytes",
+            slice.len() - cursor.pos
+        )));
+    }
+    Ok(val)
+}
+
+/// Inspect the encoded row's column count without decoding column values.
+pub fn row_column_count(bytes: &[u8]) -> Result<usize, DbError> {
+    let (version, payload) = bytes
+        .split_first()
+        .ok_or_else(|| DbError::Storage("empty encoded row".into()))?;
+    match *version {
+        ROW_FORMAT_V1 => {
+            let mut cursor = PostcardValueCursor {
+                bytes: payload,
+                pos: 0,
+            };
+            let len = cursor.varint_usize()?;
+            if len > payload.len() {
+                return Err(DbError::Storage("malformed row column count".into()));
+            }
+            Ok(len)
+        }
+        ROW_FORMAT_V2 => {
+            if payload.len() < 2 {
+                return Err(DbError::Storage("truncated v2 row header".into()));
+            }
+            let col_count = u16::from_le_bytes([payload[0], payload[1]]) as usize;
+            let data_start = 2 + (col_count + 1) * 4;
+            if payload.len() < data_start {
+                return Err(DbError::Storage("truncated v2 row offset table".into()));
+            }
+            Ok(col_count)
+        }
+        other => Err(DbError::Storage(format!(
+            "unsupported row format version 0x{other:02x}"
+        ))),
+    }
+}
+
+/// Fast-path V2 decode when `ScanFilter` has already decoded and validated
+/// `already_mask` columns into `already_values`: copies those values instead
+/// of re-parsing them and decodes only remaining `needed` columns directly by offset.
+/// Returns `Ok(false)` on V1 rows so the caller falls back cleanly.
+pub fn decode_row_v2_complement_into(
+    bytes: &[u8],
+    needed: Option<&[bool]>,
+    already_mask: &[bool],
+    already_values: &[Value],
+    out: &mut Vec<Value>,
+) -> Result<bool, DbError> {
+    let Some((&version, payload)) = bytes.split_first() else {
+        return Err(DbError::Storage("empty encoded row".into()));
+    };
+    if version != ROW_FORMAT_V2 {
+        return Ok(false);
+    }
+    let view = V2RowView::parse(payload)?;
+    if view.col_count != already_mask.len() || view.col_count != already_values.len() {
+        return Err(DbError::Storage(format!(
+            "v2 row value has {} columns, expected {}",
+            view.col_count,
+            already_mask.len()
+        )));
+    }
+    if let Some(needed) = needed
+        && needed.len() != view.col_count
+    {
+        return Err(DbError::Storage(format!(
+            "v2 row value has {} columns, expected {}",
+            view.col_count,
+            needed.len()
+        )));
+    }
+    out.clear();
+    out.reserve(view.col_count);
+    for i in 0..view.col_count {
+        let want = needed.is_none_or(|n| n[i]);
+        if !want {
+            out.push(Value::Null);
+        } else if already_mask[i] {
+            out.push(already_values[i].clone());
+        } else {
+            out.push(decode_v2_column(view.col_slice(i))?);
+        }
+    }
+    Ok(true)
 }
 
 /// Decode a full row value. Malformed persisted bytes are a storage error,
@@ -325,20 +645,27 @@ pub fn decode_row(bytes: &[u8]) -> Result<Vec<Value>, DbError> {
     let (version, payload) = bytes
         .split_first()
         .ok_or_else(|| DbError::Storage("empty encoded row".into()))?;
-    if *version != ROW_FORMAT_V1 {
-        return Err(DbError::Storage(format!(
-            "unsupported row format version 0x{version:02x}"
-        )));
+    match *version {
+        ROW_FORMAT_V1 => {
+            let (values, trailing) = postcard::take_from_bytes::<Vec<Value>>(payload)
+                .map_err(|e| DbError::Storage(format!("row value decoding failed: {e}")))?;
+            if !trailing.is_empty() {
+                return Err(DbError::Storage(format!(
+                    "row value has {} trailing bytes",
+                    trailing.len()
+                )));
+            }
+            Ok(values)
+        }
+        ROW_FORMAT_V2 => {
+            let mut out = Vec::new();
+            decode_row_into(bytes, &mut out)?;
+            Ok(out)
+        }
+        other => Err(DbError::Storage(format!(
+            "unsupported row format version 0x{other:02x}"
+        ))),
     }
-    let (values, trailing) = postcard::take_from_bytes::<Vec<Value>>(payload)
-        .map_err(|e| DbError::Storage(format!("row value decoding failed: {e}")))?;
-    if !trailing.is_empty() {
-        return Err(DbError::Storage(format!(
-            "row value has {} trailing bytes",
-            trailing.len()
-        )));
-    }
-    Ok(values)
 }
 
 /// Scratch-reusing full-row decode (P3.2): same format validation as the
@@ -348,6 +675,15 @@ pub fn decode_row_into(bytes: &[u8], out: &mut Vec<Value>) -> Result<(), DbError
     let (version, payload) = bytes
         .split_first()
         .ok_or_else(|| DbError::Storage("empty encoded row".into()))?;
+    if *version == ROW_FORMAT_V2 {
+        let view = V2RowView::parse(payload)?;
+        out.clear();
+        out.reserve(view.col_count);
+        for i in 0..view.col_count {
+            out.push(decode_v2_column(view.col_slice(i))?);
+        }
+        return Ok(());
+    }
     if *version != ROW_FORMAT_V1 {
         return Err(DbError::Storage(format!(
             "unsupported row format version 0x{version:02x}"
@@ -410,6 +746,26 @@ pub fn decode_row_projected_into(
     let (version, payload) = bytes
         .split_first()
         .ok_or_else(|| DbError::Storage("empty encoded row".into()))?;
+    if *version == ROW_FORMAT_V2 {
+        let view = V2RowView::parse(payload)?;
+        if view.col_count != needed.len() {
+            return Err(DbError::Storage(format!(
+                "row value has {} columns, expected {}",
+                view.col_count,
+                needed.len()
+            )));
+        }
+        out.clear();
+        out.reserve(view.col_count);
+        for (i, &need) in needed.iter().enumerate() {
+            if need {
+                out.push(decode_v2_column(view.col_slice(i))?);
+            } else {
+                out.push(Value::Null);
+            }
+        }
+        return Ok(());
+    }
     if *version != ROW_FORMAT_V1 {
         return Err(DbError::Storage(format!(
             "unsupported row format version 0x{version:02x}"
@@ -470,6 +826,47 @@ pub fn decode_row_projected_reuse(
     let (version, payload) = bytes
         .split_first()
         .ok_or_else(|| DbError::Storage("empty encoded row".into()))?;
+    if *version == ROW_FORMAT_V2 {
+        let view = V2RowView::parse(payload)?;
+        if view.col_count != needed.len() {
+            return Err(DbError::Storage(format!(
+                "row value has {} columns, expected {}",
+                view.col_count,
+                needed.len()
+            )));
+        }
+        for (i, (slot, &need)) in out.iter_mut().zip(needed.iter()).enumerate() {
+            if need {
+                let slice = view.col_slice(i);
+                if let Value::Varchar(text) = slot
+                    && slice.first() == Some(&5)
+                {
+                    let mut cursor = PostcardValueCursor {
+                        bytes: slice,
+                        pos: 1,
+                    };
+                    let len = cursor.varint_usize()?;
+                    if cursor.pos.saturating_add(len) != slice.len() {
+                        return Err(DbError::Storage(format!(
+                            "v2 column value length mismatch: {} remaining vs {len}",
+                            slice.len().saturating_sub(cursor.pos)
+                        )));
+                    }
+                    let str_bytes = cursor.take(len)?;
+                    let value = std::str::from_utf8(str_bytes).map_err(|_| {
+                        DbError::Storage("varchar row value is not valid UTF-8".into())
+                    })?;
+                    text.clear();
+                    text.push_str(value);
+                } else {
+                    *slot = decode_v2_column(slice)?;
+                }
+            } else if !matches!(slot, Value::Null) {
+                *slot = Value::Null;
+            }
+        }
+        return Ok(());
+    }
     if *version != ROW_FORMAT_V1 {
         return Err(DbError::Storage(format!(
             "unsupported row format version 0x{version:02x}"
@@ -1078,16 +1475,56 @@ mod tests {
 
     #[test]
     fn skipped_columns_are_still_validated() {
-        let mut text = encode_row(&[Value::Varchar("ab".into()), Value::Int64(1)]).unwrap();
+        let mut text = encode_row_v1(&[Value::Varchar("ab".into()), Value::Int64(1)]).unwrap();
         // version, column count, variant, length, then the first text byte.
         text[4] = 0xff;
-        let mut boolean = encode_row(&[Value::Bool(true), Value::Int64(1)]).unwrap();
+        let mut boolean = encode_row_v1(&[Value::Bool(true), Value::Int64(1)]).unwrap();
         boolean[3] = 7;
         for damaged in [text, boolean] {
             let needed = [false, true];
             assert!(decode_row_projected(&damaged, &needed).is_err());
             assert!(decode_row_projected_reuse(&damaged, &needed, &mut Vec::new()).is_err());
         }
+    }
+
+    #[test]
+    fn v1_and_v2_compatibility_and_corrupt_header_errors() {
+        let values = vec![
+            Value::Null,
+            Value::Bool(true),
+            Value::Int64(-99),
+            Value::Float64(3.5),
+            Value::Decimal("12345678901234567890.00123".parse().unwrap()),
+            Value::Varchar("hello v2".into()),
+            Value::Timestamp(1_700_000_000_000_000),
+            Value::Bytes(vec![9, 8, 7]),
+            Value::TimestampTz {
+                utc_micros: 123,
+                offset_minutes: -180,
+            },
+            Value::Time(456),
+            Value::IntervalYm(14),
+            Value::IntervalDs(-999),
+        ];
+        let v1 = encode_row_v1(&values).unwrap();
+        let v2 = encode_row(&values).unwrap();
+        assert_eq!(v2[0], ROW_FORMAT_V2);
+        assert_eq!(decode_row(&v1).unwrap(), values);
+        assert_eq!(decode_row(&v2).unwrap(), values);
+        assert_eq!(row_column_count(&v1).unwrap(), values.len());
+        assert_eq!(row_column_count(&v2).unwrap(), values.len());
+
+        // Corrupt V2 offset (non-zero start / out of bounds / non-monotonic / trailing).
+        let mut bad_start = v2.clone();
+        bad_start[3] = 1;
+        assert!(decode_row(&bad_start).is_err());
+        let mut bad_mono = v2.clone();
+        bad_mono[7] = 0xff;
+        bad_mono[8] = 0xff;
+        assert!(decode_row(&bad_mono).is_err());
+        let mut trailing = v2.clone();
+        trailing.push(0x42);
+        assert!(decode_row(&trailing).is_err());
     }
 
     #[test]
