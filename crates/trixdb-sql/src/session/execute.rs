@@ -23,6 +23,8 @@ use super::*;
 /// Completed non-streaming statement output: either materialized rows
 /// (the simple fast path and sequence-deferred projections) or a mutation
 /// count. Crate-private â€” the public surface is `prepared::Outcome`.
+type PreparedExecution<'b> = (Arc<str>, Arc<ParsedStatement>, std::borrow::Cow<'b, [Value]>);
+
 pub(crate) enum DoneOutput {
     Rows {
         schema: Vec<ColumnMeta>,
@@ -80,9 +82,9 @@ impl Session {
         if matches!(self.config.dialect, crate::Dialect::Oracle) && crate::plsql::is_plsql_block(sql) {
             return self.execute_block(sql, binds);
         }
-        let (text, parsed) = self.prepare_execution(sql, binds)?;
+        let (text, parsed, eff_binds) = self.prepare_execution_with_norm(sql, binds)?;
         let result = self
-            .execute_parsed_core_with(&text, parsed.clone(), binds, None, None, None)?;
+            .execute_parsed_core_with(&text, parsed.clone(), &eff_binds, None, None, None)?;
         let status = crate::prepared::SessionStatus {
             in_transaction: self.txn.is_some(),
             autocommit: self.effective_autocommit(),
@@ -127,7 +129,7 @@ impl Session {
         sql: &str,
         binds: &[Value],
     ) -> Result<crate::prepared::QueryCursor, DbError> {
-        let (text, parsed) = self.prepare_execution(sql, binds)?;
+        let (text, parsed, eff_binds) = self.prepare_execution_with_norm(sql, binds)?;
         if !matches!(parsed.statement, Statement::Query(_)) {
             return Err(DbError::Unsupported(format!(
                 "query() requires a row-producing SELECT; {} statements must use execute()",
@@ -135,7 +137,7 @@ impl Session {
             )));
         }
         let result = self
-            .execute_parsed_core_with(&text, parsed, binds, None, None, None)?;
+            .execute_parsed_core_with(&text, parsed, &eff_binds, None, None, None)?;
         match result {
             StatementOutput::Stream {
                 exec,
@@ -154,6 +156,58 @@ impl Session {
     /// The shared preamble of text execution: single-statement validation,
     /// pending-statement repair, parse caching and bind validation.
     /// Returns the single statement text and its cached parse.
+    fn prepare_execution_with_norm<'b>(
+        &mut self,
+        sql: &str,
+        binds: &'b [Value],
+    ) -> Result<PreparedExecution<'b>, DbError> {
+        use std::borrow::Cow;
+        if !self.instrumentation.controls.disable_cache {
+            if let Some((parsed, text)) = self.text_cache.probe(sql) {
+                self.instrumentation
+                    .stats
+                    .count(&self.instrumentation.stats.parse_cache_hits, 1);
+                if binds.len() < parsed.bind_layout.arity {
+                    return Err(DbError::TypeMismatch(format!(
+                        "statement requires {} bind values, but only {} were supplied",
+                        parsed.bind_layout.arity,
+                        binds.len()
+                    )));
+                }
+                if binds
+                    .iter()
+                    .any(|value| matches!(value, Value::Float64(v) if !v.is_finite()))
+                {
+                    return Err(DbError::TypeMismatch(
+                        "non-finite FLOAT bind values are not supported".to_string(),
+                    ));
+                }
+                self.repair_pending_statement()?;
+                return Ok((text, parsed, Cow::Borrowed(binds)));
+            }
+            if binds.is_empty()
+                && let Some((norm_sql, norm_binds)) = crate::session::prepared::try_normalize_literals(
+                    sql,
+                    self.config.dialect,
+                    self.config.empty_string_as_null,
+                )
+            {
+                if let Some((parsed, text)) = self.text_cache.probe(&norm_sql) {
+                    self.instrumentation
+                        .stats
+                        .count(&self.instrumentation.stats.parse_cache_hits, 1);
+                    self.repair_pending_statement()?;
+                    return Ok((text, parsed, Cow::Owned(norm_binds)));
+                }
+                self.repair_pending_statement()?;
+                let parsed = self.parse_statement_cached(&norm_sql, &norm_sql)?;
+                return Ok((Arc::from(norm_sql.as_str()), parsed, Cow::Owned(norm_binds)));
+            }
+        }
+        let (text, parsed) = self.prepare_execution(sql, binds)?;
+        Ok((text, parsed, Cow::Borrowed(binds)))
+    }
+
     fn prepare_execution(
         &mut self,
         sql: &str,
