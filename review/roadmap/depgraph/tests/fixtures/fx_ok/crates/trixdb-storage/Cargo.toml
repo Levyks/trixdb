@@ -1,0 +1,11 @@
+[package]
+name = "trixdb-storage"
+version.workspace = true
+edition.workspace = true
+publish = false
+
+[dependencies]
+trixdb-core = { path = "../trixdb-core" }
+[features]
+default = ["redb"]
+redb = []

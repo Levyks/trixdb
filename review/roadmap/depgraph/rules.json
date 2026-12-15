@@ -1,0 +1,618 @@
+{
+  "schema": 1,
+  "source": "review/architecture-v2/G08.md (A, C) and CONTRACT.md end-state ownership",
+  "lower_components": [
+    "core",
+    "storage",
+    "catalog",
+    "ir",
+    "rowstore",
+    "planner",
+    "executor"
+  ],
+  "components": {
+    "core": {
+      "packages": [
+        "trixdb-core"
+      ],
+      "allow": []
+    },
+    "storage": {
+      "packages": [
+        "trixdb-storage"
+      ],
+      "allow": [
+        "core"
+      ]
+    },
+    "catalog": {
+      "packages": [
+        "trixdb-catalog"
+      ],
+      "allow": [
+        "core",
+        "storage"
+      ]
+    },
+    "ir": {
+      "packages": [
+        "trixdb-ir"
+      ],
+      "allow": [
+        "core"
+      ]
+    },
+    "rowstore": {
+      "packages": [
+        "trixdb-rowstore"
+      ],
+      "allow": [
+        "core",
+        "storage",
+        "catalog",
+        "ir"
+      ]
+    },
+    "planner": {
+      "packages": [
+        "trixdb-planner"
+      ],
+      "allow": [
+        "core",
+        "ir",
+        "catalog"
+      ]
+    },
+    "executor": {
+      "packages": [
+        "trixdb-executor"
+      ],
+      "allow": [
+        "core",
+        "ir",
+        "rowstore",
+        "catalog",
+        "storage"
+      ]
+    },
+    "frontend-support": {
+      "packages": [
+        "trixdb-frontend-support"
+      ],
+      "allow": [
+        "core",
+        "ir",
+        "catalog"
+      ]
+    },
+    "dialect-oracle": {
+      "packages": [
+        "trixdb-dialect-oracle"
+      ],
+      "allow": [
+        "core",
+        "ir",
+        "catalog",
+        "frontend-support"
+      ]
+    },
+    "dialect-mysql": {
+      "packages": [
+        "trixdb-dialect-mysql"
+      ],
+      "allow": [
+        "core",
+        "ir",
+        "catalog",
+        "frontend-support"
+      ]
+    },
+    "engine": {
+      "packages": [
+        "trixdb-engine"
+      ],
+      "allow": [
+        "core",
+        "storage",
+        "catalog",
+        "ir",
+        "rowstore",
+        "planner",
+        "executor",
+        "frontend-support",
+        "dialect-oracle",
+        "dialect-mysql"
+      ]
+    },
+    "sql-monolith": {
+      "packages": [
+        "trixdb-sql"
+      ],
+      "allow": [
+        "core",
+        "storage",
+        "catalog",
+        "ir",
+        "rowstore",
+        "planner",
+        "executor",
+        "frontend-support",
+        "dialect-oracle",
+        "dialect-mysql",
+        "engine"
+      ]
+    },
+    "server": {
+      "packages": [
+        "trixdb-server-tns",
+        "trixdb-server-mysql"
+      ],
+      "allow": [
+        "engine",
+        "core"
+      ]
+    },
+    "facade": {
+      "packages": [
+        "trixdb"
+      ],
+      "allow": [
+        "engine",
+        "core",
+        "server"
+      ]
+    },
+    "observer": {
+      "packages": [
+        "trixdb-difftest"
+      ],
+      "allow": [
+        "*"
+      ]
+    }
+  },
+  "comments": {
+    "sql-monolith": "Legacy aggregate. It may use any carved-out crate while forwarding; nothing above it may use it (every such edge is a legacy exception).",
+    "frontend-support": "G08.A permits a private frontend-support library for shared AST utilities.",
+    "observer": "difftest and bench observe the product from outside and may use any workspace package."
+  },
+  "dependency_kinds_checked": [
+    "normal",
+    "build"
+  ],
+  "external": {
+    "parser_crates": [
+      "sqlparser"
+    ],
+    "parser_allowed_in": [
+      "frontend-support",
+      "dialect-oracle",
+      "dialect-mysql",
+      "sql-monolith"
+    ],
+    "runtime_crates": [
+      "tokio",
+      "smol",
+      "async-std",
+      "async-executor",
+      "async-io",
+      "async-global-executor",
+      "mio"
+    ],
+    "runtime_allowed_in": [
+      "server",
+      "observer"
+    ],
+    "server_crates": [
+      "tnswire",
+      "opensrv-mysql",
+      "mysql_async",
+      "mysql_common",
+      "oracle-rs"
+    ],
+    "server_allowed_in": [
+      "server",
+      "observer"
+    ],
+    "async_helper_crates": [
+      "async-trait",
+      "async-lock",
+      "async-channel",
+      "futures",
+      "futures-util",
+      "futures-io",
+      "futures-core",
+      "futures-channel",
+      "futures-executor",
+      "futures-sink",
+      "futures-task"
+    ],
+    "c_backed_engine_crates": [
+      "rusqlite",
+      "libsqlite3-sys",
+      "sqlite",
+      "sqlite3-sys",
+      "duckdb",
+      "libduckdb-sys",
+      "libsql",
+      "libsql-sys",
+      "rocksdb",
+      "librocksdb-sys",
+      "lmdb",
+      "lmdb-sys",
+      "lmdb-rkv",
+      "lmdb-rkv-sys",
+      "heed",
+      "libmdbx",
+      "mdbx-sys",
+      "leveldb",
+      "leveldb-sys",
+      "mysqlclient-sys",
+      "libpq-sys",
+      "oracle"
+    ],
+    "c_backed_engine_patterns": [
+      "sqlite",
+      "duckdb",
+      "libsql",
+      "rocksdb",
+      "lmdb",
+      "mdbx",
+      "leveldb"
+    ]
+  },
+  "forbidden_below_compiler": {
+    "comment": "Packages reachable (normal graph, transitively) from lower components must not include any of these.",
+    "crates": [
+      "sqlparser",
+      "tokio",
+      "smol",
+      "async-std",
+      "async-executor",
+      "async-io",
+      "async-global-executor",
+      "mio",
+      "tnswire",
+      "opensrv-mysql",
+      "mysql_async",
+      "mysql_common",
+      "oracle-rs",
+      "async-trait",
+      "async-lock",
+      "async-channel",
+      "futures",
+      "futures-util",
+      "futures-io",
+      "futures-core",
+      "futures-channel",
+      "futures-executor",
+      "futures-sink",
+      "futures-task"
+    ],
+    "components": [
+      "server",
+      "facade",
+      "observer",
+      "engine",
+      "sql-monolith",
+      "dialect-oracle",
+      "dialect-mysql",
+      "frontend-support"
+    ]
+  },
+  "config_closure_rules": {
+    "comment": "Forbidden crates in the normal graph of a feature configuration (G08.C: no hidden Tokio in embedded or smol-only graphs).",
+    "embedded": {
+      "configs": [
+        "default",
+        "minimal",
+        "redb",
+        "wasm32"
+      ],
+      "forbid": [
+        "tokio",
+        "smol",
+        "async-std",
+        "async-executor",
+        "async-io",
+        "async-global-executor",
+        "mio",
+        "tnswire",
+        "opensrv-mysql",
+        "mysql_async",
+        "trixdb-server-tns",
+        "trixdb-server-mysql"
+      ]
+    },
+    "smol-only": {
+      "configs": [
+        "tns-smol"
+      ],
+      "forbid": [
+        "tokio",
+        "async-std",
+        "mio",
+        "opensrv-mysql",
+        "mysql_async",
+        "trixdb-server-mysql"
+      ]
+    },
+    "wasm-no-redb": {
+      "configs": [
+        "wasm32"
+      ],
+      "forbid": [
+        "redb"
+      ]
+    }
+  },
+  "facade": {
+    "crate_dir": "crates/trixdb/src",
+    "public_items": [
+      "trixdb_core::ColumnMeta",
+      "trixdb_core::DataType",
+      "trixdb_core::DbError",
+      "trixdb_core::Row",
+      "trixdb_core::Value"
+    ],
+    "comment": "public_items are the semantic value types that the facade is meant to export. Every other `pub use` of an upstream workspace item is an inventoried exception that may only shrink."
+  },
+  "module_check": {
+    "label": "INTERIM module-boundary check for the monolithic trixdb-sql crate. The Cargo package graph is the final authority.",
+    "crate": "trixdb-sql",
+    "src": "crates/trixdb-sql/src",
+    "watch_external": [
+      "sqlparser",
+      "tokio",
+      "smol",
+      "async_std",
+      "tnswire",
+      "opensrv_mysql",
+      "mysql_async",
+      "futures",
+      "trixdb_core"
+    ],
+    "external_forbidden_below_compiler": {
+      "crates": [
+        "sqlparser",
+        "tokio",
+        "smol",
+        "async_std",
+        "tnswire",
+        "opensrv_mysql",
+        "mysql_async",
+        "futures"
+      ],
+      "paths": [
+        "trixdb_core::codes",
+        "DbError::Oracle",
+        "DbError::Mysql"
+      ],
+      "comment": "Vendor diagnostic numbers live in trixdb_core::codes until G09 replaces them with semantic conditions."
+    },
+    "ignore_units": [
+      "<root>"
+    ],
+    "units": {
+      "account": "dialect-oracle",
+      "auth": "engine",
+      "cancel": "core",
+      "catalog": "catalog",
+      "catalog_codec": "catalog",
+      "config": "engine",
+      "consistency": "rowstore",
+      "constraints": "rowstore",
+      "controls": "engine",
+      "datetime": "core",
+      "ddl": "engine",
+      "dialect": "ir",
+      "dialect::mysql": "dialect-mysql",
+      "dialect::oracle": "dialect-oracle",
+      "dml": "executor",
+      "effects": "frontend-support",
+      "executor": "executor",
+      "expr": "ir",
+      "expr::bind": "frontend-support",
+      "expr::coerce": "executor",
+      "expr::eval": "executor",
+      "expr::functions": "executor",
+      "expr::json": "executor",
+      "expr::mysql": "dialect-mysql",
+      "expr::mysql_basic": "dialect-mysql",
+      "expr::oracle": "dialect-oracle",
+      "ident": "core",
+      "json_clause": "dialect-oracle",
+      "keyutil": "rowstore",
+      "mysql_type": "dialect-mysql",
+      "mysql_vars": "dialect-mysql",
+      "numeric": "core",
+      "params": "frontend-support",
+      "parser": "frontend-support",
+      "partition": "catalog",
+      "password": "engine",
+      "planner": "planner",
+      "planner::bind": "frontend-support",
+      "planner::logical": "ir",
+      "planner::pivot": "frontend-support",
+      "planner::rewrite": "frontend-support",
+      "planner::rowid": "frontend-support",
+      "planner::semijoin": "frontend-support",
+      "plsql": "dialect-oracle",
+      "prepared": "engine",
+      "routine": "engine",
+      "rowstore": "rowstore",
+      "security": "engine",
+      "seqproj": "executor",
+      "session": "engine",
+      "session::mysql_stmt": "dialect-mysql",
+      "simple_plan": "executor",
+      "statistics": "catalog",
+      "sysrel": "engine",
+      "sysrel::mysql": "dialect-mysql",
+      "sysrel::oracle": "dialect-oracle",
+      "trigger": "engine",
+      "upsert": "executor",
+      "values": "core"
+    },
+    "patterns": {
+      "DbError::Oracle": [
+        "DbError",
+        "::",
+        "Oracle"
+      ],
+      "DbError::Mysql": [
+        "DbError",
+        "::",
+        "Mysql"
+      ]
+    },
+    "unit_notes": {
+      "security": "stays in engine; its data and codec move to catalog in T3/T5",
+      "config": "split pending; kept in engine",
+      "simple_plan": "deleted in G16",
+      "dml": "G17 mutation pipeline runs in executor with trigger/routine host ports implemented by engine"
+    }
+  },
+  "legacy_owners": {
+    "comment": "First match wins. Used only when the initial exception baseline is generated; goals follow review/architecture-v2/G09..G17. scan-gap and unmapped-package categories are never auto-owned: unmapped packages must be mapped.",
+    "rules": [
+      {
+        "to_component": "engine",
+        "goal": "G12",
+        "milestone": "G12 complete: session/config/security state is owned by engine and lower modules receive explicit parameters"
+      },
+      {
+        "to_component": "sql-monolith",
+        "goal": "G17",
+        "milestone": "G17 complete: trixdb-sql forwarding is reduced to trixdb-engine and every caller is migrated"
+      },
+      {
+        "to_component": "frontend-support",
+        "goal": "G14",
+        "milestone": "G14 complete: frontends and shared AST utilities are extracted"
+      },
+      {
+        "to_component": "dialect-oracle",
+        "goal": "G14",
+        "milestone": "G14 complete: Oracle frontend extracted behind engine dispatch"
+      },
+      {
+        "to_component": "dialect-mysql",
+        "goal": "G14",
+        "milestone": "G14 complete: MySQL frontend extracted behind engine dispatch"
+      },
+      {
+        "to_component": "executor",
+        "goal": "G16",
+        "milestone": "G16 complete: plans compile to reusable programs and no plan type names executor objects"
+      },
+      {
+        "to_component": "planner",
+        "goal": "G16",
+        "milestone": "G16 complete: planner/executor split along the IR"
+      },
+      {
+        "to_component": "rowstore",
+        "goal": "G17",
+        "milestone": "G17 complete: one mutation pipeline owns row, index and constraint enforcement"
+      },
+      {
+        "to_component": "ir",
+        "goal": "G15",
+        "milestone": "G15 complete: parser-independent typed relational IR"
+      },
+      {
+        "to_component": "catalog",
+        "goal": "G11",
+        "milestone": "G11 complete: trixdb-catalog owns neutral schema records and persistence"
+      },
+      {
+        "from_component": "core",
+        "goal": "G10",
+        "milestone": "G10 complete: domains and comparison semantics live in core without upward references"
+      },
+      {
+        "from_component": "storage",
+        "goal": "G11",
+        "milestone": "G11 complete: storage stays below catalog"
+      },
+      {
+        "from_component": "catalog",
+        "goal": "G11",
+        "milestone": "G11 complete: catalog depends only on core and storage"
+      },
+      {
+        "from_component": "ir",
+        "goal": "G15",
+        "milestone": "G15 complete: IR depends only on core"
+      },
+      {
+        "from_component": "rowstore",
+        "goal": "G17",
+        "milestone": "G17 complete: rowstore depends only on lower layers"
+      },
+      {
+        "from_component": "planner",
+        "goal": "G15",
+        "milestone": "G15 complete: planner depends on IR and immutable schema only"
+      },
+      {
+        "from_component": "executor",
+        "goal": "G16",
+        "milestone": "G16 complete: executor interprets immutable programs"
+      },
+      {
+        "from_component": "frontend-support",
+        "goal": "G14",
+        "milestone": "G14 complete: frontend support depends only on core, ir and catalog"
+      },
+      {
+        "from_component": "dialect-oracle",
+        "goal": "G14",
+        "milestone": "G14 complete: Oracle frontend depends only on core, ir, catalog and support"
+      },
+      {
+        "from_component": "dialect-mysql",
+        "goal": "G14",
+        "milestone": "G14 complete: MySQL frontend depends only on core, ir, catalog and support"
+      },
+      {
+        "from_component": "server",
+        "goal": "G18",
+        "milestone": "G18 complete: servers consume the engine surface only"
+      },
+      {
+        "from_component": "facade",
+        "goal": "G18",
+        "milestone": "G18 complete: facade exposes only the redesigned public API"
+      },
+      {
+        "goal": "G17",
+        "milestone": "G17 complete: remaining cross-component references removed"
+      }
+    ],
+    "external_rules": [
+      {
+        "goal": "G09",
+        "match_path": "DbError::",
+        "milestone": "G09 complete: semantic conditions replace vendor DbError::Oracle/Mysql below the compiler"
+      },
+      {
+        "goal": "G09",
+        "match_path": "trixdb_core::codes",
+        "milestone": "G09 complete: semantic conditions replace vendor diagnostic numbers below the compiler"
+      },
+      {
+        "goal": "G15",
+        "match_crate": "sqlparser",
+        "milestone": "G15 complete: bound/typed IR carries no parser nodes below the compiler"
+      }
+    ]
+  },
+  "no_peer_edges": [
+    "server"
+  ],
+  "external_path_packages": [
+    "tnswire"
+  ]
+}
