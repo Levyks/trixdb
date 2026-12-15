@@ -74,6 +74,45 @@ absolute time for the non-indexed update and the 8-thread mix did not rise.
 Batch insert in memory may really be slower (8.8 us a row before, 9.4 and 11.6
 in two runs now); it has not been investigated.
 
+## Goal 3 Pass 2 (Ideas 1–5, `goal3-pass2.md`)
+
+Implemented Ideas 1–5 across storage, planner, execution, and statement caching:
+1. Lock check `current_seq()` short-circuit (`dml.rs`, `upsert.rs`, `filter.rs`, `session/execute.rs`), `row_and_index_keys` stack slice reuse, and pre-compiled `BatchInsertCell` in `drive_insert_batch`.
+2. `DirectPointSpec` (`txn.get` / `scan_visit` bypass of `LazyScan` for unique PK/secondary lookups) in `simple_plan.rs` + bind-independent `LogicalQuery` template caching (`BoundExpr::BindSlot`, `CompiledQueryTemplate`, `instantiate_logical_query`).
+3. Offset-indexed `ROW_FORMAT_V2` in `trixdb-storage/src/key_codec.rs` (backwards-compatible with `ROW_FORMAT_V1`) + O(1) projected column jumps + `decode_row_v2_complement_into` for filtered scans.
+4. Zero-dependency `FxHasher`/`FxHashMap`/`FxHashSet` in `executor/mod.rs`, single-`String` specializations in `HashAggregateExec` and `HashJoinExec`, single-`Int64` specialization in `HashJoinExec`, and O(1) hash-bucket dedup in `DistinctExec` and `SetOpExec`.
+5. Conservative literal-normalized statement cache (`try_normalize_literals` + separate `norm_entries` LRU map preserving exact-SQL `TextCache` LRU eviction semantics).
+
+### Verified checks (Post-Pass-5, 2026-12-15)
+- `cargo test -p trixdb-core`: 13 passed, 0 failed.
+- `cargo test -p trixdb-storage --features fault-injection`: 137 passed, 0 failed (unit 42, format_marker 8, frozen_read_view 5, inline_commit 7, key_codec_property 12, memory_tree 12, recovery_matrix 13, redb_kv 9, scan_visit 7, scan_visit_reverse 5, storage_matrix 5, txn 12).
+- `cargo test -p trixdb-sql --features test-support`: 76 unit passed, 613 integration passed (1 ignored: `z_ablation::scan_ablation`), 109 `integration_test_support` passed, 0 failed.
+- `cargo test -p trixdb-server-tns`: 8 unit + 11 backend passed, 0 failed.
+- `cargo test -p trixdb --features "tns,tns-smol"`: 46 passed (including `network_oracle_rs`, `network_smol_oracle_rs`, `network_jdbc`, `network_dotnet_odp`, `network_python_oracledb`), 0 failed.
+- `cargo clippy --workspace --all-targets -- -D warnings`: clean (0 warnings).
+- `../tnswire` `cargo test`: 98 passed (79 unit, 11 `end_to_end`, 4 `frame_repro`, 3 `typed_session`, 1 doc-test), 0 failed.
+
+### Full 4-run SQLite comparison (`goal3-merged.md` -> `goal3-pass2.md`, p50 ratio mem / file)
+| Workload | Before (`goal3-merged`) | After (`goal3-pass2`) |
+|---|---:|---:|
+| `point_pk_literal_text` | 8.11x / 4.64x | **1.85x / 1.18x** |
+| `point_pk_prepared` | 5.07x / 1.76x | **3.58x / 1.23x** |
+| `point_pk_text` | 5.04x / 1.53x | **3.71x / 1.32x** |
+| `secondary_unique_lookup` | 4.67x / 2.01x | **3.17x / 1.54x** |
+| `secondary_multi_lookup` | 6.70x / 4.11x | **5.30x / 3.47x** |
+| `topk_range_filter` | 5.75x / 5.42x | **5.59x / 5.00x** |
+| `wide_projected_scan` | 5.43x / 6.55x | **4.43x / 5.63x** |
+| `join_selective_topk` | 4.08x / 5.06x | **3.64x / 4.80x** |
+| `join_10k_x_2k` | 2.21x / 2.30x | 2.33x / 2.46x |
+| `report_leftjoin_groupby_having` | 2.99x / 3.22x | **2.39x / 2.65x** |
+| `exists_semijoin` | 1.23x / 1.55x | **1.15x / 1.52x** |
+| `window_row_number` | 0.94x / 1.03x | 0.99x / 1.02x |
+| `window_top3_per_group` | 0.95x / 1.04x | 0.95x / 1.05x |
+| `insert_batch_1000` | 7.05x / 7.58x | **6.11x / 7.17x** |
+| `delete_indexed_range` | 4.26x / 2.54x | **3.59x / 1.26x** |
+| `mixed_80_20_t4` | 1.97x / 0.38x | 2.00x / 0.72x |
+| `mixed_80_20_t8` | 1.66x / 0.25x | **1.48x** / 0.29x |
+
 ## New tests (32)
 
 | Suite | Test | Before | Now |
