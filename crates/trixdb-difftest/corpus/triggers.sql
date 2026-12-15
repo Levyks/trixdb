@@ -60,7 +60,7 @@ SELECT team_id FROM trg_people WHERE id = 6
 -- case: instead_of_trigger_on_view_redirects_insert
 -- source: triggers::instead_of_trigger_on_view_redirects_insert
 # known-gap (mariadb): tracked in expected-failures.mariadb — MariaDB has no INSTEAD OF triggers
--- setup: CREATE TABLE trg_base (id INT, name TEXT)
+-- setup: CREATE TABLE trg_base (id INT, name VARCHAR2(4000))
 -- setup: CREATE VIEW trg_v AS SELECT id, name FROM trg_base
 -- setup: CREATE OR REPLACE TRIGGER trg_io INSTEAD OF INSERT ON trg_v FOR EACH ROW BEGIN INSERT INTO trg_base (id, name) VALUES (:NEW.id, UPPER(:NEW.name)); END;
 -- setup: INSERT INTO trg_v (id, name) VALUES (1, 'ada')
@@ -71,7 +71,7 @@ ADA
 
 -- case: before_insert_trigger_multi_event
 -- source: triggers::before_insert_trigger_multi_event
--- setup: CREATE TABLE trg_multi_people (id INT, name TEXT)
+-- setup: CREATE TABLE trg_multi_people (id INT, name VARCHAR2(4000))
 -- setup: CREATE OR REPLACE TRIGGER trg_multi BEFORE INSERT OR UPDATE ON trg_multi_people FOR EACH ROW BEGIN :NEW.name := TRIM(:NEW.name); END;
 -- setup: INSERT INTO trg_multi_people (id, name) VALUES (10, '  spaced  ')
 SELECT name FROM trg_multi_people WHERE id = 10

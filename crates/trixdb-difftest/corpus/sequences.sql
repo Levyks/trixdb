@@ -36,7 +36,7 @@ SELECT s3.NEXTVAL FROM DUAL
 -- case: nextval_in_insert
 -- source: sequences::nextval_in_insert
 -- setup: CREATE SEQUENCE s4 START WITH 100
--- setup: CREATE TABLE seq_ins (id INT PRIMARY KEY, note TEXT)
+-- setup: CREATE TABLE seq_ins (id INT PRIMARY KEY, note VARCHAR2(4000))
 -- setup: INSERT INTO seq_ins (id, note) VALUES (s4.NEXTVAL, 'first')
 SELECT id, note FROM seq_ins
 -- expect:

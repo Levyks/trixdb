@@ -76,8 +76,8 @@ Adams | Jones
 -- case: connect_by_isleaf
 -- source: hierarchical::connect_by_isleaf
 SELECT name FROM emp_tree
-START WITH id = 1 CONNECT BY PRIOR id = mgr
-WHERE CONNECT_BY_ISLEAF = 1 ORDER BY id
+WHERE CONNECT_BY_ISLEAF = 1
+START WITH id = 1 CONNECT BY PRIOR id = mgr ORDER BY id
 -- expect:
 Adams
 Allen

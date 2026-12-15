@@ -2146,7 +2146,7 @@ fn expand_projection(
                 }
             }
             SelectItem::UnnamedExpr(expr) => {
-                let name = infer_expression_name(expr, binder.dialect());
+                let name = infer_expression_name(expr, binder);
                 out.push((binder.bind(expr, scope)?, name));
             }
             SelectItem::ExprWithAlias { expr, alias } => {
@@ -2166,13 +2166,65 @@ fn expand_projection(
     Ok(out)
 }
 
-fn infer_expression_name(expr: &Expr, dialect: Dialect) -> String {
+/// Oracle heads an unaliased expression column with its text, upper-cased and
+/// without white space; only quoted identifiers keep theirs.
+fn oracle_heading(text: &str, layout: &crate::params::BindLayout) -> String {
+    let mut out = String::with_capacity(text.len());
+    let (mut literal, mut quoted) = (false, false);
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '\'' if !quoted => literal = !literal,
+            '"' if !literal => quoted = !quoted,
+            // A placeholder token stands for the bind as written.
+            '\u{1}' => {
+                let mut id = String::new();
+                while let Some(digit) = chars.next_if(char::is_ascii_digit) {
+                    id.push(digit);
+                }
+                match id.parse().ok().and_then(|id| layout.occurrence(id)) {
+                    Some(occurrence) => match &occurrence.label {
+                        crate::params::BindLabel::Numbered(n) => out.push_str(&format!(":{n}")),
+                        crate::params::BindLabel::Named { spelling, .. } => {
+                            out.push(':');
+                            out.push_str(spelling);
+                        }
+                        crate::params::BindLabel::Anonymous => out.push('?'),
+                    },
+                    None => out.push('?'),
+                }
+                continue;
+            }
+            _ => {}
+        }
+        if quoted {
+            out.push(c);
+        } else if !c.is_whitespace() {
+            out.extend(c.to_uppercase());
+        }
+    }
+    // Interval types were respelled for the parser; head them as Oracle does.
+    for (token, spelled) in [
+        (crate::parser::INTERVAL_DS_TYPE, "INTERVALDAYTOSECOND"),
+        (crate::parser::INTERVAL_YM_TYPE, "INTERVALYEARTOMONTH"),
+    ] {
+        while let Some(at) = out.find(token) {
+            let end = out[at..].find(')').map_or(out.len(), |close| at + close + 1);
+            out.replace_range(at..end, spelled);
+        }
+    }
+    out
+}
+
+fn infer_expression_name(expr: &Expr, binder: &Binder<'_>) -> String {
+    let dialect = binder.dialect();
     match expr {
         Expr::Identifier(ident) => normalize_ident(ident, dialect),
         Expr::CompoundIdentifier(parts) => parts
             .last()
             .map(|part| normalize_ident(part, dialect))
             .unwrap_or_else(|| "EXPR".into()),
+        other if dialect == Dialect::Oracle => oracle_heading(&other.to_string(), binder.layout()),
         other => fold_unquoted(&other.to_string(), dialect),
     }
 }

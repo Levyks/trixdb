@@ -37,7 +37,7 @@ SELECT add_one(41) FROM DUAL
 
 -- case: create_and_call_procedure
 -- source: plsql::create_and_call_procedure
--- setup: CREATE TABLE proc_log (msg TEXT)
+-- setup: CREATE TABLE proc_log (msg VARCHAR2(4000))
 -- setup: CREATE OR REPLACE PROCEDURE log_msg(p VARCHAR2) IS BEGIN INSERT INTO proc_log (msg) VALUES (p); END;
 -- setup: BEGIN log_msg('called'); END;
 SELECT msg FROM proc_log
@@ -102,7 +102,7 @@ Ada
 
 -- case: block_rowtype_variable
 -- source: plsql::block_rowtype_variable
--- setup: CREATE TABLE plq_rt (id INT, name TEXT)
+-- setup: CREATE TABLE plq_rt (id INT, name VARCHAR2(4000))
 -- setup: DECLARE r people%ROWTYPE; BEGIN SELECT * INTO r FROM people WHERE id = 1; INSERT INTO plq_rt (id, name) VALUES (r.id, r.name); END;
 SELECT name FROM plq_rt WHERE id = 1
 -- expect:
@@ -120,7 +120,7 @@ SELECT SUM(n) FROM plq_cur
 
 -- case: block_explicit_cursor_open_fetch_close
 -- source: plsql::block_explicit_cursor_open_fetch_close
--- setup: CREATE TABLE plq_of (v TEXT)
+-- setup: CREATE TABLE plq_of (v VARCHAR2(4000))
 -- setup: DECLARE CURSOR c IS SELECT name FROM people ORDER BY id; nm people.name%TYPE; BEGIN OPEN c; FETCH c INTO nm; CLOSE c; INSERT INTO plq_of VALUES (nm); END;
 SELECT v FROM plq_of
 -- expect:
@@ -130,7 +130,7 @@ Ada
 -- case: block_cursor_where_current_of
 -- source: plsql::block_cursor_where_current_of
 # known-gap (mariadb): expected-failures.mariadb — WHERE CURRENT OF not rewritten to id=
--- setup: CREATE TABLE plq_wco (id INT, name TEXT)
+-- setup: CREATE TABLE plq_wco (id INT, name VARCHAR2(4000))
 -- setup: INSERT INTO plq_wco VALUES (1, 'a')
 -- setup: INSERT INTO plq_wco VALUES (2, 'b')
 -- setup: INSERT INTO plq_wco VALUES (3, 'c')
@@ -143,7 +143,7 @@ x
 -- case: pragma_exception_init_custom_error
 -- source: plsql::pragma_exception_init_custom_error
 # known-gap (mariadb): expected-failures.mariadb — EXCEPTION_INIT not rewritten to WHEN OTHERS
--- setup: CREATE TABLE plq_ei (msg TEXT)
+-- setup: CREATE TABLE plq_ei (msg VARCHAR2(4000))
 -- setup: DECLARE e_custom EXCEPTION; PRAGMA EXCEPTION_INIT(e_custom, -20055); BEGIN BEGIN RAISE_APPLICATION_ERROR(-20055, 'boom'); EXCEPTION WHEN e_custom THEN INSERT INTO plq_ei VALUES ('caught'); END; END;
 SELECT msg FROM plq_ei
 -- expect:
@@ -179,7 +179,7 @@ SELECT SUM(n) FROM plq_ew
 
 -- case: block_case_statement
 -- source: plsql::block_case_statement
--- setup: CREATE TABLE plq_cs (label TEXT)
+-- setup: CREATE TABLE plq_cs (label VARCHAR2(4000))
 -- setup: DECLARE n INT := 2; BEGIN CASE n WHEN 1 THEN INSERT INTO plq_cs VALUES ('one'); WHEN 2 THEN INSERT INTO plq_cs VALUES ('two'); ELSE INSERT INTO plq_cs VALUES ('other'); END CASE; END;
 SELECT label FROM plq_cs
 -- expect:

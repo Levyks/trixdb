@@ -1,16 +1,17 @@
 ansi_joins::lateral_join  # LATERAL derived tables are not implemented
+ansi_joins::natural_join  # Oracle refuses a qualified NATURAL JOIN column (ORA-25155); TrixDB accepts it
 ansi_window::rank_keep_dense_rank_first  # KEEP (DENSE_RANK FIRST/LAST) is not parsed
-data_dictionary::nls_session_parameters_reflects_numeric_and_comparison_settings  # ALTER SESSION SET NLS_NUMERIC_CHARACTERS is not implemented
+binds::named_bind_reused_twice  # tns only: the listener renumbers placeholders, so an unaliased heading reads :1+:1
 data_dictionary::all_triggers_reports_timing_event_action_type  # row and INSTEAD OF triggers are not implemented (CREATE TRIGGER is rejected)
-hierarchical::connect_by_isleaf  # the case writes WHERE after CONNECT BY, which the parser rejects (documented Oracle order is WHERE first; unverified whether Oracle accepts it)
+data_dictionary::nls_session_parameters_reflects_numeric_and_comparison_settings  # ALTER SESSION SET NLS_NUMERIC_CHARACTERS is not implemented
 intervals::interval_day_to_second_result_column  # TNS target only: the harness client (oracle-rs 0.1.7) cannot decode INTERVAL columns; embedded targets pass, wire bytes unverified against Oracle
 intervals::interval_year_to_month_result_column  # TNS target only: the harness client (oracle-rs 0.1.7) cannot decode INTERVAL columns; embedded targets pass, wire bytes unverified against Oracle
 intervals::negative_interval_result_column  # TNS target only: the harness client (oracle-rs 0.1.7) cannot decode INTERVAL columns; embedded targets pass, wire bytes unverified against Oracle
 mariadb_oracle_mode::oracle_package_function  # stored program units (CREATE FUNCTION/PROCEDURE/PACKAGE) are not implemented
-oracle_ddl::not_null_enable_inline_constraint  # NOT NULL DISABLE is rejected: disabled constraints cannot be recorded
-oracle_ddl::materialized_view_build_and_refresh  # materialized views are not implemented
-oracle_ddl::function_based_index_upper  # function-based (expression) indexes are not implemented
 oracle_ddl::function_based_index_expression  # function-based (expression) indexes are not implemented
+oracle_ddl::function_based_index_upper  # function-based (expression) indexes are not implemented
+oracle_ddl::materialized_view_build_and_refresh  # materialized views are not implemented
+oracle_ddl::not_null_enable_inline_constraint  # NOT NULL DISABLE is rejected: disabled constraints cannot be recorded
 oracle_ddl::unique_function_based_index  # function-based (expression) indexes are not implemented
 oracle_dialect::parenthesised_union  # TNS target only: tnswire classifies a statement starting with "(" as not a query (sibling repository)
 oracle_nvl_decode::nanvl_replaces_nan  # non-finite BINARY_FLOAT/DOUBLE values are not representable
@@ -19,21 +20,20 @@ plsql::create_and_call_procedure  # stored program units (CREATE FUNCTION/PROCED
 plsql::function_param_anchored_type  # stored program units (CREATE FUNCTION/PROCEDURE/PACKAGE) are not implemented
 pseudocolumns_session::alter_session_current_schema_changes_userenv  # there is no SYS user; CURRENT_SCHEMA can only name an existing user
 pseudocolumns_session::harmless_alter_session_setting_is_accepted  # ALTER SESSION SET SQL_TRACE is rejected rather than silently ignored
-pseudocolumns_session::uid_is_numeric  # UID is not implemented: users have no numeric identifier
 pseudocolumns_session::rowid_pseudocolumn  # ROWID pseudocolumn is not implemented
+pseudocolumns_session::uid_is_numeric  # UID is not implemented: users have no numeric identifier
 schemas::get_ddl_resolves_in_the_user_schema  # DBMS_METADATA.GET_DDL is not callable as a SQL function
 time_zones::alter_session_set_time_zone_region  # time zone region names are not supported, only UTC and fixed offsets
-time_zones::timestamptz_rendered_in_session_zone  # time zone region names are not supported, only UTC and fixed offsets
-time_zones::timestamptz_binary_value_follows_session_zone  # time zone region names are not supported, only UTC and fixed offsets
-time_zones::timestamptz_offset_zone  # the stored offset is rendered; the case expects conversion to the session zone (unverified against Oracle)
 time_zones::plain_timestamp_is_not_shifted  # time zone region names are not supported, only UTC and fixed offsets
-triggers::before_insert_row_trigger_modifies_new  # row and INSTEAD OF triggers are not implemented (CREATE TRIGGER is rejected)
+time_zones::timestamptz_binary_value_follows_session_zone  # time zone region names are not supported, only UTC and fixed offsets
+time_zones::timestamptz_rendered_in_session_zone  # time zone region names are not supported, only UTC and fixed offsets
 triggers::after_insert_trigger_writes_audit_row  # row and INSTEAD OF triggers are not implemented (CREATE TRIGGER is rejected)
-triggers::before_update_trigger_with_when_clause  # row and INSTEAD OF triggers are not implemented (CREATE TRIGGER is rejected)
-triggers::raise_application_error_in_trigger_blocks_dml  # row and INSTEAD OF triggers are not implemented (CREATE TRIGGER is rejected)
-triggers::trigger_referencing_clause_custom_alias  # row and INSTEAD OF triggers are not implemented (CREATE TRIGGER is rejected)
-triggers::trigger_body_with_if_statement  # row and INSTEAD OF triggers are not implemented (CREATE TRIGGER is rejected)
-triggers::instead_of_trigger_on_view_redirects_insert  # row and INSTEAD OF triggers are not implemented (CREATE TRIGGER is rejected)
+triggers::before_insert_row_trigger_modifies_new  # row and INSTEAD OF triggers are not implemented (CREATE TRIGGER is rejected)
 triggers::before_insert_trigger_multi_event  # row and INSTEAD OF triggers are not implemented (CREATE TRIGGER is rejected)
+triggers::before_update_trigger_with_when_clause  # row and INSTEAD OF triggers are not implemented (CREATE TRIGGER is rejected)
+triggers::instead_of_trigger_on_view_redirects_insert  # row and INSTEAD OF triggers are not implemented (CREATE TRIGGER is rejected)
+triggers::raise_application_error_in_trigger_blocks_dml  # row and INSTEAD OF triggers are not implemented (CREATE TRIGGER is rejected)
+triggers::trigger_body_with_if_statement  # row and INSTEAD OF triggers are not implemented (CREATE TRIGGER is rejected)
+triggers::trigger_referencing_clause_custom_alias  # row and INSTEAD OF triggers are not implemented (CREATE TRIGGER is rejected)
 types::rowid_pseudocolumn_is_stable_within_query  # ROWID pseudocolumn is not implemented
 types::rowid_round_trips_for_refetch  # ROWID pseudocolumn is not implemented

@@ -84,7 +84,7 @@ Ada | Grace
 -- case: natural_join
 -- source: ansi_joins::natural_join
 SELECT p.name FROM people p NATURAL JOIN teams t
--- ok
+-- error: ORA-25155
 -- end
 
 -- case: join_using

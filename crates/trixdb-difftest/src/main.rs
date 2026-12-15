@@ -5,6 +5,7 @@
 
 mod case;
 mod r#gen;
+mod oracle;
 mod run;
 mod target;
 
@@ -13,7 +14,8 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use crate::case::{Case, Group};
-use crate::target::{Memory, Oracle, Redb, Style, Target, Tns};
+use crate::oracle::Oracle;
+use crate::target::{Memory, Redb, Style, Target, Tns};
 
 const USAGE: &str = "difftest [options]
   --targets LIST   memory,memory-prepared,memory-unopt,redb,tns,oracle
@@ -26,7 +28,8 @@ const USAGE: &str = "difftest [options]
   --holdout SEED   the held-out generated set
   --count N        cases per generated set (default 200)
 Oracle: TRIXDB_ORACLE=host:port/service, TRIXDB_ORACLE_ADMIN=user/password,
-        TRIXDB_ORACLE_DISPOSABLE=1 (user CORPUS is dropped and recreated)";
+        TRIXDB_ORACLE_DISPOSABLE=1 (user CORPUS is dropped and recreated);
+        needs `java` on PATH and a JDBC jar (TRIXDB_OJDBC_JAR)";
 
 struct Args {
     targets: Vec<String>,

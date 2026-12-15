@@ -125,7 +125,7 @@ fn family(data_type: &DataType) -> &'static str {
         DataType::Decimal { .. } | DataType::Int64 | DataType::Float64 => "NUMBER",
         DataType::Varchar { .. } => "CHAR",
         DataType::Date | DataType::DateOnly => "DATE",
-        DataType::Timestamp { .. } => "TIMESTAMP",
+        DataType::Timestamp { .. } | DataType::TimestampLtz { .. } => "TIMESTAMP",
         DataType::TimestampTz { .. } => "TIMESTAMP WITH TIME ZONE",
         DataType::Time { .. } => "TIME",
         DataType::IntervalYm { .. } => "INTERVAL YEAR TO MONTH",
@@ -134,6 +134,14 @@ fn family(data_type: &DataType) -> &'static str {
         DataType::Bool => "BOOL",
         #[allow(unreachable_patterns)]
         _ => "OTHER",
+    }
+}
+
+pub fn interval_ds(micros: i64) -> String {
+    let text = trixdb_sql::datetime::interval_ds_to_string(micros);
+    match text.split_once('.') {
+        Some((head, fraction)) => format!("{head}.{fraction:0<6}"),
+        None => format!("{text}.000000"),
     }
 }
 
@@ -153,13 +161,7 @@ fn embedded_value(value: &Value) -> String {
         } => micros_text(utc_micros + i64::from(*offset_minutes) * 60_000_000),
         Value::IntervalYm(months) => trixdb_sql::datetime::interval_ym_to_string(*months),
         // A default-precision interval column shows six fraction digits.
-        Value::IntervalDs(micros) => {
-            let text = trixdb_sql::datetime::interval_ds_to_string(*micros);
-            match text.split_once('.') {
-                Some((head, fraction)) => format!("{head}.{fraction:0<6}"),
-                None => format!("{text}.000000"),
-            }
-        }
+        Value::IntervalDs(micros) => interval_ds(*micros),
         #[allow(unreachable_patterns)]
         other => number(&match other {
             Value::Decimal(d) => d.to_string(),
@@ -225,6 +227,9 @@ fn run_embedded(session: &mut Session, style: Style, sql: &str, binds: &[Value])
                             break;
                         }
                     }
+                    // Clients prefetch with the execute, so an error before
+                    // the first row is an execution error to them.
+                    Err(e) if rows.is_empty() => return db_error(&e, Phase::Execute),
                     Err(e) => return db_error(&e, Phase::Fetch),
                 }
             }
@@ -630,121 +635,6 @@ impl Target for Tns {
     }
 }
 
-/// The reference server. The `CORPUS` user is dropped and recreated per group
-/// and after any case that may have changed it, so the server must be
-/// disposable.
-pub struct Oracle {
-    address: String,
-    service: String,
-    admin: (String, String),
-    seed: Vec<String>,
-    stale: bool,
-}
-
-const ORACLE_PASSWORD: &str = "Difftest1";
-
-impl Oracle {
-    /// `spec` is `host:port/service`; `admin` is `user/password`.
-    pub fn new(spec: &str, admin: &str) -> Result<Self, String> {
-        let (address, service) = spec.split_once('/').ok_or("oracle: host:port/service")?;
-        let (user, pass) = admin.split_once('/').ok_or("oracle admin: user/password")?;
-        Ok(Self {
-            address: address.into(),
-            service: service.into(),
-            admin: (user.into(), pass.into()),
-            seed: Vec::new(),
-            stale: true,
-        })
-    }
-
-    async fn rebuild(&mut self) -> Result<(), String> {
-        let mut admin = wire_connect(&self.address, &self.service, &self.admin.0, &self.admin.1)
-            .await?;
-        // ORA-01918 (no such user) is expected on the first build.
-        admin.run(&format!("DROP USER {SCHEMA} CASCADE"), &[]).await;
-        for sql in [
-            format!(
-                "CREATE USER {SCHEMA} IDENTIFIED BY {ORACLE_PASSWORD} DEFAULT TABLESPACE USERS QUOTA UNLIMITED ON USERS"
-            ),
-            format!(
-                "GRANT CREATE SESSION, CREATE TABLE, CREATE VIEW, CREATE SEQUENCE, CREATE PROCEDURE, \
-                 CREATE TRIGGER, CREATE SYNONYM, CREATE MATERIALIZED VIEW, CREATE TYPE TO {SCHEMA}"
-            ),
-        ] {
-            if let Outcome::Error { message, .. } = admin.run(&sql, &[]).await {
-                return Err(format!("oracle `{sql}`: {message}"));
-            }
-        }
-        let mut owner = self.session().await?;
-        for sql in self.seed.iter().map(String::as_str).chain(["COMMIT"]) {
-            if let Outcome::Error { message, .. } = owner.run(sql, &[]).await {
-                return Err(format!("oracle seed `{sql}`: {message}"));
-            }
-        }
-        self.stale = false;
-        Ok(())
-    }
-
-    async fn session(&self) -> Result<Wire, String> {
-        session(&self.address, &self.service).await
-    }
-}
-
-async fn session(address: &str, service: &str) -> Result<Wire, String> {
-    let mut wire = wire_connect(address, service, SCHEMA, ORACLE_PASSWORD).await?;
-    for setting in [
-        "NLS_DATE_FORMAT = 'YYYY-MM-DD HH24:MI:SS'",
-        "NLS_TIMESTAMP_FORMAT = 'YYYY-MM-DD HH24:MI:SS.FF'",
-        "NLS_TIMESTAMP_TZ_FORMAT = 'YYYY-MM-DD HH24:MI:SS.FF TZH:TZM'",
-        "NLS_NUMERIC_CHARACTERS = '.,'",
-        "TIME_ZONE = 'UTC'",
-    ] {
-        let sql = format!("ALTER SESSION SET {setting}");
-        if let Outcome::Error { message, .. } = wire.run(&sql, &[]).await {
-            return Err(format!("oracle `{sql}`: {message}"));
-        }
-    }
-    Ok(wire)
-}
-
-struct OracleEnv {
-    address: String,
-    service: String,
-}
-
-#[async_trait]
-impl Env for OracleEnv {
-    async fn connect(&mut self) -> Result<Box<dyn Conn>, String> {
-        Ok(Box::new(
-            session(&self.address, &self.service).await?,
-        ))
-    }
-}
-
-#[async_trait]
-impl Target for Oracle {
-    fn name(&self) -> &str {
-        "oracle"
-    }
-    fn is_reference(&self) -> bool {
-        true
-    }
-    async fn prepare_group(&mut self, _group: &str, seed: &[String]) -> Result<(), String> {
-        self.seed = seed.to_vec();
-        self.stale = true;
-        Ok(())
-    }
-    async fn env(&mut self, dirty: bool) -> Result<Box<dyn Env>, String> {
-        if self.stale || dirty {
-            self.rebuild().await?;
-        }
-        Ok(Box::new(OracleEnv {
-            address: self.address.clone(),
-            service: self.service.clone(),
-        }))
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Rendering shared by all targets
 // ---------------------------------------------------------------------------
@@ -766,7 +656,7 @@ pub fn number(text: &str) -> String {
     s
 }
 
-fn hex(bytes: &[u8]) -> String {
+pub fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 

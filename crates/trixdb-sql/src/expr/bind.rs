@@ -198,6 +198,10 @@ impl<'a> Binder<'a> {
         }
     }
 
+    pub(crate) fn layout(&self) -> &crate::params::BindLayout {
+        self.layout
+    }
+
     pub fn dialect(&self) -> Dialect {
         self.config.dialect
     }

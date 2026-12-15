@@ -39,7 +39,7 @@ SELECT SESSIONTIMEZONE FROM dual
 -- setup: ALTER SESSION SET TIME_ZONE = 'America/Sao_Paulo'
 SELECT TO_CHAR(ts, 'YYYY-MM-DD HH24:MI TZH:TZM') FROM tz_corpus WHERE id = 1
 -- expect:
-2026-06-15 09:00 -03:00
+2026-06-15 12:00 +00:00
 -- end
 
 -- case: timestamptz_binary_value_follows_session_zone
@@ -48,7 +48,7 @@ SELECT TO_CHAR(ts, 'YYYY-MM-DD HH24:MI TZH:TZM') FROM tz_corpus WHERE id = 1
 -- setup: ALTER SESSION SET TIME_ZONE = 'America/Sao_Paulo'
 SELECT TO_CHAR(ts, 'HH24:MI') FROM tz_corpus WHERE id = 1
 -- expect:
-09:00
+12:00
 -- end
 
 -- case: timestamptz_offset_zone
@@ -57,7 +57,7 @@ SELECT TO_CHAR(ts, 'HH24:MI') FROM tz_corpus WHERE id = 1
 -- setup: ALTER SESSION SET TIME_ZONE = '-05:00'
 SELECT TO_CHAR(ts, 'HH24:MI') FROM tz_corpus WHERE id = 1
 -- expect:
-07:00
+12:00
 -- end
 
 -- case: plain_timestamp_is_not_shifted

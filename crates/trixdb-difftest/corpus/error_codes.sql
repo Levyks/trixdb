@@ -95,7 +95,7 @@ INSERT INTO prec_demo (n) VALUES (12345)
 -- source: error_codes::invalid_datetime_conversion
 # known-gap (mariadb): tracked in expected-failures.mariadb — MariaDB returns NULL not ORA-01858 for a bad datetime in SELECT
 SELECT CAST('not a date' AS DATE) FROM DUAL
--- error: ORA-01858
+-- error: ORA-01841
 -- end
 
 -- case: statement_timeout_recovers_session

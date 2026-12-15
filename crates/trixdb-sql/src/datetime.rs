@@ -284,8 +284,14 @@ pub fn parse_timestamp_with_format(text: &str, format: Option<&str>) -> Result<i
             return Ok(date.and_time(NaiveTime::MIN).and_utc().timestamp_micros());
         }
     }
+    // Oracle reads the year first: text without one is a bad year.
+    let code = if text.starts_with(|c: char| c.is_ascii_digit()) {
+        1858
+    } else {
+        1841
+    };
     Err(DbError::Oracle {
-        code: 1858,
+        code,
         message: format!("cannot parse `{text}` as a UTC timestamp"),
     })
 }

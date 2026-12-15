@@ -230,7 +230,7 @@ INSERT INTO constraint_demo (id, code) VALUES (2, 'same')
 
 -- case: physical_storage_clauses_ignored
 -- source: oracle_ddl::physical_storage_clauses_ignored
--- setup: CREATE TABLE physical_demo (id NUMBER, label VARCHAR2(20)) TABLESPACE users PCTFREE 10 INITRANS 2 STORAGE (INITIAL 64K NEXT 1M) LOGGING PARALLEL 4 SEGMENT CREATION IMMEDIATE
+-- setup: CREATE TABLE physical_demo (id NUMBER, label VARCHAR2(20)) SEGMENT CREATION IMMEDIATE PCTFREE 10 INITRANS 2 STORAGE (INITIAL 64K NEXT 1M) TABLESPACE users LOGGING PARALLEL 4
 -- setup: INSERT INTO physical_demo (id, label) VALUES (1, 'stored')
 SELECT label FROM physical_demo
 -- expect:
