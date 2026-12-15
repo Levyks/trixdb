@@ -221,7 +221,7 @@ pub fn encode_row_key_scratch(
 pub fn decode_projected_into(
     bytes: &[u8],
     col_indices: &[usize],
-    out: &mut crate::executor::RowBuf,
+    out: &mut Vec<Value>,
 ) -> Result<(), DbError> {
     let col_count = key_codec::row_column_count(bytes)?;
     for &idx in col_indices {
@@ -232,7 +232,7 @@ pub fn decode_projected_into(
         }
     }
     if col_indices.is_empty() {
-        out.values_mut().clear();
+        out.clear();
         return Ok(());
     }
 
@@ -252,8 +252,8 @@ pub fn decode_projected_into(
         &mut mask_heap
     };
 
-    key_codec::decode_row_projected_into(bytes, mask, out.values_mut())?;
-    let vals = out.values_mut();
+    key_codec::decode_row_projected_into(bytes, mask, out)?;
+    let vals = out;
     if sorted_unique {
         for (dst, &src) in col_indices.iter().enumerate() {
             if dst != src {
@@ -275,7 +275,6 @@ pub fn decode_projected_into(
 #[cfg(test)]
 mod projected_decode_tests {
     use super::*;
-    use crate::executor::RowBuf;
 
     #[test]
     fn decode_projected_into_skips_unused_and_reuses_capacity() {
@@ -294,15 +293,15 @@ mod projected_decode_tests {
         let b1 = key_codec::encode_row(&row1).unwrap();
         let b2 = key_codec::encode_row(&row2).unwrap();
 
-        let mut buf = RowBuf::with_capacity(4);
+        let mut buf: Vec<Value> = Vec::with_capacity(4);
         decode_projected_into(&b1, &[0, 3], &mut buf).unwrap();
-        assert_eq!(buf.values(), &[Value::Int64(10), Value::Varchar("keep-me".into())]);
-        let cap_after_first = buf.values_mut().capacity();
+        assert_eq!(buf, [Value::Int64(10), Value::Varchar("keep-me".into())]);
+        let cap_after_first = buf.capacity();
         assert!(cap_after_first >= 4);
 
         decode_projected_into(&b2, &[3, 0], &mut buf).unwrap();
-        assert_eq!(buf.values(), &[Value::Varchar("keep-2".into()), Value::Int64(20)]);
-        assert_eq!(buf.values_mut().capacity(), cap_after_first);
+        assert_eq!(buf, [Value::Varchar("keep-2".into()), Value::Int64(20)]);
+        assert_eq!(buf.capacity(), cap_after_first);
     }
 }
 

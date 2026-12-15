@@ -19,7 +19,7 @@ use sqlparser::parser::Parser;
 use trixdb_core::{ColumnMeta, DbError, Row, Value};
 
 use crate::catalog::{CatalogState, ProgramUnitKind};
-use crate::executor::ScalarSubqueryRuntime;
+use crate::subquery_runner::ScalarSubqueryRuntime;
 use crate::planner::ReadContext;
 use crate::plsql::{DbmsOutputBuffer, PlsqlHost, StoredCode};
 use trixdb_core::Dialect;

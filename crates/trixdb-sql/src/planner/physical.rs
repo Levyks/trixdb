@@ -11,11 +11,11 @@ use crate::executor::{
     MergeJoinExec,
     OperatorLimits, ProjectExec, RownumExec, RownumFilterExec, SemiJoinExec, SetOpExec, SetOpKind,
     SortExec,
-    SortKey, UsingCoalesceExec, VecExec,
+    ScanExec, SortKey, UsingCoalesceExec, VecExec,
 };
 use crate::expr::{AggregateSpec, BoundExpr};
 use trixdb_core::numeric::NumericDomain;
-use crate::rowstore::{LazyScan, ScanExec, UniqueKey, UniqueProbe};
+use crate::rowstore::{LazyScan, UniqueKey, UniqueProbe};
 
 use super::logical::LogicalSetOpKind;
 use super::{DeferredProjection, PlannedQuery, ReadContext, map_bound_children_pub};

@@ -538,6 +538,15 @@ impl AggregateSpec {
     }
 }
 
+/// The parts of a hierarchical query beyond its connect condition.
+#[derive(Debug, Clone)]
+pub(crate) struct HierarchyExtras {
+    pub siblings: Vec<WindowOrderKey>,
+    pub paths: Vec<HierarchyPath>,
+    /// Whether `CONNECT_BY_ISLEAF` or `CONNECT_BY_ISCYCLE` is referenced.
+    pub wants_leaf: bool,
+}
+
 /// A scalar subquery captured during binding: the raw query AST plus the
 /// column scope visible at the capture position. Correlated references
 /// inside the subquery resolve against this scope when the subquery is
@@ -553,4 +562,76 @@ pub struct ScalarSubqueryCapture {
     pub first_row_only: bool,
     /// `IN` evaluation: every row of the single output column is wanted.
     pub list: bool,
+}
+
+/// Collect every input-column index an expression tree references. Used to
+/// retain only the representative-row columns grouping output actually
+/// reads; `AggregateRef` ordinals are not input columns and are skipped.
+pub(crate) fn collect_expr_columns(expr: &BoundExpr, out: &mut Vec<usize>) {
+    match expr {
+        BoundExpr::Column { index, .. } => out.push(*index),
+        // Plan-time placeholder rewritten into ordinary column references
+        // before execution; no input columns of its own.
+        BoundExpr::ScalarSubquery { .. } | BoundExpr::ScalarSubqueryEval { .. } => {}
+        BoundExpr::Unary { expr, .. } => collect_expr_columns(expr, out),
+        BoundExpr::Binary { left, right, .. } => {
+            collect_expr_columns(left, out);
+            collect_expr_columns(right, out);
+        }
+        BoundExpr::IsNull { expr, .. } | BoundExpr::IsBool { expr, .. } => {
+            collect_expr_columns(expr, out)
+        }
+        BoundExpr::Between {
+            expr, low, high, ..
+        } => {
+            collect_expr_columns(expr, out);
+            collect_expr_columns(low, out);
+            collect_expr_columns(high, out);
+        }
+        BoundExpr::InList { expr, list, .. } => {
+            collect_expr_columns(expr, out);
+            for item in list {
+                collect_expr_columns(item, out);
+            }
+        }
+        BoundExpr::InSubquery { expr, .. } => collect_expr_columns(expr, out),
+        BoundExpr::Like { expr, pattern, .. } => {
+            collect_expr_columns(expr, out);
+            collect_expr_columns(pattern, out);
+        }
+        BoundExpr::Scalar { args, .. } => {
+            for arg in args {
+                collect_expr_columns(arg, out);
+            }
+        }
+        BoundExpr::Cast { expr, .. } => collect_expr_columns(expr, out),
+        BoundExpr::Case {
+            operand,
+            conditions,
+            else_result,
+        } => {
+            if let Some(operand) = operand {
+                collect_expr_columns(operand, out);
+            }
+            for (condition, result) in conditions {
+                collect_expr_columns(condition, out);
+                collect_expr_columns(result, out);
+            }
+            if let Some(else_result) = else_result {
+                collect_expr_columns(else_result, out);
+            }
+        }
+        BoundExpr::Aggregate(spec) => {
+            // Ordinarily replaced by ordinal references before execution, but
+            // retaining the argument columns costs nothing and keeps a stray
+            // aggregate correct.
+            for input in spec.inputs() {
+                collect_expr_columns(input, out);
+            }
+        }
+        BoundExpr::Literal(_)
+        | BoundExpr::BindSlot { .. }
+        | BoundExpr::SequenceRef { .. }
+        | BoundExpr::AggregateRef(_) => {}
+    }
 }

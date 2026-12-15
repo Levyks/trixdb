@@ -145,3 +145,30 @@ pub struct SortSpec<K> {
     pub desc: bool,
     pub nulls_first: bool,
 }
+
+/// Port through which the executor evaluates a subquery or stored-function
+/// call without knowing how it is planned. The implementation owns the query,
+/// its outer-scope description, the read view and any read-only transaction;
+/// the executor owns demand-driven evaluation order, uncorrelated caching,
+/// cancellation and workspace budgets. One dynamic call per subquery
+/// evaluation, never per scanned row.
+///
+/// `slot` indexes the subqueries of one expression set. `outer` is the full
+/// current outer row.
+pub trait SubqueryRunner: Send + Sync + std::fmt::Debug {
+    /// Evaluate slot `slot` for one outer row as a single value: NULL for no
+    /// row, the first column of the one row, or the marker value for a
+    /// first-row-only (EXISTS) slot. More than one row of a single-row slot
+    /// is [`trixdb_core::DbError::SingleRowSubqueryMultiRow`]. A stored
+    /// function call slot returns the coerced routine result.
+    fn scalar(&self, slot: usize, outer: &trixdb_core::Row) -> Result<trixdb_core::Value, trixdb_core::DbError>;
+
+    /// Stream every result row of slot `slot` for one outer row into `sink`
+    /// in order. A sink error stops the evaluation and is returned.
+    fn rows(
+        &self,
+        slot: usize,
+        outer: &trixdb_core::Row,
+        sink: &mut dyn FnMut(trixdb_core::Row) -> Result<(), trixdb_core::DbError>,
+    ) -> Result<(), trixdb_core::DbError>;
+}

@@ -1417,7 +1417,7 @@ fn strip_subquery_conjuncts(expr: &BoundExpr) -> Option<BoundExpr> {
 /// Reuses the statement transaction and a pre-mutation frozen read view so
 /// subqueries observe statement-start consistency without needing a side txn.
 struct DmlSubqueryEval<'a> {
-    specs: Vec<crate::executor::ScalarSubquerySpec>,
+    specs: Vec<crate::subquery_runner::ScalarSubquerySpec>,
     frozen: &'a std::sync::Arc<FrozenReadView>,
     catalog_pin: std::sync::Arc<crate::catalog::CatalogState>,
     storage: Option<&'a Storage>,
@@ -1488,7 +1488,7 @@ impl<'a> DmlSubqueryEval<'a> {
                 )
                 .map(std::sync::Arc::new)
             };
-            specs.push(crate::executor::ScalarSubquerySpec {
+            specs.push(crate::subquery_runner::ScalarSubquerySpec {
                 routine: None,
                 query: (*capture.query).clone(),
                 outer_scope: capture.outer_scope.clone(),
