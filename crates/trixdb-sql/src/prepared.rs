@@ -203,6 +203,55 @@ pub struct Execution {
     pub status: SessionStatus,
 }
 
+/// Bounded fetch limits (G19.D): nonzero row cap, soft batch byte budget, and
+/// hard cap for a single oversized row.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FetchLimits {
+    pub max_rows: std::num::NonZeroUsize,
+    pub max_bytes: usize,
+    pub hard_value_cap_bytes: usize,
+}
+
+impl FetchLimits {
+    pub const DEFAULT_HARD_VALUE_CAP: usize = 64 * 1024 * 1024;
+
+    pub fn new(max_rows: std::num::NonZeroUsize, max_bytes: usize) -> Self {
+        Self {
+            max_rows,
+            max_bytes,
+            hard_value_cap_bytes: Self::DEFAULT_HARD_VALUE_CAP,
+        }
+    }
+}
+
+/// One bounded fetch result with explicit EOF (G19.D).
+/// A short batch under a byte budget has `eof == false` — callers never guess
+/// EOF from `rows.len() < max_rows`.
+#[derive(Debug, Clone)]
+pub struct FetchedBatch {
+    pub rows: Vec<Row>,
+    pub bytes: usize,
+    pub eof: bool,
+}
+
+/// Approximate encoded byte cost of one canonical [`Value`] (G19.D).
+pub fn value_cost(value: &Value) -> usize {
+    match value {
+        Value::Null => 1,
+        Value::Bool(_) => 1,
+        Value::Int64(_)
+        | Value::Float64(_)
+        | Value::Timestamp(_)
+        | Value::Time(_)
+        | Value::IntervalDs(_) => 8,
+        Value::IntervalYm(_) => 4,
+        Value::TimestampTz { .. } => 10,
+        Value::Decimal(d) => d.to_string().len().max(16),
+        Value::Varchar(text) => text.len(),
+        Value::Bytes(bytes) => bytes.len(),
+    }
+}
+
 /// A row cursor. Streaming cursors own the operator tree directly (P3.1.3):
 /// the tree is 'static because every scan reads through an Arc-shared frozen
 /// read position — the snapshot Arc plus the statement-start overlay copy —
@@ -214,6 +263,10 @@ pub struct Execution {
 pub struct QueryCursor {
     schema: Vec<ColumnMeta>,
     source: CursorSource,
+    /// Deferred mid-stream error captured after earlier rows were already
+    /// buffered into a batch: delivered on the next fetch so prior rows are
+    /// never lost (G19.D).
+    pending_error: Option<DbError>,
 }
 
 enum CursorSource {
@@ -287,6 +340,7 @@ impl QueryCursor {
         Self {
             schema,
             source: CursorSource::Materialized(rows.into()),
+            pending_error: None,
         }
     }
 
@@ -302,6 +356,7 @@ impl QueryCursor {
                 pending: None,
                 cancel,
             },
+            pending_error: None,
         }
     }
 
@@ -318,6 +373,9 @@ impl QueryCursor {
     /// one at a time off the operator tree; materialized cursors pop their
     /// buffer. Mid-stream errors surface here exactly as fetch errors do.
     pub fn next_row(&mut self) -> Result<Option<Row>, DbError> {
+        if let Some(err) = self.pending_error.take() {
+            return Err(err);
+        }
         match &mut self.source {
             CursorSource::Materialized(rows) => Ok(rows.pop_front()),
             CursorSource::Streaming { exec, pending, .. } => {
@@ -354,78 +412,117 @@ impl QueryCursor {
         }
     }
 
-    /// Fetch up to `max_rows` rows within `max_bytes` of encoded value
-    /// bytes. `max_bytes` is a soft batch limit, not a hard cap: a row that
-    /// exceeds it on its own is emitted as a one-row batch so the stream
-    /// always makes progress (spec P3.1.4); rows after the first defer to
-    /// the next batch. A zero `max_rows` is a caller error — schema-only
-    /// consumers use [`QueryCursor::schema`] without fetching.
-    pub fn fetch(&mut self, max_rows: usize, max_bytes: usize) -> Result<Vec<Row>, DbError> {
-        if max_rows == 0 {
-            return Err(DbError::TypeMismatch(
-                "fetch with max_rows = 0 makes no progress; use schema() for describe-only".into(),
-            ));
+    /// Bounded fetch with nonzero row cap, soft batch byte budget, hard single-row
+    /// cap, deferred late-error preservation, and explicit EOF (G19.D).
+    pub fn fetch_bounded(&mut self, limits: FetchLimits) -> Result<FetchedBatch, DbError> {
+        if let Some(err) = self.pending_error.take() {
+            return Err(err);
         }
-        let values_size = |values: &[Value]| -> usize {
-            values
-                .iter()
-                .map(|value| match value {
-                    Value::Null => 1,
-                    Value::Bool(_) => 1,
-                    Value::Int64(_)
-                    | Value::Float64(_)
-                    | Value::Timestamp(_)
-                    | Value::Time(_)
-                    | Value::IntervalDs(_) => 8,
-                    Value::IntervalYm(_) => 4,
-                    Value::TimestampTz { .. } => 10,
-                    Value::Decimal(_) => 24,
-                    Value::Varchar(text) => text.len(),
-                    Value::Bytes(bytes) => bytes.len(),
-                })
-                .sum()
-        };
+        let max_rows = limits.max_rows.get();
+        let row_size = |values: &[Value]| -> usize { values.iter().map(value_cost).sum() };
         let mut out = Vec::new();
         let mut bytes = 0usize;
+        let mut eof = false;
+
         match &mut self.source {
             CursorSource::Materialized(rows) => {
                 while out.len() < max_rows {
-                    let Some(row) = rows.front() else { break };
-                    let row_bytes = values_size(&row.values);
-                    if !out.is_empty() && bytes + row_bytes > max_bytes {
+                    let Some(row) = rows.front() else {
+                        eof = true;
+                        break;
+                    };
+                    let row_bytes = row_size(&row.values);
+                    if row_bytes > limits.hard_value_cap_bytes {
+                        let err = DbError::ResourceExceeded(format!(
+                            "row size {row_bytes} exceeds hard value cap {}",
+                            limits.hard_value_cap_bytes
+                        ));
+                        if out.is_empty() {
+                            return Err(err);
+                        }
+                        self.pending_error = Some(err);
                         break;
                     }
-                    // The first row of a batch always emits — even when it
-                    // alone exceeds the soft byte limit (progress guarantee).
-                    bytes += row_bytes;
+                    if !out.is_empty() && bytes.saturating_add(row_bytes) > limits.max_bytes {
+                        break;
+                    }
+                    bytes = bytes.saturating_add(row_bytes);
                     out.push(rows.pop_front().expect("front row"));
+                }
+                if rows.is_empty() && self.pending_error.is_none() {
+                    eof = true;
                 }
             }
             CursorSource::Streaming { exec, pending, .. } => {
                 if out.len() < max_rows
                     && let Some(row) = pending.take()
                 {
-                    let row_bytes = values_size(&row.values);
-                    bytes += row_bytes;
+                    let row_bytes = row_size(&row.values);
+                    if row_bytes > limits.hard_value_cap_bytes {
+                        return Err(DbError::ResourceExceeded(format!(
+                            "row size {row_bytes} exceeds hard value cap {}",
+                            limits.hard_value_cap_bytes
+                        )));
+                    }
+                    bytes = bytes.saturating_add(row_bytes);
                     out.push(row);
                 }
                 let mut buf = crate::executor::RowBuf::with_capacity(self.schema.len());
                 while out.len() < max_rows {
-                    if !exec.next_into(&mut buf)? {
-                        break;
+                    match exec.next_into(&mut buf) {
+                        Ok(false) => {
+                            eof = true;
+                            break;
+                        }
+                        Ok(true) => {
+                            let row_bytes = row_size(buf.values());
+                            if row_bytes > limits.hard_value_cap_bytes {
+                                let err = DbError::ResourceExceeded(format!(
+                                    "row size {row_bytes} exceeds hard value cap {}",
+                                    limits.hard_value_cap_bytes
+                                ));
+                                if out.is_empty() {
+                                    return Err(err);
+                                }
+                                self.pending_error = Some(err);
+                                break;
+                            }
+                            if !out.is_empty() && bytes.saturating_add(row_bytes) > limits.max_bytes
+                            {
+                                *pending = Some(buf.to_row());
+                                break;
+                            }
+                            bytes = bytes.saturating_add(row_bytes);
+                            out.push(buf.to_row());
+                        }
+                        Err(err) => {
+                            // Never discard rows already fetched into `out` (G19.D):
+                            // deliver them first and surface `err` on the next fetch.
+                            if out.is_empty() {
+                                return Err(err);
+                            }
+                            self.pending_error = Some(err);
+                            break;
+                        }
                     }
-                    let row_bytes = values_size(buf.values());
-                    if !out.is_empty() && bytes + row_bytes > max_bytes {
-                        *pending = Some(buf.to_row());
-                        break;
-                    }
-                    // First row of the batch always emits (progress).
-                    bytes += row_bytes;
-                    out.push(buf.to_row());
                 }
             }
         }
-        Ok(out)
+        Ok(FetchedBatch {
+            rows: out,
+            bytes,
+            eof,
+        })
+    }
+
+    /// Fetch up to `max_rows` rows within `max_bytes` of encoded value bytes.
+    pub fn fetch(&mut self, max_rows: usize, max_bytes: usize) -> Result<Vec<Row>, DbError> {
+        let nz = std::num::NonZeroUsize::new(max_rows).ok_or_else(|| {
+            DbError::TypeMismatch(
+                "fetch with max_rows = 0 makes no progress; use schema() for describe-only".into(),
+            )
+        })?;
+        Ok(self.fetch_bounded(FetchLimits::new(nz, max_bytes))?.rows)
     }
 
     /// Drain every remaining row up to `max_rows`, consuming the cursor.
@@ -447,11 +544,11 @@ impl QueryCursor {
         Ok(out)
     }
 
-    /// Drain the cursor without fetching. Cursors hold no external resources
-    /// in this slice, so closing is infallible and idempotent by
-    /// construction — close consumes the handle, and dropping without close
-    /// releases the same way.
-    pub fn close(self) -> Result<(), DbError> {
+    /// Explicitly close the cursor, releasing the underlying operator tree,
+    /// pinned storage snapshot, and cancellation generation immediately (G19.D).
+    pub fn close(mut self) -> Result<(), DbError> {
+        self.pending_error = None;
+        self.source = CursorSource::Materialized(VecDeque::new());
         Ok(())
     }
 }

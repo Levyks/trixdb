@@ -7,7 +7,7 @@ license.workspace = true
 [dependencies]
 trixdb-core.workspace = true
 trixdb-storage = { workspace = true, default-features = false }
-trixdb-sql = { workspace = true, default-features = false }
+trixdb-engine = { workspace = true, default-features = false }
 
 [dependencies.trixdb-server-tns]
 workspace = true
@@ -27,7 +27,7 @@ mysql_async = { version = "0.36", default-features = false, features = ["default
 
 [features]
 default = ["redb"]
-redb = ["trixdb-storage/redb", "trixdb-sql/redb"]
+redb = ["trixdb-storage/redb", "trixdb-engine/redb"]
 # Oracle TNS/TTI listener. Default builds are embedded-only.
 tns = ["dep:trixdb-server-tns", "trixdb-server-tns/runtime-tokio"]
 # MySQL wire listener (Tokio).

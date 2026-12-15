@@ -940,5 +940,13 @@ impl Session {
         self.effective_isolation()
     }
 
+    /// Whether this session currently owns an active transaction (G12, G18).
+    pub fn in_transaction(&self) -> bool {
+        self.txn.is_some()
+    }
 
+    /// Set whether statements commit implicitly when no explicit transaction guard is active (G18).
+    pub fn set_autocommit(&mut self, enabled: bool) {
+        self.config.autocommit = enabled;
+    }
 }

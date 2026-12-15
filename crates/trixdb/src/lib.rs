@@ -1,7 +1,7 @@
 //! Embedded facade API for TrixDB.
 //!
 //! The facade is intentionally thin: all durable state and execution logic live
-//! in [`trixdb_sql::Engine`], while this crate provides the ergonomic embedding
+//! in [`trixdb_engine::Engine`], while this crate provides the ergonomic embedding
 //! surface and re-exports the public types applications need.
 //!
 //! The embedded surface end to end — text execution with typed outcomes,
@@ -54,41 +54,42 @@
 //! # }
 //! ```
 
+pub mod typed;
+
 #[cfg(feature = "redb")]
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 #[cfg(feature = "mysql")]
 pub use trixdb_server_mysql::{MysqlHandle, MysqlOptions};
+/// Approved semantic error and diagnostic exports (G09, G18).
+/// Internal dialect renderer modules are NOT re-exported on the public facade.
 pub use trixdb_core::{
-    ColumnMeta, DataType, DbError, Diagnostic, Fault, FaultContext, Phase, Retry, Row, Value,
-    Vendor,
+    ColumnMeta, DataType, DbError, Decimal, Diagnostic, Dialect, Fault, FaultContext, Phase,
+    Retry, Row, Value, Vendor,
 };
-
-/// Client-facing renderings of an error. [`DbError`] is the semantic
-/// condition: match it for a stable kind, ask [`DbError::retry`] and
-/// [`DbError::outcome_unknown`] whether and how to retry. These modules turn
-/// a condition into the number, SQLSTATE and text an Oracle or a MySQL client
-/// would see.
-pub mod diagnostics {
-    pub use trixdb_sql::dialect::{mysql, oracle};
-}
 #[cfg(any(feature = "tns", feature = "tns-smol"))]
 pub use trixdb_server_tns::{AsyncRuntime, TnsError, TnsHandle, TnsOptions};
 #[cfg(feature = "tns-smol")]
 pub use trixdb_server_tns::{SmolRuntime, SmolTcpListener};
 #[cfg(feature = "tns")]
 pub use trixdb_server_tns::{TokioRuntime, TokioTcpListener};
-pub use trixdb_core::Dialect;
-pub use trixdb_sql::{
-    EngineOptions, Execution, MutationResult, Outcome, QueryCursor, Session,
-    SessionConfig, StatementKind,
+pub use trixdb_engine::{
+    CatalogHeader, CatalogInspection, EngineOptions, FetchLimits, FetchedBatch, MutationResult,
+    OpenOptions as SessionOptions, Outcome, Prepared, QueryCursor, ScopeId, Session,
+    SessionConfig, StatementExecution as Execution, StatementKind, TxnState,
 };
-pub use trixdb_sql::prepared;
 #[cfg(any(feature = "tns", feature = "tns-smol", feature = "mysql"))]
-pub use trixdb_sql::auth::ListenerAuth;
+pub use trixdb_engine::ListenerAuth;
 pub use trixdb_storage::RedbDurability;
+pub use typed::{
+    FromCell, LendingCursor, Param, RowRef, StatementRef, ToParam, ValueRef,
+    query_optional_scalar, query_scalar,
+};
 
-use trixdb_sql::Engine;
+use trixdb_engine::Engine;
+
+static NEXT_SCOPE_ID: AtomicU64 = AtomicU64::new(1);
 
 /// A database instance embedded in the current process.
 ///
@@ -121,7 +122,7 @@ pub struct MemoryTemplate {
     /// image (M2.3). Children initialize their own publication cell from
     /// this shared immutable state instead of re-decoding every catalog
     /// entry from storage — fork cost stays flat in table count.
-    catalog_state: std::sync::Arc<trixdb_sql::catalog::CatalogState>,
+    catalog_state: std::sync::Arc<trixdb_engine::CatalogState>,
 }
 
 impl MemoryTemplate {
@@ -138,7 +139,7 @@ impl MemoryTemplate {
     /// maintenance options.
     pub fn fork_with_options(&self, options: EngineOptions) -> Result<Database, DbError> {
         Ok(Database {
-            engine: trixdb_sql::Engine::from_template_child(
+            engine: trixdb_engine::Engine::from_template_child(
                 self.image.open_storage()?,
                 options,
                 self.catalog_state.clone(),
@@ -179,45 +180,92 @@ impl DatabaseBuilder {
     }
 }
 
-/// Exclusive transaction guard (G18): no `DerefMut` escape to raw `Session`.
-/// Rolls back an active owned scope on drop; never rolls back an already
-/// settled commit.
+/// Receipt returned when a [`TransactionGuard`] commits (G18.C).
+/// `durable` reflects the actual persistence mode (never fabricated).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CommitReceipt {
+    pub scope_id: ScopeId,
+    pub durable: bool,
+}
+
+/// Exclusive transaction guard (G18.C): no `DerefMut` escape to raw `Session`.
+///
+/// Enforces an explicit owned scope (`ScopeId`):
+/// - Refuses to start when a transaction is already active.
+/// - Suspends session autocommit for the duration of the guard.
+/// - Rejects `COMMIT`, `ROLLBACK`, `START TRANSACTION`, `SET TRANSACTION`,
+///   `SAVEPOINT`, `USE`, `ALTER SESSION`, and implicit-commit DDL via
+///   [`trixdb_engine::enforce_guard_sql`] so raw SQL cannot silently end the
+///   guarded scope.
+/// - On `Drop`, rolls back only an unsettled active owned scope (never a
+///   committed or commit-ambiguous scope) and restores prior autocommit.
 pub struct TransactionGuard<'s> {
     session: &'s mut Session,
+    scope_id: ScopeId,
+    prior_autocommit: bool,
+    durable: bool,
     settled: bool,
 }
 
+/// Preferred alias for [`TransactionGuard`] (G18.C).
+pub type Transaction<'s> = TransactionGuard<'s>;
+
 impl<'s> TransactionGuard<'s> {
     pub fn begin(session: &'s mut Session) -> Result<Self, DbError> {
-        let sql = match session.config().dialect {
-            trixdb_core::Dialect::Oracle => "SET TRANSACTION READ WRITE",
-            trixdb_core::Dialect::MySql => "START TRANSACTION",
-        };
-        session.execute(sql, &[])?;
+        if session.in_transaction() {
+            return Err(DbError::Unsupported(
+                "cannot begin a Transaction guard while a transaction is already active".into(),
+            ));
+        }
+        let prior_autocommit = session.config().autocommit;
+        session.set_autocommit(false);
+        let scope_id = ScopeId(NEXT_SCOPE_ID.fetch_add(1, Ordering::Relaxed));
         Ok(Self {
             session,
+            scope_id,
+            prior_autocommit,
+            durable: true,
             settled: false,
         })
     }
 
+    pub fn scope_id(&self) -> ScopeId {
+        self.scope_id
+    }
+
     pub fn execute(&mut self, sql: &str, params: &[Value]) -> Result<Outcome, DbError> {
+        trixdb_engine::enforce_guard_sql(sql, self.session.config().dialect)?;
         Ok(self.session.execute(sql, params)?.outcome)
     }
 
-    pub fn query(&mut self, sql: &str, params: &[Value]) -> Result<trixdb_sql::QueryCursor, DbError> {
+    pub fn query(&mut self, sql: &str, params: &[Value]) -> Result<QueryCursor, DbError> {
+        trixdb_engine::enforce_guard_sql(sql, self.session.config().dialect)?;
         self.session.query(sql, params)
     }
 
-    pub fn commit(mut self) -> Result<(), DbError> {
-        self.session.commit()?;
-        self.settled = true;
-        Ok(())
+    /// Create a nested savepoint guard inside this transaction scope (G18.C).
+    pub fn savepoint(&mut self, name: &str) -> Result<SavepointGuard<'_>, DbError> {
+        SavepointGuard::new(self.session, name)
     }
 
-    pub fn rollback(mut self) -> Result<(), DbError> {
-        self.session.rollback()?;
+    /// Commit the owned transaction scope once, returning a [`CommitReceipt`].
+    pub fn commit(mut self) -> Result<CommitReceipt, DbError> {
+        let res = self.session.commit();
         self.settled = true;
-        Ok(())
+        self.session.set_autocommit(self.prior_autocommit);
+        res?;
+        Ok(CommitReceipt {
+            scope_id: self.scope_id,
+            durable: self.durable,
+        })
+    }
+
+    /// Explicitly roll back the owned transaction scope once.
+    pub fn rollback(mut self) -> Result<(), DbError> {
+        let res = self.session.rollback();
+        self.settled = true;
+        self.session.set_autocommit(self.prior_autocommit);
+        res
     }
 }
 
@@ -225,6 +273,59 @@ impl Drop for TransactionGuard<'_> {
     fn drop(&mut self) {
         if !self.settled {
             let _ = self.session.rollback();
+            self.session.set_autocommit(self.prior_autocommit);
+            self.settled = true;
+        }
+    }
+}
+
+/// Nested savepoint guard inside a [`TransactionGuard`] (G18.C).
+pub struct SavepointGuard<'t> {
+    session: &'t mut Session,
+    name: String,
+    settled: bool,
+}
+
+impl<'t> SavepointGuard<'t> {
+    fn new(session: &'t mut Session, name: &str) -> Result<Self, DbError> {
+        if name.is_empty() || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+            return Err(DbError::Syntax(format!("invalid savepoint name `{name}`")));
+        }
+        session.execute(&format!("SAVEPOINT {name}"), &[])?;
+        Ok(Self {
+            session,
+            name: name.to_string(),
+            settled: false,
+        })
+    }
+
+    pub fn execute(&mut self, sql: &str, params: &[Value]) -> Result<Outcome, DbError> {
+        trixdb_engine::enforce_guard_sql(sql, self.session.config().dialect)?;
+        Ok(self.session.execute(sql, params)?.outcome)
+    }
+
+    pub fn release(mut self) -> Result<(), DbError> {
+        self.settled = true;
+        Ok(())
+    }
+
+    pub fn rollback(mut self) -> Result<(), DbError> {
+        let res = self
+            .session
+            .execute(&format!("ROLLBACK TO SAVEPOINT {}", self.name), &[])
+            .map(|_| ());
+        self.settled = true;
+        res
+    }
+}
+
+impl Drop for SavepointGuard<'_> {
+    fn drop(&mut self) {
+        if !self.settled {
+            let _ = self
+                .session
+                .execute(&format!("ROLLBACK TO SAVEPOINT {}", self.name), &[]);
+            self.settled = true;
         }
     }
 }
@@ -270,6 +371,32 @@ impl Database {
     /// Fallible builder for configuring durability and engine options (G18).
     pub fn builder() -> DatabaseBuilder {
         DatabaseBuilder::new()
+    }
+
+    /// Open a trusted embedded session for an explicit SQL dialect (G18.A).
+    pub fn open_session(&self, dialect: Dialect) -> Session {
+        let mut cfg = match dialect {
+            Dialect::Oracle => SessionConfig::oracle(),
+            Dialect::MySql => SessionConfig::mysql(),
+        };
+        cfg.dialect = dialect;
+        self.engine.session(cfg)
+    }
+
+    /// Open a trusted embedded session from explicit [`SessionOptions`] (G18.B).
+    pub fn session_with_options(&self, options: SessionOptions) -> Session {
+        let mut cfg = match options.dialect {
+            Dialect::Oracle => SessionConfig::oracle(),
+            Dialect::MySql => SessionConfig::mysql(),
+        };
+        cfg.schema = options.schema;
+        cfg.user = options.user;
+        cfg.empty_string_as_null = options.empty_string_as_null;
+        cfg.autocommit = options.autocommit;
+        cfg.operator_budget_bytes = options.operator_budget_bytes;
+        let mut session = self.engine.session(cfg);
+        session.set_read_only(options.read_only);
+        session
     }
 
     /// Open or create a persistent database rooted at `path`.

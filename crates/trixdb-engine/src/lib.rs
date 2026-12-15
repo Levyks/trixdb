@@ -26,8 +26,8 @@ pub use mutation::{execute_unified_delete, execute_unified_insert};
 
 // Re-export the engine runtime types owned by the engine layer.
 pub use trixdb_catalog::{
-    CatalogHeader, CatalogInspection, CreationContext, Definition, DefinitionKind, FeatureBits,
-    RightsPolicy, inspect_catalog, upgrade_catalog_copy,
+    CatalogHeader, CatalogInspection, CatalogState, CreationContext, Definition, DefinitionKind,
+    FeatureBits, RightsPolicy, inspect_catalog, upgrade_catalog_copy,
 };
 pub use trixdb_ir::controls::{PlanControls, PlanInstrumentation, PlanStats};
 pub use trixdb_ir::{EvalCtx, MutationCounts, MutationPlan, Plan, Program, RuntimeSlotFrame, Validity};
@@ -36,8 +36,9 @@ pub use trixdb_sql::auth::{
     validate_listener_bind,
 };
 pub use trixdb_sql::prepared::{
-    BatchFailure, CursorCancelGuard, Description, Execution as StatementExecution, MutationResult,
-    Outcome, ParameterMeta, Prepared, QueryCursor, ResultColumn, SessionStatus, StatementKind,
+    BatchFailure, CursorCancelGuard, Description, Execution as StatementExecution, FetchLimits,
+    FetchedBatch, MutationResult, Outcome, ParameterMeta, Prepared, QueryCursor, ResultColumn,
+    SessionStatus, StatementKind, value_cost,
 };
 pub use trixdb_sql::{
     Engine, EngineOptions, IsolationLevel, Session, SessionConfig,
