@@ -75,8 +75,8 @@ pub use trixdb_server_tns::{SmolRuntime, SmolTcpListener};
 #[cfg(feature = "tns")]
 pub use trixdb_server_tns::{TokioRuntime, TokioTcpListener};
 pub use trixdb_engine::{
-    CatalogHeader, CatalogInspection, EngineOptions, FetchLimits, FetchedBatch, MutationResult,
-    OpenOptions as SessionOptions, Outcome, Prepared, QueryCursor, ScopeId, Session,
+    CatalogHeader, CatalogInspection, EngineOptions, FetchLimits, FetchedBatch, LanguageState,
+    MutationResult, OpenOptions as SessionOptions, Outcome, Prepared, QueryCursor, ScopeId, Session,
     SessionConfig, StatementExecution as Execution, StatementKind, TxnState,
 };
 #[cfg(any(feature = "tns", feature = "tns-smol", feature = "mysql"))]

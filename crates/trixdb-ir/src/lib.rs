@@ -12,7 +12,7 @@ pub mod dialect;
 pub mod plan;
 pub mod scope;
 pub use plan::{
-    ConflictPolicy, ExprId, ExprNode, ExprOp, ExprProps, JoinKind, MutationCounts, MutationPlan,
+    ExprId, ExprNode, ExprOp, ExprProps, JoinKind,
     OutputSlot, Plan, PlanProperties, Program, ProgramOp, RangeBoundProgram, Rel, RelId,
     SetOpKind, SlotId, SubplanId, verify_plan,
 };
