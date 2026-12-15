@@ -3,7 +3,7 @@
 use std::collections::VecDeque;
 
 use trixdb_core::numeric::{NumericDomain, coerce_key_value};
-use trixdb_core::{ColumnMeta, DataType, DbError, Row, Value};
+use trixdb_core::{ColumnMeta, DataType, DbError, Domain, Row, Value};
 
 use super::{
     AggregateFunc, AggregateSpec, Executor, FxHashMap, FxHasher, OperatorLimits, OrderedAggregate,
@@ -39,7 +39,7 @@ impl<E: VolcanoExpr> HashAggregateExec<E> {
     ) -> Self {
         let key_domains = group_exprs
             .iter()
-            .map(|expr| NumericDomain::for_type(&expr.expr_type()))
+            .map(|expr| Domain::from_data_type(&expr.expr_type()).comparison_numeric())
             .collect();
         Self {
             input: Some(input),
@@ -671,10 +671,9 @@ impl<E: VolcanoExpr> AggState<E> {
             (_, None) => Value::Int64(1),
         };
         if spec.distinct && spec.arg.is_some() {
-            let domain = spec
-                .arg
-                .as_ref()
-                .and_then(|arg| NumericDomain::for_type(&arg.expr_type()));
+            let domain = spec.arg.as_ref().and_then(|arg| {
+                Domain::from_data_type(&arg.expr_type()).comparison_numeric()
+            });
             let identity = coerce_key_value(value.clone(), domain)?;
             use std::hash::Hasher;
             let mut hasher = FxHasher::default();

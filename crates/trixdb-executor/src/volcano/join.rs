@@ -4,7 +4,7 @@ use std::collections::VecDeque;
 use std::sync::Arc;
 
 use trixdb_core::numeric::{NumericDomain, domain_value_cmp};
-use trixdb_core::{ColumnMeta, DataType, DbError, Row, Value};
+use trixdb_core::{ColumnMeta, DataType, DbError, Domain, Row, Value};
 use trixdb_storage::profile::{Phase, timed};
 
 use super::{
@@ -1057,10 +1057,11 @@ impl<E: VolcanoExpr> HashJoinExec<E> {
             .iter()
             .zip(&right_keys)
             .map(|(left_index, right_index)| {
-                NumericDomain::join(
-                    NumericDomain::for_type(&left.schema()[*left_index].data_type),
-                    NumericDomain::for_type(&right.schema()[*right_index].data_type),
+                Domain::join_comparison(
+                    &Domain::from_data_type(&left.schema()[*left_index].data_type),
+                    &Domain::from_data_type(&right.schema()[*right_index].data_type),
                 )
+                .and_then(|domain| domain.comparison_numeric())
             })
             .collect();
         let schema = left

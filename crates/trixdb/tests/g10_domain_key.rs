@@ -42,3 +42,15 @@ fn mysql_year_comparison_uses_the_assignment_domain() {
     let by_short = rows(&mut session, "SELECT id FROM y WHERE yr = 99");
     assert_eq!(by_short.len(), 1);
 }
+
+#[test]
+fn decimal_group_by_collapses_equal_scales() {
+    let db = Database::in_memory().unwrap();
+    let mut session = db.session();
+    session.execute("CREATE TABLE g (n NUMBER)", &[]).unwrap();
+    session.execute("INSERT INTO g VALUES (1.0)", &[]).unwrap();
+    session.execute("INSERT INTO g VALUES (1.00)", &[]).unwrap();
+    session.execute("INSERT INTO g VALUES (2)", &[]).unwrap();
+    let grouped = rows(&mut session, "SELECT COUNT(*) FROM g GROUP BY n");
+    assert_eq!(grouped.len(), 2);
+}

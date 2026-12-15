@@ -12,8 +12,6 @@ pub mod classify;
 pub mod invocation;
 pub mod lifecycle;
 
-use std::sync::Arc;
-
 use trixdb_core::cancel::Cancel;
 use trixdb_core::{DbError, Diagnostic, Dialect, Fault, Row, Value};
 use trixdb_storage::{Storage, Transaction};
@@ -93,18 +91,19 @@ pub fn compile_and_execute_plan(
     txn: &Transaction,
     catalog: &trixdb_catalog::CatalogState,
 ) -> Result<Vec<Row>, DbError> {
-    let optimized = trixdb_planner::optimize_plan(plan)?;
-    let program = Arc::new(trixdb_planner::lower_plan(
-        &optimized, catalog, validity, controls,
-    )?);
-    let mut exec = trixdb_executor::Execution::new(
-        program,
+    // The body lives in `trixdb-sql` so the prepared-statement path, which
+    // cannot depend on this crate, and this public entry share one function.
+    trixdb_sql::compile_and_execute_plan(
+        plan,
+        validity,
+        controls,
         params,
         slots,
         cancel,
         memory_budget_bytes,
-    );
-    trixdb_executor::execute_program(&mut exec, txn, catalog)
+        trixdb_executor::PointRead::Txn(txn),
+        catalog,
+    )
 }
 
 /// Inspect a persisted storage catalog read-only through `trixdb-catalog` (G11.C).

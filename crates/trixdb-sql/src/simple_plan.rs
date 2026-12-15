@@ -1226,6 +1226,7 @@ pub(crate) fn execute_simple_select_with_outer(
             plan,
             direct,
             SimpleReadView::Txn(txn),
+            catalog,
             config,
             binds,
             instr,
@@ -1990,6 +1991,7 @@ pub(crate) fn execute_fast_snapshot(
             plan,
             direct,
             SimpleReadView::Snapshot(snapshot.as_ref()),
+            catalog,
             config,
             binds,
             instr_ref,
@@ -2041,6 +2043,7 @@ pub(crate) fn execute_fast_txn(
             plan,
             direct,
             SimpleReadView::Txn(txn),
+            catalog,
             config,
             binds,
             instr_ref,
@@ -2207,18 +2210,18 @@ fn try_execute_direct_point(
     plan: &SimpleSelectPlan,
     direct: &DirectPointSpec,
     view: SimpleReadView<'_>,
+    catalog: &crate::catalog::CatalogState,
     config: &SessionConfig,
     binds: &[Value],
     instr: Option<&PlanInstrumentation>,
     cancel: &trixdb_core::cancel::Cancel,
 ) -> Result<Option<DirectQueryRows>, DbError> {
-    let mut stack_i64_key = [0u8; 14];
     let mut heap_row_key = Vec::new();
-    let mut use_stack_key = false;
 
     match &direct.target {
         DirectPointTarget::PrimaryKey { keys } => {
-            if let [(dt, declared, op)] = keys.as_slice() {
+            let mut pk_vals = Vec::with_capacity(keys.len());
+            for (dt, declared, op) in keys {
                 let raw = eval_simple_operand_value(op, None, binds, config)?;
                 if raw.is_null() {
                     return Ok(Some((plan.output_schema.clone(), Vec::new())));
@@ -2226,30 +2229,35 @@ fn try_execute_direct_point(
                 let Some(canon) = crate::rowstore::convert_probe_declared(&raw, dt, declared) else {
                     return Ok(None);
                 };
-                if let Value::Int64(id) = canon {
-                    stack_i64_key = key_codec::row_key_i64_buf(plan.table.id, id);
-                    use_stack_key = true;
-                } else {
-                    key_codec::row_key_into(
-                        plan.table.id,
-                        std::slice::from_ref(&canon),
-                        &mut heap_row_key,
-                    );
-                }
-            } else {
-                let mut pk_vals = Vec::with_capacity(keys.len());
-                for (dt, declared, op) in keys {
-                    let raw = eval_simple_operand_value(op, None, binds, config)?;
-                    if raw.is_null() {
-                        return Ok(Some((plan.output_schema.clone(), Vec::new())));
-                    }
-                    let Some(canon) = crate::rowstore::convert_probe_declared(&raw, dt, declared) else {
-                        return Ok(None);
-                    };
-                    pk_vals.push(canon);
-                }
-                key_codec::row_key_into(plan.table.id, &pk_vals, &mut heap_row_key);
+                pk_vals.push(canon);
             }
+            if let Some(instr) = instr {
+                instr.stats.count(&instr.stats.point_scans, 1);
+            }
+            let rows = crate::program_exec::execute_primary_key(
+                &plan.table,
+                &pk_vals,
+                config,
+                cancel,
+                point_read(view),
+                catalog,
+            )?;
+            let Some(found) = rows.into_iter().next() else {
+                return Ok(Some((plan.output_schema.clone(), Vec::new())));
+            };
+            let mut row_vals = found.values;
+            for &pred_idx in &direct.residual_indices {
+                if !eval_simple_comparison_on_row(
+                    &plan.predicate[pred_idx],
+                    &row_vals,
+                    binds,
+                    config,
+                )? {
+                    return Ok(Some((plan.output_schema.clone(), Vec::new())));
+                }
+            }
+            let out_row = project_row_vals(plan, &mut row_vals)?;
+            return Ok(Some((plan.output_schema.clone(), vec![out_row])));
         }
         DirectPointTarget::UniqueIndex { index_id, keys } => {
             let mut start = Vec::with_capacity(24);
@@ -2284,21 +2292,10 @@ fn try_execute_direct_point(
             }
         }
     };
-    let row_key: &[u8] = if use_stack_key {
-        &stack_i64_key
-    } else {
-        &heap_row_key
-    };
+    let row_key: &[u8] = &heap_row_key;
     if let Some(instr) = instr {
-        match &direct.target {
-            DirectPointTarget::PrimaryKey { .. } => {
-                instr.stats.count(&instr.stats.point_scans, 1);
-            }
-            DirectPointTarget::UniqueIndex { .. } => {
-                instr.stats.count(&instr.stats.index_scans, 1);
-                instr.stats.count(&instr.stats.scan_visit_calls, 1);
-            }
-        }
+        instr.stats.count(&instr.stats.index_scans, 1);
+        instr.stats.count(&instr.stats.scan_visit_calls, 1);
     }
 
     let mut row_vals = Vec::with_capacity(plan.table.columns.len());

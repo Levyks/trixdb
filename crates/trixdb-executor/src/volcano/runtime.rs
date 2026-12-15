@@ -2,11 +2,8 @@
 //! Production operators in this crate and the remaining scan/filter/sort
 //! adapters in `trixdb-sql` both use these types.
 
-use trixdb_core::numeric::{
-    NumericDomain, coerce_key_value, domain_value_eq, domain_value_hash, opaque_key_eq,
-    opaque_key_hash,
-};
-use trixdb_core::{ColumnMeta, DataType, DbError, Row, Value};
+use trixdb_core::numeric::{NumericDomain, coerce_key_value};
+use trixdb_core::{ColumnMeta, DataType, DbError, Domain, Row, Value};
 
 ///  non-cryptographic hasher for internal executor hash
 /// tables and buckets (`HashJoinExec`, `HashAggregateExec`, `SemiJoinExec`,
@@ -305,7 +302,9 @@ impl OperatorLimits {
 pub fn key_domains_for_types<'a>(
     types: impl Iterator<Item = &'a DataType>,
 ) -> Vec<Option<NumericDomain>> {
-    types.map(NumericDomain::for_type).collect()
+    types
+        .map(|data_type| Domain::from_data_type(data_type).comparison_numeric())
+        .collect()
 }
 
 /// Coerce every value of a key into its position domain. NULL passes through
@@ -331,10 +330,13 @@ pub fn hash_key_position(
         0u8.hash(hasher);
         return;
     }
-    match domain {
-        Some(domain) => domain_value_hash(value, domain).hash(hasher),
-        None => opaque_key_hash(value).hash(hasher),
-    }
+    // Both arms call Domain. Numeric positions use the transitive comparison
+    // domain; other positions hash the opaque key through a non-numeric domain.
+    let grouped = match domain {
+        Some(domain) => Domain::from_numeric_comparison(domain),
+        None => Domain::from_data_type(&DataType::Varchar { max_len: None }),
+    };
+    grouped.hash_grouped(value).hash(hasher);
 }
 
 pub fn hash_key_row(values: &[Value], domains: &[Option<NumericDomain>]) -> u64 {
@@ -353,10 +355,11 @@ pub fn key_position_eq(a: &Value, b: &Value, domain: Option<NumericDomain>) -> b
         (false, false) => {}
         _ => return false,
     }
-    match domain {
-        Some(domain) => domain_value_eq(a, b, domain),
-        None => opaque_key_eq(a, b),
-    }
+    let grouped = match domain {
+        Some(domain) => Domain::from_numeric_comparison(domain),
+        None => Domain::from_data_type(&DataType::Varchar { max_len: None }),
+    };
+    grouped.eq_grouped(a, b)
 }
 
 /// NULL placement is applied before, and is not reversed by, key direction.

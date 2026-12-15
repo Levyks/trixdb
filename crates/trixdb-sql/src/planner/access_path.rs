@@ -14,6 +14,7 @@ use crate::executor::JoinType;
 use crate::expr::SortKey;
 use crate::expr::{BoundExpr, Scope, child_exprs};
 use trixdb_core::numeric::NumericDomain;
+use trixdb_core::Domain;
 use crate::rowstore::{AccessDecision, LazyScan, ScanOrderKey, UniqueKey};
 
 use super::bind::collect_ast_conjuncts;
@@ -817,10 +818,11 @@ fn lower_join(
                 schema: right_schema,
                 predicate: None,
             });
-            let domain = NumericDomain::join(
-                NumericDomain::for_type(&left_scope.columns[left_key].data_type),
-                NumericDomain::for_type(&plan.table.columns[right_key].data_type),
+            let domain = Domain::join_comparison(
+                &Domain::from_data_type(&left_scope.columns[left_key].data_type),
+                &Domain::from_data_type(&plan.table.columns[right_key].data_type),
             )
+            .and_then(|domain| domain.comparison_numeric())
             .expect("merge eligibility proved a numeric domain");
             let schema = merged_scope.column_meta(true);
             return Ok(LoweredNode {
@@ -1061,10 +1063,11 @@ fn check_merge_join(
     if !lookup_types_exactly_compatible(left_type, right_type) {
         return reject("join key types are not exactly compatible");
     }
-    let domain = NumericDomain::join(
-        NumericDomain::for_type(left_type),
-        NumericDomain::for_type(right_type),
-    );
+    let domain = Domain::join_comparison(
+        &Domain::from_data_type(left_type),
+        &Domain::from_data_type(right_type),
+    )
+    .and_then(|domain| domain.comparison_numeric());
     if !matches!(domain, Some(NumericDomain::Int | NumericDomain::Decimal)) {
         return reject("merge v1 requires exact integer or decimal key domains");
     }

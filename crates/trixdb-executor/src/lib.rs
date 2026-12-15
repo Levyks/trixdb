@@ -237,18 +237,18 @@ pub fn eval_ir_expr(
 /// state against `txn` and `catalog` (G16.A/C).
 pub fn execute_program(
     exec: &mut Execution<'_>,
-    txn: &Transaction,
+    read: PointRead<'_>,
     catalog: &CatalogState,
 ) -> Result<Vec<Row>, DbError> {
     let program = Arc::clone(&exec.program);
-    run_op(exec, &program, &program.root, txn, catalog)
+    run_op(exec, &program, &program.root, read, catalog)
 }
 
 fn run_op(
     exec: &mut Execution<'_>,
     program: &Program,
     op: &ProgramOp,
-    txn: &Transaction,
+    read: PointRead<'_>,
     catalog: &CatalogState,
 ) -> Result<Vec<Row>, DbError> {
     exec.check_cancelled()?;
@@ -262,26 +262,35 @@ fn run_op(
                 DbError::TableNotFound(format!("table id {table_id}"))
             })?;
             let empty_row = Row { values: Vec::new() };
-            let ctx = exec.eval_ctx();
             let mut key_vals = Vec::with_capacity(key_exprs.len());
-            for expr_id in key_exprs {
-                key_vals.push(eval_ir_expr(&program.exprs, *expr_id, &empty_row, &ctx)?);
+            {
+                let ctx = exec.eval_ctx();
+                for expr_id in key_exprs {
+                    key_vals.push(eval_ir_expr(&program.exprs, *expr_id, &empty_row, &ctx)?);
+                }
             }
             let pk_key = trixdb_rowstore::encode::row_key_for_pk_values(table, &key_vals)?;
             let mut out = Vec::new();
+            let cancel = exec.cancel.clone();
             for part_id in partition_ids_for_table(catalog, table) {
                 exec.check_cancelled()?;
-                if let Some(bytes) = txn.get(part_id, &pk_key)? {
-                    let mut values = Vec::new();
+                let mut values = None;
+                let found = read_row_bytes_with(read, part_id, &pk_key, &cancel, &mut |bytes| {
+                    let mut decoded = Vec::new();
                     if projection.is_empty() {
                         trixdb_rowstore::encode::decode_scanned_row_into(
-                            &bytes, None, None, &mut values,
+                            bytes, None, None, &mut decoded,
                         )?;
                     } else {
                         trixdb_rowstore::encode::decode_projected_into(
-                            &bytes, projection, &mut values,
+                            bytes, projection, &mut decoded,
                         )?;
                     }
+                    values = Some(decoded);
+                    Ok(())
+                })?;
+                if found {
+                    let values = values.unwrap_or_default();
                     exec.account_memory((values.len() * 32) as u64)?;
                     out.push(Row { values });
                     break;
@@ -296,6 +305,11 @@ fn run_op(
         } => {
             let table = catalog.table_by_id(*table_id).ok_or_else(|| {
                 DbError::TableNotFound(format!("table id {table_id}"))
+            })?;
+            let txn = read.transaction().ok_or_else(|| {
+                DbError::Unsupported(
+                    "program scan requires the calling transaction".into(),
+                )
             })?;
             let prefix = trixdb_storage::key_codec::table_row_prefix(table.id);
             let mut out = Vec::new();
@@ -337,7 +351,7 @@ fn run_op(
             filter,
             project,
         } => {
-            let rows = run_op(exec, program, input, txn, catalog)?;
+            let rows = run_op(exec, program, input, read, catalog)?;
             let mut out = Vec::with_capacity(rows.len());
             for row in rows {
                 exec.check_cancelled()?;
@@ -373,9 +387,9 @@ fn run_op(
                 Value::Bool(true)
             );
             if take_fast {
-                run_op(exec, program, fast, txn, catalog)
+                run_op(exec, program, fast, read, catalog)
             } else {
-                run_op(exec, program, fallback, txn, catalog)
+                run_op(exec, program, fallback, read, catalog)
             }
         }
         other => Err(DbError::Unsupported(format!(
@@ -392,13 +406,21 @@ fn partition_ids_for_table(catalog: &CatalogState, table: &TableDef) -> Vec<u32>
 }
 
 /// Where a point lookup reads. Unpartitioned production plans use partition 0.
+#[derive(Clone, Copy)]
 pub enum PointRead<'a> {
     Txn(&'a Transaction),
     Snapshot(&'a dyn trixdb_storage::KvSnapshot),
     Frozen(&'a trixdb_storage::FrozenReadView),
 }
 
-impl PointRead<'_> {
+impl<'a> PointRead<'a> {
+    fn transaction(self) -> Option<&'a Transaction> {
+        match self {
+            Self::Txn(txn) => Some(txn),
+            Self::Snapshot(_) | Self::Frozen(_) => None,
+        }
+    }
+
     fn get_with(
         &self,
         partition: trixdb_core::PartitionId,

@@ -168,11 +168,11 @@ fn lower_rel(
                 && !controls.force_base_scan
                 && let Some(pred_id) = predicate
                 && let Some(table) = catalog.table_by_id(*table_id)
-                && let Some(key_expr) = extract_pk_eq_expr(plan, *pred_id, table)
+                && let Some(key_exprs) = extract_pk_eq_exprs(plan, *pred_id, table)
             {
                 return Ok(ProgramOp::PkGet {
                     table_id: *table_id,
-                    key_exprs: vec![key_expr],
+                    key_exprs,
                     projection,
                 });
             }
@@ -220,13 +220,36 @@ fn lower_rel(
     }
 }
 
-fn extract_pk_eq_expr(plan: &Plan, pred_id: ExprId, table: &TableDef) -> Option<ExprId> {
-    if table.primary_key.len() != 1 {
+/// Every primary-key column must appear once in an equality conjunction.
+/// Key expressions are returned in primary-key order.
+fn extract_pk_eq_exprs(plan: &Plan, pred_id: ExprId, table: &TableDef) -> Option<Vec<ExprId>> {
+    if table.primary_key.is_empty() {
         return None;
     }
-    let pk_col = table.primary_key[0] as u32;
-    let node = plan.exprs.get(pred_id.0 as usize)?;
+    let mut slots = vec![None; table.primary_key.len()];
+    if !collect_pk_eq(plan, pred_id, table, &mut slots) {
+        return None;
+    }
+    slots.into_iter().collect()
+}
+
+fn collect_pk_eq(
+    plan: &Plan,
+    pred_id: ExprId,
+    table: &TableDef,
+    slots: &mut [Option<ExprId>],
+) -> bool {
+    let Some(node) = plan.exprs.get(pred_id.0 as usize) else {
+        return false;
+    };
     match &node.op {
+        ExprOp::Binary {
+            op: trixdb_ir::BinaryOp::And,
+            left,
+            right,
+        } => {
+            collect_pk_eq(plan, *left, table, slots) && collect_pk_eq(plan, *right, table, slots)
+        }
         ExprOp::Compare {
             op: trixdb_ir::CompareOp::Eq,
             left,
@@ -238,16 +261,30 @@ fn extract_pk_eq_expr(plan: &Plan, pred_id: ExprId, table: &TableDef) -> Option<
             left,
             right,
         } => {
-            let l = &plan.exprs.get(left.0 as usize)?.op;
-            let r = &plan.exprs.get(right.0 as usize)?.op;
-            if matches!(l, ExprOp::Input(s) if s.0 == pk_col) {
-                Some(*right)
-            } else if matches!(r, ExprOp::Input(s) if s.0 == pk_col) {
-                Some(*left)
-            } else {
-                None
+            let Some(left_op) = plan.exprs.get(left.0 as usize).map(|expr| &expr.op) else {
+                return false;
+            };
+            let Some(right_op) = plan.exprs.get(right.0 as usize).map(|expr| &expr.op) else {
+                return false;
+            };
+            let (column, probe) = match (left_op, right_op) {
+                (ExprOp::Input(slot), _) => (slot.0, *right),
+                (_, ExprOp::Input(slot)) => (slot.0, *left),
+                _ => return false,
+            };
+            let Some(position) = table
+                .primary_key
+                .iter()
+                .position(|index| *index as u32 == column)
+            else {
+                return false;
+            };
+            if slots[position].is_some() {
+                return false;
             }
+            slots[position] = Some(probe);
+            true
         }
-        _ => None,
+        _ => false,
     }
 }

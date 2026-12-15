@@ -8,7 +8,7 @@
 //! type, and assignments are checked against it.
 
 use sqlparser::ast::{CharacterLength, DataType as Ast, ExactNumberInfo, TimezoneInfo};
-use trixdb_core::{DbError, Value};
+use trixdb_core::{DataType, DbError, Domain, RangeDomain, Value};
 
 fn len(length: Option<CharacterLength>, default: u64) -> u64 {
     match length {
@@ -120,67 +120,31 @@ fn quote(member: &str) -> String {
     format!("'{}'", member.replace('\'', "''"))
 }
 
-/// The integer range of a declared integer type.
-fn integer_range(declared: &str) -> Option<(i128, i128)> {
-    let (base, unsigned) = match declared.strip_suffix(" unsigned") {
-        Some(base) => (base, true),
-        None => (declared, false),
-    };
-    let base = base.split('(').next().unwrap_or(base);
-    let bits: u32 = match base {
-        "tinyint" => 8,
-        "smallint" => 16,
-        "mediumint" => 24,
-        "int" => 32,
-        "bigint" => 64,
-        _ => return None,
-    };
-    Some(if unsigned {
-        (0, (1i128 << bits) - 1)
-    } else {
-        (-(1i128 << (bits - 1)), (1i128 << (bits - 1)) - 1)
-    })
-}
-
-fn out_of_range(declared: &str, column: &str) -> DbError {
-    DbError::OutOfRange {
-        domain: trixdb_core::RangeDomain::DeclaredType {
-            declared: declared.to_string(),
-        },
-        column: Some(column.to_string()),
-    }
-}
-
 /// Hold `value`, already coerced to the canonical type, to the declared type.
+///
+/// The declared spelling is parsed once into a [`Domain`]. Integer bounds,
+/// FLOAT narrowing, and YEAR conversion are that domain's `enforce`. Bool
+/// inputs to an integer domain become 0 or 1 before the bounds check, which
+/// is the MySQL TINYINT(1) assignment of TRUE/FALSE.
 pub fn enforce(declared: &str, column: &str, value: Value) -> Result<Value, DbError> {
     if declared.is_empty() || matches!(value, Value::Null) {
         return Ok(value);
     }
-    if let Some((low, high)) = integer_range(declared) {
-        let number = match &value {
-            Value::Int64(v) => i128::from(*v),
-            Value::Bool(b) => i128::from(*b),
-            _ => return Ok(value),
-        };
-        return if (low..=high).contains(&number) {
-            Ok(value)
-        } else {
-            Err(out_of_range(declared, column))
-        };
-    }
-    match (declared, &value) {
-        ("float", Value::Float64(v)) => {
-            if v.is_finite() && (*v as f32).is_infinite() {
-                return Err(out_of_range(declared, column));
-            }
-            Ok(Value::Float64(f64::from(*v as f32)))
+    let domain = Domain::from_data_type_and_declared(&DataType::Int64, declared);
+    let value = match (&domain, value) {
+        (Domain::Signed { .. } | Domain::Unsigned { .. }, Value::Bool(flag)) => {
+            Value::Int64(i64::from(flag))
         }
-        ("year", Value::Int64(v)) => match *v {
-            0 | 1901..=2155 => Ok(value),
-            1..=69 => Ok(Value::Int64(2000 + v)),
-            70..=99 => Ok(Value::Int64(1900 + v)),
-            _ => Err(out_of_range(declared, column)),
-        },
-        _ => Ok(value),
+        (_, value) => value,
+    };
+    match domain.enforce(column, value) {
+        Ok(value) => Ok(value),
+        Err(DbError::OutOfRange { column, .. }) => Err(DbError::OutOfRange {
+            domain: RangeDomain::DeclaredType {
+                declared: declared.to_string(),
+            },
+            column,
+        }),
+        Err(other) => Err(other),
     }
 }

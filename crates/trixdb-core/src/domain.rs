@@ -456,6 +456,79 @@ impl Domain {
             ))),
         }
     }
+
+    /// Transitive numeric comparison domain for grouping, distinct, and joins.
+    ///
+    /// Declaration domains stay distinct from this operation domain. Mixed
+    /// `Int64` / `Decimal` / `Float64` keys still widen through
+    /// [`crate::numeric::NumericDomain`] so equality near 2^53 stays inside
+    /// one domain. Non-numeric domains return `None` and hash as opaque keys.
+    pub fn comparison_numeric(&self) -> Option<crate::numeric::NumericDomain> {
+        use crate::numeric::NumericDomain;
+        match self {
+            // Bool stays opaque. Coercing it into the integer domain would
+            // reject `Value::Bool`, which `coerce_numeric` does not accept.
+            Self::Signed { .. } | Self::Year { .. } => Some(NumericDomain::Int),
+            Self::Unsigned { .. } | Self::Decimal { .. } => Some(NumericDomain::Decimal),
+            Self::BinaryFloat { .. } => Some(NumericDomain::Float),
+            _ => None,
+        }
+    }
+
+    /// Declaration domain that carries one numeric comparison domain.
+    pub fn from_numeric_comparison(domain: crate::numeric::NumericDomain) -> Self {
+        use crate::numeric::NumericDomain;
+        match domain {
+            NumericDomain::Int => Self::Signed { bits: 64 },
+            NumericDomain::Decimal => Self::Decimal {
+                precision: None,
+                scale: None,
+            },
+            NumericDomain::Float => Self::BinaryFloat {
+                width: FloatWidth::F64,
+                specials: SpecialPolicy::Reject,
+            },
+        }
+    }
+
+    /// Wider numeric comparison of two expression domains.
+    ///
+    /// `None` when either side is not numeric. Join and grouping then use the
+    /// opaque key hash, which does not promote across families.
+    pub fn join_comparison(left: &Self, right: &Self) -> Option<Self> {
+        match (left.comparison_numeric(), right.comparison_numeric()) {
+            (Some(left), Some(right)) => Some(Self::from_numeric_comparison(left.max(right))),
+            _ => None,
+        }
+    }
+
+    /// Hash one already-coerced grouping or join key.
+    ///
+    /// Values that compare equal under the key policy share this hash.
+    /// Collisions are rechecked with [`Self::eq_grouped`]. NULL is its own
+    /// bucket so grouping can coalesce NULL keys.
+    pub fn hash_grouped(&self, value: &Value) -> u64 {
+        if value.is_null() {
+            return 0;
+        }
+        if let Some(numeric) = self.comparison_numeric() {
+            return crate::numeric::domain_value_hash(value, numeric);
+        }
+        crate::numeric::opaque_key_hash(value)
+    }
+
+    /// Equality of two already-coerced grouping or join keys in this domain.
+    pub fn eq_grouped(&self, left: &Value, right: &Value) -> bool {
+        match (left.is_null(), right.is_null()) {
+            (true, true) => true,
+            (false, false) => {}
+            _ => return false,
+        }
+        if let Some(numeric) = self.comparison_numeric() {
+            return crate::numeric::domain_value_eq(left, right, numeric);
+        }
+        crate::numeric::opaque_key_eq(left, right)
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
