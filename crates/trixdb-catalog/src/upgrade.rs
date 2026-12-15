@@ -3,7 +3,7 @@
 
 use serde::{Deserialize, Serialize};
 use trixdb_core::DbError;
-use trixdb_storage::Storage;
+use trixdb_storage::{Storage, Transaction};
 
 use crate::catalog::Catalog;
 
@@ -44,11 +44,46 @@ impl Default for CatalogHeader {
 }
 
 impl CatalogHeader {
+    /// Stable on-disk header layout: major u16 BE, minor u16 BE, required u64 BE.
+    pub fn encode(&self) -> Vec<u8> {
+        let mut bytes = Vec::with_capacity(12);
+        bytes.extend_from_slice(&self.major.to_be_bytes());
+        bytes.extend_from_slice(&self.minor.to_be_bytes());
+        bytes.extend_from_slice(&self.required.0.to_be_bytes());
+        bytes
+    }
+
+    pub fn decode(bytes: &[u8]) -> Result<Self, DbError> {
+        if bytes.len() != 12 {
+            return Err(DbError::Storage(
+                "corrupt catalog header: expected 12 bytes".into(),
+            ));
+        }
+        Ok(Self {
+            major: u16::from_be_bytes([bytes[0], bytes[1]]),
+            minor: u16::from_be_bytes([bytes[2], bytes[3]]),
+            required: FeatureBits(u64::from_be_bytes(
+                bytes[4..12].try_into().unwrap_or([0; 8]),
+            )),
+        })
+    }
+
     pub fn check_compatible(&self) -> Result<(), DbError> {
+        if self.major == 0 {
+            return Err(DbError::Storage(
+                "catalog major version zero is invalid".into(),
+            ));
+        }
         if self.major > CATALOG_MAJOR {
             return Err(DbError::Storage(format!(
                 "catalog major version {} is newer than supported {}",
                 self.major, CATALOG_MAJOR
+            )));
+        }
+        if self.major == CATALOG_MAJOR && self.minor > CATALOG_MINOR {
+            return Err(DbError::Storage(format!(
+                "catalog minor version {}.{} is newer than supported {}.{}",
+                self.major, self.minor, CATALOG_MAJOR, CATALOG_MINOR
             )));
         }
         if self.required.has_unknown_required() {
@@ -61,8 +96,47 @@ impl CatalogHeader {
     }
 }
 
+/// Read and validate the optional catalog header from a transaction. An
+/// absent header is the legacy v1 format (readable, upgraded only through an
+/// explicit copy operation); a present header must be compatible.
+pub fn check_header_in_txn(txn: &Transaction) -> Result<Option<CatalogHeader>, DbError> {
+    match txn.get(0, &[tag_registry::META_CATALOG_HEADER])? {
+        Some(bytes) => {
+            let header = CatalogHeader::decode(&bytes)?;
+            header.check_compatible()?;
+            Ok(Some(header))
+        }
+        None => Ok(None),
+    }
+}
+
+/// Stamp the current header on a catalog-defining write if it is absent. This
+/// makes newly created stores carry the enforceable new-format marker while
+/// leaving read-only legacy inspection untouched.
+pub fn stamp_header_in_txn(txn: &mut Transaction) -> Result<(), DbError> {
+    if txn.get(0, &[tag_registry::META_CATALOG_HEADER])?.is_none() {
+        txn.put(
+            0,
+            vec![tag_registry::META_CATALOG_HEADER],
+            CatalogHeader::default().encode(),
+        );
+    }
+    Ok(())
+}
+
+/// One documented stable tag in the persisted format inventory.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TagDoc {
+    pub tag: u8,
+    pub name: &'static str,
+    pub note: &'static str,
+}
+
 /// Documented metadata key tag registry for partition 0 (G11.A/B).
-/// Never reuse a retired tag.
+/// Never reuse a retired tag. `0x0F` and below are reserved for future
+/// storage/catalog use; `0x1A` is the storage format-marker key rather than a
+/// SQL catalog tag; `0x17` shares its first byte with storage partition
+/// lifecycle keys (`[0x17][partition u64]`) but `[0x17]` itself is the header.
 pub mod tag_registry {
     pub const META_COUNTER: u8 = 0x15;
     pub const META_SEQUENCE_CATALOG: u8 = 0x16;
@@ -78,6 +152,154 @@ pub mod tag_registry {
     pub const META_SYNONYM_CATALOG: u8 = 0x20;
     pub const META_TABLE_EXT_CATALOG: u8 = 0x21;
     pub const META_PROGRAM_UNIT_CATALOG: u8 = 0x22;
+
+    // Storage-owned key_codec prefixes (included for collision audit).
+    pub const KEY_TABLE_CATALOG: u8 = 0x10;
+    pub const KEY_NAME_INDEX: u8 = 0x11;
+    pub const KEY_PARTITION: u8 = 0x12;
+    pub const KEY_SEQUENCE_RUNTIME: u8 = 0x13;
+    pub const KEY_2PC_WAL: u8 = 0x14;
+
+    // Row/index/guard key kind bytes.
+    pub const KIND_ROW: u8 = 0x01;
+    pub const KIND_INDEX: u8 = 0x02;
+    pub const KIND_PRIMARY_KEY_GUARD: u8 = 0x03;
+    pub const KIND_UNIQUE_INDEX_GUARD: u8 = 0x04;
+
+    // Row format versions.
+    pub const ROW_FORMAT_V1: u8 = 1;
+    pub const ROW_FORMAT_V2: u8 = 2;
+
+    // Catalog object envelope kinds.
+    pub const OBJECT_TABLE: u8 = 1;
+    pub const OBJECT_VIEW: u8 = 2;
+    pub const OBJECT_SEQUENCE: u8 = 3;
+    pub const OBJECT_PARTITION_META: u8 = 4;
+    pub const OBJECT_TABLE_EXTRAS: u8 = 5;
+
+    // DataType variant tags (catalog_codec).
+    pub const DATA_TYPE_DECIMAL: u8 = 1;
+    pub const DATA_TYPE_INT64: u8 = 2;
+    pub const DATA_TYPE_FLOAT64: u8 = 3;
+    pub const DATA_TYPE_VARCHAR: u8 = 4;
+    pub const DATA_TYPE_TIMESTAMP: u8 = 5;
+    pub const DATA_TYPE_BYTES: u8 = 6;
+    pub const DATA_TYPE_BOOL: u8 = 7;
+    pub const DATA_TYPE_DATE: u8 = 8;
+    pub const DATA_TYPE_DATEONLY: u8 = 9;
+    pub const DATA_TYPE_TIMESTAMPTZ: u8 = 10;
+    pub const DATA_TYPE_TIME: u8 = 11;
+    pub const DATA_TYPE_INTERVAL_YM: u8 = 12;
+    pub const DATA_TYPE_INTERVAL_DS: u8 = 13;
+    pub const DATA_TYPE_JSON: u8 = 14;
+    pub const DATA_TYPE_UUID: u8 = 15;
+    pub const DATA_TYPE_UNSIGNED: u8 = 16;
+    pub const DATA_TYPE_ENUM: u8 = 17;
+    pub const DATA_TYPE_TIMESTAMP_LTZ: u8 = 18;
+
+    // In-memory schema generation is deliberately not persisted: catalog
+    // generation starts at 0 on reopen and monotonic allocation counter lives
+    // in the running engine. The guard-owner header carries reserved table
+    // incarnation generation 0 until incarnations land.
+
+    use super::TagDoc;
+
+    pub const METADATA_KEYS: &[TagDoc] = &[
+        TagDoc { tag: KEY_TABLE_CATALOG, name: "key_codec.META_TABLE_CATALOG", note: "table catalog payload [0x10][table_id u32]" },
+        TagDoc { tag: KEY_NAME_INDEX, name: "key_codec.META_NAME_INDEX", note: "name -> id index [0x11][schema][0][name]" },
+        TagDoc { tag: KEY_PARTITION, name: "key_codec.META_PARTITION", note: "partition metadata [0x12][table_id][partition_id]" },
+        TagDoc { tag: KEY_SEQUENCE_RUNTIME, name: "key_codec.META_SEQUENCE", note: "sequence runtime value" },
+        TagDoc { tag: KEY_2PC_WAL, name: "key_codec.META_2PC_WAL", note: "multi-partition roll-forward WAL" },
+        TagDoc { tag: META_COUNTER, name: "META_COUNTER", note: "id counters [0x15][name]" },
+        TagDoc { tag: META_SEQUENCE_CATALOG, name: "META_SEQUENCE_CATALOG", note: "sequence definitions" },
+        TagDoc { tag: META_CATALOG_HEADER, name: "META_CATALOG_HEADER", note: "12-byte CatalogHeader; shares leading byte 0x17 with redb partition lifecycle [0x17][partition u64]" },
+        TagDoc { tag: META_PARTITION_BUCKET, name: "META_PARTITION_BUCKET", note: "interval partition bucket guard" },
+        TagDoc { tag: META_VIEW_CATALOG, name: "META_VIEW_CATALOG", note: "view definitions [0x19][view_id]" },
+        TagDoc { tag: META_STORAGE_FORMAT_MARKER, name: "kv::FORMAT_MARKER_KEY", note: "storage-owned marker key, value b\"TRIXDB\\x01\"" },
+        TagDoc { tag: META_NAMESPACE_CATALOG, name: "META_NAMESPACE_CATALOG", note: "schema -> stable user id" },
+        TagDoc { tag: META_PRINCIPAL, name: "META_PRINCIPAL", note: "principal records" },
+        TagDoc { tag: META_GRANT, name: "META_GRANT", note: "grant records" },
+        TagDoc { tag: META_PASSWORD, name: "META_PASSWORD", note: "password verifiers" },
+        TagDoc { tag: META_COMMENT_CATALOG, name: "META_COMMENT_CATALOG", note: "table/column comments" },
+        TagDoc { tag: META_SYNONYM_CATALOG, name: "META_SYNONYM_CATALOG", note: "synonym targets" },
+        TagDoc { tag: META_TABLE_EXT_CATALOG, name: "META_TABLE_EXT_CATALOG", note: "table extras [0x21][table_id]" },
+        TagDoc { tag: META_PROGRAM_UNIT_CATALOG, name: "META_PROGRAM_UNIT_CATALOG", note: "stored program units [0x22][kind][schema][0][name]" },
+    ];
+
+    pub const OBJECT_KINDS: &[TagDoc] = &[
+        TagDoc { tag: OBJECT_TABLE, name: "KIND_TABLE", note: "TableDef TLV envelope" },
+        TagDoc { tag: OBJECT_VIEW, name: "KIND_VIEW", note: "ViewDef TLV envelope" },
+        TagDoc { tag: OBJECT_SEQUENCE, name: "KIND_SEQUENCE", note: "SequenceDef TLV envelope" },
+        TagDoc { tag: OBJECT_PARTITION_META, name: "KIND_PARTITION_META", note: "PartitionMeta TLV envelope" },
+        TagDoc { tag: OBJECT_TABLE_EXTRAS, name: "KIND_TABLE_EXTRAS", note: "TableExtras TLV envelope" },
+    ];
+
+    pub const COLUMN_FIELDS: &[TagDoc] = &[
+        TagDoc { tag: 1, name: "name", note: "canonical lookup name" },
+        TagDoc { tag: 2, name: "data_type", note: "canonical DataType bytes" },
+        TagDoc { tag: 3, name: "nullable", note: "bool" },
+        TagDoc { tag: 4, name: "hidden", note: "bool (rowid/function index)" },
+        TagDoc { tag: 5, name: "default_sql", note: "stored default text" },
+        TagDoc { tag: 6, name: "spelling", note: "declared identifier spelling (display only)" },
+        TagDoc { tag: 7, name: "declared", note: "legacy MySQL COLUMN_TYPE declaration provenance" },
+        TagDoc { tag: 8, name: "domain", note: "validated typed Domain TLV (new records)" },
+        TagDoc { tag: 9, name: "domain_provenance", note: "CanonicalType=1, Declaration=2, LegacyUnknown=3" },
+    ];
+
+    pub const TABLE_FIELDS: &[TagDoc] = &[
+        TagDoc { tag: 1, name: "id", note: "u32" },
+        TagDoc { tag: 2, name: "schema", note: "string" },
+        TagDoc { tag: 3, name: "name", note: "string" },
+        TagDoc { tag: 4, name: "columns", note: "nested list of ColumnDef" },
+        TagDoc { tag: 5, name: "primary_key", note: "column slots u32 BE list" },
+        TagDoc { tag: 6, name: "indexes", note: "nested list of IndexDef" },
+        TagDoc { tag: 7, name: "partition", note: "optional PartitionSpec" },
+        TagDoc { tag: 8, name: "creation", note: "CreationContext" },
+        TagDoc { tag: 9, name: "spelling", note: "declared table spelling" },
+        TagDoc { tag: 10, name: "checks", note: "nested list of CheckDef" },
+        TagDoc { tag: 11, name: "foreign_keys", note: "nested list of ForeignKeyDef" },
+    ];
+
+    pub const INDEX_FIELDS: &[TagDoc] = &[
+        TagDoc { tag: 1, name: "id", note: "u32" },
+        TagDoc { tag: 2, name: "name", note: "string" },
+        TagDoc { tag: 3, name: "columns", note: "nested IndexColumnDef list" },
+        TagDoc { tag: 4, name: "unique", note: "bool" },
+        TagDoc { tag: 5, name: "kind", note: "1 PrimaryAlias, 2 Secondary" },
+        TagDoc { tag: 6, name: "nulls", note: "1 ExemptAllNull, 2 ExemptAnyNull" },
+        TagDoc { tag: 7, name: "spelling", note: "declared index spelling" },
+        TagDoc { tag: 8, name: "constraint", note: "1 PrimaryKey, 2 Unique, absent bare index" },
+    ];
+
+    pub const DATATYPE_TAGS: &[TagDoc] = &[
+        TagDoc { tag: DATA_TYPE_DECIMAL, name: "Decimal", note: "optional precision u8, optional scale i8" },
+        TagDoc { tag: DATA_TYPE_INT64, name: "Int64", note: "empty payload" },
+        TagDoc { tag: DATA_TYPE_FLOAT64, name: "Float64", note: "empty payload" },
+        TagDoc { tag: DATA_TYPE_VARCHAR, name: "Varchar", note: "presence + optional max_len u32" },
+        TagDoc { tag: DATA_TYPE_TIMESTAMP, name: "Timestamp", note: "precision u8 <= 9" },
+        TagDoc { tag: DATA_TYPE_BYTES, name: "Bytes", note: "empty payload" },
+        TagDoc { tag: DATA_TYPE_BOOL, name: "Bool", note: "empty payload" },
+        TagDoc { tag: DATA_TYPE_DATE, name: "Date", note: "Oracle DATE" },
+        TagDoc { tag: DATA_TYPE_DATEONLY, name: "DateOnly", note: "MySQL DATE" },
+        TagDoc { tag: DATA_TYPE_TIMESTAMPTZ, name: "TimestampTz", note: "stored offset" },
+        TagDoc { tag: DATA_TYPE_TIME, name: "Time", note: "precision u8 <= 6" },
+        TagDoc { tag: DATA_TYPE_INTERVAL_YM, name: "IntervalYm", note: "precision u8" },
+        TagDoc { tag: DATA_TYPE_INTERVAL_DS, name: "IntervalDs", note: "day_precision u8, fraction_precision u8" },
+        TagDoc { tag: DATA_TYPE_JSON, name: "Json", note: "empty payload" },
+        TagDoc { tag: DATA_TYPE_UUID, name: "Uuid", note: "empty payload" },
+        TagDoc { tag: DATA_TYPE_UNSIGNED, name: "Unsigned", note: "bits u8 in {8,16,24,32,64}" },
+        TagDoc { tag: DATA_TYPE_ENUM, name: "Enum", note: "length-prefixed UTF-8 members" },
+        TagDoc { tag: DATA_TYPE_TIMESTAMP_LTZ, name: "TimestampLtz", note: "instant/local zone" },
+    ];
+
+    pub const ROW_AND_KEY_TAGS: &[TagDoc] = &[
+        TagDoc { tag: KIND_ROW, name: "KIND_ROW", note: "row key prefix [table_id][0x01]" },
+        TagDoc { tag: KIND_INDEX, name: "KIND_INDEX", note: "index key prefix [table_id][0x02][index_id]" },
+        TagDoc { tag: KIND_PRIMARY_KEY_GUARD, name: "KIND_PRIMARY_KEY_GUARD", note: "partition-zero PK guard" },
+        TagDoc { tag: KIND_UNIQUE_INDEX_GUARD, name: "KIND_UNIQUE_INDEX_GUARD", note: "partition-zero unique guard" },
+        TagDoc { tag: ROW_FORMAT_V1, name: "ROW_FORMAT_V1", note: "legacy postcard row payload" },
+        TagDoc { tag: ROW_FORMAT_V2, name: "ROW_FORMAT_V2", note: "offset-table row payload" },
+    ];
 }
 
 /// Read-only inspection report for an existing database's catalog (G11.C).
@@ -98,19 +320,7 @@ pub struct CatalogInspection {
 pub fn inspect_catalog(storage: &Storage) -> Result<CatalogInspection, DbError> {
     let txn = storage.begin()?;
     let (header, legacy_v1_format) = match txn.get(0, &[tag_registry::META_CATALOG_HEADER])? {
-        Some(bytes) if bytes.len() == 12 => {
-            let major = u16::from_be_bytes([bytes[0], bytes[1]]);
-            let minor = u16::from_be_bytes([bytes[2], bytes[3]]);
-            let required = FeatureBits(u64::from_be_bytes(
-                bytes[4..12].try_into().unwrap_or([0; 8]),
-            ));
-            (CatalogHeader { major, minor, required }, false)
-        }
-        Some(_) => {
-            return Err(DbError::Storage(
-                "corrupt catalog header: expected 12 bytes".into(),
-            ));
-        }
+        Some(bytes) => (CatalogHeader::decode(&bytes)?, false),
         None => (
             CatalogHeader {
                 major: 1,
@@ -121,11 +331,18 @@ pub fn inspect_catalog(storage: &Storage) -> Result<CatalogInspection, DbError> 
         ),
     };
     let compatible = header.check_compatible().is_ok();
-    let catalog = Catalog::load(storage)?;
-    let state = catalog.pin();
+    // Inspect through an unchecked state decode so an incompatible newer
+    // header still yields a report rather than an error.
+    let state = Catalog::read_state_for_inspection(&txn)?;
     let mut notes = Vec::new();
     if legacy_v1_format {
         notes.push("v1 catalog without explicit header; eligible for copy-based upgrade to v2.0".into());
+    }
+    if !legacy_v1_format && header.major < CATALOG_MAJOR {
+        notes.push(format!(
+            "catalog header {}.{} is older than current {}.{}",
+            header.major, header.minor, CATALOG_MAJOR, CATALOG_MINOR
+        ));
     }
     Ok(CatalogInspection {
         header,
@@ -154,13 +371,13 @@ pub fn upgrade_catalog_copy(source: &Storage, dest: &Storage) -> Result<CatalogI
     }
     let partitions = source.live_partition_ids()?;
     let src_txn = source.begin()?;
-    // Refuse a destination that already holds data. The copy publishes only
-    // by committing; dropping this transaction leaves both stores unchanged.
+    // Refuse a destination that already holds data in ANY of its partitions,
+    // including partitions absent from the source directory.
     {
         let probe = dest.begin()?;
-        for partition in &partitions {
+        for partition in dest.live_partition_ids()? {
             let mut occupied = false;
-            probe.for_each_key(*partition, &mut |_key, _value| {
+            probe.for_each_key(partition, &mut |_key, _value| {
                 occupied = true;
                 Ok(())
             })?;
@@ -184,11 +401,11 @@ pub fn upgrade_catalog_copy(source: &Storage, dest: &Storage) -> Result<CatalogI
         copied.insert(*partition, count);
     }
     let header = CatalogHeader::default();
-    let mut hdr_bytes = Vec::with_capacity(12);
-    hdr_bytes.extend_from_slice(&header.major.to_be_bytes());
-    hdr_bytes.extend_from_slice(&header.minor.to_be_bytes());
-    hdr_bytes.extend_from_slice(&header.required.0.to_be_bytes());
-    dst_txn.put(0, vec![tag_registry::META_CATALOG_HEADER], hdr_bytes);
+    dst_txn.put(
+        0,
+        vec![tag_registry::META_CATALOG_HEADER],
+        header.encode(),
+    );
     for (partition, expected) in &copied {
         let mut seen = 0u64;
         dst_txn.for_each_key(*partition, &mut |_key, _value| {

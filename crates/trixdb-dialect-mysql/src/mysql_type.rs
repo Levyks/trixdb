@@ -10,6 +10,7 @@
 use sqlparser::ast::{CharacterLength, DataType as Ast, ExactNumberInfo, TimezoneInfo};
 use trixdb_core::{DataType, DbError, Domain, RangeDomain, Value};
 
+
 fn len(length: Option<CharacterLength>, default: u64) -> u64 {
     match length {
         Some(CharacterLength::IntegerLength { length, .. }) => length,
@@ -130,14 +131,8 @@ pub fn enforce(declared: &str, column: &str, value: Value) -> Result<Value, DbEr
     if declared.is_empty() || matches!(value, Value::Null) {
         return Ok(value);
     }
-    let domain = Domain::from_data_type_and_declared(&DataType::Int64, declared);
-    let value = match (&domain, value) {
-        (Domain::Signed { .. } | Domain::Unsigned { .. }, Value::Bool(flag)) => {
-            Value::Int64(i64::from(flag))
-        }
-        (_, value) => value,
-    };
-    match domain.enforce(column, value) {
+    let domain = Domain::from_data_type_and_declared(&DataType::Int64, declared)?;
+    match domain.normalize_input(column, value) {
         Ok(value) => Ok(value),
         Err(DbError::OutOfRange { column, .. }) => Err(DbError::OutOfRange {
             domain: RangeDomain::DeclaredType {

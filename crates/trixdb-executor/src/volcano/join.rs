@@ -1057,11 +1057,16 @@ impl<E: VolcanoExpr> HashJoinExec<E> {
             .iter()
             .zip(&right_keys)
             .map(|(left_index, right_index)| {
-                Domain::join_comparison(
-                    &Domain::from_data_type(&left.schema()[*left_index].data_type),
-                    &Domain::from_data_type(&right.schema()[*right_index].data_type),
-                )
-                .and_then(|domain| domain.comparison_numeric())
+                let left_domain =
+                    Domain::from_data_type(&left.schema()[*left_index].data_type).ok();
+                let right_domain =
+                    Domain::from_data_type(&right.schema()[*right_index].data_type).ok();
+                left_domain
+                    .zip(right_domain)
+                    .and_then(|(left_domain, right_domain)| {
+                        Domain::join_comparison(&left_domain, &right_domain)
+                    })
+                    .and_then(|domain| domain.comparison_numeric())
             })
             .collect();
         let schema = left

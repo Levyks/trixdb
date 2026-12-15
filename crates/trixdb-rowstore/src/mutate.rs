@@ -171,6 +171,26 @@ pub fn write_row_and_indexes_visible(
 /// The unique-violation payload for the primary key (`index == None`) or a
 /// unique index of `table`, as seen by `row`. Built only on the failure path:
 /// the accepted-write path pays nothing for the display names.
+fn display_value(value: &Value) -> String {
+    match value {
+        Value::Null => String::new(),
+        Value::Bool(v) => v.to_string(),
+        Value::Int64(v) => v.to_string(),
+        Value::Float64(v) => v.to_string(),
+        Value::Decimal(v) => v.to_string(),
+        Value::Varchar(v) => v.clone(),
+        Value::Timestamp(v) => trixdb_core::datetime::timestamp_to_string(*v),
+        Value::TimestampTz {
+            utc_micros,
+            offset_minutes,
+        } => trixdb_core::datetime::timestamp_tz_to_string(*utc_micros, *offset_minutes),
+        Value::Time(v) => trixdb_core::datetime::time_to_string(*v),
+        Value::IntervalYm(v) => trixdb_core::datetime::interval_ym_to_string(*v),
+        Value::IntervalDs(v) => trixdb_core::datetime::interval_ds_to_string(*v),
+        Value::Bytes(bytes) => bytes.iter().map(|b| format!("{b:02X}")).collect(),
+    }
+}
+
 fn unique_violation(table: &TableDef, index: Option<&IndexDef>, row: &[Value]) -> DbError {
     let (description, values) = match index {
         None => (
@@ -178,7 +198,7 @@ fn unique_violation(table: &TableDef, index: Option<&IndexDef>, row: &[Value]) -
             table
                 .primary_key
                 .iter()
-                .map(|slot| crate::values::value_to_display_string(&row[*slot]))
+                .map(|slot| display_value(&row[*slot]))
                 .collect(),
         ),
         Some(index) => (
@@ -186,7 +206,7 @@ fn unique_violation(table: &TableDef, index: Option<&IndexDef>, row: &[Value]) -
             table
                 .index_values(index, row)
                 .iter()
-                .map(crate::values::value_to_display_string)
+                .map(display_value)
                 .collect(),
         ),
     };

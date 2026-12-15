@@ -166,7 +166,7 @@ fn pk_equality_plan(table: &TableDef, pk_values: &[Value]) -> Plan {
             slot: SlotId(index as u32),
             name: column.name.clone(),
             data_type: column.data_type.clone(),
-            domain: Domain::from_data_type_and_declared(&column.data_type, &column.declared),
+            domain: column.domain.clone(),
             nullable: column.nullable,
             hidden: false,
         })

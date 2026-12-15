@@ -1965,6 +1965,8 @@ impl OracleCursor {
                     default_sql: col.default_sql.clone(),
                     spelling: String::new(),
                     declared: String::new(),
+                    domain: col.domain.clone(),
+                    domain_provenance: col.domain_provenance,
                 };
                 return Some(build_tab_col_row(all, &v.schema, &v.name, &synthetic, col_id));
             }

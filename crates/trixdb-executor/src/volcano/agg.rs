@@ -39,7 +39,11 @@ impl<E: VolcanoExpr> HashAggregateExec<E> {
     ) -> Self {
         let key_domains = group_exprs
             .iter()
-            .map(|expr| Domain::from_data_type(&expr.expr_type()).comparison_numeric())
+            .map(|expr| {
+                Domain::from_data_type(&expr.expr_type())
+                    .ok()
+                    .and_then(|domain| domain.comparison_numeric())
+            })
             .collect();
         Self {
             input: Some(input),
@@ -672,7 +676,9 @@ impl<E: VolcanoExpr> AggState<E> {
         };
         if spec.distinct && spec.arg.is_some() {
             let domain = spec.arg.as_ref().and_then(|arg| {
-                Domain::from_data_type(&arg.expr_type()).comparison_numeric()
+                Domain::from_data_type(&arg.expr_type())
+                    .ok()
+                    .and_then(|domain| domain.comparison_numeric())
             });
             let identity = coerce_key_value(value.clone(), domain)?;
             use std::hash::Hasher;

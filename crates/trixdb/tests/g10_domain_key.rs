@@ -54,3 +54,53 @@ fn decimal_group_by_collapses_equal_scales() {
     let grouped = rows(&mut session, "SELECT COUNT(*) FROM g GROUP BY n");
     assert_eq!(grouped.len(), 2);
 }
+
+#[test]
+fn mysql_full_u64_unsigned_preserves_exact_key_and_value() {
+    let db = Database::in_memory().unwrap();
+    let mut session = db.session_with(SessionConfig::mysql());
+    session
+        .execute("CREATE TABLE u (id BIGINT UNSIGNED PRIMARY KEY)", &[])
+        .unwrap();
+    let max = "18446744073709551615";
+    session
+        .execute("INSERT INTO u VALUES (:1)", &[Value::Varchar(max.into())])
+        .unwrap();
+    let hit = rows(&mut session, &format!("SELECT id FROM u WHERE id = {max}"));
+    assert_eq!(hit.len(), 1);
+    match &hit[0].values[0] {
+        Value::Decimal(value) => assert_eq!(value.to_string(), max),
+        other => panic!("expected exact Decimal for u64::MAX, got {other:?}"),
+    }
+    let over = session.execute(
+        "INSERT INTO u VALUES (:1)",
+        &[Value::Varchar("18446744073709551616".into())],
+    );
+    assert!(over.is_err(), "2^64 must be rejected by the unsigned domain");
+}
+
+#[test]
+fn mysql_declared_width_applies_to_default_and_upsert_paths() {
+    let db = Database::in_memory().unwrap();
+    let mut session = db.session_with(SessionConfig::mysql());
+    session
+        .execute(
+            "CREATE TABLE t (id INT PRIMARY KEY, v INT DEFAULT 2147483647)",
+            &[],
+        )
+        .unwrap();
+    session
+        .execute("INSERT INTO t (id) VALUES (1)", &[])
+        .unwrap();
+    assert!(session
+        .execute("UPDATE t SET v = 2147483648 WHERE id = 1", &[])
+        .is_err());
+    assert!(session
+        .execute("UPDATE t SET v = -2147483649 WHERE id = 1", &[])
+        .is_err());
+    session
+        .execute("UPDATE t SET v = 2147483647 WHERE id = 1", &[])
+        .unwrap();
+    let updated = rows(&mut session, "SELECT v FROM t WHERE id = 1");
+    assert_eq!(updated[0].values[0], Value::Int64(2147483647));
+}

@@ -1455,8 +1455,11 @@ fn align_declared<'a>(
     if declared.is_empty() || value.as_ref().is_null() {
         return value;
     }
-    let domain = trixdb_core::Domain::from_data_type_and_declared(data_type, declared);
-    match domain.enforce("", value.as_ref().clone()) {
+    let Ok(domain) = trixdb_core::Domain::from_data_type_and_declared(data_type, declared)
+    else {
+        return value;
+    };
+    match domain.normalize_input("", value.as_ref().clone()) {
         Ok(next) => Cow::Owned(next),
         Err(_) => value,
     }
@@ -1470,16 +1473,29 @@ fn eval_simple_comparison_on_row(
 ) -> Result<bool, DbError> {
     let mut left = eval_simple_operand_value(&cmp.left, Some(row_vals), binds, config)?;
     let mut right = eval_simple_operand_value(&cmp.right, Some(row_vals), binds, config)?;
+    let mut domain = None;
     match (&cmp.left, &cmp.right) {
         (SimpleOperand::Column { data_type, declared, .. }, _) => {
             right = align_declared(data_type, declared, right);
+            domain = Some(trixdb_core::Domain::from_data_type_and_declared(
+                data_type, declared,
+            )?);
         }
         (_, SimpleOperand::Column { data_type, declared, .. }) => {
             left = align_declared(data_type, declared, left);
+            domain = Some(trixdb_core::Domain::from_data_type_and_declared(
+                data_type, declared,
+            )?);
         }
         _ => {}
     }
-    let Some(ord) = crate::expr::compare_sql_values(&left, &right)? else {
+    let ordering = match &domain {
+        Some(domain) => {
+            crate::expr::compare_sql_values_in_domain(domain, &left, &right)?
+        }
+        None => crate::expr::compare_sql_values(&left, &right)?,
+    };
+    let Some(ord) = ordering else {
         return Ok(false);
     };
     Ok(cmp.op.holds(ord))
@@ -1505,6 +1521,20 @@ fn eval_simple_cmp_raw(
         _ => return Ok(RawEvalResult::Fallback),
     };
     if matches!(other, SimpleOperand::Column { .. } | SimpleOperand::OuterCol { .. }) {
+        return Ok(RawEvalResult::Fallback);
+    }
+    if let Ok(domain) =
+        trixdb_core::Domain::from_data_type_and_declared(col_ty, declared)
+        && matches!(
+            domain,
+            trixdb_core::Domain::Text {
+                collation: trixdb_core::domain::CollationId::Utf8mb4GeneralCi,
+                ..
+            }
+        )
+    {
+        // Case-insensitive collation ordering is not raw byte ordering; use
+        // the resolved-domain residual/decoded comparison.
         return Ok(RawEvalResult::Fallback);
     }
     let rhs = align_declared(

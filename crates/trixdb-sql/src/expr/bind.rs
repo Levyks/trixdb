@@ -116,8 +116,12 @@ pub(crate) fn normalize_literal(side: &BoundExpr, literal: &mut BoundExpr) {
         && let BoundExpr::Literal(value) = literal
         && !value.is_null()
     {
-        let domain = trixdb_core::Domain::from_data_type_and_declared(&data_type, declared);
-        if let Ok(stored) = domain.enforce("", value.clone()) {
+        let Ok(domain) =
+            trixdb_core::Domain::from_data_type_and_declared(&data_type, declared)
+        else {
+            return;
+        };
+        if let Ok(stored) = domain.normalize_input("", value.clone()) {
             *value = stored;
         }
     }

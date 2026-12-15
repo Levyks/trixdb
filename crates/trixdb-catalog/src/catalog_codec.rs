@@ -13,11 +13,15 @@
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 
-use trixdb_core::{DataType, DbError, IntervalUnit, PartitionId, PartitionMeta, PartitionSpec};
+use trixdb_core::{
+    DataType, DbError, Domain, DomainProvenance, IntervalUnit, LengthUnit, PartitionId,
+    PartitionMeta, PartitionSpec,
+};
 
 use crate::catalog::{
-    CheckDef, ColumnDef, ColumnExtras, DeleteRule, ForeignKeyDef, IdentityDef, IdentityGeneration,
-    IndexColumnDef, IndexDef, SequenceDef, TableDef, TableExtras, TempTableScope, ViewDef,
+    CheckDef, ColumnDef, ColumnExtras, DeleteRule, DependencyKind, ForeignKeyDef, IdentityDef,
+    IdentityGeneration, IndexColumnDef, IndexDef, ObjectDependency, SequenceDef, TableDef,
+    TableExtras, TempTableScope, ViewDef,
 };
 
 pub const CATALOG_FORMAT_VERSION: u8 = 1;
@@ -197,6 +201,13 @@ impl<'a> TlvReader<'a> {
             Some(_) => self.boolf(tag).map(Some),
         }
     }
+
+    fn opt_u64f(&self, tag: u8) -> Result<Option<u64>, DbError> {
+        match self.fields.get(&tag) {
+            None => Ok(None),
+            Some(_) => self.u64f(tag).map(Some),
+        }
+    }
 }
 
 /// Encode a list of nested TLV objects as `count u32 BE` followed by each
@@ -263,7 +274,7 @@ const TYPE_TIME: u8 = 11;
 const TYPE_INTERVAL_YM: u8 = 12;
 const TYPE_INTERVAL_DS: u8 = 13;
 
-fn encode_data_type(ty: &DataType) -> Vec<u8> {
+pub fn encode_data_type(ty: &DataType) -> Vec<u8> {
     let mut out = Vec::new();
     match ty {
         DataType::Decimal { precision, scale } => {
@@ -490,42 +501,477 @@ fn decode_opt_u8<'a>(data: &'a [u8], what: &str) -> Result<(Option<u8>, &'a [u8]
 }
 
 // ---------------------------------------------------------------------------
-// Nested object codecs
+// Typed Domain codec (G11.B). Stable variant tags and field tags; never
+// inferred from declaration order.
 // ---------------------------------------------------------------------------
 
-fn encode_column(column: &ColumnDef) -> Vec<u8> {
+pub mod domain_tags {
+    pub const DOMAIN_SIGNED: u8 = 1;
+    pub const DOMAIN_UNSIGNED: u8 = 2;
+    pub const DOMAIN_DECIMAL: u8 = 3;
+    pub const DOMAIN_BINARY_FLOAT: u8 = 4;
+    pub const DOMAIN_TEXT: u8 = 5;
+    pub const DOMAIN_BINARY: u8 = 6;
+    pub const DOMAIN_CALENDAR_DATE: u8 = 7;
+    pub const DOMAIN_DATE_TIME: u8 = 8;
+    pub const DOMAIN_TIME: u8 = 9;
+    pub const DOMAIN_YEAR: u8 = 10;
+    pub const DOMAIN_ENUM: u8 = 11;
+    pub const DOMAIN_JSON: u8 = 12;
+    pub const DOMAIN_UUID: u8 = 13;
+    pub const DOMAIN_BOOL: u8 = 14;
+    pub const DOMAIN_INTERVAL: u8 = 15;
+
+    pub const FLOAT_F32: u8 = 1;
+    pub const FLOAT_F64: u8 = 2;
+    pub const SPECIAL_REJECT: u8 = 1;
+    pub const SPECIAL_ALLOW_IEEE: u8 = 2;
+    pub const UNIT_CHARACTERS: u8 = 1;
+    pub const UNIT_BYTES: u8 = 2;
+    pub const PAD_NONE: u8 = 1;
+    pub const PAD_SPACE_RIGHT: u8 = 2;
+    pub const PAD_ZERO_RIGHT: u8 = 3;
+    pub const COLLATION_BINARY: u8 = 1;
+    pub const COLLATION_UTF8MB4_GENERAL_CI: u8 = 2;
+    pub const COLLATION_UTF8MB4_BIN: u8 = 3;
+    pub const ZONE_LOCAL: u8 = 1;
+    pub const ZONE_INSTANT: u8 = 2;
+    pub const ZONE_STORED_OFFSET: u8 = 3;
+    pub const INTERVAL_YEAR_TO_MONTH: u8 = 1;
+    pub const INTERVAL_DAY_TO_SECOND: u8 = 2;
+}
+
+pub fn encode_domain(domain: &Domain) -> Vec<u8> {
+    use domain_tags::*;
+    use trixdb_core::domain::{CollationId, FloatWidth, IntervalSpec, Pad, SpecialPolicy, ZonePolicy};
     let mut w = TlvWriter::default();
-    w.strf(1, &column.name);
-    w.raw(2, &encode_data_type(&column.data_type));
-    w.boolf(3, column.nullable);
-    w.boolf(4, column.hidden);
-    if let Some(default) = &column.default_sql {
-        w.strf(5, default);
-    }
-    if !column.spelling.is_empty() {
-        w.strf(6, &column.spelling);
-    }
-    if !column.declared.is_empty() {
-        w.strf(7, &column.declared);
+    match domain {
+        Domain::Signed { bits } => {
+            w.u8f(1, DOMAIN_SIGNED);
+            w.u8f(2, *bits);
+        }
+        Domain::Unsigned { bits } => {
+            w.u8f(1, DOMAIN_UNSIGNED);
+            w.u8f(2, *bits);
+        }
+        Domain::Decimal { precision, scale } => {
+            w.u8f(1, DOMAIN_DECIMAL);
+            if let Some(precision) = precision {
+                w.u8f(2, *precision);
+            }
+            if let Some(scale) = scale {
+                w.raw(3, &scale.to_be_bytes());
+            }
+        }
+        Domain::BinaryFloat { width, specials } => {
+            w.u8f(1, DOMAIN_BINARY_FLOAT);
+            w.u8f(
+                2,
+                match width {
+                    FloatWidth::F32 => FLOAT_F32,
+                    FloatWidth::F64 => FLOAT_F64,
+                },
+            );
+            w.u8f(
+                3,
+                match specials {
+                    SpecialPolicy::Reject => SPECIAL_REJECT,
+                    SpecialPolicy::AllowIeee => SPECIAL_ALLOW_IEEE,
+                },
+            );
+        }
+        Domain::Text {
+            limit,
+            unit,
+            padding,
+            collation,
+        } => {
+            w.u8f(1, DOMAIN_TEXT);
+            if let Some(limit) = limit {
+                w.u32f(2, *limit);
+            }
+            w.u8f(
+                3,
+                match unit {
+                    LengthUnit::Characters => UNIT_CHARACTERS,
+                    LengthUnit::Bytes => UNIT_BYTES,
+                },
+            );
+            w.u8f(
+                4,
+                match padding {
+                    Pad::None => PAD_NONE,
+                    Pad::SpaceRight => PAD_SPACE_RIGHT,
+                    Pad::ZeroRight => PAD_ZERO_RIGHT,
+                },
+            );
+            w.u8f(
+                5,
+                match collation {
+                    CollationId::Binary => COLLATION_BINARY,
+                    CollationId::Utf8mb4GeneralCi => COLLATION_UTF8MB4_GENERAL_CI,
+                    CollationId::Utf8mb4Bin => COLLATION_UTF8MB4_BIN,
+                },
+            );
+        }
+        Domain::Binary { limit, padding } => {
+            w.u8f(1, DOMAIN_BINARY);
+            if let Some(limit) = limit {
+                w.u32f(2, *limit);
+            }
+            w.u8f(
+                3,
+                match padding {
+                    Pad::None => PAD_NONE,
+                    Pad::SpaceRight => PAD_SPACE_RIGHT,
+                    Pad::ZeroRight => PAD_ZERO_RIGHT,
+                },
+            );
+        }
+        Domain::CalendarDate => {
+            w.u8f(1, DOMAIN_CALENDAR_DATE);
+        }
+        Domain::DateTime { precision, zone } => {
+            w.u8f(1, DOMAIN_DATE_TIME);
+            w.u8f(2, *precision);
+            w.u8f(
+                3,
+                match zone {
+                    ZonePolicy::Local => ZONE_LOCAL,
+                    ZonePolicy::Instant => ZONE_INSTANT,
+                    ZonePolicy::StoredOffset => ZONE_STORED_OFFSET,
+                },
+            );
+        }
+        Domain::Time { precision } => {
+            w.u8f(1, DOMAIN_TIME);
+            w.u8f(2, *precision);
+        }
+        Domain::Year { min, max, zero } => {
+            w.u8f(1, DOMAIN_YEAR);
+            w.raw(2, &min.to_be_bytes());
+            w.raw(3, &max.to_be_bytes());
+            w.boolf(4, *zero);
+        }
+        Domain::Enum(members) => {
+            w.u8f(1, DOMAIN_ENUM);
+            let mut payload = Vec::new();
+            payload.extend_from_slice(&(members.len() as u32).to_be_bytes());
+            for member in members {
+                payload.extend_from_slice(&(member.len() as u32).to_be_bytes());
+                payload.extend_from_slice(member.as_bytes());
+            }
+            w.raw(2, &payload);
+        }
+        Domain::Json => {
+            w.u8f(1, DOMAIN_JSON);
+        }
+        Domain::Uuid => {
+            w.u8f(1, DOMAIN_UUID);
+        }
+        Domain::Bool => {
+            w.u8f(1, DOMAIN_BOOL);
+        }
+        Domain::Interval(spec) => {
+            w.u8f(1, DOMAIN_INTERVAL);
+            match spec {
+                IntervalSpec::YearToMonth { year_precision } => {
+                    w.u8f(2, INTERVAL_YEAR_TO_MONTH);
+                    w.u8f(3, *year_precision);
+                }
+                IntervalSpec::DayToSecond {
+                    day_precision,
+                    frac_precision,
+                } => {
+                    w.u8f(2, INTERVAL_DAY_TO_SECOND);
+                    w.u8f(3, *day_precision);
+                    w.u8f(4, *frac_precision);
+                }
+            }
+        }
     }
     w.out
 }
 
-fn decode_column(data: &[u8]) -> Result<ColumnDef, DbError> {
+pub fn decode_domain(data: &[u8]) -> Result<Domain, DbError> {
+    use domain_tags::*;
+    use trixdb_core::domain::{CollationId, FloatWidth, IntervalSpec, Pad, SpecialPolicy, ZonePolicy};
     let r = TlvReader::parse(data)?;
-    r.reject_unknown(&[1, 2, 3, 4, 5, 6, 7])?;
-    let type_payload = r.required(2)?;
-    Ok(ColumnDef {
-        name: r.strf(1)?,
-        data_type: decode_data_type(type_payload)?,
-        nullable: r.boolf(3)?,
-        hidden: r.boolf(4)?,
-        default_sql: r.opt_strf(5)?,
+    let tag = r.u8f(1)?;
+    let domain = match tag {
+        DOMAIN_SIGNED => {
+            r.reject_unknown(&[1, 2])?;
+            Domain::signed(r.u8f(2)?)?
+        }
+        DOMAIN_UNSIGNED => {
+            r.reject_unknown(&[1, 2])?;
+            Domain::unsigned(r.u8f(2)?)?
+        }
+        DOMAIN_DECIMAL => {
+            r.reject_unknown(&[1, 2, 3])?;
+            let precision = r.opt_u8f(2)?;
+            let scale = match r.fields.get(&3) {
+                None => None,
+                Some(payload) if payload.len() == 2 => {
+                    Some(i16::from_be_bytes([payload[0], payload[1]]))
+                }
+                Some(_) => return Err(corrupt("bad decimal scale width")),
+            };
+            Domain::decimal(precision, scale)?
+        }
+        DOMAIN_BINARY_FLOAT => {
+            r.reject_unknown(&[1, 2, 3])?;
+            let width = match r.u8f(2)? {
+                FLOAT_F32 => FloatWidth::F32,
+                FLOAT_F64 => FloatWidth::F64,
+                other => return Err(corrupt(format!("unknown float width tag {other}"))),
+            };
+            let specials = match r.u8f(3)? {
+                SPECIAL_REJECT => SpecialPolicy::Reject,
+                SPECIAL_ALLOW_IEEE => SpecialPolicy::AllowIeee,
+                other => return Err(corrupt(format!("unknown special policy tag {other}"))),
+            };
+            Domain::binary_float(width, specials)
+        }
+        DOMAIN_TEXT => {
+            r.reject_unknown(&[1, 2, 3, 4, 5])?;
+            let limit = match r.fields.get(&2) {
+                None => None,
+                Some(_) => Some(r.u32f(2)?),
+            };
+            let unit = match r.u8f(3)? {
+                UNIT_CHARACTERS => LengthUnit::Characters,
+                UNIT_BYTES => LengthUnit::Bytes,
+                other => return Err(corrupt(format!("unknown text length unit tag {other}"))),
+            };
+            let padding = decode_pad_tag(r.u8f(4)?)?;
+            let collation = match r.u8f(5)? {
+                COLLATION_BINARY => CollationId::Binary,
+                COLLATION_UTF8MB4_GENERAL_CI => CollationId::Utf8mb4GeneralCi,
+                COLLATION_UTF8MB4_BIN => CollationId::Utf8mb4Bin,
+                other => return Err(corrupt(format!("unknown collation tag {other}"))),
+            };
+            Domain::text(limit, unit, padding, collation)?
+        }
+        DOMAIN_BINARY => {
+            r.reject_unknown(&[1, 2, 3])?;
+            let limit = match r.fields.get(&2) {
+                None => None,
+                Some(_) => Some(r.u32f(2)?),
+            };
+            Domain::binary(limit, decode_pad_tag(r.u8f(3)?)?)?
+        }
+        DOMAIN_CALENDAR_DATE => {
+            r.reject_unknown(&[1])?;
+            Domain::calendar_date()
+        }
+        DOMAIN_DATE_TIME => {
+            r.reject_unknown(&[1, 2, 3])?;
+            let precision = r.u8f(2)?;
+            let zone = match r.u8f(3)? {
+                ZONE_LOCAL => ZonePolicy::Local,
+                ZONE_INSTANT => ZonePolicy::Instant,
+                ZONE_STORED_OFFSET => ZonePolicy::StoredOffset,
+                other => return Err(corrupt(format!("unknown zone policy tag {other}"))),
+            };
+            Domain::date_time(precision, zone)?
+        }
+        DOMAIN_TIME => {
+            r.reject_unknown(&[1, 2])?;
+            Domain::time(r.u8f(2)?)?
+        }
+        DOMAIN_YEAR => {
+            r.reject_unknown(&[1, 2, 3, 4])?;
+            let min_bytes = r.required(2)?;
+            let max_bytes = r.required(3)?;
+            if min_bytes.len() != 2 || max_bytes.len() != 2 {
+                return Err(corrupt("bad YEAR bound width"));
+            }
+            let min = u16::from_be_bytes([min_bytes[0], min_bytes[1]]);
+            let max = u16::from_be_bytes([max_bytes[0], max_bytes[1]]);
+            Domain::year(min, max, r.boolf(4)?)?
+        }
+        DOMAIN_ENUM => {
+            r.reject_unknown(&[1, 2])?;
+            let payload = r.required(2)?;
+            if payload.len() < 4 {
+                return Err(corrupt("truncated enum member count"));
+            }
+            let mut count_bytes = [0u8; 4];
+            count_bytes.copy_from_slice(&payload[..4]);
+            let count = u32::from_be_bytes(count_bytes) as usize;
+            let mut pos = 4usize;
+            let mut members = Vec::with_capacity(count.min(256));
+            for _ in 0..count {
+                if pos + 4 > payload.len() {
+                    return Err(corrupt("truncated enum member length"));
+                }
+                let mut len_bytes = [0u8; 4];
+                len_bytes.copy_from_slice(&payload[pos..pos + 4]);
+                let len = u32::from_be_bytes(len_bytes) as usize;
+                pos += 4;
+                let bytes = payload
+                    .get(pos..pos + len)
+                    .ok_or_else(|| corrupt("truncated enum member"))?;
+                let member = std::str::from_utf8(bytes)
+                    .map_err(|_| corrupt("invalid UTF-8 in enum member"))?;
+                members.push(member.to_string());
+                pos += len;
+            }
+            if pos != payload.len() {
+                return Err(corrupt("trailing bytes after enum members"));
+            }
+            Domain::enum_domain(members)?
+        }
+        DOMAIN_JSON => {
+            r.reject_unknown(&[1])?;
+            Domain::Json
+        }
+        DOMAIN_UUID => {
+            r.reject_unknown(&[1])?;
+            Domain::Uuid
+        }
+        DOMAIN_BOOL => {
+            r.reject_unknown(&[1])?;
+            Domain::Bool
+        }
+        DOMAIN_INTERVAL => {
+            r.reject_unknown(&[1, 2, 3, 4])?;
+            let spec = match r.u8f(2)? {
+                INTERVAL_YEAR_TO_MONTH => IntervalSpec::YearToMonth {
+                    year_precision: r.u8f(3)?,
+                },
+                INTERVAL_DAY_TO_SECOND => IntervalSpec::DayToSecond {
+                    day_precision: r.u8f(3)?,
+                    frac_precision: r.u8f(4)?,
+                },
+                other => return Err(corrupt(format!("unknown interval kind tag {other}"))),
+            };
+            Domain::interval(spec)?
+        }
+        other => return Err(corrupt(format!("unknown domain variant tag {other}"))),
+    };
+    domain.validate()?;
+    Ok(domain)
+}
+
+fn decode_pad_tag(tag: u8) -> Result<trixdb_core::domain::Pad, DbError> {
+    use domain_tags::*;
+    use trixdb_core::domain::Pad;
+    match tag {
+        PAD_NONE => Ok(Pad::None),
+        PAD_SPACE_RIGHT => Ok(Pad::SpaceRight),
+        PAD_ZERO_RIGHT => Ok(Pad::ZeroRight),
+        other => Err(corrupt(format!("unknown padding tag {other}"))),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Nested object codecs
+// ---------------------------------------------------------------------------
+
+pub const COLUMN_FIELD_NAME: u8 = 1;
+pub const COLUMN_FIELD_TYPE: u8 = 2;
+pub const COLUMN_FIELD_NULLABLE: u8 = 3;
+pub const COLUMN_FIELD_HIDDEN: u8 = 4;
+pub const COLUMN_FIELD_DEFAULT: u8 = 5;
+pub const COLUMN_FIELD_SPELLING: u8 = 6;
+pub const COLUMN_FIELD_DECLARED: u8 = 7;
+pub const COLUMN_FIELD_DOMAIN: u8 = 8;
+pub const COLUMN_FIELD_DOMAIN_PROVENANCE: u8 = 9;
+
+const PROVENANCE_CANONICAL: u8 = 1;
+const PROVENANCE_DECLARATION: u8 = 2;
+const PROVENANCE_LEGACY_UNKNOWN: u8 = 3;
+
+fn encode_column(column: &ColumnDef) -> Vec<u8> {
+    let mut w = TlvWriter::default();
+    w.strf(COLUMN_FIELD_NAME, &column.name);
+    w.raw(COLUMN_FIELD_TYPE, &encode_data_type(&column.data_type));
+    w.boolf(COLUMN_FIELD_NULLABLE, column.nullable);
+    w.boolf(COLUMN_FIELD_HIDDEN, column.hidden);
+    if let Some(default) = &column.default_sql {
+        w.strf(COLUMN_FIELD_DEFAULT, default);
+    }
+    if !column.spelling.is_empty() {
+        w.strf(COLUMN_FIELD_SPELLING, &column.spelling);
+    }
+    if !column.declared.is_empty() {
+        w.strf(COLUMN_FIELD_DECLARED, &column.declared);
+    }
+    w.raw(COLUMN_FIELD_DOMAIN, &encode_domain(&column.domain));
+    w.u8f(
+        COLUMN_FIELD_DOMAIN_PROVENANCE,
+        match column.domain_provenance {
+            DomainProvenance::CanonicalType => PROVENANCE_CANONICAL,
+            DomainProvenance::Declaration => PROVENANCE_DECLARATION,
+            DomainProvenance::LegacyUnknown => PROVENANCE_LEGACY_UNKNOWN,
+        },
+    );
+    w.out
+}
+
+pub fn decode_column(data: &[u8]) -> Result<ColumnDef, DbError> {
+    let r = TlvReader::parse(data)?;
+    r.reject_unknown(&[
+        COLUMN_FIELD_NAME,
+        COLUMN_FIELD_TYPE,
+        COLUMN_FIELD_NULLABLE,
+        COLUMN_FIELD_HIDDEN,
+        COLUMN_FIELD_DEFAULT,
+        COLUMN_FIELD_SPELLING,
+        COLUMN_FIELD_DECLARED,
+        COLUMN_FIELD_DOMAIN,
+        COLUMN_FIELD_DOMAIN_PROVENANCE,
+    ])?;
+    let type_payload = r.required(COLUMN_FIELD_TYPE)?;
+    let data_type = decode_data_type(type_payload)?;
+    let declared = r.opt_strf(COLUMN_FIELD_DECLARED)?.unwrap_or_default();
+    let (domain, domain_provenance) = match r.fields.get(&COLUMN_FIELD_DOMAIN) {
+        Some(payload) => {
+            let domain = decode_domain(payload)?;
+            let provenance = match r.opt_u8f(COLUMN_FIELD_DOMAIN_PROVENANCE)? {
+                Some(PROVENANCE_CANONICAL) | None => DomainProvenance::CanonicalType,
+                Some(PROVENANCE_DECLARATION) => DomainProvenance::Declaration,
+                Some(PROVENANCE_LEGACY_UNKNOWN) => DomainProvenance::LegacyUnknown,
+                Some(other) => {
+                    return Err(corrupt(format!("unknown domain provenance tag {other}")));
+                }
+            };
+            (domain, provenance)
+        }
+        None => {
+            if r.fields.contains_key(&COLUMN_FIELD_DOMAIN_PROVENANCE) {
+                return Err(corrupt(
+                    "domain provenance present without typed domain field",
+                ));
+            }
+            // Legacy record: migrate once from stored canonical type and the
+            // legacy declaration when present. Never consult the caller's
+            // current dialect or invent a width.
+            let declared_opt = if declared.is_empty() {
+                None
+            } else {
+                Some(declared.as_str())
+            };
+            Domain::migrate_declared(&data_type, declared_opt)?
+        }
+    };
+    let column = ColumnDef {
+        name: r.strf(COLUMN_FIELD_NAME)?,
+        data_type,
+        nullable: r.boolf(COLUMN_FIELD_NULLABLE)?,
+        hidden: r.boolf(COLUMN_FIELD_HIDDEN)?,
+        default_sql: r.opt_strf(COLUMN_FIELD_DEFAULT)?,
         // Absent on objects persisted before spelling capture: the canonical
         // key is the correct fallback spelling for them.
-        spelling: r.opt_strf(6)?.unwrap_or_default(),
-        declared: r.opt_strf(7)?.unwrap_or_default(),
-    })
+        spelling: r.opt_strf(COLUMN_FIELD_SPELLING)?.unwrap_or_default(),
+        declared,
+        domain,
+        domain_provenance,
+    };
+    column.validate_domain()?;
+    Ok(column)
 }
 
 fn encode_index_column(column: &IndexColumnDef) -> Vec<u8> {
@@ -835,6 +1281,34 @@ fn decode_foreign_key(data: &[u8]) -> Result<ForeignKeyDef, DbError> {
     })
 }
 
+fn encode_dependency(dep: &ObjectDependency) -> Vec<u8> {
+    let mut w = TlvWriter::default();
+    w.u8f(1, dep.kind.tag());
+    w.strf(2, &dep.name);
+    if let Some(id) = dep.target_id {
+        w.u32f(3, id);
+    }
+    w.u64f(4, dep.definition_version);
+    w.out
+}
+
+fn decode_dependency(data: &[u8]) -> Result<ObjectDependency, DbError> {
+    let r = TlvReader::parse(data)?;
+    r.reject_unknown(&[1, 2, 3, 4])?;
+    let kind = DependencyKind::from_tag(r.u8f(1)?)
+        .ok_or_else(|| corrupt("unknown dependency kind tag"))?;
+    let target_id = match r.fields.get(&3) {
+        None => None,
+        Some(_) => Some(r.u32f(3)?),
+    };
+    Ok(ObjectDependency {
+        kind,
+        name: r.strf(2)?,
+        target_id,
+        definition_version: r.u64f(4)?,
+    })
+}
+
 pub fn encode_table(table: &TableDef) -> Vec<u8> {
     let mut w = TlvWriter::default();
     w.u32f(1, table.id);
@@ -862,13 +1336,18 @@ pub fn encode_table(table: &TableDef) -> Vec<u8> {
         let keys: Vec<Vec<u8>> = table.foreign_keys.iter().map(encode_foreign_key).collect();
         w.raw(11, &encode_nested_list(&keys));
     }
+    w.u64f(12, table.definition_version);
+    if !table.dependencies.is_empty() {
+        let deps: Vec<Vec<u8>> = table.dependencies.iter().map(encode_dependency).collect();
+        w.raw(13, &encode_nested_list(&deps));
+    }
     envelope(KIND_TABLE, w.out)
 }
 
 pub fn decode_table(data: &[u8]) -> Result<TableDef, DbError> {
     let body = open_envelope(data, KIND_TABLE)?;
     let r = TlvReader::parse(body)?;
-    r.reject_unknown(&[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11])?;
+    r.reject_unknown(&[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13])?;
     let checks = match r.fields.get(&10) {
         None => Vec::new(),
         Some(payload) => decode_nested_list(payload)?
@@ -910,6 +1389,16 @@ pub fn decode_table(data: &[u8]) -> Result<TableDef, DbError> {
             Some(decode_partition_spec(payload)?)
         }
     };
+    let dependencies = match r.fields.get(&13) {
+        None => Vec::new(),
+        Some(payload) => decode_nested_list(payload)?
+            .iter()
+            .map(|item| decode_dependency(item))
+            .collect::<Result<Vec<_>, _>>()?,
+    };
+    for column in &columns {
+        column.validate_domain()?;
+    }
     let table = TableDef {
         id: r.u32f(1)?,
         schema: r.strf(2)?,
@@ -922,6 +1411,8 @@ pub fn decode_table(data: &[u8]) -> Result<TableDef, DbError> {
         creation: decode_creation(r.required(8)?)?,
         checks,
         foreign_keys,
+        definition_version: r.opt_u64f(12)?.unwrap_or(0),
+        dependencies,
     };
     validate_table(&table)?;
     Ok(table)
@@ -992,17 +1483,21 @@ pub fn encode_view(view: &ViewDef) -> Vec<u8> {
     if !view.spelling.is_empty() {
         w.strf(7, &view.spelling);
     }
+    w.u64f(8, view.definition_version);
     envelope(KIND_VIEW, w.out)
 }
 
 pub fn decode_view(data: &[u8]) -> Result<ViewDef, DbError> {
     let body = open_envelope(data, KIND_VIEW)?;
     let r = TlvReader::parse(body)?;
-    r.reject_unknown(&[1, 2, 3, 4, 5, 6, 7])?;
+    r.reject_unknown(&[1, 2, 3, 4, 5, 6, 7, 8])?;
     let columns = decode_nested_list(r.required(5)?)?
         .iter()
         .map(|item| decode_column(item))
         .collect::<Result<Vec<_>, _>>()?;
+    for column in &columns {
+        column.validate_domain()?;
+    }
     Ok(ViewDef {
         id: r.u32f(1)?,
         schema: r.strf(2)?,
@@ -1011,6 +1506,7 @@ pub fn decode_view(data: &[u8]) -> Result<ViewDef, DbError> {
         query_sql: r.strf(4)?,
         creation: decode_creation(r.required(6)?)?,
         columns,
+        definition_version: r.opt_u64f(8)?.unwrap_or(0),
     })
 }
 
@@ -1028,13 +1524,14 @@ pub fn encode_sequence(sequence: &SequenceDef) -> Vec<u8> {
         w.i64f(7, max);
     }
     w.boolf(8, sequence.cycle);
+    w.u64f(9, sequence.definition_version);
     envelope(KIND_SEQUENCE, w.out)
 }
 
 pub fn decode_sequence(data: &[u8]) -> Result<SequenceDef, DbError> {
     let body = open_envelope(data, KIND_SEQUENCE)?;
     let r = TlvReader::parse(body)?;
-    r.reject_unknown(&[1, 2, 3, 4, 5, 6, 7, 8])?;
+    r.reject_unknown(&[1, 2, 3, 4, 5, 6, 7, 8, 9])?;
     Ok(SequenceDef {
         id: r.u32f(1)?,
         schema: r.strf(2)?,
@@ -1044,6 +1541,7 @@ pub fn decode_sequence(data: &[u8]) -> Result<SequenceDef, DbError> {
         min_value: r.opt_i64f(6)?,
         max_value: r.opt_i64f(7)?,
         cycle: r.boolf(8)?,
+        definition_version: r.opt_u64f(9)?.unwrap_or(0),
     })
 }
 

@@ -237,9 +237,9 @@ pub(crate) fn convert_probe_declared(
         return None;
     }
     let domain = if declared.is_empty() {
-        trixdb_core::Domain::from_data_type(column_type)
+        trixdb_core::Domain::from_data_type(column_type).ok()?
     } else {
-        trixdb_core::Domain::from_data_type_and_declared(column_type, declared)
+        trixdb_core::Domain::from_data_type_and_declared(column_type, declared).ok()?
     };
     // Exact lifts that are probe-only. Stored rows are already in the
     // physical representation; a non-integral decimal is not an integer key.
@@ -264,6 +264,7 @@ pub(crate) fn convert_probe_declared(
         (trixdb_core::Domain::Uuid, Value::Varchar(v)) => Value::Varchar(v.to_ascii_lowercase()),
         _ => probe.clone(),
     };
+    let prepared = domain.normalize_input("", prepared).ok()?;
     domain
         .canonical_key(&prepared)
         .ok()

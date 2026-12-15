@@ -1,5 +1,6 @@
 //! DDL execution and persistent catalog maintenance.
 
+use crate::CatalogScope;
 use std::collections::{BTreeMap, HashSet};
 
 use sqlparser::ast::{
@@ -341,10 +342,12 @@ pub fn create_table_with_hints(
                 .or_default()
                 .default_on_null = true;
         }
-        let mut column = ColumnDef::visible(column_name, data_type, nullable);
+        let mut column = ColumnDef::visible(column_name, data_type, nullable)?;
         column.spelling = crate::ident::raw_spelling(&ast_column.name);
         if config.dialect == trixdb_core::Dialect::MySql {
-            column.declared = crate::mysql_type::declared_type(&ast_column.data_type).unwrap_or_default();
+            column.set_declared(
+                crate::mysql_type::declared_type(&ast_column.data_type).unwrap_or_default(),
+            )?;
         }
         column.default_sql = default_sql;
         columns.push(column);
@@ -611,6 +614,8 @@ pub fn create_table_with_hints(
         creation: crate::config::CreationContext::capture(config),
         checks: Vec::new(),
         foreign_keys: Vec::new(),
+        definition_version: 1,
+        dependencies: Vec::new(),
     };
     crate::constraints::define(&mut table, declared, catalog, config)?;
     crate::catalog::ensure_namespace_in_txn(txn, &table.schema)?;
@@ -747,7 +752,7 @@ pub fn evaluate_virtual_columns(
         let bound = binder.bind(&expr, &scope)?;
         let eval_row = Row::new(row.to_vec());
         let val = bound.eval(&eval_row, None)?;
-        row[idx] = coerce_value(val, &col.data_type)?;
+        row[idx] = crate::values::coerce_column(val, col)?;
     }
     Ok(())
 }
@@ -949,8 +954,15 @@ pub fn create_table_as_select(
         if columns.iter().any(|c: &ColumnDef| c.name == col_name) {
             return Err(DbError::ColumnAlreadyExists(col_name.to_string()));
         }
-        let mut col = ColumnDef::visible(col_name, data_type, nullable);
+        let mut col = ColumnDef::visible(col_name, data_type, nullable)?;
         col.spelling = spelling;
+        if config.dialect == trixdb_core::Dialect::MySql
+            && let Some(ast_col) = create.columns.get(idx)
+        {
+            col.set_declared(
+                crate::mysql_type::declared_type(&ast_col.data_type).unwrap_or_default(),
+            )?;
+        }
         col.default_sql = default_sql;
         columns.push(col);
     }
@@ -1128,6 +1140,8 @@ pub fn create_table_as_select(
         creation: crate::config::CreationContext::capture(config),
         checks: Vec::new(),
         foreign_keys: Vec::new(),
+        definition_version: 1,
+        dependencies: Vec::new(),
     };
     crate::constraints::define(&mut table, declared, catalog, config)?;
     ensure_namespace_in_txn(txn, &table.schema)?;
@@ -1418,7 +1432,8 @@ pub fn create_view(
         if !seen.insert(column_name.clone()) {
             return Err(DbError::ColumnAlreadyExists(column_name.to_string()));
         }
-        let mut column = ColumnDef::visible(column_name.clone(), runtime.data_type.clone(), runtime.nullable);
+        let mut column =
+            ColumnDef::visible(column_name.clone(), runtime.data_type.clone(), runtime.nullable)?;
         if mysql_inferred && runtime.name != column_name {
             column.spelling = runtime.name.clone();
         }
@@ -1441,6 +1456,7 @@ pub fn create_view(
         query_sql: view_query_sql,
         columns,
         creation: crate::config::CreationContext::capture(config),
+        definition_version: 1,
     };
     crate::catalog::ensure_namespace_in_txn(txn, &view.schema)?;
     persist_view(txn, &view)?;
@@ -1726,7 +1742,7 @@ fn function_index_column(
         .or_default()
         .generated_expr_sql = Some(expr.to_string());
     shift_slots_for_insert(table, insert_pos);
-    let mut column = ColumnDef::visible(name.clone(), data_type, true);
+    let mut column = ColumnDef::visible(name.clone(), data_type, true)?;
     column.hidden = true;
     table.columns.insert(insert_pos, column);
     if table_has_any_rows(txn, table)? {
@@ -1737,7 +1753,7 @@ fn function_index_column(
             let computed = bound.eval(&Row::new(padded), None)?;
             values.insert(
                 insert_pos,
-                coerce_value(computed, &table.columns[insert_pos].data_type)?,
+                crate::values::coerce_column(computed, &table.columns[insert_pos])?,
             );
             trixdb_executor::rewrite_visible_payload(txn, part_id, row_key, &values)?;
         }
@@ -2270,6 +2286,7 @@ fn build_sequence_def(
         min_value,
         max_value,
         cycle,
+        definition_version: 1,
     })
 }
 
@@ -3054,7 +3071,7 @@ fn eval_default_for_existing_row(
     catalog: &CatalogState,
     table: &TableDef,
     default_sql: Option<&str>,
-    target_type: &DataType,
+    target_column: &ColumnDef,
     currval: &mut crate::seqproj::SequenceCurrval,
 ) -> Result<Value, DbError> {
     let Some(sql) = default_sql else {
@@ -3069,7 +3086,7 @@ fn eval_default_for_existing_row(
     let materialized =
         crate::seqproj::allocate_for_row_exprs(storage, catalog, &resolved, currval)?;
     let val = materialized[0].eval(&Row::new(Vec::new()), None)?;
-    coerce_value(val, target_type)
+    crate::values::coerce_column(val, target_column)
 }
 
 fn shift_slots_for_insert(table: &mut TableDef, insert_pos: usize) {
@@ -3275,10 +3292,12 @@ fn alter_add_columns(
         }
 
         shift_slots_for_insert(table, insert_pos);
-        let mut new_col = ColumnDef::visible(col_name.clone(), data_type, nullable);
+        let mut new_col = ColumnDef::visible(col_name.clone(), data_type, nullable)?;
         new_col.spelling = crate::ident::raw_spelling(&ast_col.name);
         if config.dialect == trixdb_core::Dialect::MySql {
-            new_col.declared = crate::mysql_type::declared_type(&ast_col.data_type).unwrap_or_default();
+            new_col.set_declared(
+                crate::mysql_type::declared_type(&ast_col.data_type).unwrap_or_default(),
+            )?;
         }
         new_col.default_sql = default_sql;
         table.columns.insert(insert_pos, new_col);
@@ -3298,14 +3317,14 @@ fn alter_add_columns(
                     let mut padded = values.clone();
                     padded.insert(insert_pos, Value::Null);
                     let eval_val = bound.eval(&Row::new(padded), None)?;
-                    coerce_value(eval_val, &table.columns[insert_pos].data_type)?
+                    crate::values::coerce_column(eval_val, &table.columns[insert_pos])?
                 } else {
                     eval_default_for_existing_row(
                         storage,
                         catalog,
                         table,
                         table.columns[insert_pos].default_sql.as_deref(),
-                        &table.columns[insert_pos].data_type,
+                        &table.columns[insert_pos],
                         &mut currval,
                     )?
                 };
@@ -4173,7 +4192,7 @@ fn alter_modify_columns(
                 let mut any_value_changed = false;
                 let mut target = table.columns[col_idx].clone();
                 target.data_type = new_type.clone();
-                target.declared = new_declared.clone();
+                target.set_declared(new_declared.clone())?;
                 for (part_id, row_key, mut values) in rows {
                     let coerced = crate::values::coerce_column(values[col_idx].clone(), &target)?;
                     if coerced != values[col_idx] {
@@ -4194,6 +4213,7 @@ fn alter_modify_columns(
                 }
                 raw_rows = Some(updated_rows);
                 table.columns[col_idx].data_type = new_type;
+                table.columns[col_idx] = target;
                 table.columns[col_idx].declared = new_declared;
             }
         }
@@ -4506,6 +4526,7 @@ pub fn execute_oracle_ddl_command(
             ) {
                 crate::plsql::unit_invoker_rights(source)?;
             }
+            let mut trigger_target: Option<(String, String)> = None;
             if *kind == crate::catalog::ProgramUnitKind::Trigger {
                 let header = crate::plsql::parse_trigger(source)?;
                 let (table_schema, table_name) = match header.table.as_slice() {
@@ -4533,6 +4554,9 @@ pub fn execute_oracle_ddl_command(
                     return Err(DbError::Unsupported(
                         "INSTEAD OF triggers are supported for INSERT only".into(),
                     ));
+                }
+                if !on_view {
+                    trigger_target = Some((table_schema, table_name));
                 }
             }
             let parts = object_name_parts(name, config)?;
@@ -4570,6 +4594,7 @@ pub fn execute_oracle_ddl_command(
                 )));
             }
             ensure_namespace_in_txn(txn, &schema)?;
+            let dependency_name = format!("{schema}.{name}");
             crate::catalog::persist_program_unit(
                 txn,
                 &crate::catalog::ProgramUnitDef {
@@ -4579,6 +4604,18 @@ pub fn execute_oracle_ddl_command(
                     source: source.clone(),
                 },
             );
+            if let Some((table_schema, table_name)) = trigger_target
+                && let Some(table) = catalog.table(&table_schema, &table_name)
+            {
+                let mut updated = table.as_ref().clone();
+                updated.record_dependency(crate::catalog::ObjectDependency {
+                    kind: crate::catalog::DependencyKind::Trigger,
+                    name: dependency_name,
+                    target_id: None,
+                    definition_version: updated.definition_version,
+                });
+                persist_table(txn, &updated)?;
+            }
             Ok(Vec::new())
         }
         OracleDdlCommand::DropProgramUnit { kind, name } => {

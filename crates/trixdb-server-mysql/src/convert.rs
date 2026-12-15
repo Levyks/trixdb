@@ -286,7 +286,7 @@ fn mysql_null_domain(coltype: ColumnType) -> Option<trixdb_core::Domain> {
         ColumnType::MYSQL_TYPE_TIME => DataType::Time { precision: 0 },
         _ => return None,
     };
-    Some(Domain::from_data_type(&data_type))
+    Domain::from_data_type(&data_type).ok()
 }
 
 fn parse_datetime(bytes: &[u8]) -> Result<i64, DbError> {

@@ -2,12 +2,15 @@
 
 pub use trixdb_catalog::catalog;
 pub use trixdb_catalog::catalog_codec;
+pub use trixdb_catalog::upgrade;
 pub use trixdb_ir as ir;
 pub use trixdb_ir::controls;
 pub use trixdb_rowstore::keyutil;
 
 pub mod auth;
 pub mod account;
+pub mod catalog_scope;
+pub use catalog_scope::CatalogScope;
 pub mod password;
 pub mod config;
 #[cfg(feature = "test-support")]

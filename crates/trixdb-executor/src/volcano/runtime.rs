@@ -303,7 +303,11 @@ pub fn key_domains_for_types<'a>(
     types: impl Iterator<Item = &'a DataType>,
 ) -> Vec<Option<NumericDomain>> {
     types
-        .map(|data_type| Domain::from_data_type(data_type).comparison_numeric())
+        .map(|data_type| {
+            Domain::from_data_type(data_type)
+                .ok()
+                .and_then(|domain| domain.comparison_numeric())
+        })
         .collect()
 }
 
@@ -334,7 +338,8 @@ pub fn hash_key_position(
     // domain; other positions hash the opaque key through a non-numeric domain.
     let grouped = match domain {
         Some(domain) => Domain::from_numeric_comparison(domain),
-        None => Domain::from_data_type(&DataType::Varchar { max_len: None }),
+        None => Domain::from_data_type(&DataType::Varchar { max_len: None })
+            .unwrap_or(Domain::Bool),
     };
     grouped.hash_grouped(value).hash(hasher);
 }
@@ -357,7 +362,8 @@ pub fn key_position_eq(a: &Value, b: &Value, domain: Option<NumericDomain>) -> b
     }
     let grouped = match domain {
         Some(domain) => Domain::from_numeric_comparison(domain),
-        None => Domain::from_data_type(&DataType::Varchar { max_len: None }),
+        None => Domain::from_data_type(&DataType::Varchar { max_len: None })
+            .unwrap_or(Domain::Bool),
     };
     grouped.eq_grouped(a, b)
 }
