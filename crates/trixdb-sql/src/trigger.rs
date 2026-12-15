@@ -19,12 +19,6 @@ use crate::values::coerce_column;
 /// Runs one trigger body against row images given as `(COLUMN, value)` pairs
 /// and returns the `NEW` image the body left behind.
 pub(crate) trait TriggerDriver {
-    /// The rights and security view of the statement whose triggers this
-    /// driver runs: what stored functions its expressions call run under.
-    fn rights(&self) -> Option<Arc<crate::rights::RightsContext>> {
-        None
-    }
-
     /// `owner` is the schema that owns the trigger: its body always runs with
     /// that schema's rights.
     fn run(

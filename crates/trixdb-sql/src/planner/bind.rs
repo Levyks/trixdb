@@ -2256,7 +2256,7 @@ fn bind_table_factor<'t>(
             cte_rows: &[],
             // A view runs with its owner's rights: stored functions in its
             // body need EXECUTE for the owner, not for the caller.
-            rights: ctx.rights.as_ref().map(|rights| rights.definer(&view.schema)),
+            rights: ctx.rights.definer(&view.schema),
         };
         let view_usage = analyze_query_column_usage(&query, child_ctx.config.dialect);
         let inner = bind_query(&query, &child_ctx, &view_usage)

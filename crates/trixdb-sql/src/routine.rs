@@ -23,7 +23,6 @@ use crate::catalog::{CatalogState, ProgramUnitKind};
 use crate::executor::ScalarSubqueryRuntime;
 use crate::planner::ReadContext;
 use crate::plsql::{DbmsOutputBuffer, PlsqlHost, StoredCode, UnitIdentity};
-use crate::rights::RightsContext;
 use crate::Dialect;
 
 /// Alias of the first projection item of a lowered routine call; it carries
@@ -364,7 +363,7 @@ pub(crate) fn call_function(
         runtime,
         txn,
         output: DbmsOutputBuffer::new(),
-        frames: vec![Arc::clone(&runtime.rights)],
+        frames: crate::rights::Frames::new(Arc::clone(&runtime.rights)),
     };
     if qualified == GET_DDL {
         let text = |index: usize| -> Option<String> {
@@ -390,14 +389,9 @@ struct ReadOnlyHost<'a> {
     txn: &'a trixdb_storage::Transaction,
     output: DbmsOutputBuffer,
     /// The rights of the unit running now, innermost last; the first is the
-    /// calling statement's. Each unit's SQL is checked against its own.
-    frames: Vec<Arc<RightsContext>>,
-}
-
-impl ReadOnlyHost<'_> {
-    fn frame(&self) -> &Arc<RightsContext> {
-        self.frames.last().expect("a frame is always present")
-    }
+    /// calling statement's. Each unit's SQL is checked against its own, and
+    /// its names resolve in the schema of its frame.
+    frames: crate::rights::Frames,
 }
 
 impl PlsqlHost for ReadOnlyHost<'_> {
@@ -415,15 +409,16 @@ impl PlsqlHost for ReadOnlyHost<'_> {
         };
         // The SQL of a stored function is checked against the rights of the
         // function's owner, on the security view of the calling statement.
-        let frame = Arc::clone(self.frame());
+        let frame = Arc::clone(self.frames.current());
+        let config = self.frames.config(&self.runtime.config);
         frame
             .rights
-            .check_statement(&frame.security, &parsed, &self.runtime.config)?;
+            .check_statement(&frame.security, &parsed, &config)?;
         let ctx = ReadContext {
             txn: self.txn,
             frozen: &self.runtime.frozen,
             catalog: &self.runtime.catalog,
-            config: &self.runtime.config,
+            config: &config,
             binds,
             layout: &parsed.bind_layout,
             partition_trace: None,
@@ -438,7 +433,7 @@ impl PlsqlHost for ReadOnlyHost<'_> {
             pending_stat_churn: None,
             for_update: None,
             cte_rows: &[],
-            rights: Some(frame),
+            rights: frame,
         };
         crate::planner::collect_planned(query, &ctx)
     }
@@ -459,24 +454,22 @@ impl PlsqlHost for ReadOnlyHost<'_> {
     }
 
     fn schema_name(&self) -> &str {
-        &self.runtime.config.schema
+        self.frames.schema(&self.runtime.config.schema)
     }
 
     fn stored_subprogram(&mut self, name: &str) -> Result<Option<StoredCode>, DbError> {
         Ok(resolve_callable(
             &self.runtime.catalog,
-            &self.runtime.config.schema,
+            self.frames.schema(&self.runtime.config.schema),
             &name.to_uppercase(),
         ))
     }
 
     fn enter_routine(&mut self, unit: &UnitIdentity) -> Result<(), DbError> {
-        let next = self.frame().enter(unit)?;
-        self.frames.push(next);
-        Ok(())
+        self.frames.enter(unit)
     }
 
     fn leave_routine(&mut self) {
-        self.frames.pop();
+        self.frames.leave();
     }
 }

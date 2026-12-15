@@ -108,10 +108,9 @@ pub struct ReadContext<'a, 't> {
     /// planned; a later entry shadows an earlier one.
     pub cte_rows: &'a [CteRows],
     /// The rights stored code called from this statement runs under, with the
-    /// security view they were checked on. `None` where no session stands
-    /// behind the context (describe probes, stored expressions): stored
-    /// functions then run as the trusted embedded owner, exactly as before.
-    pub rights: Option<std::sync::Arc<crate::rights::RightsContext>>,
+    /// security view they were checked on. Always present: a context without a
+    /// session behind it says so with [`crate::rights::RightsContext::trusted`].
+    pub rights: std::sync::Arc<crate::rights::RightsContext>,
 }
 
 /// The rows a recursive common table expression name stands for.

@@ -241,7 +241,13 @@ pub(crate) fn decode_grant_key(key: &[u8]) -> Result<GrantKey, DbError> {
                 name: String::from_utf8(rest[split + 1..].to_vec()).map_err(|_| corrupt())?,
             }
         }
-        _ => return Err(corrupt()),
+        tag => {
+            // A privilege kind this version does not know is not damage: a
+            // newer version wrote it, and nothing here may guess its meaning.
+            return Err(DbError::Storage(format!(
+                "unknown privilege tag {tag}, written by a newer version"
+            )));
+        }
     };
     Ok(GrantKey {
         grantee: word(1..9)?,
@@ -492,22 +498,19 @@ impl<'a> Access<'a> {
             });
         }
         if object.class == ObjectClass::View && object.owner != self.user {
-            self.require_view_owner(object, action, 0)?;
+            self.require_view_owner(object, 0)?;
         }
         Ok(())
     }
 
     /// A view runs with its owner's rights. An owner that is a created user
     /// must still be able to pass those rights on: `SELECT` on every base
-    /// object, and for a write through the view (`action` other than
-    /// `SELECT`) that action on the base object it writes (the first one the
-    /// view names), plus `EXECUTE` on every stored function the view calls.
-    fn require_view_owner(
-        &self,
-        view: &ObjectRef,
-        action: Action,
-        depth: usize,
-    ) -> Result<(), DbError> {
+    /// object, plus `EXECUTE` on every stored function the view calls. A write
+    /// through a view needs nothing more of the owner: the view is written
+    /// only through `INSTEAD OF` triggers, and the trigger's owner (checked
+    /// when the trigger runs) performs the base writes. The caller needs the
+    /// write privilege on the view itself.
+    fn require_view_owner(&self, view: &ObjectRef, depth: usize) -> Result<(), DbError> {
         let denied =
             || DbError::InsufficientPrivileges(format!("view {}.{}", view.owner, view.name));
         let Some(owner) = Access::of(self.catalog, &view.owner) else {
@@ -520,20 +523,15 @@ impl<'a> Access<'a> {
             return Err(denied());
         }
         let parsed = crate::parser::parse_statement(&definition.query_sql, definition.creation.dialect)?;
-        for (position, (schema, name)) in relations(&parsed.statement, &definition.creation)
-            .into_iter()
-            .enumerate()
-        {
+        for (schema, name) in relations(&parsed.statement, &definition.creation) {
             let Some(base) = self.catalog.relation_ref(&schema, &name) else {
                 continue;
             };
-            // Only the base object a write lands on needs the write privilege.
-            let needed = if position == 0 { action } else { Action::Select };
-            if !owner.may_grant(&base, Action::Select) || !owner.may_grant(&base, needed) {
+            if !owner.may_grant(&base, Action::Select) {
                 return Err(denied());
             }
             if base.class == ObjectClass::View && base.owner != view.owner {
-                owner.require_view_owner(&base, needed, depth + 1)?;
+                owner.require_view_owner(&base, depth + 1)?;
             }
         }
         for (unit_owner, unit) in crate::routine::called_units(
@@ -672,8 +670,9 @@ pub(crate) fn authorize(
         }
     };
     // Reading the rows a write returns is reading: `RETURNING` needs `SELECT`
-    // on the target besides the write privilege. (Vendor evidence: not yet
-    // confirmed against a live Oracle; the conservative reading is kept.)
+    // on the target besides the write privilege. Oracle's DML documentation
+    // states that READ or SELECT is needed for the returning clause; a live
+    // reference run has not yet confirmed the error it raises.
     let returning_needs_select = |returning: bool, name: &ObjectName| -> Result<(), DbError> {
         if !returning {
             return Ok(());
@@ -875,12 +874,33 @@ pub(crate) fn authorize_extension(
             OracleDdlCommand::DropSynonym { public: true, .. } => system("DROP PUBLIC SYNONYM"),
             OracleDdlCommand::DropSynonym { name, .. } => own_or(name, "DROP ANY SYNONYM"),
             OracleDdlCommand::AlterSequence { name, .. } => own_or(name, "ALTER ANY SEQUENCE"),
-            OracleDdlCommand::CreateProgramUnit { kind, name, .. } => {
+            OracleDdlCommand::CreateProgramUnit {
+                kind,
+                name,
+                source,
+                ..
+            } => {
                 let (own, any, _) = program_unit_privileges(*kind);
-                if qualified(name, context).0 == user {
+                let schema = qualified(name, context).0;
+                // The own-schema privilege covers a unit in the user's own
+                // schema, and a trigger only when its table is there too.
+                let own_schema = schema == user
+                    && (*kind != crate::catalog::ProgramUnitKind::Trigger
+                        || trigger_table_schema(catalog, source, context)? == user);
+                if own_schema {
                     system(own)
                 } else {
-                    system(any)
+                    system(any)?;
+                    // A unit runs with the rights of its owner's principal. A
+                    // schema without one is the unrestricted embedded owner:
+                    // a restricted creator may not hand it code to run.
+                    match catalog.principal(&schema) {
+                        Some(principal) if principal.kind == PrincipalKind::User => Ok(()),
+                        _ => Err(DbError::Oracle {
+                            code: 1918,
+                            message: format!("user '{schema}' does not exist"),
+                        }),
+                    }
                 }
             }
             OracleDdlCommand::DropProgramUnit { kind, name } => {
@@ -906,6 +926,22 @@ pub(crate) fn authorize_extension(
     }
 }
 
+/// The schema that owns the table or view a `CREATE TRIGGER` is on, after
+/// synonyms.
+fn trigger_table_schema(
+    catalog: &CatalogState,
+    source: &str,
+    context: &CreationContext,
+) -> Result<String, DbError> {
+    let header = crate::plsql::parse_trigger(source)?;
+    let (schema, table) = match header.table.as_slice() {
+        [table] => (context.schema.clone(), table.clone()),
+        [schema, table] => (schema.clone(), table.clone()),
+        _ => return Err(DbError::Syntax("invalid trigger table name".into())),
+    };
+    Ok(catalog.resolve_object_name(&schema, &table).0)
+}
+
 /// Whether statements in this dialect can carry account syntax.
 pub(crate) fn account_dialect(dialect: Dialect) -> bool {
     dialect == Dialect::Oracle
@@ -924,5 +960,30 @@ fn program_unit_privileges(
             ("CREATE PROCEDURE", "CREATE ANY PROCEDURE", "DROP ANY PROCEDURE")
         }
         Kind::Trigger => ("CREATE TRIGGER", "CREATE ANY TRIGGER", "DROP ANY TRIGGER"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_unknown_privilege_tag_is_a_newer_version_not_corruption() {
+        let key = grant_key(&GrantKey {
+            grantee: 5,
+            grantor: SYS_ID,
+            privilege: Privilege::System("CREATE TABLE".into()),
+        });
+        assert!(decode_grant_key(&key).is_ok());
+        let mut future = key.clone();
+        future[17] = 99;
+        let error = decode_grant_key(&future).unwrap_err();
+        assert!(
+            error.to_string().contains("unknown privilege tag 99, written by a newer version"),
+            "{error}"
+        );
+        // A damaged key (too short) is still corruption.
+        let error = decode_grant_key(&key[..10]).unwrap_err();
+        assert!(error.to_string().contains("corrupt"), "{error}");
     }
 }

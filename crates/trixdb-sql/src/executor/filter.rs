@@ -552,7 +552,7 @@ impl ScalarSubqueryEvaluator {
             pending_stat_churn: None,
             for_update: None,
             cte_rows: &[],
-            rights: Some(std::sync::Arc::clone(&self.runtime.rights)),
+            rights: std::sync::Arc::clone(&self.runtime.rights),
         };
         let planned =
             crate::planner::plan_query_with_column_usage(&spec.query, &ctx, &spec.column_usage)?;
@@ -631,7 +631,7 @@ impl ScalarSubqueryEvaluator {
             pending_stat_churn: None,
             for_update: None,
             cte_rows: &[],
-            rights: Some(std::sync::Arc::clone(&self.runtime.rights)),
+            rights: std::sync::Arc::clone(&self.runtime.rights),
         };
         let planned =
             crate::planner::plan_query_with_column_usage(&spec.query, &ctx, &spec.column_usage)?;

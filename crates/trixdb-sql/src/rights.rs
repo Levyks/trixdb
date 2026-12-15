@@ -17,7 +17,16 @@
 //!
 //! A schema without a principal record is the trusted embedded owner: its code
 //! runs unrestricted, as it did before rights existed.
+//!
+//! The same frame decides where names resolve. While a `Definer(owner)` frame
+//! runs, unqualified table, sequence and routine names, sibling package
+//! members and `CURRENT_SCHEMA` resolve in the owner's schema; an `AUTHID
+//! CURRENT_USER` unit and an anonymous block keep the caller's. That schema is
+//! derived from the frame in exactly one place, [`EffectiveRights::scoped_config`],
+//! so a host that runs nested SQL cannot run it with the rights of one schema
+//! and the names of another.
 
+use std::borrow::Cow;
 use std::sync::Arc;
 
 use sqlparser::ast::Statement;
@@ -77,6 +86,31 @@ impl EffectiveRights {
             basis: RightsBasis::Definer(owner.to_string()),
             read_only: self.read_only,
             txn_read_only: self.txn_read_only,
+        }
+    }
+
+    /// The schema unqualified names resolve in while these rights run: the
+    /// owner's for a definer frame, `None` (the caller's current schema) for
+    /// everything else.
+    pub(crate) fn frame_schema(&self) -> Option<&str> {
+        match &self.basis {
+            RightsBasis::Definer(owner) => Some(owner),
+            RightsBasis::Caller => None,
+        }
+    }
+
+    /// `config` as the frame these rights describe sees it: the same session
+    /// with the frame's schema as the current schema. `USER` and the other
+    /// session identity fields are not touched. This is the one place the
+    /// frame decides name resolution.
+    pub(crate) fn scoped_config<'a>(&self, config: &'a SessionConfig) -> Cow<'a, SessionConfig> {
+        match self.frame_schema() {
+            Some(schema) if schema != config.schema => {
+                let mut scoped = config.clone();
+                scoped.schema = schema.to_string();
+                Cow::Owned(scoped)
+            }
+            _ => Cow::Borrowed(config),
         }
     }
 
@@ -143,6 +177,9 @@ impl EffectiveRights {
                 .map(|_| ())
                 .ok_or_else(|| no_longer_exists(user));
         }
+        // Names resolve in the frame's schema, as they do when it runs.
+        let config = self.scoped_config(config);
+        let config: &SessionConfig = &config;
         let context = CreationContext::capture(config);
         match &parsed.extension {
             Some(extension) => crate::security::authorize_extension(
@@ -177,9 +214,11 @@ pub struct RightsContext {
 }
 
 impl RightsContext {
-    /// The unrestricted owner over `catalog`: what an execution context with
-    /// no session behind it (a describe probe, a stored expression) runs with.
-    pub(crate) fn trusted(catalog: Arc<CatalogState>) -> Arc<Self> {
+    /// The unrestricted embedded owner over `catalog`. Only for a context that
+    /// truly is the embedded owner's (the public embedded `delete`, a test
+    /// harness without sessions); a statement of a session passes its own
+    /// rights, never this.
+    pub fn trusted(catalog: Arc<CatalogState>) -> Arc<Self> {
         Arc::new(Self {
             rights: EffectiveRights::caller(None, false, false),
             security: catalog,
@@ -207,6 +246,49 @@ impl RightsContext {
         } else {
             self.definer(&unit.owner)
         })
+    }
+}
+
+/// The rights of the units running now, innermost last: the statement's own
+/// first, then the owner of each stored unit called from it. Hosts without a
+/// session (a trigger body, a function called from a query) keep their stack
+/// here, so the schema they resolve names in always follows the frame.
+pub(crate) struct Frames {
+    stack: Vec<Arc<RightsContext>>,
+}
+
+impl Frames {
+    pub(crate) fn new(first: Arc<RightsContext>) -> Self {
+        Self { stack: vec![first] }
+    }
+
+    pub(crate) fn current(&self) -> &Arc<RightsContext> {
+        self.stack.last().expect("a frame is always present")
+    }
+
+    /// Enter `unit`: `EXECUTE` is checked against the current frame, then the
+    /// unit's own frame is pushed.
+    pub(crate) fn enter(&mut self, unit: &crate::plsql::UnitIdentity) -> Result<(), DbError> {
+        let next = self.current().enter(unit)?;
+        self.stack.push(next);
+        Ok(())
+    }
+
+    /// Leave the innermost unit. The statement's own frame stays.
+    pub(crate) fn leave(&mut self) {
+        if self.stack.len() > 1 {
+            self.stack.pop();
+        }
+    }
+
+    /// The schema names resolve in now.
+    pub(crate) fn schema<'a>(&'a self, session_schema: &'a str) -> &'a str {
+        self.current().rights.frame_schema().unwrap_or(session_schema)
+    }
+
+    /// The session configuration as the current frame sees it.
+    pub(crate) fn config<'a>(&self, session: &'a SessionConfig) -> Cow<'a, SessionConfig> {
+        self.current().rights.scoped_config(session)
     }
 }
 

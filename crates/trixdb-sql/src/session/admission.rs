@@ -142,6 +142,12 @@ impl<'cut> Authorized<'cut> {
         self.effects
     }
 
+    /// The rights the statement was authorized with.
+    #[inline]
+    pub(super) fn rights(&self) -> &EffectiveRights {
+        &self.rights
+    }
+
     /// The catalog cut the statement was authorized on.
     #[inline]
     pub(super) fn cut(&self) -> &'cut CatalogState {
@@ -215,7 +221,7 @@ impl super::Session {
     /// ones, so no frame can run without them.
     pub(super) fn effective_rights(&self) -> EffectiveRights {
         let base = match self.definer_frames.last() {
-            Some(frame) => frame.clone(),
+            Some(frame) => frame.rights.clone(),
             None => EffectiveRights::caller(
                 self.restricted.then(|| self.config.user.clone()),
                 self.read_only,
@@ -223,6 +229,33 @@ impl super::Session {
             ),
         };
         base.with_restrictions(self.read_only, self.txn_read_only)
+    }
+
+    /// A stored unit starts running in this session with `rights`: its SQL is
+    /// checked against them and its unqualified names resolve in the schema
+    /// they name (the owner's for a definer frame; see
+    /// `EffectiveRights::scoped_config`).
+    pub(super) fn push_frame(&mut self, rights: EffectiveRights) {
+        let outer_schema = self.config.schema.clone();
+        if let Some(schema) = rights.frame_schema() {
+            self.config.schema = schema.to_string();
+        }
+        self.definer_frames.push(super::DefinerFrame { rights, outer_schema });
+    }
+
+    /// The innermost stored unit ended.
+    pub(super) fn pop_frame(&mut self) {
+        self.unwind_frames(self.definer_frames.len().saturating_sub(1));
+    }
+
+    /// Drop every frame above `depth`, whatever way they were left, and give
+    /// back the schema the session had before the first of them.
+    pub(super) fn unwind_frames(&mut self, depth: usize) {
+        if self.definer_frames.len() > depth {
+            let outer = self.definer_frames[depth].outer_schema.clone();
+            self.definer_frames.truncate(depth);
+            self.config.schema = outer;
+        }
     }
 
     /// Check the session restrictions for a statement with these effects.
@@ -240,6 +273,21 @@ impl super::Session {
         }
         self.note(AdmissionEvent::Admitted);
         Ok(Permit { effects })
+    }
+
+    /// The rights this session's next statement runs with, paired with the
+    /// security view over `cut` (its objects with the users and grants current
+    /// now). For work that has no [`Authorized`] token of its own: a describe
+    /// probe, the entry of a stored unit.
+    pub(super) fn rights_context(&self, cut: &CatalogState) -> Arc<RightsContext> {
+        let rights = self.effective_rights();
+        let live = self.engine.inner.catalog.pin();
+        let security = if rights.is_restricted() || live.principals().next().is_some() {
+            Arc::new(cut.with_security_of(&live))
+        } else {
+            live
+        };
+        Arc::new(RightsContext { rights, security })
     }
 
     /// The token for work that passed `rights` on `cut`.
@@ -358,16 +406,18 @@ impl super::Session {
     /// This is the one place that decides when DDL commits, and every DDL
     /// entry (a catalog definition, an account statement, a MySQL database
     /// command) orders its stages through it: parse and shape validation, then
-    /// session restrictions, then this commit, then the privilege check. So a
-    /// statement that fails to parse or validate commits nothing, while one
-    /// refused for lack of a privilege has already committed the work before
-    /// it, which is what Oracle does for DDL.
+    /// session restrictions, then this commit, then the privilege check.
     ///
-    /// Reference evidence: none yet. The privilege-failure case is pinned by
-    /// `ddl_refused_for_privilege_still_precommits_in_oracle` and needs a run
-    /// against a live Oracle to confirm (tracked in the Oracle corpus as
-    /// `ddl_privilege_failure_precommit`). MySQL implicitly commits before
-    /// DDL, also when the statement then fails, as documented.
+    /// The resulting order is a syntax error commits nothing, while a privilege
+    /// or semantic error has already committed the work before it. It follows
+    /// Oracle's documented implicit commit before DDL ("Oracle Database
+    /// implicitly commits the current transaction before and after every DDL
+    /// statement") and has not been confirmed against a live Oracle run: that
+    /// run is outstanding and the order stays provisional until it is made
+    /// (tracked in the Oracle corpus as `ddl_privilege_failure_precommit`; the
+    /// behavior is pinned by `ddl_refused_for_privilege_still_precommits_in_oracle`).
+    /// MySQL implicitly commits before DDL, also when the statement then
+    /// fails, as documented.
     pub(super) fn precommit_before_ddl(&mut self, always: bool) -> Result<(), DbError> {
         if always || self.txn.is_some() {
             self.note(AdmissionEvent::PreCommit);

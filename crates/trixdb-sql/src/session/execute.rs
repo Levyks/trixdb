@@ -84,6 +84,25 @@ pub(crate) struct StatementEnv<'a> {
     pub(crate) trigger_depth: std::cell::Cell<usize>,
 }
 
+impl<'a> StatementEnv<'a> {
+    /// The same environment with another session configuration (the schema of
+    /// a stored unit's frame). The trigger nesting depth carries over.
+    fn with_config<'b>(&'b self, config: &'b SessionConfig) -> StatementEnv<'b> {
+        StatementEnv {
+            engine: self.engine,
+            config,
+            catalog: self.catalog,
+            catalog_pin: self.catalog_pin,
+            cancel: self.cancel.clone(),
+            pending_stat_churn: self.pending_stat_churn,
+            read_committed: self.read_committed,
+            snapshot_seq: self.snapshot_seq,
+            rc_retry: std::sync::Arc::clone(&self.rc_retry),
+            trigger_depth: std::cell::Cell::new(self.trigger_depth.get()),
+        }
+    }
+}
+
 /// Runs trigger bodies for one statement: each body's SQL executes through
 /// [`Session::execute_statement`] in the triggering statement's transaction.
 struct SessionTriggers<'a, 'e> {
@@ -94,10 +113,6 @@ struct SessionTriggers<'a, 'e> {
 }
 
 impl crate::trigger::TriggerDriver for SessionTriggers<'_, '_> {
-    fn rights(&self) -> Option<Arc<crate::rights::RightsContext>> {
-        Some(self.authorized.context())
-    }
-
     fn run(
         &self,
         txn: &mut Transaction,
@@ -123,7 +138,7 @@ impl crate::trigger::TriggerDriver for SessionTriggers<'_, '_> {
         let mut host = TriggerHost {
             env: self.env,
             authorized: self.authorized,
-            frames: vec![frame],
+            frames: crate::rights::Frames::new(frame),
             txn,
             sequence_currval: crate::seqproj::SequenceCurrval::default(),
             output: crate::plsql::DbmsOutputBuffer::new(),
@@ -140,8 +155,9 @@ struct TriggerHost<'a, 'e> {
     env: &'a StatementEnv<'e>,
     authorized: &'a Authorized<'a>,
     /// The rights of the unit running now, innermost last: the trigger's
-    /// owner, then the owner of each stored unit its body calls.
-    frames: Vec<Arc<crate::rights::RightsContext>>,
+    /// owner, then the owner of each stored unit its body calls. They also
+    /// decide the schema the body's names resolve in.
+    frames: crate::rights::Frames,
     txn: &'a mut Transaction,
     sequence_currval: crate::seqproj::SequenceCurrval,
     output: crate::plsql::DbmsOutputBuffer,
@@ -153,7 +169,7 @@ impl TriggerHost<'_, '_> {
         let parsed = crate::parser::parse_statement(sql, self.env.config.dialect)?;
         let nested = Authorized::authorize_nested(
             self.authorized,
-            self.frames.last().expect("a frame is always present"),
+            self.frames.current(),
             self.env.config,
             &parsed,
         )?;
@@ -224,29 +240,23 @@ impl crate::plsql::PlsqlHost for TriggerHost<'_, '_> {
     }
 
     fn schema_name(&self) -> &str {
-        &self.env.config.schema
+        self.frames.schema(&self.env.config.schema)
     }
 
     fn stored_subprogram(&mut self, name: &str) -> Result<Option<crate::plsql::StoredCode>, DbError> {
         Ok(crate::routine::resolve_callable(
             self.env.catalog,
-            &self.env.config.schema,
+            self.frames.schema(&self.env.config.schema),
             &name.to_uppercase(),
         ))
     }
 
     fn enter_routine(&mut self, unit: &crate::plsql::UnitIdentity) -> Result<(), DbError> {
-        let next = self
-            .frames
-            .last()
-            .expect("a frame is always present")
-            .enter(unit)?;
-        self.frames.push(next);
-        Ok(())
+        self.frames.enter(unit)
     }
 
     fn leave_routine(&mut self) {
-        self.frames.pop();
+        self.frames.leave();
     }
 }
 
@@ -805,7 +815,7 @@ impl Session {
                         .as_ref()
                         .map(|pin| pin.generation())
                         .unwrap_or_else(|| self.engine.inner.catalog.generation());
-                    match self.text_cache.logical_template_get(sql, generation) {
+                    match self.text_cache.logical_template_get(sql, generation, &self.config.schema) {
                         Some(cached) => (cached, false),
                         None => (None, true),
                     }
@@ -931,7 +941,7 @@ impl Session {
             });
             if compile_template && let Some(compiled_tpl) = newly_compiled_template {
                 self.text_cache
-                    .set_logical_template(sql, pinned.generation(), compiled_tpl);
+                    .set_logical_template(sql, pinned.generation(), &self.config.schema, compiled_tpl);
             }
             let st_exec_end = st_clock();
             if attempt == 0 {
@@ -1915,6 +1925,17 @@ impl Session {
         prepared_query: PreparedQuery<'_>,
         stat_churn_out: &mut Vec<(u32, u64)>,
     ) -> Result<(StatementOutput, Vec<u64>), DbError> {
+        // Names resolve in the schema of the frame the statement runs in (the
+        // owner's inside a definer unit), whatever host issued it.
+        let scoped_config = authorized.rights().scoped_config(env.config);
+        let scoped_env;
+        let env = match &scoped_config {
+            std::borrow::Cow::Owned(config) => {
+                scoped_env = env.with_config(config);
+                &scoped_env
+            }
+            std::borrow::Cow::Borrowed(_) => env,
+        };
         let engine = env.engine;
         let config = env.config;
         let catalog_state = env.catalog;
@@ -1939,6 +1960,7 @@ impl Session {
             snapshot_seq: env.snapshot_seq,
             retry_flag: Some(env.rc_retry.as_ref()),
             triggers: Some(&triggers),
+            rights: authorized.context(),
         };
         match parsed.extension.as_deref() {
             Some(StatementExtension::Ddl(command)) => {
@@ -2091,7 +2113,7 @@ impl Session {
                     pending_stat_churn: Some(env.pending_stat_churn),
                     for_update,
                     cte_rows: &[],
-                    rights: Some(authorized.context()),
+                    rights: authorized.context(),
                 };
                 if let Some(handle) = lock_handle {
                     let drain_res: Result<StatementOutput, DbError> = (|| {
@@ -2243,7 +2265,7 @@ impl Session {
                         pending_stat_churn: Some(env.pending_stat_churn),
                         for_update: None,
                         cte_rows: &[],
-                        rights: Some(authorized.context()),
+                        rights: authorized.context(),
                     };
                     // Build and validate the ordinary physical plan, including
                     // access-path selection and pruning, but do not pull rows.
@@ -2352,6 +2374,7 @@ impl Session {
                         env.rc_retry.as_ref(),
                     )),
                     Some(&triggers),
+                    authorized.context(),
                 )?;
                 stat_churn_out.push((table_id, affected));
                 Ok((
@@ -2380,6 +2403,7 @@ impl Session {
                     &engine.inner.storage,
                     catalog_state,
                     config,
+                    &authorized.context(),
                     create,
                     parsed.partition_clause.as_ref(),
                     Some(&parsed.create_hints),
@@ -2395,12 +2419,20 @@ impl Session {
                     &engine.inner.storage,
                     catalog_state,
                     config,
+                    &authorized.context(),
                     create,
                 )?;
                 Ok((StatementOutput::Done(DoneOutput::Affected(0)), Vec::new()))
             }
             Statement::CreateView(create) => {
-                create_view(txn, &engine.inner.storage, catalog_state, config, create)?;
+                create_view(
+                    txn,
+                    &engine.inner.storage,
+                    catalog_state,
+                    config,
+                    &authorized.context(),
+                    create,
+                )?;
                 Ok((StatementOutput::Done(DoneOutput::Affected(0)), Vec::new()))
             }
             Statement::CreateIndex(create) => {
@@ -2851,7 +2883,7 @@ fn instead_of_insert(
                 pending_stat_churn: None,
                 for_update: None,
                 cte_rows: &[],
-                rights: triggers.rights(),
+                rights: triggers.authorized.context(),
             };
             let (_, rows) = crate::planner::collect_planned(source, &ctx)?;
             rows.into_iter().map(|row| row.values).collect()

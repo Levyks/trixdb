@@ -267,10 +267,7 @@ pub(crate) fn subquery_runtime(ctx: &ReadContext<'_, '_>) -> Result<ScalarSubque
         binds: ctx.binds.to_vec(),
         layout: ctx.layout.clone(),
         cancel: ctx.cancel.clone(),
-        rights: ctx
-            .rights
-            .clone()
-            .unwrap_or_else(|| crate::rights::RightsContext::trusted(ctx.catalog_pin.clone().expect("checked above"))),
+        rights: ctx.rights.clone(),
     })
 }
 

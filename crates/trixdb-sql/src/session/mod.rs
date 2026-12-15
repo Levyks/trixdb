@@ -762,6 +762,14 @@ pub fn stmt_section_times() -> StmtSectionTimes {
     }
 }
 
+/// A stored unit running inside this session: the rights it runs with and the
+/// current schema the session had before it started, restored when it ends.
+#[derive(Debug)]
+pub(super) struct DefinerFrame {
+    pub(super) rights: crate::rights::EffectiveRights,
+    pub(super) outer_schema: String,
+}
+
 pub struct Session {
     pub(super) engine: Engine,
     pub(super) config: SessionConfig,
@@ -773,7 +781,7 @@ pub struct Session {
     /// statement, innermost last (definer rights; see `crate::rights`). Empty
     /// outside stored code. Never holds session restrictions: they are read
     /// from the session when the rights are used.
-    pub(super) definer_frames: Vec<crate::rights::EffectiveRights>,
+    pub(super) definer_frames: Vec<DefinerFrame>,
     pub(super) txn_scope: TxnScope,
     pub(super) txn: Option<Transaction>,
     /// Proof token of a statement frame left behind when an execute future is

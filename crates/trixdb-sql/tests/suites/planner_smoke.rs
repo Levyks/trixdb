@@ -120,7 +120,7 @@ fn query_rows(storage: &Storage, catalog: &Catalog, sql: &str) -> Vec<Row> {
         pending_stat_churn: None,
         for_update: None,
         cte_rows: &[],
-        rights: None,
+        rights: trixdb_sql::rights::RightsContext::trusted(state.clone()),
     };
     let (_, rows) = collect(plan_query(&query, &ctx).unwrap().exec).unwrap();
     txn.rollback();

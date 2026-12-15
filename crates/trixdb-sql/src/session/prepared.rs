@@ -25,8 +25,11 @@ pub(crate) struct TextCacheEntry {
     /// Bound literals extracted when an exact text entry aliases a normalized template.
     norm_binds: Option<Arc<[Value]>>,
     usage: Option<Arc<QueryColumnUsage>>,
-    simple_plan: Option<(u64, Arc<SimpleSelectPlan>)>,
-    logical_template: Option<(u64, Option<Arc<CompiledQueryTemplate>>)>,
+    /// Plans are valid for one catalog generation and one current schema: the
+    /// same text names other objects where the schema differs (inside a stored
+    /// unit of another owner, after `ALTER SESSION SET CURRENT_SCHEMA`).
+    simple_plan: Option<(u64, Arc<str>, Arc<SimpleSelectPlan>)>,
+    logical_template: Option<(u64, Arc<str>, Option<Arc<CompiledQueryTemplate>>)>,
     tick: u64,
     estimated_bytes: usize,
 }
@@ -269,8 +272,8 @@ impl TextCache {
             .get(sql)
             .or_else(|| self.norm_entries.get(sql))
             .and_then(|entry| entry.simple_plan.clone());
-        if let Some((plan_generation, plan)) = cached {
-            if plan_generation == generation {
+        if let Some((plan_generation, plan_schema, plan)) = cached {
+            if plan_generation == generation && *plan_schema == *config.schema {
                 self.touch(sql);
                 return Some(plan);
             }
@@ -282,7 +285,7 @@ impl TextCache {
         let plan = compile_simple_select(query, &catalog.pin(), config, layout).map(Arc::new)?;
         self.compilations += 1;
         if let Some(entry) = self.entries.get_mut(sql).or_else(|| self.norm_entries.get_mut(sql)) {
-            entry.simple_plan = Some((generation, Arc::clone(&plan)));
+            entry.simple_plan = Some((generation, Arc::from(config.schema.as_str()), Arc::clone(&plan)));
         }
         Some(plan)
     }
@@ -291,14 +294,15 @@ impl TextCache {
         &mut self,
         sql: &str,
         generation: u64,
+        schema: &str,
     ) -> Option<Option<Arc<CompiledQueryTemplate>>> {
         let cached = self
             .entries
             .get(sql)
             .or_else(|| self.norm_entries.get(sql))
             .and_then(|entry| entry.logical_template.clone());
-        if let Some((tpl_generation, tpl)) = cached {
-            if tpl_generation == generation {
+        if let Some((tpl_generation, tpl_schema, tpl)) = cached {
+            if tpl_generation == generation && *tpl_schema == *schema {
                 self.touch(sql);
                 return Some(tpl);
             }
@@ -314,11 +318,12 @@ impl TextCache {
         &mut self,
         sql: &str,
         generation: u64,
+        schema: &str,
         tpl: Option<Arc<CompiledQueryTemplate>>,
     ) {
         self.compilations += 1;
         if let Some(entry) = self.entries.get_mut(sql).or_else(|| self.norm_entries.get_mut(sql)) {
-            entry.logical_template = Some((generation, tpl));
+            entry.logical_template = Some((generation, Arc::from(schema), tpl));
         }
     }
 }
@@ -409,6 +414,24 @@ impl Session {
             .collect();
         let pin = self.engine.inner.catalog.pin();
         let generation = pin.generation();
+        // Describing a statement reveals objects and columns, so it needs the
+        // privileges running it does, and is checked before anything is
+        // planned: a refusal must not depend on what the objects look like.
+        // Statements that cannot be prepared are refused as such below.
+        let describable = match parsed.extension.as_deref() {
+            Some(extension) => matches!(extension, crate::parser::StatementExtension::InsertAll),
+            None => matches!(
+                parsed.statement,
+                Statement::Query(_)
+                    | Statement::Insert(_)
+                    | Statement::Update(_)
+                    | Statement::Delete(_)
+                    | Statement::Merge(_)
+            ),
+        };
+        if describable {
+            self.check_privileges(&pin, &parsed)?;
+        }
         let mut prepared_usage: Option<Arc<QueryColumnUsage>> = None;
         let mut prepared_simple: Option<Arc<SimpleSelectPlan>> = None;
         let mut prepared_template: Option<Arc<CompiledQueryTemplate>> = None;
@@ -456,7 +479,8 @@ impl Session {
                     pending_stat_churn: None,
                     for_update: None,
                     cte_rows: &[],
-                    rights: None,
+                    // The probe plans with what running the statement would.
+                    rights: self.rights_context(&pin),
                 };
                 let planned = plan_query(query, &ctx)?;
                 let schema = match &planned.deferred {
@@ -517,9 +541,6 @@ impl Session {
                 )));
             }
         };
-        // Describing a statement reveals columns, so it needs the privileges
-        // running it does.
-        self.check_privileges(&pin, &parsed)?;
         let fingerprint = ContextFingerprint::from_config(&self.config);
         let (simple_plan, column_usage, logical_template) =
             (prepared_simple, prepared_usage, prepared_template);

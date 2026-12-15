@@ -50,6 +50,7 @@ fn run_ddl_via_entrypoints(engine: &Engine, cfg: &SessionConfig, sql: &str) {
                     storage,
                     &state,
                     cfg,
+                    &trixdb_sql::rights::RightsContext::trusted(state.clone()),
                     c,
                     parsed.partition_clause.as_ref(),
                     hints,

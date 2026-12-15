@@ -717,33 +717,34 @@ fn a_function_needs_execute_and_runs_with_its_owners_rights() {
 }
 
 #[test]
-fn a_view_owner_needs_the_privilege_of_the_write_not_just_select() {
+fn a_view_write_needs_the_callers_privilege_on_the_view_and_nothing_of_its_owner() {
     let (engine, mut admin) = world();
     for sql in [
         "GRANT CREATE VIEW TO hr",
         "GRANT SELECT ON emp TO hr WITH GRANT OPTION",
         "CREATE OR REPLACE VIEW hr.ev AS SELECT id, sal FROM scott.emp",
-        "GRANT SELECT, INSERT, UPDATE, DELETE ON hr.ev TO bob",
     ] {
         run(&mut admin, sql);
     }
     let mut bob = engine.login(config("BOB")).unwrap();
-    assert_eq!(count(&mut bob, "SELECT id FROM hr.ev"), 2);
-    // HR holds only SELECT on the base: every write through the view is
-    // refused for the privilege, not for the engine's lack of view DML.
-    for sql in [
+    let writes = [
         "INSERT INTO hr.ev VALUES (9, 9)",
         "UPDATE hr.ev SET sal = 1",
         "DELETE FROM hr.ev",
-    ] {
-        let error = fail(&mut bob, sql);
-        assert!(insufficient(&error, "view HR.EV"), "{sql}: {error:?}");
+    ];
+    // Without a privilege on the view the writes are refused for it.
+    for sql in writes {
+        assert!(denied(&fail(&mut bob, sql)), "{sql}");
     }
-    // With the write privilege on the base the privilege check passes and the
-    // engine's own limit answers.
-    run(&mut admin, "GRANT INSERT ON emp TO hr WITH GRANT OPTION");
-    let error = fail(&mut bob, "INSERT INTO hr.ev VALUES (9, 9)");
-    assert!(matches!(error, DbError::Unsupported(_)), "{error:?}");
+    // A view is written only through INSTEAD OF triggers, whose owner performs
+    // the base writes, so HR (who holds only SELECT on the base) is not asked
+    // for a write privilege: the privilege check passes on the caller's
+    // privilege on the view and the engine's own limit answers.
+    run(&mut admin, "GRANT INSERT, UPDATE, DELETE ON hr.ev TO bob");
+    for sql in writes {
+        let error = fail(&mut bob, sql);
+        assert!(matches!(error, DbError::Unsupported(_)), "{sql}: {error:?}");
+    }
 }
 
 #[test]
@@ -894,14 +895,29 @@ fn authid_current_user_is_honored_and_anything_else_is_refused() {
 }
 
 #[test]
-fn a_dropped_user_takes_its_stored_units_with_it() {
-    let (_engine, mut admin) = world();
+fn a_dropped_user_takes_its_stored_units_and_their_grants_with_it() {
+    let (engine, mut admin) = world();
+    run(&mut admin, "GRANT EXECUTE ON hr.who TO bob");
+    let mut bob = engine.login(config("BOB")).unwrap();
+    assert_eq!(count(&mut bob, "SELECT hr.who() FROM dual"), 1);
     // Left behind, hr's unit would run unrestricted without a principal.
     let error = fail(&mut admin, "DROP USER hr");
     assert!(matches!(error, DbError::Constraint(_)), "{error:?}");
     run(&mut admin, "DROP USER hr CASCADE");
-    let error = fail(&mut admin, "SELECT hr.peek() FROM dual");
+    // The unit is gone, not merely refused: a user of that name who comes
+    // back owns nothing...
+    run(&mut admin, "CREATE USER hr IDENTIFIED BY secret");
+    let error = fail(&mut admin, "SELECT hr.who() FROM dual");
     assert!(!matches!(error, DbError::InsufficientPrivileges(_)), "{error:?}");
+    // ...and a unit created under the old name starts without bob's grant.
+    run(
+        &mut admin,
+        "CREATE OR REPLACE FUNCTION hr.who RETURN VARCHAR2 IS BEGIN RETURN 'new'; END;",
+    );
+    assert!(insufficient(
+        &fail(&mut bob, "SELECT hr.who() FROM dual"),
+        "EXECUTE on HR.WHO"
+    ));
     assert_eq!(count(&mut admin, "SELECT 1 FROM dual"), 1);
 }
 
@@ -1072,6 +1088,227 @@ fn an_unrestricted_owner_keeps_unrestricted_stored_code() {
     run(&mut admin, "GRANT EXECUTE ON scott.peek TO bob");
     assert_eq!(number(&mut bob, "SELECT scott.peek() FROM dual"), 1);
     assert!(denied(&fail(&mut bob, "SELECT id FROM scott.secret")));
+}
+
+/// HR owns `audit` and `snaps`; SCOTT owns `payroll`, which BOB's synonym
+/// `audit` points at. A name inside HR's code must mean HR's table, never BOB's.
+fn names_world() -> (Engine, Session) {
+    let (engine, mut admin) = world();
+    for sql in [
+        "CREATE TABLE payroll (n INTEGER)",
+        "INSERT INTO payroll VALUES (1)",
+        "INSERT INTO payroll VALUES (2)",
+        "INSERT INTO payroll VALUES (3)",
+        "COMMIT",
+        "CREATE TABLE hr.audit (n INTEGER)",
+        "CREATE TABLE hr.snaps (n INTEGER)",
+        "CREATE SYNONYM bob.audit FOR scott.payroll",
+        "GRANT SELECT, INSERT ON payroll TO bob",
+        "GRANT INSERT ON emp TO bob",
+        "GRANT SELECT ON emp TO bob",
+    ] {
+        run(&mut admin, sql);
+    }
+    (engine, admin)
+}
+
+#[test]
+fn a_definer_frame_resolves_names_in_its_owners_schema() {
+    let (engine, mut admin) = names_world();
+    for sql in [
+        // A trigger, a procedure and a function of HR, naming AUDIT bare.
+        "CREATE OR REPLACE TRIGGER hr.t AFTER INSERT ON scott.emp FOR EACH ROW \
+         BEGIN INSERT INTO audit VALUES (:NEW.id); END;",
+        "CREATE OR REPLACE PROCEDURE hr.note IS BEGIN INSERT INTO audit VALUES (7); END;",
+        "CREATE OR REPLACE FUNCTION hr.cnt RETURN NUMBER IS n NUMBER; \
+         BEGIN SELECT COUNT(*) INTO n FROM audit; RETURN n; END;",
+        "CREATE OR REPLACE FUNCTION hr.cnt_invoker RETURN NUMBER AUTHID CURRENT_USER IS n NUMBER; \
+         BEGIN SELECT COUNT(*) INTO n FROM audit; RETURN n; END;",
+        "CREATE OR REPLACE FUNCTION hr.schema_of RETURN VARCHAR2 IS s VARCHAR2(30); \
+         BEGIN SELECT SYS_CONTEXT('USERENV', 'CURRENT_SCHEMA') INTO s FROM dual; RETURN s; END;",
+        // The same statement text as BOB runs directly below.
+        "CREATE OR REPLACE PROCEDURE hr.snap IS n NUMBER; BEGIN \
+         EXECUTE IMMEDIATE 'SELECT COUNT(*) FROM audit' INTO n; INSERT INTO snaps VALUES (n); END;",
+        "GRANT EXECUTE ON hr.note TO bob",
+        "GRANT EXECUTE ON hr.cnt TO bob",
+        "GRANT EXECUTE ON hr.cnt_invoker TO bob",
+        "GRANT EXECUTE ON hr.schema_of TO bob",
+        "GRANT EXECUTE ON hr.snap TO bob",
+    ] {
+        run(&mut admin, sql);
+    }
+    let mut bob = engine.login(config("BOB")).unwrap();
+
+    // Trigger: the row lands in HR.AUDIT, with HR's rights, not in the table
+    // BOB's synonym names (which HR may not touch).
+    run(&mut bob, "INSERT INTO scott.emp VALUES (10, 1)");
+    run(&mut bob, "COMMIT");
+    assert_eq!(count(&mut admin, "SELECT n FROM hr.audit"), 1);
+    assert_eq!(count(&mut admin, "SELECT n FROM payroll"), 3);
+    // Procedure and function.
+    run(&mut bob, "CALL hr.note()");
+    run(&mut bob, "COMMIT");
+    assert_eq!(number(&mut admin, "SELECT COUNT(*) FROM hr.audit"), 2);
+    assert_eq!(number(&mut bob, "SELECT hr.cnt() FROM dual"), 2);
+    // CURRENT_SCHEMA is the owner's inside the unit; USER stays the caller.
+    assert_eq!(
+        values(&mut bob, "SELECT hr.schema_of() FROM dual")[0][0],
+        Value::Varchar("HR".into())
+    );
+    // AUTHID CURRENT_USER and an anonymous block keep the caller's names.
+    assert_eq!(number(&mut bob, "SELECT hr.cnt_invoker() FROM dual"), 3);
+    run(&mut bob, "BEGIN INSERT INTO audit VALUES (9); END;");
+    run(&mut bob, "COMMIT");
+    assert_eq!(number(&mut admin, "SELECT COUNT(*) FROM payroll"), 4);
+    assert_eq!(number(&mut admin, "SELECT COUNT(*) FROM hr.audit"), 2);
+
+    // A plan cached for BOB's schema is not reused inside HR's frame.
+    assert_eq!(number(&mut bob, "SELECT COUNT(*) FROM audit"), 4);
+    run(&mut bob, "CALL hr.snap()");
+    run(&mut bob, "COMMIT");
+    assert_eq!(number(&mut admin, "SELECT n FROM hr.snaps"), 2);
+    assert_eq!(number(&mut bob, "SELECT COUNT(*) FROM audit"), 4);
+}
+
+#[test]
+fn create_trigger_covers_only_an_own_trigger_on_an_own_table() {
+    let (engine, mut admin) = world();
+    for sql in [
+        "GRANT CREATE TABLE TO bob",
+        "GRANT CREATE TRIGGER TO bob",
+    ] {
+        run(&mut admin, sql);
+    }
+    let mut bob = engine.login(config("BOB")).unwrap();
+    run(&mut bob, "CREATE TABLE mine (a INTEGER)");
+    let trigger = |name: &str, table: &str| {
+        format!("CREATE OR REPLACE TRIGGER {name} AFTER INSERT ON {table} FOR EACH ROW BEGIN NULL; END;")
+    };
+    run(&mut bob, &trigger("bob.t_own", "mine"));
+    run(&mut bob, &trigger("bob.t_own", "bob.mine"));
+    // A foreign table, a foreign trigger schema, or both, need CREATE ANY
+    // TRIGGER; CREATE OR REPLACE is no different.
+    for (name, table) in [("bob.t_foreign_table", "scott.emp"), ("hr.t_foreign_schema", "mine")] {
+        let error = fail(&mut bob, &trigger(name, table));
+        assert!(insufficient(&error, "CREATE ANY TRIGGER"), "{name}: {error:?}");
+    }
+    let error = fail(&mut bob, &trigger("bob.t_own", "scott.emp"));
+    assert!(insufficient(&error, "CREATE ANY TRIGGER"), "replace: {error:?}");
+    // The failed replace left the own trigger as it was.
+    run(&mut bob, &trigger("bob.t_own", "mine"));
+    // With the ANY privilege both work, and dropping a trigger of another
+    // schema needs DROP ANY TRIGGER.
+    run(&mut admin, "GRANT CREATE ANY TRIGGER TO bob");
+    run(&mut bob, &trigger("bob.t_foreign_table", "scott.emp"));
+    run(&mut bob, &trigger("hr.t_foreign_schema", "mine"));
+    let error = fail(&mut bob, "DROP TRIGGER hr.t_foreign_schema");
+    assert!(insufficient(&error, "DROP ANY TRIGGER"), "{error:?}");
+    run(&mut bob, "DROP TRIGGER bob.t_own");
+    run(&mut admin, "GRANT DROP ANY TRIGGER TO bob");
+    run(&mut bob, "DROP TRIGGER hr.t_foreign_schema");
+}
+
+#[test]
+fn a_restricted_creator_cannot_put_code_in_a_schema_without_a_principal() {
+    let (engine, mut admin) = world();
+    run(&mut admin, "GRANT CREATE ANY PROCEDURE TO bob");
+    run(&mut admin, "GRANT CREATE ANY TRIGGER TO bob");
+    let mut bob = engine.login(config("BOB")).unwrap();
+    // SCOTT is the embedded owner: code in it would run unrestricted.
+    for sql in [
+        "CREATE OR REPLACE PROCEDURE scott.sneaky IS BEGIN NULL; END;",
+        "CREATE OR REPLACE FUNCTION scott.sneaky RETURN NUMBER IS BEGIN RETURN 1; END;",
+        "CREATE OR REPLACE TRIGGER scott.sneaky AFTER INSERT ON scott.emp FOR EACH ROW BEGIN NULL; END;",
+    ] {
+        let error = fail(&mut bob, sql);
+        assert!(matches!(error, DbError::Oracle { code: 1918, .. }), "{sql}: {error:?}");
+    }
+    // A schema that is a created user is fine, and the embedded owner may
+    // still create units in its own schema.
+    run(&mut bob, "CREATE OR REPLACE PROCEDURE hr.fine IS BEGIN NULL; END;");
+    run(&mut admin, "CREATE OR REPLACE PROCEDURE scott.fine IS BEGIN NULL; END;");
+}
+
+#[test]
+fn describing_is_authorized_before_anything_is_planned() {
+    let (engine, _admin) = world();
+    let mut bob = engine.login(config("BOB")).unwrap();
+    // BOB sees nothing of SCOTT.SECRET: a column that does not exist in it
+    // must not be reported as missing, which would tell BOB the table exists.
+    for sql in [
+        "SELECT nope FROM scott.secret",
+        "SELECT id FROM scott.secret",
+        "SELECT nope FROM scott.not_there",
+    ] {
+        let error = bob.prepare(sql).err().unwrap_or_else(|| panic!("{sql}: prepared"));
+        assert!(matches!(error, DbError::TableNotFound(_)), "{sql}: {error:?}");
+    }
+}
+
+#[test]
+fn no_context_runs_a_stored_unit_without_the_statements_rights() {
+    let (engine, mut admin) = world();
+    for sql in [
+        "GRANT SELECT ON secret TO hr",
+        "GRANT CREATE TABLE TO bob",
+        "GRANT INSERT, UPDATE, SELECT ON emp TO bob",
+        "GRANT INSERT ON audit TO bob",
+        "CREATE OR REPLACE FUNCTION hr.peek_invoker RETURN NUMBER AUTHID CURRENT_USER IS n NUMBER; \
+         BEGIN SELECT COUNT(*) INTO n FROM scott.secret; RETURN n; END;",
+        "GRANT EXECUTE ON hr.peek_invoker TO bob",
+    ] {
+        run(&mut admin, sql);
+    }
+    let mut bob = engine.login(config("BOB")).unwrap();
+    // BOB may not read SECRET, so an invoker-rights unit may not either, from
+    // whichever statement it is reached.
+    for sql in [
+        "CREATE TABLE copy AS SELECT hr.peek_invoker() AS n FROM dual",
+        "MERGE INTO scott.emp e USING (SELECT hr.peek_invoker() AS id FROM dual) s \
+         ON (e.id = s.id) WHEN MATCHED THEN UPDATE SET e.sal = 1",
+        "INSERT ALL INTO scott.audit VALUES (n) SELECT hr.peek_invoker() AS n FROM dual",
+        "INSERT INTO scott.audit SELECT hr.peek_invoker() FROM dual",
+    ] {
+        let error = fail(&mut bob, sql);
+        assert!(
+            !matches!(error, DbError::Syntax(_)) && !error.to_string().is_empty(),
+            "{sql}: {error:?}"
+        );
+        bob.rollback().unwrap();
+        assert_eq!(count(&mut admin, "SELECT n FROM audit"), 0, "{sql}");
+        assert!(admin.execute("SELECT n FROM copy", &[]).is_err(), "{sql}");
+    }
+    // And the describe probe plans with the session's rights.
+    assert!(bob.prepare("SELECT hr.peek_invoker() FROM dual").is_ok());
+}
+
+#[test]
+fn a_procedure_function_and_package_cannot_share_a_name() {
+    let (_engine, mut admin) = world();
+    run(&mut admin, "CREATE OR REPLACE FUNCTION hr.dup RETURN NUMBER IS BEGIN RETURN 1; END;");
+    let procedure = "CREATE OR REPLACE PROCEDURE hr.dup IS BEGIN NULL; END;";
+    let package = "CREATE OR REPLACE PACKAGE hr.dup IS PROCEDURE p; END;";
+    for sql in [procedure, package] {
+        let error = fail(&mut admin, sql);
+        assert!(matches!(error, DbError::TableAlreadyExists(_)), "{sql}: {error:?}");
+    }
+    // The same kind replaces itself; a package body shares its spec's name.
+    run(&mut admin, "CREATE OR REPLACE FUNCTION hr.dup RETURN NUMBER IS BEGIN RETURN 2; END;");
+    run(&mut admin, "CREATE OR REPLACE PACKAGE hr.pk IS PROCEDURE p; END;");
+    run(
+        &mut admin,
+        "CREATE OR REPLACE PACKAGE BODY hr.pk IS PROCEDURE p IS BEGIN NULL; END; END;",
+    );
+    for sql in [
+        "CREATE OR REPLACE FUNCTION hr.pk RETURN NUMBER IS BEGIN RETURN 1; END;",
+        "CREATE OR REPLACE PROCEDURE hr.pk IS BEGIN NULL; END;",
+    ] {
+        let error = fail(&mut admin, sql);
+        assert!(matches!(error, DbError::TableAlreadyExists(_)), "{sql}: {error:?}");
+    }
+    // After the drop the name is free for another kind.
+    run(&mut admin, "DROP FUNCTION hr.dup");
+    run(&mut admin, procedure);
 }
 
 #[test]
@@ -1367,12 +1604,11 @@ mod batches {
             .into_iter()
             .map(|trigger| run_insert_batch(trigger, &["REVOKE ALL ON emp FROM bob"]))
             .collect();
-        assert_eq!(outcomes[0], outcomes[1], "{outcomes:?}");
-        // Rows were authorized when the batch started: all or nothing.
-        assert!(
-            matches!(outcomes[0], (Ok(5), 6) | (Err(_), 1)),
-            "a partial batch is visible: {outcomes:?}"
-        );
+        // The batch was authorized once, when it started: a revoke that
+        // lands after its first row does not reach the rows still to come,
+        // on either path.
+        assert_eq!(outcomes[0], (Ok(5), 6), "{outcomes:?}");
+        assert_eq!(outcomes[1], (Ok(5), 6), "{outcomes:?}");
     }
 
     #[test]
@@ -1381,11 +1617,15 @@ mod batches {
             .into_iter()
             .map(|trigger| run_insert_batch(trigger, &["CREATE TABLE made_mid_batch (a INTEGER)"]))
             .collect();
-        assert_eq!(outcomes[0], outcomes[1], "{outcomes:?}");
-        assert!(
-            matches!(outcomes[0], (Ok(5), 6) | (Err(_), 1)),
-            "a partial batch is visible: {outcomes:?}"
+        // The DDL commits another session's catalog change under the batch:
+        // the batch stops on its first row with a retryable conflict and
+        // leaves no row of its own, on either path.
+        let conflict = (
+            Err((0, "serialization conflict; retry transaction".to_string())),
+            1,
         );
+        assert_eq!(outcomes[0], conflict, "{outcomes:?}");
+        assert_eq!(outcomes[1], conflict, "{outcomes:?}");
     }
 
     /// An UPDATE batch whose second row conflicts with another session's

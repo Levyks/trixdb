@@ -76,7 +76,7 @@ impl Session {
             binds,
         );
         // Whatever the block did, the rights of its stored units end with it.
-        self.definer_frames.truncate(frames);
+        self.unwind_frames(frames);
         self.block_cancel = outer;
         let mut out_binds = match result {
             Ok(out_binds) => {
@@ -253,30 +253,19 @@ impl PlsqlHost for SessionHost<'_> {
         // EXECUTE is checked for the rights running now, on the grants current
         // now; the unit then runs with its owner's rights (or the caller's
         // under AUTHID CURRENT_USER). USER stays the session's user.
-        let live = self.session.engine.inner.catalog.pin();
         let cut = self
             .session
             .pinned_catalog
             .clone()
-            .unwrap_or_else(|| Arc::clone(&live));
-        let current = self.session.effective_rights();
-        let security = if current.is_restricted() || live.principals().next().is_some() {
-            Arc::new(cut.with_security_of(&live))
-        } else {
-            Arc::clone(&live)
-        };
-        let context = crate::rights::RightsContext {
-            rights: current,
-            security,
-        };
-        let context = Arc::new(context);
+            .unwrap_or_else(|| self.session.engine.inner.catalog.pin());
+        let context = self.session.rights_context(&cut);
         let next = context.enter(unit)?;
-        self.session.definer_frames.push(next.rights.clone());
+        self.session.push_frame(next.rights.clone());
         Ok(())
     }
 
     fn leave_routine(&mut self) {
-        self.session.definer_frames.pop();
+        self.session.pop_frame();
     }
 
     fn materialized_view(&mut self, name: &str) -> Result<(String, String), DbError> {
