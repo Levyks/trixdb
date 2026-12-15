@@ -29,6 +29,17 @@ class Tmp(unittest.TestCase):
         self.tmp = Path(self._d.name)
         self.addCleanup(self._d.cleanup)
 
+    def git(self, repo, *a):
+        import subprocess
+        subprocess.run(["git", "-C", str(repo), "-c", "user.name=t", "-c", "user.email=t@t", *a], check=True,
+                       capture_output=True)
+
+    def commit_files(self, repo: Path, *names: str):
+        if not (repo / ".git").exists():
+            self.git(repo, "init", "-q")
+        self.git(repo, "add", *names)
+        self.git(repo, "commit", "-q", "-m", "baseline")
+
     def copy_ws(self) -> Path:
         dst = self.tmp / "ws"
         shutil.copytree(FIX / "fx_ok", dst)
@@ -43,10 +54,11 @@ class Tmp(unittest.TestCase):
         (self.tmp / "rules.json").write_text(json.dumps(rules), encoding="utf-8")
         if not exc.exists():
             exc.write_text(json.dumps({"exceptions": [], "max": {}}), encoding="utf-8")
+            self.commit_files(self.tmp, exc.name)
         return run_cli("check", "--manifest-path", str(ws / "Cargo.toml"), "--offline", "--no-modules",
                        "--no-facade", "--only-configs", configs, "--exceptions", str(exc),
                        "--rules", str(self.tmp / "rules.json"),
-                       "--baseline-file", str(exc))
+                       "--repo", str(self.tmp))
 
 
 class LexerTests(unittest.TestCase):
@@ -119,20 +131,18 @@ class ModuleFixtureTests(Tmp):
         base = ["check", "--repo", str(repo), "--rules", str(repo / "rules.json"), "--no-cargo", "--no-facade"]
         exc = repo / "exc.json"
         empty = {"exceptions": [], "max": {}}
-        exc.write_text(json.dumps(empty), encoding="utf-8")
-        base += ["--baseline-file", str(repo / "base.json")]
-        (repo / "base.json").write_text(json.dumps(empty), encoding="utf-8")
-        code, out = run_cli(*base, "--exceptions", str(exc))
+        (repo / "empty.json").write_text(json.dumps(empty), encoding="utf-8")
+        self.commit_files(repo, "empty.json")
+        code, out = run_cli(*base, "--exceptions", str(repo / "empty.json"))
         self.assertEqual(code, 1, out)
         self.assertIn("VIOLATION module-edge:low->high", out)
-        # baseline generated from the current violations passes
         self.assertEqual(run_cli("init-exceptions", "--repo", str(repo), "--rules", str(repo / "rules.json"),
                                  "--no-cargo", "--no-facade", "--exceptions", str(exc))[0], 2)  # needs every check
         rules = enforce.Rules(json.loads((repo / "rules.json").read_text(encoding="utf-8")))
         rep = self.analyze(repo)
         doc = enforce.new_exceptions_doc(enforce.module_violations(rep), rules)
         exc.write_text(json.dumps(doc), encoding="utf-8")
-        (repo / "base.json").write_text(json.dumps(doc), encoding="utf-8")
+        self.commit_files(repo, "exc.json")
         code, out = run_cli(*base, "--exceptions", str(exc))
         self.assertEqual(code, 0, out)
         # fix the nested-group import: its exception becomes stale -> failure
@@ -373,6 +383,34 @@ class IncorrectBaselineTests(Tmp):
         code, out = self.check(fresh)
         self.assertEqual(code, 2, out)
         self.assertIn("BASELINE ERROR", out)
+
+    def test_epoch_above_permitted_constant_fails(self):
+        from depgraph import baseline
+        repo, doc = self.make_repo()
+        bumped = json.loads(json.dumps(doc))
+        bumped["epoch"] = baseline.PERMITTED_EPOCH + 1
+        bumped["resets"] = [{"epoch": bumped["epoch"], "reason": "a perfectly good free-text reason"}]
+        (repo / "exc.json").write_text(json.dumps(bumped), encoding="utf-8")
+        code, out = self.check(repo)
+        self.assertEqual(code, 1, out)
+        self.assertIn("exceeds the permitted epoch", out)
+        self.assertIn("reviewed code change", out)
+
+    def test_baseline_file_is_additional_to_history(self):
+        repo, doc = self.make_repo()
+        smaller = json.loads(json.dumps(doc))
+        smaller["exceptions"] = smaller["exceptions"][1:]
+        smaller["max"]["module-edge"] -= 1
+        (repo / "smaller.json").write_text(json.dumps(smaller), encoding="utf-8")
+        self.assertEqual(self.check(repo)[0], 0)
+        code, out = self.check(repo, "--baseline-file", str(repo / "smaller.json"))
+        self.assertEqual(code, 1, out)
+        self.assertIn("EXCEPTION ADDED relative to baseline", out)
+        # and a baseline file cannot stand in for missing history
+        fresh = self.tmp / "fresh2"
+        shutil.copytree(repo, fresh, ignore=shutil.ignore_patterns(".git"))
+        self.git(fresh, "init", "-q")
+        self.assertEqual(self.check(fresh, "--baseline-file", str(repo / "exc.json"))[0], 2)
 
     def test_reset_needs_reason(self):
         repo, doc = self.make_repo()

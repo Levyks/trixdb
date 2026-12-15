@@ -201,14 +201,13 @@ def main(argv: list[str] | None = None) -> int:
     try:
         if exceptions is None:
             raise bl.BaselineError(f"{args.exceptions} is missing")
-        if args.baseline_file:
+        rel = args.exceptions.resolve().relative_to(repo).as_posix()
+        versions = bl.history(repo, rel)
+        e, notes = bl.check_chain(versions, exceptions, cats)
+        ratchet_errors += e
+        if args.baseline_file:  # additional to the history walk, never a replacement
             ratchet_errors += enforce.ratchet_errors(exceptions, bl._parse(Path(args.baseline_file).read_text(encoding="utf-8"),
                                                                            str(args.baseline_file)), cats)
-        else:
-            rel = args.exceptions.resolve().relative_to(repo).as_posix()
-            versions = bl.history(repo, rel)
-            e, notes = bl.check_chain(versions, exceptions, cats)
-            ratchet_errors += e
         if args.baseline_ref:
             rel = args.exceptions.resolve().relative_to(repo).as_posix()
             ratchet_errors += enforce.ratchet_errors(exceptions, bl.at_ref(repo, args.baseline_ref, rel), cats)

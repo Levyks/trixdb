@@ -18,6 +18,11 @@ from pathlib import Path
 from . import enforce
 
 
+# Highest baseline epoch this code accepts. Raising it is a reviewed code change:
+# a file that carries a higher epoch fails, whatever reason it gives.
+PERMITTED_EPOCH = 2
+
+
 class BaselineError(Exception):
     pass
 
@@ -56,6 +61,10 @@ def check_chain(versions: list[tuple[str, dict]], working: dict, cats: set[str])
     errors: list[str] = []
     notes: list[str] = []
     chain = versions + [("working-tree", working)]
+    for sv, doc in chain:
+        if doc.get("epoch", 1) > PERMITTED_EPOCH:
+            errors.append(f"EPOCH {doc['epoch']} at {sv[:10]} exceeds the permitted epoch {PERMITTED_EPOCH}: "
+                          "raising PERMITTED_EPOCH in review/roadmap/depgraph/baseline.py needs a reviewed code change")
     for (sa, a), (sb, b) in zip(chain, chain[1:]):
         if b.get("epoch", 1) > a.get("epoch", 1):
             reason = next((r.get("reason") for r in b.get("resets", []) if r.get("epoch") == b["epoch"]), None)
