@@ -1126,6 +1126,20 @@ impl OracleCursor {
                         "NLS_DATE_FORMAT",
                         ctx.session.date_format.as_deref().unwrap_or("YYYY-MM-DD HH24:MI:SS"),
                     ),
+                    ("NLS_LANGUAGE", session_param(ctx.session, "NLS_LANGUAGE", "AMERICAN")),
+                    ("NLS_TERRITORY", session_param(ctx.session, "NLS_TERRITORY", "AMERICA")),
+                    ("NLS_CURRENCY", session_param(ctx.session, "NLS_CURRENCY", "$")),
+                    (
+                        "NLS_NUMERIC_CHARACTERS",
+                        session_param(ctx.session, "NLS_NUMERIC_CHARACTERS", ".,"),
+                    ),
+                    ("NLS_SORT", session_param(ctx.session, "NLS_SORT", "BINARY")),
+                    ("NLS_COMP", session_param(ctx.session, "NLS_COMP", "BINARY")),
+                    ("NLS_CALENDAR", session_param(ctx.session, "NLS_CALENDAR", "GREGORIAN")),
+                    (
+                        "NLS_LENGTH_SEMANTICS",
+                        session_param(ctx.session, "NLS_LENGTH_SEMANTICS", "BYTE"),
+                    ),
                     (
                         "NLS_TIMESTAMP_FORMAT",
                         ctx.session
@@ -2112,4 +2126,17 @@ impl SystemRelationProvider for OracleSystemRelations {
             qualifier: name,
         })
     }
+}
+
+/// The recorded value of an `ALTER SESSION SET` parameter, else its default.
+fn session_param<'a>(
+    session: &'a crate::config::SessionConfig,
+    name: &str,
+    default: &'a str,
+) -> &'a str {
+    session
+        .session_params
+        .get(name)
+        .map(String::as_str)
+        .unwrap_or(default)
 }

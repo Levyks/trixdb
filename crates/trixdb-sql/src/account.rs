@@ -73,6 +73,8 @@ pub enum SessionSetting {
     /// Minutes east of UTC.
     TimeZone(i16, Option<String>),
     Isolation(IsolationSetting),
+    /// A recorded-only parameter: see `SessionConfig::session_params`.
+    Param(String, String),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -373,6 +375,25 @@ pub(crate) fn zone_offset(text: &str) -> Option<i16> {
         .then(|| sign * (hours * 60 + minutes))
 }
 
+/// Session parameters that carry no behavior here: NLS names this engine
+/// does not interpret, and tracing/tuning switches with no effect on results.
+fn is_recorded_only_parameter(name: &str) -> bool {
+    name.starts_with("NLS_")
+        || matches!(
+            name,
+            "SQL_TRACE"
+                | "STATISTICS_LEVEL"
+                | "OPTIMIZER_MODE"
+                | "CURSOR_SHARING"
+                | "TRACEFILE_IDENTIFIER"
+                | "TIMED_STATISTICS"
+                | "RECYCLEBIN"
+                | "PLSQL_WARNINGS"
+                | "PLSQL_OPTIMIZE_LEVEL"
+                | "SKIP_UNUSABLE_INDEXES"
+        )
+}
+
 fn alter_session(cursor: &mut Cursor) -> Result<AccountStatement, DbError> {
     cursor.expect("SET")?;
     let parameter = cursor.name()?;
@@ -420,6 +441,9 @@ fn alter_session(cursor: &mut Cursor) -> Result<AccountStatement, DbError> {
             "SERIALIZABLE" => IsolationSetting::Serializable,
             _ => return Err(syntax(format!("invalid isolation level `{value}`"))),
         }),
+        other if is_recorded_only_parameter(other) => {
+            SessionSetting::Param(other.to_string(), value.clone())
+        }
         other => {
             return Err(DbError::Unsupported(format!(
                 "ALTER SESSION SET {other} is not supported"

@@ -62,6 +62,7 @@ impl CreationContext {
             timestamp_format: None,
             time_zone_minutes: 0,
             time_zone_region: None,
+            session_params: std::collections::BTreeMap::new(),
             empty_string_as_null: self.empty_string_as_null,
             autocommit: false,
             last_insert_id: 0,
@@ -88,6 +89,10 @@ pub struct SessionConfig {
     /// The IANA region name when the session zone is a named region; the
     /// offset then varies with the instant (see [`Self::offset_at`]).
     pub time_zone_region: Option<String>,
+    /// `ALTER SESSION SET` parameters this engine records without acting on
+    /// (NLS names and tuning/tracing switches), keyed by upper-case name.
+    /// They are only reflected back through `NLS_SESSION_PARAMETERS`.
+    pub session_params: std::collections::BTreeMap<String, String>,
     /// Oracle-compatible normalization of `''` to SQL NULL.
     pub empty_string_as_null: bool,
     /// Whether each DML statement commits implicitly.
@@ -132,6 +137,7 @@ impl SessionConfig {
             timestamp_format: None,
             time_zone_minutes: 0,
             time_zone_region: None,
+            session_params: std::collections::BTreeMap::new(),
             empty_string_as_null: true,
             autocommit: false,
             last_insert_id: 0,
@@ -148,6 +154,7 @@ impl SessionConfig {
             timestamp_format: None,
             time_zone_minutes: 0,
             time_zone_region: None,
+            session_params: std::collections::BTreeMap::new(),
             empty_string_as_null: false,
             autocommit: true,
             last_insert_id: 0,

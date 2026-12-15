@@ -266,14 +266,35 @@ impl<R: AsyncRuntime> BackendSession for TrixdbBackend<R> {
         if let Some(setting) = crate::backend::alter_session_setting(request.statement.sql.trim()) {
             // The engine implements these; other settings drivers send at
             // logon are acknowledged without effect.
-            if !matches!(
-                setting.as_str(),
-                "CURRENT_SCHEMA"
-                    | "NLS_DATE_FORMAT"
-                    | "NLS_TIMESTAMP_FORMAT"
-                    | "TIME_ZONE"
-                    | "ISOLATION_LEVEL"
-            ) {
+            // A single `NAME = value` NLS or tracing setting is recorded by
+            // the engine; a driver's multi-setting logon form is not parsed
+            // and is acknowledged as before.
+            let single_setting = request.statement.sql.matches('=').count() == 1;
+            let recorded = single_setting
+                && (setting.starts_with("NLS_")
+                    || matches!(
+                        setting.as_str(),
+                        "SQL_TRACE"
+                            | "STATISTICS_LEVEL"
+                            | "OPTIMIZER_MODE"
+                            | "CURSOR_SHARING"
+                            | "TRACEFILE_IDENTIFIER"
+                            | "TIMED_STATISTICS"
+                            | "RECYCLEBIN"
+                            | "PLSQL_WARNINGS"
+                            | "PLSQL_OPTIMIZE_LEVEL"
+                            | "SKIP_UNUSABLE_INDEXES"
+                    ));
+            if !recorded
+                && !matches!(
+                    setting.as_str(),
+                    "CURRENT_SCHEMA"
+                        | "NLS_DATE_FORMAT"
+                        | "NLS_TIMESTAMP_FORMAT"
+                        | "TIME_ZONE"
+                        | "ISOLATION_LEVEL"
+                )
+            {
                 return Ok(Reply::Affected(0));
             }
         }

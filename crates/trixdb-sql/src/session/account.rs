@@ -144,6 +144,9 @@ impl Session {
             SessionSetting::TimestampFormat(format) => {
                 self.config.timestamp_format = Some(format.clone());
             }
+            SessionSetting::Param(name, value) => {
+                self.config.session_params.insert(name.clone(), value.clone());
+            }
             SessionSetting::TimeZone(minutes, region) => {
                 self.config.time_zone_minutes = *minutes;
                 self.config.time_zone_region = region.clone();

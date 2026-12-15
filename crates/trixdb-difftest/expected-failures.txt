@@ -3,7 +3,6 @@ ansi_joins::natural_join  # Oracle refuses a qualified NATURAL JOIN column (ORA-
 ansi_window::rank_keep_dense_rank_first  # KEEP (DENSE_RANK FIRST/LAST) is not parsed
 binds::named_bind_reused_twice  # tns only: the listener renumbers placeholders, so an unaliased heading reads :1+:1
 data_dictionary::all_triggers_reports_timing_event_action_type  # row and INSTEAD OF triggers are not implemented (CREATE TRIGGER is rejected)
-data_dictionary::nls_session_parameters_reflects_numeric_and_comparison_settings  # ALTER SESSION SET NLS_NUMERIC_CHARACTERS is not implemented
 intervals::interval_day_to_second_result_column  # TNS target only: the harness client (oracle-rs 0.1.7) cannot decode INTERVAL columns; embedded targets pass, wire bytes unverified against Oracle
 intervals::interval_year_to_month_result_column  # TNS target only: the harness client (oracle-rs 0.1.7) cannot decode INTERVAL columns; embedded targets pass, wire bytes unverified against Oracle
 intervals::negative_interval_result_column  # TNS target only: the harness client (oracle-rs 0.1.7) cannot decode INTERVAL columns; embedded targets pass, wire bytes unverified against Oracle
@@ -15,7 +14,6 @@ plsql::create_and_call_function  # stored program units (CREATE FUNCTION/PROCEDU
 plsql::create_and_call_procedure  # stored program units (CREATE FUNCTION/PROCEDURE/PACKAGE) are not implemented
 plsql::function_param_anchored_type  # stored program units (CREATE FUNCTION/PROCEDURE/PACKAGE) are not implemented
 pseudocolumns_session::alter_session_current_schema_changes_userenv  # there is no SYS user; CURRENT_SCHEMA can only name an existing user
-pseudocolumns_session::harmless_alter_session_setting_is_accepted  # ALTER SESSION SET SQL_TRACE is rejected rather than silently ignored
 schemas::get_ddl_resolves_in_the_user_schema  # DBMS_METADATA.GET_DDL is not callable as a SQL function
 triggers::after_insert_trigger_writes_audit_row  # row and INSTEAD OF triggers are not implemented (CREATE TRIGGER is rejected)
 triggers::before_insert_row_trigger_modifies_new  # row and INSTEAD OF triggers are not implemented (CREATE TRIGGER is rejected)
