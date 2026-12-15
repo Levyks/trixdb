@@ -1,214 +1,41 @@
-ansi_joins::lateral_join  # [memory] expected rows:
-ansi_window::listagg_as_analytic  # [memory] expected rows:
-ansi_window::median_function  # [memory] expected rows:
-ansi_window::percentile_cont_median  # [memory] expected rows:
-ansi_window::percentile_disc  # [memory] expected rows:
-ansi_window::rank_keep_dense_rank_first  # [memory] expected rows:
-cte::recursive_with_counter  # [memory] expected rows:
-cte::recursive_with_hierarchy  # [memory] expected rows:
-data_dictionary::all_indexes_has_domain_index_columns  # [memory] fixture failed: seed `COMMENT ON TABLE dd_demo IS 'demo table'`: unsupported operation: unsupported SQL statement `COMMENT ON TABLE
-data_dictionary::all_sequences_lists_sequence  # [memory] fixture failed: seed `COMMENT ON TABLE dd_demo IS 'demo table'`: unsupported operation: unsupported SQL statement `COMMENT ON TABLE
-data_dictionary::all_tab_columns_alias  # [memory] fixture failed: seed `COMMENT ON TABLE dd_demo IS 'demo table'`: unsupported operation: unsupported SQL statement `COMMENT ON TABLE
-data_dictionary::all_tables_owner_is_connected_user_for_session_table  # [memory] fixture failed: seed `COMMENT ON TABLE dd_demo IS 'demo table'`: unsupported operation: unsupported SQL statement `COMMENT ON TABLE
-data_dictionary::all_triggers_reports_timing_event_action_type  # [memory] fixture failed: seed `COMMENT ON TABLE dd_demo IS 'demo table'`: unsupported operation: unsupported SQL statement `COMMENT ON TABLE
-data_dictionary::all_users_lists_connected_user  # [memory] fixture failed: seed `COMMENT ON TABLE dd_demo IS 'demo table'`: unsupported operation: unsupported SQL statement `COMMENT ON TABLE
-data_dictionary::dual_is_one_row  # [memory] fixture failed: seed `COMMENT ON TABLE dd_demo IS 'demo table'`: unsupported operation: unsupported SQL statement `COMMENT ON TABLE
-data_dictionary::global_name_view_resolves  # [memory] fixture failed: seed `COMMENT ON TABLE dd_demo IS 'demo table'`: unsupported operation: unsupported SQL statement `COMMENT ON TABLE
-data_dictionary::nls_session_parameters_has_date_format  # [memory] fixture failed: seed `COMMENT ON TABLE dd_demo IS 'demo table'`: unsupported operation: unsupported SQL statement `COMMENT ON TABLE
-data_dictionary::nls_session_parameters_reflects_date_format_setting  # [memory] fixture failed: seed `COMMENT ON TABLE dd_demo IS 'demo table'`: unsupported operation: unsupported SQL statement `COMMENT ON TABLE
-data_dictionary::nls_session_parameters_reflects_numeric_and_comparison_settings  # [memory] fixture failed: seed `COMMENT ON TABLE dd_demo IS 'demo table'`: unsupported operation: unsupported SQL statement `COMMENT ON TABLE
-data_dictionary::user_constraints_has_primary_key  # [memory] fixture failed: seed `COMMENT ON TABLE dd_demo IS 'demo table'`: unsupported operation: unsupported SQL statement `COMMENT ON TABLE
-data_dictionary::user_indexes_lists_index  # [memory] fixture failed: seed `COMMENT ON TABLE dd_demo IS 'demo table'`: unsupported operation: unsupported SQL statement `COMMENT ON TABLE
-data_dictionary::user_objects_lists_table  # [memory] fixture failed: seed `COMMENT ON TABLE dd_demo IS 'demo table'`: unsupported operation: unsupported SQL statement `COMMENT ON TABLE
-data_dictionary::user_sequences_lists_sequence  # [memory] fixture failed: seed `COMMENT ON TABLE dd_demo IS 'demo table'`: unsupported operation: unsupported SQL statement `COMMENT ON TABLE
-data_dictionary::user_tab_columns_counts_people_columns  # [memory] fixture failed: seed `COMMENT ON TABLE dd_demo IS 'demo table'`: unsupported operation: unsupported SQL statement `COMMENT ON TABLE
-data_dictionary::user_tab_columns_names  # [memory] fixture failed: seed `COMMENT ON TABLE dd_demo IS 'demo table'`: unsupported operation: unsupported SQL statement `COMMENT ON TABLE
-data_dictionary::user_tab_comments  # [memory] fixture failed: seed `COMMENT ON TABLE dd_demo IS 'demo table'`: unsupported operation: unsupported SQL statement `COMMENT ON TABLE
-data_dictionary::user_tables_absent_object  # [memory] fixture failed: seed `COMMENT ON TABLE dd_demo IS 'demo table'`: unsupported operation: unsupported SQL statement `COMMENT ON TABLE
-data_dictionary::user_tables_lists_table  # [memory] fixture failed: seed `COMMENT ON TABLE dd_demo IS 'demo table'`: unsupported operation: unsupported SQL statement `COMMENT ON TABLE
-data_dictionary::user_tables_sees_new_table_created_in_session  # [memory] fixture failed: seed `COMMENT ON TABLE dd_demo IS 'demo table'`: unsupported operation: unsupported SQL statement `COMMENT ON TABLE
-data_dictionary::v_version_banner  # [memory] fixture failed: seed `COMMENT ON TABLE dd_demo IS 'demo table'`: unsupported operation: unsupported SQL statement `COMMENT ON TABLE
-dml::correlated_update_only_touches_matches  # [memory] setup `UPDATE people p SET name = name WHERE EXISTS (SELECT 1 FROM teams t WHERE t.id = p.team_id AND t.name = 'Sales')`: unsupport
-dml::delete_all_rows_reports_count  # [memory] setup `CREATE TABLE del_all AS SELECT * FROM people`: unsupported operation: unsupported CREATE TABLE form for embedded Oracle v1
-dml::delete_with_subquery  # [memory] setup `CREATE TABLE del_demo AS SELECT * FROM people`: unsupported operation: unsupported CREATE TABLE form for embedded Oracle v1
-dml::truncate_empties_table  # [memory] setup `CREATE TABLE trunc_demo AS SELECT * FROM people`: unsupported operation: unsupported CREATE TABLE form for embedded Oracle v
-dml::update_from_subquery  # [memory] setup `UPDATE upd_demo d SET team_name = (SELECT t.name FROM teams t JOIN people p ON p.team_id = t.id WHERE p.id = d.id)`: unsuppo
-error_codes::ambiguous_column_reference  # [memory] expected error ORA-00918; got ORA-00904 at Execute: column not found: ambiguous column reference `ID`
-error_codes::column_not_a_group_by_expression  # [memory] expected error ORA-00979; got ORA-00932 at Execute: type mismatch: SELECT expression must be grouped or wrapped in an aggregate fun
-error_codes::divisor_is_zero  # [memory] expected error ORA-01476; got ORA-00932 at Fetch: type mismatch: division by zero
-error_codes::invalid_datetime_conversion  # [memory] expected error ORA-01858; got ORA-00932 at Fetch: type mismatch: cannot parse `not a date` as a UTC timestamp
-error_codes::invalid_number_conversion  # [memory] expected error ORA-01722; got ORA-00900 at Fetch: syntax error: invalid decimal exponent in `not a number`
-error_codes::not_enough_values  # [memory] expected error ORA-00947; got ORA-00932 at Execute: type mismatch: INSERT row has 2 values but target expects 3
-error_codes::value_larger_than_precision  # [memory] expected error ORA-01438; got ORA-02290 at Execute: constraint violation: NUMBER precision 2 exceeded
-error_codes::value_too_large_for_column  # [memory] expected error ORA-12899; got ORA-02290 at Execute: constraint violation: value exceeds VARCHAR length 3
-hierarchical::connect_by_iscycle_with_nocycle  # [memory] expected rows:
-hierarchical::connect_by_isleaf  # [memory] expected rows:
-hierarchical::connect_by_isleaf_in_select_list  # [memory] expected rows:
-hierarchical::connect_by_root  # [memory] expected rows:
-hierarchical::numeric_key_isleaf  # [memory] expected rows:
-hierarchical::numeric_key_order_siblings  # [memory] expected rows:
-hierarchical::numeric_key_path_and_level  # [memory] expected rows:
-hierarchical::order_siblings_by  # [memory] expected rows:
-hierarchical::sys_connect_by_path  # [memory] expected rows:
-intervals::interval_day_to_second_add  # [memory] expected rows:
-intervals::interval_day_to_second_result_column  # [memory] expected rows:
-intervals::interval_difference_of_timestamps  # [memory] expected rows:
-intervals::interval_hour_add  # [memory] expected rows:
-intervals::interval_minute_literal  # [memory] expected rows:
-intervals::interval_year_to_month  # [memory] expected rows:
-intervals::interval_year_to_month_result_column  # [memory] expected rows:
-intervals::negative_interval_result_column  # [memory] expected rows:
-intervals::numtodsinterval_hours  # [memory] expected rows:
-intervals::numtoyminterval_months  # [memory] expected error ORA-01839; got ORA-03001 at Execute: unsupported operation: unsupported scalar function `NUMTOYMINTERVAL`
-mariadb_oracle_mode::oracle_package_function  # [memory] setup `CREATE OR REPLACE PACKAGE dbsaci_pkg AS FUNCTION answer RETURN NUMBER; END;`: syntax error: expected one SQL statement, got 
-merge_upsert::merge_both_branches  # [memory] setup `MERGE INTO mtgt d USING msrc2 s ON (d.id = s.id) WHEN MATCHED THEN UPDATE SET d.val = s.val WHEN NOT MATCHED THEN INSERT (id
-merge_upsert::merge_delete_only_updated_rows  # [memory] setup `MERGE INTO rv_mt d USING (SELECT 1 id, 'gone' v FROM DUAL UNION ALL SELECT 2, 'gone' FROM DUAL) s ON (d.id = s.id) WHEN MATC
-merge_upsert::merge_inserts_when_not_matched  # [memory] setup `MERGE INTO mtgt d USING (SELECT 2 AS id, 'fresh' AS val FROM DUAL) s ON (d.id = s.id) WHEN NOT MATCHED THEN INSERT (id, val)
-merge_upsert::merge_matched_delete_clause  # [memory] setup `MERGE INTO mtgt d USING (SELECT 2 AS id FROM DUAL) s ON (d.id = s.id) WHEN MATCHED THEN UPDATE SET d.val = 'updated' DELETE 
-merge_upsert::merge_update_reports_rowcount  # [memory] expected 1 rows affected; got ORA-03001 at Execute: unsupported operation: unsupported SQL statement `MERGE INTO mtgt d USING (SELE
-merge_upsert::merge_update_where_and_insert_where  # [memory] setup `MERGE INTO rv_mt d USING (SELECT 1 id, 'b' v FROM DUAL UNION ALL SELECT 2, 'c' FROM DUAL UNION ALL SELECT 3, 'y' FROM DUAL U
-merge_upsert::merge_updates_the_row  # [memory] setup `MERGE INTO mtgt d USING (SELECT 1 AS id, 'new' AS val FROM DUAL) s ON (d.id = s.id) WHEN MATCHED THEN UPDATE SET d.val = s.v
-merge_upsert::merge_without_unique_key_honours_on  # [memory] setup `MERGE INTO rv_mt d USING (SELECT 1 id, 'b' v FROM DUAL UNION ALL SELECT 2, 'c' FROM DUAL) s ON (d.id = s.id) WHEN MATCHED TH
-multi_table_insert::insert_all_from_select  # [memory] setup `INSERT ALL INTO mti_a (id, v) VALUES (id, name) SELECT id, name FROM people WHERE team_id = 1`: syntax error: sql parser err
-multi_table_insert::insert_all_into_two_tables  # [memory] setup `INSERT ALL INTO mti_a (id, v) VALUES (id, v) INTO mti_b (id, v) VALUES (id, v) SELECT 7 AS id, 'z' AS v FROM DUAL`: syntax e
-multi_table_insert::insert_all_two_rows_land  # [memory] setup `INSERT ALL INTO mti_a (id, v) VALUES (1, 'x') INTO mti_a (id, v) VALUES (2, 'y') SELECT 1 FROM DUAL`: syntax error: sql pars
-multi_table_insert::insert_all_unconditional  # [memory] setup `INSERT ALL INTO mti_a (id, v) VALUES (1, 'x') INTO mti_a (id, v) VALUES (2, 'y') SELECT 1 FROM DUAL`: syntax error: sql pars
-multi_table_insert::insert_first_conditional  # [memory] setup `INSERT FIRST WHEN id <= 2 THEN INTO mti_a (id, v) VALUES (id, v) ELSE INTO mti_b (id, v) VALUES (id, v) SELECT LEVEL AS id, 
-numeric_semantics::division_by_zero_raises  # [memory] expected error ORA-01476; got ORA-00932 at Fetch: type mismatch: division by zero
-numeric_semantics::non_numeric_string_arithmetic_errors  # [memory] expected error ORA-01722; got ORA-00932 at Fetch: type mismatch: arithmetic requires numeric operands, got Varchar("abc") and Int64
-numeric_semantics::string_to_number_implicit  # [memory] expected rows:
-oracle_ddl::add_and_drop_constraint  # [memory] setup `ALTER TABLE constraint_demo ADD CONSTRAINT constraint_demo_code_uq UNIQUE (code)`: unsupported operation: unsupported ALTER 
-oracle_ddl::add_column  # [memory] setup `ALTER TABLE alt_demo ADD (label VARCHAR2(20) DEFAULT 'x')`: syntax error: sql parser error: Expected: identifier, found: ( a
-oracle_ddl::comment_on_column  # [memory] expected 0 rows affected; got ORA-03001 at Execute: unsupported operation: unsupported SQL statement `COMMENT ON COLUMN com_demo.x 
-oracle_ddl::comment_on_table_and_column  # [memory] setup `COMMENT ON TABLE people IS 'staff directory'`: unsupported operation: unsupported SQL statement `COMMENT ON TABLE people IS 
-oracle_ddl::create_or_replace_synonym  # [memory] setup `CREATE SYNONYM t_syn FOR teams`: syntax error: sql parser error: Expected: an object type after CREATE, found: SYNONYM at Li
-oracle_ddl::create_table_as_select  # [memory] setup `CREATE TABLE ctas_demo AS SELECT id, name FROM people WHERE team_id = 2`: unsupported operation: unsupported CREATE TABLE fo
-oracle_ddl::default_on_null  # [memory] setup `CREATE TABLE don_demo (id NUMBER, v VARCHAR2(10) DEFAULT ON NULL 'dflt' NOT NULL)`: syntax error: sql parser error: Expected
-oracle_ddl::drop_parenthesised_columns  # [memory] setup `ALTER TABLE drop_cols_demo DROP (obsolete_a, obsolete_b)`: syntax error: sql parser error: Expected: identifier, found: ( at
-oracle_ddl::drop_synonym  # [memory] setup `CREATE SYNONYM gone_syn FOR people`: syntax error: sql parser error: Expected: an object type after CREATE, found: SYNONYM a
-oracle_ddl::function_based_index_expression  # [memory] setup `CREATE INDEX ddl_fbe_sum ON ddl_fbe (NVL(a, 0) + NVL(b, 0))`: unsupported operation: index expression `NVL(a, 0) + NVL(b, 0)
-oracle_ddl::function_based_index_upper  # [memory] setup `CREATE INDEX ddl_fbi_uname ON ddl_fbi (UPPER(name))`: unsupported operation: index expression `UPPER(name)` is not supported
-oracle_ddl::global_temporary_table_delete_rows  # [memory] setup `CREATE GLOBAL TEMPORARY TABLE gtt_demo (id NUMBER) ON COMMIT PRESERVE ROWS`: unsupported operation: unsupported CREATE TABLE
-oracle_ddl::materialized_view_build_and_refresh  # [memory] setup `CREATE MATERIALIZED VIEW ddl_mv AS SELECT id, name FROM people WHERE team_id = 1`: unsupported operation: unsupported CREATE
-oracle_ddl::modify_column_type  # [memory] setup `ALTER TABLE mod_demo MODIFY (n VARCHAR2(50))`: syntax error: sql parser error: Expected: identifier, found: ( at Line: 1, Co
-oracle_ddl::modify_default  # [memory] setup `ALTER TABLE mod_default_demo MODIFY (label DEFAULT 'revised')`: syntax error: sql parser error: Expected: identifier, found:
-oracle_ddl::not_null_enable_inline_constraint  # [memory] setup `CREATE TABLE ddl_nn_enable (id NUMBER, code VARCHAR2(32) NOT NULL ENABLE, note VARCHAR2(16) NOT NULL DISABLE)`: unsupported 
-oracle_ddl::physical_storage_clauses_ignored  # [memory] setup `CREATE TABLE physical_demo (id NUMBER, label VARCHAR2(20)) TABLESPACE users PCTFREE 10 INITRANS 2 STORAGE (INITIAL 64K NEXT 
-oracle_ddl::rename_column  # [memory] setup `ALTER TABLE rename_demo RENAME COLUMN old_name TO new_name`: unsupported operation: unsupported ALTER TABLE operation `RENAM
-oracle_ddl::set_unused_hides_columns  # [memory] setup `ALTER TABLE unused_cols_demo SET UNUSED (obsolete)`: syntax error: sql parser error: Expected: (, found: UNUSED at Line: 1, 
-oracle_ddl::synonym_is_a_view_over_target  # [memory] setup `CREATE SYNONYM people_syn FOR people`: syntax error: sql parser error: Expected: an object type after CREATE, found: SYNONYM
-oracle_ddl::unique_function_based_index  # [memory] setup `CREATE UNIQUE INDEX ddl_ufbi_email ON ddl_ufbi (LOWER(email))`: unsupported operation: index expression `LOWER(email)` is no
-oracle_ddl::varchar2_length_enforced  # [memory] expected error ORA-12899; got ORA-02290 at Execute: constraint violation: value exceeds VARCHAR length 4
-oracle_ddl::virtual_column  # [memory] setup `CREATE TABLE vc_demo (price NUMBER, qty NUMBER, total NUMBER GENERATED ALWAYS AS (price * qty) VIRTUAL)`: unsupported operat
-oracle_dialect::dual_with_alias  # [memory] expected rows:
-oracle_dialect::parenthesised_select_is_still_a_query  # [memory] expected rows:
-oracle_dialect::parenthesised_union  # [tns] expected rows:
-oracle_nvl_decode::nanvl_replaces_nan  # [memory] expected rows:
-oracle_strings::listagg_basic  # [memory] expected rows:
-oracle_strings::listagg_distinct  # [memory] expected rows:
-oracle_strings::listagg_grouped  # [memory] expected rows:
-pagination::classic_nested_rownum_pagination  # [memory] fixture failed: seed `CREATE TABLE nums AS SELECT LEVEL AS n, 'row ' || LEVEL AS label FROM dual CONNECT BY LEVEL <= 50`: unsupport
-pagination::fetch_first_rows_only  # [memory] fixture failed: seed `CREATE TABLE nums AS SELECT LEVEL AS n, 'row ' || LEVEL AS label FROM dual CONNECT BY LEVEL <= 50`: unsupport
-pagination::fetch_first_with_ties  # [memory] fixture failed: seed `CREATE TABLE nums AS SELECT LEVEL AS n, 'row ' || LEVEL AS label FROM dual CONNECT BY LEVEL <= 50`: unsupport
-pagination::offset_fetch  # [memory] fixture failed: seed `CREATE TABLE nums AS SELECT LEVEL AS n, 'row ' || LEVEL AS label FROM dual CONNECT BY LEVEL <= 50`: unsupport
-pagination::rownum_alias_then_filter  # [memory] fixture failed: seed `CREATE TABLE nums AS SELECT LEVEL AS n, 'row ' || LEVEL AS label FROM dual CONNECT BY LEVEL <= 50`: unsupport
-pagination::rownum_as_second_operand_of_and  # [memory] fixture failed: seed `CREATE TABLE nums AS SELECT LEVEL AS n, 'row ' || LEVEL AS label FROM dual CONNECT BY LEVEL <= 50`: unsupport
-pagination::rownum_before_order_by_desc  # [memory] fixture failed: seed `CREATE TABLE nums AS SELECT LEVEL AS n, 'row ' || LEVEL AS label FROM dual CONNECT BY LEVEL <= 50`: unsupport
-pagination::rownum_between  # [memory] fixture failed: seed `CREATE TABLE nums AS SELECT LEVEL AS n, 'row ' || LEVEL AS label FROM dual CONNECT BY LEVEL <= 50`: unsupport
-pagination::rownum_between_two_other_predicates  # [memory] fixture failed: seed `CREATE TABLE nums AS SELECT LEVEL AS n, 'row ' || LEVEL AS label FROM dual CONNECT BY LEVEL <= 50`: unsupport
-pagination::rownum_equals_one  # [memory] fixture failed: seed `CREATE TABLE nums AS SELECT LEVEL AS n, 'row ' || LEVEL AS label FROM dual CONNECT BY LEVEL <= 50`: unsupport
-pagination::rownum_equals_one_with_predicate  # [memory] fixture failed: seed `CREATE TABLE nums AS SELECT LEVEL AS n, 'row ' || LEVEL AS label FROM dual CONNECT BY LEVEL <= 50`: unsupport
-pagination::rownum_greater_than_one_is_always_empty  # [memory] fixture failed: seed `CREATE TABLE nums AS SELECT LEVEL AS n, 'row ' || LEVEL AS label FROM dual CONNECT BY LEVEL <= 50`: unsupport
-pagination::rownum_in_a_parenthesised_group  # [memory] fixture failed: seed `CREATE TABLE nums AS SELECT LEVEL AS n, 'row ' || LEVEL AS label FROM dual CONNECT BY LEVEL <= 50`: unsupport
-pagination::rownum_in_projection  # [memory] fixture failed: seed `CREATE TABLE nums AS SELECT LEVEL AS n, 'row ' || LEVEL AS label FROM dual CONNECT BY LEVEL <= 50`: unsupport
-pagination::rownum_le_limits  # [memory] fixture failed: seed `CREATE TABLE nums AS SELECT LEVEL AS n, 'row ' || LEVEL AS label FROM dual CONNECT BY LEVEL <= 50`: unsupport
-pagination::rownum_lt_is_one_based  # [memory] fixture failed: seed `CREATE TABLE nums AS SELECT LEVEL AS n, 'row ' || LEVEL AS label FROM dual CONNECT BY LEVEL <= 50`: unsupport
-pagination::rownum_operands_reversed  # [memory] fixture failed: seed `CREATE TABLE nums AS SELECT LEVEL AS n, 'row ' || LEVEL AS label FROM dual CONNECT BY LEVEL <= 50`: unsupport
-pagination::rownum_plus_expression  # [memory] fixture failed: seed `CREATE TABLE nums AS SELECT LEVEL AS n, 'row ' || LEVEL AS label FROM dual CONNECT BY LEVEL <= 50`: unsupport
-pagination::rownum_then_order_by_runs_in_oracle  # [memory] fixture failed: seed `CREATE TABLE nums AS SELECT LEVEL AS n, 'row ' || LEVEL AS label FROM dual CONNECT BY LEVEL <= 50`: unsupport
-pagination::top_n_by_order  # [memory] fixture failed: seed `CREATE TABLE nums AS SELECT LEVEL AS n, 'row ' || LEVEL AS label FROM dual CONNECT BY LEVEL <= 50`: unsupport
-pivot::pivot_sum_by_quarter  # [memory] expected rows:
-pivot::pivot_without_correlation_name  # [memory] expected rows:
-pivot::unpivot_columns_to_rows  # [memory] expected rows:
-pivot::unpivot_excludes_nulls_by_default  # [memory] expected rows:
-pivot::unpivot_include_nulls_keeps_them  # [memory] expected rows:
-plsql::anonymous_block_noop  # [memory-prepared] expected success; got ORA-00900 at Execute: syntax error: expected one SQL statement, got 2
-plsql::anonymous_block_with_dbms_output  # [memory] expected success; got ORA-03001 at Execute: unsupported operation: PL/SQL procedure `DBMS_OUTPUT.PUT_LINE` is not implemented
-plsql::block_case_statement  # [memory] setup `DECLARE n INT := 2; BEGIN CASE n WHEN 1 THEN INSERT INTO plq_cs VALUES ('one'); WHEN 2 THEN INSERT INTO plq_cs VALUES ('two'
-plsql::block_cursor_for_loop_inline_query  # [memory] setup `BEGIN FOR rec IN (SELECT id FROM people WHERE id <= 3) LOOP INSERT INTO plq_inl VALUES (rec.id); END LOOP; END;`: unsupporte
-plsql::block_cursor_where_current_of  # [memory] setup `DECLARE CURSOR c IS SELECT id FROM plq_wco FOR UPDATE; BEGIN FOR rec IN c LOOP UPDATE plq_wco SET name = 'x' WHERE CURRENT O
-plsql::block_declares_and_assigns  # [memory] expected success; got ORA-03001 at Execute: unsupported operation: PL/SQL expressions beyond plain variable/bind/literal sources ar
-plsql::block_exception_dup_val_on_index  # [memory] setup `BEGIN INSERT INTO plq_u VALUES (1); EXCEPTION WHEN DUP_VAL_ON_INDEX THEN INSERT INTO plq_u VALUES (2); END;`: unsupported op
-plsql::block_exception_no_data_found  # [memory] setup `DECLARE x INT; BEGIN SELECT v INTO x FROM plq_n WHERE v = 999; EXCEPTION WHEN NO_DATA_FOUND THEN INSERT INTO plq_n VALUES (7
-plsql::block_explicit_cursor_for_loop  # [memory] setup `DECLARE CURSOR c IS SELECT id FROM people ORDER BY id; BEGIN FOR rec IN c LOOP INSERT INTO plq_cur VALUES (rec.id); END LOOP
-plsql::block_explicit_cursor_open_fetch_close  # [memory] setup `DECLARE CURSOR c IS SELECT name FROM people ORDER BY id; nm people.name%TYPE; BEGIN OPEN c; FETCH c INTO nm; CLOSE c; INSERT
-plsql::block_loop_exit_when  # [memory] setup `DECLARE i INT := 0; BEGIN LOOP i := i + 1; EXIT WHEN i > 3; INSERT INTO plq_ew VALUES (i); END LOOP; END;`: unsupported oper
-plsql::block_nested_block_scope  # [memory] setup `DECLARE x INT := 1; BEGIN DECLARE y INT := 10; BEGIN INSERT INTO plq_nb VALUES (x + y); END; END;`: unsupported operation: P
-plsql::block_numeric_for_loop  # [memory] setup `BEGIN FOR i IN 1..3 LOOP INSERT INTO plq_loop VALUES (i); END LOOP; END;`: unsupported operation: PL/SQL statement forms bey
-plsql::block_rowtype_variable  # [memory] setup `DECLARE r people%ROWTYPE; BEGIN SELECT * INTO r FROM people WHERE id = 1; INSERT INTO plq_rt (id, name) VALUES (r.id, r.name
-plsql::block_select_into  # [memory] expected success; got ORA-03001 at Execute: unsupported operation: PL/SQL statement forms beyond assignments, procedure calls and O
-plsql::block_while_loop  # [memory] setup `DECLARE i INT := 1; BEGIN WHILE i <= 3 LOOP INSERT INTO plq_wh VALUES (i); i := i + 1; END LOOP; END;`: unsupported operatio
-plsql::block_with_exception_handler  # [memory] expected success; got ORA-03001 at Execute: unsupported operation: PL/SQL statement forms beyond assignments, procedure calls and O
-plsql::create_and_call_function  # [memory] setup `CREATE OR REPLACE FUNCTION add_one(p NUMBER) RETURN NUMBER IS BEGIN RETURN p + 1; END;`: syntax error: expected one SQL stat
-plsql::create_and_call_procedure  # [memory] setup `CREATE OR REPLACE PROCEDURE log_msg(p VARCHAR2) IS BEGIN INSERT INTO proc_log (msg) VALUES (p); END;`: syntax error: expecte
-plsql::execute_immediate_ddl  # [memory] setup `BEGIN EXECUTE IMMEDIATE 'CREATE TABLE ei_tbl (id INT)'; END;`: unsupported operation: PL/SQL statement forms beyond assignme
-plsql::function_param_anchored_type  # [memory] setup `CREATE OR REPLACE FUNCTION plq_name(p_id people.id%TYPE) RETURN VARCHAR2 IS r VARCHAR2(100); BEGIN SELECT name INTO r FROM p
-plsql::pragma_autonomous_transaction_block  # [memory-prepared] expected success; got ORA-00900 at Execute: syntax error: expected one SQL statement, got 3
-plsql::pragma_exception_init_custom_error  # [memory] setup `DECLARE e_custom EXCEPTION; PRAGMA EXCEPTION_INIT(e_custom, -20055); BEGIN BEGIN RAISE_APPLICATION_ERROR(-20055, 'boom'); EX
-pseudocolumns_session::alter_session_current_schema_changes_userenv  # [memory] setup `ALTER SESSION SET CURRENT_SCHEMA = SYS`: syntax error: sql parser error: Expected: one of VIEW or TYPE or COLLATION or TABLE
-pseudocolumns_session::alter_session_time_zone_applies_to_current_timestamp  # [memory] setup `ALTER SESSION SET TIME_ZONE = '-03:00'`: syntax error: sql parser error: Expected: one of VIEW or TYPE or COLLATION or TABLE
-pseudocolumns_session::harmless_alter_session_setting_is_accepted  # [memory] setup `ALTER SESSION SET SQL_TRACE = TRUE`: syntax error: sql parser error: Expected: one of VIEW or TYPE or COLLATION or TABLE or 
-pseudocolumns_session::rowid_pseudocolumn  # [memory] expected rows:
-pseudocolumns_session::rownum_pseudocolumn  # [memory] expected rows:
-pseudocolumns_session::uid_is_numeric  # [memory] expected rows:
-quoting_identifiers::q_quote_braces  # [memory] expected rows:
-quoting_identifiers::q_quote_brackets  # [memory] expected rows:
-quoting_identifiers::q_quote_parens  # [memory] expected rows:
-regexp::regexp_substr_group  # [memory] expected rows:
-schemas::get_ddl_resolves_in_the_user_schema  # [memory] expected rows:
-sequences::currval_before_nextval_errors  # [memory] expected error ORA-08002; got ORA-02290 at Execute: constraint violation: CURRVAL before NEXTVAL for sequence CORPUS.S7
-sequences::identity_by_default  # [memory] setup `CREATE TABLE id_def (id NUMBER GENERATED BY DEFAULT AS IDENTITY, label VARCHAR2(20))`: unsupported operation: column option 
-sequences::identity_column_autofills  # [memory] setup `CREATE TABLE id_tbl (id NUMBER GENERATED ALWAYS AS IDENTITY PRIMARY KEY, label VARCHAR2(20))`: unsupported operation: column
-time_zones::alter_session_set_time_zone_offset  # [memory] fixture failed: seed `INSERT INTO tz_corpus VALUES (1, TIMESTAMP '2026-06-15 12:00:00 +00:00', TIMESTAMP '2026-06-15 12:00:00')`: t
-time_zones::alter_session_set_time_zone_region  # [memory] fixture failed: seed `INSERT INTO tz_corpus VALUES (1, TIMESTAMP '2026-06-15 12:00:00 +00:00', TIMESTAMP '2026-06-15 12:00:00')`: t
-time_zones::dbtimezone_is_utc  # [memory] fixture failed: seed `INSERT INTO tz_corpus VALUES (1, TIMESTAMP '2026-06-15 12:00:00 +00:00', TIMESTAMP '2026-06-15 12:00:00')`: t
-time_zones::plain_timestamp_is_not_shifted  # [memory] fixture failed: seed `INSERT INTO tz_corpus VALUES (1, TIMESTAMP '2026-06-15 12:00:00 +00:00', TIMESTAMP '2026-06-15 12:00:00')`: t
-time_zones::sessiontimezone_defaults_to_utc  # [memory] fixture failed: seed `INSERT INTO tz_corpus VALUES (1, TIMESTAMP '2026-06-15 12:00:00 +00:00', TIMESTAMP '2026-06-15 12:00:00')`: t
-time_zones::timestamptz_binary_value_follows_session_zone  # [memory] fixture failed: seed `INSERT INTO tz_corpus VALUES (1, TIMESTAMP '2026-06-15 12:00:00 +00:00', TIMESTAMP '2026-06-15 12:00:00')`: t
-time_zones::timestamptz_offset_zone  # [memory] fixture failed: seed `INSERT INTO tz_corpus VALUES (1, TIMESTAMP '2026-06-15 12:00:00 +00:00', TIMESTAMP '2026-06-15 12:00:00')`: t
-time_zones::timestamptz_rendered_in_session_zone  # [memory] fixture failed: seed `INSERT INTO tz_corpus VALUES (1, TIMESTAMP '2026-06-15 12:00:00 +00:00', TIMESTAMP '2026-06-15 12:00:00')`: t
-transactions::select_for_update_locks_row  # [memory] expected rows:
-transactions::select_for_update_of_column_drops_column_list  # [memory] expected rows:
-transactions::select_for_update_skip_locked  # [memory] expected rows:
-transactions::select_for_update_wait_n_is_accepted  # [memory] expected rows:
-transactions::set_transaction_isolation_read_committed  # [memory] expected success; got ORA-03001 at Execute: unsupported operation: SET TRANSACTION characteristics are not supported; the engine pr
-transactions::set_transaction_read_only  # [memory] expected success; got ORA-03001 at Execute: unsupported operation: SET TRANSACTION characteristics are not supported; the engine pr
-transactions_concurrency::alter_session_survives_rollback  # [memory] setup `ALTER SESSION SET NLS_DATE_FORMAT = 'YYYY-MM-DD'`: syntax error: sql parser error: Expected: one of VIEW or TYPE or COLLATIO
-transactions_concurrency::committed_row_visible_after_own_uncommitted_write  # [memory] expected rows:
-transactions_concurrency::committed_row_visible_to_next_statement  # [memory] expected rows:
-transactions_concurrency::read_only_transaction_rejects_writes  # [memory] setup `SET TRANSACTION READ ONLY`: unsupported operation: SET TRANSACTION characteristics are not supported; the engine provides on
-transactions_concurrency::serializable_transaction_reads_its_snapshot  # [memory] setup `SET TRANSACTION ISOLATION LEVEL SERIALIZABLE`: unsupported operation: SET TRANSACTION characteristics are not supported; the
-transactions_concurrency::set_transaction_after_dml_is_rejected  # [memory] expected error ORA-01453; got ORA-03001 at Execute: unsupported operation: SET TRANSACTION characteristics are not supported; the e
-translator_review::for_update_wait  # [memory] expected rows:
-translator_review::insert_first_inserts_each_row_once  # [memory] setup `INSERT FIRST WHEN x > 1 THEN INTO rv_a (x) VALUES (x) WHEN x > 0 THEN INTO rv_a (x) VALUES (x) SELECT 5 x FROM DUAL`: syntax
-translator_review::insert_first_null_condition_goes_to_else  # [memory] setup `INSERT FIRST WHEN x > 1 THEN INTO rv_a (x) VALUES (x) ELSE INTO rv_b (x) VALUES (x) SELECT CAST(NULL AS NUMBER) x FROM DUAL 
-translator_review::listagg_default_delimiter_is_empty  # [memory] expected rows:
-translator_review::order_siblings_by_is_numeric  # [memory] expected rows:
-translator_review::recursive_cte_with_recursive_named_column  # [memory] expected rows:
-translator_review::string_plus_number_keeps_precedence  # [memory] expected rows:
-triggers::after_insert_trigger_writes_audit_row  # [memory] setup `CREATE OR REPLACE TRIGGER trg_aud AFTER INSERT ON trg_people FOR EACH ROW BEGIN INSERT INTO trg_audit (op) VALUES ('inserted
-triggers::before_insert_row_trigger_modifies_new  # [memory] setup `CREATE OR REPLACE TRIGGER trg_upper BEFORE INSERT ON trg_people FOR EACH ROW BEGIN :NEW.name := UPPER(:NEW.name); END;`: syn
-triggers::before_insert_trigger_multi_event  # [memory] setup `CREATE OR REPLACE TRIGGER trg_multi BEFORE INSERT OR UPDATE ON trg_multi_people FOR EACH ROW BEGIN :NEW.name := TRIM(:NEW.na
-triggers::before_update_trigger_with_when_clause  # [memory] setup `CREATE OR REPLACE TRIGGER trg_guard BEFORE UPDATE ON trg_people FOR EACH ROW WHEN (OLD.team_id IS NOT NULL) BEGIN :NEW.team_
-triggers::instead_of_trigger_on_view_redirects_insert  # [memory] setup `CREATE OR REPLACE TRIGGER trg_io INSTEAD OF INSERT ON trg_v FOR EACH ROW BEGIN INSERT INTO trg_base (id, name) VALUES (:NEW.
-triggers::raise_application_error_in_trigger_blocks_dml  # [memory] setup `CREATE OR REPLACE TRIGGER trg_no_del BEFORE DELETE ON trg_people FOR EACH ROW BEGIN RAISE_APPLICATION_ERROR(-20001, 'deletes
-triggers::trigger_body_with_if_statement  # [memory] setup `CREATE OR REPLACE TRIGGER trg_if BEFORE INSERT ON trg_people FOR EACH ROW BEGIN IF :NEW.team_id IS NULL THEN :NEW.team_id :=
-triggers::trigger_referencing_clause_custom_alias  # [memory] setup `CREATE OR REPLACE TRIGGER trg_ref BEFORE INSERT ON trg_people REFERENCING NEW AS n FOR EACH ROW BEGIN :n.name := UPPER(:n.na
-types::dbms_lob_getlength  # [memory] expected rows:
-types::dbms_lob_instr  # [memory] expected rows:
-types::dbms_lob_substr  # [memory] expected rows:
-types::rowid_pseudocolumn_is_stable_within_query  # [memory] expected rows:
-types::rowid_round_trips_for_refetch  # [memory] expected rows:
-types::timestamptz_keeps_offset  # [memory] expected rows:
-types::timestamptz_value_not_shifted_to_utc  # [memory] expected rows:
-views::ctas_over_oracle_sql  # [memory] setup `CREATE TABLE v_ctas AS SELECT e.name AS ename, NVL(TO_CHAR(e.dept_id), 'none') AS dep FROM v_emp e`: unsupported operation: 
+ansi_joins::lateral_join  # LATERAL derived tables are not implemented
+ansi_window::rank_keep_dense_rank_first  # KEEP (DENSE_RANK FIRST/LAST) is not parsed
+data_dictionary::nls_session_parameters_reflects_numeric_and_comparison_settings  # ALTER SESSION SET NLS_NUMERIC_CHARACTERS is not implemented
+data_dictionary::all_triggers_reports_timing_event_action_type  # row and INSTEAD OF triggers are not implemented (CREATE TRIGGER is rejected)
+hierarchical::connect_by_isleaf  # the case writes WHERE after CONNECT BY, which the parser rejects (documented Oracle order is WHERE first; unverified whether Oracle accepts it)
+intervals::interval_day_to_second_result_column  # TNS target only: the harness client (oracle-rs 0.1.7) cannot decode INTERVAL columns; embedded targets pass, wire bytes unverified against Oracle
+intervals::interval_year_to_month_result_column  # TNS target only: the harness client (oracle-rs 0.1.7) cannot decode INTERVAL columns; embedded targets pass, wire bytes unverified against Oracle
+intervals::negative_interval_result_column  # TNS target only: the harness client (oracle-rs 0.1.7) cannot decode INTERVAL columns; embedded targets pass, wire bytes unverified against Oracle
+mariadb_oracle_mode::oracle_package_function  # stored program units (CREATE FUNCTION/PROCEDURE/PACKAGE) are not implemented
+oracle_ddl::not_null_enable_inline_constraint  # NOT NULL DISABLE is rejected: disabled constraints cannot be recorded
+oracle_ddl::materialized_view_build_and_refresh  # materialized views are not implemented
+oracle_ddl::function_based_index_upper  # function-based (expression) indexes are not implemented
+oracle_ddl::function_based_index_expression  # function-based (expression) indexes are not implemented
+oracle_ddl::unique_function_based_index  # function-based (expression) indexes are not implemented
+oracle_dialect::parenthesised_union  # TNS target only: tnswire classifies a statement starting with "(" as not a query (sibling repository)
+oracle_nvl_decode::nanvl_replaces_nan  # non-finite BINARY_FLOAT/DOUBLE values are not representable
+plsql::create_and_call_function  # stored program units (CREATE FUNCTION/PROCEDURE/PACKAGE) are not implemented
+plsql::create_and_call_procedure  # stored program units (CREATE FUNCTION/PROCEDURE/PACKAGE) are not implemented
+plsql::function_param_anchored_type  # stored program units (CREATE FUNCTION/PROCEDURE/PACKAGE) are not implemented
+pseudocolumns_session::alter_session_current_schema_changes_userenv  # there is no SYS user; CURRENT_SCHEMA can only name an existing user
+pseudocolumns_session::harmless_alter_session_setting_is_accepted  # ALTER SESSION SET SQL_TRACE is rejected rather than silently ignored
+pseudocolumns_session::uid_is_numeric  # UID is not implemented: users have no numeric identifier
+pseudocolumns_session::rowid_pseudocolumn  # ROWID pseudocolumn is not implemented
+schemas::get_ddl_resolves_in_the_user_schema  # DBMS_METADATA.GET_DDL is not callable as a SQL function
+time_zones::alter_session_set_time_zone_region  # time zone region names are not supported, only UTC and fixed offsets
+time_zones::timestamptz_rendered_in_session_zone  # time zone region names are not supported, only UTC and fixed offsets
+time_zones::timestamptz_binary_value_follows_session_zone  # time zone region names are not supported, only UTC and fixed offsets
+time_zones::timestamptz_offset_zone  # the stored offset is rendered; the case expects conversion to the session zone (unverified against Oracle)
+time_zones::plain_timestamp_is_not_shifted  # time zone region names are not supported, only UTC and fixed offsets
+transactions_concurrency::committed_row_visible_to_next_statement  # default isolation is snapshot; READ COMMITTED must be selected with ALTER SESSION or SET TRANSACTION
+transactions_concurrency::committed_row_visible_after_own_uncommitted_write  # default isolation is snapshot; READ COMMITTED must be selected with ALTER SESSION or SET TRANSACTION
+triggers::before_insert_row_trigger_modifies_new  # row and INSTEAD OF triggers are not implemented (CREATE TRIGGER is rejected)
+triggers::after_insert_trigger_writes_audit_row  # row and INSTEAD OF triggers are not implemented (CREATE TRIGGER is rejected)
+triggers::before_update_trigger_with_when_clause  # row and INSTEAD OF triggers are not implemented (CREATE TRIGGER is rejected)
+triggers::raise_application_error_in_trigger_blocks_dml  # row and INSTEAD OF triggers are not implemented (CREATE TRIGGER is rejected)
+triggers::trigger_referencing_clause_custom_alias  # row and INSTEAD OF triggers are not implemented (CREATE TRIGGER is rejected)
+triggers::trigger_body_with_if_statement  # row and INSTEAD OF triggers are not implemented (CREATE TRIGGER is rejected)
+triggers::instead_of_trigger_on_view_redirects_insert  # row and INSTEAD OF triggers are not implemented (CREATE TRIGGER is rejected)
+triggers::before_insert_trigger_multi_event  # row and INSTEAD OF triggers are not implemented (CREATE TRIGGER is rejected)
+types::rowid_pseudocolumn_is_stable_within_query  # ROWID pseudocolumn is not implemented
+types::rowid_round_trips_for_refetch  # ROWID pseudocolumn is not implemented
