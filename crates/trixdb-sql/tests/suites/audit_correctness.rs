@@ -261,7 +261,7 @@ fn group_by_rejects_non_grouped_non_aggregate_references() {
     ] {
         let err = session.execute(sql, &[]).unwrap_err();
         assert!(
-            matches!(err, DbError::Oracle { code: 979, .. }),
+            matches!(err, DbError::Rule(trixdb_core::Rule::SelectNotGrouped | trixdb_core::Rule::HavingNotGrouped)),
             "{sql}: expected ORA-00979, got {err:?}"
         );
     }

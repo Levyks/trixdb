@@ -343,10 +343,7 @@ impl PlsqlHost for ReadOnlyHost<'_> {
     ) -> Result<(Vec<ColumnMeta>, Vec<Row>), DbError> {
         let parsed = crate::parser::parse_statement(sql, self.runtime.config.dialect)?;
         let sqlparser::ast::Statement::Query(query) = &parsed.statement else {
-            return Err(DbError::Oracle {
-                code: 14551,
-                message: "cannot perform a DML operation inside a query".into(),
-            });
+            return Err(DbError::DmlInQuery);
         };
         let ctx = ReadContext {
             txn: self.txn,
@@ -372,10 +369,7 @@ impl PlsqlHost for ReadOnlyHost<'_> {
     }
 
     fn execute_sql(&mut self, _sql: &str, _binds: &[Value]) -> Result<u64, DbError> {
-        Err(DbError::Oracle {
-            code: 14551,
-            message: "cannot perform a DML operation inside a query".into(),
-        })
+        Err(DbError::DmlInQuery)
     }
 
     fn dbms_output(&mut self) -> &mut DbmsOutputBuffer {

@@ -7,7 +7,7 @@
 //! constraint declared by one language, violated by a client of the other.
 
 use trixdb_core::{
-    DbError, Diagnostic, Fault, FaultContext, ForeignKeyRef, LengthUnit, Phase, RangeDomain,
+    DbError, Diagnostic, Fault, FaultContext, ForeignKeyRef, LengthUnit, ObjectKind, Phase, RangeDomain,
     Retry, StaleReason, TemporalFault, Vendor,
 };
 use trixdb_sql::dialect::{mysql, oracle};
@@ -99,7 +99,7 @@ const CASES: &[Case] = &[
         oracle_code: 1,
         mysql_code: 1062,
         mysql_state: "23000",
-        mysql_text: "Duplicate entry 'x' for key 'u.UX'",
+        mysql_text: "Duplicate entry 'x' for key 'u.ux'",
         oracle_text: "unique index UX",
         retry: Retry::Never,
     },
@@ -408,7 +408,7 @@ fn distinct_conditions_stay_distinct() {
     });
     let all = [
         DbError::TableNotFound("T".into()),
-        DbError::DropTargetMissing("T".into()),
+        DbError::DropTargetMissing { kind: ObjectKind::Table, name: "T".into() },
         DbError::ForeignKeyParentMissing(fk.clone()),
         DbError::ForeignKeyChildExists(fk),
         DbError::InvalidBucketCount { requested: 0 },
@@ -441,7 +441,7 @@ fn distinct_conditions_stay_distinct() {
 }
 
 #[test]
-fn outcome_unknown_and_retry_are_semantic() {
+fn outcome_unknown_and_retry_are_semantic_for_ambiguous_commits() {
     let unknown = DbError::CommitOutcomeUnknown { batch_id: Some(3), detail: "x".into() };
     assert!(unknown.outcome_unknown());
     assert_eq!(unknown.retry(), Retry::OutcomeUnknown);
@@ -452,4 +452,182 @@ fn outcome_unknown_and_retry_are_semantic() {
     let ctx = FaultContext::in_phase(Phase::Commit);
     assert_eq!(oracle_diag(&unknown, &ctx).code, 600);
     assert_eq!(mysql_diag(&unknown, &ctx).code, 1105);
+}
+
+fn drain(session: &mut Session, sql: &str) {
+    match session.execute(sql, &[]).unwrap_or_else(|e| panic!("`{sql}`: {e}")).outcome {
+        Outcome::Rows(rows) => {
+            rows.into_rows().unwrap();
+        }
+        _ => {}
+    }
+}
+
+/// Structured DDL and binding conditions: provoked by Oracle SQL, rendered by
+/// both frontends. No shared producer may fall back to a raw vendor error.
+#[test]
+fn ddl_and_binding_conditions_are_structured_for_both_renderers() {
+    const T: &str = "CREATE TABLE t (id NUMBER PRIMARY KEY, c NUMBER)";
+    // (setup, sql, oracle code, mysql code)
+    let cases: &[(&[&str], &str, u32, u32)] = &[
+        (&[T], "DROP TABLE nope", 942, 1051),
+        (&[T], "DROP VIEW nope", 942, 1051),
+        (&[T], "DROP SEQUENCE nope", 2289, 1105),
+        (&[T], "DROP INDEX nope", 1418, 1091),
+        (&[T], "ALTER TABLE t ADD CONSTRAINT pk2 PRIMARY KEY (c)", 2260, 1068),
+        (&[T], "ALTER TABLE t ADD (id NUMBER)", 957, 1060),
+        (&[T], "ALTER TABLE t DROP (id, c)", 12983, 1090),
+        (&[T, "CREATE INDEX ix ON t (c)"], "CREATE INDEX ix ON t (c)", 955, 1061),
+        (&[T], "CREATE SEQUENCE s INCREMENT BY 0", 4002, 1105),
+        (
+            &[T, "CREATE TABLE ch (id NUMBER, pid NUMBER REFERENCES t (id))"],
+            "DROP TABLE t",
+            2449,
+            3730,
+        ),
+        (&["CREATE TABLE np (a NUMBER)"], "ALTER TABLE np DROP PRIMARY KEY", 2441, 1091),
+        (
+            &["CREATE TABLE a1 (id NUMBER)", "CREATE TABLE b1 (id NUMBER)"],
+            "SELECT id FROM a1, b1",
+            918,
+            1052,
+        ),
+    ];
+    let mut failures = Vec::new();
+    for (setup, sql, ora_code, my_code) in cases {
+        let mut both = pair(setup);
+        let error = provoke(&mut both.oracle, sql);
+        let ctx = FaultContext::default();
+        if matches!(error, DbError::Oracle { .. } | DbError::Mysql { .. } | DbError::Constraint(_)) {
+            failures.push(format!("`{sql}` raised a raw or catch-all error: {error:?}"));
+            continue;
+        }
+        let (o, m) = (oracle_diag(&error, &ctx), mysql_diag(&error, &ctx));
+        if o.code != *ora_code || m.code != *my_code {
+            failures.push(format!("`{sql}`: oracle {} mysql {} for {error:?}", o.code, m.code));
+        }
+        if m.text.contains("ORA-") {
+            failures.push(format!("`{sql}`: MySQL text carries Oracle wording: {}", m.text));
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+    // IF EXISTS suppresses the condition entirely.
+    let mut both = pair(&[T]);
+    run(&mut both.oracle, "DROP TABLE IF EXISTS nope");
+}
+
+#[test]
+fn sequence_exhaustion_and_missing_savepoint_are_not_check_violations() {
+    let mut both = pair(&["CREATE SEQUENCE sq MAXVALUE 1 NOCYCLE"]);
+    drain(&mut both.oracle, "SELECT sq.NEXTVAL FROM dual");
+    let error = provoke(&mut both.oracle, "SELECT sq.NEXTVAL FROM dual");
+    assert!(matches!(error, DbError::Sequence { .. }), "{error:?}");
+    assert_eq!(oracle_diag(&error, &FaultContext::default()).code, 8004);
+    assert_ne!(mysql_diag(&error, &FaultContext::default()).code, 3819);
+    run(&mut both.oracle, "SAVEPOINT a");
+    let error = provoke(&mut both.oracle, "ROLLBACK TO SAVEPOINT nope");
+    assert!(matches!(error, DbError::SavepointMissing(_)), "{error:?}");
+    assert_eq!(oracle_diag(&error, &FaultContext::default()).code, 1086);
+    assert_eq!(mysql_diag(&error, &FaultContext::default()).code, 1305);
+}
+
+#[test]
+fn read_only_transaction_rejects_writes_for_both_renderers() {
+    let mut both = pair(&["CREATE TABLE ro (a NUMBER)"]);
+    run(&mut both.oracle, "SET TRANSACTION READ ONLY");
+    let error = provoke(&mut both.oracle, "INSERT INTO ro VALUES (1)");
+    assert!(matches!(error, DbError::ReadOnlyTransaction), "{error:?}");
+    let ctx = FaultContext::default();
+    assert_eq!(oracle_diag(&error, &ctx).code, 1456);
+    let my = mysql_diag(&error, &ctx);
+    assert_eq!((my.code, my.state), (1792, Some("25006")));
+}
+
+#[test]
+fn private_detail_never_reaches_client_text() {
+    let ctx = FaultContext::default();
+    let secrets = [
+        DbError::Storage("/secret/db/file".into()),
+        DbError::Internal("secret internal state".into()),
+        DbError::CommitOutcomeUnknown { batch_id: Some(7), detail: "secret wal frame".into() },
+        DbError::RecoveryRequired("secret segment".into()),
+        DbError::SessionInvalidated { batch_id: Some(7), cause: "secret cause".into() },
+    ];
+    for error in &secrets {
+        for text in [oracle_diag(error, &ctx).text, mysql_diag(error, &ctx).text] {
+            assert!(!text.contains("secret"), "{error:?} leaks: {text}");
+        }
+    }
+    // The reconciliation id stays visible.
+    assert!(oracle_diag(&secrets[2], &ctx).text.contains("batch 7"));
+    assert!(mysql_diag(&secrets[2], &ctx).text.contains("batch 7"));
+}
+
+#[test]
+fn invalidated_session_is_distinct_from_an_ambiguous_commit() {
+    let ambiguous = DbError::CommitOutcomeUnknown { batch_id: Some(9), detail: "x".into() };
+    let later = DbError::SessionInvalidated { batch_id: Some(9), cause: "x".into() };
+    assert!(ambiguous.outcome_unknown());
+    assert!(!later.outcome_unknown(), "a statement that never ran has no unknown outcome");
+    assert_eq!(later.retry(), Retry::ReopenSession);
+    assert_ne!(later.retry(), Retry::OutcomeUnknown);
+    let ctx = FaultContext::default();
+    assert!(oracle_diag(&later, &ctx).text.contains("batch 9"));
+}
+
+#[test]
+fn multi_row_failures_report_the_failing_row() {
+    let engine = Engine::in_memory().unwrap();
+    let mut ora = engine.session(SessionConfig::oracle());
+    let mut my = engine.session(SessionConfig::mysql());
+    run(&mut ora, "CREATE TABLE mr (c VARCHAR2(3))");
+    run(&mut ora, "COMMIT");
+    trixdb_sql::fault_row::clear_row();
+    let error = provoke(&mut my, "INSERT INTO mr VALUES ('a'), ('b'), ('too long')");
+    let mut context = FaultContext::in_phase(Phase::Execute);
+    context.row = trixdb_sql::fault_row::take_row();
+    assert_eq!(context.row, Some(2), "zero-based row of the failing VALUES tuple");
+    assert!(mysql_diag(&error, &context).text.ends_with("at row 3"), "{:?}", mysql_diag(&error, &context));
+    // A statement that fails before any row does not inherit a stale row.
+    trixdb_sql::fault_row::clear_row();
+    run(&mut my, "INSERT INTO mr VALUES ('a'), ('b')");
+    assert_eq!(trixdb_sql::fault_row::take_row(), None);
+    trixdb_sql::fault_row::clear_row();
+    let error = provoke(&mut my, "UPDATE mr SET c = CASE WHEN c = 'b' THEN 'too long' ELSE c END");
+    assert_eq!(trixdb_sql::fault_row::take_row(), Some(1));
+    assert_eq!(mysql_diag(&error, &FaultContext::default()).code, 1406);
+}
+
+#[test]
+fn date_arithmetic_and_month_shift_conditions_are_temporal() {
+    let micros = trixdb_sql::datetime::parse_timestamp("9999-12-31 00:00:00").unwrap();
+    let year = trixdb_sql::datetime::shift_months(micros, 12 * 400_000).unwrap_err();
+    assert!(
+        matches!(&year, DbError::InvalidTemporal { fault: TemporalFault::YearOutOfRange, text } if !text.is_empty()),
+        "{year:?}"
+    );
+    assert_eq!(oracle_diag(&year, &FaultContext::default()).code, 1841);
+    let jan31 = trixdb_sql::datetime::parse_timestamp("2023-01-31 00:00:00").unwrap();
+    let day = trixdb_sql::datetime::shift_months(jan31, 1).unwrap_err();
+    assert!(
+        matches!(&day, DbError::InvalidTemporal { fault: TemporalFault::DayInvalidForMonth, text } if !text.is_empty()),
+        "{day:?}"
+    );
+    assert_eq!(oracle_diag(&day, &FaultContext::default()).code, 1839);
+}
+
+#[test]
+fn mysql_text_for_range_and_length_without_a_column_carries_no_oracle_wording() {
+    let ctx = FaultContext::default();
+    for error in [
+        DbError::OutOfRange { domain: RangeDomain::Decimal { precision: 5, scale: None }, column: None },
+        DbError::ValueTooLong { column: None, actual: 9, limit: 3, unit: LengthUnit::Characters },
+    ] {
+        let text = mysql_diag(&error, &ctx).text;
+        assert!(!text.contains("NUMBER") && !text.contains("ORA-"), "{text}");
+    }
+    // Row arithmetic saturates instead of overflowing.
+    let mut context = FaultContext::default();
+    context.row = Some(u64::MAX);
+    let _ = mysql_diag(&DbError::ColumnCountMismatch { found: 1, expected: 2 }, &context);
 }

@@ -4,6 +4,16 @@ use std::sync::Arc;
 
 use trixdb_core::DbError;
 
+/// Error for a statement or rollback that arrives after an earlier commit
+/// left its outcome unknown. The statement never ran, so its own outcome is
+/// not unknown; the session simply cannot be used again.
+fn invalidated_session_error(batch_id: Option<u64>) -> DbError {
+    DbError::SessionInvalidated {
+        batch_id,
+        cause: "an earlier commit's outcome is unknown; reopen the session and reconcile".into(),
+    }
+}
+
 use super::*;
 
 impl Session {
@@ -48,12 +58,18 @@ impl Session {
     /// enforce the poisoned-session contract. Runs synchronously at the entry
     /// of every session operation so no partial write can be observed or
     /// committed, regardless of how the previous future was dropped.
+    /// Record that a commit of unknown outcome made this session unusable,
+    /// keeping the original batch id for reconciliation.
+    pub(super) fn mark_invalidated(&mut self, error: &DbError) {
+        self.invalidated = true;
+        if let DbError::CommitOutcomeUnknown { batch_id, .. } = error {
+            self.invalidated_batch = *batch_id;
+        }
+    }
+
     pub(super) fn repair_pending_statement(&mut self) -> Result<(), DbError> {
         if self.invalidated {
-            return Err(DbError::CommitOutcomeUnknown {
-                batch_id: None,
-                detail: "session is invalidated because a commit outcome is unknown; close it instead of retrying".into(),
-            });
+            return Err(invalidated_session_error(self.invalidated_batch));
         }
         if self.poisoned {
             return Err(DbError::Internal(
@@ -85,9 +101,9 @@ impl Session {
                     DbError::CommitOutcomeUnknown { .. } | DbError::RecoveryRequired(_)
                 )
             {
-                self.invalidated = true;
+                self.mark_invalidated(&error);
                 return Err(DbError::CommitOutcomeUnknown {
-                    batch_id: None,
+                    batch_id: self.invalidated_batch,
                     detail: "session is invalidated because a commit outcome is unknown; close it instead of retrying".into(),
                 });
             }
@@ -231,7 +247,7 @@ impl Session {
                 DbError::CommitOutcomeUnknown { .. } | DbError::RecoveryRequired(_)
             )
         {
-            self.invalidated = true;
+            self.mark_invalidated(error);
         }
         if commit_result.is_ok() {
             self.temp_rows = preserved;
@@ -376,10 +392,7 @@ impl Session {
 
     pub fn rollback(&mut self) -> Result<(), DbError> {
         if self.invalidated {
-            return Err(DbError::CommitOutcomeUnknown {
-                batch_id: None,
-                detail: "session is invalidated because a commit outcome is unknown; close it instead of retrying".into(),
-            });
+            return Err(invalidated_session_error(self.invalidated_batch));
         }
         self.pending_statement_frame = None;
         self.poisoned = false;

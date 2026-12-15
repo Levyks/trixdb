@@ -102,7 +102,7 @@ impl Engine {
         mut config: SessionConfig,
     ) -> Result<Session, DbError> {
         if lease.engine_id != self.inner.engine_id {
-            return Err(DbError::InsufficientPrivileges(
+            return Err(DbError::WrongEngine(
                 "principal lease belongs to a different engine instance".into(),
             ));
         }

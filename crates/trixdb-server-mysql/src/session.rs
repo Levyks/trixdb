@@ -13,12 +13,12 @@ use opensrv_mysql::{
 use rand::RngCore;
 use sha1::{Digest, Sha1};
 use tokio::io::AsyncWrite;
-use trixdb_core::{DbError, Row, Value};
+use trixdb_core::{DbError, Fault, FaultContext, Phase, Row, Value};
 use trixdb_sql::prepared::{Outcome, Prepared};
 use trixdb_sql::{Engine, Session, SessionConfig};
 
 use crate::MysqlOptions;
-use crate::convert::{Cell, cell, column, param_value, wire_error};
+use crate::convert::{Cell, cell, column, param_value, wire_error, wire_fault};
 
 const MYSQL_NATIVE_PASSWORD: &str = "mysql_native_password";
 
@@ -207,18 +207,33 @@ fn stream_outcome(
 }
 
 /// Run a closure on the blocking pool with the session locked.
+///
+/// A failure comes back as a [`Fault`] whose context carries the zero-based row
+/// the statement was processing, when a DML loop noted one, so MySQL text can
+/// say "at row N".
 async fn blocking<T: Send + 'static>(
     session: Arc<Mutex<Session>>,
     work: impl FnOnce(&mut Session) -> Result<T, DbError> + Send + 'static,
-) -> Result<T, DbError> {
-    tokio::task::spawn_blocking(move || work(&mut lock(&session)))
-        .await
-        .map_err(|e| DbError::Internal(format!("worker join: {e}")))?
+) -> Result<T, Fault> {
+    tokio::task::spawn_blocking(move || {
+        trixdb_sql::fault_row::clear_row();
+        work(&mut lock(&session)).map_err(|error| {
+            let mut context = FaultContext::in_phase(Phase::Execute);
+            context.row = trixdb_sql::fault_row::take_row();
+            Fault::new(error, context)
+        })
+    })
+    .await
+    .map_err(|e| unlocated(DbError::Internal(format!("worker join: {e}"))))?
+}
+
+fn unlocated(error: DbError) -> Fault {
+    Fault::new(error, FaultContext::in_phase(Phase::Execute))
 }
 
 async fn send<W: AsyncWrite + Send + Unpin>(
     results: QueryResultWriter<'_, W>,
-    reply: Result<Reply, DbError>,
+    reply: Result<Reply, Fault>,
 ) -> io::Result<()> {
     match reply {
         Ok(Reply::Ok(ok)) => results.completed(ok).await,
@@ -242,8 +257,8 @@ async fn send<W: AsyncWrite + Send + Unpin>(
             }
             writer.finish().await
         }
-        Err(error) => {
-            let (kind, text) = wire_error(&error, trixdb_core::Phase::Execute);
+        Err(fault) => {
+            let (kind, text) = wire_fault(&fault);
             results.error(kind, &text).await
         }
     }
@@ -328,7 +343,7 @@ impl<W: AsyncWrite + Send + Unpin> AsyncMysqlShim<W> for TrixdbShim {
                 let sql = query.to_string();
                 blocking(session, move |s| s.prepare(&sql)).await
             }
-            Err(error) => Err(error),
+            Err(error) => Err(unlocated(error)),
         };
         match prepared {
             Ok(prepared) => {
@@ -352,7 +367,7 @@ impl<W: AsyncWrite + Send + Unpin> AsyncMysqlShim<W> for TrixdbShim {
                 info.reply(id, &params, &columns).await
             }
             Err(error) => {
-                let (kind, text) = wire_error(&error, trixdb_core::Phase::Prepare);
+                let (kind, text) = wire_error(&error.condition, trixdb_core::Phase::Prepare);
                 info.error(kind, &text).await
             }
         }
@@ -380,7 +395,7 @@ impl<W: AsyncWrite + Send + Unpin> AsyncMysqlShim<W> for TrixdbShim {
                 })
                 .await
             }
-            (Err(error), _) | (_, Err(error)) => Err(error),
+            (Err(error), _) | (_, Err(error)) => Err(unlocated(error)),
         };
         send(results, reply).await
     }
@@ -408,7 +423,7 @@ impl<W: AsyncWrite + Send + Unpin> AsyncMysqlShim<W> for TrixdbShim {
                 })
                 .await
             }
-            Err(error) => Err(error),
+            Err(error) => Err(unlocated(error)),
         };
         send(results, reply).await
     }
@@ -422,12 +437,12 @@ impl<W: AsyncWrite + Send + Unpin> AsyncMysqlShim<W> for TrixdbShim {
                 let _ = schema;
                 blocking(session, move |s| s.execute(&sql, &[]).map(|_| ())).await
             }
-            Err(error) => Err(error),
+            Err(error) => Err(unlocated(error)),
         };
         match switched {
             Ok(()) => writer.ok().await,
             Err(error) => {
-                let (kind, text) = wire_error(&error, trixdb_core::Phase::Execute);
+                let (kind, text) = wire_error(&error.condition, trixdb_core::Phase::Execute);
                 writer.error(kind, &text).await
             }
         }

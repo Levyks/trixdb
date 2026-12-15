@@ -19,6 +19,7 @@ pub mod dialect;
 pub mod dml;
 pub mod effects;
 pub mod executor;
+pub mod fault_row;
 pub mod expr;
 pub mod ident;
 mod json_clause;

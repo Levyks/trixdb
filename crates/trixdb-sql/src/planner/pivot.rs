@@ -83,7 +83,7 @@ fn restricted(aggregate: &Expr, column: &Expr, value: &Expr) -> Result<Expr, DbE
         *argument = FunctionArgExpr::Expr(only_when(column, value, inner)?);
         return Ok(aggregate);
     }
-    Err(crate::dialect::oracle::raise::pivot_aggregate())
+    Err(DbError::Rule(trixdb_core::Rule::PivotAggregate))
 }
 
 /// Lower a `PIVOT`/`UNPIVOT` factor; `None` for every other factor.

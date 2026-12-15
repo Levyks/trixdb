@@ -171,12 +171,7 @@ impl<'cut> Authorized<'cut> {
 }
 
 pub(super) fn statistics_denied(schema: &str, name: &str) -> DbError {
-    DbError::Oracle {
-        code: 20000,
-        message: format!(
-            "Unable to analyze TABLE \"{schema}\".\"{name}\", insufficient privileges or does not exist"
-        ),
-    }
+    crate::dialect::oracle::raise::statistics_unavailable(schema, name)
 }
 
 fn read_only_session_error() -> DbError {
@@ -184,11 +179,7 @@ fn read_only_session_error() -> DbError {
 }
 
 fn read_only_transaction_error() -> DbError {
-    DbError::Oracle {
-        code: 1456,
-        message: "may not perform insert/delete/update operation inside a READ ONLY transaction"
-            .into(),
-    }
+    DbError::ReadOnlyTransaction
 }
 
 impl super::Session {

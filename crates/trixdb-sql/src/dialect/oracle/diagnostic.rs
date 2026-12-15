@@ -7,8 +7,8 @@
 //! made.
 
 use trixdb_core::{
-    DbError, Diagnostic, Fault, FaultContext, LengthUnit, RangeDomain, StaleReason, TemporalFault,
-    Vendor,
+    DbError, Diagnostic, Fault, FaultContext, LengthUnit, ObjectKind, RangeDomain, ReferencedTarget,
+    Rule, SequenceFault, StaleReason, TemporalFault, Vendor,
 };
 
 /// Version and mode inputs of the Oracle renderer. Empty today; every Oracle
@@ -52,6 +52,10 @@ pub fn sqlerrm(error: &DbError) -> String {
     }
 }
 
+fn batch_suffix(batch_id: Option<u64>) -> String {
+    batch_id.map_or_else(String::new, |id| format!(" (batch {id})"))
+}
+
 fn ora(code: u32, message: impl std::fmt::Display) -> (u32, String) {
     (code, format!("ORA-{code:05}: {message}"))
 }
@@ -61,7 +65,88 @@ fn classify(error: &DbError) -> (u32, String) {
     match error {
         DbError::Syntax(_) => plain(900),
         DbError::TableNotFound(_) => plain(942),
-        DbError::DropTargetMissing(_) => plain(942),
+        DbError::DropTargetMissing { kind, .. } => plain(match kind {
+            ObjectKind::Table | ObjectKind::View | ObjectKind::MaterializedView => 942,
+            ObjectKind::Index => 1418,
+            ObjectKind::Sequence => 2289,
+            ObjectKind::Synonym => 1434,
+            ObjectKind::PublicSynonym => 1432,
+            ObjectKind::Trigger => 4080,
+            ObjectKind::Procedure
+            | ObjectKind::Function
+            | ObjectKind::Package
+            | ObjectKind::PackageBody => 4043,
+        }),
+        DbError::ReferencedKeyInUse { target, .. } => plain(match target {
+            ReferencedTarget::Table => 2449,
+            ReferencedTarget::Truncate => 2266,
+            ReferencedTarget::Key => 2273,
+            ReferencedTarget::Column => 12992,
+        }),
+        // ORA-02441 names the missing primary key; ORA-02443 a named one.
+        DbError::ConstraintMissing { name, .. } => plain(if name.is_none() { 2441 } else { 2443 }),
+        DbError::ConstraintNameInUse(_) => plain(2264),
+        DbError::PrimaryKeyExists => plain(2260),
+        DbError::ColumnHasNulls { .. } => plain(1449),
+        DbError::CannotDropAllColumns => plain(12983),
+        DbError::ColumnAlreadyExists(_) => plain(957),
+        DbError::IndexAlreadyExists(_) => plain(955),
+        // Numbers from memory of the Oracle error reference; needs evidence.
+        DbError::Sequence { fault, .. } => plain(match fault {
+            SequenceFault::ExceedsMax | SequenceFault::CounterOverflow => 8004,
+            SequenceFault::BelowMin => 8003,
+            SequenceFault::IncrementZero => 4002,
+            SequenceFault::MinExceedsMax => 4004,
+            SequenceFault::MinAboveCurrent { .. } => 4007,
+            SequenceFault::MaxBelowCurrent { .. } => 4009,
+            SequenceFault::CacheTooSmall => 4010,
+            SequenceFault::StartNotAlterable => 2283,
+            SequenceFault::ValueOutOfRange => 4003,
+        }),
+        DbError::Rule(rule) => plain(match rule {
+            Rule::CheckSubquery => 2251,
+            Rule::CheckSystemVariable => 2436,
+            Rule::CheckOtherColumn => 2438,
+            Rule::ForeignKeyAction => 905,
+            Rule::ForeignKeyParentWithoutKey => 2268,
+            Rule::ForeignKeyColumnCount => 2256,
+            Rule::ForeignKeyNoMatchingKey => 2270,
+            Rule::ForeignKeyTypeMismatch => 2267,
+            Rule::VirtualColumnWrite(trixdb_core::WriteKind::Update) => 54017,
+            Rule::VirtualColumnWrite(trixdb_core::WriteKind::Insert) => 54013,
+            Rule::IdentityAlwaysWrite(trixdb_core::WriteKind::Update) => 32796,
+            Rule::IdentityAlwaysWrite(trixdb_core::WriteKind::Insert) => 32795,
+            Rule::MergeUpdatesJoinColumn(_) => 38104,
+            Rule::MergeUnstableRows => 30926,
+            Rule::HierarchyFunctionWithoutConnectBy => 30002,
+            Rule::SiblingsWithoutConnectBy => 976,
+            Rule::SysConnectByPathArguments => 909,
+            Rule::SysConnectByPathSeparator => 30003,
+            Rule::SelectNotGrouped | Rule::HavingNotGrouped => 979,
+            Rule::AliasColumnCount => 32038,
+            Rule::AmbiguousColumn(_) => 918,
+            Rule::JoinColumnQualifier { natural: true } => 25155,
+            Rule::JoinColumnQualifier { natural: false } => 25154,
+            Rule::FunctionArgumentCount(_) => 909,
+            Rule::PercentileFraction(_) => 30493,
+            Rule::WindowNotAllowed => 30483,
+            Rule::WindowFrame(_) => 30486,
+            Rule::WindowRequiresOrder(_) => 30485,
+            Rule::CurrvalBeforeNextval { .. } => 8002,
+            Rule::PivotAggregate => 56902,
+        }),
+        DbError::SavepointMissing(_) => plain(1086),
+        DbError::DmlInQuery => plain(14551),
+        DbError::ReadOnlyTransaction => plain(1456),
+        DbError::UnknownTimeZone(_) => plain(1882),
+        // The statement never ran; the session is unusable.
+        DbError::SessionInvalidated { batch_id, .. } => ora(
+            600,
+            format!(
+                "session is invalid after a commit of unknown outcome{}; statement not run; reopen the session and reconcile",
+                batch_suffix(*batch_id)
+            ),
+        ),
         DbError::InvalidObject(_) => plain(4063),
         DbError::TableAlreadyExists(_) => plain(955),
         DbError::ColumnNotFound(_) => plain(904),
@@ -74,7 +159,8 @@ fn classify(error: &DbError) -> (u32, String) {
         // Oracle 23ai reports an expired WAIT as ORA-00054, like NOWAIT.
         DbError::LockWaitTimeout => plain(54),
         DbError::Partition(_) => plain(14400),
-        DbError::Storage(_) => plain(600),
+        // Storage details never reach the client; the condition keeps them.
+        DbError::Storage(_) => ora(600, "internal error code"),
         DbError::AuthenticationFailed => plain(1017),
         DbError::CreateSessionDenied(_) => plain(1045),
         DbError::InsufficientPrivileges(_) => plain(1031),
@@ -87,12 +173,21 @@ fn classify(error: &DbError) -> (u32, String) {
         // (sequence exhaustion and similar); ORA-02290 is the number they have
         // always carried.
         DbError::Constraint(_) => plain(2290),
-        DbError::Internal(_) => plain(600),
+        DbError::Internal(_) => ora(600, "internal error code"),
         DbError::ConnectByLoop => plain(1436),
         // Generic internal-error numbers with reconcile-before-retry text;
         // storage details never reach the client.
-        DbError::CommitOutcomeUnknown { .. } => plain(600),
-        DbError::RecoveryRequired(_) => plain(600),
+        DbError::CommitOutcomeUnknown { batch_id, .. } => ora(
+            600,
+            format!(
+                "commit outcome unknown{}; reconcile before retry",
+                batch_suffix(*batch_id)
+            ),
+        ),
+        DbError::RecoveryRequired(_) => ora(
+            600,
+            "recovery required: close and reopen the database before continuing",
+        ),
         DbError::Cancelled => plain(1013),
         DbError::ResourceExceeded(_) => plain(4030),
         DbError::SingleRowSubqueryMultiRow => plain(1427),

@@ -34,7 +34,6 @@ const CHILD_ADDED: u8 = b'C';
 /// Signal namespace: this parent key stopped existing.
 const PARENT_REMOVED: u8 = b'P';
 
-use crate::dialect::oracle::raise;
 
 /// The foreign key `key` of `child`, with display names taken from the
 /// pinned table definitions at the point of detection.
@@ -94,7 +93,7 @@ pub(crate) fn define(
         {
             Ok(name)
         } else {
-            Err(raise::constraint_name_in_use())
+            Err(DbError::ConstraintNameInUse(name.clone()))
         }
     };
     let mut checks = Vec::new();
@@ -140,7 +139,7 @@ fn validate_check(
         let text = node.to_string().to_ascii_uppercase();
         match node {
             Expr::Subquery(_) | Expr::Exists { .. } | Expr::InSubquery { .. } => {
-                failure = Some(raise::check_subquery());
+                failure = Some(DbError::Rule(trixdb_core::Rule::CheckSubquery));
             }
             Expr::Function(_) | Expr::Identifier(_) => {
                 let head = text.split('(').next().unwrap_or_default();
@@ -153,7 +152,7 @@ fn validate_check(
                         | "LOCALTIMESTAMP"
                         | "USER"
                 ) {
-                    failure = Some(raise::check_system_variable());
+                    failure = Some(DbError::Rule(trixdb_core::Rule::CheckSystemVariable));
                 }
             }
             _ => {}
@@ -164,7 +163,7 @@ fn validate_check(
                 .column_index(&referenced)
                 .is_some_and(|slot| slot != column)
             {
-                failure = Some(raise::check_other_column());
+                failure = Some(DbError::Rule(trixdb_core::Rule::CheckOtherColumn));
             }
         }
         std::ops::ControlFlow::<()>::Continue(())
@@ -216,7 +215,7 @@ fn foreign_key(
         None | Some(ReferentialAction::NoAction) => DeleteRule::NoAction,
         Some(ReferentialAction::Cascade) => DeleteRule::Cascade,
         Some(ReferentialAction::SetNull) => DeleteRule::SetNull,
-        Some(_) => return Err(raise::foreign_key_action()),
+        Some(_) => return Err(DbError::Rule(trixdb_core::Rule::ForeignKeyAction)),
     };
     let parts = object_name_parts(&key.foreign_table, config)?;
     let (schema, parent_name) = resolve_schema_name(&parts, config);
@@ -240,7 +239,7 @@ fn foreign_key(
             .any(|slot| parent.columns[*slot].hidden)
             || parent.primary_key.is_empty()
         {
-            return Err(raise::foreign_key_parent_without_key());
+            return Err(DbError::Rule(trixdb_core::Rule::ForeignKeyParentWithoutKey));
         }
         parent.primary_key.clone()
     } else {
@@ -255,7 +254,7 @@ fn foreign_key(
             .collect::<Result<Vec<_>, _>>()?
     };
     if referenced.len() != columns.len() {
-        return Err(raise::foreign_key_column_count());
+        return Err(DbError::Rule(trixdb_core::Rule::ForeignKeyColumnCount));
     }
     // Store both column lists in the order of the referenced key.
     let key_order = std::iter::once(parent.primary_key.clone())
@@ -268,7 +267,7 @@ fn foreign_key(
         .find(|slots: &Vec<usize>| {
             slots.len() == referenced.len() && slots.iter().all(|slot| referenced.contains(slot))
         })
-        .ok_or_else(raise::foreign_key_no_matching_key)?;
+        .ok_or_else(|| DbError::Rule(trixdb_core::Rule::ForeignKeyNoMatchingKey))?;
     let columns: Vec<usize> = key_order
         .iter()
         .map(|slot| columns[referenced.iter().position(|r| r == slot).expect("checked")])
@@ -276,7 +275,7 @@ fn foreign_key(
     for (child, parent_slot) in columns.iter().zip(&key_order) {
         if family(&table.columns[*child].data_type) != family(&parent.columns[*parent_slot].data_type)
         {
-            return Err(raise::foreign_key_type_mismatch());
+            return Err(DbError::Rule(trixdb_core::Rule::ForeignKeyTypeMismatch));
         }
     }
     Ok(ForeignKeyDef {

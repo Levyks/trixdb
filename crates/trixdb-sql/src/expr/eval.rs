@@ -811,7 +811,7 @@ pub fn materialize_sequence_refs(
                     .or_else(|| currval.get(&id))
                     .copied()
                     .ok_or_else(|| {
-                        crate::dialect::oracle::raise::currval_before_nextval(schema, name)
+                        DbError::Rule(trixdb_core::Rule::CurrvalBeforeNextval { schema: schema.to_string(), name: name.to_string() })
                     })?,
             };
             BoundExpr::Literal(Value::Int64(value))

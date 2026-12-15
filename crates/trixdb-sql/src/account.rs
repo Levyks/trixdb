@@ -427,12 +427,7 @@ fn alter_session(cursor: &mut Cursor) -> Result<AccountStatement, DbError> {
             } else {
                 let now = chrono::Utc::now().timestamp_micros();
                 let minutes =
-                    crate::config::region_offset_minutes(&value, now).ok_or_else(|| {
-                        DbError::Oracle {
-                            code: 1882,
-                            message: "timezone region not found".into(),
-                        }
-                    })?;
+                    crate::config::region_offset_minutes(&value, now).ok_or_else(|| DbError::UnknownTimeZone(value.to_string()))?;
                 SessionSetting::TimeZone(minutes, Some(value.clone()))
             }
         }
@@ -834,9 +829,7 @@ fn drop_owned_objects(
         ),
     ];
     if !cascade && owned.iter().any(|(_, names)| !names.is_empty()) {
-        return Err(DbError::Constraint(format!(
-            "CASCADE must be specified to drop user {owner}"
-        )));
+        return Err(crate::dialect::oracle::raise::cascade_required(&owner));
     }
     let mut partitions = Vec::new();
     for (object_type, names) in owned {

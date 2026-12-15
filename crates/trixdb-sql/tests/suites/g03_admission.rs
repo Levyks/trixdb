@@ -54,7 +54,7 @@ fn is_read_only_session(error: &DbError) -> bool {
 }
 
 fn is_read_only_transaction(error: &DbError) -> bool {
-    matches!(error, DbError::Oracle { code: 1456, .. })
+    matches!(error, DbError::ReadOnlyTransaction)
 }
 
 /// Whether the session has no open transaction: `SET TRANSACTION` is only

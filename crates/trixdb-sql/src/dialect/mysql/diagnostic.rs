@@ -7,7 +7,8 @@
 //! carries the nested cause text, never a guessed number.
 
 use trixdb_core::{
-    DbError, Diagnostic, Fault, FaultContext, ForeignKeyRef, RangeDomain, StaleReason, Vendor,
+    DbError, Diagnostic, Fault, FaultContext, ForeignKeyRef, ObjectKind, RangeDomain,
+    ReferencedTarget, Rule, StaleReason, Vendor,
 };
 
 /// Mode inputs of the MySQL renderer. Empty today: strict-versus-warning
@@ -24,7 +25,7 @@ pub fn render(fault: &Fault, profile: &MysqlProfile) -> Diagnostic {
 /// Render a condition surfaced in `context` for a MySQL client.
 pub fn diagnose(error: &DbError, context: &FaultContext, _profile: &MysqlProfile) -> Diagnostic {
     // MySQL numbers rows from one in message text; the context is zero-based.
-    let row = context.row.map_or(1, |row| row + 1);
+    let row = context.row.map_or(1, |row| row.saturating_add(1));
     let (code, text) = classify(error, row);
     Diagnostic {
         vendor: Vendor::Mysql,
@@ -39,10 +40,26 @@ pub fn code(error: &DbError) -> u16 {
     classify(error, 1).0
 }
 
+/// Every MySQL number this renderer (and the MySQL-language constructors in
+/// `raise.rs`) can emit. A server maps each to its wire representation; a test
+/// keeps this list and the renderer in step.
+pub const EMITTED_CODES: &[u16] = &[
+    1007, 1008, 1010, 1037, 1045, 1048, 1049, 1050, 1051, 1052, 1054, 1055, 1060, 1061, 1062,
+    1064, 1068, 1090, 1091, 1105, 1110, 1136, 1138, 1141, 1142, 1146, 1193, 1205, 1213, 1222,
+    1235, 1241, 1242, 1264, 1292, 1298, 1305, 1317, 1356, 1360, 1365, 1366, 1396, 1406, 1451,
+    1452, 1526, 1553, 1582, 1615, 1690, 1701, 1792, 1829, 3105, 3730, 3819,
+];
+
 /// SQLSTATE of each number this renderer can emit.
 pub fn sqlstate(code: u16) -> &'static str {
     match code {
-        1064 | 1142 | 1141 | 1235 | 1049 | 1110 => "42000",
+        1064 | 1142 | 1141 | 1235 | 1049 | 1110 | 1091 | 1305 | 1068 | 1090 | 1061 | 1701 => "42000",
+        1060 => "42S21",
+        1052 => "23000",
+        1055 | 1582 => "42000",
+        1138 => "22004",
+        1792 => "25006",
+        1037 => "HY001",
         1146 | 1051 => "42S02",
         1050 => "42S01",
         1054 => "42S22",
@@ -80,6 +97,10 @@ fn fk_detail(fk: &ForeignKeyRef) -> String {
     )
 }
 
+fn batch_suffix(batch_id: Option<u64>) -> String {
+    batch_id.map_or_else(String::new, |id| format!(" (batch {id})"))
+}
+
 fn generic(cause: String) -> (u16, String) {
     (1105, cause)
 }
@@ -89,7 +110,128 @@ fn classify(error: &DbError, row: u64) -> (u16, String) {
     match error {
         DbError::Syntax(_) => plain(1064),
         DbError::TableNotFound(_) => plain(1146),
-        DbError::DropTargetMissing(name) => (1051, format!("Unknown table '{name}'")),
+        DbError::DropTargetMissing { kind, name } => match kind {
+            // ER_BAD_TABLE_ERROR: DROP TABLE and DROP VIEW alike.
+            ObjectKind::Table | ObjectKind::View | ObjectKind::MaterializedView => {
+                (1051, format!("Unknown table '{}'", name.to_lowercase()))
+            }
+            // ER_CANT_DROP_FIELD_OR_KEY.
+            ObjectKind::Index => (
+                1091,
+                format!("Can't DROP '{name}'; check that column/key exists"),
+            ),
+            // ER_TRG_DOES_NOT_EXIST.
+            ObjectKind::Trigger => (1360, "Trigger does not exist".to_string()),
+            // ER_SP_DOES_NOT_EXIST.
+            ObjectKind::Procedure => (1305, format!("PROCEDURE {name} does not exist")),
+            ObjectKind::Function => (1305, format!("FUNCTION {name} does not exist")),
+            // Sequences, synonyms and packages do not exist in MySQL.
+            _ => generic(error.to_string()),
+        },
+        DbError::ReferencedKeyInUse {
+            target,
+            name,
+            referencing,
+        } => match target {
+            // ER_FK_CANNOT_DROP_PARENT.
+            ReferencedTarget::Table => (
+                3730,
+                match referencing {
+                    Some(child) => format!(
+                        "Cannot drop table '{name}' referenced by a foreign key constraint on table '{child}'"
+                    ),
+                    None => format!(
+                        "Cannot drop table '{name}' referenced by a foreign key constraint"
+                    ),
+                },
+            ),
+            // ER_TRUNCATE_ILLEGAL_FK.
+            ReferencedTarget::Truncate => (
+                1701,
+                "Cannot truncate a table referenced in a foreign key constraint".to_string(),
+            ),
+            // ER_DROP_INDEX_FK.
+            ReferencedTarget::Key => (
+                1553,
+                format!("Cannot drop index '{name}': needed in a foreign key constraint"),
+            ),
+            // ER_FK_COLUMN_CANNOT_DROP_CHILD; the constraint name is not carried.
+            ReferencedTarget::Column => (
+                1829,
+                match referencing {
+                    Some(child) => format!(
+                        "Cannot drop column '{name}': needed in a foreign key constraint of table '{child}'"
+                    ),
+                    None => format!("Cannot drop column '{name}': needed in a foreign key constraint"),
+                },
+            ),
+        },
+        // ER_CANT_DROP_FIELD_OR_KEY covers a missing primary key; a named
+        // constraint has a different number per constraint kind, which the
+        // condition does not carry. Needs reference evidence.
+        DbError::ConstraintMissing { name: None, action: trixdb_core::ConstraintAction::Drop } => (
+            1091,
+            "Can't DROP 'PRIMARY'; check that column/key exists".to_string(),
+        ),
+        DbError::ConstraintMissing { .. } => generic(error.to_string()),
+        // MySQL has per-kind duplicate-name numbers (1061, 1826, 3822); the
+        // condition does not carry the kind. Needs reference evidence.
+        DbError::ConstraintNameInUse(_) => generic(error.to_string()),
+        // ER_MULTIPLE_PRI_KEY.
+        DbError::PrimaryKeyExists => (1068, "Multiple primary key defined".to_string()),
+        // ER_INVALID_USE_OF_NULL.
+        DbError::ColumnHasNulls { .. } => (1138, "Invalid use of NULL value".to_string()),
+        // ER_CANT_REMOVE_ALL_FIELDS.
+        DbError::CannotDropAllColumns => (
+            1090,
+            "You can't delete all columns with ALTER TABLE; use DROP TABLE instead".to_string(),
+        ),
+        // ER_DUP_FIELDNAME.
+        DbError::ColumnAlreadyExists(name) => (1060, format!("Duplicate column name '{name}'")),
+        // ER_DUP_KEYNAME.
+        DbError::IndexAlreadyExists(name) => (1061, format!("Duplicate key name '{name}'")),
+        // MySQL has no sequences.
+        DbError::Sequence { .. } => generic(error.to_string()),
+        // No established MySQL number for a function that changes data inside
+        // a query; needs reference evidence.
+        DbError::DmlInQuery => generic(error.to_string()),
+        DbError::Rule(rule) => match rule {
+            // ER_NON_DEFAULT_VALUE_FOR_GENERATED_COLUMN.
+            Rule::VirtualColumnWrite(_) => (
+                3105,
+                "The value specified for a generated column is not allowed".to_string(),
+            ),
+            // ER_NON_UNIQ_ERROR.
+            Rule::AmbiguousColumn(name) => {
+                (1052, format!("Column '{name}' in field list is ambiguous"))
+            }
+            // ER_WRONG_PARAMCOUNT_TO_NATIVE_FCT.
+            Rule::FunctionArgumentCount(name) => (
+                1582,
+                format!("Incorrect parameter count in the call to native function '{name}'"),
+            ),
+            // ER_WRONG_FIELD_WITH_GROUP.
+            Rule::SelectNotGrouped => (
+                1055,
+                "SELECT list is not in GROUP BY clause and contains nonaggregated column; this is incompatible with sql_mode=only_full_group_by".to_string(),
+            ),
+            // Every other rule is Oracle-only or has no MySQL number
+            // established; needs reference evidence.
+            _ => generic(error.to_string()),
+        },
+        // ER_SP_DOES_NOT_EXIST.
+        DbError::SavepointMissing(name) => (1305, format!("SAVEPOINT {name} does not exist")),
+        // ER_CANT_EXECUTE_IN_READ_ONLY_TRANSACTION.
+        DbError::ReadOnlyTransaction => (
+            1792,
+            "Cannot execute statement in a READ ONLY transaction.".to_string(),
+        ),
+        // ER_UNKNOWN_TIME_ZONE.
+        DbError::UnknownTimeZone(name) => (1298, format!("Unknown or incorrect time zone: '{name}'")),
+        DbError::SessionInvalidated { batch_id, .. } => generic(format!(
+            "Session is invalid after a commit of unknown outcome{}; statement not run; reopen the session and reconcile",
+            batch_suffix(*batch_id)
+        )),
         DbError::InvalidObject(_) => plain(1356),
         DbError::TableAlreadyExists(_) => plain(1050),
         DbError::ColumnNotFound(_) => plain(1054),
@@ -116,7 +258,8 @@ fn classify(error: &DbError, row: u64) -> (u16, String) {
         DbError::DeadlockDetected => plain(1213),
         DbError::LockWaitTimeout => plain(1205),
         DbError::Partition(_) => plain(1526),
-        DbError::Storage(_) => plain(1105),
+        // Private detail never reaches the client; the condition keeps it.
+        DbError::Storage(_) => generic("Internal error".to_string()),
         DbError::AuthenticationFailed => plain(1045),
         DbError::CreateSessionDenied(_) => plain(1045),
         DbError::InsufficientPrivileges(_) => plain(1142),
@@ -128,15 +271,19 @@ fn classify(error: &DbError, row: u64) -> (u16, String) {
         // Catch-all constraint failures that have no structured condition yet
         // keep the number they have always carried.
         DbError::Constraint(_) => plain(3819),
-        DbError::Internal(_) => plain(1105),
+        DbError::Internal(_) => generic("Internal error".to_string()),
         // MySQL has no hierarchical-query execution.
         DbError::ConnectByLoop => plain(1105),
-        DbError::CommitOutcomeUnknown { .. } => plain(1105),
-        DbError::RecoveryRequired(_) => plain(1105),
+        DbError::CommitOutcomeUnknown { batch_id, .. } => generic(format!(
+            "Commit outcome unknown{}; reconcile before retry",
+            batch_suffix(*batch_id)
+        )),
+        DbError::RecoveryRequired(_) => generic(
+            "Recovery required: close and reopen the database before continuing".to_string(),
+        ),
         DbError::Cancelled => plain(1317),
-        // Kept as the number it has always carried; needs reference evidence
-        // (ER_OUTOFMEMORY is 1037 in stock MySQL).
-        DbError::ResourceExceeded(_) => plain(1031),
+        // ER_OUTOFMEMORY.
+        DbError::ResourceExceeded(_) => plain(1037),
         DbError::SingleRowSubqueryMultiRow => plain(1242),
         DbError::SubqueryTooManyColumns { .. } => plain(1241),
         DbError::SetOperationColumnCount { .. } => plain(1222),
@@ -179,7 +326,7 @@ fn classify(error: &DbError, row: u64) -> (u16, String) {
                 1264,
                 format!("Out of range value for column '{column}' at row {row}"),
             ),
-            (_, None) => plain(1264),
+            (_, None) => (1264, format!("Out of range value at row {row}")),
         },
         // Needs reference evidence for the exact expression text.
         DbError::NumericOverflow { operation } => {
@@ -190,7 +337,7 @@ fn classify(error: &DbError, row: u64) -> (u16, String) {
                 1406,
                 format!("Data too long for column '{column}' at row {row}"),
             ),
-            None => plain(1406),
+            None => (1406, format!("Data too long for a column at row {row}")),
         },
         // LISTAGG has no MySQL counterpart; GROUP_CONCAT truncates with a
         // warning instead.

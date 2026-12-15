@@ -17,7 +17,6 @@ pub use bind::*;
 pub use coerce::*;
 pub use eval::*;
 
-use crate::dialect::oracle::raise;
 use sqlparser::ast::{BinaryOperator, UnaryOperator};
 use trixdb_core::{DataType, DbError, Value};
 
@@ -111,7 +110,7 @@ impl Scope {
                 .find(|c| c.name == name && !c.hidden && c.qualifier.is_none())
                 .and_then(|c| c.join_key)
         {
-            return Err(raise::join_column_qualifier(key));
+            return Err(DbError::Rule(trixdb_core::Rule::JoinColumnQualifier { natural: key }));
         }
         match effective.len() {
             0 => Err(DbError::ColumnNotFound(match qualifier {
@@ -119,7 +118,7 @@ impl Scope {
                 None => name.to_string(),
             })),
             1 => Ok(effective[0]),
-            _ if qualifier.is_none() => Err(raise::ambiguous_column(name)),
+            _ if qualifier.is_none() => Err(DbError::Rule(trixdb_core::Rule::AmbiguousColumn(name.to_string()))),
             _ => Err(DbError::ColumnNotFound(format!(
                 "ambiguous qualified column reference `{name}`"
             ))),

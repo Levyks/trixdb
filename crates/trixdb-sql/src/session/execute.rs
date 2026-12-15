@@ -589,7 +589,7 @@ impl Session {
             }
             Statement::ReleaseSavepoint { name } => {
                 let txn = self.txn.as_mut().ok_or_else(|| {
-                    DbError::Constraint(format!("savepoint {} does not exist", name.value))
+                    DbError::SavepointMissing(name.value.clone())
                 })?;
                 txn.release_savepoint(&name.value)?;
                 return Ok(StatementOutput::Done(DoneOutput::Affected(0)));
@@ -974,7 +974,7 @@ impl Session {
                                 error,
                                 DbError::CommitOutcomeUnknown { .. } | DbError::RecoveryRequired(_)
                             ) {
-                                self.invalidated = true;
+                                self.mark_invalidated(error);
                             }
                             return Err(ddl_commit.expect_err("error branch"));
                         }
@@ -1540,9 +1540,7 @@ impl Session {
         if !authorized.covers(&pinned) {
             return Err(crate::prepared::BatchFailure {
                 row: 0,
-                error: DbError::Internal(
-                    "batch was authorized against a different catalog cut".into(),
-                ),
+                error: DbError::StaleStatement(trixdb_core::StaleReason::CutMismatch),
             });
         }
         let program = crate::dml::InsertProgram::compile(&pinned, &self.config, insert).map_err(

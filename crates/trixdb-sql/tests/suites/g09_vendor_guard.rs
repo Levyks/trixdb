@@ -11,35 +11,35 @@
 //! - `ORACLE_LANGUAGE`: modules that implement Oracle-only language features
 //!   (SQL function library, JSON clauses, outer-join and recursive-WITH
 //!   rewrites) and raise conditions that exist nowhere else;
-//! - `REMAINING`: producers still to be migrated, with the condition each
-//!   site is meant to become. Counts only go down.
+//! - no list of producers still to be migrated: every other module raises
+//!   structured conditions only, and only `RAISE_USERS` may call the
+//!   frontend `raise` constructors.
 
 use std::path::{Path, PathBuf};
 
-/// Oracle-language implementation modules: raw errors are legal here until
-/// the Oracle frontend becomes its own crate.
+/// Oracle-language implementation modules: raw errors (and the module-local
+/// helpers that build them) are legal here until the Oracle frontend becomes
+/// its own crate. Caps are the actual counts; they only go down.
 const ORACLE_LANGUAGE: &[(&str, usize)] = &[
-    ("trixdb-sql/src/expr/oracle.rs", 4),
-    ("trixdb-sql/src/expr/json.rs", 3),
-    ("trixdb-sql/src/planner/rewrite.rs", 1),
-    ("trixdb-sql/src/planner/recursive.rs", 1),
+    ("trixdb-sql/src/expr/oracle.rs", 18),
+    ("trixdb-sql/src/expr/json.rs", 9),
+    ("trixdb-sql/src/planner/rewrite.rs", 11),
+    ("trixdb-sql/src/planner/recursive.rs", 7),
 ];
 
-/// Remaining raw sites, by file, with the structured condition each will
-/// become (see the G09-W1 hand-off for the per-site table).
-const REMAINING: &[(&str, usize)] = &[
-    // PL/SQL: named exceptions and RAISE_APPLICATION_ERROR stay frontend
-    // errors; ZERO_DIVIDE, INVALID_NUMBER and numeric overflow become
-    // DivisionByZero, InvalidNumber and NumericOverflow.
-    ("trixdb-sql/src/plsql.rs", 48),
-    // DDL: dozens of Oracle DDL diagnostics; DROP of a missing table becomes
-    // DropTargetMissing.
-    ("trixdb-sql/src/ddl.rs", 35),
-    // Oracle-only PL/SQL function purity rule (ORA-14551).
-    ("trixdb-sql/src/routine.rs", 2),
-    // Account management and admission belong to the authorization work.
-    ("trixdb-sql/src/account.rs", 1),
-    ("trixdb-sql/src/session/admission.rs", 2),
+/// Modules that implement Oracle- or MySQL-language statements and may call
+/// the frontend `raise` constructors. Every other module is shared and must
+/// raise a structured condition: a `raise` import from shared code would be a
+/// dependency cycle once the frontends are crates.
+const RAISE_USERS: &[&str] = &[
+    "trixdb-sql/src/ddl.rs",
+    "trixdb-sql/src/plsql.rs",
+    "trixdb-sql/src/account.rs",
+    "trixdb-sql/src/mysql_vars.rs",
+    "trixdb-sql/src/session/admission.rs",
+    "trixdb-sql/src/session/block.rs",
+    "trixdb-sql/src/session/execute.rs",
+    "trixdb-sql/src/session/mysql_stmt.rs",
 ];
 
 fn crates_dir() -> PathBuf {
@@ -79,22 +79,69 @@ fn all_sources() -> Vec<(String, String)> {
         .collect()
 }
 
-/// Production code: comment lines and everything from the first
-/// `#[cfg(test)]` module on are not part of it.
+/// Production code: comment lines and `#[cfg(test)]` modules (matched by
+/// braces) are not part of it; production code after a test module still is.
 fn code(text: &str) -> String {
-    let text = text.split("#[cfg(test)]").next().unwrap_or_default();
-    text.lines()
+    let mut out = String::new();
+    let mut rest = text;
+    while let Some(at) = rest.find("#[cfg(test)]") {
+        out.push_str(&rest[..at]);
+        let after = &rest[at + "#[cfg(test)]".len()..];
+        // Skip the attributed item: a block `{ .. }` or a `;` item.
+        let mut depth = 0usize;
+        let mut end = after.len();
+        for (i, c) in after.char_indices() {
+            match c {
+                '{' => depth += 1,
+                '}' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        end = i + 1;
+                        break;
+                    }
+                }
+                ';' if depth == 0 => {
+                    end = i + 1;
+                    break;
+                }
+                _ => {}
+            }
+        }
+        rest = &after[end..];
+    }
+    out.push_str(rest);
+    out.lines()
         .filter(|line| !line.trim_start().starts_with("//"))
         .collect::<Vec<_>>()
         .join("\n")
 }
 
-/// Constructions or matches of a raw vendor error carrying a number.
+/// Constructions or matches of a raw vendor error, plus calls of the helper
+/// constructors modules use to build one.
 fn raw_sites(text: &str) -> usize {
     let text = code(text);
     let mut count = 0;
     for needle in ["DbError::Oracle", "DbError::Mysql"] {
         count += text.matches(needle).count();
+    }
+    for helper in ["oracle(", "ora(", "my(", "json_error("] {
+        for line in text.lines() {
+            if line.contains("fn ") {
+                continue;
+            }
+            let mut from = 0;
+            while let Some(at) = line[from..].find(helper) {
+                let start = from + at;
+                let boundary = line[..start]
+                    .chars()
+                    .next_back()
+                    .is_none_or(|c| !(c.is_alphanumeric() || matches!(c, '_' | ':' | '.')));
+                if boundary {
+                    count += 1;
+                }
+                from = start + helper.len();
+            }
+        }
     }
     count
 }
@@ -116,7 +163,6 @@ fn raw_vendor_errors_stay_in_frontends_and_the_enumerated_remainder() {
         }
         let allowed = ORACLE_LANGUAGE
             .iter()
-            .chain(REMAINING)
             .find(|(file, _)| *file == path)
             .map(|(_, max)| *max);
         match allowed {
@@ -130,6 +176,23 @@ fn raw_vendor_errors_stay_in_frontends_and_the_enumerated_remainder() {
         "raw vendor errors outside the permitted places:\n{}",
         failures.join("\n")
     );
+}
+
+#[test]
+fn shared_modules_do_not_depend_on_the_frontend_raise_constructors() {
+    let mut failures = Vec::new();
+    for (path, text) in all_sources() {
+        if path.starts_with("trixdb-sql/src/dialect/") || RAISE_USERS.contains(&path.as_str()) {
+            continue;
+        }
+        let text = code(&text);
+        for needle in ["oracle::raise", "mysql::raise", "raise::"] {
+            if text.contains(needle) {
+                failures.push(format!("{path} uses a frontend raise constructor ({needle})"));
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
 #[test]

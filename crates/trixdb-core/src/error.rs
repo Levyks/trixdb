@@ -190,15 +190,323 @@ pub enum DbError {
     #[error("duplicate INSERT column {0}")]
     DuplicateColumn(String),
     /// A DROP named an object that does not exist. Distinct from
-    /// [`DbError::TableNotFound`], which a read or write raises.
-    #[error("cannot drop missing object: {0}")]
-    DropTargetMissing(String),
+    /// [`DbError::TableNotFound`], which a read or write raises. `IF EXISTS`
+    /// never reaches this condition: the DDL layer treats the statement as a
+    /// no-op before raising.
+    #[error("{} does not exist: {name}", kind.missing_noun())]
+    DropTargetMissing { kind: ObjectKind, name: String },
+    /// A key, column or table that a foreign key still depends on cannot be
+    /// dropped, truncated or have its key constraint removed.
+    #[error("{} is referenced by a foreign key: {name}", target.noun())]
+    ReferencedKeyInUse {
+        target: ReferencedTarget,
+        name: String,
+        /// The referencing (child) table when known.
+        referencing: Option<String>,
+    },
+    /// DROP or VALIDATE of a constraint that does not exist. `name` is `None`
+    /// when the table has no primary key to drop.
+    #[error("constraint does not exist{}", match name { Some(n) => format!(": {n}"), None => " (primary key)".to_string() })]
+    ConstraintMissing {
+        name: Option<String>,
+        action: ConstraintAction,
+    },
+    /// A constraint (or index) name is already used in the schema.
+    #[error("name already used by an existing constraint: {0}")]
+    ConstraintNameInUse(String),
+    /// The table already has a primary key.
+    #[error("table can have only one primary key")]
+    PrimaryKeyExists,
+    /// A column cannot become NOT NULL because it already holds NULL values.
+    #[error("column contains NULL values; cannot alter to NOT NULL")]
+    ColumnHasNulls { column: Option<String> },
+    /// An ALTER would leave the table without any column.
+    #[error("cannot drop all columns in a table")]
+    CannotDropAllColumns,
+    /// A column name is already used in the table being defined or altered.
+    #[error("duplicate column name {0}")]
+    ColumnAlreadyExists(String),
+    /// An index name is already used.
+    #[error("index already exists: {0}")]
+    IndexAlreadyExists(String),
+    /// A sequence definition or generation rule was violated.
+    #[error("{}", sequence_text(.name, .fault))]
+    Sequence { name: String, fault: SequenceFault },
+    /// A statement that changes data ran where only a query is allowed (for
+    /// example inside a function called from a query).
+    #[error("cannot perform a DML operation inside a query")]
+    DmlInQuery,
+    /// A data-changing statement ran in a READ ONLY transaction.
+    #[error("may not perform insert/delete/update operation inside a READ ONLY transaction")]
+    ReadOnlyTransaction,
+    /// A time zone name or offset is not known.
+    #[error("unknown time zone: {0}")]
+    UnknownTimeZone(String),
+    /// The session was invalidated by an earlier commit whose outcome is
+    /// unknown. The statement did not run: its own outcome is known (it had no
+    /// effect), the session just cannot be used. `batch_id` names the original
+    /// ambiguous commit so it can be reconciled after reopening.
+    #[error("session is invalid, statement not run: {cause}")]
+    SessionInvalidated {
+        batch_id: Option<u64>,
+        cause: String,
+    },
+    /// ROLLBACK TO or RELEASE named a savepoint that does not exist.
+    #[error("savepoint {0} does not exist")]
+    SavepointMissing(String),
+    /// A language rule one of the SQL languages enforces while binding or
+    /// executing a statement. Both renderers choose their own number.
+    #[error("{0}")]
+    Rule(Rule),
     /// A prepared statement can no longer be executed as compiled.
     #[error("{0}")]
     StaleStatement(StaleReason),
     /// A handle or token was issued by another engine instance.
     #[error("{0}")]
     WrongEngine(String),
+}
+
+/// Whether a write is an insert or an update.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WriteKind {
+    Insert,
+    Update,
+}
+
+/// A rule of a SQL language violated by a statement. Structured so that no
+/// shared module chooses a vendor number; each renderer decides how (and
+/// whether) its language reports the rule.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Rule {
+    CheckSubquery,
+    CheckSystemVariable,
+    CheckOtherColumn,
+    ForeignKeyAction,
+    ForeignKeyParentWithoutKey,
+    ForeignKeyColumnCount,
+    ForeignKeyNoMatchingKey,
+    ForeignKeyTypeMismatch,
+    /// A write names a virtual (generated) column.
+    VirtualColumnWrite(WriteKind),
+    /// A write names a GENERATED ALWAYS identity column.
+    IdentityAlwaysWrite(WriteKind),
+    MergeUpdatesJoinColumn(String),
+    MergeUnstableRows,
+    HierarchyFunctionWithoutConnectBy,
+    SiblingsWithoutConnectBy,
+    SysConnectByPathArguments,
+    SysConnectByPathSeparator,
+    SelectNotGrouped,
+    HavingNotGrouped,
+    AliasColumnCount,
+    AmbiguousColumn(String),
+    JoinColumnQualifier { natural: bool },
+    FunctionArgumentCount(String),
+    PercentileFraction(String),
+    WindowNotAllowed,
+    WindowFrame(String),
+    WindowRequiresOrder(String),
+    CurrvalBeforeNextval { schema: String, name: String },
+    PivotAggregate,
+}
+
+impl std::fmt::Display for Rule {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::CheckSubquery => f.write_str("subquery not allowed here"),
+            Self::CheckSystemVariable => f.write_str("date or system variable wrongly specified"),
+            Self::CheckOtherColumn => {
+                f.write_str("column check constraint cannot reference other columns")
+            }
+            Self::ForeignKeyAction => f.write_str("missing keyword"),
+            Self::ForeignKeyParentWithoutKey => {
+                f.write_str("referenced table does not have a primary key")
+            }
+            Self::ForeignKeyColumnCount => {
+                f.write_str("number of referencing columns must match referenced columns")
+            }
+            Self::ForeignKeyNoMatchingKey => {
+                f.write_str("no matching unique or primary key for this column-list")
+            }
+            Self::ForeignKeyTypeMismatch => {
+                f.write_str("column type incompatible with referenced column type")
+            }
+            Self::VirtualColumnWrite(WriteKind::Insert) => {
+                f.write_str("INSERT operation disallowed on virtual columns")
+            }
+            Self::VirtualColumnWrite(WriteKind::Update) => {
+                f.write_str("UPDATE operation disallowed on virtual columns")
+            }
+            Self::IdentityAlwaysWrite(WriteKind::Insert) => {
+                f.write_str("cannot insert into a generated always identity column")
+            }
+            Self::IdentityAlwaysWrite(WriteKind::Update) => {
+                f.write_str("cannot update a generated always identity column")
+            }
+            Self::MergeUpdatesJoinColumn(c) => write!(
+                f,
+                "Columns referenced in the ON Clause cannot be updated: {c}"
+            ),
+            Self::MergeUnstableRows => {
+                f.write_str("unable to get a stable set of rows in the source tables")
+            }
+            Self::HierarchyFunctionWithoutConnectBy => {
+                f.write_str("SYS_CONNECT_BY_PATH and CONNECT_BY_ROOT require CONNECT BY")
+            }
+            Self::SiblingsWithoutConnectBy => f.write_str("ORDER SIBLINGS BY requires CONNECT BY"),
+            Self::SysConnectByPathArguments => {
+                f.write_str("invalid number of arguments to SYS_CONNECT_BY_PATH")
+            }
+            Self::SysConnectByPathSeparator => {
+                f.write_str("the SYS_CONNECT_BY_PATH separator must be a literal")
+            }
+            Self::SelectNotGrouped => f.write_str(
+                "SELECT expression must be grouped or wrapped in an aggregate function",
+            ),
+            Self::HavingNotGrouped => f.write_str(
+                "HAVING expression must be grouped or wrapped in an aggregate function",
+            ),
+            Self::AliasColumnCount => {
+                f.write_str("number of column names does not match the query")
+            }
+            Self::AmbiguousColumn(n) => write!(f, "ambiguous column reference `{n}`"),
+            Self::JoinColumnQualifier { natural: true } => {
+                f.write_str("column used in NATURAL join cannot have qualifier")
+            }
+            Self::JoinColumnQualifier { natural: false } => {
+                f.write_str("column part of USING clause cannot have qualifier")
+            }
+            Self::FunctionArgumentCount(n) => write!(f, "invalid number of arguments to {n}"),
+            Self::PercentileFraction(n) => write!(f, "{n} takes a constant between 0 and 1"),
+            Self::WindowNotAllowed => f.write_str("window functions are not allowed here"),
+            Self::WindowFrame(m) => f.write_str(m),
+            Self::WindowRequiresOrder(n) => {
+                write!(f, "{n} requires ORDER BY in the window specification")
+            }
+            Self::CurrvalBeforeNextval { schema, name } => {
+                write!(f, "CURRVAL before NEXTVAL for sequence {schema}.{name}")
+            }
+            Self::PivotAggregate => {
+                f.write_str("expect aggregate function inside pivot operation")
+            }
+        }
+    }
+}
+
+/// Kind of schema object a DROP names.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ObjectKind {
+    Table,
+    View,
+    MaterializedView,
+    Index,
+    Sequence,
+    Synonym,
+    PublicSynonym,
+    Trigger,
+    Procedure,
+    Function,
+    Package,
+    PackageBody,
+}
+
+impl ObjectKind {
+    /// Wording of a missing object: tables and views share one phrase because
+    /// a DROP of either reports the same condition.
+    pub fn missing_noun(self) -> &'static str {
+        match self {
+            Self::Table | Self::View | Self::MaterializedView => "table or view",
+            other => other.noun(),
+        }
+    }
+
+    pub fn noun(self) -> &'static str {
+        match self {
+            Self::Table => "table",
+            Self::View => "view",
+            Self::MaterializedView => "materialized view",
+            Self::Index => "index",
+            Self::Sequence => "sequence",
+            Self::Synonym => "synonym",
+            Self::PublicSynonym => "public synonym",
+            Self::Trigger => "trigger",
+            Self::Procedure => "procedure",
+            Self::Function => "function",
+            Self::Package => "package",
+            Self::PackageBody => "package body",
+        }
+    }
+}
+
+/// What a foreign key keeps from being removed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReferencedTarget {
+    /// DROP TABLE of a parent table.
+    Table,
+    /// TRUNCATE of a parent table.
+    Truncate,
+    /// Dropping a unique or primary key constraint.
+    Key,
+    /// Dropping (or setting unused) a parent key column.
+    Column,
+}
+
+impl ReferencedTarget {
+    pub fn noun(self) -> &'static str {
+        match self {
+            Self::Table => "table",
+            Self::Truncate => "truncated table",
+            Self::Key => "key",
+            Self::Column => "column",
+        }
+    }
+}
+
+/// The constraint operation that found no constraint.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConstraintAction {
+    Drop,
+    Validate,
+}
+
+/// What is wrong with a sequence definition or its next value.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SequenceFault {
+    /// NEXTVAL passed MAXVALUE of a sequence that does not cycle.
+    ExceedsMax,
+    /// NEXTVAL passed MINVALUE of a descending sequence that does not cycle.
+    BelowMin,
+    /// The next value does not fit the 64-bit counter.
+    CounterOverflow,
+    IncrementZero,
+    MinExceedsMax,
+    MinAboveCurrent { min: i64, current: i64 },
+    MaxBelowCurrent { max: i64, current: i64 },
+    CacheTooSmall,
+    StartNotAlterable,
+    /// An option value does not fit the supported 64-bit range.
+    ValueOutOfRange,
+}
+
+fn sequence_text(name: &str, fault: &SequenceFault) -> String {
+    match fault {
+        SequenceFault::ExceedsMax => format!("sequence {name} exceeds MAXVALUE"),
+        SequenceFault::BelowMin => format!("sequence {name} exceeds MINVALUE"),
+        SequenceFault::CounterOverflow => format!("sequence {name} overflow"),
+        SequenceFault::IncrementZero => "sequence INCREMENT cannot be zero".to_string(),
+        SequenceFault::MinExceedsMax => "sequence MINVALUE cannot exceed MAXVALUE".to_string(),
+        SequenceFault::MinAboveCurrent { min, current } => format!(
+            "sequence {name} MINVALUE ({min}) cannot exceed current value ({current})"
+        ),
+        SequenceFault::MaxBelowCurrent { max, current } => format!(
+            "sequence {name} MAXVALUE ({max}) cannot be less than current value ({current})"
+        ),
+        SequenceFault::CacheTooSmall => {
+            "the number of values to CACHE must be greater than 1".to_string()
+        }
+        SequenceFault::StartNotAlterable => "cannot alter starting sequence number".to_string(),
+        SequenceFault::ValueOutOfRange => "sequence number out of i64 range".to_string(),
+    }
 }
 
 /// What a unique violation knows at its detection site. `description` is the
@@ -288,7 +596,7 @@ pub enum RangeDomain {
     /// An unsigned 64-bit integer column.
     Unsigned,
     /// The leading field of an INTERVAL.
-    IntervalLeading { precision: u8 },
+    IntervalLeading { precision: Option<u8> },
 }
 
 /// Unit in which a length limit is counted.
@@ -376,6 +684,10 @@ pub enum Retry {
     /// The commit may or may not have become durable. Never retry
     /// automatically; reconcile first.
     OutcomeUnknown,
+    /// The session is unusable after an earlier commit of unknown outcome.
+    /// This statement did not run; reopen the session and reconcile the
+    /// original commit first.
+    ReopenSession,
 }
 
 impl DbError {
@@ -389,6 +701,7 @@ impl DbError {
             Self::StaleStatement(StaleReason::CatalogChanged { .. }) => Retry::Reprepare,
             Self::StaleStatement(StaleReason::ContextChanged) => Retry::Reprepare,
             Self::CommitOutcomeUnknown { .. } | Self::RecoveryRequired(_) => Retry::OutcomeUnknown,
+            Self::SessionInvalidated { .. } => Retry::ReopenSession,
             _ => Retry::Never,
         }
     }

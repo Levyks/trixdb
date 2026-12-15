@@ -6,8 +6,9 @@ mod partition;
 mod types;
 
 pub use error::{
-    DbError, Diagnostic, Fault, FaultContext, ForeignKeyRef, LengthUnit, NotNullColumn, Phase, RangeDomain, Retry,
-    Span, StaleReason, TemporalFault, UniqueKey, Vendor,
+    ConstraintAction, DbError, Diagnostic, Fault, FaultContext, ForeignKeyRef, LengthUnit, NotNullColumn, ObjectKind,
+    Phase, RangeDomain, ReferencedTarget, Retry, Rule, SequenceFault,
+    Span, StaleReason, TemporalFault, UniqueKey, Vendor, WriteKind,
 };
 pub use partition::{IntervalUnit, PartitionId, PartitionMeta, PartitionSpec};
 pub use types::{ColumnMeta, DEFAULT_TIMESTAMP_PRECISION, DataType, Row, Value};

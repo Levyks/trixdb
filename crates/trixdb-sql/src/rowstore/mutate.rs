@@ -177,7 +177,13 @@ fn unique_violation(table: &TableDef, index: Option<&IndexDef>, row: &[Value]) -
     DbError::UniqueViolation(UniqueKey {
         description,
         table: Some(table.display_spelling().to_string()),
-        index: index.map(|index| index.name.clone()),
+        index: index.map(|index| {
+            if index.spelling.is_empty() {
+                index.name.clone()
+            } else {
+                index.spelling.clone()
+            }
+        }),
         values,
     })
 }

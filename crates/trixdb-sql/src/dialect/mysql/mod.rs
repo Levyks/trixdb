@@ -18,4 +18,4 @@ pub const SEMANTICS: DialectSemantics = DialectSemantics {
 mod diagnostic;
 pub mod raise;
 
-pub use diagnostic::{MysqlProfile, code, diagnose, render, sqlstate};
+pub use diagnostic::{EMITTED_CODES, MysqlProfile, code, diagnose, render, sqlstate};

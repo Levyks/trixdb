@@ -1,7 +1,6 @@
 //! AST-to-`LogicalQuery` binder (name resolution, dialect rules, view expansion,
 //! type checking, and subquery capture) with zero storage or executor coupling.
 
-use crate::dialect::oracle::raise;
 use crate::expr::{ScalarFunc, HierarchyPath, WindowOrderKey};
 use crate::planner::logical::HierarchyExtras;
 use crate::executor::{FetchCount, FetchWindow};
@@ -187,7 +186,7 @@ fn bind_query_impl<'t>(
     if sibling_order.is_some()
         && !matches!(query.body.as_ref(), SetExpr::Select(s) if !s.connect_by.is_empty())
     {
-        return Err(raise::siblings_order_requires_connect_by());
+        return Err(DbError::Rule(trixdb_core::Rule::SiblingsWithoutConnectBy));
     }
     binder.sibling_order = sibling_order;
     let carry_input_for_order =
@@ -1155,13 +1154,13 @@ fn validate_grouped_references(
 ) -> Result<(), DbError> {
     for expr in output_exprs {
         if !grouped_expression_valid(expr, group_exprs) {
-            return Err(raise::select_not_grouped());
+            return Err(DbError::Rule(trixdb_core::Rule::SelectNotGrouped));
         }
     }
     if let Some(having) = having
         && !grouped_expression_valid(having, group_exprs)
     {
-        return Err(raise::having_not_grouped());
+        return Err(DbError::Rule(trixdb_core::Rule::HavingNotGrouped));
     }
     Ok(())
 }
@@ -1375,10 +1374,10 @@ fn bind_path(
         _ => Vec::new(),
     };
     let [value, separator] = args[..] else {
-        return Err(raise::sys_connect_by_path_arguments());
+        return Err(DbError::Rule(trixdb_core::Rule::SysConnectByPathArguments));
     };
     let BoundExpr::Literal(Value::Varchar(separator)) = binder.bind(separator, scope)? else {
-        return Err(raise::sys_connect_by_path_separator());
+        return Err(DbError::Rule(trixdb_core::Rule::SysConnectByPathSeparator));
     };
     Ok(HierarchyPath::Path(binder.bind(value, scope)?, separator))
 }
@@ -1746,7 +1745,7 @@ fn bind_lateral_join<'t>(
         && !alias.columns.is_empty()
     {
         if alias.columns.len() != right_schema.len() {
-            return Err(raise::alias_column_count());
+            return Err(DbError::Rule(trixdb_core::Rule::AliasColumnCount));
         }
         for (column, name) in right_schema.iter_mut().zip(&alias.columns) {
             column.name = normalize_ident(&name.name, dialect);
@@ -2055,7 +2054,7 @@ fn bind_table_factor<'t>(
             && !alias.columns.is_empty()
         {
             if alias.columns.len() != inner.output_schema.len() {
-                return Err(raise::alias_column_count());
+                return Err(DbError::Rule(trixdb_core::Rule::AliasColumnCount));
             }
             for (column, name) in inner.output_schema.iter_mut().zip(&alias.columns) {
                 column.name = normalize_ident(&name.name, ctx.config.dialect);

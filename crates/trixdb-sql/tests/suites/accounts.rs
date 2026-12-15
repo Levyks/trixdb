@@ -220,7 +220,7 @@ fn user_ids_are_stable_and_dropping_a_user_removes_its_objects_and_grants() {
     bob.commit().unwrap();
     assert!(matches!(
         fail(&mut admin, "DROP USER bob"),
-        DbError::Constraint(_)
+        DbError::Oracle { code: 1922, .. }
     ));
     run(&mut admin, "DROP USER bob CASCADE");
     assert!(engine.catalog().pin().table("BOB", "MINE").is_none());

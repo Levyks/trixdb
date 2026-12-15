@@ -1,12 +1,12 @@
-//! Constructors for conditions that exist in the Oracle language only.
+//! Constructors for conditions that exist in the Oracle language only and are
+//! raised by Oracle-language code: Oracle DDL, PL/SQL, session statements and
+//! account management. The result is the frontend-owned raw
+//! [`DbError::Oracle`]: the Oracle renderer passes it through and the MySQL
+//! renderer wraps it in a defined generic error.
 //!
-//! Shared binder and executor code that implements an Oracle-only construct
-//! (virtual columns, MERGE, window-function placement, hierarchical queries,
-//! constraint-definition rules) names the condition here instead of writing a
-//! vendor number. The result is the frontend-owned raw [`DbError::Oracle`]:
-//! the Oracle renderer passes it through and the MySQL renderer wraps it in a
-//! defined generic error. Conditions both languages can raise do not belong
-//! here; they are structured [`DbError`] variants rendered by each frontend.
+//! Shared modules (constraints, DML, binder, planner, evaluator, executor)
+//! must not call these: a condition they detect is a structured [`DbError`]
+//! variant that each renderer maps. A repository test enforces this.
 
 use trixdb_core::DbError;
 
@@ -17,120 +17,11 @@ fn ora(code: u32, message: impl Into<String>) -> DbError {
     }
 }
 
-// Constraint definition (CREATE TABLE).
-pub fn constraint_name_in_use() -> DbError {
-    ora(2264, "name already used by an existing constraint")
-}
-pub fn check_subquery() -> DbError {
-    ora(2251, "subquery not allowed here")
-}
-pub fn check_system_variable() -> DbError {
-    ora(2436, "date or system variable wrongly specified")
-}
-pub fn check_other_column() -> DbError {
-    ora(2438, "column check constraint cannot reference other columns")
-}
-pub fn foreign_key_action() -> DbError {
-    ora(905, "missing keyword")
-}
-pub fn foreign_key_parent_without_key() -> DbError {
-    ora(2268, "referenced table does not have a primary key")
-}
-pub fn foreign_key_column_count() -> DbError {
-    ora(
-        2256,
-        "number of referencing columns must match referenced columns",
-    )
-}
-pub fn foreign_key_no_matching_key() -> DbError {
-    ora(2270, "no matching unique or primary key for this column-list")
-}
-pub fn foreign_key_type_mismatch() -> DbError {
-    ora(2267, "column type incompatible with referenced column type")
-}
 
-// Generated and virtual columns.
-pub fn virtual_column_update() -> DbError {
-    ora(54017, "UPDATE operation disallowed on virtual columns")
-}
-pub fn virtual_column_insert() -> DbError {
-    ora(54013, "INSERT operation disallowed on virtual columns")
-}
-pub fn identity_always_update() -> DbError {
-    ora(32796, "cannot update a generated always identity column")
-}
-pub fn identity_always_insert() -> DbError {
-    ora(32795, "cannot insert into a generated always identity column")
-}
 
-// MERGE.
-pub fn merge_updates_on_column(column: &str) -> DbError {
-    ora(
-        38104,
-        format!("Columns referenced in the ON Clause cannot be updated: {column}"),
-    )
-}
-pub fn merge_unstable_rows() -> DbError {
-    ora(30926, "unable to get a stable set of rows in the source tables")
-}
 
-// Hierarchical queries.
-pub fn siblings_order_requires_connect_by() -> DbError {
-    ora(976, "ORDER SIBLINGS BY requires CONNECT BY")
-}
-pub fn hierarchy_function_requires_connect_by() -> DbError {
-    ora(30002, "SYS_CONNECT_BY_PATH and CONNECT_BY_ROOT require CONNECT BY")
-}
-pub fn sys_connect_by_path_arguments() -> DbError {
-    ora(909, "invalid number of arguments to SYS_CONNECT_BY_PATH")
-}
-pub fn sys_connect_by_path_separator() -> DbError {
-    ora(30003, "the SYS_CONNECT_BY_PATH separator must be a literal")
-}
 
-// Grouping and aliases.
-pub fn select_not_grouped() -> DbError {
-    ora(979, "SELECT expression must be grouped or wrapped in an aggregate function")
-}
-pub fn having_not_grouped() -> DbError {
-    ora(979, "HAVING expression must be grouped or wrapped in an aggregate function")
-}
-pub fn alias_column_count() -> DbError {
-    ora(32038, "number of column names does not match the query")
-}
-pub fn ambiguous_column(name: &str) -> DbError {
-    ora(918, format!("ambiguous column reference `{name}`"))
-}
-pub fn join_column_qualifier(natural: bool) -> DbError {
-    if natural {
-        ora(25155, "column used in NATURAL join cannot have qualifier")
-    } else {
-        ora(25154, "column part of USING clause cannot have qualifier")
-    }
-}
 
-// Functions and window functions.
-pub fn function_argument_count(name: &str) -> DbError {
-    ora(909, format!("invalid number of arguments to {name}"))
-}
-pub fn percentile_fraction(name: &str) -> DbError {
-    ora(30493, format!("{name} takes a constant between 0 and 1"))
-}
-pub fn window_not_allowed() -> DbError {
-    ora(30483, "window functions are not allowed here")
-}
-pub fn window_frame(message: &str) -> DbError {
-    ora(30486, message)
-}
-pub fn window_requires_order(name: &str) -> DbError {
-    ora(30485, format!("{name} requires ORDER BY in the window specification"))
-}
-pub fn currval_before_nextval(schema: &str, name: &str) -> DbError {
-    ora(8002, format!("CURRVAL before NEXTVAL for sequence {schema}.{name}"))
-}
-pub fn pivot_aggregate() -> DbError {
-    ora(56902, "expect aggregate function inside pivot operation")
-}
 
 // Session and storage objects.
 pub fn recursive_sql_depth(limit: usize) -> DbError {
@@ -141,4 +32,121 @@ pub fn set_transaction_not_first() -> DbError {
 }
 pub fn materialized_view_missing(schema: &str, object: &str) -> DbError {
     ora(23401, format!("materialized view \"{schema}\".\"{object}\" does not exist"))
+}
+
+// Oracle-only DDL rules.
+pub fn virtual_column_impure() -> DbError {
+    ora(54002, "only pure functions can be specified in a virtual column expression")
+}
+pub fn view_column_alias() -> DbError {
+    ora(998, "must name this expression with a column alias")
+}
+pub fn mandatory_column_needs_empty_table() -> DbError {
+    ora(1758, "table must be empty to add mandatory (NOT NULL) column")
+}
+pub fn column_in_multicolumn_constraint() -> DbError {
+    ora(12991, "column is referenced in a multi-column constraint")
+}
+pub fn set_unused_primary_key_column() -> DbError {
+    ora(12988, "cannot set unused column that is part of primary key")
+}
+pub fn modify_datatype_needs_empty_column() -> DbError {
+    ora(1439, "column to be modified must be empty to change datatype")
+}
+pub fn enable_constraint_null_values() -> DbError {
+    ora(2296, "cannot enable constraint - null values found")
+}
+pub fn rename_other_schema() -> DbError {
+    ora(14047, "ALTER TABLE RENAME may not specify a different schema")
+}
+pub fn package_without_specification(package: &str) -> DbError {
+    ora(4067, format!("package {package} has no specification"))
+}
+pub fn trigger_type_for_object(on_view: bool) -> DbError {
+    if on_view {
+        ora(25001, "cannot create this trigger type on views")
+    } else {
+        ora(25000, "INSTEAD OF triggers may only be defined on views")
+    }
+}
+pub fn cascade_required(user: &str) -> DbError {
+    ora(1922, format!("CASCADE must be specified to drop user {user}"))
+}
+pub fn statistics_unavailable(schema: &str, name: &str) -> DbError {
+    ora(
+        20000,
+        format!(
+            "Unable to analyze TABLE \"{schema}\".\"{name}\", insufficient privileges or does not exist"
+        ),
+    )
+}
+
+// PL/SQL runtime and compile conditions. These exist only in the Oracle
+// procedural language; named exceptions map to the numbers below.
+pub fn application_error(code: u32, message: impl Into<String>) -> DbError {
+    ora(code, message)
+}
+pub fn application_error_out_of_range(code: i64) -> DbError {
+    ora(
+        21000,
+        format!("error number argument to raise_application_error of {code} is out of range"),
+    )
+}
+pub fn buffer_overflow(limit: usize) -> DbError {
+    ora(20000, format!("ORU-10027: buffer overflow, limit of {limit} bytes"))
+}
+pub fn metadata_object_not_found(kind: &str, schema: &str, name: &str) -> DbError {
+    ora(
+        31603,
+        format!("object \"{name}\" of type {kind} not found in schema \"{schema}\""),
+    )
+}
+pub fn not_a_valid_subprogram(name: &str) -> DbError {
+    ora(6576, format!("not a valid function or procedure name: {name}"))
+}
+pub fn plsql_value_error(detail: impl std::fmt::Display) -> DbError {
+    ora(6502, format!("PL/SQL: numeric or value error{detail}"))
+}
+pub fn plsql_null_assigned_to_not_null() -> DbError {
+    ora(6502, "PL/SQL: numeric or value error: NULL cannot be assigned to a NOT NULL variable")
+}
+pub fn plsql_null_dynamic_sql(what: &str) -> DbError {
+    ora(6502, format!("{what} is NULL"))
+}
+pub fn case_not_found() -> DbError {
+    ora(6592, "CASE not found while executing CASE statement")
+}
+pub fn invalid_cursor(message: impl Into<String>) -> DbError {
+    ora(1001, message)
+}
+pub fn cursor_already_open(message: impl Into<String>) -> DbError {
+    ora(6511, message)
+}
+pub fn no_data_found() -> DbError {
+    ora(1403, "no data found")
+}
+pub fn too_many_rows() -> DbError {
+    ora(1422, "exact fetch returns more than requested number of rows")
+}
+pub fn invalid_current_row() -> DbError {
+    ora(1410, "invalid ROWID / no current row for WHERE CURRENT OF")
+}
+pub fn user_exception_with_code(code: u32, name: &str) -> DbError {
+    ora(code, format!("user-defined exception ({name})"))
+}
+pub fn unhandled_user_exception(name: &str) -> DbError {
+    ora(6510, format!("PL/SQL: unhandled user-defined exception ({name})"))
+}
+pub fn function_returned_without_value() -> DbError {
+    ora(6503, "PL/SQL: Function returned without value")
+}
+pub fn subprogram_nesting_depth() -> DbError {
+    ora(6512, "PL/SQL: maximum subprogram nesting depth exceeded")
+}
+/// A PLS-nnnnn compile diagnostic, reported under ORA-06550.
+pub fn pls_error(message: impl Into<String>) -> DbError {
+    ora(6550, message)
+}
+pub fn invalid_number_exception() -> DbError {
+    ora(1722, "invalid number")
 }

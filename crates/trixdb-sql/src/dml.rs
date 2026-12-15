@@ -16,7 +16,6 @@ use trixdb_storage::{Storage, Transaction};
 
 use crate::catalog::{ColumnDef, IdentityGeneration, TableDef, allocate_table_rowids};
 use crate::config::SessionConfig;
-use crate::dialect::oracle::raise;
 use crate::expr::{Binder, BoundExpr, ScalarSubqueryCapture, Scope, ScopeColumn};
 use crate::ident::normalize_ident;
 use crate::parser::parse_statement;
@@ -162,7 +161,8 @@ pub(crate) fn insert_tracked(
         InsertInputRows::Exprs(rows) => {
             let empty_row = Row::new(Vec::new());
             let mut out = Vec::with_capacity(rows.len());
-            for row in rows {
+            for (row_number, row) in rows.into_iter().enumerate() {
+                crate::fault_row::note(row_number);
                 let exprs: Vec<crate::expr::BoundExpr> = row
                     .iter()
                     .filter_map(|cell| match cell {
@@ -219,6 +219,7 @@ pub(crate) fn insert_tracked(
         // the loop body is effectively synchronous — its awaits resolve
         // immediately — so without an explicit yield a large batch starves
         // the wire task racing a client break on the same connection.
+        crate::fault_row::note(row_number);
         if row_number % 256 == 0 {
             env.cancel.check()?;
             if row_number != 0 {
@@ -298,6 +299,8 @@ pub(crate) fn insert_tracked(
         }
         affected += 1;
     }
+    // Deferred checks and statement triggers are not row failures.
+    crate::fault_row::clear_row();
     constraints.finish(txn, &env.cancel)?;
     if let Some(triggers) = &triggers {
         triggers.statement(txn, &table, TriggerTiming::After, TriggerEvent::Insert, &[])?;
@@ -385,13 +388,13 @@ fn check_assignable(
     column: usize,
 ) -> Result<(), DbError> {
     if virtuals.contains(column) {
-        return Err(raise::virtual_column_update());
+        return Err(DbError::Rule(trixdb_core::Rule::VirtualColumnWrite(trixdb_core::WriteKind::Update)));
     }
     if catalog
         .column_identity(table.id, &table.columns[column].name)
         .is_some_and(|identity| identity.generation == IdentityGeneration::Always)
     {
-        return Err(raise::identity_always_update());
+        return Err(DbError::Rule(trixdb_core::Rule::IdentityAlwaysWrite(trixdb_core::WriteKind::Update)));
     }
     Ok(())
 }
@@ -502,10 +505,10 @@ impl InsertProgram {
                 InputCell::Omitted | InputCell::DefaultKeyword => None,
             };
             if supplied.is_some() && self.virtuals.contains(index) {
-                return Err(raise::virtual_column_insert());
+                return Err(DbError::Rule(trixdb_core::Rule::VirtualColumnWrite(trixdb_core::WriteKind::Insert)));
             }
             if supplied.is_some() && self.always[index] {
-                return Err(raise::identity_always_insert());
+                return Err(DbError::Rule(trixdb_core::Rule::IdentityAlwaysWrite(trixdb_core::WriteKind::Insert)));
             }
             let auto = self.auto.as_ref().filter(|(at, _)| *at == index);
             let generates = |value: &Value| match auto {
@@ -926,6 +929,7 @@ pub(crate) fn update_tracked(
     }
     let mut affected = 0u64;
     for (visited, located) in rows.into_iter().enumerate() {
+        crate::fault_row::note(visited);
         // Same cooperative contract as the insert loop (G): long updates
         // must observe client breaks and must not starve the wire task.
         if visited.is_multiple_of(256) {
@@ -1020,6 +1024,7 @@ pub(crate) fn update_tracked(
             affected += 1;
         }
     }
+    crate::fault_row::clear_row();
     constraints.finish(txn, &env.cancel)?;
     if let Some(triggers) = &triggers {
         triggers.statement(txn, &table, TriggerTiming::After, TriggerEvent::Update, &changed)?;
@@ -2202,7 +2207,7 @@ pub(crate) fn merge_tracked(
                         .filter(|i| !table.columns[*i].hidden)
                         .ok_or_else(|| DbError::ColumnNotFound(col_name.clone()))?;
                     if on_columns.contains(&col_idx) {
-                        return Err(raise::merge_updates_on_column(&col_name));
+                        return Err(DbError::Rule(trixdb_core::Rule::MergeUpdatesJoinColumn(col_name.to_string())));
                     }
                     check_assignable(env.catalog, &table, &virtuals, col_idx)?;
                     let expr = binder.bind(&assignment.value, &combined_scope)?;
@@ -2360,7 +2365,7 @@ pub(crate) fn merge_tracked(
     }
 
     // Execute WHEN MATCHED clauses.
-    let unstable = raise::merge_unstable_rows;
+    let unstable = || DbError::Rule(trixdb_core::Rule::MergeUnstableRows);
     for (t_idx, matched_sources) in target_matches.iter().enumerate() {
       // A target row may be changed by one source row only.
       let mut changed = false;

@@ -426,10 +426,7 @@ impl<R: AsyncRuntime> BackendSession for TrixdbBackend<R> {
                                 }
                                 Ok(Reply::Affected(mutation.affected))
                             }
-                            Err(failure) => Err(Error::Backend {
-                                detail: format!("{} (batch row {})", failure.error, failure.row),
-                                position: None,
-                            }),
+                            Err(failure) => Err(crate::convert::batch_failure_error(&failure)),
                         }
                     })
                     .await

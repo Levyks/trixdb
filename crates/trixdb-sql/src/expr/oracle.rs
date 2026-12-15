@@ -135,7 +135,7 @@ fn num_to_interval(values: &[Value], day_second: bool) -> Result<Value, DbError>
     };
     let amount = numeric_binary(&values[0], &Value::Int64(scale), NumericOp::Mul)?;
     let out_of_range = || DbError::OutOfRange {
-        domain: trixdb_core::RangeDomain::IntervalLeading { precision: 0 },
+        domain: trixdb_core::RangeDomain::IntervalLeading { precision: None },
         column: None,
     };
     let amount = match amount {

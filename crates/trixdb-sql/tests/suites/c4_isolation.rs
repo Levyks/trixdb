@@ -135,7 +135,7 @@ fn read_only_transactions_refuse_dml() {
     session.execute("SET TRANSACTION READ ONLY", &[]).unwrap();
     assert!(matches!(
         session.execute("INSERT INTO ro_t VALUES (1)", &[]),
-        Err(trixdb_core::DbError::Oracle { code: 1456, .. })
+        Err(trixdb_core::DbError::ReadOnlyTransaction)
     ));
     session.commit().unwrap();
     session.execute("INSERT INTO ro_t VALUES (1)", &[]).unwrap();

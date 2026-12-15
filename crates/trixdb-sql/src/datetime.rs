@@ -222,19 +222,28 @@ pub fn interval_ds_to_string(micros: i64) -> String {
 /// (ORA-01839).
 pub fn shift_months(micros: i64, months: i64) -> Result<i64, DbError> {
     use chrono::Datelike;
-    let invalid_date = || DbError::InvalidTemporal {
-        fault: trixdb_core::TemporalFault::DayInvalidForMonth,
-        text: String::new(),
+    let out_of_range = |text: String| DbError::InvalidTemporal {
+        fault: trixdb_core::TemporalFault::YearOutOfRange,
+        text,
     };
     let dt = chrono::DateTime::from_timestamp_micros(micros)
-        .ok_or_else(invalid_date)?
+        .ok_or_else(|| out_of_range(format!("{micros}us")))?
         .naive_utc();
     let total = i64::from(dt.year()) * 12 + i64::from(dt.month0()) + months;
-    let year = i32::try_from(total.div_euclid(12)).map_err(|_| invalid_date())?;
+    let year = i32::try_from(total.div_euclid(12))
+        .map_err(|_| out_of_range(format!("year {}", total.div_euclid(12))))?;
     let month = total.rem_euclid(12) as u32 + 1;
+    // A month the calendar cannot represent is a year problem; a missing day
+    // inside a representable month is the day problem.
+    if chrono::NaiveDate::from_ymd_opt(year, month, 1).is_none() {
+        return Err(out_of_range(format!("year {year}")));
+    }
     chrono::NaiveDate::from_ymd_opt(year, month, dt.day())
         .map(|date| date.and_time(dt.time()).and_utc().timestamp_micros())
-        .ok_or_else(invalid_date)
+        .ok_or_else(|| DbError::InvalidTemporal {
+            fault: trixdb_core::TemporalFault::DayInvalidForMonth,
+            text: format!("{year}-{month:02}-{:02}", dt.day()),
+        })
 }
 
 /// Parse the ISO-ish timestamp forms accepted implicitly by the engine.

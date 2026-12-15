@@ -597,7 +597,7 @@ pub fn coerce_value(value: Value, target: &DataType) -> Result<Value, DbError> {
 fn check_leading(leading: u64, precision: u8) -> Result<(), DbError> {
     if leading >= 10u64.pow(u32::from(precision)) {
         return Err(DbError::OutOfRange {
-            domain: RangeDomain::IntervalLeading { precision },
+            domain: RangeDomain::IntervalLeading { precision: Some(precision) },
             column: None,
         });
     }
@@ -756,7 +756,7 @@ fn temporal_binary(left: &Value, right: &Value, op: NumericOp) -> Result<Option<
         _ => return Ok(None),
     };
     let overflow = || DbError::OutOfRange {
-        domain: RangeDomain::IntervalLeading { precision: 0 },
+        domain: RangeDomain::IntervalLeading { precision: None },
         column: None,
     };
     let shift_micros = |micros: i64, delta: i64| {

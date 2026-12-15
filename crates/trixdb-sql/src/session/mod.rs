@@ -304,6 +304,7 @@ impl Engine {
             admission_recorder: None,
             txn_scope: TxnScope::Idle,
             invalidated: false,
+            invalidated_batch: None,
             namespace_ensured: false,
             pinned_catalog: None,
             cancel_handle: crate::cancel::CancelHandle::default(),
@@ -791,6 +792,8 @@ pub struct Session {
     /// invalidated session rejects everything â€” there is no automatic retry,
     /// because retrying could double-apply the uncertain writes.
     pub(super) invalidated: bool,
+    /// Batch id of the ambiguous commit that invalidated the session.
+    pub(super) invalidated_batch: Option<u64>,
     pub(super) sequence_currval: crate::seqproj::SequenceCurrval,
     /// The current transaction is a private DDL transaction started after
     /// the Oracle implicit precommit (E1). This marker never grants any
