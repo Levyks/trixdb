@@ -82,8 +82,25 @@ pub(crate) struct StatementEnv<'a> {
     pub(crate) rc_retry: std::sync::Arc<std::sync::atomic::AtomicBool>,
     /// Nesting of trigger bodies that issued DML which fired further triggers.
     pub(crate) trigger_depth: std::cell::Cell<usize>,
-    /// The principal id the statement is authorized as (see `ReadContext`).
-    pub(crate) principal: Option<u64>,
+}
+
+impl<'a> StatementEnv<'a> {
+    /// The same environment with another session configuration (the schema of
+    /// a stored unit's frame). The trigger nesting depth carries over.
+    fn with_config<'b>(&'b self, config: &'b SessionConfig) -> StatementEnv<'b> {
+        StatementEnv {
+            engine: self.engine,
+            config,
+            catalog: self.catalog,
+            catalog_pin: self.catalog_pin,
+            cancel: self.cancel.clone(),
+            pending_stat_churn: self.pending_stat_churn,
+            read_committed: self.read_committed,
+            snapshot_seq: self.snapshot_seq,
+            rc_retry: std::sync::Arc::clone(&self.rc_retry),
+            trigger_depth: std::cell::Cell::new(self.trigger_depth.get()),
+        }
+    }
 }
 
 /// Runs trigger bodies for one statement: each body's SQL executes through
@@ -99,6 +116,7 @@ impl crate::trigger::TriggerDriver for SessionTriggers<'_, '_> {
     fn run(
         &self,
         txn: &mut Transaction,
+        owner: &str,
         header: &crate::plsql::TriggerHeader,
         event: crate::plsql::TriggerEvent,
         old: Option<Vec<(String, Value)>>,
@@ -113,9 +131,14 @@ impl crate::trigger::TriggerDriver for SessionTriggers<'_, '_> {
             });
         }
         self.env.trigger_depth.set(depth + 1);
+        // A trigger body always runs with the rights of the schema that owns
+        // the trigger, whoever fired it, on the security view of the firing
+        // statement. Session restrictions carry over.
+        let frame = self.authorized.context().definer(owner);
         let mut host = TriggerHost {
             env: self.env,
             authorized: self.authorized,
+            frames: crate::rights::Frames::new(frame),
             txn,
             sequence_currval: crate::seqproj::SequenceCurrval::default(),
             output: crate::plsql::DbmsOutputBuffer::new(),
@@ -131,6 +154,10 @@ impl crate::trigger::TriggerDriver for SessionTriggers<'_, '_> {
 struct TriggerHost<'a, 'e> {
     env: &'a StatementEnv<'e>,
     authorized: &'a Authorized<'a>,
+    /// The rights of the unit running now, innermost last: the trigger's
+    /// owner, then the owner of each stored unit its body calls. They also
+    /// decide the schema the body's names resolve in.
+    frames: crate::rights::Frames,
     txn: &'a mut Transaction,
     sequence_currval: crate::seqproj::SequenceCurrval,
     output: crate::plsql::DbmsOutputBuffer,
@@ -142,7 +169,7 @@ impl TriggerHost<'_, '_> {
         let parsed = crate::parser::parse_statement(sql, self.env.config.dialect)?;
         let nested = Authorized::authorize_nested(
             self.authorized,
-            &self.env.config.user,
+            self.frames.current(),
             self.env.config,
             &parsed,
         )?;
@@ -213,15 +240,23 @@ impl crate::plsql::PlsqlHost for TriggerHost<'_, '_> {
     }
 
     fn schema_name(&self) -> &str {
-        &self.env.config.schema
+        self.frames.schema(&self.env.config.schema)
     }
 
     fn stored_subprogram(&mut self, name: &str) -> Result<Option<crate::plsql::StoredCode>, DbError> {
         Ok(crate::routine::resolve_callable(
             self.env.catalog,
-            &self.env.config.schema,
+            self.frames.schema(&self.env.config.schema),
             &name.to_uppercase(),
         ))
+    }
+
+    fn enter_routine(&mut self, unit: &crate::plsql::UnitIdentity) -> Result<(), DbError> {
+        self.frames.enter(unit)
+    }
+
+    fn leave_routine(&mut self) {
+        self.frames.leave();
     }
 }
 
@@ -236,10 +271,10 @@ impl Session {
         // only; the detection is lexical (first significant word).
         if matches!(self.config.dialect, trixdb_core::Dialect::Oracle) {
             if crate::plsql::is_plsql_block(sql) {
-                return self.execute_block(sql, binds);
+                return self.execute_admitted_block(sql, binds, None);
             }
             if let Some(block) = crate::plsql::call_statement_as_block(sql) {
-                return self.execute_block(&block, binds);
+                return self.execute_admitted_block(&block, binds, crate::plsql::call_target(sql));
             }
         }
         if matches!(self.config.dialect, trixdb_core::Dialect::MySql)
@@ -366,27 +401,21 @@ impl Session {
                 self.instrumentation
                     .stats
                     .count(&self.instrumentation.stats.parse_cache_hits, 1);
-                if let Some(nb) = norm_binds
+                if let Some(nb) = norm_binds.clone()
                     && binds.is_empty()
                 {
                     self.repair_pending_statement()?;
                     return Ok((text, parsed, Cow::Owned(nb.to_vec())));
                 }
-                if binds.len() < parsed.bind_layout.arity {
-                    return Err(DbError::TypeMismatch(format!(
-                        "statement requires {} bind values, but only {} were supplied",
-                        parsed.bind_layout.arity,
-                        binds.len()
-                    )));
-                }
-                if binds
-                    .iter()
-                    .any(|value| matches!(value, Value::Float64(v) if !v.is_finite()))
-                {
-                    return Err(DbError::TypeMismatch(
-                        "non-finite FLOAT bind values are not supported".to_string(),
-                    ));
-                }
+                // A text that was normalized had no placeholders of its own: the
+                // arity of the text the client sent is zero, whatever the
+                // normalized parse needs.
+                let sent_arity = if norm_binds.is_some() {
+                    0
+                } else {
+                    parsed.bind_layout.arity
+                };
+                check_exact_bind_arity(sent_arity, binds)?;
                 self.repair_pending_statement()?;
                 return Ok((text, parsed, Cow::Borrowed(binds)));
             }
@@ -437,21 +466,7 @@ impl Session {
             self.instrumentation
                 .stats
                 .count(&self.instrumentation.stats.parse_cache_hits, 1);
-            if binds.len() < parsed.bind_layout.arity {
-                return Err(DbError::TypeMismatch(format!(
-                    "statement requires {} bind values, but only {} were supplied",
-                    parsed.bind_layout.arity,
-                    binds.len()
-                )));
-            }
-            if binds
-                .iter()
-                .any(|value| matches!(value, Value::Float64(v) if !v.is_finite()))
-            {
-                return Err(DbError::TypeMismatch(
-                    "non-finite FLOAT bind values are not supported".to_string(),
-                ));
-            }
+            check_exact_bind_arity(parsed.bind_layout.arity, binds)?;
             self.repair_pending_statement()?;
             return Ok((text, parsed));
         }
@@ -479,24 +494,10 @@ impl Session {
         // normalized away in the TNS adapter, never tolerated here. The
         // initial parse's layout is authoritative because the sequence
         // rewrite only substitutes literals and cannot add occurrences.
-        if binds.len() != initially_parsed.bind_layout.arity {
-            return Err(DbError::TypeMismatch(format!(
-                "statement requires exactly {} bind values, but {} were supplied",
-                initially_parsed.bind_layout.arity,
-                binds.len()
-            )));
-        }
         // Non-finite floats cannot participate in any comparison domain and
         // are rejected at the bind boundary rather than leaking into storage,
         // keys or expression evaluation.
-        if binds
-            .iter()
-            .any(|value| matches!(value, Value::Float64(v) if !v.is_finite()))
-        {
-            return Err(DbError::TypeMismatch(
-                "non-finite FLOAT bind values are not supported".to_string(),
-            ));
-        }
+        check_exact_bind_arity(initially_parsed.bind_layout.arity, binds)?;
         // Sequence pseudocolumn references no longer rewrite the SQL text:
         // they bind as typed references and allocate per row at the async
         // statement boundary (Q2.2).
@@ -767,9 +768,9 @@ impl Session {
         if is_ddl {
             // Oracle implicit pre-commit of preceding user work. This is a
             // normal DML commit: shared admission and staleness validation
-            // apply to it.
-            self.note(AdmissionEvent::PreCommit);
-            self.commit()?;
+            // apply to it. The ordering lives in one place:
+            // `Session::precommit_before_ddl`.
+            self.precommit_before_ddl(true)?;
         }
         // Destructive DDL holds exclusive schema admission across the fresh
         // snapshot, the whole build/backfill and the publishing commit. No
@@ -822,7 +823,7 @@ impl Session {
                         .as_ref()
                         .map(|pin| pin.generation())
                         .unwrap_or_else(|| self.engine.inner.catalog.generation());
-                    match self.text_cache.logical_template_get(sql, generation) {
+                    match self.text_cache.logical_template_get(sql, generation, &self.config.schema) {
                         Some(cached) => (cached, false),
                         None => (None, true),
                     }
@@ -843,18 +844,24 @@ impl Session {
                 .clone()
                 .unwrap_or_else(|| self.engine.inner.catalog.pin());
             let fresh;
+            // A batch's token covers its rows only on the cut it was issued
+            // for. A row that restarts, or follows a restart that took a new
+            // cut (READ COMMITTED refreshes the pin), authorizes again.
             let authorized: &Authorized<'_> = match inherited {
-                Some(batch) if attempt == 0 => batch,
+                Some(batch) if attempt == 0 && batch.covers(&pinned) => batch,
                 _ => match self.authorize(permit, &pinned, &parsed) {
                     Ok(token) => {
                         fresh = token;
                         &fresh
                     }
                     Err(error) => {
+                        // Refused: the transaction this statement opened is
+                        // gone again, one that held work before it is as it
+                        // was.
                         if is_ddl {
                             self.discard_ddl_private_txn();
-                        } else if self.effective_autocommit() {
-                            self.rollback()?;
+                        } else {
+                            self.discard_opened_transaction(scope_was_idle);
                         }
                         return Err(error);
                     }
@@ -913,7 +920,6 @@ impl Session {
                         snapshot_seq,
                         rc_retry: std::sync::Arc::clone(&rc_retry),
                         trigger_depth: std::cell::Cell::new(0),
-                        principal: authorized.principal(),
                     },
                     authorized,
                     txn,
@@ -943,7 +949,7 @@ impl Session {
             });
             if compile_template && let Some(compiled_tpl) = newly_compiled_template {
                 self.text_cache
-                    .set_logical_template(sql, pinned.generation(), compiled_tpl);
+                    .set_logical_template(sql, pinned.generation(), &self.config.schema, compiled_tpl);
             }
             let st_exec_end = st_clock();
             if attempt == 0 {
@@ -1009,18 +1015,18 @@ impl Session {
                     } else if self.effective_autocommit() {
                         self.commit()?;
                     }
-                    self.config.row_count = match &result {
-                        StatementOutput::Done(DoneOutput::Affected(n)) => {
-                            i64::try_from(*n).unwrap_or(i64::MAX)
+                    // A row of a batch publishes nothing: the batch publishes
+                    // its total once, the same way on every path.
+                    if inherited.is_none() {
+                        self.config.row_count = match &result {
+                            StatementOutput::Done(DoneOutput::Affected(n)) => {
+                                i64::try_from(*n).unwrap_or(i64::MAX)
+                            }
+                            _ => -1,
+                        };
+                        if let Some(id) = self.sequence_currval.generated_id {
+                            self.publish_last_insert_id(id);
                         }
-                        _ => -1,
-                    };
-                    if let Some(id) = self.sequence_currval.generated_id
-                        && id != self.config.last_insert_id
-                    {
-                        // Cached plans bake session values.
-                        self.config.last_insert_id = id;
-                        self.text_cache = TextCache::new();
                     }
                     if let StatementOutput::Stream { cancel: slot, .. } = &mut result
                         && !in_block
@@ -1177,22 +1183,7 @@ impl Session {
     ) -> Result<crate::prepared::Execution, DbError> {
         self.validate_handle(stmt)?;
         let compiled = &stmt.inner;
-        let layout = &compiled.parsed.bind_layout;
-        if args.len() != layout.arity {
-            return Err(DbError::TypeMismatch(format!(
-                "statement requires exactly {} bind values, but {} were supplied",
-                layout.arity,
-                args.len()
-            )));
-        }
-        if args
-            .iter()
-            .any(|value| matches!(value, Value::Float64(v) if !v.is_finite()))
-        {
-            return Err(DbError::TypeMismatch(
-                "non-finite FLOAT bind values are not supported".to_string(),
-            ));
-        }
+        check_exact_bind_arity(compiled.parsed.bind_layout.arity, args)?;
         let result = self.execute_parsed_core_with(
             &compiled.sql,
             Arc::clone(&compiled.parsed),
@@ -1292,6 +1283,8 @@ impl Session {
                     )),
                 });
             }
+            check_exact_bind_arity(arity, args)
+                .map_err(|error| crate::prepared::BatchFailure { row: index, error })?;
         }
         self.repair_pending_statement()
             .map_err(|error| crate::prepared::BatchFailure { row: 0, error })?;
@@ -1328,7 +1321,7 @@ impl Session {
         authorized: &Authorized<'_>,
         stmt: &crate::prepared::Prepared,
         args: &[Value],
-    ) -> Result<u64, DbError> {
+    ) -> Result<(u64, Option<u64>), DbError> {
         if args
             .iter()
             .any(|value| matches!(value, Value::Float64(v) if !v.is_finite()))
@@ -1351,11 +1344,33 @@ impl Session {
                 template: compiled.logical_template.clone(),
             },
         )?;
-        self.sequence_currval.generated_id = None;
-        Ok(match output {
-            StatementOutput::Done(DoneOutput::Affected(affected)) => affected,
-            _ => 0,
-        })
+        let generated = self.sequence_currval.generated_id.take();
+        self.note_rows(BatchPath::PerStatement, 1);
+        Ok((
+            match output {
+                StatementOutput::Done(DoneOutput::Affected(affected)) => affected,
+                _ => 0,
+            },
+            generated,
+        ))
+    }
+
+    /// What a finished batch leaves in the session: the same on every path,
+    /// published once. `ROW_COUNT` is the batch's total and `LAST_INSERT_ID`
+    /// the first id the batch generated.
+    fn publish_batch_status(&mut self, affected: u64, first_generated: Option<u64>) {
+        self.config.row_count = i64::try_from(affected).unwrap_or(i64::MAX);
+        if let Some(id) = first_generated {
+            self.publish_last_insert_id(id);
+        }
+    }
+
+    /// Cached plans bake session values, so a new id drops them.
+    fn publish_last_insert_id(&mut self, id: u64) {
+        if id != self.config.last_insert_id {
+            self.config.last_insert_id = id;
+            self.text_cache = TextCache::new();
+        }
     }
 
     fn execute_batch(
@@ -1372,6 +1387,12 @@ impl Session {
         let fail = |error| crate::prepared::BatchFailure { row: 0, error };
         // Admission precedes the transaction: a refused batch opens nothing.
         let permit = self.admit(stmt.inner.parsed.effects()).map_err(fail)?;
+        // The namespace registers exactly as the per-statement driver does it:
+        // before the cut for the embedded owner, after authorization for a
+        // restricted user.
+        if !self.restricted() {
+            self.register_namespace(&permit).map_err(fail)?;
+        }
         let read_committed = self.effective_isolation() == IsolationLevel::ReadCommitted;
         let had_txn = self.txn.is_some();
         self.ensure_txn().map_err(fail)?;
@@ -1398,6 +1419,7 @@ impl Session {
         let saved_batch_churn = self.pending_stat_churn.clone();
         self.saved_stat_churn = Some(saved_batch_churn.clone());
         let mut affected_total = 0u64;
+        let mut first_generated: Option<u64> = None;
         let mut failure: Option<crate::prepared::BatchFailure> = None;
         // The same handle checks as a single execution, then one privilege
         // check for the batch's catalog cut. Both execution paths below run
@@ -1429,7 +1451,15 @@ impl Session {
         } else {
             None
         };
-        if let Some(authorized) = &authorized {
+        if authorized.is_some()
+            && self.restricted()
+            && let Err(error) = self.register_namespace(&permit)
+        {
+            failure = Some(fail(error));
+        }
+        if failure.is_none()
+            && let Some(authorized) = &authorized
+        {
             // E9d fast path: a single-row VALUES insert drives the whole batch
             // through one compiled program: table resolution, target columns
             // and default expressions compile once, and rows share one
@@ -1445,7 +1475,15 @@ impl Session {
             };
             if let Some(insert) = insert_ast {
                 let layout = stmt.inner.parsed.bind_layout.clone();
-                match self.drive_insert_batch(authorized, &insert, rows, &layout) {
+                match self.drive_insert_batch(
+                    &permit,
+                    authorized,
+                    &stmt.inner.parsed,
+                    &insert,
+                    rows,
+                    &layout,
+                    &mut first_generated,
+                ) {
                     Ok(affected) => affected_total = affected,
                     Err(batch_failure) => failure = Some(batch_failure),
                 }
@@ -1460,8 +1498,11 @@ impl Session {
                         std::thread::yield_now();
                     }
                     match self.run_batch_row(&permit, authorized, stmt, args) {
-                        Ok(affected) => {
+                        Ok((affected, generated)) => {
                             affected_total = affected_total.saturating_add(affected);
+                            if first_generated.is_none() {
+                                first_generated = generated;
+                            }
                             self.notify_first_batch_write(index);
                         }
                         Err(error) => {
@@ -1485,9 +1526,7 @@ impl Session {
                     }
                     self.pending_stat_churn =
                         self.saved_stat_churn.take().unwrap_or(saved_batch_churn);
-                    if !had_txn {
-                        self.rollback().map_err(fail)?;
-                    }
+                    self.discard_opened_transaction(!had_txn);
                     return self.execute_batch(stmt, rows, restarts + 1);
                 }
                 Ok(true) => failure = Some(fail(DbError::SerializationConflict)),
@@ -1506,11 +1545,11 @@ impl Session {
                     });
                 }
                 self.pending_stat_churn = self.saved_stat_churn.take().unwrap_or(saved_batch_churn);
-                // Rolling back the batch frame leaves the transaction empty;
-                // an implicit autocommit transaction has no reason to exist.
-                if autocommit {
-                    let _ = self.rollback();
-                }
+                // Rolling back the batch frame leaves the transaction empty; one
+                // this batch opened has no reason to exist, whether or not
+                // autocommit is on. A transaction that was open before the
+                // batch keeps its work.
+                self.discard_opened_transaction(!had_txn);
                 Err(failure)
             }
             None => {
@@ -1520,6 +1559,7 @@ impl Session {
                 }
                 self.saved_stat_churn = None;
                 self.note(AdmissionEvent::Executed);
+                self.publish_batch_status(affected_total, first_generated);
                 if autocommit && let Err(error) = self.commit() {
                     return Err(crate::prepared::BatchFailure { row: 0, error });
                 }
@@ -1539,26 +1579,28 @@ impl Session {
     /// inside the caller's batch statement frame. The first failing row
     /// stops the batch with its exact index; undo of every earlier row is
     /// the caller's batch-frame rollback, matching per-row dispatch exactly.
+    #[allow(clippy::too_many_arguments)]
     fn drive_insert_batch(
         &mut self,
+        permit: &Permit,
         authorized: &Authorized<'_>,
+        parsed: &ParsedStatement,
         insert: &sqlparser::ast::Insert,
         rows: &[Vec<Value>],
         layout: &crate::params::BindLayout,
+        first_generated: &mut Option<u64>,
     ) -> Result<u64, crate::prepared::BatchFailure> {
         // The handle was validated and the batch authorized for this cut by
-        // `execute_batch`; those per-statement constants cover every row.
+        // `execute_batch`; those per-statement constants cover every row. If
+        // the transaction's cut has moved since, the batch is authorized again
+        // on the cut it runs on instead of failing.
         let pinned = self
             .pinned_catalog
             .clone()
             .unwrap_or_else(|| self.engine.inner.catalog.pin());
         if !authorized.covers(&pinned) {
-            return Err(crate::prepared::BatchFailure {
-                row: 0,
-                error: DbError::Internal(
-                    "batch was authorized against a different catalog cut".into(),
-                ),
-            });
+            self.authorize(permit, &pinned, parsed)
+                .map_err(|error| crate::prepared::BatchFailure { row: 0, error })?;
         }
         let program = crate::dml::InsertProgram::compile(&pinned, &self.config, insert).map_err(
             |error| crate::prepared::BatchFailure { row: 0, error },
@@ -1687,6 +1729,10 @@ impl Session {
                 match row_result {
                     Ok(()) => {
                         affected += 1;
+                        if first_generated.is_none() {
+                            *first_generated = self.sequence_currval.generated_id.take();
+                        }
+                        self.note_rows(BatchPath::CompiledCells, 1);
                         self.notify_first_batch_write(index);
                     }
                     Err(error) => {
@@ -1739,6 +1785,10 @@ impl Session {
             match row_result {
                 Ok(()) => {
                     affected += 1;
+                    if first_generated.is_none() {
+                        *first_generated = self.sequence_currval.generated_id.take();
+                    }
+                    self.note_rows(BatchPath::CompiledProgram, 1);
                     self.notify_first_batch_write(index);
                 }
                 Err(error) => {
@@ -1883,6 +1933,17 @@ impl Session {
         prepared_query: PreparedQuery<'_>,
         stat_churn_out: &mut Vec<(u32, u64)>,
     ) -> Result<(StatementOutput, Vec<u64>), DbError> {
+        // Names resolve in the schema of the frame the statement runs in (the
+        // owner's inside a definer unit), whatever host issued it.
+        let scoped_config = authorized.rights().scoped_config(env.config);
+        let scoped_env;
+        let env = match &scoped_config {
+            std::borrow::Cow::Owned(config) => {
+                scoped_env = env.with_config(config);
+                &scoped_env
+            }
+            std::borrow::Cow::Borrowed(_) => env,
+        };
         let engine = env.engine;
         let config = env.config;
         let catalog_state = env.catalog;
@@ -1907,6 +1968,7 @@ impl Session {
             snapshot_seq: env.snapshot_seq,
             retry_flag: Some(env.rc_retry.as_ref()),
             triggers: Some(&triggers),
+            rights: authorized.context(),
         };
         match parsed.extension.as_deref() {
             Some(StatementExtension::Ddl(command)) => {
@@ -2049,7 +2111,6 @@ impl Session {
                     layout: &parsed.bind_layout,
                     partition_trace: None,
                     explain_only: false,
-                    principal: env.principal,
                     view_path: &[],
                     instr: Some(std::sync::Arc::clone(instr)),
                     cancel: env.cancel.clone(),
@@ -2060,6 +2121,7 @@ impl Session {
                     pending_stat_churn: Some(env.pending_stat_churn),
                     for_update,
                     cte_rows: &[],
+                    rights: authorized.context(),
                 };
                 if let Some(handle) = lock_handle {
                     let drain_res: Result<StatementOutput, DbError> = (|| {
@@ -2201,7 +2263,6 @@ impl Session {
                         layout: &parsed.bind_layout,
                         partition_trace: Some(&trace),
                         explain_only: true,
-                    principal: env.principal,
                         view_path: &[],
                         instr: Some(std::sync::Arc::clone(prepared_query.instr)),
                         cancel: env.cancel.clone(),
@@ -2212,6 +2273,7 @@ impl Session {
                         pending_stat_churn: Some(env.pending_stat_churn),
                         for_update: None,
                         cte_rows: &[],
+                        rights: authorized.context(),
                     };
                     // Build and validate the ordinary physical plan, including
                     // access-path selection and pruning, but do not pull rows.
@@ -2320,6 +2382,7 @@ impl Session {
                         env.rc_retry.as_ref(),
                     )),
                     Some(&triggers),
+                    authorized.context(),
                 )?;
                 stat_churn_out.push((table_id, affected));
                 Ok((
@@ -2348,6 +2411,7 @@ impl Session {
                     &engine.inner.storage,
                     catalog_state,
                     config,
+                    &authorized.context(),
                     create,
                     parsed.partition_clause.as_ref(),
                     Some(&parsed.create_hints),
@@ -2363,12 +2427,20 @@ impl Session {
                     &engine.inner.storage,
                     catalog_state,
                     config,
+                    &authorized.context(),
                     create,
                 )?;
                 Ok((StatementOutput::Done(DoneOutput::Affected(0)), Vec::new()))
             }
             Statement::CreateView(create) => {
-                create_view(txn, &engine.inner.storage, catalog_state, config, create)?;
+                create_view(
+                    txn,
+                    &engine.inner.storage,
+                    catalog_state,
+                    config,
+                    &authorized.context(),
+                    create,
+                )?;
                 Ok((StatementOutput::Done(DoneOutput::Affected(0)), Vec::new()))
             }
             Statement::CreateIndex(create) => {
@@ -2521,6 +2593,29 @@ impl Session {
             ))),
         }
     }
+}
+
+/// The one bind-boundary check every entry path runs before any effect (text on
+/// first sight and from the cache, prepared handles, batch rows): the number of
+/// values is exactly the number of placeholders, and no float is non-finite
+/// (it can never enter a comparison domain, a key or an expression).
+pub(crate) fn check_exact_bind_arity(arity: usize, binds: &[Value]) -> Result<(), DbError> {
+    if binds.len() != arity {
+        return Err(DbError::TypeMismatch(format!(
+            "statement requires exactly {} bind values, but {} were supplied",
+            arity,
+            binds.len()
+        )));
+    }
+    if binds
+        .iter()
+        .any(|value| matches!(value, Value::Float64(v) if !v.is_finite()))
+    {
+        return Err(DbError::TypeMismatch(
+            "non-finite FLOAT bind values are not supported".to_string(),
+        ));
+    }
+    Ok(())
 }
 
 /// Human-readable statement family for precise direct-only prepare errors.
@@ -2786,7 +2881,6 @@ fn instead_of_insert(
                 layout,
                 partition_trace: None,
                 explain_only: false,
-                    principal: env.principal,
                 view_path: &[],
                 instr: None,
                 cancel: env.cancel.clone(),
@@ -2797,6 +2891,7 @@ fn instead_of_insert(
                 pending_stat_churn: None,
                 for_update: None,
                 cte_rows: &[],
+                rights: triggers.authorized.context(),
             };
             let (_, rows) = crate::planner::collect_planned(source, &ctx)?;
             rows.into_iter().map(|row| row.values).collect()
@@ -2804,8 +2899,12 @@ fn instead_of_insert(
     };
     let headers: Vec<_> = crate::trigger::triggers_on(env.catalog, schema, name)
         .iter()
-        .filter_map(|unit| crate::plsql::parse_trigger(&unit.source).ok())
-        .filter(|header| {
+        .filter_map(|unit| {
+            crate::plsql::parse_trigger(&unit.source)
+                .ok()
+                .map(|header| (header, unit.schema.clone()))
+        })
+        .filter(|(header, _)| {
             header.timing == crate::plsql::TriggerTiming::InsteadOf
                 && header
                     .events
@@ -2829,8 +2928,15 @@ fn instead_of_insert(
         for (index, value) in targets.iter().zip(values) {
             image[*index].1 = crate::values::coerce_value(value, &view.columns[*index].data_type)?;
         }
-        for header in &headers {
-            triggers.run(txn, header, crate::plsql::TriggerEvent::Insert, None, Some(image.clone()))?;
+        for (header, owner) in &headers {
+            triggers.run(
+                txn,
+                owner,
+                header,
+                crate::plsql::TriggerEvent::Insert,
+                None,
+                Some(image.clone()),
+            )?;
         }
         affected += 1;
     }

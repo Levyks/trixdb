@@ -2245,7 +2245,6 @@ fn bind_table_factor<'t>(
             layout: &parsed.bind_layout,
             partition_trace: ctx.partition_trace,
             explain_only: ctx.explain_only,
-            principal: ctx.principal,
             view_path: &view_path,
             instr: ctx.instr.clone(),
             cancel: ctx.cancel.clone(),
@@ -2256,6 +2255,9 @@ fn bind_table_factor<'t>(
             pending_stat_churn: ctx.pending_stat_churn,
             for_update: None,
             cte_rows: &[],
+            // A view runs with its owner's rights: stored functions in its
+            // body need EXECUTE for the owner, not for the caller.
+            rights: ctx.rights.definer(&view.schema),
         };
         let view_usage = analyze_query_column_usage(&query, child_ctx.config.dialect);
         let inner = bind_query(&query, &child_ctx, &view_usage)

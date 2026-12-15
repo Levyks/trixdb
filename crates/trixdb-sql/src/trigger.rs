@@ -19,9 +19,12 @@ use crate::values::coerce_column;
 /// Runs one trigger body against row images given as `(COLUMN, value)` pairs
 /// and returns the `NEW` image the body left behind.
 pub(crate) trait TriggerDriver {
+    /// `owner` is the schema that owns the trigger: its body always runs with
+    /// that schema's rights.
     fn run(
         &self,
         txn: &mut Transaction,
+        owner: &str,
         header: &TriggerHeader,
         event: TriggerEvent,
         old: Option<Vec<(String, Value)>>,
@@ -49,7 +52,8 @@ fn parse_cached(source: &str) -> Result<Arc<TriggerHeader>, DbError> {
 /// The triggers defined on one table and the driver that runs them.
 pub(crate) struct TableTriggers<'a> {
     driver: &'a dyn TriggerDriver,
-    list: Vec<Arc<TriggerHeader>>,
+    /// Each trigger with the schema that owns it.
+    list: Vec<(Arc<TriggerHeader>, String)>,
 }
 
 impl<'a> TableTriggers<'a> {
@@ -74,7 +78,7 @@ impl<'a> TableTriggers<'a> {
                 _ => continue,
             };
             if schema == table.schema && name == table.name {
-                list.push(header);
+                list.push((header, unit.schema.clone()));
             }
         }
         Ok((!list.is_empty()).then_some(Self { driver, list }))
@@ -105,12 +109,12 @@ impl<'a> TableTriggers<'a> {
         event: TriggerEvent,
         changed: &[usize],
     ) -> Result<(), DbError> {
-        for header in &self.list {
+        for (header, owner) in &self.list {
             if !header.for_each_row
                 && header.timing == timing
                 && Self::matches(header, table, event, changed)
             {
-                self.driver.run(txn, header, event, None, None)?;
+                self.driver.run(txn, owner, header, event, None, None)?;
             }
         }
         Ok(())
@@ -129,7 +133,7 @@ impl<'a> TableTriggers<'a> {
         old: Option<&[Value]>,
         mut new: Option<&mut Vec<Value>>,
     ) -> Result<(), DbError> {
-        for header in &self.list {
+        for (header, owner) in &self.list {
             if !header.for_each_row
                 || header.timing != timing
                 || !Self::matches(header, table, event, changed)
@@ -147,7 +151,9 @@ impl<'a> TableTriggers<'a> {
             };
             let old_image = old.map(image);
             let new_image = new.as_deref().map(|values| image(values));
-            let result = self.driver.run(txn, header, event, old_image, new_image)?;
+            let result = self
+                .driver
+                .run(txn, owner, header, event, old_image, new_image)?;
             // Only a BEFORE trigger's edits to NEW reach the row.
             if timing == TriggerTiming::Before
                 && let (Some(result), Some(values)) = (result, new.as_deref_mut())

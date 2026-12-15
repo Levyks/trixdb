@@ -400,7 +400,7 @@ impl MysqlCursor {
             return Ok(Self::empty(table, proj));
         }
         let user = session_user(ctx.session);
-        let access = scan_access(catalog, user, ctx.principal)?;
+        let access = scan_access(catalog, &ctx.rights)?;
         let access_ref = access.as_ref();
 
         let mut tables = Vec::new();

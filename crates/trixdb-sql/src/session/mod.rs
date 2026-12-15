@@ -9,7 +9,7 @@ pub mod prepared;
 mod temp;
 pub mod txn;
 
-pub use admission::AdmissionEvent;
+pub use admission::{AdmissionEvent, BatchPath};
 #[cfg(feature = "test-support")]
 pub use admission::AdmissionRecorder;
 pub(crate) use execute::statement_kind_name;
@@ -304,7 +304,7 @@ impl Engine {
             admission_recorder: None,
             txn_scope: TxnScope::Idle,
             invalidated: false,
-            namespace_ensured: false,
+            namespace_ensured: None,
             pinned_catalog: None,
             cancel_handle: trixdb_core::cancel::CancelHandle::default(),
             sequence_currval: crate::seqproj::SequenceCurrval::new(),
@@ -324,6 +324,7 @@ impl Engine {
             block_cancel: None,
             read_only: false,
             txn_read_only: false,
+            definer_frames: Vec::new(),
         }
     }
 
@@ -728,6 +729,14 @@ pub(super) enum SessionIdentity {
     Principal(u64),
 }
 
+/// A stored unit running inside this session: the rights it runs with and the
+/// current schema the session had before it started, restored when it ends.
+#[derive(Debug)]
+pub(super) struct DefinerFrame {
+    pub(super) rights: crate::rights::EffectiveRights,
+    pub(super) outer_schema: String,
+}
+
 pub struct Session {
     pub(super) engine: Engine,
     pub(super) config: SessionConfig,
@@ -735,6 +744,11 @@ pub struct Session {
     pub(super) opened_with: SessionConfig,
     /// Whose session this is; see [`SessionIdentity`]. Reset keeps it.
     pub(super) identity: SessionIdentity,
+    /// The rights of the stored units running inside this session's current
+    /// statement, innermost last (definer rights; see `crate::rights`). Empty
+    /// outside stored code. Never holds session restrictions: they are read
+    /// from the session when the rights are used.
+    pub(super) definer_frames: Vec<DefinerFrame>,
     pub(super) txn_scope: TxnScope,
     pub(super) txn: Option<Transaction>,
     /// Proof token of a statement frame left behind when an execute future is
@@ -783,7 +797,8 @@ pub struct Session {
     /// namespace registry. Registration is a one-time mini-transaction per
     /// schema per database; the flag merely avoids re-checking on every
     /// statement of this session.
-    pub(super) namespace_ensured: bool,
+    /// The schema whose namespace this session registered in storage.
+    pub(super) namespace_ensured: Option<String>,
     /// Immutable catalog cut pinned when the current transaction began (C3).
     /// Captured inside the same publication critical section as the storage
     /// snapshot, so object definitions and row visibility can never skew.

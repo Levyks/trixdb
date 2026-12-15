@@ -68,10 +68,6 @@ pub struct ReadContext<'a, 't> {
     /// The executor is never pulled in this mode; EXPLAIN uses it only to
     /// validate bindability and observe deterministic scan decisions.
     pub explain_only: bool,
-    /// The stable principal id of the created user the statement runs for
-    /// (`None` for the owner and development sessions), so dictionary
-    /// visibility resolves the same identity the statement was authorized as.
-    pub principal: Option<u64>,
     /// Canonical `(schema, view)` expansion chain. Views are re-planned from
     /// their stored SQL at execution time; this immutable path rejects direct
     /// and indirect recursive definitions without relying on a depth heuristic.
@@ -111,6 +107,10 @@ pub struct ReadContext<'a, 't> {
     /// Materialized recursive `WITH` results visible to the query being
     /// planned; a later entry shadows an earlier one.
     pub cte_rows: &'a [CteRows],
+    /// The rights stored code called from this statement runs under, with the
+    /// security view they were checked on. Always present: a context without a
+    /// session behind it says so with [`crate::rights::RightsContext::trusted`].
+    pub rights: std::sync::Arc<crate::rights::RightsContext>,
 }
 
 /// The rows a recursive common table expression name stands for.
@@ -149,7 +149,6 @@ impl<'a, 't> ReadContext<'a, 't> {
             layout: self.layout,
             partition_trace: self.partition_trace,
             explain_only: self.explain_only,
-            principal: self.principal,
             view_path: self.view_path,
             instr: self.instr.clone(),
             cancel: self.cancel.clone(),
@@ -160,6 +159,7 @@ impl<'a, 't> ReadContext<'a, 't> {
             pending_stat_churn: self.pending_stat_churn,
             for_update: self.for_update.clone(),
             cte_rows,
+            rights: self.rights.clone(),
         }
     }
 }

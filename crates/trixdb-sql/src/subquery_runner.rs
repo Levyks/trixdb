@@ -31,8 +31,8 @@ pub struct ScalarSubqueryRuntime {
     pub binds: Vec<Value>,
     pub layout: crate::params::BindLayout,
     pub cancel: trixdb_core::cancel::Cancel,
-    /// Principal id the enclosing statement was authorized as.
-    pub principal: Option<u64>,
+    /// The rights stored functions this statement calls run under.
+    pub(crate) rights: std::sync::Arc<crate::rights::RightsContext>,
 }
 
 /// One scalar subquery captured in a projection: the original query AST
@@ -129,7 +129,7 @@ impl SubqueryRunner for AstSubqueryRunner {
             layout: &self.runtime.layout,
             partition_trace: None,
             explain_only: false,
-            principal: self.runtime.principal,
+            rights: std::sync::Arc::clone(&self.runtime.rights),
             view_path: &[],
             instr: None,
             cancel: self.runtime.cancel.clone(),
@@ -197,7 +197,7 @@ impl SubqueryRunner for AstSubqueryRunner {
             layout: &self.runtime.layout,
             partition_trace: None,
             explain_only: false,
-            principal: self.runtime.principal,
+            rights: std::sync::Arc::clone(&self.runtime.rights),
             view_path: &[],
             instr: None,
             cancel: self.runtime.cancel.clone(),

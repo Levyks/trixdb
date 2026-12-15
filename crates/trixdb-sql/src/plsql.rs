@@ -57,19 +57,76 @@ pub fn call_statement_as_block(sql: &str) -> Option<String> {
     Some(format!("BEGIN {call}; END;"))
 }
 
+/// The name `CALL name(args)` or `EXEC name(args)` calls, as the catalog keys
+/// it (unquoted parts upper-cased, quoted parts as written), or `None` when
+/// `sql` is neither form or names nothing.
+pub fn call_target(sql: &str) -> Option<String> {
+    let rest = trixdb_core::sqltext::skip_leading_comments(sql).trim_start();
+    let word_end = rest.find(|c: char| c.is_whitespace())?;
+    if !matches!(
+        rest[..word_end].to_uppercase().as_str(),
+        "CALL" | "EXEC" | "EXECUTE"
+    ) {
+        return None;
+    }
+    let mut parts: Vec<String> = Vec::new();
+    let mut part = String::new();
+    let mut quoted = false;
+    for c in rest[word_end..].trim_start().chars() {
+        match c {
+            '"' => quoted = !quoted,
+            '.' if !quoted => parts.push(std::mem::take(&mut part)),
+            c if quoted => part.push(c),
+            c if c.is_alphanumeric() || matches!(c, '_' | '$' | '#') => {
+                part.extend(c.to_uppercase());
+            }
+            _ => break,
+        }
+    }
+    parts.push(part);
+    parts.retain(|part| !part.is_empty());
+    (!parts.is_empty()).then(|| parts.join("."))
+}
+
 /// The text of the `RETURN type` clause of a stored function's `CREATE` text.
 pub(crate) use staged::{
-    call_function_with_host, parse_trigger, validate_package_body, run_trigger, stored_return_type,
+    call_function_with_host, parse_trigger, run_trigger, stored_return_type,
+    unit_invoker_rights, validate_package_body,
 };
+
+/// Who owns a stored program unit and whose rights it runs with.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnitIdentity {
+    /// The schema that owns the unit.
+    pub owner: String,
+    /// The unit's name: the procedure or function, or the package.
+    pub name: String,
+    /// `AUTHID CURRENT_USER`: the unit runs with its caller's rights instead
+    /// of its owner's.
+    pub invoker_rights: bool,
+}
 
 /// Source a call name resolves to.
 #[derive(Debug, Clone)]
 pub enum StoredCode {
     /// The `CREATE` text of a standalone procedure or function.
-    Sub(String),
+    Sub { source: String, unit: UnitIdentity },
     /// The `CREATE PACKAGE BODY` text of the package the call names a member
     /// of, with the qualifier a sibling call is prefixed by.
-    Package { qualifier: String, source: String },
+    Package {
+        qualifier: String,
+        source: String,
+        unit: UnitIdentity,
+    },
+}
+
+impl StoredCode {
+    /// The program unit the code belongs to.
+    pub fn unit(&self) -> &UnitIdentity {
+        match self {
+            Self::Sub { unit, .. } | Self::Package { unit, .. } => unit,
+        }
+    }
 }
 
 /// When a trigger fires relative to its triggering statement or row.
@@ -314,17 +371,29 @@ mod staged {
 
         fn schema_name(&self) -> &str;
 
-        /// The `CREATE` text of the stored procedure or function `name` names,
-        /// or `None` when there is none.
         /// Make `package` the package bare function names in SQL resolve
         /// against; returns the previous one.
         fn enter_package(&mut self, _package: Option<String>) -> Option<String> {
             None
         }
 
+        /// The `CREATE` text of the stored procedure or function `name` names,
+        /// or `None` when there is none.
         fn stored_subprogram(&mut self, _name: &str) -> Result<Option<super::StoredCode>, DbError> {
             Ok(None)
         }
+
+        /// A stored subprogram of `unit` is about to run. The host checks that
+        /// the running rights may execute it and switches to the rights it
+        /// runs with (its owner's, or the caller's under `AUTHID
+        /// CURRENT_USER`). Every successful call is paired with one
+        /// [`PlsqlHost::leave_routine`].
+        fn enter_routine(&mut self, _unit: &super::UnitIdentity) -> Result<(), DbError> {
+            Ok(())
+        }
+
+        /// The subprogram entered last has finished, however it ended.
+        fn leave_routine(&mut self) {}
 
         /// The qualified table name and defining query of a materialized view.
         fn materialized_view(&mut self, _name: &str) -> Result<(String, String), DbError> {
@@ -925,6 +994,10 @@ mod staged {
         block: StagedBlock,
         /// The package qualifier of a package member.
         package: Option<String>,
+        /// The stored unit it was loaded from, which decides whose rights it
+        /// runs with. `None` for a subprogram that was never loaded from the
+        /// catalog.
+        unit: Option<super::UnitIdentity>,
     }
 
     #[derive(Debug, Clone)]
@@ -1453,6 +1526,7 @@ mod staged {
                 return_type,
                 block: block?,
                 package: None,
+                unit: None,
             })
         }
 
@@ -3770,8 +3844,10 @@ mod staged {
         name: &str,
     ) -> Result<String, DbError> {
         let sub = match code {
-            super::StoredCode::Sub(source) => StagedParser::new(source)?.parse_stored_sub()?,
-            super::StoredCode::Package { qualifier, source } => {
+            super::StoredCode::Sub { source, .. } => StagedParser::new(source)?.parse_stored_sub()?,
+            super::StoredCode::Package {
+                qualifier, source, ..
+            } => {
                 let member = name.rsplit('.').next().unwrap_or(name);
                 parse_package_body(source, qualifier)?
                     .1
@@ -3859,6 +3935,36 @@ mod staged {
             }
         }
         Ok((name, subs))
+    }
+
+    /// Whether the header of a stored unit (the text before its first `IS` or
+    /// `AS`) says `AUTHID CURRENT_USER`. `AUTHID DEFINER` and no clause mean
+    /// definer rights; any other `AUTHID` is a syntax error rather than a
+    /// silent fallback to definer rights.
+    pub(crate) fn unit_invoker_rights(source: &str) -> Result<bool, DbError> {
+        let tokens = s_lex(source)?;
+        let mut index = 0;
+        while let Some(token) = tokens.get(index) {
+            if let STokKind::Word { upper, .. } = &token.kind {
+                match upper.as_str() {
+                    "IS" | "AS" => break,
+                    "AUTHID" => {
+                        return match tokens.get(index + 1).map(|token| &token.kind) {
+                            Some(STokKind::Word { upper, .. }) if upper == "CURRENT_USER" => {
+                                Ok(true)
+                            }
+                            Some(STokKind::Word { upper, .. }) if upper == "DEFINER" => Ok(false),
+                            _ => Err(DbError::Syntax(
+                                "AUTHID must be followed by CURRENT_USER or DEFINER".into(),
+                            )),
+                        };
+                    }
+                    _ => {}
+                }
+            }
+            index += 1;
+        }
+        Ok(false)
     }
 
     pub(crate) fn call_function_with_host(
@@ -5509,9 +5615,29 @@ mod staged {
                     }
                     Ok(())
                 }
-                "DBMS_STATS.GATHER_TABLE_STATS"
-                | "DBMS_STATS.GATHER_SCHEMA_STATS"
-                | "DBMS_STATS.GATHER_INDEX_STATS" => {
+                // Gathers through the host, which admits it exactly as it admits
+                // ANALYZE: the owner or ANALYZE ANY, and no session or
+                // transaction restriction applies.
+                "DBMS_STATS.GATHER_TABLE_STATS" => {
+                    let owner = match find_call_arg(args, 0, "OWNNAME") {
+                        Some(arg) => value_to_plain_string(&self.eval_expr(&arg.expr)?),
+                        None => None,
+                    };
+                    let table = match find_call_arg(args, 1, "TABNAME") {
+                        Some(arg) => value_to_plain_string(&self.eval_expr(&arg.expr)?),
+                        None => None,
+                    };
+                    let Some(table) = table else {
+                        return Err(ExecSignal::CompileErr(DbError::PlsqlCompile(
+                            "DBMS_STATS.GATHER_TABLE_STATS requires TABNAME".into(),
+                        )));
+                    };
+                    let owner = owner.unwrap_or_else(|| self.host.schema_name().to_string());
+                    self.host
+                        .gather_table_stats(&owner, &table)
+                        .map_err(sql_runtime_err)
+                }
+                "DBMS_STATS.GATHER_SCHEMA_STATS" | "DBMS_STATS.GATHER_INDEX_STATS" => {
                     for arg in args {
                         let _ = self.eval_expr(&arg.expr)?;
                     }
@@ -5578,15 +5704,23 @@ mod staged {
                 .map_err(ExecSignal::CompileErr)?;
             let parsed = match code {
                 None => None,
-                Some(super::StoredCode::Sub(source)) => {
+                Some(super::StoredCode::Sub { source, unit }) => {
                     let mut parser = StagedParser::new(&source).map_err(ExecSignal::CompileErr)?;
-                    let sub = parser.parse_stored_sub().map_err(ExecSignal::CompileErr)?;
+                    let mut sub = parser.parse_stored_sub().map_err(ExecSignal::CompileErr)?;
+                    sub.unit = Some(unit);
                     Some(std::sync::Arc::new(sub))
                 }
-                Some(super::StoredCode::Package { qualifier, source }) => {
+                Some(super::StoredCode::Package {
+                    qualifier,
+                    source,
+                    unit,
+                }) => {
                     if !self.packages.contains_key(&qualifier) {
-                        let (_, subs) =
+                        let (_, mut subs) =
                             parse_package_body(&source, &qualifier).map_err(ExecSignal::CompileErr)?;
+                        for sub in &mut subs {
+                            sub.unit = Some(unit.clone());
+                        }
                         self.packages.insert(
                             qualifier.clone(),
                             std::sync::Arc::new(subs.into_iter().map(std::sync::Arc::new).collect()),
@@ -5705,11 +5839,26 @@ mod staged {
             let saved_exception = self.active_exception.take();
             let saved_return = self.return_value.take();
             let saved_package = std::mem::replace(&mut self.current_package, sub.package.clone());
+            // The host checks EXECUTE and switches to the rights the unit runs
+            // with before its first statement. A denial is not an exception
+            // the callee's own handlers could swallow.
+            if let Some(unit) = &sub.unit
+                && let Err(error) = self.host.enter_routine(unit)
+            {
+                self.scopes = saved_scopes;
+                self.active_exception = saved_exception;
+                self.return_value = saved_return;
+                self.current_package = saved_package;
+                return Err(ExecSignal::CompileErr(error));
+            }
             let host_package = self.host.enter_package(sub.package.clone());
             self.call_depth += 1;
             let flow = self.exec_block(&sub.block);
             self.call_depth -= 1;
             self.host.enter_package(host_package);
+            if sub.unit.is_some() {
+                self.host.leave_routine();
+            }
             self.current_package = saved_package;
             let outs: Vec<Value> = copy_back
                 .iter()
@@ -7099,6 +7248,10 @@ mod staged {
         }
 
         impl PlsqlHost for MockHost {
+            fn gather_table_stats(&mut self, _schema: &str, _table: &str) -> Result<(), DbError> {
+                Ok(())
+            }
+
             fn query_rows(
                 &mut self,
                 sql: &str,

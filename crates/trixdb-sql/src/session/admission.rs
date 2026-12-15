@@ -7,15 +7,18 @@
 //! private fields and are built only in this module, so an execution path that
 //! skips a stage does not compile.
 
+use std::sync::{Arc, OnceLock};
+
 use trixdb_core::DbError;
 
 use crate::catalog::CatalogState;
 use crate::effects::Effects;
 use crate::parser::ParsedStatement;
 use super::SessionIdentity;
+use crate::rights::{EffectiveRights, RightsContext, RightsSubject};
 
 #[cfg(feature = "test-support")]
-use std::sync::{Arc, Mutex};
+use std::sync::Mutex;
 
 /// What the admission boundary observed for one session (test control).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -36,12 +39,25 @@ pub enum AdmissionEvent {
     Executed,
 }
 
+/// Which execution path ran the rows of a prepared batch (test control).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BatchPath {
+    /// The compiled insert program with precompiled input cells.
+    CompiledCells,
+    /// The compiled insert program, binding each row's expressions (rows with
+    /// a sequence reference).
+    CompiledProgram,
+    /// One ordinary statement execution per row.
+    PerStatement,
+}
+
 /// Per-session event log, installed with `Session::set_admission_recorder`.
 /// Absent in production builds: every call site compiles to nothing.
 #[cfg(feature = "test-support")]
 #[derive(Debug, Default)]
 pub struct AdmissionRecorder {
     events: Mutex<Vec<AdmissionEvent>>,
+    paths: Mutex<[u64; 3]>,
 }
 
 #[cfg(feature = "test-support")]
@@ -75,6 +91,15 @@ impl AdmissionRecorder {
         )
     }
 
+    pub(super) fn push_rows(&self, path: BatchPath, rows: u64) {
+        self.paths.lock().unwrap_or_else(|error| error.into_inner())[path as usize] += rows;
+    }
+
+    /// How many rows of batches this session ran on `path`.
+    pub fn rows_on(&self, path: BatchPath) -> u64 {
+        self.paths.lock().unwrap_or_else(|error| error.into_inner())[path as usize]
+    }
+
     pub fn count(&self, event: AdmissionEvent) -> usize {
         self.events
             .lock()
@@ -97,15 +122,19 @@ pub(super) struct Permit {
 /// one catalog cut. Built only from a [`Permit`] (or from a parent token for
 /// nested work) and the cut it was checked on; execution requires one. A
 /// restart on a new cut needs a new token.
+///
+/// The token also carries what it was checked with: the [`EffectiveRights`]
+/// and, through [`Authorized::context`], the one security view (this cut's
+/// objects with the users and grants that were current at authorization) every
+/// nested check of the same statement reads.
 pub(super) struct Authorized<'cut> {
     effects: Effects,
     cut: &'cut CatalogState,
     generation: u64,
-    read_only: bool,
-    txn_read_only: bool,
-    /// The stable id of the created user the work runs for; `None` for the
-    /// unrestricted owner.
-    principal: Option<u64>,
+    rights: EffectiveRights,
+    /// The live catalog the grants were read from, taken once.
+    live: Arc<CatalogState>,
+    context: OnceLock<Arc<RightsContext>>,
 }
 
 impl<'cut> Authorized<'cut> {
@@ -114,10 +143,10 @@ impl<'cut> Authorized<'cut> {
         self.effects
     }
 
-    /// The principal id the work was authorized as; `None` for the owner.
+    /// The rights the statement was authorized with.
     #[inline]
-    pub(super) fn principal(&self) -> Option<u64> {
-        self.principal
+    pub(super) fn rights(&self) -> &EffectiveRights {
+        &self.rights
     }
 
     /// The catalog cut the statement was authorized on.
@@ -132,79 +161,58 @@ impl<'cut> Authorized<'cut> {
         self.generation == cut.generation()
     }
 
-    /// Authorize a nested statement (e.g., from a trigger body or stored
-    /// program) inside its parent's transaction and catalog cut.
-    /// Nested frames cannot switch off session or transaction read-only
-    /// restrictions, and check privileges under `effective_user` when
-    /// restricted.
+    /// The rights with the security view they were checked on. Nested work
+    /// (trigger bodies, stored functions, views) derives from this and never
+    /// from the live catalog again, so one statement sees one set of grants.
+    pub(super) fn context(&self) -> Arc<RightsContext> {
+        Arc::clone(self.context.get_or_init(|| {
+            // The cut already holds the live grants when no catalog change was
+            // published since it was taken; otherwise the cut's objects are
+            // paired with the live security maps, which are shared, not copied.
+            let security = if self.cut.generation() == self.live.generation() {
+                Arc::clone(&self.live)
+            } else {
+                Arc::new(self.cut.with_security_of(&self.live))
+            };
+            Arc::new(RightsContext {
+                rights: self.rights.clone(),
+                security,
+            })
+        }))
+    }
+
+    /// Authorize a nested statement (a trigger body's, or SQL a stored unit
+    /// issues) inside its parent's transaction and catalog cut, under the
+    /// rights `frame` describes.
+    ///
+    /// The restrictions of the session are inherited by `frame` and cannot be
+    /// dropped here. Nothing that commits runs in a trigger, and nothing that
+    /// is refused by a restriction or a privilege has run when this answers.
     pub(super) fn authorize_nested(
         parent: &Authorized<'cut>,
-        effective_user: &str,
+        frame: &Arc<RightsContext>,
         config: &crate::config::SessionConfig,
         parsed: &ParsedStatement,
     ) -> Result<Self, DbError> {
         let effects = parsed.effects();
-        if parent.read_only && effects.refused_by_read_only_session() {
-            return Err(read_only_session_error());
-        }
-        if parent.txn_read_only && effects.refused_by_read_only_transaction() {
-            return Err(read_only_transaction_error());
-        }
-        if let Some(session_principal) = parent.principal {
-            let context = crate::config::CreationContext::capture(config);
-            // The session's own user is held to its id; a definer or owner the
-            // work runs as is known by the name the catalog cut gives it.
-            let who = crate::security::Subject {
-                name: effective_user,
-                id: (effective_user == config.user).then_some(session_principal),
-            };
-            match &parsed.extension {
-                Some(extension) => crate::security::authorize_extension(
-                    parent.cut,
-                    who,
-                    extension,
-                    &parsed.original_sql,
-                    &context,
-                )?,
-                None => crate::security::authorize(
-                    parent.cut,
-                    who,
-                    &parsed.statement,
-                    &context,
-                )?,
-            }
-        }
+        frame.rights.check_restrictions(effects)?;
+        crate::rights::refuse_in_trigger(parsed)?;
+        frame.rights.check_statement(&frame.security, parsed, config)?;
+        let context = OnceLock::new();
+        let _ = context.set(Arc::clone(frame));
         Ok(Self {
             effects,
             cut: parent.cut,
             generation: parent.generation,
-            read_only: parent.read_only,
-            txn_read_only: parent.txn_read_only,
-            principal: parent.principal,
+            rights: frame.rights.clone(),
+            live: Arc::clone(&parent.live),
+            context,
         })
     }
 }
 
-pub(super) fn statistics_denied(schema: &str, name: &str) -> DbError {
-    DbError::Oracle {
-        code: 20000,
-        message: format!(
-            "Unable to analyze TABLE \"{schema}\".\"{name}\", insufficient privileges or does not exist"
-        ),
-    }
-}
 
-fn read_only_session_error() -> DbError {
-    DbError::InsufficientPrivileges("connection is read-only".into())
-}
-
-fn read_only_transaction_error() -> DbError {
-    DbError::Oracle {
-        code: 1456,
-        message: "may not perform insert/delete/update operation inside a READ ONLY transaction"
-            .into(),
-    }
-}
+use crate::rights::{read_only_session_error, read_only_transaction_error};
 
 impl super::Session {
     /// Whether the session is a created user checked against its grants.
@@ -276,22 +284,48 @@ impl super::Session {
         Err(self.dead_identity_error())
     }
 
-    /// What the session's user may do on `cut`. This is the one live lookup
-    /// of the session's identity: it fails when the user was dropped, even
-    /// when someone created another user with the same name since, because
-    /// the principal id must still be the one the session was opened for.
-    pub(super) fn live_access<'c>(
-        &'c self,
-        cut: &'c CatalogState,
-    ) -> Result<crate::security::Access<'c>, DbError> {
-        self.subject()
-            .and_then(|who| crate::security::Access::of_subject(cut, who))
-            .ok_or_else(|| {
-                DbError::InsufficientPrivileges(format!(
-                    "user {} no longer exists",
-                    self.config.user
-                ))
-            })
+    /// Whose privileges the next statement of this session is checked
+    /// against: the rights of the innermost running stored unit, or the
+    /// session's own user. The restrictions are always the session's current
+    /// ones, so no frame can run without them.
+    pub(super) fn effective_rights(&self) -> EffectiveRights {
+        let base = match self.definer_frames.last() {
+            Some(frame) => frame.rights.clone(),
+            None => EffectiveRights::caller(
+                self.subject()
+                    .map(|who| RightsSubject::new(who.name, who.id)),
+                self.read_only,
+                self.txn_read_only,
+            ),
+        };
+        base.with_restrictions(self.read_only, self.txn_read_only)
+    }
+
+    /// A stored unit starts running in this session with `rights`: its SQL is
+    /// checked against them and its unqualified names resolve in the schema
+    /// they name (the owner's for a definer frame; see
+    /// `EffectiveRights::scoped_config`).
+    pub(super) fn push_frame(&mut self, rights: EffectiveRights) {
+        let outer_schema = self.config.schema.clone();
+        if let Some(schema) = rights.frame_schema() {
+            self.config.schema = schema.to_string();
+        }
+        self.definer_frames.push(super::DefinerFrame { rights, outer_schema });
+    }
+
+    /// The innermost stored unit ended.
+    pub(super) fn pop_frame(&mut self) {
+        self.unwind_frames(self.definer_frames.len().saturating_sub(1));
+    }
+
+    /// Drop every frame above `depth`, whatever way they were left, and give
+    /// back the schema the session had before the first of them.
+    pub(super) fn unwind_frames(&mut self, depth: usize) {
+        if self.definer_frames.len() > depth {
+            let outer = self.definer_frames[depth].outer_schema.clone();
+            self.definer_frames.truncate(depth);
+            self.config.schema = outer;
+        }
     }
 
     /// Check the session restrictions for a statement with these effects.
@@ -311,24 +345,56 @@ impl super::Session {
         Ok(Permit { effects })
     }
 
+    /// The rights this session's next statement runs with, paired with the
+    /// security view over `cut` (its objects with the users and grants current
+    /// now). For work that has no [`Authorized`] token of its own: a describe
+    /// probe, the entry of a stored unit.
+    pub(super) fn rights_context(&self, cut: &CatalogState) -> Arc<RightsContext> {
+        let rights = self.effective_rights();
+        let live = self.engine.inner.catalog.pin();
+        let security = if cut.generation() == live.generation() {
+            live
+        } else {
+            Arc::new(cut.with_security_of(&live))
+        };
+        Arc::new(RightsContext { rights, security })
+    }
+
+    /// The token for work that passed `rights` on `cut`.
+    fn issue<'cut>(
+        &self,
+        permit: &Permit,
+        cut: &'cut CatalogState,
+        rights: EffectiveRights,
+    ) -> Authorized<'cut> {
+        Authorized {
+            effects: permit.effects,
+            cut,
+            generation: cut.generation(),
+            rights,
+            live: self.engine.inner.catalog.pin(),
+            context: OnceLock::new(),
+        }
+    }
+
     /// Check the statement against the current grants on `cut` and issue the
-    /// token execution requires.
+    /// token execution requires. The grants are read once, into the token's
+    /// security view, and every nested check of this statement reuses it.
     pub(super) fn authorize<'cut>(
         &self,
         permit: &Permit,
         cut: &'cut CatalogState,
         parsed: &ParsedStatement,
     ) -> Result<Authorized<'cut>, DbError> {
-        self.check_privileges(cut, parsed)?;
+        let token = self.issue(permit, cut, self.effective_rights());
+        if token.rights.is_restricted() {
+            let context = token.context();
+            token
+                .rights
+                .check_statement(&context.security, parsed, &self.config)?;
+        }
         self.note(AdmissionEvent::Authorized);
-        Ok(Authorized {
-            effects: permit.effects,
-            cut,
-            generation: cut.generation(),
-            read_only: self.read_only,
-            txn_read_only: self.txn_read_only,
-            principal: self.principal_id(),
-        })
+        Ok(token)
     }
 
     /// The token for work whose privileges are system privileges (namespace
@@ -342,8 +408,10 @@ impl super::Session {
         cut: &'cut CatalogState,
         privilege: Option<&str>,
     ) -> Result<Authorized<'cut>, DbError> {
-        if self.restricted() {
-            let access = self.live_access(cut)?;
+        let rights = self.effective_rights();
+        if let Some(who) = &rights.principal {
+            let access = crate::security::Access::of_subject(cut, who.as_subject())
+                .ok_or_else(|| crate::rights::no_longer_exists(&who.name))?;
             if let Some(privilege) = privilege
                 && !access.has_system(privilege)
             {
@@ -351,19 +419,14 @@ impl super::Session {
             }
         }
         self.note(AdmissionEvent::Authorized);
-        Ok(Authorized {
-            effects: permit.effects,
-            cut,
-            generation: cut.generation(),
-            read_only: self.read_only,
-            txn_read_only: self.txn_read_only,
-            principal: self.principal_id(),
-        })
+        Ok(self.issue(permit, cut, rights))
     }
 
-    /// The token for `DBMS_STATS` on `schema`: the owner or `ANALYZE ANY`.
-    /// Statistics are published in memory and nothing is written to storage,
-    /// so read-only sessions may gather them.
+    /// The token for gathering statistics on `schema.name`: the owner or
+    /// `ANALYZE ANY`. `ANALYZE` and `DBMS_STATS.GATHER_TABLE_STATS` are the
+    /// same operation and both come here. Statistics are published in memory
+    /// and nothing is written to storage, so neither is refused by a read-only
+    /// session or `READ ONLY` transaction, and neither commits.
     pub(super) fn authorize_statistics<'cut>(
         &self,
         permit: &Permit,
@@ -371,23 +434,22 @@ impl super::Session {
         schema: &str,
         name: &str,
     ) -> Result<Authorized<'cut>, DbError> {
-        let allowed = !self.restricted() || schema == self.config.user || {
-            let live = self.engine.inner.catalog.pin();
-            self.live_access(&live)
-                .is_ok_and(|access| access.has_system("ANALYZE ANY"))
+        let rights = self.effective_rights();
+        let allowed = match &rights.principal {
+            None => true,
+            Some(who) => {
+                schema == who.name || {
+                    let live = self.engine.inner.catalog.pin();
+                    crate::security::Access::of_subject(&live, who.as_subject())
+                        .is_some_and(|access| access.has_system("ANALYZE ANY"))
+                }
+            }
         };
         if !allowed {
-            return Err(statistics_denied(schema, name));
+            return Err(crate::rights::statistics_denied(schema, name));
         }
         self.note(AdmissionEvent::Authorized);
-        Ok(Authorized {
-            effects: permit.effects,
-            cut,
-            generation: cut.generation(),
-            read_only: self.read_only,
-            txn_read_only: self.txn_read_only,
-            principal: self.principal_id(),
-        })
+        Ok(self.issue(permit, cut, rights))
     }
 
     /// Refuse a statement a restricted user may not run. Objects are those of
@@ -400,32 +462,58 @@ impl super::Session {
         pinned: &CatalogState,
         parsed: &ParsedStatement,
     ) -> Result<(), DbError> {
-        let Some(who) = self.subject() else {
+        let rights = self.effective_rights();
+        if !rights.is_restricted() {
             return Ok(());
         };
         let live = self.engine.inner.catalog.pin();
         let catalog = pinned.with_security_of(&live);
-        if parsed.account.is_some() {
-            // Which account change the user may make is decided by the account
-            // module under the same exclusive schema admission; here only the
-            // principal must still exist.
-            return self.live_access(&catalog).map(|_| ());
+        rights.check_statement(&catalog, parsed, &self.config)
+    }
+
+    /// Commit the work pending before a definition statement runs.
+    ///
+    /// This is the one place that decides when DDL commits, and every DDL
+    /// entry (a catalog definition, an account statement, a MySQL database
+    /// command) orders its stages through it: parse and shape validation, then
+    /// session restrictions, then this commit, then the privilege check.
+    ///
+    /// The resulting order is a syntax error commits nothing, while a privilege
+    /// or semantic error has already committed the work before it. It follows
+    /// Oracle's documented implicit commit before DDL ("Oracle Database
+    /// implicitly commits the current transaction before and after every DDL
+    /// statement") and has not been confirmed against a live Oracle run: that
+    /// run is outstanding and the order stays provisional until it is made
+    /// (the behavior is pinned by
+    /// `ddl_refused_for_privilege_still_precommits_in_oracle`).
+    /// MySQL implicitly commits before DDL, also when the statement then
+    /// fails, as documented.
+    pub(super) fn precommit_before_ddl(&mut self, always: bool) -> Result<(), DbError> {
+        if always || self.txn.is_some() {
+            self.note(AdmissionEvent::PreCommit);
+            self.commit()?;
         }
-        let context = crate::config::CreationContext::capture(&self.config);
-        match &parsed.extension {
-            Some(extension) => crate::security::authorize_extension(
-                &catalog,
-                who,
-                extension,
-                &parsed.original_sql,
-                &context,
-            ),
-            None => crate::security::authorize(
-                &catalog,
-                who,
-                &parsed.statement,
-                &context,
-            ),
+        Ok(())
+    }
+
+    /// A statement was refused after it had opened the transaction it would
+    /// have run in. Remove that transaction again: `SET TRANSACTION` must be
+    /// legal next, and nothing was written to it. Settings of the transaction
+    /// that were chosen before the statement (`SET TRANSACTION READ ONLY`,
+    /// isolation) are kept. A transaction that was open before the statement
+    /// is not touched.
+    pub(super) fn discard_opened_transaction(&mut self, was_idle: bool) {
+        if !was_idle {
+            return;
+        }
+        self.pending_statement_frame = None;
+        self.pinned_catalog = None;
+        self.pending_stat_churn.clear();
+        self.saved_stat_churn = None;
+        self.stat_savepoints.clear();
+        self.txn_scope = super::TxnScope::Idle;
+        if let Some(txn) = self.txn.take() {
+            txn.rollback();
         }
     }
 
@@ -433,7 +521,7 @@ impl super::Session {
     /// session. For a restricted user callers reach it only after the
     /// statement was authorized, so a refused statement leaves no trace.
     pub(super) fn register_namespace(&mut self, _permit: &Permit) -> Result<(), DbError> {
-        if self.namespace_ensured || self.read_only {
+        if self.read_only || self.namespace_ensured.as_deref() == Some(self.config.schema.as_str()) {
             return Ok(());
         }
         if self
@@ -450,7 +538,7 @@ impl super::Session {
             self.engine.catalog(),
             &self.config.schema,
         )?;
-        self.namespace_ensured = true;
+        self.namespace_ensured = Some(self.config.schema.clone());
         Ok(())
     }
 }
@@ -468,6 +556,19 @@ impl super::Session {
     #[cfg(not(feature = "test-support"))]
     #[inline(always)]
     pub(super) fn note(&self, _event: AdmissionEvent) {}
+
+    /// Record that `rows` rows of a batch ran on `path` (test control).
+    #[cfg(feature = "test-support")]
+    #[inline]
+    pub(super) fn note_rows(&self, path: BatchPath, rows: u64) {
+        if let Some(recorder) = &self.admission_recorder {
+            recorder.push_rows(path, rows);
+        }
+    }
+
+    #[cfg(not(feature = "test-support"))]
+    #[inline(always)]
+    pub(super) fn note_rows(&self, _path: BatchPath, _rows: u64) {}
 
     /// Install the per-session admission recorder (test control, no global
     /// state).

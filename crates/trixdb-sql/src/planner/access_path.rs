@@ -272,7 +272,6 @@ fn lower_node(
                 layout: ctx.layout,
                 partition_trace: ctx.partition_trace,
                 explain_only: ctx.explain_only,
-                principal: ctx.principal,
                 view_path: ctx.view_path,
                 instr: ctx.instr.clone(),
                 cancel: ctx.cancel.clone(),
@@ -283,6 +282,7 @@ fn lower_node(
                 pending_stat_churn: ctx.pending_stat_churn,
                 for_update: None,
                 cte_rows: &[],
+                rights: ctx.rights.clone(),
             };
             let child_usage = super::QueryColumnUsage::default();
             let sub = lower_query(*view.query, &view_ctx, &child_usage)?;

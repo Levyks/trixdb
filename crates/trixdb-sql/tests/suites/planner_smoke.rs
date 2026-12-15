@@ -111,7 +111,6 @@ fn query_rows(storage: &Storage, catalog: &Catalog, sql: &str) -> Vec<Row> {
         layout: &parsed.bind_layout,
         partition_trace: None,
         explain_only: false,
-        principal: None,
         view_path: &[],
         instr: None,
         cancel: trixdb_core::cancel::Cancel::never(),
@@ -122,6 +121,7 @@ fn query_rows(storage: &Storage, catalog: &Catalog, sql: &str) -> Vec<Row> {
         pending_stat_churn: None,
         for_update: None,
         cte_rows: &[],
+        rights: trixdb_sql::rights::RightsContext::trusted(state.clone()),
     };
     let (_, rows) = collect(plan_query(&query, &ctx).unwrap().exec).unwrap();
     txn.rollback();

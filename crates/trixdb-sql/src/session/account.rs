@@ -245,7 +245,7 @@ impl Session {
         self.txn_scope = TxnScope::Idle;
         self.text_cache = TextCache::new();
         self.sequence_currval = crate::seqproj::SequenceCurrval::new();
-        self.namespace_ensured = false;
+        self.namespace_ensured = None;
         self.pending_stat_churn.clear();
         self.saved_stat_churn = None;
         self.stat_savepoints.clear();
@@ -271,6 +271,14 @@ impl Session {
     fn alter_session(&mut self, setting: &SessionSetting) -> Result<(), DbError> {
         match setting {
             SessionSetting::CurrentSchema(schema) => {
+                // Inside a stored unit the schema is the unit's frame, not the
+                // session's to change: names would resolve against another
+                // schema than the one the statement was authorized on.
+                if !self.definer_frames.is_empty() {
+                    return Err(DbError::Unsupported(
+                        "ALTER SESSION SET CURRENT_SCHEMA is not allowed inside a stored unit".into(),
+                    ));
+                }
                 // SYS owns the data dictionary, which this engine serves as
                 // virtual views, so the schema always exists (and is empty).
                 if schema != "SYS"
@@ -284,7 +292,7 @@ impl Session {
                     return Err(DbError::UnknownSchema(schema.clone()));
                 }
                 self.config.schema = schema.clone();
-                self.namespace_ensured = true;
+                self.namespace_ensured = Some(schema.clone());
             }
             SessionSetting::DateFormat(format) => self.config.date_format = Some(format.clone()),
             SessionSetting::TimestampFormat(format) => {
@@ -314,8 +322,7 @@ impl Session {
         permit: &Permit,
         statement: &AccountStatement,
     ) -> Result<(), DbError> {
-        self.note(AdmissionEvent::PreCommit);
-        self.commit()?;
+        self.precommit_before_ddl(true)?;
         let admission = self.engine.inner.schema_admission.clone().write_owned();
         self.ensure_txn()?;
         self.ddl_private_txn = true;
@@ -333,15 +340,20 @@ impl Session {
             }
         };
         self.note(AdmissionEvent::FirstEffect);
-        let subject = self.principal_id().map(|id| Subject {
-            name: &self.config.user,
-            id: Some(id),
-        });
+        // The statement is checked against the rights it runs with: the
+        // session's user, or the owner of the stored unit issuing it. `USER`
+        // is not touched; only the copy handed to `apply` names the principal.
+        let rights = self.effective_rights();
+        let subject = rights.principal.as_ref().map(|who| who.as_subject());
+        let mut issuer_config = self.config.clone();
+        if let Some(who) = &rights.principal {
+            issuer_config.user = who.name.clone();
+        }
         let txn = self.txn.as_mut().expect("transaction ensured");
         let partitions = match crate::account::apply(
             txn,
             authorized.cut(),
-            &self.config,
+            &issuer_config,
             subject,
             statement,
         ) {

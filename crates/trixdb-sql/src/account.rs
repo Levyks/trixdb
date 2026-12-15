@@ -57,6 +57,19 @@ pub enum AccountStatement {
         object: String,
         grantees: Vec<String>,
     },
+    /// `GRANT EXECUTE ON [schema.]unit TO ...` for a procedure, function or
+    /// package.
+    GrantExecute {
+        schema: Option<String>,
+        object: String,
+        grantees: Vec<String>,
+        option: bool,
+    },
+    RevokeExecute {
+        schema: Option<String>,
+        object: String,
+        grantees: Vec<String>,
+    },
     AlterSession(SessionSetting),
     /// Create the user `name` with `password` and the `DBA` role in one
     /// catalog transaction, unless it already exists. Never produced by the
@@ -303,6 +316,30 @@ fn grant(cursor: &mut Cursor, revoke: bool) -> Result<AccountStatement, DbError>
             .join(" ")
     };
     if cursor.eat("ON") {
+        // EXECUTE is the one object privilege of a program unit.
+        if items.len() == 1 && text(&items[0]) == "EXECUTE" {
+            let mut schema = None;
+            let mut object = cursor.name()?;
+            if cursor.eat_word(&Word::Dot) {
+                schema = Some(std::mem::replace(&mut object, cursor.name()?));
+            }
+            cursor.expect(end)?;
+            let grantees = cursor.names()?;
+            return Ok(if revoke {
+                AccountStatement::RevokeExecute {
+                    schema,
+                    object,
+                    grantees,
+                }
+            } else {
+                AccountStatement::GrantExecute {
+                    schema,
+                    object,
+                    grantees,
+                    option: cursor.eat_all(&["WITH", "GRANT", "OPTION"]),
+                }
+            });
+        }
         let mut actions = Vec::new();
         for item in &items {
             match text(item).as_str() {
@@ -513,11 +550,12 @@ fn revoke_where(
     }
     let count = removed.len();
     while let Some(gone) = removed.pop() {
-        let Privilege::Object { class, object, .. } = gone.privilege else {
-            continue;
+        let owner = match &gone.privilege {
+            Privilege::Object { class, object, .. } => object_owner(catalog, *class, *object),
+            Privilege::Execute { owner, .. } => catalog.namespace_user_id(owner),
+            _ => continue,
         };
         let remaining = grants_in(txn)?;
-        let owner = object_owner(catalog, class, object);
         let still_grantable = owner.is_some_and(|owner| owner == gone.grantee)
             || remaining.iter().any(|(_, grant, option)| {
                 *option && grant.grantee == gone.grantee && grant.privilege == gone.privilege
@@ -599,6 +637,30 @@ fn may_administer(access: &Access<'_>, privilege: &Privilege) -> bool {
         _ => "GRANT ANY PRIVILEGE",
     };
     access.administers(privilege) || access.has_system(any)
+}
+
+/// The program unit `[schema.]name` as `(owner, name)`: a procedure, function
+/// or package of that schema.
+fn execute_target(
+    catalog: &CatalogState,
+    config: &SessionConfig,
+    schema: &Option<String>,
+    object: &str,
+) -> Result<(String, String), DbError> {
+    use crate::catalog::ProgramUnitKind;
+    let schema = schema.as_deref().unwrap_or(&config.schema);
+    [
+        ProgramUnitKind::Procedure,
+        ProgramUnitKind::Function,
+        ProgramUnitKind::PackageSpec,
+    ]
+    .into_iter()
+    .find_map(|kind| catalog.program_unit(schema, kind, object))
+    .map(|unit| (unit.schema.clone(), unit.name.clone()))
+    .ok_or_else(|| DbError::Oracle {
+        code: 4042,
+        message: format!("procedure, function, package, or package body {schema}.{object} does not exist"),
+    })
 }
 
 fn grant_target(
@@ -829,6 +891,53 @@ pub(crate) fn apply(
                 }
             }
         }
+        AccountStatement::GrantExecute {
+            schema,
+            object,
+            grantees,
+            option,
+        } => {
+            let (owner, name) = execute_target(catalog, config, schema, object)?;
+            issuer.require(|access| access.may_grant_execute(&owner, &name))?;
+            for grantee in grantees {
+                let grantee = grantee_id(catalog, grantee)?;
+                put_grant(
+                    txn,
+                    &GrantKey {
+                        grantee,
+                        grantor: issuer.id(),
+                        privilege: Privilege::Execute {
+                            owner: owner.clone(),
+                            name: name.clone(),
+                        },
+                    },
+                    *option,
+                )?;
+            }
+        }
+        AccountStatement::RevokeExecute {
+            schema,
+            object,
+            grantees,
+        } => {
+            let (owner, name) = execute_target(catalog, config, schema, object)?;
+            let any = issuer
+                .access
+                .as_ref()
+                .is_none_or(|access| access.has_system("GRANT ANY OBJECT PRIVILEGE"));
+            let privilege = Privilege::Execute { owner, name };
+            for name in grantees {
+                let grantee = grantee_id(catalog, name)?;
+                let count = revoke_where(txn, catalog, |grant| {
+                    grant.grantee == grantee
+                        && (any || grant.grantor == issuer.id())
+                        && grant.privilege == privilege
+                })?;
+                if count == 0 {
+                    return Err(DbError::NotGranted(name.clone()));
+                }
+            }
+        }
         AccountStatement::AlterSession(_) => {
             return Err(DbError::Internal("ALTER SESSION is not DDL".into()));
         }
@@ -875,10 +984,21 @@ fn drop_owned_objects(
                 .collect(),
         ),
     ];
-    if !cascade && owned.iter().any(|(_, names)| !names.is_empty()) {
+    let units: Vec<_> = catalog
+        .program_units()
+        .filter(|unit| unit.schema == owner)
+        .cloned()
+        .collect();
+    if !cascade && (owned.iter().any(|(_, names)| !names.is_empty()) || !units.is_empty()) {
         return Err(DbError::Constraint(format!(
             "CASCADE must be specified to drop user {owner}"
         )));
+    }
+    // Stored units go with their owner: left behind, they would run
+    // unrestricted once the owner has no principal record any more.
+    for unit in &units {
+        crate::catalog::delete_program_unit(txn, &unit.schema, unit.kind, &unit.name);
+        crate::security::purge_execute_grants(txn, &unit.schema, &unit.name)?;
     }
     let mut partitions = Vec::new();
     for (object_type, names) in owned {
