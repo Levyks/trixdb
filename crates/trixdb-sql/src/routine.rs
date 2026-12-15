@@ -52,7 +52,7 @@ fn function_name(expr: &Expr, config: &crate::SessionConfig) -> Option<Vec<Strin
     (1..=3).contains(&parts.len()).then_some(parts)
 }
 
-fn mentions_stored_function(
+pub(crate) fn mentions_stored_function(
     query: &Query,
     catalog: &CatalogState,
     config: &crate::SessionConfig,

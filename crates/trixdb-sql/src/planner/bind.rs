@@ -106,6 +106,7 @@ fn bind_query_impl<'t>(
     column_usage: &QueryColumnUsage,
     defer_binds: bool,
 ) -> Result<Option<LogicalQuery>, DbError> {
+    let query = &*pin_headings(query, ctx);
     let query = &*super::rewrite::lower_query(query, ctx)?;
     let query = &*super::rowid::lower_query(query, ctx)?;
     let query = &*crate::routine::lower_query(query, ctx)?;
@@ -2418,6 +2419,69 @@ fn expand_projection(
         return Err(DbError::Syntax("SELECT projection is empty".into()));
     }
     Ok(out)
+}
+
+/// A query that the lowering passes will rewrite (a stored function call, a
+/// `ROWID`) heads its unaliased expression columns with the text the client
+/// wrote, not the rewritten form. Give those columns the heading as an alias
+/// before the rewrite so the heading survives it.
+fn pin_headings<'a>(query: &'a Query, ctx: &ReadContext<'_, '_>) -> std::borrow::Cow<'a, Query> {
+    use sqlparser::ast::{VisitMut, VisitorMut};
+    if ctx.config.dialect != Dialect::Oracle {
+        return std::borrow::Cow::Borrowed(query);
+    }
+    let mentions_rowid = sqlparser::ast::visit_expressions(query, |expr| {
+        let is_rowid = match expr {
+            Expr::Identifier(ident) => ident.quote_style.is_none() && ident.value.eq_ignore_ascii_case("ROWID"),
+            Expr::CompoundIdentifier(parts) => parts
+                .last()
+                .is_some_and(|ident| ident.quote_style.is_none() && ident.value.eq_ignore_ascii_case("ROWID")),
+            _ => false,
+        };
+        if is_rowid {
+            std::ops::ControlFlow::Break(())
+        } else {
+            std::ops::ControlFlow::Continue(())
+        }
+    })
+    .is_break();
+    if !mentions_rowid && !crate::routine::mentions_stored_function(query, ctx.catalog, ctx.config) {
+        return std::borrow::Cow::Borrowed(query);
+    }
+    struct Pin<'l> {
+        layout: &'l crate::params::BindLayout,
+    }
+    fn pin_set(set: &mut SetExpr, layout: &crate::params::BindLayout) {
+        match set {
+            SetExpr::Select(select) => {
+                for item in &mut select.projection {
+                    if let SelectItem::UnnamedExpr(expr) = item
+                        && !matches!(expr, Expr::Identifier(_) | Expr::CompoundIdentifier(_))
+                    {
+                        let heading = oracle_heading(&expr.to_string(), layout);
+                        let expr = expr.clone();
+                        *item = SelectItem::ExprWithAlias {
+                            expr,
+                            alias: sqlparser::ast::Ident::with_quote('"', heading),
+                        };
+                    }
+                }
+            }
+            SetExpr::SetOperation { left, .. } => pin_set(left, layout),
+            _ => {}
+        }
+    }
+    impl VisitorMut for Pin<'_> {
+        type Break = ();
+        fn pre_visit_query(&mut self, query: &mut Query) -> std::ops::ControlFlow<()> {
+            pin_set(query.body.as_mut(), self.layout);
+            std::ops::ControlFlow::Continue(())
+        }
+    }
+    let mut owned = query.clone();
+    let mut pin = Pin { layout: ctx.layout };
+    let _ = VisitMut::visit(&mut owned, &mut pin);
+    std::borrow::Cow::Owned(owned)
 }
 
 /// Oracle heads an unaliased expression column with its text, upper-cased and

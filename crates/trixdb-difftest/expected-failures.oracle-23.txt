@@ -6,10 +6,7 @@ intervals::interval_day_to_second_result_column  # [tns] rows differ: want
 intervals::interval_year_to_month_result_column  # [tns] rows differ: want
 intervals::negative_interval_result_column  # [tns] rows differ: want
 oracle_dates::current_date_returns_a_value  # [memory] columns differ: want [("CURRENT_DATE", "DATE")] got [("CURRENT_DATE", "TIMESTAMP")]
-oracle_dates::date_literal_roundtrip  # [memory] columns differ: want [("DATE'2024-02-29'", "DATE")] got [("DATE'2024-02-29'", "TIMESTAMP")]
-oracle_dates::date_plus_integer  # [memory] columns differ: want [("DATE'2024-01-02'+1", "DATE")] got [("DATE'2024-01-02'+1", "TIMESTAMP")]
 oracle_dates::months_between_shape  # [memory] rows differ: want
-oracle_dates::sysdate_returns_a_value  # [memory] columns differ: want [("SYSDATE", "DATE")] got [("SYSDATE", "TIMESTAMP")]
 oracle_dialect::parenthesised_union  # [tns] rows differ: want
 oracle_nvl_decode::nanvl_replaces_nan  # [memory] outcome differs: want rows:
 quoting_identifiers::nq_quote  # [memory] columns differ: want [("NQ'[UNICODEOK]'", "CHAR")] got [("N'UNICODEOK'", "CHAR")]
@@ -26,3 +23,4 @@ translator_review::comment_with_apostrophe  # [memory] columns differ: want [("1
 translator_review::outer_join_marker_with_or_is_ora_01719  # [oracle] corpus disagrees with Oracle: expected error ORA-01719; got ORA-25556 at Execute: ORA-25556: A predicate without outer join operato
 types::dbms_lob_substr  # [memory] columns differ: want [("DBMS_LOB.SUBSTR(TO_CLOB('ABCDEFGH'),3,2)", "CHAR")] got [("DBMS_LOB.\"SUBSTR\"(TO_CLOB('ABCDEFGH'),3,2)", "
 triggers::before_update_trigger_with_when_clause  # [oracle] setup `UPDATE trg_people SET team_id = 99 WHERE id = 3`: ORA-04098: trigger 'CORPUS.TRG_GUARD' is invalid and failed re-validation
+ansi_window::rank_keep_dense_rank_first  # [memory] heading: the KEEP clause is respelled by the parser before binding, so the column is headed KEEP_FIRST_MAX(NAME)WITHINGROUP(ORDERBYID), not Oracle's MAX(NAME)KEEP(DENSE_RANKFIRSTORDERBYID)
