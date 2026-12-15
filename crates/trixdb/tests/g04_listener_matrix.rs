@@ -8,7 +8,7 @@
 //! bind-address policy for string and pre-bound sockets on both protocols
 //! and both TNS runtimes. Transport refusals (TLS hello, SSL request) close
 //! the file.
-#![cfg(all(feature = "tns", feature = "mysql"))]
+#![cfg(all(feature = "tns", feature = "tns-smol", feature = "mysql"))]
 
 use std::net::{IpAddr, SocketAddr, TcpListener, UdpSocket};
 
