@@ -82,6 +82,7 @@ impl Session {
                 }
                 self.config.schema = schema;
                 self.namespace_ensured = false;
+                self.text_cache = super::TextCache::new();
                 Ok(Some(self.session_done()))
             }
             Statement::ShowDatabases { show_options, .. } => {
@@ -279,6 +280,7 @@ impl Session {
         if self.config.schema == schema {
             self.config.schema = "DEFAULT".into();
             self.namespace_ensured = false;
+            self.text_cache = super::TextCache::new();
         }
         self.note(AdmissionEvent::FirstEffect);
         crate::catalog::commit_metadata_mutation(self.engine.storage(), Some(self.engine.catalog()), |txn| {

@@ -1128,12 +1128,9 @@ impl Session {
                 "prepared statement belongs to a different engine; forked template children and other databases must prepare their own handles".into(),
             ));
         }
-        if compiled.fingerprint.dialect != self.config.dialect
-            || compiled.fingerprint.schema != self.config.schema
-            || compiled.fingerprint.empty_string_as_null != self.config.empty_string_as_null
-        {
+        if compiled.fingerprint != crate::prepared::ContextFingerprint::from_config(&self.config) {
             return Err(DbError::Unsupported(
-                "prepared statement was compiled under a different session context (dialect, schema or empty-string policy); re-prepare it".into(),
+                "prepared statement was compiled under a different session context (dialect, schema, empty-string or date/timestamp format policy); re-prepare it".into(),
             ));
         }
         Ok(())

@@ -93,6 +93,8 @@ mod g02_namespace;
 mod g03_admission;
 #[path = "suites/g04_auth.rs"]
 mod g04_auth;
+#[path = "suites/g05_validity.rs"]
+mod g05_validity;
 #[path = "suites/mysql_audit.rs"]
 mod mysql_audit;
 #[path = "suites/oracle_ddl_ext.rs"]

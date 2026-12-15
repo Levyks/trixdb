@@ -519,11 +519,7 @@ impl Session {
         // Describing a statement reveals columns, so it needs the privileges
         // running it does.
         self.check_privileges(&pin, &parsed)?;
-        let fingerprint = ContextFingerprint {
-            dialect: self.config.dialect,
-            schema: self.config.schema.clone(),
-            empty_string_as_null: self.config.empty_string_as_null,
-        };
+        let fingerprint = ContextFingerprint::from_config(&self.config);
         let (simple_plan, column_usage, logical_template) =
             (prepared_simple, prepared_usage, prepared_template);
         Ok(Prepared::new(crate::prepared::CompiledParts {

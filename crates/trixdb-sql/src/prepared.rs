@@ -60,6 +60,21 @@ pub struct ContextFingerprint {
     pub dialect: Dialect,
     pub schema: String,
     pub empty_string_as_null: bool,
+    pub nls_date_format: Option<String>,
+    pub nls_timestamp_format: Option<String>,
+}
+
+impl ContextFingerprint {
+    /// Capture the unified binding fingerprint from a session configuration (G05).
+    pub fn from_config(config: &crate::config::SessionConfig) -> Self {
+        Self {
+            dialect: config.dialect,
+            schema: config.schema.clone(),
+            empty_string_as_null: config.empty_string_as_null,
+            nls_date_format: config.date_format.clone(),
+            nls_timestamp_format: config.timestamp_format.clone(),
+        }
+    }
 }
 
 pub(crate) struct Compiled {
