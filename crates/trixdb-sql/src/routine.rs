@@ -327,7 +327,7 @@ pub(crate) fn return_type(
             .map(|part| part.trim().trim_matches('"').to_uppercase())
             .collect();
         let (table_schema, table, column) = match parts.as_slice() {
-            [table, column] => (config.schema.clone(), table.clone(), column.clone()),
+            [table, column] => (code.unit().owner.clone(), table.clone(), column.clone()),
             [schema, table, column] => (schema.clone(), table.clone(), column.clone()),
             _ => {
                 return Err(DbError::Syntax(format!("unsupported return type `{text}`")));

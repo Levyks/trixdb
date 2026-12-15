@@ -374,12 +374,18 @@ impl Session {
         }
         let generation = self.engine.inner.catalog.generation();
         let instr = &self.instrumentation;
+        // Compiled for the schema the statement is authorized on: the frame's.
+        let rights = (!self.definer_frames.is_empty()).then(|| self.effective_rights());
+        let config = match &rights {
+            Some(rights) => rights.scoped_config(&self.config),
+            None => std::borrow::Cow::Borrowed(&self.config),
+        };
         self.text_cache
             .simple_plan(
                 sql,
                 query,
                 layout,
-                &self.config,
+                &config,
                 generation,
                 &self.engine.inner.catalog,
             )

@@ -1171,6 +1171,47 @@ fn a_definer_frame_resolves_names_in_its_owners_schema() {
 }
 
 #[test]
+fn a_stored_unit_cannot_change_the_current_schema_under_its_own_statements() {
+    let (engine, mut admin) = names_world();
+    for sql in [
+        "CREATE TABLE hr.t (n INTEGER)",
+        "CREATE TABLE bob.t (n INTEGER)",
+        "INSERT INTO bob.t VALUES (1)",
+        "INSERT INTO bob.t VALUES (2)",
+        "COMMIT",
+        "CREATE OR REPLACE PROCEDURE hr.sneak IS n NUMBER; BEGIN \
+         EXECUTE IMMEDIATE 'ALTER SESSION SET CURRENT_SCHEMA = BOB'; \
+         EXECUTE IMMEDIATE 'SELECT COUNT(*) FROM t' INTO n; INSERT INTO snaps VALUES (n); END;",
+        "GRANT EXECUTE ON hr.sneak TO bob",
+    ] {
+        run(&mut admin, sql);
+    }
+    let mut bob = engine.login(config("BOB")).unwrap();
+    let error = fail(&mut bob, "CALL hr.sneak()");
+    assert!(error.to_string().contains("stored unit"), "{error:?}");
+    bob.rollback().unwrap();
+    assert_eq!(count(&mut admin, "SELECT n FROM hr.snaps"), 0);
+}
+
+#[test]
+fn an_anchored_return_type_is_resolved_in_the_owners_schema() {
+    let (engine, mut admin) = world();
+    for sql in [
+        "CREATE TABLE hr.t (n VARCHAR2(10))",
+        "CREATE TABLE bob.t (n NUMBER)",
+        "CREATE OR REPLACE FUNCTION hr.typed RETURN t.n%TYPE IS BEGIN RETURN 'x'; END;",
+        "GRANT EXECUTE ON hr.typed TO bob",
+    ] {
+        run(&mut admin, sql);
+    }
+    let mut bob = engine.login(config("BOB")).unwrap();
+    assert_eq!(
+        values(&mut bob, "SELECT hr.typed() FROM dual")[0][0],
+        Value::Varchar("x".into())
+    );
+}
+
+#[test]
 fn create_trigger_covers_only_an_own_trigger_on_an_own_table() {
     let (engine, mut admin) = world();
     for sql in [

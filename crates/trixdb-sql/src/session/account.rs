@@ -217,7 +217,7 @@ impl Session {
         self.txn_scope = TxnScope::Idle;
         self.text_cache = TextCache::new();
         self.sequence_currval = crate::seqproj::SequenceCurrval::new();
-        self.namespace_ensured = false;
+        self.namespace_ensured = None;
         self.pending_stat_churn.clear();
         self.saved_stat_churn = None;
         self.stat_savepoints.clear();
@@ -243,6 +243,14 @@ impl Session {
     fn alter_session(&mut self, setting: &SessionSetting) -> Result<(), DbError> {
         match setting {
             SessionSetting::CurrentSchema(schema) => {
+                // Inside a stored unit the schema is the unit's frame, not the
+                // session's to change: names would resolve against another
+                // schema than the one the statement was authorized on.
+                if !self.definer_frames.is_empty() {
+                    return Err(DbError::Unsupported(
+                        "ALTER SESSION SET CURRENT_SCHEMA is not allowed inside a stored unit".into(),
+                    ));
+                }
                 // SYS owns the data dictionary, which this engine serves as
                 // virtual views, so the schema always exists (and is empty).
                 if schema != "SYS"
@@ -256,7 +264,7 @@ impl Session {
                     return Err(DbError::UnknownSchema(schema.clone()));
                 }
                 self.config.schema = schema.clone();
-                self.namespace_ensured = true;
+                self.namespace_ensured = Some(schema.clone());
             }
             SessionSetting::DateFormat(format) => self.config.date_format = Some(format.clone()),
             SessionSetting::TimestampFormat(format) => {

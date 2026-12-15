@@ -165,14 +165,13 @@ impl<'cut> Authorized<'cut> {
     /// from the live catalog again, so one statement sees one set of grants.
     pub(super) fn context(&self) -> Arc<RightsContext> {
         Arc::clone(self.context.get_or_init(|| {
-            // Without any principal there is nothing to read from the grants.
-            let security = if self.rights.is_restricted()
-                || self.cut.principals().next().is_some()
-                || self.live.principals().next().is_some()
-            {
-                Arc::new(self.cut.with_security_of(&self.live))
-            } else {
+            // The cut already holds the live grants when no catalog change was
+            // published since it was taken; otherwise the cut's objects are
+            // paired with the live security maps, which are shared, not copied.
+            let security = if self.cut.generation() == self.live.generation() {
                 Arc::clone(&self.live)
+            } else {
+                Arc::new(self.cut.with_security_of(&self.live))
             };
             Arc::new(RightsContext {
                 rights: self.rights.clone(),
@@ -282,10 +281,10 @@ impl super::Session {
     pub(super) fn rights_context(&self, cut: &CatalogState) -> Arc<RightsContext> {
         let rights = self.effective_rights();
         let live = self.engine.inner.catalog.pin();
-        let security = if rights.is_restricted() || live.principals().next().is_some() {
-            Arc::new(cut.with_security_of(&live))
-        } else {
+        let security = if cut.generation() == live.generation() {
             live
+        } else {
+            Arc::new(cut.with_security_of(&live))
         };
         Arc::new(RightsContext { rights, security })
     }
@@ -414,8 +413,8 @@ impl super::Session {
     /// implicitly commits the current transaction before and after every DDL
     /// statement") and has not been confirmed against a live Oracle run: that
     /// run is outstanding and the order stays provisional until it is made
-    /// (tracked in the Oracle corpus as `ddl_privilege_failure_precommit`; the
-    /// behavior is pinned by `ddl_refused_for_privilege_still_precommits_in_oracle`).
+    /// (the behavior is pinned by
+    /// `ddl_refused_for_privilege_still_precommits_in_oracle`).
     /// MySQL implicitly commits before DDL, also when the statement then
     /// fails, as documented.
     pub(super) fn precommit_before_ddl(&mut self, always: bool) -> Result<(), DbError> {
@@ -451,7 +450,7 @@ impl super::Session {
     /// session. For a restricted user callers reach it only after the
     /// statement was authorized, so a refused statement leaves no trace.
     pub(super) fn register_namespace(&mut self, _permit: &Permit) -> Result<(), DbError> {
-        if self.namespace_ensured || self.read_only {
+        if self.read_only || self.namespace_ensured.as_deref() == Some(self.config.schema.as_str()) {
             return Ok(());
         }
         if self
@@ -468,7 +467,7 @@ impl super::Session {
             self.engine.catalog(),
             &self.config.schema,
         )?;
-        self.namespace_ensured = true;
+        self.namespace_ensured = Some(self.config.schema.clone());
         Ok(())
     }
 }

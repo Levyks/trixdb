@@ -304,7 +304,7 @@ impl Engine {
             admission_recorder: None,
             txn_scope: TxnScope::Idle,
             invalidated: false,
-            namespace_ensured: false,
+            namespace_ensured: None,
             pinned_catalog: None,
             cancel_handle: crate::cancel::CancelHandle::default(),
             sequence_currval: crate::seqproj::SequenceCurrval::new(),
@@ -830,7 +830,8 @@ pub struct Session {
     /// namespace registry. Registration is a one-time mini-transaction per
     /// schema per database; the flag merely avoids re-checking on every
     /// statement of this session.
-    pub(super) namespace_ensured: bool,
+    /// The schema whose namespace this session registered in storage.
+    pub(super) namespace_ensured: Option<String>,
     /// Immutable catalog cut pinned when the current transaction began (C3).
     /// Captured inside the same publication critical section as the storage
     /// snapshot, so object definitions and row visibility can never skew.

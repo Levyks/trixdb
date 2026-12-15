@@ -81,7 +81,7 @@ impl Session {
                     return Err(DbError::UnknownSchema(schema));
                 }
                 self.config.schema = schema;
-                self.namespace_ensured = false;
+                self.namespace_ensured = None;
                 self.text_cache = super::TextCache::new();
                 Ok(Some(self.session_done()))
             }
@@ -279,7 +279,7 @@ impl Session {
         }
         if self.config.schema == schema {
             self.config.schema = "DEFAULT".into();
-            self.namespace_ensured = false;
+            self.namespace_ensured = None;
             self.text_cache = super::TextCache::new();
         }
         self.note(AdmissionEvent::FirstEffect);
