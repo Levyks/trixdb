@@ -2,7 +2,7 @@
 
 [Current plan](../THROUGH-G20.md) · [Production paths](INTEGRATION.md) · [Opening record](RECOVERY-G04.md) · [Extraction map](EXTRACTION-MAP.md)
 
-**Resume here** — Latest commit `5b106b0`. Stored keys, uniqueness guards, point probes, and declared-domain comparisons call `Domain::canonical_key` / `Domain::enforce` (`coerce_column` already did). Grouping hashes stay on `NumericDomain`. `compile_and_execute_plan` is still unused. `simple_plan` stays. Next: G07 harness source defects (no measurements), then the open G11/G14/G16/G18/G19/G20 letters. Checked boxes remain 24 of 70. G10, G12, G16, and G17 stay open.
+**Resume here** — Latest commit `8f95c0f`. Grouping, distinct, and join hashes call `Domain::hash_grouped` / `eq_grouped` (`hash_key_row`, `HashJoinExec`, `HashAggregateExec`). `mysql_type::enforce` calls `Domain::enforce` and keeps the declared spelling on range errors. Prepared primary-key reads call `trixdb_sql::compile_and_execute_plan` → `execute_program` `PkGet` → `read_row_bytes_with`. `trixdb_engine::compile_and_execute_plan` is that same function. Index ranges, unique indexes, joins, windows, and aggregates stay on the volcano operators in the same statement arm: the program interpreter still only runs `PkGet`, `Scan`, `FilterProject`, and `GuardedChoice`. `simple_plan` is no longer a second primary-key engine. G10 and G16 stay open (three-valued `cmp_sql`, and the program is not yet the whole executor). Checked boxes remain 24 of 70. Next: G07 harness source defects that are still real (no measurements), then the open G11/G14/G18/G19/G20 letters.
 
 18 items remain accepted. The 52 later self-assessments are reopened for source review. The implementation remains in the checkout. Reuse valid changes. Retrieve the prior claims with `git show 6e61bfe:review/architecture-v2/results/THROUGH-G20.md`. The old F1 trace is contradicted by the absence of callers of `compile_and_execute_plan` and `execute_unified_insert` at that revision.
 
@@ -138,7 +138,7 @@ Items that need a live reference run before they can be claimed; until then they
 - [ ] **G10.B** Coercion on every input path
 - [ ] **G10.C** Matching comparison, hash, uniqueness and key semantics
 
-`Domain::enforce` now builds a real `OutOfRange`. `coerce_column` validates through `CoercionPlan`. Row, index, and guard keys call `Domain::canonical_key`. Probes and simple-plan comparisons use that domain when `ColumnDef.declared` is set. Grouping hashes stay on `NumericDomain`. `mysql_type::enforce` still parses the declaration string. These three letters stay open.
+`Domain::enforce` now builds a real `OutOfRange`. `coerce_column` validates through `CoercionPlan`. Row, index, and guard keys call `Domain::canonical_key`. Probes and simple-plan comparisons use that domain when `ColumnDef.declared` is set. At `8f95c0f`, grouping and join hashes call `Domain::hash_grouped`, and `mysql_type::enforce` calls `Domain::enforce` instead of re-parsing bit widths. SQL three-valued order is still `Value::cmp_sql`. These three letters stay open.
 
 ## [G11 — Version the catalog and upgrades](../G11.md)
 
