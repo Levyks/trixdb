@@ -12,7 +12,6 @@ pub mod classify;
 pub mod invocation;
 pub mod lifecycle;
 
-use trixdb_core::cancel::Cancel;
 use trixdb_core::{DbError, Diagnostic, Dialect, Fault, Row, Value};
 use trixdb_storage::{Storage, Transaction};
 
@@ -32,13 +31,18 @@ pub use trixdb_sql::auth::{
     validate_listener_bind,
 };
 pub use trixdb_sql::prepared::{
-    BatchFailure, CursorCancelGuard, Description, Execution as StatementExecution, FetchLimits,
-    FetchedBatch, MutationResult, Outcome, ParameterMeta, Prepared, QueryCursor, ResultColumn,
-    SessionStatus, StatementKind, value_cost,
+    BatchFailure, BatchMode, BindKind, BoundParam, CursorCancelGuard, Description,
+    Execution as StatementExecution, FetchLimits, FetchedBatch, MutationResult, Outcome,
+    OwnedRowIter, ParameterMeta, Prepared, QueryCursor, ResultColumn, SessionStatus,
+    StatementKind, StatementRef, value_cost,
 };
+pub use trixdb_sql::params::{BindLabel, BindLayout};
+pub use trixdb_sql::session::prepared::validate_bound_params;
+pub use trixdb_core::cancel::{Cancel, CancelHandle, CancelSignal};
 pub use trixdb_sql::{
     Engine, EngineOptions, IsolationLevel, Session, SessionConfig,
 };
+pub use trixdb_sql::session::SweepReport;
 
 /// Closed SQL frontend dispatch owned by the engine (G14.B).
 #[derive(Debug, Clone, PartialEq, Eq)]

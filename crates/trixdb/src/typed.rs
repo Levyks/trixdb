@@ -1,24 +1,62 @@
-//! Typed parameters, borrowed cell views, `FromCell`, lending cursor, and
-//! cardinality-checked scalar query helpers (G19).
+//! Typed parameters, borrowed cell views, `FromCell`, lending cursor, owned
+//! iterator and cardinality-checked query helpers (G19).
 
 use trixdb_core::domain::Domain;
-use trixdb_core::{ColumnMeta, DbError, Decimal, Row, Value};
-use trixdb_engine::{FetchLimits, FetchedBatch, Prepared, QueryCursor, Session};
+use trixdb_core::{ColumnMeta, DataType, DbError, Decimal, OwnedBind, Row, Value};
+use trixdb_engine::{
+    BoundParam, FetchLimits, FetchedBatch, QueryCursor, Session, StatementRef,
+};
 
-/// Borrowed reference to one canonical cell value (G19.A).
+/// Borrowed reference to one canonical cell value or bound value (G19.A).
+///
+/// Variants that the canonical [`Value`] cannot distinguish carry explicit
+/// metadata: `Date` is Oracle DATE (never inferred from a midnight timestamp),
+/// timestamp variants carry declared precision, `TimestampTz` carries the
+/// stored offset, intervals carry their declared precisions, and `Unsigned`
+/// carries the exact `u64`. `precision: None` means the caller supplied no
+/// declared precision; no precision is fabricated.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum ValueRef<'a> {
     Null,
     Bool(bool),
     Int64(i64),
+    Unsigned(u64),
     Float64(f64),
     Decimal(&'a Decimal),
     Text(&'a str),
     Bytes(&'a [u8]),
-    Timestamp(i64),
+    /// Oracle DATE (microseconds since Unix epoch, whole-second precision).
+    Date(i64),
+    /// MySQL DATE (midnight-aligned microsecond representation).
+    DateOnly(i64),
+    /// Zone-less `TIMESTAMP(precision)`.
+    Timestamp {
+        micros: i64,
+        precision: Option<u8>,
+    },
+    /// `TIMESTAMP(precision) WITH TIME ZONE` keeping its stored offset.
     TimestampTz {
         utc_micros: i64,
         offset_minutes: i16,
+        precision: Option<u8>,
+    },
+    /// `TIMESTAMP(precision) WITH LOCAL TIME ZONE` (UTC instant).
+    TimestampLtz {
+        utc_micros: i64,
+        precision: Option<u8>,
+    },
+    Time {
+        micros: i64,
+        precision: Option<u8>,
+    },
+    IntervalYm {
+        months: i32,
+        precision: Option<u8>,
+    },
+    IntervalDs {
+        micros: i64,
+        day_precision: Option<u8>,
+        fraction_precision: Option<u8>,
     },
     Other(&'a Value),
 }
@@ -33,21 +71,167 @@ impl<'a> ValueRef<'a> {
             Value::Decimal(d) => Self::Decimal(d),
             Value::Varchar(s) => Self::Text(s.as_str()),
             Value::Bytes(b) => Self::Bytes(b.as_slice()),
-            Value::Timestamp(t) => Self::Timestamp(*t),
+            // A canonical zone-less timestamp is never inferred to be an
+            // Oracle DATE, even when its time-of-day is exactly midnight.
+            Value::Timestamp(t) => Self::Timestamp {
+                micros: *t,
+                precision: None,
+            },
             Value::TimestampTz {
                 utc_micros,
                 offset_minutes,
             } => Self::TimestampTz {
                 utc_micros: *utc_micros,
                 offset_minutes: *offset_minutes,
+                precision: None,
+            },
+            Value::Time(micros) => Self::Time {
+                micros: *micros,
+                precision: None,
+            },
+            Value::IntervalYm(months) => Self::IntervalYm {
+                months: *months,
+                precision: None,
+            },
+            Value::IntervalDs(micros) => Self::IntervalDs {
+                micros: *micros,
+                day_precision: None,
+                fraction_precision: None,
             },
             other => Self::Other(other),
         }
     }
+
+    pub fn date(micros: i64) -> Self {
+        Self::Date(micros)
+    }
+
+    pub fn timestamp(micros: i64, precision: u8) -> Self {
+        Self::Timestamp {
+            micros,
+            precision: Some(precision),
+        }
+    }
+
+    pub fn timestamp_tz(utc_micros: i64, offset_minutes: i16, precision: u8) -> Self {
+        Self::TimestampTz {
+            utc_micros,
+            offset_minutes,
+            precision: Some(precision),
+        }
+    }
+
+    pub fn timestamp_ltz(utc_micros: i64, precision: u8) -> Self {
+        Self::TimestampLtz {
+            utc_micros,
+            precision: Some(precision),
+        }
+    }
+
+    pub fn time(micros: i64, precision: u8) -> Self {
+        Self::Time {
+            micros,
+            precision: Some(precision),
+        }
+    }
+
+    pub fn interval_ym(months: i32, precision: u8) -> Self {
+        Self::IntervalYm {
+            months,
+            precision: Some(precision),
+        }
+    }
+
+    pub fn interval_ds(micros: i64, day_precision: u8, fraction_precision: u8) -> Self {
+        Self::IntervalDs {
+            micros,
+            day_precision: Some(day_precision),
+            fraction_precision: Some(fraction_precision),
+        }
+    }
+
+    /// Canonical cell value and preserved declared bind type, if any.
+    pub fn to_bound_parts(&self) -> (Value, Option<DataType>) {
+        match self {
+            Self::Null => (Value::Null, None),
+            Self::Bool(b) => (Value::Bool(*b), Some(DataType::Bool)),
+            Self::Int64(i) => (Value::Int64(*i), Some(DataType::Int64)),
+            Self::Unsigned(u) => {
+                let value = match i64::try_from(*u) {
+                    Ok(i) => Value::Int64(i),
+                    Err(_) => Value::Decimal(Decimal::from(*u)),
+                };
+                (value, Some(DataType::Unsigned { bits: 64 }))
+            }
+            Self::Float64(f) => (Value::Float64(*f), Some(DataType::Float64)),
+            Self::Decimal(d) => (
+                Value::Decimal((*d).clone()),
+                Some(DataType::Decimal {
+                    precision: None,
+                    scale: None,
+                }),
+            ),
+            Self::Text(s) => (
+                Value::Varchar((*s).to_string()),
+                Some(DataType::Varchar { max_len: None }),
+            ),
+            Self::Bytes(b) => (Value::Bytes((*b).to_vec()), Some(DataType::Bytes)),
+            Self::Date(micros) => (Value::Timestamp(*micros), Some(DataType::Date)),
+            Self::DateOnly(micros) => (Value::Timestamp(*micros), Some(DataType::DateOnly)),
+            Self::Timestamp { micros, precision } => (
+                Value::Timestamp(*micros),
+                precision.map(|precision| DataType::Timestamp { precision }),
+            ),
+            Self::TimestampTz {
+                utc_micros,
+                offset_minutes,
+                precision,
+            } => (
+                Value::TimestampTz {
+                    utc_micros: *utc_micros,
+                    offset_minutes: *offset_minutes,
+                },
+                precision.map(|precision| DataType::TimestampTz { precision }),
+            ),
+            Self::TimestampLtz {
+                utc_micros,
+                precision,
+            } => (
+                Value::Timestamp(*utc_micros),
+                precision.map(|precision| DataType::TimestampLtz { precision }),
+            ),
+            Self::Time { micros, precision } => (
+                Value::Time(*micros),
+                precision.map(|precision| DataType::Time { precision }),
+            ),
+            Self::IntervalYm { months, precision } => (
+                Value::IntervalYm(*months),
+                precision.map(|precision| DataType::IntervalYm { precision }),
+            ),
+            Self::IntervalDs {
+                micros,
+                day_precision,
+                fraction_precision,
+            } => (
+                Value::IntervalDs(*micros),
+                match (day_precision, fraction_precision) {
+                    (Some(day_precision), Some(fraction_precision)) => {
+                        Some(DataType::IntervalDs {
+                            day_precision: *day_precision,
+                            fraction_precision: *fraction_precision,
+                        })
+                    }
+                    _ => None,
+                },
+            ),
+            Self::Other(v) => ((*v).clone(), None),
+        }
+    }
 }
 
-/// Typed bind parameter preserving domain on NULL, full u64 exactness, and
-/// borrowed slices without copying until retention (G19.A/B).
+/// Typed bind parameter preserving domain on NULL, full u64 exactness,
+/// declared metadata and borrowed slices without copying until retention
+/// (G19.A/B).
 #[derive(Debug, Clone)]
 pub enum Param<'a> {
     Null(Domain),
@@ -58,16 +242,55 @@ pub enum Param<'a> {
 }
 
 impl Param<'_> {
-    /// Retain a bind, including the domain of a typed NULL (G19.B).
-    pub fn to_owned_bind(&self) -> trixdb_core::OwnedBind {
+    /// Retain this bind with explicit metadata (G19.A). Typed NULL keeps its
+    /// domain; value variants keep their exact canonical cell and declared
+    /// `DataType` where one is distinguishable.
+    pub fn to_bound_param(&self) -> BoundParam {
         match self {
-            Self::Null(domain) => trixdb_core::OwnedBind::null(domain.clone()),
-            other => trixdb_core::OwnedBind::value(other.to_owned_value()),
+            Self::Null(domain) => BoundParam::null(domain.clone()),
+            Self::Text(s) => BoundParam {
+                value: Value::Varchar((*s).to_string()),
+                null_domain: None,
+                data_type: Some(DataType::Varchar { max_len: None }),
+            },
+            Self::Bytes(b) => BoundParam {
+                value: Value::Bytes((*b).to_vec()),
+                null_domain: None,
+                data_type: Some(DataType::Bytes),
+            },
+            Self::U64(u) => {
+                let value = match i64::try_from(*u) {
+                    Ok(i) => Value::Int64(i),
+                    Err(_) => Value::Decimal(Decimal::from(*u)),
+                };
+                BoundParam {
+                    value,
+                    null_domain: None,
+                    data_type: Some(DataType::Unsigned { bits: 64 }),
+                }
+            }
+            Self::Value(value_ref) => {
+                let (value, data_type) = value_ref.to_bound_parts();
+                BoundParam {
+                    value,
+                    null_domain: None,
+                    data_type,
+                }
+            }
         }
     }
 
-    /// Convert into an owned [`Value`]. Typed NULL domains are dropped;
-    /// [`Self::to_owned_bind`] is the retention path.
+    /// Retain a bind for the [`OwnedBind`] prepared path, including the
+    /// domain of a typed NULL (G19.B).
+    pub fn to_owned_bind(&self) -> OwnedBind {
+        match self {
+            Self::Null(domain) => OwnedBind::null(domain.clone()),
+            other => OwnedBind::value(other.to_owned_value()),
+        }
+    }
+
+    /// Convert into an owned [`Value`]. Typed NULL domains and declared bind
+    /// metadata are dropped; [`Self::to_bound_param`] is the metadata path.
     pub fn to_owned_value(&self) -> Value {
         match self {
             Self::Null(_) => Value::Null,
@@ -77,24 +300,7 @@ impl Param<'_> {
                 Ok(i) => Value::Int64(i),
                 Err(_) => Value::Decimal(Decimal::from(*u)),
             },
-            Self::Value(vr) => match vr {
-                ValueRef::Null => Value::Null,
-                ValueRef::Bool(b) => Value::Bool(*b),
-                ValueRef::Int64(i) => Value::Int64(*i),
-                ValueRef::Float64(f) => Value::Float64(*f),
-                ValueRef::Decimal(d) => Value::Decimal((*d).clone()),
-                ValueRef::Text(s) => Value::Varchar((*s).to_string()),
-                ValueRef::Bytes(b) => Value::Bytes((*b).to_vec()),
-                ValueRef::Timestamp(t) => Value::Timestamp(*t),
-                ValueRef::TimestampTz {
-                    utc_micros,
-                    offset_minutes,
-                } => Value::TimestampTz {
-                    utc_micros: *utc_micros,
-                    offset_minutes: *offset_minutes,
-                },
-                ValueRef::Other(v) => (*v).clone(),
-            },
+            Self::Value(value_ref) => value_ref.to_bound_parts().0,
         }
     }
 }
@@ -114,9 +320,34 @@ impl ToParam for i32 {
         Param::Value(ValueRef::Int64(i64::from(*self)))
     }
 }
+impl ToParam for i16 {
+    fn to_param(&self) -> Param<'_> {
+        Param::Value(ValueRef::Int64(i64::from(*self)))
+    }
+}
+impl ToParam for i8 {
+    fn to_param(&self) -> Param<'_> {
+        Param::Value(ValueRef::Int64(i64::from(*self)))
+    }
+}
 impl ToParam for u64 {
     fn to_param(&self) -> Param<'_> {
         Param::U64(*self)
+    }
+}
+impl ToParam for u32 {
+    fn to_param(&self) -> Param<'_> {
+        Param::U64(u64::from(*self))
+    }
+}
+impl ToParam for u16 {
+    fn to_param(&self) -> Param<'_> {
+        Param::U64(u64::from(*self))
+    }
+}
+impl ToParam for u8 {
+    fn to_param(&self) -> Param<'_> {
+        Param::U64(u64::from(*self))
     }
 }
 impl ToParam for f64 {
@@ -154,6 +385,11 @@ impl ToParam for Value {
         Param::Value(ValueRef::from_value(self))
     }
 }
+impl ToParam for Decimal {
+    fn to_param(&self) -> Param<'_> {
+        Param::Value(ValueRef::Decimal(self))
+    }
+}
 
 /// Build an owned parameter vector from heterogeneous typed arguments (G19.B).
 #[macro_export]
@@ -166,10 +402,100 @@ macro_rules! params {
     };
 }
 
-/// Statement reference accepting either raw SQL text or a [`Prepared`] handle (G19.A).
-pub enum StatementRef<'a> {
-    Sql(&'a str),
-    Prepared(&'a Prepared),
+/// Build a metadata-preserving bound parameter vector (G19.A). Typed NULL
+/// domains and exact declared types survive into the execution frame.
+#[macro_export]
+macro_rules! params_bound {
+    () => {
+        Vec::<$crate::BoundParam>::new()
+    };
+    ($($arg:expr),+ $(,)?) => {
+        vec![$($crate::ToParam::to_param(&$arg).to_bound_param()),+]
+    };
+}
+
+/// Input accepted by the typed statement and query helpers (G19.A/C).
+///
+/// Only `Value` has an array-reference implementation, so the empty literal
+/// `&[]` infers without annotation. Pass other bind kinds as a `Vec` (the
+/// `params!` and `params_bound!` forms) or an explicit slice.
+pub trait BindParams {
+    fn into_bound_params(self) -> Vec<BoundParam>;
+}
+
+impl BindParams for Vec<OwnedBind> {
+    fn into_bound_params(self) -> Vec<BoundParam> {
+        self.into_iter().map(BoundParam::from_owned_bind).collect()
+    }
+}
+
+impl BindParams for &[OwnedBind] {
+    fn into_bound_params(self) -> Vec<BoundParam> {
+        self.iter()
+            .cloned()
+            .map(BoundParam::from_owned_bind)
+            .collect()
+    }
+}
+
+impl BindParams for &Vec<OwnedBind> {
+    fn into_bound_params(self) -> Vec<BoundParam> {
+        self.as_slice().into_bound_params()
+    }
+}
+
+impl BindParams for Vec<BoundParam> {
+    fn into_bound_params(self) -> Vec<BoundParam> {
+        self
+    }
+}
+
+impl BindParams for &[BoundParam] {
+    fn into_bound_params(self) -> Vec<BoundParam> {
+        self.to_vec()
+    }
+}
+
+impl BindParams for &Vec<BoundParam> {
+    fn into_bound_params(self) -> Vec<BoundParam> {
+        self.clone()
+    }
+}
+
+impl BindParams for Vec<Value> {
+    fn into_bound_params(self) -> Vec<BoundParam> {
+        self.into_iter()
+            .map(|value| BoundParam {
+                value,
+                null_domain: None,
+                data_type: None,
+            })
+            .collect()
+    }
+}
+
+impl BindParams for &[Value] {
+    fn into_bound_params(self) -> Vec<BoundParam> {
+        self.iter()
+            .map(|value| BoundParam {
+                value: value.clone(),
+                null_domain: None,
+                data_type: None,
+            })
+            .collect()
+    }
+}
+
+impl<const N: usize> BindParams for &[Value; N] {
+    fn into_bound_params(self) -> Vec<BoundParam> {
+        self.as_slice().into_bound_params()
+    }
+}
+
+impl BindParams for &Vec<Value> {
+    fn into_bound_params(self) -> Vec<BoundParam> {
+        self.as_slice().into_bound_params()
+    }
 }
 
 /// Typed extraction from a borrowed cell value (G19.A/B).
@@ -181,6 +507,12 @@ impl<'r> FromCell<'r> for i64 {
     fn from_cell(value: ValueRef<'r>, desc: &ColumnMeta) -> Result<Self, DbError> {
         match value {
             ValueRef::Int64(i) => Ok(i),
+            ValueRef::Unsigned(u) => i64::try_from(u).map_err(|_| {
+                DbError::TypeMismatch(format!(
+                    "column '{}' unsigned value {u} overflows i64",
+                    desc.name
+                ))
+            }),
             ValueRef::Decimal(d) if d.is_integer() => d.to_i64().ok_or_else(|| {
                 DbError::TypeMismatch(format!("column '{}' decimal overflows i64", desc.name))
             }),
@@ -200,7 +532,10 @@ impl<'r> FromCell<'r> for i32 {
     fn from_cell(value: ValueRef<'r>, desc: &ColumnMeta) -> Result<Self, DbError> {
         let v = i64::from_cell(value, desc)?;
         i32::try_from(v).map_err(|_| {
-            DbError::TypeMismatch(format!("column '{}' value {v} overflows i32", desc.name))
+            DbError::TypeMismatch(format!(
+                "column '{}' value {v} overflows i32",
+                desc.name
+            ))
         })
     }
 }
@@ -208,8 +543,12 @@ impl<'r> FromCell<'r> for i32 {
 impl<'r> FromCell<'r> for u64 {
     fn from_cell(value: ValueRef<'r>, desc: &ColumnMeta) -> Result<Self, DbError> {
         match value {
+            ValueRef::Unsigned(u) => Ok(u),
             ValueRef::Int64(i) => u64::try_from(i).map_err(|_| {
-                DbError::TypeMismatch(format!("column '{}' negative value {i} cannot convert to u64", desc.name))
+                DbError::TypeMismatch(format!(
+                    "column '{}' negative value {i} cannot convert to u64",
+                    desc.name
+                ))
             }),
             ValueRef::Decimal(d) if d.is_integer() => d.to_string().parse::<u64>().map_err(|_| {
                 DbError::TypeMismatch(format!("column '{}' decimal overflows u64", desc.name))
@@ -231,6 +570,7 @@ impl<'r> FromCell<'r> for f64 {
         match value {
             ValueRef::Float64(f) => Ok(f),
             ValueRef::Int64(i) => Ok(i as f64),
+            ValueRef::Unsigned(u) => Ok(u as f64),
             ValueRef::Null => Err(DbError::TypeMismatch(format!(
                 "column '{}' is NULL; use Option<f64>",
                 desc.name
@@ -248,6 +588,7 @@ impl<'r> FromCell<'r> for bool {
         match value {
             ValueRef::Bool(b) => Ok(b),
             ValueRef::Int64(i) => Ok(i != 0),
+            ValueRef::Unsigned(u) => Ok(u != 0),
             ValueRef::Null => Err(DbError::TypeMismatch(format!(
                 "column '{}' is NULL; use Option<bool>",
                 desc.name
@@ -304,6 +645,24 @@ impl<'r> FromCell<'r> for Vec<u8> {
     }
 }
 
+impl<'r> FromCell<'r> for Decimal {
+    fn from_cell(value: ValueRef<'r>, desc: &ColumnMeta) -> Result<Self, DbError> {
+        match value {
+            ValueRef::Decimal(d) => Ok(d.clone()),
+            ValueRef::Int64(i) => Ok(Decimal::from(i)),
+            ValueRef::Unsigned(u) => Ok(Decimal::from(u)),
+            ValueRef::Null => Err(DbError::TypeMismatch(format!(
+                "column '{}' is NULL; use Option<Decimal>",
+                desc.name
+            ))),
+            other => Err(DbError::TypeMismatch(format!(
+                "column '{}' cannot convert {other:?} to Decimal",
+                desc.name
+            ))),
+        }
+    }
+}
+
 impl<'r, T: FromCell<'r>> FromCell<'r> for Option<T> {
     fn from_cell(value: ValueRef<'r>, desc: &ColumnMeta) -> Result<Self, DbError> {
         match value {
@@ -331,6 +690,10 @@ impl<'r> RowRef<'r> {
 
     pub fn is_empty(&self) -> bool {
         self.values.is_empty()
+    }
+
+    pub fn schema(&self) -> &'r [ColumnMeta] {
+        self.schema
     }
 
     pub fn get_idx<T: FromCell<'r>>(&self, idx: usize) -> Result<T, DbError> {
@@ -363,8 +726,52 @@ impl<'r> RowRef<'r> {
     }
 }
 
+/// Owned row returned by the cardinality helpers (G19.C). It owns its descriptor
+/// slice and values; [`Self::as_ref`] lends a [`RowRef`] for zero-copy cell
+/// decoding and [`Self::get`]/[`Self::get_idx`] decode typed values.
+#[derive(Debug, Clone, PartialEq)]
+pub struct OwnedRow {
+    pub schema: Vec<ColumnMeta>,
+    pub values: Vec<Value>,
+}
+
+impl OwnedRow {
+    pub fn new(schema: Vec<ColumnMeta>, row: Row) -> Self {
+        Self {
+            schema,
+            values: row.values,
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.values.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.values.is_empty()
+    }
+
+    pub fn as_ref(&self) -> RowRef<'_> {
+        RowRef::new(&self.schema, &self.values)
+    }
+
+    pub fn get_idx<'a, T: FromCell<'a>>(&'a self, idx: usize) -> Result<T, DbError> {
+        self.as_ref().get_idx(idx)
+    }
+
+    pub fn get<'a, T: FromCell<'a>>(&'a self, name: &str) -> Result<T, DbError> {
+        self.as_ref().get(name)
+    }
+
+    pub fn into_row(self) -> Row {
+        Row { values: self.values }
+    }
+}
+
 /// Lending cursor returning borrowed [`RowRef`] values without allocating per
-/// cell and without unsafely implementing `Iterator` over a mutable buffer (G19.C/D).
+/// cell and without unsafely implementing `Iterator` over a mutable buffer
+/// (G19.C/D). Each call to [`Self::next_ref`] invalidates the previous
+/// borrow; copy or convert values before advancing.
 pub struct LendingCursor {
     inner: QueryCursor,
     current: Option<Row>,
@@ -399,39 +806,208 @@ impl LendingCursor {
     }
 }
 
-/// Cardinality-checked scalar query helper: expects exactly 1 row and 1 column (G19.C).
-pub fn query_scalar<T>(session: &mut Session, sql: &str, params: &[Value]) -> Result<T, DbError>
+fn open_query_cursor<'a, S, P>(
+    session: &mut Session,
+    statement: S,
+    params: P,
+) -> Result<QueryCursor, DbError>
 where
+    S: Into<StatementRef<'a>>,
+    P: BindParams,
+{
+    let binds = params.into_bound_params();
+    session.query_statement_ref(statement.into(), &binds)
+}
+
+/// Cardinality-checked query helper: exactly one row (G19.C). Pulls one extra
+/// row to distinguish one row from many and propagates late streaming errors.
+/// Use [`OwnedRow::get`] or [`OwnedRow::get_idx`] to decode typed cells.
+pub fn query_one<'a, S, P>(
+    session: &mut Session,
+    statement: S,
+    params: P,
+) -> Result<OwnedRow, DbError>
+where
+    S: Into<StatementRef<'a>>,
+    P: BindParams,
+{
+    let mut cursor = open_query_cursor(session, statement, params)?;
+    let schema = cursor.schema().to_vec();
+    let first = match cursor.next_row() {
+        Ok(Some(row)) => row,
+        Ok(None) => {
+            let _ = cursor.close();
+            return Err(DbError::TypeMismatch("query_one returned 0 rows".into()));
+        }
+        Err(error) => {
+            let _ = cursor.close();
+            return Err(error);
+        }
+    };
+    match cursor.next_row() {
+        Ok(None) => {
+            cursor.close()?;
+            Ok(OwnedRow::new(schema, first))
+        }
+        Ok(Some(_)) => {
+            let _ = cursor.close();
+            Err(DbError::TypeMismatch(
+                "query_one returned more than 1 row".into(),
+            ))
+        }
+        Err(error) => {
+            let _ = cursor.close();
+            Err(error)
+        }
+    }
+}
+
+/// Cardinality-checked query helper: zero or one row (G19.C). `Ok(None)` means
+/// no row materialized; a present row whose column is SQL NULL is still
+/// `Some(OwnedRow)` and decodes to `Option<T> = None` - absence and a nullable
+/// value remain distinct.
+pub fn query_optional<'a, S, P>(
+    session: &mut Session,
+    statement: S,
+    params: P,
+) -> Result<Option<OwnedRow>, DbError>
+where
+    S: Into<StatementRef<'a>>,
+    P: BindParams,
+{
+    let mut cursor = open_query_cursor(session, statement, params)?;
+    let schema = cursor.schema().to_vec();
+    let first = match cursor.next_row() {
+        Ok(Some(row)) => row,
+        Ok(None) => {
+            let _ = cursor.close();
+            return Ok(None);
+        }
+        Err(error) => {
+            let _ = cursor.close();
+            return Err(error);
+        }
+    };
+    match cursor.next_row() {
+        Ok(None) => {
+            cursor.close()?;
+            Ok(Some(OwnedRow::new(schema, first)))
+        }
+        Ok(Some(_)) => {
+            let _ = cursor.close();
+            Err(DbError::TypeMismatch(
+                "query_optional returned more than 1 row".into(),
+            ))
+        }
+        Err(error) => {
+            let _ = cursor.close();
+            Err(error)
+        }
+    }
+}
+
+/// Cardinality-checked scalar query helper: exactly one row and one column
+/// (G19.C). Column count is checked from the cursor descriptor before any row
+/// is consumed; one extra row is pulled to reject many-row results and late
+/// errors propagate.
+pub fn query_scalar<'a, S, P, T>(
+    session: &mut Session,
+    statement: S,
+    params: P,
+) -> Result<T, DbError>
+where
+    S: Into<StatementRef<'a>>,
+    P: BindParams,
     for<'r> T: FromCell<'r>,
 {
-    let (schema, row) = crate::query_one(session, sql, params)?;
+    let mut cursor = open_query_cursor(session, statement, params)?;
+    let schema = cursor.schema().to_vec();
     if schema.len() != 1 {
+        let _ = cursor.close();
         return Err(DbError::TypeMismatch(format!(
             "query_scalar expected 1 column, got {}",
             schema.len()
         )));
     }
-    RowRef::new(&schema, &row.values).get_idx(0)
+    let first = match cursor.next_row() {
+        Ok(Some(row)) => row,
+        Ok(None) => {
+            let _ = cursor.close();
+            return Err(DbError::TypeMismatch("query_scalar returned 0 rows".into()));
+        }
+        Err(error) => {
+            let _ = cursor.close();
+            return Err(error);
+        }
+    };
+    match cursor.next_row() {
+        Ok(None) => {
+            cursor.close()?;
+            let row = OwnedRow::new(schema, first);
+            row.get_idx(0)
+        }
+        Ok(Some(_)) => {
+            let _ = cursor.close();
+            Err(DbError::TypeMismatch(
+                "query_scalar returned more than 1 row".into(),
+            ))
+        }
+        Err(error) => {
+            let _ = cursor.close();
+            Err(error)
+        }
+    }
 }
 
-/// Cardinality-checked optional scalar helper: expects 0 or 1 row with 1 column (G19.C).
-pub fn query_optional_scalar<T>(
+/// Cardinality-checked optional scalar helper: zero or one row with exactly
+/// one column (G19.C). Column metadata is checked even when zero rows match.
+/// A present SQL NULL decodes to `Some(None)` for `T = Option<U>`, while an
+/// absent row is the outer `None`.
+pub fn query_optional_scalar<'a, S, P, T>(
     session: &mut Session,
-    sql: &str,
-    params: &[Value],
+    statement: S,
+    params: P,
 ) -> Result<Option<T>, DbError>
 where
+    S: Into<StatementRef<'a>>,
+    P: BindParams,
     for<'r> T: FromCell<'r>,
 {
-    let (schema, row) = crate::query_optional(session, sql, params)?;
-    let Some(row) = row else {
-        return Ok(None);
-    };
+    let mut cursor = open_query_cursor(session, statement, params)?;
+    let schema = cursor.schema().to_vec();
     if schema.len() != 1 {
+        let _ = cursor.close();
         return Err(DbError::TypeMismatch(format!(
             "query_optional_scalar expected 1 column, got {}",
             schema.len()
         )));
     }
-    RowRef::new(&schema, &row.values).get_idx(0).map(Some)
+    let first = match cursor.next_row() {
+        Ok(Some(row)) => row,
+        Ok(None) => {
+            let _ = cursor.close();
+            return Ok(None);
+        }
+        Err(error) => {
+            let _ = cursor.close();
+            return Err(error);
+        }
+    };
+    match cursor.next_row() {
+        Ok(None) => {
+            cursor.close()?;
+            let row = OwnedRow::new(schema, first);
+            row.get_idx::<T>(0).map(Some)
+        }
+        Ok(Some(_)) => {
+            let _ = cursor.close();
+            Err(DbError::TypeMismatch(
+                "query_optional_scalar returned more than 1 row".into(),
+            ))
+        }
+        Err(error) => {
+            let _ = cursor.close();
+            Err(error)
+        }
+    }
 }

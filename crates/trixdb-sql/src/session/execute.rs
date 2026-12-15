@@ -389,7 +389,8 @@ impl Session {
                 cancel,
             } => crate::prepared::Outcome::Rows(crate::prepared::QueryCursor::streaming(
                 schema, exec, cancel,
-            )),
+            )
+            .owned_by(self.engine.clone())),
             StatementOutput::Done(DoneOutput::Rows { schema, rows }) => {
                 crate::prepared::Outcome::Rows(crate::prepared::QueryCursor::from_parts(schema, rows))
             }
@@ -439,8 +440,38 @@ impl Session {
         binds: &[Value],
     ) -> Result<crate::prepared::QueryCursor, DbError> {
         self.begin_call();
+        // MySQL SHOW/DESCRIBE row statements are session read commands that
+        // execute before the ordinary parser path. Preflight the keyword
+        // first so SET/USE never executes through query(); only a row result
+        // is returned, everything else is refused as a command.
+        if matches!(self.config.dialect, trixdb_core::Dialect::MySql) {
+            let keyword = sql
+                .trim_start()
+                .chars()
+                .take_while(char::is_ascii_alphabetic)
+                .collect::<String>()
+                .to_ascii_uppercase();
+            if matches!(keyword.as_str(), "SHOW" | "DESCRIBE" | "DESC")
+                && let Some(execution) = self.try_mysql_session_statement(sql)?
+            {
+                return match execution.outcome {
+                    crate::prepared::Outcome::Rows(cursor) => Ok(cursor),
+                    _ => Err(DbError::Unsupported(format!(
+                        "query() requires a row-producing statement; {keyword} command must use execute()"
+                    ))),
+                };
+            }
+        }
         let (text, parsed, eff_binds) = self.prepare_execution_with_norm(sql, binds)?;
-        if !matches!(parsed.statement, Statement::Query(_)) {
+        let row_producing = matches!(parsed.statement, Statement::Query(_))
+            || (matches!(self.config.dialect, trixdb_core::Dialect::MySql)
+                && matches!(
+                    parsed.statement,
+                    Statement::ShowTables { .. }
+                        | Statement::ShowColumns { .. }
+                        | Statement::ShowCreate { .. }
+                ));
+        if !row_producing {
             return Err(DbError::Unsupported(format!(
                 "query() requires a row-producing SELECT; {} statements must use execute()",
                 statement_kind_name(&parsed.statement),
@@ -457,7 +488,8 @@ impl Session {
                 exec,
                 schema,
                 cancel,
-            } => Ok(crate::prepared::QueryCursor::streaming(schema, exec, cancel)),
+            } => Ok(crate::prepared::QueryCursor::streaming(schema, exec, cancel)
+                .owned_by(self.engine.clone())),
             StatementOutput::Done(DoneOutput::Rows { schema, rows }) => {
                 Ok(crate::prepared::QueryCursor::from_parts(schema, rows))
             }
@@ -1395,7 +1427,8 @@ impl Session {
                 cancel,
             } => crate::prepared::Outcome::Rows(crate::prepared::QueryCursor::streaming(
                 schema, exec, cancel,
-            )),
+            )
+            .owned_by(self.engine.clone())),
             StatementOutput::Done(DoneOutput::Rows { schema, rows }) => {
                 crate::prepared::Outcome::Rows(crate::prepared::QueryCursor::from_parts(schema, rows))
             }

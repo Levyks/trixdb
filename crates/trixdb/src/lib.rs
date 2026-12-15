@@ -58,7 +58,6 @@ pub mod typed;
 
 #[cfg(feature = "redb")]
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, Ordering};
 
 #[cfg(feature = "mysql")]
 pub use trixdb_server_mysql::{MysqlHandle, MysqlOptions};
@@ -75,27 +74,58 @@ pub use trixdb_server_tns::{SmolRuntime, SmolTcpListener};
 #[cfg(feature = "tns")]
 pub use trixdb_server_tns::{TokioRuntime, TokioTcpListener};
 pub use trixdb_engine::{
-    CatalogHeader, CatalogInspection, EngineOptions, FetchLimits, FetchedBatch, MutationResult,
-    OpenOptions as SessionOptions, Outcome, Prepared, QueryCursor, ScopeId, Session,
-    SessionConfig, StatementExecution as Execution, StatementKind, TxnState,
+    BatchFailure, BatchMode, BindKind, BindLabel, BindLayout, BoundParam, Cancel, CancelHandle,
+    CancelSignal, CatalogHeader, CatalogInspection, Description, EngineOptions, FetchLimits,
+    FetchedBatch, MutationResult, OpenOptions as SessionOptions, Outcome, OwnedRowIter,
+    ParameterMeta, Prepared, Program, QueryCursor, ResultColumn, ScopeId, Session, SessionConfig,
+    SessionStatus, StatementExecution as Execution, StatementKind, StatementRef, SweepReport,
+    TxnState,
+    AuthenticatedIdentity, PrincipalLease, validate_bound_params,
 };
 #[cfg(any(feature = "tns", feature = "tns-smol", feature = "mysql"))]
 pub use trixdb_engine::ListenerAuth;
-pub use trixdb_storage::RedbDurability;
+pub use trixdb_storage::RedbDurability as Durability;
 pub use typed::{
-    FromCell, LendingCursor, Param, RowRef, StatementRef, ToParam, ValueRef,
-    query_optional_scalar, query_scalar,
+    BindParams, FromCell, LendingCursor, OwnedRow, Param, RowRef, ToParam, ValueRef,
+    query_one, query_optional, query_optional_scalar, query_scalar,
 };
 
 use trixdb_engine::Engine;
 
-static NEXT_SCOPE_ID: AtomicU64 = AtomicU64::new(1);
+// Intended thread-safety bounds of the public handles (G18.B). A session and
+// its cursors move between threads but are used by one operation at a time.
+const _: () = {
+    const fn shareable<T: Send + Sync>() {}
+    const fn movable<T: Send>() {}
+    shareable::<Database>();
+    shareable::<MemoryTemplate>();
+    shareable::<Prepared>();
+    shareable::<Program>();
+    shareable::<CancelHandle>();
+    movable::<Session>();
+    movable::<QueryCursor>();
+};
 
 /// A database instance embedded in the current process.
 ///
 /// Cloning is cheap: every clone shares the same underlying engine, storage,
 /// transaction coordinator, and catalog. Network listeners created through the
 /// server crate share that same engine rather than opening another database.
+///
+/// Storage lifetime: live sessions hold the engine, so dropping the last
+/// `Database` handle does not invalidate them. The backend closes and the
+/// maintenance janitor stops when the last handle and session are gone. A
+/// streaming [`QueryCursor`] owns its snapshot and stays readable after later
+/// statements, commits and rollbacks on its session; it also holds the engine,
+/// so it stays readable after its session and every handle are dropped. Dropping an uncommitted
+/// session discards its transaction. No drop path commits or syncs; call
+/// [`Database::sync`] or [`Database::close`] when a relaxed durability mode
+/// must be flushed and its error observed.
+///
+/// A [`Session`] is exclusively borrowed by every operation and owns the one
+/// transaction of its connection. [`Session::cancellation`] returns the handle
+/// that cancels the statement in flight, and [`Session::transaction_status`]
+/// reports the typed transaction state.
 #[derive(Clone)]
 pub struct Database {
     engine: Engine,
@@ -148,7 +178,13 @@ impl MemoryTemplate {
     }
 }
 
-/// Fallible builder for configuring [`Database`] options (G18).
+/// Fallible builder for configuring [`Database`] options (G18.A).
+///
+/// Defaults are validated: immediate persistence durability, a nonzero unique
+/// build workspace budget, the engine's 60-second retention janitor, and no
+/// listener of any kind (listeners are only ever started by an explicit
+/// `serve_*` call). Every terminal operation returns a `Result` so invalid
+/// options fail before opening storage or spawning maintenance.
 #[derive(Debug, Clone, Default)]
 pub struct DatabaseBuilder {
     options: EngineOptions,
@@ -159,24 +195,66 @@ impl DatabaseBuilder {
         Self::default()
     }
 
-    #[cfg(feature = "redb")]
-    pub fn durability(mut self, durability: trixdb_storage::RedbDurability) -> Self {
+    /// Persistence durability for file-backed databases. Defaults to
+    /// [`Durability::Immediate`]. In-memory databases reject a relaxed mode.
+    pub fn durability(mut self, durability: Durability) -> Self {
         self.options.redb_durability = durability;
         self
     }
 
+    /// Maximum unique-index build guard workspace in bytes; must be nonzero.
     pub fn unique_build_budget(mut self, bytes: usize) -> Self {
         self.options.unique_build_budget = bytes;
         self
     }
 
+    /// Explicit background maintenance interval. `None` disables the
+    /// automatic retention janitor; `run_retention_now` remains available.
+    pub fn retention_janitor_interval(
+        mut self,
+        interval: Option<std::time::Duration>,
+    ) -> Self {
+        self.options.retention_janitor_interval = interval;
+        self
+    }
+
+    fn validate(&self) -> Result<(), DbError> {
+        if self.options.unique_build_budget == 0 {
+            return Err(DbError::TypeMismatch(
+                "unique_build_budget must be nonzero".into(),
+            ));
+        }
+        if self
+            .options
+            .retention_janitor_interval
+            .is_some_and(|interval| interval.is_zero())
+        {
+            return Err(DbError::TypeMismatch(
+                "retention_janitor_interval must be nonzero when enabled".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    fn validate_in_memory(&self) -> Result<(), DbError> {
+        self.validate()?;
+        if self.options.redb_durability != Durability::Immediate {
+            return Err(DbError::Unsupported(
+                "in-memory databases have no relaxed persistence durability mode".into(),
+            ));
+        }
+        Ok(())
+    }
+
     pub fn in_memory(self) -> Result<Database, DbError> {
-        Database::in_memory_with_options(self.options)
+        self.validate_in_memory()?;
+        Database::in_memory_with_options_validated(self.options)
     }
 
     #[cfg(feature = "redb")]
     pub fn open(self, path: impl AsRef<Path>) -> Result<Database, DbError> {
-        Database::open_with_options(path, self.options)
+        self.validate()?;
+        Database::open_with_options_validated(path.as_ref(), self.options)
     }
 }
 
@@ -211,14 +289,12 @@ pub type Transaction<'s> = TransactionGuard<'s>;
 
 impl<'s> TransactionGuard<'s> {
     pub fn begin(session: &'s mut Session) -> Result<Self, DbError> {
-        if session.in_transaction() {
-            return Err(DbError::Unsupported(
-                "cannot begin a Transaction guard while a transaction is already active".into(),
-            ));
-        }
         let prior_autocommit = session.config().autocommit;
+        // The session owns the single transaction authority: the guard's
+        // scope id is the session's actual explicit scope id, not a second
+        // tracking counter that could drift from TxnState.
+        let scope_id = session.begin_explicit_transaction()?;
         session.set_autocommit(false);
-        let scope_id = ScopeId(NEXT_SCOPE_ID.fetch_add(1, Ordering::Relaxed));
         Ok(Self {
             session,
             scope_id,
@@ -231,14 +307,47 @@ impl<'s> TransactionGuard<'s> {
         self.scope_id
     }
 
-    pub fn execute(&mut self, sql: &str, params: &[Value]) -> Result<Outcome, DbError> {
+    pub fn execute(
+        &mut self,
+        sql: &str,
+        params: impl BindParams,
+    ) -> Result<Outcome, DbError> {
         trixdb_engine::enforce_guard_sql(sql, self.session.config().dialect)?;
-        Ok(self.session.execute(sql, params)?.outcome)
+        let binds = params.into_bound_params();
+        Ok(self
+            .session
+            .execute_statement_ref(StatementRef::Sql(sql), &binds)?
+            .outcome)
     }
 
-    pub fn query(&mut self, sql: &str, params: &[Value]) -> Result<QueryCursor, DbError> {
+    pub fn query(
+        &mut self,
+        sql: &str,
+        params: impl BindParams,
+    ) -> Result<QueryCursor, DbError> {
         trixdb_engine::enforce_guard_sql(sql, self.session.config().dialect)?;
-        self.session.query(sql, params)
+        let binds = params.into_bound_params();
+        self.session
+            .query_statement_ref(StatementRef::Sql(sql), &binds)
+    }
+
+    /// Typed cardinality helpers scoped to this guarded transaction (G19.C).
+    pub fn query_one(
+        &mut self,
+        sql: &str,
+        params: impl BindParams,
+    ) -> Result<OwnedRow, DbError> {
+        trixdb_engine::enforce_guard_sql(sql, self.session.config().dialect)?;
+        query_one(self.session, sql, params)
+    }
+
+    pub fn query_optional(
+        &mut self,
+        sql: &str,
+        params: impl BindParams,
+    ) -> Result<Option<OwnedRow>, DbError> {
+        trixdb_engine::enforce_guard_sql(sql, self.session.config().dialect)?;
+        query_optional(self.session, sql, params)
     }
 
     /// Create a nested savepoint guard inside this transaction scope (G18.C).
@@ -306,9 +415,17 @@ impl<'t> SavepointGuard<'t> {
         })
     }
 
-    pub fn execute(&mut self, sql: &str, params: &[Value]) -> Result<Outcome, DbError> {
+    pub fn execute(
+        &mut self,
+        sql: &str,
+        params: impl BindParams,
+    ) -> Result<Outcome, DbError> {
         trixdb_engine::enforce_guard_sql(sql, self.session.config().dialect)?;
-        Ok(self.session.execute(sql, params)?.outcome)
+        let binds = params.into_bound_params();
+        Ok(self
+            .session
+            .execute_statement_ref(StatementRef::Sql(sql), &binds)?
+            .outcome)
     }
 
     pub fn release(mut self) -> Result<(), DbError> {
@@ -337,98 +454,74 @@ impl Drop for SavepointGuard<'_> {
     }
 }
 
-/// Cardinality-checked query helpers pulling at most 2 rows (G19).
-pub fn query_one(
-    session: &mut Session,
-    sql: &str,
-    params: &[Value],
-) -> Result<(Vec<ColumnMeta>, Row), DbError> {
-    let mut cursor = session.query(sql, params)?;
-    let schema = cursor.schema().to_vec();
-    let Some(first) = cursor.next_row()? else {
-        return Err(DbError::TypeMismatch("query_one returned 0 rows".into()));
-    };
-    if cursor.next_row()?.is_some() {
-        return Err(DbError::TypeMismatch(
-            "query_one returned more than 1 row".into(),
-        ));
-    }
-    Ok((schema, first))
-}
-
-pub fn query_optional(
-    session: &mut Session,
-    sql: &str,
-    params: &[Value],
-) -> Result<(Vec<ColumnMeta>, Option<Row>), DbError> {
-    let mut cursor = session.query(sql, params)?;
-    let schema = cursor.schema().to_vec();
-    let Some(first) = cursor.next_row()? else {
-        return Ok((schema, None));
-    };
-    if cursor.next_row()?.is_some() {
-        return Err(DbError::TypeMismatch(
-            "query_optional returned more than 1 row".into(),
-        ));
-    }
-    Ok((schema, Some(first)))
-}
-
 impl Database {
     /// Fallible builder for configuring durability and engine options (G18).
     pub fn builder() -> DatabaseBuilder {
         DatabaseBuilder::new()
     }
 
-    /// Open a trusted embedded session for an explicit SQL dialect (G18.A).
-    pub fn open_session(&self, dialect: Dialect) -> Session {
-        let mut cfg = match dialect {
-            Dialect::Oracle => SessionConfig::oracle(),
-            Dialect::MySql => SessionConfig::mysql(),
-        };
-        cfg.dialect = dialect;
-        self.engine.session(cfg)
+    fn validate_engine_options(options: &EngineOptions) -> Result<(), DbError> {
+        if options.unique_build_budget == 0 {
+            return Err(DbError::TypeMismatch(
+                "unique_build_budget must be nonzero".into(),
+            ));
+        }
+        if options
+            .retention_janitor_interval
+            .is_some_and(|interval| interval.is_zero())
+        {
+            return Err(DbError::TypeMismatch(
+                "retention_janitor_interval must be nonzero when enabled".into(),
+            ));
+        }
+        Ok(())
     }
 
-    /// Open a trusted embedded session from explicit [`SessionOptions`] (G18.B).
-    pub fn session_with_options(&self, options: SessionOptions) -> Session {
-        let mut cfg = match options.dialect {
-            Dialect::Oracle => SessionConfig::oracle(),
-            Dialect::MySql => SessionConfig::mysql(),
-        };
-        cfg.schema = options.schema;
-        cfg.user = options.user;
-        cfg.empty_string_as_null = options.empty_string_as_null;
-        cfg.autocommit = options.autocommit;
-        cfg.operator_budget_bytes = options.operator_budget_bytes;
-        let mut session = self.engine.session(cfg);
+    /// Open a trusted embedded session with explicit [`SessionOptions`]
+    /// (G18.B). Existing `SessionConfig` values convert losslessly. Options
+    /// are validated; a shut-down engine returns a structured error instead of
+    /// an unusable session.
+    pub fn session_with(
+        &self,
+        options: impl Into<SessionOptions>,
+    ) -> Result<Session, DbError> {
+        let options = options.into();
+        let cfg = options.to_session_config()?;
+        let mut session = self.engine.try_session(cfg)?;
         session.set_read_only(options.read_only);
-        session
+        Ok(session)
     }
 
-    /// Open or create a persistent database rooted at `path`.
+    /// Open or create a persistent database rooted at `path` using validated
+    /// builder defaults (immediate durability, default maintenance).
     #[cfg(feature = "redb")]
     pub fn open(path: impl AsRef<Path>) -> Result<Self, DbError> {
-        Ok(Self {
-            engine: Engine::open(path)?,
-        })
+        Database::builder().open(path)
     }
 
     /// Create an ephemeral in-memory database intended for tests and embedded
     /// short-lived workloads. Startup spawns the database's own commit
     /// coordinator thread, and the engine may spawn a retention janitor when
-    /// constructed inside a Tokio runtime; use `in_memory_with_options` or a
-    /// [`MemoryTemplate`] fork to control that background work.
+    /// constructed inside a Tokio runtime; use the builder or a
+    /// [`MemoryTemplate`] fork to control that background work. No listener is
+    /// started.
     pub fn in_memory() -> Result<Self, DbError> {
-        Ok(Self {
-            engine: Engine::in_memory()?,
-        })
+        Database::builder().in_memory()
     }
 
     /// Open or create a persistent database with explicit engine maintenance options.
     #[cfg(feature = "redb")]
     pub fn open_with_options(
         path: impl AsRef<Path>,
+        options: EngineOptions,
+    ) -> Result<Self, DbError> {
+        Self::validate_engine_options(&options)?;
+        Self::open_with_options_validated(path.as_ref(), options)
+    }
+
+    #[cfg(feature = "redb")]
+    fn open_with_options_validated(
+        path: &Path,
         options: EngineOptions,
     ) -> Result<Self, DbError> {
         Ok(Self {
@@ -438,6 +531,11 @@ impl Database {
 
     /// Create an ephemeral in-memory database with explicit engine maintenance options.
     pub fn in_memory_with_options(options: EngineOptions) -> Result<Self, DbError> {
+        Self::validate_engine_options(&options)?;
+        Self::in_memory_with_options_validated(options)
+    }
+
+    fn in_memory_with_options_validated(options: EngineOptions) -> Result<Self, DbError> {
         Ok(Self {
             engine: Engine::in_memory_with_options(options)?,
         })
@@ -462,22 +560,58 @@ impl Database {
         self.memory_template()?.fork()
     }
 
-    /// Start a session with the default Oracle profile. One session owns one
-    /// mutable transaction context; there is no hidden global session.
+    /// Start a trusted owner session with the default Oracle profile. One
+    /// session owns one mutable transaction context and is exclusively
+    /// borrowed per operation; there is no hidden global session.
     pub fn session(&self) -> Session {
         self.engine.session(SessionConfig::oracle())
     }
 
-    /// Start a session with explicit configuration, e.g.
-    /// `SessionConfig::mysql()` or a custom schema/autocommit override.
-    pub fn session_with(&self, config: SessionConfig) -> Session {
-        self.engine.session(config)
+    /// Start a trusted embedded session for the user named by
+    /// `options.schema`. A user created with `CREATE USER` is subject to its
+    /// grants; see [`Engine::login`]. Options are validated before opening.
+    pub fn login(&self, options: impl Into<SessionOptions>) -> Result<Session, DbError> {
+        let options = options.into();
+        let config = options.to_session_config()?;
+        let mut session = self.engine.login(config)?;
+        session.set_read_only(options.read_only);
+        Ok(session)
     }
 
-    /// Start a session for the user named by `config.schema`. A user created
-    /// with `CREATE USER` is subject to its grants; see [`Engine::login`].
-    pub fn login(&self, config: SessionConfig) -> Result<Session, DbError> {
-        self.engine.login(config)
+    /// Verify a catalog user's password and return an opaque principal lease
+    /// (G04, G18.B). The lease is bound to this engine, principal id and
+    /// credential version; it cannot be fabricated from a name.
+    pub fn authenticate(&self, user: &str, password: &str) -> Result<PrincipalLease, DbError> {
+        self.engine.authenticate(user, password)
+    }
+
+    /// Open a session from an already-authenticated principal lease. The
+    /// lease's engine, live principal id, verifier version and CREATE SESSION
+    /// grant are checked against one catalog cut before the session opens.
+    pub fn session_authenticated(
+        &self,
+        lease: PrincipalLease,
+        options: impl Into<SessionOptions>,
+    ) -> Result<Session, DbError> {
+        let options = options.into();
+        let config = options.to_session_config()?;
+        let mut session = self.engine.open_authenticated(lease, config)?;
+        session.set_read_only(options.read_only);
+        Ok(session)
+    }
+
+    /// Open the kind of session a protocol verified (catalog lease or
+    /// loopback development identity) with the same validated options.
+    pub fn session_verified(
+        &self,
+        identity: AuthenticatedIdentity,
+        options: impl Into<SessionOptions>,
+    ) -> Result<Session, DbError> {
+        let options = options.into();
+        let config = options.to_session_config()?;
+        let mut session = self.engine.open_session(identity, config)?;
+        session.set_read_only(options.read_only);
+        Ok(session)
     }
 
     /// Create a bootstrap `DBA` user with `password` if `user` does not yet
@@ -604,8 +738,38 @@ impl Database {
     /// Flush backend-level volatile committed state. With default immediate
     /// durability this is a no-op; with explicit volatile redb durability it
     /// makes preceding commits durable without changing transaction semantics.
+    /// Open transactions are untouched (only their successful commits are on
+    /// disk after sync).
     pub fn sync(&self) -> Result<(), DbError> {
         self.engine.sync()
+    }
+
+    /// Consume this handle after stopping background maintenance (for the
+    /// whole engine, including other clones) and flushing volatile committed
+    /// state (G18.A). Other cheap clones, live sessions and
+    /// their cursors remain valid and keep the storage alive; this does not
+    /// roll back or close live sessions, and it does not mark the engine shut
+    /// down. The backend closes when the last shared handle/session drops.
+    pub fn close(self) -> Result<(), DbError> {
+        self.engine.close()
+    }
+
+    /// Consume this handle and explicitly shut the database down (G18.A):
+    /// stop maintenance, flush volatile state, refuse new sessions on all
+    /// remaining clones, and let already-open sessions/cursors finish or roll
+    /// back against their pinned snapshots. Storage closes when the final
+    /// handle or session drops. Idempotent on surviving handles.
+    pub fn shutdown(self) -> Result<(), DbError> {
+        self.engine.shutdown()
+    }
+
+    pub fn is_shutdown(&self) -> bool {
+        self.engine.is_shutdown()
+    }
+
+    /// Number of live sessions currently holding this engine alive.
+    pub fn active_sessions(&self) -> usize {
+        self.engine.active_sessions()
     }
 
     /// Run one retention pass synchronously. This is deterministic and therefore
@@ -613,5 +777,10 @@ impl Database {
     /// is available.
     pub fn run_retention_now(&self) -> Result<(), DbError> {
         self.engine.run_retention_now().map(|_| ())
+    }
+
+    /// Run one incremental retired-owner uniqueness guard sweep explicitly.
+    pub fn sweep_guards_now(&self) -> Result<SweepReport, DbError> {
+        self.engine.sweep_guards_now()
     }
 }

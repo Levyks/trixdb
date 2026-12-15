@@ -19,24 +19,20 @@ disposable fixtures and redb for persistent files.
 ```rust
 use trixdb::{Database, Outcome, Value};
 
-#[tokio::main]
-async fn main() {
+fn main() {
     // Ephemeral in-memory database; use Database::open(path) for persistence.
     let db = Database::in_memory().unwrap();
     let mut session = db.session();
     session
         .execute("CREATE TABLE people (id NUMBER PRIMARY KEY, name VARCHAR2(100))", &[])
-        .await
         .unwrap();
     session
         .execute("INSERT INTO people VALUES (:1, :2)", &[Value::Int64(1), Value::Varchar("ada".into())])
-        .await
         .unwrap();
-    session.commit().await.unwrap();
+    session.commit().unwrap();
 
     let Outcome::Rows(rows) = session
         .execute("SELECT name FROM people WHERE id = :1", &[Value::Int64(1)])
-        .await
         .unwrap()
         .outcome
     else {
@@ -52,6 +48,39 @@ async fn main() {
 The `tns` feature is opt-in: a minimal embedded build carries no network
 code at all. `cargo build -p trixdb` (no default features) is the minimal
 configuration; `--features tns` adds the listener.
+
+## Builder, transaction guards and typed results
+
+```rust
+use trixdb::{Database, DbError, SessionOptions, params, query_one, query_optional_scalar};
+
+fn main() -> Result<(), DbError> {
+    // `Database::builder().open(path)` configures a persistent database;
+    // durability defaults to `Durability::Immediate`. No listener starts.
+    let db = Database::builder().in_memory()?;
+    let mut s = db.session_with(SessionOptions::oracle("APP"))?;
+    s.execute("CREATE TABLE t (id NUMBER PRIMARY KEY, note VARCHAR2(20))", &[])?;
+
+    let mut tx = trixdb::TransactionGuard::begin(&mut s)?;
+    tx.execute("INSERT INTO t VALUES (:1, :2)", params![1_i64, "a"])?;
+    tx.commit()?; // dropping an uncommitted guard rolls back
+
+    let stmt = s.prepare("SELECT note FROM t WHERE id = :1")?;
+    let row = query_one(&mut s, &stmt, params![1_i64])?;
+    let note: &str = row.get("note")?;
+    assert_eq!(note, "a");
+    let missing: Option<String> = query_optional_scalar(&mut s, &stmt, params![2_i64])?;
+    assert!(missing.is_none());
+    Ok(())
+}
+```
+
+`query`, `query_one`, `query_optional`, `query_scalar` and
+`query_optional_scalar` accept row-producing statements only and refuse
+others before execution. `Session::execute_many_stream` takes streamed rows
+with an explicit `BatchMode::Atomic` or `BatchMode::ChunkCommit`.
+`Database::close` stops maintenance and syncs; `Database::shutdown` also
+refuses new sessions while open sessions finish.
 
 ## Disposable fixtures: memory templates
 
@@ -164,7 +193,7 @@ Summary:
   transaction, where the later of two conflicting commits fails. Catalog
   snapshots pin with the data snapshot.
 - **Durability**: redb backends commit through the group commit coordinator
-  with immediate-durability fsync by default; `RedbDurability` volatile mode
+  with immediate-durability fsync by default; a relaxed `Durability` mode
   plus explicit `Database::sync()` is available for benchmark/disposable
   use. Committed data survives immediate close/reopen — proven by the
   persistence suites including interval partitions and constraints.

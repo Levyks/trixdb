@@ -45,8 +45,17 @@ pub(crate) struct EngineInner {
     /// is held, never decremented or reused.
     pub(super) schema_generation: Arc<std::sync::atomic::AtomicU64>,
     janitor: StdMutex<Option<JanitorHandle>>,
+    /// Explicit lifecycle state (G18.A/B): shutdown stops new sessions and
+    /// maintenance; storage itself stays alive while any Engine clone
+    /// (including a live Session) remains.
+    lifecycle: EngineLifecycle,
     pub(super) unique_build_budget: usize,
     pub(super) sweep_barrier: std::sync::Arc<SweepBarrierSlot>,
+}
+
+struct EngineLifecycle {
+    closed: std::sync::atomic::AtomicBool,
+    active_sessions: std::sync::atomic::AtomicUsize,
 }
 
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
@@ -117,8 +126,10 @@ impl Drop for WriteAdmissionGuard {
     }
 }
 
-impl Drop for EngineInner {
-    fn drop(&mut self) {
+impl EngineInner {
+    /// Stop and join the background maintenance janitor once. Idempotent and
+    /// safe to call from close/shutdown and from final drop.
+    fn stop_janitor(&self) {
         if let Some(handle) = self
             .janitor
             .lock()
@@ -130,6 +141,12 @@ impl Drop for EngineInner {
             cvar.notify_all();
             let _ = handle.join.join();
         }
+    }
+}
+
+impl Drop for EngineInner {
+    fn drop(&mut self) {
+        self.stop_janitor();
         // Close redb partition handles deterministically when the final Engine
         // clone is dropped. This is especially important on Windows, where a
         // lingering file lock prevents immediate reopening of the database.
@@ -137,9 +154,27 @@ impl Drop for EngineInner {
     }
 }
 
+impl Drop for Session {
+    fn drop(&mut self) {
+        self.engine
+            .inner
+            .lifecycle
+            .active_sessions
+            .fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+    }
+}
+
 #[derive(Clone)]
 pub struct Engine {
     inner: Arc<EngineInner>,
+}
+
+impl std::fmt::Debug for Engine {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Engine")
+            .field("engine_id", &self.inner.engine_id)
+            .finish_non_exhaustive()
+    }
 }
 
 impl Engine {
@@ -222,6 +257,10 @@ impl Engine {
             schema_admission: Arc::new(SchemaAdmissionGate::new()),
             schema_generation: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             janitor: StdMutex::new(None),
+            lifecycle: EngineLifecycle {
+                closed: std::sync::atomic::AtomicBool::new(false),
+                active_sessions: std::sync::atomic::AtomicUsize::new(0),
+            },
             unique_build_budget: options.unique_build_budget,
             sweep_barrier: std::sync::Arc::new(StdMutex::new(None)),
         });
@@ -290,6 +329,15 @@ impl Engine {
             config.user = config.schema.clone();
         }
         let opened_dialect = config.dialect;
+        let closed = self
+            .inner
+            .lifecycle
+            .closed
+            .load(std::sync::atomic::Ordering::Acquire);
+        self.inner
+            .lifecycle
+            .active_sessions
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
         Session {
             engine: self.clone(),
             opened_with: config.clone(),
@@ -302,9 +350,15 @@ impl Engine {
             batch_observer: None,
             #[cfg(feature = "test-support")]
             admission_recorder: None,
-            txn_scope: trixdb_core::TxnState::Idle,
+            txn_scope: if closed {
+                trixdb_core::TxnState::Invalidated {
+                    reason: "database has been shut down".into(),
+                }
+            } else {
+                trixdb_core::TxnState::Idle
+            },
             scope_seq: 0,
-            invalidated: false,
+            invalidated: closed,
             invalidated_batch: None,
             last_fault_row: None,
             namespace_ensured: None,
@@ -329,6 +383,62 @@ impl Engine {
             txn_read_only: false,
             definer_frames: Vec::new(),
         }
+    }
+
+    /// Open a trusted session unless the engine has been shut down. Existing
+    /// sessions and cursors opened before shutdown continue; new sessions are
+    /// refused with a structured error.
+    pub fn try_session(&self, config: SessionConfig) -> Result<Session, DbError> {
+        self.ensure_open()?;
+        Ok(self.session(config))
+    }
+
+    /// Refuse to open a session on a shut-down engine.
+    pub(super) fn ensure_open(&self) -> Result<(), DbError> {
+        if self.is_shutdown() {
+            return Err(DbError::Unsupported(
+                "database has been shut down; no new sessions can be opened".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Whether explicit shutdown has stopped new sessions on this engine.
+    pub fn is_shutdown(&self) -> bool {
+        self.inner
+            .lifecycle
+            .closed
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Number of live [`Session`] handles on this engine.
+    pub fn active_sessions(&self) -> usize {
+        self.inner
+            .lifecycle
+            .active_sessions
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Flush volatile committed state and stop background maintenance
+    /// (G18.A). Idempotent; does not cancel sessions, close storage or close
+    /// admission. Storage closes when the last handle/session drops.
+    pub fn close(&self) -> Result<(), DbError> {
+        self.inner.stop_janitor();
+        self.inner.storage.sync()
+    }
+
+    /// Explicit shutdown (G18.A): stop background maintenance, flush volatile
+    /// committed state, and refuse new sessions on this engine. Existing
+    /// sessions and cursors keep their snapshots and can finish or roll back;
+    /// the final handle drop closes the backend. Idempotent.
+    pub fn shutdown(&self) -> Result<(), DbError> {
+        self.inner.stop_janitor();
+        let result = self.inner.storage.sync();
+        self.inner
+            .lifecycle
+            .closed
+            .store(true, std::sync::atomic::Ordering::Release);
+        result
     }
 
     /// Run interval-partition retention once. Returns the number of dropped
@@ -930,6 +1040,41 @@ impl Session {
     /// Whether this session currently owns an active transaction (G12, G18).
     pub fn in_transaction(&self) -> bool {
         self.txn.is_some()
+    }
+
+    /// Typed transaction state (`Idle`, `Active{..}`, `Committing`,
+    /// `InDoubt`, `Invalidated`) for callers that need more than a bool (G18.B).
+    pub fn transaction_status(&self) -> trixdb_core::TxnState {
+        self.txn_scope.clone()
+    }
+
+    /// Borrow the typed transaction state without cloning the savepoint names.
+    pub fn transaction_state(&self) -> &trixdb_core::TxnState {
+        &self.txn_scope
+    }
+
+    /// The active scope identity, if any. One session has at most one active
+    /// transaction scope; guards and SQL settlement refer to this same state.
+    pub fn active_scope_id(&self) -> Option<trixdb_core::ScopeId> {
+        self.txn_scope.active_scope_id()
+    }
+
+    /// Begin one explicit transaction scope for an owning guard (G18.B/C).
+    /// Returns the session's authoritative scope id. Refuses to begin while
+    /// any transaction scope is already active, in doubt or invalidated; the
+    /// caller's guard must commit or roll back this same scope.
+    pub fn begin_explicit_transaction(&mut self) -> Result<trixdb_core::ScopeId, DbError> {
+        self.begin_call();
+        self.repair_pending_statement()?;
+        if !self.txn_scope.is_idle() || self.txn.is_some() {
+            return Err(DbError::Unsupported(
+                "cannot begin a Transaction guard while a transaction is already active".into(),
+            ));
+        }
+        self.enter_explicit_scope()?;
+        self.txn_scope
+            .active_scope_id()
+            .ok_or_else(|| DbError::Internal("explicit scope did not become active".into()))
     }
 
     /// Set whether statements commit implicitly when no explicit transaction guard is active (G18).

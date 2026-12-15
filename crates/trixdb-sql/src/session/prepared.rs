@@ -439,8 +439,32 @@ impl Session {
             .map(|position| ParameterMeta {
                 position,
                 data_type: None,
+                kind: crate::prepared::BindKind::Positional,
+                occurrences: 0,
             })
             .collect();
+        for occurrence in &parsed.bind_layout.occurrences {
+            let Some(meta) = parameters.get_mut(occurrence.slot as usize) else {
+                continue;
+            };
+            meta.occurrences += 1;
+            if meta.occurrences == 1 {
+                meta.kind = match &occurrence.label {
+                    crate::params::BindLabel::Numbered(position) => {
+                        crate::prepared::BindKind::Numbered {
+                            position: *position,
+                        }
+                    }
+                    crate::params::BindLabel::Named { spelling, quoted } => {
+                        crate::prepared::BindKind::Named {
+                            name: spelling.clone(),
+                            quoted: *quoted,
+                        }
+                    }
+                    crate::params::BindLabel::Anonymous => crate::prepared::BindKind::Positional,
+                };
+            }
+        }
         let pin = self.engine.inner.catalog.pin();
         // Describing a statement reveals objects and columns, so it needs the
         // privileges running it does, and is checked before anything is
@@ -616,6 +640,322 @@ impl Session {
         }))
     }
 
+    /// Execute a prepared handle with explicit bind metadata. Typed NULL
+    /// domains and declared bind types are validated against the compiler's
+    /// parameter description before the ordinary prepared path runs.
+    pub fn execute_prepared_bound(
+        &mut self,
+        stmt: &crate::prepared::Prepared,
+        params: &[crate::prepared::BoundParam],
+    ) -> Result<crate::prepared::Execution, DbError> {
+        validate_bound_params(stmt.describe(), params)?;
+        let owned: Vec<trixdb_core::OwnedBind> = params
+            .iter()
+            .map(|param| trixdb_core::OwnedBind {
+                value: param.value.clone(),
+                null_domain: param.null_domain.clone(),
+            })
+            .collect();
+        self.execute_prepared_typed(stmt, &owned)
+    }
+
+    /// Execute a prepared row query after row-only preflight, returning its
+    /// cursor directly. A mutation or command handle is refused before any
+    /// execution side effect.
+    pub fn query_prepared_bound(
+        &mut self,
+        stmt: &crate::prepared::Prepared,
+        params: &[crate::prepared::BoundParam],
+    ) -> Result<crate::prepared::QueryCursor, DbError> {
+        if !matches!(stmt.describe().kind, crate::prepared::StatementKind::Query) {
+            return Err(DbError::Unsupported(format!(
+                "query() requires a row-producing query; {:?} statements must use execute()",
+                stmt.describe().kind
+            )));
+        }
+        let execution = self.execute_prepared_bound(stmt, params)?;
+        match execution.outcome {
+            crate::prepared::Outcome::Rows(cursor) => Ok(cursor),
+            _ => Err(DbError::Internal(
+                "query preflight expected a row-producing outcome".into(),
+            )),
+        }
+    }
+
+    /// Execute a [`crate::prepared::StatementRef`] with explicit bind metadata.
+    /// Prepared handles retain full typed validation; raw SQL converts to the
+    /// canonical values and, when typed metadata is present, is validated via
+    /// a prepared descriptor when the statement is preparable.
+    pub fn execute_statement_ref(
+        &mut self,
+        statement: crate::prepared::StatementRef<'_>,
+        params: &[crate::prepared::BoundParam],
+    ) -> Result<crate::prepared::Execution, DbError> {
+        match statement {
+            crate::prepared::StatementRef::Prepared(stmt) => {
+                self.execute_prepared_bound(stmt, params)
+            }
+            crate::prepared::StatementRef::Sql(sql) => {
+                if params
+                    .iter()
+                    .any(|param| param.null_domain.is_some() || param.data_type.is_some())
+                    && let Ok(prepared) = self.prepare(sql)
+                {
+                    return self.execute_prepared_bound(&prepared, params);
+                }
+                let values: Vec<Value> = params.iter().map(|param| param.value.clone()).collect();
+                self.execute(sql, &values)
+            }
+        }
+    }
+
+    /// Execute a [`crate::prepared::StatementRef`] as a row-only query with
+    /// preflight classification and explicit bind metadata validation.
+    pub fn query_statement_ref(
+        &mut self,
+        statement: crate::prepared::StatementRef<'_>,
+        params: &[crate::prepared::BoundParam],
+    ) -> Result<crate::prepared::QueryCursor, DbError> {
+        match statement {
+            crate::prepared::StatementRef::Prepared(stmt) => {
+                self.query_prepared_bound(stmt, params)
+            }
+            crate::prepared::StatementRef::Sql(sql) => {
+                if params
+                    .iter()
+                    .any(|param| param.null_domain.is_some() || param.data_type.is_some())
+                {
+                    let prepared = self.prepare(sql)?;
+                    return self.query_prepared_bound(&prepared, params);
+                }
+                let values: Vec<Value> = params.iter().map(|param| param.value.clone()).collect();
+                self.query(sql, &values)
+            }
+        }
+    }
+
+    /// Execute one mutation shape over a streaming input iterator (G19.D).
+    ///
+    /// [`crate::prepared::BatchMode::Atomic`] buffers the entire input and
+    /// runs one atomic statement scope - it never silently splits into chunks.
+    /// [`crate::prepared::BatchMode::ChunkCommit`] executes and commits each
+    /// chunk of at most `max_rows` rows, requires no pre-existing active
+    /// transaction, stops at the first failing row (earlier chunks remain
+    /// committed), and reports the global row index in [`BatchFailure`].
+    pub fn execute_many_stream<I>(
+        &mut self,
+        stmt: &crate::prepared::Prepared,
+        rows: I,
+        mode: crate::prepared::BatchMode,
+    ) -> Result<crate::prepared::MutationResult, crate::prepared::BatchFailure>
+    where
+        I: IntoIterator<Item = Result<Vec<Value>, DbError>>,
+    {
+        use crate::prepared::{BatchFailure, BatchMode, MutationResult, StatementKind};
+        match mode {
+            BatchMode::Atomic => {
+                let mut all = Vec::new();
+                for (index, item) in rows.into_iter().enumerate() {
+                    match item {
+                        Ok(row) => all.push(row),
+                        Err(error) => return Err(BatchFailure { row: index, error }),
+                    }
+                }
+                self.execute_many(stmt, &all)
+            }
+            BatchMode::ChunkCommit { max_rows } => {
+                let mut iter = rows.into_iter().peekable();
+                if iter.peek().is_none() {
+                    return self.execute_many(stmt, &[]);
+                }
+                if self.in_transaction() || !self.txn_scope.is_idle() {
+                    return Err(BatchFailure {
+                        row: 0,
+                        error: DbError::Unsupported(
+                            "chunk-commit batch requires no active transaction; commit or roll back first".into(),
+                        ),
+                    });
+                }
+                if !matches!(stmt.describe().kind, StatementKind::Mutation) {
+                    return self.execute_many(stmt, &[]);
+                }
+                let mut next_index = 0usize;
+                let mut affected_total = 0u64;
+                let mut first_generated: Option<u64> = None;
+                loop {
+                    let chunk_start = next_index;
+                    let mut chunk: Vec<Vec<Value>> = Vec::with_capacity(max_rows.get());
+                    while chunk.len() < max_rows.get() {
+                        match iter.next() {
+                            Some(Ok(row)) => {
+                                chunk.push(row);
+                                next_index += 1;
+                            }
+                            Some(Err(error)) => {
+                                return Err(BatchFailure {
+                                    row: next_index,
+                                    error,
+                                });
+                            }
+                            None => break,
+                        }
+                    }
+                    if chunk.is_empty() {
+                        break;
+                    }
+                    let result = match self.execute_many(stmt, &chunk) {
+                        Ok(result) => result,
+                        Err(mut failure) => {
+                            failure.row += chunk_start;
+                            // No transaction preceded this batch, so the
+                            // scope left open by the failed chunk is ours.
+                            // A rollback failure must not hide the row error.
+                            let _ = self.rollback();
+                            return Err(failure);
+                        }
+                    };
+                    affected_total = affected_total.saturating_add(result.affected);
+                    if first_generated.is_none() {
+                        first_generated = result.generated_id;
+                    }
+                    if self.in_transaction() || !self.txn_scope.is_idle() {
+                        if let Err(error) = self.commit() {
+                            return Err(BatchFailure {
+                                row: chunk_start + chunk.len().saturating_sub(1),
+                                error,
+                            });
+                        }
+                    }
+                }
+                Ok(MutationResult {
+                    affected: affected_total,
+                    matched: None,
+                    changed: None,
+                    generated_id: first_generated,
+                    outputs: Vec::new(),
+                })
+            }
+        }
+    }
+}
+
+impl Session {
+    /// Streaming typed batch input (G19.A/D): each row carries explicit bind
+    /// metadata, is validated against the prepared description before any row
+    /// is executed, and then follows the explicit atomic or chunk-commit mode
+    /// of [`Self::execute_many_stream`]. A validation failure reports that
+    /// row's global index in [`crate::prepared::BatchFailure`].
+    pub fn execute_many_bound_stream<I>(
+        &mut self,
+        stmt: &crate::prepared::Prepared,
+        rows: I,
+        mode: crate::prepared::BatchMode,
+    ) -> Result<crate::prepared::MutationResult, crate::prepared::BatchFailure>
+    where
+        I: IntoIterator<Item = Result<Vec<crate::prepared::BoundParam>, DbError>>,
+    {
+        let description = stmt.describe().clone();
+        let mapped = rows.into_iter().map(move |item| match item {
+            Err(error) => Err(error),
+            Ok(row) => {
+                validate_bound_params(&description, &row)?;
+                Ok(row
+                    .into_iter()
+                    .map(|param| param.value)
+                    .collect::<Vec<Value>>())
+            }
+        });
+        self.execute_many_stream(stmt, mapped, mode)
+    }
+}
+
+/// Validate explicit bind metadata against the compiler's parameter layout
+/// and inferred column domains (G19.A). Shared by prepared and statement-ref
+/// execution; positional, numbered and named slots all use one description.
+pub fn validate_bound_params(
+    description: &crate::prepared::Description,
+    params: &[crate::prepared::BoundParam],
+) -> Result<(), DbError> {
+    description.validate_arity(params.len())?;
+    for (index, (meta, param)) in description.parameters.iter().zip(params).enumerate() {
+        if let Some(domain) = &param.null_domain {
+            if !param.value.is_null() {
+                return Err(DbError::TypeMismatch(format!(
+                    "bind slot {index} carries a NULL domain but the value is not NULL"
+                )));
+            }
+            if let Some(expected) = &meta.data_type {
+                let expected_domain = trixdb_core::Domain::from_data_type(expected);
+                if !expected_domain.accepts_null_from(domain) {
+                    return Err(DbError::TypeMismatch(format!(
+                        "typed NULL {domain:?} is not valid for parameter {index} ({expected:?})"
+                    )));
+                }
+            }
+        }
+        if matches!(param.value, Value::Float64(value) if !value.is_finite()) {
+            return Err(DbError::TypeMismatch(
+                "non-finite FLOAT bind values are not supported".into(),
+            ));
+        }
+        if let Some(given_type) = &param.data_type {
+            if !value_matches_declared_type(&param.value, given_type) {
+                return Err(DbError::TypeMismatch(format!(
+                    "bind slot {index} value {:?} does not match declared bind type {given_type:?}",
+                    param.value
+                )));
+            }
+            if let Some(expected) = &meta.data_type {
+                let expected_domain = trixdb_core::Domain::from_data_type(expected);
+                let given_domain = trixdb_core::Domain::from_data_type(given_type);
+                // ENUM, JSON and UUID cells are written as text.
+                let textual = matches!(given_type, trixdb_core::DataType::Varchar { .. })
+                    && matches!(
+                        expected,
+                        trixdb_core::DataType::Enum { .. }
+                            | trixdb_core::DataType::Json
+                            | trixdb_core::DataType::Uuid
+                    );
+                if !textual && !expected_domain.accepts_null_from(&given_domain) {
+                    return Err(DbError::TypeMismatch(format!(
+                        "bind type {given_type:?} is not valid for parameter {index} ({expected:?})"
+                    )));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn value_matches_declared_type(value: &Value, data_type: &trixdb_core::DataType) -> bool {
+    use trixdb_core::DataType;
+    match (value, data_type) {
+        (Value::Null, _) => true,
+        (Value::Bool(_), DataType::Bool) => true,
+        (
+            Value::Int64(_),
+            DataType::Int64 | DataType::Unsigned { .. } | DataType::Decimal { .. },
+        ) => true,
+        (Value::Decimal(_), DataType::Decimal { .. } | DataType::Unsigned { .. }) => true,
+        (Value::Float64(_), DataType::Float64) => true,
+        (
+            Value::Varchar(_),
+            DataType::Varchar { .. } | DataType::Json | DataType::Uuid | DataType::Enum { .. },
+        ) => true,
+        (Value::Bytes(_), DataType::Bytes) => true,
+        (
+            Value::Timestamp(_),
+            DataType::Date
+            | DataType::DateOnly
+            | DataType::Timestamp { .. }
+            | DataType::TimestampLtz { .. },
+        ) => true,
+        (Value::TimestampTz { .. }, DataType::TimestampTz { .. }) => true,
+        (Value::Time(_), DataType::Time { .. }) => true,
+        (Value::IntervalYm(_), DataType::IntervalYm { .. }) => true,
+        (Value::IntervalDs(_), DataType::IntervalDs { .. }) => true,
+        _ => false,
+    }
 }
 
 /// Record the catalog objects a prepared statement resolved (and the names it

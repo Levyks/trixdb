@@ -10,7 +10,7 @@
 use std::time::Instant;
 
 use anyhow::Result;
-use trixdb::{Database, prepared::Outcome as Outcome, Value};
+use trixdb::{Database, Outcome, Value};
 use trixdb_storage::{Storage, Visit};
 
 fn batch_rows(start: i64, count: i64) -> Vec<Vec<Value>> {

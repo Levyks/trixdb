@@ -17,7 +17,7 @@
 use std::time::Instant;
 
 use anyhow::Result;
-use trixdb::{Database, prepared::Outcome as Outcome, Value};
+use trixdb::{Database, Outcome, Value};
 
 fn iters() -> usize {
     std::env::var("ENDGAME_ITERS")
