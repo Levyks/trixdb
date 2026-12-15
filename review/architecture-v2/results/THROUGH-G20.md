@@ -2,7 +2,7 @@
 
 [Current plan](../THROUGH-G20.md) · [Production paths](INTEGRATION.md) · [Opening record](RECOVERY-G04.md) · [Extraction map](EXTRACTION-MAP.md)
 
-**Resume here** — Starting code `6e61bfe`. Trace `Session::execute_prepared_inner` through a real primary-key read and its consumers. Update this line after each source milestone with the latest commit, next dependency and concrete remaining work.
+**Resume here** — Latest commits `24d8a53` (operators) and `48bc187` (in-place payload rewrite; unused `execute_unified_*` removed). `build_query_executor` is the only production constructor of joins, semi-joins, windows, aggregates, and hierarchy. `compile_and_execute_plan` is still unused. `simple_plan` stays until a program path has the same semantics. Next: make `Session` use `trixdb_engine::TxnState` as its transaction state, replacing the parallel `TxnScope` machine, without a second commit path. Checked boxes remain 24 of 70. G16 and G17 stay open.
 
 18 items remain accepted. The 52 later self-assessments are reopened for source review. The implementation remains in the checkout. Reuse valid changes. Retrieve the prior claims with `git show 6e61bfe:review/architecture-v2/results/THROUGH-G20.md`. The old F1 trace is contradicted by the absence of callers of `compile_and_execute_plan` and `execute_unified_insert` at that revision.
 
