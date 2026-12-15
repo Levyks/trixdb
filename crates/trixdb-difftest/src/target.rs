@@ -115,6 +115,7 @@ fn open_session(db: &Database, dialect: Dialect) -> Session {
             ..SessionConfig::oracle()
         }
     })
+    .expect("open embedded owner session")
 }
 
 impl Embedded {

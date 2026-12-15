@@ -28,7 +28,7 @@ fn number_primary_key_matches_an_equal_scaled_literal() {
 #[test]
 fn mysql_year_comparison_uses_the_assignment_domain() {
     let db = Database::in_memory().unwrap();
-    let mut session = db.session_with(SessionConfig::mysql());
+    let mut session = db.session_with(SessionConfig::mysql()).unwrap();
     session
         .execute("CREATE TABLE y (id INT PRIMARY KEY, yr YEAR)", &[])
         .unwrap();

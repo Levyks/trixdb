@@ -123,7 +123,7 @@ async fn db_verifiers_and_privileges_and_rotation_work_over_tns() {
         let mut owner = db.session_with(SessionConfig {
             schema: "APP".into(),
             ..SessionConfig::oracle()
-        });
+        }).unwrap();
         owner
             .execute(
                 "CREATE TABLE sim_data (id NUMBER PRIMARY KEY, val VARCHAR2(50))",
@@ -263,7 +263,7 @@ async fn read_only_listener_blocks_mutations_even_for_dba_admin() {
         let mut s = db.session_with(SessionConfig {
             schema: "APP".into(),
             ..SessionConfig::oracle()
-        });
+        }).unwrap();
         s.execute("CREATE TABLE sim_tbl (id NUMBER PRIMARY KEY, n NUMBER)", &[])
             .unwrap();
         s.execute("INSERT INTO sim_tbl VALUES (1, 42)", &[])
@@ -342,7 +342,7 @@ fn database_ensure_bootstrap_admin_is_idempotent() {
     let mut s = db.session_with(SessionConfig {
         schema: "APP".into(),
         ..SessionConfig::oracle()
-    });
+    }).unwrap();
     s.execute("CREATE TABLE check_tbl (id NUMBER)", &[])
         .unwrap();
     s.commit().unwrap();

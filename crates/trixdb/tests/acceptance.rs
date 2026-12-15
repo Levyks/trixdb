@@ -34,7 +34,7 @@ fn frozen_seed() -> MemoryTemplate {
     // The TNS sibling is a catalog-only listener: its client logs in as this
     // provisioned account, which the frozen template (and every fork) carries.
     facade::add_developer(&db);
-    let mut s = db.session_with(scott_oracle());
+    let mut s = db.session_with(scott_oracle()).unwrap();
     for sql in [
         "CREATE TABLE app_rows (id NUMBER PRIMARY KEY, label VARCHAR2(50) DEFAULT 'unset', amount NUMBER(10,2) NULL)",
         "CREATE INDEX app_rows_label ON app_rows (label)",
@@ -105,7 +105,7 @@ async fn acceptance_siblings_dialects_disconnect_and_listener() {
         .await
         .unwrap();
     assert_eq!(result.rows.len(), 1);
-    let mut check = embedded_child.session_with(scott_oracle());
+    let mut check = embedded_child.session_with(scott_oracle()).unwrap();
     assert_eq!(
         scalar(&mut check, "SELECT COUNT(*) FROM app_labels"),
         Value::Int64(2)
@@ -124,7 +124,7 @@ async fn acceptance_siblings_dialects_disconnect_and_listener() {
     .await
     .unwrap();
     conn.commit().await.unwrap();
-    let mut writer = embedded_child.session_with(scott_oracle());
+    let mut writer = embedded_child.session_with(scott_oracle()).unwrap();
     writer
         .execute(
             "INSERT INTO app_rows (id, label) VALUES (42, 'embedded-copy')",
@@ -165,7 +165,7 @@ async fn acceptance_siblings_dialects_disconnect_and_listener() {
     );
 
     // ---- Both dialects in the embedded sibling, same schema. ----
-    let mut mysql_session = embedded_child.session_with(scott_mysql());
+    let mut mysql_session = embedded_child.session_with(scott_mysql()).unwrap();
     let dialect_count = scalar(&mut mysql_session, "SELECT COUNT(*) FROM app_rows");
     assert!(
         matches!(dialect_count, Value::Int64(3)),
@@ -214,7 +214,7 @@ async fn acceptance_siblings_dialects_disconnect_and_listener() {
     // ---- The remaining embedded sibling is unaffected. A fresh session
     // observes the current catalog cut (sessions pin their catalog snapshot
     // by design — the earlier  session predates ddl_order's DDL). ----
-    let mut after = embedded_child.session_with(scott_oracle());
+    let mut after = embedded_child.session_with(scott_oracle()).unwrap();
     assert_eq!(
         scalar(&mut after, "SELECT COUNT(*) FROM ddl_order"),
         Value::Int64(1),
@@ -223,7 +223,7 @@ async fn acceptance_siblings_dialects_disconnect_and_listener() {
 
     // ---- A freshly forked seed is exactly the frozen instant. ----
     let fresh = template.fork().unwrap();
-    let mut fresh_session = fresh.session_with(scott_oracle());
+    let mut fresh_session = fresh.session_with(scott_oracle()).unwrap();
     assert_eq!(
         scalar(&mut fresh_session, "SELECT COUNT(*) FROM app_rows"),
         Value::Int64(2),
@@ -254,7 +254,7 @@ fn acceptance_redb_reopen_and_template_rejection() {
             matches!(db.memory_template(), Err(DbError::Unsupported(_))),
             "file template must be rejected as Unsupported"
         );
-        let mut s = db.session_with(scott_oracle());
+        let mut s = db.session_with(scott_oracle()).unwrap();
         for sql in [
             "CREATE TABLE app_rows (id NUMBER PRIMARY KEY, label VARCHAR2(50) DEFAULT 'unset', amount NUMBER(10,2) NULL)",
             "CREATE INDEX app_rows_label ON app_rows (label)",
@@ -277,7 +277,7 @@ fn acceptance_redb_reopen_and_template_rejection() {
     // Reopen: the physical state carries every schema object and row.
     {
         let db = Database::open(&path).unwrap();
-        let mut s = db.session_with(scott_oracle());
+        let mut s = db.session_with(scott_oracle()).unwrap();
         assert_eq!(
             scalar(&mut s, "SELECT COUNT(*) FROM app_labels"),
             Value::Int64(2),

@@ -14,9 +14,7 @@
 use std::collections::VecDeque;
 use std::sync::Arc;
 
-use trixdb_core::{ColumnMeta, DbError, Row, Value};
-
-use trixdb_core::Dialect;
+use trixdb_core::{ColumnMeta, DataType, DbError, Dialect, Domain, OwnedBind, Row, Value};
 use crate::parser::ParsedStatement;
 
 /// What kind of statement a prepared handle represents.
@@ -28,13 +26,83 @@ pub enum StatementKind {
     Command,
 }
 
-/// Metadata for one parameter placeholder.
-#[derive(Debug, Clone)]
+/// How a bind slot was written in the SQL text (compiler `BindLayout`
+/// metadata). Repeated named occurrences share one slot under the scanner's
+/// named-bind rule; anonymous `?` occurrences each take a fresh slot.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BindKind {
+    /// An anonymous positional placeholder (`?`).
+    Positional,
+    /// Explicit one-based Oracle numeric bind (`:N`) at `position`.
+    Numbered { position: u32 },
+    /// Named bind (`:name` or `$name`); `quoted` distinguishes a quoted
+    /// Oracle name from the folded unquoted spelling.
+    Named { name: String, quoted: bool },
+}
+
+/// Metadata for one parameter placeholder. Positions are zero-based slots in
+/// the argument array; the compiler's lexical [`crate::params::BindLayout`]
+/// is the single source of truth for the slot and its spelling.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ParameterMeta {
     /// Zero-based slot in the argument array.
     pub position: usize,
     /// Type when the statement context determines it; open otherwise.
-    pub data_type: Option<trixdb_core::DataType>,
+    pub data_type: Option<DataType>,
+    /// Lexical spelling/kind that produced this slot.
+    pub kind: BindKind,
+    /// Number of placeholder occurrences sharing this slot.
+    pub occurrences: usize,
+}
+
+/// One explicit bind value plus retained metadata (G19.A). The value is the
+/// canonical engine cell; `null_domain` carries the domain of a typed NULL,
+/// and `data_type` preserves the caller's exact bind kind (Oracle DATE versus
+/// TIMESTAMP, timestamp precision/zone, unsignedness, interval precision).
+/// Nothing is inferred from a value's magnitude or a midnight timestamp.
+#[derive(Debug, Clone, PartialEq)]
+pub struct BoundParam {
+    pub value: Value,
+    pub null_domain: Option<Domain>,
+    pub data_type: Option<DataType>,
+}
+
+impl BoundParam {
+    pub fn value(value: Value) -> Self {
+        Self {
+            value,
+            null_domain: None,
+            data_type: None,
+        }
+    }
+
+    pub fn null(domain: Domain) -> Self {
+        Self {
+            value: Value::Null,
+            null_domain: Some(domain),
+            data_type: None,
+        }
+    }
+
+    pub fn with_data_type(mut self, data_type: DataType) -> Self {
+        self.data_type = Some(data_type);
+        self
+    }
+
+    pub fn from_owned_bind(bind: OwnedBind) -> Self {
+        Self {
+            value: bind.value,
+            null_domain: bind.null_domain,
+            data_type: None,
+        }
+    }
+
+    pub fn into_owned_bind(self) -> OwnedBind {
+        OwnedBind {
+            value: self.value,
+            null_domain: self.null_domain,
+        }
+    }
 }
 
 /// Metadata for one result column.
@@ -49,6 +117,26 @@ pub struct Description {
     pub parameters: Vec<ParameterMeta>,
     pub columns: Vec<ResultColumn>,
     pub kind: StatementKind,
+}
+
+impl Description {
+    /// The metadata for one zero-based bind slot.
+    pub fn parameter(&self, slot: usize) -> Option<&ParameterMeta> {
+        self.parameters.get(slot)
+    }
+
+    /// Validate a supplied argument count against this description. The
+    /// description is populated from the compiler's lexical bind layout, so
+    /// named, numbered and anonymous slots all enforce the same exact arity.
+    pub fn validate_arity(&self, supplied: usize) -> Result<(), DbError> {
+        let expected = self.parameters.len();
+        if supplied != expected {
+            return Err(DbError::TypeMismatch(format!(
+                "statement requires exactly {expected} bind values, but {supplied} were supplied"
+            )));
+        }
+        Ok(())
+    }
 }
 
 /// The unified compilation context a prepared handle or cached plan is valid in (G05.B).
@@ -149,6 +237,18 @@ impl Prepared {
         &self.inner.description
     }
 
+    /// The compiler's immutable lexical bind layout (named/numbered/anonymous
+    /// occurrence slots and repeated-name rules) this handle was compiled
+    /// against. Validation and metadata both derive from this one layout.
+    pub fn bind_layout(&self) -> &crate::params::BindLayout {
+        &self.inner.parsed.bind_layout
+    }
+
+    /// Validate an argument count against the handle's compiler bind layout.
+    pub fn validate_arguments(&self, supplied: usize) -> Result<(), DbError> {
+        self.inner.description.validate_arity(supplied)
+    }
+
     pub(crate) fn new(parts: CompiledParts) -> Self {
         Self {
             inner: Arc::new(Compiled {
@@ -164,6 +264,46 @@ impl Prepared {
             }),
         }
     }
+}
+
+/// Statement reference accepting either raw SQL text or a [`Prepared`] handle (G19.A).
+#[derive(Debug, Clone, Copy)]
+pub enum StatementRef<'a> {
+    Sql(&'a str),
+    Prepared(&'a Prepared),
+}
+
+impl<'a> From<&'a str> for StatementRef<'a> {
+    fn from(sql: &'a str) -> Self {
+        Self::Sql(sql)
+    }
+}
+
+impl<'a> From<&'a String> for StatementRef<'a> {
+    fn from(sql: &'a String) -> Self {
+        Self::Sql(sql.as_str())
+    }
+}
+
+impl<'a> From<&'a Prepared> for StatementRef<'a> {
+    fn from(prepared: &'a Prepared) -> Self {
+        Self::Prepared(prepared)
+    }
+}
+
+/// Batch execution contract (G19.D). The variants are explicit: a promised
+/// atomic batch is never silently split into chunk commits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BatchMode {
+    /// Buffer the whole streamed input and execute it in one atomic statement
+    /// scope. A failure at any row leaves no batch effect behind.
+    Atomic,
+    /// Commit after each chunk of at most `max_rows` rows. Earlier chunks
+    /// remain committed if a later chunk fails. Requires no pre-existing
+    /// active transaction so unrelated work is never committed by a chunk.
+    ChunkCommit {
+        max_rows: std::num::NonZeroUsize,
+    },
 }
 
 /// The outcome of one mutation.
@@ -221,6 +361,25 @@ impl FetchLimits {
             max_bytes,
             hard_value_cap_bytes: Self::DEFAULT_HARD_VALUE_CAP,
         }
+    }
+
+    pub fn with_hard_value_cap(mut self, bytes: usize) -> Self {
+        self.hard_value_cap_bytes = bytes;
+        self
+    }
+
+    pub fn validate(&self) -> Result<(), DbError> {
+        if self.max_bytes == 0 {
+            return Err(DbError::TypeMismatch(
+                "FetchLimits max_bytes must be nonzero".into(),
+            ));
+        }
+        if self.hard_value_cap_bytes == 0 {
+            return Err(DbError::TypeMismatch(
+                "FetchLimits hard_value_cap_bytes must be nonzero".into(),
+            ));
+        }
+        Ok(())
     }
 }
 
@@ -372,6 +531,11 @@ impl QueryCursor {
     /// Pull the next row, or `None` at EOF. Streaming cursors produce rows
     /// one at a time off the operator tree; materialized cursors pop their
     /// buffer. Mid-stream errors surface here exactly as fetch errors do.
+    ///
+    /// A cursor owns a frozen statement cut: later session mutations and
+    /// commits cannot change rows it has not produced yet. It stays valid
+    /// after the next statement and after handle-cache eviction; its pinned
+    /// snapshot is released when the cursor is dropped or explicitly closed.
     pub fn next_row(&mut self) -> Result<Option<Row>, DbError> {
         if let Some(err) = self.pending_error.take() {
             return Err(err);
@@ -390,9 +554,19 @@ impl QueryCursor {
     /// Drain every remaining row, consuming the cursor (E4): the explicit
     /// collection for callers that intentionally want the whole result.
     /// Mid-stream errors fail the collection — partial rows are never
-    /// silently returned as if complete.
+    /// silently returned as if complete. A deferred late error from an
+    /// earlier bounded fetch also fails the collection rather than being
+    /// dropped.
     pub fn into_rows(self) -> Result<Vec<Row>, DbError> {
-        match self.source {
+        let QueryCursor {
+            schema,
+            source,
+            pending_error,
+        } = self;
+        if let Some(err) = pending_error {
+            return Err(err);
+        }
+        match source {
             CursorSource::Materialized(rows) => Ok(rows.into()),
             CursorSource::Streaming {
                 mut exec,
@@ -403,7 +577,7 @@ impl QueryCursor {
                 if let Some(row) = pending {
                     out.push(row);
                 }
-                let mut buf = crate::executor::RowBuf::with_capacity(self.schema.len());
+                let mut buf = crate::executor::RowBuf::with_capacity(schema.len());
                 while exec.next_into(&mut buf)? {
                     out.push(buf.to_row());
                 }
@@ -414,7 +588,29 @@ impl QueryCursor {
 
     /// Bounded fetch with nonzero row cap, soft batch byte budget, hard single-row
     /// cap, deferred late-error preservation, and explicit EOF (G19.D).
+    ///
+    /// Progress and preservation rules:
+    /// - `max_rows` is a `NonZeroUsize`, so every call either returns at least
+    ///   one row, returns an explicit `eof` (empty batch with `eof == true`),
+    ///   or returns an error. Zero-row requests are rejected by [`Self::fetch`]
+    ///   and cannot be constructed in [`FetchLimits`].
+    /// - `max_bytes` is a soft batch budget. Once it has admitted one row it
+    ///   admits one more overflow row alone (the one-oversize-row progress
+    ///   rule), so a row larger than `max_bytes` can never starve the stream.
+    /// - A row pulled for one fetch that did not fit the byte budget is kept
+    ///   as exactly one deferred pending row and emitted by the next fetch,
+    ///   even when that next fetch is short, empty of new source rows, or
+    ///   byte-capped. It is never dropped or decoded twice.
+    /// - A row larger than `hard_value_cap_bytes` is a hard error. If prior
+    ///   rows were already admitted in the same call, those rows are returned
+    ///   first (`eof == false`) and the error is deferred to the next call so
+    ///   no admitted row is ever discarded.
+    /// - A mid-stream source error behaves the same way: rows already
+    ///   admitted are returned first and the error surfaces on the next call.
+    ///   EOF is reported only by the explicit `fetched.eof` flag, never
+    ///   inferred from a short batch under the byte budget.
     pub fn fetch_bounded(&mut self, limits: FetchLimits) -> Result<FetchedBatch, DbError> {
+        limits.validate()?;
         if let Some(err) = self.pending_error.take() {
             return Err(err);
         }
@@ -437,6 +633,7 @@ impl QueryCursor {
                             "row size {row_bytes} exceeds hard value cap {}",
                             limits.hard_value_cap_bytes
                         ));
+                        rows.pop_front();
                         if out.is_empty() {
                             return Err(err);
                         }
@@ -459,10 +656,15 @@ impl QueryCursor {
                 {
                     let row_bytes = row_size(&row.values);
                     if row_bytes > limits.hard_value_cap_bytes {
-                        return Err(DbError::ResourceExceeded(format!(
+                        let err = DbError::ResourceExceeded(format!(
                             "row size {row_bytes} exceeds hard value cap {}",
                             limits.hard_value_cap_bytes
-                        )));
+                        ));
+                        // Preserve the deferred row and report the hard-cap
+                        // failure; a later call with a sufficient cap can
+                        // still emit it.
+                        *pending = Some(row);
+                        return Err(err);
                     }
                     bytes = bytes.saturating_add(row_bytes);
                     out.push(row);
@@ -553,6 +755,71 @@ impl QueryCursor {
     }
 }
 
+/// Owned row iterator over a [`QueryCursor`] (G19.C). Yields owned [`Row`]
+/// values; the cursor never lends a reference to a mutable internal buffer
+/// through `Iterator`. Use [`QueryCursor::into_row_iter`] or `for row in cursor`.
+pub struct OwnedRowIter {
+    cursor: QueryCursor,
+    finished: bool,
+}
+
+impl OwnedRowIter {
+    pub fn new(cursor: QueryCursor) -> Self {
+        Self {
+            cursor,
+            finished: false,
+        }
+    }
+
+    pub fn schema(&self) -> &[ColumnMeta] {
+        self.cursor.schema()
+    }
+
+    /// Explicitly release the cursor and its pinned snapshot.
+    pub fn close(self) -> Result<(), DbError> {
+        self.cursor.close()
+    }
+}
+
+impl Iterator for OwnedRowIter {
+    type Item = Result<Row, DbError>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.finished {
+            return None;
+        }
+        match self.cursor.next_row() {
+            Ok(Some(row)) => Some(Ok(row)),
+            Ok(None) => {
+                self.finished = true;
+                None
+            }
+            Err(error) => {
+                // A late or hard error ends iteration; a failing cursor is
+                // never silently resumed as if the missing row had existed.
+                self.finished = true;
+                Some(Err(error))
+            }
+        }
+    }
+}
+
+impl QueryCursor {
+    /// Consume this cursor into its owned row iterator (G19.C).
+    pub fn into_row_iter(self) -> OwnedRowIter {
+        OwnedRowIter::new(self)
+    }
+}
+
+impl IntoIterator for QueryCursor {
+    type Item = Result<Row, DbError>;
+    type IntoIter = OwnedRowIter;
+
+    fn into_iter(self) -> Self::IntoIter {
+        OwnedRowIter::new(self)
+    }
+}
+
 /// A batch execution failure: the original error plus the zero-based row
 /// whose execution raised it. All batch effects are undone before this is
 /// returned; independent sequence allocations are not rolled back, matching
@@ -598,5 +865,174 @@ impl std::fmt::Debug for Prepared {
         f.debug_struct("Prepared")
             .field("inner", &self.inner)
             .finish()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::num::NonZeroUsize;
+
+    struct ScriptedExec {
+        schema: Vec<ColumnMeta>,
+        items: std::collections::VecDeque<Result<Row, DbError>>,
+    }
+
+    impl crate::executor::Executor for ScriptedExec {
+        fn schema(&self) -> &[ColumnMeta] {
+            &self.schema
+        }
+
+        fn next_into(&mut self, out: &mut crate::executor::RowBuf) -> Result<bool, DbError> {
+            match self.items.pop_front() {
+                None => Ok(false),
+                Some(Ok(row)) => {
+                    out.set_from_slice(&row.values);
+                    Ok(true)
+                }
+                Some(Err(error)) => Err(error),
+            }
+        }
+    }
+
+    fn int_schema() -> Vec<ColumnMeta> {
+        vec![ColumnMeta::new("id", DataType::Int64, false)]
+    }
+
+    fn int_row(value: i64) -> Row {
+        Row::new(vec![Value::Int64(value)])
+    }
+
+    fn scripted(cursor: Vec<Result<Row, DbError>>) -> QueryCursor {
+        QueryCursor::streaming(
+            int_schema(),
+            Box::new(ScriptedExec {
+                schema: int_schema(),
+                items: cursor.into(),
+            }),
+            None,
+        )
+    }
+
+    fn row_ints(rows: &[Row]) -> Vec<i64> {
+        rows.iter()
+            .map(|row| match row.values[0] {
+                Value::Int64(value) => value,
+                _ => panic!("expected Int64"),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn deferred_row_survives_short_and_tiny_byte_batches() {
+        let mut cursor = scripted(vec![
+            Ok(int_row(1)),
+            Ok(int_row(2)),
+            Ok(int_row(3)),
+        ]);
+        let first = cursor
+            .fetch_bounded(FetchLimits::new(NonZeroUsize::new(10).unwrap(), 8))
+            .unwrap();
+        assert_eq!(row_ints(&first.rows), vec![1]);
+        assert!(!first.eof, "byte-budget stop is not EOF");
+
+        // The deferred second row arrives even with a one-row, one-byte batch.
+        let second = cursor
+            .fetch_bounded(FetchLimits::new(NonZeroUsize::new(1).unwrap(), 1))
+            .unwrap();
+        assert_eq!(row_ints(&second.rows), vec![2]);
+        assert!(!second.eof);
+
+        let third = cursor
+            .fetch_bounded(FetchLimits::new(NonZeroUsize::new(2).unwrap(), 8))
+            .unwrap();
+        assert_eq!(row_ints(&third.rows), vec![3]);
+        assert!(third.eof, "final short batch reports explicit EOF");
+
+        let end = cursor
+            .fetch_bounded(FetchLimits::new(NonZeroUsize::new(1).unwrap(), 1))
+            .unwrap();
+        assert!(end.rows.is_empty());
+        assert!(end.eof);
+    }
+
+    #[test]
+    fn late_error_after_admitted_rows_is_deferred_not_discarded() {
+        let mut cursor = scripted(vec![
+            Ok(int_row(1)),
+            Ok(int_row(2)),
+            Err(DbError::Cancelled),
+        ]);
+        let batch = cursor
+            .fetch_bounded(FetchLimits::new(NonZeroUsize::new(10).unwrap(), 1 << 20))
+            .unwrap();
+        assert_eq!(row_ints(&batch.rows), vec![1, 2]);
+        assert!(!batch.eof, "late error is not EOF");
+        let error = cursor
+            .fetch_bounded(FetchLimits::new(NonZeroUsize::new(10).unwrap(), 1 << 20))
+            .unwrap_err();
+        assert!(matches!(error, DbError::Cancelled));
+    }
+
+    #[test]
+    fn hard_value_cap_defers_error_after_prior_rows() {
+        let big = Row::new(vec![Value::Varchar("x".repeat(100))]);
+        let mut cursor = scripted(vec![Ok(int_row(1)), Ok(big)]);
+        let limits = FetchLimits::new(NonZeroUsize::new(10).unwrap(), 1 << 20)
+            .with_hard_value_cap(32);
+        let batch = cursor.fetch_bounded(limits).unwrap();
+        assert_eq!(row_ints(&batch.rows), vec![1]);
+        assert!(!batch.eof);
+        let error = cursor.fetch_bounded(limits).unwrap_err();
+        assert!(matches!(error, DbError::ResourceExceeded(_)));
+    }
+
+    #[test]
+    fn into_rows_propagates_deferred_late_error() {
+        let mut cursor = scripted(vec![Ok(int_row(1)), Err(DbError::Cancelled)]);
+        let batch = cursor
+            .fetch_bounded(FetchLimits::new(NonZeroUsize::new(10).unwrap(), 1 << 20))
+            .unwrap();
+        assert_eq!(row_ints(&batch.rows), vec![1]);
+        assert!(cursor.into_rows().is_err());
+    }
+
+    #[test]
+    fn materialized_deferred_row_survives_byte_and_row_boundaries() {
+        let mut cursor = QueryCursor::from_parts(
+            int_schema(),
+            vec![int_row(1), int_row(2), int_row(3)],
+        );
+        let mut collected = Vec::new();
+        for _ in 0..10 {
+            let batch = cursor
+                .fetch_bounded(FetchLimits::new(NonZeroUsize::new(1).unwrap(), 8))
+                .unwrap();
+            if batch.eof {
+                assert!(batch.rows.is_empty() || !batch.rows.is_empty());
+            }
+            if batch.rows.is_empty() {
+                assert!(batch.eof);
+                break;
+            }
+            collected.extend(row_ints(&batch.rows));
+        }
+        assert_eq!(collected, vec![1, 2, 3]);
+        assert!(FetchLimits::new(NonZeroUsize::new(1).unwrap(), 0)
+            .validate()
+            .is_err());
+    }
+
+    #[test]
+    fn owned_iterator_yields_owned_rows_and_stops_on_error() {
+        let cursor = scripted(vec![
+            Ok(int_row(1)),
+            Err(DbError::Cancelled),
+            Ok(int_row(2)),
+        ]);
+        let items: Vec<Result<Row, DbError>> = cursor.into_row_iter().collect();
+        assert_eq!(items.len(), 2);
+        assert!(matches!(&items[0], Ok(row) if row == &int_row(1)));
+        assert!(matches!(&items[1], Err(DbError::Cancelled)));
     }
 }

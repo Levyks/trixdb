@@ -35,11 +35,11 @@ fn embedded_builder_transaction_guard_and_cardinality_helpers() {
     }
 
     // query_one finds row 1
-    let (_, row) = query_one(&mut s, "SELECT v FROM kv WHERE k = :1", &[Value::Int64(1)]).unwrap();
+    let row = query_one(&mut s, "SELECT v FROM kv WHERE k = :1", &[Value::Int64(1)]).unwrap();
     assert_eq!(row.values, vec![Value::Varchar("one".into())]);
 
     // query_optional returns None for rolled-back row 2
-    let (_, missing) =
+    let missing =
         query_optional(&mut s, "SELECT v FROM kv WHERE k = :1", &[Value::Int64(2)]).unwrap();
     assert!(missing.is_none());
 
