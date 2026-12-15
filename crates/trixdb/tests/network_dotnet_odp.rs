@@ -3,7 +3,8 @@ use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
-use trixdb::Database;
+#[path = "support/facade.rs"]
+mod facade;
 
 fn probe_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/dotnet_odp")
@@ -74,7 +75,7 @@ async fn dotnet_odp_managed_connects_and_executes_over_tns() {
         }
     }
 
-    let db = Database::in_memory().unwrap();
+    let db = facade::developer_database();
     let listener = db.serve_tns("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().port();
     let output = run_dotnet(
@@ -85,6 +86,8 @@ async fn dotnet_odp_managed_connects_and_executes_over_tns() {
             project.to_string_lossy().into_owned(),
             "--".to_string(),
             port.to_string(),
+            facade::accounts::DEVELOPER.to_string(),
+            facade::accounts::DEVELOPER_PASSWORD.to_string(),
         ],
         Duration::from_secs(45),
     )

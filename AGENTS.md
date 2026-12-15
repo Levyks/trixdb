@@ -30,7 +30,7 @@ For the v2 rewrite, start at [the roadmap](review/architecture-v2/README.md) and
 python -B review/roadmap/check.py root 1200 test --locked -p trixdb-sql --features test-support --test integration -- cancel_budget:: g02_namespace::
 ```
 
-The network integration tests use `oracle-rs`, Python `oracledb` thin mode, ODP.NET managed, and Oracle JDBC Thin against `Database::serve_tns("127.0.0.1:0")`; they require no Docker or external Oracle server. The JDBC probe uses `JAVA_HOME` or `PATH`, honors `TRIXDB_OJDBC_JAR`, and otherwise downloads pinned `ojdbc11` 23.5.0.24.07 into the ignored workspace `target/` directory. G04 requires catalog-only defaults on both protocols. Provision test accounts or explicitly request isolated loopback development access.
+The network integration tests use `oracle-rs`, Python `oracledb` thin mode, ODP.NET managed, and Oracle JDBC Thin against `Database::serve_tns("127.0.0.1:0")`; they require no Docker or external Oracle server. The JDBC probe uses `JAVA_HOME` or `PATH`, honors `TRIXDB_OJDBC_JAR`, and otherwise downloads pinned `ojdbc11` 23.5.0.24.07 into the ignored workspace `target/` directory. Both listeners default to catalog-only authentication (there is no default password): provision test accounts through an embedded owner session (`crates/trixdb/tests/support/accounts.rs` is the shared fixture) or explicitly request `development_loopback(..)`, which is refused on any socket not bound to a literal loopback address. Listeners are plaintext: no TLS, and a client that requires native encryption or checksumming is refused.
 
 ## Benchmarks
 

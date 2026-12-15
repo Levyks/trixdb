@@ -1,12 +1,12 @@
 using Oracle.ManagedDataAccess.Client;
 
-if (args.Length != 1 || !int.TryParse(args[0], out var port)) {
-    Console.Error.WriteLine("usage: odpprobe <port>");
+if (args.Length != 3 || !int.TryParse(args[0], out var port)) {
+    Console.Error.WriteLine("usage: odpprobe <port> <user> <password>");
     return 2;
 }
 
 var dataSource = $"(DESCRIPTION=(ADDRESS=(PROTOCOL=TCP)(HOST=127.0.0.1)(PORT={port}))(CONNECT_DATA=(SERVICE_NAME=TRIXDB)))";
-using var conn = new OracleConnection($"User Id=scott;Password=trixdb;Data Source={dataSource};Pooling=false;");
+using var conn = new OracleConnection($"User Id={args[1]};Password={args[2]};Data Source={dataSource};Pooling=false;");
 conn.Open();
 Console.WriteLine("CONNECTED");
 

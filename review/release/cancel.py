@@ -7,7 +7,7 @@ import oracledb
 print("python-oracledb", oracledb.__version__, "thin", oracledb.is_thin_mode())
 for stage, delay in [(s, d) for s in ("execute", "fetch") for d in (None, 0.05, 0.05)]:
     print(stage, "delay", delay)
-    with oracledb.connect(user="scott", password="trixdb", dsn=f"127.0.0.1:{sys.argv[1]}/TRIXDB") as conn:
+    with oracledb.connect(user=sys.argv[2], password=sys.argv[3], dsn=f"127.0.0.1:{sys.argv[1]}/TRIXDB") as conn:
         conn.call_timeout = 15000
         cur = conn.cursor()
         cur.execute("SELECT 1 FROM DUAL")

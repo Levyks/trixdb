@@ -6,6 +6,10 @@
 #![cfg(feature = "tns")]
 
 use std::time::Duration;
+
+#[path = "support/facade.rs"]
+mod facade;
+
 use trixdb::{Database, DbError, prepared::Outcome as Outcome, MemoryTemplate, SessionConfig, Value};
 
 fn scott_oracle() -> SessionConfig {
@@ -27,6 +31,9 @@ fn scott_mysql() -> SessionConfig {
 /// table — frozen as a memory template once committed.
 fn frozen_seed() -> MemoryTemplate {
     let db = Database::in_memory().unwrap();
+    // The TNS sibling is a catalog-only listener: its client logs in as this
+    // provisioned account, which the frozen template (and every fork) carries.
+    facade::add_developer(&db);
     let mut s = db.session_with(scott_oracle());
     for sql in [
         "CREATE TABLE app_rows (id NUMBER PRIMARY KEY, label VARCHAR2(50) DEFAULT 'unset', amount NUMBER(10,2) NULL)",
@@ -66,8 +73,8 @@ async fn oracle_connect(port: u16) -> oracle_rs::Connection {
             "127.0.0.1",
             port,
             "TRIXDB",
-            "scott",
-            "trixdb",
+            facade::accounts::DEVELOPER,
+            facade::accounts::DEVELOPER_PASSWORD,
         ))
         .await
         {

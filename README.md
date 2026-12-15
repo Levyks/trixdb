@@ -83,6 +83,7 @@ dominates test time.
 
 ```rust
 let db = Database::in_memory().unwrap();
+db.ensure_bootstrap_admin("admin", "choose-a-password").unwrap(); // catalog-only login
 let listener = db.serve_tns("127.0.0.1:0").await.unwrap();
 let port = listener.local_addr().port();
 // …Oracle clients connect: oracle-rs, python-oracledb thin, JDBC thin, ODP.NET…
@@ -97,10 +98,43 @@ shuts the listener down. Queries on pre-shutdown connections fail after
 shutdown returns — this is pinned by regression tests. Signal handling is
 the host application's business, not the library's.
 
-The development credential accepts any user with password `trixdb` on
-loopback; production listeners must install real credentials through
-`TnsOptions`. Development fallback credentials are *refused* on non-loopback
-binds.
+### Listener authentication and transport
+
+Both listeners (`serve_tns`, `serve_mysql`) authenticate against the catalog
+by default and there is no default password: a login succeeds only for a user
+created with `CREATE USER ... IDENTIFIED BY ...` that holds `CREATE SESSION`.
+Unknown names, roles and users without a stored verifier are refused.
+Provision accounts through an embedded owner session, or with
+`Database::ensure_bootstrap_admin` (or `TnsOptions::bootstrap_admin`).
+
+```rust
+let mut owner = db.session();
+owner.execute("CREATE USER app IDENTIFIED BY \"s3cret\"", &[])?;
+owner.execute("GRANT CREATE SESSION, CREATE TABLE TO app", &[])?;
+```
+
+Throwaway local experiments can opt in to development access explicitly with
+`TnsOptions::development_loopback(password)` /
+`MysqlOptions::development_loopback(password)` (an empty password is an
+error): a name that is not a catalog principal then logs in with that one
+password and is an unrestricted development identity (the matrix test
+observes it reading other schemas: it is not a security boundary); catalog
+users still use their stored verifiers. The address the socket is *actually bound to* is
+checked before any connection is accepted, for string addresses and for
+pre-bound sockets alike (`serve_tns_with_listener`,
+`serve_mysql_with_listener`, ...). Development mode is refused on wildcard
+(`0.0.0.0`, `::`), external and IPv4-mapped IPv6 addresses, including the
+mapped loopback `::ffff:127.0.0.1`; only `127.0.0.0/8` and `::1` pass.
+
+The listeners are plaintext and rely on loopback or a tunnel (SSH, VPN,
+stunnel) for confidentiality: no TLS is offered. TNS clients that require
+Native Network Encryption or checksumming (`ENCRYPTION_CLIENT=REQUIRED`,
+`CRYPTO_CHECKSUM_CLIENT=REQUIRED`) are refused with ORA-12660 instead of
+being answered with null adapters, `ACCEPTED`/`REQUESTED` clients negotiate
+down to none, and a `tcps` client receives a TLS alert. MySQL does not
+advertise `CLIENT_SSL`; a client that requires SSL stops itself, and one that
+sends an SSL request anyway has the connection closed before authentication
+(`opensrv-mysql` offers no hook to send an ERR packet at that point).
 
 ## SQL surface
 

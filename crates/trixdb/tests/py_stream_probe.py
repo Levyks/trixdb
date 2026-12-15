@@ -7,7 +7,7 @@ except Exception as exc:
 
 port = sys.argv[1]
 dsn = f'127.0.0.1:{port}/TRIXDB'
-conn = oracledb.connect(user='scott', password='trixdb', dsn=dsn)
+conn = oracledb.connect(user=sys.argv[2], password=sys.argv[3], dsn=dsn)
 cur = conn.cursor()
 cur.execute('CREATE TABLE pybig (id NUMBER PRIMARY KEY, v NUMBER)')
 cur.execute('CREATE TABLE digits (x NUMBER)')

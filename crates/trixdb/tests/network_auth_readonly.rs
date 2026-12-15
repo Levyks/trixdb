@@ -1,7 +1,7 @@
 #![cfg(feature = "tns")]
 
 use oracle_rs::{Config as OracleConfig, Connection as OracleConnection, Value as OracleValue};
-use trixdb::{Credentials, Database, SessionConfig, TnsOptions, Value};
+use trixdb::{Database, SessionConfig, TnsOptions, Value};
 
 fn row_i64(row: &oracle_rs::Row, index: usize) -> Option<i64> {
     match row.get(index)? {
@@ -49,7 +49,6 @@ async fn bootstrap_admin_creates_once_and_preserves_rotated_password_across_reop
             .serve_tns_with_options(
                 "127.0.0.1:0",
                 TnsOptions {
-                    credentials: Credentials::default(),
                     bootstrap_admin: Some(("admin".into(), "init_pw".into())),
                     ..Default::default()
                 },
@@ -86,7 +85,6 @@ async fn bootstrap_admin_creates_once_and_preserves_rotated_password_across_reop
             .serve_tns_with_options(
                 "127.0.0.1:0",
                 TnsOptions {
-                    credentials: Credentials::default(),
                     bootstrap_admin: Some(("admin".into(), "init_pw".into())),
                     ..Default::default()
                 },
@@ -160,7 +158,6 @@ async fn db_verifiers_and_privileges_and_rotation_work_over_tns() {
         .serve_tns_with_options(
             "127.0.0.1:0",
             TnsOptions {
-                credentials: Credentials::default(),
                 ..Default::default()
             },
         )
@@ -288,7 +285,6 @@ async fn read_only_listener_blocks_mutations_even_for_dba_admin() {
         .serve_tns_with_options(
             "127.0.0.1:0",
             TnsOptions {
-                credentials: Credentials::default(),
                 read_only: true,
                 bootstrap_admin: Some(("ro_admin".into(), "admin_pw".into())),
                 ..Default::default()
