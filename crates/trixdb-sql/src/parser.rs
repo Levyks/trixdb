@@ -69,10 +69,46 @@ impl ParsedStatement {
                     | Statement::CreateView(_)
                     | Statement::CreateIndex(_)
                     | Statement::CreateSequence { .. }
+                    | Statement::CreateDatabase { .. }
+                    | Statement::CreateSchema { .. }
                     | Statement::Drop { .. }
                     | Statement::AlterTable(_)
                     | Statement::Truncate(_)
+                    | Statement::Analyze(_)
             ),
+        }
+    }
+
+    /// Whether the statement controls transaction boundaries (`COMMIT`, `ROLLBACK`,
+    /// `START TRANSACTION`, `SET TRANSACTION`, `SAVEPOINT`, `RELEASE SAVEPOINT`).
+    pub fn is_tx_control(&self) -> bool {
+        matches!(
+            self.statement,
+            Statement::Commit { .. }
+                | Statement::Rollback { .. }
+                | Statement::StartTransaction { .. }
+                | Statement::Savepoint { .. }
+                | Statement::ReleaseSavepoint { .. }
+                | Statement::Set(sqlparser::ast::Set::SetTransaction { .. })
+        )
+    }
+
+    /// Whether the statement mutates session-wide state (`USE`, `SET autocommit`, `ALTER SESSION`).
+    pub fn is_session_state(&self) -> bool {
+        if matches!(
+            self.account.as_deref(),
+            Some(crate::account::AccountStatement::AlterSession(_))
+        ) {
+            return true;
+        }
+        match &self.statement {
+            Statement::Use(_) => true,
+            Statement::Set(sqlparser::ast::Set::SingleAssignment { variable, .. }) => variable
+                .0
+                .last()
+                .and_then(|p| p.as_ident())
+                .is_some_and(|id| id.value.eq_ignore_ascii_case("autocommit")),
+            _ => false,
         }
     }
 

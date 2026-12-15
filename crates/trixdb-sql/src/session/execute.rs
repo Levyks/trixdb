@@ -167,17 +167,28 @@ struct TriggerHost<'a, 'e> {
 
 impl TriggerHost<'_, '_> {
     fn run(&mut self, sql: &str, binds: &[Value]) -> Result<StatementOutput, DbError> {
-        let parsed = crate::parser::parse_statement(sql, self.env.config.dialect)?;
+        // Trigger bodies always parse and bind under their persisted definition
+        // language context (Oracle PL/SQL triggers keep Oracle dialect & owner
+        // schema even when fired by a MySQL caller — G13.B/C).
+        let def_dialect = trixdb_core::Dialect::Oracle;
+        let parsed = crate::parser::parse_statement(sql, def_dialect)?;
+        let mut def_config = self.frames.current().scoped_config(self.env.config).into_owned();
+        def_config.dialect = def_dialect;
+        def_config.empty_string_as_null = true;
         let nested = Authorized::authorize_nested(
             self.authorized,
             self.frames.current(),
-            self.env.config,
+            &def_config,
             &parsed,
         )?;
+        let def_env = StatementEnv {
+            config: &def_config,
+            ..*self.env
+        };
         let mut compiled = None;
         let mut churn = Vec::new();
         let (output, _) = Session::execute_statement(
-            self.env,
+            &def_env,
             &nested,
             &mut *self.txn,
             &mut self.sequence_currval,
