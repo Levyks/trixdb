@@ -88,7 +88,7 @@ impl Session {
                             })
                             .collect::<String>()
                     };
-                    let pattern = format!("(?i)^{}$", re(&pattern));
+                    let pattern = format!("(?i)^{}$", re(pattern));
                     if let Ok(matcher) = regex::Regex::new(&pattern) {
                         names.retain(|n| matcher.is_match(n));
                     }
