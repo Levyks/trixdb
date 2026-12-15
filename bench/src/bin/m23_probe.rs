@@ -25,10 +25,9 @@ async fn run() -> Result<()> {
                     &format!("CREATE TABLE t{index} (id INTEGER PRIMARY KEY, v INTEGER)"),
                     &[],
                 )
-                .await
                 .map_err(|e| anyhow::anyhow!("{e}"))?;
         }
-        session.commit().await.map_err(|e| anyhow::anyhow!("{e}"))?;
+        session.commit().map_err(|e| anyhow::anyhow!("{e}"))?;
 
         let start = Instant::now();
         let template = db.memory_template().map_err(|e| anyhow::anyhow!("{e}"))?;

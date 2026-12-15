@@ -11,18 +11,16 @@ fn main() {
         let mut session = engine.session(SessionConfig::oracle());
         session
             .execute("CREATE TABLE t(id NUMBER PRIMARY KEY, account_id NUMBER, amount NUMBER)", &[])
-            .await
             .unwrap();
         session
             .execute("CREATE INDEX idx_account ON t(account_id)", &[])
-            .await
             .unwrap();
-        let insert = session.prepare("INSERT INTO t VALUES(?, ?, ?)").await.unwrap();
+        let insert = session.prepare("INSERT INTO t VALUES(?, ?, ?)").unwrap();
         let batch: Vec<Vec<Value>> = (1..=500i64)
             .map(|i| vec![Value::Int64(i), Value::Int64(i), Value::Int64(i)])
             .collect();
-        session.execute_many(&insert, &batch).await.unwrap();
-        session.execute("COMMIT", &[]).await.unwrap();
+        session.execute_many(&insert, &batch).unwrap();
+        session.execute("COMMIT", &[]).unwrap();
 
         // Reference: primary-key point select (fast path) — measures the
         // SQL+parse+plan floor shared by every statement.
@@ -37,7 +35,7 @@ fn main() {
             for round in 0..12 {
                 let start = Instant::now();
                 for _ in 0..100 {
-                    let _ = session.execute(sql, &[]).await.unwrap();
+                    let _ = session.execute(sql, &[]).unwrap();
                 }
                 if round >= 2 {
                     times.push(start.elapsed().as_secs_f64() * 1e6 / 100.0);

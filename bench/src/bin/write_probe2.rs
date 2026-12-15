@@ -17,11 +17,11 @@ async fn main() {
     {
         let engine = Engine::in_memory().unwrap();
         let mut s = engine.session(SessionConfig::oracle());
-        s.execute(DDL, &[]).await.unwrap();
+        s.execute(DDL, &[]).unwrap();
         let start = Instant::now();
         for chunk in (1..=n).collect::<Vec<_>>().chunks(100) {
-            for &i in chunk { s.execute(INS, &row(i)).await.unwrap(); }
-            s.commit().await.unwrap();
+            for &i in chunk { s.execute(INS, &row(i)).unwrap(); }
+            s.commit().unwrap();
         }
         let el = start.elapsed();
         println!("T text per-row:    {:.2}us/row", el.as_micros() as f64 / n as f64);
@@ -30,12 +30,12 @@ async fn main() {
     {
         let engine = Engine::in_memory().unwrap();
         let mut s = engine.session(SessionConfig::oracle());
-        s.execute(DDL, &[]).await.unwrap();
-        let stmt = s.prepare(INS).await.unwrap();
+        s.execute(DDL, &[]).unwrap();
+        let stmt = s.prepare(INS).unwrap();
         let start = Instant::now();
         for chunk in (1..=n).collect::<Vec<_>>().chunks(100) {
-            for &i in chunk { s.execute_prepared(&stmt, &row(i)).await.unwrap(); }
-            s.commit().await.unwrap();
+            for &i in chunk { s.execute_prepared(&stmt, &row(i)).unwrap(); }
+            s.commit().unwrap();
         }
         let el = start.elapsed();
         println!("P prepared per-row:{:.2}us/row", el.as_micros() as f64 / n as f64);
@@ -44,13 +44,13 @@ async fn main() {
     {
         let engine = Engine::in_memory().unwrap();
         let mut s = engine.session(SessionConfig::oracle());
-        s.execute(DDL, &[]).await.unwrap();
-        let stmt = s.prepare(INS).await.unwrap();
+        s.execute(DDL, &[]).unwrap();
+        let stmt = s.prepare(INS).unwrap();
         let start = Instant::now();
         for chunk in (1..=n).collect::<Vec<_>>().chunks(100) {
             let rows: Vec<_> = chunk.iter().map(|&i| row(i)).collect();
-            s.execute_many(&stmt, &rows).await.unwrap();
-            s.commit().await.unwrap();
+            s.execute_many(&stmt, &rows).unwrap();
+            s.commit().unwrap();
         }
         let el = start.elapsed();
         println!("M execute_many:    {:.2}us/row", el.as_micros() as f64 / n as f64);
@@ -59,13 +59,13 @@ async fn main() {
     {
         let engine = Engine::in_memory().unwrap();
         let mut s = engine.session(SessionConfig::oracle());
-        s.execute("CREATE TABLE t1 (id NUMBER PRIMARY KEY)", &[]).await.unwrap();
-        let stmt = s.prepare("INSERT INTO t1(id) VALUES (?)").await.unwrap();
+        s.execute("CREATE TABLE t1 (id NUMBER PRIMARY KEY)", &[]).unwrap();
+        let stmt = s.prepare("INSERT INTO t1(id) VALUES (?)").unwrap();
         let start = Instant::now();
         for chunk in (1..=n).collect::<Vec<_>>().chunks(100) {
             let rows: Vec<_> = chunk.iter().map(|&i| vec![Value::Int64(i)]).collect();
-            s.execute_many(&stmt, &rows).await.unwrap();
-            s.commit().await.unwrap();
+            s.execute_many(&stmt, &rows).unwrap();
+            s.commit().unwrap();
         }
         let el = start.elapsed();
         println!("N 1-col control:   {:.2}us/row", el.as_micros() as f64 / n as f64);
@@ -74,13 +74,13 @@ async fn main() {
     {
         let engine = Engine::in_memory().unwrap();
         let mut s = engine.session(SessionConfig::oracle());
-        s.execute("CREATE TABLE t2 (id NUMBER PRIMARY KEY)", &[]).await.unwrap();
-        let stmt = s.prepare("INSERT INTO t2(id) VALUES (?)").await.unwrap();
-        s.execute_prepared(&stmt, &[Value::Int64(1)]).await.unwrap();
+        s.execute("CREATE TABLE t2 (id NUMBER PRIMARY KEY)", &[]).unwrap();
+        let stmt = s.prepare("INSERT INTO t2(id) VALUES (?)").unwrap();
+        s.execute_prepared(&stmt, &[Value::Int64(1)]).unwrap();
         let start = Instant::now();
         for _ in 0..500 {
-            s.commit().await.unwrap();
-            s.execute_prepared(&stmt, &[Value::Int64(1)]).await.unwrap();
+            s.commit().unwrap();
+            s.execute_prepared(&stmt, &[Value::Int64(1)]).unwrap();
         }
         let el = start.elapsed();
         println!("C commit+1row:     {:.2}us/txn", el.as_micros() as f64 / 500.0);

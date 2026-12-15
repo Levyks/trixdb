@@ -7,16 +7,16 @@ use trixdb_sql::{Engine, SessionConfig};
 async fn main() {
     let engine = Engine::in_memory().unwrap();
     let mut s = engine.session(SessionConfig::oracle());
-    s.execute("CREATE TABLE t1 (id NUMBER PRIMARY KEY)", &[]).await.unwrap();
-    let stmt = s.prepare("INSERT INTO t1(id) VALUES (?)").await.unwrap();
+    s.execute("CREATE TABLE t1 (id NUMBER PRIMARY KEY)", &[]).unwrap();
+    let stmt = s.prepare("INSERT INTO t1(id) VALUES (?)").unwrap();
 
     trixdb_storage::reset_commit_metrics();
     let wall = Instant::now();
     let n = 5000i64;
     for chunk in (1..=n).collect::<Vec<_>>().chunks(100) {
         let rows: Vec<_> = chunk.iter().map(|&i| vec![Value::Int64(i)]).collect();
-        s.execute_many(&stmt, &rows).await.unwrap();
-        s.commit().await.unwrap();
+        s.execute_many(&stmt, &rows).unwrap();
+        s.commit().unwrap();
     }
     let el = wall.elapsed();
     let m = trixdb_storage::commit_metrics();

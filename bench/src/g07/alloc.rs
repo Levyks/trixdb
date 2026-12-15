@@ -47,6 +47,55 @@ static INSTALLED: AtomicBool = AtomicBool::new(false);
 static LIVE: AtomicI64 = AtomicI64::new(0);
 static PEAK: AtomicI64 = AtomicI64::new(0);
 
+/// Slots of finished bench-owned threads, reused by later threads so a long grid run never exhausts the table.
+/// A tiny spin-locked stack: the allocator must not allocate or block on anything heavier.
+static FREE: [AtomicUsize; MAX_SLOTS] = [const { AtomicUsize::new(0) }; MAX_SLOTS];
+static FREE_LEN: AtomicUsize = AtomicUsize::new(0);
+static FREE_LOCK: AtomicBool = AtomicBool::new(false);
+
+fn with_free_list<T>(f: impl FnOnce() -> T) -> T {
+    while FREE_LOCK.compare_exchange_weak(false, true, std::sync::atomic::Ordering::Acquire, Relaxed).is_err() {
+        std::hint::spin_loop();
+    }
+    let out = f();
+    FREE_LOCK.store(false, std::sync::atomic::Ordering::Release);
+    out
+}
+
+fn pop_free() -> Option<usize> {
+    with_free_list(|| {
+        let n = FREE_LEN.load(Relaxed);
+        (n > 0).then(|| {
+            FREE_LEN.store(n - 1, Relaxed);
+            FREE[n - 1].load(Relaxed)
+        })
+    })
+}
+
+/// Return the slots of all `Worker` threads to the free list. Call only after those threads have been
+/// joined (their slot numbers are unreachable then) and after `end_scope` has read the counters.
+pub fn retire_worker_slots() {
+    let used = NEXT_SLOT.load(Relaxed).min(MAX_SLOTS);
+    for index in 0..used {
+        let slot = &SLOTS[index];
+        let role = slot.role.load(Relaxed);
+        if role >= 1 + 0x1_0000 && role < 1 + 0x2_0000 {
+            slot.role.store(0, Relaxed);
+            slot.allocs.store(0, Relaxed);
+            slot.bytes.store(0, Relaxed);
+            slot.frees.store(0, Relaxed);
+            slot.freed_bytes.store(0, Relaxed);
+            with_free_list(|| {
+                let n = FREE_LEN.load(Relaxed);
+                if n < MAX_SLOTS {
+                    FREE[n].store(index, Relaxed);
+                    FREE_LEN.store(n + 1, Relaxed);
+                }
+            });
+        }
+    }
+}
+
 thread_local! {
     static MY_SLOT: Cell<usize> = const { Cell::new(usize::MAX) };
 }
@@ -82,7 +131,7 @@ fn slot_index() -> usize {
         .try_with(|cell| {
             let mut id = cell.get();
             if id == usize::MAX {
-                id = NEXT_SLOT.fetch_add(1, Relaxed).min(OVERFLOW);
+                id = pop_free().unwrap_or_else(|| NEXT_SLOT.fetch_add(1, Relaxed).min(OVERFLOW));
                 cell.set(id);
             }
             id

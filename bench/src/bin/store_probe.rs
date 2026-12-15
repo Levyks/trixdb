@@ -17,7 +17,7 @@ async fn main() {
     let el = start.elapsed();
     println!("raw txn.put:         {:.3}us/op", el.as_micros() as f64 / n as f64);
     let start = Instant::now();
-    txn.commit().await.unwrap();
+    txn.commit().unwrap();
     println!("commit 5000 pending: {:?}", start.elapsed());
 
     // Statement-frame cost: how much does undo framing add per statement?

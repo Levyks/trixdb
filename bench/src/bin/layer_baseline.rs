@@ -85,7 +85,13 @@ fn parse() -> Result<Args, String> {
             }
             "--txn-rows" => a.txn_rows = need(&mut it, &arg)?.parse().map_err(|_| "bad --txn-rows")?,
             "--workers" => a.workers = need(&mut it, &arg)?.parse().map_err(|_| "bad --workers")?,
-            "--pace" => a.pace = Some(need(&mut it, &arg)?.parse().map_err(|_| "bad --pace")?),
+            "--pace" => {
+                let v: f64 = need(&mut it, &arg)?.parse().map_err(|_| "bad --pace")?;
+                if !(v.is_finite() && v > 0.0) {
+                    return Err("--pace must be a finite rate greater than 0 (operations per second)".into());
+                }
+                a.pace = Some(v)
+            }
             "--streamed" => a.streamed = true,
             "--axis" => a.selection.axes.extend(need(&mut it, &arg)?.split(',').map(str::to_string)),
             "--point" => a.selection.points.extend(need(&mut it, &arg)?.split(',').map(str::to_string)),

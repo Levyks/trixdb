@@ -509,7 +509,8 @@ pub fn physical_read(env: &Env, plan: &ReadPlan, engine: &Engine, config: Sessio
 // Session
 // ---------------------------------------------------------------------------
 
-fn session_extra(session: &Session) -> WorkerExtra {
+#[cfg(feature = "instrument")]
+pub fn session_extra(session: &Session) -> WorkerExtra {
     let st = trixdb_sql::session::stmt_section_times();
     let profile = trixdb_storage::profile::take();
     WorkerExtra {
@@ -526,9 +527,27 @@ fn session_extra(session: &Session) -> WorkerExtra {
     }
 }
 
-fn session_reset(session: &mut Session) {
-    session.reset_plan_stats();
-    trixdb_sql::session::reset_stmt_section_times();
+/// Without `--features instrument` the session exposes neither plan counters nor section clocks
+/// (both are `test-support` APIs); the sample records them as unavailable.
+#[cfg(not(feature = "instrument"))]
+pub fn session_extra(_session: &Session) -> WorkerExtra {
+    let profile = trixdb_storage::profile::take();
+    WorkerExtra {
+        plan: None,
+        stmt: None,
+        profile: (!profile.is_empty())
+            .then(|| profile.into_iter().map(|(p, nanos, calls)| PhaseTotal { phase: format!("{p:?}"), nanos, calls }).collect()),
+    }
+}
+
+pub fn session_reset(session: &mut Session) {
+    #[cfg(feature = "instrument")]
+    {
+        session.reset_plan_stats();
+        trixdb_sql::session::reset_stmt_section_times();
+    }
+    #[cfg(not(feature = "instrument"))]
+    let _ = session;
     let _ = trixdb_storage::profile::take();
 }
 
@@ -895,7 +914,11 @@ pub fn write_run(env: &Env, layer: Layer, e2e: bool, txn_rows: usize, sets: Arc<
     match layer {
         Layer::Redb => {
             ensure!(sets.iter().all(|s| s.puts.iter().all(|p| p.0 == 0)), "write set spans partitions; raw redb layer has one table");
-            let db = Arc::new(redb::Database::create(dir.join("raw.redb"))?);
+            let db = Arc::new(if env.file {
+                redb::Database::create(dir.join("raw.redb"))?
+            } else {
+                redb::Builder::new().create_with_backend(redb::backends::InMemoryBackend::new())?
+            });
             let (db2, sets2) = (db.clone(), sets.clone());
             let verify = Box::new(move || {
                 let r = db2.begin_read()?;
@@ -916,7 +939,11 @@ pub fn write_run(env: &Env, layer: Layer, e2e: bool, txn_rows: usize, sets: Arc<
             })
         }
         Layer::OrderedKv => {
-            let kv: Arc<dyn OrderedKv> = Arc::new(RedbKv::open_with_durability(dir.join("kv"), RedbDurability::Immediate)?);
+            let kv: Arc<dyn OrderedKv> = if env.file {
+                Arc::new(RedbKv::open_with_durability(dir.join("kv"), RedbDurability::Immediate)?)
+            } else {
+                Arc::new(trixdb_storage::InMemoryKv::new())
+            };
             let (kv2, sets2) = (kv.clone(), sets.clone());
             let verify = Box::new(move || verify_kv(kv2.snapshot()?, sets2));
             Ok(WriteRun {
@@ -927,7 +954,7 @@ pub fn write_run(env: &Env, layer: Layer, e2e: bool, txn_rows: usize, sets: Arc<
             })
         }
         Layer::Transaction => {
-            let storage = Storage::redb_with_durability(dir.join("txn"), RedbDurability::Immediate)?;
+            let storage = if env.file { Storage::redb_with_durability(dir.join("txn"), RedbDurability::Immediate)? } else { Storage::in_memory()? };
             let (st2, sets2) = (storage.clone(), sets.clone());
             let verify = Box::new(move || verify_kv(st2.kv().snapshot()?, sets2));
             Ok(WriteRun {

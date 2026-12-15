@@ -123,6 +123,14 @@ pub fn load_report(path: &Path) -> Result<Report, CompareError> {
         if s.elapsed_ns == 0 {
             return Err(CompareError::Corrupt(path.into(), format!("{}: zero elapsed time", sample_key(s))));
         }
+        // Throughput is derived data: recompute it from ops and elapsed time instead of trusting the stored field.
+        let recomputed = s.ops as f64 / (s.elapsed_ns as f64 / 1e9);
+        if !s.achieved_ops_per_s.is_finite() || (recomputed - s.achieved_ops_per_s).abs() > recomputed.abs() * 1e-6 {
+            return Err(CompareError::Corrupt(
+                path.into(),
+                format!("{}: stored achieved_ops_per_s {} disagrees with ops/elapsed {}", sample_key(s), s.achieved_ops_per_s, recomputed),
+            ));
+        }
     }
     Ok(report)
 }
@@ -265,6 +273,11 @@ pub struct WorkloadResult {
 pub struct Comparison {
     pub pairs: usize,
     pub claim_allowed: bool,
+    /// `revision_comparison` (baseline and candidate revisions differ) or `self_comparison` (identical
+    /// builds: a pipeline check; no regression claim is possible).
+    pub kind: String,
+    pub baseline_identity: String,
+    pub candidate_identity: String,
     pub workloads: Vec<WorkloadResult>,
     pub credible_regressions: Vec<String>,
 }
@@ -323,7 +336,7 @@ fn metric(
         "no_change"
     };
     let note = match (verdict, allowed) {
-        (_, false) => "no claim: fewer than the required alternating pairs".to_string(),
+        (_, false) => "no claim: fewer than the required pairs, a self-comparison, or a non-release/quick run".to_string(),
         ("regression", _) => format!("worse by {:.1}% (CI excludes no-change); beyond the {:.0}% review threshold", (worse_med - 1.0) * 100.0, threshold * 100.0),
         ("review", _) => format!("median worse by {:.1}% but the CI spans no-change; investigate, do not claim", (worse_med - 1.0) * 100.0),
         ("improvement", _) => format!("better by {:.1}% with CI excluding no-change", (1.0 - worse_med) * 100.0),
@@ -335,11 +348,60 @@ fn metric(
     }
 }
 
+/// What a report was built from: revision, dirty-diff hash and overlay identity.
+fn identity(r: &Report) -> String {
+    let o = r.manifest.source.overlay.as_ref().map(|v| v.to_string()).unwrap_or_default();
+    format!("{}+{}+{}", r.manifest.source.revision, r.manifest.source.dirty_diff_sha256, o)
+}
+
+/// Pairing rules a comparative claim rests on (G07.md D). Returns `(baseline, candidate)` identities.
+fn check_pairing(pairs: &[Pair], exploratory: bool) -> Result<(String, String, Vec<String>), CompareError> {
+    let mut soft = Vec::new();
+    for p in pairs {
+        let (Some(b), Some(c)) = (&p.baseline.manifest.pair, &p.candidate.manifest.pair) else {
+            return Err(CompareError::Incomparable(format!("pair {}: missing pair info", p.index)));
+        };
+        if b.order > 1 || c.order > 1 || b.order == c.order {
+            return Err(CompareError::Incomparable(format!("pair {}: orders must be 0 and 1, got baseline {} candidate {}", p.index, b.order, c.order)));
+        }
+    }
+    for w in pairs.windows(2) {
+        let (a, b) = (w[0].baseline.manifest.pair.as_ref().unwrap(), w[1].baseline.manifest.pair.as_ref().unwrap());
+        if a.order == b.order {
+            return Err(CompareError::Incomparable(format!("pairs {} and {} ran baseline in the same position: order must alternate across pairs", w[0].index, w[1].index)));
+        }
+    }
+    let bid = identity(&pairs[0].baseline);
+    let cid = identity(&pairs[0].candidate);
+    for p in pairs {
+        if identity(&p.baseline) != bid {
+            return Err(CompareError::Incomparable(format!("pair {} baseline was built from a different revision than pair {}", p.index, pairs[0].index)));
+        }
+        if identity(&p.candidate) != cid {
+            return Err(CompareError::Incomparable(format!("pair {} candidate was built from a different revision than pair {}", p.index, pairs[0].index)));
+        }
+        for r in [&p.baseline, &p.candidate] {
+            if r.manifest.profile != "release" {
+                soft.push(format!("pair {} profile is '{}', not release", p.index, r.manifest.profile));
+            }
+            if r.manifest.quick {
+                soft.push(format!("pair {} was a --quick run", p.index));
+            }
+        }
+    }
+    if !exploratory && !soft.is_empty() {
+        return Err(CompareError::Incomparable(format!("a claim needs release, non-quick runs: {}", soft.join("; "))));
+    }
+    Ok((bid, cid, soft))
+}
+
 pub fn compare(pairs: &[Pair], exploratory: bool) -> Result<Comparison, CompareError> {
     if pairs.len() < MIN_PAIRS && !exploratory {
         return Err(CompareError::InsufficientPairs { found: pairs.len(), required: MIN_PAIRS });
     }
-    let claim_allowed = pairs.len() >= MIN_PAIRS;
+    let (bid, cid, soft) = check_pairing(pairs, exploratory)?;
+    let self_comparison = bid == cid;
+    let claim_allowed = pairs.len() >= MIN_PAIRS && soft.is_empty() && !self_comparison;
     // Every report must be comparable to the first baseline, and each pair's two sides to each other.
     let anchor = &pairs[0].baseline;
     for p in pairs {
@@ -359,8 +421,8 @@ pub fn compare(pairs: &[Pair], exploratory: bool) -> Result<Comparison, CompareE
         let seed = 0x6A07 + n as u64;
         let mut metrics = vec![metric(
             "throughput_ops_per_s",
-            b.iter().map(|s| s.achieved_ops_per_s).collect(),
-            c.iter().map(|s| s.achieved_ops_per_s).collect(),
+            b.iter().map(|s| s.ops as f64 / (s.elapsed_ns as f64 / 1e9)).collect(),
+            c.iter().map(|s| s.ops as f64 / (s.elapsed_ns as f64 / 1e9)).collect(),
             true, THROUGHPUT_THRESHOLD, claim_allowed, None, seed,
         )];
         for (which, threshold, is_claim) in [("p50", 0.10, false), ("p95", 0.10, false), ("p99", P99_THRESHOLD, true), ("max", P99_THRESHOLD, false)] {
@@ -387,14 +449,14 @@ pub fn compare(pairs: &[Pair], exploratory: bool) -> Result<Comparison, CompareE
         }
         workloads.push(WorkloadResult { key, pairs: pairs.len(), requests_per_run: min_n, metrics });
     }
-    Ok(Comparison { pairs: pairs.len(), claim_allowed, workloads, credible_regressions: credible })
+    Ok(Comparison { pairs: pairs.len(), claim_allowed, kind: if self_comparison { "self_comparison" } else { "revision_comparison" }.into(), baseline_identity: bid, candidate_identity: cid, workloads, credible_regressions: credible })
 }
 
 pub fn render(c: &Comparison) -> String {
     let mut out = format!(
         "paired runs: {} ({})\nthresholds: throughput {:.0}%, p99 {:.0}%; bootstrap {} rounds over pairs; p99 refused below {} requests per run\n\n",
         c.pairs,
-        if c.claim_allowed { "claim allowed" } else { "EXPLORATORY: no claim" },
+        if c.kind == "self_comparison" { "SELF-COMPARISON of identical builds: pipeline check, no regression claim" } else if c.claim_allowed { "claim allowed" } else { "EXPLORATORY: no claim" },
         THROUGHPUT_THRESHOLD * 100.0,
         P99_THRESHOLD * 100.0,
         BOOTSTRAP_ROUNDS,
@@ -497,6 +559,7 @@ pub mod testing {
                 timer_overhead_ns: 30,
                 comparable,
                 pair: Some(PairInfo { pair_index: pair, role: role.into(), order }),
+                build: BTreeMap::new(),
             },
             grid: vec![],
             unavailable: vec![],
@@ -539,6 +602,34 @@ mod tests {
         assert!(c.claim_allowed);
         assert!(c.credible_regressions.iter().any(|r| r.contains("throughput")), "{:?}", c.credible_regressions);
         assert!(c.credible_regressions.iter().any(|r| r.contains("p99")), "{:?}", c.credible_regressions);
+    }
+
+    #[test]
+    fn identical_revisions_are_a_labelled_self_comparison_without_claim() {
+        let d = tmp();
+        for i in 0..5u32 {
+            for (role, order) in [("baseline", (i % 2) as u8), ("candidate", ((i + 1) % 2) as u8)] {
+                let mut r = report(role, i, order, vec![sample("pk_read", 10_000, 2_000, i as u64 * 13)]);
+                r.manifest.source.revision = "same".into();
+                r.seal();
+                write(d.path(), &r);
+            }
+        }
+        let c = compare(&load_pairs(d.path()).unwrap(), false).unwrap();
+        assert_eq!(c.kind, "self_comparison");
+        assert!(!c.claim_allowed && c.credible_regressions.is_empty());
+        assert!(render(&c).contains("SELF-COMPARISON"));
+    }
+
+    #[test]
+    fn refuses_pairs_that_do_not_alternate_order() {
+        let d = tmp();
+        for i in 0..5u32 {
+            write(d.path(), &report("baseline", i, 0, vec![sample("pk_read", 10_000, 2_000, 0)]));
+            write(d.path(), &report("candidate", i, 1, vec![sample("pk_read", 10_000, 2_000, 0)]));
+        }
+        let err = compare(&load_pairs(d.path()).unwrap(), false).err().unwrap();
+        assert!(matches!(err, CompareError::Incomparable(ref w) if w.contains("alternate")), "{err}");
     }
 
     #[test]

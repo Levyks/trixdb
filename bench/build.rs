@@ -37,14 +37,36 @@ fn repo_state(prefix: &str, dir: &Path, pathspec: &[&str]) {
         return;
     }
     emit(&format!("{prefix}_REV"), &text(dir, "git", &["rev-parse", "HEAD"]));
-    let mut status = vec!["status", "--porcelain", "--untracked-files=no"];
+    // Untracked (not ignored) files count as dirtiness and enter the hash.
+    let mut status = vec!["status", "--porcelain", "--untracked-files=all"];
     status.extend_from_slice(pathspec);
     let dirty = !text(dir, "git", &status).is_empty();
     emit(&format!("{prefix}_DIRTY"), if dirty { "true" } else { "false" });
     let mut diff = vec!["diff", "HEAD", "--binary"];
     diff.extend_from_slice(pathspec);
-    let bytes = run(dir, "git", &diff).unwrap_or_default();
+    let mut bytes = run(dir, "git", &diff).unwrap_or_default();
+    let mut others = vec!["ls-files", "--others", "--exclude-standard"];
+    others.extend_from_slice(pathspec);
+    for name in text(dir, "git", &others).lines() {
+        bytes.extend_from_slice(name.as_bytes());
+        bytes.push(0);
+        bytes.extend(std::fs::read(dir.join(name)).unwrap_or_default());
+    }
     emit(&format!("{prefix}_DIFF_SHA256"), &if bytes.is_empty() { String::new() } else { sha(&bytes) });
+    // Re-run when the checkout moves: HEAD, the index and the refs it points at.
+    for what in ["HEAD", "index"] {
+        let p = text(dir, "git", &["rev-parse", "--path-format=absolute", "--git-path", what]);
+        if !p.is_empty() {
+            println!("cargo:rerun-if-changed={p}");
+        }
+    }
+    let head_ref = text(dir, "git", &["symbolic-ref", "-q", "HEAD"]);
+    if !head_ref.is_empty() {
+        let p = text(dir, "git", &["rev-parse", "--path-format=absolute", "--git-path", &head_ref]);
+        if !p.is_empty() {
+            println!("cargo:rerun-if-changed={p}");
+        }
+    }
 }
 
 fn main() {
@@ -53,6 +75,12 @@ fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed=overlay.json");
     println!("cargo:rerun-if-env-changed=G07_NOTE");
+    for p in ["../crates", "../Cargo.toml", "../Cargo.lock", "Cargo.toml", "Cargo.lock", "src"] {
+        println!("cargo:rerun-if-changed={p}");
+    }
+    for v in ["CARGO_ENCODED_RUSTFLAGS", "RUSTFLAGS", "CARGO_PROFILE_RELEASE_LTO", "CARGO_PROFILE_RELEASE_CODEGEN_UNITS", "CARGO_PROFILE_RELEASE_OPT_LEVEL"] {
+        println!("cargo:rerun-if-env-changed={v}");
+    }
 
     // Engine source under measurement: crates/ and the workspace manifest only.
     // The bench overlay is described separately by bench/overlay.json.
@@ -75,5 +103,39 @@ fn main() {
         .collect();
     features.sort();
     emit("G07_FEATURES", &features.join(","));
-    emit("G07_DEPS_REDB", "resolved-by-Cargo.lock");
+    // Resolved dependency identity: the bench lock hash and the redb version it pins.
+    let lock = std::fs::read(manifest.join("Cargo.lock")).unwrap_or_default();
+    emit("G07_LOCK_SHA256", &if lock.is_empty() { "absent".to_string() } else { sha(&lock) });
+    let lock_text = String::from_utf8_lossy(&lock);
+    let mut redb = Vec::new();
+    let mut lines = lock_text.lines();
+    while let Some(l) = lines.next() {
+        if l.trim() == "name = \"redb\"" {
+            if let Some(v) = lines.next().and_then(|v| v.trim().strip_prefix("version = ").map(|v| v.trim_matches('"').to_string())) {
+                redb.push(v);
+            }
+        }
+    }
+    emit("G07_DEPS_REDB", &if redb.is_empty() { "not-in-lock".to_string() } else { redb.join(",") });
+    let flags = std::env::var("CARGO_ENCODED_RUSTFLAGS").unwrap_or_default().replace('\u{1f}', " ");
+    emit("G07_RUSTFLAGS", &if flags.is_empty() { "none".to_string() } else { flags });
+    // [profile.<name>] from bench/Cargo.toml plus CARGO_PROFILE_* overrides; LTO is Cargo's default (off) when unset.
+    let toml = std::fs::read_to_string(manifest.join("Cargo.toml")).unwrap_or_default();
+    let header = format!("[profile.{}]", std::env::var("PROFILE").unwrap_or_default());
+    let mut section = Vec::new();
+    let mut inside = false;
+    for l in toml.lines() {
+        let t = l.trim();
+        if t.starts_with('[') {
+            inside = t == header;
+        } else if inside && !t.is_empty() && !t.starts_with('#') {
+            section.push(t.to_string());
+        }
+    }
+    for (k, v) in std::env::vars().filter(|(k, _)| k.starts_with("CARGO_PROFILE_")) {
+        section.push(format!("{k}={v}"));
+    }
+    let lto = section.iter().find(|l| l.starts_with("lto") || l.contains("_LTO=")).cloned().unwrap_or_else(|| "lto = default (thin-local, no cross-crate LTO)".into());
+    emit("G07_PROFILE_SETTINGS", &if section.is_empty() { "cargo defaults".to_string() } else { section.join("; ") });
+    emit("G07_LTO", &lto);
 }

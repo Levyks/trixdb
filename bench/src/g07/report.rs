@@ -264,6 +264,10 @@ pub struct Manifest {
     /// Settings that must be equal for a paired comparison to be valid.
     pub comparable: BTreeMap<String, String>,
     pub pair: Option<PairInfo>,
+    /// Build identity recorded for reproduction but not required equal across revisions:
+    /// bench Cargo.lock hash, resolved redb version, RUSTFLAGS, profile/LTO settings.
+    #[serde(default)]
+    pub build: BTreeMap<String, String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

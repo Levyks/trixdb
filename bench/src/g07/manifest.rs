@@ -131,5 +131,15 @@ pub fn build_manifest(
         timer_overhead_ns: timer_overhead_ns(),
         comparable,
         pair: None,
+        build: [
+            ("bench_lock_sha256", env!("G07_LOCK_SHA256")),
+            ("redb_version", env!("G07_DEPS_REDB")),
+            ("rustflags", env!("G07_RUSTFLAGS")),
+            ("profile_settings", env!("G07_PROFILE_SETTINGS")),
+            ("lto", env!("G07_LTO")),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect(),
     }
 }

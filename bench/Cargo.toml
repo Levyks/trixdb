@@ -16,6 +16,9 @@ default = ["wire"]
 # TNS client/listener for the Wire layer (self-owned loopback listener + oracle-rs client).
 wire = ["trixdb/tns", "dep:oracle-rs"]
 join-profile = ["trixdb-sql/join-profile"]
+# Statement section clocks (trixdb-sql `test-support`). Off by default so Session numbers carry no section
+# timing; build one binary with and one without it for an instrumentation A/B pair.
+instrument = ["trixdb-sql/test-support"]
 duckdb = ["dep:duckdb"]
 jemalloc = ["dep:tikv-jemallocator"]
 mimalloc = ["dep:mimalloc"]
@@ -31,7 +34,7 @@ trixdb = { path = "../crates/trixdb" }
 # Explicit benchmark dependencies on the lower-level crates: the embedded
 # facade intentionally does not re-export engine internals, and the harness
 # needs durability modes, the parser and the key codec for microbenchmarks.
-trixdb-sql = { path = "../crates/trixdb-sql", features = ["test-support"] }
+trixdb-sql = { path = "../crates/trixdb-sql" }
 trixdb-core = { path = "../crates/trixdb-core" }
 trixdb-storage = { path = "../crates/trixdb-storage" }
 anyhow = "1"
@@ -74,3 +77,38 @@ path = "src/bin/layer_baseline.rs"
 name = "g07_compare"
 path = "src/bin/g07_compare.rs"
 
+
+[[bin]]
+name = "count_scan_probe"
+path = "src/bin/count_scan_probe.rs"
+required-features = ["instrument"]
+
+[[bin]]
+name = "covercheck"
+path = "src/bin/covercheck.rs"
+required-features = ["instrument"]
+
+[[bin]]
+name = "merge_probe"
+path = "src/bin/merge_probe.rs"
+required-features = ["instrument"]
+
+[[bin]]
+name = "probe_stats"
+path = "src/bin/probe_stats.rs"
+required-features = ["instrument"]
+
+[[bin]]
+name = "profile_hotpaths"
+path = "src/bin/profile_hotpaths.rs"
+required-features = ["instrument"]
+
+[[bin]]
+name = "section_probe"
+path = "src/bin/section_probe.rs"
+required-features = ["instrument"]
+
+[[bin]]
+name = "join_stats_probe"
+path = "src/bin/join_stats_probe.rs"
+required-features = ["instrument"]

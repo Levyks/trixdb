@@ -13,19 +13,17 @@ fn main() {
         let mut session = engine.session(SessionConfig::oracle());
         session
             .execute("CREATE TABLE pt (id NUMBER PRIMARY KEY, v NUMBER)", &[])
-            .await
             .unwrap();
-        let insert = session.prepare("INSERT INTO pt VALUES(?, ?)").await.unwrap();
+        let insert = session.prepare("INSERT INTO pt VALUES(?, ?)").unwrap();
         let batch: Vec<Vec<Value>> = (1..=1000i64)
             .map(|i| vec![Value::Int64(i), Value::Int64(i)])
             .collect();
-        session.execute_many(&insert, &batch).await.unwrap();
-        session.execute("COMMIT", &[]).await.unwrap();
+        session.execute_many(&insert, &batch).unwrap();
+        session.execute("COMMIT", &[]).unwrap();
         // warm
         for i in 0..200i64 {
             let _ = session
                 .execute("SELECT v FROM pt WHERE id = ?", &[Value::Int64(i % 1000 + 1)])
-                .await
                 .unwrap();
         }
         let mut times = Vec::new();
@@ -34,7 +32,6 @@ fn main() {
             for i in 0..500i64 {
                 let _ = session
                     .execute("SELECT v FROM pt WHERE id = ?", &[Value::Int64((i + round) % 1000 + 1)])
-                    .await
                     .unwrap();
             }
             times.push(start.elapsed().as_secs_f64() * 1e6 / 500.0);

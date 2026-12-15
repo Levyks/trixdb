@@ -338,7 +338,8 @@ pub fn write_layers(ctx: &mut Ctx, layers: &[Layer], txn_rows: usize, extra: &BT
             params.insert("indexes".into(), "pk+idx(grp)+unique(s)".into());
             let notes = vec!["identical row/index/guard keys: write set precomputed by the RowStore path and replayed verbatim at Redb/OrderedKv/Transaction".to_string()];
             let WriteRun { workers, contract, verify, keepalive } = run;
-            let sample = measure(ctx, layer, "write_chain", variant, params, workers, contract, expected, notes, None, false);
+            let copied = matches!(layer, Layer::Redb | Layer::OrderedKv).then_some("no commit coordinator on this layer's path: the engine copied-bytes counter does not describe it");
+            let sample = measure(ctx, layer, "write_chain", variant, params, workers, contract, expected, notes, copied, false);
             match sample {
                 Ok(mut s) => {
                     if let Err(e) = verify() {
@@ -378,26 +379,15 @@ pub struct SessionClosure {
 
 impl Worker for SessionClosure {
     fn begin(&mut self) {
-        self.session.reset_plan_stats();
-        trixdb_sql::session::reset_stmt_section_times();
-        let _ = trixdb_storage::profile::take();
+        session_reset(&mut self.session);
     }
     fn op(&mut self, i: usize) -> Result<OpOut> {
         (self.op)(&mut self.session, i)
     }
     fn finish(&mut self) -> WorkerExtra {
-        let st = trixdb_sql::session::stmt_section_times();
-        WorkerExtra {
-            plan: Some(plan_delta(&self.session.plan_stats())),
-            stmt: Some(StmtSections {
-                entry_nanos: st.entry_nanos,
-                plan_nanos: st.plan_nanos,
-                exec_nanos: st.exec_nanos,
-                close_nanos: st.close_nanos,
-                statements: st.statements,
-            }),
-            profile: None,
-        }
+        let mut extra = session_extra(&self.session);
+        extra.profile = None;
+        extra
     }
 }
 

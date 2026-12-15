@@ -408,7 +408,23 @@ fn pt_engine(ctx: &Ctx, name: &str, parts: u64, rows: u64, retention: Option<i64
         &[],
     )?;
     eprintln!("  pt: table created, loading {rows} rows over {parts} partitions");
-    insert_all(&mut s, PT_INSERT, (1..=rows as i64).map(|id| pt_row(ctx.env.seed, id, parts)).collect())?;
+    // Engine behavior (see README, "Partitioned insert cost"): inside ONE transaction every row that targets a
+    // partition created earlier in that same transaction repeats the partition-creation path (counter commit,
+    // new redb file, drop tombstone). Create each partition with its own committed first row, then bulk load
+    // the rest against the refreshed catalog.
+    let mut seen = std::collections::BTreeSet::new();
+    let mut rest = Vec::new();
+    for id in 1..=rows as i64 {
+        let row = pt_row(ctx.env.seed, id, parts);
+        let Value::Timestamp(ts) = row[1] else { unreachable!() };
+        if seen.insert((ts - PT_BASE) / DAY_MICROS) {
+            s.execute(PT_INSERT, &row)?;
+            s.commit()?;
+        } else {
+            rest.push(row);
+        }
+    }
+    insert_all(&mut s, PT_INSERT, rest)?;
     s.commit()?;
     eprintln!("  pt: loaded");
     Ok((engine, s))
@@ -476,7 +492,7 @@ pub fn partition_point(ctx: &mut Ctx, parts: u64, touch: &str) -> Result<()> {
 /// A reader scans the newest partitions while another thread keeps running retention.
 pub fn partition_retention_point(ctx: &mut Ctx) -> Result<()> {
     let parts = 20u64;
-    let rows = rows_default(ctx);
+    let rows = std::env::var("G07_PT_ROWS").ok().and_then(|v| v.parse().ok()).unwrap_or_else(|| rows_default(ctx));
     let (engine, setup) = pt_engine(ctx, "retention", parts, rows, Some(10))?;
     let seed = ctx.env.seed;
     // The newest 5 days stay inside the retention window for the whole run.
@@ -522,7 +538,7 @@ pub fn partition_retention_point(ctx: &mut Ctx) -> Result<()> {
         measure(
             ctx, Layer::Session, &plan.name, Variant::Close, p, vec![reader, Box::new(sweeper)], c, plan.one_sink.unwrap().wrapping_mul(ctx.env.ops as u64),
             vec![format!("worker 1 runs Engine::run_retention_at every operation concurrently with the reader; the scanned newest partitions are never swept")],
-            Some(NO_COMMIT_PATH), false,
+            Some("retention sweeps and reads run concurrently; the process-wide commit counter cannot be attributed to either role"), false,
         )
     });
     let mut sample = sample?;
@@ -742,7 +758,7 @@ pub fn concurrency_point(ctx: &mut Ctx, pattern: &str, threads: usize) -> Result
     let mut sample = measure(
         ctx, Layer::Session, &format!("concurrency_{pattern}"), Variant::Close,
         params(&[("axis_concurrency", pattern.to_string()), ("workers", threads.to_string()), ("rows", rows.to_string())]),
-        workers, contract, expected, notes, Some(NO_COMMIT_PATH), tolerate,
+        workers, contract, expected, notes, None, tolerate,
     )?;
     let r = retries.load(Ordering::Relaxed);
     if pattern == "hot_key" || pattern == "skew" {
@@ -889,15 +905,16 @@ fn slow_reader(ctx: &mut Ctx, rows: u64) -> Result<()> {
             Ok(OpOut { rows: 10, sink: 10, ttfr_ns: None })
         }),
     };
-    let c = contract(iso_label(IsolationLevel::ReadCommitted), Some(true), ctx.env.file, "unprepared_text_each_call", "streamed_rows", 0, "reader: fold of rows; writer: rows inserted (count)", &["isolation", "autocommit"]);
+    let mut c = contract(iso_label(IsolationLevel::ReadCommitted), Some(true), ctx.env.file, "unprepared_text_each_call", "streamed_rows", 0, "reader: fold of rows; writer: rows inserted (count)", &["isolation", "autocommit"]);
+    c.prepared = "reader (autocommit on): unprepared text each call; writer (autocommit off): prepared statement, explicit commit".into();
     let sample = with_ops(ctx, 30, |ctx| {
         let writes = (ctx.env.ops * 10) as u64;
         let expected = plan.one_sink.unwrap().wrapping_mul(ctx.env.ops as u64).wrapping_add(writes);
         measure(
             ctx, Layer::Session, "slow_reader", Variant::Close,
             params(&[("axis_client", "slow_reader".into()), ("rows", rows.to_string()), ("reader_pause_us_per_100_rows", "300".into())]),
-            vec![Box::new(r), Box::new(writer)], c, expected, vec!["the scan cursor stays open and is read in 100-row fetches with a 300us pause while the other worker commits inserts".into()],
-            Some(NO_COMMIT_PATH), false,
+            vec![Box::new(r), Box::new(writer)], c, expected, vec!["the scan cursor stays open and is read in 100-row fetches with a 300us pause while the other worker commits inserts; copied is the process-wide commit counter (writer commits, reader contributes none)".into()],
+            None, false,
         )
     });
     ctx.push(sample?);

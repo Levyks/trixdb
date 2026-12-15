@@ -749,11 +749,13 @@ fn workloads() -> Vec<Workload> {
              FROM orders WHERE status = 'PAID') ranked WHERE rn <= :1",
             |_| vec![int(3)],
         ),
-        // Both run the same single-row inserts. `insert_single` is READ COMMITTED
-        // (the Oracle default, now set explicitly and asserted); the variant
-        // formerly named `insert_single_read_committed` ran that same mode,
-        // so it now runs snapshot isolation (ALTER SESSION ... SERIALIZABLE).
+        // The same single-row inserts in three labelled modes. `insert_single` is
+        // the session as loaded (READ COMMITTED, set explicitly and asserted at
+        // load); `insert_single_read_committed` re-sets and re-asserts READ
+        // COMMITTED so it matches the committed baselines' variant name;
+        // `insert_single_snapshot` is the additional SERIALIZABLE/snapshot variant.
         write("insert_single", 10, false, single_inserts),
+        write("insert_single_read_committed", 10, false, single_inserts),
         write("insert_single_snapshot", 10, true, single_inserts),
         write("insert_batch_1000", 1000, false, |sample, batch| {
             let mut rng = Rng::new(&[4, sample]);
@@ -1052,6 +1054,9 @@ fn run_workload(
                 }
                 Shape::Serial { snapshot: true, .. } => {
                     loaded.db.lock().unwrap().set_isolation(IsolationLevel::Snapshot)?
+                }
+                Shape::Serial { .. } if workload.name == "insert_single_read_committed" => {
+                    loaded.db.lock().unwrap().set_isolation(IsolationLevel::ReadCommitted)?
                 }
                 Shape::Serial { .. } => {}
             }
@@ -1367,7 +1372,7 @@ fn to_json(reports: &[Report], quick: bool) -> serde_json::Value {
     json!({
         "schema_version": 2,
         "kind": "trixdb.g07.sqlite-vs-trixdb",
-        "schema_note": "version 1 was the unversioned file without manifest or per-workload settings; insert_single_read_committed was renamed insert_single_snapshot (it now runs snapshot isolation)",
+        "schema_note": "version 1 was the unversioned file without manifest or per-workload settings; insert_single_read_committed is the explicitly asserted READ COMMITTED variant (as in the committed baselines); insert_single_snapshot is an additional SERIALIZABLE/snapshot variant",
         "manifest": manifest,
         "seed": SEED,
         "quick": quick,
