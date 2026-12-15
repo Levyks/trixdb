@@ -67,10 +67,17 @@ pub struct PlanStats {
     pub scan_visit_calls: AtomicU64,
     /// Joins where gathered statistics preferred hashing over probing.
     pub cost_hash_joins: AtomicU64,
+    /// Compiled immutable programs executed for prepared/text direct reads.
+    pub program_executions: AtomicU64,
+    /// Prepared-handle validity checks rejected against the pinned cut.
+    pub program_validation_failures: AtomicU64,
+    /// Direct-access shapes that fell back to the generic planner because no
+    /// compiled program was available.
+    pub program_fallbacks: AtomicU64,
 }
 
 impl PlanStats {
-    pub(crate) fn count(&self, counter: &AtomicU64, n: u64) {
+    pub fn count(&self, counter: &AtomicU64, n: u64) {
         counter.fetch_add(n, Ordering::Relaxed);
     }
 
@@ -97,7 +104,10 @@ impl PlanStats {
             simple_plan_cache_hits,
             partitions_pruned,
             scan_visit_calls,
-            cost_hash_joins
+            cost_hash_joins,
+            program_executions,
+            program_validation_failures,
+            program_fallbacks
         )
     }
 
@@ -117,6 +127,9 @@ impl PlanStats {
             &self.partitions_pruned,
             &self.scan_visit_calls,
             &self.cost_hash_joins,
+            &self.program_executions,
+            &self.program_validation_failures,
+            &self.program_fallbacks,
         ] {
             counter.store(0, Ordering::Relaxed);
         }
@@ -140,6 +153,9 @@ pub struct PlanStatsSnapshot {
     pub partitions_pruned: u64,
     pub scan_visit_calls: u64,
     pub cost_hash_joins: u64,
+    pub program_executions: u64,
+    pub program_validation_failures: u64,
+    pub program_fallbacks: u64,
 }
 
 /// Session-owned instrumentation bundle threaded through planning and scan
@@ -152,7 +168,7 @@ pub struct PlanInstrumentation {
 }
 
 impl PlanInstrumentation {
-    pub(crate) fn new() -> Self {
+    pub fn new() -> Self {
         Self {
             controls: PlanControls::default(),
             stats: PlanStats::default(),

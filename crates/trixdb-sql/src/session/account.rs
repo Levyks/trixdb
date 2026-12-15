@@ -247,14 +247,14 @@ impl Session {
         self.repair_pending_statement()?;
         self.txn_scope.check_usable()?;
         self.rollback()?;
-        self.config = self.opened_with.clone();
+        let opened = self.opened_with.clone();
+        self.update_session_config(move |config| *config = opened);
         self.end_txn_scope();
         self.definer_frames.clear();
         self.block_cancel = None;
         self.read_only = false;
         self.last_fault_row = None;
         self.cancel_handle.clear();
-        self.text_cache = TextCache::new();
         self.instrumentation.controls = crate::controls::PlanControls::default();
         self.instrumentation.stats.reset();
         self.sequence_currval = crate::seqproj::SequenceCurrval::new();
@@ -282,51 +282,60 @@ impl Session {
     }
 
     fn alter_session(&mut self, setting: &SessionSetting) -> Result<(), DbError> {
+        if let SessionSetting::CurrentSchema(schema) = setting {
+            // Inside a stored unit the schema is the unit's frame, not the
+            // session's to change: names would resolve against another
+            // schema than the one the statement was authorized on.
+            if !self.definer_frames.is_empty() {
+                return Err(DbError::Unsupported(
+                    "ALTER SESSION SET CURRENT_SCHEMA is not allowed inside a stored unit".into(),
+                ));
+            }
+            // SYS owns the data dictionary, which this engine serves as
+            // virtual views, so the schema always exists (and is empty).
+            if schema != "SYS"
+                && self
+                    .engine
+                    .catalog()
+                    .pin()
+                    .namespace_user_id(schema)
+                    .is_none()
+            {
+                return Err(DbError::UnknownSchema(schema.clone()));
+            }
+        }
         match setting {
-            SessionSetting::CurrentSchema(schema) => {
-                // Inside a stored unit the schema is the unit's frame, not the
-                // session's to change: names would resolve against another
-                // schema than the one the statement was authorized on.
-                if !self.definer_frames.is_empty() {
-                    return Err(DbError::Unsupported(
-                        "ALTER SESSION SET CURRENT_SCHEMA is not allowed inside a stored unit".into(),
-                    ));
-                }
-                // SYS owns the data dictionary, which this engine serves as
-                // virtual views, so the schema always exists (and is empty).
-                if schema != "SYS"
-                    && self
-                        .engine
-                        .catalog()
-                        .pin()
-                        .namespace_user_id(schema)
-                        .is_none()
-                {
-                    return Err(DbError::UnknownSchema(schema.clone()));
-                }
-                self.config.schema = schema.clone();
-                self.namespace_ensured = Some(schema.clone());
-            }
-            SessionSetting::DateFormat(format) => self.config.date_format = Some(format.clone()),
-            SessionSetting::TimestampFormat(format) => {
-                self.config.timestamp_format = Some(format.clone());
-            }
-            SessionSetting::Param(name, value) => {
-                self.config.session_params.insert(name.clone(), value.clone());
-            }
-            SessionSetting::TimeZone(minutes, region) => {
-                self.config.time_zone_minutes = *minutes;
-                self.config.time_zone_region = region.clone();
-            }
             SessionSetting::Isolation(IsolationSetting::Serializable) => {
                 self.session_isolation = IsolationLevel::Snapshot;
+                self.clear_plan_caches();
             }
             SessionSetting::Isolation(IsolationSetting::ReadCommitted) => {
                 self.session_isolation = IsolationLevel::ReadCommitted;
+                self.clear_plan_caches();
+            }
+            _ => {
+                self.update_session_config(|config| match setting {
+                    SessionSetting::CurrentSchema(schema) => config.schema = schema.clone(),
+                    SessionSetting::DateFormat(format) => {
+                        config.date_format = Some(format.clone())
+                    }
+                    SessionSetting::TimestampFormat(format) => {
+                        config.timestamp_format = Some(format.clone())
+                    }
+                    SessionSetting::Param(name, value) => {
+                        config.session_params.insert(name.clone(), value.clone());
+                    }
+                    SessionSetting::TimeZone(minutes, region) => {
+                        config.time_zone_minutes = *minutes;
+                        config.time_zone_region = region.clone();
+                    }
+                    SessionSetting::Isolation(_) => {}
+                });
             }
         }
-        // Cached plans bake session values and resolved names.
-        self.text_cache = TextCache::new();
+        if let SessionSetting::CurrentSchema(schema) = setting {
+            self.namespace_ensured = Some(schema.clone());
+        }
         Ok(())
     }
 

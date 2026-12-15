@@ -78,9 +78,11 @@ impl Session {
                 Ok(Some(self.session_done()))
             }
             Statement::Set(Set::SetNames { .. } | Set::SetNamesDefault {}) => {
-                for name in ["CHARACTER_SET_CLIENT", "CHARACTER_SET_CONNECTION", "CHARACTER_SET_RESULTS"] {
-                    self.config.session_params.insert(name.into(), "utf8mb4".into());
-                }
+                self.update_session_config(|config| {
+                    for name in ["CHARACTER_SET_CLIENT", "CHARACTER_SET_CONNECTION", "CHARACTER_SET_RESULTS"] {
+                        config.session_params.insert(name.into(), "utf8mb4".into());
+                    }
+                });
                 Ok(Some(self.session_done()))
             }
             Statement::Use(Use::Object(name) | Use::Database(name) | Use::Schema(name)) => {
@@ -88,9 +90,8 @@ impl Session {
                 if !self.mysql_database_exists(&schema) {
                     return Err(DbError::UnknownSchema(schema));
                 }
-                self.config.schema = schema;
+                self.update_session_config(|config| config.schema = schema);
                 self.namespace_ensured = None;
-                self.text_cache = super::TextCache::new();
                 Ok(Some(self.session_done()))
             }
             Statement::ShowDatabases { show_options, .. } => {
@@ -182,10 +183,12 @@ impl Session {
     fn assign_variable(&mut self, name: &str, value: &Expr) -> Result<(), DbError> {
         let evaluated = self.scalar_of(&value.to_string())?;
         if let Some(user) = name.strip_prefix('@').filter(|n| !n.starts_with('@')) {
-            self.config.session_params.insert(
-                format!("@{}", user.to_uppercase()),
-                crate::mysql_vars::encode_user_variable(&evaluated),
-            );
+            let encoded = crate::mysql_vars::encode_user_variable(&evaluated);
+            self.update_session_config(|config| {
+                config
+                    .session_params
+                    .insert(format!("@{}", user.to_uppercase()), encoded);
+            });
             return Ok(());
         }
         let key = name
@@ -194,9 +197,10 @@ impl Session {
             .next()
             .unwrap_or(name)
             .to_uppercase();
-        self.config
-            .session_params
-            .insert(key, crate::values::value_to_display_string(&evaluated));
+        let rendered = crate::values::value_to_display_string(&evaluated);
+        self.update_session_config(|config| {
+            config.session_params.insert(key, rendered);
+        });
         Ok(())
     }
 
@@ -274,9 +278,8 @@ impl Session {
             return Err(crate::dialect::mysql::raise::database_not_empty(&schema));
         }
         if self.config.schema == schema {
-            self.config.schema = "DEFAULT".into();
+            self.update_session_config(|config| config.schema = "DEFAULT".into());
             self.namespace_ensured = None;
-            self.text_cache = super::TextCache::new();
         }
         self.note(AdmissionEvent::FirstEffect);
         crate::catalog::commit_metadata_mutation(self.engine.storage(), Some(self.engine.catalog()), |txn| {

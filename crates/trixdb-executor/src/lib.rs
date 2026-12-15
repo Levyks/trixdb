@@ -118,6 +118,11 @@ pub fn eval_ir_expr(
                 ))),
             }
         }
+        ExprOp::IsNull { expr, negated } => {
+            let value = eval_ir_expr(exprs, *expr, row, ctx)?;
+            let is_null = value.is_null();
+            Ok(Value::Bool(if *negated { !is_null } else { is_null }))
+        }
         ExprOp::Compare {
             op, left, right, ..
         } => {
@@ -298,6 +303,344 @@ fn run_op(
             }
             Ok(out)
         }
+        ProgramOp::UniqueGet {
+            table_id,
+            index_id,
+            key_exprs,
+            projection,
+        } => {
+            let table = catalog.table_by_id(*table_id).ok_or_else(|| {
+                DbError::TableNotFound(format!("table id {table_id}"))
+            })?;
+            if table.partition.is_some() {
+                return Err(DbError::Unsupported(
+                    "program unique-index lookup requires an unpartitioned table".into(),
+                ));
+            }
+            let index = table
+                .indexes
+                .iter()
+                .find(|index| index.id == *index_id)
+                .ok_or_else(|| DbError::Internal(format!("program references missing index id {index_id}")))?;
+            if !index.unique || !index.is_physical_secondary() {
+                return Err(DbError::Unsupported(
+                    "program UniqueGet requires a physical unique secondary index".into(),
+                ));
+            }
+            if key_exprs.len() != index.columns.len() {
+                return Err(DbError::Internal(format!(
+                    "program UniqueGet key arity {} does not match index {} columns {}",
+                    key_exprs.len(),
+                    index_id,
+                    index.columns.len()
+                )));
+            }
+            let mut key_vals = Vec::with_capacity(key_exprs.len());
+            {
+                let empty_row = Row { values: Vec::new() };
+                let ctx = exec.eval_ctx();
+                for expr_id in key_exprs {
+                    key_vals.push(eval_ir_expr(&program.exprs, *expr_id, &empty_row, &ctx)?);
+                }
+            }
+            if key_vals.iter().any(Value::is_null) {
+                return Ok(Vec::new());
+            }
+            let mut start = Vec::new();
+            trixdb_storage::key_codec::index_prefix_into(table.id, index.id, &mut start);
+            for (ordinal, index_column) in index.columns.iter().enumerate() {
+                let column = &table.columns[index_column.column_idx];
+                let canon = exact_probe_key(column, &key_vals[ordinal])?;
+                trixdb_storage::key_codec::encode_key_component_into(
+                    &canon,
+                    index_column.desc,
+                    &mut start,
+                );
+            }
+            let mut end = Vec::new();
+            if !trixdb_storage::key_codec::prefix_successor_into(&start, &mut end) {
+                return Err(DbError::Unsupported(
+                    "unique index probe prefix has no successor".into(),
+                ));
+            }
+            let index_columns: Vec<(trixdb_core::DataType, bool)> = index
+                .columns
+                .iter()
+                .map(|column| {
+                    (
+                        table.columns[column.column_idx].data_type.clone(),
+                        column.desc,
+                    )
+                })
+                .collect();
+            let cancel = exec.cancel.clone();
+            let mut row_key: Option<Vec<u8>> = None;
+            let mut walk_err: Option<DbError> = None;
+            {
+                let mut visitor = |key: &[u8], _value: &[u8]| -> Result<trixdb_storage::Visit, DbError> {
+                    if let Err(error) = cancel.check() {
+                        walk_err = Some(error);
+                        return Ok(trixdb_storage::Visit::Stop);
+                    }
+                    let outcome: Result<(), DbError> = (|| {
+                        let suffix = trixdb_rowstore::keyutil::index_key_pk_suffix_slice(
+                            key,
+                            table.id,
+                            index.id,
+                            &index_columns,
+                        )?;
+                        row_key =
+                            Some(trixdb_rowstore::keyutil::row_key_for_pk_suffix(table.id, suffix));
+                        Ok(())
+                    })();
+                    if let Err(error) = outcome {
+                        walk_err = Some(error);
+                        return Ok(trixdb_storage::Visit::Stop);
+                    }
+                    Ok(trixdb_storage::Visit::Stop)
+                };
+                read.scan_visit(0, &start, &end, &mut visitor)?;
+            }
+            if let Some(error) = walk_err {
+                return Err(error);
+            }
+            let Some(row_key) = row_key else {
+                return Ok(Vec::new());
+            };
+            let mut values = None;
+            let found = read_row_bytes_with(read, 0, &row_key, &cancel, &mut |bytes| {
+                let mut decoded = Vec::new();
+                decode_program_row(bytes, projection, &mut decoded)?;
+                values = Some(decoded);
+                Ok(())
+            })?;
+            let mut out = Vec::new();
+            if found {
+                let values = values.unwrap_or_default();
+                exec.account_memory((values.len() * 32) as u64)?;
+                out.push(Row { values });
+            }
+            Ok(out)
+        }
+        ProgramOp::IndexRange {
+            table_id,
+            index_id,
+            covering: _,
+            projection,
+            residual,
+            eq,
+            lower,
+            upper,
+        } => {
+            let table = catalog.table_by_id(*table_id).ok_or_else(|| {
+                DbError::TableNotFound(format!("table id {table_id}"))
+            })?;
+            if table.partition.is_some() {
+                return Err(DbError::Unsupported(
+                    "program index range requires an unpartitioned table".into(),
+                ));
+            }
+            let index = table
+                .indexes
+                .iter()
+                .find(|index| index.id == *index_id)
+                .ok_or_else(|| DbError::Internal(format!("program references missing index id {index_id}")))?;
+            if !index.is_physical_secondary() {
+                return Err(DbError::Unsupported(
+                    "program IndexRange requires a physical secondary index".into(),
+                ));
+            }
+            let first = index.columns.first().ok_or_else(|| {
+                DbError::Internal(format!("index {index_id} has no columns"))
+            })?;
+            let first_column = &table.columns[first.column_idx];
+            let base = trixdb_storage::key_codec::index_prefix(table.id, index.id);
+            let start;
+            let end;
+            if let Some(expr_id) = *eq {
+                let value = eval_key_expr(program, exec, expr_id)?;
+                if value.is_null() {
+                    return Ok(Vec::new());
+                }
+                let canon = exact_probe_key(first_column, &value)?;
+                let mut range_start = base.clone();
+                trixdb_storage::key_codec::encode_key_component_into(
+                    &canon,
+                    first.desc,
+                    &mut range_start,
+                );
+                let mut range_end = Vec::new();
+                if !trixdb_storage::key_codec::prefix_successor_into(&range_start, &mut range_end) {
+                    return Err(DbError::Unsupported(
+                        "index range equality prefix has no successor".into(),
+                    ));
+                }
+                start = range_start;
+                end = range_end;
+            } else {
+                if first.desc {
+                    return Err(DbError::Unsupported(
+                        "descending index range requires an equality bound".into(),
+                    ));
+                }
+                let mut range_start = base.clone();
+                if let Some(bound) = lower {
+                    let value = eval_key_expr(program, exec, bound.expr)?;
+                    if value.is_null() {
+                        return Ok(Vec::new());
+                    }
+                    let canon = exact_probe_key(first_column, &value)?;
+                    let mut encoded = base.clone();
+                    trixdb_storage::key_codec::encode_key_component_into(
+                        &canon,
+                        first.desc,
+                        &mut encoded,
+                    );
+                    if bound.inclusive {
+                        range_start = encoded;
+                    } else {
+                        let mut successor = Vec::new();
+                        if !trixdb_storage::key_codec::prefix_successor_into(
+                            &encoded,
+                            &mut successor,
+                        ) {
+                            return Ok(Vec::new());
+                        }
+                        range_start = successor;
+                    }
+                }
+                let range_end = if let Some(bound) = upper {
+                    let value = eval_key_expr(program, exec, bound.expr)?;
+                    if value.is_null() {
+                        return Ok(Vec::new());
+                    }
+                    let canon = exact_probe_key(first_column, &value)?;
+                    let mut encoded = base.clone();
+                    trixdb_storage::key_codec::encode_key_component_into(
+                        &canon,
+                        first.desc,
+                        &mut encoded,
+                    );
+                    if bound.inclusive {
+                        let mut successor = Vec::new();
+                        if !trixdb_storage::key_codec::prefix_successor_into(
+                            &encoded,
+                            &mut successor,
+                        ) {
+                            return Err(DbError::Unsupported(
+                                "inclusive index upper bound has no successor".into(),
+                            ));
+                        }
+                        successor
+                    } else {
+                        encoded
+                    }
+                } else {
+                    let mut successor = Vec::new();
+                    if !trixdb_storage::key_codec::prefix_successor_into(&base, &mut successor) {
+                        return Err(DbError::Unsupported(
+                            "index prefix has no successor".into(),
+                        ));
+                    }
+                    successor
+                };
+                start = range_start;
+                end = range_end;
+            }
+            if start >= end {
+                return Ok(Vec::new());
+            }
+            let index_columns: Vec<(trixdb_core::DataType, bool)> = index
+                .columns
+                .iter()
+                .map(|column| {
+                    (
+                        table.columns[column.column_idx].data_type.clone(),
+                        column.desc,
+                    )
+                })
+                .collect();
+            let params = exec.params;
+            let slots = exec.slots;
+            let subquery_runner = exec.subquery_runner;
+            let budget = exec.memory_budget_bytes;
+            let mut used = exec.memory_used_bytes;
+            let cancel = exec.cancel.clone();
+            let residual = *residual;
+            let mut out = Vec::new();
+            let mut walk_err: Option<DbError> = None;
+            {
+                let mut visitor = |key: &[u8], _value: &[u8]| -> Result<trixdb_storage::Visit, DbError> {
+                    if let Err(error) = cancel.check() {
+                        walk_err = Some(error);
+                        return Ok(trixdb_storage::Visit::Stop);
+                    }
+                    let outcome: Result<(), DbError> = (|| {
+                        let suffix = trixdb_rowstore::keyutil::index_key_pk_suffix_slice(
+                            key,
+                            table.id,
+                            index.id,
+                            &index_columns,
+                        )?;
+                        let row_key = trixdb_rowstore::keyutil::row_key_for_pk_suffix(
+                            table.id, suffix,
+                        );
+                        let mut values = None;
+                        let found = read_row_bytes_with(
+                            read,
+                            0,
+                            &row_key,
+                            &cancel,
+                            &mut |bytes| {
+                                let mut decoded = Vec::new();
+                                decode_program_row(bytes, projection, &mut decoded)?;
+                                values = Some(decoded);
+                                Ok(())
+                            },
+                        )?;
+                        if !found {
+                            return Ok(());
+                        }
+                        let row = Row {
+                            values: values.unwrap_or_default(),
+                        };
+                        if let Some(predicate) = residual {
+                            let ctx = EvalCtx {
+                                aggregate_values: None,
+                                binds: Some(params),
+                                slots: Some(slots),
+                                subquery_runner,
+                            };
+                            if !matches!(
+                                eval_ir_expr(&program.exprs, predicate, &row, &ctx)?,
+                                Value::Bool(true)
+                            ) {
+                                return Ok(());
+                            }
+                        }
+                        used = used.saturating_add((row.values.len() * 32) as u64);
+                        if used > budget {
+                            return Err(DbError::ResourceExceeded(format!(
+                                "operator memory budget {budget} bytes exceeded"
+                            )));
+                        }
+                        out.push(row);
+                        Ok(())
+                    })();
+                    if let Err(error) = outcome {
+                        walk_err = Some(error);
+                        return Ok(trixdb_storage::Visit::Stop);
+                    }
+                    Ok(trixdb_storage::Visit::Continue)
+                };
+                read.scan_visit(0, &start, &end, &mut visitor)?;
+            }
+            if let Some(error) = walk_err {
+                return Err(error);
+            }
+            exec.memory_used_bytes = used;
+            Ok(out)
+        }
         ProgramOp::Scan {
             table_id,
             projection,
@@ -398,6 +741,39 @@ fn run_op(
     }
 }
 
+fn eval_key_expr(
+    program: &Program,
+    exec: &Execution<'_>,
+    expr_id: ExprId,
+) -> Result<Value, DbError> {
+    let empty_row = Row { values: Vec::new() };
+    let ctx = exec.eval_ctx();
+    eval_ir_expr(&program.exprs, expr_id, &empty_row, &ctx)
+}
+
+fn exact_probe_key(
+    column: &trixdb_catalog::ColumnDef,
+    value: &Value,
+) -> Result<Value, DbError> {
+    trixdb_rowstore::encode::probe_column_key(column, value).ok_or_else(|| {
+        DbError::Unsupported(
+            "program key probe is not exactly representable; use the generic scan".into(),
+        )
+    })
+}
+
+fn decode_program_row(
+    bytes: &[u8],
+    projection: &[usize],
+    out: &mut Vec<Value>,
+) -> Result<(), DbError> {
+    if projection.is_empty() {
+        trixdb_rowstore::encode::decode_scanned_row_into(bytes, None, None, out)
+    } else {
+        trixdb_rowstore::encode::decode_projected_into(bytes, projection, out)
+    }
+}
+
 fn partition_ids_for_table(catalog: &CatalogState, table: &TableDef) -> Vec<u32> {
     if table.partition.is_none() {
         return vec![0];
@@ -431,6 +807,20 @@ impl<'a> PointRead<'a> {
             Self::Txn(txn) => txn.get_with(partition, key, f),
             Self::Snapshot(snapshot) => snapshot.get_with(partition, key, f),
             Self::Frozen(view) => view.get_with(partition, key, f),
+        }
+    }
+
+    fn scan_visit(
+        &self,
+        partition: trixdb_core::PartitionId,
+        start: &[u8],
+        end: &[u8],
+        visitor: &mut trixdb_storage::Visitor<'_>,
+    ) -> Result<(), DbError> {
+        match self {
+            Self::Txn(txn) => txn.scan_visit(partition, start, end, visitor),
+            Self::Snapshot(snapshot) => snapshot.visit(partition, start, end, visitor),
+            Self::Frozen(view) => view.scan_visit(partition, start, end, visitor),
         }
     }
 }
