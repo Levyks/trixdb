@@ -446,6 +446,41 @@ impl<'a> Binder<'a> {
                     extracted
                 })
             }
+            Expr::BinaryOp { left, op, right }
+                if self.config.dialect == Dialect::MySql
+                    && matches!(
+                        op,
+                        BinaryOperator::Spaceship | BinaryOperator::Xor | BinaryOperator::MyIntegerDivide
+                    ) =>
+            {
+                // Spelled with the operators the engine already evaluates.
+                let (a, b) = (left.to_string(), right.to_string());
+                let text = match op {
+                    BinaryOperator::Spaceship => format!(
+                        "CASE WHEN ({a}) IS NULL AND ({b}) IS NULL THEN 1 \
+                         WHEN ({a}) IS NULL OR ({b}) IS NULL THEN 0 \
+                         WHEN ({a}) = ({b}) THEN 1 ELSE 0 END"
+                    ),
+                    BinaryOperator::Xor => format!(
+                        "CASE WHEN ({a}) IS NULL OR ({b}) IS NULL THEN NULL \
+                         WHEN (({a}) <> 0) = (({b}) <> 0) THEN 0 ELSE 1 END"
+                    ),
+                    _ => format!("CAST(TRUNCATE(({a}) / ({b}), 0) AS SIGNED)"),
+                };
+                let rewritten = sqlparser::parser::Parser::new(&sqlparser::dialect::MySqlDialect {})
+                    .try_with_sql(&text)
+                    .and_then(|mut parser| parser.parse_expr())
+                    .map_err(|e| DbError::Syntax(e.to_string()))?;
+                self.bind(&rewritten, scope)
+            }
+            Expr::IsUnknown(inner) => Ok(BoundExpr::IsNull {
+                expr: Box::new(self.bind(inner, scope)?),
+                negated: false,
+            }),
+            Expr::IsNotUnknown(inner) => Ok(BoundExpr::IsNull {
+                expr: Box::new(self.bind(inner, scope)?),
+                negated: true,
+            }),
             Expr::BinaryOp { left, op, right } => {
                 // `||` is Oracle concatenation syntax. MySQL's PIPES_AS_CONCAT
                 // sql mode is outside the supported subset, so the operator
@@ -823,10 +858,23 @@ impl<'a> Binder<'a> {
             && matches!(self.config.dialect, Dialect::MySql)
             && let Some(variable) = name.strip_prefix("@@")
         {
+            self.template_uncacheable = true;
             return Ok(BoundExpr::Literal(crate::mysql_vars::system_variable(
                 self.config,
                 variable,
             )?));
+        }
+        if ident.quote_style.is_none()
+            && matches!(self.config.dialect, Dialect::MySql)
+            && let Some(variable) = name.strip_prefix('@')
+            && !variable.starts_with('@')
+        {
+            // Reads the session's value now, so the plan is not reusable.
+            self.template_uncacheable = true;
+            return Ok(BoundExpr::Literal(crate::mysql_vars::user_variable(
+                self.config,
+                variable,
+            )));
         }
         if ident.quote_style.is_none() && matches!(self.config.dialect, Dialect::Oracle) {
             match name.as_str() {

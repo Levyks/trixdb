@@ -70,3 +70,34 @@ pub(crate) fn system_variable(config: &SessionConfig, name: &str) -> Result<Valu
         }
     })
 }
+
+/// A user variable (`@name`) is kept in the session parameters under its
+/// upper-case name with the `@` prefix, as `kind:text`.
+pub(crate) fn encode_user_variable(value: &Value) -> String {
+    match value {
+        Value::Null => "n:".into(),
+        Value::Int64(v) => format!("i:{v}"),
+        Value::Float64(v) => format!("f:{v}"),
+        Value::Decimal(v) => format!("d:{v}"),
+        Value::Varchar(s) => format!("s:{s}"),
+        other => format!("s:{}", crate::values::value_to_display_string(other)),
+    }
+}
+
+pub(crate) fn decode_user_variable(text: &str) -> Value {
+    match text.split_once(':') {
+        Some(("i", v)) => v.parse().map_or(Value::Null, Value::Int64),
+        Some(("f", v)) => v.parse().map_or(Value::Null, Value::Float64),
+        Some(("d", v)) => v.parse().map_or(Value::Null, Value::Decimal),
+        Some(("s", v)) => Value::Varchar(v.to_string()),
+        _ => Value::Null,
+    }
+}
+
+/// The value of user variable `name`, `NULL` when never set.
+pub(crate) fn user_variable(config: &SessionConfig, name: &str) -> Value {
+    config
+        .session_params
+        .get(&format!("@{}", name.to_uppercase()))
+        .map_or(Value::Null, |text| decode_user_variable(text))
+}

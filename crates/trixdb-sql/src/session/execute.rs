@@ -219,6 +219,11 @@ impl Session {
                 return self.execute_block(&block, binds);
             }
         }
+        if matches!(self.config.dialect, crate::Dialect::MySql)
+            && let Some(execution) = self.try_mysql_session_statement(sql)?
+        {
+            return Ok(execution);
+        }
         let (text, parsed, eff_binds) = self.prepare_execution_with_norm(sql, binds)?;
         let result = self
             .execute_parsed_core_with(&text, parsed.clone(), &eff_binds, None, None, None)?;

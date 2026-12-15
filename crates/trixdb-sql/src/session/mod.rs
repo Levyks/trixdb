@@ -2,6 +2,7 @@
 
 mod account;
 mod block;
+mod mysql_stmt;
 pub mod execute;
 pub mod prepared;
 mod temp;

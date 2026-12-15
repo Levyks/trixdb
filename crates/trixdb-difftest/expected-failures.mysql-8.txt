@@ -47,35 +47,28 @@ functions::format_hex  # [mysql] outcome differs: want rows:
 functions::implicit_string_to_number  # [mysql] outcome differs: want rows:
 functions::integer_division_zero  # [mysql] outcome differs: want rows:
 functions::interval_fn  # [mysql] error code differs: want ERR-1630 got ERR-1235
-functions::is_true  # [mysql] outcome differs: want rows:
 functions::json_object_array  # [mysql] outcome differs: want rows:
 functions::json_valid_type  # [mysql] outcome differs: want rows:
 functions::length_char_length  # [mysql] rows differ: want
-functions::logical_ops  # [mysql] outcome differs: want rows:
 functions::md5_sha  # [mysql] outcome differs: want rows:
 functions::mod_zero  # [mysql] outcome differs: want rows:
 functions::quote_fn  # [mysql] rows differ: want
 functions::regexp  # [mysql] error code differs: want ERR-1305 got ERR-1235
 meta::create_database  # [mariadb] setup `CREATE DATABASE extra`: Can't create database 'extra'; database exists
-meta::describe  # [mysql] outcome differs: want rows:
+meta::describe  # [mysql] rows differ: want
 meta::information_schema_columns  # [mysql] rows differ: want
 meta::information_schema_key_usage  # [mysql] rows differ: want
 meta::information_schema_schemata  # [mysql] rows differ: want
 meta::select_database  # [mysql] rows differ: want
-meta::session_set_sql_mode  # [mysql] setup `SET SESSION sql_mode = ''`: unsupported operation: unsupported SQL statement `SET SESSION sql_mode = ''`
-meta::set_names  # [mysql] setup `SET NAMES utf8mb4`: unsupported operation: unsupported SQL statement `SET NAMES utf8mb4`
 meta::show_columns  # [mysql] rows differ: want
 meta::show_tables  # [mysql] columns differ: want [("Tables_in_corpus", "CHAR")] got [("Tables_in_DEFAULT", "CHAR")]
 meta::system_var_unknown  # [mysql] error code differs: want ERR-1193 got ERR-1105
-meta::use_database  # [mysql] setup `USE corpus`: unsupported operation: unsupported SQL statement `USE corpus`
-meta::use_unknown_database  # [mysql] error code differs: want ERR-1049 got ERR-1235
-meta::user_variable  # [mysql] setup `SET @x = 5`: unsupported operation: unsupported SQL statement `SET @x = 5`
-meta::user_variable_expr  # [mysql] setup `SET @x = 5`: unsupported operation: unsupported SQL statement `SET @x = 5`
+meta::use_database  # [mysql] setup `USE corpus`: user does not exist: CORPUS
+meta::user_variable_expr  # [mysql] columns differ: want [("@x + 1", "NUMBER"), ("@y", "RAW")] got [("@x + 1", "NUMBER"), ("@y", "CHAR")]
 select::comments  # [mysql] columns differ: want [("1", "NUMBER")] got [("1 -- trailing", "NUMBER")]
 select::cte  # [mysql] columns differ: want [("team_id", "NUMBER"), ("c", "NUMBER")] got [("TEAM_ID", "NUMBER"), ("C", "NUMBER")]
 select::like_case_insensitive  # [mysql] rows differ: want
 select::literal_arithmetic  # [mysql] outcome differs: want rows:
-select::null_safe_equal  # [mysql] outcome differs: want rows:
 select::string_literals  # [mysql] columns differ: want [("abc", "CHAR"), ("dq", "CHAR"), ("it's", "CHAR"), ("a\\nb", "CHAR")] got [("'abc'", "CHAR"), ("\"dq\"", "CHAR
 select::union_all  # [mysql] outcome differs: want rows:
 types::blob_roundtrip  # [mysql-wire] rows differ: want
