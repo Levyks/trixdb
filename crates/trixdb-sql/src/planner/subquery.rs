@@ -3,7 +3,8 @@
 use sqlparser::ast::Expr;
 use trixdb_core::{DataType, DbError};
 
-use crate::executor::{ScalarSubqueryEvaluator, ScalarSubqueryRuntime, ScalarSubquerySpec};
+use crate::executor::ScalarSubqueryEvaluator;
+use crate::subquery_runner::{AstSubqueryRunner, ScalarSubqueryRuntime, ScalarSubquerySpec};
 use crate::expr::{BoundExpr, ScalarSubqueryCapture};
 
 use super::{ReadContext, analyze_query_column_usage, bind};
@@ -276,6 +277,10 @@ pub(crate) fn build_subquery_evaluator(
     ctx: &ReadContext<'_, '_>,
 ) -> Result<(std::sync::Arc<ScalarSubqueryEvaluator>, Vec<DataType>), DbError> {
     let (specs, slot_types) = build_subquery_specs(captures, ctx)?;
-    let evaluator = std::sync::Arc::new(ScalarSubqueryEvaluator::new(specs, subquery_runtime(ctx)?));
+    let shapes = specs.iter().map(ScalarSubquerySpec::shape).collect();
+    let runtime = subquery_runtime(ctx)?;
+    let (cancel, budget) = (runtime.cancel.clone(), runtime.config.operator_budget_bytes);
+    let runner = std::sync::Arc::new(AstSubqueryRunner::new(specs, runtime));
+    let evaluator = std::sync::Arc::new(ScalarSubqueryEvaluator::new(shapes, runner, cancel, budget));
     Ok((evaluator, slot_types))
 }

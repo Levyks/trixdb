@@ -27,7 +27,7 @@ use crate::ident::{fold_unquoted, normalize_ident};
 
 use super::logical::{
     LogicalConjunct, LogicalPlan, LogicalQuery, LogicalRightJoinCandidate, LogicalSetOpKind,
-    LogicalSortKey, LogicalSubqueryBatch, LogicalSysRelScan, LogicalTableScan, LogicalViewScan,
+    LogicalSubqueryBatch, LogicalSysRelScan, LogicalTableScan, LogicalViewScan,
 };
 use super::subquery::{expr_has_subquery_syntax, map_bound_children_pub};
 use super::{
@@ -275,7 +275,7 @@ fn bind_query_impl<'t>(
                     bound_expr
                 };
                 let desc = order.options.asc == Some(false);
-                keys.push(LogicalSortKey {
+                keys.push(crate::expr::SortKey {
                     expr,
                     desc,
                     nulls_first: order
@@ -1875,7 +1875,7 @@ fn build_using_predicate(
                 index: l,
                 data_type: left.columns[l].data_type.clone(),
             }),
-            op: BinaryOperator::Eq,
+            op: trixdb_ir::BinaryOp::Eq,
             right: Box::new(BoundExpr::Column {
                 index: r,
                 data_type: right.columns[r - left_width].data_type.clone(),
@@ -1885,7 +1885,7 @@ fn build_using_predicate(
             None => equality,
             Some(existing) => BoundExpr::Binary {
                 left: Box::new(existing),
-                op: BinaryOperator::And,
+                op: trixdb_ir::BinaryOp::And,
                 right: Box::new(equality),
             },
         });

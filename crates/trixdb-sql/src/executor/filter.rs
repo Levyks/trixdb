@@ -4,6 +4,7 @@
 use trixdb_core::{ColumnMeta, DataType, DbError, Row, Value};
 
 use crate::expr::BoundExpr;
+use trixdb_ir::SubqueryRunner;
 use super::{Executor, OperatorLimits, RowBuf};
 
 pub struct FilterExec {
@@ -400,49 +401,19 @@ impl Executor for SemiJoinExec {
     }
 }
 
-/// Runtime materials a scalar-subquery evaluation needs to re-plan its
-/// captured query per row. Everything is Arc-shared or cheap-cloned from the
-/// outer statement's planning context: row scans read through the SAME
-/// frozen view (exact statement-level read consistency), the catalog is the
-/// SAME pinned cut, and the side transaction exists purely because the
-/// planner's read context requires one for partition metadata visibility —
-/// never for row data.
-pub struct ScalarSubqueryRuntime {
-    pub storage: trixdb_storage::Storage,
-    pub catalog: std::sync::Arc<crate::catalog::CatalogState>,
-    pub frozen: std::sync::Arc<trixdb_storage::FrozenReadView>,
-    pub config: crate::SessionConfig,
-    pub binds: Vec<Value>,
-    pub layout: crate::params::BindLayout,
-    pub cancel: trixdb_core::cancel::Cancel,
-    /// Principal id the enclosing statement was authorized as.
-    pub principal: Option<u64>,
-}
-
-/// One scalar subquery captured in a projection: the original query AST
-/// (correlation is resolved at bind time inside re-planning, never by text
-/// rewriting), the input-row scope it correlates against, the probed output
-/// type, and whether probe binding observed any outer reference — the
-/// uncorrelated case evaluates once and caches.
-pub struct ScalarSubquerySpec {
-    pub query: sqlparser::ast::Query,
-    pub outer_scope: crate::expr::Scope,
+/// What the executor needs to know about one subquery slot: the value type
+/// and the evaluation mode. The query itself is behind the
+/// [`SubqueryRunner`] port.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SubqueryShape {
     pub data_type: DataType,
+    /// The subquery references the outer row. An uncorrelated slot evaluates
+    /// at most once per execution behind the cache.
     pub correlated: bool,
-    /// EXISTS evaluation: stop at the first row instead of raising the
-    /// multi-row error — row presence is the whole semantics.
+    /// EXISTS evaluation: row presence is the whole semantics.
     pub first_row_only: bool,
-    /// `IN` evaluation: collect every row instead of requiring at most one.
+    /// `IN` evaluation: the slot yields every row's first column.
     pub list: bool,
-    /// Precomputed AST column-usage analysis so fallback re-planning never
-    /// re-walks the subquery AST per outer row.
-    pub(crate) column_usage: crate::planner::QueryColumnUsage,
-    /// Precompiled value-independent plan for simple single-table correlated
-    /// or uncorrelated subqueries (zero AST re-analysis or re-planning per row).
-    pub(crate) simple_plan: Option<std::sync::Arc<crate::simple_plan::SimpleSelectPlan>>,
-    /// A stored function call: the qualified routine name. `query` then
-    /// selects the call's arguments, and `data_type` is the return type.
-    pub routine: Option<String>,
 }
 
 /// Demand-driven scalar-subquery evaluation context shared by every
@@ -451,55 +422,59 @@ pub struct ScalarSubquerySpec {
 /// to this evaluator; evaluation happens exactly when an expression consumes
 /// the value — CASE/COALESCE branches that are never selected never run
 /// their subquery, so a multi-row branch only raises when actually selected
-/// (Oracle-verified short-circuit semantics). Correlated captures re-plan
-/// per row with outer references substituted as literals — the engine's
-/// literal-baking architecture — at documented re-plan cost; uncorrelated
-/// captures evaluate at most once per execution behind the cache.
+/// (Oracle-verified short-circuit semantics). Uncorrelated captures evaluate
+/// at most once per execution behind the cache; every other evaluation makes
+/// one call through the [`SubqueryRunner`] port with the current outer row.
 ///
-/// Consistency: every evaluation plans and scans through the statement's
-/// pinned catalog and frozen read view, so all rows observe one read view.
-/// The lazily-created side transaction exists purely because the planner's
-/// read context requires one for partition metadata visibility — never for
-/// row data.
+/// Consistency: the runner plans and scans through the statement's pinned
+/// catalog and frozen read view, so all rows observe one read view.
 pub struct ScalarSubqueryEvaluator {
-    specs: Vec<ScalarSubquerySpec>,
-    runtime: ScalarSubqueryRuntime,
-    txn: std::sync::Mutex<Option<trixdb_storage::Transaction>>,
+    shapes: Vec<SubqueryShape>,
+    runner: std::sync::Arc<dyn SubqueryRunner>,
+    cancel: trixdb_core::cancel::Cancel,
+    operator_budget_bytes: u64,
     cache: Vec<std::sync::Mutex<Option<Value>>>,
     lists: Vec<std::sync::Mutex<Option<std::sync::Arc<Vec<Value>>>>>,
 }
 
 impl ScalarSubqueryEvaluator {
-    pub fn new(specs: Vec<ScalarSubquerySpec>, runtime: ScalarSubqueryRuntime) -> Self {
-        let cache = specs.iter().map(|_| std::sync::Mutex::new(None)).collect();
-        let lists = specs.iter().map(|_| std::sync::Mutex::new(None)).collect();
+    pub fn new(
+        shapes: Vec<SubqueryShape>,
+        runner: std::sync::Arc<dyn SubqueryRunner>,
+        cancel: trixdb_core::cancel::Cancel,
+        operator_budget_bytes: u64,
+    ) -> Self {
+        let cache = shapes.iter().map(|_| std::sync::Mutex::new(None)).collect();
+        let lists = shapes.iter().map(|_| std::sync::Mutex::new(None)).collect();
         Self {
             lists,
-            specs,
-            runtime,
-            txn: std::sync::Mutex::new(None),
+            shapes,
+            runner,
+            cancel,
+            operator_budget_bytes,
             cache,
         }
     }
 
     pub fn slot_count(&self) -> usize {
-        self.specs.len()
+        self.shapes.len()
     }
 
     /// Evaluate one slot against the current expression row. Demand-driven:
     /// invoked exactly when the consuming expression evaluates.
     pub fn eval_slot(&self, slot: usize, row: &Row) -> Result<Value, DbError> {
-        let spec = self.specs.get(slot).ok_or_else(|| {
+        let shape = self.shapes.get(slot).ok_or_else(|| {
             DbError::Internal(format!("scalar subquery slot {slot} out of range"))
         })?;
-        if !spec.correlated {
+        if !shape.correlated {
             let cached = self.cache[slot].lock().unwrap();
             if let Some(value) = &*cached {
                 return Ok(value.clone());
             }
         }
-        let value = self.eval_slot_uncached(spec, row)?;
-        if !spec.correlated {
+        self.cancel.check()?;
+        let value = self.runner.scalar(slot, row)?;
+        if !shape.correlated {
             *self.cache[slot].lock().unwrap() = Some(value.clone());
         }
         Ok(value)
@@ -507,171 +482,41 @@ impl ScalarSubqueryEvaluator {
 
     /// The single-column result of an `IN` subquery for the current row.
     pub fn eval_list(&self, slot: usize, row: &Row) -> Result<std::sync::Arc<Vec<Value>>, DbError> {
-        let spec = self
-            .specs
+        let shape = self
+            .shapes
             .get(slot)
-            .filter(|spec| spec.list)
+            .filter(|shape| shape.list)
             .ok_or_else(|| DbError::Internal(format!("IN subquery slot {slot} is invalid")))?;
-        if !spec.correlated
+        if !shape.correlated
             && let Some(values) = &*self.lists[slot].lock().unwrap()
         {
             return Ok(values.clone());
         }
-        let values = std::sync::Arc::new(self.collect_list(spec, row)?);
-        if !spec.correlated {
+        let values = std::sync::Arc::new(self.collect_list(slot, row)?);
+        if !shape.correlated {
             *self.lists[slot].lock().unwrap() = Some(values.clone());
         }
         Ok(values)
     }
 
-    fn collect_list(&self, spec: &ScalarSubquerySpec, row: &Row) -> Result<Vec<Value>, DbError> {
-        self.runtime.cancel.check()?;
-        let mut txn_guard = self.txn.lock().unwrap();
-        if txn_guard.is_none() {
-            *txn_guard = Some(self.runtime.storage.begin()?);
-        }
-        let txn = txn_guard.as_ref().unwrap();
-        let outer_len = spec.outer_scope.columns.len().min(row.values.len());
-        let outer_values = std::sync::Arc::new(row.values[..outer_len].to_vec());
-        let ctx = crate::planner::ReadContext {
-            txn,
-            frozen: &self.runtime.frozen,
-            catalog: &self.runtime.catalog,
-            config: &self.runtime.config,
-            binds: &self.runtime.binds,
-            layout: &self.runtime.layout,
-            partition_trace: None,
-            explain_only: false,
-            principal: self.runtime.principal,
-            view_path: &[],
-            instr: None,
-            cancel: self.runtime.cancel.clone(),
-            subquery_outer: Some((spec.outer_scope.clone(), Some(outer_values))),
-            outer_used_out: None,
-            storage: Some(self.runtime.storage.clone()),
-            catalog_pin: Some(self.runtime.catalog.clone()),
-            pending_stat_churn: None,
-            for_update: None,
-            cte_rows: &[],
-        };
-        let planned =
-            crate::planner::plan_query_with_column_usage(&spec.query, &ctx, &spec.column_usage)?;
-        let mut limits = crate::executor::OperatorLimits::new(
-            self.runtime.cancel.clone(),
-            self.runtime.config.operator_budget_bytes,
-        );
-        let mut exec = planned.exec;
+    fn collect_list(&self, slot: usize, row: &Row) -> Result<Vec<Value>, DbError> {
+        self.cancel.check()?;
+        let mut limits = OperatorLimits::new(self.cancel.clone(), self.operator_budget_bytes);
         let mut values = Vec::new();
-        while let Some(row) = exec.next_row()? {
+        self.runner.rows(slot, row, &mut |result| {
             limits.poll_cancel(values.len() as u64)?;
-            limits.charge_workspace(crate::executor::estimate_row_bytes(&row), "IN subquery")?;
-            values.push(row.values.into_iter().next().unwrap_or(Value::Null));
-        }
+            limits.charge_workspace(super::estimate_row_bytes(&result), "IN subquery")?;
+            values.push(result.values.into_iter().next().unwrap_or(Value::Null));
+            Ok(())
+        })?;
         Ok(values)
-    }
-
-    fn eval_slot_uncached(
-        &self,
-        spec: &ScalarSubquerySpec,
-        row: &Row,
-    ) -> Result<Value, DbError> {
-        self.runtime.cancel.check()?;
-        let mut txn_guard = self.txn.lock().unwrap();
-        if txn_guard.is_none() {
-            *txn_guard = Some(self.runtime.storage.begin()?);
-        }
-        let txn = txn_guard.as_ref().unwrap();
-        let outer_len = spec.outer_scope.columns.len().min(row.values.len());
-        if let Some(simple) = &spec.simple_plan
-            && simple.catalog_generation == self.runtime.catalog.generation()
-        {
-            let row_limit = if spec.first_row_only {
-                Some(1)
-            } else {
-                Some(2)
-            };
-            let (_, rows) = crate::simple_plan::execute_simple_select_with_outer(
-                simple,
-                txn,
-                Some(&self.runtime.frozen),
-                &self.runtime.catalog,
-                &self.runtime.config,
-                &self.runtime.binds,
-                Some(&row.values[..outer_len]),
-                row_limit,
-                None,
-                &self.runtime.cancel,
-            )?;
-            return match rows.len() {
-                0 => Ok(Value::Null),
-                1 if spec.first_row_only => Ok(Value::Int64(1)),
-                1 => Ok(rows.into_iter().next().unwrap().values.into_iter().next().unwrap_or(Value::Null)),
-                _ if spec.first_row_only => Ok(Value::Int64(1)),
-                _ => Err(DbError::SingleRowSubqueryMultiRow),
-            };
-        }
-        let outer_values = std::sync::Arc::new(row.values[..outer_len].to_vec());
-        let used_outer = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let ctx = crate::planner::ReadContext {
-            txn,
-            frozen: &self.runtime.frozen,
-            catalog: &self.runtime.catalog,
-            config: &self.runtime.config,
-            binds: &self.runtime.binds,
-            layout: &self.runtime.layout,
-            partition_trace: None,
-            explain_only: false,
-            principal: self.runtime.principal,
-            view_path: &[],
-            instr: None,
-            cancel: self.runtime.cancel.clone(),
-            subquery_outer: Some((spec.outer_scope.clone(), Some(outer_values))),
-            outer_used_out: Some(used_outer.clone()),
-            storage: Some(self.runtime.storage.clone()),
-            catalog_pin: Some(self.runtime.catalog.clone()),
-            pending_stat_churn: None,
-            for_update: None,
-            cte_rows: &[],
-        };
-        let planned =
-            crate::planner::plan_query_with_column_usage(&spec.query, &ctx, &spec.column_usage)?;
-        let mut exec = planned.exec;
-        let first = exec.next_row()?;
-        if let Some(routine) = &spec.routine {
-            let args = if crate::routine::has_no_args(&spec.query) {
-                Vec::new()
-            } else {
-                first.map(|row| row.values).unwrap_or_default()
-            };
-            let value = crate::routine::call_function(&self.runtime, txn, routine, args)?;
-            return crate::values::coerce_value(value, &spec.data_type);
-        }
-        let value = match first {
-            None => Value::Null,
-            Some(first_row) => {
-                if spec.first_row_only {
-                    // EXISTS: row presence is the entire semantics. The
-                    // marker must be non-null whenever a row exists —
-                    // including aggregate rows whose value is itself NULL
-                    // (`SELECT MAX(x) FROM ...` over empty input) — and must
-                    // not depend on the projection's values at all.
-                    Value::Int64(1)
-                } else {
-                    if exec.next_row()?.is_some() {
-                        return Err(DbError::SingleRowSubqueryMultiRow);
-                    }
-                    first_row.values.into_iter().next().unwrap_or(Value::Null)
-                }
-            }
-        };
-        Ok(value)
     }
 }
 
 impl std::fmt::Debug for ScalarSubqueryEvaluator {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ScalarSubqueryEvaluator")
-            .field("specs", &self.specs.len())
+            .field("specs", &self.shapes.len())
             .finish()
     }
 }
@@ -680,11 +525,11 @@ impl std::fmt::Debug for ScalarSubqueryEvaluator {
 /// same specs are the same plan element regardless of execution machinery.
 impl PartialEq for ScalarSubqueryEvaluator {
     fn eq(&self, other: &Self) -> bool {
-        self.specs.len() == other.specs.len()
+        self.shapes.len() == other.shapes.len()
             && self
-                .specs
+                .shapes
                 .iter()
-                .zip(&other.specs)
+                .zip(&other.shapes)
                 .all(|(a, b)| {
                     a.data_type == b.data_type
                         && a.correlated == b.correlated

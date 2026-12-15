@@ -254,7 +254,7 @@ pub(crate) fn instantiate_logical_query(
         .map(|keys| {
             keys.iter()
                 .map(|key| {
-                    Ok(logical::LogicalSortKey {
+                    Ok(crate::expr::SortKey {
                         expr: instantiate_expr(key.expr.clone(), binds, config)?,
                         desc: key.desc,
                         nulls_first: key.nulls_first,
@@ -585,12 +585,12 @@ fn instantiate_expr(
         } => {
             if matches!(
                 op,
-                sqlparser::ast::BinaryOperator::Eq
-                    | sqlparser::ast::BinaryOperator::NotEq
-                    | sqlparser::ast::BinaryOperator::Lt
-                    | sqlparser::ast::BinaryOperator::LtEq
-                    | sqlparser::ast::BinaryOperator::Gt
-                    | sqlparser::ast::BinaryOperator::GtEq
+                trixdb_ir::BinaryOp::Eq
+                    | trixdb_ir::BinaryOp::NotEq
+                    | trixdb_ir::BinaryOp::Lt
+                    | trixdb_ir::BinaryOp::LtEq
+                    | trixdb_ir::BinaryOp::Gt
+                    | trixdb_ir::BinaryOp::GtEq
             ) {
                 crate::expr::normalize_literal(&left, &mut right);
                 crate::expr::normalize_literal(&right, &mut left);

@@ -1,7 +1,7 @@
 //! Join selection from gathered statistics (P8.5). Without statistics for both
 //! sides the planner keeps the indexed nested loop.
 
-use sqlparser::ast::BinaryOperator;
+use trixdb_ir::BinaryOp;
 
 use super::ReadContext;
 use super::logical::{LogicalPlan, LogicalTableScan};
@@ -55,9 +55,9 @@ fn estimate_scan(scan: &LogicalTableScan, ctx: &ReadContext<'_, '_>) -> Option<O
             continue;
         };
         match (op, left.as_ref(), right.as_ref()) {
-            (BinaryOperator::And, _, _) => pending.extend([left.as_ref(), right.as_ref()]),
-            (BinaryOperator::Eq, BoundExpr::Column { index, data_type }, BoundExpr::Literal(value))
-            | (BinaryOperator::Eq, BoundExpr::Literal(value), BoundExpr::Column { index, data_type }) => {
+            (BinaryOp::And, _, _) => pending.extend([left.as_ref(), right.as_ref()]),
+            (BinaryOp::Eq, BoundExpr::Column { index, data_type }, BoundExpr::Literal(value))
+            | (BinaryOp::Eq, BoundExpr::Literal(value), BoundExpr::Column { index, data_type }) => {
                 if let Some(column) = stats.columns.get(index) {
                     let value = crate::rowstore::convert_probe_value(value, data_type);
                     rows = rows.min(column.equality_rows(stats.rows, value.as_ref()));

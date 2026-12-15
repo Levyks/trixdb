@@ -85,15 +85,6 @@ fn indexed_vs_forced_generic_parity_with_path_witness() {
         .unwrap();
     let r_gen = c_gen.next_row().unwrap().unwrap();
     assert_eq!(r_gen.values, vec![Value::Int64(7)]);
-
-    // Verify trixdb-ir is linked into production trixdb-sql
-    let counts = trixdb_sql::ir::MutationCounts {
-        matched: 1,
-        changed: 1,
-        inserted: 0,
-        deleted: 0,
-    };
-    assert_eq!(counts.changed, 1);
 }
 
 #[test]

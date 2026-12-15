@@ -2,7 +2,7 @@
 
 use std::borrow::Cow;
 
-use sqlparser::ast::{BinaryOperator, UnaryOperator};
+use trixdb_ir::{BinaryOp, UnaryOp};
 use trixdb_core::{DataType, DbError, Row, Value};
 
 use crate::values::{NumericOp, coerce_value, negate_numeric, numeric_binary, value_to_display_string};
@@ -236,24 +236,24 @@ impl BoundExpr {
             | Self::BindSlot { data_type, .. } => data_type.clone(),
             Self::ScalarSubqueryEval { data_type, .. } => data_type.clone(),
             Self::Unary { op, expr } => match op {
-                UnaryOperator::Not | UnaryOperator::BangNot => DataType::Bool,
+                UnaryOp::Not => DataType::Bool,
                 _ => expr.data_type(),
             },
             Self::Binary { left, op, right } => match op {
-                BinaryOperator::Eq
-                | BinaryOperator::NotEq
-                | BinaryOperator::Gt
-                | BinaryOperator::GtEq
-                | BinaryOperator::Lt
-                | BinaryOperator::LtEq
-                | BinaryOperator::And
-                | BinaryOperator::Or => DataType::Bool,
-                BinaryOperator::StringConcat => DataType::Varchar { max_len: None },
-                BinaryOperator::Plus
-                | BinaryOperator::Minus
-                | BinaryOperator::Multiply
-                | BinaryOperator::Divide
-                | BinaryOperator::Modulo => {
+                BinaryOp::Eq
+                | BinaryOp::NotEq
+                | BinaryOp::Gt
+                | BinaryOp::GtEq
+                | BinaryOp::Lt
+                | BinaryOp::LtEq
+                | BinaryOp::And
+                | BinaryOp::Or => DataType::Bool,
+                BinaryOp::StringConcat => DataType::Varchar { max_len: None },
+                BinaryOp::Plus
+                | BinaryOp::Minus
+                | BinaryOp::Multiply
+                | BinaryOp::Divide
+                | BinaryOp::Modulo => {
                     let (l, r) = (left.data_type(), right.data_type());
                     let interval = |t: &DataType| {
                         matches!(t, DataType::IntervalYm { .. } | DataType::IntervalDs { .. })
@@ -277,7 +277,7 @@ impl BoundExpr {
                         DataType::Float64
                     } else if matches!(left.data_type(), DataType::Decimal { .. })
                         || matches!(right.data_type(), DataType::Decimal { .. })
-                        || matches!(op, BinaryOperator::Divide)
+                        || matches!(op, BinaryOp::Divide)
                     {
                         DataType::Decimal {
                             precision: None,
@@ -287,7 +287,6 @@ impl BoundExpr {
                         DataType::Int64
                     }
                 }
-                _ => DataType::Varchar { max_len: None },
             },
             Self::IsNull { .. }
             | Self::IsBool { .. }
@@ -342,52 +341,49 @@ impl BoundExpr {
     }
 }
 
-fn eval_unary(op: UnaryOperator, value: &Value) -> Result<Value, DbError> {
+fn eval_unary(op: UnaryOp, value: &Value) -> Result<Value, DbError> {
     match op {
-        UnaryOperator::Minus => negate_numeric(value),
-        UnaryOperator::Plus => Ok(value.clone()),
-        UnaryOperator::Not | UnaryOperator::BangNot => match value.truthy() {
+        UnaryOp::Minus => negate_numeric(value),
+        UnaryOp::Plus => Ok(value.clone()),
+        UnaryOp::Not => match value.truthy() {
             Some(v) => Ok(Value::Bool(!v)),
             None if value.is_null() => Ok(Value::Null),
             None => Err(DbError::TypeMismatch("NOT requires a boolean value".into())),
         },
-        _ => Err(DbError::Unsupported(format!(
-            "unsupported unary operator `{op}`"
-        ))),
     }
 }
 
 pub(super) fn eval_binary(
     left: &Value,
-    op: &BinaryOperator,
+    op: &BinaryOp,
     right: &Value,
 ) -> Result<Value, DbError> {
     use std::cmp::Ordering;
     match op {
-        BinaryOperator::Eq => Ok(match compare_sql_values(left, right)? {
+        BinaryOp::Eq => Ok(match compare_sql_values(left, right)? {
             Some(Ordering::Equal) => Value::Bool(true),
             Some(_) => Value::Bool(false),
             None => Value::Null,
         }),
-        BinaryOperator::NotEq => Ok(match compare_sql_values(left, right)? {
+        BinaryOp::NotEq => Ok(match compare_sql_values(left, right)? {
             Some(Ordering::Equal) => Value::Bool(false),
             Some(_) => Value::Bool(true),
             None => Value::Null,
         }),
-        BinaryOperator::Gt | BinaryOperator::GtEq | BinaryOperator::Lt | BinaryOperator::LtEq => {
+        BinaryOp::Gt | BinaryOp::GtEq | BinaryOp::Lt | BinaryOp::LtEq => {
             let Some(ordering) = compare_sql_values(left, right)? else {
                 return Ok(Value::Null);
             };
             let result = match op {
-                BinaryOperator::Gt => ordering == Ordering::Greater,
-                BinaryOperator::GtEq => ordering != Ordering::Less,
-                BinaryOperator::Lt => ordering == Ordering::Less,
-                BinaryOperator::LtEq => ordering != Ordering::Greater,
+                BinaryOp::Gt => ordering == Ordering::Greater,
+                BinaryOp::GtEq => ordering != Ordering::Less,
+                BinaryOp::Lt => ordering == Ordering::Less,
+                BinaryOp::LtEq => ordering != Ordering::Greater,
                 _ => unreachable!(),
             };
             Ok(Value::Bool(result))
         }
-        BinaryOperator::And => match (left.truthy(), right.truthy()) {
+        BinaryOp::And => match (left.truthy(), right.truthy()) {
             (Some(false), _) | (_, Some(false)) => Ok(Value::Bool(false)),
             (Some(true), Some(true)) => Ok(Value::Bool(true)),
             (None, _) | (_, None) if left.is_null() || right.is_null() => Ok(Value::Null),
@@ -395,18 +391,18 @@ pub(super) fn eval_binary(
                 "AND requires boolean operands".into(),
             )),
         },
-        BinaryOperator::Or => match (left.truthy(), right.truthy()) {
+        BinaryOp::Or => match (left.truthy(), right.truthy()) {
             (Some(true), _) | (_, Some(true)) => Ok(Value::Bool(true)),
             (Some(false), Some(false)) => Ok(Value::Bool(false)),
             (None, _) | (_, None) if left.is_null() || right.is_null() => Ok(Value::Null),
             _ => Err(DbError::TypeMismatch("OR requires boolean operands".into())),
         },
-        BinaryOperator::Plus => numeric_binary(left, right, NumericOp::Add),
-        BinaryOperator::Minus => numeric_binary(left, right, NumericOp::Sub),
-        BinaryOperator::Multiply => numeric_binary(left, right, NumericOp::Mul),
-        BinaryOperator::Divide => numeric_binary(left, right, NumericOp::Div),
-        BinaryOperator::Modulo => numeric_binary(left, right, NumericOp::Mod),
-        BinaryOperator::StringConcat => {
+        BinaryOp::Plus => numeric_binary(left, right, NumericOp::Add),
+        BinaryOp::Minus => numeric_binary(left, right, NumericOp::Sub),
+        BinaryOp::Multiply => numeric_binary(left, right, NumericOp::Mul),
+        BinaryOp::Divide => numeric_binary(left, right, NumericOp::Div),
+        BinaryOp::Modulo => numeric_binary(left, right, NumericOp::Mod),
+        BinaryOp::StringConcat => {
             if left.is_null() && right.is_null() {
                 return Ok(Value::Null);
             }
@@ -422,9 +418,6 @@ pub(super) fn eval_binary(
             };
             Ok(Value::Varchar(format!("{a}{b}")))
         }
-        _ => Err(DbError::Unsupported(format!(
-            "unsupported binary operator `{op}`"
-        ))),
     }
 }
 
