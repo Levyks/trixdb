@@ -117,6 +117,15 @@ pub(crate) struct LogicalConjunct {
     pub(crate) expr: BoundExpr,
 }
 
+/// The parts of a hierarchical query beyond its connect condition.
+#[derive(Debug, Clone)]
+pub(crate) struct HierarchyExtras {
+    pub siblings: Vec<crate::expr::WindowOrderKey>,
+    pub paths: Vec<crate::expr::HierarchyPath>,
+    /// Whether `CONNECT_BY_ISLEAF` or `CONNECT_BY_ISCYCLE` is referenced.
+    pub wants_leaf: bool,
+}
+
 #[derive(Debug, Clone)]
 pub(crate) enum LogicalPlan {
     Dual {
@@ -136,6 +145,7 @@ pub(crate) enum LogicalPlan {
         nocycle: bool,
         has_prior: bool,
         scan_width: usize,
+        extras: Box<HierarchyExtras>,
         output_schema: Vec<ColumnMeta>,
     },
     Join {

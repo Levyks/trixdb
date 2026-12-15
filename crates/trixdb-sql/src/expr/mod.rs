@@ -119,7 +119,7 @@ pub struct WindowSpec {
     pub data_type: DataType,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct WindowOrderKey {
     pub expr: BoundExpr,
     pub desc: bool,
@@ -335,6 +335,9 @@ pub enum OracleFunc {
     Lnnvl,
     HexToRaw,
     RawToHex,
+    NumToDsInterval,
+    NumToYmInterval,
+    ToClob,
 }
 
 /// NULL propagation for the CONCAT builtin, fixed at bind time from the
@@ -407,6 +410,10 @@ pub enum AggregateFunc {
     Min,
     Max,
     Avg,
+    /// Oracle `LISTAGG(x, sep) WITHIN GROUP (ORDER BY ...)`.
+    ListAgg,
+    /// `PERCENTILE_CONT` / `PERCENTILE_DISC`; `MEDIAN` is the continuous 0.5.
+    Percentile { continuous: bool },
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -415,6 +422,38 @@ pub struct AggregateSpec {
     /// `None` represents `COUNT(*)`.
     pub arg: Option<Box<BoundExpr>>,
     pub distinct: bool,
+    /// Parameters of the order-sensitive aggregates.
+    pub ordered: Option<Box<OrderedAggregate>>,
+}
+
+/// A column a hierarchical query computes from the path to each row.
+#[derive(Debug, Clone, PartialEq)]
+pub enum HierarchyPath {
+    /// `CONNECT_BY_ROOT expr`: the expression on the row's root.
+    Root(BoundExpr),
+    /// `SYS_CONNECT_BY_PATH(expr, separator)`.
+    Path(BoundExpr, String),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct OrderedAggregate {
+    /// `LISTAGG` delimiter.
+    pub separator: String,
+    /// Percentile position in `0..=1`.
+    pub fraction: f64,
+    /// `WITHIN GROUP` ordering. A percentile orders its argument, so only the
+    /// direction of its single key is read.
+    pub keys: Vec<WindowOrderKey>,
+}
+
+impl AggregateSpec {
+    /// Every expression the aggregate evaluates per input row.
+    pub fn inputs(&self) -> impl Iterator<Item = &BoundExpr> {
+        self.arg
+            .as_deref()
+            .into_iter()
+            .chain(self.ordered.iter().flat_map(|o| o.keys.iter().map(|k| &k.expr)))
+    }
 }
 
 /// A scalar subquery captured during binding: the raw query AST plus the

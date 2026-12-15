@@ -7,6 +7,7 @@ use std::cell::RefCell;
 
 use chrono::{DateTime, Datelike, Days, Months, NaiveDate, NaiveDateTime, Timelike};
 use regex::{Regex, RegexBuilder};
+use crate::values::{NumericOp, numeric_binary, value_to_display_string};
 use trixdb_core::{Decimal, DbError, RoundingStrategy, Row, Value};
 
 use super::coerce::{value_to_i64, value_to_timestamp_micros};
@@ -43,6 +44,12 @@ pub(super) fn eval(
     match func {
         OracleFunc::Lnnvl => return Ok(Value::Bool(values[0].truthy() != Some(true))),
         OracleFunc::RegexpReplace => return regexp_replace(&values),
+        // NULL optional arguments take their defaults.
+        OracleFunc::RegexpSubstr | OracleFunc::RegexpInstr
+            if !values[0].is_null() && !values[1].is_null() =>
+        {
+            return regexp_locate(&values, func == OracleFunc::RegexpInstr);
+        }
         _ => {}
     }
     if values.iter().any(Value::is_null) {
@@ -51,6 +58,9 @@ pub(super) fn eval(
     match func {
         OracleFunc::Lnnvl | OracleFunc::RegexpReplace => unreachable!("handled above"),
         OracleFunc::MonthsBetween => months_between(&values),
+        OracleFunc::NumToDsInterval => num_to_interval(&values, true),
+        OracleFunc::NumToYmInterval => num_to_interval(&values, false),
+        OracleFunc::ToClob => Ok(Value::Varchar(value_to_display_string(&values[0]))),
         OracleFunc::NextDay => next_day(&values),
         OracleFunc::Translate => translate(&values),
         OracleFunc::RegexpLike => {
@@ -95,6 +105,39 @@ fn text(value: &Value) -> Result<String, DbError> {
         other => Err(DbError::TypeMismatch(format!(
             "string input required, got {other:?}"
         ))),
+    }
+}
+
+/// `NUMTODSINTERVAL` / `NUMTOYMINTERVAL`.
+fn num_to_interval(values: &[Value], day_second: bool) -> Result<Value, DbError> {
+    let unit = text(&values[1])?.trim().to_ascii_uppercase();
+    let scale: i64 = match (day_second, unit.as_str()) {
+        (true, "DAY") => 86_400_000_000,
+        (true, "HOUR") => 3_600_000_000,
+        (true, "MINUTE") => 60_000_000,
+        (true, "SECOND") => 1_000_000,
+        (false, "YEAR") => 12,
+        (false, "MONTH") => 1,
+        _ => return Err(oracle(1760, "illegal argument for function")),
+    };
+    let amount = numeric_binary(&values[0], &Value::Int64(scale), NumericOp::Mul)?;
+    let out_of_range = || oracle(1873, "the leading precision of the interval is too small");
+    let amount = match amount {
+        Value::Int64(v) => v,
+        Value::Decimal(v) => v
+            .round_dp_with_strategy(0, trixdb_core::RoundingStrategy::MidpointAwayFromZero)
+            .to_i128()
+            .and_then(|v| i64::try_from(v).ok())
+            .ok_or_else(out_of_range)?,
+        Value::Float64(v) => v.round() as i64,
+        _ => return Err(out_of_range()),
+    };
+    if day_second {
+        Ok(Value::IntervalDs(amount))
+    } else {
+        i32::try_from(amount)
+            .map(Value::IntervalYm)
+            .map_err(|_| out_of_range())
     }
 }
 
@@ -448,14 +491,20 @@ fn cased(name: &str, written: &str) -> String {
     }
 }
 
-const DATE_ELEMENTS: [&str; 39] = [
+const DATE_ELEMENTS: [&str; 41] = [
     "SYYYY", "SSSSS", "MONTH", "IYYY", "YYYY", "RRRR", "HH24", "HH12", "A.M.", "P.M.", "DDD",
     "DAY", "MON", "IYY", "YYY", "FF1", "FF2", "FF3", "FF4", "FF5", "FF6", "FF7", "FF8", "FF9",
-    "MM", "MI", "DD", "DY", "HH", "SS", "IW", "WW", "IY", "YY", "RR", "AM", "PM", "CC", "FM",
+    "MM", "MI", "DD", "DY", "HH", "SS", "IW", "WW", "IY", "YY", "RR", "AM", "PM", "CC", "FM", "TZH",
+    "TZM",
 ];
 const DATE_SHORT_ELEMENTS: [&str; 8] = ["FF", "D", "J", "Q", "W", "I", "Y", "X"];
 
-pub(super) fn format_datetime(value: i64, format: &str) -> Result<String, DbError> {
+/// `zone` is the offset in minutes of a zone-aware value; `TZH`/`TZM` require it.
+pub(super) fn format_datetime(
+    value: i64,
+    zone: Option<i16>,
+    format: &str,
+) -> Result<String, DbError> {
     let dt = datetime(value)?;
     let date = dt.date();
     let mut out = String::new();
@@ -503,6 +552,16 @@ pub(super) fn format_datetime(value: i64, format: &str) -> Result<String, DbErro
         let hour12 = i64::from((dt.hour() + 11) % 12 + 1);
         match *element {
             "FM" => fill = !fill,
+            "TZH" | "TZM" => {
+                let zone = zone.ok_or_else(|| oracle(1821, "date format not recognized"))?;
+                let minutes = zone.unsigned_abs();
+                if *element == "TZH" {
+                    out.push(if zone < 0 { '-' } else { '+' });
+                    out.push_str(&number(i64::from(minutes / 60), 2, false));
+                } else {
+                    out.push_str(&number(i64::from(minutes % 60), 2, false));
+                }
+            }
             "SYYYY" | "YYYY" | "RRRR" => out.push_str(&number(year, 4, fill)),
             "YYY" => out.push_str(&number(year % 1000, 3, fill)),
             "YY" | "RR" => out.push_str(&number(year % 100, 2, fill)),

@@ -128,6 +128,17 @@ pub(super) fn builtin_def(dialect: Dialect, name: &str) -> Option<BuiltinDef> {
             "LNNVL" => Some(scalar(ScalarFunc::Oracle(OracleFunc::Lnnvl), 1, 1)),
             "HEXTORAW" => Some(scalar(ScalarFunc::Oracle(OracleFunc::HexToRaw), 1, 1)),
             "RAWTOHEX" => Some(scalar(ScalarFunc::Oracle(OracleFunc::RawToHex), 1, 1)),
+            "NUMTODSINTERVAL" => Some(scalar(
+                ScalarFunc::Oracle(OracleFunc::NumToDsInterval),
+                2,
+                2,
+            )),
+            "NUMTOYMINTERVAL" => Some(scalar(
+                ScalarFunc::Oracle(OracleFunc::NumToYmInterval),
+                2,
+                2,
+            )),
+            "TO_CLOB" => Some(scalar(ScalarFunc::Oracle(OracleFunc::ToClob), 1, 1)),
             "TO_DATE" => Some(scalar(ScalarFunc::ToDate, 1, 2)),
             "TO_TIMESTAMP" => Some(scalar(ScalarFunc::ToTimestamp, 1, 2)),
             "TO_NUMBER" => Some(scalar(ScalarFunc::ToNumber, 1, 2)),
@@ -214,6 +225,12 @@ pub(super) fn scalar_data_type(func: ScalarFunc, args: &[BoundExpr]) -> DataType
         }
         ScalarFunc::ToDate | ScalarFunc::AddMonths => DataType::Date,
         ScalarFunc::Oracle(func) => match func {
+            OracleFunc::NumToDsInterval => DataType::IntervalDs {
+                day_precision: 9,
+                fraction_precision: 6,
+            },
+            OracleFunc::NumToYmInterval => DataType::IntervalYm { precision: 9 },
+            OracleFunc::ToClob => DataType::Varchar { max_len: None },
             OracleFunc::MonthsBetween
             | OracleFunc::BitAnd
             | OracleFunc::Remainder
@@ -742,12 +759,13 @@ fn eval_to_char(
             }
         };
         let text = match value {
-            Value::Timestamp(micros) => oracle::format_datetime(micros, &format)?,
+            Value::Timestamp(micros) => oracle::format_datetime(micros, None, &format)?,
             Value::TimestampTz {
                 utc_micros,
                 offset_minutes,
             } => oracle::format_datetime(
                 crate::datetime::local_micros(utc_micros, offset_minutes),
+                Some(offset_minutes),
                 &format,
             )?,
             Value::Int64(n) => oracle::format_number(Decimal::from(n), &format)?,

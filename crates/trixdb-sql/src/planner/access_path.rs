@@ -230,6 +230,7 @@ fn lower_node(
             nocycle,
             has_prior,
             scan_width,
+            extras,
             output_schema,
         } => {
             let child = lower_node(*input, ctx, column_usage)?;
@@ -241,6 +242,7 @@ fn lower_node(
                     nocycle,
                     has_prior,
                     scan_width,
+                    extras,
                     output_schema,
                 },
                 enforced_conjuncts: child.enforced_conjuncts,

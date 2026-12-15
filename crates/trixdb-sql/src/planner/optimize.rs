@@ -52,6 +52,7 @@ fn optimize_plan(plan: LogicalPlan) -> LogicalPlan {
             nocycle,
             has_prior,
             scan_width,
+            extras,
             output_schema,
         } => LogicalPlan::ConnectBy {
             input: Box::new(optimize_plan(*input)),
@@ -60,6 +61,7 @@ fn optimize_plan(plan: LogicalPlan) -> LogicalPlan {
             nocycle,
             has_prior,
             scan_width,
+            extras,
             output_schema,
         },
         LogicalPlan::Join {

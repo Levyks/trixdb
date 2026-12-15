@@ -284,6 +284,22 @@ fn is_identifier_continue(ch: char) -> bool {
     ch.is_ascii_alphanumeric() || matches!(ch, '_' | '$' | '#')
 }
 
+/// Whether `text`, ignoring trailing whitespace, ends with the word `word`.
+fn ends_with_word(text: &[u8], word: &[u8]) -> bool {
+    let text = text.trim_ascii_end();
+    text.len() >= word.len()
+        && text[text.len() - word.len()..].eq_ignore_ascii_case(word)
+        && (text.len() == word.len() || !is_ident_byte(text[text.len() - word.len() - 1]))
+}
+
+/// Whether `text`, ignoring leading whitespace, starts with the word `word`.
+fn starts_with_word(text: &[u8], word: &[u8]) -> bool {
+    let text = text.trim_ascii_start();
+    text.len() >= word.len()
+        && text[..word.len()].eq_ignore_ascii_case(word)
+        && text.get(word.len()).is_none_or(|b| !is_ident_byte(*b))
+}
+
 /// Quote Oracle's hidden `_rowid` pseudo-column before invoking sqlparser.
 /// sqlparser's Oracle tokenizer does not accept identifiers beginning with
 /// `_`, while unquoted Oracle references normalize to `_ROWID`.
@@ -361,6 +377,29 @@ fn preprocess_hidden_rowid(sql: &str) -> String {
                 double = true;
                 out.push(byte);
                 i += 1;
+            }
+            // `ORDER SIBLINGS BY` has no place in sqlparser's AST: it travels
+            // as a marker key that heads an ordinary ORDER BY.
+            b's' | b'S'
+                if i >= 1
+                    && !is_ident_byte(bytes[i - 1])
+                    && bytes.len() > i + 8
+                    && bytes[i..i + 8].eq_ignore_ascii_case(b"siblings")
+                    && !is_ident_byte(bytes[i + 8])
+                    && ends_with_word(&out, b"order")
+                    && starts_with_word(&bytes[i + 8..], b"by") =>
+            {
+                let by = i + 8 + bytes[i + 8..].len() - bytes[i + 8..].trim_ascii_start().len();
+                out.extend_from_slice(b"BY \"TRIXDB$SIBLINGS\",");
+                i = by + 2;
+            }
+            // `SUBSTR` is a keyword to sqlparser, also after a package name.
+            b'd' | b'D'
+                if bytes.len() >= i + 15
+                    && bytes[i..i + 15].eq_ignore_ascii_case(b"dbms_lob.substr") =>
+            {
+                out.extend_from_slice(b"DBMS_LOB.\"SUBSTR\"");
+                i += 15;
             }
             b'_' if i + 6 <= bytes.len() && bytes[i..i + 6].eq_ignore_ascii_case(b"_rowid") => {
                 let before_ok = i == 0 || !is_ident_byte(bytes[i - 1]);

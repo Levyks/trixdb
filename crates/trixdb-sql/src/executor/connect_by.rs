@@ -1,9 +1,12 @@
 //! Hierarchical START WITH / CONNECT BY execution operator.
 
 
-use trixdb_core::{ColumnMeta, DataType, DbError, Row, Value};
+use trixdb_core::{ColumnMeta, DbError, Row, Value};
 
-use crate::expr::BoundExpr;
+use crate::expr::{BoundExpr, HierarchyPath, WindowOrderKey};
+use crate::planner::logical::HierarchyExtras;
+use crate::values::value_to_display_string;
+use super::sort::compare_values_for_sort;
 use super::{
     Executor, OperatorLimits, RowBuf, estimate_row_bytes,
 };
@@ -36,6 +39,9 @@ pub struct ConnectByExec {
     stack: Vec<ConnectByFrame>,
     initialized: bool,
     limits: OperatorLimits,
+    siblings: Vec<WindowOrderKey>,
+    paths: Vec<HierarchyPath>,
+    wants_leaf: bool,
 }
 
 /// One not-yet-exhausted ancestor in the incremental traversal. `scan_pos`
@@ -47,6 +53,8 @@ struct ConnectByFrame {
     node: usize,
     level: i64,
     scan_pos: usize,
+    /// The path columns of this node, which its children extend.
+    path_values: Vec<Value>,
 }
 
 impl ConnectByExec {
@@ -58,11 +66,9 @@ impl ConnectByExec {
         detect_loops: bool,
         scan_width: usize,
     ) -> Self {
-        let mut schema = input.schema().to_vec();
-        schema.push(ColumnMeta::new("LEVEL", DataType::Int64, false));
         Self {
             input: Some(input),
-            schema,
+            schema: Vec::new(),
             condition,
             start_with,
             nocycle,
@@ -74,7 +80,18 @@ impl ConnectByExec {
             stack: Vec::new(),
             initialized: false,
             limits: OperatorLimits::default(),
+            siblings: Vec::new(),
+            paths: Vec::new(),
+            wants_leaf: false,
         }
+    }
+
+    pub(crate) fn with_extras(mut self, extras: HierarchyExtras, schema: Vec<ColumnMeta>) -> Self {
+        self.siblings = extras.siblings;
+        self.paths = extras.paths;
+        self.wants_leaf = extras.wants_leaf;
+        self.schema = schema;
+        self
     }
 
     pub(crate) fn with_limits(mut self, limits: OperatorLimits) -> Self {
@@ -96,6 +113,33 @@ impl ConnectByExec {
             self.limits
                 .charge_workspace(estimate_row_bytes(&row), "connect by")?;
             rows.push(row);
+        }
+
+        // Siblings are visited in scan order, so ordering the base orders
+        // every sibling group, the roots included.
+        if !self.siblings.is_empty() {
+            let mut keyed = rows
+                .into_iter()
+                .map(|row| {
+                    let keys = self
+                        .siblings
+                        .iter()
+                        .map(|key| key.expr.eval(&row, None))
+                        .collect::<Result<Vec<_>, _>>()?;
+                    Ok((keys, row))
+                })
+                .collect::<Result<Vec<_>, DbError>>()?;
+            keyed.sort_by(|a, b| {
+                self.siblings
+                    .iter()
+                    .zip(a.0.iter().zip(&b.0))
+                    .map(|(key, (x, y))| {
+                        compare_values_for_sort(x, y, key.desc, key.nulls_first)
+                    })
+                    .find(|ordering| ordering.is_ne())
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            });
+            rows = keyed.into_iter().map(|(_, row)| row).collect();
         }
 
         // Root selection: START WITH filters the base rows with ordinary
@@ -137,11 +181,80 @@ impl ConnectByExec {
         Ok(self.condition.eval(&scratch_row, None)?.truthy() == Some(true))
     }
 
-    fn emit(&self, index: usize, level: i64) -> Row {
-        let rows = self.base.as_ref().expect("initialized");
-        let mut emitted = rows[index].clone();
-        emitted.values.push(Value::Int64(level));
-        emitted
+    /// Whether `index`, just entered at `level`, has no child, and whether
+    /// one of its children is already on its path.
+    fn leaf_and_cycle(&mut self, index: usize, level: i64) -> Result<(bool, bool), DbError> {
+        let (mut leaf, mut cycle) = (true, false);
+        let base_len = self.base.as_ref().expect("initialized").len();
+        for candidate in 0..base_len {
+            self.limits.cancel.check()?;
+            if self.condition_holds(candidate, index, level)? {
+                if self.detect_loops && self.stack.iter().any(|frame| frame.node == candidate) {
+                    cycle = true;
+                } else {
+                    leaf = false;
+                }
+            }
+        }
+        Ok((leaf, cycle))
+    }
+
+    /// Push the frame of `index` and build its output row.
+    fn enter(&mut self, index: usize, level: i64) -> Result<Row, DbError> {
+        // The traversal position of one ancestor, plus the path text it holds.
+        const POSITION_BYTES: usize = 3 * std::mem::size_of::<usize>();
+        self.limits
+            .charge_workspace(POSITION_BYTES as u64, "connect by")?;
+        let base = &self.base.as_ref().expect("initialized")[index];
+        let parent = self.stack.last().map(|frame| &frame.path_values);
+        let path_values = self
+            .paths
+            .iter()
+            .enumerate()
+            .map(|(at, path)| {
+                Ok(match (path, parent) {
+                    (HierarchyPath::Root(_), Some(parent)) => parent[at].clone(),
+                    (HierarchyPath::Root(expr), None) => expr.eval(base, None)?,
+                    (HierarchyPath::Path(expr, separator), parent) => {
+                        let mut text = match parent {
+                            Some(parent) => value_to_display_string(&parent[at]),
+                            None => String::new(),
+                        };
+                        text.push_str(separator);
+                        let value = expr.eval(base, None)?;
+                        if !value.is_null() {
+                            text.push_str(&value_to_display_string(&value));
+                        }
+                        Value::Varchar(text)
+                    }
+                })
+            })
+            .collect::<Result<Vec<_>, DbError>>()?;
+        if !path_values.is_empty() {
+            let path = Row::new(path_values.clone());
+            self.limits
+                .charge_workspace(estimate_row_bytes(&path), "connect by")?;
+        }
+        let mut emitted = base.clone();
+        self.stack.push(ConnectByFrame {
+            node: index,
+            level,
+            scan_pos: 0,
+            path_values,
+        });
+        let (leaf, cycle) = if self.wants_leaf {
+            let (leaf, cycle) = self.leaf_and_cycle(index, level)?;
+            (
+                Value::Int64(i64::from(leaf)),
+                Value::Int64(i64::from(cycle)),
+            )
+        } else {
+            (Value::Null, Value::Null)
+        };
+        emitted.values.extend([Value::Int64(level), leaf, cycle]);
+        let frame = self.stack.last().expect("just pushed");
+        emitted.values.extend(frame.path_values.iter().cloned());
+        Ok(emitted)
     }
 
     /// Advance the depth-first pre-order traversal by one emitted row.
@@ -184,17 +297,7 @@ impl ConnectByExec {
                             }
                             return Err(DbError::ConnectByLoop);
                         }
-                        let level = parent_level + 1;
-                        self.limits.charge_workspace(
-                            std::mem::size_of::<ConnectByFrame>() as u64,
-                            "connect by",
-                        )?;
-                        self.stack.push(ConnectByFrame {
-                            node: child,
-                            level,
-                            scan_pos: 0,
-                        });
-                        return Ok(Some(self.emit(child, level)));
+                        return self.enter(child, parent_level + 1).map(Some);
                     }
                     None => {
                         // Frame exhausted: pop and resume the parent scan.
@@ -207,16 +310,7 @@ impl ConnectByExec {
             if self.next_root < self.roots.len() {
                 let root = self.roots[self.next_root];
                 self.next_root += 1;
-                self.limits.charge_workspace(
-                    std::mem::size_of::<ConnectByFrame>() as u64,
-                    "connect by",
-                )?;
-                self.stack.push(ConnectByFrame {
-                    node: root,
-                    level: 1,
-                    scan_pos: 0,
-                });
-                return Ok(Some(self.emit(root, 1)));
+                return self.enter(root, 1).map(Some);
             }
             return Ok(None);
         }

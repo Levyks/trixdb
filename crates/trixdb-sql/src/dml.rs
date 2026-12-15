@@ -1078,7 +1078,7 @@ fn contains_subquery_marker(expr: &BoundExpr) -> bool {
                     .as_deref()
                     .is_some_and(contains_subquery_marker)
         }
-        BoundExpr::Aggregate(spec) => spec.arg.as_deref().is_some_and(contains_subquery_marker),
+        BoundExpr::Aggregate(spec) => spec.inputs().any(contains_subquery_marker),
     }
 }
 

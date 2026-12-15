@@ -87,6 +87,8 @@ mod input_cells;
 mod mysql_audit;
 #[path = "suites/oracle_ddl_ext.rs"]
 mod oracle_ddl_ext;
+#[path = "suites/oracle_functions.rs"]
+mod oracle_functions;
 #[path = "suites/oracle_wiring.rs"]
 mod oracle_wiring;
 #[path = "suites/order_by_nulls.rs"]

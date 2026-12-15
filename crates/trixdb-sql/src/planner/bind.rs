@@ -1,6 +1,8 @@
 //! AST-to-`LogicalQuery` binder (name resolution, dialect rules, view expansion,
 //! type checking, and subquery capture) with zero storage or executor coupling.
 
+use crate::expr::{HierarchyPath, WindowOrderKey};
+use crate::planner::logical::HierarchyExtras;
 use std::collections::BTreeMap;
 use std::ops::ControlFlow;
 
@@ -130,6 +132,8 @@ pub(crate) fn bind_query<'t>(
             }
         }
     }
+    let (query, sibling_order) = split_sibling_order(query);
+    let query = &*query;
     let is_set_operation = matches!(query.body.as_ref(), SetExpr::SetOperation { .. });
     if !is_set_operation && !matches!(query.body.as_ref(), SetExpr::Select(_)) {
         return Err(DbError::Unsupported(
@@ -141,6 +145,15 @@ pub(crate) fn bind_query<'t>(
         binder.outer_scope = Some(outer_scope.clone());
         binder.outer_values = outer_values.clone();
     }
+    if sibling_order.is_some()
+        && !matches!(query.body.as_ref(), SetExpr::Select(s) if !s.connect_by.is_empty())
+    {
+        return Err(DbError::Oracle {
+            code: 976,
+            message: "ORDER SIBLINGS BY requires CONNECT BY".into(),
+        });
+    }
+    binder.sibling_order = sibling_order;
     let carry_input_for_order =
         query
             .order_by
@@ -689,7 +702,7 @@ fn bind_select<'t>(
     };
 
     if !select.connect_by.is_empty() {
-        relation = wrap_connect_by(relation, &select.connect_by, ctx, binder)?;
+        relation = wrap_connect_by(relation, select, ctx, binder)?;
     }
 
     let has_rownum = relation
@@ -1013,7 +1026,7 @@ fn validate_grouped_references(
 
 fn wrap_connect_by(
     mut relation: BoundRelation,
-    clauses: &[ConnectByKind],
+    select: &sqlparser::ast::Select,
     ctx: &ReadContext<'_, '_>,
     binder: &mut Binder<'_>,
 ) -> Result<BoundRelation, DbError> {
@@ -1025,7 +1038,7 @@ fn wrap_connect_by(
     let mut relationships: Vec<Expr> = Vec::new();
     let mut nocycle = false;
     let mut start_with: Option<Expr> = None;
-    for clause in clauses {
+    for clause in &select.connect_by {
         match clause {
             ConnectByKind::ConnectBy {
                 nocycle: nc,
@@ -1097,15 +1110,91 @@ fn wrap_connect_by(
         ControlFlow::<(), ()>::Continue(())
     });
 
-    relation.scope.columns.insert(
-        scan_width,
-        ScopeColumn::new("LEVEL", None, DataType::Int64, true),
-    );
+    let siblings = binder
+        .sibling_order
+        .take()
+        .unwrap_or_default()
+        .iter()
+        .map(|key| {
+            let desc = key.options.asc == Some(false);
+            Ok(WindowOrderKey {
+                expr: binder.bind(&key.expr, &scan_scope)?,
+                desc,
+                nulls_first: key
+                    .options
+                    .nulls_first
+                    .unwrap_or_else(|| ctx.config.dialect.default_nulls_first(desc)),
+            })
+        })
+        .collect::<Result<Vec<_>, DbError>>()?;
+
+    let (mut paths, mut names, mut wants_leaf) = (Vec::new(), Vec::<String>::new(), false);
+    let mut path_error = None;
+    let _ = visit_expressions(select, |expr| {
+        let found = match expr {
+            Expr::Identifier(ident) => {
+                wants_leaf |= ident.value.to_ascii_uppercase().starts_with("CONNECT_BY_IS");
+                None
+            }
+            Expr::Prefixed { prefix, value }
+                if prefix.value.eq_ignore_ascii_case("CONNECT_BY_ROOT") =>
+            {
+                Some(binder.bind(value, &child_scope).map(HierarchyPath::Root))
+            }
+            Expr::Function(function)
+                if function
+                    .name
+                    .to_string()
+                    .eq_ignore_ascii_case("SYS_CONNECT_BY_PATH") =>
+            {
+                Some(bind_path(function, binder, &child_scope))
+            }
+            _ => None,
+        };
+        match found {
+            Some(Ok(path)) => {
+                let name = expr.to_string();
+                if !names.contains(&name) {
+                    names.push(name);
+                    paths.push(path);
+                }
+            }
+            Some(Err(error)) => {
+                path_error = Some(error);
+                return ControlFlow::Break(());
+            }
+            None => {}
+        }
+        ControlFlow::Continue(())
+    });
+    if let Some(error) = path_error {
+        return Err(error);
+    }
+
+    // The operator appends these after the scanned columns, in this order.
+    let mut appended: Vec<(String, DataType)> = vec![
+        ("LEVEL".into(), DataType::Int64),
+        ("CONNECT_BY_ISLEAF".into(), DataType::Int64),
+        ("CONNECT_BY_ISCYCLE".into(), DataType::Int64),
+    ];
+    appended.extend(names.into_iter().zip(&paths).map(|(name, path)| {
+        let data_type = match path {
+            HierarchyPath::Root(expr) => expr.data_type(),
+            HierarchyPath::Path(..) => DataType::Varchar { max_len: None },
+        };
+        (name, data_type)
+    }));
     let mut output_schema = relation.output_schema.clone();
-    output_schema.insert(
-        scan_width,
-        ColumnMeta::new("LEVEL".to_string(), DataType::Int64, false),
-    );
+    for (offset, (name, data_type)) in appended.into_iter().enumerate() {
+        relation.scope.columns.insert(
+            scan_width + offset,
+            ScopeColumn::new(name.clone(), None, data_type.clone(), true),
+        );
+        output_schema.insert(
+            scan_width + offset,
+            ColumnMeta::new(name, data_type, offset >= 3),
+        );
+    }
     relation.plan = LogicalPlan::ConnectBy {
         input: Box::new(relation.plan),
         condition,
@@ -1113,10 +1202,65 @@ fn wrap_connect_by(
         nocycle,
         has_prior,
         scan_width,
+        extras: Box::new(HierarchyExtras {
+            siblings,
+            paths,
+            wants_leaf,
+        }),
         output_schema: output_schema.clone(),
     };
     relation.output_schema = output_schema;
     Ok(relation)
+}
+
+fn bind_path(
+    function: &sqlparser::ast::Function,
+    binder: &mut Binder<'_>,
+    scope: &Scope,
+) -> Result<HierarchyPath, DbError> {
+    let args: Vec<&Expr> = match &function.args {
+        sqlparser::ast::FunctionArguments::List(list) => list
+            .args
+            .iter()
+            .filter_map(|arg| match arg {
+                sqlparser::ast::FunctionArg::Unnamed(sqlparser::ast::FunctionArgExpr::Expr(e)) => {
+                    Some(e)
+                }
+                _ => None,
+            })
+            .collect(),
+        _ => Vec::new(),
+    };
+    let [value, separator] = args[..] else {
+        return Err(DbError::Oracle {
+            code: 909,
+            message: "invalid number of arguments to SYS_CONNECT_BY_PATH".into(),
+        });
+    };
+    let BoundExpr::Literal(Value::Varchar(separator)) = binder.bind(separator, scope)? else {
+        return Err(DbError::Oracle {
+            code: 30003,
+            message: "the SYS_CONNECT_BY_PATH separator must be a literal".into(),
+        });
+    };
+    Ok(HierarchyPath::Path(binder.bind(value, scope)?, separator))
+}
+
+/// Take the `ORDER SIBLINGS BY` keys off a query (see the parser's marker).
+fn split_sibling_order(
+    query: &Query,
+) -> (std::borrow::Cow<'_, Query>, Option<Vec<sqlparser::ast::OrderByExpr>>) {
+    use std::borrow::Cow;
+    if let Some(OrderByKind::Expressions(keys)) = query.order_by.as_ref().map(|o| &o.kind)
+        && let Some(Expr::Identifier(first)) = keys.first().map(|k| &k.expr)
+        && first.value == "TRIXDB$SIBLINGS"
+    {
+        let rest = keys[1..].to_vec();
+        let mut unordered = query.clone();
+        unordered.order_by = None;
+        return (Cow::Owned(unordered), Some(rest));
+    }
+    (Cow::Borrowed(query), None)
 }
 
 fn cross_join_relation(left: BoundRelation, right: BoundRelation) -> BoundRelation {

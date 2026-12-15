@@ -4,7 +4,7 @@ use std::collections::{HashMap, VecDeque};
 
 use trixdb_core::{ColumnMeta, DbError, Row, Value};
 
-use crate::expr::{AggregateFunc, AggregateSpec, BoundExpr};
+use crate::expr::{AggregateFunc, AggregateSpec, OrderedAggregate, BoundExpr};
 use crate::numeric::{
     NumericDomain, coerce_key_value,
 };
@@ -406,6 +406,80 @@ pub(super) struct AggState {
     /// distinct count. Equality semantics are exactly the linear scan's —
     /// the bucket is a lookup hint, never the decision.
     distinct_buckets: HashMap<u64, Vec<usize>>,
+    /// Order-sensitive aggregates keep their non-null inputs, each with its
+    /// `WITHIN GROUP` key values.
+    ordered: Option<Box<OrderedState>>,
+}
+
+#[derive(Debug)]
+struct OrderedState {
+    spec: OrderedAggregate,
+    items: Vec<(Vec<Value>, Value)>,
+}
+
+/// Oracle's `VARCHAR2` limit on a `LISTAGG` result.
+const LISTAGG_LIMIT: usize = 4000;
+
+impl OrderedState {
+    fn sorted(&self) -> Vec<&(Vec<Value>, Value)> {
+        let mut items: Vec<_> = self.items.iter().collect();
+        items.sort_by(|a, b| {
+            self.spec
+                .keys
+                .iter()
+                .zip(a.0.iter().zip(&b.0))
+                .map(|(key, (x, y))| {
+                    super::sort::compare_values_for_sort(x, y, key.desc, key.nulls_first)
+                })
+                .find(|ordering| ordering.is_ne())
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
+        items
+    }
+
+    fn list(&self) -> Result<Value, DbError> {
+        if self.items.is_empty() {
+            return Ok(Value::Null);
+        }
+        let parts: Vec<String> = self
+            .sorted()
+            .into_iter()
+            .map(|(_, value)| crate::values::value_to_display_string(value))
+            .collect();
+        let joined = parts.join(&self.spec.separator);
+        if joined.len() > LISTAGG_LIMIT {
+            return Err(DbError::Oracle {
+                code: 1489,
+                message: "result of string concatenation is too long".into(),
+            });
+        }
+        Ok(Value::Varchar(joined))
+    }
+
+    fn percentile(&self, continuous: bool) -> Result<Value, DbError> {
+        let items = self.sorted();
+        let n = items.len();
+        if n == 0 {
+            return Ok(Value::Null);
+        }
+        let fraction = self.spec.fraction;
+        if !continuous {
+            // The first value whose cumulative distribution reaches it.
+            let rank = (fraction * n as f64).ceil() as usize;
+            return Ok(items[rank.clamp(1, n) - 1].1.clone());
+        }
+        let position = fraction * (n - 1) as f64;
+        let low = position.floor() as usize;
+        let high = position.ceil() as usize;
+        let lower = &items[low].1;
+        if low == high {
+            return Ok(lower.clone());
+        }
+        let weight = crate::numeric::parse_exact_decimal(&format!("{:.12}", position - low as f64))?;
+        let step = numeric_binary(&items[high].1, lower, NumericOp::Sub)?;
+        let part = numeric_binary(&step, &Value::Decimal(weight), NumericOp::Mul)?;
+        numeric_binary(lower, &part, NumericOp::Add)
+    }
 }
 
 impl AggState {
@@ -423,6 +497,12 @@ impl AggState {
             sum_int: None,
             distinct_seen: Vec::new(),
             distinct_buckets: HashMap::new(),
+            ordered: spec.ordered.as_deref().map(|ordered| {
+                Box::new(OrderedState {
+                    spec: ordered.clone(),
+                    items: Vec::new(),
+                })
+            }),
         }
     }
 
@@ -459,6 +539,22 @@ impl AggState {
             self.distinct_seen.push(identity);
         }
         match self.func {
+            AggregateFunc::ListAgg | AggregateFunc::Percentile { .. } => {
+                if !value.is_null()
+                    && let Some(state) = self.ordered.as_mut()
+                {
+                    let keys = match self.func {
+                        AggregateFunc::ListAgg => state
+                            .spec
+                            .keys
+                            .iter()
+                            .map(|key| key.expr.eval(row, None))
+                            .collect::<Result<Vec<_>, _>>()?,
+                        _ => vec![value.clone()],
+                    };
+                    state.items.push((keys, value));
+                }
+            }
             AggregateFunc::Count => {
                 if spec.arg.is_none() || !value.is_null() {
                     self.count += 1;
@@ -519,6 +615,14 @@ impl AggState {
 
     pub(super) fn finish(&self) -> Result<Value, DbError> {
         Ok(match self.func {
+            AggregateFunc::ListAgg => match &self.ordered {
+                Some(state) => state.list()?,
+                None => Value::Null,
+            },
+            AggregateFunc::Percentile { continuous } => match &self.ordered {
+                Some(state) => state.percentile(continuous)?,
+                None => Value::Null,
+            },
             AggregateFunc::Count => Value::Int64(self.count as i64),
             AggregateFunc::Sum => match self.sum_int {
                 Some(acc) => Value::Int64(acc),

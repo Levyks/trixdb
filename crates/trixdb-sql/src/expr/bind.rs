@@ -19,7 +19,7 @@ use super::eval::shift_bound_columns;
 use super::functions::{BuiltinKind, builtin_def};
 use super::{
     AggregateFunc, AggregateSpec, BoundExpr, ExtractField, FrameBound, ScalarFunc,
-    ScalarSubqueryCapture, Scope, SequenceOp, TrimSide, WindowFrame, WindowFunc, WindowOrderKey,
+    OrderedAggregate, ScalarSubqueryCapture, Scope, SequenceOp, TrimSide, WindowFrame, WindowFunc, WindowOrderKey,
     WindowSpec, value_to_i64,
 };
 
@@ -136,6 +136,8 @@ pub struct Binder<'a> {
     /// binds here and every column index in it shifts past the child half
     /// of the concatenated evaluation row.
     pub prior_scope: Option<(Scope, usize)>,
+    /// `ORDER SIBLINGS BY` keys, taken by the CONNECT BY of the query block.
+    pub(crate) sibling_order: Option<Vec<sqlparser::ast::OrderByExpr>>,
     /// Outer scope chain for binding a subquery body: when a column
     /// reference misses the inner scope, resolution cascades here and the
     /// hit substitutes a literal — the row value when evaluating, NULL when
@@ -174,6 +176,7 @@ impl<'a> Binder<'a> {
             windows: None,
             allow_scalar_subqueries: false,
             prior_scope: None,
+            sibling_order: None,
             outer_scope: None,
             outer_values: None,
             used_outer: false,
@@ -319,6 +322,11 @@ impl<'a> Binder<'a> {
                     }),
                     negated: !*negated,
                 })
+            }
+            Expr::Prefixed { prefix, .. }
+                if prefix.value.eq_ignore_ascii_case("CONNECT_BY_ROOT") =>
+            {
+                self.hierarchy_column(expr, scope)
             }
             Expr::Prior(inner) => {
                 let Some((prior_scope, shift)) = self.prior_scope.clone() else {
@@ -903,6 +911,157 @@ impl<'a> Binder<'a> {
         })
     }
 
+    /// `wrap_connect_by` adds a hidden column named by each path expression.
+    fn hierarchy_column(&self, expr: &Expr, scope: &Scope) -> Result<BoundExpr, DbError> {
+        let index = scope.resolve(None, &expr.to_string()).map_err(|_| DbError::Oracle {
+            code: 30002,
+            message: "SYS_CONNECT_BY_PATH and CONNECT_BY_ROOT require CONNECT BY".into(),
+        })?;
+        Ok(BoundExpr::Column {
+            index,
+            data_type: scope.columns[index].data_type.clone(),
+        })
+    }
+
+    /// The `DBMS_LOB` readers, which are the string builtins on this engine's
+    /// character values. `SUBSTR` takes the amount before the offset.
+    fn bind_dbms_lob(
+        &mut self,
+        function: &sqlparser::ast::Function,
+        name: &str,
+        scope: &Scope,
+    ) -> Result<BoundExpr, DbError> {
+        let mut args = self.function_args(function, scope)?;
+        let func = match (name, args.len()) {
+            ("GETLENGTH", 1) => ScalarFunc::Length,
+            ("INSTR", 2..=4) => ScalarFunc::Instr,
+            ("SUBSTR", 1..=3) => {
+                let amount = if args.len() > 1 {
+                    args.remove(1)
+                } else {
+                    BoundExpr::Literal(Value::Int64(32767))
+                };
+                if args.len() == 1 {
+                    args.push(BoundExpr::Literal(Value::Int64(1)));
+                }
+                args.push(amount);
+                ScalarFunc::Substr
+            }
+            _ => {
+                return Err(DbError::Unsupported(format!(
+                    "DBMS_LOB.{name} is not supported"
+                )));
+            }
+        };
+        Ok(BoundExpr::Scalar { func, args })
+    }
+
+    fn is_ordered_aggregate(&self, name: &str) -> bool {
+        matches!(self.config.dialect, Dialect::Oracle)
+            && matches!(
+                name,
+                "LISTAGG" | "MEDIAN" | "PERCENTILE_CONT" | "PERCENTILE_DISC"
+            )
+    }
+
+    fn bind_ordered_aggregate(
+        &mut self,
+        function: &sqlparser::ast::Function,
+        name: &str,
+        scope: &Scope,
+    ) -> Result<AggregateSpec, DbError> {
+        if function.filter.is_some() || function.null_treatment.is_some() {
+            return Err(DbError::Unsupported(format!(
+                "{name} with FILTER or NULL treatment is not supported"
+            )));
+        }
+        let mut args = self.function_args(function, scope)?;
+        let wrong_arguments = || DbError::Oracle {
+            code: 909,
+            message: format!("invalid number of arguments to {name}"),
+        };
+        let keys = function
+            .within_group
+            .iter()
+            .map(|key| {
+                let desc = key.options.asc == Some(false);
+                Ok(WindowOrderKey {
+                    expr: self.bind(&key.expr, scope)?,
+                    desc,
+                    nulls_first: key
+                        .options
+                        .nulls_first
+                        .unwrap_or_else(|| self.config.dialect.default_nulls_first(desc)),
+                })
+            })
+            .collect::<Result<Vec<_>, DbError>>()?;
+        let distinct = matches!(
+            &function.args,
+            FunctionArguments::List(list)
+                if matches!(list.duplicate_treatment, Some(sqlparser::ast::DuplicateTreatment::Distinct))
+        );
+        let (func, arg, separator, fraction, keys) = match name {
+            "LISTAGG" => {
+                if args.is_empty() || args.len() > 2 {
+                    return Err(wrong_arguments());
+                }
+                let separator = match args.get(1) {
+                    None | Some(BoundExpr::Literal(Value::Null)) => String::new(),
+                    Some(BoundExpr::Literal(Value::Varchar(text))) => text.clone(),
+                    Some(_) => {
+                        return Err(DbError::Unsupported(
+                            "the LISTAGG delimiter must be a literal".into(),
+                        ));
+                    }
+                };
+                (AggregateFunc::ListAgg, args.swap_remove(0), separator, 0.0, keys)
+            }
+            "MEDIAN" => {
+                if args.len() != 1 || !keys.is_empty() {
+                    return Err(wrong_arguments());
+                }
+                let arg = args.remove(0);
+                let keys = vec![WindowOrderKey {
+                    expr: arg.clone(),
+                    desc: false,
+                    nulls_first: false,
+                }];
+                let func = AggregateFunc::Percentile { continuous: true };
+                (func, arg, String::new(), 0.5, keys)
+            }
+            _ => {
+                if args.len() != 1 || keys.len() != 1 {
+                    return Err(wrong_arguments());
+                }
+                let fraction = match &args[0] {
+                    BoundExpr::Literal(Value::Int64(v)) => Some(*v as f64),
+                    BoundExpr::Literal(Value::Decimal(v)) => Some(v.to_f64()),
+                    BoundExpr::Literal(Value::Float64(v)) => Some(*v),
+                    _ => None,
+                }
+                .filter(|v| (0.0..=1.0).contains(v))
+                .ok_or_else(|| DbError::Oracle {
+                    code: 30493,
+                    message: format!("{name} takes a constant between 0 and 1"),
+                })?;
+                let func = AggregateFunc::Percentile {
+                    continuous: name == "PERCENTILE_CONT",
+                };
+                (func, keys[0].expr.clone(), String::new(), fraction, keys)
+            }
+        };
+        Ok(AggregateSpec {
+            func,
+            arg: Some(Box::new(arg)),
+            distinct,
+            ordered: Some(Box::new(OrderedAggregate {
+                separator,
+                fraction,
+                keys,
+            })),
+        })
+    }
+
     /// Bind `f(args) OVER (...)`: the call is recorded and replaced by the
     /// column the window operator appends for it.
     fn bind_window(
@@ -939,7 +1098,14 @@ impl<'a> Binder<'a> {
         // Windows do not nest: `self.windows` stays taken while the operands
         // bind, so an inner OVER fails above.
         let wildcard = function_arg_is_wildcard(function);
-        let mut args = self.function_args(function, scope)?;
+        let ordered = self
+            .is_ordered_aggregate(name)
+            .then(|| self.bind_ordered_aggregate(function, name, scope))
+            .transpose()?;
+        let mut args = match ordered {
+            Some(_) => Vec::new(),
+            None => self.function_args(function, scope)?,
+        };
         if wildcard {
             args.clear();
         }
@@ -1009,6 +1175,23 @@ impl<'a> Binder<'a> {
             }
         };
 
+        if let Some(aggregate) = ordered {
+            if !order.is_empty() || frame.is_some() {
+                return Err(invalid("ORDER BY is not allowed in this OVER clause"));
+            }
+            let data_type = BoundExpr::Aggregate(aggregate.clone()).data_type();
+            let index = base + windows.len();
+            windows.push(WindowSpec {
+                func: WindowFunc::Aggregate(Box::new(aggregate)),
+                args: Vec::new(),
+                partition,
+                order,
+                frame,
+                data_type: data_type.clone(),
+            });
+            self.windows = Some((base, windows));
+            return Ok(BoundExpr::Column { index, data_type });
+        }
         let aggregate = match name {
             "COUNT" => Some(AggregateFunc::Count),
             "SUM" => Some(AggregateFunc::Sum),
@@ -1043,6 +1226,7 @@ impl<'a> Binder<'a> {
                 func,
                 arg: args.first().cloned().map(Box::new),
                 distinct,
+                ordered: None,
             };
             let data_type = BoundExpr::Aggregate(aggregate.clone()).data_type();
             (WindowFunc::Aggregate(Box::new(aggregate)), data_type)
@@ -1114,6 +1298,17 @@ impl<'a> Binder<'a> {
         // particular, MySQL-style lower-case identifier folding must not make
         // built-in functions unreachable.
         let name = name_part.value.to_uppercase();
+        if matches!(self.config.dialect, Dialect::Oracle)
+            && function.name.0.len() == 2
+            && function.name.0[0]
+                .as_ident()
+                .is_some_and(|ident| ident.value.eq_ignore_ascii_case("DBMS_LOB"))
+        {
+            return self.bind_dbms_lob(function, &name, scope);
+        }
+        if matches!(self.config.dialect, Dialect::Oracle) && name == "SYS_CONNECT_BY_PATH" {
+            return self.hierarchy_column(&Expr::Function(function.clone()), scope);
+        }
         if let Some(over) = &function.over {
             return self.bind_window(function, &name, over, scope);
         }
@@ -1153,7 +1348,14 @@ impl<'a> Binder<'a> {
                 func,
                 arg: args.pop().map(Box::new),
                 distinct,
+                ordered: None,
             }));
+        }
+
+        if self.is_ordered_aggregate(&name) {
+            return Ok(BoundExpr::Aggregate(
+                self.bind_ordered_aggregate(function, &name, scope)?,
+            ));
         }
 
         // SYS_CONTEXT resolves session-fixed values at bind time — the

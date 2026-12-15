@@ -68,6 +68,7 @@ pub(crate) enum PhysicalPlan {
         nocycle: bool,
         has_prior: bool,
         scan_width: usize,
+        extras: Box<super::logical::HierarchyExtras>,
         output_schema: Vec<ColumnMeta>,
     },
     MergeJoin {
@@ -278,11 +279,13 @@ fn build_node(
             nocycle,
             has_prior,
             scan_width,
-            ..
+            extras,
+            output_schema,
         } => {
             let child = build_node(*input, ctx, None)?;
             Box::new(
                 ConnectByExec::new(child, condition, start_with, nocycle, has_prior, scan_width)
+                    .with_extras(*extras, output_schema)
                     .with_limits(limits()),
             )
         }

@@ -287,6 +287,12 @@ impl BoundExpr {
                 .unwrap_or(DataType::Varchar { max_len: None }),
             Self::Aggregate(spec) => match spec.func {
                 AggregateFunc::Count => DataType::Int64,
+                AggregateFunc::ListAgg => DataType::Varchar { max_len: None },
+                AggregateFunc::Percentile { continuous: true } => DataType::number(),
+                AggregateFunc::Percentile { continuous: false } => spec
+                    .arg
+                    .as_ref()
+                    .map_or(DataType::number(), |arg| arg.data_type()),
                 AggregateFunc::Sum | AggregateFunc::Avg => DataType::Decimal {
                     precision: None,
                     scale: None,
@@ -522,7 +528,7 @@ pub fn child_exprs(expr: &BoundExpr) -> Vec<&BoundExpr> {
             }
             out
         }
-        BoundExpr::Aggregate(spec) => spec.arg.as_deref().into_iter().collect(),
+        BoundExpr::Aggregate(spec) => spec.inputs().collect(),
         BoundExpr::Literal(_) | BoundExpr::Column { .. } | BoundExpr::AggregateRef(_) => Vec::new(),
     }
 }
@@ -575,6 +581,9 @@ pub fn collect_aggregates(expr: &BoundExpr, specs: &mut Vec<AggregateSpec>) -> B
             let mut spec = spec.clone();
             if let Some(arg) = &spec.arg {
                 spec.arg = Some(Box::new(collect_aggregates(arg, specs)));
+            }
+            for key in spec.ordered.iter_mut().flat_map(|o| o.keys.iter_mut()) {
+                key.expr = collect_aggregates(&key.expr, specs);
             }
             specs.push(spec);
             BoundExpr::AggregateRef(specs.len() - 1)
@@ -846,7 +855,7 @@ pub fn materialize_sequence_refs(
             else_result: else_result.as_deref().map(m).transpose()?.map(Box::new),
         },
         BoundExpr::Aggregate(spec) => {
-            if spec.arg.as_deref().is_some_and(contains_sequence_ref) {
+            if spec.inputs().any(contains_sequence_ref) {
                 return Err(DbError::Internal(
                     "sequence reference reached materialization inside an aggregate".into(),
                 ));

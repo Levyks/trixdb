@@ -365,8 +365,8 @@ pub(crate) fn collect_expr_columns(expr: &BoundExpr, out: &mut Vec<usize>) {
             // Ordinarily replaced by ordinal references before execution, but
             // retaining the argument columns costs nothing and keeps a stray
             // aggregate correct.
-            if let Some(arg) = &spec.arg {
-                collect_expr_columns(arg, out);
+            for input in spec.inputs() {
+                collect_expr_columns(input, out);
             }
         }
         BoundExpr::Literal(_) | BoundExpr::SequenceRef { .. } | BoundExpr::AggregateRef(_) => {}
