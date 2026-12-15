@@ -127,3 +127,100 @@ The reports contain no `sqlite-memory` rows, so no in-memory SQLite comparison i
 | aggregate_group_by | 1,441 | 1,270 | -11.8% |
 | transfer_txn_2_updates_1_insert | 8,698 | 6,444 | -25.9% |
 | join_audit_count | 79,156 | 71,702 | -9.4% |
+
+## Goal 3 optimization pass (branch goal3-optimize, 2026-12-14)
+
+Work stopped on request after the mapped problems; the architecture ceiling
+was not reached and is not claimed.
+
+Raw reports: [baseline](goal1-bench/goal3-baseline.md) at `d621887`,
+[final](goal1-bench/goal3-final.md) at `ae0880e`. Both are full runs with min,
+p50, p95 and p99. The baseline was taken on a quiet machine; the final run was
+on a shared one, and SQLite's own timings moved between them, so small changes
+in ratio are noise. Allocations and RSS were not measured.
+
+### Before and after (p50 microseconds, ratio TrixDB / SQLite)
+
+| workload | mem TrixDB | mem ratio | file TrixDB | file ratio |
+|---|---|---|---|---|
+| point_pk_prepared | 3.99 -> 3.32 | 4.88x -> 4.59x | 4.77 -> 4.10 | 1.57x -> 1.59x |
+| point_pk_text | 3.92 -> 3.86 | 4.77x -> 4.85x | 4.75 -> 4.68 | 1.51x -> 1.57x |
+| point_pk_literal_text | 29.35 -> 21.62 | 10.90x -> 8.10x | 30.45 -> 22.66 | 6.17x -> 4.78x |
+| secondary_unique_lookup | 5.28 -> 5.20 | 4.62x -> 4.79x | 6.63 -> 6.52 | 1.98x -> 2.03x |
+| secondary_multi_lookup | 23.99 -> 23.12 | 6.38x -> 6.42x | 25.00 -> 23.91 | 4.08x -> 4.14x |
+| topk_range_filter | 9770.94 -> 72.85 | 617x -> 5.71x | 10182.56 -> 81.18 | 589x -> 5.30x |
+| wide_projected_scan | 3917.10 -> 1871.90 | 9.40x -> 4.34x | 4538.20 -> 2381.50 | 10.63x -> 5.52x |
+| join_selective_topk | 25824.90 -> 416.70 | 166x -> 3.82x | 27182.40 -> 529.20 | 212x -> 4.81x |
+| join_10k_x_2k | 25099.20 -> 6342.90 | 8.17x -> 2.12x | 25722.70 -> 6857.60 | 8.72x -> 2.26x |
+| report_leftjoin_groupby_having | 11713.20 -> 9189.40 | 3.64x -> 2.88x | 13606.30 -> 9896.70 | 4.07x -> 3.19x |
+| exists_semijoin | failed -> 1850.80 | n/a -> 1.11x | failed -> 2493.60 | n/a -> 1.48x |
+| window_row_number | 7518.90 -> 4979.60 | 1.23x -> 0.90x | 8070.10 -> 5451.00 | 1.27x -> 0.99x |
+| window_top3_per_group | 7713.60 -> 5177.60 | 1.26x -> 0.93x | 8177.50 -> 5725.90 | 1.37x -> 1.03x |
+| insert_single | 22.90 -> 16.88 | 3.05x -> 3.09x | 1392.50 -> 1239.68 | 1.61x -> 1.52x |
+| insert_single_read_committed | 24.75 -> 23.09 | 3.03x -> 4.03x | 1790.32 -> 1183.80 | 1.82x -> 1.51x |
+| insert_batch_1000 | 8.76 -> 8.01 | 5.63x -> 5.82x | 53.44 -> 43.78 | 7.30x -> 6.92x |
+| update_nonindexed | 18.01 -> 19.13 | 3.64x -> 4.65x | 1155.29 -> 1541.07 | 1.45x -> 1.59x |
+| update_indexed | 38.03 -> 22.69 | 4.99x -> 4.29x | 1441.12 -> 1216.24 | 1.74x -> 1.66x |
+| delete_indexed_range | 405.75 -> 180.45 | 7.63x -> 3.14x | 3195.20 -> 5446.20 | 2.77x -> 1.20x |
+| mixed_80_20_t1 | 7.47 -> 5.43 | 3.05x -> 3.68x | 644.41 -> 312.18 | 1.62x -> 1.44x |
+| mixed_80_20_t4 | 6.66 -> 5.34 | 1.67x -> 1.97x | 582.01 -> 424.61 | 0.61x -> 0.76x |
+| mixed_80_20_t8 | 6.79 -> 5.80 | 1.32x -> 1.79x | 223.48 -> 195.78 | 0.29x -> 0.38x |
+
+File-backed write timings are dominated by fsync and swung by more than the
+effect of any change here (SQLite's delete p50 went from 1155 to 4544 us).
+
+### What changed
+
+- In-scan predicate filtering; unread columns are skipped without building
+  values (12-column row, 2 read: 243 -> 73 ns in a probe).
+- ORDER BY satisfied by primary key or index order with early stop; bounded
+  top-N sort.
+- Unique-key lookup joins; pushdown of filters that cannot fail below joins.
+- Equality-correlated EXISTS / NOT EXISTS / IN and uncorrelated IN / NOT IN as
+  hash semi-joins; prepared statements can run subqueries.
+- Plain queries and DML skip the DDL preprocessing passes (parse about 30 ->
+  18 us in a probe).
+- Transaction write buffer shared with read views instead of copied
+  (in-transaction delete about 18 -> 3.7 us per row).
+- In-memory tree removal no longer copies unshared nodes (delete commit about
+  12 -> 4 us per row).
+
+### Mapped and not fixed
+
+- Generic planning costs about 14 of 16 us for a small non-unique lookup
+  (bind about 7.5, optimize 0.7-1.9, lower 2.5-4, build 0.8-1.5). This is why
+  secondary_multi_lookup did not move. No plan caching was added.
+- Literal-text statements are still parsed and planned on every execution.
+- Batched and single-row insert paths were not reworked.
+- Point lookups remain about 4.6-4.9x in memory.
+- Join and aggregate keys are still `Vec<Value>` with per-row allocation.
+- Wide projected scans remain 4-5x; top-K and selective joins about 4-6x.
+
+None of these has been shown to be architectural. The redb copy-on-write tree
+and typed `Value` execution are plausible floors, but no profile here isolates
+them.
+
+### Rejected
+
+- Running EXISTS as a semi-join from the first outer row: probing per row is
+  cheaper when the correlated column is indexed and few rows are asked for, so
+  the first 16 rows probe and the hash set is built afterwards.
+
+### P8 item status
+
+| item | status |
+|---|---|
+| P8.1 prepared overhead | partial: parse gating only; no unique-point cursor specialization; streaming of unbounded ORDER BY not separately verified |
+| P8.2 borrowed decode | partial: column skipping and in-scan filtering; no borrowed cells and no width/type sweep |
+| P8.3 file join instrumentation | not done |
+| P8.4 streaming merge join | not done (lookup joins and ordered scans added instead) |
+| P8.5 statistics and costing | not done |
+| P8.6 J1-J4 acceptance | not done |
+| P8.7 write programs | partial: write buffer and tree removal; insert batch unchanged |
+| P8.8 writer concurrency | not done beyond the mixed workload |
+| P8.9 readers and memory growth | not done |
+| P8.10 commit tail | not done |
+| P8.11 consumer gates | not done |
+| P8.12 final comparison | partial: one paired run; no extra candidate implemented |
+| P8.13 metadata workloads | not done |
+| P8.14 feature cost | not done |

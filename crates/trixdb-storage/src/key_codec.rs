@@ -564,16 +564,25 @@ impl PostcardValueCursor<'_> {
         self.take(len)
     }
 
-    /// Advance past one value without reading it: the lengths are checked,
-    /// the content of a column no one asked for is not.
+    /// Advance past one value without building it. Booleans and text are
+    /// still validated, so a damaged row fails whichever columns are read.
     fn skip(&mut self) -> Result<(), DbError> {
         let variant = self.byte()?;
         match variant {
             0 => Ok(()),
-            1 => self.byte().map(drop),
+            1 => match self.byte()? {
+                0 | 1 => Ok(()),
+                _ => Err(DbError::Storage("invalid boolean row value".into())),
+            },
             2 | 6 | 9 | 10 | 11 => self.skip_varint(),
             3 => self.take(8).map(drop),
-            4 | 5 | 7 => self.bytes_with_len().map(drop),
+            4 => std::str::from_utf8(self.bytes_with_len()?)
+                .map(drop)
+                .map_err(|_| DbError::Storage("decimal row value is not valid UTF-8".into())),
+            5 => std::str::from_utf8(self.bytes_with_len()?)
+                .map(drop)
+                .map_err(|_| DbError::Storage("varchar row value is not valid UTF-8".into())),
+            7 => self.bytes_with_len().map(drop),
             8 => {
                 self.skip_varint()?;
                 self.skip_varint()
@@ -1060,6 +1069,20 @@ mod tests {
                 decode_row_projected_reuse(&encoded, &needed, &mut reused).unwrap();
                 assert_eq!(reused, decode_row_projected(&encoded, &needed).unwrap());
             }
+        }
+    }
+
+    #[test]
+    fn skipped_columns_are_still_validated() {
+        let mut text = encode_row(&[Value::Varchar("ab".into()), Value::Int64(1)]).unwrap();
+        // version, column count, variant, length, then the first text byte.
+        text[4] = 0xff;
+        let mut boolean = encode_row(&[Value::Bool(true), Value::Int64(1)]).unwrap();
+        boolean[3] = 7;
+        for damaged in [text, boolean] {
+            let needed = [false, true];
+            assert!(decode_row_projected(&damaged, &needed).is_err());
+            assert!(decode_row_projected_reuse(&damaged, &needed, &mut Vec::new()).is_err());
         }
     }
 
