@@ -21,8 +21,7 @@ use super::logical::{
 use super::physical::{PhysicalPlan, PhysicalQuery, PhysicalScanSpec};
 use super::subquery::build_subquery_evaluator;
 use super::{
-    PartitionScanTrace, QueryColumnUsage, ReadContext, needed_columns_for_table,
-    output_reachability_for_table,
+    PartitionScanTrace, QueryColumnUsage, ReadContext,
 };
 
 struct LoweredNode {
@@ -798,10 +797,7 @@ fn lower_join(
             let start = trixdb_storage::key_codec::index_prefix(plan.table.id, index.id);
             let end = trixdb_storage::key_codec::prefix_successor(&start)
                 .unwrap_or_else(|| trixdb_storage::key_codec::row_prefix_end(plan.table.id));
-            let needed_columns =
-                needed_columns_for_table(&plan.table, &plan.qualifier, column_usage);
-            let output_reachable =
-                output_reachability_for_table(&plan.table, &plan.qualifier, column_usage);
+            let (needed_columns, output_reachable) = right_columns(&right, &plan.table);
             let scan = LazyScan::with_covering_layout(
                 Arc::clone(ctx.frozen),
                 Arc::clone(&plan.table),
@@ -860,8 +856,7 @@ fn lower_join(
                 if let Some(instr) = &ctx.instr {
                     instr.stats.count(&instr.stats.join_lookup_scans, 1);
                 }
-                let needed_columns =
-                    needed_columns_for_table(&lookup.table, &lookup.qualifier, column_usage);
+                let (needed_columns, _) = right_columns(&right, &lookup.table);
                 return Ok(LoweredNode {
                     plan: PhysicalPlan::LookupJoin {
                         left: Box::new(l.plan),
@@ -910,10 +905,7 @@ fn lower_join(
                 None,
                 ctx.instr.as_deref(),
             )?;
-            let needed_columns =
-                needed_columns_for_table(&plan.table, &plan.qualifier, column_usage);
-            let output_reachable =
-                output_reachability_for_table(&plan.table, &plan.qualifier, column_usage);
+            let (needed_columns, output_reachable) = right_columns(&right, &plan.table);
             let left_key_types: Vec<DataType> = plan
                 .left_keys
                 .iter()
@@ -998,6 +990,18 @@ fn mark_count_only(plan: &mut LogicalPlan) {
             ..
         } => candidate.count_only = true,
         _ => {}
+    }
+}
+
+/// The columns a join must decode from its right table, and those that can
+/// reach the output. Binding decided both with the query that names the table,
+/// which for a view or derived table is not the statement's own text.
+fn right_columns(right: &LogicalPlan, table: &TableDef) -> (Option<Vec<bool>>, Vec<bool>) {
+    match right {
+        LogicalPlan::TableScan(scan) if scan.table.id == table.id => {
+            (scan.needed_columns.clone(), scan.output_reachable.clone())
+        }
+        _ => (None, vec![true; table.columns.len()]),
     }
 }
 
@@ -1087,7 +1091,6 @@ fn check_merge_join(
 
 struct UniqueLookupPlan {
     table: Arc<TableDef>,
-    qualifier: String,
     key: UniqueKey,
     left_keys: Vec<usize>,
     residual: Option<BoundExpr>,
@@ -1167,7 +1170,6 @@ fn check_unique_lookup(
     Some(UniqueLookupPlan {
         left_keys: pairs.iter().map(|pair| left_keys[*pair]).collect(),
         table,
-        qualifier: cand.qualifier.clone(),
         key,
         residual,
     })

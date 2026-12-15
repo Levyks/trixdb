@@ -298,6 +298,40 @@ fn join_fixture(session: &mut Session) -> (Vec<Order>, Vec<Customer>) {
     (orders, custs)
 }
 
+/// The outer statement never names the columns a view, derived table or
+/// `WITH` query reads internally; the join must still decode them.
+#[test]
+fn joins_inside_views_and_subqueries_keep_their_columns() {
+    let engine = Engine::in_memory().unwrap();
+    let mut session = engine.session(SessionConfig::oracle());
+    join_fixture(&mut session);
+    for on in ["c.id = o.cust_id", "c.code = o.cust_id"] {
+        for join in ["JOIN", "LEFT JOIN"] {
+            let body = format!(
+                "SELECT o.id AS order_id, c.region AS area FROM ord o {join} cust c ON {on}"
+            );
+            let expected = query(
+                &mut session,
+                &format!(
+                    "SELECT o.id, c.region FROM ord o {join} cust c ON {on} ORDER BY o.id"
+                ),
+            );
+            assert!(
+                expected.iter().any(|row| row[1] != "NULL"),
+                "{join} {on}: the fixture must match something"
+            );
+            run(&mut session, &format!("CREATE OR REPLACE VIEW order_area AS {body}"));
+            for wrapped in [
+                "SELECT order_id, area FROM order_area ORDER BY order_id".to_string(),
+                format!("SELECT order_id, area FROM ({body}) ORDER BY order_id"),
+                format!("WITH q AS ({body}) SELECT order_id, area FROM q ORDER BY order_id"),
+            ] {
+                assert_eq!(query(&mut session, &wrapped), expected, "{wrapped}");
+            }
+        }
+    }
+}
+
 #[test]
 fn unique_lookup_joins_match_a_nested_loop() {
     let engine = Engine::in_memory().unwrap();
