@@ -7,7 +7,6 @@
 
 mod convert;
 mod session;
-pub mod stream;
 
 use std::net::SocketAddr;
 use std::sync::Arc;

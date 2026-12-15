@@ -132,14 +132,7 @@ impl MemoryTemplate {
     }
 }
 
-pub mod v2;
-
 impl Database {
-    /// Fallible builder for configuring durability and options (G18).
-    pub fn builder() -> v2::DatabaseBuilder {
-        v2::DatabaseBuilder::new()
-    }
-
     /// Open or create a persistent database rooted at `path`.
     #[cfg(feature = "redb")]
     pub fn open(path: impl AsRef<Path>) -> Result<Self, DbError> {

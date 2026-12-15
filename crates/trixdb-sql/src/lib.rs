@@ -38,7 +38,6 @@ pub mod mysql_type;
 pub(crate) mod routine;
 pub(crate) mod trigger;
 mod upsert;
-pub mod validity;
 pub mod values;
 pub mod security;
 pub mod sysrel;

@@ -1,8 +1,6 @@
 //! Shared types and structured errors for TrixDB.
 
 pub mod codes;
-pub mod diagnostic;
-pub mod domain;
 mod error;
 mod number;
 mod partition;

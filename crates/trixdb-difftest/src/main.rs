@@ -5,7 +5,6 @@
 
 mod case;
 mod r#gen;
-pub mod matrix;
 mod mysql;
 mod mysql_sandbox;
 mod oracle;

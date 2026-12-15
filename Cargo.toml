@@ -3,14 +3,6 @@ resolver = "3"
 members = [
     "crates/trixdb-core",
     "crates/trixdb-storage",
-    "crates/trixdb-ir",
-    "crates/trixdb-catalog",
-    "crates/trixdb-rowstore",
-    "crates/trixdb-planner",
-    "crates/trixdb-executor",
-    "crates/trixdb-dialect-oracle",
-    "crates/trixdb-dialect-mysql",
-    "crates/trixdb-engine",
     "crates/trixdb-sql",
     "crates/trixdb-server-tns",
     "crates/trixdb-server-mysql",
@@ -27,14 +19,6 @@ repository = "https://github.com/Levyks/trixdb"
 [workspace.dependencies]
 trixdb-core = { version = "0.1.0", path = "crates/trixdb-core" }
 trixdb-storage = { version = "0.1.0", path = "crates/trixdb-storage", default-features = false }
-trixdb-ir = { version = "0.1.0", path = "crates/trixdb-ir" }
-trixdb-catalog = { version = "0.1.0", path = "crates/trixdb-catalog" }
-trixdb-rowstore = { version = "0.1.0", path = "crates/trixdb-rowstore" }
-trixdb-planner = { version = "0.1.0", path = "crates/trixdb-planner" }
-trixdb-executor = { version = "0.1.0", path = "crates/trixdb-executor" }
-trixdb-dialect-oracle = { version = "0.1.0", path = "crates/trixdb-dialect-oracle" }
-trixdb-dialect-mysql = { version = "0.1.0", path = "crates/trixdb-dialect-mysql" }
-trixdb-engine = { version = "0.1.0", path = "crates/trixdb-engine" }
 trixdb-sql = { version = "0.1.0", path = "crates/trixdb-sql", default-features = false }
 trixdb-server-tns = { version = "0.1.0", path = "crates/trixdb-server-tns", default-features = false }
 trixdb-server-mysql = { version = "0.1.0", path = "crates/trixdb-server-mysql" }
