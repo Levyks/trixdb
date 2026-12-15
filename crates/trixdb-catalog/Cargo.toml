@@ -1,0 +1,14 @@
+[package]
+name = "trixdb-catalog"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Versioned immutable catalog, persisted definition contexts, and copy-based upgrades for TrixDB"
+
+[dependencies]
+trixdb-core.workspace = true
+trixdb-storage.workspace = true
+trixdb-ir.workspace = true
+postcard.workspace = true
+serde.workspace = true
