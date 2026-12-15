@@ -352,7 +352,13 @@
       "trixdb_core::ColumnMeta",
       "trixdb_core::DataType",
       "trixdb_core::DbError",
+      "trixdb_core::Diagnostic",
+      "trixdb_core::Fault",
+      "trixdb_core::FaultContext",
       "trixdb_core::Dialect",
+      "trixdb_core::Phase",
+      "trixdb_core::Retry",
+      "trixdb_core::Vendor",
       "trixdb_core::Row",
       "trixdb_core::Value"
     ],

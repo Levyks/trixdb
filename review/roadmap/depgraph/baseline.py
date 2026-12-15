@@ -20,7 +20,7 @@ from . import enforce
 
 # Highest baseline epoch this code accepts. Raising it is a reviewed code change:
 # a file that carries a higher epoch fails, whatever reason it gives.
-PERMITTED_EPOCH = 3
+PERMITTED_EPOCH = 4
 
 
 class BaselineError(Exception):

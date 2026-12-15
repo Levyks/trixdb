@@ -12,7 +12,7 @@
   "module-external": 12,
   "scan-gap": 0,
   "unmapped-package": 0,
-  "facade-reexport": 21
+  "facade-reexport": 23
  },
  "exceptions": [
   {
@@ -302,6 +302,24 @@
    "owner_goal": "G18",
    "removal_milestone": "G18 complete: facade exposes only the redesigned public API",
    "reason": "public re-export of an internal item"
+  },
+  {
+   "id": "facade-reexport:trixdb->trixdb_sql::dialect::mysql",
+   "category": "facade-reexport",
+   "from": "trixdb",
+   "to": "trixdb_sql::dialect::mysql",
+   "owner_goal": "G18",
+   "removal_milestone": "G18 complete: facade exposes only the redesigned public API",
+   "reason": "embedded rendering entry until the G18 facade exposes it directly"
+  },
+  {
+   "id": "facade-reexport:trixdb->trixdb_sql::dialect::oracle",
+   "category": "facade-reexport",
+   "from": "trixdb",
+   "to": "trixdb_sql::dialect::oracle",
+   "owner_goal": "G18",
+   "removal_milestone": "G18 complete: facade exposes only the redesigned public API",
+   "reason": "embedded rendering entry until the G18 facade exposes it directly"
   },
   {
    "id": "facade-reexport:trixdb->trixdb_sql::prepared",
@@ -1852,7 +1870,7 @@
    "reason": "server -> sql-monolith is not an allowed edge"
   }
  ],
- "epoch": 3,
+ "epoch": 4,
  "resets": [
   {
    "epoch": 2,
@@ -1861,6 +1879,10 @@
   {
    "epoch": 3,
    "reason": "Single reviewed reset after merges 3-9 (ext-core, G04, G03, ir-ops, G06-G09). Accepted: (1) module map rights and subquery_runner -> engine, so their module edges (dml/planner -> rights/subquery_runner) are tracked exceptions (subquery_runner is the engine-side implementation of the IR port and disappears in G16); (2) trixdb_core::Dialect is a facade value type, added to the facade public_items allowlist (moved from the former trixdb_sql::Dialect re-export); (3) ListenerAuth, TokioTcpListener, SmolTcpListener facade re-exports, owner G18; (4) futures-* reached from trixdb-core, trixdb-ir and trixdb-storage through chrono -> js-sys (chrono wasm clock binding, not an async runtime), owner G10; (5) site growth of account->security, sysrel::mysql->sysrel and sysrel::oracle->sysrel (G04 Subject/scan_access imports and G03/G04 rights work), existing owners."
+  },
+  {
+   "epoch": 4,
+   "reason": "embedded rendering entry until the G18 facade exposes it directly (exceptions: facade-reexport trixdb->trixdb_sql::dialect::mysql and ::oracle, owner G18). Also: trixdb_core Diagnostic, Fault, FaultContext, Phase, Retry and Vendor added to the facade public_items allowlist as semantic value types."
   }
  ]
 }
