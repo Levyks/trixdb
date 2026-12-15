@@ -61,6 +61,7 @@ impl CreationContext {
             date_format: None,
             timestamp_format: None,
             time_zone_minutes: 0,
+            time_zone_region: None,
             empty_string_as_null: self.empty_string_as_null,
             autocommit: false,
             last_insert_id: 0,
@@ -84,6 +85,9 @@ pub struct SessionConfig {
     pub timestamp_format: Option<String>,
     /// The session time zone in minutes east of UTC.
     pub time_zone_minutes: i16,
+    /// The IANA region name when the session zone is a named region; the
+    /// offset then varies with the instant (see [`Self::offset_at`]).
+    pub time_zone_region: Option<String>,
     /// Oracle-compatible normalization of `''` to SQL NULL.
     pub empty_string_as_null: bool,
     /// Whether each DML statement commits implicitly.
@@ -100,7 +104,25 @@ pub struct SessionConfig {
     pub operator_budget_bytes: u64,
 }
 
+/// The offset in minutes east of UTC that the IANA region `name` has at
+/// `utc_micros`, or `None` for an unknown region.
+pub fn region_offset_minutes(name: &str, utc_micros: i64) -> Option<i16> {
+    use chrono::{Offset, TimeZone};
+    let zone: chrono_tz::Tz = name.parse().ok()?;
+    let instant = chrono::DateTime::from_timestamp_micros(utc_micros)?;
+    let seconds = zone.offset_from_utc_datetime(&instant.naive_utc()).fix().local_minus_utc();
+    i16::try_from(seconds / 60).ok()
+}
+
 impl SessionConfig {
+    /// The session zone's offset at `utc_micros`, following DST for regions.
+    pub fn offset_at(&self, utc_micros: i64) -> i16 {
+        self.time_zone_region
+            .as_deref()
+            .and_then(|region| region_offset_minutes(region, utc_micros))
+            .unwrap_or(self.time_zone_minutes)
+    }
+
     pub fn oracle() -> Self {
         Self {
             dialect: Dialect::Oracle,
@@ -109,6 +131,7 @@ impl SessionConfig {
             date_format: None,
             timestamp_format: None,
             time_zone_minutes: 0,
+            time_zone_region: None,
             empty_string_as_null: true,
             autocommit: false,
             last_insert_id: 0,
@@ -124,6 +147,7 @@ impl SessionConfig {
             date_format: None,
             timestamp_format: None,
             time_zone_minutes: 0,
+            time_zone_region: None,
             empty_string_as_null: false,
             autocommit: true,
             last_insert_id: 0,

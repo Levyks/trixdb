@@ -2084,7 +2084,6 @@ mod tests {
     #[test]
     fn oracle_enforcement_changing_states_fail_honestly() {
         for (sql, state) in [
-            ("CREATE TABLE t (id NUMBER NOT NULL DISABLE)", "DISABLE"),
             ("CREATE TABLE t (id NUMBER PRIMARY KEY DISABLE VALIDATE)", "DISABLE"),
             ("CREATE TABLE t (id NUMBER, CONSTRAINT ck CHECK (id > 0) NOVALIDATE)", "NOVALIDATE"),
         ] {
@@ -2095,6 +2094,18 @@ mod tests {
                 "{sql}: expected `{state}` in error, got {text}"
             );
         }
+    }
+
+    #[test]
+    fn unnamed_not_null_disable_parses_as_no_constraint() {
+        parse_statement("CREATE TABLE t (id NUMBER NOT NULL DISABLE)", Dialect::Oracle).unwrap();
+        // A named one still carries a state this engine cannot store.
+        let err = parse_statement(
+            "CREATE TABLE t (id NUMBER CONSTRAINT nn NOT NULL DISABLE)",
+            Dialect::Oracle,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("DISABLE"), "{err}");
     }
 
     #[test]

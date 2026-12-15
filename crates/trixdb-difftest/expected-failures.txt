@@ -17,10 +17,6 @@ plsql::function_param_anchored_type  # stored program units (CREATE FUNCTION/PRO
 pseudocolumns_session::alter_session_current_schema_changes_userenv  # there is no SYS user; CURRENT_SCHEMA can only name an existing user
 pseudocolumns_session::harmless_alter_session_setting_is_accepted  # ALTER SESSION SET SQL_TRACE is rejected rather than silently ignored
 schemas::get_ddl_resolves_in_the_user_schema  # DBMS_METADATA.GET_DDL is not callable as a SQL function
-time_zones::alter_session_set_time_zone_region  # time zone region names are not supported, only UTC and fixed offsets
-time_zones::plain_timestamp_is_not_shifted  # time zone region names are not supported, only UTC and fixed offsets
-time_zones::timestamptz_binary_value_follows_session_zone  # time zone region names are not supported, only UTC and fixed offsets
-time_zones::timestamptz_rendered_in_session_zone  # time zone region names are not supported, only UTC and fixed offsets
 triggers::after_insert_trigger_writes_audit_row  # row and INSTEAD OF triggers are not implemented (CREATE TRIGGER is rejected)
 triggers::before_insert_row_trigger_modifies_new  # row and INSTEAD OF triggers are not implemented (CREATE TRIGGER is rejected)
 triggers::before_insert_trigger_multi_event  # row and INSTEAD OF triggers are not implemented (CREATE TRIGGER is rejected)

@@ -241,6 +241,7 @@ pub(super) fn scalar_data_type(func: ScalarFunc, args: &[BoundExpr]) -> DataType
                 fraction_precision: 6,
             },
             OracleFunc::NumToYmInterval => DataType::IntervalYm { precision: 9 },
+            OracleFunc::AtTimeZone => DataType::TimestampTz { precision: 6 },
             OracleFunc::ToClob | OracleFunc::RowidEnc => DataType::Varchar { max_len: None },
             OracleFunc::RowidDec => DataType::Varchar { max_len: None },
             OracleFunc::MonthsBetween

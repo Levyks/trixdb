@@ -625,3 +625,31 @@ fn disabled_not_null_is_not_enforced() {
             .is_err()
     );
 }
+
+/// Named IANA regions are valid session zones; unknown ones are ORA-01882.
+#[test]
+fn session_time_zone_accepts_named_regions() {
+    let engine = Engine::in_memory().unwrap();
+    let mut session = engine.session(SessionConfig::oracle());
+    run(&mut session, "ALTER SESSION SET TIME_ZONE = 'America/Sao_Paulo'");
+    assert_eq!(
+        query(&mut session, "SELECT SESSIONTIMEZONE FROM DUAL"),
+        vec![vec!["Varchar(\"America/Sao_Paulo\")".to_string()]]
+    );
+    assert!(
+        session
+            .execute("ALTER SESSION SET TIME_ZONE = 'Mars/Olympus'", &[])
+            .is_err()
+    );
+    run(&mut session, "ALTER SESSION SET TIME_ZONE = '-05:00'");
+    assert_eq!(
+        query(&mut session, "SELECT SESSIONTIMEZONE FROM DUAL"),
+        vec![vec!["Varchar(\"-05:00\")".to_string()]]
+    );
+    let at = query(
+        &mut session,
+        "SELECT TO_CHAR(TIMESTAMP '2026-01-15 12:00:00 +00:00' AT TIME ZONE 'America/Sao_Paulo', 'HH24:MI') FROM DUAL",
+    );
+    // 12:00 UTC is 09:00 in Sao Paulo (UTC-3, no DST in January 2026).
+    assert_eq!(at, vec![vec!["Varchar(\"09:00\")".to_string()]]);
+}

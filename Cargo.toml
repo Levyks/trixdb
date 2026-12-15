@@ -24,6 +24,7 @@ tnswire = { version = "0.1.0", path = "../tnswire", default-features = false }
 async-trait = "0.1"
 bytes = "1"
 chrono = "0.4"
+chrono-tz = "0.10"
 pbkdf2 = "0.12"
 postcard = { version = "1", features = ["alloc"] }
 rand = "0.8"

@@ -358,6 +358,7 @@ pub enum OracleFunc {
     ToClob,
     RowidEnc,
     RowidDec,
+    AtTimeZone,
 }
 
 /// NULL propagation for the CONCAT builtin, fixed at bind time from the

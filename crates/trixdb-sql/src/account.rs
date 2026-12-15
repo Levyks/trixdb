@@ -71,7 +71,7 @@ pub enum SessionSetting {
     DateFormat(String),
     TimestampFormat(String),
     /// Minutes east of UTC.
-    TimeZone(i16),
+    TimeZone(i16, Option<String>),
     Isolation(IsolationSetting),
 }
 
@@ -360,7 +360,7 @@ fn grant(cursor: &mut Cursor, revoke: bool) -> Result<AccountStatement, DbError>
 }
 
 /// `+HH:MM` or `-HH:MM` as minutes east of UTC.
-fn zone_offset(text: &str) -> Option<i16> {
+pub(crate) fn zone_offset(text: &str) -> Option<i16> {
     let (sign, rest) = match text.as_bytes().first()? {
         b'+' => (1, &text[1..]),
         b'-' => (-1, &text[1..]),
@@ -398,15 +398,23 @@ fn alter_session(cursor: &mut Cursor) -> Result<AccountStatement, DbError> {
         "CURRENT_SCHEMA" => SessionSetting::CurrentSchema(single()?),
         "NLS_DATE_FORMAT" => SessionSetting::DateFormat(single()?),
         "NLS_TIMESTAMP_FORMAT" => SessionSetting::TimestampFormat(single()?),
-        "TIME_ZONE" => SessionSetting::TimeZone(if value == "UTC" {
-            0
-        } else {
-            zone_offset(&value).ok_or_else(|| {
-                DbError::Unsupported(format!(
-                    "time zone `{value}`: only UTC and fixed offsets are supported"
-                ))
-            })?
-        }),
+        "TIME_ZONE" => {
+            if value == "UTC" {
+                SessionSetting::TimeZone(0, None)
+            } else if let Some(minutes) = zone_offset(&value) {
+                SessionSetting::TimeZone(minutes, None)
+            } else {
+                let now = chrono::Utc::now().timestamp_micros();
+                let minutes =
+                    crate::config::region_offset_minutes(&value, now).ok_or_else(|| {
+                        DbError::Oracle {
+                            code: 1882,
+                            message: "timezone region not found".into(),
+                        }
+                    })?;
+                SessionSetting::TimeZone(minutes, Some(value.clone()))
+            }
+        }
         "ISOLATION_LEVEL" => SessionSetting::Isolation(match value.to_uppercase().as_str() {
             "READ COMMITTED" => IsolationSetting::ReadCommitted,
             "SERIALIZABLE" => IsolationSetting::Serializable,

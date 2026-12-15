@@ -34,10 +34,6 @@ quoting_identifiers::q_quote_nested_braces  # [memory] columns differ: want [("Q
 quoting_identifiers::q_quote_parens  # [memory] columns differ: want [("Q'(DON'TSTOP)'", "CHAR")] got [("'DON''TSTOP'", "CHAR")]
 quoting_identifiers::q_quote_uppercase_Q  # [memory] columns differ: want [("Q'[UP]'", "CHAR")] got [("'UP'", "CHAR")]
 schemas::get_ddl_resolves_in_the_user_schema  # [memory] outcome differs: want rows:
-time_zones::alter_session_set_time_zone_region  # [memory] setup `ALTER SESSION SET TIME_ZONE = 'America/Sao_Paulo'`: unsupported operation: time zone `America/Sao_Paulo`: only UTC and fixed
-time_zones::plain_timestamp_is_not_shifted  # [memory] setup `ALTER SESSION SET TIME_ZONE = 'America/Sao_Paulo'`: unsupported operation: time zone `America/Sao_Paulo`: only UTC and fixed
-time_zones::timestamptz_binary_value_follows_session_zone  # [memory] setup `ALTER SESSION SET TIME_ZONE = 'America/Sao_Paulo'`: unsupported operation: time zone `America/Sao_Paulo`: only UTC and fixed
-time_zones::timestamptz_rendered_in_session_zone  # [memory] setup `ALTER SESSION SET TIME_ZONE = 'America/Sao_Paulo'`: unsupported operation: time zone `America/Sao_Paulo`: only UTC and fixed
 transactions_concurrency::read_only_transaction_rejects_writes  # [memory] uncommitted state of cc_ro differs: want ORA-01466 at Execute:  got rows: (no rows)
 translator_review::comment_with_apostrophe  # [memory] columns differ: want [("1/*IT'S(+)*/", "NUMBER")] got [("1", "NUMBER")]
 translator_review::outer_join_marker_with_or_is_ora_01719  # [oracle] corpus disagrees with Oracle: expected error ORA-01719; got ORA-25556 at Execute: ORA-25556: A predicate without outer join operato

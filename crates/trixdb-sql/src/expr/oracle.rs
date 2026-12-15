@@ -47,6 +47,7 @@ pub(super) fn eval(
         }
         OracleFunc::Lnnvl => return Ok(Value::Bool(values[0].truthy() != Some(true))),
         OracleFunc::RowidEnc => return rowid_encode(&values),
+        OracleFunc::AtTimeZone => return at_time_zone(&values),
         OracleFunc::RowidDec => return rowid_decode(&values),
         OracleFunc::RegexpReplace => return regexp_replace(&values),
         // NULL optional arguments take their defaults.
@@ -65,7 +66,8 @@ pub(super) fn eval(
         | OracleFunc::Lnnvl
         | OracleFunc::RegexpReplace
         | OracleFunc::RowidEnc
-        | OracleFunc::RowidDec => {
+        | OracleFunc::RowidDec
+        | OracleFunc::AtTimeZone => {
             unreachable!("handled above")
         }
         OracleFunc::MonthsBetween => months_between(&values),
@@ -806,4 +808,37 @@ fn rowid_decode(values: &[Value]) -> Result<Value, DbError> {
         }
         _ => Err(invalid()),
     }
+}
+
+/// `ts AT TIME ZONE zone`: the same instant, expressed in `zone` (a region
+/// name or a `+HH:MM` offset). A zone-less timestamp is read as UTC.
+fn at_time_zone(values: &[Value]) -> Result<Value, DbError> {
+    if values.iter().any(Value::is_null) {
+        return Ok(Value::Null);
+    }
+    let utc_micros = match &values[0] {
+        Value::TimestampTz { utc_micros, .. } => *utc_micros,
+        Value::Timestamp(micros) => *micros,
+        other => {
+            return Err(DbError::Oracle {
+                code: 30084,
+                message: format!("invalid data type for datetime primary: {other:?}"),
+            });
+        }
+    };
+    let zone = text(&values[1])?;
+    let offset_minutes = if zone.eq_ignore_ascii_case("UTC") {
+        0
+    } else if let Some(minutes) = crate::account::zone_offset(&zone) {
+        minutes
+    } else {
+        crate::config::region_offset_minutes(&zone, utc_micros).ok_or_else(|| DbError::Oracle {
+            code: 1882,
+            message: "timezone region not found".into(),
+        })?
+    };
+    Ok(Value::TimestampTz {
+        utc_micros,
+        offset_minutes,
+    })
 }

@@ -749,6 +749,13 @@ impl<'a> Binder<'a> {
                     args: vec![self.bind(expr, scope)?],
                 })
             }
+            Expr::AtTimeZone {
+                timestamp,
+                time_zone,
+            } if matches!(self.config.dialect, Dialect::Oracle) => Ok(BoundExpr::Scalar {
+                func: ScalarFunc::Oracle(super::OracleFunc::AtTimeZone),
+                args: vec![self.bind(timestamp, scope)?, self.bind(time_zone, scope)?],
+            }),
             other => Err(DbError::Unsupported(format!(
                 "unsupported expression `{other}`"
             ))),
@@ -839,6 +846,10 @@ impl<'a> Binder<'a> {
                 // The database stores UTC.
                 "DBTIMEZONE" => {
                     return Ok(BoundExpr::Literal(Value::Varchar("+00:00".into())));
+                }
+                "SESSIONTIMEZONE" if self.config.time_zone_region.is_some() => {
+                    let region = self.config.time_zone_region.clone().unwrap_or_default();
+                    return Ok(BoundExpr::Literal(Value::Varchar(region)));
                 }
                 "SESSIONTIMEZONE" => {
                     let minutes = self.config.time_zone_minutes;
@@ -1689,7 +1700,8 @@ impl<'a> Binder<'a> {
             match name.as_str() {
                 "SYSTIMESTAMP" => return Ok(self.zoned_timestamp(0)),
                 "CURRENT_TIMESTAMP" => {
-                    return Ok(self.zoned_timestamp(self.config.time_zone_minutes));
+                    let offset = self.config.offset_at(self.statement_instant);
+                    return Ok(self.zoned_timestamp(offset));
                 }
                 _ => {}
             }

@@ -9,6 +9,7 @@ trixdb-core.workspace = true
 trixdb-storage.workspace = true
 bytes.workspace = true
 chrono.workspace = true
+chrono-tz.workspace = true
 pbkdf2.workspace = true
 rand.workspace = true
 sha1.workspace = true
