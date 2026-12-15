@@ -1,62 +1,43 @@
 # Implementation record through G20
 
-Use the [continuous assignment](../THROUGH-G20.md). Read the full linked specification for each group. Each checkbox covers the implementation portion of its corresponding letter, including associated exit requirements. Add rows for distinct claims as needed. Record the opening work in [recovery and G03–G04](RECOVERY-G04.md) without duplicating it here.
+[Supervisor instructions](../SUPERVISOR.md) · [Opening work](RECOVERY-G04.md) · [Light verification](../THROUGH-G20.md)
 
-**Resume here** — Completed continuous run through G20 (`3ba7b42`). Pre-G08 baseline commit: `b773fc0`. All 3 focused verification rounds passed (Round 1: 29/29 in `trixdb-sql`; Round 2: 3/3 in `trixdb-sql` with `redb`; Round 3: `trixdb` `g18_g20_round3` passed + `trixdb-server-mysql` & `trixdb-server-tns` compile cleanly). Next: stabilization sprint (remaining crate extractions, full driver/wire integration sweeps, and benchmark baseline runs).
+**Resume here** — Starting source `4562a06`. R1 already completed. Dispatch the opening reviews and keep the current code. The Sonnet recorder updates this line with the latest integrated revision, active owners, outstanding findings and next dispatch.
 
-Check a box only once the work is integrated and reviewed from its real caller. Append one or more indented lines using this format. Replace descriptions with specific observations. A list of new types is insufficient.
+The earlier completion claim is withdrawn. The previous record is available with `git show 4562a06:review/architecture-v2/results/THROUGH-G20.md`. Its first round reported 29 tests. The second reported three tests but lacked an actual index path observation. The third reported one embedded test and two server compilation checks. Neither socket was exercised in that round. Reuse applicable observations only after reviewing their source and scope.
 
-```text
-Change and reason — entry point → actual file and symbol → observable effect
-Previous path — removed, moved, or still needed by named callers until a stated point
-Witness — discriminating assertion or observation, run ID or DEFERRED with exact remaining check
-```
+Use the original goal specifications. A box represents the full implementation of that checkpoint. For each Opus-approved ID the Sonnet recorder appends Path, Previous, Witness and Review in the [required format](../SUPERVISOR.md). Preserve open IDs until all substantive gaps are resolved. Keep broad qualification in the [main queue](../README.md).
 
-Use one source revision per group if shared. A checked box means source implementation only. Never imply a deferred run passed. Keep the [qualification queue](../README.md) separate. If a later extraction changes the actual path, update the entry.
+## Dispatch log
+
+| Assignment | Owned paths | Base | State | Candidate | Independent verdict |
+|---|---|---|---|---|---|
 
 ## [G05 — Fix plan validity and session values](../G05.md)
 
-- [x] **G05.A** Schema, setting and cross-session cases
-  - Fixed real MySQL `USE` and `DROP DATABASE` schema-switch cache staleness in `crates/trixdb-sql/src/session/mysql_stmt.rs` (`self.text_cache = super::TextCache::new()`).
-  - Witness: Round 1 passed (`g05_validity::mysql_use_schema_switch_invalidates_text_cache`, `cross_session_prepared_handle_does_not_inherit_creator_user`).
-- [x] **G05.B** One validity key against the pinned cut
-  - Unified `ContextFingerprint::from_config` in `crates/trixdb-sql/src/prepared.rs` to include `dialect`, `schema`, `empty_string_as_null`, `nls_date_format`, `nls_timestamp_format`; wired into `session/prepared.rs::prepare` and `session/execute.rs::validate_handle_context`.
-  - Witness: Round 1 passed (`g05_validity::prepared_handle_rejects_wrong_engine_and_context_change`).
-- [x] **G05.C** Execution slots, stale handles and bounded caches
-  - `TextCache` enforces `MAX_ENTRIES = 128` and `MAX_BYTES = 2 MiB`; `USER` / `SYSDATE` / session state resolved per execution rather than folded into creator's prepared handle.
-  - Witness: Round 1 passed (`g05_validity::cross_session_prepared_handle_does_not_inherit_creator_user`).
+- [ ] **G05.A** Schema, setting and cross-session cases
+- [ ] **G05.B** One validity key against the pinned cut
+- [ ] **G05.C** Execution slots, stale handles and bounded caches
 
 ## [G06 — Build the equivalence matrix](../G06.md)
 
-- [x] **G06.A** Typed observations end to end
-  - Added `TypedCell`, `RunProfile`, and `compare_typed_rows` (ordered + multiplicity-preserving multiset) directly in `crates/trixdb-difftest/src/target.rs` (`b773fc0`).
-  - Witness: unit test `g06_typed_tests::distinguishes_null_from_text_and_respects_multiset_order` (execution DEFERRED to stabilization).
+- [ ] **G06.A** Typed observations end to end
 - [ ] **G06.B** Owned reference profiles
-  - `RunProfile` added in `target.rs`; full Oracle container lifecycle and JDBC jar wiring DEFERRED to stabilization.
 - [ ] **G06.C** Exact mismatch tracking
-  - Exact `CaseKey`/signature suppression migration DEFERRED to stabilization.
 - [ ] **G06.D** Variant runners, isolation and shrinking
-  - Full variant matrix & shrinking DEFERRED to stabilization.
 
 ## [G07 — Measure the actual baseline](../G07.md)
 
-- [x] **G07.A** Runnable four-way baseline and pre-G08 revision
-  - Added runnable `bench/src/bin/layer_baseline.rs` measuring `Transaction` (`point_get_1k`) and `Session` (`prepared_pk_lookup_1k`) with `Histogram` + JSON `BaselineReport` (`b773fc0`). Preserved fresh pre-G08 checkpoint at `b773fc0`.
-  - Witness: `layer_baseline.rs` (execution DEFERRED to stabilization).
+- [ ] **G07.A** Runnable four-way baseline and pre-G08 revision
 - [ ] **G07.B** Real stage timing and allocation hooks
-  - Scoped allocator and phase counters DEFERRED to stabilization.
 - [ ] **G07.C** Executable workload grid
-  - Full 8-axis grid DEFERRED to stabilization.
 - [ ] **G07.D** Paired comparison and regression reporting
-  - Bootstrap CI paired runner DEFERRED to stabilization.
 
 ## [G08 — Enforce the dependency graph](../G08.md)
 
-- [x] **G08.B** Move shared types and their consumers
-  - Extracted `crates/trixdb-ir` (depending ONLY on `trixdb-core` and `serde`) and wired `trixdb-sql` → `trixdb-ir` (`pub use trixdb_ir as ir;`) in `62317f4`.
-  - Witness: Round 2 passed (`g15_g17_integration::indexed_vs_forced_generic_parity_with_path_witness`).
-- [ ] **G08.A** Resolved dependency graph and negative fixture — DEFERRED to stabilization.
-- [ ] **G08.C** Enforce forbidden edges and feature isolation — DEFERRED to stabilization.
+- [ ] **G08.A** Resolved dependency graph and negative fixture
+- [ ] **G08.B** Move shared types and their consumers
+- [ ] **G08.C** Enforce forbidden edges and feature isolation
 
 ## [G09 — Replace cross-vendor error translation](../G09.md)
 
@@ -119,48 +100,40 @@ Use one source revision per group if shared. A checked box means source implemen
 
 ## [G18 — Redesign the embedded API](../G18.md)
 
-- [x] **G18.A** Builder and lifecycle contract
-  - Added in-place `Database::builder() -> DatabaseBuilder` (with `durability`, `unique_build_budget`, `in_memory`, `open`) directly in `crates/trixdb/src/lib.rs` (`3ba7b42`). No `v2` namespace.
-  - Witness: Round 3 passed (`trixdb::g18_g20_round3::embedded_builder_transaction_guard_and_cardinality_helpers`).
-- [x] **G18.C** Guarded transactions and savepoints
-  - Added `TransactionGuard<'s>` (no `DerefMut` escape; dialect-aware `SET TRANSACTION READ WRITE` / `START TRANSACTION`; drop rolls back active scope) in `crates/trixdb/src/lib.rs` (`3ba7b42`).
-  - Witness: Round 3 passed (`embedded_builder_transaction_guard_and_cardinality_helpers`).
-- [ ] **G18.B** Session and statement ownership — full `SessionOptions` migration DEFERRED to stabilization.
+- [ ] **G18.A** Builder and lifecycle contract
+- [ ] **G18.B** Session and statement ownership
+- [ ] **G18.C** Guarded transactions and savepoints
 
 ## [G19 — Implement typed parameters and results](../G19.md)
 
-- [x] **G19.C** Result classification and cardinality
-  - Added bounded `query_one` and `query_optional` directly in `crates/trixdb/src/lib.rs` pulling at most 2 rows via `cursor.next_row()` (`3ba7b42`).
-  - Witness: Round 3 passed (`embedded_builder_transaction_guard_and_cardinality_helpers`).
-- [ ] **G19.A** Typed bind layout and borrowed values — DEFERRED to stabilization.
-- [ ] **G19.B** Parameter shapes and retention — DEFERRED to stabilization.
-- [ ] **G19.D** Bounded cursor fetch and row lifetime — DEFERRED to stabilization.
+- [ ] **G19.A** Typed bind layout and borrowed values
+- [ ] **G19.B** Parameter shapes and retention
+- [ ] **G19.C** Result classification and cardinality
+- [ ] **G19.D** Bounded cursor fetch and row lifetime
 
 ## [G20 — Stream both network protocols](../G20.md)
 
-- [x] **G20.B** Byte and row backpressure on both protocols
-  - Replaced unbounded `collect()` in `crates/trixdb-server-mysql/src/session.rs` with bounded chunked streaming (`STREAM_BATCH_ROWS = 256`, `STREAM_MAX_PENDING_BATCHES = 2` via `tokio::sync::mpsc::channel`) directly feeding `QueryResultWriter` (`3ba7b42`). Dropping the receiver on client disconnect stops the blocking worker immediately.
-  - Witness: `trixdb-server-mysql` and `trixdb-server-tns` compile cleanly in Round 3; live 1M-row slow-reader wire test DEFERRED to stabilization.
-- [x] **G20.C** Actual status, cancellation and shutdown settlement
-  - Fixed `ok_response` in `crates/trixdb-server-mysql/src/session.rs` so `SERVER_STATUS_IN_TRANS` and `SERVER_STATUS_AUTOCOMMIT` are set independently from `execution.status.in_transaction` and `s.config().autocommit` (`3ba7b42`).
-  - Witness: `trixdb-server-mysql` compiles cleanly in Round 3; live wire status-flag test DEFERRED to stabilization.
-- [ ] **G20.A** Connection ownership and worker limits — full connection/statement cap enforcement DEFERRED to stabilization.
+- [ ] **G20.A** Connection ownership and worker limits
+- [ ] **G20.B** Byte and row backpressure on both protocols
+- [ ] **G20.C** Actual status, cancellation and shutdown settlement
 
-## Executed checks
+## Focused rounds
 
-Log the exact command or recipe, revision, selected cases, concrete observation, counts and exit status once per run. Reference IDs from the boxes. Mark failed, blocked, skipped and deferred work explicitly.
+Use the [actual target observations](../THROUGH-G20.md). Keep one summary line per round. Reference the command log below it. A rerun must retain previous failures, fixes and counts.
 
-| Round | Target observations | Run IDs and outcomes |
-|---|---|---|
-| G05 | Admission, identity, plan reuse | Pending |
-| G17 | Definition after reopen, index selection, late rollback | Pending |
-| G20 | Facade, both sockets, status, cancellation and settlement | Pending |
+- Run G05 OPEN Admission, identity, cache validity
+- Run G17 OPEN Cross-dialect reopen, actual index path, rollback
+- Run G20 OPEN Facade and both live sockets, status, cancellation, settlement
+
+## Command log
+
+Record commands, revision, target observations, exits, passed, failed, skipped and ignored counts here.
 
 ## Final review
 
-- [ ] Follow a real prepared query and a constrained write from the embedded API. Account for any surviving old owner.
-- [ ] Trace a stored definition with a different caller dialect through persistence and execution.
-- [ ] Trace each wire request through actual authentication, fetch, encoding and worker termination.
-- [ ] Reconcile dependency edges, implementation gaps and deferred checks against the final tree.
+- [ ] **F1** Follow a real prepared query and a constrained write from the embedded API. Account for any surviving old owner.
+- [ ] **F2** Trace a stored definition with a different caller dialect through persistence and execution.
+- [ ] **F3** Trace each wire request through actual authentication, fetch, encoding and worker termination.
+- [ ] **F4** Reconcile dependency edges, implementation gaps and deferred checks against the final tree.
 
 Record the pre-G08 revision, sibling state, unresolved risks and first stabilization action.

@@ -1,6 +1,6 @@
 # Opening work for the continuous run through G20
 
-Follow [THROUGH-G20](THROUGH-G20.md). This file covers the opening steps only. Use the [opening checklist](results/RECOVERY-G04.md), then continue to G05 in the [work record](results/THROUGH-G20.md). G01 and G02 stay closed. Never repeat a completed cleanup.
+R1 was completed in `566e66c` and independently confirmed. Never repeat the cleanup. The original findings below describe an older revision. Use the [current supervisor brief](SUPERVISOR.md) for the actual starting point and [opening checklist](results/RECOVERY-G04.md) for G03–G04.
 
 ## Why the sprint was reopened
 
@@ -16,22 +16,9 @@ At `0bfc8cb`, the facade and both servers still depend on `trixdb-sql`. None of 
 | G18–G19 | A second public namespace wraps the original API. The receipt hard-codes durability and query helpers collect all rows. | Replace the API in place. Migrate all callers. Derive receipts from real commit outcomes and bound fetches. |
 | G20 | Neither protocol consumes the new stream types. MySQL still drains rows in `session.rs::collect`. | Trace actual socket writes to bounded fetches and show that disconnect settles workers. |
 
-## 1. Remove the disconnected changes in a forward commit
+## 1. Completed cleanup
 
-Inspect local changes and recent commits first. Preserve the current branch, the roadmap, other people's work and the sibling checkout. Use [desktop setup](DESKTOP.md) only if the dependency needs restoration. The original sprint remains accessible in Git. No reset, clean, history rewrite or force push.
-
-The recovery base is `61100f0` plus the **partial** G04 work in `881c72b`. Keep G04's catalog-only defaults while repairing the implementation. Do not reintroduce development credentials by default.
-
-On a clean checkout with only documentation changes after `0bfc8cb`, review the following range. These five commits contain the G05–G20 prototypes. The last command applies their inverse to the index and working tree for inspection.
-
-```sh
-git status --short --branch
-git log --oneline 881c72b..HEAD
-git diff --stat 881c72b f919194
-git revert --no-commit f919194 a1d84be 618af97 6a49afc a66cfb7
-```
-
-Check the exit status at each step. If the checkout has other work, inspect the affected paths and remove only the prototype hunks. Never discard later edits or include them in the recovery commit. On the unchanged source tree, `git diff --cached --exit-code 881c72b -- Cargo.toml Cargo.lock crates bench` must show no difference. Review the staged names and diff before committing. Keep the documentation changes. Record the recovery commit separately. Do not spend time making discarded prototypes compile.
+The production source immediately after recovery matches `881c72b`. See R1 in the opening record. Retain subsequent fixes, tests and the sibling changes.
 
 ## 2. Close G03 and implement G04
 

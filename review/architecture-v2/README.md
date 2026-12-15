@@ -2,9 +2,9 @@
 
 Build one embedded OLTP database with two independently verified SQL frontends, two optional network protocols and a shared transactional catalog. Keep the existing memory tree, forkable fixtures and redb through the redesign. Make the persistent layout decision with measurements in G31. This is a pre-release engineering plan. Checked goals link to their evidence. The campaign table in VERIFY.md tracks the broader checks still due.
 
-**Current assignment** — [One continuous run through G20](THROUGH-G20.md) · [Work record](results/THROUGH-G20.md) · [Desktop setup and prompt](DESKTOP.md)
+**Start here** — [Opus supervision and Sonnet dispatch through G20](SUPERVISOR.md) · [Desktop prompt](DESKTOP.md) · [Opening checks](results/RECOVERY-G04.md) · [Remaining work](results/THROUGH-G20.md)
 
-G01 and G02 stay closed. Start with [recovery and G03–G04](RECOVERY.md) once, then continue directly through G20. The earlier sprint report is historical. Check the working record as real functionality lands. This queue records fully evidenced completion. Defer broad qualification during the continuous run.
+G01, G02 and recovery R1 stay closed. The implementation at `4562a06` is partial. Preserve useful changes. Continue through G20 with independent reviews and [three focused rounds](THROUGH-G20.md). The work records track implementation. This queue tracks broader qualification.
 
 Use the [engineering contract](CONTRACT.md) and [fast verification policy](VERIFY.md). The 42 detailed goals are organized into ten campaigns. Run targeted checks during implementation and consolidate expensive suites at campaign boundaries. Follow the [short handoff format](EVIDENCE.md). The [original inventory](HANDOFF.md) describes the earlier dirty checkout.
 

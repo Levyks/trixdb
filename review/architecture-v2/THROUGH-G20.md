@@ -1,12 +1,12 @@
 # One continuous implementation run through G20
 
-The assignment starts on `v2` with [recovery](RECOVERY.md) and ends after [G20](G20.md), including both servers. G01 and G02 stay closed. Read AGENTS.md and [CONTRACT](CONTRACT.md). Use [the live work record](results/THROUGH-G20.md) to resume after interruptions. Read the full specification of each goal as you reach it. Look ahead at downstream consumers before designing shared types.
+For Opus-led work, [SUPERVISOR.md](SUPERVISOR.md) controls roles, dispatch, evidence and final acceptance. This document defines engineering scope and verification timing. Resume on `v2` after R1, keep G01 and G02 closed, and finish [G20](G20.md) including both servers. Read AGENTS.md, [CONTRACT](CONTRACT.md) and the [work record](results/THROUGH-G20.md). Read each specification in full as it becomes relevant.
 
 **One assignment authorizes the whole range.** Ignore individual start prompts, stop points, requirements for separate authorization between goals and intermediate qualification schedules. This document controls timing and reporting through G20. Keep every substantive implementation requirement, including tooling, failure paths, fixtures and test hooks. Continue after each commit and each review. Do not start G21, push, publish or touch existing containers.
 
 ## Establish the actual starting point
 
-Inspect status, history and dependencies on the desktop. Follow [desktop setup](DESKTOP.md) if the sibling needs restoration. If the failed prototypes are still present, apply the reviewed forward cleanup in [RECOVERY](RECOVERY.md) once. Preserve unrelated work and completed recovery. Keep the production admissions work and repair the partial authentication changes. Use the [opening checklist](results/RECOVERY-G04.md) for those details and then proceed directly to G05.
+Inspect status, history and dependencies on the desktop. Follow [desktop setup](DESKTOP.md) if the sibling needs restoration. R1 is already complete. Do not repeat the [historical recovery](RECOVERY.md). Preserve unrelated work and completed recovery. Keep the production admissions work and repair the partial authentication changes. Use the [opening checklist](results/RECOVERY-G04.md) for those details and then proceed directly to G05.
 
 ## Work by following real calls
 
@@ -14,7 +14,7 @@ Inspect status, history and dependencies on the desktop. Follow [desktop setup](
 2. **Move the behavior.** Reuse the existing implementation where it already works. Move the responsibility, migrate the callers and delete the redundant owner. Preserve the optimized and generic execution paths where they serve different physical strategies. Both must share the same semantics. Keep a single public API. No versioned namespaces, public compatibility layer or alternate miniature engine.
 3. **Inspect the result from the outside.** Trace an ordinary call again without starting at the new helper. Inspect feature gates, dependency edges and the diff against the starting revision. Identify what would break if the new code disappeared. If the same behavior would still run through the original path, the migration is incomplete. For tooling, trace the command through actual observations to serialized output.
 4. **Prove the key claim.** Identify a discriminating witness such as a counter, storage read, wire packet, persisted record, state transition or negative fixture. Prefer existing coverage. Write compact tests for new invariants or risky changes. Cite the real test name and assertion even when execution is deferred. Source inspection can establish wiring. Only a run establishes runtime behavior.
-5. **Record and continue.** Update each implementation checkbox with concrete findings and a source reference. Commit coherent slices locally. Do not create a separate report for every edit. Keep a short next action in the work record and continue without asking between goals. After context compaction read that record and resume the earliest open dependency.
+5. **Record and continue.** Send findings to the supervisor. Only the designated recorder updates accepted checkboxes. Commit coherent slices locally. Do not create a separate report for every edit. Keep a short next action in the work record and continue without asking between goals. After context compaction read that record and resume the earliest open dependency.
 
 Unimplemented operators must never silently succeed with empty rows, NULL, a no-op or a fabricated receipt. A temporary explicit unsupported error is an open implementation gap. Never remove existing capabilities to simplify extraction. Keep internal forwarding only while real callers still need it and record its removal point. Never keep two production implementations for compatibility.
 

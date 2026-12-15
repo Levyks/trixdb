@@ -32,16 +32,18 @@ Check the exit code after each command. Require the patched blob above. If the e
 
 ## Resume point
 
-G01 and G02 stay closed. Use [the continuous assignment](THROUGH-G20.md) and [its work record](results/THROUGH-G20.md). Inspect the checkout before applying any recovery steps. The prompt authorizes everything through G20 in a single run.
+G01, G02 and recovery R1 are closed. Start with [the supervisor guide](SUPERVISOR.md). Only the Sonnet integrator changes checkout or dependency state. Do not overwrite a newer reviewed sibling revision with the historical patch.
 
 ## Copy this prompt after pulling
 
 ```text
-/goal Own TrixDB on branch v2 from recovery through G20 inclusive in one continuous assignment. Read AGENTS.md and review/architecture-v2/THROUGH-G20.md first. It overrides the old speedrun, individual goal stop prompts and campaign verification schedules. Follow RECOVERY.md once, then implement every substantive checkpoint in G03 through G20. Do not stop for approval between goals.
+/goal Opus, supervise TrixDB on local branch v2 through G20 inclusive in one continuous run. Read AGENTS.md, review/architecture-v2/SUPERVISOR.md, THROUGH-G20.md and both linked work records. Follow the supervisor guide for roles and acceptance. R1 is complete. Keep the work at 4562a06 and repair it in place. Never repeat the revert.
 
-Migrate the real engine in place. Trace actual callers before and after each change, preserve existing algorithms and remove superseded owners. One public API. No parallel v2 layer, disconnected crates, toy replacements or silent fallbacks.
+You are the orchestrator and final reviewer. Spawn actual Sonnet subagents for all implementation, builds, testing, integration, conflict resolution, documentation and commits. Do not edit files or implement fixes yourself. You may inspect source and diffs, run the read-only progress audit, decide architecture, assign work and review results. If Sonnet delegation is unavailable, report that blocker.
 
-Maintain the linked checklists as you work. Each tick needs a concrete change, production entry point and symbols, disposition of the old path, and a discriminating observation or test with its actual run status. Leave partial implementation unchecked. Commit coherent slices locally and resume from the work record after compaction.
+Start by dispatching the independent audits in SUPERVISOR.md. Keep a rolling queue of scoped Sonnet assignments. Parallelize independent work safely. Give each candidate to a different read-only Sonnet reviewer, inspect it yourself, and send deficiencies back for repair. Only a designated Sonnet recorder marks IDs you approve. Resume from the records after compaction. No approval pauses between goals.
 
-Keep verification light. Use check.py for focused rounds after G05, G17 and G20. Defer broad qualification. Preserve the pre-G08 revision. Review the assembled product from the facade and both sockets, fix gaps and finish G20 including both protocols. Report implemented versus exercised behavior separately. Stop before G21. No push.
+Preserve the existing engine and fast paths. Require actual production callers, retirement of superseded owners and meaningful evidence. Keep the three focused verification rounds light. Only broad qualification may be deferred. No parallel v2 API. No push.
+
+Run python -B review/architecture-v2/audit_progress.py at startup, on resume and before completion. Open items mean dispatch more work. Require all 70 items, three evidenced rounds and independent F1–F4 reviews of the integrated tree. A passing audit alone is insufficient. Stop before G21. If genuinely blocked after exhausting independent work, report INCOMPLETE with exact open IDs and next assignments.
 ```
