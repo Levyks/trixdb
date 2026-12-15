@@ -349,23 +349,11 @@ impl Conn for Embedded {
 }
 
 /// Give the corpus user a real catalog account, so the wire listeners (which
-/// authenticate against the catalog only) accept the harness client.
-fn provision(db: &Database, profile: &Profile) -> Result<(), String> {
-    if profile.dialect.is_mysql() {
-        let mut session = db.session_with(SessionConfig::mysql());
-        for sql in [
-            format!("CREATE USER 'corpus'@'%' IDENTIFIED BY '{WIRE_PASSWORD}'"),
-            "GRANT ALL PRIVILEGES ON *.* TO 'corpus'@'%'".to_string(),
-        ] {
-            session
-                .execute(&sql, &[])
-                .map_err(|e| format!("provision `{sql}`: {e}"))?;
-        }
-        Ok(())
-    } else {
-        db.ensure_bootstrap_admin(SCHEMA, WIRE_PASSWORD)
-            .map_err(|e| format!("provision {SCHEMA}: {e}"))
-    }
+/// authenticate against the catalog only) accept the harness client. Both
+/// listeners fold the login name the same way, so one account serves both.
+fn provision(db: &Database, _profile: &Profile) -> Result<(), String> {
+    db.ensure_bootstrap_admin(SCHEMA, WIRE_PASSWORD)
+        .map_err(|e| format!("provision {SCHEMA}: {e}"))
 }
 
 async fn seed_database(db: &Database, seed: &[String], profile: &Profile) -> Result<(), String> {
@@ -575,6 +563,12 @@ impl Wire {
     async fn value(&self, value: &WireValue, desc: &Descriptor) -> Result<Cell, String> {
         Ok(match value {
             WireValue::Null => Cell::Null,
+            // The driver hands a NUMBER column's value over as its decimal
+            // text when it is declared NUMBER (observed against the TrixDB
+            // listener); the column type, not the text, says it is a number.
+            WireValue::String(s) if desc.family == Family::Number => Cell::Exact(
+                Decimal::parse(s).map_err(|e| format!("column {} is NUMBER but its text is not: {e}", desc.name))?,
+            ),
             WireValue::String(s) => Cell::Text(s.clone()),
             WireValue::Integer(v) => Cell::Exact(Decimal::from_i64(*v)),
             WireValue::Float(v) => {
@@ -650,6 +644,9 @@ impl Wire {
                 d
             })
             .collect();
+        if std::env::var_os("DIFFTEST_DEBUG_WIRE").is_some() {
+            eprintln!("wire columns {:?}; first row {:?}", columns.iter().map(|c| (&c.name, &c.oracle_type)).collect::<Vec<_>>(), raw.first().map(|r| (0..r.len()).map(|i| r.get(i).cloned()).collect::<Vec<_>>()));
+        }
         let mut rows = Vec::with_capacity(raw.len());
         for (n, row) in raw.iter().enumerate() {
             let mut cells = Vec::with_capacity(row.len());

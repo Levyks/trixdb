@@ -131,8 +131,9 @@ pub struct Judgement {
     pub unexercised: usize,
 }
 
+#[cfg(test)]
 impl Judgement {
-    pub fn clean(&self) -> bool {
+    fn clean(&self) -> bool {
         self.rejected.is_empty() && self.problems.is_empty()
     }
 }

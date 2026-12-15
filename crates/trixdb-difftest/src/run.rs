@@ -74,8 +74,7 @@ pub struct Observed {
     pub own: State,
     /// Tables as an independent session sees them before the case session ends.
     pub independent: State,
-    /// Rollback pass: the case session's view after ROLLBACK. Commit pass: an
-    /// independent session's view after COMMIT.
+    /// A fresh session's view after the case session's ROLLBACK or COMMIT.
     pub after_close: State,
     /// A reopened or forked database's view after every session is gone.
     pub reopened: Option<State>,
@@ -274,7 +273,11 @@ pub async fn observe(
             }
             closing = as_stage(main.run("ROLLBACK", &[]).await, Stage::Rollback);
             if mutates {
-                after_close = snapshot(main.as_mut(), &names).await;
+                // A fresh session, not the case session: the case may have
+                // changed its own context (current schema, time zone).
+                let mut fresh = env.connect().await?;
+                fresh.run("ROLLBACK", &[]).await;
+                after_close = snapshot(fresh.as_mut(), &names).await;
             }
         }
         Close::Commit => {
@@ -357,7 +360,12 @@ fn describe_legacy(outcome: &Outcome, dialect: Dialect) -> String {
 /// The authored golden, matched as legacy text against the typed outcome.
 pub fn check_expectation(case: &Case, seen: &Observed, dialect: Dialect) -> Vec<Mismatch> {
     let got = &seen.outcome;
-    let stage = delivery_stage(&seen.caps);
+    // A failure stays at the stage the target reported; a wrong result is
+    // attributed to where the target delivers rows.
+    let stage = match got {
+        Outcome::Error { stage, .. } => *stage,
+        _ => delivery_stage(&seen.caps),
+    };
     let ordered = case.is_ordered();
     let typed = |o: &Outcome| match o {
         Outcome::Rows { rows, .. } => rows.iter().map(|r| show_row(r)).collect::<Vec<_>>().join("\n"),
