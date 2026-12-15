@@ -5,12 +5,10 @@
 //! (`SHOW COLUMNS`, `information_schema.COLUMNS.COLUMN_TYPE`) and are held to
 //! its range, so a MySQL column keeps the declared type as text — in the form
 //! `information_schema.COLUMNS.COLUMN_TYPE` prints it — next to its canonical
-//! type, and assignments are checked against it.
+//! type. The catalog resolves that text into the column's typed domain once,
+//! and assignments are checked against the domain.
 
 use sqlparser::ast::{CharacterLength, DataType as Ast, ExactNumberInfo, TimezoneInfo};
-use trixdb_core::{DataType, DbError, Domain, RangeDomain, Value};
-
-
 fn len(length: Option<CharacterLength>, default: u64) -> u64 {
     match length {
         Some(CharacterLength::IntegerLength { length, .. }) => length,
@@ -119,27 +117,4 @@ pub fn declared_type(ast: &Ast) -> Option<String> {
 
 fn quote(member: &str) -> String {
     format!("'{}'", member.replace('\'', "''"))
-}
-
-/// Hold `value`, already coerced to the canonical type, to the declared type.
-///
-/// The declared spelling is parsed once into a [`Domain`]. Integer bounds,
-/// FLOAT narrowing, and YEAR conversion are that domain's `enforce`. Bool
-/// inputs to an integer domain become 0 or 1 before the bounds check, which
-/// is the MySQL TINYINT(1) assignment of TRUE/FALSE.
-pub fn enforce(declared: &str, column: &str, value: Value) -> Result<Value, DbError> {
-    if declared.is_empty() || matches!(value, Value::Null) {
-        return Ok(value);
-    }
-    let domain = Domain::from_data_type_and_declared(&DataType::Int64, declared)?;
-    match domain.normalize_input(column, value) {
-        Ok(value) => Ok(value),
-        Err(DbError::OutOfRange { column, .. }) => Err(DbError::OutOfRange {
-            domain: RangeDomain::DeclaredType {
-                declared: declared.to_string(),
-            },
-            column,
-        }),
-        Err(other) => Err(other),
-    }
 }

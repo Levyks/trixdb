@@ -104,3 +104,47 @@ fn mysql_declared_width_applies_to_default_and_upsert_paths() {
     let updated = rows(&mut session, "SELECT v FROM t WHERE id = 1");
     assert_eq!(updated[0].values[0], Value::Int64(2147483647));
 }
+
+#[test]
+fn mysql_bool_primary_key_writes_and_probes_one_key() {
+    let db = Database::in_memory().unwrap();
+    let mut session = db.session_with(SessionConfig::mysql());
+    session
+        .execute("CREATE TABLE b (flag BOOLEAN PRIMARY KEY)", &[])
+        .unwrap();
+    session.execute("INSERT INTO b VALUES (TRUE)", &[]).unwrap();
+    assert!(session.execute("INSERT INTO b VALUES (1)", &[]).is_err());
+    assert_eq!(rows(&mut session, "SELECT flag FROM b WHERE flag = TRUE").len(), 1);
+}
+
+#[test]
+fn mysql_decimal_scale_above_precision_is_refused_at_definition() {
+    let db = Database::in_memory().unwrap();
+    let mut session = db.session_with(SessionConfig::mysql());
+    assert!(session
+        .execute("CREATE TABLE d (v DECIMAL(2,5))", &[])
+        .is_err());
+}
+
+#[test]
+fn memory_template_forks_do_not_share_catalog_or_rows() {
+    let db = Database::in_memory().unwrap();
+    let mut session = db.session();
+    session
+        .execute("CREATE TABLE t (n NUMBER PRIMARY KEY)", &[])
+        .unwrap();
+    session.execute("CREATE VIEW v AS SELECT n FROM t", &[]).unwrap();
+    let template = db.memory_template().unwrap();
+    session.execute("INSERT INTO t VALUES (1)", &[]).unwrap();
+    session.execute("DROP VIEW v", &[]).unwrap();
+
+    let first = template.fork().unwrap();
+    let second = template.fork().unwrap();
+    let mut first_session = first.session();
+    first_session.execute("INSERT INTO t VALUES (2)", &[]).unwrap();
+    first_session.execute("CREATE TABLE only_first (n NUMBER)", &[]).unwrap();
+
+    let mut second_session = second.session();
+    assert!(rows(&mut second_session, "SELECT n FROM v").is_empty());
+    assert!(second_session.execute("SELECT n FROM only_first", &[]).is_err());
+}

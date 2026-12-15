@@ -174,6 +174,11 @@ impl Domain {
         padding: Pad,
         collation: CollationId,
     ) -> Result<Self, DbError> {
+        if padding == Pad::ZeroRight {
+            return Err(DbError::TypeMismatch(
+                "text domains cannot pad with zero bytes".into(),
+            ));
+        }
         Ok(Self::Text {
             limit,
             unit,
@@ -184,6 +189,11 @@ impl Domain {
 
     /// Checked constructor for a binary domain.
     pub fn binary(limit: Option<u32>, padding: Pad) -> Result<Self, DbError> {
+        if padding == Pad::SpaceRight {
+            return Err(DbError::TypeMismatch(
+                "binary domains cannot pad with spaces".into(),
+            ));
+        }
         Ok(Self::Binary { limit, padding })
     }
 
@@ -262,10 +272,15 @@ impl Domain {
                 Self::decimal(*precision, *scale).map(|_| ())
             }
             Self::BinaryFloat { .. } => Ok(()),
-            Self::Text { .. } | Self::Binary { .. } => Ok(()),
+            Self::Text {
+                limit,
+                unit,
+                padding,
+                collation,
+            } => Self::text(*limit, *unit, *padding, *collation).map(|_| ()),
+            Self::Binary { limit, padding } => Self::binary(*limit, *padding).map(|_| ()),
             Self::CalendarDate | Self::Json | Self::Uuid | Self::Bool => Ok(()),
             Self::DateTime { precision, zone } => {
-                let _ = zone;
                 Self::date_time(*precision, *zone).map(|_| ())
             }
             Self::Time { precision } => Self::time(*precision).map(|_| ()),
@@ -398,7 +413,7 @@ impl Domain {
                 }
                 _ => {
                     let (precision, scale) = parse_declared_decimal(&lower);
-                    Self::decimal(precision, scale)?
+                    Self::decimal(precision, scale)
                 }
             },
             "date" | "datetime" | "timestamp" | "time" | "json" | "uuid" | "enum"
@@ -422,11 +437,15 @@ impl Domain {
                     Self::text(limit, LengthUnit::Characters, Pad::None, CollationId::Binary)
                 }
             },
-            "binary" | "varbinary" | "blob" | "tinyblob" | "mediumblob" | "longblob" => {
-                match data_type {
-                    DataType::Bytes => Self::binary(None, Pad::None),
-                    _ => Self::binary(parse_declared_u32(&lower), Pad::None),
-                }
+            // `BINARY(n)` / `VARBINARY(n)` limits are byte counts and are
+            // enforced on assignment. `BINARY(n)` records zero-fill as its
+            // padding policy; stored bytes are kept as supplied.
+            "binary" if *data_type == DataType::Bytes => Self::binary(
+                parse_declared_u32(&lower).or(Some(1)),
+                Pad::ZeroRight,
+            ),
+            "varbinary" if *data_type == DataType::Bytes => {
+                Self::binary(parse_declared_u32(&lower), Pad::None)
             }
             // Unknown vendor spelling: preserve the validated canonical type
             // rather than inventing a width from the current caller.
@@ -499,9 +518,11 @@ impl Domain {
                 let integer = v.to_i64().ok_or_else(|| self.out_of_range(column))?;
                 Value::Int64(integer)
             }
-            (Self::Year { zero, .. }, Value::Int64(v)) => {
+            (Self::Year { .. }, Value::Int64(v)) => {
                 let normalized = match v {
-                    0 if !*zero => 0,
+                    // Numeric zero is the zero year, not two-digit 2000. A
+                    // domain without it rejects the value in `enforce`.
+                    0 => 0,
                     0..=69 => 2000 + v,
                     70..=99 => 1900 + v,
                     other => other,
@@ -1115,60 +1136,54 @@ pub struct Comparison {
     pub nulls_first: bool,
 }
 
-/// Compiled assignment coercion plan applied uniformly across literal, bind,
-/// default, generated column, CTAS, backfill, trigger NEW, cascade, upsert, and ALTER (G10.B).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CoercionPlan {
-    pub target_data_type: DataType,
-    pub target_domain: Domain,
-    pub column_name: String,
-    /// MySQL `COLUMN_TYPE` spelling. Empty for columns with no declaration.
-    /// Range failures keep [`crate::RangeDomain::DeclaredType`] so client
-    /// diagnostics stay on the declared type.
-    pub declared: String,
-    pub empty_string_is_null: bool,
+/// Stored-domain half of one assignment, applied uniformly across literal,
+/// bind, default, generated column, CTAS, backfill, trigger NEW, cascade,
+/// upsert and ALTER (G10.B). It borrows the column's already validated
+/// [`Domain`], so building one allocates nothing and parses nothing.
+#[derive(Debug, Clone, Copy)]
+pub struct CoercionPlan<'a> {
+    domain: &'a Domain,
+    column_name: &'a str,
+    /// MySQL `COLUMN_TYPE` spelling, for diagnostics only. Empty for columns
+    /// with no declaration.
+    declared: &'a str,
+    empty_string_is_null: bool,
 }
 
-impl CoercionPlan {
-    pub fn compile(
-        column_name: impl Into<String>,
-        target_data_type: DataType,
-        target_domain: Domain,
-        declared: impl Into<String>,
+impl<'a> CoercionPlan<'a> {
+    pub const fn new(
+        column_name: &'a str,
+        domain: &'a Domain,
+        declared: &'a str,
         empty_string_is_null: bool,
-    ) -> Result<Self, DbError> {
-        target_domain.validate()?;
-        Ok(Self {
-            target_data_type,
-            target_domain,
-            column_name: column_name.into(),
-            declared: declared.into(),
+    ) -> Self {
+        Self {
+            domain,
+            column_name,
+            declared,
             empty_string_is_null,
-        })
+        }
     }
 
-    /// Normalize empty text according to input policy, then normalize/validate
-    /// against the compiled stored domain exactly once. This is the assignment
-    /// path used by `coerce_column` and does not re-parse declaration text.
+    /// Normalize empty text according to input policy, then normalize and
+    /// validate against the stored domain exactly once. Range failures keep
+    /// [`RangeDomain::DeclaredType`] so client diagnostics stay on the
+    /// declared type.
     pub fn validate(&self, value: Value) -> Result<Value, DbError> {
         let value = match value {
             Value::Varchar(s) if self.empty_string_is_null && s.is_empty() => Value::Null,
             other => other,
         };
-        match self
-            .target_domain
-            .normalize_input(&self.column_name, value)
-        {
-            Ok(value) => Ok(value),
+        match self.domain.normalize_input(self.column_name, value) {
             Err(DbError::OutOfRange { column, .. }) if !self.declared.is_empty() => {
                 Err(DbError::OutOfRange {
                     domain: RangeDomain::DeclaredType {
-                        declared: self.declared.clone(),
+                        declared: self.declared.to_string(),
                     },
                     column,
                 })
             }
-            Err(error) => Err(error),
+            other => other,
         }
     }
 }
@@ -1235,6 +1250,40 @@ mod domain_tests {
         assert!(domain.enforce("n", Value::Varchar("1.234".parse().unwrap())).is_err());
         let over = Value::Decimal("1000".parse().unwrap());
         assert!(domain.enforce("n", over).is_err());
+    }
+
+    #[test]
+    fn numeric_zero_year_stays_zero() {
+        let domain = Domain::year(1901, 2155, true).unwrap();
+        assert_eq!(
+            domain.normalize_input("yr", Value::Int64(0)).unwrap(),
+            Value::Int64(0)
+        );
+        let no_zero = Domain::year(1901, 2155, false).unwrap();
+        assert!(no_zero.normalize_input("yr", Value::Int64(0)).is_err());
+    }
+
+    #[test]
+    fn declared_binary_width_is_a_byte_limit() {
+        let domain =
+            Domain::from_data_type_and_declared(&DataType::Bytes, "varbinary(2)").unwrap();
+        assert!(domain.enforce("b", Value::Bytes(vec![0, 1])).is_ok());
+        assert!(domain.enforce("b", Value::Bytes(vec![0, 1, 2])).is_err());
+        assert!(Domain::binary(None, Pad::SpaceRight).is_err());
+    }
+
+    #[test]
+    fn coercion_plan_reports_the_declared_type() {
+        let domain = Domain::signed(8).unwrap();
+        let plan = CoercionPlan::new("c", &domain, "tinyint", false);
+        assert_eq!(plan.validate(Value::Bool(true)).unwrap(), Value::Int64(1));
+        assert!(matches!(
+            plan.validate(Value::Int64(128)),
+            Err(DbError::OutOfRange {
+                domain: RangeDomain::DeclaredType { .. },
+                ..
+            })
+        ));
     }
 
     #[test]

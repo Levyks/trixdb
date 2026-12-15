@@ -3,7 +3,7 @@
 
 use serde::{Deserialize, Serialize};
 use trixdb_core::DbError;
-use trixdb_storage::{Storage, Transaction};
+use trixdb_storage::{Storage, Transaction, is_storage_private_key};
 
 use crate::catalog::Catalog;
 
@@ -258,7 +258,13 @@ pub mod tag_registry {
         TagDoc { tag: 9, name: "spelling", note: "declared table spelling" },
         TagDoc { tag: 10, name: "checks", note: "nested list of CheckDef" },
         TagDoc { tag: 11, name: "foreign_keys", note: "nested list of ForeignKeyDef" },
+        TagDoc { tag: 12, name: "definition_version", note: "u64; absent = legacy version 0" },
+        TagDoc { tag: 13, name: "dependencies", note: "nested list: 1 kind, 2 name, 3 target id, 4 version" },
     ];
+
+    /// Object version fields of the view and sequence envelopes.
+    pub const VIEW_DEFINITION_VERSION: u8 = 8;
+    pub const SEQUENCE_DEFINITION_VERSION: u8 = 9;
 
     pub const INDEX_FIELDS: &[TagDoc] = &[
         TagDoc { tag: 1, name: "id", note: "u32" },
@@ -377,8 +383,8 @@ pub fn upgrade_catalog_copy(source: &Storage, dest: &Storage) -> Result<CatalogI
         let probe = dest.begin()?;
         for partition in dest.live_partition_ids()? {
             let mut occupied = false;
-            probe.for_each_key(partition, &mut |_key, _value| {
-                occupied = true;
+            probe.for_each_key(partition, &mut |key, _value| {
+                occupied |= !is_storage_private_key(partition, key);
                 Ok(())
             })?;
             if occupied {
@@ -388,34 +394,38 @@ pub fn upgrade_catalog_copy(source: &Storage, dest: &Storage) -> Result<CatalogI
             }
         }
     }
+    let header_key = [tag_registry::META_CATALOG_HEADER];
+    let logical = |partition: trixdb_core::PartitionId, key: &[u8]| {
+        !is_storage_private_key(partition, key) && !(partition == 0 && key == header_key)
+    };
+    // Every partition must exist before the copying transaction snapshots the
+    // destination.
+    for partition in &partitions {
+        dest.ensure_partition(*partition)?;
+    }
     let mut dst_txn = dest.begin()?;
     let mut copied = std::collections::BTreeMap::<trixdb_core::PartitionId, u64>::new();
     for partition in &partitions {
-        dest.ensure_partition(*partition)?;
         let mut count = 0u64;
+        // Every content record type is copied verbatim; legacy records are
+        // migrated when decoded.
         src_txn.for_each_key(*partition, &mut |key, value| {
-            dst_txn.put(*partition, key.to_vec(), value.to_vec());
-            count += 1;
+            if logical(*partition, key) {
+                dst_txn.put(*partition, key.to_vec(), value.to_vec());
+                count += 1;
+            }
             Ok(())
         })?;
         copied.insert(*partition, count);
     }
-    let header = CatalogHeader::default();
-    dst_txn.put(
-        0,
-        vec![tag_registry::META_CATALOG_HEADER],
-        header.encode(),
-    );
+    dst_txn.put(0, header_key.to_vec(), CatalogHeader::default().encode());
     for (partition, expected) in &copied {
         let mut seen = 0u64;
-        dst_txn.for_each_key(*partition, &mut |_key, _value| {
-            seen += 1;
+        dst_txn.for_each_key(*partition, &mut |key, _value| {
+            seen += u64::from(logical(*partition, key));
             Ok(())
         })?;
-        // The header key is already present in a v1/v2 partition-zero copy,
-        // so stamping it does not change the key count. A missing header adds one.
-        let header_added = *partition == 0 && seen == expected + 1;
-        if seen != *expected && !header_added {
+        if seen != *expected {
             return Err(DbError::Storage(format!(
                 "catalog upgrade copied {expected} keys in partition {partition} but read back {seen}; destination not published"
             )));

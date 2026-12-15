@@ -6,7 +6,7 @@ use std::sync::{Arc, RwLock};
 
 use serde::{Deserialize, Serialize};
 use trixdb_core::{
-    DataType, DbError, Domain, DomainProvenance, PartitionMeta, PartitionSpec,
+    CollationId, DataType, DbError, Domain, DomainProvenance, PartitionMeta, PartitionSpec,
 };
 use trixdb_storage::key_codec;
 use trixdb_storage::{Storage, Transaction};
@@ -106,6 +106,21 @@ impl ColumnDef {
     /// declaration still carry the canonical effective domain.
     pub fn validate_domain(&self) -> Result<(), DbError> {
         self.domain.validate()?;
+        // Operator keys (group, join, sort) and predicates compare text bytes.
+        // A case-insensitive column would disagree with its own index keys, so
+        // the catalog refuses one until operators carry a collation.
+        if matches!(
+            self.domain,
+            Domain::Text {
+                collation: CollationId::Utf8mb4GeneralCi,
+                ..
+            }
+        ) {
+            return Err(DbError::Unsupported(format!(
+                "column {} uses a case-insensitive collation, which is not supported",
+                self.name
+            )));
+        }
         let expected = if self.declared.trim().is_empty() {
             Domain::from_data_type(&self.data_type)?
         } else {
@@ -288,6 +303,15 @@ pub struct ObjectDependency {
     pub definition_version: u64,
 }
 
+fn check_key_arity(columns: usize, values: usize) -> Result<(), DbError> {
+    if columns != values {
+        return Err(DbError::TypeMismatch(format!(
+            "key tuple arity mismatch: {columns} columns for {values} values"
+        )));
+    }
+    Ok(())
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TableDef {
     pub id: u32,
@@ -378,21 +402,45 @@ impl TableDef {
             .filter(|index| index.is_physical_secondary())
     }
 
-    /// Declared types of the primary-key columns in key order, for
-    /// schema-directed canonical key encoding.
-    pub fn pk_types(&self) -> Vec<DataType> {
-        self.primary_key
+    /// Canonical key form of `values`, component `i` taken in the resolved
+    /// domain of column `slots[i]`. Writes, probes, uniqueness guards and
+    /// referential checks all encode through this (G10.C). A missing or extra
+    /// component is a bug in the key-construction path, not a partial key.
+    pub fn canonical_slots(
+        &self,
+        slots: &[usize],
+        values: &[trixdb_core::Value],
+    ) -> Result<Vec<trixdb_core::Value>, DbError> {
+        check_key_arity(slots.len(), values.len())?;
+        slots
             .iter()
-            .map(|index| self.columns[*index].data_type.clone())
+            .zip(values)
+            .map(|(slot, value)| self.columns[*slot].domain.canonical_key(value))
             .collect()
     }
 
-    /// Declared types of one index's columns in key order.
-    pub fn index_types(&self, index: &IndexDef) -> Vec<DataType> {
+    pub fn canonical_pk(
+        &self,
+        values: &[trixdb_core::Value],
+    ) -> Result<Vec<trixdb_core::Value>, DbError> {
+        self.canonical_slots(&self.primary_key, values)
+    }
+
+    pub fn canonical_index(
+        &self,
+        index: &IndexDef,
+        values: &[trixdb_core::Value],
+    ) -> Result<Vec<trixdb_core::Value>, DbError> {
+        check_key_arity(index.columns.len(), values.len())?;
         index
             .columns
             .iter()
-            .map(|column| self.columns[column.column_idx].data_type.clone())
+            .zip(values)
+            .map(|(column, value)| {
+                self.columns[column.column_idx]
+                    .domain
+                    .canonical_key(value)
+            })
             .collect()
     }
 
@@ -452,6 +500,12 @@ impl TableDef {
             (a.kind.tag(), &a.name, a.target_id).cmp(&(b.kind.tag(), &b.name, b.target_id))
         });
         self.dependencies.dedup();
+    }
+
+    /// Drop one external dependency edge.
+    pub fn remove_dependency(&mut self, kind: DependencyKind, name: &str) {
+        self.dependencies
+            .retain(|existing| !(existing.kind == kind && existing.name == name));
     }
 
     /// Add or refresh one external dependency edge (trigger, view, routine,
@@ -1636,13 +1690,17 @@ fn decode_program_unit_entry(key: &[u8], value: &[u8]) -> Result<ProgramUnitDef,
     })
 }
 
-pub fn persist_program_unit(txn: &mut Transaction, unit: &ProgramUnitDef) {
-    let _ = crate::upgrade::stamp_header_in_txn(txn);
+pub fn persist_program_unit(
+    txn: &mut Transaction,
+    unit: &ProgramUnitDef,
+) -> Result<(), DbError> {
+    crate::upgrade::stamp_header_in_txn(txn)?;
     txn.put(
         0,
         program_unit_catalog_key(&unit.schema, unit.kind, &unit.name),
         unit.source.as_bytes().to_vec(),
     );
+    Ok(())
 }
 
 pub fn delete_program_unit(
@@ -1678,17 +1736,22 @@ fn table_extras_key(table_id: u32) -> Vec<u8> {
     out
 }
 
-pub fn persist_table_extras(txn: &mut Transaction, table_id: u32, extras: &TableExtras) {
+pub fn persist_table_extras(
+    txn: &mut Transaction,
+    table_id: u32,
+    extras: &TableExtras,
+) -> Result<(), DbError> {
     if extras.is_empty() {
         txn.delete(0, table_extras_key(table_id));
     } else {
-        let _ = crate::upgrade::stamp_header_in_txn(txn);
+        crate::upgrade::stamp_header_in_txn(txn)?;
         txn.put(
             0,
             table_extras_key(table_id),
             crate::catalog_codec::encode_table_extras(extras),
         );
     }
+    Ok(())
 }
 
 pub fn delete_table_extras(txn: &mut Transaction, table_id: u32) {

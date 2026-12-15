@@ -11,34 +11,11 @@ pub fn compare_sql_values(
     left: &Value,
     right: &Value,
 ) -> Result<Option<std::cmp::Ordering>, DbError> {
-    compare_sql_values_maybe_domain(None, left, right)
-}
-
-/// Compare values using a resolved column domain when the comparison has a
-/// column operand. Text collation comes from the domain; numeric exactness and
-/// string-to-numeric/temporal literal conversions stay unchanged.
-pub fn compare_sql_values_in_domain(
-    domain: &trixdb_core::Domain,
-    left: &Value,
-    right: &Value,
-) -> Result<Option<std::cmp::Ordering>, DbError> {
-    compare_sql_values_maybe_domain(Some(domain), left, right)
-}
-
-fn compare_sql_values_maybe_domain(
-    domain: Option<&trixdb_core::Domain>,
-    left: &Value,
-    right: &Value,
-) -> Result<Option<std::cmp::Ordering>, DbError> {
+    if let Some(ordering) = left.cmp_sql(right) {
+        return Ok(Some(ordering));
+    }
     if left.is_null() || right.is_null() {
         return Ok(None);
-    }
-    if let Some(ordering) = left.cmp_sql(right) {
-        // Text collations override raw byte ordering/equality, so let the
-        // domain decide before returning the untyped result.
-        if !matches!(domain, Some(trixdb_core::Domain::Text { .. })) {
-            return Ok(Some(ordering));
-        }
     }
 
     let numeric_kind = |value: &Value| {
@@ -47,23 +24,17 @@ fn compare_sql_values_maybe_domain(
             Value::Int64(_) | Value::Decimal(_) | Value::Float64(_)
         )
     };
-    let compare = |a: &Value, b: &Value| -> Result<Option<std::cmp::Ordering>, DbError> {
-        match domain {
-            Some(domain) => domain.compare_sql(a, b),
-            None => Ok(a.cmp_sql(b)),
-        }
-    };
     if numeric_kind(left)
         && matches!(right, Value::Varchar(_))
         && let Some(converted) = parse_numeric_like(right, left)
     {
-        return compare(left, &converted);
+        return Ok(left.cmp_sql(&converted));
     }
     if numeric_kind(right)
         && matches!(left, Value::Varchar(_))
         && let Some(converted) = parse_numeric_like(left, right)
     {
-        return compare(&converted, right);
+        return Ok(converted.cmp_sql(right));
     }
     if matches!(left, Value::Timestamp(_))
         && matches!(right, Value::Varchar(_))
@@ -72,7 +43,7 @@ fn compare_sql_values_maybe_domain(
             _ => unreachable!(),
         })
     {
-        return compare(left, &Value::Timestamp(ts));
+        return Ok(left.cmp_sql(&Value::Timestamp(ts)));
     }
     if matches!(right, Value::Timestamp(_))
         && matches!(left, Value::Varchar(_))
@@ -81,7 +52,7 @@ fn compare_sql_values_maybe_domain(
             _ => unreachable!(),
         })
     {
-        return compare(&Value::Timestamp(ts), right);
+        return Ok(Value::Timestamp(ts).cmp_sql(right));
     }
     let zoned = |text: &str| {
         parse_timestamp_tz(text).map(|(utc_micros, offset_minutes)| Value::TimestampTz {
@@ -90,20 +61,14 @@ fn compare_sql_values_maybe_domain(
         })
     };
     if let (Value::TimestampTz { .. }, Value::Varchar(s)) = (left, right) {
-        return compare(left, &zoned(s)?);
+        return Ok(left.cmp_sql(&zoned(s)?));
     }
     if let (Value::Varchar(s), Value::TimestampTz { .. }) = (left, right) {
-        return compare(&zoned(s)?, right);
+        return Ok(zoned(s)?.cmp_sql(right));
     }
-    match domain {
-        Some(domain) => domain.compare_sql(left, right),
-        None => match left.cmp_sql(right) {
-            Some(ordering) => Ok(Some(ordering)),
-            None => Err(DbError::TypeMismatch(format!(
-                "cannot compare {left:?} with {right:?}"
-            ))),
-        },
-    }
+    Err(DbError::TypeMismatch(format!(
+        "cannot compare {left:?} with {right:?}"
+    )))
 }
 
 fn parse_numeric_like(value: &Value, model: &Value) -> Option<Value> {

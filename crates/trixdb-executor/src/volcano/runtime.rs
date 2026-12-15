@@ -334,14 +334,13 @@ pub fn hash_key_position(
         0u8.hash(hasher);
         return;
     }
-    // Both arms call Domain. Numeric positions use the transitive comparison
-    // domain; other positions hash the opaque key through a non-numeric domain.
-    let grouped = match domain {
-        Some(domain) => Domain::from_numeric_comparison(domain),
-        None => Domain::from_data_type(&DataType::Varchar { max_len: None })
-            .unwrap_or(Domain::Bool),
-    };
-    grouped.hash_grouped(value).hash(hasher);
+    // Numeric positions use the transitive comparison domain; every other
+    // position compares and hashes the value itself.
+    match domain {
+        Some(domain) => Domain::from_numeric_comparison(domain).hash_grouped(value),
+        None => trixdb_core::numeric::opaque_key_hash(value),
+    }
+    .hash(hasher);
 }
 
 pub fn hash_key_row(values: &[Value], domains: &[Option<NumericDomain>]) -> u64 {
@@ -360,12 +359,10 @@ pub fn key_position_eq(a: &Value, b: &Value, domain: Option<NumericDomain>) -> b
         (false, false) => {}
         _ => return false,
     }
-    let grouped = match domain {
-        Some(domain) => Domain::from_numeric_comparison(domain),
-        None => Domain::from_data_type(&DataType::Varchar { max_len: None })
-            .unwrap_or(Domain::Bool),
-    };
-    grouped.eq_grouped(a, b)
+    match domain {
+        Some(domain) => Domain::from_numeric_comparison(domain).eq_grouped(a, b),
+        None => trixdb_core::numeric::opaque_key_eq(a, b),
+    }
 }
 
 /// NULL placement is applied before, and is not reversed by, key direction.

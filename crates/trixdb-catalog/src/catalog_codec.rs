@@ -1396,9 +1396,6 @@ pub fn decode_table(data: &[u8]) -> Result<TableDef, DbError> {
             .map(|item| decode_dependency(item))
             .collect::<Result<Vec<_>, _>>()?,
     };
-    for column in &columns {
-        column.validate_domain()?;
-    }
     let table = TableDef {
         id: r.u32f(1)?,
         schema: r.strf(2)?,
@@ -1495,9 +1492,6 @@ pub fn decode_view(data: &[u8]) -> Result<ViewDef, DbError> {
         .iter()
         .map(|item| decode_column(item))
         .collect::<Result<Vec<_>, _>>()?;
-    for column in &columns {
-        column.validate_domain()?;
-    }
     Ok(ViewDef {
         id: r.u32f(1)?,
         schema: r.strf(2)?,

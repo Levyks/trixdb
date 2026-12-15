@@ -122,7 +122,7 @@ impl SqlInlAccess {
                             let raw = &key_values[*position];
                             let column = &self.table.columns[*pk_column];
                             let Some(converted) =
-                                crate::rowstore::convert_column_probe(raw, column)
+                                crate::rowstore::probe_column_key(column, raw)
                             else {
                                 return Ok(self.build_probe_analyzed(key_values, false));
                             };
@@ -156,7 +156,7 @@ impl SqlInlAccess {
                         let column_idx = index.columns.first().expect("indexed column").column_idx;
                         let column = &self.table.columns[column_idx];
                         let raw = &key_values[*value_position];
-                        let Some(converted) = crate::rowstore::convert_column_probe(raw, column)
+                        let Some(converted) = crate::rowstore::probe_column_key(column, raw)
                         else {
                             return Ok(self.build_probe_analyzed(key_values, false));
                         };
@@ -357,7 +357,7 @@ impl trixdb_executor::volcano::InlAccess for SqlInlAccess {
             if tags.first() != Some(&std::mem::discriminant(raw)) {
                 return true;
             }
-            let Some(converted) = crate::rowstore::convert_column_probe(raw, column) else {
+            let Some(converted) = crate::rowstore::probe_column_key(column, raw) else {
                 return true;
             };
             let start = arena.len();

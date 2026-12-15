@@ -239,33 +239,19 @@ pub(crate) fn localize(
     })
 }
 
-/// The one compiled assignment coercion path for every write (literal, bind,
-/// default, generated column, CTAS/backfill, trigger NEW, cascade, upsert and
-/// ALTER): canonical type conversion first, then the column's pre-resolved
-/// [`trixdb_core::Domain`] through [`trixdb_core::domain::CoercionPlan`].
-/// The declaration string supplies diagnostics only and is never re-parsed on
-/// a hot assignment path (G10.B).
+/// The one assignment coercion path for every write (literal, bind, default,
+/// generated column, CTAS/backfill, trigger NEW, cascade, upsert and ALTER):
+/// canonical type conversion first, then the column's pre-resolved
+/// [`trixdb_core::Domain`] through [`trixdb_core::CoercionPlan`]. The
+/// declaration string supplies diagnostics only and is never re-parsed here
+/// (G10.B).
 pub fn coerce_column(
     value: Value,
     column: &crate::catalog::ColumnDef,
 ) -> Result<Value, DbError> {
-    let plan = trixdb_core::domain::CoercionPlan::compile(
-        column.display_spelling(),
-        column.data_type.clone(),
-        column.domain.clone(),
-        column.declared.clone(),
-        false,
-    )?;
-    let normalized_input = normalize_column_input(value, &column.data_type)
-        .map_err(|error| error.with_column(column.display_spelling()))?;
-    plan.validate(normalized_input)
-}
-
-/// Expression casts/input parsing remain separate from stored-domain
-/// validation; this helper is the canonical type conversion half of the
-/// assignment plan.
-fn normalize_column_input(value: Value, data_type: &DataType) -> Result<Value, DbError> {
-    coerce_value(value, data_type)
+    let name = column.display_spelling();
+    let converted = coerce_value(value, &column.data_type).map_err(|error| error.with_column(name))?;
+    trixdb_core::CoercionPlan::new(name, &column.domain, &column.declared, false).validate(converted)
 }
 
 /// Oracle integer spellings are `NUMBER(38,0)`; MySQL integers are machine
@@ -323,6 +309,15 @@ fn decimal_type(info: ExactNumberInfo, dialect: Dialect) -> Result<DataType, DbE
         .map(i64::try_from)
         .transpose()
         .map_err(|_| DbError::TypeMismatch("numeric precision is out of range".into()))?;
+    // Oracle allows a negative scale or one above the precision; MySQL does not.
+    if dialect == Dialect::MySql
+        && let (Some(precision), Some(scale)) = (precision, scale)
+        && (scale < 0 || scale > precision)
+    {
+        return Err(DbError::TypeMismatch(format!(
+            "DECIMAL({precision},{scale}) needs a scale between 0 and the precision"
+        )));
+    }
     number_type(precision, scale)
 }
 

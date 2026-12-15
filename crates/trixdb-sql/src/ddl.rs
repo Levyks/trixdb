@@ -7,7 +7,7 @@ use sqlparser::ast::{
     AlterColumnOperation, AlterTable, AlterTableOperation, ColumnDef as AstColumnDef,
     ColumnOption, ColumnOptionDef, CommentObject, CreateIndex, CreateTable, CreateTableOptions,
     CreateView, Expr, GeneratedAs, GeneratedExpressionMode, Ident, IndexColumn, ObjectName,
-    ObjectType, OnCommit, RenameTableNameKind, SequenceOptions, TableConstraint,
+    ObjectType, OnCommit, RenameTableNameKind, SequenceOptions, TableConstraint, visit_relations,
 };
 use sqlparser::dialect::OracleDialect;
 use sqlparser::keywords::Keyword;
@@ -21,7 +21,8 @@ use trixdb_storage::key_codec;
 use trixdb_storage::{FrozenReadView, Storage, Transaction};
 
 use crate::catalog::{
-    CatalogState, ColumnDef, ConstraintProvenance, IdentityDef, IdentityGeneration,
+    CatalogState, ColumnDef, ConstraintProvenance, DependencyKind, IdentityDef,
+    IdentityGeneration, ObjectDependency,
     IndexColumnDef, IndexDef, IndexKind, SequenceDef, SynonymDef, TableDef, TableExtras,
     TempTableScope, ViewDef, allocate_counter_range, allocate_table_rowids,
     delete_column_comment, delete_comments_for_table, delete_partition_bucket_guard,
@@ -50,7 +51,47 @@ use trixdb_executor::{
     publish_visible_row as write_row_and_indexes_visible,
     remove_visible_row as delete_row_and_indexes,
 };
-use crate::values::{coerce_value, convert_data_type};
+use crate::values::convert_data_type;
+
+/// Leave exactly the tables named in `targets` carrying the `(kind, name)`
+/// dependency edge (G11.B). Each record is re-read from the transaction so that
+/// several edges changed by one statement compose.
+fn sync_dependency(
+    txn: &mut Transaction,
+    catalog: &CatalogState,
+    kind: DependencyKind,
+    name: &str,
+    targets: &[(String, String)],
+) -> Result<(), DbError> {
+    for table in catalog.tables() {
+        let wanted = targets
+            .iter()
+            .any(|(schema, object)| *schema == table.schema && *object == table.name);
+        let recorded = table
+            .dependencies
+            .iter()
+            .any(|edge| edge.kind == kind && edge.name == name);
+        if !wanted && !recorded {
+            continue;
+        }
+        let Some(bytes) = txn.get(0, &key_codec::meta_table_catalog_key(table.id))? else {
+            continue;
+        };
+        let mut updated = crate::catalog_codec::decode_table(&bytes)?;
+        if wanted {
+            updated.record_dependency(ObjectDependency {
+                kind,
+                name: name.to_string(),
+                target_id: None,
+                definition_version: updated.definition_version,
+            });
+        } else {
+            updated.remove_dependency(kind, name);
+        }
+        persist_table(txn, &updated)?;
+    }
+    Ok(())
+}
 
 /// Unique-constraint NULL policy for newly created constraints follows the
 /// creation-time dialect (K3.2): Oracle exempts only all-NULL keys while
@@ -614,13 +655,13 @@ pub fn create_table_with_hints(
         creation: crate::config::CreationContext::capture(config),
         checks: Vec::new(),
         foreign_keys: Vec::new(),
-        definition_version: 1,
+        definition_version: 0,
         dependencies: Vec::new(),
     };
     crate::constraints::define(&mut table, declared, catalog, config)?;
     crate::catalog::ensure_namespace_in_txn(txn, &table.schema)?;
     persist_table(txn, &table)?;
-    persist_table_extras(txn, table.id, &table_extras);
+    persist_table_extras(txn, table.id, &table_extras)?;
 
     // Oracle allows one or more explicit range partitions before the interval
     // transition point. Their physical files are registered in the same
@@ -1140,7 +1181,7 @@ pub fn create_table_as_select(
         creation: crate::config::CreationContext::capture(config),
         checks: Vec::new(),
         foreign_keys: Vec::new(),
-        definition_version: 1,
+        definition_version: 0,
         dependencies: Vec::new(),
     };
     crate::constraints::define(&mut table, declared, catalog, config)?;
@@ -1151,7 +1192,7 @@ pub fn create_table_as_select(
         columns: BTreeMap::new(),
         materialized_query: None,
     };
-    persist_table_extras(txn, table.id, &extras);
+    persist_table_extras(txn, table.id, &extras)?;
 
     let mut initial_partitions = Vec::new();
     if let Some(clause) = partition_clause
@@ -1293,7 +1334,7 @@ pub fn create_materialized_view(
         columns: BTreeMap::new(),
         materialized_query: Some(query_sql),
     };
-    persist_table_extras(txn, built.id, &extras);
+    persist_table_extras(txn, built.id, &extras)?;
     Ok(())
 }
 
@@ -1456,10 +1497,24 @@ pub fn create_view(
         query_sql: view_query_sql,
         columns,
         creation: crate::config::CreationContext::capture(config),
-        definition_version: 1,
+        definition_version: 0,
     };
     crate::catalog::ensure_namespace_in_txn(txn, &view.schema)?;
     persist_view(txn, &view)?;
+    let mut sources = Vec::new();
+    let _ = visit_relations(create.query.as_ref(), |name| {
+        if let Ok(parts) = object_name_parts(name, config) {
+            sources.push(resolve_schema_name(&parts, config));
+        }
+        std::ops::ControlFlow::<()>::Continue(())
+    });
+    sync_dependency(
+        txn,
+        catalog,
+        DependencyKind::View,
+        &view.qualified_name(),
+        &sources,
+    )?;
     Ok(Some(view))
 }
 
@@ -1592,7 +1647,7 @@ pub fn create_index(
         index_column.column.expr = Expr::Identifier(Ident::with_quote('"', hidden));
     }
     if extras_changed {
-        persist_table_extras(txn, table.id, &extras);
+        persist_table_extras(txn, table.id, &extras)?;
     }
     let columns = resolve_index_columns_with_direction(&table, &lowered_columns, config)?;
     if create.unique {
@@ -1649,7 +1704,7 @@ pub fn create_index(
             cancel.check()?;
         }
         let values = table.index_values(&index, &row.values);
-        let key_values = key_codec::canonical_key_tuple(&table.index_types(&index), &values)?;
+        let key_values = table.canonical_index(&index, &values)?;
         if create.unique && index.nulls.guard_required(&values) {
             let guard_key = unique_index_guard_key(table.id, index.id, &key_values);
             if seen.len() >= unique_build_budget {
@@ -1666,7 +1721,7 @@ pub fn create_index(
             }
         }
         let pk_values = table.pk_values(&row.values);
-        let pk_values = key_codec::canonical_key_tuple(&table.pk_types(), &pk_values)?;
+        let pk_values = table.canonical_pk(&pk_values)?;
         if create.unique && index.nulls.guard_required(&values) {
             // Backfilled guards are owner-bearing exactly like live writes:
             // validation of later claims depends on the owner identity.
@@ -2039,6 +2094,13 @@ pub fn drop_object(
                     });
                 };
                 delete_view_catalog_entry(txn, &view);
+                sync_dependency(
+                    txn,
+                    catalog,
+                    DependencyKind::View,
+                    &view.qualified_name(),
+                    &[],
+                )?;
                 delete_table_comment(txn, &view.schema, &view.name);
                 for col in &view.columns {
                     delete_column_comment(txn, &view.schema, &view.name, &col.name);
@@ -2286,7 +2348,7 @@ fn build_sequence_def(
         min_value,
         max_value,
         cycle,
-        definition_version: 1,
+        definition_version: 0,
     })
 }
 
@@ -2934,7 +2996,7 @@ pub fn alter_table(
     }
     if modified_table {
         persist_table(txn, &table)?;
-        persist_table_extras(txn, table.id, &extras);
+        persist_table_extras(txn, table.id, &extras)?;
     }
     Ok(dropped_partitions)
 }
@@ -3016,7 +3078,7 @@ pub fn alter_table_oracle(
         }
     }
     persist_table(txn, &table)?;
-    persist_table_extras(txn, table.id, &extras);
+    persist_table_extras(txn, table.id, &extras)?;
     Ok(dropped_partitions)
 }
 
@@ -3477,7 +3539,7 @@ fn backfill_unique_index(
     let mut seen = HashSet::new();
     for row in rows {
         let values = table.index_values(index, &row.values);
-        let key_values = key_codec::canonical_key_tuple(&table.index_types(index), &values)?;
+        let key_values = table.canonical_index(index, &values)?;
         if index.nulls.guard_required(&values) {
             let guard_key = unique_index_guard_key(table.id, index.id, &key_values);
             if !seen.insert(guard_key.clone()) {
@@ -3486,10 +3548,7 @@ fn backfill_unique_index(
                     index.name
                 ).into()));
             }
-            let pk_values = key_codec::canonical_key_tuple(
-                &table.pk_types(),
-                &table.pk_values(&row.values),
-            )?;
+            let pk_values = table.canonical_pk(&table.pk_values(&row.values))?;
             let owner = crate::keyutil::encode_guard_owner(
                 row.partition,
                 0,
@@ -3497,8 +3556,7 @@ fn backfill_unique_index(
             );
             txn.put(0, guard_key, owner);
         }
-        let pk_values =
-            key_codec::canonical_key_tuple(&table.pk_types(), &table.pk_values(&row.values))?;
+        let pk_values = table.canonical_pk(&table.pk_values(&row.values))?;
         let key = key_codec::index_key(table.id, index.id, &key_values, &desc, &pk_values);
         txn.put(row.partition, key, Vec::new());
     }
@@ -4165,10 +4223,14 @@ fn alter_modify_columns(
             // BIGINT, both i64 canonically): the declaration and what it
             // enforces must follow, and every stored value must satisfy it
             // before anything is written.
+            // Outside MySQL a changed type has no declaration: the old text no
+            // longer describes the column.
             let new_declared = if config.dialect == trixdb_core::Dialect::MySql {
                 crate::mysql_type::declared_type(ast_dt).unwrap_or_default()
-            } else {
+            } else if new_type == old_type {
                 table.columns[col_idx].declared.clone()
+            } else {
+                String::new()
             };
             let declared_changed = new_declared != table.columns[col_idx].declared;
             if new_type != old_type || declared_changed {
@@ -4191,8 +4253,8 @@ fn alter_modify_columns(
                 let mut updated_rows = Vec::with_capacity(rows.len());
                 let mut any_value_changed = false;
                 let mut target = table.columns[col_idx].clone();
-                target.data_type = new_type.clone();
-                target.set_declared(new_declared.clone())?;
+                target.declared = new_declared;
+                target.set_data_type(new_type)?;
                 for (part_id, row_key, mut values) in rows {
                     let coerced = crate::values::coerce_column(values[col_idx].clone(), &target)?;
                     if coerced != values[col_idx] {
@@ -4212,9 +4274,7 @@ fn alter_modify_columns(
                     }
                 }
                 raw_rows = Some(updated_rows);
-                table.columns[col_idx].data_type = new_type;
                 table.columns[col_idx] = target;
-                table.columns[col_idx].declared = new_declared;
             }
         }
 
@@ -4603,18 +4663,15 @@ pub fn execute_oracle_ddl_command(
                     kind: *kind,
                     source: source.clone(),
                 },
-            );
-            if let Some((table_schema, table_name)) = trigger_target
-                && let Some(table) = catalog.table(&table_schema, &table_name)
-            {
-                let mut updated = table.as_ref().clone();
-                updated.record_dependency(crate::catalog::ObjectDependency {
-                    kind: crate::catalog::DependencyKind::Trigger,
-                    name: dependency_name,
-                    target_id: None,
-                    definition_version: updated.definition_version,
-                });
-                persist_table(txn, &updated)?;
+            )?;
+            if *kind == crate::catalog::ProgramUnitKind::Trigger {
+                sync_dependency(
+                    txn,
+                    catalog,
+                    DependencyKind::Trigger,
+                    &dependency_name,
+                    trigger_target.as_slice(),
+                )?;
             }
             Ok(Vec::new())
         }
@@ -4625,6 +4682,15 @@ pub fn execute_oracle_ddl_command(
                 return Err(DbError::DropTargetMissing { kind: program_unit_object_kind(*kind), name: format!("{schema}.{name}") });
             }
             crate::catalog::delete_program_unit(txn, &schema, *kind, &name);
+            if *kind == crate::catalog::ProgramUnitKind::Trigger {
+                sync_dependency(
+                    txn,
+                    catalog,
+                    DependencyKind::Trigger,
+                    &format!("{schema}.{name}"),
+                    &[],
+                )?;
+            }
             // A unit created later under this name starts without grants.
             if matches!(
                 kind,

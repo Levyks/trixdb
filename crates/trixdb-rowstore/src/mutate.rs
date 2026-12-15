@@ -328,11 +328,9 @@ fn write_row_and_indexes_scratch_impl(
         scratch.idx_desc.clear();
         for column in &index.columns {
             let column_def = &table.columns[column.column_idx];
-            scratch.idx_vals.push(key_codec::canonical_column_key(
-                &column_def.data_type,
-                &column_def.declared,
-                &row[column.column_idx],
-            )?);
+            scratch
+                .idx_vals
+                .push(column_def.domain.canonical_key(&row[column.column_idx])?);
             scratch.idx_desc.push(column.desc);
         }
         key_codec::index_key_into(
@@ -405,34 +403,6 @@ fn write_row_and_indexes_impl(
     Ok(())
 }
 
-fn canonical_index_values(
-    table: &TableDef,
-    index: &IndexDef,
-    values: &[Value],
-) -> Result<Vec<Value>, DbError> {
-    index
-        .columns
-        .iter()
-        .zip(values)
-        .map(|(column, value)| {
-            let def = &table.columns[column.column_idx];
-            key_codec::canonical_column_key(&def.data_type, &def.declared, value)
-        })
-        .collect()
-}
-
-fn canonical_pk_values(table: &TableDef, values: &[Value]) -> Result<Vec<Value>, DbError> {
-    table
-        .primary_key
-        .iter()
-        .zip(values)
-        .map(|(index, value)| {
-            let def = &table.columns[*index];
-            key_codec::canonical_column_key(&def.data_type, &def.declared, value)
-        })
-        .collect()
-}
-
 fn unique_index_guards<'a>(
     table: &'a TableDef,
     row: &[Value],
@@ -454,7 +424,7 @@ fn unique_index_guards<'a>(
             // in-domain; a mismatch here is a coercion bug and must surface
             // rather than write or omit a wrong guard.
             Some(
-                canonical_index_values(table, index, &values)
+                table.canonical_index(index, &values)
                     .map(|values| (unique_index_guard_key(table.id, index.id, &values), index)),
             )
         })
@@ -478,7 +448,7 @@ fn partitioned_user_primary_key_guard(
     if pk_values.iter().any(Value::is_null) {
         return Ok(None);
     }
-    let pk_values = canonical_pk_values(table, &pk_values)?;
+    let pk_values = table.canonical_pk(&pk_values)?;
     Ok(Some(partitioned_primary_key_guard_key(
         table.id, &pk_values,
     )))
@@ -530,7 +500,7 @@ fn enforce_unique_indexes_impl(
             .iter()
             .map(|column| column.desc)
             .collect::<Vec<_>>();
-        let index_values = canonical_index_values(table, index, &index_values)?;
+        let index_values = table.canonical_index(index, &index_values)?;
         let mut start = key_codec::index_prefix(table.id, index.id);
         start.extend_from_slice(&key_codec::encode_composite_key(&index_values, &desc));
         let end = trixdb_catalog::prefix_successor(&start)

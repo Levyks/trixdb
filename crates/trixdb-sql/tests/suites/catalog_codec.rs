@@ -105,7 +105,7 @@ fn every_datatype_variant_roundtrips() {
     ];
     for ty in types {
         let mut table = fixture_table();
-        table.columns[1].data_type = ty.clone();
+        table.columns[1].set_data_type(ty.clone()).unwrap();
         let decoded = decode_table(&encode_table(&table)).unwrap();
         assert_eq!(decoded.columns[1].data_type, ty, "type must roundtrip");
     }
@@ -115,10 +115,12 @@ fn every_datatype_variant_roundtrips() {
 fn negative_scale_roundtrips() {
     let table = {
         let mut t = fixture_table();
-        t.columns[0].data_type = DataType::Decimal {
-            precision: Some(5),
-            scale: Some(-3),
-        };
+        t.columns[0]
+            .set_data_type(DataType::Decimal {
+                precision: Some(5),
+                scale: Some(-3),
+            })
+            .unwrap();
         t
     };
     let decoded = decode_table(&encode_table(&table)).unwrap();
@@ -427,4 +429,20 @@ fn catalog_header_codec_and_compatibility_checks() {
     ] {
         assert!(seen.contains(&expected));
     }
+}
+
+#[test]
+fn case_insensitive_column_collation_is_refused_on_decode() {
+    use trixdb_core::domain::{CollationId, Pad};
+    use trixdb_core::{Domain, DomainProvenance, LengthUnit};
+    let mut table = fixture_table();
+    table.columns[1].domain = Domain::text(
+        Some(100),
+        LengthUnit::Characters,
+        Pad::None,
+        CollationId::Utf8mb4GeneralCi,
+    )
+    .unwrap();
+    table.columns[1].domain_provenance = DomainProvenance::LegacyUnknown;
+    assert!(decode_table(&encode_table(&table)).is_err());
 }

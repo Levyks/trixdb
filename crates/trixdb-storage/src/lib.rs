@@ -17,7 +17,7 @@ pub use kv::FaultMode;
 pub use kv::{FaultPoint, PartitionHandle, RedbKv};
 pub use kv::{
     FORMAT_MARKER_KEY, FORMAT_MARKER_VALUE, InMemoryKv, KvPair, KvSnapshot, MemoryImage, OrderedKv,
-    PartitionWrites, RedbDurability, Visit, Visitor, WriteOp,
+    PartitionWrites, RedbDurability, Visit, Visitor, WriteOp, is_storage_private_key,
 };
 pub use txn::{SIGNAL_CHECK, SIGNAL_PUBLISH};
 pub use txn::{

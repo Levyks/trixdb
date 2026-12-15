@@ -143,39 +143,6 @@ pub fn canonical_key_value(ty: &DataType, value: &Value) -> Result<Value, DbErro
     trixdb_core::Domain::from_data_type(ty)?.canonical_key(value)
 }
 
-/// Key form for a catalog column, including a MySQL declaration such as
-/// `YEAR` or `FLOAT` that [`DataType`] alone does not carry.
-pub fn canonical_column_key(
-    ty: &DataType,
-    declared: &str,
-    value: &Value,
-) -> Result<Value, DbError> {
-    let domain = if declared.is_empty() {
-        trixdb_core::Domain::from_data_type(ty)?
-    } else {
-        trixdb_core::Domain::from_data_type_and_declared(ty, declared)?
-    };
-    domain.canonical_key(value)
-}
-
-/// Canonicalize a tuple of values against their declared types for key
-/// encoding. Arity is enforced: a missing or extra component is a bug in the
-/// key-construction path, not a partial key.
-pub fn canonical_key_tuple(types: &[DataType], values: &[Value]) -> Result<Vec<Value>, DbError> {
-    if types.len() != values.len() {
-        return Err(DbError::TypeMismatch(format!(
-            "key tuple arity mismatch: {} types for {} values",
-            types.len(),
-            values.len()
-        )));
-    }
-    types
-        .iter()
-        .zip(values)
-        .map(|(ty, value)| canonical_key_value(ty, value))
-        .collect()
-}
-
 pub fn row_key(table_id: u32, pk_values: &[Value]) -> Vec<u8> {
     let mut out = Vec::with_capacity(5 + pk_values.len() * 9 + 2);
     row_key_into(table_id, pk_values, &mut out);

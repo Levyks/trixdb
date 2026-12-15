@@ -1,5 +1,5 @@
 //! MySQL SQL frontend: semantics, independent MySQL/SQLSTATE diagnostic
-//! rendering, declared type enforcement, parser with source fidelity, and
+//! rendering, declared type spelling, parser with source fidelity, and
 //! virtual dictionary metadata (G09, G10, G14, T13).
 
 pub mod diagnostic;
