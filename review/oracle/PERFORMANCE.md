@@ -169,6 +169,11 @@ in ratio are noise. Allocations and RSS were not measured.
 File-backed write timings are dominated by fsync and swung by more than the
 effect of any change here (SQLite's delete p50 went from 1155 to 4544 us).
 
+The final run predates `c45629d`, which restored UTF-8 and boolean checks on
+unread columns. That costs the wide scan about 13%: in four alternating quick
+runs, mem p50 was 1744-2003 us without the checks and 1996-2359 us with them.
+The other workloads were not re-measured.
+
 ### What changed
 
 - In-scan predicate filtering; unread columns are skipped without building
