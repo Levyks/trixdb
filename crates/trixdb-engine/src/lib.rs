@@ -62,8 +62,8 @@ impl Frontend {
     /// Render a semantic [`Fault`] independently using the owning frontend (G09.B, G14.B).
     pub fn diagnose(&self, fault: &Fault) -> Diagnostic {
         match self {
-            Self::Oracle(profile) => trixdb_dialect_oracle::diagnose(fault, profile),
-            Self::MySql(profile) => trixdb_dialect_mysql::diagnose(fault, profile),
+            Self::Oracle(profile) => trixdb_dialect_oracle::render(fault, profile),
+            Self::MySql(profile) => trixdb_dialect_mysql::render(fault, profile),
         }
     }
 

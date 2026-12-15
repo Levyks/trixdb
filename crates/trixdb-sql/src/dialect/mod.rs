@@ -35,8 +35,8 @@ impl Frontend {
 
     pub fn diagnose(&self, fault: &trixdb_core::Fault) -> trixdb_core::Diagnostic {
         match self {
-            Self::Oracle(p) => trixdb_dialect_oracle::diagnose(fault, p),
-            Self::MySql(p) => trixdb_dialect_mysql::diagnose(fault, p),
+            Self::Oracle(p) => trixdb_dialect_oracle::render(fault, p),
+            Self::MySql(p) => trixdb_dialect_mysql::render(fault, p),
         }
     }
 }
