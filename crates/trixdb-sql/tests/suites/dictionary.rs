@@ -355,12 +355,16 @@ fn privilege_filtering_gates_user_all_and_dba_views() {
         admin.execute(sql, &[]).unwrap();
     }
 
-    let mut bob = engine
-        .login_user(SessionConfig {
+    let mut bob = crate::support::login_as(
+        &engine,
+        "BOB",
+        "secret",
+        SessionConfig {
             schema: "BOB".into(),
             ..SessionConfig::oracle()
-        })
-        .unwrap();
+        },
+    )
+    .unwrap();
     bob.execute("CREATE TABLE bob_own (id NUMBER PRIMARY KEY)", &[])
         .unwrap();
     bob.commit().unwrap();

@@ -11,9 +11,9 @@ async-trait.workspace = true
 chrono.workspace = true
 opensrv-mysql = { version = "0.7", default-features = false }
 rand.workspace = true
-sha1.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]
+sha1.workspace = true
 mysql_async = { version = "0.36", default-features = false, features = ["default-rustls"] }

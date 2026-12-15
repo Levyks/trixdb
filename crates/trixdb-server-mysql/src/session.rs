@@ -11,7 +11,6 @@ use opensrv_mysql::{
     StatementMetaWriter, StatusFlags,
 };
 use rand::RngCore;
-use sha1::{Digest, Sha1};
 use tokio::io::AsyncWrite;
 use trixdb_core::{DbError, Row, Value};
 use trixdb_sql::prepared::{Outcome, Prepared};
@@ -87,16 +86,10 @@ impl TrixdbShim {
             config.schema =
                 trixdb_sql::ident::fold_unquoted(&database, trixdb_core::Dialect::Oracle);
         }
-        let mut session = match identity {
-            trixdb_sql::auth::AuthenticatedIdentity::Catalog(lease) => {
-                self.engine.open_authenticated(lease, config)?
-            }
-            trixdb_sql::auth::AuthenticatedIdentity::DevelopmentLoopback { user } => {
-                config.user =
-                    trixdb_sql::ident::fold_unquoted(&user, trixdb_core::Dialect::Oracle);
-                self.engine.login(config)?
-            }
-        };
+        // The identity the handshake verified, never a second lookup of the
+        // user name: a catalog identity keeps its principal, a development
+        // identity is refused once its name is a principal.
+        let mut session = self.engine.open_session(identity, config)?;
         session.set_read_only(self.options.read_only);
         let session = Arc::new(Mutex::new(session));
         self.session = Some(Arc::clone(&session));
@@ -106,23 +99,6 @@ impl TrixdbShim {
 
 fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
-}
-
-fn xor(a: &[u8], b: &[u8]) -> Vec<u8> {
-    a.iter().zip(b).map(|(a, b)| a ^ b).collect()
-}
-
-/// Whether `scramble` proves knowledge of the password whose double SHA-1 is
-/// `stored`: `scramble = SHA1(pw) XOR SHA1(salt || SHA1(SHA1(pw)))`.
-fn native_password_matches(stored: &[u8; 20], salt: &[u8], scramble: &[u8]) -> bool {
-    if scramble.len() != 20 {
-        return false;
-    }
-    let mask = Sha1::new().chain_update(salt).chain_update(stored).finalize();
-    let stage1 = xor(scramble, &mask);
-    let check: [u8; 20] = Sha1::digest(&stage1).into();
-    // Compare every byte so the time taken says nothing about a prefix.
-    check.iter().zip(stored).fold(0, |d, (a, b)| d | (a ^ b)) == 0
 }
 
 fn ok_response(
@@ -277,43 +253,29 @@ impl<W: AsyncWrite + Send + Unpin> AsyncMysqlShim<W> for TrixdbShim {
             return false;
         };
         let key = trixdb_sql::ident::fold_unquoted(user, trixdb_core::Dialect::Oracle);
-        if self.engine.catalog().pin().principal(&key).is_some() {
-            let stored = match self.engine.verifiers(&key) {
-                Ok(Some(verifiers)) => Some(verifiers.mysql_native),
-                Ok(None) => None,
-                Err(error) => {
-                    tracing::warn!(user = %key, %error, "failed to load password verifiers");
-                    None
-                }
-            };
-            let accepted =
-                stored.is_some_and(|stored| native_password_matches(&stored, salt, auth_data));
-            if accepted
-                && let Ok(lease) = self.engine.issue_verified_lease(&key)
-            {
-                *lock(&self.authenticated) =
-                    Some(trixdb_sql::auth::AuthenticatedIdentity::Catalog(lease));
-                return true;
+        // One consistent read of the principal and its verifiers; only a
+        // successful verification against it yields the identity.
+        let identity = match self.engine.login_ticket(&key) {
+            Ok(Some(ticket)) => ticket
+                .verify_mysql_native(salt, auth_data)
+                .ok()
+                .map(trixdb_sql::auth::AuthenticatedIdentity::Catalog),
+            Ok(None) => match &self.options.auth {
+                trixdb_sql::auth::ListenerAuth::CatalogOnly => None,
+                trixdb_sql::auth::ListenerAuth::DevelopmentLoopback(dev) => dev
+                    .verify_mysql_native(salt, auth_data)
+                    .then(|| trixdb_sql::auth::AuthenticatedIdentity::DevelopmentLoopback {
+                        user: key,
+                    }),
+            },
+            Err(error) => {
+                tracing::warn!(user = %key, %error, "failed to read login ticket");
+                None
             }
-            return false;
-        }
-        match &self.options.auth {
-            trixdb_sql::auth::ListenerAuth::CatalogOnly => false,
-            trixdb_sql::auth::ListenerAuth::DevelopmentLoopback(dev) => {
-                let stored: [u8; 20] =
-                    Sha1::digest(Sha1::digest(dev.secret_str().as_bytes())).into();
-                if native_password_matches(&stored, salt, auth_data) {
-                    *lock(&self.authenticated) = Some(
-                        trixdb_sql::auth::AuthenticatedIdentity::DevelopmentLoopback {
-                            user: user.to_string(),
-                        },
-                    );
-                    true
-                } else {
-                    false
-                }
-            }
-        }
+        };
+        let accepted = identity.is_some();
+        *lock(&self.authenticated) = identity;
+        accepted
     }
 
     async fn on_prepare<'a>(
@@ -423,5 +385,129 @@ impl<W: AsyncWrite + Send + Unpin> AsyncMysqlShim<W> for TrixdbShim {
             Ok(()) => writer.ok().await,
             Err(error) => writer.error(error_kind(&error), error.to_string().as_bytes()).await,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    //! The handshake (`authenticate`) and the lazy open (`session`) are the
+    //! two real steps of a login; the races between them run through both.
+
+    use sha1::{Digest, Sha1};
+    use trixdb_sql::auth::{DevCredentials, ListenerAuth};
+
+    use super::*;
+
+    /// The client's `mysql_native_password` answer to `salt`.
+    fn scramble(password: &str, salt: &[u8]) -> Vec<u8> {
+        let stage1 = Sha1::digest(password.as_bytes());
+        let mask = Sha1::new()
+            .chain_update(salt)
+            .chain_update(Sha1::digest(stage1))
+            .finalize();
+        stage1.iter().zip(mask.iter()).map(|(a, b)| a ^ b).collect()
+    }
+
+    fn shim(engine: &Engine, auth: ListenerAuth) -> TrixdbShim {
+        let options = MysqlOptions { auth, ..MysqlOptions::default() };
+        TrixdbShim::new(engine.clone(), Arc::new(options), 1)
+    }
+
+    fn dev() -> ListenerAuth {
+        ListenerAuth::DevelopmentLoopback(DevCredentials::new("dev-pw").unwrap())
+    }
+
+    fn login(shim: &TrixdbShim, user: &str, password: &str) -> bool {
+        let salt = shim.salt;
+        let answer = scramble(password, &salt);
+        tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap()
+            .block_on(<TrixdbShim as AsyncMysqlShim<Vec<u8>>>::authenticate(
+                shim,
+                MYSQL_NATIVE_PASSWORD,
+                user.as_bytes(),
+                &salt,
+                &answer,
+            ))
+    }
+
+    fn admin(engine: &Engine, sql: &str) {
+        engine.session(SessionConfig::oracle()).execute(sql, &[]).unwrap();
+    }
+
+    fn engine_with_alice() -> Engine {
+        let engine = Engine::in_memory().unwrap();
+        admin(&engine, "CREATE USER alice IDENTIFIED BY secret1");
+        admin(&engine, "GRANT CREATE SESSION TO alice");
+        engine
+    }
+
+    fn runs(shim: &mut TrixdbShim, sql: &str) -> bool {
+        let session = shim.session().unwrap();
+        lock(&session).execute(sql, &[]).is_ok()
+    }
+
+    #[test]
+    fn credentials_are_checked_against_the_user_that_exists() {
+        let engine = engine_with_alice();
+        let catalog_only = shim(&engine, ListenerAuth::CatalogOnly);
+        assert!(login(&catalog_only, "alice", "secret1"));
+        assert!(!login(&catalog_only, "alice", "wrong"));
+        assert!(!login(&catalog_only, "zed", "dev-pw"), "no development credential");
+        // The development password never opens a catalog user.
+        let with_dev = shim(&engine, dev());
+        assert!(!login(&with_dev, "alice", "dev-pw"));
+        assert!(login(&with_dev, "zed", "dev-pw"));
+        // A failed attempt leaves no identity behind.
+        assert!(lock(&with_dev.authenticated).is_some());
+        assert!(!login(&with_dev, "zed", "other"));
+        assert!(lock(&with_dev.authenticated).is_none());
+    }
+
+    #[test]
+    fn catalog_identity_reaches_the_open_and_never_falls_back_to_an_owner_session() {
+        let engine = engine_with_alice();
+        let mut now = shim(&engine, ListenerAuth::CatalogOnly);
+        assert!(login(&now, "alice", "secret1"));
+        assert_eq!(lock(&now.session().unwrap()).user(), "ALICE");
+        assert!(!runs(&mut now, "CREATE TABLE t (id INT)"), "restricted to ALICE's rights");
+
+        for auth in [ListenerAuth::CatalogOnly, dev()] {
+            // Dropped between handshake and first use: refused, in particular
+            // not an owner session for a name that looks unregistered now.
+            let mut dropped = shim(&engine, auth.clone());
+            assert!(login(&dropped, "alice", "secret1"));
+            admin(&engine, "DROP USER alice");
+            assert!(dropped.session().is_err());
+            // Created again: another principal, refused.
+            admin(&engine, "CREATE USER alice IDENTIFIED BY secret1");
+            admin(&engine, "GRANT CREATE SESSION TO alice");
+            assert!(dropped.session().is_err());
+            // Rotated in the window: refused.
+            let mut rotated = shim(&engine, auth);
+            assert!(login(&rotated, "alice", "secret1"));
+            admin(&engine, "ALTER USER alice IDENTIFIED BY secret1");
+            assert!(rotated.session().is_err());
+        }
+    }
+
+    #[test]
+    fn development_identity_never_turns_into_a_catalog_session() {
+        let engine = engine_with_alice();
+        let mut zed = shim(&engine, dev());
+        assert!(login(&zed, "zed", "dev-pw"));
+        assert!(runs(&mut zed, "CREATE TABLE mine (id INT)"), "unrestricted development owner");
+
+        let mut yan = shim(&engine, dev());
+        assert!(login(&yan, "yan", "dev-pw"));
+        admin(&engine, "CREATE USER yan IDENTIFIED BY pw");
+        admin(&engine, "GRANT CREATE SESSION TO yan");
+        assert!(yan.session().is_err());
+
+        let mut staff = shim(&engine, dev());
+        assert!(login(&staff, "staff", "dev-pw"));
+        admin(&engine, "CREATE ROLE staff");
+        assert!(staff.session().is_err());
     }
 }

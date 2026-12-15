@@ -743,12 +743,16 @@ fn embedded_mysql_simulator_with_oracle_compatibility_views_and_mvcc() {
     oracle
         .execute("GRANT SELECT ON sim.v_sim_orders TO wire_ro", &[])
         .unwrap();
-    let mut wire_ro = engine
-        .login_user(SessionConfig {
+    let mut wire_ro = crate::support::login_as(
+        &engine,
+        "WIRE_RO",
+        "secret",
+        SessionConfig {
             schema: "WIRE_RO".into(),
             ..SessionConfig::oracle()
-        })
-        .unwrap();
+        },
+    )
+    .unwrap();
     let ro_rows = rows(
         &mut wire_ro,
         "SELECT COUNT(*) FROM sim.v_sim_orders",
@@ -793,12 +797,16 @@ fn mysql_information_schema_filters_by_privilege_for_restricted_user() {
         .execute("GRANT SELECT ON sim.pub_t TO bob", &[])
         .unwrap();
 
-    let mut bob_mysql = engine
-        .login_user(SessionConfig {
+    let mut bob_mysql = crate::support::login_as(
+        &engine,
+        "BOB",
+        "secret",
+        SessionConfig {
             schema: "BOB".into(),
             ..SessionConfig::mysql()
-        })
-        .unwrap();
+        },
+    )
+    .unwrap();
     let visible = rows(
         &mut bob_mysql,
         "SELECT TABLE_SCHEMA, TABLE_NAME FROM information_schema.TABLES ORDER BY TABLE_NAME",

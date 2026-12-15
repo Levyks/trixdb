@@ -293,7 +293,7 @@ impl Engine {
         Session {
             engine: self.clone(),
             opened_with: config.clone(),
-            restricted: false,
+            identity: SessionIdentity::Owner,
             config,
             txn: None,
             pending_statement_frame: None,
@@ -712,13 +712,29 @@ pub fn stmt_section_times() -> StmtSectionTimes {
     }
 }
 
+/// The identity a session was opened for.
+///
+/// A `Principal` session is checked against that principal's live grants
+/// before every statement and is refused outright once the principal is
+/// dropped, also when another user has since taken the name. A `Development`
+/// session is the unrestricted owner of its own schema, authenticated only by
+/// a development credential: it is refused as soon as its name is a catalog
+/// principal, so it can never act with (or over) an account created later.
+/// `Owner` is the trusted embedded owner and is never refused.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum SessionIdentity {
+    Owner,
+    Development,
+    Principal(u64),
+}
+
 pub struct Session {
     pub(super) engine: Engine,
     pub(super) config: SessionConfig,
     /// The configuration `reset` returns to.
     pub(super) opened_with: SessionConfig,
-    /// A created user, checked against its grants before every statement.
-    pub(super) restricted: bool,
+    /// Whose session this is; see [`SessionIdentity`]. Reset keeps it.
+    pub(super) identity: SessionIdentity,
     pub(super) txn_scope: TxnScope,
     pub(super) txn: Option<Transaction>,
     /// Proof token of a statement frame left behind when an execute future is

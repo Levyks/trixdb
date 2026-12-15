@@ -444,6 +444,7 @@ impl Session {
                     layout: &parsed.bind_layout,
                     partition_trace: None,
                     explain_only: false,
+                    principal: self.principal_id(),
                     view_path: &[],
                     instr: None,
                     // Describe probes never pull a row; cancellation is

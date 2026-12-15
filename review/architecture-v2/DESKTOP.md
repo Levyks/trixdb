@@ -4,7 +4,7 @@ The `v2` branch contains the stopped agents' work. The historical pre-G03 checkp
 
 ## Restore the sibling once
 
-Start at the TrixDB root on `v2`. Cargo resolves `../tnswire` by path even for a focused build. The separate repository is unchanged on its remote. This branch carries the [exact long-heading patch](results/artifacts/tnswire-wire.patch). Use two sibling directories. Inspect an existing checkout before any changes.
+Start at the TrixDB root on `v2`. Cargo resolves `../tnswire` by path even for a focused build. The separate repository is unchanged on its remote. This branch carries the [full sibling patch](results/artifacts/tnswire-v2.patch), the complete `git diff ff00f84 3e90f3e` that includes the long-heading change and the login-proof work. The earlier [long-heading-only patch](results/artifacts/tnswire-wire.patch) is kept as history. Use two sibling directories. Inspect an existing checkout before any changes.
 
 ```sh
 git status --short --branch
@@ -20,15 +20,14 @@ git clone https://github.com/Levyks/tnswire.git ../tnswire
 git -C ../tnswire switch --detach ff00f84be2293180e7d64221c33e1c6e9cc3b000
 ```
 
-At that base an already patched `src/wire.rs` has Git blob `245bb4126d33d745f6bf38096849e1e89c582c36`. Skip application if it matches. On a clean matching base with original blob `dfee14b877efc19c9a9f36e32ab412ebed471bf4`, run from TrixDB. The commands assume the folder is called `trixdb`. Adjust the path to the patch relative to `../tnswire` for another folder name.
+At that base the long-heading-only history is: patched `src/wire.rs` blob `245bb4126d33d745f6bf38096849e1e89c582c36` (original `dfee14b877efc19c9a9f36e32ab412ebed471bf4`). The current sibling state is the local branch `trixdb-v2` at `3e90f3e`, which contains that change (commit `d6d8895`). If `git -C ../tnswire rev-parse HEAD` already prints `3e90f3e` skip application. If the checkout is clean at `ff00f84`, create the branch from a sibling that has the commit, or apply the full patch from TrixDB. The commands assume the folder is called `trixdb`. Adjust the path for another folder name.
 
 ```sh
-git -C ../tnswire apply --check ../trixdb/review/architecture-v2/results/artifacts/tnswire-wire.patch
-git -C ../tnswire apply ../trixdb/review/architecture-v2/results/artifacts/tnswire-wire.patch
-git -C ../tnswire hash-object src/wire.rs
+git -C ../tnswire apply --check ../trixdb/review/architecture-v2/results/artifacts/tnswire-v2.patch
+git -C ../tnswire apply ../trixdb/review/architecture-v2/results/artifacts/tnswire-v2.patch
 ```
 
-Check the exit code after each command. Require the patched blob above. If the existing sibling has unrelated changes or a different revision, preserve it. Use a fresh pair of sibling checkouts elsewhere and apply the patch there. No reset, overwrite, dependency repinning or sibling push. This local patch is intentional.
+Check the exit code after each command. If the existing sibling has unrelated changes or a different revision, preserve it. If the only difference is `src/wire.rs` with blob `245bb4126d33d745f6bf38096849e1e89c582c36`, it equals commit `d6d8895` and may be restored before switching to `trixdb-v2`. Otherwise use a fresh pair of sibling checkouts elsewhere and apply the patch there. No reset, overwrite, dependency repinning or sibling push. This local patch is intentional.
 
 ## Resume point
 

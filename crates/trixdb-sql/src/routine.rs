@@ -357,6 +357,7 @@ impl PlsqlHost for ReadOnlyHost<'_> {
             layout: &parsed.bind_layout,
             partition_trace: None,
             explain_only: false,
+            principal: None,
             view_path: &[],
             instr: None,
             cancel: self.runtime.cancel.clone(),

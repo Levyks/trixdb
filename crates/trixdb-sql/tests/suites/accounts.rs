@@ -385,14 +385,14 @@ fn passwords_are_verified_without_being_stored() {
         assert!(!check(user, ""));
         assert!(engine.verifiers(user).unwrap().is_none());
     }
-    assert!(engine.login_user(config("GHOST")).is_err());
+    assert!(engine.authenticate("GHOST", "").is_err());
 
     let mut owner = engine.session(config("SCOTT"));
     run(&mut owner, "ALTER USER bob IDENTIFIED BY second");
     assert!(check("BOB", "second"));
     assert!(!check("BOB", "Sekrit_Phrase"));
     run(&mut owner, "GRANT CREATE SESSION TO bob");
-    let mut bob = engine.login_user(config("BOB")).unwrap();
+    let mut bob = support::login_as(&engine, "BOB", "second", config("BOB")).unwrap();
     run(&mut bob, "ALTER USER bob IDENTIFIED BY third");
     assert!(check("BOB", "third"));
     assert!(matches!(
@@ -401,7 +401,7 @@ fn passwords_are_verified_without_being_stored() {
     ));
     run(&mut owner, "DROP USER bob CASCADE");
     assert!(!check("BOB", "third"));
-    assert!(engine.login_user(config("BOB")).is_err());
+    assert!(support::login_as(&engine, "BOB", "third", config("BOB")).is_err());
 }
 
 #[test]
@@ -409,7 +409,7 @@ fn missing_create_session_maps_to_ora_01045() {
     let engine = Engine::in_memory().unwrap();
     let mut owner = engine.session(config("SCOTT"));
     run(&mut owner, "CREATE USER locked_user IDENTIFIED BY secret");
-    let Err(err) = engine.login_user(config("LOCKED_USER")) else {
+    let Err(err) = support::login_as(&engine, "LOCKED_USER", "secret", config("LOCKED_USER")) else {
         panic!("expected CreateSessionDenied");
     };
     assert!(
@@ -418,4 +418,36 @@ fn missing_create_session_maps_to_ora_01045() {
     );
     assert_eq!(trixdb_core::codes::oracle(&err), 1045);
     assert_eq!(trixdb_core::codes::mysql(&err), 1045);
+}
+
+#[test]
+fn a_login_session_follows_its_principal_not_its_name() {
+    let (engine, mut admin) = database();
+    run(&mut admin, "GRANT SELECT ON emp TO bob");
+    let mut bob = engine.login(config("BOB")).unwrap();
+    assert_eq!(values(&mut bob, "SELECT sal FROM scott.emp").len(), 1);
+    // Changing the current schema never changes the user.
+    run(&mut bob, "ALTER SESSION SET CURRENT_SCHEMA = scott");
+    assert_eq!(bob.user(), "BOB");
+    assert_eq!(values(&mut bob, "SELECT sal FROM emp").len(), 1);
+
+    // Another BOB with every right the first had is still another principal.
+    for sql in [
+        "DROP USER bob",
+        "CREATE USER bob IDENTIFIED BY secret",
+        "GRANT CREATE SESSION TO bob",
+        "GRANT SELECT ON emp TO bob",
+    ] {
+        run(&mut admin, sql);
+    }
+    assert!(matches!(
+        fail(&mut bob, "SELECT sal FROM emp"),
+        DbError::InsufficientPrivileges(_)
+    ));
+    assert!(matches!(
+        fail(&mut bob, "ALTER SESSION SET CURRENT_SCHEMA = bob"),
+        DbError::InsufficientPrivileges(_)
+    ));
+    let mut again = engine.login(config("BOB")).unwrap();
+    assert_eq!(values(&mut again, "SELECT sal FROM scott.emp").len(), 1);
 }

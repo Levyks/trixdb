@@ -6,7 +6,7 @@ use trixdb_core::DbError;
 use super::*;
 use crate::account::{AccountStatement, IsolationSetting, SessionSetting};
 use crate::password::{PasswordVerifiers, decode_verifiers, password_key};
-use crate::security::{Access, PrincipalKind};
+use crate::security::{Access, PrincipalKind, Subject};
 
 impl Engine {
     /// The password verifiers of a user made with `CREATE USER ... IDENTIFIED
@@ -35,67 +35,84 @@ impl Engine {
         self.inner.engine_id
     }
 
+    /// One consistent read of `user`'s identity and stored verifiers, from a
+    /// single storage snapshot and catalog pin. `Ok(None)` when no principal
+    /// of that name exists (so a development listener may take over the
+    /// name). A role, or a user without a stored verifier, cannot log in and
+    /// is an error. The ticket is the only thing from which a
+    /// [`crate::auth::PrincipalLease`] can be made, and only by verifying a
+    /// password or protocol response against it.
+    pub fn login_ticket(&self, user: &str) -> Result<Option<crate::auth::LoginTicket>, DbError> {
+        let catalog = self.inner.catalog.clone();
+        let (txn, catalog) = self.inner.storage.begin_with(move || catalog.pin())?;
+        let Some(principal) = catalog.principal(user) else {
+            return Ok(None);
+        };
+        if principal.kind != PrincipalKind::User {
+            return Err(DbError::UnknownPrincipal(user.to_string()));
+        }
+        let Some(record) = txn.get(0, &password_key(principal.id))? else {
+            return Err(DbError::InsufficientPrivileges(format!(
+                "user {user} has no stored password verifier",
+            )));
+        };
+        Ok(Some(crate::auth::LoginTicket {
+            engine_id: self.inner.engine_id,
+            id: principal.id,
+            name: user.to_string(),
+            credential_version: crate::password::credential_version(&record),
+            verifiers: decode_verifiers(&record)?,
+        }))
+    }
+
     /// Authenticate a catalog user with a plaintext password, returning an
     /// opaque [`crate::auth::PrincipalLease`] bound to this engine instance,
-    /// stable principal ID, and credential epoch.
+    /// the stable principal id and the credential version.
     pub fn authenticate(
         &self,
         user: &str,
         password: &str,
     ) -> Result<crate::auth::PrincipalLease, DbError> {
-        let catalog = self.catalog().pin();
-        let Some(principal) = catalog
-            .principal(user)
-            .filter(|p| p.kind == PrincipalKind::User)
-        else {
-            return Err(DbError::UnknownPrincipal(user.to_string()));
-        };
-        let txn = self.inner.storage.begin()?;
-        let Some(bytes) = txn.get(0, &password_key(principal.id))? else {
-            return Err(DbError::InsufficientPrivileges(format!(
-                "user {user} has no stored password verifier",
-            )));
-        };
-        let verifiers = decode_verifiers(&bytes)?;
-        if !verifiers.matches(password) {
-            return Err(DbError::InsufficientPrivileges(format!(
-                "invalid credentials for user {user}",
-            )));
-        }
-        Ok(crate::auth::PrincipalLease {
-            engine_id: self.inner.engine_id,
-            id: principal.id,
-            name: user.to_string(),
-            credential_epoch: catalog.generation(),
-        })
+        self.login_ticket(user)?
+            .ok_or_else(|| DbError::UnknownPrincipal(user.to_string()))?
+            .verify_password(password)
     }
 
-    /// Issue a [`crate::auth::PrincipalLease`] for a catalog user whose
-    /// protocol challenge-response has already been verified against stored
-    /// verifiers.
-    pub fn issue_verified_lease(
+    /// Open the session an authentication proved the right to.
+    ///
+    /// A catalog identity is opened by [`Engine::open_authenticated`]; a
+    /// development identity by [`Engine::open_development`]. Neither ever
+    /// becomes the other.
+    pub fn open_session(
         &self,
-        user: &str,
-    ) -> Result<crate::auth::PrincipalLease, DbError> {
-        let catalog = self.catalog().pin();
-        let Some(principal) = catalog
-            .principal(user)
-            .filter(|p| p.kind == PrincipalKind::User)
-        else {
-            return Err(DbError::UnknownPrincipal(user.to_string()));
-        };
-        Ok(crate::auth::PrincipalLease {
-            engine_id: self.inner.engine_id,
-            id: principal.id,
-            name: user.to_string(),
-            credential_epoch: catalog.generation(),
-        })
+        identity: crate::auth::AuthenticatedIdentity,
+        config: SessionConfig,
+    ) -> Result<Session, DbError> {
+        match identity {
+            crate::auth::AuthenticatedIdentity::Catalog(lease) => {
+                self.open_authenticated(lease, config)
+            }
+            crate::auth::AuthenticatedIdentity::DevelopmentLoopback { user } => {
+                self.open_development(&user, config)
+            }
+        }
     }
 
     /// Open a session from an authenticated [`crate::auth::PrincipalLease`].
-    /// Re-checks the engine instance, stable principal existence by ID,
-    /// `PrincipalKind::User`, and live `CREATE SESSION` grant without looking
-    /// up by raw username again.
+    ///
+    /// Everything is checked against one consistent cut of the catalog and
+    /// the stored verifier: the lease belongs to this engine instance, its
+    /// principal id is still a user of the leased name (a user dropped and
+    /// created again under that name is another principal), the verifier
+    /// record is still the one authenticated against, and the user still
+    /// holds `CREATE SESSION`. Unrelated catalog changes do not matter.
+    ///
+    /// The session keeps the principal id. Every later statement is checked
+    /// against that principal's current grants, so a revoke applies at the
+    /// next statement and dropping the user refuses every later statement
+    /// (also after another user took the name). Rotating the password affects
+    /// only sessions opened afterwards; open ones continue. History visible
+    /// through a pinned snapshot is read with the live grants.
     pub fn open_authenticated(
         &self,
         lease: crate::auth::PrincipalLease,
@@ -106,31 +123,69 @@ impl Engine {
                 "principal lease belongs to a different engine instance".into(),
             ));
         }
-        let catalog = self.catalog().pin();
-        let Some(principal) = catalog.principal(&lease.name) else {
+        let catalog = self.inner.catalog.clone();
+        let (txn, catalog) = self.inner.storage.begin_with(move || catalog.pin())?;
+        let who = Subject {
+            name: &lease.name,
+            id: Some(lease.id),
+        };
+        let Some(access) = Access::of_subject(&catalog, who) else {
             return Err(DbError::UnknownPrincipal(lease.name));
         };
-        if principal.id != lease.id || principal.kind != PrincipalKind::User {
-            return Err(DbError::UnknownPrincipal(lease.name));
+        let current = txn
+            .get(0, &password_key(lease.id))?
+            .map(|record| crate::password::credential_version(&record));
+        if current != Some(lease.credential_version) {
+            return Err(DbError::InsufficientPrivileges(format!(
+                "credentials of user {} changed after authentication",
+                lease.name
+            )));
         }
-        let Some(access) = Access::of(&catalog, &lease.name) else {
-            return Err(DbError::UnknownPrincipal(lease.name));
-        };
         if !access.has_system("CREATE SESSION") {
             return Err(DbError::CreateSessionDenied(lease.name));
         }
+        drop(access);
+        drop(txn);
         config.user = lease.name.clone();
         if config.schema.is_empty() {
             config.schema = lease.name;
         }
         let mut session = self.session(config);
-        session.restricted = true;
+        session.identity = SessionIdentity::Principal(lease.id);
         Ok(session)
     }
 
-    /// Atomically and idempotently create a bootstrap `DBA` user if it does
-    /// not yet exist. Existing users (including non-admins and rotated
-    /// passwords) are untouched; a same-name role returns `NameConflict`.
+    /// Open the unrestricted session of a development-listener user, one
+    /// that was authenticated only against the development credential. The
+    /// name must not be a catalog principal: a user created since the
+    /// authentication is refused instead of being given that user's rights
+    /// (or, for a role, an owner session). The check and the session are one
+    /// step under shared schema admission, which account creation excludes.
+    pub fn open_development(
+        &self,
+        user: &str,
+        mut config: SessionConfig,
+    ) -> Result<Session, DbError> {
+        let name = crate::ident::fold_unquoted(user.trim(), trixdb_core::Dialect::Oracle);
+        let _admission = self.inner.schema_admission.clone().read_owned();
+        if self.catalog().pin().grantee_id(&name).is_some() {
+            return Err(DbError::InsufficientPrivileges(format!(
+                "development login {name} is a catalog principal and must authenticate against its verifiers",
+            )));
+        }
+        config.user = name;
+        let mut session = self.session(config);
+        session.identity = SessionIdentity::Development;
+        Ok(session)
+    }
+
+    /// Atomically and idempotently create the user `user` with `DBA` if no
+    /// principal of that name exists: one catalog transaction, one commit, so
+    /// a crash leaves either the complete administrator or nothing. An
+    /// existing user (a non-administrator, a rotated password) is left
+    /// exactly as it is; a role of that name is a `NameConflict`. Concurrent
+    /// initializers are serialized by the exclusive schema admission and
+    /// exactly one creates.
     pub fn ensure_bootstrap_admin(&self, user: &str, password: &str) -> Result<(), DbError> {
         let trimmed = user.trim();
         if trimmed.is_empty() {
@@ -143,52 +198,25 @@ impl Engine {
                 "bootstrap admin password cannot be empty".into(),
             ));
         }
-        let normalized = crate::ident::fold_unquoted(trimmed, trixdb_core::Dialect::Oracle);
-        let _gate = self.inner.schema_admission.write_owned();
-        if let Some(existing) = self.catalog().pin().principal(&normalized) {
-            return match existing.kind {
-                PrincipalKind::User => Ok(()),
-                PrincipalKind::Role => Err(DbError::NameConflict(normalized)),
-            };
-        }
-        // Release the write gate before running the session DDL statements
-        // (which acquire the gate internally), while serializing concurrent
-        // bootstrap calls via retention_lock.
-        drop(_gate);
-        let _boot_lock = self
-            .inner
-            .retention_lock
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        if let Some(existing) = self.catalog().pin().principal(&normalized) {
-            return match existing.kind {
-                PrincipalKind::User => Ok(()),
-                PrincipalKind::Role => Err(DbError::NameConflict(normalized)),
-            };
-        }
-        let mut session = self.session(SessionConfig::oracle());
-        let quoted_user = format!("\"{}\"", normalized.replace('"', "\"\""));
-        let quoted_password = format!("\"{}\"", password.replace('"', "\"\""));
-        session.execute(
-            &format!("CREATE USER {quoted_user} IDENTIFIED BY {quoted_password}"),
-            &[],
-        )?;
-        session.execute(&format!("GRANT DBA TO {quoted_user}"), &[])?;
-        Ok(())
+        let name = crate::ident::fold_unquoted(trimmed, trixdb_core::Dialect::Oracle);
+        let mut owner = self.session(SessionConfig::oracle());
+        let permit = owner.admit(crate::effects::Effects::schema())?;
+        owner.execute_account(
+            &permit,
+            &AccountStatement::BootstrapAdmin {
+                name,
+                password: crate::password::Password::new(password.to_string()),
+            },
+        )
     }
 
-    /// [`Engine::login`] for someone who authenticated as a database user:
-    /// refused unless that user still exists, so dropping it between the
-    /// password check and here never yields an unrestricted session.
-    pub fn login_user(&self, config: SessionConfig) -> Result<Session, DbError> {
-        let lease = self.issue_verified_lease(&config.user)?;
-        self.open_authenticated(lease, config)
-    }
-
-    /// Open a session for the user named by `config.schema`. A name that was
-    /// never created with `CREATE USER` is the unrestricted owner of its
-    /// schema, as with [`Engine::session`]; a created user needs
-    /// `CREATE SESSION` and is checked before every statement.
+    /// Open a session for the user named by `config.schema`, for trusted
+    /// embedded code: no credential is checked. A name that was never created
+    /// with `CREATE USER` is the unrestricted owner of its schema, as with
+    /// [`Engine::session`]; a created user needs `CREATE SESSION` and is
+    /// checked before every statement as the principal found here. Network
+    /// listeners never use this: they open the identity they verified with
+    /// [`Engine::open_session`].
     pub fn login(&self, config: SessionConfig) -> Result<Session, DbError> {
         let mut session = self.session(config);
         let catalog = self.catalog().pin();
@@ -197,7 +225,7 @@ impl Engine {
             if !access.has_system("CREATE SESSION") {
                 return Err(DbError::CreateSessionDenied(user));
             }
-            session.restricted = true;
+            session.identity = SessionIdentity::Principal(access.id());
         }
         Ok(session)
     }
@@ -305,12 +333,16 @@ impl Session {
             }
         };
         self.note(AdmissionEvent::FirstEffect);
+        let subject = self.principal_id().map(|id| Subject {
+            name: &self.config.user,
+            id: Some(id),
+        });
         let txn = self.txn.as_mut().expect("transaction ensured");
         let partitions = match crate::account::apply(
             txn,
             authorized.cut(),
             &self.config,
-            self.restricted,
+            subject,
             statement,
         ) {
             Ok(partitions) => partitions,

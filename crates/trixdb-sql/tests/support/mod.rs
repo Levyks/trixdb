@@ -172,3 +172,14 @@ pub fn error_category(error: &DbError) -> &'static str {
         DbError::Mysql { .. } => "mysql",
     }
 }
+
+/// Log in as a created user the way a listener does: verify the password
+/// against the stored verifiers, then open the session that proof allows.
+pub fn login_as(
+    engine: &Engine,
+    user: &str,
+    password: &str,
+    config: SessionConfig,
+) -> Result<Session, DbError> {
+    engine.open_authenticated(engine.authenticate(user, password)?, config)
+}

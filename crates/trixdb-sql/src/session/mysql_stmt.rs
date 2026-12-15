@@ -58,6 +58,14 @@ impl Session {
             return Ok(None);
         }
         let statement = statements.remove(0);
+        // These run before the statement driver's identity gate. `SET
+        // autocommit` is not handled here: it continues to the driver, whose
+        // commit applies the same rule.
+        let is_autocommit = matches!(&statement, Statement::Set(Set::SingleAssignment { variable, .. })
+            if name_text(variable).eq_ignore_ascii_case("autocommit"));
+        if !is_autocommit {
+            self.require_live_identity()?;
+        }
         match statement {
             Statement::Set(Set::SingleAssignment {
                 variable, values, ..

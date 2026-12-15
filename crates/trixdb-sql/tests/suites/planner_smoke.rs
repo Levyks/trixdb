@@ -111,6 +111,7 @@ fn query_rows(storage: &Storage, catalog: &Catalog, sql: &str) -> Vec<Row> {
         layout: &parsed.bind_layout,
         partition_trace: None,
         explain_only: false,
+        principal: None,
         view_path: &[],
         instr: None,
         cancel: trixdb_core::cancel::Cancel::never(),

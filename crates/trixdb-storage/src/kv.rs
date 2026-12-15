@@ -595,6 +595,14 @@ pub enum FaultPoint {
     /// Fail before the WAL record write begins: ordinary failure, nothing
     /// can be durable, backend stays usable.
     BeforeWalWrite,
+    /// Fail a single-file commit (one data partition, or catalog metadata
+    /// only) before its redb transaction begins: ordinary failure, nothing
+    /// durable, backend stays usable.
+    BeforeSingleFileCommit,
+    /// Lose the acknowledgement of a single-file commit that did commit: the
+    /// data is durable but the caller sees `CommitOutcomeUnknown` and the
+    /// backend refuses new work until reopened.
+    SingleFileCommitAcknowledgement,
     /// Fail the WAL record commit itself: outcome uncertain.
     WalCommit,
     /// Fail the first data-file commit after a durable WAL intent.
@@ -629,6 +637,8 @@ pub enum FaultMode {
 struct ArmedFault {
     point: FaultPoint,
     mode: FaultMode,
+    /// How many times the point is passed without firing first.
+    skip: u32,
 }
 
 pub struct RedbKv {
@@ -653,6 +663,8 @@ pub struct RedbKv {
     /// Test-only fault arming. `None` in every production build.
     #[cfg(feature = "fault-injection")]
     fault: RwLock<Option<ArmedFault>>,
+    #[cfg(feature = "fault-injection")]
+    physical_commits: AtomicU64,
     /// Test-only barrier tripped inside `snapshot` just before the
     /// consistency lock is taken, used to schedule the reader/writer race
     /// deterministically. One-shot: removed when the first waiter arrives.
@@ -695,7 +707,7 @@ impl RedbKv {
         Self::open_impl(
             root.as_ref().to_path_buf(),
             RedbDurability::Immediate,
-            Some(ArmedFault { point, mode }),
+            Some(ArmedFault { point, mode, skip: 0 }),
         )
     }
 
@@ -741,6 +753,8 @@ impl RedbKv {
             durability,
             #[cfg(feature = "fault-injection")]
             fault: RwLock::new(armed),
+            #[cfg(feature = "fault-injection")]
+            physical_commits: AtomicU64::new(0),
             #[cfg(feature = "fault-injection")]
             snapshot_pre_lock_barrier: RwLock::new(None),
         };
@@ -987,7 +1001,25 @@ impl RedbKv {
     /// and disarmed automatically when it fires.
     #[cfg(feature = "fault-injection")]
     pub fn arm_fault(&self, point: FaultPoint, mode: FaultMode) {
-        *self.fault.write().unwrap_or_else(|e| e.into_inner()) = Some(ArmedFault { point, mode });
+        self.arm_fault_after(point, mode, 0);
+    }
+
+    /// Like [`RedbKv::arm_fault`], but the point is passed `skip` times
+    /// before the fault fires, so the (`skip` + 1)th commit is the one that
+    /// fails.
+    #[cfg(feature = "fault-injection")]
+    pub fn arm_fault_after(&self, point: FaultPoint, mode: FaultMode, skip: u32) {
+        *self.fault.write().unwrap_or_else(|e| e.into_inner()) =
+            Some(ArmedFault { point, mode, skip });
+    }
+
+    /// Non-empty batches this instance has applied (or attempted to) since it
+    /// was opened: one per coordinator commit that reached the physical
+    /// layer. Per-instance, unlike the process-wide `commit_metrics`, so a
+    /// test can assert an exact count while other tests run.
+    #[cfg(feature = "fault-injection")]
+    pub fn physical_commits(&self) -> u64 {
+        self.physical_commits.load(Ordering::Acquire)
     }
 
     #[cfg(feature = "fault-injection")]
@@ -1009,24 +1041,26 @@ impl RedbKv {
     /// caller must synthesize an error; exits the process in ExitProcess mode.
     #[cfg(feature = "fault-injection")]
     fn fault_fires(&self, point: FaultPoint) -> bool {
-        let armed = self
-            .fault
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .map(|f| (f.point, f.mode));
-        match armed {
-            Some((p, FaultMode::Error)) if p == point => {
-                *self.fault.write().unwrap_or_else(|e| e.into_inner()) = None;
+        let mut guard = self.fault.write().unwrap_or_else(|e| e.into_inner());
+        let Some(armed) = guard.as_mut().filter(|f| f.point == point) else {
+            return false;
+        };
+        if armed.skip > 0 {
+            armed.skip -= 1;
+            return false;
+        }
+        match armed.mode {
+            FaultMode::Error => {
+                *guard = None;
                 true
             }
-            Some((p, FaultMode::ExitProcess)) if p == point => {
+            FaultMode::ExitProcess => {
                 // Child-process crash harness only: flush stdout so the
                 // parent's pipe sees the marker, then die without cleanup.
                 use std::io::Write as _;
                 let _ = std::io::stdout().flush();
                 std::process::exit(2);
             }
-            _ => false,
         }
     }
 
@@ -1539,6 +1573,8 @@ impl OrderedKv for RedbKv {
         if normalized.is_empty() {
             return Ok(());
         }
+        #[cfg(feature = "fault-injection")]
+        self.physical_commits.fetch_add(1, Ordering::AcqRel);
         let transitions = self.lifecycle_transitions(writes);
         let metadata_input = normalized.get(&0).map_or(&[][..], |ops| ops.as_ref());
         let metadata_ops = Self::final_metadata_ops(metadata_input, &transitions);
@@ -1562,6 +1598,11 @@ impl OrderedKv for RedbKv {
             // A single redb transaction is already atomic. This fast path
             // covers ordinary unpartitioned/metadata-only commits and writes
             // to one already-live data partition.
+            if self.fault_fires(FaultPoint::BeforeSingleFileCommit) {
+                return Err(DbError::Storage(
+                    "injected fault before single-file commit".into(),
+                ));
+            }
             if let Some((partition, ops)) = data_writes.first() {
                 let handle = handles
                     .get(partition)
@@ -1585,6 +1626,13 @@ impl OrderedKv for RedbKv {
                 return Err(DbError::CommitOutcomeUnknown {
                     batch_id: None,
                     detail: format!("single-file metadata commit outcome uncertain: {error}"),
+                });
+            }
+            if self.fault_fires(FaultPoint::SingleFileCommitAcknowledgement) {
+                self.mark_wal_in_doubt();
+                return Err(DbError::CommitOutcomeUnknown {
+                    batch_id: None,
+                    detail: "injected lost acknowledgement of a durable single-file commit".into(),
                 });
             }
         } else {

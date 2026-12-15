@@ -2,13 +2,15 @@
 //!
 //! Separates trusted embedded owner access from authenticated network/catalog
 //! sessions. A [`PrincipalLease`] is an opaque proof bound to one engine
-//! instance, a stable principal id, and a credential epoch.
+//! instance, a stable principal id, and a credential version.
 
 use std::fmt;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use trixdb_core::DbError;
+
+use crate::password::PasswordVerifiers;
 
 static NEXT_ENGINE_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -26,14 +28,19 @@ pub enum AccessMode {
     Authenticated(PrincipalLease),
 }
 
-/// Opaque proof of successful authentication, bound to an engine instance,
-/// stable principal identifier, and credential epoch.
+/// Opaque proof of successful authentication, bound to one engine instance,
+/// one stable principal id and one credential version.
+///
+/// A lease is built only by verifying a password or a protocol response
+/// against a [`LoginTicket`]; there is no way to make one from a name. The
+/// session it opens is refused when the engine, the principal or the stored
+/// verifier record no longer is the one the lease was issued for.
 #[derive(Clone, PartialEq, Eq)]
 pub struct PrincipalLease {
     pub(crate) engine_id: u64,
     pub(crate) id: u64,
     pub(crate) name: String,
-    pub(crate) credential_epoch: u64,
+    pub(crate) credential_version: [u8; 32],
 }
 
 impl PrincipalLease {
@@ -48,12 +55,6 @@ impl PrincipalLease {
     pub fn user(&self) -> &str {
         &self.name
     }
-
-    /// Credential epoch observed when the lease was issued.
-    #[inline]
-    pub fn credential_epoch(&self) -> u64 {
-        self.credential_epoch
-    }
 }
 
 impl fmt::Debug for PrincipalLease {
@@ -62,8 +63,106 @@ impl fmt::Debug for PrincipalLease {
             .field("engine_id", &self.engine_id)
             .field("id", &self.id)
             .field("name", &self.name)
-            .field("credential_epoch", &self.credential_epoch)
-            .finish()
+            .finish_non_exhaustive()
+    }
+}
+
+/// The Oracle O5LOGON verifier of a login ticket, for a wire implementation
+/// that runs the challenge/response itself.
+#[derive(Clone, PartialEq, Eq)]
+pub struct OracleVerifier {
+    pub salt_11g: [u8; 16],
+    pub hash_11g: [u8; 24],
+    pub salt_12c: [u8; 16],
+    pub rounds_12c: u32,
+    pub key_12c: [u8; 64],
+}
+
+impl fmt::Debug for OracleVerifier {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("OracleVerifier(..)")
+    }
+}
+
+/// One consistent read of a user's identity and stored verifiers, taken from
+/// a single storage and catalog snapshot by [`crate::Engine::login_ticket`].
+/// A protocol exchange is verified against the ticket and, only when it
+/// succeeds, yields the [`PrincipalLease`] that opens the session.
+#[derive(Clone)]
+pub struct LoginTicket {
+    pub(crate) engine_id: u64,
+    pub(crate) id: u64,
+    pub(crate) name: String,
+    pub(crate) credential_version: [u8; 32],
+    pub(crate) verifiers: PasswordVerifiers,
+}
+
+impl LoginTicket {
+    fn lease(&self) -> PrincipalLease {
+        PrincipalLease {
+            engine_id: self.engine_id,
+            id: self.id,
+            name: self.name.clone(),
+            credential_version: self.credential_version,
+        }
+    }
+
+    /// The canonical user name the ticket was read for.
+    #[inline]
+    pub fn user(&self) -> &str {
+        &self.name
+    }
+
+    /// Check a plaintext password.
+    pub fn verify_password(&self, password: &str) -> Result<PrincipalLease, DbError> {
+        if self.verifiers.matches(password) {
+            Ok(self.lease())
+        } else {
+            Err(DbError::InsufficientPrivileges(format!(
+                "invalid credentials for user {}",
+                self.name
+            )))
+        }
+    }
+
+    /// Check a MySQL `mysql_native_password` scramble answering `salt`.
+    pub fn verify_mysql_native(
+        &self,
+        salt: &[u8],
+        scramble: &[u8],
+    ) -> Result<PrincipalLease, DbError> {
+        if self.verifiers.matches_mysql_native(salt, scramble) {
+            Ok(self.lease())
+        } else {
+            Err(DbError::InsufficientPrivileges(format!(
+                "invalid credentials for user {}",
+                self.name
+            )))
+        }
+    }
+
+    /// The verifier an Oracle wire implementation proves the client's
+    /// O5LOGON response against. The wire recovers the plaintext password from
+    /// that exchange; [`LoginTicket::verify_password`] on it then yields the
+    /// lease, so no lease is made without the engine checking the password.
+    pub fn oracle_verifier(&self) -> OracleVerifier {
+        OracleVerifier {
+            salt_11g: self.verifiers.salt_11g,
+            hash_11g: self.verifiers.hash_11g,
+            salt_12c: self.verifiers.salt_12c,
+            rounds_12c: self.verifiers.rounds_12c,
+            key_12c: self.verifiers.key_12c(),
+        }
+    }
+}
+
+impl fmt::Debug for LoginTicket {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("LoginTicket")
+            .field("engine_id", &self.engine_id)
+            .field("id", &self.id)
+            .field("name", &self.name)
+            .finish_non_exhaustive()
     }
 }
 
@@ -99,7 +198,14 @@ impl DevCredentials {
             == 0
     }
 
-    /// Expose the password only to protocol challenge-response verifiers.
+    /// Check a MySQL `mysql_native_password` scramble answering `salt`.
+    pub fn verify_mysql_native(&self, salt: &[u8], scramble: &[u8]) -> bool {
+        let stored = crate::password::native_password_stored(self.fallback_password.as_bytes());
+        crate::password::native_password_matches(&stored, salt, scramble)
+    }
+
+    /// Expose the password only to protocol challenge-response verifiers
+    /// that cannot be moved behind the authentication boundary.
     pub fn secret_str(&self) -> &str {
         &self.fallback_password
     }
@@ -111,7 +217,12 @@ impl fmt::Debug for DevCredentials {
     }
 }
 
-/// Verified identity carried from a protocol handshake into session creation (G04).
+/// Verified identity carried from a protocol handshake into session creation.
+///
+/// [`crate::Engine::open_session`] opens exactly the kind of session the
+/// variant names and never converts one into the other: a development
+/// identity is refused once its name is a catalog principal, and a catalog
+/// identity is refused once its principal, verifier or rights changed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AuthenticatedIdentity {
     /// Catalog user verified against stored verifiers.

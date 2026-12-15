@@ -24,7 +24,7 @@ use crate::ident::normalize_ident;
 use crate::security::{Access, ObjectClass, ObjectRef, PUBLIC_ID, Privilege, SYS_ID};
 use crate::sysrel::{
     ResolvedSystemRelation, RowStream, ScanContext, SystemRelation, SystemRelationProvider,
-    project_row, session_user,
+    project_row, scan_access, session_user,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1177,7 +1177,7 @@ impl OracleCursor {
         projection: Option<&[usize]>,
     ) -> Result<Self, DbError> {
         let user = session_user(ctx.session);
-        let access = Access::of(catalog, user);
+        let access = scan_access(catalog, user, ctx.principal)?;
         let scope = table.scope();
         if scope == ViewScope::Dba
             && let Some(ref acc) = access

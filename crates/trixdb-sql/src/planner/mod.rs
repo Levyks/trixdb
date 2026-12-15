@@ -68,6 +68,10 @@ pub struct ReadContext<'a, 't> {
     /// The executor is never pulled in this mode; EXPLAIN uses it only to
     /// validate bindability and observe deterministic scan decisions.
     pub explain_only: bool,
+    /// The stable principal id of the created user the statement runs for
+    /// (`None` for the owner and development sessions), so dictionary
+    /// visibility resolves the same identity the statement was authorized as.
+    pub principal: Option<u64>,
     /// Canonical `(schema, view)` expansion chain. Views are re-planned from
     /// their stored SQL at execution time; this immutable path rejects direct
     /// and indirect recursive definitions without relying on a depth heuristic.
@@ -145,6 +149,7 @@ impl<'a, 't> ReadContext<'a, 't> {
             layout: self.layout,
             partition_trace: self.partition_trace,
             explain_only: self.explain_only,
+            principal: self.principal,
             view_path: self.view_path,
             instr: self.instr.clone(),
             cancel: self.cancel.clone(),

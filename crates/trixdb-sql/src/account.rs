@@ -14,7 +14,7 @@ use crate::catalog::CatalogState;
 use crate::password::{Password, PasswordVerifiers, encode_verifiers, password_key};
 use crate::security::{
     Access, Action, GrantKey, META_GRANT, ObjectClass, ObjectRef, Principal, PrincipalKind,
-    Privilege, SYS_ID, SYSTEM_PRIVILEGES, decode_grant_key, encode_principal, grant_key,
+    Privilege, SYS_ID, Subject, SYSTEM_PRIVILEGES, decode_grant_key, encode_principal, grant_key,
     principal_key,
 };
 use trixdb_core::Dialect;
@@ -58,6 +58,11 @@ pub enum AccountStatement {
         grantees: Vec<String>,
     },
     AlterSession(SessionSetting),
+    /// Create the user `name` with `password` and the `DBA` role in one
+    /// catalog transaction, unless it already exists. Never produced by the
+    /// parser, so it cannot be written in SQL text: only
+    /// [`crate::Engine::ensure_bootstrap_admin`] builds it, for the owner.
+    BootstrapAdmin { name: String, password: Password },
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -530,6 +535,29 @@ fn revoke_where(
     Ok(count)
 }
 
+/// The namespace, principal record and (when given) verifiers of a new user,
+/// staged in `txn`. Returns the new principal's id.
+fn stage_user(
+    txn: &mut Transaction,
+    name: &str,
+    password: Option<&Password>,
+) -> Result<u64, DbError> {
+    crate::catalog::ensure_namespace_in_txn(txn, name)?;
+    let id = crate::catalog::namespace_id_in_txn(txn, name)?;
+    txn.put(
+        0,
+        principal_key(name),
+        encode_principal(Principal {
+            id,
+            kind: PrincipalKind::User,
+        }),
+    );
+    if let Some(password) = password {
+        put_password(txn, id, password)?;
+    }
+    Ok(id)
+}
+
 fn put_password(txn: &mut Transaction, user: u64, password: &Password) -> Result<(), DbError> {
     let verifiers = PasswordVerifiers::derive(password);
     txn.put(0, password_key(user), encode_verifiers(&verifiers)?);
@@ -592,16 +620,15 @@ pub(crate) fn apply(
     txn: &mut Transaction,
     catalog: &CatalogState,
     config: &SessionConfig,
-    restricted: bool,
+    subject: Option<Subject<'_>>,
     statement: &AccountStatement,
 ) -> Result<Vec<u64>, DbError> {
     let issuer = Issuer {
-        access: if restricted {
-            Some(Access::of(catalog, &config.user).ok_or_else(|| {
-                DbError::InsufficientPrivileges(format!("user {} no longer exists", config.user))
-            })?)
-        } else {
-            None
+        access: match subject {
+            Some(who) => Some(Access::of_subject(catalog, who).ok_or_else(|| {
+                DbError::InsufficientPrivileges(format!("user {} no longer exists", who.name))
+            })?),
+            None => None,
         },
     };
     match statement {
@@ -610,19 +637,33 @@ pub(crate) fn apply(
             if catalog.grantee_id(name).is_some() {
                 return Err(DbError::NameConflict(name.clone()));
             }
-            crate::catalog::ensure_namespace_in_txn(txn, name)?;
-            let id = crate::catalog::namespace_id_in_txn(txn, name)?;
-            txn.put(
-                0,
-                principal_key(name),
-                encode_principal(Principal {
-                    id,
-                    kind: PrincipalKind::User,
-                }),
-            );
-            if let Some(password) = password {
-                put_password(txn, id, password)?;
+            stage_user(txn, name, password.as_ref())?;
+        }
+        AccountStatement::BootstrapAdmin { name, password } => {
+            // Whoever holds the exclusive schema admission this runs under
+            // sees every earlier initializer's result, so exactly one creates.
+            // An existing user is left as it is: no new password, no new
+            // rights. A role (or reserved name) is a conflict, never elevated.
+            match catalog.principal(name) {
+                Some(principal) if principal.kind == PrincipalKind::User => return Ok(Vec::new()),
+                _ if catalog.grantee_id(name).is_some() => {
+                    return Err(DbError::NameConflict(name.clone()));
+                }
+                _ => {}
             }
+            let dba = catalog
+                .role_id("DBA")
+                .ok_or_else(|| DbError::Internal("DBA role is predefined".into()))?;
+            let id = stage_user(txn, name, Some(password))?;
+            put_grant(
+                txn,
+                &GrantKey {
+                    grantee: id,
+                    grantor: SYS_ID,
+                    privilege: Privilege::Role(dba),
+                },
+                false,
+            )?;
         }
         AccountStatement::AlterUser { name, password } => {
             let principal = catalog
