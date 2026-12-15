@@ -1346,10 +1346,248 @@ struct ChunkRow {
     values: Vec<Value>,
 }
 
+#[derive(Debug, Clone)]
+enum RawCmpOp {
+    Eq,
+    NotEq,
+    Lt,
+    LtEq,
+    Gt,
+    GtEq,
+}
+
+impl RawCmpOp {
+    #[inline]
+    fn matches_ord(&self, ord: std::cmp::Ordering) -> bool {
+        use std::cmp::Ordering;
+        match self {
+            Self::Eq => ord == Ordering::Equal,
+            Self::NotEq => ord != Ordering::Equal,
+            Self::Lt => ord == Ordering::Less,
+            Self::LtEq => ord != Ordering::Greater,
+            Self::Gt => ord == Ordering::Greater,
+            Self::GtEq => ord != Ordering::Less,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+enum RawSlicePred {
+    AlwaysFalse,
+    IsNull {
+        col: usize,
+        negated: bool,
+    },
+    Int64 {
+        col: usize,
+        op: RawCmpOp,
+        rhs: i64,
+    },
+    Timestamp {
+        col: usize,
+        op: RawCmpOp,
+        rhs: i64,
+    },
+    Varchar {
+        col: usize,
+        op: RawCmpOp,
+        rhs: String,
+    },
+    Bool {
+        col: usize,
+        op: RawCmpOp,
+        rhs: bool,
+    },
+    Float64 {
+        col: usize,
+        op: RawCmpOp,
+        rhs: f64,
+    },
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RawEvalResult {
+    Accept,
+    Reject,
+    Fallback,
+}
+
+fn compile_raw_preds(expr: &BoundExpr) -> Option<Vec<RawSlicePred>> {
+    fn flip_op(op: &sqlparser::ast::BinaryOperator) -> Option<RawCmpOp> {
+        use sqlparser::ast::BinaryOperator;
+        match op {
+            BinaryOperator::Eq => Some(RawCmpOp::Eq),
+            BinaryOperator::NotEq => Some(RawCmpOp::NotEq),
+            BinaryOperator::Lt => Some(RawCmpOp::Gt),
+            BinaryOperator::LtEq => Some(RawCmpOp::GtEq),
+            BinaryOperator::Gt => Some(RawCmpOp::Lt),
+            BinaryOperator::GtEq => Some(RawCmpOp::LtEq),
+            _ => None,
+        }
+    }
+    fn norm_op(op: &sqlparser::ast::BinaryOperator) -> Option<RawCmpOp> {
+        use sqlparser::ast::BinaryOperator;
+        match op {
+            BinaryOperator::Eq => Some(RawCmpOp::Eq),
+            BinaryOperator::NotEq => Some(RawCmpOp::NotEq),
+            BinaryOperator::Lt => Some(RawCmpOp::Lt),
+            BinaryOperator::LtEq => Some(RawCmpOp::LtEq),
+            BinaryOperator::Gt => Some(RawCmpOp::Gt),
+            BinaryOperator::GtEq => Some(RawCmpOp::GtEq),
+            _ => None,
+        }
+    }
+    fn push_cmp(
+        col: usize,
+        ty: &DataType,
+        op: RawCmpOp,
+        val: &Value,
+        out: &mut Vec<RawSlicePred>,
+    ) -> bool {
+        match (ty, val) {
+            (_, Value::Null) => {
+                out.push(RawSlicePred::AlwaysFalse);
+                true
+            }
+            (DataType::Int64, Value::Int64(rhs)) => {
+                out.push(RawSlicePred::Int64 { col, op, rhs: *rhs });
+                true
+            }
+            (DataType::Timestamp { .. } | DataType::Date, Value::Timestamp(rhs)) => {
+                out.push(RawSlicePred::Timestamp { col, op, rhs: *rhs });
+                true
+            }
+            (DataType::Varchar { .. }, Value::Varchar(rhs)) => {
+                out.push(RawSlicePred::Varchar {
+                    col,
+                    op,
+                    rhs: rhs.clone(),
+                });
+                true
+            }
+            (DataType::Bool, Value::Bool(rhs)) => {
+                out.push(RawSlicePred::Bool { col, op, rhs: *rhs });
+                true
+            }
+            (DataType::Float64, Value::Float64(rhs)) if rhs.is_finite() => {
+                out.push(RawSlicePred::Float64 { col, op, rhs: *rhs });
+                true
+            }
+            _ => false,
+        }
+    }
+    fn collect(e: &BoundExpr, out: &mut Vec<RawSlicePred>) -> bool {
+        match e {
+            BoundExpr::Binary {
+                left,
+                op: sqlparser::ast::BinaryOperator::And,
+                right,
+            } => collect(left, out) && collect(right, out),
+            BoundExpr::IsNull { expr, negated } => {
+                if let BoundExpr::Column { index, .. } = expr.as_ref() {
+                    out.push(RawSlicePred::IsNull {
+                        col: *index,
+                        negated: *negated,
+                    });
+                    true
+                } else {
+                    false
+                }
+            }
+            BoundExpr::Binary { left, op, right } => {
+                match (left.as_ref(), right.as_ref()) {
+                    (BoundExpr::Column { index, data_type }, BoundExpr::Literal(val)) => {
+                        let Some(raw_op) = norm_op(op) else {
+                            return false;
+                        };
+                        push_cmp(*index, data_type, raw_op, val, out)
+                    }
+                    (BoundExpr::Literal(val), BoundExpr::Column { index, data_type }) => {
+                        let Some(raw_op) = flip_op(op) else {
+                            return false;
+                        };
+                        push_cmp(*index, data_type, raw_op, val, out)
+                    }
+                    _ => false,
+                }
+            }
+            BoundExpr::Between {
+                expr,
+                negated: false,
+                low,
+                high,
+            } => {
+                if let (
+                    BoundExpr::Column { index, data_type },
+                    BoundExpr::Literal(lo),
+                    BoundExpr::Literal(hi),
+                ) = (expr.as_ref(), low.as_ref(), high.as_ref())
+                {
+                    push_cmp(*index, data_type, RawCmpOp::GtEq, lo, out)
+                        && push_cmp(*index, data_type, RawCmpOp::LtEq, hi, out)
+                } else {
+                    false
+                }
+            }
+            _ => false,
+        }
+    }
+    let mut out = Vec::new();
+    if collect(expr, &mut out) && !out.is_empty() {
+        Some(out)
+    } else {
+        None
+    }
+}
+
+#[inline]
+fn eval_raw_preds(raw: &key_codec::RawV2Row<'_>, preds: &[RawSlicePred]) -> Result<RawEvalResult, DbError> {
+    use key_codec::RawCol;
+    for pred in preds {
+        let passed = match pred {
+            RawSlicePred::AlwaysFalse => false,
+            RawSlicePred::IsNull { col, negated } => raw.col_is_null(*col)? != *negated,
+            RawSlicePred::Int64 { col, op, rhs } => match raw.col_i64(*col)? {
+                RawCol::Null => false,
+                RawCol::Value(v) => op.matches_ord(v.cmp(rhs)),
+                RawCol::Fallback => return Ok(RawEvalResult::Fallback),
+            },
+            RawSlicePred::Timestamp { col, op, rhs } => match raw.col_timestamp(*col)? {
+                RawCol::Null => false,
+                RawCol::Value(v) => op.matches_ord(v.cmp(rhs)),
+                RawCol::Fallback => return Ok(RawEvalResult::Fallback),
+            },
+            RawSlicePred::Varchar { col, op, rhs } => match raw.col_str(*col)? {
+                RawCol::Null => false,
+                RawCol::Value(v) => op.matches_ord(v.cmp(rhs.as_str())),
+                RawCol::Fallback => return Ok(RawEvalResult::Fallback),
+            },
+            RawSlicePred::Bool { col, op, rhs } => match raw.col_bool(*col)? {
+                RawCol::Null => false,
+                RawCol::Value(v) => op.matches_ord(v.cmp(rhs)),
+                RawCol::Fallback => return Ok(RawEvalResult::Fallback),
+            },
+            RawSlicePred::Float64 { col, op, rhs } => match raw.col_f64(*col)? {
+                RawCol::Null => false,
+                RawCol::Value(v) => match v.partial_cmp(rhs) {
+                    Some(ord) => op.matches_ord(ord),
+                    None => return Ok(RawEvalResult::Fallback),
+                },
+                RawCol::Fallback => return Ok(RawEvalResult::Fallback),
+            },
+        };
+        if !passed {
+            return Ok(RawEvalResult::Reject);
+        }
+    }
+    Ok(RawEvalResult::Accept)
+}
+
 /// A predicate the scan applies while reading: rows it rejects are decoded
 /// only as far as the columns the predicate reads, into a reused buffer.
 struct ScanFilter {
     predicate: BoundExpr,
+    raw_preds: Option<Vec<RawSlicePred>>,
     mask: Vec<bool>,
     /// Whether the columns in `mask` are every column the query needs, so an
     /// accepted row needs no second decode.
@@ -1376,8 +1614,10 @@ impl ScanFilter {
         }
         let complete = needed_columns
             .is_some_and(|needed| needed.iter().zip(&mask).all(|(needed, have)| !needed || *have));
+        let raw_preds = compile_raw_preds(&predicate);
         Self {
             predicate,
+            raw_preds,
             mask,
             complete,
             cancel,
@@ -1421,6 +1661,40 @@ fn decode_accepted(
             return filter.accepts_values(out);
         }
         filter.poll()?;
+        if let Some(raw_preds) = &filter.raw_preds
+            && let Some(raw_row) = key_codec::RawV2Row::parse(bytes)?
+        {
+            match eval_raw_preds(&raw_row, raw_preds)? {
+                RawEvalResult::Reject => {
+                    if let Some(instr) = instr {
+                        instr.stats.count(&instr.stats.projected_row_decodes, 1);
+                    }
+                    return Ok(false);
+                }
+                RawEvalResult::Accept => {
+                    if let Some(instr) = instr {
+                        if needed.is_some() {
+                            instr.stats.count(&instr.stats.projected_row_decodes, 1);
+                        } else {
+                            instr.stats.count(&instr.stats.full_row_decodes, 1);
+                        }
+                    }
+                    raw_row.decode_into(needed, out)?;
+                    #[cfg(feature = "test-support")]
+                    if let Some(needed_slice) = needed
+                        && instr.is_some_and(|i| i.controls.poison_decode)
+                    {
+                        for (value, is_needed) in out.iter_mut().zip(needed_slice.iter().copied()) {
+                            if !is_needed {
+                                *value = Value::Bytes(super::OMITTED_SLOT_POISON.to_vec());
+                            }
+                        }
+                    }
+                    return Ok(true);
+                }
+                RawEvalResult::Fallback => {}
+            }
+        }
         key_codec::decode_row_projected_reuse(bytes, &filter.mask, &mut filter.scratch.values)?;
         if !filter.accepts_row(&filter.scratch)? {
             if let Some(instr) = instr {

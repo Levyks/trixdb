@@ -540,6 +540,220 @@ impl<'a> V2RowView<'a> {
     }
 }
 
+/// Result of zero-copy typed inspection of a `ROW_FORMAT_V2` column slice.
+pub enum RawCol<T> {
+    Null,
+    Value(T),
+    /// Stored value has a different wire tag (e.g. `Decimal` in an `Int64`
+    /// comparison or NaN/unsupported variant); caller falls back to full eval.
+    Fallback,
+}
+
+/// Zero-copy reader over a validated `ROW_FORMAT_V2` encoded row.
+pub struct RawV2Row<'a> {
+    view: V2RowView<'a>,
+}
+
+impl<'a> RawV2Row<'a> {
+    /// Parse a `ROW_FORMAT_V2` byte slice, returning `Ok(None)` for `V1` rows.
+    #[inline]
+    pub fn parse(bytes: &'a [u8]) -> Result<Option<Self>, DbError> {
+        let Some((&version, payload)) = bytes.split_first() else {
+            return Err(DbError::Storage("empty encoded row".into()));
+        };
+        if version != ROW_FORMAT_V2 {
+            return Ok(None);
+        }
+        Ok(Some(Self {
+            view: V2RowView::parse(payload)?,
+        }))
+    }
+
+    #[inline]
+    pub fn col_count(&self) -> usize {
+        self.view.col_count
+    }
+
+    #[inline]
+    pub fn col_is_null(&self, idx: usize) -> Result<bool, DbError> {
+        if idx >= self.view.col_count {
+            return Err(DbError::Storage(format!(
+                "v2 column index {idx} out of bounds for {} columns",
+                self.view.col_count
+            )));
+        }
+        let slice = self.view.col_slice(idx);
+        if slice.is_empty() {
+            return Err(DbError::Storage("empty v2 column slice".into()));
+        }
+        Ok(slice[0] == 0)
+    }
+
+    #[inline]
+    pub fn col_i64(&self, idx: usize) -> Result<RawCol<i64>, DbError> {
+        self.read_zigzag_tag(idx, 2)
+    }
+
+    #[inline]
+    pub fn col_timestamp(&self, idx: usize) -> Result<RawCol<i64>, DbError> {
+        self.read_zigzag_tag(idx, 6)
+    }
+
+    #[inline]
+    fn read_zigzag_tag(&self, idx: usize, expected_tag: u8) -> Result<RawCol<i64>, DbError> {
+        if idx >= self.view.col_count {
+            return Err(DbError::Storage(format!(
+                "v2 column index {idx} out of bounds for {} columns",
+                self.view.col_count
+            )));
+        }
+        let slice = self.view.col_slice(idx);
+        let Some((&tag, rest)) = slice.split_first() else {
+            return Err(DbError::Storage("empty v2 column slice".into()));
+        };
+        if tag == 0 {
+            return Ok(RawCol::Null);
+        }
+        if tag != expected_tag {
+            return Ok(RawCol::Fallback);
+        }
+        let mut cursor = PostcardValueCursor {
+            bytes: rest,
+            pos: 0,
+        };
+        let v = cursor.zigzag_i64()?;
+        if cursor.pos != rest.len() {
+            return Err(DbError::Storage(format!(
+                "v2 column value has {} trailing bytes",
+                rest.len() - cursor.pos
+            )));
+        }
+        Ok(RawCol::Value(v))
+    }
+
+    #[inline]
+    pub fn col_bool(&self, idx: usize) -> Result<RawCol<bool>, DbError> {
+        if idx >= self.view.col_count {
+            return Err(DbError::Storage(format!(
+                "v2 column index {idx} out of bounds for {} columns",
+                self.view.col_count
+            )));
+        }
+        let slice = self.view.col_slice(idx);
+        match slice {
+            [0] => Ok(RawCol::Null),
+            [1, 0] => Ok(RawCol::Value(false)),
+            [1, 1] => Ok(RawCol::Value(true)),
+            [1, ..] => Err(DbError::Storage("invalid boolean row value".into())),
+            [] => Err(DbError::Storage("empty v2 column slice".into())),
+            _ => Ok(RawCol::Fallback),
+        }
+    }
+
+    #[inline]
+    pub fn col_f64(&self, idx: usize) -> Result<RawCol<f64>, DbError> {
+        if idx >= self.view.col_count {
+            return Err(DbError::Storage(format!(
+                "v2 column index {idx} out of bounds for {} columns",
+                self.view.col_count
+            )));
+        }
+        let slice = self.view.col_slice(idx);
+        let Some((&tag, rest)) = slice.split_first() else {
+            return Err(DbError::Storage("empty v2 column slice".into()));
+        };
+        if tag == 0 {
+            return Ok(RawCol::Null);
+        }
+        if tag != 3 {
+            return Ok(RawCol::Fallback);
+        }
+        if rest.len() != 8 {
+            return Err(DbError::Storage("invalid f64 row value length".into()));
+        }
+        let mut raw = [0u8; 8];
+        raw.copy_from_slice(rest);
+        let v = f64::from_le_bytes(raw);
+        if !v.is_finite() {
+            return Ok(RawCol::Fallback);
+        }
+        Ok(RawCol::Value(v))
+    }
+
+    #[inline]
+    pub fn col_str(&self, idx: usize) -> Result<RawCol<&'a str>, DbError> {
+        if idx >= self.view.col_count {
+            return Err(DbError::Storage(format!(
+                "v2 column index {idx} out of bounds for {} columns",
+                self.view.col_count
+            )));
+        }
+        let slice = self.view.col_slice(idx);
+        let Some((&tag, rest)) = slice.split_first() else {
+            return Err(DbError::Storage("empty v2 column slice".into()));
+        };
+        if tag == 0 {
+            return Ok(RawCol::Null);
+        }
+        if tag != 5 {
+            return Ok(RawCol::Fallback);
+        }
+        let mut cursor = PostcardValueCursor {
+            bytes: rest,
+            pos: 0,
+        };
+        let len = cursor.varint_usize()?;
+        if cursor.pos.saturating_add(len) != rest.len() {
+            return Err(DbError::Storage(format!(
+                "v2 varchar slice length mismatch: {} remaining vs {len}",
+                rest.len().saturating_sub(cursor.pos)
+            )));
+        }
+        let bytes = &rest[cursor.pos..];
+        let s = std::str::from_utf8(bytes)
+            .map_err(|_| DbError::Storage("varchar row value is not valid UTF-8".into()))?;
+        Ok(RawCol::Value(s))
+    }
+
+    /// Decode either all columns (`needed == None`) or only `needed` columns into `out`
+    /// without re-parsing the V2 header.
+    pub fn decode_into(
+        &self,
+        needed: Option<&[bool]>,
+        out: &mut Vec<Value>,
+    ) -> Result<(), DbError> {
+        if let Some(needed) = needed {
+            if self.view.col_count != needed.len() {
+                return Err(DbError::Storage(format!(
+                    "row value has {} columns, expected {}",
+                    self.view.col_count,
+                    needed.len()
+                )));
+            }
+            if !needed.iter().any(|n| *n) {
+                out.clear();
+                return Ok(());
+            }
+            out.clear();
+            out.reserve(self.view.col_count);
+            for (i, &need) in needed.iter().enumerate() {
+                if need {
+                    out.push(decode_v2_column(self.view.col_slice(i))?);
+                } else {
+                    out.push(Value::Null);
+                }
+            }
+        } else {
+            out.clear();
+            out.reserve(self.view.col_count);
+            for i in 0..self.view.col_count {
+                out.push(decode_v2_column(self.view.col_slice(i))?);
+            }
+        }
+        Ok(())
+    }
+}
+
 fn decode_v2_column(slice: &[u8]) -> Result<Value, DbError> {
     let mut cursor = PostcardValueCursor {
         bytes: slice,
