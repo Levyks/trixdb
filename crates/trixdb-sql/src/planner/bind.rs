@@ -117,21 +117,22 @@ pub(crate) fn bind_query<'t>(
     };
     // A parenthesised query block is that block; clauses written outside the
     // parentheses apply to it.
-    if let SetExpr::Query(inner) = query.body.as_ref() {
-        if query.with.is_none() && locks.is_none() {
-            let outer_bare = query.order_by.is_none()
-                && query.limit_clause.is_none()
-                && query.fetch.is_none();
-            if outer_bare {
-                return bind_query(inner, ctx, column_usage);
-            }
-            if inner.order_by.is_none() && inner.limit_clause.is_none() && inner.fetch.is_none() {
-                let mut merged = inner.as_ref().clone();
-                merged.order_by = query.order_by.clone();
-                merged.limit_clause = query.limit_clause.clone();
-                merged.fetch = query.fetch.clone();
-                return bind_query(&merged, ctx, column_usage);
-            }
+    if let SetExpr::Query(inner) = query.body.as_ref()
+        && query.with.is_none()
+        && locks.is_none()
+    {
+        let outer_bare = query.order_by.is_none()
+            && query.limit_clause.is_none()
+            && query.fetch.is_none();
+        if outer_bare {
+            return bind_query(inner, ctx, column_usage);
+        }
+        if inner.order_by.is_none() && inner.limit_clause.is_none() && inner.fetch.is_none() {
+            let mut merged = inner.as_ref().clone();
+            merged.order_by = query.order_by.clone();
+            merged.limit_clause = query.limit_clause.clone();
+            merged.fetch = query.fetch.clone();
+            return bind_query(&merged, ctx, column_usage);
         }
     }
     let (query, sibling_order) = split_sibling_order(query);
