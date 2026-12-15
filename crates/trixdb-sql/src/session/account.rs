@@ -53,21 +53,19 @@ impl Engine {
         let txn = self.inner.storage.begin()?;
         let Some(bytes) = txn.get(0, &password_key(principal.id))? else {
             return Err(DbError::InsufficientPrivileges(format!(
-                "user {} has no stored password verifier",
-                principal.name
+                "user {user} has no stored password verifier",
             )));
         };
         let verifiers = decode_verifiers(&bytes)?;
         if !verifiers.matches(password) {
             return Err(DbError::InsufficientPrivileges(format!(
-                "invalid credentials for user {}",
-                principal.name
+                "invalid credentials for user {user}",
             )));
         }
         Ok(crate::auth::PrincipalLease {
             engine_id: self.inner.engine_id,
             id: principal.id,
-            name: principal.name.clone(),
+            name: user.to_string(),
             credential_epoch: catalog.generation(),
         })
     }
@@ -89,7 +87,7 @@ impl Engine {
         Ok(crate::auth::PrincipalLease {
             engine_id: self.inner.engine_id,
             id: principal.id,
-            name: principal.name.clone(),
+            name: user.to_string(),
             credential_epoch: catalog.generation(),
         })
     }
@@ -115,15 +113,15 @@ impl Engine {
         if principal.id != lease.id || principal.kind != PrincipalKind::User {
             return Err(DbError::UnknownPrincipal(lease.name));
         }
-        let Some(access) = Access::of(&catalog, &principal.name) else {
-            return Err(DbError::UnknownPrincipal(principal.name.clone()));
+        let Some(access) = Access::of(&catalog, &lease.name) else {
+            return Err(DbError::UnknownPrincipal(lease.name));
         };
         if !access.has_system("CREATE SESSION") {
-            return Err(DbError::CreateSessionDenied(principal.name.clone()));
+            return Err(DbError::CreateSessionDenied(lease.name));
         }
-        config.user = principal.name.clone();
+        config.user = lease.name.clone();
         if config.schema.is_empty() {
-            config.schema = principal.name.clone();
+            config.schema = lease.name;
         }
         let mut session = self.session(config);
         session.restricted = true;
