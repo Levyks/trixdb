@@ -5,7 +5,8 @@ use sqlparser::ast::{
     TimezoneInfo,
 };
 use trixdb_core::{
-    DEFAULT_TIMESTAMP_PRECISION, DataType, DbError, Decimal, MAX_DIGITS, RoundingStrategy, Value,
+    DEFAULT_TIMESTAMP_PRECISION, DataType, DbError, Decimal, LengthUnit, MAX_DIGITS, RangeDomain,
+    RoundingStrategy, Value,
 };
 
 use crate::Dialect;
@@ -189,9 +190,9 @@ fn coerce_unsigned(value: Value, bits: u8, target: &DataType) -> Result<Value, D
         .checked_add(limit)
         .and_then(|doubled| doubled.checked_add(Decimal::from(1u64)));
     if number < Decimal::from(0u64) || max.is_none_or(|max| number > max) {
-        return Err(DbError::Oracle {
-            code: 1438,
-            message: "value out of range for unsigned column".into(),
+        return Err(DbError::OutOfRange {
+            domain: RangeDomain::Unsigned,
+            column: None,
         });
     }
     Ok(number.to_i64().map_or(Value::Decimal(number), Value::Int64))
@@ -242,7 +243,8 @@ pub fn coerce_column(
     value: Value,
     column: &crate::catalog::ColumnDef,
 ) -> Result<Value, DbError> {
-    let value = coerce_value(value, &column.data_type)?;
+    let value = coerce_value(value, &column.data_type)
+        .map_err(|error| error.with_column(column.display_spelling()))?;
     crate::mysql_type::enforce(&column.declared, column.display_spelling(), value)
 }
 
@@ -425,7 +427,7 @@ pub fn coerce_value(value: Value, target: &DataType) -> Result<Value, DbError> {
             let decimal = match effective_scale {
                 Some(scale) => decimal
                     .round_to_scale(i32::from(scale), RoundingStrategy::MidpointAwayFromZero)
-                    .ok_or_else(|| DbError::TypeMismatch("numeric overflow".into()))?,
+                    .ok_or_else(|| DbError::NumericOverflow { operation: "rounding".into() })?,
                 None => decimal,
             };
             validate_decimal_precision(decimal, *precision, effective_scale)?;
@@ -475,12 +477,11 @@ pub fn coerce_value(value: Value, target: &DataType) -> Result<Value, DbError> {
             if let Some(max_len) = max_len
                 && s.chars().count() > *max_len as usize
             {
-                return Err(DbError::Oracle {
-                    code: 12899,
-                    message: format!(
-                        "value too large for column (actual: {}, maximum: {max_len})",
-                        s.chars().count()
-                    ),
+                return Err(DbError::ValueTooLong {
+                    column: None,
+                    actual: s.chars().count() as u64,
+                    limit: u64::from(*max_len),
+                    unit: LengthUnit::Characters,
                 });
             }
             Value::Varchar(s)
@@ -595,9 +596,10 @@ pub fn coerce_value(value: Value, target: &DataType) -> Result<Value, DbError> {
 /// An interval's leading field must fit its declared digits.
 fn check_leading(leading: u64, precision: u8) -> Result<(), DbError> {
     if leading >= 10u64.pow(u32::from(precision)) {
-        return Err(DbError::Constraint(format!(
-            "interval leading precision {precision} exceeded"
-        )));
+        return Err(DbError::OutOfRange {
+            domain: RangeDomain::IntervalLeading { precision },
+            column: None,
+        });
     }
     Ok(())
 }
@@ -625,7 +627,10 @@ fn validate_decimal_precision(
     };
     // NUMBER(p,s) holds |x| < 10^(p-s); rounding to `s` already happened.
     if !value.is_zero() && value.adjusted() > i32::from(precision) - i32::from(scale.unwrap_or(0)) {
-        return Err(DbError::Oracle { code: 1438, message: format!("NUMBER precision {precision} exceeded") });
+        return Err(DbError::OutOfRange {
+            domain: RangeDomain::Decimal { precision, scale },
+            column: None,
+        });
     }
     Ok(())
 }
@@ -727,12 +732,8 @@ fn hex_digit(byte: u8) -> Result<u8, DbError> {
     }
 }
 
-/// ORA-01476.
 fn divisor_is_zero() -> DbError {
-    DbError::Oracle {
-        code: 1476,
-        message: "divisor is equal to zero".into(),
-    }
+    DbError::DivisionByZero
 }
 
 /// A string operand of arithmetic converts to `NUMBER` (ORA-01722).
@@ -754,9 +755,9 @@ fn temporal_binary(left: &Value, right: &Value, op: NumericOp) -> Result<Option<
         NumericOp::Sub => -1,
         _ => return Ok(None),
     };
-    let overflow = || DbError::Oracle {
-        code: 1873,
-        message: "the leading precision of the interval is too small".into(),
+    let overflow = || DbError::OutOfRange {
+        domain: RangeDomain::IntervalLeading { precision: 0 },
+        column: None,
     };
     let shift_micros = |micros: i64, delta: i64| {
         delta
@@ -867,7 +868,7 @@ pub fn numeric_binary(left: &Value, right: &Value, op: NumericOp) -> Result<Valu
                 a.checked_rem(b)
             }
         }
-        .ok_or_else(|| DbError::TypeMismatch("numeric arithmetic overflow".into()))?;
+        .ok_or_else(|| DbError::NumericOverflow { operation: "arithmetic".into() })?;
         return Ok(Value::Decimal(result));
     }
     match (left, right) {
@@ -875,7 +876,7 @@ pub fn numeric_binary(left: &Value, right: &Value, op: NumericOp) -> Result<Valu
             let exact = |r: Option<i64>, wide: fn(Decimal, Decimal) -> Option<Decimal>| {
                 r.map(Value::Int64)
                     .or_else(|| wide(Decimal::from(*a), Decimal::from(*b)).map(Value::Decimal))
-                    .ok_or_else(|| DbError::TypeMismatch("numeric arithmetic overflow".into()))
+                    .ok_or_else(|| DbError::NumericOverflow { operation: "arithmetic".into() })
             };
             match op {
                 NumericOp::Add => exact(a.checked_add(*b), Decimal::checked_add),
@@ -1120,6 +1121,12 @@ mod tests {
             &DataType::Varchar { max_len: Some(4) },
         )
         .unwrap_err();
-        assert!(matches!(err, DbError::Oracle { code: 12899, .. }), "got {err:?}");
+        assert!(
+            matches!(
+                err,
+                DbError::ValueTooLong { actual: 7, limit: 4, unit: LengthUnit::Characters, .. }
+            ),
+            "got {err:?}"
+        );
     }
 }

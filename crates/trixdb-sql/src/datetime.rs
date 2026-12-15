@@ -222,9 +222,9 @@ pub fn interval_ds_to_string(micros: i64) -> String {
 /// (ORA-01839).
 pub fn shift_months(micros: i64, months: i64) -> Result<i64, DbError> {
     use chrono::Datelike;
-    let invalid_date = || DbError::Oracle {
-        code: 1839,
-        message: "date not valid for month specified".into(),
+    let invalid_date = || DbError::InvalidTemporal {
+        fault: trixdb_core::TemporalFault::DayInvalidForMonth,
+        text: String::new(),
     };
     let dt = chrono::DateTime::from_timestamp_micros(micros)
         .ok_or_else(invalid_date)?
@@ -285,14 +285,14 @@ pub fn parse_timestamp_with_format(text: &str, format: Option<&str>) -> Result<i
         }
     }
     // Oracle reads the year first: text without one is a bad year.
-    let code = if text.starts_with(|c: char| c.is_ascii_digit()) {
-        1858
+    let fault = if text.starts_with(|c: char| c.is_ascii_digit()) {
+        trixdb_core::TemporalFault::NonNumeric
     } else {
-        1841
+        trixdb_core::TemporalFault::YearOutOfRange
     };
-    Err(DbError::Oracle {
-        code,
-        message: format!("cannot parse `{text}` as a UTC timestamp"),
+    Err(DbError::InvalidTemporal {
+        fault,
+        text: text.to_string(),
     })
 }
 

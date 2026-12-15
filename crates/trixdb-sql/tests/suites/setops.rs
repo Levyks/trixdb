@@ -110,7 +110,7 @@ fn column_count_mismatch_is_rejected() {
         ),
         "ORA-01789 analogue, got {err}"
     );
-    assert_eq!(trixdb_core::codes::oracle(&err), 1789);
+    assert_eq!(trixdb_sql::dialect::oracle::code(&err), 1789);
 }
 
 #[test]

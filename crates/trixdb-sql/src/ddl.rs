@@ -1200,7 +1200,7 @@ pub fn create_table_as_select(
                             "{}.{}",
                             table.qualified_name(),
                             col.name
-                        )));
+                        ).into()));
                     }
                     phys_row.push(val);
                 }
@@ -1657,7 +1657,7 @@ pub fn create_index(
                 return Err(DbError::UniqueViolation(format!(
                     "existing rows violate unique index {}",
                     index.name
-                )));
+                ).into()));
             }
         }
         let pk_values = table.pk_values(&row.values);
@@ -3507,7 +3507,7 @@ fn backfill_unique_index(
                 return Err(DbError::UniqueViolation(format!(
                     "existing rows violate unique constraint {}",
                     index.name
-                )));
+                ).into()));
             }
             let pk_values = key_codec::canonical_key_tuple(
                 &table.pk_types(),

@@ -811,7 +811,7 @@ pub fn materialize_sequence_refs(
                     .or_else(|| currval.get(&id))
                     .copied()
                     .ok_or_else(|| {
-                        DbError::Oracle { code: 8002, message: format!("CURRVAL before NEXTVAL for sequence {schema}.{name}") }
+                        crate::dialect::oracle::raise::currval_before_nextval(schema, name)
                     })?,
             };
             BoundExpr::Literal(Value::Int64(value))

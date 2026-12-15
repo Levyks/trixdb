@@ -588,9 +588,9 @@ impl OrderedState {
             .collect();
         let joined = parts.join(&self.spec.separator);
         if joined.len() > LISTAGG_LIMIT {
-            return Err(DbError::Oracle {
-                code: 1489,
-                message: "result of string concatenation is too long".into(),
+            return Err(DbError::AggregateOutputTooLong {
+                function: "LISTAGG".into(),
+                limit: LISTAGG_LIMIT as u64,
             });
         }
         Ok(Value::Varchar(joined))

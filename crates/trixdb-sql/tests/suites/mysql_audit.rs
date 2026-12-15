@@ -159,7 +159,7 @@ fn mysql_connect_by_is_dialect_error_not_internal() {
         "dialect feature error expected, got {err:?}"
     );
     assert_ne!(
-        trixdb_core::codes::mysql(&err),
+        trixdb_sql::dialect::mysql::code(&err),
         1105,
         "never the internal-error bucket"
     );

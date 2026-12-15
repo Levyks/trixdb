@@ -5944,7 +5944,7 @@ mod staged {
             let Some(active) = &self.active_exception else {
                 return 0;
             };
-            let code = trixdb_core::codes::oracle(&active.error);
+            let code = crate::dialect::oracle::code(&active.error);
             if code == 1403 {
                 100
             } else {
@@ -5956,13 +5956,7 @@ mod staged {
             let Some(active) = &self.active_exception else {
                 return "ORA-0000: normal, successful completion".to_string();
             };
-            match &active.error {
-                DbError::Oracle { code, message } => format!("ORA-{code:05}: {message}"),
-                other => {
-                    let code = trixdb_core::codes::oracle(other);
-                    format!("ORA-{code:05}: {other}")
-                }
-            }
+            crate::dialect::oracle::sqlerrm(&active.error)
         }
 
         fn eval_cursor_attr(
@@ -6722,7 +6716,9 @@ mod staged {
                 let lower = msg.to_ascii_lowercase();
                 !lower.contains("division by zero") && !lower.contains("divide by zero")
             }
-            _ => trixdb_core::codes::oracle(err) == target_code,
+            // PL/SQL reports arithmetic overflow as VALUE_ERROR.
+            DbError::NumericOverflow { .. } if target_code == 6502 => true,
+            _ => crate::dialect::oracle::code(err) == target_code,
         }
     }
 
@@ -7306,7 +7302,7 @@ mod staged {
 
             let err_block = "DECLARE n INT := 9; BEGIN CASE n WHEN 1 THEN NULL; END CASE; END;";
             let err = execute_block_with_host(&mut host, err_block, &[]).unwrap_err();
-            assert_eq!(trixdb_core::codes::oracle(&err), 6592);
+            assert_eq!(crate::dialect::oracle::code(&err), 6592);
         }
 
         #[test]

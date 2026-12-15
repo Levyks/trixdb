@@ -4,6 +4,15 @@
 use trixdb_core::{DbError, Value};
 use trixdb_storage::key_codec;
 
+/// A NULL in a primary-key column: the NOT NULL condition, named by column.
+fn pk_null(table: &crate::catalog::TableDef, slot: usize) -> DbError {
+    let column = &table.columns[slot];
+    DbError::NotNullViolation(trixdb_core::NotNullColumn {
+        description: format!("{}.{}", table.qualified_name(), column.name),
+        column: Some(column.display_spelling().to_string()),
+    })
+}
+
 use crate::catalog::TableDef;
 use crate::controls::PlanInstrumentation;
 
@@ -97,9 +106,7 @@ pub fn row_and_index_keys(table: &TableDef, row: &[Value]) -> Result<RowAndIndex
     let pk_values: &[Value] = if let [pk_idx] = table.primary_key.as_slice() {
         let v = &row[*pk_idx];
         if v.is_null() {
-            return Err(DbError::Constraint(
-                "primary key columns cannot contain NULL".into(),
-            ));
+            return Err(pk_null(table, *pk_idx));
         }
         pk_single = [key_codec::canonical_key_value(
             &table.columns[*pk_idx].data_type,
@@ -111,9 +118,7 @@ pub fn row_and_index_keys(table: &TableDef, row: &[Value]) -> Result<RowAndIndex
         for &col_idx in &table.primary_key {
             let v = &row[col_idx];
             if v.is_null() {
-                return Err(DbError::Constraint(
-                    "primary key columns cannot contain NULL".into(),
-                ));
+                return Err(pk_null(table, col_idx));
             }
             pk_buf.push(key_codec::canonical_key_value(
                 &table.columns[col_idx].data_type,
@@ -180,9 +185,7 @@ pub fn encode_row_key_scratch(
     if let [pk_idx] = table.primary_key.as_slice() {
         let v = &row[*pk_idx];
         if v.is_null() {
-            return Err(DbError::Constraint(
-                "primary key columns cannot contain NULL".into(),
-            ));
+            return Err(pk_null(table, *pk_idx));
         }
         if let (trixdb_core::DataType::Int64, Value::Int64(id)) =
             (&table.columns[*pk_idx].data_type, v)
@@ -201,9 +204,7 @@ pub fn encode_row_key_scratch(
         for &col_idx in &table.primary_key {
             let v = &row[col_idx];
             if v.is_null() {
-                return Err(DbError::Constraint(
-                    "primary key columns cannot contain NULL".into(),
-                ));
+                return Err(pk_null(table, col_idx));
             }
             scratch.pk_buf.push(key_codec::canonical_key_value(
                 &table.columns[col_idx].data_type,

@@ -83,10 +83,7 @@ fn restricted(aggregate: &Expr, column: &Expr, value: &Expr) -> Result<Expr, DbE
         *argument = FunctionArgExpr::Expr(only_when(column, value, inner)?);
         return Ok(aggregate);
     }
-    Err(DbError::Oracle {
-        code: 56902,
-        message: "expect aggregate function inside pivot operation".into(),
-    })
+    Err(crate::dialect::oracle::raise::pivot_aggregate())
 }
 
 /// Lower a `PIVOT`/`UNPIVOT` factor; `None` for every other factor.

@@ -18,7 +18,7 @@ use trixdb_sql::prepared::{Outcome, Prepared};
 use trixdb_sql::{Engine, Session, SessionConfig};
 
 use crate::MysqlOptions;
-use crate::convert::{Cell, cell, column, error_kind, param_value};
+use crate::convert::{Cell, cell, column, param_value, wire_error};
 
 const MYSQL_NATIVE_PASSWORD: &str = "mysql_native_password";
 
@@ -235,15 +235,17 @@ async fn send<W: AsyncWrite + Send + Unpin>(
                         }
                     }
                     Err(error) => {
-                        return writer
-                            .finish_error(error_kind(&error), &error.to_string().into_bytes())
-                            .await;
+                        let (kind, text) = wire_error(&error, trixdb_core::Phase::Fetch);
+                        return writer.finish_error(kind, &text).await;
                     }
                 }
             }
             writer.finish().await
         }
-        Err(error) => results.error(error_kind(&error), error.to_string().as_bytes()).await,
+        Err(error) => {
+            let (kind, text) = wire_error(&error, trixdb_core::Phase::Execute);
+            results.error(kind, &text).await
+        }
     }
 }
 
@@ -349,7 +351,10 @@ impl<W: AsyncWrite + Send + Unpin> AsyncMysqlShim<W> for TrixdbShim {
                 self.prepared.insert(id, prepared);
                 info.reply(id, &params, &columns).await
             }
-            Err(error) => info.error(error_kind(&error), error.to_string().as_bytes()).await,
+            Err(error) => {
+                let (kind, text) = wire_error(&error, trixdb_core::Phase::Prepare);
+                info.error(kind, &text).await
+            }
         }
     }
 
@@ -421,7 +426,10 @@ impl<W: AsyncWrite + Send + Unpin> AsyncMysqlShim<W> for TrixdbShim {
         };
         match switched {
             Ok(()) => writer.ok().await,
-            Err(error) => writer.error(error_kind(&error), error.to_string().as_bytes()).await,
+            Err(error) => {
+                let (kind, text) = wire_error(&error, trixdb_core::Phase::Execute);
+                writer.error(kind, &text).await
+            }
         }
     }
 }

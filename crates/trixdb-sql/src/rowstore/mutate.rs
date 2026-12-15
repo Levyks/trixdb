@@ -2,7 +2,7 @@
 
 use std::collections::BTreeSet;
 
-use trixdb_core::{DbError, PartitionId, PartitionMeta, Value};
+use trixdb_core::{DbError, PartitionId, PartitionMeta, UniqueKey, Value};
 use trixdb_storage::key_codec;
 use trixdb_storage::{Storage, Transaction};
 
@@ -152,12 +152,42 @@ pub(crate) fn write_row_and_indexes_visible(
 /// - owned by a retired row (no live row at the owner identity): reclaimable
 ///   debt, the new claim overwrites it;
 /// - malformed owner bytes: corruption — fail closed, never treat as free.
+/// The unique-violation payload for the primary key (`index == None`) or a
+/// unique index of `table`, as seen by `row`. Built only on the failure path:
+/// the accepted-write path pays nothing for the display names.
+fn unique_violation(table: &TableDef, index: Option<&IndexDef>, row: &[Value]) -> DbError {
+    let (description, values) = match index {
+        None => (
+            format!("primary key on {}", table.qualified_name()),
+            table
+                .primary_key
+                .iter()
+                .map(|slot| crate::values::value_to_display_string(&row[*slot]))
+                .collect(),
+        ),
+        Some(index) => (
+            format!("unique index {} on {}", index.name, table.qualified_name()),
+            table
+                .index_values(index, row)
+                .iter()
+                .map(crate::values::value_to_display_string)
+                .collect(),
+        ),
+    };
+    DbError::UniqueViolation(UniqueKey {
+        description,
+        table: Some(table.display_spelling().to_string()),
+        index: index.map(|index| index.name.clone()),
+        values,
+    })
+}
+
 fn validate_guard_claim(
     txn: &Transaction,
     catalog: Option<&crate::catalog::CatalogState>,
     table: &TableDef,
     guard_key: &[u8],
-    what: &str,
+    violation: impl FnOnce() -> DbError,
 ) -> Result<(), DbError> {
     let Some(bytes) = txn.get(0, guard_key)? else {
         return Ok(());
@@ -179,7 +209,7 @@ fn validate_guard_claim(
     }
     let owner_row_key = row_key_for_pk_suffix(table.id, pk_suffix);
     if txn.get(owner_partition, &owner_row_key)?.is_some() {
-        return Err(DbError::UniqueViolation(what.to_string()));
+        return Err(violation());
     }
     // Retired-owner debt: the owning row is gone in this cut, so the claim is
     // reclaimable. The overwrite below is a real OCC write either way.
@@ -207,10 +237,7 @@ fn write_row_and_indexes_scratch_impl(
 ) -> Result<(), DbError> {
     super::encode_row_key_scratch(table, row, scratch)?;
     if txn.contains_key(partition, &scratch.key_buf)? {
-        return Err(DbError::UniqueViolation(format!(
-            "primary key on {}",
-            table.qualified_name()
-        )));
+        return Err(unique_violation(table, None, row));
     }
     let pk_guard = partitioned_user_primary_key_guard(table, row)?;
     let unique_guards = unique_index_guards(table, row)?;
@@ -229,7 +256,7 @@ fn write_row_and_indexes_scratch_impl(
             catalog,
             table,
             guard_key,
-            &format!("primary key on {}", table.qualified_name()),
+            || unique_violation(table, None, row),
         )?;
     }
     for (guard_key, index) in &unique_guards {
@@ -238,7 +265,7 @@ fn write_row_and_indexes_scratch_impl(
             catalog,
             table,
             guard_key,
-            &format!("unique index {} on {}", index.name, table.qualified_name()),
+            || unique_violation(table, Some(index), row),
         )?;
     }
     enforce_unique_indexes_impl(txn, catalog, table, partition, row, None)?;
@@ -286,10 +313,7 @@ fn write_row_and_indexes_impl(
 ) -> Result<(), DbError> {
     let (row_key, index_keys) = row_and_index_keys(table, row)?;
     if txn.contains_key(partition, &row_key)? {
-        return Err(DbError::UniqueViolation(format!(
-            "primary key on {}",
-            table.qualified_name()
-        )));
+        return Err(unique_violation(table, None, row));
     }
     let pk_guard = partitioned_user_primary_key_guard(table, row)?;
     let unique_guards = unique_index_guards(table, row)?;
@@ -308,7 +332,7 @@ fn write_row_and_indexes_impl(
             catalog,
             table,
             guard_key,
-            &format!("primary key on {}", table.qualified_name()),
+            || unique_violation(table, None, row),
         )?;
     }
     for (guard_key, index) in &unique_guards {
@@ -317,7 +341,7 @@ fn write_row_and_indexes_impl(
             catalog,
             table,
             guard_key,
-            &format!("unique index {} on {}", index.name, table.qualified_name()),
+            || unique_violation(table, Some(index), row),
         )?;
     }
     enforce_unique_indexes_impl(txn, catalog, table, partition, row, None)?;
@@ -455,11 +479,7 @@ fn enforce_unique_indexes_impl(
                 let suffix = index_key_pk_suffix(&key, table.id, index.id, &index_columns)?;
                 let existing_row_key = row_key_for_pk_suffix(table.id, &suffix);
                 if Some(existing_row_key.as_slice()) != ignore_row_key {
-                    return Err(DbError::UniqueViolation(format!(
-                        "unique index {} on {}",
-                        index.name,
-                        table.qualified_name()
-                    )));
+                    return Err(unique_violation(table, Some(index), row));
                 }
             }
         }

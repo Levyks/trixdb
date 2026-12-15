@@ -105,10 +105,7 @@ impl crate::trigger::TriggerDriver for SessionTriggers<'_, '_> {
         const MAX_DEPTH: usize = 32;
         let depth = self.env.trigger_depth.get();
         if depth >= MAX_DEPTH {
-            return Err(DbError::Oracle {
-                code: 36,
-                message: format!("maximum number of recursive SQL levels ({MAX_DEPTH}) exceeded"),
-            });
+            return Err(crate::dialect::oracle::raise::recursive_sql_depth(MAX_DEPTH));
         }
         self.env.trigger_depth.set(depth + 1);
         let mut host = TriggerHost {
@@ -603,10 +600,7 @@ impl Session {
             }
             Statement::Set(sqlparser::ast::Set::SetTransaction { modes, .. }) => {
                 if self.txn.is_some() {
-                    return Err(DbError::Oracle {
-                        code: 1453,
-                        message: "SET TRANSACTION must be first statement of transaction".into(),
-                    });
+                    return Err(crate::dialect::oracle::raise::set_transaction_not_first());
                 }
                 let mut requested_iso: Option<IsolationLevel> = None;
                 let mut read_only = false;
@@ -1124,13 +1118,13 @@ impl Session {
     fn validate_handle_identity(&self, stmt: &crate::prepared::Prepared) -> Result<(), DbError> {
         let compiled = &stmt.inner;
         if !Arc::ptr_eq(&compiled.engine, &self.engine.inner) {
-            return Err(DbError::Internal(
+            return Err(DbError::WrongEngine(
                 "prepared statement belongs to a different engine; forked template children and other databases must prepare their own handles".into(),
             ));
         }
         if compiled.fingerprint != crate::prepared::ContextFingerprint::from_config(&self.config) {
-            return Err(DbError::Unsupported(
-                "prepared statement was compiled under a different session context (dialect, schema, empty-string or date/timestamp format policy); re-prepare it".into(),
+            return Err(DbError::StaleStatement(
+                trixdb_core::StaleReason::ContextChanged,
             ));
         }
         Ok(())
@@ -1146,10 +1140,12 @@ impl Session {
             .map(|pin| pin.generation())
             .unwrap_or_else(|| self.engine.inner.catalog.generation());
         if compiled.generation != pinned_generation {
-            return Err(DbError::Internal(format!(
-                "stale prepared statement: compiled at catalog generation {} but the transaction pins {}; re-prepare and re-describe",
-                compiled.generation, pinned_generation
-            )));
+            return Err(DbError::StaleStatement(
+                trixdb_core::StaleReason::CatalogChanged {
+                    compiled: compiled.generation,
+                    pinned: pinned_generation,
+                },
+            ));
         }
         Ok(())
     }
@@ -1877,8 +1873,8 @@ impl Session {
         let catalog_state = env.catalog;
         // Execution requires the token of the cut it runs on.
         if !authorized.covers(catalog_state) {
-            return Err(DbError::Internal(
-                "statement was authorized against a different catalog cut".into(),
+            return Err(DbError::StaleStatement(
+                trixdb_core::StaleReason::CutMismatch,
             ));
         }
         // Statement-level read consistency (P3.1.3): scan operators read one
@@ -2802,9 +2798,9 @@ fn instead_of_insert(
     let mut affected = 0u64;
     for values in source_rows {
         if values.len() != targets.len() {
-            return Err(DbError::Oracle {
-                code: 913,
-                message: "too many values".into(),
+            return Err(DbError::ColumnCountMismatch {
+                found: values.len(),
+                expected: targets.len(),
             });
         }
         let mut image: Vec<(String, Value)> = view

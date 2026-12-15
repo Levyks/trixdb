@@ -449,6 +449,17 @@ impl std::fmt::Display for BatchFailure {
     }
 }
 
+impl BatchFailure {
+    /// The condition with the zero-based batch row that raised it. Renderers
+    /// convert the offset to their own convention.
+    pub fn fault(&self) -> trixdb_core::Fault {
+        trixdb_core::Fault::new(
+            self.error.clone(),
+            trixdb_core::FaultContext::in_phase(trixdb_core::Phase::Execute).at_row(self.row as u64),
+        )
+    }
+}
+
 impl std::error::Error for BatchFailure {}
 
 impl std::fmt::Debug for Compiled {

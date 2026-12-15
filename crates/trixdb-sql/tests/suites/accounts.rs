@@ -416,6 +416,6 @@ fn missing_create_session_maps_to_ora_01045() {
         matches!(err, DbError::CreateSessionDenied(_)),
         "expected CreateSessionDenied, got {err:?}"
     );
-    assert_eq!(trixdb_core::codes::oracle(&err), 1045);
-    assert_eq!(trixdb_core::codes::mysql(&err), 1045);
+    assert_eq!(trixdb_sql::dialect::oracle::code(&err), 1045);
+    assert_eq!(trixdb_sql::dialect::mysql::code(&err), 1045);
 }

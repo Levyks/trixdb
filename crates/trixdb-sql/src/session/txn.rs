@@ -50,9 +50,10 @@ impl Session {
     /// committed, regardless of how the previous future was dropped.
     pub(super) fn repair_pending_statement(&mut self) -> Result<(), DbError> {
         if self.invalidated {
-            return Err(DbError::Internal(
-                "session is invalidated because a commit outcome is unknown; close it instead of retrying".into(),
-            ));
+            return Err(DbError::CommitOutcomeUnknown {
+                batch_id: None,
+                detail: "session is invalidated because a commit outcome is unknown; close it instead of retrying".into(),
+            });
         }
         if self.poisoned {
             return Err(DbError::Internal(
@@ -85,9 +86,10 @@ impl Session {
                 )
             {
                 self.invalidated = true;
-                return Err(DbError::Internal(
-                    "session is invalidated because a commit outcome is unknown; close it instead of retrying".into(),
-                ));
+                return Err(DbError::CommitOutcomeUnknown {
+                    batch_id: None,
+                    detail: "session is invalidated because a commit outcome is unknown; close it instead of retrying".into(),
+                });
             }
         }
         // A dropped DDL execute leaves its private transaction behind; the
@@ -374,9 +376,10 @@ impl Session {
 
     pub fn rollback(&mut self) -> Result<(), DbError> {
         if self.invalidated {
-            return Err(DbError::Internal(
-                "session is invalidated because a commit outcome is unknown; close it instead of retrying".into(),
-            ));
+            return Err(DbError::CommitOutcomeUnknown {
+                batch_id: None,
+                detail: "session is invalidated because a commit outcome is unknown; close it instead of retrying".into(),
+            });
         }
         self.pending_statement_frame = None;
         self.poisoned = false;

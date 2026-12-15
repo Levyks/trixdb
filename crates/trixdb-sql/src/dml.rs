@@ -9,13 +9,14 @@ use sqlparser::dialect::{Dialect as SqlpDialect, MySqlDialect, OracleDialect};
 use sqlparser::keywords::Keyword;
 use sqlparser::parser::Parser;
 use sqlparser::tokenizer::Token;
-use trixdb_core::{ColumnMeta, DbError, Row, Value};
+use trixdb_core::{ColumnMeta, DbError, NotNullColumn, Row, Value};
 use trixdb_storage::FrozenReadView;
 use trixdb_storage::key_codec;
 use trixdb_storage::{Storage, Transaction};
 
 use crate::catalog::{ColumnDef, IdentityGeneration, TableDef, allocate_table_rowids};
 use crate::config::SessionConfig;
+use crate::dialect::oracle::raise;
 use crate::expr::{Binder, BoundExpr, ScalarSubqueryCapture, Scope, ScopeColumn};
 use crate::ident::normalize_ident;
 use crate::parser::parse_statement;
@@ -384,19 +385,13 @@ fn check_assignable(
     column: usize,
 ) -> Result<(), DbError> {
     if virtuals.contains(column) {
-        return Err(DbError::Oracle {
-            code: 54017,
-            message: "UPDATE operation disallowed on virtual columns".into(),
-        });
+        return Err(raise::virtual_column_update());
     }
     if catalog
         .column_identity(table.id, &table.columns[column].name)
         .is_some_and(|identity| identity.generation == IdentityGeneration::Always)
     {
-        return Err(DbError::Oracle {
-            code: 32796,
-            message: "cannot update a generated always identity column".into(),
-        });
+        return Err(raise::identity_always_update());
     }
     Ok(())
 }
@@ -507,16 +502,10 @@ impl InsertProgram {
                 InputCell::Omitted | InputCell::DefaultKeyword => None,
             };
             if supplied.is_some() && self.virtuals.contains(index) {
-                return Err(DbError::Oracle {
-                    code: 54013,
-                    message: "INSERT operation disallowed on virtual columns".into(),
-                });
+                return Err(raise::virtual_column_insert());
             }
             if supplied.is_some() && self.always[index] {
-                return Err(DbError::Oracle {
-                    code: 32795,
-                    message: "cannot insert into a generated always identity column".into(),
-                });
+                return Err(raise::identity_always_insert());
             }
             let auto = self.auto.as_ref().filter(|(at, _)| *at == index);
             let generates = |value: &Value| match auto {
@@ -594,9 +583,7 @@ fn insert_target_columns(
             .filter(|index| !table.columns[*index].hidden)
             .ok_or_else(|| DbError::ColumnNotFound(name.clone()))?;
         if out.contains(&index) {
-            return Err(DbError::Constraint(format!(
-                "duplicate INSERT column {name}"
-            )));
+            return Err(DbError::DuplicateColumn(name.clone()));
         }
         out.push(index);
     }
@@ -647,7 +634,7 @@ fn insert_input_rows(
             let mut rows = Vec::with_capacity(values.rows.len());
             for row in &values.rows {
                 if row.content.len() != width {
-                    return Err(insert_arity_error(config, row.content.len(), width));
+                    return Err(insert_arity_error(row.content.len(), width));
                 }
                 let mut cells = Vec::with_capacity(width);
                 for expr in &row.content {
@@ -710,7 +697,7 @@ fn insert_input_rows(
             };
             let (schema, rows, deferred) = collect_planned_maybe_deferred(source, &ctx)?;
             if schema.len() != width {
-                return Err(insert_arity_error(config, schema.len(), width));
+                return Err(insert_arity_error(schema.len(), width));
             }
             let rows = match deferred {
                 Some(deferred) => {
@@ -761,11 +748,10 @@ pub(crate) fn parse_default_expr(sql: &str, config: &SessionConfig) -> Result<Ex
 pub(crate) fn validate_not_null(table: &TableDef, row: &[Value]) -> Result<(), DbError> {
     for (index, column) in table.columns.iter().enumerate() {
         if !column.nullable && row.get(index).is_none_or(Value::is_null) {
-            return Err(DbError::NotNullViolation(format!(
-                "{}.{}",
-                table.qualified_name(),
-                column.name
-            )));
+            return Err(DbError::NotNullViolation(NotNullColumn {
+                description: format!("{}.{}", table.qualified_name(), column.name),
+                column: Some(column.display_spelling().to_string()),
+            }));
         }
     }
     Ok(())
@@ -1320,26 +1306,8 @@ fn single_write_table(
     Ok((table.as_ref().clone(), table.scope(Some(qualifier))))
 }
 
-fn insert_arity_error(config: &SessionConfig, found: usize, expected: usize) -> DbError {
-    if config.dialect == crate::Dialect::Oracle {
-        if found < expected {
-            DbError::Oracle {
-                code: 947,
-                message: "not enough values".into(),
-            }
-        } else {
-            DbError::Oracle {
-                code: 913,
-                message: "too many values".into(),
-            }
-        }
-    } else {
-        // ER_WRONG_VALUE_COUNT_ON_ROW.
-        DbError::Mysql {
-            code: 1136,
-            message: "Column count doesn't match value count at row 1".into(),
-        }
-    }
+fn insert_arity_error(found: usize, expected: usize) -> DbError {
+    DbError::ColumnCountMismatch { found, expected }
 }
 
 fn contains_subquery_marker(expr: &BoundExpr) -> bool {
@@ -1980,9 +1948,7 @@ fn resolve_target_columns(
             .filter(|i| !table.columns[*i].hidden)
             .ok_or_else(|| DbError::ColumnNotFound(col_name.clone()))?;
         if !seen.insert(idx) {
-            return Err(DbError::Constraint(format!(
-                "duplicate INSERT column {col_name}"
-            )));
+            return Err(DbError::DuplicateColumn(col_name.clone()));
         }
         out.push(idx);
     }
@@ -2236,12 +2202,7 @@ pub(crate) fn merge_tracked(
                         .filter(|i| !table.columns[*i].hidden)
                         .ok_or_else(|| DbError::ColumnNotFound(col_name.clone()))?;
                     if on_columns.contains(&col_idx) {
-                        return Err(DbError::Oracle {
-                            code: 38104,
-                            message: format!(
-                                "Columns referenced in the ON Clause cannot be updated: {col_name}"
-                            ),
-                        });
+                        return Err(raise::merge_updates_on_column(&col_name));
                     }
                     check_assignable(env.catalog, &table, &virtuals, col_idx)?;
                     let expr = binder.bind(&assignment.value, &combined_scope)?;
@@ -2291,7 +2252,6 @@ pub(crate) fn merge_tracked(
                 for vrow in &values.rows {
                     if vrow.content.len() != program.target_columns.len() {
                         return Err(insert_arity_error(
-                            config,
                             vrow.content.len(),
                             program.target_columns.len(),
                         ));
@@ -2400,10 +2360,7 @@ pub(crate) fn merge_tracked(
     }
 
     // Execute WHEN MATCHED clauses.
-    let unstable = || DbError::Oracle {
-        code: 30926,
-        message: "unable to get a stable set of rows in the source tables".into(),
-    };
+    let unstable = raise::merge_unstable_rows;
     for (t_idx, matched_sources) in target_matches.iter().enumerate() {
       // A target row may be changed by one source row only.
       let mut changed = false;
@@ -2953,7 +2910,6 @@ fn compile_multi_into(
         None => {
             if source_scope.columns.len() != program.target_columns.len() {
                 return Err(insert_arity_error(
-                    config,
                     source_scope.columns.len(),
                     program.target_columns.len(),
                 ));
@@ -2963,7 +2919,6 @@ fn compile_multi_into(
         Some(exprs) => {
             if exprs.len() != program.target_columns.len() {
                 return Err(insert_arity_error(
-                    config,
                     exprs.len(),
                     program.target_columns.len(),
                 ));

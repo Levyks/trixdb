@@ -1,5 +1,6 @@
 //! AST-to-BoundExpr binding, parameter/sequence/subquery capture, and dialect normalization.
 
+use crate::dialect::oracle::raise;
 use sqlparser::ast::{
     BinaryOperator, CaseWhen, CastKind, CeilFloorKind, DataType as AstDataType, DateTimeField,
     Expr, FunctionArg, FunctionArgExpr, FunctionArgumentClause, FunctionArguments, Ident, TrimWhereField,
@@ -1272,10 +1273,7 @@ impl<'a> Binder<'a> {
 
     /// `wrap_connect_by` adds a hidden column named by each path expression.
     fn hierarchy_column(&self, expr: &Expr, scope: &Scope) -> Result<BoundExpr, DbError> {
-        let index = scope.resolve(None, &expr.to_string()).map_err(|_| DbError::Oracle {
-            code: 30002,
-            message: "SYS_CONNECT_BY_PATH and CONNECT_BY_ROOT require CONNECT BY".into(),
-        })?;
+        let index = scope.resolve(None, &expr.to_string()).map_err(|_| raise::hierarchy_function_requires_connect_by())?;
         Ok(BoundExpr::Column {
             index,
             data_type: scope.columns[index].data_type.clone(),
@@ -1338,10 +1336,7 @@ impl<'a> Binder<'a> {
             )));
         }
         let mut args = self.function_args(function, scope)?;
-        let wrong_arguments = || DbError::Oracle {
-            code: 909,
-            message: format!("invalid number of arguments to {name}"),
-        };
+        let wrong_arguments = || raise::function_argument_count(&name);
         let keys = function
             .within_group
             .iter()
@@ -1449,10 +1444,7 @@ impl<'a> Binder<'a> {
                     _ => None,
                 }
                 .filter(|v| (0.0..=1.0).contains(v))
-                .ok_or_else(|| DbError::Oracle {
-                    code: 30493,
-                    message: format!("{name} takes a constant between 0 and 1"),
-                })?;
+                .ok_or_else(|| raise::percentile_fraction(&name))?;
                 let func = AggregateFunc::Percentile {
                     continuous: name == "PERCENTILE_CONT",
                 };
@@ -1483,10 +1475,7 @@ impl<'a> Binder<'a> {
         use sqlparser::ast::{WindowFrameBound, WindowFrameUnits, WindowType};
 
         let Some((base, mut windows)) = self.windows.take() else {
-            return Err(DbError::Oracle {
-                code: 30483,
-                message: "window functions are not allowed here".into(),
-            });
+            return Err(raise::window_not_allowed());
         };
         let WindowType::WindowSpec(spec) = over else {
             return Err(DbError::Unsupported("named windows are not supported".into()));
@@ -1539,10 +1528,7 @@ impl<'a> Binder<'a> {
             })
             .collect::<Result<Vec<_>, DbError>>()?;
 
-        let invalid = |message: &str| DbError::Oracle {
-            code: 30486,
-            message: message.to_string(),
-        };
+        let invalid = raise::window_frame;
         let frame = match &spec.window_frame {
             None => None,
             Some(_) if order.is_empty() => return Err(invalid("a window frame requires ORDER BY")),
@@ -1613,18 +1599,12 @@ impl<'a> Binder<'a> {
             if (min..=max).contains(&args.len()) {
                 Ok(())
             } else {
-                Err(DbError::Oracle {
-                    code: 909,
-                    message: format!("invalid number of arguments to {name}"),
-                })
+                Err(raise::function_argument_count(&name))
             }
         };
         let needs_order = || -> Result<(), DbError> {
             if order.is_empty() {
-                Err(DbError::Oracle {
-                    code: 30485,
-                    message: format!("{name} requires ORDER BY in the window specification"),
-                })
+                Err(raise::window_requires_order(&name))
             } else {
                 Ok(())
             }

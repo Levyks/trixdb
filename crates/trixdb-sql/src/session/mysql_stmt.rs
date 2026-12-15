@@ -221,10 +221,7 @@ impl Session {
             if if_not_exists {
                 return Ok(());
             }
-            return Err(DbError::Mysql {
-                code: 1007,
-                message: format!("Can't create database '{}'; database exists", schema.to_lowercase()),
-            });
+            return Err(crate::dialect::mysql::raise::database_exists(&schema));
         }
         self.note(AdmissionEvent::FirstEffect);
         self.note(AdmissionEvent::NamespaceWrite);
@@ -258,10 +255,7 @@ impl Session {
             if if_exists {
                 return Ok(());
             }
-            return Err(DbError::Mysql {
-                code: 1008,
-                message: format!("Can't drop database '{}'; database doesn't exist", schema.to_lowercase()),
-            });
+            return Err(crate::dialect::mysql::raise::database_missing(&schema));
         }
         let holds_objects = {
             let state = authorized.cut();
@@ -269,13 +263,7 @@ impl Session {
         };
         if holds_objects {
             // ER_DB_DROP_RMDIR; nothing has been changed.
-            return Err(DbError::Mysql {
-                code: 1010,
-                message: format!(
-                    "Error dropping database '{}'; dropping a database that still holds tables or views is not supported yet (drop them first)",
-                    schema.to_lowercase()
-                ),
-            });
+            return Err(crate::dialect::mysql::raise::database_not_empty(&schema));
         }
         if self.config.schema == schema {
             self.config.schema = "DEFAULT".into();

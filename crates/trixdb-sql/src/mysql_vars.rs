@@ -63,10 +63,7 @@ pub(crate) fn system_variable(config: &SessionConfig, name: &str) -> Result<Valu
         "SQL_SELECT_LIMIT" => Value::Decimal("18446744073709551615".parse().unwrap_or_default()),
         "LAST_INSERT_ID" => Value::Int64(i64::try_from(config.last_insert_id).unwrap_or(i64::MAX)),
         _ => {
-            return Err(DbError::Oracle {
-                code: 1193,
-                message: format!("Unknown system variable '{}'", name.to_ascii_lowercase()),
-            });
+            return Err(crate::dialect::mysql::raise::unknown_system_variable(name));
         }
     })
 }

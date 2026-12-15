@@ -142,10 +142,12 @@ fn integer_range(declared: &str) -> Option<(i128, i128)> {
     })
 }
 
-fn out_of_range(column: &str) -> DbError {
-    DbError::Mysql {
-        code: 1264,
-        message: format!("Out of range value for column '{column}' at row 1"),
+fn out_of_range(declared: &str, column: &str) -> DbError {
+    DbError::OutOfRange {
+        domain: trixdb_core::RangeDomain::DeclaredType {
+            declared: declared.to_string(),
+        },
+        column: Some(column.to_string()),
     }
 }
 
@@ -163,13 +165,13 @@ pub fn enforce(declared: &str, column: &str, value: Value) -> Result<Value, DbEr
         return if (low..=high).contains(&number) {
             Ok(value)
         } else {
-            Err(out_of_range(column))
+            Err(out_of_range(declared, column))
         };
     }
     match (declared, &value) {
         ("float", Value::Float64(v)) => {
             if v.is_finite() && (*v as f32).is_infinite() {
-                return Err(out_of_range(column));
+                return Err(out_of_range(declared, column));
             }
             Ok(Value::Float64(f64::from(*v as f32)))
         }
@@ -177,7 +179,7 @@ pub fn enforce(declared: &str, column: &str, value: Value) -> Result<Value, DbEr
             0 | 1901..=2155 => Ok(value),
             1..=69 => Ok(Value::Int64(2000 + v)),
             70..=99 => Ok(Value::Int64(1900 + v)),
-            _ => Err(out_of_range(column)),
+            _ => Err(out_of_range(declared, column)),
         },
         _ => Ok(value),
     }

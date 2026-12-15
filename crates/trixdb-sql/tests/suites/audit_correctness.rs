@@ -103,7 +103,7 @@ fn order_by_non_projected_input_column_preserves_projection_shape() {
         matches!(err, DbError::DistinctOrderByNotSelected(_)),
         "DISTINCT ORDER BY must reference a projected expression, got {err:?}"
     );
-    assert_eq!(trixdb_core::codes::oracle(&err), 1791);
+    assert_eq!(trixdb_sql::dialect::oracle::code(&err), 1791);
 }
 
 #[test]

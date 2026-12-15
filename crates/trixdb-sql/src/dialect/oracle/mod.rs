@@ -14,3 +14,8 @@ pub const SEMANTICS: DialectSemantics = DialectSemantics {
     unique_nulls: UniqueNulls::ExemptAllNull,
     empty_string_as_null: true,
 };
+
+mod diagnostic;
+pub mod raise;
+
+pub use diagnostic::{OracleProfile, code, diagnose, render, sqlerrm};

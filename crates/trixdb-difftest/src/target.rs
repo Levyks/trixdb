@@ -135,10 +135,13 @@ impl Embedded {
 
 fn db_error(e: &DbError, phase: Phase) -> Outcome {
     Outcome::Error {
-        code: if is_mysql() {
-            u32::from(trixdb_core::codes::mysql(e))
-        } else {
-            trixdb_core::codes::oracle(e)
+        code: {
+            let context = trixdb_core::FaultContext::default();
+            if is_mysql() {
+                trixdb_sql::dialect::mysql::diagnose(e, &context, &Default::default()).code
+            } else {
+                trixdb_sql::dialect::oracle::diagnose(e, &context, &Default::default()).code
+            }
         },
         message: e.to_string(),
         phase,

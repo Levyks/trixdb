@@ -93,6 +93,10 @@ mod g02_namespace;
 mod g03_admission;
 #[path = "suites/g04_auth.rs"]
 mod g04_auth;
+#[path = "suites/g09_vendor_guard.rs"]
+mod g09_vendor_guard;
+#[path = "suites/g09_diagnostics.rs"]
+mod g09_diagnostics;
 #[path = "suites/g05_validity.rs"]
 mod g05_validity;
 #[path = "suites/g15_g17_integration.rs"]

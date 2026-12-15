@@ -16,7 +16,7 @@ use trixdb_sql::prepared::Outcome;
 
 use crate::Result;
 use crate::backend::TrixdbBackend;
-use crate::convert::{bind_to_value, column_meta, db_error, encode_value};
+use crate::convert::{bind_to_value, column_meta, db_error, encode_value, in_phase};
 
 fn read_only_error() -> Error {
     db_error(trixdb_core::DbError::InsufficientPrivileges(
@@ -394,7 +394,7 @@ impl<R: AsyncRuntime> BackendSession for TrixdbBackend<R> {
                             Err(e) => Err(e),
                         };
                         if reply.is_ok() && auto_commit {
-                            session.commit().map_err(db_error)?;
+                            session.commit().map_err(in_phase(trixdb_core::Phase::Commit))?;
                         }
                         reply
                     })
@@ -418,11 +418,11 @@ impl<R: AsyncRuntime> BackendSession for TrixdbBackend<R> {
                 runtime
                     .spawn_blocking(move || {
                         let mut session = session.lock().unwrap_or_else(|e| e.into_inner());
-                        let prepared = session.prepare(&sql).map_err(db_error)?;
+                        let prepared = session.prepare(&sql).map_err(in_phase(trixdb_core::Phase::Prepare))?;
                         match session.execute_many(&prepared, &values) {
                             Ok(mutation) => {
                                 if auto_commit {
-                                    session.commit().map_err(db_error)?;
+                                    session.commit().map_err(in_phase(trixdb_core::Phase::Commit))?;
                                 }
                                 Ok(Reply::Affected(mutation.affected))
                             }
@@ -447,7 +447,7 @@ impl<R: AsyncRuntime> BackendSession for TrixdbBackend<R> {
         self.runtime
             .spawn_blocking(move || {
                 let mut session = session.lock().unwrap_or_else(|e| e.into_inner());
-                session.commit().map_err(db_error)
+                session.commit().map_err(in_phase(trixdb_core::Phase::Commit))
             })
             .await
             .map_err(|join| {
@@ -462,7 +462,7 @@ impl<R: AsyncRuntime> BackendSession for TrixdbBackend<R> {
         self.runtime
             .spawn_blocking(move || {
                 let mut session = session.lock().unwrap_or_else(|e| e.into_inner());
-                session.rollback().map_err(db_error)
+                session.rollback().map_err(in_phase(trixdb_core::Phase::Rollback))
             })
             .await
             .map_err(|join| {
