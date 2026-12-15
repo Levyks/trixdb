@@ -2,7 +2,7 @@
 
 [Supervisor instructions](../SUPERVISOR.md) · [Opening work](RECOVERY-G04.md) · [Light verification](../THROUGH-G20.md)
 
-**Resume here** — `v2` is at `cee6925`: ext-core (`341c10b`, fix `b7f38dd`) and G04-W1 merged; 4B and 4D recorded (REV-G04A). D5 still explains why earlier run reports do not describe `9a66756`..`8edfd1c`. Audit input: [EXTRACTION-MAP.md](EXTRACTION-MAP.md). Active: G03-W2, G04-W2 (4C/4E correction), G06-W2, G07-W2, G08-W1 re-review, G09-W2, G15-T7, G11-W1. Awaiting merge: 4A (`eng-g04-policy`), 3A and 3C (`4fc24ce`). Sibling: `../tnswire` is on local branch `trixdb-v2` at `3e90f3e`. Subagent transcripts live in `C:\Users\Levyks\.claude\projects\C--Users-Levyks-dev-libs-trixdb\bc1ac292-f008-4b34-9458-27ed0e48f444\subagents\` (the `tasks/*.output` files are empty). Next dispatch: see below.
+**Resume here** — `v2` is at `cee6925`: ext-core (`341c10b`, fix `b7f38dd`) and G04-W1 merged; 4B and 4D recorded (REV-G04A). D5 still explains why earlier run reports do not describe `9a66756`..`8edfd1c`. Audit input: [EXTRACTION-MAP.md](EXTRACTION-MAP.md). Active: G03-W2, G04-W2 (4C/4E correction), G06-W2, G07-W2, G08-W1 re-review, G09-W2, G15-T7, G11-W1. Awaiting merge: 4A (`eng-g04-policy`), 3A and 3C (`4fc24ce`). Sibling: `../tnswire` is on local branch `trixdb-v2` at `3e90f3e`. Subagent transcripts live in `C:\Users\Levyks\.claude\projects\C--Users-Levyks-dev-libs-trixdb\bc1ac292-f008-4b34-9458-27ed0e48f444\subagents\` (the `tasks/*.output` files are empty). Next dispatch: see below. Decisions D10 (one `EvalCtx` replaces `aggregate_values`; slot frame and subquery runner through it), D11 (unsupported operators rejected at bind time) and D12 (diagnostics context per session, never thread-local) are in EXTRACTION-MAP.md; T9 starts after G09 and G03 merge, and G05-W1 follows G03 with its slots delivered with T9.
 
 The earlier completion claim is withdrawn. The previous record is available with `git show 4562a06:review/architecture-v2/results/THROUGH-G20.md`. Its first round reported 29 tests. The second reported three tests but lacked an actual index path observation. The third reported one embedded test and two server compilation checks. Neither socket was exercised in that round. Reuse applicable observations only after reviewing their source and scope.
 
@@ -21,15 +21,15 @@ Use the original goal specifications. A box represents the full implementation o
 | G04-W1 (4B, 4D, part of 4A) | worktree trixdb-eng/trixdb branch `eng-g04`; trixdb-eng/tnswire branch `trixdb-login-proof` | `8edfd1c` | merged `cee6925` | `a30229a` plus tnswire `3e90f3e` | ACCEPT (4B and 4D, REV-G04A) |
 | G06-W1 | worktree trixdb-wt-difftest branch `g06-typed`; `crates/trixdb-difftest` | `8edfd1c` | done | `44f9e1c` | REWORK |
 | G07-W1 | worktree trixdb-wt-bench branch `g07-bench`; `bench/` | `8edfd1c` | done | `7db858f` | REWORK |
-| G08-W1 | worktree trixdb-wt-graph branch `g08-graph`; review/roadmap graph tool | `8edfd1c` | in re-review | `221e05e` | pending (earlier `19546d4` REWORK, REV-G08A) |
+| G08-W1 | worktree trixdb-wt-graph branch `g08-graph`; review/roadmap graph tool | `8edfd1c` | done, merge 3 queued | `f78295b` | ACCEPT (G08.A accepted; mechanism part of G08.C accepted) |
 | G09-W1 | worktree trixdb-wt-diag branch `g09-diag`; core errors, renderers, producers except plsql/ddl/account | `8edfd1c` | done | `8f35953` | REWORK |
-| G04-W2 (4A rest, 4C, 4E) | worktree trixdb-pol/trixdb branch `eng-g04-policy`; trixdb-pol/tnswire branch `trixdb-policy` | `e4b8b94` | 4C and 4E correction running | `2ca57ab` | 4A ACCEPT (awaiting merge); 4C and 4E REWORK |
+| G04-W2 (4A rest, 4C, 4E) | worktree trixdb-pol/trixdb branch `eng-g04-policy`; trixdb-pol/tnswire branch `trixdb-policy` | `e4b8b94` | done, merge 4 queued | `c55a3f8` plus tnswire `78f0860` | ACCEPT (4A, 4C, 4E; 4E also needs the g06-typed merge) |
 | G08-T2 (leaf modules to trixdb-core) | worktree trixdb-wt-core branch `ext-core` | `6bf51c0` | merged `341c10b` (fix `b7f38dd`) | `0a70bd6` | merged into `cee6925` |
 | G03-W2 (3B, 3D) | continues G03-W1 findings | `4fc24ce` | running | none | pending |
 | G06-W2 | continues G06-W1 findings | `44f9e1c` | running | none | pending |
 | G07-W2 | continues G07-W1 findings | `7db858f` | running | none | pending |
-| G09-W2 | continues G09-W1 findings | `8f35953` | running | none | pending |
-| G15-T7 (BoundExpr operators and subquery port, D1) | worktree trixdb-wt-ir branch `ir-ops` | `0a70bd6` | running | none | pending |
+| G09-W2 | continues G09-W1 findings | `8f35953` | supervisor rework running | `3ed33ac` | rework by supervisor |
+| G15-T7 (BoundExpr operators and subquery port, D1) | worktree trixdb-wt-ir branch `ir-ops` | `0a70bd6` | done, merge 5 queued | `d48e021` | ACCEPT (REV-T7) |
 | G11-W1 (catalog format) | worktree trixdb-wt-cat branch `cat-format` | current `v2` | running | none | pending |
 
 **Next dispatch**
@@ -47,6 +47,17 @@ Use the original goal specifications. A box represents the full implementation o
 - trigger, plsql, view and batch suites
 - `trixdb-server-tns`, `trixdb-server-mysql`
 - `network_auth_readonly` and the migrated network fixtures
+
+## Open evidence list
+
+Items that need a live reference run before they can be claimed; until then they stay recorded as deferred.
+
+- Oracle: sequence errors 8003, 8004, 4002-4010; 4080; DDL condition mappings.
+- MySQL: 1052, 1055, 1582, 1792, 1829, 3105; texts of 1690 and 1366.
+- `VALUE_ERROR` versus ORA-01426.
+- DDL pre-commit ordering.
+- `RETURNING` needing SELECT.
+- ORA-04092 wording.
 
 ## [G05 — Fix plan validity and session values](../G05.md)
 
