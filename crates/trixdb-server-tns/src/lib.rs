@@ -9,11 +9,13 @@ mod backend;
 mod convert;
 mod session;
 
+use std::future::Future;
 use std::net::SocketAddr;
+use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 
-pub use backend::{TrixdbBackend, TrixdbBackendFactory};
+pub use backend::{TrixdbBackend, TrixdbBackendFactory, TrixdbLimits};
 use tnswire::credentials::{
     AuthProof, AuthSecret, CredentialSource, Credentials, PasswordVerification, PasswordVerifier,
     ResolvedAuth,
@@ -55,6 +57,12 @@ pub struct TnsOptions {
     pub max_cached_statements: usize,
     /// Maximum pending output bytes buffered per TNS wire session (G20.B).
     pub max_pending_output_bytes: usize,
+    /// Maximum rows returned by one backend fetch batch (G20.A/B).
+    pub max_fetch_rows: usize,
+    /// Hard cap for one oversized encoded result row (G20.B).
+    pub max_single_row_bytes: usize,
+    /// Absolute deadline from accept to completed login (G20.A).
+    pub handshake_timeout: Duration,
     /// Presentational database unique name sent during Oracle authentication.
     pub db_unique_name: String,
     /// Presentational service name sent during Oracle authentication.
@@ -78,6 +86,9 @@ impl Default for TnsOptions {
             max_cursors_per_session: 64,
             max_cached_statements: 256,
             max_pending_output_bytes: 4 * 1024 * 1024,
+            max_fetch_rows: 1024,
+            max_single_row_bytes: 8 * 1024 * 1024,
+            handshake_timeout: Duration::from_secs(30),
             db_unique_name: "TRIXDB".into(),
             service_name: "TRIXDB".into(),
             read_only: false,
@@ -93,6 +104,12 @@ impl std::fmt::Debug for TnsOptions {
             .field("auth", &self.auth)
             .field("idle_timeout", &self.idle_timeout)
             .field("max_sessions", &self.max_sessions)
+            .field("max_cursors_per_session", &self.max_cursors_per_session)
+            .field("max_cached_statements", &self.max_cached_statements)
+            .field("max_pending_output_bytes", &self.max_pending_output_bytes)
+            .field("max_fetch_rows", &self.max_fetch_rows)
+            .field("max_single_row_bytes", &self.max_single_row_bytes)
+            .field("handshake_timeout", &self.handshake_timeout)
             .field("read_only", &self.read_only)
             .field(
                 "bootstrap_admin",
@@ -211,10 +228,69 @@ impl CredentialSource for TrixdbCredentialSource {
     }
 }
 
+/// Accountable shutdown report for the TNS listener (G20.C). The wire
+/// supervisor fields keep the tnswire contract (`timed_out` is a session
+/// count); `outstanding_workers` is the observed blocking-worker remainder and
+/// `timed_out > 0 || outstanding_workers > 0` means settlement timed out.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct TnsShutdownReport {
+    pub accepted: u64,
+    pub drained: u64,
+    pub cancelled: u64,
+    pub timed_out: u64,
+    pub task_errors: u64,
+    /// Blocking engine workers still running when settlement stopped waiting.
+    pub outstanding_workers: usize,
+    pub errors: u64,
+}
+
+impl TnsShutdownReport {
+    /// True only when every session task and every blocking worker settled.
+    pub fn settled(&self) -> bool {
+        self.timed_out == 0 && self.outstanding_workers == 0
+    }
+}
+
+impl std::fmt::Display for TnsShutdownReport {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "accepted={} drained={} cancelled={} timed_out={} task_errors={} outstanding_workers={}",
+            self.accepted,
+            self.drained,
+            self.cancelled,
+            self.timed_out,
+            self.task_errors,
+            self.outstanding_workers
+        )
+    }
+}
+
 /// Handle for a background TNS listener sharing an embedded engine.
+///
+/// Dropping the handle without [`TnsHandle::shutdown`] requests immediate
+/// zero-grace server cancellation and logs any blocking workers still alive;
+/// a blocking worker cannot be awaited from `Drop`, so only `shutdown(grace)`
+/// returns an accountable settlement report.
 pub struct TnsHandle {
     server: Option<tnswire::server::ServerHandle>,
     active_workers: Arc<std::sync::atomic::AtomicUsize>,
+    sleep: Box<dyn Fn(Duration) -> Pin<Box<dyn Future<Output = ()> + Send>> + Send + Sync>,
+}
+
+impl Drop for TnsHandle {
+    fn drop(&mut self) {
+        if self.server.is_some()
+            && self.active_workers.load(std::sync::atomic::Ordering::Acquire) > 0
+        {
+            tracing::warn!(
+                outstanding_workers = self
+                    .active_workers
+                    .load(std::sync::atomic::Ordering::Acquire),
+                "TNS listener dropped without shutdown while engine workers were running"
+            );
+        }
+    }
 }
 
 impl TnsHandle {
@@ -231,30 +307,41 @@ impl TnsHandle {
 
     /// Orderly shutdown: stop accepting, signal live wire sessions, wait up
     /// to `grace`, then abort the remainder and join every session task.
-    /// Returns the supervisor's accounting report.
-    pub async fn shutdown(mut self, grace: Duration) -> Result<tnswire::server::ShutdownReport> {
+    /// Returns the supervisor's accounting plus the observed blocking-worker
+    /// settlement. No caller may read this report as full settlement while
+    /// `outstanding_workers > 0`.
+    pub async fn shutdown(mut self, grace: Duration) -> Result<TnsShutdownReport> {
         let server = self
             .server
             .take()
             .expect("TnsHandle server present until shutdown");
         let report = server.shutdown(grace).await?;
         // Wire-session abort is not engine-worker settlement. Wait until the
-        // blocking workers this listener started have dropped their guards.
+        // blocking workers this listener started have dropped their guards,
+        // using the listener runtime so both Tokio and smol settle asynchronously.
         let settle_until = std::time::Instant::now() + grace;
         while self.active_workers.load(std::sync::atomic::Ordering::Acquire) > 0
             && std::time::Instant::now() < settle_until
         {
-            // Shutdown only. A short blocking pause stays free of the optional
-            // Tokio dependency so the smol runtime can settle the same way.
-            std::thread::sleep(Duration::from_millis(2));
+            (self.sleep)(Duration::from_millis(2)).await;
         }
-        if self.active_workers.load(std::sync::atomic::Ordering::Acquire) > 0 {
+        let outstanding_workers = self.active_workers.load(std::sync::atomic::Ordering::Acquire);
+        if outstanding_workers > 0 {
             tracing::warn!(
-                outstanding = self.active_workers.load(std::sync::atomic::Ordering::Acquire),
+                outstanding_workers,
                 "TNS shutdown returned with engine workers still running"
             );
         }
-        Ok(report)
+        let settled_timeout = u64::from(outstanding_workers > 0);
+        Ok(TnsShutdownReport {
+            accepted: report.accepted,
+            drained: report.drained,
+            cancelled: report.cancelled,
+            timed_out: report.timed_out + settled_timeout,
+            task_errors: report.task_errors,
+            outstanding_workers,
+            errors: report.task_errors,
+        })
     }
 
     /// Immediate shutdown with zero grace. Replaces the historical `stop`,
@@ -307,21 +394,34 @@ pub async fn serve_with_listener_and_runtime<R: AsyncRuntime>(
         idle_timeout: options.idle_timeout,
         oracle_version: options.oracle_version,
         max_sessions: options.max_sessions,
+        max_cursors_per_session: options.max_cursors_per_session,
+        max_cached_statements: options.max_cached_statements,
+        max_pending_output_bytes: options.max_pending_output_bytes,
+        handshake_timeout: options.handshake_timeout,
         db_unique_name: options.db_unique_name,
         service_name: options.service_name,
         ..Default::default()
     };
+    let limits = TrixdbLimits {
+        max_cached_statements: options.max_cached_statements,
+        max_fetch_rows: options.max_fetch_rows,
+        max_batch_bytes: options.max_pending_output_bytes,
+        max_single_row_bytes: options.max_single_row_bytes,
+    };
     let factory = Arc::new(
         TrixdbBackendFactory::with_runtime(engine, runtime.clone())
             .read_only(options.read_only)
-            .auth(options.auth),
+            .auth(options.auth)
+            .limits(limits),
     );
     let active_workers = factory.active_workers();
     let server = Server::new(config, factory);
+    let settle_runtime = runtime.clone();
     let handle = server.start_with_listener_and_runtime(listener, runtime).await?;
     Ok(TnsHandle {
         server: Some(handle),
         active_workers,
+        sleep: Box::new(move |duration| Box::pin(settle_runtime.sleep(duration))),
     })
 }
 

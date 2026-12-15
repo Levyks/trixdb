@@ -241,9 +241,15 @@ impl Worker for RedbRead {
     }
 }
 
-/// Copy every pair of partition 0 of a loaded engine into a raw redb file.
-pub fn export_raw_redb(kv: &Arc<dyn OrderedKv>, path: &std::path::Path) -> Result<Arc<redb::Database>> {
-    let db = redb::Database::create(path)?;
+/// Copy every pair of partition 0 of a loaded engine into a raw redb database.
+/// `file == false` keeps the database entirely in memory so `--backend memory`
+/// never touches a redb file (G07.A).
+pub fn export_raw_redb(kv: &Arc<dyn OrderedKv>, path: &std::path::Path, file: bool) -> Result<Arc<redb::Database>> {
+    let db = if file {
+        redb::Database::create(path)?
+    } else {
+        redb::Builder::new().create_with_backend(redb::backends::InMemoryBackend::new())?
+    };
     let snap = kv.snapshot()?;
     let end = vec![0xFFu8; 32];
     let write = db.begin_write()?;
@@ -651,6 +657,9 @@ pub mod wire_layer {
     }
 
     impl Worker for WireRead {
+        fn is_client(&self) -> bool {
+            true
+        }
         fn setup(&mut self) {
             if !self.e2e {
                 self.conn = Some(self.fix.connect().expect("connect"));
@@ -723,6 +732,9 @@ pub mod wire_layer {
     }
 
     impl Worker for WireWrite {
+        fn is_client(&self) -> bool {
+            true
+        }
         fn op(&mut self, i: usize) -> Result<OpOut> {
             let set = &self.sets[i];
             let fresh = if self.e2e { Some(self.fix.connect()?) } else { None };
@@ -1018,7 +1030,6 @@ pub fn write_run(env: &Env, layer: Layer, e2e: bool, txn_rows: usize, sets: Arc<
 pub fn wire_write_run(env: &Env, txn_rows: usize, sets: Arc<Vec<WriteSet>>, e2e: bool) -> Result<WriteRun> {
     use crate::fixture::wire::WireFixture;
     let fix = Arc::new(WireFixture::start(env.file)?);
-    crate::alloc::set_role(crate::alloc::Role::Client(0));
     let mut loader = fix.loader(IsolationLevel::ReadCommitted, true)?;
     ddl(&mut loader, &write_ddl_vec())?;
     let conn = if e2e { None } else { Some(fix.connect()?) };

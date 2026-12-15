@@ -75,6 +75,53 @@ fn sample_key(s: &Sample) -> String {
     format!("{:?}/{}/{:?}/{}", s.layer, s.workload, s.variant, params.join(","))
 }
 
+/// Every histogram in a report must retain all observations and its summary
+/// must agree with them; truncated or summary-only histograms are refused
+/// instead of silently compared (G07.D).
+fn validate_histogram(
+    path: &Path,
+    key: &str,
+    which: &str,
+    h: &Histogram,
+) -> Result<(), CompareError> {
+    if h.raw_truncated {
+        return Err(CompareError::Corrupt(
+            path.into(),
+            format!("{key}: {which} histogram is truncated (raw observations were not retained)"),
+        ));
+    }
+    if h.raw_ns.len() as u64 != h.count {
+        return Err(CompareError::Corrupt(
+            path.into(),
+            format!(
+                "{key}: {which} raw sample count {} != count {}",
+                h.raw_ns.len(),
+                h.count
+            ),
+        ));
+    }
+    let Some(re) = h.recomputed() else {
+        return Err(CompareError::Corrupt(
+            path.into(),
+            format!("{key}: {which} histogram cannot be recomputed from retained raw samples"),
+        ));
+    };
+    if re.p50_ns != h.p50_ns
+        || re.p95_ns != h.p95_ns
+        || re.p99_ns != h.p99_ns
+        || re.min_ns != h.min_ns
+        || re.max_ns != h.max_ns
+        || re.buckets_log2 != h.buckets_log2
+        || (re.mean_ns - h.mean_ns).abs() > re.mean_ns.abs().max(1.0) * 1e-9
+    {
+        return Err(CompareError::Corrupt(
+            path.into(),
+            format!("{key}: {which} summary disagrees with the retained raw samples"),
+        ));
+    }
+    Ok(())
+}
+
 /// Read one report and validate everything checkable without a second report.
 pub fn load_report(path: &Path) -> Result<Report, CompareError> {
     let text = match std::fs::read_to_string(path) {
@@ -139,21 +186,28 @@ pub fn load_report(path: &Path) -> Result<Report, CompareError> {
                 }
             }
         }
-        if !s.latency.raw_ns.is_empty() && s.latency.raw_ns.len() as u64 != s.latency.count {
-            return Err(CompareError::Corrupt(
-                path.clone(),
-                format!(
-                    "{}: truncated raw_ns histogram ({} samples vs count {})",
-                    sample_key(s),
-                    s.latency.raw_ns.len(),
-                    s.latency.count
-                ),
-            ));
+        validate_histogram(path, &sample_key(s), "latency", &s.latency)?;
+        for role in &s.roles {
+            validate_histogram(path, &sample_key(s), &format!("role {}", role.role), &role.latency)?;
         }
-        if let Some(re) = s.latency.recomputed()
-            && (re.p50_ns != s.latency.p50_ns || re.p95_ns != s.latency.p95_ns || re.p99_ns != s.latency.p99_ns || re.max_ns != s.latency.max_ns)
+        if let Some(ttfr) = &s.ttfr {
+            validate_histogram(path, &sample_key(s), "ttfr", ttfr)?;
+        }
+        if let Some(queue_wait) = &s.queue_wait {
+            validate_histogram(path, &sample_key(s), "queue_wait", queue_wait)?;
+        }
+        if let Some(offered) = s.offered_ops_per_s
+            && (!offered.is_finite() || offered <= 0.0)
         {
-            return Err(CompareError::Corrupt(path.into(), format!("{}: summary percentiles disagree with the retained raw samples", sample_key(s))));
+            return Err(CompareError::Corrupt(path.into(), format!("{}: invalid offered rate {offered}", sample_key(s))));
+        }
+        if let Some(wait) = &s.queue_wait {
+            let actual = s.offered_ops_per_s.ok_or_else(|| {
+                CompareError::Corrupt(path.clone(), format!("{}: queue_wait present without offered_ops_per_s", sample_key(s)))
+            })?;
+            if !actual.is_finite() || actual <= 0.0 {
+                return Err(CompareError::Corrupt(path.into(), format!("{}: invalid offered rate {actual}", sample_key(s))));
+            }
         }
         if s.elapsed_ns == 0 {
             return Err(CompareError::Corrupt(path.into(), format!("{}: zero elapsed time", sample_key(s))));
@@ -790,6 +844,49 @@ mod tests {
         write(d.path(), &other);
         let err = compare(&load_pairs(d.path()).unwrap(), false).err().unwrap();
         assert!(matches!(err, CompareError::Incomparable(ref w) if w.contains("workload sets")), "{err}");
+    }
+
+    #[test]
+    fn truncated_or_tampered_role_histograms_are_refused() {
+        let d = tmp();
+        write_pairs(d.path(), 5, 1.0, 2_000);
+        let mut truncated = report("candidate", 2, 1, vec![sample("pk_read", 10_000, 2_000, 26)]);
+        truncated.samples[0].latency.raw_truncated = true;
+        truncated.seal();
+        write(d.path(), &truncated);
+        let err = load_pairs(d.path()).err().unwrap();
+        assert!(matches!(err, CompareError::Corrupt(_, ref why) if why.contains("truncated")), "{err}");
+        write(d.path(), &report("candidate", 2, 1, vec![sample("pk_read", 10_000, 2_000, 26)]));
+
+        let base = sample("pk_read", 10_000, 2_000, 26);
+        let primary_latency = base.latency.clone();
+        let mut sample_with_role = base;
+        sample_with_role.roles = vec![
+            RoleSeries {
+                role: "op".into(),
+                primary: true,
+                ops: 2_000,
+                rows: 2_000,
+                sink: 0,
+                latency: primary_latency,
+            },
+            RoleSeries {
+                role: "reader".into(),
+                primary: false,
+                ops: 0,
+                rows: 0,
+                sink: 0,
+                latency: Histogram {
+                    raw_truncated: true,
+                    ..Histogram::default()
+                },
+            },
+        ];
+        let mut bad_role = report("candidate", 2, 1, vec![sample_with_role]);
+        bad_role.seal();
+        write(d.path(), &bad_role);
+        let err = load_pairs(d.path()).err().unwrap();
+        assert!(matches!(err, CompareError::Corrupt(_, ref why) if why.contains("role reader") && why.contains("truncated")), "{err}");
     }
 
     #[test]

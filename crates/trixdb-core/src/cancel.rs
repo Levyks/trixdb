@@ -34,6 +34,12 @@ impl CancelFlag {
             polls_left: AtomicI64::new(i64::MAX),
         }
     }
+
+    /// Cancel this exact generation directly. Streaming cursor owners use this
+    /// when the session's latest-statement slot has moved on to another cursor.
+    pub fn cancel(&self) {
+        self.cancelled.store(true, Ordering::Relaxed);
+    }
 }
 
 /// Cheaply cloneable cancellation token polled by executors.

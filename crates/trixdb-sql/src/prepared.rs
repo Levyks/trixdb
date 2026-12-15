@@ -309,6 +309,10 @@ impl CursorCancelGuard {
     ) -> Self {
         Self { handle, flag }
     }
+
+    fn flag(&self) -> std::sync::Arc<trixdb_core::cancel::CancelFlag> {
+        self.flag.clone()
+    }
 }
 
 impl Drop for CursorCancelGuard {
@@ -367,6 +371,19 @@ impl QueryCursor {
     /// Alias for embedded clients that think in terms of result columns.
     pub fn columns(&self) -> &[ColumnMeta] {
         self.schema()
+    }
+
+    /// Cancellation generation owned by this streaming cursor, if any. Wire
+    /// workers cancel exactly this generation on disconnect/abandoned fetch
+    /// even after a later statement replaced the session's latest slot.
+    pub fn cancel_generation(&self) -> Option<std::sync::Arc<trixdb_core::cancel::CancelFlag>> {
+        match &self.source {
+            CursorSource::Streaming {
+                cancel: Some(guard),
+                ..
+            } => Some(guard.flag()),
+            _ => None,
+        }
     }
 
     /// Pull the next row, or `None` at EOF. Streaming cursors produce rows

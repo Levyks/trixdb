@@ -100,6 +100,9 @@ pub struct ReadFix {
     pub rows: u64,
     pub raw: std::sync::OnceLock<Arc<redb::Database>>,
     pub dir: std::path::PathBuf,
+    /// The selected backend; the raw redb read layer must stay in memory for
+    /// `--backend memory` instead of opening a file-backed database (G07.A).
+    pub file: bool,
 }
 
 pub fn read_fixture(ctx: &mut Ctx, dataset: &str, rows: u64) -> Result<Arc<ReadFix>> {
@@ -129,7 +132,8 @@ pub fn read_fixture(ctx: &mut Ctx, dataset: &str, rows: u64) -> Result<Arc<ReadF
         other => return Err(anyhow!("unknown dataset {other}")),
     }
     let schema = session.config().schema.clone();
-    let fix = Arc::new(ReadFix { engine, schema, rows, raw: std::sync::OnceLock::new(), dir });
+    let file = ctx.env.file;
+    let fix = Arc::new(ReadFix { engine, schema, rows, raw: std::sync::OnceLock::new(), dir, file });
     ctx.read_fix.insert(key, fix.clone());
     Ok(fix)
 }
@@ -139,7 +143,7 @@ impl ReadFix {
         if let Some(db) = self.raw.get() {
             return Ok(db.clone());
         }
-        let db = export_raw_redb(&self.engine.storage().kv(), &self.dir.join("raw.redb"))?;
+        let db = export_raw_redb(&self.engine.storage().kv(), &self.dir.join("raw.redb"), self.file)?;
         Ok(self.raw.get_or_init(|| db).clone())
     }
     pub fn table(&self, name: &str) -> Result<Arc<trixdb_sql::catalog::TableDef>> {

@@ -1,11 +1,18 @@
 //! One MySQL connection: authentication, then statements run on a session of
 //! the shared engine.
+//!
+//! Each connection owns its session, prepared-statement registry and
+//! cancellation generation. Synchronous engine calls run on blocking workers
+//! behind a listener-wide concurrency limiter; the session mutex is never held
+//! across a socket await (G20.A). Result streaming uses an explicit credit
+//! protocol: at most one queued and one writing batch, plus one separately
+//! capped oversized row (G20.B).
 
 use std::collections::HashMap;
 use std::io;
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::atomic::Ordering;
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
 
 use async_trait::async_trait;
 use opensrv_mysql::{
@@ -14,54 +21,290 @@ use opensrv_mysql::{
 };
 use rand::RngCore;
 use tokio::io::AsyncWrite;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
 use trixdb_core::{DbError, Fault, FaultContext, Phase, Value};
-use trixdb_engine::{Engine, FetchLimits, Outcome, Prepared, Session, SessionConfig};
+use trixdb_core::cancel::CancelHandle;
+use trixdb_engine::{
+    Engine, FetchLimits, MutationResult, Outcome, Prepared, Session, SessionConfig, SessionStatus,
+};
 
-use crate::{MysqlOptions, WorkerAccounting};
-use crate::convert::{Cell, cell, column, param_value, wire_error, wire_fault};
+use crate::convert::{ResultMode, RowEncoder, param_value, wire_error, wire_fault};
 
 const MYSQL_NATIVE_PASSWORD: &str = "mysql_native_password";
+/// Maximum pending result batches per connection: one queued and one being
+/// written to the socket (G20.B).
+const STREAM_MAX_PENDING_BATCHES: usize = 2;
+/// The bounded channel holds one queued batch; the second credit is the batch
+/// currently being written by the connection task.
+const STREAM_CHANNEL_CAPACITY: usize = 1;
 
 /// The shim `opensrv-mysql` drives for one client connection.
 pub struct TrixdbShim {
     engine: Engine,
-    options: Arc<MysqlOptions>,
-    accounting: Arc<WorkerAccounting>,
+    options: Arc<crate::MysqlOptions>,
+    accounting: Arc<crate::WorkerAccounting>,
+    limiter: Option<Arc<Semaphore>>,
     connection_id: u32,
     salt: [u8; 20],
     authenticated: Mutex<Option<trixdb_engine::AuthenticatedIdentity>>,
     database: Mutex<Option<String>>,
     session: Option<Arc<Mutex<Session>>>,
-    cancel_handle: Option<trixdb_core::cancel::CancelHandle>,
+    cancel_handle: Option<CancelHandle>,
+    claims: Arc<CancelClaims>,
     prepared: HashMap<u32, Prepared>,
     next_statement: u32,
 }
 
-/// Bounded batch size for streaming rows from the blocking worker to the socket (G20).
-const STREAM_BATCH_ROWS: usize = 256;
-/// Maximum queued batches in flight per connection (1 queued + 1 writing).
-const STREAM_MAX_PENDING_BATCHES: usize = 2;
+impl Drop for TrixdbShim {
+    fn drop(&mut self) {
+        // Disconnect, timeout or task abort: cancel the claimed generation.
+        // A stale claim cannot touch a future statement (see `claim_generation`).
+        self.claims.cancel_active();
+    }
+}
+
+/// Cancellation claim bookkeeping per connection (G20.B/C).
+#[derive(Default)]
+struct CancelClaims {
+    next_generation: AtomicU64,
+    active: Mutex<Option<ActiveClaim>>,
+}
+
+struct ActiveClaim {
+    generation: u64,
+    handle: Option<CancelHandle>,
+    cancelled: Arc<AtomicBool>,
+}
+
+/// Cancellation view shared with one blocking worker or streaming task. A
+/// stale token cancels only its own claimed generation, never a newer claim.
+#[derive(Clone)]
+struct ClaimToken {
+    claims: Arc<CancelClaims>,
+    generation: u64,
+    cancelled: Arc<AtomicBool>,
+}
+
+impl ClaimToken {
+    fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::Acquire)
+    }
+
+    fn cancel(&self) {
+        self.cancelled.store(true, Ordering::Release);
+        self.claims.cancel_generation(self.generation);
+    }
+}
+
+/// Guard for one admitted statement or stream. Dropping it before `finish`
+/// cancels that generation; dropping it always releases only its own claim.
+struct Claim {
+    claims: Arc<CancelClaims>,
+    generation: u64,
+    cancelled: Arc<AtomicBool>,
+    done: bool,
+}
+
+impl Claim {
+    fn token(&self) -> ClaimToken {
+        ClaimToken {
+            claims: Arc::clone(&self.claims),
+            generation: self.generation,
+            cancelled: Arc::clone(&self.cancelled),
+        }
+    }
+
+    fn cancel(&self) {
+        self.cancelled.store(true, Ordering::Release);
+        self.claims.cancel_generation(self.generation);
+    }
+
+    fn finish(&mut self) {
+        if !self.done {
+            self.done = true;
+            self.claims.release(self.generation);
+        }
+    }
+}
+
+impl Drop for Claim {
+    fn drop(&mut self) {
+        if !self.done {
+            self.cancel();
+            self.claims.release(self.generation);
+        }
+    }
+}
+
+impl CancelClaims {
+    fn begin(self: &Arc<Self>, handle: Option<CancelHandle>) -> Claim {
+        let generation = self
+            .next_generation
+            .fetch_add(1, Ordering::AcqRel)
+            .wrapping_add(1);
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let mut active = lock(&self.active);
+        if let Some(old) = active.take() {
+            old.cancelled.store(true, Ordering::Release);
+            if let Some(handle) = old.handle {
+                handle.cancel();
+            }
+        }
+        *active = Some(ActiveClaim {
+            generation,
+            handle: handle.clone(),
+            cancelled: Arc::clone(&cancelled),
+        });
+        Claim {
+            claims: Arc::clone(self),
+            generation,
+            cancelled,
+            done: false,
+        }
+    }
+
+    fn cancel_generation(&self, generation: u64) {
+        let active = lock(&self.active);
+        if let Some(claim) = active.as_ref()
+            && claim.generation == generation
+        {
+            claim.cancelled.store(true, Ordering::Release);
+            if let Some(handle) = &claim.handle {
+                handle.cancel();
+            }
+        }
+    }
+
+    fn cancel_active(&self) {
+        let active = lock(&self.active);
+        if let Some(claim) = active.as_ref() {
+            claim.cancelled.store(true, Ordering::Release);
+            if let Some(handle) = &claim.handle {
+                handle.cancel();
+            }
+        }
+    }
+
+    fn release(&self, generation: u64) {
+        let mut active = lock(&self.active);
+        if active
+            .as_ref()
+            .is_some_and(|claim| claim.generation == generation)
+        {
+            *active = None;
+        }
+    }
+}
+
+/// Explicit credit gate for the streaming worker. `available` starts at
+/// `STREAM_MAX_PENDING_BATCHES`; the consumer releases a credit only after the
+/// complete batch has been written (`end_row` completed), so the worker never
+/// has more than one queued and one writing batch in flight.
+struct CreditGate {
+    state: Mutex<CreditState>,
+    ready: Condvar,
+}
+
+struct CreditState {
+    available: usize,
+    max: usize,
+    closed: bool,
+}
+
+impl CreditGate {
+    fn new(max: usize) -> Arc<Self> {
+        Arc::new(Self {
+            state: Mutex::new(CreditState {
+                available: max,
+                max,
+                closed: false,
+            }),
+            ready: Condvar::new(),
+        })
+    }
+
+    fn take(&self, token: &ClaimToken) -> bool {
+        let mut state = lock(&self.state);
+        loop {
+            if token.is_cancelled() || state.closed {
+                return false;
+            }
+            if state.available > 0 {
+                state.available -= 1;
+                return true;
+            }
+            state = self
+                .ready
+                .wait(state)
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+        }
+    }
+
+    fn release(&self) {
+        let mut state = lock(&self.state);
+        if !state.closed && state.available < state.max {
+            state.available += 1;
+        }
+        self.ready.notify_one();
+    }
+
+    fn close(&self) {
+        let mut state = lock(&self.state);
+        state.closed = true;
+        self.ready.notify_all();
+    }
+
+    #[cfg(test)]
+    fn available(&self) -> (usize, usize) {
+        let state = lock(&self.state);
+        (state.available, state.max)
+    }
+}
+
+struct CreditConsumer(Arc<CreditGate>);
+
+impl CreditConsumer {
+    fn release(&self) {
+        self.0.release();
+    }
+}
+
+impl Drop for CreditConsumer {
+    fn drop(&mut self) {
+        self.0.close();
+    }
+}
 
 /// Explicit streaming events: a closed channel without [`StreamEvent::Eof`]
 /// indicates a worker panic or abnormal termination and NEVER terminates the
 /// wire result as a successful EOF (G20.B).
 enum StreamEvent {
-    Batch(Vec<Vec<Cell>>),
+    Batch(Vec<Vec<crate::convert::Cell>>),
     Eof,
     Failed(DbError),
 }
 
-/// RAII guard decrementing `active_workers` even on panic.
-struct ActiveWorkerGuard(Arc<WorkerAccounting>);
+/// RAII guard decrementing `active_workers` even on panic. The permission is
+/// held for the whole blocking execution so listener worker concurrency is
+/// bounded and shutdown settlement sees queued tasks as well as running ones.
+struct ActiveWorkerGuard {
+    accounting: Arc<crate::WorkerAccounting>,
+    _permit: Option<OwnedSemaphorePermit>,
+}
+
 impl ActiveWorkerGuard {
-    fn enter(accounting: &Arc<WorkerAccounting>) -> Self {
+    fn enter(accounting: &Arc<crate::WorkerAccounting>, permit: Option<OwnedSemaphorePermit>) -> Self {
         accounting.active_workers.fetch_add(1, Ordering::AcqRel);
-        Self(Arc::clone(accounting))
+        Self {
+            accounting: Arc::clone(accounting),
+            _permit: permit,
+        }
     }
 }
+
 impl Drop for ActiveWorkerGuard {
     fn drop(&mut self) {
-        self.0.active_workers.fetch_sub(1, Ordering::AcqRel);
+        self.accounting.active_workers.fetch_sub(1, Ordering::AcqRel);
     }
 }
 
@@ -69,17 +312,24 @@ impl Drop for ActiveWorkerGuard {
 enum Reply {
     Rows {
         columns: Vec<Column>,
-        rx: tokio::sync::mpsc::Receiver<StreamEvent>,
-        cancel: Option<trixdb_core::cancel::CancelHandle>,
+        rx: mpsc::Receiver<StreamEvent>,
+        claim: Claim,
+        credits: CreditConsumer,
     },
     Ok(OkResponse),
+}
+
+struct Executed {
+    outcome: Outcome,
+    status: SessionStatus,
 }
 
 impl TrixdbShim {
     pub(crate) fn new(
         engine: Engine,
-        options: Arc<MysqlOptions>,
-        accounting: Arc<WorkerAccounting>,
+        options: Arc<crate::MysqlOptions>,
+        accounting: Arc<crate::WorkerAccounting>,
+        limiter: Option<Arc<Semaphore>>,
         connection_id: u32,
     ) -> Self {
         let mut salt = [0u8; 20];
@@ -95,12 +345,14 @@ impl TrixdbShim {
             engine,
             options,
             accounting,
+            limiter,
             connection_id,
             salt,
             authenticated: Mutex::new(None),
             database: Mutex::new(None),
             session: None,
             cancel_handle: None,
+            claims: Arc::new(CancelClaims::default()),
             prepared: HashMap::new(),
             next_statement: 0,
         }
@@ -136,126 +388,94 @@ fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
-fn ok_response(
-    affected_rows: u64,
-    last_insert_id: u64,
-    in_transaction: bool,
-    autocommit: bool,
-) -> OkResponse {
+fn status_flags(status: SessionStatus) -> StatusFlags {
     let mut flags = StatusFlags::empty();
-    if in_transaction {
+    if status.in_transaction {
         flags |= StatusFlags::SERVER_STATUS_IN_TRANS;
     }
-    if autocommit {
+    if status.autocommit {
         flags |= StatusFlags::SERVER_STATUS_AUTOCOMMIT;
     }
+    flags
+}
+
+/// Rows reported in the OK packet. MySQL reports changed rows unless the
+/// client negotiated CLIENT_FOUND_ROWS; the engine's `changed` is authoritative
+/// when present, falling back to `matched` or the legacy count.
+fn mutation_affected(mutation: &MutationResult) -> u64 {
+    mutation
+        .changed
+        .or(mutation.matched)
+        .unwrap_or(mutation.affected)
+}
+
+/// Build the OK packet from the execution's own status: transaction flag and
+/// autocommit are reported independently, warnings come from the session status,
+/// and a generated id is the mutation's generated id (G20.C).
+fn ok_response(status: SessionStatus, mutation: Option<&MutationResult>) -> OkResponse {
+    let affected_rows = mutation.map(mutation_affected).unwrap_or(0);
+    let last_insert_id = mutation.and_then(|m| m.generated_id).unwrap_or(0);
+    let warnings = status.warning_count.min(u16::MAX as u32) as u16;
+    let mut info = String::new();
+    if let Some(mutation) = mutation {
+        if let Some(matched) = mutation.matched {
+            info.push_str(&format!("Rows matched: {matched}  "));
+        }
+        if let Some(changed) = mutation.changed {
+            info.push_str(&format!("Changed: {changed}  "));
+        }
+    }
+    if status.warning_count > 0 {
+        info.push_str(&format!("Warnings: {}", status.warning_count));
+    }
+    // Known opensrv-mysql 0.7 limitation (reported in G20): write_ok_packet
+    // serializes the PROTOCOL_41 warning field as 0x0000 and RowWriter::finish
+    // uses OkResponse::default() for the CLIENT_DEPRECATE_EOF terminator, so
+    // the warning count and status flags on that terminator cannot be carried
+    // by the current library. The fields are still populated truthfully here
+    // and pinned by unit tests below.
     OkResponse {
         header: 0,
         affected_rows,
         last_insert_id,
-        status_flags: flags,
-        warnings: 0,
-        info: String::new(),
+        status_flags: status_flags(status),
+        warnings,
+        info: info.trim_end().to_string(),
         session_state_info: String::new(),
     }
 }
 
-/// Stream rows from `outcome` in byte- and row-bounded batches (`FetchLimits`)
-/// over a bounded channel (`STREAM_MAX_PENDING_BATCHES`) with explicit terminal
-/// [`StreamEvent::Eof`] and panic safety (`catch_unwind`), so slow readers stay
-/// memory-bounded, worker panics surface as errors rather than truncated EOFs,
-/// and client disconnects cancel and settle the worker promptly (G20.B/C).
-fn stream_outcome(
-    outcome: Outcome,
-    in_transaction: bool,
-    autocommit: bool,
-    max_batch_bytes: usize,
-    accounting: Arc<WorkerAccounting>,
-    cancel: Option<trixdb_core::cancel::CancelHandle>,
-) -> Result<Reply, DbError> {
-    match outcome {
-        Outcome::Rows(mut cursor) => {
-            let schema = cursor.schema().to_vec();
-            let columns = schema.iter().map(column).collect();
-            let (tx, rx) = tokio::sync::mpsc::channel(STREAM_MAX_PENDING_BATCHES);
-            let nz = std::num::NonZeroUsize::new(STREAM_BATCH_ROWS).expect("nonzero batch rows");
-            let limits = FetchLimits::new(nz, max_batch_bytes.max(1024));
-            let worker_cancel = cancel.clone();
-            tokio::task::spawn_blocking(move || {
-                let _active = ActiveWorkerGuard::enter(&accounting);
-                let run = catch_unwind(AssertUnwindSafe(|| {
-                    loop {
-                        match cursor.fetch_bounded(limits) {
-                            Ok(fetched) => {
-                                if !fetched.rows.is_empty() {
-                                    let encoded: Vec<Vec<Cell>> = fetched
-                                        .rows
-                                        .into_iter()
-                                        .map(|row| {
-                                            row.values
-                                                .into_iter()
-                                                .zip(&schema)
-                                                .map(|(value, meta)| cell(value, &meta.data_type))
-                                                .collect()
-                                        })
-                                        .collect();
-                                    if tx.blocking_send(StreamEvent::Batch(encoded)).is_err() {
-                                        accounting.cancelled.fetch_add(1, Ordering::AcqRel);
-                                        if let Some(c) = &worker_cancel {
-                                            c.cancel();
-                                        }
-                                        let _ = cursor.close();
-                                        return;
-                                    }
-                                }
-                                if fetched.eof {
-                                    let _ = tx.blocking_send(StreamEvent::Eof);
-                                    let _ = cursor.close();
-                                    return;
-                                }
-                            }
-                            Err(err) => {
-                                let _ = tx.blocking_send(StreamEvent::Failed(err));
-                                let _ = cursor.close();
-                                return;
-                            }
-                        }
-                    }
-                }));
-                if run.is_err() {
-                    let _ = tx.blocking_send(StreamEvent::Failed(DbError::Internal(
-                        "mysql streaming worker panicked".into(),
-                    )));
-                }
-            });
-            Ok(Reply::Rows {
-                columns,
-                rx,
-                cancel,
-            })
-        }
-        Outcome::Mutation(mutation) => Ok(Reply::Ok(ok_response(
-            mutation.affected,
-            mutation.generated_id.unwrap_or(0),
-            in_transaction,
-            autocommit,
-        ))),
-        Outcome::Command | Outcome::Plsql(_) => {
-            Ok(Reply::Ok(ok_response(0, 0, in_transaction, autocommit)))
-        }
+async fn acquire_permit(
+    limiter: &Option<Arc<Semaphore>>,
+) -> Result<Option<OwnedSemaphorePermit>, Fault> {
+    match limiter {
+        Some(semaphore) => Arc::clone(semaphore)
+            .acquire_owned()
+            .await
+            .map(Some)
+            .map_err(|_| unlocated(DbError::Internal("mysql worker limiter closed".into()))),
+        None => Ok(None),
     }
 }
 
-/// Run a closure on the blocking pool with the session locked.
-///
-/// A failure comes back as a [`Fault`] whose context carries the zero-based row
-/// the statement was processing, when a DML loop noted one, so MySQL text can
-/// say "at row N".
-async fn blocking<T: Send + 'static>(
+/// Run one synchronous engine closure on a blocking worker with a bounded
+/// concurrency permit and settlement guard. The session mutex is locked only
+/// inside the worker and dropped before the returned value crosses back.
+async fn run_worker<T: Send + 'static>(
+    limiter: &Option<Arc<Semaphore>>,
+    accounting: &Arc<crate::WorkerAccounting>,
+    token: &ClaimToken,
     session: Arc<Mutex<Session>>,
     work: impl FnOnce(&mut Session) -> Result<T, DbError> + Send + 'static,
 ) -> Result<T, Fault> {
+    let permit = acquire_permit(limiter).await?;
+    let guard = ActiveWorkerGuard::enter(accounting, permit);
+    let token = token.clone();
     tokio::task::spawn_blocking(move || {
+        let _active = guard;
+        if token.is_cancelled() {
+            return Err(unlocated(DbError::Cancelled));
+        }
         let mut session = lock(&session);
         work(&mut session).map_err(|error| Fault::new(error, session.last_fault_context()))
     })
@@ -267,6 +487,137 @@ fn unlocated(error: DbError) -> Fault {
     Fault::new(error, FaultContext::in_phase(Phase::Execute))
 }
 
+/// Convert an execution outcome into an OK reply or a credit-bounded stream.
+/// Rows are encoded by the compiled [`RowEncoder`]; the blocking worker holds
+/// the only cursor and sends owned batches, never borrowed storage pages.
+#[allow(clippy::too_many_arguments)]
+async fn stream_outcome(
+    outcome: Outcome,
+    status: SessionStatus,
+    fetch_rows: usize,
+    max_batch_bytes: usize,
+    max_single_row_bytes: usize,
+    max_packet_bytes: usize,
+    mode: ResultMode,
+    accounting: Arc<crate::WorkerAccounting>,
+    limiter: Option<Arc<Semaphore>>,
+    token: ClaimToken,
+    mut claim: Claim,
+) -> Result<Reply, Fault> {
+    match outcome {
+        Outcome::Rows(mut cursor) => {
+            let schema = cursor.schema().to_vec();
+            let encoder = match RowEncoder::new(&schema) {
+                Ok(encoder) => encoder,
+                Err(error) => {
+                    claim.finish();
+                    let _ = cursor.close();
+                    return Err(Fault::new(error, FaultContext::in_phase(Phase::Fetch)));
+                }
+            };
+            let columns = encoder.columns().to_vec();
+            let permit = match acquire_permit(&limiter).await {
+                Ok(permit) => permit,
+                Err(fault) => {
+                    claim.finish();
+                    let _ = cursor.close();
+                    return Err(fault);
+                }
+            };
+            let guard = ActiveWorkerGuard::enter(&accounting, permit);
+            let credits = CreditGate::new(STREAM_MAX_PENDING_BATCHES);
+            let consumer = CreditConsumer(Arc::clone(&credits));
+            let (tx, rx) = mpsc::channel::<StreamEvent>(STREAM_CHANNEL_CAPACITY);
+            let batch_rows = std::num::NonZeroUsize::new(fetch_rows.max(1))
+                .expect("nonzero fetch rows");
+            let mut limits = FetchLimits::new(batch_rows, max_batch_bytes.max(1024));
+            limits.hard_value_cap_bytes = max_single_row_bytes
+                .max(1)
+                .min(max_packet_bytes.max(1));
+            let worker_token = token;
+            tokio::task::spawn_blocking(move || {
+                let _active = guard;
+                let worker_token_for_panic = worker_token.clone();
+                let run = catch_unwind(AssertUnwindSafe(|| {
+                    loop {
+                        if !credits.take(&worker_token) {
+                            worker_token.cancel();
+                            let _ = cursor.close();
+                            return;
+                        }
+                        match cursor.fetch_bounded(limits) {
+                            Ok(fetched) => {
+                                let eof = fetched.eof;
+                                if !fetched.rows.is_empty() {
+                                    let mut encoded = Vec::with_capacity(fetched.rows.len());
+                                    for row in fetched.rows {
+                                        let result = encoder.encode_row(row.values).and_then(|cells| {
+                                            let bytes = encoder.wire_row_bytes(&cells, mode);
+                                            if bytes > max_packet_bytes {
+                                                Err(DbError::ResourceExceeded(format!(
+                                                    "result row of {bytes} bytes exceeds MySQL packet limit {max_packet_bytes}"
+                                                )))
+                                            } else {
+                                                Ok(cells)
+                                            }
+                                        });
+                                        match result {
+                                            Ok(cells) => encoded.push(cells),
+                                            Err(error) => {
+                                                let _ = tx.blocking_send(StreamEvent::Failed(error));
+                                                let _ = cursor.close();
+                                                return;
+                                            }
+                                        }
+                                    }
+                                    if tx.blocking_send(StreamEvent::Batch(encoded)).is_err() {
+                                        accounting.cancelled.fetch_add(1, Ordering::AcqRel);
+                                        worker_token.cancel();
+                                        let _ = cursor.close();
+                                        return;
+                                    }
+                                }
+                                if eof {
+                                    let _ = tx.blocking_send(StreamEvent::Eof);
+                                    let _ = cursor.close();
+                                    return;
+                                }
+                            }
+                            Err(error) => {
+                                let _ = tx.blocking_send(StreamEvent::Failed(error));
+                                let _ = cursor.close();
+                                return;
+                            }
+                        }
+                    }
+                }));
+                if run.is_err() {
+                    worker_token_for_panic.cancel();
+                    let _ = tx.blocking_send(StreamEvent::Failed(DbError::Internal(
+                        "mysql streaming worker panicked".into(),
+                    )));
+                }
+            });
+            Ok(Reply::Rows {
+                columns,
+                rx,
+                claim,
+                credits: consumer,
+            })
+        }
+        Outcome::Mutation(mutation) => {
+            let ok = ok_response(status, Some(&mutation));
+            claim.finish();
+            Ok(Reply::Ok(ok))
+        }
+        Outcome::Command | Outcome::Plsql(_) => {
+            let ok = ok_response(status, None);
+            claim.finish();
+            Ok(Reply::Ok(ok))
+        }
+    }
+}
+
 async fn send<W: AsyncWrite + Send + Unpin>(
     results: QueryResultWriter<'_, W>,
     reply: Result<Reply, Fault>,
@@ -276,30 +627,42 @@ async fn send<W: AsyncWrite + Send + Unpin>(
         Ok(Reply::Rows {
             columns,
             mut rx,
-            cancel,
+            mut claim,
+            credits,
         }) => {
-            let mut writer = results.start(&columns).await?;
+            let mut writer = match results.start(&columns).await {
+                Ok(writer) => writer,
+                Err(error) => {
+                    claim.cancel();
+                    return Err(error);
+                }
+            };
             let mut saw_eof = false;
             while let Some(event) = rx.recv().await {
                 match event {
                     StreamEvent::Batch(rows) => {
                         for row in rows {
                             for cell in row {
-                                writer.write_col(cell)?;
+                                if let Err(error) = writer.write_col(cell) {
+                                    claim.cancel();
+                                    return Err(error);
+                                }
                             }
                             if let Err(io_err) = writer.end_row().await {
-                                if let Some(c) = &cancel {
-                                    c.cancel();
-                                }
+                                claim.cancel();
                                 return Err(io_err);
                             }
                         }
+                        // The complete batch is on the socket: replenish one credit.
+                        credits.release();
                     }
                     StreamEvent::Eof => {
                         saw_eof = true;
+                        claim.finish();
                         break;
                     }
                     StreamEvent::Failed(error) => {
+                        claim.finish();
                         let (kind, text) = wire_error(&error, trixdb_core::Phase::Fetch);
                         return writer.finish_error(kind, &text).await;
                     }
@@ -308,6 +671,7 @@ async fn send<W: AsyncWrite + Send + Unpin>(
             if !saw_eof {
                 // Sender closed without explicit Eof (worker crashed or aborted):
                 // NEVER finish cleanly on a truncated result set (G20.B).
+                claim.cancel();
                 return writer
                     .finish_error(
                         ErrorKind::ER_UNKNOWN_ERROR,
@@ -392,36 +756,59 @@ impl<W: AsyncWrite + Send + Unpin> AsyncMysqlShim<W> for TrixdbShim {
                 )
                 .await;
         }
-        let prepared = match self.session() {
-            Ok(session) => {
-                let sql = query.to_string();
-                blocking(session, move |s| s.prepare(&sql)).await
+        let session = match self.session() {
+            Ok(session) => session,
+            Err(error) => {
+                let (kind, text) = wire_error(&error, trixdb_core::Phase::Prepare);
+                return info.error(kind, &text).await;
             }
-            Err(error) => Err(unlocated(error)),
         };
+        let mut claim = self.claims.begin(self.cancel_handle.clone());
+        let token = claim.token();
+        let limiter = self.limiter.clone();
+        let accounting = Arc::clone(&self.accounting);
+        let sql = query.to_string();
+        let prepared = run_worker(&limiter, &accounting, &token, session, move |s| s.prepare(&sql))
+            .await;
+        claim.finish();
         match prepared {
             Ok(prepared) => {
-                self.next_statement = self.next_statement.wrapping_add(1).max(1);
-                let id = self.next_statement;
                 let description = prepared.describe();
+                let schema: Vec<trixdb_core::ColumnMeta> =
+                    description.columns.iter().map(|c| c.meta.clone()).collect();
+                let encoded = match RowEncoder::new(&schema) {
+                    Ok(encoded) => encoded,
+                    Err(error) => {
+                        let (kind, text) = wire_error(&error, trixdb_core::Phase::Prepare);
+                        return info.error(kind, &text).await;
+                    }
+                };
+                let columns: Vec<Column> = encoded.columns().to_vec();
                 let params: Vec<Column> = description
                     .parameters
                     .iter()
                     .map(|p| match &p.data_type {
-                        Some(data_type) => column(&trixdb_core::ColumnMeta::new("?", data_type.clone(), true)),
-                        None => column(&trixdb_core::ColumnMeta::new(
+                        Some(data_type) => {
+                            crate::convert::column(&trixdb_core::ColumnMeta::new(
+                                "?",
+                                data_type.clone(),
+                                true,
+                            ))
+                        }
+                        None => crate::convert::column(&trixdb_core::ColumnMeta::new(
                             "?",
                             trixdb_core::DataType::Varchar { max_len: None },
                             true,
                         )),
                     })
                     .collect();
-                let columns: Vec<Column> = description.columns.iter().map(|c| column(&c.meta)).collect();
+                self.next_statement = self.next_statement.wrapping_add(1).max(1);
+                let id = self.next_statement;
                 self.prepared.insert(id, prepared);
                 info.reply(id, &params, &columns).await
             }
-            Err(error) => {
-                let (kind, text) = wire_error(&error.condition, trixdb_core::Phase::Prepare);
+            Err(fault) => {
+                let (kind, text) = wire_fault(&fault);
                 info.error(kind, &text).await
             }
         }
@@ -438,29 +825,73 @@ impl<W: AsyncWrite + Send + Unpin> AsyncMysqlShim<W> for TrixdbShim {
                 .error(ErrorKind::ER_UNKNOWN_STMT_HANDLER, b"Unknown prepared statement handler")
                 .await;
         };
-        let binds: Result<Vec<trixdb_core::OwnedBind>, DbError> =
-            params.into_iter().map(param_value).collect();
-        let reply = match (binds, self.session()) {
-            (Ok(binds), Ok(session)) => {
-                let max_batch_bytes = self.options.max_batch_bytes;
-                let accounting = Arc::clone(&self.accounting);
-                let cancel = self.cancel_handle.clone();
-                blocking(session, move |s| {
-                    let execution = s.execute_prepared_typed(&prepared, &binds)?;
-                    let in_transaction = execution.status.in_transaction;
-                    let autocommit = s.config().autocommit;
-                    stream_outcome(
-                        execution.outcome,
-                        in_transaction,
-                        autocommit,
-                        max_batch_bytes,
-                        accounting,
-                        cancel,
-                    )
-                })
-                .await
+        let max_packet_bytes = self.options.max_packet_bytes;
+        let binds: Result<Vec<trixdb_core::OwnedBind>, DbError> = params
+            .into_iter()
+            .map(param_value)
+            .collect::<Result<Vec<_>, _>>()
+            .and_then(|binds| {
+                if let Some(oversize) = binds
+                    .iter()
+                    .find(|bind| trixdb_engine::value_cost(&bind.value) > max_packet_bytes)
+                {
+                    Err(DbError::ResourceExceeded(format!(
+                        "parameter value exceeds MySQL packet limit {max_packet_bytes}: {}",
+                        trixdb_engine::value_cost(&oversize.value)
+                    )))
+                } else {
+                    Ok(binds)
+                }
+            });
+        let session = match self.session() {
+            Ok(session) => session,
+            Err(error) => return send(results, Err(unlocated(error))).await,
+        };
+        let claim = self.claims.begin(self.cancel_handle.clone());
+        let token = claim.token();
+        let limiter = self.limiter.clone();
+        let accounting = Arc::clone(&self.accounting);
+        let reply = match binds {
+            Err(error) => Err(unlocated(error)),
+            Ok(binds) => {
+                let executed = run_worker(
+                    &limiter,
+                    &accounting,
+                    &token,
+                    session,
+                    move |s| {
+                        let execution = s.execute_prepared_typed(&prepared, &binds)?;
+                        Ok(Executed {
+                            outcome: execution.outcome,
+                            status: execution.status,
+                        })
+                    },
+                )
+                .await;
+                match executed {
+                    Ok(executed) => {
+                        let fetch_rows = self.options.fetch_rows;
+                        let max_batch_bytes = self.options.max_batch_bytes;
+                        let max_single_row_bytes = self.options.max_single_row_bytes;
+                        let max_packet_bytes = self.options.max_packet_bytes;
+                        stream_outcome(
+                            executed.outcome,
+                            executed.status,
+                            fetch_rows,
+                            max_batch_bytes,
+                            max_single_row_bytes,
+                            max_packet_bytes,
+                            ResultMode::Binary,
+                            accounting,
+                            limiter,
+                            token,
+                            claim,
+                        )
+                        .await
+                    }
+                    Err(fault) => Err(fault),
+                }
             }
-            (Err(error), _) | (_, Err(error)) => Err(unlocated(error)),
         };
         send(results, reply).await
     }
@@ -477,47 +908,72 @@ impl<W: AsyncWrite + Send + Unpin> AsyncMysqlShim<W> for TrixdbShim {
         query: &'a str,
         results: QueryResultWriter<'a, W>,
     ) -> io::Result<()> {
-        let reply = match self.session() {
-            Ok(session) => {
-                let sql = query.to_string();
+        let session = match self.session() {
+            Ok(session) => session,
+            Err(error) => return send(results, Err(unlocated(error))).await,
+        };
+        let claim = self.claims.begin(self.cancel_handle.clone());
+        let token = claim.token();
+        let limiter = self.limiter.clone();
+        let accounting = Arc::clone(&self.accounting);
+        let sql = query.to_string();
+        let executed = run_worker(&limiter, &accounting, &token, session, move |s| {
+            let execution = s.execute(&sql, &[])?;
+            Ok(Executed {
+                outcome: execution.outcome,
+                status: execution.status,
+            })
+        })
+        .await;
+        let reply = match executed {
+            Ok(executed) => {
+                let fetch_rows = self.options.fetch_rows;
                 let max_batch_bytes = self.options.max_batch_bytes;
-                let accounting = Arc::clone(&self.accounting);
-                let cancel = self.cancel_handle.clone();
-                blocking(session, move |s| {
-                    let execution = s.execute(&sql, &[])?;
-                    let in_transaction = execution.status.in_transaction;
-                    let autocommit = s.config().autocommit;
-                    stream_outcome(
-                        execution.outcome,
-                        in_transaction,
-                        autocommit,
-                        max_batch_bytes,
-                        accounting,
-                        cancel,
-                    )
-                })
+                let max_single_row_bytes = self.options.max_single_row_bytes;
+                let max_packet_bytes = self.options.max_packet_bytes;
+                stream_outcome(
+                    executed.outcome,
+                    executed.status,
+                    fetch_rows,
+                    max_batch_bytes,
+                    max_single_row_bytes,
+                    max_packet_bytes,
+                    ResultMode::Text,
+                    accounting,
+                    limiter,
+                    token,
+                    claim,
+                )
                 .await
             }
-            Err(error) => Err(unlocated(error)),
+            Err(fault) => Err(fault),
         };
         send(results, reply).await
     }
 
     async fn on_init<'a>(&'a mut self, database: &'a str, writer: InitWriter<'a, W>) -> io::Result<()> {
-        let schema = trixdb_sql::ident::fold_unquoted(database, trixdb_core::Dialect::Oracle);
         *lock(&self.database) = Some(database.to_string());
-        let switched = match self.session() {
-            Ok(session) => {
-                let sql = format!("USE `{}`", database.replace('`', "``"));
-                let _ = schema;
-                blocking(session, move |s| s.execute(&sql, &[]).map(|_| ())).await
+        let session = match self.session() {
+            Ok(session) => session,
+            Err(error) => {
+                let (kind, text) = wire_error(&error, trixdb_core::Phase::Execute);
+                return writer.error(kind, &text).await;
             }
-            Err(error) => Err(unlocated(error)),
         };
+        let mut claim = self.claims.begin(self.cancel_handle.clone());
+        let token = claim.token();
+        let limiter = self.limiter.clone();
+        let accounting = Arc::clone(&self.accounting);
+        let sql = format!("USE `{}`", database.replace('`', "``"));
+        let switched = run_worker(&limiter, &accounting, &token, session, move |s| {
+            s.execute(&sql, &[]).map(|_| ())
+        })
+        .await;
+        claim.finish();
         match switched {
             Ok(()) => writer.ok().await,
-            Err(error) => {
-                let (kind, text) = wire_error(&error.condition, trixdb_core::Phase::Execute);
+            Err(fault) => {
+                let (kind, text) = wire_fault(&fault);
                 writer.error(kind, &text).await
             }
         }
@@ -545,11 +1001,12 @@ mod tests {
     }
 
     fn shim(engine: &Engine, auth: ListenerAuth) -> TrixdbShim {
-        let options = MysqlOptions { auth, ..MysqlOptions::default() };
+        let options = crate::MysqlOptions { auth, ..crate::MysqlOptions::default() };
         TrixdbShim::new(
             engine.clone(),
             Arc::new(options),
-            Arc::new(WorkerAccounting::default()),
+            Arc::new(crate::WorkerAccounting::default()),
+            None,
             1,
         )
     }
@@ -650,5 +1107,72 @@ mod tests {
         assert!(login(&staff, "staff", "dev-pw"));
         admin(&engine, "CREATE ROLE staff");
         assert!(staff.session().is_err());
+    }
+
+    #[test]
+    fn claims_cancel_only_the_claimed_generation() {
+        let claims = Arc::new(CancelClaims::default());
+        let first = claims.begin(None);
+        let token = first.token();
+        assert!(!token.is_cancelled());
+        claims.cancel_active();
+        assert!(token.is_cancelled());
+        let mut second = claims.begin(None);
+        assert!(!second.token().is_cancelled(), "a new claim must not inherit old cancellation");
+        first.cancel();
+        assert!(!second.token().is_cancelled(), "stale drop must not cancel a newer claim");
+        second.finish();
+    }
+
+    #[test]
+    fn ok_response_reports_status_and_counters_independently() {
+        let status = SessionStatus {
+            in_transaction: true,
+            autocommit: false,
+            warning_count: 4,
+        };
+        let mutation = MutationResult {
+            affected: 9,
+            matched: Some(7),
+            changed: Some(5),
+            generated_id: Some(42),
+            outputs: Vec::new(),
+        };
+        let ok = ok_response(status, Some(&mutation));
+        assert_eq!(ok.status_flags & StatusFlags::SERVER_STATUS_IN_TRANS, StatusFlags::SERVER_STATUS_IN_TRANS);
+        assert_eq!(ok.status_flags & StatusFlags::SERVER_STATUS_AUTOCOMMIT, StatusFlags::empty());
+        assert_eq!(ok.affected_rows, 5);
+        assert_eq!(ok.last_insert_id, 42);
+        assert_eq!(ok.warnings, 4);
+        assert!(ok.info.contains("Rows matched: 7"));
+        assert!(ok.info.contains("Changed: 5"));
+        let independent = ok_response(
+            SessionStatus {
+                in_transaction: false,
+                autocommit: true,
+                warning_count: 0,
+            },
+            None,
+        );
+        assert_eq!(independent.status_flags & StatusFlags::SERVER_STATUS_IN_TRANS, StatusFlags::empty());
+        assert_eq!(independent.status_flags & StatusFlags::SERVER_STATUS_AUTOCOMMIT, StatusFlags::SERVER_STATUS_AUTOCOMMIT);
+    }
+
+    #[test]
+    fn credit_gate_has_one_queued_and_one_writing_permit() {
+        let gate = CreditGate::new(STREAM_MAX_PENDING_BATCHES);
+        assert_eq!(gate.available(), (2, 2));
+        let token = ClaimToken {
+            claims: Arc::new(CancelClaims::default()),
+            generation: 0,
+            cancelled: Arc::new(AtomicBool::new(false)),
+        };
+        assert!(gate.take(&token));
+        assert!(gate.take(&token));
+        assert_eq!(gate.available(), (0, 2));
+        gate.release();
+        assert_eq!(gate.available(), (1, 2));
+        gate.close();
+        assert!(!gate.take(&token));
     }
 }
