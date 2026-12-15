@@ -14,7 +14,7 @@ pub use connect_by::*;
 pub use filter::*;
 pub use join::*;
 pub use scan::*;
-pub use sort::*;
+pub use sort::{FetchCount, FetchWindow, *};
 pub use window::*;
 
 use trixdb_core::{ColumnMeta, DataType, DbError, Row, Value};

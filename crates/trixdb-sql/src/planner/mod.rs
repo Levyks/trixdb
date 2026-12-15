@@ -17,6 +17,7 @@ mod cost;
 pub(crate) mod logical;
 pub(crate) mod optimize;
 pub(crate) mod physical;
+mod recursive;
 pub(crate) mod rewrite;
 pub(crate) mod subquery;
 
@@ -99,6 +100,46 @@ pub struct ReadContext<'a, 't> {
     pub pending_stat_churn: Option<&'a std::collections::BTreeMap<u32, u64>>,
     /// Runtime locking handle and wait policy when executing `SELECT ... FOR UPDATE`.
     pub for_update: Option<ForUpdateRuntime>,
+    /// Materialized recursive `WITH` results visible to the query being
+    /// planned; a later entry shadows an earlier one.
+    pub cte_rows: &'a [CteRows],
+}
+
+/// The rows a recursive common table expression name stands for.
+#[derive(Debug, Clone)]
+pub struct CteRows {
+    pub name: String,
+    pub columns: Vec<ColumnMeta>,
+    pub rows: std::sync::Arc<Vec<Row>>,
+}
+
+impl<'a, 't> ReadContext<'a, 't> {
+    /// This context with another set of recursive `WITH` results.
+    fn with_cte_rows<'b>(&self, cte_rows: &'b [CteRows]) -> ReadContext<'b, 't>
+    where
+        'a: 'b,
+    {
+        ReadContext {
+            txn: self.txn,
+            frozen: self.frozen,
+            catalog: self.catalog,
+            config: self.config,
+            binds: self.binds,
+            layout: self.layout,
+            partition_trace: self.partition_trace,
+            explain_only: self.explain_only,
+            view_path: self.view_path,
+            instr: self.instr.clone(),
+            cancel: self.cancel.clone(),
+            subquery_outer: self.subquery_outer.clone(),
+            outer_used_out: self.outer_used_out.clone(),
+            storage: self.storage.clone(),
+            catalog_pin: self.catalog_pin.clone(),
+            pending_stat_churn: self.pending_stat_churn,
+            for_update: self.for_update.clone(),
+            cte_rows,
+        }
+    }
 }
 
 #[derive(Clone)]

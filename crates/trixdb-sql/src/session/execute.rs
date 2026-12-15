@@ -1305,6 +1305,7 @@ impl Session {
                     catalog_pin: Some(env.catalog_pin.clone()),
                     pending_stat_churn: Some(env.pending_stat_churn),
                     for_update,
+                    cte_rows: &[],
                 };
                 if let Some(handle) = lock_handle {
                     let drain_res: Result<StatementOutput, DbError> = (|| {
@@ -1421,6 +1422,7 @@ impl Session {
                         catalog_pin: Some(env.catalog_pin.clone()),
                         pending_stat_churn: Some(env.pending_stat_churn),
                         for_update: None,
+                        cte_rows: &[],
                     };
                     // Build and validate the ordinary physical plan, including
                     // access-path selection and pruning, but do not pull rows.

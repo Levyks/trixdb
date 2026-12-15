@@ -106,3 +106,50 @@ fn intervals_lobs_quotes_and_zones() {
         ["2024-01-02 12:00|5|bcd|6|O'Reilly|+05:30"]
     );
 }
+
+#[test]
+fn recursive_with_walks_a_hierarchy_and_reports_cycles() {
+    let (_engine, mut s) = session();
+    assert_eq!(
+        rows(
+            &mut s,
+            "WITH walk (id, depth) AS (SELECT id, 1 FROM emp WHERE mgr IS NULL UNION ALL \
+             SELECT c.id, w.depth + 1 FROM emp c JOIN walk w ON c.mgr = w.id) \
+             SELECT id, depth FROM walk ORDER BY id"
+        ),
+        ["1|1", "2|2", "3|3", "4|2"]
+    );
+    assert_eq!(
+        rows(
+            &mut s,
+            "WITH nums (n) AS (SELECT 1 FROM dual UNION ALL SELECT n + 1 FROM nums WHERE n < 3) \
+             SELECT n FROM nums ORDER BY n"
+        ),
+        ["1", "2", "3"]
+    );
+    let error = s
+        .execute(
+            "WITH f (n) AS (SELECT 1 FROM dual UNION ALL SELECT n FROM f) SELECT n FROM f",
+            &[],
+        )
+        .and_then(|result| match result.outcome {
+            Outcome::Rows(cursor) => cursor.into_rows().map(drop),
+            _ => Ok(()),
+        })
+        .unwrap_err();
+    assert!(error.to_string().contains("ORA-32044"), "{error}");
+}
+
+#[test]
+fn fetch_first_with_ties_and_percent() {
+    let (_engine, mut s) = session();
+    let depth = "SELECT NVL(mgr, 0) m FROM emp ORDER BY m DESC";
+    assert_eq!(
+        rows(&mut s, &format!("{depth} OFFSET 1 ROWS FETCH NEXT 1 ROWS WITH TIES")),
+        ["1", "1"]
+    );
+    assert_eq!(
+        rows(&mut s, &format!("{depth} FETCH FIRST 25 PERCENT ROWS ONLY")),
+        ["2"]
+    );
+}

@@ -39,6 +39,10 @@ pub(crate) enum PhysicalPlan {
     Dual {
         output_schema: Vec<ColumnMeta>,
     },
+    Materialized {
+        rows: std::sync::Arc<Vec<Row>>,
+        schema: Vec<ColumnMeta>,
+    },
     EmptyVec {
         schema: Vec<ColumnMeta>,
     },
@@ -152,6 +156,7 @@ pub(crate) enum PhysicalPlan {
     Sort {
         input: Box<PhysicalPlan>,
         keys: Vec<SortKey>,
+        window: Option<crate::executor::FetchWindow>,
         output_schema: Vec<ColumnMeta>,
     },
     Limit {
@@ -188,6 +193,7 @@ impl PhysicalPlan {
             | Self::Limit { output_schema, .. }
             | Self::ForUpdate { output_schema, .. } => output_schema,
             Self::EmptyVec { schema }
+            | Self::Materialized { schema, .. }
             | Self::Scan(PhysicalScanSpec { schema, .. })
             | Self::MergeJoin { schema, .. }
             | Self::IndexedNestedLoop { schema, .. }
@@ -228,6 +234,9 @@ fn build_node(
             Box::new(VecExec::new(output_schema, vec![Row::new(Vec::new())]))
         }
         PhysicalPlan::EmptyVec { schema } => Box::new(VecExec::new(schema, Vec::new())),
+        PhysicalPlan::Materialized { rows, schema } => {
+            Box::new(VecExec::new(schema, rows.as_ref().clone()))
+        }
         PhysicalPlan::Scan(mut spec) => {
             if let Some(scan) = spec.scan.take() {
                 let mut exec = ScanExec::new(scan, spec.schema, ctx.cancel.clone());
@@ -465,9 +474,14 @@ fn build_node(
                 ),
             }
         }
-        PhysicalPlan::Sort { input, keys, .. } => {
+        PhysicalPlan::Sort {
+            input,
+            keys,
+            window,
+            ..
+        } => {
             let child = build_node(*input, ctx, None)?;
-            Box::new(SortExec::new(child, keys).with_limits(limits()))
+            Box::new(SortExec::new(child, keys).with_window(window).with_limits(limits()))
         }
         PhysicalPlan::Limit {
             input,

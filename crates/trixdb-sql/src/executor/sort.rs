@@ -2,7 +2,7 @@
 
 use std::collections::VecDeque;
 
-use trixdb_core::{ColumnMeta, DbError, Row, Value};
+use trixdb_core::{Decimal, ColumnMeta, DbError, Row, Value};
 
 use crate::expr::BoundExpr;
 use crate::numeric::NumericDomain;
@@ -229,7 +229,23 @@ pub struct SortKey {
     pub nulls_first: bool,
 }
 
+/// How many rows of a sorted result `FETCH FIRST` keeps.
+#[derive(Debug, Clone, Copy)]
+pub enum FetchCount {
+    Rows(u64),
+    Percent(Decimal),
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct FetchWindow {
+    pub count: FetchCount,
+    pub offset: u64,
+    /// Also keep the rows whose sort keys equal those of the last one.
+    pub ties: bool,
+}
+
 pub struct SortExec {
+    window: Option<FetchWindow>,
     input: Option<Box<dyn Executor>>,
     keys: Vec<SortKey>,
     schema: Vec<ColumnMeta>,
@@ -244,6 +260,7 @@ impl SortExec {
     pub fn new(input: Box<dyn Executor>, keys: Vec<SortKey>) -> Self {
         let schema = input.schema().to_vec();
         Self {
+            window: None,
             input: Some(input),
             keys,
             schema,
@@ -253,6 +270,38 @@ impl SortExec {
             limits: OperatorLimits::default(),
             examined: 0,
         }
+    }
+
+    pub(crate) fn with_window(mut self, window: Option<FetchWindow>) -> Self {
+        self.window = window;
+        self
+    }
+
+    fn apply_window(&self, rows: &mut Vec<Row>, window: FetchWindow) -> Result<(), DbError> {
+        let total = rows.len();
+        let count = match window.count {
+            FetchCount::Rows(count) => usize::try_from(count).unwrap_or(usize::MAX),
+            // Oracle rounds the share of all rows up.
+            FetchCount::Percent(percent) => (Decimal::from(total as u64) * percent
+                / Decimal::from(100))
+            .ceil()
+            .to_string()
+            .parse()
+            .unwrap_or(total),
+        };
+        let start = usize::try_from(window.offset).map_or(total, |o| o.min(total));
+        let mut end = start.saturating_add(count).min(total);
+        if window.ties && !self.keys.is_empty() && end > start {
+            while end < total
+                && compare_rows_for_sort(&rows[end - 1], &rows[end], &self.keys)?
+                    == std::cmp::Ordering::Equal
+            {
+                end += 1;
+            }
+        }
+        rows.truncate(end);
+        rows.drain(..start);
+        Ok(())
     }
 
     pub fn with_input_carry(mut self) -> Self {
@@ -302,6 +351,9 @@ impl SortExec {
             if let Some(err) = error {
                 return Err(err);
             }
+        }
+        if let Some(window) = self.window {
+            self.apply_window(&mut rows, window)?;
         }
         self.rows = rows.into();
         self.initialized = true;

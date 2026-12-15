@@ -197,6 +197,7 @@ pub(crate) fn build_subquery_specs(
             catalog_pin: Some(catalog_pin.clone()),
             pending_stat_churn: ctx.pending_stat_churn,
             for_update: None,
+            cte_rows: &[],
         };
         let probe_usage = analyze_query_column_usage(&capture.query, ctx.config.dialect);
         let probe_logical = bind::bind_query(&capture.query, &probe_ctx, &probe_usage)?;

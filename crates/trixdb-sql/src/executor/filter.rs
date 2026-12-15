@@ -367,6 +367,7 @@ impl ScalarSubqueryEvaluator {
             catalog_pin: Some(self.runtime.catalog.clone()),
             pending_stat_churn: None,
             for_update: None,
+            cte_rows: &[],
         };
         let planned =
             crate::planner::plan_query_with_column_usage(&spec.query, &ctx, &spec.column_usage)?;
@@ -444,6 +445,7 @@ impl ScalarSubqueryEvaluator {
             catalog_pin: Some(self.runtime.catalog.clone()),
             pending_stat_churn: None,
             for_update: None,
+            cte_rows: &[],
         };
         let planned =
             crate::planner::plan_query_with_column_usage(&spec.query, &ctx, &spec.column_usage)?;

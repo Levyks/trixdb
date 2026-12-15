@@ -36,6 +36,8 @@ pub(crate) struct LogicalQuery {
     pub(crate) projection: Vec<BoundExpr>,
     pub(crate) limit: Option<u64>,
     pub(crate) offset: u64,
+    /// Row limit that needs the sorted result (`WITH TIES`, `PERCENT`).
+    pub(crate) window: Option<crate::executor::FetchWindow>,
     pub(crate) deferred_projection: Option<Vec<BoundExpr>>,
     #[allow(dead_code)]
     pub(crate) used_outer: bool,
@@ -133,6 +135,11 @@ pub(crate) enum LogicalPlan {
     },
     TableScan(Box<LogicalTableScan>),
     SysRelScan(LogicalSysRelScan),
+    /// Rows computed while planning (recursive `WITH`).
+    Materialized {
+        rows: std::sync::Arc<Vec<trixdb_core::Row>>,
+        output_schema: Vec<ColumnMeta>,
+    },
     Derived {
         query: Box<LogicalQuery>,
         output_schema: Vec<ColumnMeta>,
@@ -222,6 +229,7 @@ impl LogicalPlan {
             | Self::Join { output_schema, .. }
             | Self::Distinct { output_schema, .. }
             | Self::Window { output_schema, .. }
+            | Self::Materialized { output_schema, .. }
             | Self::SetOp { output_schema, .. } => output_schema,
             Self::TableScan(scan) => &scan.scan_schema,
             Self::SysRelScan(sys) => &sys.columns,

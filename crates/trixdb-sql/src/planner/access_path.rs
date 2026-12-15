@@ -52,7 +52,8 @@ pub(crate) fn lower_query(
         }
     }
 
-    if let Some(order_keys) = logical.order_by {
+    if logical.order_by.is_some() || logical.window.is_some() {
+        let order_keys = logical.order_by.take().unwrap_or_default();
         let keys: Vec<SortKey> = order_keys
             .into_iter()
             .map(|k| SortKey {
@@ -61,7 +62,8 @@ pub(crate) fn lower_query(
                 nulls_first: k.nulls_first,
             })
             .collect();
-        let eliminate = body.scan_ordering.as_ref().is_some_and(|(ordering, scan_desc)| {
+        let eliminate = logical.window.is_none()
+            && body.scan_ordering.as_ref().is_some_and(|(ordering, scan_desc)| {
             keys.len() <= ordering.len()
                 && keys.iter().enumerate().all(|(position, key)| {
                     key.desc == *scan_desc
@@ -73,6 +75,7 @@ pub(crate) fn lower_query(
             plan = PhysicalPlan::Sort {
                 input: Box::new(plan),
                 keys,
+                window: logical.window,
                 output_schema: logical.output_schema.clone(),
             };
         }
@@ -171,6 +174,18 @@ fn lower_node(
             scan_ordering: None,
             scan_enforced_selection: false,
         }),
+        LogicalPlan::Materialized {
+            rows,
+            output_schema,
+        } => Ok(LoweredNode {
+            plan: PhysicalPlan::Materialized {
+                rows,
+                schema: output_schema,
+            },
+            enforced_conjuncts: Vec::new(),
+            scan_ordering: None,
+            scan_enforced_selection: false,
+        }),
         LogicalPlan::TableScan(scan) => lower_table_scan(*scan, ctx),
         LogicalPlan::SysRelScan(sys) => Ok(LoweredNode {
             plan: PhysicalPlan::SysRel {
@@ -213,6 +228,7 @@ fn lower_node(
                 catalog_pin: ctx.catalog_pin.clone(),
                 pending_stat_churn: ctx.pending_stat_churn,
                 for_update: None,
+                cte_rows: &[],
             };
             let child_usage = super::QueryColumnUsage::default();
             let sub = lower_query(*view.query, &view_ctx, &child_usage)?;

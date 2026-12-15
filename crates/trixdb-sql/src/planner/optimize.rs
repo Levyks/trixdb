@@ -190,7 +190,7 @@ fn optimize_plan(plan: LogicalPlan) -> LogicalPlan {
             right_coercions,
             output_schema,
         },
-        other @ LogicalPlan::Dual { .. } => other,
+        other @ (LogicalPlan::Dual { .. } | LogicalPlan::Materialized { .. }) => other,
     }
 }
 

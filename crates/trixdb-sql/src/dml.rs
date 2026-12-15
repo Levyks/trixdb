@@ -596,6 +596,7 @@ fn insert_input_rows(
                 catalog_pin: None,
                 pending_stat_churn: None,
                 for_update: None,
+                cte_rows: &[],
             };
             let (schema, rows, deferred) = collect_planned_maybe_deferred(source, &ctx)?;
             if schema.len() != width {
@@ -1157,6 +1158,7 @@ impl<'a> DmlSubqueryEval<'a> {
                 catalog_pin: Some(catalog_pin.clone()),
                 pending_stat_churn: None,
                 for_update: None,
+                cte_rows: &[],
             };
             let usage = analyze_query_column_usage(&capture.query, config.dialect);
             let probe_logical = crate::planner::bind::bind_query(&capture.query, &probe_ctx, &usage)?;
@@ -1270,6 +1272,7 @@ impl<'a> DmlSubqueryEval<'a> {
                 catalog_pin: Some(self.catalog_pin.clone()),
                 pending_stat_churn: None,
                 for_update: None,
+                cte_rows: &[],
             };
             let planned =
                 plan_query_with_column_usage(&spec.query, &ctx, &spec.column_usage)?;
@@ -1325,6 +1328,7 @@ impl<'a> DmlSubqueryEval<'a> {
             catalog_pin: Some(self.catalog_pin.clone()),
             pending_stat_churn: None,
             for_update: None,
+            cte_rows: &[],
         };
         let planned = plan_query_with_column_usage(&spec.query, &ctx, &spec.column_usage)?;
         let mut limits = crate::executor::OperatorLimits::new(
@@ -1745,6 +1749,7 @@ fn materialize_merge_source(
         catalog_pin: None,
         pending_stat_churn: None,
         for_update: None,
+        cte_rows: &[],
     };
     let (schema, rows, deferred) = collect_planned_maybe_deferred(&dummy_query, &ctx)?;
     let rows = match deferred {
@@ -2711,6 +2716,7 @@ pub(crate) fn try_execute_insert_all(
         catalog_pin: None,
         pending_stat_churn: None,
         for_update: None,
+        cte_rows: &[],
     };
     let (schema, source_rows, deferred) = collect_planned_maybe_deferred(source_query, &read_ctx)?;
     let source_rows = match deferred {

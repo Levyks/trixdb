@@ -3,6 +3,8 @@
 
 use crate::expr::{HierarchyPath, WindowOrderKey};
 use crate::planner::logical::HierarchyExtras;
+use crate::executor::{FetchCount, FetchWindow};
+use trixdb_core::Decimal;
 use std::collections::BTreeMap;
 use std::ops::ControlFlow;
 
@@ -134,6 +136,17 @@ pub(crate) fn bind_query<'t>(
     }
     let (query, sibling_order) = split_sibling_order(query);
     let query = &*query;
+    // Lowering leaves only recursive entries on a query.
+    if let Some(with) = &query.with {
+        let mut tables = ctx.cte_rows.to_vec();
+        for cte in &with.cte_tables {
+            let table = super::recursive::materialize(cte, &tables, ctx)?;
+            tables.push(table);
+        }
+        let mut body = query.clone();
+        body.with = None;
+        return bind_query(&body, &ctx.with_cte_rows(&tables), column_usage);
+    }
     let is_set_operation = matches!(query.body.as_ref(), SetExpr::SetOperation { .. });
     if !is_set_operation && !matches!(query.body.as_ref(), SetExpr::Select(_)) {
         return Err(DbError::Unsupported(
@@ -201,6 +214,7 @@ pub(crate) fn bind_query<'t>(
     let output_width = bound.output_schema.len();
     let deferred_exprs = bound.deferred_projection.as_ref();
     let carry_input_for_order = carry_input_for_order && !is_set_operation;
+    let deferred_exprs_present = deferred_exprs.is_some();
 
     let order_by = if let Some(order_by) = &query.order_by {
         let OrderByKind::Expressions(expressions) = &order_by.kind else {
@@ -242,7 +256,16 @@ pub(crate) fn bind_query<'t>(
         None
     };
 
-    let (limit, offset) = limit_offset(query, &mut binder)?;
+    let (mut limit, mut offset) = limit_offset(query, &mut binder)?;
+    let window = fetch_window(query, offset, &mut binder)?;
+    if window.is_some() {
+        if deferred_exprs_present {
+            return Err(DbError::Unsupported(
+                "FETCH WITH TIES/PERCENT over sequence values is not supported".into(),
+            ));
+        }
+        (limit, offset) = (None, 0);
+    }
     if let Some(used_out) = &ctx.outer_used_out {
         used_outer_store(used_out, binder.used_outer);
     }
@@ -254,6 +277,7 @@ pub(crate) fn bind_query<'t>(
         projection: bound.projection,
         limit,
         offset,
+        window,
         deferred_projection: bound.deferred_projection,
         used_outer: binder.used_outer,
         locks,
@@ -347,6 +371,57 @@ fn bind_order_expr(
     }
 }
 
+/// Whether a FROM item names a materialized recursive `WITH` entry, which
+/// has no table scan to own the selection.
+fn names_cte_rows(relation: &TableFactor, ctx: &ReadContext<'_, '_>) -> bool {
+    let TableFactor::Table { name, .. } = relation else {
+        return false;
+    };
+    let [part] = name.0.as_slice() else {
+        return false;
+    };
+    part.as_ident().is_some_and(|ident| {
+        let name = normalize_ident(ident, ctx.config.dialect);
+        ctx.cte_rows.iter().any(|cte| cte.name == name)
+    })
+}
+
+/// `FETCH ... WITH TIES` and `PERCENT` count rows of the sorted result, so
+/// the sort applies them together with the offset.
+fn fetch_window(
+    query: &Query,
+    offset: u64,
+    binder: &mut Binder<'_>,
+) -> Result<Option<FetchWindow>, DbError> {
+    let Some(fetch) = query.fetch.as_ref().filter(|f| f.with_ties || f.percent) else {
+        return Ok(None);
+    };
+    let count = match &fetch.quantity {
+        Some(expr) if fetch.percent => {
+            let bound = binder.bind(expr, &Scope::default())?;
+            let value = bound.eval(&Row::new(Vec::new()), None)?;
+            let percent = match value {
+                Value::Int64(v) => Decimal::from(v),
+                Value::Decimal(v) => v,
+                Value::Null => Decimal::ZERO,
+                _ => {
+                    return Err(DbError::TypeMismatch(
+                        "FETCH FIRST percentage must be a number".into(),
+                    ));
+                }
+            };
+            FetchCount::Percent(percent.clamp(Decimal::ZERO, Decimal::from(100)))
+        }
+        Some(expr) => FetchCount::Rows(eval_u64_constant(expr, binder, "FETCH FIRST")?),
+        None => FetchCount::Rows(1),
+    };
+    Ok(Some(FetchWindow {
+        count,
+        offset,
+        ties: fetch.with_ties,
+    }))
+}
+
 fn limit_offset(query: &Query, binder: &mut Binder<'_>) -> Result<(Option<u64>, u64), DbError> {
     let mut limit = None;
     let mut offset = 0;
@@ -376,12 +451,7 @@ fn limit_offset(query: &Query, binder: &mut Binder<'_>) -> Result<(Option<u64>, 
             }
         }
     }
-    if let Some(fetch) = &query.fetch {
-        if fetch.with_ties || fetch.percent {
-            return Err(DbError::Unsupported(
-                "FETCH WITH TIES/PERCENT is not supported".into(),
-            ));
-        }
+    if let Some(fetch) = query.fetch.as_ref().filter(|f| !f.with_ties && !f.percent) {
         limit = Some(match &fetch.quantity {
             Some(expr) => eval_u64_constant(expr, binder, "FETCH FIRST")?,
             None => 1,
@@ -651,7 +721,8 @@ fn bind_select<'t>(
         && select.from[0].joins.is_empty()
         && matches!(select.from[0].relation, TableFactor::Table { .. })
         && !selection_has_subquery
-        && select.connect_by.is_empty();
+        && select.connect_by.is_empty()
+        && !names_cte_rows(&select.from[0].relation, ctx);
     let oracle = matches!(ctx.config.dialect, Dialect::Oracle);
     let simple_needs_rownum = simple_table && oracle;
     let simple_owns_selection = simple_table && oracle;
@@ -1803,6 +1874,29 @@ fn bind_table_factor<'t>(
         extracted_selection.as_ref()
     };
 
+    if parts.len() == 1
+        && let Some(cte) = ctx.cte_rows.iter().rev().find(|cte| cte.name == table_name)
+    {
+        let mut scope = Scope::default();
+        for column in &cte.columns {
+            scope.columns.push(ScopeColumn::new(
+                column.name.clone(),
+                Some(qualifier.clone()),
+                column.data_type.clone(),
+                false,
+            ));
+        }
+        return Ok(BoundRelation {
+            plan: LogicalPlan::Materialized {
+                rows: cte.rows.clone(),
+                output_schema: cte.columns.clone(),
+            },
+            scope,
+            filter: None,
+            output_schema: cte.columns.clone(),
+        });
+    }
+
     // A synonym stands for its target; columns stay qualified by the name
     // the statement wrote.
     let (object_schema, object) = ctx.catalog.resolve_object_name(&schema, &table_name);
@@ -1890,6 +1984,7 @@ fn bind_table_factor<'t>(
             catalog_pin: ctx.catalog_pin.clone(),
             pending_stat_churn: ctx.pending_stat_churn,
             for_update: None,
+            cte_rows: &[],
         };
         let view_usage = analyze_query_column_usage(&query, child_ctx.config.dialect);
         let inner = bind_query(&query, &child_ctx, &view_usage)

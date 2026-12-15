@@ -798,6 +798,7 @@ pub fn create_table_as_select(
             catalog_pin: None,
             pending_stat_churn: None,
             for_update: None,
+            cte_rows: &[],
         };
         let (schema_meta, rows, deferred) = collect_planned_maybe_deferred(query, &ctx)?;
         let rows = match deferred {
@@ -1307,6 +1308,7 @@ pub fn create_view(
             catalog_pin: None,
             pending_stat_churn: None,
             for_update: None,
+            cte_rows: &[],
         };
         let planned = plan_query(&create.query, &ctx)?;
         if planned.deferred.is_some() {

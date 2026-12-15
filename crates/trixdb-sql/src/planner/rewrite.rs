@@ -134,8 +134,11 @@ impl VisitorMut for Lowering<'_, '_, '_> {
 
     fn pre_visit_query(&mut self, query: &mut Query) -> ControlFlow<()> {
         let mut frame = Vec::new();
-        if let Some(with) = query.with.take() {
-            for mut cte in with.cte_tables {
+        // Recursive entries cannot be inlined: they stay on their query, and
+        // the planner computes their rows.
+        let mut recursive = Vec::new();
+        if let Some(mut with) = query.with.take() {
+            for mut cte in std::mem::take(&mut with.cte_tables) {
                 let name = self.name(&cte.alias.name);
                 let self_referencing = sqlparser::ast::visit_relations(&cte.query, |relation| {
                     let matches = relation.0.len() == 1
@@ -150,9 +153,8 @@ impl VisitorMut for Lowering<'_, '_, '_> {
                 })
                 .is_break();
                 if self_referencing {
-                    return self.fail(DbError::Unsupported(
-                        "recursive WITH queries are not supported".into(),
-                    ));
+                    recursive.push(cte);
+                    continue;
                 }
                 // Earlier names of the same list are visible to later bodies.
                 self.frames.push(std::mem::take(&mut frame));
@@ -167,6 +169,10 @@ impl VisitorMut for Lowering<'_, '_, '_> {
                     columns: cte.alias,
                     body: cte.query,
                 });
+            }
+            if !recursive.is_empty() {
+                with.cte_tables = recursive;
+                query.with = Some(with);
             }
         }
         self.frames.push(frame);
