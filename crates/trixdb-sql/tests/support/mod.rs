@@ -169,5 +169,6 @@ pub fn error_category(error: &DbError) -> &'static str {
         DbError::DistinctOrderByNotSelected(_) => "distinct_order_by_not_selected",
         DbError::PlsqlCompile(_) => "plsql_compile",
         DbError::Oracle { .. } => "oracle",
+        DbError::Mysql { .. } => "mysql",
     }
 }

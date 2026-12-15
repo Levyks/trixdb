@@ -201,31 +201,20 @@ fn cancelled_error_maps_to_ora_01013() {
 
 #[test]
 fn concurrent_cancel_interrupts_running_scan() {
-    // End-to-end: a scan-heavy query runs on one task; a sibling task signals
-    // the session's cancellation handle mid-scan. The scan polls the atomic
-    // every 256 rows â€” no yield point required â€” so the query fails fast
-    // with DbError::Cancelled instead of scanning everything.
+    // Deterministic: the generation cancels itself at its 3rd cooperative
+    // poll inside the scan, so no timing is involved (see
+    // `CancelHandle::cancel_after_polls`).
     let (mut session, _engine) = fixture(200_000);
-    let handle = session.cancellation();
-    let runner = std::thread::spawn(move || {
-        // A cross join forces far more than 256 examined rows. Lazy
-        // execution (E4): the scan runs inside cursor production, and the
-        // cursor inherits the statement's cancellation generation â€” a break
-        // mid-stream reaches it exactly as it reached inline execution.
-        let execution = session
-            .execute(
-                "SELECT COUNT(*) FROM items a, items b WHERE a.id = b.id",
-                &[],
-            )?;
-        let Outcome::Rows(rows) = execution.outcome else {
-            panic!("expected rows")
-        };
-        rows.into_rows().map(|_| ())
-    });
-    std::thread::sleep(std::time::Duration::from_millis(30));
-    handle.cancel();
-    let result = runner.join().unwrap();
-    match result {
+    session.cancellation().cancel_after_polls(3);
+    // A cross join forces far more than 256 examined rows; the cursor
+    // inherits the statement's cancellation generation (E4).
+    let execution = session
+        .execute("SELECT COUNT(*) FROM items a, items b WHERE a.id = b.id", &[])
+        .expect("the statement starts; cancellation lands while it runs");
+    let Outcome::Rows(rows) = execution.outcome else {
+        panic!("expected rows")
+    };
+    match rows.into_rows() {
         Err(DbError::Cancelled) => {}
         Err(other) => panic!("expected cancellation, got {other:?}"),
         Ok(_) => panic!("query completed despite cancellation"),
@@ -254,18 +243,11 @@ fn cancel_between_statements_is_noop() {
 /// phase ends quickly and only the write loop remains.
 #[test]
 fn concurrent_cancel_interrupts_update_write_loop() {
+    // Deterministic: cancels at the 3rd poll of the write loop (see the scan
+    // test above); the wide-open update is never allowed to complete.
     let (mut session, _engine) = fixture(100_000);
-    // Wide-open update: every row re-written.
-    let handle = session.cancellation();
-    let runner = std::thread::spawn(move || {
-        session
-            .execute("UPDATE items SET v = v + 1", &[])
-            .map(|_| ())
-    });
-    std::thread::sleep(std::time::Duration::from_millis(20));
-    handle.cancel();
-    let result = runner.join().unwrap();
-    match result {
+    session.cancellation().cancel_after_polls(3);
+    match session.execute("UPDATE items SET v = v + 1", &[]) {
         Err(DbError::Cancelled) => {}
         Err(other) => panic!("expected cancellation, got {other:?}"),
         Ok(_) => panic!("update completed despite cancellation"),
@@ -274,32 +256,95 @@ fn concurrent_cancel_interrupts_update_write_loop() {
 
 /// Batch inserts poll cancellation inside the row loop: execute_many over
 /// many rows aborts with DbError::Cancelled when the handle fires mid-batch.
+///
+/// No sleeps. A per-session observer fires after the first successful row
+/// write and parks the writer until the test has cancelled (bounded wait; the
+/// release sender also fires on drop, so a failing assertion cannot strand the
+/// writer). The cancellation therefore always lands inside the batch, never
+/// before the statement started and never after it finished.
 #[test]
 fn concurrent_cancel_interrupts_insert_batch() {
-    let engine = trixdb_sql::Engine::in_memory().unwrap();
-    let mut session = engine.session(trixdb_sql::SessionConfig::oracle());
-    session
-        .execute("CREATE TABLE bi (id NUMBER PRIMARY KEY, v NUMBER)", &[])
-        .unwrap();
-    session.commit().unwrap();
-    let stmt = session
-        .prepare("INSERT INTO bi (id, v) VALUES (?, ?)")
-        .unwrap();
-    let rows: Vec<Vec<Value>> = (1..=200_000i64)
-        .map(|i| vec![Value::Int64(i), Value::Int64(i)])
-        .collect();
-    let handle = session.cancellation();
-    let runner = std::thread::spawn(move || {
-        session.execute_many(&stmt, &rows).map(|_| ())
-    });
-    std::thread::sleep(std::time::Duration::from_millis(20));
-    handle.cancel();
-    match runner.join().unwrap() {
-        Err(failure) => assert!(
-            matches!(failure.error, DbError::Cancelled),
-            "expected cancellation inside the batch, got {:?}",
-            failure.error
-        ),
-        Ok(_) => panic!("batch completed despite cancellation"),
+    use std::sync::{Arc, Mutex, mpsc};
+    use std::time::Duration;
+
+    for round in 0..5 {
+        let engine = trixdb_sql::Engine::in_memory().unwrap();
+        let mut session = engine.session(trixdb_sql::SessionConfig::oracle());
+        session
+            .execute("CREATE TABLE bi (id NUMBER PRIMARY KEY, v NUMBER)", &[])
+            .unwrap();
+        session.execute("CREATE UNIQUE INDEX bi_v ON bi (v)", &[]).unwrap();
+        session.commit().unwrap();
+        let stmt = session
+            .prepare("INSERT INTO bi (id, v) VALUES (?, ?)")
+            .unwrap();
+        let rows: Vec<Vec<Value>> = (1..=50_000i64)
+            .map(|i| vec![Value::Int64(i), Value::Int64(i)])
+            .collect();
+        let handle = session.cancellation();
+
+        let (written_tx, written_rx) = mpsc::channel::<()>();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let release_rx = Arc::new(Mutex::new(release_rx));
+        session.set_batch_observer(Arc::new(move || {
+            let _ = written_tx.send(());
+            // Parked until released (or the sender is dropped on failure).
+            let _ = release_rx.lock().unwrap().recv_timeout(Duration::from_secs(20));
+        }));
+        // Fires on every exit path, including a failed assertion below.
+        struct Release(Option<mpsc::Sender<()>>);
+        impl Drop for Release {
+            fn drop(&mut self) {
+                if let Some(tx) = self.0.take() {
+                    let _ = tx.send(());
+                }
+            }
+        }
+        let mut release = Release(Some(release_tx));
+
+        let runner = std::thread::spawn(move || {
+            let outcome = session.execute_many(&stmt, &rows).map(|_| ());
+            (session, outcome)
+        });
+        written_rx
+            .recv_timeout(Duration::from_secs(20))
+            .unwrap_or_else(|_| panic!("round {round}: the batch never wrote its first row"));
+        handle.cancel(); // from this (separate) thread, mid-batch
+        drop(release.0.take()); // release the writer
+        let (mut session, outcome) = runner.join().unwrap();
+        match outcome {
+            Err(failure) => assert!(
+                matches!(failure.error, DbError::Cancelled),
+                "round {round}: expected cancellation inside the batch, got {:?}",
+                failure.error
+            ),
+            Ok(()) => panic!("round {round}: batch completed despite cancellation"),
+        }
+
+        // Every row and every index entry was rolled back, locks are free,
+        // and the very same session is reusable.
+        let count = |session: &mut trixdb_sql::Session, sql: &str| -> i64 {
+            let Outcome::Rows(mut rows) = session.execute(sql, &[]).unwrap().outcome else {
+                panic!("rows expected")
+            };
+            match rows.next_row().unwrap().unwrap().values[0] {
+                Value::Int64(n) => n,
+                ref other => panic!("count expected, got {other:?}"),
+            }
+        };
+        assert_eq!(count(&mut session, "SELECT COUNT(*) FROM bi"), 0, "round {round}");
+        assert_eq!(count(&mut session, "SELECT COUNT(*) FROM bi WHERE v = 1"), 0, "round {round}: index entry survived");
+        let mut other = engine.session(trixdb_sql::SessionConfig::oracle());
+        other.execute("INSERT INTO bi VALUES (1, 1)", &[]).expect("row lock and unique entry must be free");
+        other.commit().unwrap();
+        session.execute("INSERT INTO bi VALUES (2, 2)", &[]).unwrap();
+        session.commit().unwrap();
+        assert_eq!(count(&mut session, "SELECT COUNT(*) FROM bi"), 2, "round {round}");
+
+        // A cancellation after the generation closed is a no-op for the next one.
+        handle.cancel();
+        session.execute("INSERT INTO bi VALUES (3, 3)", &[]).unwrap();
+        session.commit().unwrap();
+        assert_eq!(count(&mut session, "SELECT COUNT(*) FROM bi"), 3, "round {round}");
     }
 }

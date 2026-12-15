@@ -1107,10 +1107,14 @@ pub fn parse_statement(sql: &str, dialect: Dialect) -> Result<ParsedStatement, D
     // reordering are Oracle syntax and must never shape MySQL statements,
     // even when sqlparser's MySQL dialect would accept pieces of them.
     let (sql, partition_clause, for_update_wait) = match dialect {
-        Dialect::Oracle if plain => (preprocess_hidden_rowid(sql), None, None),
+        Dialect::Oracle if plain => (
+            crate::json_clause::fold(&preprocess_hidden_rowid(sql)),
+            None,
+            None,
+        ),
         Dialect::Oracle => {
             let sql = normalize_explain_plan_for(sql);
-            let sql = preprocess_hidden_rowid(&sql);
+            let sql = crate::json_clause::fold(&preprocess_hidden_rowid(&sql));
             let (base_sql, partition_clause) = extract_partition_clause(&sql, dialect)?;
             let (base_sql, for_update_wait) = extract_for_update_wait(&base_sql)?;
             (base_sql, partition_clause, for_update_wait)
@@ -1180,6 +1184,13 @@ pub fn parse_statement(sql: &str, dialect: Dialect) -> Result<ParsedStatement, D
             };
             if let Some(neutralized) = constraint_text {
                 parse_with(&neutralized)?
+            } else if dialect == Dialect::MySql
+                && let Some(respelled) = respell_mysql_mod(base_sql)
+            {
+                // `a MOD b` is MySQL's spelling of `a % b`; sqlparser reads
+                // the keyword as an alias. Same-width respelling keeps the
+                // error positions and the bind layout.
+                parse_with(&respelled)?
             } else if dialect == Dialect::Oracle
                 && let Some(statement) = parse_oracle_partition_ddl(base_sql)
             {
@@ -1437,11 +1448,31 @@ fn pin_source_headings(statement: &mut Statement, sql: &str) {
 /// engine's resolution keys are case-folded, so pin the written heading as an
 /// alias (quoted, hence kept exactly).
 fn pin_mysql_headings(statement: &mut Statement, sql: &str) {
-    use sqlparser::ast::{Ident, SelectItem, SetExpr};
     drop_from_dual(statement);
-    let Statement::Query(query) = statement else {
-        return;
-    };
+    match statement {
+        Statement::Query(query) => pin_query_headings(query, select_item_sources(sql)),
+        // A view or `CREATE TABLE ... AS` names its columns after the
+        // headings of the query that defines it.
+        Statement::CreateView(view) => {
+            pin_query_headings(&mut view.query, select_item_sources(sql));
+        }
+        Statement::CreateTable(create) => {
+            if let Some(query) = create.query.as_mut() {
+                pin_query_headings(query, select_item_sources(sql));
+            }
+        }
+        _ => {}
+    }
+}
+
+fn pin_query_headings(query: &mut sqlparser::ast::Query, sources: Option<Vec<String>>) {
+    use sqlparser::ast::{Ident, SelectItem, SetExpr};
+    // A CTE's columns keep the spelling its body gave them.
+    if let Some(with) = query.with.as_mut() {
+        for cte in &mut with.cte_tables {
+            pin_query_headings(&mut cte.query, None);
+        }
+    }
     let mut body = query.body.as_mut();
     while let SetExpr::SetOperation { left, .. } = body {
         body = left.as_mut();
@@ -1449,7 +1480,18 @@ fn pin_mysql_headings(statement: &mut Statement, sql: &str) {
     let SetExpr::Select(select) = body else {
         return;
     };
-    let sources = select_item_sources(sql).filter(|items| items.len() == select.projection.len());
+    let sources = sources.filter(|items| items.len() == select.projection.len());
+    // `information_schema` columns head a result with their own (upper-case)
+    // names, whatever case the client wrote.
+    let info_schema = select.from.iter().any(|from| {
+        std::iter::once(&from.relation)
+            .chain(from.joins.iter().map(|join| &join.relation))
+            .any(|relation| {
+                matches!(relation, sqlparser::ast::TableFactor::Table { name, .. }
+                    if name.0.len() == 2
+                        && name.0[0].to_string().eq_ignore_ascii_case("information_schema"))
+            })
+    });
     let mut aliases: Vec<String> = Vec::new();
     for (at, item) in select.projection.iter_mut().enumerate() {
         if let SelectItem::ExprWithAlias { alias, .. } = item {
@@ -1464,12 +1506,27 @@ fn pin_mysql_headings(statement: &mut Statement, sql: &str) {
             continue;
         };
         let heading = match expr {
+            Expr::Identifier(_) | Expr::CompoundIdentifier(_) if info_schema => continue,
             Expr::Identifier(ident) => ident.value.clone(),
             Expr::CompoundIdentifier(parts) => match parts.last() {
                 Some(last) => last.value.clone(),
                 None => continue,
             },
-            _ => match sources.as_ref().map(|items| items[at].clone()) {
+            // A string literal heads its column with its own text.
+            Expr::Value(literal)
+                if matches!(
+                    &literal.value,
+                    sqlparser::ast::Value::SingleQuotedString(_)
+                        | sqlparser::ast::Value::DoubleQuotedString(_)
+                ) =>
+            {
+                match &literal.value {
+                    sqlparser::ast::Value::SingleQuotedString(text)
+                    | sqlparser::ast::Value::DoubleQuotedString(text) => text.clone(),
+                    _ => continue,
+                }
+            }
+            _ => match sources.as_ref().map(|items| strip_trailing_comment(&items[at])) {
                 Some(source) if !source.is_empty() => source,
                 _ => continue,
             },
@@ -1492,6 +1549,73 @@ fn pin_mysql_headings(statement: &mut Statement, sql: &str) {
             }
         }
     }
+}
+
+/// The heading text of a select item without a trailing `-- ...` or
+/// `/* ... */` comment.
+fn strip_trailing_comment(item: &str) -> String {
+    let bytes = item.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            quote @ (b'\'' | b'"' | b'`') => {
+                i += 1;
+                while i < bytes.len() && bytes[i] != quote {
+                    i += if bytes[i] == b'\\' && quote != b'`' { 2 } else { 1 };
+                }
+                i += 1;
+            }
+            b'-' if bytes.get(i + 1) == Some(&b'-') => return item[..i].trim().to_string(),
+            b'#' => return item[..i].trim().to_string(),
+            b'/' if bytes.get(i + 1) == Some(&b'*') => return item[..i].trim().to_string(),
+            _ => i += 1,
+        }
+    }
+    item.trim().to_string()
+}
+
+/// `MOD` used as an infix operator (not the `MOD(a, b)` call) respelled `%`.
+fn respell_mysql_mod(sql: &str) -> Option<String> {
+    let bytes = sql.as_bytes();
+    let mut out = bytes.to_vec();
+    let mut changed = false;
+    let mut i = 0;
+    let word = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'$');
+    while i < bytes.len() {
+        match bytes[i] {
+            quote @ (b'\'' | b'"' | b'`') => {
+                i += 1;
+                while i < bytes.len() && bytes[i] != quote {
+                    i += if bytes[i] == b'\\' && quote != b'`' { 2 } else { 1 };
+                }
+                i += 1;
+            }
+            b'-' if bytes.get(i + 1) == Some(&b'-') => {
+                while i < bytes.len() && bytes[i] != b'\n' {
+                    i += 1;
+                }
+            }
+            b if word(b) => {
+                let start = i;
+                while i < bytes.len() && word(bytes[i]) {
+                    i += 1;
+                }
+                if sql[start..i].eq_ignore_ascii_case("MOD") && start > 0 {
+                    let next = sql[i..].trim_start().bytes().next();
+                    let previous = sql[..start].trim_end().bytes().last();
+                    // An operator sits between two operands.
+                    if next.is_some_and(|n| n != b'(' && n != b',' && n != b')')
+                        && previous.is_some_and(|p| word(p) || matches!(p, b')' | b'\'' | b'"' | b'`'))
+                    {
+                        out[start..i].copy_from_slice(b"%  ");
+                        changed = true;
+                    }
+                }
+            }
+            _ => i += 1,
+        }
+    }
+    changed.then(|| String::from_utf8(out).ok()).flatten()
 }
 
 /// MySQL accepts `FROM DUAL` as the absence of a table, but only where a

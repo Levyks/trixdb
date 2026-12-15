@@ -340,6 +340,9 @@ pub fn create_table_with_hints(
         }
         let mut column = ColumnDef::visible(column_name, data_type, nullable);
         column.spelling = crate::ident::raw_spelling(&ast_column.name);
+        if config.dialect == crate::Dialect::MySql {
+            column.declared = crate::mysql_type::declared_type(&ast_column.data_type).unwrap_or_default();
+        }
         column.default_sql = default_sql;
         columns.push(column);
     }
@@ -1191,7 +1194,7 @@ pub fn create_table_as_select(
                     phys_row.push(Value::Int64(rowid));
                 } else {
                     let raw = src_iter.next().unwrap_or(Value::Null);
-                    let val = coerce_value(raw, &col.data_type)?;
+                    let val = crate::values::coerce_column(raw, col)?;
                     if !col.nullable && val.is_null() {
                         return Err(DbError::NotNullViolation(format!(
                             "{}.{}",
@@ -1406,20 +1409,27 @@ pub fn create_view(
     let mut seen = std::collections::HashSet::new();
     let mut columns = Vec::with_capacity(inferred.len());
     for (index, runtime) in inferred.iter().enumerate() {
-        let column_name = explicit_names
-            .get(index)
-            .cloned()
-            .unwrap_or_else(|| runtime.name.clone());
+        // A MySQL heading keeps the spelling the query wrote (`id`), but the
+        // resolution key is the shared fold, or another dialect could never
+        // name the column. The written spelling is kept for display.
+        let mysql_inferred = config.dialect == crate::Dialect::MySql && index >= explicit_names.len();
+        let column_name = explicit_names.get(index).cloned().unwrap_or_else(|| {
+            if mysql_inferred {
+                crate::ident::fold_unquoted(&runtime.name, config.dialect)
+            } else {
+                runtime.name.clone()
+            }
+        });
         if !seen.insert(column_name.clone()) {
             return Err(DbError::Constraint(format!(
                 "duplicate view column name {column_name}"
             )));
         }
-        columns.push(ColumnDef::visible(
-            column_name,
-            runtime.data_type.clone(),
-            runtime.nullable,
-        ));
+        let mut column = ColumnDef::visible(column_name.clone(), runtime.data_type.clone(), runtime.nullable);
+        if mysql_inferred && runtime.name != column_name {
+            column.spelling = runtime.name.clone();
+        }
+        columns.push(column);
     }
     if columns.is_empty() {
         return Err(DbError::Syntax("CREATE VIEW query has no columns".into()));
@@ -1627,7 +1637,12 @@ pub fn create_index(
     // it fails the whole build with an explicit resource error and publishes
     // nothing, rather than chunking the index into visible fragments.
     let mut seen: std::collections::HashSet<Vec<u8>> = std::collections::HashSet::new();
-    for row in rows {
+    for (examined, row) in rows.into_iter().enumerate() {
+        // Cooperative cancellation in the build loop itself: a cancelled build
+        // publishes nothing (the caller discards the staged definition).
+        if examined.is_multiple_of(256) {
+            cancel.check()?;
+        }
         let values = table.index_values(&index, &row.values);
         let key_values = key_codec::canonical_key_tuple(&table.index_types(&index), &values)?;
         if create.unique && index.nulls.guard_required(&values) {
@@ -1961,11 +1976,33 @@ pub fn drop_object(
                     if if_exists {
                         continue;
                     }
+                    if config.dialect == crate::Dialect::MySql {
+                        // ER_BAD_TABLE_ERROR.
+                        return Err(DbError::Mysql {
+                            code: 1051,
+                            message: format!(
+                                "Unknown table '{}.{}'",
+                                schema.to_lowercase(),
+                                object_name.to_lowercase()
+                            ),
+                        });
+                    }
                     return Err(DbError::TableNotFound(format!("{schema}.{object_name}")));
                 };
                 for (child, _) in referencing(catalog, &table) {
                     if child.id == table.id {
                         continue;
+                    }
+                    if config.dialect == crate::Dialect::MySql && !cascade_constraints {
+                        // ER_FK_CANNOT_DROP_PARENT.
+                        return Err(DbError::Mysql {
+                            code: 3730,
+                            message: format!(
+                                "Cannot drop table '{}' referenced by a foreign key constraint on table '{}'",
+                                table.display_spelling(),
+                                child.display_spelling()
+                            ),
+                        });
                     }
                     if !cascade_constraints {
                         return Err(DbError::Oracle {
@@ -2004,6 +2041,16 @@ pub fn drop_object(
                 let Some(view) = catalog.view(&schema, &object_name) else {
                     if if_exists {
                         continue;
+                    }
+                    if config.dialect == crate::Dialect::MySql {
+                        return Err(DbError::Mysql {
+                            code: 1051,
+                            message: format!(
+                                "Unknown table '{}.{}'",
+                                schema.to_lowercase(),
+                                object_name.to_lowercase()
+                            ),
+                        });
                     }
                     return Err(DbError::TableNotFound(format!(
                         "view {schema}.{object_name}"
@@ -3276,6 +3323,9 @@ fn alter_add_columns(
         shift_slots_for_insert(table, insert_pos);
         let mut new_col = ColumnDef::visible(col_name.clone(), data_type, nullable);
         new_col.spelling = crate::ident::raw_spelling(&ast_col.name);
+        if config.dialect == crate::Dialect::MySql {
+            new_col.declared = crate::mysql_type::declared_type(&ast_col.data_type).unwrap_or_default();
+        }
         new_col.default_sql = default_sql;
         table.columns.insert(insert_pos, new_col);
 
@@ -4150,7 +4200,17 @@ fn alter_modify_columns(
         if let Some(ast_dt) = &item.data_type {
             let new_type = convert_data_type(ast_dt, config.dialect)?;
             let old_type = table.columns[col_idx].data_type.clone();
-            if new_type != old_type {
+            // A MySQL MODIFY can change only the declared width (INT to
+            // BIGINT, both i64 canonically): the declaration and what it
+            // enforces must follow, and every stored value must satisfy it
+            // before anything is written.
+            let new_declared = if config.dialect == crate::Dialect::MySql {
+                crate::mysql_type::declared_type(ast_dt).unwrap_or_default()
+            } else {
+                table.columns[col_idx].declared.clone()
+            };
+            let declared_changed = new_declared != table.columns[col_idx].declared;
+            if new_type != old_type || declared_changed {
                 if table
                     .partition
                     .as_ref()
@@ -4172,8 +4232,11 @@ fn alter_modify_columns(
                 }
                 let mut updated_rows = Vec::with_capacity(rows.len());
                 let mut any_value_changed = false;
+                let mut target = table.columns[col_idx].clone();
+                target.data_type = new_type.clone();
+                target.declared = new_declared.clone();
                 for (part_id, row_key, mut values) in rows {
-                    let coerced = coerce_value(values[col_idx].clone(), &new_type)?;
+                    let coerced = crate::values::coerce_column(values[col_idx].clone(), &target)?;
                     if coerced != values[col_idx] {
                         any_value_changed = true;
                     }
@@ -4188,6 +4251,7 @@ fn alter_modify_columns(
                 }
                 raw_rows = Some(updated_rows);
                 table.columns[col_idx].data_type = new_type;
+                table.columns[col_idx].declared = new_declared;
             }
         }
 

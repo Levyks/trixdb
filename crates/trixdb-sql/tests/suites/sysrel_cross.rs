@@ -57,7 +57,8 @@ fn information_schema_reports_mysql_created_objects_with_declared_spelling() {
     assert_eq!(varchar(&result[0][0]), "id");
     assert_eq!(result[0][1], Value::Int64(1));
     assert_eq!(varchar(&result[0][2]), "NO");
-    assert_eq!(varchar(&result[0][3]), "bigint");
+// Reference (MariaDB 11.8.10 and MySQL 8.4.13, G02 probe): INTEGER reports `int`.
+    assert_eq!(varchar(&result[0][3]), "int");
     assert_eq!(varchar(&result[0][4]), "PRI");
     assert_eq!(varchar(&result[1][0]), "label");
     assert_eq!(varchar(&result[1][2]), "NO");
@@ -312,7 +313,7 @@ fn show_tables_columns_create_in_mysql_mode() {
     let result = rows(&mut mysql, "SHOW COLUMNS FROM showme");
     assert_eq!(result.len(), 2, "two columns: {result:?}");
     assert_eq!(varchar(&result[0][0]), "id");
-    assert_eq!(varchar(&result[0][1]), "bigint");
+    assert_eq!(varchar(&result[0][1]), "int");
     assert_eq!(varchar(&result[0][2]), "NO");
     assert_eq!(varchar(&result[0][3]), "PRI");
     assert_eq!(varchar(&result[1][0]), "label");
@@ -324,7 +325,7 @@ fn show_tables_columns_create_in_mysql_mode() {
     assert_eq!(varchar(&result[0][0]), "showme");
     let ddl = varchar(&result[0][1]);
     assert!(ddl.contains("CREATE TABLE `showme`"), "rendered ddl: {ddl}");
-    assert!(ddl.contains("`id` bigint"), "rendered ddl: {ddl}");
+    assert!(ddl.contains("`id` int"), "rendered ddl: {ddl}");
     assert!(ddl.contains("`label` varchar(40) NOT NULL"), "rendered ddl: {ddl}");
     assert!(ddl.contains("PRIMARY KEY (`id`)"), "rendered ddl: {ddl}");
 }
@@ -622,7 +623,7 @@ fn embedded_mysql_simulator_with_oracle_compatibility_views_and_mvcc() {
     let mysql_cons = rows(
         &mut mysql,
         "SELECT TABLE_NAME, CONSTRAINT_NAME, CONSTRAINT_TYPE \
-         FROM information_schema.TABLE_CONSTRAINTS WHERE TABLE_SCHEMA = 'SIM' \
+         FROM information_schema.TABLE_CONSTRAINTS WHERE TABLE_SCHEMA = 'sim' \
          ORDER BY TABLE_NAME, CONSTRAINT_TYPE, CONSTRAINT_NAME",
     );
     assert!(
@@ -804,8 +805,9 @@ fn mysql_information_schema_filters_by_privilege_for_restricted_user() {
     );
     assert_eq!(
         visible,
+        // MySQL clients see namespaces in lower case (reference: schema names are case-sensitive).
         vec![vec![
-            Value::Varchar("SIM".into()),
+            Value::Varchar("sim".into()),
             Value::Varchar("pub_t".into()),
         ]]
     );

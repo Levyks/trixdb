@@ -5,10 +5,14 @@ use async_trait::async_trait;
 use mysql_async::consts::{ColumnFlags, ColumnType};
 use mysql_async::prelude::*;
 use mysql_async::{Conn, Opts, OptsBuilder, Value as My};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
 use trixdb::{Database, MemoryTemplate};
 use trixdb_core::{DataType, Value};
 
 use crate::case::{Bind, is_query};
+use crate::mysql_sandbox::{Backend, Image, Lessee, OwnedServer, RUNNER_USER, Timing};
 use crate::target::{
     CASE_TIMEOUT, Conn as DiffConn, Env, Outcome, Phase, Target, crash, datetime, hex, micros_text,
     number,
@@ -273,6 +277,7 @@ impl Env for WireEnv {
             OptsBuilder::default()
                 .ip_or_hostname("127.0.0.1")
                 .tcp_port(address.port())
+                .db_name(Some("corpus"))
                 .user(Some("corpus"))
                 .pass(Some("trixdb")),
         )
@@ -293,7 +298,8 @@ impl Target for MysqlWire {
     async fn prepare_group(&mut self, _group: &str, seed: &[String]) -> Result<(), String> {
         let db = Database::in_memory().map_err(|e| e.to_string())?;
         let mut session = db.session_with(trixdb::SessionConfig::mysql());
-        for sql in seed.iter().map(String::as_str).chain(["COMMIT"]) {
+        let setup = ["CREATE DATABASE corpus", "USE corpus"];
+        for sql in setup.into_iter().chain(seed.iter().map(String::as_str)).chain(["COMMIT"]) {
             session
                 .execute(sql, &[])
                 .map_err(|e| format!("seed `{sql}`: {e}"))?;
@@ -316,42 +322,43 @@ impl Target for MysqlWire {
 // ---------------------------------------------------------------------------
 
 pub struct Reference {
-    host: String,
-    port: u16,
-    admin: (String, String),
+    server: Arc<tokio::sync::Mutex<OwnedServer>>,
+    name: &'static str,
     seed: Vec<String>,
+    connections: Arc<AtomicUsize>,
 }
 
 impl Reference {
-    pub fn new(address: &str, admin: &str) -> Result<Self, String> {
-        let (host, port) = address.rsplit_once(':').ok_or("TRIXDB_MYSQL: host:port")?;
-        let (user, pass) = admin.split_once('/').ok_or("TRIXDB_MYSQL_ADMIN: user/password")?;
-        Ok(Self {
-            host: host.into(),
-            port: port.parse().map_err(|_| "bad port".to_string())?,
-            admin: (user.into(), pass.into()),
-            seed: Vec::new(),
-        })
-    }
-
-    fn options(&self, database: Option<&str>) -> OptsBuilder {
-        OptsBuilder::default()
-            .ip_or_hostname(self.host.clone())
-            .tcp_port(self.port)
-            .user(Some(self.admin.0.clone()))
-            .pass(Some(self.admin.1.clone()))
-            .db_name(database.map(str::to_string))
+    /// The only constructor: a fresh container owned by this run. No address,
+    /// credential or container name is accepted from the caller.
+    pub async fn launch(backend: Box<dyn Backend>, image: Image) -> Result<(Self, Lessee), String> {
+        let name = image.target_name();
+        let server = Arc::new(tokio::sync::Mutex::new(
+            OwnedServer::launch(backend, image, Timing::REAL).await?,
+        ));
+        let connections = Arc::new(AtomicUsize::new(0));
+        let lessee = Lessee { server: server.clone(), connections: connections.clone() };
+        Ok((Self { server, name, seed: Vec::new(), connections }, lessee))
     }
 }
 
 struct ReferenceEnv {
     options: OptsBuilder,
+    connections: Arc<AtomicUsize>,
+    secret: String,
+}
+
+impl ReferenceEnv {
+    fn redact(&self, text: String) -> String {
+        text.replace(&self.secret, "<redacted>")
+    }
 }
 
 #[async_trait]
 impl Env for ReferenceEnv {
     async fn connect(&mut self) -> Result<Box<dyn DiffConn>, String> {
-        let mut conn = connect(self.options.clone()).await?;
+        self.connections.fetch_add(1, Ordering::Relaxed);
+        let mut conn = connect(self.options.clone()).await.map_err(|e| self.redact(e))?;
         // Mirror the session settings TrixDB's MySQL dialect runs with.
         for sql in ["SET time_zone = '+00:00'", "SET sql_mode = 'ONLY_FULL_GROUP_BY,STRICT_TRANS_TABLES,NO_ZERO_IN_DATE,NO_ZERO_DATE,ERROR_FOR_DIVISION_BY_ZERO,NO_ENGINE_SUBSTITUTION'"] {
             if let Outcome::Error { message, .. } = conn.run(sql, &[]).await {
@@ -365,33 +372,41 @@ impl Env for ReferenceEnv {
 #[async_trait]
 impl Target for Reference {
     fn name(&self) -> &str {
-        "mariadb"
+        self.name
     }
     fn is_reference(&self) -> bool {
         true
     }
+    /// Seed capture only; nothing is administered here.
     async fn prepare_group(&mut self, _group: &str, seed: &[String]) -> Result<(), String> {
         self.seed = seed.to_vec();
         Ok(())
     }
     async fn env(&mut self, _dirty: bool) -> Result<Box<dyn Env>, String> {
-        let mut admin = connect(self.options(None)).await?;
-        for sql in ["DROP DATABASE IF EXISTS corpus", "CREATE DATABASE corpus"] {
-            if let Outcome::Error { message, .. } = admin.run(sql, &[]).await {
-                return Err(format!("`{sql}`: {message}"));
-            }
-        }
-        drop(admin);
-        let mut env = ReferenceEnv {
-            options: self.options(Some("corpus")),
+        // Ownership is re-verified and `corpus` recreated on the owned server
+        // only; a failure at any point leaves no half-seeded state behind
+        // because the next case recreates the schema before seeding.
+        let (port, secret) = {
+            let mut server = self.server.lock().await;
+            let port = server.reset_case_state().await?;
+            (port, server.runner_password().expose().to_string())
         };
+        let options = OptsBuilder::default()
+            .ip_or_hostname("127.0.0.1")
+            .tcp_port(port)
+            .user(Some(RUNNER_USER))
+            .pass(Some(secret.clone()))
+            .db_name(Some("corpus"));
+        let mut env = ReferenceEnv { options, connections: self.connections.clone(), secret };
         let mut conn = env.connect().await?;
         for sql in &self.seed {
             if let Outcome::Error { message, .. } = conn.run(sql, &[]).await {
                 return Err(format!("seed `{sql}`: {message}"));
             }
         }
-        conn.run("COMMIT", &[]).await;
+        if let Outcome::Error { message, .. } = conn.run("COMMIT", &[]).await {
+            return Err(format!("seed commit: {message}"));
+        }
         Ok(Box::new(env))
     }
 }

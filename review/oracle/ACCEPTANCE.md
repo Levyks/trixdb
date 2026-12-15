@@ -247,3 +247,92 @@ Not complete. What exists and what was measured:
   key content; `DATABASE()` is the schema key (`DEFAULT`), not a
   user-created database name. Routines and triggers on the MySQL dialect and
   MySQL type coverage beyond the cases above are not started.
+
+## Oracle lane: ledger closure against Oracle 26ai Free 23.26.4 (2026-12-15)
+
+Reference: `gvenzl/oracle-free:23-slim`, container `trixdb-ora23` on 11523.
+Command (from the repo root):
+`TRIXDB_ORACLE=localhost:11523/FREEPDB1 TRIXDB_ORACLE_ADMIN=system/oracle TRIXDB_ORACLE_DISPOSABLE=1 TRIXDB_OJDBC_JAR=<abs>\target\ojdbc11-23.5.0.24.07.jar python -B review/roadmap/check.py root 1800 run -p trixdb-difftest -- --ledger crates/trixdb-difftest/expected-failures.oracle-23.txt`
+
+| Run | Result |
+|---|---|
+| Baseline | 682 cases, 668 passed, 14 failed (the 16 ledger lines, 2 already passing) |
+| After fixes, with the new `tns-jdbc` target | 683 cases, 674 passed, 9 failed; every failure is a ledger line |
+
+Status: **not committed.** The tree is shared with the MySQL lane, whose
+in-flight edits break its own tests, so the full `test --workspace` gate could
+not be made green from here (see "Gate" below).
+
+### Fixed (removed from the ledger)
+- `cte::with_referenced_twice`, `types::dbms_lob_substr`,
+  `ansi_window::rank_keep_dense_rank_first`: headings now show what the client
+  wrote (`planner/bind.rs`: CTE queries are pinned; the parser's `DBMS_LOB."SUBSTR"`
+  and `KEEP_FIRST_*` respellings are undone in the heading).
+- `data_dictionary::all_triggers_reports_timing_event_action_type`:
+  `ALL/USER_TRIGGERS` now reports `NO` for the per-part flags and `CROSSEDITION`
+  (it said `NONEDITIONABLE`), `ACTION_TYPE` as `CHAR(11)`, and has `FIRE_ONCE`,
+  `APPLY_SERVER_ONLY`. Checked against the real dictionary.
+- `translator_review::outer_join_marker_with_or_is_ora_01719`: 23ai gives
+  ORA-25556 when an OR operand lacks `(+)` and *accepts* OR when every operand
+  has it. Implemented; corpus updated. 11g still says ORA-01719, so this case
+  moves into the 11g ledger.
+- `triggers::before_update_trigger_with_when_clause`: the corpus case was
+  invalid Oracle (`OLD.` without a colon in the body); Oracle rightly gave
+  ORA-04098. The corpus is corrected. Gap noticed: TrixDB accepts the invalid
+  trigger instead of failing it at compile time.
+- `intervals::*` (3) and `oracle_dialect::parenthesised_union`: **harness gap**, not a
+  server fault. The `tns` client (oracle-rs) cannot decode INTERVAL and loses a
+  parenthesised set operation's second branch. python-oracledb and JDBC thin
+  decode the same server correctly. Added target `tns-jdbc` (TrixDB's TNS
+  server read through `OracleBridge.java`, the reference client); it passes
+  these. The four `@tns` ledger lines are per-target so they cannot hide a
+  regression in `tns-jdbc`.
+- Real server bug found by `tns-jdbc`: a result column heading over 63 bytes
+  panicked the TNS server for JDBC (`tnswire/src/wire.rs` `write_dalc`); now uses
+  the CLR long form. (`tnswire` change is also uncommitted.)
+- Lock wait: 23ai reports an expired `WAIT n` as ORA-00054 (not ORA-30006);
+  `codes.rs` maps it so. 11g keeps ORA-30006 (11g ledger).
+
+### Intentional or justified gaps (still in the 23 ledger)
+- `data_dictionary::v_version_banner`: the banner says TrixDB; claiming to be Oracle would be fabricated metadata.
+- `oracle_dates::months_between_shape`: Oracle returns 39 significant digits for a
+  positive result (38 for negative); `Number` is capped at 38 digits.
+- `transactions_concurrency::read_only_transaction_rejects_writes`: Oracle raises
+  ORA-01466 when a read-only transaction reads a table created seconds
+  earlier (confirmed: gone after 3 s). That is a snapshot-SCN race, not a rule.
+- `binds::date_bind_roundtrip`: bound values have no DATE vs TIMESTAMP tag. Open
+  limitation (a `Value::Date` or bind-type hint would fix it), not a choice.
+- `oracle_nvl_decode::nanvl_replaces_nan`: open. Oracle supports NaN/Infinity in
+  BINARY_DOUBLE (`NaN = NaN` is true, NaN sorts last, `IS NAN`, `IS INFINITE`,
+  `BINARY_DOUBLE_NAN`, `1d/0` = Inf); TrixDB rejects non-finite floats.
+- ORA-01045 is already implemented (`CreateSessionDenied`); `COMPATIBILITY.md`
+  L1-LOGIN-ERR is stale. Not re-verified on the wire this session.
+
+### Feature leftovers: probe corpus `corpus/oracle_features.sql`
+65 cases judged by real Oracle (new harness step `-- hold:` keeps a second
+session's uncommitted locks open). With the tree at the start of the
+feature work, 50 failed, in these areas (none fixed yet except JSON, below):
+- JSON_VALUE/QUERY/EXISTS clauses: **implemented, unverified.** `json_clause.rs`
+  folds clauses into an argument before parsing; `expr/json.rs` evaluates
+  RETURNING, wrappers, ON ERROR/EMPTY, and `?(...)` filters. Run `--filter oracle_features::json --targets memory,oracle`: 24 of 25 passed; the
+  failure (a lone scalar from a clause-less `JSON_QUERY` returned NULL) was then
+  fixed, builds, but was not re-run. Learned
+  from Oracle 23ai: `JSON_QUERY` returns scalars unwrapped, even with a
+  conditional wrapper; non-scalar JSON_VALUE is 40456, multiple values 40470.
+- Lock waits: `LOCK TABLE` unsupported; WAIT/NOWAIT/SKIP LOCKED itself works.
+- Constraint `DISABLE`/`NOVALIDATE`: rejected today. Plan: states on CHECK,
+  FK, NOT NULL, UNIQUE; PRIMARY KEY disable is unrepresentable (the primary
+  key is the row key).
+- `ROWID` in joins, views, DML, `ROWIDTOCHAR`/`CHARTOROWID`: ORA-00904/03001.
+- Stored functions inside INSERT/UPDATE/DELETE/MERGE: unsupported.
+- Triggers: no mutating-table ORA-04091; none for MERGE, INSERT ALL, cascaded
+  deletes; INSTEAD OF only for INSERT.
+- `expected-failures.oracle-11.txt` not re-verified against 11g (image
+  `gvenzl/oracle-xe:11-slim` is local, not started).
+
+### Gate
+`check.py root 1800 test --workspace --no-fail-fast`: failures were
+MySQL-lane tests (`mysql_audit`, `sysrel_cross` MySQL cases,
+`creation_context::mysql_view_...`, `release_numeric::float_two_pow_63...`) and
+`cancel_budget::concurrent_cancel_interrupts_insert_batch` (timing under load).
+clippy and the wasm32 clippy were not run.

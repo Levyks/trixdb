@@ -66,6 +66,7 @@ impl CreationContext {
             empty_string_as_null: self.empty_string_as_null,
             autocommit: false,
             last_insert_id: 0,
+            row_count: -1,
             // CreationContext is language-only; rebinding stored expressions
             // uses the stock operator budget.
             operator_budget_bytes: 1 << 30,
@@ -101,6 +102,8 @@ pub struct SessionConfig {
     /// `LAST_INSERT_ID()`: the first key `AUTO_INCREMENT` generated in the
     /// latest statement that generated one.
     pub last_insert_id: u64,
+    /// `ROW_COUNT()`: rows the previous statement changed, `-1` after a query.
+    pub row_count: i64,
     /// Byte budget for one blocking operator's materialization — sort input,
     /// hash-join build side, hash aggregate or distinct workspace. Blocking
     /// operators may need their full input; exceeding the budget fails the
@@ -145,6 +148,7 @@ impl SessionConfig {
             empty_string_as_null: true,
             autocommit: false,
             last_insert_id: 0,
+            row_count: -1,
             operator_budget_bytes: 1 << 30,
             routine_package: None,
         }
@@ -163,6 +167,7 @@ impl SessionConfig {
             empty_string_as_null: false,
             autocommit: true,
             last_insert_id: 0,
+            row_count: -1,
             operator_budget_bytes: 1 << 30,
             routine_package: None,
         }

@@ -120,34 +120,37 @@ fn failure_on_final_tuple_undoes_entire_statement() {
 
 /// Cancelling a multi-row insert mid-flight must not commit partial rows:
 /// the repair hook at the next session operation rolls the frame back.
+/// The cancellation lands at a chosen poll of the statement (no timing); a
+/// cancelled statement must leave zero rows, not a partial prefix.
 #[test]
 fn cancelled_statement_is_repaired_at_next_entry() {
-    let engine = fresh_engine();
-    let mut session = engine.session(SessionConfig::oracle());
-    session
-        .execute("CREATE TABLE t(id INTEGER PRIMARY KEY)", &[])
-        .unwrap();
-    session.commit().unwrap();
-
     let wide = (0..500)
         .map(|i| format!("({i})"))
         .collect::<Vec<_>>()
         .join(",");
     let sql = format!("INSERT INTO t VALUES {wide}");
-    let handle = session.cancellation();
-    let cancel_thread = std::thread::spawn(move || {
-        std::thread::sleep(std::time::Duration::from_millis(1));
-        handle.cancel();
-    });
-    let _ = session.execute(&sql, &[]);
-    cancel_thread.join().unwrap();
+    let mut cancelled_runs = 0;
+    for polls in [1u64, 2, 3] {
+        let engine = fresh_engine();
+        let mut session = engine.session(SessionConfig::oracle());
+        session
+            .execute("CREATE TABLE t(id INTEGER PRIMARY KEY)", &[])
+            .unwrap();
+        session.commit().unwrap();
 
-    session.commit().unwrap();
-    let count = row_count(&engine, "SELECT * FROM t");
-    assert!(
-        count == 0 || count == 500,
-        "cancelled statement must be all-or-nothing, got {count} rows"
-    );
+        session.cancellation().cancel_after_polls(polls);
+        let outcome = session.execute(&sql, &[]);
+        let cancelled = matches!(outcome, Err(trixdb_core::DbError::Cancelled));
+        session.commit().unwrap();
+        let count = row_count(&engine, "SELECT * FROM t");
+        if cancelled {
+            cancelled_runs += 1;
+            assert_eq!(count, 0, "polls {polls}: cancelled statement left {count} rows");
+        } else {
+            assert_eq!(count, 500, "polls {polls}: completed statement must insert all rows");
+        }
+    }
+    assert!(cancelled_runs > 0, "the multi-row insert never reached a cancellation poll");
 }
 
 /// Autocommit mode: failing statements must not poison the session and each

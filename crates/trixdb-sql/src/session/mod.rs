@@ -291,6 +291,8 @@ impl Engine {
             txn: None,
             pending_statement_frame: None,
             poisoned: false,
+            #[cfg(feature = "test-support")]
+            batch_observer: None,
             txn_scope: TxnScope::Idle,
             invalidated: false,
             namespace_ensured: false,
@@ -766,6 +768,11 @@ pub struct Session {
     /// Set when statement atomicity could not be proved. A poisoned session
     /// only accepts full rollback; everything else fails.
     pub(super) poisoned: bool,
+    /// Test control (per instance): called once after the first row of a batch
+    /// insert was written, so a test can synchronise with the batch instead
+    /// of sleeping. Absent in production builds.
+    #[cfg(feature = "test-support")]
+    pub(super) batch_observer: Option<std::sync::Arc<dyn Fn() + Send + Sync>>,
     /// Set when a commit outcome is unknown (C1 fencing): the writes may or
     /// may not be durable, so no statement state can be trusted. An
     /// invalidated session rejects everything â€” there is no automatic retry,

@@ -22,7 +22,9 @@ pub fn oracle(error: &DbError) -> u32 {
         DbError::SerializationConflict => 8177,
         DbError::ResourceBusy(_) => 54,
         DbError::DeadlockDetected => 60,
-        DbError::LockWaitTimeout => 30006,
+        // Oracle 23ai reports an expired WAIT as ORA-00054, like NOWAIT (the
+        // older ORA-30006 is gone).
+        DbError::LockWaitTimeout => 54,
         DbError::Partition(_) => 14400,
         DbError::Storage(_) => 600,
         DbError::AuthenticationFailed => 1017,
@@ -55,6 +57,8 @@ pub fn oracle(error: &DbError) -> u32 {
         // ORA-06550: the PL/SQL compilation umbrella code.
         DbError::PlsqlCompile(_) => 6550,
         DbError::Oracle { code, .. } => *code,
+        // No Oracle analogue; the generic internal-error number.
+        DbError::Mysql { .. } => 600,
     }
 }
 
@@ -96,7 +100,27 @@ pub fn mysql(error: &DbError) -> u16 {
         // for operator budgets.
         DbError::Cancelled => 1317,
         DbError::ResourceExceeded(_) => 1031,
-        DbError::Oracle { .. } => 1105,
+        // Oracle conditions the shared engine raises under MySQL semantics
+        // carry the MySQL error they correspond to.
+        DbError::Oracle { code, .. } => match code {
+            // ORA-02291 / ORA-02292: ER_NO_REFERENCED_ROW_2 / ER_ROW_IS_REFERENCED_2.
+            2291 => 1452,
+            2292 => 1451,
+            // ORA-12899: ER_DATA_TOO_LONG (strict mode) — MySQL 1406.
+            12899 => 1406,
+            // ORA-01438 and the unsigned range check: ER_WARN_DATA_OUT_OF_RANGE.
+            1438 => 1264,
+            // ORA-01476: ER_DIVISION_BY_ZERO.
+            1476 => 1365,
+            // ORA-01722: ER_TRUNCATED_WRONG_VALUE_FOR_FIELD family.
+            1722 => 1366,
+            // ORA-02290: ER_CHECK_CONSTRAINT_VIOLATED.
+            2290 => 3819,
+            // ORA-01858 and its date siblings: ER_TRUNCATED_WRONG_VALUE.
+            1858 | 1861 | 1830 | 1839 | 1843 => 1292,
+            _ => 1105,
+        },
+        DbError::Mysql { code, .. } => *code,
         // ER_SUBQUERY_NO_1_ROW (1242): exact MySQL analogue of ORA-01427.
         DbError::SingleRowSubqueryMultiRow => 1242,
         // ER_OPERAND_COLUMNS (1241): exact analogue of ORA-00913.
@@ -161,7 +185,7 @@ mod tests {
         assert_eq!(oracle(&DbError::SerializationConflict), 8177);
         assert_eq!(oracle(&DbError::ResourceBusy("x".into())), 54);
         assert_eq!(oracle(&DbError::DeadlockDetected), 60);
-        assert_eq!(oracle(&DbError::LockWaitTimeout), 30006);
+        assert_eq!(oracle(&DbError::LockWaitTimeout), 54);
         assert_eq!(oracle(&DbError::AuthenticationFailed), 1017);
         assert_eq!(oracle(&DbError::CreateSessionDenied("bob".into())), 1045);
         // Every variant maps to a nonzero code.

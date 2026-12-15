@@ -129,3 +129,9 @@ All rows are `implemented-unverified`: nothing here was compared with a real Ora
 | L1-GRANTS | `GRANT`/`REVOKE` on tables, views, sequences; system privileges; `DBA`, `CONNECT`, `RESOURCE` | partial | no column privileges, no schema-level grants, only the system privileges the engine checks |
 | L1-ALTERSESSION | `ALTER SESSION SET` | partial | current schema, two NLS formats, fixed-offset time zone |
 | L1-LOGIN-ERR | missing `CREATE SESSION` | incompatible | raises ORA-01031; Oracle raises ORA-01045 |
+
+## Oracle lane notes (2026-12-15)
+- L1-LOGIN-ERR is stale: a user without `CREATE SESSION` maps to ORA-01045 (`DbError::CreateSessionDenied`).
+- 23ai reports an expired `WAIT n` as ORA-00054; TrixDB follows 23ai.
+- 23ai accepts `OR` over outer-join `(+)` predicates when every operand has `(+)`, else ORA-25556.
+- Open: NaN/Infinity in BINARY_DOUBLE; DATE-typed binds; constraint DISABLE/NOVALIDATE; `LOCK TABLE`; ROWID beyond single-table reads; stored functions in DML; triggers on MERGE/INSERT ALL/cascades, INSTEAD OF UPDATE/DELETE, mutating-table check.

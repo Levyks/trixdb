@@ -345,15 +345,38 @@ fn strip_markers(expr: &mut Expr) {
     });
 }
 
+/// Whether every predicate beneath an OR (through AND and parentheses)
+/// carries an outer-join marker.
+fn or_operands_all_marked(expr: &Expr) -> bool {
+    match expr {
+        Expr::BinaryOp {
+            left,
+            op: BinaryOperator::Or | BinaryOperator::And,
+            right,
+        } => or_operands_all_marked(left) && or_operands_all_marked(right),
+        Expr::Nested(inner) => or_operands_all_marked(inner),
+        other => has_marker(other),
+    }
+}
+
 /// OR and `IN (subquery)` may not be applied to an outer-joined column.
 fn reject_marked_shape(expr: &Expr) -> Result<(), DbError> {
     let mut error = None;
     let _ = visit_expressions(expr, |e| {
         match e {
+            // Oracle 23ai allows OR when every predicate in it carries a
+            // (+); one without is ORA-25556 (earlier releases: ORA-01719).
             Expr::BinaryOp {
                 op: BinaryOperator::Or,
                 ..
-            } => error = Some(ora(1719, "outer join operator (+) not allowed in operand of OR or IN")),
+            } => {
+                if !or_operands_all_marked(e) {
+                    error = Some(ora(
+                        25556,
+                        "A predicate without outer join operator (+) not allowed in operand of OR or IN when outer join operator (+) is present",
+                    ));
+                }
+            }
             Expr::InSubquery { .. } | Expr::Exists { .. } | Expr::Subquery(_) => {
                 error = Some(ora(1799, "a column may not be outer-joined to a subquery"))
             }

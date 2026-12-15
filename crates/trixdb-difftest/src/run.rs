@@ -69,7 +69,7 @@ fn tables(group: &Group, case: &Case) -> BTreeSet<String> {
         .map(String::as_str)
         .chain(BASELINE().iter().copied())
         .chain(case.setup.iter().map(|s| match s {
-            Step::Run(s) | Step::Tolerated(s) | Step::Concurrent(s) => s.as_str(),
+            Step::Run(s) | Step::Tolerated(s) | Step::Concurrent(s) | Step::Hold(s) => s.as_str(),
         }))
         .chain([case.sql.as_str()]);
     let mut names = BTreeSet::new();
@@ -117,6 +117,8 @@ pub async fn observe(
 ) -> Result<(Observation, Option<State>), String> {
     let mut main = env.connect().await?;
     let mut other: Option<Box<dyn Conn>> = None;
+    // Sessions that hold uncommitted locks until the case is over.
+    let mut holders: Vec<Box<dyn Conn>> = Vec::new();
     let mut setup_error = None;
     for step in &case.setup {
         match step {
@@ -127,6 +129,13 @@ pub async fn observe(
             }
             Step::Tolerated(sql) => {
                 main.run(sql, &[]).await;
+            }
+            Step::Hold(sql) => {
+                let mut conn = env.connect().await?;
+                if let Outcome::Error { message, .. } = conn.run(sql, &[]).await {
+                    setup_error.get_or_insert(format!("hold `{sql}`: {message}"));
+                }
+                holders.push(conn);
             }
             Step::Concurrent(sql) => {
                 let mut conn = env.connect().await?;
@@ -158,6 +167,7 @@ pub async fn observe(
     main.run("ROLLBACK", &[]).await;
     drop(main);
     drop(other);
+    drop(holders);
     let durable = match mutates {
         true => match env.durable().await? {
             Some(mut conn) => Some(snapshot(conn.as_mut(), &names).await),

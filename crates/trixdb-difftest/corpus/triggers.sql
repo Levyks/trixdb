@@ -24,7 +24,7 @@ inserted
 -- case: before_update_trigger_with_when_clause
 -- source: triggers::before_update_trigger_with_when_clause
 -- setup: INSERT INTO trg_people (id, name, team_id) VALUES (3, 'carl', 7)
--- setup: CREATE OR REPLACE TRIGGER trg_guard BEFORE UPDATE ON trg_people FOR EACH ROW WHEN (OLD.team_id IS NOT NULL) BEGIN :NEW.team_id := OLD.team_id; END;
+-- setup: CREATE OR REPLACE TRIGGER trg_guard BEFORE UPDATE ON trg_people FOR EACH ROW WHEN (OLD.team_id IS NOT NULL) BEGIN :NEW.team_id := :OLD.team_id; END;
 -- setup: UPDATE trg_people SET team_id = 99 WHERE id = 3
 SELECT team_id FROM trg_people WHERE id = 3
 -- expect:

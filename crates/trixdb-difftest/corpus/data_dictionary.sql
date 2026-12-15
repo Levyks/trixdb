@@ -173,7 +173,7 @@ NULL | NULL | NULL | NULL | VISIBLE
 SELECT trigger_type, triggering_event, action_type, before_row, status
 FROM sys.all_triggers WHERE trigger_name = 'TRG_PROBE_BIU'
 -- expect:
-BEFORE EACH ROW | INSERT OR UPDATE | PL/SQL | NO | ENABLED
+BEFORE EACH ROW | INSERT OR UPDATE | PL/SQL      | NO | ENABLED
 -- end
 
 # The long tail of Oracle dictionary views an IDE introspector walks: no

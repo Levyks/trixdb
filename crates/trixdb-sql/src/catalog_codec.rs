@@ -505,12 +505,15 @@ fn encode_column(column: &ColumnDef) -> Vec<u8> {
     if !column.spelling.is_empty() {
         w.strf(6, &column.spelling);
     }
+    if !column.declared.is_empty() {
+        w.strf(7, &column.declared);
+    }
     w.out
 }
 
 fn decode_column(data: &[u8]) -> Result<ColumnDef, DbError> {
     let r = TlvReader::parse(data)?;
-    r.reject_unknown(&[1, 2, 3, 4, 5, 6])?;
+    r.reject_unknown(&[1, 2, 3, 4, 5, 6, 7])?;
     let type_payload = r.required(2)?;
     Ok(ColumnDef {
         name: r.strf(1)?,
@@ -521,6 +524,7 @@ fn decode_column(data: &[u8]) -> Result<ColumnDef, DbError> {
         // Absent on objects persisted before spelling capture: the canonical
         // key is the correct fallback spelling for them.
         spelling: r.opt_strf(6)?.unwrap_or_default(),
+        declared: r.opt_strf(7)?.unwrap_or_default(),
     })
 }
 

@@ -380,6 +380,8 @@ fn virtual_schema(table: VirtualTable) -> Vec<ColumnMeta> {
                     "AFTER_ROW",
                     "AFTER_STATEMENT",
                     "INSTEAD_OF_ROW",
+                    "FIRE_ONCE",
+                    "APPLY_SERVER_ONLY",
                 ],
             )
         }
@@ -1440,15 +1442,18 @@ impl OracleCursor {
                         header.when.clone().map_or(Value::Null, Value::Varchar),
                         Value::Varchar("ENABLED".into()),
                         Value::Varchar(format!("{} {timing} {events}", unit.name)),
-                        Value::Varchar("PL/SQL".into()),
+                        Value::Varchar("PL/SQL     ".into()),
                         Value::Varchar(header.body.clone()),
-                        Value::Varchar("NONEDITIONABLE".into()),
-                        // The per-part flags are not reported; NULL says so.
-                        Value::Null,
-                        Value::Null,
-                        Value::Null,
-                        Value::Null,
-                        Value::Null,
+                        // Oracle reports `NO` here and for every per-part
+                        // flag of a simple (non-compound) trigger.
+                        Value::Varchar("NO".into()),
+                        Value::Varchar("NO".into()),
+                        Value::Varchar("NO".into()),
+                        Value::Varchar("NO".into()),
+                        Value::Varchar("NO".into()),
+                        Value::Varchar("NO".into()),
+                        Value::Varchar("YES".into()),
+                        Value::Varchar("NO".into()),
                     ]);
                     static_rows.push(Row::new(values));
                 }
@@ -1959,6 +1964,7 @@ impl OracleCursor {
                     hidden: false,
                     default_sql: col.default_sql.clone(),
                     spelling: String::new(),
+                    declared: String::new(),
                 };
                 return Some(build_tab_col_row(all, &v.schema, &v.name, &synthetic, col_id));
             }

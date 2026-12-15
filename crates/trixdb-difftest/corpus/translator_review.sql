@@ -55,7 +55,15 @@ SELECT COUNT(*) FROM (SELECT p.name FROM people p, teams t WHERE p.team_id = t.i
 -- case: outer_join_marker_with_or_is_ora_01719
 -- source: translator_review::outer_join_marker_with_or_is_ora_01719
 SELECT p.name FROM people p, teams t WHERE p.team_id = t.id(+) OR p.id = 1
--- error: ORA-01719
+# Oracle 23ai reports ORA-25556; 11g reports ORA-01719 (see expected-failures.oracle-11.txt).
+-- error: ORA-25556
+-- end
+
+-- case: outer_join_marker_on_every_or_operand
+-- source: oracle 23ai probe
+SELECT COUNT(*) FROM people p, teams t WHERE p.team_id = t.id(+) AND (t.id(+) = 1 OR t.name(+) = 'zz')
+-- expect:
+4
 -- end
 
 -- case: full_join_in_subquery

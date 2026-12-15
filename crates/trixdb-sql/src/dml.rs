@@ -28,7 +28,7 @@ use crate::rowstore::{
     delete_row_and_indexes, find_or_create_partition, partitions_for_scan, scan_table_rows,
     write_row_and_indexes_visible,
 };
-use crate::values::{coerce_value, localize};
+use crate::values::{coerce_column, localize};
 
 /// Distinguishes how an INSERT input cell was supplied (Q2.1). The states
 /// matter even when the evaluated value is NULL: only omitted columns and the
@@ -365,7 +365,7 @@ impl VirtualColumns {
             .iter()
             .map(|(index, expr)| {
                 let value = expr.eval(&row, None)?;
-                Ok((*index, coerce_value(value, &table.columns[*index].data_type)?))
+                Ok((*index, coerce_column(value, &table.columns[*index])?))
             })
             .collect();
         *values = row.values;
@@ -526,7 +526,7 @@ impl InsertProgram {
             match supplied.filter(|value| !generates(value)) {
                 Some(value) => {
                     let value = localize(value.clone(), &column.data_type, self.offset_minutes)?;
-                    row[index] = coerce_value(value, &column.data_type)?;
+                    row[index] = coerce_column(value, column)?;
                     if let Some((_, sequence)) = auto
                         && let Some(explicit) = row[index].as_i64_lossless()
                         && explicit > 0
@@ -546,7 +546,7 @@ impl InsertProgram {
                             .first()
                             .expect("one in one out")
                             .eval(&Row::new(Vec::new()), None)?;
-                        row[index] = coerce_value(value, &column.data_type)?;
+                        row[index] = coerce_column(value, column)?;
                         if auto.is_some() && sequence_currval.generated_id.is_none() {
                             sequence_currval.generated_id = row[index]
                                 .as_i64_lossless()
@@ -802,8 +802,8 @@ pub(crate) fn update_tracked(
         || update.returning.is_some()
         || update.output.is_some()
         || update.or.is_some()
-        || !update.order_by.is_empty()
-        || update.limit.is_some()
+        || (config.dialect != crate::Dialect::MySql
+            && (!update.order_by.is_empty() || update.limit.is_some()))
     {
         return Err(DbError::Unsupported(
             "unsupported UPDATE form for embedded Oracle v1".into(),
@@ -837,6 +837,7 @@ pub(crate) fn update_tracked(
         .as_ref()
         .map(|expr| binder.bind(expr, &scope))
         .transpose()?;
+    let (order_keys, row_limit) = bind_order_limit(&mut binder, &scope, &update.order_by, update.limit.as_ref())?;
     binder.allow_scalar_subqueries = false;
     let captures = std::mem::take(&mut binder.scalar_subqueries);
     // Resolve sequence identities in assignment values once per statement.
@@ -918,6 +919,21 @@ pub(crate) fn update_tracked(
             &env.cancel,
         )?
     };
+    let rows = if order_keys.is_empty() && row_limit.is_none() {
+        rows
+    } else {
+        order_and_limit(
+            rows,
+            |located| Row::new(located.values.clone()),
+            |expr, row| match &mut subq_eval {
+                Some(eval) => eval.eval(txn, expr, row),
+                None => expr.eval(row, None),
+            },
+            predicate.as_ref(),
+            &order_keys,
+            row_limit,
+        )?
+    };
     let mut constraints = crate::constraints::Statement::new(catalog, &table)?;
     if let Some(triggers) = &triggers {
         triggers.statement(txn, &table, TriggerTiming::Before, TriggerEvent::Update, &changed)?;
@@ -965,7 +981,7 @@ pub(crate) fn update_tracked(
             };
             let data_type = &table.columns[*column_idx].data_type;
             let value = localize(value, data_type, config.time_zone_minutes)?;
-            new_values[*column_idx] = coerce_value(value, data_type)?;
+            new_values[*column_idx] = coerce_column(value, &table.columns[*column_idx])?;
         }
         if let Some(triggers) = &triggers {
             triggers.row(
@@ -1013,7 +1029,10 @@ pub(crate) fn update_tracked(
                 Some(&mut new_values.clone()),
             )?;
         }
-        affected += 1;
+        // MySQL reports the rows an UPDATE changed, Oracle the rows it matched.
+        if config.dialect != crate::Dialect::MySql || new_values != located.values {
+            affected += 1;
+        }
     }
     constraints.finish(txn, &env.cancel)?;
     if let Some(triggers) = &triggers {
@@ -1052,8 +1071,8 @@ pub(crate) fn delete_tracked(
     if delete.returning.is_some()
         || delete.output.is_some()
         || delete.using.is_some()
-        || !delete.order_by.is_empty()
-        || delete.limit.is_some()
+        || (config.dialect != crate::Dialect::MySql
+            && (!delete.order_by.is_empty() || delete.limit.is_some()))
         || !delete.tables.is_empty()
     {
         return Err(DbError::Unsupported(
@@ -1076,6 +1095,7 @@ pub(crate) fn delete_tracked(
         .as_ref()
         .map(|expr| binder.bind(expr, &scope))
         .transpose()?;
+    let (order_keys, row_limit) = bind_order_limit(&mut binder, &scope, &delete.order_by, delete.limit.as_ref())?;
     binder.allow_scalar_subqueries = false;
     let captures = std::mem::take(&mut binder.scalar_subqueries);
     let scan_predicate = predicate.as_ref().and_then(strip_subquery_conjuncts);
@@ -1114,6 +1134,21 @@ pub(crate) fn delete_tracked(
             &partitions,
             scan_predicate.as_ref(),
             cancel,
+        )?
+    };
+    let rows = if order_keys.is_empty() && row_limit.is_none() {
+        rows
+    } else {
+        order_and_limit(
+            rows,
+            |located| Row::new(located.values.clone()),
+            |expr, row| match &mut subq_eval {
+                Some(eval) => eval.eval(txn, expr, row),
+                None => expr.eval(row, None),
+            },
+            predicate.as_ref(),
+            &order_keys,
+            row_limit,
         )?
     };
     let mut constraints = crate::constraints::Statement::new(catalog, &table)?;
@@ -1186,6 +1221,70 @@ pub(crate) fn delete_tracked(
     Ok((table.id, affected))
 }
 
+/// Bind the `ORDER BY` keys and `LIMIT` of a MySQL `UPDATE`/`DELETE`.
+#[allow(clippy::type_complexity)]
+fn bind_order_limit(
+    binder: &mut Binder<'_>,
+    scope: &crate::expr::Scope,
+    order_by: &[sqlparser::ast::OrderByExpr],
+    limit: Option<&sqlparser::ast::Expr>,
+) -> Result<(Vec<(crate::expr::BoundExpr, bool)>, Option<u64>), DbError> {
+    let mut keys = Vec::new();
+    for order in order_by {
+        keys.push((binder.bind(&order.expr, scope)?, order.options.asc == Some(false)));
+    }
+    let limit = match limit {
+        None => None,
+        Some(expr) => match binder.bind(expr, scope)?.eval(&Row::new(Vec::new()), None)? {
+            Value::Int64(n) if n >= 0 => Some(n as u64),
+            _ => return Err(DbError::Syntax("LIMIT must be a non-negative integer".into())),
+        },
+    };
+    Ok((keys, limit))
+}
+
+/// Keep the rows that pass `predicate`, ordered by `order` (MySQL sorts NULL
+/// lowest), and at most `limit` of them.
+fn order_and_limit<T>(
+    rows: Vec<T>,
+    row_of: impl Fn(&T) -> Row,
+    mut eval: impl FnMut(&crate::expr::BoundExpr, &Row) -> Result<Value, DbError>,
+    predicate: Option<&crate::expr::BoundExpr>,
+    order: &[(crate::expr::BoundExpr, bool)],
+    limit: Option<u64>,
+) -> Result<Vec<T>, DbError> {
+    let mut keyed = Vec::new();
+    for item in rows {
+        let row = row_of(&item);
+        if let Some(predicate) = predicate
+            && eval(predicate, &row)?.truthy() != Some(true)
+        {
+            continue;
+        }
+        let keys = order
+            .iter()
+            .map(|(expr, _)| eval(expr, &row))
+            .collect::<Result<Vec<_>, _>>()?;
+        keyed.push((keys, item));
+    }
+    keyed.sort_by(|a, b| {
+        for (at, (_, descending)) in order.iter().enumerate() {
+            let mut ordering = a.0[at].cmp_sort(&b.0[at], true);
+            if *descending {
+                ordering = ordering.reverse();
+            }
+            if ordering != std::cmp::Ordering::Equal {
+                return ordering;
+            }
+        }
+        std::cmp::Ordering::Equal
+    });
+    if let Some(limit) = limit {
+        keyed.truncate(usize::try_from(limit).unwrap_or(usize::MAX));
+    }
+    Ok(keyed.into_iter().map(|(_, item)| item).collect())
+}
+
 fn single_write_table(
     table: &TableWithJoins,
     catalog: &crate::catalog::CatalogState,
@@ -1235,9 +1334,11 @@ fn insert_arity_error(config: &SessionConfig, found: usize, expected: usize) -> 
             }
         }
     } else {
-        DbError::TypeMismatch(format!(
-            "INSERT row has {found} values but target expects {expected}"
-        ))
+        // ER_WRONG_VALUE_COUNT_ON_ROW.
+        DbError::Mysql {
+            code: 1136,
+            message: "Column count doesn't match value count at row 1".into(),
+        }
     }
 }
 
@@ -2370,7 +2471,7 @@ pub(crate) fn merge_tracked(
                             None => expr.eval(&combined_row, None)?,
                         };
                         new_values[*col_idx] =
-                            coerce_value(val, &table.columns[*col_idx].data_type)?;
+                            coerce_column(val, &table.columns[*col_idx])?;
                     }
 
                     virtuals.apply(&table, &mut new_values)?;

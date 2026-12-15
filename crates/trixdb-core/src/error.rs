@@ -118,6 +118,10 @@ pub enum DbError {
     /// no dialect-neutral variant.
     #[error("ORA-{code:05}: {message}")]
     Oracle { code: u32, message: String },
+    /// A MySQL error identified by its own number, for conditions that have
+    /// no dialect-neutral variant.
+    #[error("{message}")]
+    Mysql { code: u16, message: String },
 }
 
 impl From<std::io::Error> for DbError {

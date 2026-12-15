@@ -16,7 +16,8 @@ fn float_two_pow_63_is_rejected_everywhere() {
     for backend in [Backend::Memory, Backend::File] {
         let fixture = Fixture::new(backend);
         let mut s = fixture.engine.session(SessionConfig::mysql());
-        s.execute("CREATE TABLE t(id INTEGER PRIMARY KEY, v INTEGER)", &[])
+        // BIGINT is the i64 domain; MySQL INTEGER is 32-bit (see the next tests).
+        s.execute("CREATE TABLE t(id BIGINT PRIMARY KEY, v BIGINT)", &[])
             .unwrap();
         let two_pow_63 = Value::Float64(9223372036854775808.0);
         let outcome = s
@@ -43,6 +44,41 @@ fn float_two_pow_63_is_rejected_everywhere() {
             valid.is_ok(),
             "{backend:?}: adjacent representable float must be accepted: {valid:?}"
         );
+        s.execute("ROLLBACK", &[]).unwrap();
+    }
+}
+
+/// MySQL INTEGER is the 32-bit domain: the range check precedes any cast, with
+/// exact integral floats accepted at the limits and the next value rejected.
+#[test]
+fn mysql_int_and_unsigned_limits_reject_before_lossy_cast() {
+    for backend in [Backend::Memory, Backend::File] {
+        let fixture = Fixture::new(backend);
+        let mut s = fixture.engine.session(SessionConfig::mysql());
+        s.execute("CREATE TABLE i(id INTEGER PRIMARY KEY)", &[]).unwrap();
+        s.execute("CREATE TABLE u(id BIGINT UNSIGNED PRIMARY KEY)", &[]).unwrap();
+        let put = |s: &mut trixdb_sql::Session, table: &str, v: Value| {
+            s.execute(&format!("INSERT INTO {table} VALUES(:1)"), &[v])
+        };
+        for (value, ok) in [
+            (2147483647.0, true),
+            (-2147483648.0, true),
+            (2147483648.0, false),
+            (-2147483649.0, false),
+            (9223372036854775808.0, false),
+        ] {
+            let outcome = put(&mut s, "i", Value::Float64(value));
+            assert_eq!(outcome.is_ok(), ok, "{backend:?}: INTEGER {value}: {outcome:?}");
+        }
+        for (value, ok) in [
+            (9223372036854775808.0, true),
+            (18446744073709549568.0, true), // 2^64 - 2048, the largest float below 2^64
+            (18446744073709551616.0, false),
+            (-1.0, false),
+        ] {
+            let outcome = put(&mut s, "u", Value::Float64(value));
+            assert_eq!(outcome.is_ok(), ok, "{backend:?}: BIGINT UNSIGNED {value}: {outcome:?}");
+        }
         s.execute("ROLLBACK", &[]).unwrap();
     }
 }

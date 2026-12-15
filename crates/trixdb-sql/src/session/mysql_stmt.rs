@@ -34,7 +34,17 @@ impl Session {
         &mut self,
         sql: &str,
     ) -> Result<Option<Execution>, DbError> {
-        if !matches!(first_keyword(sql).as_str(), "SET" | "USE" | "DESCRIBE" | "DESC" | "SHOW") {
+        let keyword = first_keyword(sql);
+        let database_ddl = matches!(keyword.as_str(), "CREATE" | "DROP") && {
+            let mut words = sql.split_whitespace().skip(1);
+            matches!(
+                words.next().map(str::to_ascii_uppercase).as_deref(),
+                Some("DATABASE" | "SCHEMA")
+            )
+        };
+        if !database_ddl
+            && !matches!(keyword.as_str(), "SET" | "USE" | "DESCRIBE" | "DESC" | "SHOW")
+        {
             return Ok(None);
         }
         let Ok(mut statements) = Parser::parse_sql(&MySqlDialect {}, sql) else {
@@ -100,6 +110,31 @@ impl Session {
                     .collect();
                 Ok(Some(self.session_rows(schema, rows)))
             }
+            Statement::CreateDatabase { db_name, if_not_exists, .. } => {
+                self.create_database(&db_name, if_not_exists)?;
+                Ok(Some(self.session_done()))
+            }
+            Statement::CreateSchema { schema_name, if_not_exists, .. } => {
+                let name = match &schema_name {
+                    sqlparser::ast::SchemaName::Simple(name) => name.clone(),
+                    other => {
+                        return Err(DbError::Unsupported(format!("CREATE SCHEMA form `{other}`")));
+                    }
+                };
+                self.create_database(&name, if_not_exists)?;
+                Ok(Some(self.session_done()))
+            }
+            Statement::Drop {
+                object_type: sqlparser::ast::ObjectType::Database | sqlparser::ast::ObjectType::Schema,
+                if_exists,
+                names,
+                ..
+            } => {
+                for name in &names {
+                    self.drop_database(name, if_exists)?;
+                }
+                Ok(Some(self.session_done()))
+            }
             Statement::ExplainTable { table_name, .. } => {
                 let target = name_text(&table_name);
                 self.execute(&format!("SHOW COLUMNS FROM {target}"), &[]).map(Some)
@@ -141,6 +176,74 @@ impl Session {
             .unwrap_or(Value::Null))
     }
 
+    /// `CREATE DATABASE`: register a namespace. MySQL DDL commits implicitly.
+    fn create_database(&mut self, name: &ObjectName, if_not_exists: bool) -> Result<(), DbError> {
+        let schema = crate::ident::object_last_name(name, crate::Dialect::MySql)?;
+        if self.txn.is_some() {
+            self.commit()?;
+        }
+        if self.mysql_database_exists(&schema) {
+            if if_not_exists {
+                return Ok(());
+            }
+            return Err(DbError::Mysql {
+                code: 1007,
+                message: format!("Can't create database '{}'; database exists", schema.to_lowercase()),
+            });
+        }
+        crate::catalog::ensure_namespace_registered(
+            self.engine.storage(),
+            self.engine.catalog(),
+            &schema,
+        )?;
+        Ok(())
+    }
+
+    /// `DROP DATABASE`. Only an empty namespace is dropped, in one validated
+    /// catalog mutation. Dropping a populated one would need every table, view,
+    /// index, trigger, grant and dependency removed atomically; the earlier
+    /// implementation issued one committing DROP per object, so a failure in
+    /// the middle left a half-dropped database. It is refused until G38 can do
+    /// it atomically (see review/architecture-v2/results/G02.md).
+    fn drop_database(&mut self, name: &ObjectName, if_exists: bool) -> Result<(), DbError> {
+        let schema = crate::ident::object_last_name(name, crate::Dialect::MySql)?;
+        if self.txn.is_some() {
+            self.commit()?;
+        }
+        if !self.mysql_database_exists(&schema) || schema.eq_ignore_ascii_case("information_schema") {
+            if if_exists {
+                return Ok(());
+            }
+            return Err(DbError::Mysql {
+                code: 1008,
+                message: format!("Can't drop database '{}'; database doesn't exist", schema.to_lowercase()),
+            });
+        }
+        let holds_objects = {
+            let state = self.engine.catalog().pin();
+            state.views().any(|v| v.schema == schema) || state.tables().any(|t| t.schema == schema)
+        };
+        if holds_objects {
+            // ER_DB_DROP_RMDIR; nothing has been changed.
+            return Err(DbError::Mysql {
+                code: 1010,
+                message: format!(
+                    "Error dropping database '{}'; dropping a database that still holds tables or views is not supported yet (drop them first)",
+                    schema.to_lowercase()
+                ),
+            });
+        }
+        if self.config.schema == schema {
+            self.config.schema = "DEFAULT".into();
+            self.namespace_ensured = false;
+        }
+        crate::catalog::commit_metadata_mutation(self.engine.storage(), Some(self.engine.catalog()), |txn| {
+            crate::catalog::delete_namespace_in_txn(txn, &schema);
+            Ok(())
+        })?;
+        Ok(())
+    }
+
     fn mysql_databases(&self) -> Vec<String> {
         let mut names: Vec<String> = vec!["information_schema".into()];
         let state = self.engine.catalog().pin();
@@ -150,8 +253,9 @@ impl Session {
                 names.push(shown);
             }
         }
+        names.retain(|n| n != "default");
         let current = self.config.schema.to_lowercase();
-        if !names.contains(&current) {
+        if current != "default" && !names.contains(&current) {
             names.push(current);
         }
         names.sort();

@@ -2461,7 +2461,24 @@ fn pin_headings<'a>(query: &'a Query, ctx: &ReadContext<'_, '_>) -> std::borrow:
         }
     })
     .is_break();
-    if !mentions_rowid && !crate::routine::mentions_stored_function(query, ctx.catalog, ctx.config) {
+    // A WITH clause is inlined as derived tables, which would respell a
+    // subquery that names the CTE in the heading.
+    struct FindWith;
+    impl sqlparser::ast::Visitor for FindWith {
+        type Break = ();
+        fn pre_visit_query(&mut self, query: &Query) -> std::ops::ControlFlow<()> {
+            if query.with.is_some() {
+                std::ops::ControlFlow::Break(())
+            } else {
+                std::ops::ControlFlow::Continue(())
+            }
+        }
+    }
+    let mentions_with = sqlparser::ast::Visit::visit(query, &mut FindWith).is_break();
+    if !mentions_rowid
+        && !mentions_with
+        && !crate::routine::mentions_stored_function(query, ctx.catalog, ctx.config)
+    {
         return std::borrow::Cow::Borrowed(query);
     }
     struct Pin<'l> {
@@ -2547,6 +2564,66 @@ fn oracle_heading(text: &str, layout: &crate::params::BindLayout) -> String {
             out.replace_range(at..end, spelled);
         }
     }
+    out = out.replace("DBMS_LOB.\"SUBSTR\"", "DBMS_LOB.SUBSTR");
+    out = crate::json_clause::unfold_heading(&out);
+    unspell_keep(&out)
+}
+
+/// Undo the parser's respelling of `agg(x) KEEP (DENSE_RANK FIRST ORDER BY k)`
+/// as `KEEP_FIRST_AGG(x) WITHIN GROUP (ORDER BY k)`, in an already
+/// white-space-free heading.
+fn unspell_keep(heading: &str) -> String {
+    let mut out = String::with_capacity(heading.len());
+    let mut rest = heading;
+    'scan: while let Some(at) = rest.find("KEEP_") {
+        let tail = &rest[at + 5..];
+        let (rank, tail) = if let Some(t) = tail.strip_prefix("FIRST_") {
+            ("FIRST", t)
+        } else if let Some(t) = tail.strip_prefix("LAST_") {
+            ("LAST", t)
+        } else {
+            out.push_str(&rest[..at + 5]);
+            rest = &rest[at + 5..];
+            continue;
+        };
+        let word_start = at == 0 || !rest.as_bytes()[at - 1].is_ascii_alphanumeric() && rest.as_bytes()[at - 1] != b'_';
+        let Some(open) = tail.find('(') else { break };
+        let close_of = |text: &str, open: usize| -> Option<usize> {
+            let mut depth = 0i32;
+            let (mut literal, mut quoted) = (false, false);
+            for (i, c) in text.char_indices().skip_while(|(i, _)| *i < open) {
+                match c {
+                    '\'' if !quoted => literal = !literal,
+                    '"' if !literal => quoted = !quoted,
+                    '(' if !literal && !quoted => depth += 1,
+                    ')' if !literal && !quoted => {
+                        depth -= 1;
+                        if depth == 0 {
+                            return Some(i);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            None
+        };
+        if let (true, Some(call_close)) = (word_start, close_of(tail, open)) {
+            let after = &tail[call_close + 1..];
+            if let Some(order) = after.strip_prefix("WITHINGROUP(")
+                && let Some(clause_close) = close_of(after, "WITHINGROUP".len())
+                && let Some(key) = order[..clause_close - "WITHINGROUP(".len()].strip_prefix("ORDERBY")
+            {
+                out.push_str(&rest[..at]);
+                out.push_str(&tail[..=call_close]);
+                out.push_str(&format!("KEEP(DENSE_RANK{rank}ORDERBY{key})"));
+                rest = &after[clause_close + 1..];
+                continue 'scan;
+            }
+        }
+        out.push_str(&rest[..at + 5]);
+        rest = &rest[at + 5..];
+    }
+    out.push_str(rest);
     out
 }
 

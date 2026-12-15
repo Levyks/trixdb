@@ -14,7 +14,7 @@ use trixdb_storage::Transaction;
 
 use crate::catalog::{CatalogState, ProgramUnitKind, TableDef};
 use crate::plsql::{TriggerEvent, TriggerHeader, TriggerTiming};
-use crate::values::coerce_value;
+use crate::values::coerce_column;
 
 /// Runs one trigger body against row images given as `(COLUMN, value)` pairs
 /// and returns the `NEW` image the body left behind.
@@ -158,7 +158,7 @@ impl<'a> TableTriggers<'a> {
                         .iter()
                         .position(|column| !column.hidden && column.name.to_uppercase() == name)
                     {
-                        values[index] = coerce_value(value, &table.columns[index].data_type)?;
+                        values[index] = coerce_column(value, &table.columns[index])?;
                     }
                 }
             }

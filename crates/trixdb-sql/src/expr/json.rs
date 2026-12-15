@@ -26,6 +26,33 @@ enum Step {
     AnyMember,
     Element(usize),
     AnyElement,
+    /// `?( condition )`: keep the nodes the condition holds for.
+    Filter(Box<Cond>),
+}
+
+/// A filter condition of a path.
+enum Cond {
+    Cmp(Operand, CmpOp, Operand),
+    And(Box<Cond>, Box<Cond>),
+    Or(Box<Cond>, Box<Cond>),
+    Not(Box<Cond>),
+    Exists(Vec<Step>),
+}
+
+enum Operand {
+    /// `@` followed by steps, relative to the node under test.
+    Path(Vec<Step>),
+    Lit(Json),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CmpOp {
+    Eq,
+    Ne,
+    Lt,
+    Le,
+    Gt,
+    Ge,
 }
 
 fn invalid_path(path: &str) -> DbError {
@@ -36,12 +63,21 @@ fn invalid_path(path: &str) -> DbError {
 }
 
 fn parse_path(path: &str) -> Result<Vec<Step>, DbError> {
-    let mut rest = path
+    let rest = path
         .trim()
         .strip_prefix('$')
         .ok_or_else(|| invalid_path(path))?;
+    let (steps, rest) = parse_steps(rest, path)?;
+    if !rest.trim().is_empty() {
+        return Err(invalid_path(path));
+    }
+    Ok(steps)
+}
+
+/// The steps at the start of `rest`, and what follows them.
+fn parse_steps<'t>(mut rest: &'t str, path: &'t str) -> Result<(Vec<Step>, &'t str), DbError> {
     let mut steps = Vec::new();
-    while !rest.is_empty() {
+    while !rest.trim_start().is_empty() {
         rest = rest.trim_start();
         if let Some(after) = rest.strip_prefix('.') {
             let after = after.trim_start();
@@ -53,8 +89,10 @@ fn parse_path(path: &str) -> Result<Vec<Step>, DbError> {
                 steps.push(Step::Member(name.to_string()));
                 rest = after;
             } else {
-                let end = after.find(['.', '[']).unwrap_or(after.len());
-                let name = after[..end].trim_end();
+                let end = after
+                    .find(|c: char| !(c.is_alphanumeric() || matches!(c, '_' | '$' | '#')))
+                    .unwrap_or(after.len());
+                let name = &after[..end];
                 if name.is_empty() {
                     return Err(invalid_path(path));
                 }
@@ -70,11 +108,185 @@ fn parse_path(path: &str) -> Result<Vec<Step>, DbError> {
                 Step::Element(index.parse().map_err(|_| invalid_path(path))?)
             });
             rest = after;
+        } else if let Some(after) = rest.strip_prefix('?') {
+            let after = after.trim_start().strip_prefix('(').ok_or_else(|| invalid_path(path))?;
+            let mut parser = CondParser { rest: after, path };
+            let cond = parser.or()?;
+            rest = parser
+                .rest
+                .trim_start()
+                .strip_prefix(')')
+                .ok_or_else(|| invalid_path(path))?;
+            steps.push(Step::Filter(Box::new(cond)));
         } else {
-            return Err(invalid_path(path));
+            break;
         }
     }
-    Ok(steps)
+    Ok((steps, rest))
+}
+
+struct CondParser<'t> {
+    rest: &'t str,
+    path: &'t str,
+}
+
+impl<'t> CondParser<'t> {
+    fn eat(&mut self, token: &str) -> bool {
+        let trimmed = self.rest.trim_start();
+        match trimmed.strip_prefix(token) {
+            Some(after) => {
+                self.rest = after;
+                true
+            }
+            None => false,
+        }
+    }
+
+    fn or(&mut self) -> Result<Cond, DbError> {
+        let mut left = self.and()?;
+        while self.eat("||") {
+            left = Cond::Or(Box::new(left), Box::new(self.and()?));
+        }
+        Ok(left)
+    }
+
+    fn and(&mut self) -> Result<Cond, DbError> {
+        let mut left = self.unary()?;
+        while self.eat("&&") {
+            left = Cond::And(Box::new(left), Box::new(self.unary()?));
+        }
+        Ok(left)
+    }
+
+    fn unary(&mut self) -> Result<Cond, DbError> {
+        let trimmed = self.rest.trim_start();
+        if trimmed.starts_with('!') && !trimmed.starts_with("!=") {
+            self.eat("!");
+            return Ok(Cond::Not(Box::new(self.unary()?)));
+        }
+        if self.eat("(") {
+            let inner = self.or()?;
+            if !self.eat(")") {
+                return Err(invalid_path(self.path));
+            }
+            return Ok(inner);
+        }
+        if trimmed.len() >= 6
+            && trimmed[..6].eq_ignore_ascii_case("exists")
+            && trimmed[6..].trim_start().starts_with('(')
+        {
+            self.rest = trimmed[6..].trim_start();
+            self.eat("(");
+            let operand = self.operand()?;
+            if !self.eat(")") {
+                return Err(invalid_path(self.path));
+            }
+            return match operand {
+                Operand::Path(steps) => Ok(Cond::Exists(steps)),
+                Operand::Lit(_) => Err(invalid_path(self.path)),
+            };
+        }
+        let left = self.operand()?;
+        let op = if self.eat("==") || self.eat("=") && !self.rest.starts_with('=') {
+            CmpOp::Eq
+        } else if self.eat("!=") || self.eat("<>") {
+            CmpOp::Ne
+        } else if self.eat("<=") {
+            CmpOp::Le
+        } else if self.eat(">=") {
+            CmpOp::Ge
+        } else if self.eat("<") {
+            CmpOp::Lt
+        } else if self.eat(">") {
+            CmpOp::Gt
+        } else {
+            return match left {
+                Operand::Path(steps) => Ok(Cond::Exists(steps)),
+                Operand::Lit(_) => Err(invalid_path(self.path)),
+            };
+        };
+        let right = self.operand()?;
+        Ok(Cond::Cmp(left, op, right))
+    }
+
+    fn operand(&mut self) -> Result<Operand, DbError> {
+        let trimmed = self.rest.trim_start();
+        if let Some(after) = trimmed.strip_prefix('@') {
+            let (steps, rest) = parse_steps(after, self.path)?;
+            self.rest = rest;
+            return Ok(Operand::Path(steps));
+        }
+        if let Some(after) = trimmed.strip_prefix('"') {
+            let (text, rest) = after.split_once('"').ok_or_else(|| invalid_path(self.path))?;
+            self.rest = rest;
+            return Ok(Operand::Lit(Json::String(text.to_string())));
+        }
+        if let Some(after) = trimmed.strip_prefix('\'') {
+            let (text, rest) = after.split_once('\'').ok_or_else(|| invalid_path(self.path))?;
+            self.rest = rest;
+            return Ok(Operand::Lit(Json::String(text.to_string())));
+        }
+        let end = trimmed
+            .find(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '+' | '_')))
+            .unwrap_or(trimmed.len());
+        let word = &trimmed[..end];
+        let lit = match word {
+            "true" => Json::Bool(true),
+            "false" => Json::Bool(false),
+            "null" => Json::Null,
+            _ => serde_json::from_str::<Json>(word)
+                .ok()
+                .filter(Json::is_number)
+                .ok_or_else(|| invalid_path(self.path))?,
+        };
+        self.rest = &trimmed[end..];
+        Ok(Operand::Lit(lit))
+    }
+}
+
+fn holds(cond: &Cond, node: &Json) -> bool {
+    match cond {
+        Cond::And(a, b) => holds(a, node) && holds(b, node),
+        Cond::Or(a, b) => holds(a, node) || holds(b, node),
+        Cond::Not(inner) => !holds(inner, node),
+        Cond::Exists(steps) => !select(node, steps).is_empty(),
+        Cond::Cmp(left, op, right) => {
+            let values = |operand: &Operand| -> Vec<Json> {
+                match operand {
+                    Operand::Path(steps) => select(node, steps).into_iter().cloned().collect(),
+                    Operand::Lit(lit) => vec![lit.clone()],
+                }
+            };
+            let (lefts, rights) = (values(left), values(right));
+            lefts
+                .iter()
+                .any(|l| rights.iter().any(|r| compare_json(l, *op, r)))
+        }
+    }
+}
+
+fn compare_json(left: &Json, op: CmpOp, right: &Json) -> bool {
+    use std::cmp::Ordering;
+    let ordering = match (left, right) {
+        (Json::Number(a), Json::Number(b)) => a.as_f64().partial_cmp(&b.as_f64()),
+        (Json::String(a), Json::String(b)) => Some(a.cmp(b)),
+        (Json::Bool(a), Json::Bool(b)) => Some(a.cmp(b)),
+        (Json::Null, Json::Null) => Some(Ordering::Equal),
+        _ => None,
+    };
+    match (ordering, op) {
+        (None, CmpOp::Ne) => !matches!(
+            (left, right),
+            (Json::Number(_), Json::Number(_))
+        ) && std::mem::discriminant(left) != std::mem::discriminant(right),
+        (None, _) => false,
+        (Some(o), CmpOp::Eq) => o == Ordering::Equal,
+        (Some(o), CmpOp::Ne) => o != Ordering::Equal,
+        (Some(o), CmpOp::Lt) => o == Ordering::Less,
+        (Some(o), CmpOp::Le) => o != Ordering::Greater,
+        (Some(o), CmpOp::Gt) => o == Ordering::Greater,
+        (Some(o), CmpOp::Ge) => o != Ordering::Less,
+    }
 }
 
 fn select<'a>(doc: &'a Json, steps: &[Step]) -> Vec<&'a Json> {
@@ -89,6 +301,10 @@ fn select<'a>(doc: &'a Json, steps: &[Step]) -> Vec<&'a Json> {
                 // A non-array is an array of itself.
                 (Step::Element(0), other) => next.push(other),
                 (Step::AnyElement, Json::Array(items)) => next.extend(items),
+                (Step::Filter(cond), Json::Array(items)) => {
+                    next.extend(items.iter().filter(|item| holds(cond, item)));
+                }
+                (Step::Filter(cond), other) if holds(cond, other) => next.push(other),
                 _ => {}
             }
         }
@@ -147,12 +363,135 @@ fn unquote(text: &str) -> String {
     text.to_string()
 }
 
+fn json_error(code: u32, message: &str) -> DbError {
+    DbError::Oracle {
+        code,
+        message: message.into(),
+    }
+}
+
+/// `JSON_VALUE`, `JSON_QUERY` and `JSON_EXISTS` with their clauses: the third
+/// argument is the encoded spec, followed by the `DEFAULT` values it names.
+fn eval_spec(
+    func: JsonFunc,
+    args: &[BoundExpr],
+    row: &Row,
+    aggregate_values: Option<&[Value]>,
+) -> Result<Option<Value>, DbError> {
+    use crate::json_clause::{Act, Wrapper};
+    let Some(BoundExpr::Literal(Value::Varchar(encoded))) = args.get(2) else {
+        return Ok(None);
+    };
+    let Some((wrapper, on_empty, on_error)) = crate::json_clause::decode(encoded) else {
+        return Ok(None);
+    };
+    let mut defaults = args[3..].iter();
+    let default_empty = (on_empty == Act::Default).then(|| defaults.next()).flatten();
+    let default_error = (on_error == Act::Default).then(|| defaults.next()).flatten();
+    let name = match func {
+        JsonFunc::Value => "JSON_VALUE",
+        JsonFunc::Query => "JSON_QUERY",
+        _ => "JSON_EXISTS",
+    };
+    let fail = |act: Act, default: Option<&BoundExpr>, error: DbError| -> Result<Value, DbError> {
+        match act {
+            Act::Error => Err(error),
+            Act::Default => match default {
+                Some(expr) => expr.eval(row, aggregate_values),
+                None => Ok(Value::Null),
+            },
+            Act::EmptyArray if func == JsonFunc::Query => Ok(Value::Varchar("[]".into())),
+            Act::EmptyObject if func == JsonFunc::Query => Ok(Value::Varchar("{}".into())),
+            Act::True if func == JsonFunc::Exists => Ok(Value::Bool(true)),
+            Act::False if func == JsonFunc::Exists => Ok(Value::Bool(false)),
+            _ if func == JsonFunc::Exists => Ok(Value::Bool(false)),
+            _ => Ok(Value::Null),
+        }
+    };
+    let mut texts = Vec::with_capacity(2);
+    for arg in &args[..2] {
+        match arg.eval(row, aggregate_values)? {
+            Value::Null => {
+                return Ok(Some(if func == JsonFunc::Exists {
+                    Value::Bool(false)
+                } else {
+                    Value::Null
+                }));
+            }
+            Value::Varchar(text) => texts.push(text),
+            Value::Bytes(bytes) => texts.push(String::from_utf8_lossy(&bytes).into_owned()),
+            other => texts.push(crate::values::value_to_display_string(&other)),
+        }
+    }
+    let steps = parse_path(&texts[1])?;
+    let Ok(doc) = serde_json::from_str::<Json>(&texts[0]) else {
+        return fail(on_error, default_error, json_error(40441, "JSON syntax error")).map(Some);
+    };
+    let matches = select(&doc, &steps);
+    let value = match func {
+        JsonFunc::Exists => Value::Bool(!matches.is_empty()),
+        JsonFunc::Value => match matches.as_slice() {
+            [] => fail(
+                on_empty,
+                default_empty,
+                json_error(40462, &format!("{name} evaluated to no value")),
+            )?,
+            [Json::String(s)] => Value::Varchar(s.clone()),
+            [Json::Number(n)] => Value::Varchar(n.to_string()),
+            [Json::Bool(b)] => Value::Varchar(b.to_string()),
+            [Json::Null] => Value::Null,
+            [_] => fail(
+                on_error,
+                default_error,
+                json_error(40456, &format!("{name} evaluated to non-scalar value")),
+            )?,
+            _ => fail(
+                on_error,
+                default_error,
+                json_error(40470, &format!("{name} evaluated to multiple values")),
+            )?,
+        },
+        JsonFunc::Query => {
+            let wrap = |items: &[&Json]| {
+                Value::Varchar(Json::Array(items.iter().map(|item| (*item).clone()).collect()).to_string())
+            };
+            match (wrapper, matches.as_slice()) {
+                (Wrapper::Unconditional, items) => wrap(items),
+                (Wrapper::Conditional, [one]) => Value::Varchar(one.to_string()),
+                (Wrapper::Conditional, items) => wrap(items),
+                (_, []) => fail(
+                    on_empty,
+                    default_empty,
+                    json_error(40462, &format!("{name} evaluated to no value")),
+                )?,
+                (_, [one]) => Value::Varchar(match one {
+                    Json::String(text) => text.clone(),
+                    other => other.to_string(),
+                }),
+                _ => fail(
+                    on_error,
+                    default_error,
+                    json_error(40480, "result of JSON_QUERY cannot be returned without array wrapper"),
+                )?,
+            }
+        }
+        _ => return Ok(None),
+    };
+    Ok(Some(value))
+}
+
 pub(super) fn eval(
     func: JsonFunc,
     args: &[BoundExpr],
     row: &Row,
     aggregate_values: Option<&[Value]>,
 ) -> Result<Value, DbError> {
+    if matches!(func, JsonFunc::Value | JsonFunc::Query | JsonFunc::Exists)
+        && args.len() > 2
+        && let Some(value) = eval_spec(func, args, row, aggregate_values)?
+    {
+        return Ok(value);
+    }
     let mut values = Vec::with_capacity(args.len());
     for arg in args {
         match arg.eval(row, aggregate_values)? {
@@ -200,6 +539,9 @@ pub(super) fn eval(
         },
         JsonFunc::Query => match matches.as_slice() {
             [node @ (Json::Object(_) | Json::Array(_))] => text(node.to_string()),
+            // Oracle 23ai returns a lone scalar as it is.
+            [Json::String(s)] => text(s.clone()),
+            [node @ (Json::Number(_) | Json::Bool(_))] => text(node.to_string()),
             _ => Value::Null,
         },
         JsonFunc::Extract => {

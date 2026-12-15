@@ -236,6 +236,16 @@ pub(crate) fn localize(
     })
 }
 
+/// Coerce to the column's canonical type, then hold the result to the type a
+/// MySQL client declared for it (integer width, `FLOAT`, `YEAR`).
+pub fn coerce_column(
+    value: Value,
+    column: &crate::catalog::ColumnDef,
+) -> Result<Value, DbError> {
+    let value = coerce_value(value, &column.data_type)?;
+    crate::mysql_type::enforce(&column.declared, column.display_spelling(), value)
+}
+
 /// Oracle integer spellings are `NUMBER(38,0)`; MySQL integers are machine
 /// integers.
 fn integer_type(dialect: Dialect) -> DataType {

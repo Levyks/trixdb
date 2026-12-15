@@ -398,3 +398,74 @@ impl Target for Oracle {
         Ok(Box::new(self.server.clone()))
     }
 }
+
+/// TrixDB behind its own TNS listener, read by the JDBC thin driver: the
+/// reference client of the Oracle server, so the wire is judged by the same
+/// decoder (INTERVAL, parenthesised set operations) that Oracle's own
+/// results go through.
+pub struct TnsJdbc {
+    bridge: Bridge,
+    template: Option<trixdb::MemoryTemplate>,
+}
+
+impl TnsJdbc {
+    pub fn new() -> Result<Self, String> {
+        Ok(Self {
+            bridge: Arc::new(Mutex::new(Pipe::start()?)),
+            template: None,
+        })
+    }
+}
+
+struct TnsJdbcEnv {
+    bridge: Bridge,
+    db: trixdb::Database,
+    handle: Option<trixdb::TnsHandle>,
+}
+
+#[async_trait]
+impl Env for TnsJdbcEnv {
+    async fn connect(&mut self) -> Result<Box<dyn Conn>, String> {
+        if self.handle.is_none() {
+            self.handle = Some(
+                self.db
+                    .serve_tns("127.0.0.1:0")
+                    .await
+                    .map_err(|e| e.to_string())?,
+            );
+        }
+        let address = self.handle.as_ref().ok_or("no listener")?.local_addr();
+        let url = format!("{address}/FREEPDB1");
+        let bridge = Arc::clone(&self.bridge);
+        let session = tokio::task::spawn_blocking(move || {
+            Session::open(&bridge, &url, SCHEMA, "trixdb")
+        })
+        .await
+        .map_err(|e| e.to_string())??;
+        Ok(Box::new(session))
+    }
+    async fn close(&mut self) {
+        if let Some(handle) = self.handle.take() {
+            handle.stop().await;
+        }
+    }
+}
+
+#[async_trait]
+impl Target for TnsJdbc {
+    fn name(&self) -> &str {
+        "tns-jdbc"
+    }
+    async fn prepare_group(&mut self, _group: &str, seed: &[String]) -> Result<(), String> {
+        self.template = Some(crate::target::template_of(seed).await?);
+        Ok(())
+    }
+    async fn env(&mut self, _dirty: bool) -> Result<Box<dyn Env>, String> {
+        let template = self.template.as_ref().ok_or("group not prepared")?;
+        Ok(Box::new(TnsJdbcEnv {
+            bridge: Arc::clone(&self.bridge),
+            db: template.fork().map_err(|e| e.to_string())?,
+            handle: None,
+        }))
+    }
+}

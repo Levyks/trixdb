@@ -54,6 +54,11 @@ pub struct ColumnDef {
     /// Empty means the spelling is the canonical key itself (older catalog
     /// objects predating capture, internal synthetic columns).
     pub spelling: String,
+    /// MySQL `COLUMN_TYPE` the column was declared with (`int`, `tinyint(1)`,
+    /// `char(5)`...); empty for columns created without a MySQL declaration.
+    /// The canonical `data_type` stays dialect-free; this is what MySQL
+    /// clients are shown and held to. See `crate::mysql_type`.
+    pub declared: String,
 }
 
 impl ColumnDef {
@@ -65,6 +70,7 @@ impl ColumnDef {
             hidden: false,
             default_sql: None,
             spelling: String::new(),
+            declared: String::new(),
         }
     }
 
@@ -87,6 +93,7 @@ impl ColumnDef {
             hidden: true,
             default_sql: None,
             spelling: String::new(),
+            declared: String::new(),
         }
     }
 }

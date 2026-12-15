@@ -4,7 +4,7 @@
 //! -- fixture: <Oracle SQL>          (file level, run on every target)
 //! -- case: <name>
 //! -- source: <file>::<case>         (provenance)
-//! -- setup: / -- setup?: / -- concurrent: <SQL>
+//! -- setup: / -- setup?: / -- concurrent: <SQL> / -- hold: <SQL>
 //! -- bind: int|float|str|null|bytes|date <value>
 //! <SQL>
 //! -- expect: … -- end | -- rows: N | -- rowcount: N | -- ok | -- error: ORA-nnnnn
@@ -30,6 +30,9 @@ pub enum Step {
     Tolerated(String),
     /// Runs on a second, committing session.
     Concurrent(String),
+    /// Runs on a second session that stays open, uncommitted, holding what
+    /// the statement locked while the case runs.
+    Hold(String),
 }
 
 #[derive(Clone, Debug)]
@@ -152,6 +155,7 @@ const KEYS: &[&str] = &[
     "-- setup:",
     "-- setup?:",
     "-- concurrent:",
+    "-- hold:",
     "-- bind:",
     "-- tag:",
     "-- verify:",
@@ -231,6 +235,8 @@ pub fn parse_group(name: &str, text: &str) -> Result<Group, String> {
                 case.setup.push(Step::Run(v.to_string()));
             } else if let Some(v) = directive(l, "concurrent") {
                 case.setup.push(Step::Concurrent(v.to_string()));
+            } else if let Some(v) = directive(l, "hold") {
+                case.setup.push(Step::Hold(v.to_string()));
             } else if let Some(v) = directive(l, "bind") {
                 case.binds.push(parse_bind(v).map_err(|e| format!("{at}: {e}"))?);
             } else if directive(l, "source").is_some() {

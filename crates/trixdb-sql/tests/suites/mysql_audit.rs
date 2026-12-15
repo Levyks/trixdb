@@ -83,7 +83,7 @@ fn mysql_columns_report_date_and_datetime() {
     assert_eq!(
         types,
         vec![
-            ("id".to_string(), "bigint".to_string()),
+            ("id".to_string(), "int".to_string()),
             ("d".to_string(), "date".to_string()),
             ("t".to_string(), "datetime".to_string()),
         ],
@@ -131,10 +131,9 @@ fn mysql_view_columns_appear_in_information_schema() {
             other => panic!("unexpected {other:?}"),
         })
         .collect();
-    // View-inferred column names are canonical keys Ã¢â‚¬â€ spelling capture for
-    // inferred view columns is a documented fidelity gap (tracked in the
-    // acceptance ledger); the audit defect was their total absence.
-    assert_eq!(names, vec!["ID".to_string(), "K".to_string()], "view columns must appear");
+    // View columns keep their written spelling (reference MariaDB 11.8.10 and
+    // MySQL 8.4.13 report `id`, `k`); the audit defect was their total absence.
+    assert_eq!(names, vec!["id".to_string(), "k".to_string()], "view columns must appear");
 }
 
 #[test]
@@ -212,7 +211,7 @@ fn mysql_show_columns_works_for_views_and_show_create_renders_fk_and_check() {
 
     let view_cols = rows_of(&mut session, "SHOW COLUMNS FROM v_child");
     assert_eq!(view_cols.len(), 2);
-    assert_eq!(view_cols[1][0], Value::Varchar("QTY_DEC".into()));
+    assert_eq!(view_cols[1][0], Value::Varchar("qty_dec".into()));
     assert_eq!(view_cols[1][1], Value::Varchar("decimal(10,2)".into()));
 
     let ddl_rows = rows_of(&mut session, "SHOW CREATE TABLE child_t");

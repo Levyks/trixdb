@@ -172,6 +172,24 @@ fn mysql_type_name(data_type: &DataType) -> &'static str {
     }
 }
 
+/// `COLUMN_TYPE`: the declared MySQL type, else the closest to the canonical one.
+fn column_type_of(column: &crate::catalog::ColumnDef) -> String {
+    if column.declared.is_empty() {
+        mysql_column_type(&column.data_type)
+    } else {
+        column.declared.clone()
+    }
+}
+
+/// `DATA_TYPE`: the declared type without width, modifiers or members.
+fn data_type_of(column: &crate::catalog::ColumnDef) -> String {
+    if column.declared.is_empty() {
+        return mysql_type_name(&column.data_type).to_string();
+    }
+    let base = column.declared.split(['(', ' ']).next().unwrap_or_default();
+    base.to_string()
+}
+
 fn mysql_column_type(data_type: &DataType) -> String {
     match data_type {
         DataType::Unsigned { .. } => format!("{} unsigned", mysql_type_name(data_type)),
@@ -198,6 +216,12 @@ fn mysql_column_type(data_type: &DataType) -> String {
         DataType::Bytes => "varbinary(65535)".to_string(),
         other => mysql_type_name(other).to_string(),
     }
+}
+
+/// How a database name is shown to MySQL clients: resolution keys are
+/// upper-case folded, so names read back in lower case.
+fn shown(schema: &str) -> String {
+    schema.to_lowercase()
 }
 
 fn v(text: impl Into<String>) -> Value {
@@ -299,7 +323,7 @@ fn build_column_row(
 ) -> Row {
     Row::new(vec![
         v("def"),
-        v(schema_name),
+        v(shown(schema_name)),
         v(object_spelling),
         v(column.display_spelling()),
         Value::Int64(ordinal),
@@ -309,7 +333,7 @@ fn build_column_row(
             .map(|d| v(d.clone()))
             .unwrap_or(Value::Null),
         v(if column.nullable { "YES" } else { "NO" }),
-        v(mysql_type_name(&column.data_type)),
+        v(data_type_of(column)),
         match column.data_type {
             DataType::Varchar { max_len: Some(len) } => Value::Int64(i64::from(len)),
             _ => Value::Null,
@@ -325,7 +349,7 @@ fn build_column_row(
             DataType::Decimal { scale: Some(s), .. } => Value::Int64(i64::from(s)),
             _ => Value::Null,
         },
-        v(mysql_column_type(&column.data_type)),
+        v(column_type_of(column)),
         v(key),
         v(""),
     ])
@@ -388,7 +412,7 @@ impl MysqlCursor {
                 for schema_name in visible_schemas(catalog, user, &ctx.session.schema, access_ref) {
                     static_rows.push(Row::new(vec![
                         v("def"),
-                        v(schema_name),
+                        v(shown(&schema_name)),
                         v("utf8mb4"),
                         v("utf8mb4_0900_ai_ci"),
                         Value::Null,
@@ -453,7 +477,7 @@ impl MysqlCursor {
                         self.idx += 1;
                         return Some(self.project(Row::new(vec![
                             v("def"),
-                            v(table.schema.clone()),
+                            v(shown(&table.schema)),
                             v(table.display_spelling()),
                             v("BASE TABLE"),
                             v("TrixDB"),
@@ -468,7 +492,7 @@ impl MysqlCursor {
                 self.idx += 1;
                 Some(Row::new(vec![
                     v("def"),
-                    v(view.schema.clone()),
+                    v(shown(&view.schema)),
                     v(view.display_spelling()),
                     v("VIEW"),
                     Value::Null,
@@ -481,7 +505,7 @@ impl MysqlCursor {
                 self.idx += 1;
                 Some(Row::new(vec![
                     v("def"),
-                    v(view.schema.clone()),
+                    v(shown(&view.schema)),
                     v(view.display_spelling()),
                     v(view.query_sql.clone()),
                     v("NONE"),
@@ -571,10 +595,10 @@ impl MysqlCursor {
             let column = &table.columns[index_column.column_idx];
             return Some(Row::new(vec![
                 v("def"),
-                v(table.schema.clone()),
+                v(shown(&table.schema)),
                 v(table.display_spelling()),
                 Value::Int64(if index.unique { 0 } else { 1 }),
-                v(table.schema.clone()),
+                v(shown(&table.schema)),
                 v(index_display_name(index)),
                 Value::Int64(seq),
                 v(column.display_spelling()),
@@ -600,9 +624,9 @@ impl MysqlCursor {
                         };
                         return Some(Row::new(vec![
                             v("def"),
-                            v(table.schema.clone()),
+                            v(shown(&table.schema)),
                             v(constraint_index_name(index)),
-                            v(table.schema.clone()),
+                            v(shown(&table.schema)),
                             v(table.display_spelling()),
                             v(constraint_type),
                         ]));
@@ -615,9 +639,9 @@ impl MysqlCursor {
                         self.sub_idx += 1;
                         return Some(Row::new(vec![
                             v("def"),
-                            v(table.schema.clone()),
+                            v(shown(&table.schema)),
                             v(check.name.clone()),
-                            v(table.schema.clone()),
+                            v(shown(&table.schema)),
                             v(table.display_spelling()),
                             v("CHECK"),
                         ]));
@@ -630,9 +654,9 @@ impl MysqlCursor {
                         self.sub_idx += 1;
                         return Some(Row::new(vec![
                             v("def"),
-                            v(table.schema.clone()),
+                            v(shown(&table.schema)),
                             v(fk.name.clone()),
-                            v(table.schema.clone()),
+                            v(shown(&table.schema)),
                             v(table.display_spelling()),
                             v("FOREIGN KEY"),
                         ]));
@@ -670,10 +694,10 @@ impl MysqlCursor {
                 let column = &table.columns[index_column.column_idx];
                 return Some(Row::new(vec![
                     v("def"),
-                    v(table.schema.clone()),
+                    v(shown(&table.schema)),
                     v(constraint_index_name(index)),
                     v("def"),
-                    v(table.schema.clone()),
+                    v(shown(&table.schema)),
                     v(table.display_spelling()),
                     v(column.display_spelling()),
                     Value::Int64(pos),
@@ -711,14 +735,14 @@ impl MysqlCursor {
                 .unwrap_or(Value::Null);
             return Some(Row::new(vec![
                 v("def"),
-                v(table.schema.clone()),
+                v(shown(&table.schema)),
                 v(fk.name.clone()),
                 v("def"),
-                v(table.schema.clone()),
+                v(shown(&table.schema)),
                 v(table.display_spelling()),
                 v(column.display_spelling()),
                 Value::Int64(pos),
-                v(fk.parent_schema.clone()),
+                v(shown(&fk.parent_schema)),
                 v(parent_table_spelling),
                 parent_col_spelling,
             ]));
@@ -892,7 +916,7 @@ pub fn execute_show(
             }
             let filter = like_filter(show_options)?;
             let schema = session_schema.to_string();
-            let column_name = format!("Tables_in_{schema}");
+            let column_name = format!("Tables_in_{}", shown(&schema));
             let mut columns = vec![meta(&column_name, varchar())];
             if *full {
                 columns.push(meta("Table_type", varchar()));
@@ -981,7 +1005,7 @@ pub fn execute_show(
                     };
                     rows.push(Row::new(vec![
                         v(column.display_spelling()),
-                        v(mysql_column_type(&column.data_type)),
+                        v(column_type_of(column)),
                         v(if column.nullable { "YES" } else { "NO" }),
                         v(key),
                         column
@@ -1001,7 +1025,7 @@ pub fn execute_show(
                     }
                     rows.push(Row::new(vec![
                         v(column.display_spelling()),
-                        v(mysql_column_type(&column.data_type)),
+                        v(column_type_of(column)),
                         v(if column.nullable { "YES" } else { "NO" }),
                         v(""),
                         column
@@ -1034,7 +1058,7 @@ pub fn execute_show(
                 let mut line = format!(
                     "  `{}` {}",
                     column.display_spelling(),
-                    mysql_column_type(&column.data_type)
+                    column_type_of(column)
                 );
                 if !column.nullable {
                     line.push_str(" NOT NULL");

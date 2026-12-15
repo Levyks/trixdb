@@ -11,13 +11,36 @@
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(feature = "test-support")]
+use std::sync::atomic::AtomicI64;
+
+/// Shared state of one statement generation.
+#[derive(Debug)]
+pub(crate) struct CancelFlag {
+    cancelled: AtomicBool,
+    /// Polls remaining before the generation cancels itself. Only a test
+    /// control arms it (see [`CancelHandle::cancel_after_polls`]); absent from
+    /// production builds.
+    #[cfg(feature = "test-support")]
+    polls_left: AtomicI64,
+}
+
+impl CancelFlag {
+    fn new() -> Self {
+        Self {
+            cancelled: AtomicBool::new(false),
+            #[cfg(feature = "test-support")]
+            polls_left: AtomicI64::new(i64::MAX),
+        }
+    }
+}
 
 use trixdb_core::DbError;
 
 /// Cheaply cloneable cancellation token polled by executors.
 #[derive(Clone, Default)]
 pub struct Cancel {
-    flag: Option<Arc<AtomicBool>>,
+    flag: Option<Arc<CancelFlag>>,
 }
 
 impl Cancel {
@@ -29,7 +52,7 @@ impl Cancel {
 
     /// A fresh cancellable token paired with its signalling half.
     pub fn new() -> (Self, CancelSignal) {
-        let flag = Arc::new(AtomicBool::new(false));
+        let flag = Arc::new(CancelFlag::new());
         (
             Self {
                 flag: Some(flag.clone()),
@@ -42,10 +65,10 @@ impl Cancel {
     pub fn is_cancelled(&self) -> bool {
         self.flag
             .as_ref()
-            .is_some_and(|flag| flag.load(Ordering::Relaxed))
+            .is_some_and(|flag| flag.cancelled.load(Ordering::Relaxed))
     }
 
-    pub(crate) fn flag_arc(&self) -> Option<Arc<AtomicBool>> {
+    pub(crate) fn flag_arc(&self) -> Option<Arc<CancelFlag>> {
         self.flag.clone()
     }
 
@@ -53,6 +76,14 @@ impl Cancel {
     /// examined rows and at batch boundaries.
     #[inline]
     pub fn check(&self) -> Result<(), DbError> {
+        #[cfg(feature = "test-support")]
+        if let Some(flag) = &self.flag
+            && flag.polls_left.fetch_sub(1, Ordering::Relaxed) <= 1
+        {
+            // A generation armed by a test cancels at the poll where its
+            // budget runs out, never at a timing point.
+            flag.cancelled.store(true, Ordering::Relaxed);
+        }
         if self.is_cancelled() {
             Err(DbError::Cancelled)
         } else {
@@ -63,12 +94,12 @@ impl Cancel {
 
 /// The signalling half of a [`Cancel`] token.
 pub struct CancelSignal {
-    flag: Arc<AtomicBool>,
+    flag: Arc<CancelFlag>,
 }
 
 impl CancelSignal {
     pub fn cancel(&self) {
-        self.flag.store(true, Ordering::Relaxed);
+        self.flag.cancelled.store(true, Ordering::Relaxed);
     }
 }
 
@@ -78,6 +109,9 @@ impl CancelSignal {
 #[derive(Clone, Default)]
 pub struct CancelHandle {
     slot: Arc<std::sync::Mutex<Option<CancelSignal>>>,
+    /// Test control: poll budget for the next statement generation installed.
+    #[cfg(feature = "test-support")]
+    armed: Arc<std::sync::Mutex<Option<i64>>>,
 }
 
 impl CancelHandle {
@@ -89,7 +123,21 @@ impl CancelHandle {
         }
     }
 
+    /// Test control, deterministic and free of timing: the next statement
+    /// generation cancels itself at its `polls`-th cooperative check (checks
+    /// run every 256 examined rows and at batch boundaries). The budget is
+    /// consumed by that statement only; a later one runs normally.
+    #[cfg(feature = "test-support")]
+    pub fn cancel_after_polls(&self, polls: u64) {
+        *self.armed.lock().unwrap_or_else(|e| e.into_inner()) =
+            Some(i64::try_from(polls).unwrap_or(i64::MAX));
+    }
+
     pub(crate) fn install(&self, signal: CancelSignal) {
+        #[cfg(feature = "test-support")]
+        if let Some(polls) = self.armed.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            signal.flag.polls_left.store(polls, Ordering::Relaxed);
+        }
         *self.slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(signal);
     }
 
@@ -101,7 +149,7 @@ impl CancelHandle {
     /// belongs to. Streaming cursors own their generation after the
     /// statement boundary; a cursor dropped after a newer statement took
     /// the slot must never clear the newer work.
-    pub(crate) fn clear_if(&self, flag: &Arc<AtomicBool>) {
+    pub(crate) fn clear_if(&self, flag: &Arc<CancelFlag>) {
         let mut slot = self.slot.lock().unwrap_or_else(|e| e.into_inner());
         if slot
             .as_ref()

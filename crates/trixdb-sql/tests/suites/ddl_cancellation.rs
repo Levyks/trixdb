@@ -4,7 +4,7 @@
 //! catalog publication is all-or-nothing, the schema admission permit is
 //! never leaked, and subsequent work proceeds normally.
 
-use trixdb_core::Value;
+use trixdb_core::{DbError, Value};
 use trixdb_sql::{Engine, prepared::Outcome as Outcome, SessionConfig};
 
 fn engine() -> Engine {
@@ -29,130 +29,113 @@ fn count(session: &mut trixdb_sql::Session, sql: &str) -> Option<i64> {
     }
 }
 
+/// Cancellation is driven by the statement's own poll count (see
+/// `CancelHandle::cancel_after_polls`), so every schedule below is
+/// deterministic. Dropping a join handle would not cancel anything: the
+/// earlier version of these tests ran the DDL to completion in a detached
+/// thread and asserted nothing about the cancellation.
+const POLL_SCHEDULE: [u64; 6] = [1, 2, 3, 5, 9, 1_000_000];
+
 /// A cancelled CREATE INDEX either published completely or not at all; in
 /// both cases the admission permit is released and later DDL proceeds.
 #[test]
 fn cancelled_index_build_is_all_or_nothing() {
-    for delay_ms in [0u64, 1, 3, 8, 20] {
+    let mut cancelled = 0;
+    for polls in POLL_SCHEDULE {
         let engine = engine();
-        let mut setup = engine.session(oracle());
-        setup
+        let mut session = engine.session(oracle());
+        session
             .execute("CREATE TABLE cx (id INTEGER PRIMARY KEY, k INTEGER)", &[])
             .unwrap();
-        for i in 0..50 {
-            setup
+        // 1000 rows: several 256-row polling intervals inside the build.
+        for i in 0..1000 {
+            session
                 .execute(
                     "INSERT INTO cx VALUES (:1, :2)",
                     &[Value::Int64(i), Value::Int64(i * 7)],
                 )
                 .unwrap();
         }
-        setup.commit().unwrap();
+        session.commit().unwrap();
 
-        let engine_ddl = engine.clone();
-        let ddl = std::thread::spawn(move || {
-            let mut session = engine_ddl.session(oracle());
-            session
-                .execute("CREATE UNIQUE INDEX cxk ON cx (k)", &[])
-                .is_ok()
-        });
-        std::thread::sleep(std::time::Duration::from_millis(delay_ms));
-        drop(ddl); // cancel: drop the join handle, detaching the task
-
-        // Give any in-flight work a moment to settle, then verify health:
-        // the admission permit must not be leaked â€” a fresh DDL completes.
-        std::thread::sleep(std::time::Duration::from_millis(50));
-        let mut check = engine.session(oracle());
-        check
+        session.cancellation().cancel_after_polls(polls);
+        let outcome = session.execute("CREATE UNIQUE INDEX cxk ON cx (k)", &[]);
+        match outcome {
+            Err(DbError::Cancelled) => cancelled += 1,
+            Ok(_) => {}
+            Err(other) => panic!("polls {polls}: unexpected {other:?}"),
+        }
+        // Schema admission released: later DDL and reads proceed.
+        session
             .execute("CREATE TABLE after_cancel (id INTEGER PRIMARY KEY)", &[])
             .unwrap();
-
-        // Rows are always intact regardless of the index outcome.
-        assert_eq!(
-            count(&mut check, "SELECT COUNT(*) FROM cx"),
-            Some(50),
-            "delay {delay_ms}: base rows must survive any cancellation outcome"
-        );
-        // Whether or not the index exists, probing must agree with scanning.
-        let probed = count(&mut check, "SELECT COUNT(*) FROM cx WHERE k = 49");
-        assert_eq!(probed, Some(1), "delay {delay_ms}: probe must match scan");
+        assert_eq!(count(&mut session, "SELECT COUNT(*) FROM cx"), Some(1000), "polls {polls}");
+        assert_eq!(count(&mut session, "SELECT COUNT(*) FROM cx WHERE k = 6993"), Some(1), "polls {polls}");
     }
+    assert!(cancelled > 0, "the index build never reached a cancellation poll");
 }
 
-/// Cancelling a commit future must never leak the transaction into a
-/// half-published state: either everything or nothing is visible, and the
-/// session-less engine stays healthy.
+/// Cancelling a commit must never leave a half-published transaction: either
+/// everything or nothing is visible, and the engine stays healthy.
 #[test]
 fn cancelled_commit_is_all_or_nothing() {
-    for delay_ms in [0u64, 1, 5] {
+    let mut cancelled = 0;
+    for polls in POLL_SCHEDULE {
         let engine = engine();
-        let mut setup = engine.session(oracle());
-        setup
+        let mut session = engine.session(oracle());
+        session
             .execute("CREATE TABLE cc (id INTEGER PRIMARY KEY, v INTEGER)", &[])
             .unwrap();
-        setup.commit().unwrap();
-
-        let engine_w = engine.clone();
-        let task = std::thread::spawn(move || {
-            let mut session = engine_w.session(oracle());
-            for i in 0..20 {
-                session
-                    .execute(
-                        "INSERT INTO cc VALUES (:1, :2)",
-                        &[Value::Int64(i), Value::Int64(i)],
-                    )
-                    .unwrap();
-            }
-            session.commit().is_ok()
-        });
-        std::thread::sleep(std::time::Duration::from_millis(delay_ms));
-        drop(task);
-
-        std::thread::sleep(std::time::Duration::from_millis(50));
+        session.commit().unwrap();
+        for i in 0..20 {
+            session
+                .execute("INSERT INTO cc VALUES (:1, :2)", &[Value::Int64(i), Value::Int64(i)])
+                .unwrap();
+        }
+        session.cancellation().cancel_after_polls(polls);
+        match session.commit() {
+            Err(DbError::Cancelled) => cancelled += 1,
+            Ok(()) => {}
+            Err(other) => panic!("polls {polls}: unexpected {other:?}"),
+        }
         let mut check = engine.session(oracle());
         let visible = count(&mut check, "SELECT COUNT(*) FROM cc");
         assert!(
             visible == Some(0) || visible == Some(20),
-            "delay {delay_ms}: commit must be all-or-nothing, got {visible:?}"
+            "polls {polls}: commit must be all-or-nothing, got {visible:?}"
         );
-        // Engine healthy: fresh writes proceed.
-        check
-            .execute("INSERT INTO cc VALUES (100, 100)", &[])
-            .unwrap();
+        check.execute("INSERT INTO cc VALUES (100, 100)", &[]).unwrap();
     }
+    let _ = cancelled; // a commit may not poll at all; both outcomes are checked above
 }
 
-/// Cancelling a DROP TABLE mid-statement: afterwards the table either
-/// exists completely or not at all, never in a half-dropped state.
+/// Cancelling a DROP TABLE mid-statement: afterwards the table either exists
+/// completely or not at all, never in a half-dropped state.
 #[test]
 fn cancelled_drop_table_is_all_or_nothing() {
-    for delay_ms in [0u64, 2, 10] {
+    for polls in POLL_SCHEDULE {
         let engine = engine();
-        let mut setup = engine.session(oracle());
-        setup
+        let mut session = engine.session(oracle());
+        session
             .execute("CREATE TABLE cd (id INTEGER PRIMARY KEY, v INTEGER)", &[])
             .unwrap();
-        setup
-            .execute("INSERT INTO cd VALUES (1, 1)", &[])
-            .unwrap();
-        setup.commit().unwrap();
+        session.execute("INSERT INTO cd VALUES (1, 1)", &[]).unwrap();
+        session.commit().unwrap();
 
-        let engine_d = engine.clone();
-        let task = std::thread::spawn(move || {
-            let mut session = engine_d.session(oracle());
-            session.execute("DROP TABLE cd", &[]).is_ok()
-        });
-        std::thread::sleep(std::time::Duration::from_millis(delay_ms));
-        drop(task);
-
-        std::thread::sleep(std::time::Duration::from_millis(50));
+        session.cancellation().cancel_after_polls(polls);
+        let outcome = session.execute("DROP TABLE cd", &[]);
+        let dropped = match outcome {
+            Ok(_) => true,
+            Err(DbError::Cancelled) => false,
+            Err(other) => panic!("polls {polls}: unexpected {other:?}"),
+        };
         let mut check = engine.session(oracle());
         let visible = count(&mut check, "SELECT COUNT(*) FROM cd");
-        assert!(
-            visible == Some(1) || visible.is_none(),
-            "delay {delay_ms}: table must be fully present or fully gone, got {visible:?}"
-        );
-        // Schema admission is never leaked: a fresh DDL completes.
+        if dropped {
+            assert!(visible.is_none(), "polls {polls}: a completed drop must remove the table");
+        } else {
+            assert_eq!(visible, Some(1), "polls {polls}: a cancelled drop must leave the table whole");
+        }
         check
             .execute("CREATE TABLE after_drop (id INTEGER PRIMARY KEY)", &[])
             .unwrap();

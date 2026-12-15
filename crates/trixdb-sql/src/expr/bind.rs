@@ -820,15 +820,46 @@ impl<'a> Binder<'a> {
                 "{name} clauses (RETURNING, ON ERROR, wrappers) are not supported"
             )));
         }
-        let args = self.function_args(function, scope)?;
-        if args.len() < min || args.len() > max {
+        let mut args = self.function_args(function, scope)?;
+        let mut returning = None;
+        if oracle
+            && let Some(BoundExpr::Literal(Value::Varchar(text))) = args.get(2)
+            && let Some(clauses) = text.strip_prefix(crate::json_clause::MARK)
+        {
+            let spec = crate::json_clause::parse(clauses)?;
+            args.truncate(2);
+            args.push(BoundExpr::Literal(Value::Varchar(spec.encode())));
+            for default in [&spec.default_empty, &spec.default_error].into_iter().flatten() {
+                let parsed = sqlparser::parser::Parser::new(&sqlparser::dialect::OracleDialect {})
+                    .try_with_sql(default)
+                    .and_then(|mut parser| parser.parse_expr())
+                    .map_err(|e| DbError::Syntax(e.to_string()))?;
+                args.push(self.bind(&parsed, scope)?);
+            }
+            if let Some(type_text) = &spec.returning {
+                let parsed = sqlparser::parser::Parser::new(&sqlparser::dialect::OracleDialect {})
+                    .try_with_sql(&format!("CAST(NULL AS {type_text})"))
+                    .and_then(|mut parser| parser.parse_expr())
+                    .map_err(|e| DbError::Syntax(e.to_string()))?;
+                if let Expr::Cast { data_type, .. } = parsed {
+                    returning = Some(convert_data_type(&data_type, self.config.dialect)?);
+                }
+            }
+        } else if args.len() < min || args.len() > max {
             return Err(DbError::TypeMismatch(format!(
                 "wrong number of arguments to {name}"
             )));
         }
-        Ok(Some(BoundExpr::Scalar {
+        let call = BoundExpr::Scalar {
             func: ScalarFunc::Json(func),
             args,
+        };
+        Ok(Some(match returning {
+            Some(data_type) => BoundExpr::Cast {
+                expr: Box::new(call),
+                data_type,
+            },
+            None => call,
         }))
     }
 
@@ -1193,7 +1224,13 @@ impl<'a> Binder<'a> {
                 self.statement_instant - self.statement_instant.rem_euclid(86_400_000_000),
             )),
             ("UTC_TIMESTAMP", 0) => self.statement_timestamp(),
-            ("DATABASE" | "SCHEMA", 0) => BoundExpr::Literal(Value::Varchar(self.config.schema.clone())),
+            ("DATABASE" | "SCHEMA", 0) => BoundExpr::Literal(if self.config.schema == "DEFAULT" {
+                // No database selected: tables still live in the default
+                // namespace, but the client never chose one.
+                Value::Null
+            } else {
+                Value::Varchar(self.config.schema.to_lowercase())
+            }),
             ("VERSION", 0) => BoundExpr::Literal(Value::Varchar(crate::mysql_vars::SERVER_VERSION.into())),
             ("USER" | "CURRENT_USER" | "SESSION_USER" | "SYSTEM_USER", 0) => {
                 BoundExpr::Literal(Value::Varchar(format!("{}@%", self.config.user)))
@@ -1675,6 +1712,11 @@ impl<'a> Binder<'a> {
         }
         if name == "LAST_INSERT_ID" && self.config.dialect == Dialect::MySql {
             return Ok(self.last_insert_id());
+        }
+        if name == "ROW_COUNT" && self.config.dialect == Dialect::MySql {
+            // Reads the session's value now, so the plan is not reusable.
+            self.template_uncacheable = true;
+            return Ok(BoundExpr::Literal(Value::Int64(self.config.row_count)));
         }
         if matches!(self.config.dialect, Dialect::Oracle)
             && function.name.0.len() == 2

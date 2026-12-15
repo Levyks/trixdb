@@ -109,6 +109,12 @@ impl Embedded {
                 ..SessionConfig::oracle()
             }
         });
+        if is_mysql() {
+            // The reference runs in a `corpus` database; so do we.
+            for sql in ["CREATE DATABASE IF NOT EXISTS corpus", "USE corpus"] {
+                session.execute(sql, &[]).expect("select the corpus database");
+            }
+        }
         if style == Style::Unoptimized {
             session.set_plan_controls(trixdb_sql::controls::PlanControls {
                 generic_only: true,
@@ -345,7 +351,7 @@ impl Env for MemoryEnv {
     }
 }
 
-async fn template_of(seed: &[String]) -> Result<MemoryTemplate, String> {
+pub(crate) async fn template_of(seed: &[String]) -> Result<MemoryTemplate, String> {
     let db = Database::in_memory().map_err(|e| e.to_string())?;
     seed_database(&db, seed).await?;
     db.memory_template().map_err(|e| e.to_string())

@@ -208,13 +208,13 @@ impl QueryCursor {
 
 pub(crate) struct CursorCancelGuard {
     handle: crate::cancel::CancelHandle,
-    flag: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    flag: std::sync::Arc<crate::cancel::CancelFlag>,
 }
 
 impl CursorCancelGuard {
     pub(crate) fn new(
         handle: crate::cancel::CancelHandle,
-        flag: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        flag: std::sync::Arc<crate::cancel::CancelFlag>,
     ) -> Self {
         Self { handle, flag }
     }

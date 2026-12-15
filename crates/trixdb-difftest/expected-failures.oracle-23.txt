@@ -1,15 +1,22 @@
-binds::date_bind_roundtrip  # [memory] columns differ: want [(":1", "DATE")] got [(":1", "TIMESTAMP")]
-cte::with_referenced_twice  # [memory] columns differ: want [("(SELECTCOUNT(*)FROMT)+(SELECTMAX(ID)FROMT)", "NUMBER")] got [("(SELECTCOUNT(*)FROM(SELECTIDFROMPEOPLE)T)+(S
-data_dictionary::all_triggers_reports_timing_event_action_type  # [oracle] corpus disagrees with Oracle: expected rows:
-data_dictionary::v_version_banner  # [memory] rows differ: want
-intervals::interval_day_to_second_result_column  # [tns] rows differ: want
-intervals::interval_year_to_month_result_column  # [tns] rows differ: want
-intervals::negative_interval_result_column  # [tns] rows differ: want
-oracle_dates::months_between_shape  # [memory] rows differ: want
-oracle_dialect::parenthesised_union  # [tns] rows differ: want
-oracle_nvl_decode::nanvl_replaces_nan  # [memory] outcome differs: want rows:
-transactions_concurrency::read_only_transaction_rejects_writes  # [memory] uncommitted state of cc_ro differs: want ORA-01466 at Execute:  got rows: (no rows)
-translator_review::outer_join_marker_with_or_is_ora_01719  # [oracle] corpus disagrees with Oracle: expected error ORA-01719; got ORA-25556 at Execute: ORA-25556: A predicate without outer join operato
-types::dbms_lob_substr  # [memory] columns differ: want [("DBMS_LOB.SUBSTR(TO_CLOB('ABCDEFGH'),3,2)", "CHAR")] got [("DBMS_LOB.\"SUBSTR\"(TO_CLOB('ABCDEFGH'),3,2)", "
-triggers::before_update_trigger_with_when_clause  # [oracle] setup `UPDATE trg_people SET team_id = 99 WHERE id = 3`: ORA-04098: trigger 'CORPUS.TRG_GUARD' is invalid and failed re-validation
-ansi_window::rank_keep_dense_rank_first  # [memory] heading: the KEEP clause is respelled by the parser before binding, so the column is headed KEEP_FIRST_MAX(NAME)WITHINGROUP(ORDERBYID), not Oracle's MAX(NAME)KEEP(DENSE_RANKFIRSTORDERBYID)
+# Known differences from Oracle 26ai Free (23.26.4). A line `case` covers every
+# target; `case@target` covers one. Each is a justified gap, not an unverified
+# one: see review/oracle/ACCEPTANCE.md.
+
+# The engine does not claim to be Oracle: v$version names TrixDB.
+data_dictionary::v_version_banner
+# Bind values carry no DATE/TIMESTAMP tag: a bound DATE describes as TIMESTAMP.
+binds::date_bind_roundtrip
+# Oracle keeps 39 significant digits here; NUMBER is capped at 38.
+oracle_dates::months_between_shape
+# Oracle refuses a read-only transaction that reads a table created moments
+# before it started (ORA-01466, a snapshot-SCN race); the engine has a snapshot.
+transactions_concurrency::read_only_transaction_rejects_writes
+# NaN and Infinity are not yet representable in BINARY_DOUBLE.
+oracle_nvl_decode::nanvl_replaces_nan
+# oracle-rs (the `tns` client) cannot decode INTERVAL result columns and drops
+# a parenthesised set operation's second branch; the same server answers both
+# correctly to JDBC thin (`tns-jdbc`) and python-oracledb.
+intervals::interval_day_to_second_result_column@tns
+intervals::interval_year_to_month_result_column@tns
+intervals::negative_interval_result_column@tns
+oracle_dialect::parenthesised_union@tns

@@ -21,7 +21,7 @@ use crate::rowstore::{
     ConflictingRow, delete_row_and_indexes, find_conflicting_row, find_or_create_partition,
     write_row_and_indexes_visible,
 };
-use crate::values::coerce_value;
+use crate::values::coerce_column;
 
 /// Qualifier of the rejected row inside `ON DUPLICATE KEY UPDATE`.
 const NEW_ROW: &str = "__NEW_ROW";
@@ -171,7 +171,7 @@ fn update(
     // Left to right: a later assignment reads the earlier results.
     for (column, expr) in assignments {
         let value = expr.eval(&combined, None)?;
-        combined.values[*column] = coerce_value(value, &table.columns[*column].data_type)?;
+        combined.values[*column] = coerce_column(value, &table.columns[*column])?;
     }
     let mut new_values = combined.values;
     new_values.truncate(table.columns.len());

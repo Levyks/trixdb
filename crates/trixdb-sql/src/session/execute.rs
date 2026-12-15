@@ -901,6 +901,12 @@ impl Session {
                     } else if self.effective_autocommit() {
                         self.commit()?;
                     }
+                    self.config.row_count = match &result {
+                        StatementOutput::Done(DoneOutput::Affected(n)) => {
+                            i64::try_from(*n).unwrap_or(i64::MAX)
+                        }
+                        _ => -1,
+                    };
                     if let Some(id) = self.sequence_currval.generated_id
                         && id != self.config.last_insert_id
                     {
@@ -1151,6 +1157,25 @@ impl Session {
         self.execute_batch(stmt, rows, 0)
     }
 
+    /// Test hook (see `batch_observer`); free in production builds.
+    #[inline]
+    fn notify_first_batch_write(&self, index: usize) {
+        #[cfg(feature = "test-support")]
+        if index == 0
+            && let Some(observer) = &self.batch_observer
+        {
+            observer();
+        }
+        #[cfg(not(feature = "test-support"))]
+        let _ = index;
+    }
+
+    /// Install the per-session batch observer (test control, no global state).
+    #[cfg(feature = "test-support")]
+    pub fn set_batch_observer(&mut self, observer: std::sync::Arc<dyn Fn() + Send + Sync>) {
+        self.batch_observer = Some(observer);
+    }
+
     fn execute_batch(
         &mut self,
         stmt: &crate::prepared::Prepared,
@@ -1239,6 +1264,7 @@ impl Session {
                         if let crate::prepared::Outcome::Mutation(mutation) = execution.outcome {
                             affected_total = affected_total.saturating_add(mutation.affected);
                         }
+                        self.notify_first_batch_write(index);
                     }
                     Err(error) => {
                         failure = Some(crate::prepared::BatchFailure { row: index, error });
@@ -1481,7 +1507,10 @@ impl Session {
                     constraints.finish(txn, &cancel)
                 })();
                 match row_result {
-                    Ok(()) => affected += 1,
+                    Ok(()) => {
+                        affected += 1;
+                        self.notify_first_batch_write(index);
+                    }
                     Err(error) => {
                         return Err(crate::prepared::BatchFailure { row: index, error });
                     }
@@ -1530,7 +1559,10 @@ impl Session {
                     constraints.finish(txn, &cancel)
                 });
             match row_result {
-                Ok(()) => affected += 1,
+                Ok(()) => {
+                    affected += 1;
+                    self.notify_first_batch_write(index);
+                }
                 Err(error) => {
                     return Err(crate::prepared::BatchFailure { row: index, error });
                 }
