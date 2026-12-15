@@ -8,8 +8,8 @@
   "closure-forbidden": 0,
   "config-closure": 0,
   "c-backed-engine": 0,
-  "module-edge": 103,
-  "module-external": 22,
+  "module-edge": 98,
+  "module-external": 19,
   "scan-gap": 0,
   "unmapped-package": 0,
   "facade-reexport": 18
@@ -447,19 +447,6 @@
    "reason": "executor -> engine"
   },
   {
-   "id": "module-edge:executor->config",
-   "category": "module-edge",
-   "from": "executor",
-   "to": "config",
-   "sites": 1,
-   "files": [
-    "crates/trixdb-sql/src/executor/filter.rs"
-   ],
-   "owner_goal": "G12",
-   "removal_milestone": "G12 complete: session/config/security state is owned by engine and lower modules receive explicit parameters",
-   "reason": "executor -> engine"
-  },
-  {
    "id": "module-edge:executor->controls",
    "category": "module-edge",
    "from": "executor",
@@ -467,45 +454,6 @@
    "sites": 2,
    "files": [
     "crates/trixdb-sql/src/executor/join.rs"
-   ],
-   "owner_goal": "G12",
-   "removal_milestone": "G12 complete: session/config/security state is owned by engine and lower modules receive explicit parameters",
-   "reason": "executor -> engine"
-  },
-  {
-   "id": "module-edge:executor->params",
-   "category": "module-edge",
-   "from": "executor",
-   "to": "params",
-   "sites": 1,
-   "files": [
-    "crates/trixdb-sql/src/executor/filter.rs"
-   ],
-   "owner_goal": "G14",
-   "removal_milestone": "G14 complete: frontends and shared AST utilities are extracted",
-   "reason": "executor -> frontend-support"
-  },
-  {
-   "id": "module-edge:executor->planner",
-   "category": "module-edge",
-   "from": "executor",
-   "to": "planner",
-   "sites": 5,
-   "files": [
-    "crates/trixdb-sql/src/executor/filter.rs"
-   ],
-   "owner_goal": "G16",
-   "removal_milestone": "G16 complete: planner/executor split along the IR",
-   "reason": "executor -> planner"
-  },
-  {
-   "id": "module-edge:executor->routine",
-   "category": "module-edge",
-   "from": "executor",
-   "to": "routine",
-   "sites": 2,
-   "files": [
-    "crates/trixdb-sql/src/executor/filter.rs"
    ],
    "owner_goal": "G12",
    "removal_milestone": "G12 complete: session/config/security state is owned by engine and lower modules receive explicit parameters",
@@ -946,7 +894,7 @@
    "category": "module-edge",
    "from": "planner",
    "to": "executor",
-   "sites": 37,
+   "sites": 32,
    "files": [
     "crates/trixdb-sql/src/planner/access_path.rs",
     "crates/trixdb-sql/src/planner/mod.rs",
@@ -1016,7 +964,7 @@
    "category": "module-edge",
    "from": "planner",
    "to": "rowstore",
-   "sites": 18,
+   "sites": 17,
    "files": [
     "crates/trixdb-sql/src/planner/access_path.rs",
     "crates/trixdb-sql/src/planner/cost.rs",
@@ -1260,20 +1208,6 @@
    "owner_goal": "G12",
    "removal_milestone": "G12 complete: session/config/security state is owned by engine and lower modules receive explicit parameters",
    "reason": "rowstore -> engine"
-  },
-  {
-   "id": "module-edge:rowstore->executor",
-   "category": "module-edge",
-   "from": "rowstore",
-   "to": "executor",
-   "sites": 4,
-   "files": [
-    "crates/trixdb-sql/src/rowstore/encode.rs",
-    "crates/trixdb-sql/src/rowstore/scan.rs"
-   ],
-   "owner_goal": "G16",
-   "removal_milestone": "G16 complete: plans compile to reusable programs and no plan type names executor objects",
-   "reason": "rowstore -> executor"
   },
   {
    "id": "module-edge:seqproj->planner",
@@ -1592,7 +1526,7 @@
    "category": "module-external",
    "from": "dml",
    "to": "sqlparser",
-   "sites": 34,
+   "sites": 30,
    "files": [
     "crates/trixdb-sql/src/dml.rs"
    ],
@@ -1615,20 +1549,6 @@
    "reason": "executor -> external"
   },
   {
-   "id": "module-external:executor->sqlparser",
-   "category": "module-external",
-   "from": "executor",
-   "to": "sqlparser",
-   "sites": 4,
-   "files": [
-    "crates/trixdb-sql/src/executor/filter.rs",
-    "crates/trixdb-sql/src/executor/join.rs"
-   ],
-   "owner_goal": "G15",
-   "removal_milestone": "G15 complete: bound/typed IR carries no parser nodes below the compiler",
-   "reason": "executor -> external"
-  },
-  {
    "id": "module-external:expr->DbError::Oracle",
    "category": "module-external",
    "from": "expr",
@@ -1646,7 +1566,7 @@
    "category": "module-external",
    "from": "expr",
    "to": "sqlparser",
-   "sites": 3,
+   "sites": 1,
    "files": [
     "crates/trixdb-sql/src/expr/mod.rs"
    ],
@@ -1665,19 +1585,6 @@
    ],
    "owner_goal": "G09",
    "removal_milestone": "G09 complete: semantic conditions replace vendor DbError::Oracle/Mysql below the compiler",
-   "reason": "executor -> external"
-  },
-  {
-   "id": "module-external:expr::eval->sqlparser",
-   "category": "module-external",
-   "from": "expr::eval",
-   "to": "sqlparser",
-   "sites": 2,
-   "files": [
-    "crates/trixdb-sql/src/expr/eval.rs"
-   ],
-   "owner_goal": "G15",
-   "removal_milestone": "G15 complete: bound/typed IR carries no parser nodes below the compiler",
    "reason": "executor -> external"
   },
   {
@@ -1737,12 +1644,10 @@
    "category": "module-external",
    "from": "planner",
    "to": "sqlparser",
-   "sites": 36,
+   "sites": 27,
    "files": [
     "crates/trixdb-sql/src/planner/access_path.rs",
-    "crates/trixdb-sql/src/planner/cost.rs",
     "crates/trixdb-sql/src/planner/mod.rs",
-    "crates/trixdb-sql/src/planner/optimize.rs",
     "crates/trixdb-sql/src/planner/recursive.rs",
     "crates/trixdb-sql/src/planner/subquery.rs"
    ],
@@ -1762,19 +1667,6 @@
    "owner_goal": "G15",
    "removal_milestone": "G15 complete: bound/typed IR carries no parser nodes below the compiler",
    "reason": "ir -> external"
-  },
-  {
-   "id": "module-external:rowstore->sqlparser",
-   "category": "module-external",
-   "from": "rowstore",
-   "to": "sqlparser",
-   "sites": 8,
-   "files": [
-    "crates/trixdb-sql/src/rowstore/scan.rs"
-   ],
-   "owner_goal": "G15",
-   "removal_milestone": "G15 complete: bound/typed IR carries no parser nodes below the compiler",
-   "reason": "rowstore -> external"
   },
   {
    "id": "module-external:simple_plan->sqlparser",
