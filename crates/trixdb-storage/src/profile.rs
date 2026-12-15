@@ -72,15 +72,31 @@ pub fn timed<T>(phase: Phase, work: impl FnOnce() -> T) -> T {
     }
 }
 
-/// Attribute the time since `start` to `phase`, for regions a closure cannot
-/// wrap.
+/// When a region began. Holds no clock reading unless `join-profile` is on:
+/// reading it would be wasted work, and panics on `wasm32-unknown-unknown`.
+#[derive(Debug, Clone, Copy)]
+pub struct Start {
+    #[cfg(all(feature = "join-profile", not(target_arch = "wasm32")))]
+    at: std::time::Instant,
+}
+
+/// Begin a region that a closure cannot wrap; [`record`] ends it.
 #[inline(always)]
-pub fn record(phase: Phase, start: std::time::Instant) {
+pub fn start() -> Start {
+    Start {
+        #[cfg(all(feature = "join-profile", not(target_arch = "wasm32")))]
+        at: std::time::Instant::now(),
+    }
+}
+
+/// Attribute the time since `start` to `phase`.
+#[inline(always)]
+pub fn record(phase: Phase, start: Start) {
     #[cfg(all(feature = "join-profile", not(target_arch = "wasm32")))]
     TOTALS.with(|totals| {
         let cell = &totals[phase as usize];
         let (sum, calls) = cell.get();
-        cell.set((sum + start.elapsed().as_nanos() as u64, calls + 1));
+        cell.set((sum + start.at.elapsed().as_nanos() as u64, calls + 1));
     });
     #[cfg(not(all(feature = "join-profile", not(target_arch = "wasm32"))))]
     let _ = (phase, start);

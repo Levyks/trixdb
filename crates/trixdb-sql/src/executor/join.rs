@@ -502,7 +502,7 @@ impl IndexedNestedLoopExec {
             }
             // Coerced key forms per group, parallel to the insertion order
             // — grouping compares in domain space, never raw bytes.
-            let grouping = std::time::Instant::now();
+            let grouping = trixdb_storage::profile::start();
             let mut group_coerced: Vec<Vec<Value>> = Vec::new();
             let mut ordered: Vec<(Vec<Value>, Vec<Value>, Vec<usize>)> = Vec::new();
             // Single exact-integer key specialization (same shape as the
