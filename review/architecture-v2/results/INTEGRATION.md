@@ -20,4 +20,4 @@ Start at `6e61bfe`. The [current assignment](../THROUGH-G20.md) specifies the wo
 
 ## E. Tools and final reconciliation
 
-**Open.** Trace a real CLI benchmark workload and its reported metric. Reconcile G07's original audit findings against the updated harness. Inspect remaining SQL package ownership and import direction from the facade and both servers. Record what still depends on transitional code. Revisit A–D on the final revision before recording F1–F4. Keep executable verification separate.
+**Open at `cd6c484`.** A source read of the harness (no measurements) is in the checkpoint handoff in [THROUGH-G20](THROUGH-G20.md). Several REV-G07A items are already fixed in `bench/`; pooled latency, mixed sinks, the timed row fold, wire `COUNT`/`SUM` verify, environment aliases, and the untagged harness thread are not. G20.A/B are not started past the MySQL channel of depth 2. F1–F4 stay unrecorded. Keep executable verification separate.
