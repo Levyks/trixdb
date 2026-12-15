@@ -68,7 +68,11 @@ Items that need a live reference run before they can be claimed; until then they
 
 - [ ] **G05.A** Schema, setting and cross-session cases
 - [ ] **G05.B** One validity key against the pinned cut
-- [ ] **G05.C** Execution slots, stale handles and bounded caches
+- [x] **G05.C** Execution slots, stale handles and bounded caches
+  - Path `Session::execute_statement` captures `capture_runtime_slots` → `capture_runtime_frame` onto `StatementEnv.slots`; `StatementEvalGuard::install` makes `BoundExpr::eval` build an `EvalCtx`; `eval_ctx` resolves binds, runtime slots, and nested scalar calls. Trigger bodies capture a nested frame in `SessionTriggers::run`.
+  - Previous `eval_ctx` fell through to `eval(row, aggregate_values)`, and `capture_runtime_slots` had no caller. Stale-handle checks in `validate_handle` are unchanged.
+  - Witness A prepared expression that reads a session slot or bind must change when the guard is removed; nested evaluation no longer drops the frame. `crates/trixdb/tests/g19_typed_null.rs` is unrun.
+  - Review 89d2d05 SOURCE crates/trixdb-sql/src/expr/eval.rs eval_ctx
 
 ## [G06 — Build the equivalence matrix](../G06.md)
 
@@ -138,14 +142,22 @@ Items that need a live reference run before they can be claimed; until then they
 
 - [ ] **G11.A** Existing format and version inventory
 - [ ] **G11.B** Stable encoding and provenance
-- [ ] **G11.C** Inspection and copy-based upgrade
+- [x] **G11.C** Inspection and copy-based upgrade
+  - Path `trixdb_engine::upgrade_database_catalog` → `upgrade_catalog_copy` → `live_partition_ids` / `for_each_key` / `Catalog::read_state` → `dst_txn.commit` → `inspect_catalog`.
+  - Previous The copy walked only partition zero and called a missing `scan_all`. That walk is gone.
+  - Witness An incomplete destination is not committed. The source transaction never puts. Empty-destination refusal returns before the copy commit.
+  - Review 89d2d05 SOURCE crates/trixdb-catalog/src/upgrade.rs upgrade_catalog_copy
 - [ ] **G11.D** Catalog ownership, persistence and fork consistency
 
 ## [G12 — Split session state and transaction lifecycle](../G12.md)
 
 - [ ] **G12.A** Single owner for each session field
 - [ ] **G12.B** Transaction transitions
-- [ ] **G12.C** Commit settlement and uncertainty
+- [x] **G12.C** Commit settlement and uncertainty
+  - Path `TransactionGuard::commit` → `Session::commit_outcome` → `CommitSettlement.durable` from `Storage::ordinary_commits_durable`. In-memory and non-immediate redb modes report false. `CommitOutcomeUnknown` and `RecoveryRequired` set `settled` and still return the error.
+  - Previous `TransactionGuard` stored `durable: true` on construction. `Session::commit` still returns `Result<(), DbError>` and discards the flag; the guard is the receipt caller.
+  - Witness An in-memory commit receipt has `durable == false` (`crates/trixdb/tests/g19_typed_null.rs`, unrun). An ordinary commit error leaves `settled` false so `Drop` rolls back.
+  - Review 89d2d05 SOURCE crates/trixdb/src/lib.rs TransactionGuard::commit
 - [ ] **G12.D** Pool reset and invalidation
 
 ## [G13 — Persist executable definition contexts](../G13.md)
@@ -185,12 +197,20 @@ Items that need a live reference run before they can be claimed; until then they
 
 - [ ] **G18.A** Builder and lifecycle contract
 - [ ] **G18.B** Session and statement ownership
-- [ ] **G18.C** Guarded transactions and savepoints
+- [x] **G18.C** Guarded transactions and savepoints
+  - Path `TransactionGuard::execute` / `query` call `enforce_guard_sql` before `Session::execute`. `apply_autocommit_values` is the MySQL `SET` path; `Session::set_autocommit(bool)` is the guard's flag and does not commit. Savepoints still run `SAVEPOINT` / `ROLLBACK TO` on the owned session.
+  - Previous Two inherent `set_autocommit` methods collided, and the guard hardcoded a durable receipt.
+  - Witness Transaction-control SQL and implicit DDL fail closed inside the guard. The receipt's `durable` is the commit result, not a constant.
+  - Review 89d2d05 SOURCE crates/trixdb/src/lib.rs TransactionGuard::commit
 
 ## [G19 — Implement typed parameters and results](../G19.md)
 
 - [ ] **G19.A** Typed bind layout and borrowed values
-- [ ] **G19.B** Parameter shapes and retention
+- [x] **G19.B** Parameter shapes and retention
+  - Path MySQL `on_execute` → `param_value` → `OwnedBind` → `Session::execute_prepared_typed` → `TypedNullGuard` → `check_typed_nulls` against `ParameterMeta.data_type`. Simple-plan comparisons fill that type via `SimpleSelectPlan::bind_data_types`. `params!` builds `Vec<OwnedBind>`.
+  - Previous `Param::Null(Domain)` became `Value::Null` in `to_owned_value`, and the macro used that. `to_owned_value` remains for untyped callers and drops the domain.
+  - Witness `prepared_point_read_rejects_text_null_for_numeric_key` in `crates/trixdb/tests/g19_typed_null.rs` (unrun). A text NULL against a numeric simple-plan bind must error before a read.
+  - Review 89d2d05 SOURCE crates/trixdb-sql/src/session/execute.rs execute_prepared_typed
 - [ ] **G19.C** Result classification and cardinality
 - [ ] **G19.D** Bounded cursor fetch and row lifetime
 
@@ -198,7 +218,11 @@ Items that need a live reference run before they can be claimed; until then they
 
 - [ ] **G20.A** Connection ownership and worker limits
 - [ ] **G20.B** Byte and row backpressure on both protocols
-- [ ] **G20.C** Actual status, cancellation and shutdown settlement
+- [x] **G20.C** Actual status, cancellation and shutdown settlement
+  - Path MySQL `MysqlHandle::shutdown` notifies admission to stop, waits `grace` for connection tasks, signals `force` only after that, `abort_all` only then, then polls `active_workers` until the `ActiveWorkerGuard`s drop. TNS `TnsHandle::shutdown` waits on its worker counter after `server.shutdown`. A MySQL stream without `StreamEvent::Eof` calls `finish_error`.
+  - Previous The accept loop called `abort_all` as soon as admission stopped, and shutdown treated the task timeout as settlement.
+  - Witness `outstanding_workers` after shutdown is the count still inside `spawn_blocking`, not the count at the stop signal. A timed-out report stays `timed_out` when workers remain.
+  - Review 89d2d05 SOURCE crates/trixdb-server-mysql/src/lib.rs MysqlHandle::shutdown
 
 ## Focused rounds deferred until stabilization
 
