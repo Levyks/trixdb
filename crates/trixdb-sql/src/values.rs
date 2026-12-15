@@ -77,6 +77,24 @@ pub fn convert_data_type(ast: &AstDataType, dialect: Dialect) -> Result<DataType
         Binary(_) | Varbinary(_) | Blob(_) | TinyBlob | MediumBlob | LongBlob | Bytes(_)
         | Bytea => DataType::Bytes,
         Bool | Boolean => DataType::Bool,
+        JSON => DataType::Json,
+        Uuid => DataType::Uuid,
+        TinyIntUnsigned(_) | UTinyInt => unsigned_type(8, dialect)?,
+        SmallIntUnsigned(_) | Int2Unsigned(_) | USmallInt => unsigned_type(16, dialect)?,
+        MediumIntUnsigned(_) => unsigned_type(24, dialect)?,
+        IntUnsigned(_) | Int4Unsigned(_) | IntegerUnsigned(_) => unsigned_type(32, dialect)?,
+        BigIntUnsigned(_) | Int8Unsigned(_) | Unsigned | UnsignedInteger | UBigInt => {
+            unsigned_type(64, dialect)?
+        }
+        Enum(members, _) if dialect == Dialect::MySql => DataType::Enum {
+            members: members
+                .iter()
+                .map(|member| match member {
+                    sqlparser::ast::EnumMember::Name(name)
+                    | sqlparser::ast::EnumMember::NamedValue(name, _) => name.clone(),
+                })
+                .collect(),
+        },
         Custom(name, modifiers) => {
             let Some(ObjectNamePart::Identifier(ident)) = name.0.first() else {
                 return Err(DbError::Unsupported(format!("unsupported type `{ast}`")));
@@ -111,6 +129,13 @@ pub fn convert_data_type(ast: &AstDataType, dialect: Dialect) -> Result<DataType
                 }
                 "RAW" | "TINYBLOB" | "MEDIUMBLOB" | "LONGBLOB" => DataType::Bytes,
                 "BINARY_DOUBLE" | "BINARY_FLOAT" => DataType::Float64,
+                "JSON" => DataType::Json,
+                "UUID" => DataType::Uuid,
+                crate::parser::LOCAL_TIMESTAMP_TYPE if dialect == Dialect::Oracle => {
+                    DataType::TimestampLtz {
+                        precision: modifiers.first().and_then(|v| v.parse().ok()).unwrap_or(6),
+                    }
+                }
                 "INTEGER" | "INT" => integer_type(dialect),
                 "TINYINT" | "MEDIUMINT" | "YEAR" => DataType::Int64,
                 INTERVAL_YM_TYPE | INTERVAL_DS_TYPE if dialect == Dialect::Oracle => {
@@ -135,6 +160,79 @@ pub fn convert_data_type(ast: &AstDataType, dialect: Dialect) -> Result<DataType
             }
         }
         other => return Err(DbError::Unsupported(format!("unsupported type `{other}`"))),
+    })
+}
+
+/// `UNSIGNED` exists only in MySQL.
+fn unsigned_type(bits: u8, dialect: Dialect) -> Result<DataType, DbError> {
+    match dialect {
+        Dialect::MySql => Ok(DataType::Unsigned { bits }),
+        Dialect::Oracle => Err(DbError::Unsupported("UNSIGNED is MySQL syntax".into())),
+    }
+}
+
+/// An integer in `0..2^bits`; fractions round as MySQL rounds them.
+fn coerce_unsigned(value: Value, bits: u8, target: &DataType) -> Result<Value, DbError> {
+    let integer = DataType::Decimal {
+        precision: None,
+        scale: Some(0),
+    };
+    let rounded = coerce_value(value, &integer)?;
+    let number = match &rounded {
+        Value::Int64(v) => Decimal::from(*v),
+        Value::Decimal(v) => *v,
+        _ => return type_err(&rounded, target),
+    };
+    let limit = Decimal::from((1u64 << (bits.min(64) - 1)) - 1);
+    // 2^bits - 1 without leaving u64.
+    let max = limit
+        .checked_add(limit)
+        .and_then(|doubled| doubled.checked_add(Decimal::from(1u64)));
+    if number < Decimal::from(0u64) || max.is_none_or(|max| number > max) {
+        return Err(DbError::Oracle {
+            code: 1438,
+            message: "value out of range for unsigned column".into(),
+        });
+    }
+    Ok(number.to_i64().map_or(Value::Decimal(number), Value::Int64))
+}
+
+fn coerce_uuid(value: Value, target: &DataType) -> Result<Value, DbError> {
+    let hex = match &value {
+        Value::Varchar(text) => text.replace('-', "").to_ascii_lowercase(),
+        Value::Bytes(bytes) => bytes.iter().map(|b| format!("{b:02x}")).collect(),
+        _ => return type_err(&value, target),
+    };
+    if hex.len() != 32 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return type_err(&value, target);
+    }
+    Ok(Value::Varchar(format!(
+        "{}-{}-{}-{}-{}",
+        &hex[..8],
+        &hex[8..12],
+        &hex[12..16],
+        &hex[16..20],
+        &hex[20..]
+    )))
+}
+
+/// The session-local reading a zone-less value written to a `WITH LOCAL TIME
+/// ZONE` column stands for, `offset_minutes` east of UTC.
+pub(crate) fn localize(
+    value: Value,
+    target: &DataType,
+    offset_minutes: i16,
+) -> Result<Value, DbError> {
+    if offset_minutes == 0
+        || !matches!(target, DataType::TimestampLtz { .. })
+        || !matches!(value, Value::Timestamp(_) | Value::Varchar(_))
+    {
+        return Ok(value);
+    }
+    let local = local_datetime(value, target)?;
+    Ok(Value::TimestampTz {
+        utc_micros: local - i64::from(offset_minutes) * 60_000_000,
+        offset_minutes,
     })
 }
 
@@ -441,6 +539,32 @@ pub fn coerce_value(value: Value, target: &DataType) -> Result<Value, DbError> {
             check_leading(micros.unsigned_abs() / 86_400_000_000, *day_precision)?;
             Value::IntervalDs(micros)
         }
+        DataType::Json => match value {
+            Value::Varchar(text) => Value::Varchar(crate::expr::canonical_json(&text)?),
+            other => return type_err(&other, target),
+        },
+        DataType::Uuid => coerce_uuid(value, target)?,
+        DataType::Unsigned { bits } => coerce_unsigned(value, *bits, target)?,
+        DataType::Enum { members } => {
+            let member = match &value {
+                Value::Varchar(text) => members.iter().find(|m| m.eq_ignore_ascii_case(text)),
+                other => other
+                    .as_i64_lossless()
+                    .and_then(|n| usize::try_from(n - 1).ok())
+                    .and_then(|at| members.get(at)),
+            };
+            match member {
+                Some(member) => Value::Varchar(member.clone()),
+                None => return type_err(&value, target),
+            }
+        }
+        DataType::TimestampLtz { precision } => {
+            let utc = match value {
+                Value::TimestampTz { utc_micros, .. } => utc_micros,
+                other => local_datetime(other, target)?,
+            };
+            Value::Timestamp(round_to_precision(utc, *precision)?)
+        }
         DataType::Bytes => match value {
             Value::Bytes(v) => Value::Bytes(v),
             Value::Varchar(s) => Value::Bytes(s.into_bytes()),
@@ -530,6 +654,13 @@ pub fn type_name(data_type: &DataType) -> String {
         DataType::DateOnly => "DATE".into(),
         DataType::Bytes => "BLOB".into(),
         DataType::Bool => "BOOLEAN".into(),
+        DataType::Json => "JSON".into(),
+        DataType::Uuid => "UUID".into(),
+        DataType::Unsigned { bits } => format!("UNSIGNED({bits})"),
+        DataType::Enum { .. } => "ENUM".into(),
+        DataType::TimestampLtz { precision } => {
+            format!("TIMESTAMP({precision}) WITH LOCAL TIME ZONE")
+        }
     }
 }
 

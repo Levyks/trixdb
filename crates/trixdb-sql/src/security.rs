@@ -583,7 +583,15 @@ pub(crate) fn authorize(
     match statement {
         Statement::Query(_) => data(None),
         Statement::Insert(insert) => match &insert.table {
-            sqlparser::ast::TableObject::TableName(name) => data(Some((name, Action::Insert))),
+            sqlparser::ast::TableObject::TableName(name) => {
+                if insert.replace_into {
+                    data(Some((name, Action::Delete)))?;
+                }
+                if insert.on.is_some() {
+                    data(Some((name, Action::Update)))?;
+                }
+                data(Some((name, Action::Insert)))
+            }
             _ => Err(DbError::InsufficientPrivileges("this DML target".into())),
         },
         Statement::Update(update) => {

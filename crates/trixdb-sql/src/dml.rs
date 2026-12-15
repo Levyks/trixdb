@@ -27,7 +27,7 @@ use crate::rowstore::{
     delete_row_and_indexes, find_or_create_partition, partitions_for_scan, scan_table_rows,
     write_row_and_indexes_visible,
 };
-use crate::values::coerce_value;
+use crate::values::{coerce_value, localize};
 
 /// Distinguishes how an INSERT input cell was supplied (Q2.1). The states
 /// matter even when the evaluated value is NULL: only omitted columns and the
@@ -61,7 +61,7 @@ pub struct WriteEnv<'a> {
 impl WriteEnv<'_> {
     /// Whether writes to `table_id` take row locks: only under READ
     /// COMMITTED, and never for the private rows of a temporary table.
-    fn row_locks(&self, table_id: u32) -> bool {
+    pub(crate) fn row_locks(&self, table_id: u32) -> bool {
         self.read_committed && self.catalog.temporary_scope(table_id).is_none()
     }
 }
@@ -195,6 +195,7 @@ pub(crate) fn insert_tracked(
     };
 
     let mut constraints = crate::constraints::Statement::new(catalog, &table)?;
+    let upsert = crate::upsert::compile(insert, &table, config, inputs)?;
     let mut affected = 0u64;
     for (row_number, input) in rows.into_iter().enumerate() {
         // Cooperative cancellation + executor fairness in long batches (G):
@@ -223,6 +224,21 @@ pub(crate) fn insert_tracked(
             .prepare_row(storage, catalog, &input, rowid, sequence_currval)?;
         let partition =
             find_or_create_partition(txn, storage, catalog, live_catalog, &table, &row)?;
+        if let Some(upsert) = &upsert
+            && let Some(changed) = crate::upsert::apply(
+                upsert,
+                txn,
+                env,
+                &table,
+                partition.id,
+                &row,
+                &mut constraints,
+                &mut affected,
+            )?
+        {
+            affected += changed;
+            continue;
+        }
         if env.row_locks(table.id) && !table.primary_key.is_empty() {
             let pk_vals = table.pk_values(&row);
             if !pk_vals.iter().any(Value::is_null) {
@@ -262,6 +278,10 @@ pub(crate) struct InsertProgram {
     /// `GENERATED ALWAYS AS IDENTITY` columns, which take no supplied value.
     always: Vec<bool>,
     virtuals: VirtualColumns,
+    /// The session time zone, for `WITH LOCAL TIME ZONE` columns.
+    offset_minutes: i16,
+    /// The `AUTO_INCREMENT` column and its sequence.
+    auto: Option<(usize, std::sync::Arc<crate::catalog::SequenceDef>)>,
 }
 
 /// The virtual generated columns of a table, compiled once per statement.
@@ -346,15 +366,12 @@ impl InsertProgram {
         config: &SessionConfig,
         insert: &Insert,
     ) -> Result<Self, DbError> {
-        if insert.ignore
-            || insert.overwrite
+        if insert.overwrite
             || insert.partitioned.is_some()
             || !insert.after_columns.is_empty()
-            || insert.on.is_some()
             || insert.returning.is_some()
             || insert.output.is_some()
             || !insert.assignments.is_empty()
-            || insert.replace_into
             || insert.multi_table_insert_type.is_some()
             || !insert.multi_table_into_clauses.is_empty()
             || !insert.multi_table_when_clauses.is_empty()
@@ -381,7 +398,9 @@ impl InsertProgram {
             .table(&schema, &name)
             .ok_or_else(|| DbError::TableNotFound(format!("{schema}.{name}")))?;
         let target_columns = insert_target_columns(&table, insert, config)?;
-        compile_insert_program_for_columns(table, target_columns, catalog)
+        let mut program = compile_insert_program_for_columns(table, target_columns, catalog)?;
+        program.offset_minutes = config.time_zone_minutes;
+        Ok(program)
     }
 
     /// Prepare one physical row from input cells using the compiled default
@@ -431,9 +450,21 @@ impl InsertProgram {
                     message: "cannot insert into a generated always identity column".into(),
                 });
             }
-            match supplied.filter(|value| !(self.on_null[index] && value.is_null())) {
+            let auto = self.auto.as_ref().filter(|(at, _)| *at == index);
+            let generates = |value: &Value| match auto {
+                Some(_) => value.is_null() || value.as_i64_lossless() == Some(0),
+                None => self.on_null[index] && value.is_null(),
+            };
+            match supplied.filter(|value| !generates(value)) {
                 Some(value) => {
-                    row[index] = coerce_value(value.clone(), &column.data_type)?;
+                    let value = localize(value.clone(), &column.data_type, self.offset_minutes)?;
+                    row[index] = coerce_value(value, &column.data_type)?;
+                    if let Some((_, sequence)) = auto
+                        && let Some(explicit) = row[index].as_i64_lossless()
+                        && explicit > 0
+                    {
+                        crate::catalog::advance_sequence_past(storage, sequence, explicit)?;
+                    }
                 }
                 None => {
                     if let Some(bound) = &self.defaults[index] {
@@ -448,6 +479,11 @@ impl InsertProgram {
                             .expect("one in one out")
                             .eval(&Row::new(Vec::new()), None)?;
                         row[index] = coerce_value(value, &column.data_type)?;
+                        if auto.is_some() && sequence_currval.generated_id.is_none() {
+                            sequence_currval.generated_id = row[index]
+                                .as_i64_lossless()
+                                .and_then(|id| u64::try_from(id).ok());
+                        }
                     }
                 }
             }
@@ -651,7 +687,7 @@ pub(crate) fn parse_default_expr(sql: &str, config: &SessionConfig) -> Result<Ex
     Ok(expr.clone())
 }
 
-fn validate_not_null(table: &TableDef, row: &[Value]) -> Result<(), DbError> {
+pub(crate) fn validate_not_null(table: &TableDef, row: &[Value]) -> Result<(), DbError> {
     for (index, column) in table.columns.iter().enumerate() {
         if !column.nullable && row.get(index).is_none_or(Value::is_null) {
             return Err(DbError::NotNullViolation(format!(
@@ -837,7 +873,9 @@ pub(crate) fn update_tracked(
                 Some(eval) => eval.eval(txn, expr, &original)?,
                 None => expr.eval(&original, None)?,
             };
-            new_values[*column_idx] = coerce_value(value, &table.columns[*column_idx].data_type)?;
+            let data_type = &table.columns[*column_idx].data_type;
+            let value = localize(value, data_type, config.time_zone_minutes)?;
+            new_values[*column_idx] = coerce_value(value, data_type)?;
         }
         virtuals.apply(&table, &mut new_values)?;
         validate_not_null(&table, &new_values)?;
@@ -1594,7 +1632,11 @@ fn compile_insert_program_for_columns(
     let mut defaults = Vec::with_capacity(table.columns.len());
     for column in &table.columns {
         if let Some(default_sql) = &column.default_sql {
-            let creation_config = table.creation.binding_config();
+            let mut creation_config = table.creation.binding_config();
+            // An identity default is the engine's own `NEXTVAL` reference.
+            if catalog.column_identity(table.id, &column.name).is_some() {
+                creation_config.dialect = crate::config::Dialect::Oracle;
+            }
             let expr = parse_default_expr(default_sql, &creation_config)?;
             let mut binder =
                 Binder::new(&[], &creation_config, crate::params::BindLayout::empty());
@@ -1632,7 +1674,16 @@ fn compile_insert_program_for_columns(
         .map(|column| identity(column) == Some(IdentityGeneration::Always))
         .collect();
     let virtuals = VirtualColumns::compile(catalog, &table)?;
+    let auto = table.columns.iter().enumerate().find_map(|(index, column)| {
+        let identity = catalog
+            .column_identity(table.id, &column.name)
+            .filter(|identity| identity.generation == IdentityGeneration::AutoIncrement)?;
+        let sequence = catalog.sequence(&identity.sequence_schema, &identity.sequence_name)?;
+        Some((index, sequence))
+    });
     Ok(InsertProgram {
+        auto,
+        offset_minutes: 0,
         table,
         target_columns,
         defaults,

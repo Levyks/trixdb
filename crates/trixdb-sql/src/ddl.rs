@@ -303,6 +303,25 @@ pub fn create_table_with_hints(
                     columns: vec![column_idx],
                     key,
                 }),
+                ColumnOption::DialectSpecific(tokens)
+                    if config.dialect == crate::Dialect::MySql
+                        && tokens
+                            .iter()
+                            .any(|t| t.to_string().eq_ignore_ascii_case("AUTO_INCREMENT")) =>
+                {
+                    if !matches!(data_type, DataType::Decimal { .. } | DataType::Int64) {
+                        return Err(DbError::TypeMismatch(
+                            "AUTO_INCREMENT column must have a numeric data type".into(),
+                        ));
+                    }
+                    has_identity = true;
+                    pending_identities.push(PendingIdentity {
+                        col_idx: column_idx,
+                        col_name: column_name.clone(),
+                        generation: IdentityGeneration::AutoIncrement,
+                        sequence_options: Vec::new(),
+                    });
+                }
                 ColumnOption::Comment(_) | ColumnOption::DialectSpecific(_) => {}
                 other => {
                     return Err(DbError::Unsupported(format!(
@@ -3937,6 +3956,11 @@ fn data_type_family(dt: &DataType) -> u8 {
         | DataType::DateOnly => 3,
         DataType::Bytes => 4,
         DataType::Bool => 5,
+        DataType::Json => 9,
+        DataType::Uuid => 10,
+        DataType::Unsigned { .. } => 0,
+        DataType::Enum { .. } => 2,
+        DataType::TimestampLtz { .. } => 3,
         DataType::Time { .. } => 6,
         DataType::IntervalYm { .. } => 7,
         DataType::IntervalDs { .. } => 8,

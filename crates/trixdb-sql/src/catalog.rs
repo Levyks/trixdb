@@ -418,6 +418,9 @@ pub enum IdentityGeneration {
     Always,
     ByDefault,
     ByDefaultOnNull,
+    /// MySQL `AUTO_INCREMENT`: generates for an omitted, NULL or zero value
+    /// and continues after the largest value supplied.
+    AutoIncrement,
 }
 
 /// Identity column backing sequence metadata.
@@ -1651,6 +1654,28 @@ pub fn next_sequence_value_committed(
         let next = advance_sequence_value(read_sequence_state(txn, sequence.id)?, sequence)?;
         write_sequence_state(txn, sequence.id, next);
         Ok(next)
+    })
+}
+
+/// Make `sequence` continue after `value` if it has not passed it already.
+pub(crate) fn advance_sequence_past(
+    storage: &Storage,
+    sequence: &SequenceDef,
+    value: i64,
+) -> Result<(), DbError> {
+    let (_, state) =
+        storage.committed_get(0, &key_codec::meta_sequence_key(sequence.id))?;
+    let passed = state
+        .and_then(|bytes| bytes.try_into().ok().map(i64::from_be_bytes))
+        .is_some_and(|current| current >= value);
+    if passed {
+        return Ok(());
+    }
+    commit_metadata_mutation(storage, None, |txn| {
+        if read_sequence_state(txn, sequence.id)?.is_none_or(|current| current < value) {
+            write_sequence_state(txn, sequence.id, value);
+        }
+        Ok(())
     })
 }
 

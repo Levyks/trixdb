@@ -63,6 +63,7 @@ impl CreationContext {
             time_zone_minutes: 0,
             empty_string_as_null: self.empty_string_as_null,
             autocommit: false,
+            last_insert_id: 0,
             // CreationContext is language-only; rebinding stored expressions
             // uses the stock operator budget.
             operator_budget_bytes: 1 << 30,
@@ -87,6 +88,9 @@ pub struct SessionConfig {
     pub empty_string_as_null: bool,
     /// Whether each DML statement commits implicitly.
     pub autocommit: bool,
+    /// `LAST_INSERT_ID()`: the first key `AUTO_INCREMENT` generated in the
+    /// latest statement that generated one.
+    pub last_insert_id: u64,
     /// Byte budget for one blocking operator's materialization — sort input,
     /// hash-join build side, hash aggregate or distinct workspace. Blocking
     /// operators may need their full input; exceeding the budget fails the
@@ -107,6 +111,7 @@ impl SessionConfig {
             time_zone_minutes: 0,
             empty_string_as_null: true,
             autocommit: false,
+            last_insert_id: 0,
             operator_budget_bytes: 1 << 30,
         }
     }
@@ -121,6 +126,7 @@ impl SessionConfig {
             time_zone_minutes: 0,
             empty_string_as_null: false,
             autocommit: true,
+            last_insert_id: 0,
             operator_budget_bytes: 1 << 30,
         }
     }

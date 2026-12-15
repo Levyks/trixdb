@@ -50,6 +50,10 @@ claim of coverage.
 | F-EMPTY-STR | empty-string-is-NULL semantics | implemented-unverified | prior program notes wire-conversion edge |
 | F-NUMBER | exact Oracle NUMBER domain | partial | rust_decimal 28-29 digits vs Oracle 38-40 — extended decimal required (goal §6) |
 | F-TEMPORAL | DATE time-of-day, TIMESTAMP precision, TZ | partial | audit required |
+| F-JSON | `JSON` type, `JSON_VALUE`/`JSON_QUERY`/`JSON_EXISTS`; MySQL `JSON_EXTRACT`, `->`, `->>` | partial | dot, index and wildcard paths only; no `RETURNING`/`ON ERROR`/wrapper clauses, no filters; JSON columns cannot be keys; tests `dialect_types` |
+| F-LTZ | `TIMESTAMP WITH LOCAL TIME ZONE` | partial | stored in UTC, shown in the session's fixed offset (no named zones); described to TNS clients as plain `TIMESTAMP` |
+| F-MYSQL-TYPES | `UUID`, `UNSIGNED`, `ENUM` | partial | `UUID` is held as text; `ENUM` sorts by declaration in `ORDER BY` but compares by spelling |
+| F-UPSERT | `ON DUPLICATE KEY UPDATE`, `REPLACE INTO`, `INSERT IGNORE`, `AUTO_INCREMENT`, `LAST_INSERT_ID` | partial | MySQL dialect only; `AUTO_INCREMENT` only in `CREATE TABLE`; `IGNORE` skips duplicates only |
 
 ## Session/identity
 

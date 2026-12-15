@@ -141,8 +141,12 @@ pub fn encode_composite_key_into(values: &[Value], desc: &[bool], out: &mut Vec<
 pub fn canonical_key_value(ty: &DataType, value: &Value) -> Result<Value, DbError> {
     match (ty, value) {
         (_, Value::Null) => Ok(value.clone()),
-        (DataType::Decimal { .. }, Value::Int64(n)) => Ok(Value::Decimal(Decimal::from(*n))),
-        (DataType::Decimal { .. }, Value::Decimal(_))
+        (DataType::Decimal { .. } | DataType::Unsigned { .. }, Value::Int64(n)) => {
+            Ok(Value::Decimal(Decimal::from(*n)))
+        }
+        (DataType::Decimal { .. } | DataType::Unsigned { .. }, Value::Decimal(_))
+        | (DataType::Uuid | DataType::Enum { .. }, Value::Varchar(_))
+        | (DataType::TimestampLtz { .. }, Value::Timestamp(_))
         | (DataType::Int64, Value::Int64(_))
         | (DataType::Bool, Value::Bool(_))
         | (DataType::Varchar { .. }, Value::Varchar(_))

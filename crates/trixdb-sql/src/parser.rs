@@ -1,6 +1,6 @@
 //! SQL statement splitting, sqlparser integration, and Oracle clause extensions.
 
-use sqlparser::ast::{Expr, Ident, ObjectName, Statement};
+use sqlparser::ast::{BinaryOperator, Expr, Ident, ObjectName, Statement, Value};
 use sqlparser::dialect::{MySqlDialect, OracleDialect};
 use sqlparser::parser::Parser;
 use trixdb_core::{DbError, IntervalUnit};
@@ -568,6 +568,7 @@ fn ddl_item_has_constraint_anchor(words: &[&DdlWord]) -> bool {
 /// Internal type names produced by [`rewrite_interval_types`].
 pub(crate) const INTERVAL_YM_TYPE: &str = "TRIX$IYM";
 pub(crate) const INTERVAL_DS_TYPE: &str = "TRIX$IDS";
+pub(crate) const LOCAL_TIMESTAMP_TYPE: &str = "TRIX$LTZ";
 
 /// Neutralize Oracle constraint-state suffixes in CREATE/ALTER DDL that
 /// sqlparser 0.62 cannot parse (`NOT NULL ENABLE`, `... ENABLE VALIDATE`).
@@ -673,6 +674,21 @@ fn rewrite_interval_types(sql: &str) -> Option<String> {
     let mut bytes = sql.as_bytes().to_vec();
     let mut rewritten = false;
     for index in 0..words.len() {
+        if is(index, "TIMESTAMP") {
+            let (digits, next) = precision(index + 1);
+            if is(next, "WITH")
+                && is(next + 1, "LOCAL")
+                && is(next + 2, "TIME")
+                && is(next + 3, "ZONE")
+            {
+                let name = format!("{LOCAL_TIMESTAMP_TYPE}({})", digits.unwrap_or("6"));
+                let span = &mut bytes[words[index].start..words[next + 3].end];
+                span.fill(b' ');
+                span[..name.len()].copy_from_slice(name.as_bytes());
+                rewritten = true;
+            }
+            continue;
+        }
         if !is(index, "INTERVAL") {
             continue;
         }
@@ -726,6 +742,81 @@ fn normalize_explain_plan_for(sql: &str) -> String {
     }
     pos += "FOR".len();
     format!("EXPLAIN{}", &sql[pos..])
+}
+
+/// sqlparser reads `doc->>'$.a' = 1` as `doc->>('$.a' = 1)`, and `1 = doc->'$.a'`
+/// as `(1 = doc)->'$.a'`. The arrow takes a column on its left and a path on
+/// its right, so move whatever else it captured back outside.
+fn regroup_json_arrow(expr: &mut Expr) {
+    let Expr::BinaryOp { left, op, right } = expr else {
+        return;
+    };
+    if !matches!(op, BinaryOperator::Arrow | BinaryOperator::LongArrow) {
+        return;
+    }
+    let op = op.clone();
+    if leftmost(right).is_some() {
+        let mut outer = std::mem::replace(right.as_mut(), Expr::value(Value::Null));
+        let slot = leftmost(&mut outer).expect("checked above");
+        let path = std::mem::replace(slot, Expr::value(Value::Null));
+        *slot = Expr::BinaryOp {
+            left: left.clone(),
+            op,
+            right: Box::new(path),
+        };
+        *expr = outer;
+        // The new arrow may still hold a comparison on its left.
+        if let Some(inner) = leftmost(expr) {
+            regroup_json_arrow(inner);
+        }
+    } else if matches!(left.as_ref(), Expr::BinaryOp { .. }) {
+        let path = right.clone();
+        let mut outer = std::mem::replace(left.as_mut(), Expr::value(Value::Null));
+        let mut slot = &mut outer;
+        while let Expr::BinaryOp { right, .. } = slot {
+            slot = right;
+        }
+        let column = std::mem::replace(slot, Expr::value(Value::Null));
+        *slot = Expr::BinaryOp {
+            left: Box::new(column),
+            op,
+            right: path,
+        };
+        *expr = outer;
+    }
+}
+
+/// The leftmost operand of a predicate or arithmetic expression, if `expr` is
+/// one.
+fn leftmost(expr: &mut Expr) -> Option<&mut Expr> {
+    let inner = match expr {
+        Expr::BinaryOp { left, .. } => left,
+        Expr::Like { expr, .. }
+        | Expr::InList { expr, .. }
+        | Expr::InSubquery { expr, .. }
+        | Expr::Between { expr, .. }
+        | Expr::IsNull(expr)
+        | Expr::IsNotNull(expr) => expr,
+        _ => return None,
+    };
+    if is_operator(inner) {
+        leftmost(inner)
+    } else {
+        Some(inner)
+    }
+}
+
+fn is_operator(expr: &Expr) -> bool {
+    matches!(
+        expr,
+        Expr::BinaryOp { .. }
+            | Expr::Like { .. }
+            | Expr::InList { .. }
+            | Expr::InSubquery { .. }
+            | Expr::Between { .. }
+            | Expr::IsNull(_)
+            | Expr::IsNotNull(_)
+    )
 }
 
 pub fn parse_statement(sql: &str, dialect: Dialect) -> Result<ParsedStatement, DbError> {
@@ -853,6 +944,13 @@ pub fn parse_statement(sql: &str, dialect: Dialect) -> Result<ParsedStatement, D
             }
         }
     };
+    if dialect == Dialect::MySql && sql.contains("->") {
+        let _: std::ops::ControlFlow<()> =
+            sqlparser::ast::visit_expressions_mut(&mut statements, |expr| {
+                regroup_json_arrow(expr);
+                std::ops::ControlFlow::Continue(())
+            });
+    }
     if statements.len() != 1 {
         return Err(DbError::Syntax(format!(
             "expected one statement, parsed {}",

@@ -158,11 +158,31 @@ fn mysql_type_name(data_type: &DataType) -> &'static str {
         DataType::DateOnly => "date",
         DataType::Bytes => "varbinary",
         DataType::Bool => "tinyint",
+        DataType::Json => "json",
+        DataType::Uuid => "uuid",
+        DataType::Unsigned { bits } => match bits {
+            8 => "tinyint",
+            16 => "smallint",
+            24 => "mediumint",
+            32 => "int",
+            _ => "bigint",
+        },
+        DataType::Enum { .. } => "enum",
+        DataType::TimestampLtz { .. } => "timestamp",
     }
 }
 
 fn mysql_column_type(data_type: &DataType) -> String {
     match data_type {
+        DataType::Unsigned { .. } => format!("{} unsigned", mysql_type_name(data_type)),
+        DataType::Enum { members } => format!(
+            "enum({})",
+            members
+                .iter()
+                .map(|member| format!("'{}'", member.replace('\'', "''")))
+                .collect::<Vec<_>>()
+                .join(",")
+        ),
         DataType::Varchar { max_len: Some(len) } => format!("varchar({len})"),
         DataType::Varchar { max_len: None } => "varchar(65535)".to_string(),
         DataType::Decimal { precision, scale } => match (precision, scale) {

@@ -173,6 +173,10 @@ fn normalize_bound_comparison(
 ///   cross-type conversion must never decide row visibility.
 fn probe_exactly_comparable(column_type: &DataType, probe: &Value) -> bool {
     match column_type {
+        DataType::Unsigned { .. } => matches!(probe, Value::Int64(_) | Value::Decimal(_)),
+        DataType::Uuid => matches!(probe, Value::Varchar(_)),
+        // Compared through their text forms, never probed.
+        DataType::Json | DataType::Enum { .. } | DataType::TimestampLtz { .. } => false,
         DataType::Int64 | DataType::Decimal { .. } => {
             matches!(probe, Value::Int64(_) | Value::Decimal(_))
         }
@@ -223,6 +227,11 @@ pub(crate) fn convert_probe_value(probe: &Value, column_type: &DataType) -> Opti
         (DataType::Decimal { .. }, Value::Int64(v)) => {
             Some(Value::Decimal(trixdb_core::Decimal::from(*v)))
         }
+        (DataType::Unsigned { .. }, Value::Decimal(v)) => Some(Value::Decimal(*v)),
+        (DataType::Unsigned { .. }, Value::Int64(v)) => {
+            Some(Value::Decimal(trixdb_core::Decimal::from(*v)))
+        }
+        (DataType::Uuid, Value::Varchar(v)) => Some(Value::Varchar(v.to_ascii_lowercase())),
         (DataType::Int64, Value::Int64(v)) => Some(Value::Int64(*v)),
         (DataType::Int64, Value::Decimal(v)) => {
             if !v.fract().is_zero() {

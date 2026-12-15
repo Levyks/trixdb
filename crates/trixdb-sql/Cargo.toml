@@ -16,6 +16,7 @@ sha2.workspace = true
 regex = "1"
 postcard.workspace = true
 serde.workspace = true
+serde_json = { version = "1", features = ["preserve_order", "arbitrary_precision"] }
 sqlparser.workspace = true
 thiserror.workspace = true
 tracing.workspace = true

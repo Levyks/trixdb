@@ -30,6 +30,7 @@ pub mod seqproj;
 pub mod session;
 pub mod statistics;
 mod simple_plan;
+mod upsert;
 pub mod values;
 pub mod security;
 pub mod sysrel;

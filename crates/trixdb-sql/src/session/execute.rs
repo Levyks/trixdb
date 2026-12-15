@@ -102,7 +102,7 @@ impl Session {
                         affected,
                         matched: None,
                         changed: None,
-                        generated_id: None,
+                        generated_id: self.sequence_currval.generated_id.take(),
                         outputs: Vec::new(),
                     })
                 } else {
@@ -446,6 +446,7 @@ impl Session {
             _ => None,
         };
 
+        self.sequence_currval.generated_id = None;
         let mut attempt = 0usize;
         loop {
             let frame_token = self
@@ -581,6 +582,13 @@ impl Session {
                         }
                     } else if self.effective_autocommit() {
                         self.commit()?;
+                    }
+                    if let Some(id) = self.sequence_currval.generated_id
+                        && id != self.config.last_insert_id
+                    {
+                        // Cached plans bake session values.
+                        self.config.last_insert_id = id;
+                        self.text_cache = TextCache::new();
                     }
                     if let StatementOutput::Stream { cancel: slot, .. } = &mut result
                         && !in_block
@@ -764,7 +772,7 @@ impl Session {
                         affected,
                         matched: None,
                         changed: None,
-                        generated_id: None,
+                        generated_id: self.sequence_currval.generated_id.take(),
                         outputs: Vec::new(),
                     })
                 }
@@ -1771,6 +1779,10 @@ pub(crate) fn statement_kind_name(statement: &Statement) -> &'static str {
 /// shape `execute_many` rows bind into. Everything else uses per-row
 /// dispatch.
 pub(crate) fn batch_insert_eligible(insert: &sqlparser::ast::Insert) -> bool {
+    // Conflict rules need the whole statement path.
+    if insert.on.is_some() || insert.replace_into || insert.ignore {
+        return false;
+    }
     let Some(source) = &insert.source else {
         return false;
     };

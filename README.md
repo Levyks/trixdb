@@ -114,7 +114,8 @@ Summary:
   quoted-exact, duplicates rejected).
 - Types: INTEGER, NUMBER(p,s) within rust_decimal capacity, finite FLOAT/
   DOUBLE (NaN/Inf rejected at ingress), VARCHAR/CHAR binary-compared UTF-8,
-  TIMESTAMP as UTC microseconds, RAW/BLOB, BOOLEAN.
+  TIMESTAMP as UTC microseconds, RAW/BLOB, BOOLEAN, JSON, UUID, MySQL
+  UNSIGNED and ENUM, TIMESTAMP WITH LOCAL TIME ZONE.
 - Interval partitioning with retention, secondary indexes with typed key
   bytes, sequences, views, defaults evaluated per row, savepoints.
 - Anything outside the matrix fails explicitly — nothing degrades silently.

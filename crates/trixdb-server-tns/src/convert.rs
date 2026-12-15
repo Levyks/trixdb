@@ -121,6 +121,17 @@ pub(crate) fn column_meta(
         ),
         DataType::Bytes => tnswire::wire::ColumnMeta::raw(column.name.clone(), 2000),
         DataType::Bool => tnswire::wire::ColumnMeta::number(column.name.clone(), 1, 0),
+        DataType::Json => tnswire::wire::ColumnMeta::varchar(column.name.clone(), 4000),
+        DataType::Uuid => tnswire::wire::ColumnMeta::varchar(column.name.clone(), 36),
+        DataType::Unsigned { .. } => {
+            tnswire::wire::ColumnMeta::number(column.name.clone(), 20, 0)
+        }
+        DataType::Enum { .. } => tnswire::wire::ColumnMeta::varchar(column.name.clone(), 4000),
+        // Already converted to the session zone; described as a plain
+        // timestamp.
+        DataType::TimestampLtz { precision } => {
+            tnswire::wire::ColumnMeta::timestamp(column.name.clone(), *precision as i8)
+        }
     };
     meta.nullable = column.nullable;
     meta.position = position as u16;

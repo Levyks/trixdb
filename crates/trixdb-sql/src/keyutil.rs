@@ -203,7 +203,8 @@ fn skip_key_component(
         | DataType::IntervalYm { .. }
         | DataType::IntervalDs { .. }
         | DataType::Float64 => take_fixed(key, pos, 8),
-        DataType::Decimal { .. } => {
+        DataType::TimestampLtz { .. } => take_fixed(key, pos, 8),
+        DataType::Decimal { .. } | DataType::Unsigned { .. } => {
             let Some(&first) = key.get(pos) else {
                 return Err(DbError::Storage("truncated decimal key".into()));
             };
@@ -232,7 +233,11 @@ fn skip_key_component(
                 .map(|at| pos + 3 + at + 1)
                 .ok_or_else(|| DbError::Storage("unterminated decimal key".into()))
         }
-        DataType::Varchar { .. } | DataType::Bytes => skip_terminated(key, pos, desc),
+        DataType::Varchar { .. }
+        | DataType::Bytes
+        | DataType::Json
+        | DataType::Uuid
+        | DataType::Enum { .. } => skip_terminated(key, pos, desc),
     }
 }
 
@@ -323,6 +328,7 @@ pub fn decode_exact_key_component(
         | DataType::Timestamp { .. }
         | DataType::Date
         | DataType::DateOnly
+        | DataType::TimestampLtz { .. }
         | DataType::Time { .. }
         | DataType::IntervalYm { .. }
         | DataType::IntervalDs { .. } => {
@@ -343,13 +349,15 @@ pub fn decode_exact_key_component(
                 _ => Value::Timestamp(value),
             }
         }
-        DataType::Varchar { .. } => Value::Varchar(
+        DataType::Varchar { .. } | DataType::Uuid | DataType::Enum { .. } => Value::Varchar(
             String::from_utf8(decode_terminated_key_bytes(payload)?)
                 .map_err(|_| DbError::Storage("varchar key payload is not valid UTF-8".into()))?,
         ),
         DataType::Bytes => Value::Bytes(decode_terminated_key_bytes(payload)?),
-        DataType::Decimal { .. } => return decode_canonical_key_component(key, pos, data_type, desc),
-        DataType::Float64 | DataType::TimestampTz { .. } => {
+        DataType::Decimal { .. } | DataType::Unsigned { .. } => {
+            return decode_canonical_key_component(key, pos, data_type, desc);
+        }
+        DataType::Float64 | DataType::TimestampTz { .. } | DataType::Json => {
             return Err(DbError::Internal(
                 "lossy key representation cannot reconstruct exact SQL value".into(),
             ));
@@ -374,7 +382,10 @@ pub fn decode_canonical_key_component(
     desc: bool,
 ) -> Result<(Value, usize), DbError> {
     match data_type {
-        DataType::Decimal { .. } | DataType::Float64 | DataType::TimestampTz { .. } => {
+        DataType::Decimal { .. }
+        | DataType::Unsigned { .. }
+        | DataType::Float64
+        | DataType::TimestampTz { .. } => {
             let end = skip_key_component(key, pos, data_type, desc)?;
             let mut component = key[pos..end].to_vec();
             if desc {

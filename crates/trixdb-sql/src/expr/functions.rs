@@ -7,6 +7,7 @@ use crate::config::Dialect;
 use crate::datetime::parse_timestamp_with_format;
 use crate::values::{NumericOp, numeric_binary, value_to_display_string};
 
+use super::JsonFunc;
 use super::coerce::{
     common_extremum_type, compare_sql_values, parse_oracle_number, trunc_digit_count,
     value_to_f64, value_to_i64, value_to_timestamp_micros, widened_numeric_type,
@@ -253,6 +254,13 @@ pub(super) fn scalar_data_type(func: ScalarFunc, args: &[BoundExpr]) -> DataType
             | OracleFunc::RawToHex => DataType::Varchar { max_len: None },
         },
         ScalarFunc::ToTimestamp => DataType::timestamp(),
+        ScalarFunc::LocalTimestamp(_) => DataType::timestamp(),
+        ScalarFunc::EnumOrdinal => DataType::Int64,
+        ScalarFunc::Json(func) => match func {
+            JsonFunc::Exists => DataType::Bool,
+            JsonFunc::Valid => DataType::Int64,
+            _ => DataType::Varchar { max_len: Some(4000) },
+        },
         ScalarFunc::MySql(func) => match func {
             MySqlFunc::DateAdd { .. } | MySqlFunc::StrToDate | MySqlFunc::FromUnixtime => {
                 DataType::timestamp()
@@ -560,6 +568,22 @@ pub(super) fn eval_scalar(
         ScalarFunc::Round => eval_round(args, row, aggregate_values),
         ScalarFunc::Oracle(func) => oracle::eval(func, args, row, aggregate_values),
         ScalarFunc::MySql(func) => super::mysql::eval(func, args, row, aggregate_values),
+        ScalarFunc::Json(func) => super::json::eval(func, args, row, aggregate_values),
+        ScalarFunc::EnumOrdinal => {
+            let value = args[0].eval(row, aggregate_values)?;
+            let (DataType::Enum { members }, Value::Varchar(text)) = (args[0].data_type(), &value)
+            else {
+                return Ok(Value::Null);
+            };
+            let at = members.iter().position(|member| member == text);
+            Ok(at.map_or(Value::Null, |at| Value::Int64(at as i64 + 1)))
+        }
+        ScalarFunc::LocalTimestamp(minutes) => {
+            Ok(match args[0].eval(row, aggregate_values)? {
+                Value::Timestamp(utc) => Value::Timestamp(utc + i64::from(minutes) * 60_000_000),
+                other => other,
+            })
+        }
         ScalarFunc::Floor => eval_floor_ceil(false, &args[0], row, aggregate_values),
         ScalarFunc::Ceil => eval_floor_ceil(true, &args[0], row, aggregate_values),
         ScalarFunc::Abs => eval_abs(&args[0], row, aggregate_values),

@@ -4,6 +4,9 @@ mod bind;
 mod coerce;
 mod eval;
 mod functions;
+mod json;
+pub use json::JsonFunc;
+pub(crate) use json::canonical as canonical_json;
 mod mysql;
 pub use mysql::{MySqlFunc, TimeUnit};
 mod oracle;
@@ -274,6 +277,11 @@ pub enum BoundExpr {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ScalarFunc {
     MySql(MySqlFunc),
+    Json(JsonFunc),
+    /// A `WITH LOCAL TIME ZONE` instant read `minutes` east of UTC.
+    LocalTimestamp(i16),
+    /// The 1-based declaration position of an `ENUM` value.
+    EnumOrdinal,
     Nvl,
     Coalesce,
     Upper,

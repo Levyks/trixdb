@@ -253,6 +253,11 @@ const TYPE_BYTES: u8 = 6;
 const TYPE_BOOL: u8 = 7;
 const TYPE_DATE: u8 = 8;
 const TYPE_DATEONLY: u8 = 9;
+const TYPE_JSON: u8 = 14;
+const TYPE_UUID: u8 = 15;
+const TYPE_UNSIGNED: u8 = 16;
+const TYPE_ENUM: u8 = 17;
+const TYPE_TIMESTAMP_LTZ: u8 = 18;
 const TYPE_TIMESTAMPTZ: u8 = 10;
 const TYPE_TIME: u8 = 11;
 const TYPE_INTERVAL_YM: u8 = 12;
@@ -318,6 +323,19 @@ fn encode_data_type(ty: &DataType) -> Vec<u8> {
         DataType::DateOnly => out.push(TYPE_DATEONLY),
         DataType::Bytes => out.push(TYPE_BYTES),
         DataType::Bool => out.push(TYPE_BOOL),
+        DataType::Json => out.push(TYPE_JSON),
+        DataType::Uuid => out.push(TYPE_UUID),
+        DataType::Unsigned { bits } => out.extend_from_slice(&[TYPE_UNSIGNED, *bits]),
+        DataType::Enum { members } => {
+            out.push(TYPE_ENUM);
+            for member in members {
+                out.extend_from_slice(&(member.len() as u32).to_be_bytes());
+                out.extend_from_slice(member.as_bytes());
+            }
+        }
+        DataType::TimestampLtz { precision } => {
+            out.extend_from_slice(&[TYPE_TIMESTAMP_LTZ, *precision]);
+        }
     }
     out
 }
@@ -410,6 +428,38 @@ fn decode_data_type(data: &[u8]) -> Result<DataType, DbError> {
             no_trailing(rest, "bool")?;
             Ok(DataType::Bool)
         }
+        TYPE_JSON => {
+            no_trailing(rest, "json")?;
+            Ok(DataType::Json)
+        }
+        TYPE_UUID => {
+            no_trailing(rest, "uuid")?;
+            Ok(DataType::Uuid)
+        }
+        TYPE_UNSIGNED => match rest {
+            [bits] if *bits <= 64 => Ok(DataType::Unsigned { bits: *bits }),
+            _ => Err(corrupt("bad unsigned width")),
+        },
+        TYPE_ENUM => {
+            let mut members = Vec::new();
+            let mut rest = rest;
+            while !rest.is_empty() {
+                let (length, after) = rest
+                    .split_first_chunk::<4>()
+                    .ok_or_else(|| corrupt("truncated enum member"))?;
+                let length = u32::from_be_bytes(*length) as usize;
+                let text = after
+                    .get(..length)
+                    .and_then(|bytes| std::str::from_utf8(bytes).ok())
+                    .ok_or_else(|| corrupt("bad enum member"))?;
+                members.push(text.to_string());
+                rest = &after[length..];
+            }
+            Ok(DataType::Enum { members })
+        }
+        TYPE_TIMESTAMP_LTZ => Ok(DataType::TimestampLtz {
+            precision: decode_precision(rest)?,
+        }),
         other => Err(corrupt(format!("unknown data type tag {other}"))),
     }
 }
@@ -1029,6 +1079,7 @@ fn encode_identity(identity: &IdentityDef) -> Vec<u8> {
             IdentityGeneration::Always => 1,
             IdentityGeneration::ByDefault => 2,
             IdentityGeneration::ByDefaultOnNull => 3,
+            IdentityGeneration::AutoIncrement => 4,
         },
     );
     w.strf(2, &identity.sequence_schema);
@@ -1043,6 +1094,7 @@ fn decode_identity(data: &[u8]) -> Result<IdentityDef, DbError> {
         1 => IdentityGeneration::Always,
         2 => IdentityGeneration::ByDefault,
         3 => IdentityGeneration::ByDefaultOnNull,
+        4 => IdentityGeneration::AutoIncrement,
         other => return Err(corrupt(format!("unknown identity generation tag {other}"))),
     };
     Ok(IdentityDef {

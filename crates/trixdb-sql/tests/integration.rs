@@ -3,6 +3,8 @@
 
 mod support;
 
+#[path = "suites/dialect_types.rs"]
+mod dialect_types;
 #[path = "suites/analyze_stats.rs"]
 mod analyze_stats;
 #[path = "suites/audit_correctness.rs"]

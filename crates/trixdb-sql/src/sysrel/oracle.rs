@@ -232,6 +232,13 @@ fn base_type_name(data_type: &DataType) -> String {
         DataType::DateOnly => "DATE".into(),
         DataType::Bytes => "BLOB".into(),
         DataType::Bool => "BOOLEAN".into(),
+        DataType::Json => "JSON".into(),
+        DataType::Uuid => "UUID".into(),
+        DataType::Unsigned { .. } => "NUMBER".into(),
+        DataType::Enum { .. } => "VARCHAR2".into(),
+        DataType::TimestampLtz { precision } => {
+            format!("TIMESTAMP({precision}) WITH LOCAL TIME ZONE")
+        }
     }
 }
 
@@ -256,6 +263,11 @@ fn oracle_data_length(data_type: &DataType) -> i64 {
         DataType::IntervalDs { .. } => 11,
         DataType::Bytes => 4000,
         DataType::Bool => 1,
+        DataType::Json => 4000,
+        DataType::Uuid => 36,
+        DataType::Unsigned { .. } => 22,
+        DataType::Enum { .. } => 4000,
+        DataType::TimestampLtz { .. } => 11,
     }
 }
 

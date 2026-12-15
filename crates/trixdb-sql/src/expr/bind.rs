@@ -15,6 +15,7 @@ use crate::datetime::{
 use crate::ident::normalize_ident;
 use crate::values::{coerce_value, convert_data_type, hex_decode};
 
+use super::JsonFunc;
 use super::eval::shift_bound_columns;
 use super::functions::{BuiltinKind, builtin_def};
 use super::{MySqlFunc, TimeUnit, 
@@ -91,7 +92,9 @@ fn is_timestamp_operand(written: &Expr, bound: &BoundExpr) -> bool {
     matches!(
         bound,
         BoundExpr::Column {
-            data_type: DataType::Timestamp { .. } | DataType::TimestampTz { .. },
+            data_type: DataType::Timestamp { .. }
+                | DataType::TimestampTz { .. }
+                | DataType::TimestampLtz { .. },
             ..
         } | BoundExpr::Cast {
             data_type: DataType::Timestamp { .. } | DataType::TimestampTz { .. },
@@ -101,6 +104,17 @@ fn is_timestamp_operand(written: &Expr, bound: &BoundExpr) -> bool {
             ..
         }
     )
+}
+
+/// Put a literal compared with a UUID or ENUM `side` into the stored spelling.
+fn normalize_literal(side: &BoundExpr, literal: &mut BoundExpr) {
+    let data_type = side.data_type();
+    if matches!(data_type, DataType::Uuid | DataType::Enum { .. })
+        && let BoundExpr::Literal(value @ Value::Varchar(_)) = literal
+        && let Ok(stored) = crate::values::coerce_value(value.clone(), &data_type)
+    {
+        *value = stored;
+    }
 }
 
 fn is_numeric_or_null_expr(expr: &BoundExpr) -> bool {
@@ -384,6 +398,23 @@ impl<'a> Binder<'a> {
                 op: *op,
                 expr: Box::new(self.bind(expr, scope)?),
             }),
+            Expr::BinaryOp { left, op, right }
+                if matches!(op, BinaryOperator::Arrow | BinaryOperator::LongArrow)
+                    && self.config.dialect == Dialect::MySql =>
+            {
+                let extracted = BoundExpr::Scalar {
+                    func: ScalarFunc::Json(JsonFunc::Extract),
+                    args: vec![self.bind(left, scope)?, self.bind(right, scope)?],
+                };
+                Ok(if matches!(op, BinaryOperator::LongArrow) {
+                    BoundExpr::Scalar {
+                        func: ScalarFunc::Json(JsonFunc::Unquote),
+                        args: vec![extracted],
+                    }
+                } else {
+                    extracted
+                })
+            }
             Expr::BinaryOp { left, op, right } => {
                 // `||` is Oracle concatenation syntax. MySQL's PIPES_AS_CONCAT
                 // sql mode is outside the supported subset, so the operator
@@ -396,8 +427,8 @@ impl<'a> Binder<'a> {
                         "the `||` operator is not supported in MySQL mode; use CONCAT".into(),
                     ));
                 }
-                let bound_left = self.bind(left, scope)?;
-                let bound_right = self.bind(right, scope)?;
+                let mut bound_left = self.bind(left, scope)?;
+                let mut bound_right = self.bind(right, scope)?;
                 if matches!(self.config.dialect, Dialect::Oracle) {
                     match op {
                         BinaryOperator::Plus => {
@@ -448,6 +479,18 @@ impl<'a> Binder<'a> {
                         _ => {}
                     }
                 }
+                if matches!(
+                    op,
+                    BinaryOperator::Eq
+                        | BinaryOperator::NotEq
+                        | BinaryOperator::Lt
+                        | BinaryOperator::LtEq
+                        | BinaryOperator::Gt
+                        | BinaryOperator::GtEq
+                ) {
+                    normalize_literal(&bound_left, &mut bound_right);
+                    normalize_literal(&bound_right, &mut bound_left);
+                }
                 Ok(BoundExpr::Binary {
                     left: Box::new(bound_left),
                     op: op.clone(),
@@ -497,14 +540,21 @@ impl<'a> Binder<'a> {
                 expr: inner,
                 list,
                 negated,
-            } => Ok(BoundExpr::InList {
-                expr: Box::new(self.bind(inner, scope)?),
-                list: list
+            } => {
+                let probe = self.bind(inner, scope)?;
+                let mut items = list
                     .iter()
                     .map(|item| self.bind(item, scope))
-                    .collect::<Result<Vec<_>, _>>()?,
-                negated: *negated,
-            }),
+                    .collect::<Result<Vec<_>, _>>()?;
+                for item in &mut items {
+                    normalize_literal(&probe, item);
+                }
+                Ok(BoundExpr::InList {
+                    expr: Box::new(probe),
+                    list: items,
+                    negated: *negated,
+                })
+            }
             Expr::Like {
                 negated,
                 expr: inner,
@@ -665,6 +715,61 @@ impl<'a> Binder<'a> {
         }
     }
 
+    fn bind_json_function(
+        &mut self,
+        function: &sqlparser::ast::Function,
+        name: &str,
+        scope: &Scope,
+    ) -> Result<Option<BoundExpr>, DbError> {
+        let oracle = self.config.dialect == Dialect::Oracle;
+        let (func, min, max) = match name {
+            "JSON_VALUE" => (JsonFunc::Value, 2, 2),
+            "JSON_QUERY" if oracle => (JsonFunc::Query, 2, 2),
+            "JSON_EXISTS" if oracle => (JsonFunc::Exists, 2, 2),
+            "JSON_EXTRACT" if !oracle => (JsonFunc::Extract, 2, usize::MAX),
+            "JSON_UNQUOTE" if !oracle => (JsonFunc::Unquote, 1, 1),
+            "JSON_VALID" if !oracle => (JsonFunc::Valid, 1, 1),
+            _ => return Ok(None),
+        };
+        if let FunctionArguments::List(list) = &function.args
+            && !list.clauses.is_empty()
+        {
+            return Err(DbError::Unsupported(format!(
+                "{name} clauses (RETURNING, ON ERROR, wrappers) are not supported"
+            )));
+        }
+        let args = self.function_args(function, scope)?;
+        if args.len() < min || args.len() > max {
+            return Err(DbError::TypeMismatch(format!(
+                "wrong number of arguments to {name}"
+            )));
+        }
+        Ok(Some(BoundExpr::Scalar {
+            func: ScalarFunc::Json(func),
+            args,
+        }))
+    }
+
+    /// A column of an input row as the session reads it: a `WITH LOCAL TIME
+    /// ZONE` instant is shown in the session zone.
+    pub(crate) fn column_read(&self, index: usize, data_type: DataType) -> BoundExpr {
+        let column = BoundExpr::Column { index, data_type };
+        let minutes = self.config.time_zone_minutes;
+        match column.data_type() {
+            DataType::TimestampLtz { .. } if minutes != 0 => BoundExpr::Scalar {
+                func: ScalarFunc::LocalTimestamp(minutes),
+                args: vec![column],
+            },
+            _ => column,
+        }
+    }
+
+    fn last_insert_id(&self) -> BoundExpr {
+        BoundExpr::Literal(Value::Int64(
+            i64::try_from(self.config.last_insert_id).unwrap_or(i64::MAX),
+        ))
+    }
+
     fn bind_identifier(&mut self, ident: &Ident, scope: &Scope) -> Result<BoundExpr, DbError> {
         let name = normalize_ident(ident, self.config.dialect);
         if ident.quote_style.is_none() && matches!(self.config.dialect, Dialect::Oracle) {
@@ -702,10 +807,7 @@ impl<'a> Binder<'a> {
             }
         }
         let index = scope.resolve(None, &name)?;
-        Ok(BoundExpr::Column {
-            index,
-            data_type: scope.columns[index].data_type.clone(),
-        })
+        Ok(self.column_read(index, scope.columns[index].data_type.clone()))
     }
 
     /// Correlate a reference against the outer scope chain when binding a
@@ -814,10 +916,7 @@ impl<'a> Binder<'a> {
             scope.resolve(Some(&alias), &column)
         });
         match resolved {
-            Ok(index) => Ok(BoundExpr::Column {
-                index,
-                data_type: scope.columns[index].data_type.clone(),
-            }),
+            Ok(index) => Ok(self.column_read(index, scope.columns[index].data_type.clone())),
             Err(err) => {
                 let alias = qualifier
                     .rsplit('.')
@@ -1399,6 +1498,12 @@ impl<'a> Binder<'a> {
         // particular, MySQL-style lower-case identifier folding must not make
         // built-in functions unreachable.
         let name = name_part.value.to_uppercase();
+        if let Some(bound) = self.bind_json_function(function, &name, scope)? {
+            return Ok(bound);
+        }
+        if name == "LAST_INSERT_ID" && self.config.dialect == Dialect::MySql {
+            return Ok(self.last_insert_id());
+        }
         if matches!(self.config.dialect, Dialect::Oracle)
             && function.name.0.len() == 2
             && function.name.0[0]

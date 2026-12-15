@@ -238,6 +238,15 @@ fn compile_simple_select_internal(
                 {
                     return None;
                 }
+                // Read in the session zone by the full planner.
+                if config.time_zone_minutes != 0
+                    && matches!(
+                        table.columns[source_idx].data_type,
+                        DataType::TimestampLtz { .. }
+                    )
+                {
+                    return None;
+                }
                 needed_columns[source_idx] = true;
                 projection.push(SimpleProjection::Column { source_idx });
                 output_schema.push(ColumnMeta::new(

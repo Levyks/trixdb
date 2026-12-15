@@ -425,3 +425,53 @@ pub fn drop_partition_data_and_metadata(
     delete_partition_metadata(txn, table.id, partition);
     Ok(())
 }
+
+/// A stored row that stands in the way of an insert.
+pub(crate) struct ConflictingRow {
+    pub partition: PartitionId,
+    pub key: Vec<u8>,
+    pub values: Vec<Value>,
+}
+
+/// The row holding `row`'s primary key or one of its unique keys, if any: the
+/// rows `write_row_and_indexes` would refuse to duplicate.
+pub(crate) fn find_conflicting_row(
+    txn: &Transaction,
+    catalog: &crate::catalog::CatalogState,
+    table: &TableDef,
+    partition: PartitionId,
+    row: &[Value],
+) -> Result<Option<ConflictingRow>, DbError> {
+    let load = |partition: PartitionId, key: Vec<u8>| {
+        let Some(bytes) = txn.get(partition, &key)? else {
+            return Ok::<_, DbError>(None);
+        };
+        Ok(Some(ConflictingRow {
+            partition,
+            key,
+            values: key_codec::decode_row(&bytes)?,
+        }))
+    };
+    let (row_key, _) = row_and_index_keys(table, row)?;
+    if let Some(found) = load(partition, row_key)? {
+        return Ok(Some(found));
+    }
+    let guards = partitioned_user_primary_key_guard(table, row)?
+        .into_iter()
+        .chain(unique_index_guards(table, row)?.into_iter().map(|(key, _)| key));
+    for guard_key in guards {
+        let Some(bytes) = txn.get(0, &guard_key)? else {
+            continue;
+        };
+        let (owner, _, pk_suffix) = crate::keyutil::decode_guard_owner(&bytes)?;
+        if table.partition.is_some()
+            && !catalog.partitions(table.id).iter().any(|part| part.id == owner)
+        {
+            continue;
+        }
+        if let Some(found) = load(owner, row_key_for_pk_suffix(table.id, pk_suffix))? {
+            return Ok(Some(found));
+        }
+    }
+    Ok(None)
+}

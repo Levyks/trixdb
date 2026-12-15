@@ -49,6 +49,18 @@ pub enum DataType {
         day_precision: u8,
         fraction_precision: u8,
     },
+    /// A JSON document, held as validated compact text.
+    Json,
+    /// A UUID, held as its lower-case hyphenated text (which orders like the
+    /// sixteen bytes).
+    Uuid,
+    /// MySQL `UNSIGNED` integer of `bits` width.
+    Unsigned { bits: u8 },
+    /// MySQL `ENUM`, held as the member's text.
+    Enum { members: Vec<String> },
+    /// `TIMESTAMP(precision) WITH LOCAL TIME ZONE`: an instant held in UTC and
+    /// read in the session time zone.
+    TimestampLtz { precision: u8 },
 }
 
 impl DataType {
@@ -57,7 +69,11 @@ impl DataType {
     pub fn is_temporal(&self) -> bool {
         matches!(
             self,
-            Self::Timestamp { .. } | Self::Date | Self::DateOnly | Self::TimestampTz { .. }
+            Self::Timestamp { .. }
+                | Self::Date
+                | Self::DateOnly
+                | Self::TimestampTz { .. }
+                | Self::TimestampLtz { .. }
         )
     }
 

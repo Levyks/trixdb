@@ -1,7 +1,7 @@
 //! AST-to-`LogicalQuery` binder (name resolution, dialect rules, view expansion,
 //! type checking, and subquery capture) with zero storage or executor coupling.
 
-use crate::expr::{HierarchyPath, WindowOrderKey};
+use crate::expr::{ScalarFunc, HierarchyPath, WindowOrderKey};
 use crate::planner::logical::HierarchyExtras;
 use crate::executor::{FetchCount, FetchWindow};
 use trixdb_core::Decimal;
@@ -323,6 +323,17 @@ fn order_expr_as_usize(expr: &Expr, width: usize) -> Option<usize> {
     (index > 0 && index <= width).then(|| index - 1)
 }
 
+/// `ENUM` values sort by their place in the declaration, not by spelling.
+fn by_enum_position(key: BoundExpr) -> BoundExpr {
+    match key.data_type() {
+        DataType::Enum { .. } => BoundExpr::Scalar {
+            func: ScalarFunc::EnumOrdinal,
+            args: vec![key],
+        },
+        _ => key,
+    }
+}
+
 fn bind_order_expr(
     ordinal: Option<usize>,
     expr: &Expr,
@@ -345,7 +356,7 @@ fn bind_order_expr(
     match output_binder.bind(expr, output_scope) {
         Ok(bound) => {
             *binder = output_binder;
-            Ok(bound)
+            Ok(by_enum_position(bound))
         }
         Err(error @ DbError::ColumnNotFound(_)) => {
             if let Some((distinct_input_scope, projection)) = distinct_match {
@@ -366,7 +377,7 @@ fn bind_order_expr(
                 return Err(error);
             };
             let combined = output_scope.merge(input_scope);
-            binder.bind(expr, &combined)
+            binder.bind(expr, &combined).map(by_enum_position)
         }
         Err(error) => Err(error),
     }
@@ -2098,10 +2109,7 @@ fn expand_projection(
                         continue;
                     }
                     out.push((
-                        BoundExpr::Column {
-                            index,
-                            data_type: column.data_type.clone(),
-                        },
+                        binder.column_read(index, column.data_type.clone()),
                         column.name.clone(),
                     ));
                 }
@@ -2127,10 +2135,7 @@ fn expand_projection(
                     }
                     matched = true;
                     out.push((
-                        BoundExpr::Column {
-                            index,
-                            data_type: column.data_type.clone(),
-                        },
+                        binder.column_read(index, column.data_type.clone()),
                         column.name.clone(),
                     ));
                 }
