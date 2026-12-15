@@ -3,16 +3,13 @@
 use std::collections::VecDeque;
 use std::sync::Arc;
 
+use trixdb_core::numeric::{NumericDomain, domain_value_cmp};
 use trixdb_core::{ColumnMeta, DataType, DbError, Row, Value};
 use trixdb_storage::profile::{Phase, timed};
 
-use crate::expr::BoundExpr;
-use trixdb_core::numeric::{
-    NumericDomain, domain_value_cmp,
-};
 use super::{
-    Executor, FxHashMap, OperatorLimits, RowBuf, estimate_row_bytes,
-    key_domains_for_types, coerce_key_row, hash_key_row, key_rows_equal,
+    Executor, FxHashMap, InlAccess, OperatorLimits, RowBuf, RowProbe, UniqueLookup, VolcanoExpr,
+    coerce_key_row, estimate_row_bytes, hash_key_row, key_domains_for_types, key_rows_equal,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -127,7 +124,7 @@ impl Executor for UsingCoalesceExec {
     }
 }
 
-pub struct JoinExec {
+pub struct JoinExec<E: VolcanoExpr> {
     left: Box<dyn Executor>,
     right: Option<Box<dyn Executor>>,
     right_rows: Vec<Row>,
@@ -136,7 +133,7 @@ pub struct JoinExec {
     left_width: usize,
     right_width: usize,
     join_type: JoinType,
-    predicate: Option<BoundExpr>,
+    predicate: Option<E>,
     schema: Vec<ColumnMeta>,
     matched_right: Vec<bool>,
     current_left_matched: bool,
@@ -148,12 +145,12 @@ pub struct JoinExec {
     examined: u64,
 }
 
-impl JoinExec {
+impl<E: VolcanoExpr> JoinExec<E> {
     pub fn new(
         left: Box<dyn Executor>,
         right: Box<dyn Executor>,
         join_type: JoinType,
-        predicate: Option<BoundExpr>,
+        predicate: Option<E>,
     ) -> Self {
         let left_width = left.schema().len();
         let right_width = right.schema().len();
@@ -186,7 +183,7 @@ impl JoinExec {
     }
 
     /// Attach cancellation and a byte budget over the materialized right side.
-    pub(crate) fn with_limits(mut self, limits: OperatorLimits) -> Self {
+    pub fn with_limits(mut self, limits: OperatorLimits) -> Self {
         self.limits = limits;
         self
     }
@@ -233,13 +230,13 @@ impl JoinExec {
     fn predicate_matches(&self, row: &Row) -> Result<bool, DbError> {
         match (&self.join_type, &self.predicate) {
             (JoinType::Cross, _) => Ok(true),
-            (_, Some(predicate)) => Ok(predicate.eval(row, None)?.truthy() == Some(true)),
+            (_, Some(predicate)) => Ok(predicate.eval_row(row, None)?.truthy() == Some(true)),
             (_, None) => Ok(true),
         }
     }
 }
 
-impl Executor for JoinExec {
+impl<E: VolcanoExpr> Executor for JoinExec<E> {
     fn schema(&self) -> &[ColumnMeta] {
         &self.schema
     }
@@ -328,86 +325,28 @@ impl Executor for JoinExec {
 /// planner eligibility restricts probe types
 /// (`lookup_types_exactly_compatible`); the residual evaluates over every
 /// combined row. NULL keys never match under inner-join equality.
-/// Cached access-shape analysis for the probe side of the indexed nested
-/// loop (J2). The probe predicate is structurally identical for every key
-/// group — equality conjuncts over fixed columns — so the access decision
-/// is value-independent and only the encoded key bytes change. Binding the
-/// template once per operator removes per-probe `BoundExpr` construction,
-/// predicate analysis and access selection, which the join review measured
-/// as the dominant cost of the ordinary loop. Re-encoding replicates the
-/// exact bytes `decide_access` would produce; a probe whose value types
-/// differ from the analyzed probe falls back to the full path because type
-/// can change exactness.
-enum ProbeTemplate {
-    /// Full-primary-key point lookup: per-probe key encoding only.
-    Point {
-        /// Position in the probe value row of each primary-key column, in
-        /// primary-key order.
-        positions: Vec<usize>,
-    },
-    /// First-column equality on a secondary index: per-probe start/end
-    /// re-encoding from the cached prefix.
-    IndexEq {
-        index: crate::catalog::IndexDef,
-        prefix: Vec<u8>,
-        first_desc: bool,
-        value_position: usize,
-        index_columns: Vec<(trixdb_core::DataType, bool)>,
-        /// Covering decode plan shared across every probe of this operator
-        /// (J1/J2) — coverage is invariant per access shape, so the
-        /// analysis runs once at template creation.
-        covering: Option<std::sync::Arc<crate::rowstore::CoveringLayout>>,
-    },
-    /// Shape the template does not cover: full per-probe analysis forever.
-    /// Correct, just not cheaper.
-    Generic,
-}
 
-pub struct IndexedNestedLoopExec {
+
+pub struct IndexedNestedLoopExec<E: VolcanoExpr> {
     left: Box<dyn Executor + 'static>,
-    read: std::sync::Arc<trixdb_storage::FrozenReadView>,
-    table: std::sync::Arc<crate::catalog::TableDef>,
-    partitions: Vec<trixdb_core::PartitionMeta>,
+    access: Box<dyn InlAccess>,
     left_keys: Vec<usize>,
     right_keys: Vec<usize>,
-    residual: Option<BoundExpr>,
+    residual: Option<E>,
     key_domains: Vec<Option<NumericDomain>>,
     schema: Vec<ColumnMeta>,
-    needed_columns: Option<Vec<bool>>,
-    instr: Option<std::sync::Arc<crate::controls::PlanInstrumentation>>,
     limits: OperatorLimits,
     left_exhausted: bool,
-    /// Buffered left rows of the current chunk; group positions index into
-    /// this vector, which is retained until the chunk drains.
     chunk_rows: Vec<Row>,
-    /// Distinct key groups of the current chunk in first-seen order:
-    /// (raw key values for probe literals, coerced keys for the recheck,
-    /// ordered left positions).
     groups: VecDeque<(Vec<Value>, Vec<Value>, Vec<usize>)>,
-    /// Output-reachability mask for the probe table (J1): positions the
-    /// query references outside join constraints. Covering probe scans use
-    /// it to permit canonical numeric reconstruction of columns that only
-    /// the key recheck consumes.
-    output_reachable: Option<Vec<bool>>,
-    /// `None` until the first probe analyzes the shape; the type tags of
-    /// the analyzed probe's raw key values guard the cache — a group whose
-    /// raw types differ re-analyzes instead of risking exactness drift.
-    probe_template: Option<(ProbeTemplate, Vec<std::mem::Discriminant<Value>>)>,
-    active_scan: Option<crate::rowstore::LazyScan>,
-    /// Exhausted probe scan retained for reuse (J2): the next group resets
-    /// its range in place instead of reconstructing — the scan shape is
-    /// invariant across groups of one template. Only template-path probes
-    /// reuse; full-analysis fallbacks construct fresh scans because their
-    /// shape can differ.
-    spare_scan: Option<crate::rowstore::LazyScan>,
+    active_scan: Option<Box<dyn RowProbe>>,
     active_positions: Vec<usize>,
     active_coerced: Vec<Value>,
     active_right: Option<Row>,
     active_pos_index: usize,
-    /// Reused arena of the count-only path's encoded chunk keys.
-    count_keys: Vec<u8>,
     examined: u64,
 }
+
 
 const JOIN_CHUNK_ROWS: usize = 256;
 const JOIN_CHUNK_BYTES: usize = 256 * 1024;
@@ -415,55 +354,42 @@ const JOIN_CHUNK_BYTES: usize = 256 * 1024;
 /// stops and seeks. A skipped entry costs a few percent of a seek.
 const SWEEP_SKIPS_PER_KEY: u64 = 4;
 
-impl IndexedNestedLoopExec {
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn new(
+impl<E: VolcanoExpr> IndexedNestedLoopExec<E> {
+    pub fn new(
         left: Box<dyn Executor + 'static>,
-        read: std::sync::Arc<trixdb_storage::FrozenReadView>,
-        table: std::sync::Arc<crate::catalog::TableDef>,
-        partitions: Vec<trixdb_core::PartitionMeta>,
+        access: Box<dyn InlAccess>,
         left_keys: Vec<usize>,
         right_keys: Vec<usize>,
-        residual: Option<BoundExpr>,
+        residual: Option<E>,
         schema: Vec<ColumnMeta>,
-        needed_columns: Option<Vec<bool>>,
-        instr: Option<std::sync::Arc<crate::controls::PlanInstrumentation>>,
         left_key_types: &[DataType],
-        output_reachable: Option<Vec<bool>>,
     ) -> Self {
-        // Domains mirror the hash join exactly: keys group in the LEFT key
-        // types' numeric domains on both sides of the comparison.
         let key_domains = key_domains_for_types(left_key_types.iter());
         Self {
             left,
-            read,
-            table,
-            partitions,
+            access,
             left_keys,
             right_keys,
             residual,
             key_domains,
             schema,
-            needed_columns,
-            instr,
             limits: OperatorLimits::default(),
             left_exhausted: false,
             chunk_rows: Vec::new(),
             groups: VecDeque::new(),
-            output_reachable,
-            probe_template: None,
             active_scan: None,
-            spare_scan: None,
             active_positions: Vec::new(),
             active_coerced: Vec::new(),
             active_right: None,
             active_pos_index: 0,
-            count_keys: Vec::new(),
             examined: 0,
         }
     }
 
-    pub(crate) fn with_limits(mut self, limits: OperatorLimits) -> Self {
+
+    #[allow(clippy::too_many_arguments)]
+
+    pub fn with_limits(mut self, limits: OperatorLimits) -> Self {
         self.limits = limits;
         self
     }
@@ -574,205 +500,12 @@ impl IndexedNestedLoopExec {
     /// every later group with the same value types re-encodes only the
     /// key bytes (J2). Encoding parity with `decide_access` is exact by
     /// construction — see the template arms.
-    fn build_probe(&mut self, key_values: &[Value]) -> Result<crate::rowstore::LazyScan, DbError> {
-        if let Some((template, tags)) = &self.probe_template {
-            let types_match = tags.len() == key_values.len()
-                && tags
-                    .iter()
-                    .zip(key_values)
-                    .all(|(tag, value)| *tag == std::mem::discriminant(value));
-            if types_match {
-                match template {
-                    ProbeTemplate::Point { positions } => {
-                        // Exactness parity: the access machinery encodes the
-                        // type-directed conversion of the probe, never the
-                        // raw value — an Int64 probing a NUMBER column encodes
-                        // in decimal form. Conversion failure is value-
-                        // dependent, so it falls back to full analysis.
-                        let mut ordered = Vec::with_capacity(positions.len());
-                        for (pk_column, position) in
-                            self.table.primary_key.iter().zip(positions.iter())
-                        {
-                            let raw = &key_values[*position];
-                            let column_type = &self.table.columns[*pk_column].data_type;
-                            let Some(converted) =
-                                crate::rowstore::convert_probe_value(raw, column_type)
-                            else {
-                                return Ok(self.build_probe_analyzed(key_values, false));
-                            };
-                            ordered.push(converted);
-                        }
-                        let key = trixdb_storage::key_codec::row_key(self.table.id, &ordered);
-                        return Ok(crate::rowstore::LazyScan::with_access_decision_covering(
-                            std::sync::Arc::clone(&self.read),
-                            std::sync::Arc::clone(&self.table),
-                            self.partitions.clone(),
-                            crate::rowstore::AccessDecision::Point { key },
-                            self.needed_columns.clone(),
-                            self.instr.clone(),
-                            self.output_reachable.clone(),
-                        ));
-                    }
-                    ProbeTemplate::IndexEq {
-                        index,
-                        prefix,
-                        first_desc,
-                        value_position,
-                        index_columns,
-                        covering,
-                    } => {
-                        // Exact parity with index_scan_range for an inclusive
-                        // first-column equality: start is the prefix plus the
-                        // encoded component, end is its prefix successor. The
-                        // component is the type-directed conversion of the
-                        // probe — never the raw value — exactly like the
-                        // analyzed path.
-                        let column_idx = index.columns.first().expect("indexed column").column_idx;
-                        let column_type = &self.table.columns[column_idx].data_type;
-                        let raw = &key_values[*value_position];
-                        let Some(converted) =
-                            crate::rowstore::convert_probe_value(raw, column_type)
-                        else {
-                            return Ok(self.build_probe_analyzed(key_values, false));
-                        };
-                        let mut start = prefix.clone();
-                        start.extend_from_slice(&trixdb_storage::key_codec::encode_key_component(
-                            &converted,
-                            *first_desc,
-                        ));
-                        let end = trixdb_storage::key_codec::prefix_successor(&start)
-                            .unwrap_or_else(|| {
-                                trixdb_storage::key_codec::row_prefix_end(self.table.id)
-                            });
-                        if let Some(mut scan) = self.spare_scan.take() {
-                            // Probe reuse: the exhausted scan resets to the
-                            // new equality range in place — no construction,
-                            // no allocation, no coverage re-analysis.
-                            scan.reset_index_range(start, end)?;
-                            return Ok(scan);
-                        }
-                        return Ok(crate::rowstore::LazyScan::with_covering_layout(
-                            std::sync::Arc::clone(&self.read),
-                            std::sync::Arc::clone(&self.table),
-                            self.partitions.clone(),
-                            crate::rowstore::AccessDecision::IndexRange {
-                                index: index.clone(),
-                                start,
-                                end,
-                                index_columns: index_columns.clone(),
-                            },
-                            self.needed_columns.clone(),
-                            self.instr.clone(),
-                            self.output_reachable.clone(),
-                            covering.clone(),
-                        ));
-                    }
-                    ProbeTemplate::Generic => {}
-                }
-            }
-            // Type drift or an unshaped access: full analysis without
-            // re-caching — correctness always beats template hits.
-            return Ok(self.build_probe_analyzed(key_values, false));
-        }
-        Ok(self.build_probe_analyzed(key_values, true))
-    }
 
     /// The ordinary per-probe path: construct the equality predicate, run
     /// the access decision exactly like a point or range query and — on the
     /// first probe — cache the shape. Key encoding and cross-type exactness
     /// are the scan machinery's own rules; the template never replaces them,
     /// it only memoizes their value-independent outcome.
-    fn build_probe_analyzed(
-        &mut self,
-        key_values: &[Value],
-        cache: bool,
-    ) -> crate::rowstore::LazyScan {
-        let mut predicate: Option<BoundExpr> = None;
-        for (right_key, value) in self.right_keys.iter().zip(key_values) {
-            let equality = BoundExpr::Binary {
-                left: Box::new(BoundExpr::Column {
-                    index: *right_key,
-                    data_type: self.table.columns[*right_key].data_type.clone(),
-                }),
-                op: trixdb_ir::BinaryOp::Eq,
-                right: Box::new(BoundExpr::Literal(value.clone())),
-            };
-            predicate = match predicate {
-                None => Some(equality),
-                Some(existing) => Some(BoundExpr::Binary {
-                    left: Box::new(existing),
-                    op: trixdb_ir::BinaryOp::And,
-                    right: Box::new(equality),
-                }),
-            };
-        }
-        let force_base = self
-            .instr
-            .as_deref()
-            .is_some_and(|instr| instr.controls.force_base_scan);
-        let access = crate::rowstore::decide_access(&self.table, predicate.as_ref(), force_base);
-        if cache {
-            let tags: Vec<std::mem::Discriminant<Value>> =
-                key_values.iter().map(std::mem::discriminant).collect();
-            let template = match &access {
-                crate::rowstore::AccessDecision::Point { .. } => {
-                    // Every primary-key column must be constrained — the
-                    // point decision proves it — so each pk column has a
-                    // probe position.
-                    let positions: Option<Vec<usize>> = self
-                        .table
-                        .primary_key
-                        .iter()
-                        .map(|column| self.right_keys.iter().position(|key| key == column))
-                        .collect();
-                    positions.map_or(ProbeTemplate::Generic, |positions| ProbeTemplate::Point {
-                        positions,
-                    })
-                }
-                crate::rowstore::AccessDecision::IndexRange {
-                    index,
-                    index_columns,
-                    ..
-                } => {
-                    let first_column = index.columns.first().map(|column| column.column_idx);
-                    let value_position = first_column
-                        .and_then(|column| self.right_keys.iter().position(|key| *key == column));
-                    match (first_column, value_position) {
-                        (Some(_), Some(value_position)) => ProbeTemplate::IndexEq {
-                            index: index.clone(),
-                            prefix: trixdb_storage::key_codec::index_prefix(
-                                self.table.id,
-                                index.id,
-                            ),
-                            first_desc: index.columns.first().is_some_and(|column| column.desc),
-                            value_position,
-                            index_columns: index_columns.clone(),
-                            covering: crate::rowstore::analyze_covering(
-                                &self.table,
-                                index,
-                                index_columns,
-                                self.needed_columns.as_deref(),
-                                self.output_reachable.as_deref(),
-                            )
-                            .map(std::sync::Arc::new),
-                        },
-                        _ => ProbeTemplate::Generic,
-                    }
-                }
-                crate::rowstore::AccessDecision::RowRange { .. } => ProbeTemplate::Generic,
-            };
-            self.probe_template = Some((template, tags));
-        }
-        crate::rowstore::LazyScan::with_access_decision_covering(
-            std::sync::Arc::clone(&self.read),
-            std::sync::Arc::clone(&self.table),
-            self.partitions.clone(),
-            access,
-            self.needed_columns.clone(),
-            self.instr.clone(),
-            self.output_reachable.clone(),
-        )
-    }
 
     /// P8.6: count the whole chunk's matches from index keys alone — no base
     /// read, no key decode, no row, no probe scan. Sound only when an
@@ -786,154 +519,6 @@ impl IndexedNestedLoopExec {
     /// tree descent per key when the keys are dense. The sweep gives up after
     /// passing [`SWEEP_SKIPS_PER_KEY`] unwanted entries per key and seeks the
     /// remaining keys one by one, so sparse keys waste only a bounded amount.
-    fn count_chunk_from_index(&mut self) -> Result<u64, DbError> {
-        if self.right_keys.len() != 1
-            || self.groups.is_empty()
-            // A leading primary-key join probes rows, not index entries.
-            || self.table.primary_key.first() == Some(&self.right_keys[0])
-        {
-            return Ok(0);
-        }
-        if self.probe_template.is_none() {
-            // Analyze the access shape once; the scan itself is not needed.
-            let first = self.groups[0].0.clone();
-            self.build_probe(&first)?;
-        }
-        let Some((
-            ProbeTemplate::IndexEq {
-                index,
-                prefix,
-                first_desc,
-                value_position,
-                ..
-            },
-            tags,
-        )) = &self.probe_template
-        else {
-            return Ok(0);
-        };
-        let column_type = &self.table.columns[self.right_keys[0]].data_type;
-        if matches!(column_type, DataType::Float64)
-            || index.columns.first().map(|column| column.column_idx) != Some(self.right_keys[0])
-            || self.partitions.len() != 1
-        {
-            return Ok(0);
-        }
-        // Encoded targets live in one buffer: (start, end, multiplicity).
-        self.count_keys.clear();
-        let mut targets: Vec<(usize, usize, usize)> = Vec::with_capacity(self.groups.len());
-        let arena = &mut self.count_keys;
-        self.groups.retain(|(key_values, _, positions)| {
-            let raw = &key_values[*value_position];
-            if tags.first() != Some(&std::mem::discriminant(raw)) {
-                return true;
-            }
-            let Some(converted) = crate::rowstore::convert_probe_value(raw, column_type) else {
-                return true;
-            };
-            let start = arena.len();
-            arena.extend_from_slice(prefix);
-            arena.extend_from_slice(&trixdb_storage::key_codec::encode_key_component(
-                &converted,
-                *first_desc,
-            ));
-            targets.push((start, arena.len(), positions.len()));
-            false
-        });
-        if targets.is_empty() {
-            return Ok(0);
-        }
-        let arena = &self.count_keys;
-        targets.sort_unstable_by(|a, b| arena[a.0..a.1].cmp(&arena[b.0..b.1]));
-        let target = |i: usize, targets: &[(usize, usize, usize)]| {
-            &arena[targets[i].0..targets[i].1]
-        };
-        let partition = self.partitions[0].id;
-        let table_end = || trixdb_storage::key_codec::row_prefix_end(self.table.id);
-        let cancel = &self.limits.cancel;
-        let mut total = 0u64;
-        let mut visited = 0u64;
-        let visit = |visited: &mut u64| -> Result<(), DbError> {
-            *visited += 1;
-            if visited.is_multiple_of(256) {
-                cancel.check()?;
-            }
-            Ok(())
-        };
-
-        // Sweep: `next` is the first target not yet fully counted.
-        let mut next = 0usize;
-        let mut matches = 0u64;
-        let mut gave_up = false;
-        if targets.len() > 1 {
-            let budget = targets.len() as u64 * SWEEP_SKIPS_PER_KEY;
-            let mut skipped = 0u64;
-            let last = target(targets.len() - 1, &targets);
-            let end = trixdb_storage::key_codec::prefix_successor(last).unwrap_or_else(table_end);
-            if let Some(instr) = &self.instr {
-                instr.stats.count(&instr.stats.scan_visit_calls, 1);
-            }
-            let mut failed = None;
-            self.read.scan_visit(
-                partition,
-                target(0, &targets),
-                &end,
-                &mut |key, _| {
-                    visit(&mut visited)?;
-                    while next < targets.len() {
-                        let wanted = target(next, &targets);
-                        if key.starts_with(wanted) {
-                            matches += 1;
-                            return Ok(trixdb_storage::Visit::Continue);
-                        }
-                        if key < wanted {
-                            break;
-                        }
-                        if let Err(error) = add_matches(total, targets[next].2, matches)
-                            .map(|sum| total = sum)
-                        {
-                            failed = Some(error);
-                            return Ok(trixdb_storage::Visit::Stop);
-                        }
-                        matches = 0;
-                        next += 1;
-                    }
-                    skipped += 1;
-                    if next == targets.len() || skipped > budget {
-                        gave_up = next < targets.len();
-                        return Ok(trixdb_storage::Visit::Stop);
-                    }
-                    Ok(trixdb_storage::Visit::Continue)
-                },
-            )?;
-            if let Some(error) = failed {
-                return Err(error);
-            }
-            if !gave_up && next < targets.len() {
-                // The range ended: the current target is complete and every
-                // later one has no entries.
-                total = add_matches(total, targets[next].2, matches)?;
-                next = targets.len();
-            }
-        }
-        // Seek the rest. A partially swept key is recounted from its start.
-        for i in next..targets.len() {
-            let wanted = target(i, &targets);
-            let end = trixdb_storage::key_codec::prefix_successor(wanted).unwrap_or_else(table_end);
-            let mut count = 0u64;
-            if let Some(instr) = &self.instr {
-                instr.stats.count(&instr.stats.scan_visit_calls, 1);
-            }
-            self.read
-                .scan_visit(partition, wanted, &end, &mut |_, _| {
-                    visit(&mut visited)?;
-                    count += 1;
-                    Ok(trixdb_storage::Visit::Continue)
-                })?;
-            total = add_matches(total, targets[i].2, count)?;
-        }
-        Ok(total)
-    }
 
     /// Re-verify the probed right row's keys in domain space, exactly like
     /// the hash join's key match. The probe predicate is only an access
@@ -966,12 +551,12 @@ impl IndexedNestedLoopExec {
     fn residual_matches(&self, combined: &Row) -> Result<bool, DbError> {
         match &self.residual {
             None => Ok(true),
-            Some(residual) => Ok(residual.eval(combined, None)?.truthy() == Some(true)),
+            Some(residual) => Ok(residual.eval_row(combined, None)?.truthy() == Some(true)),
         }
     }
 }
 
-impl Executor for IndexedNestedLoopExec {
+impl<E: VolcanoExpr> Executor for IndexedNestedLoopExec<E> {
     fn schema(&self) -> &[ColumnMeta] {
         &self.schema
     }
@@ -987,7 +572,7 @@ impl Executor for IndexedNestedLoopExec {
                 };
                 self.active_positions = positions;
                 self.active_coerced = coerced;
-                self.active_scan = Some(timed(Phase::ProbeSetup, || self.build_probe(&key_values))?);
+                self.active_scan = Some(timed(Phase::ProbeSetup, || self.access.open(&key_values))?);
                 self.active_right = None;
                 self.active_pos_index = 0;
             }
@@ -995,8 +580,8 @@ impl Executor for IndexedNestedLoopExec {
                 if self.active_right.is_none() {
                     let scan = self.active_scan.as_mut().expect("active scan");
                     match timed(Phase::ProbeNext, || scan.next_row())? {
-                        Some(located) => {
-                            self.active_right = Some(Row::new(located.values));
+                        Some(right) => {
+                            self.active_right = Some(right);
                             self.active_pos_index = 0;
                         }
                         None => break,
@@ -1021,7 +606,7 @@ impl Executor for IndexedNestedLoopExec {
                     }
                 }
             }
-            self.spare_scan = self.active_scan.take();
+            if let Some(scan) = self.active_scan.take() { self.access.recycle(scan); }
         }
     }
 
@@ -1044,7 +629,7 @@ impl Executor for IndexedNestedLoopExec {
                     if !self.refill_chunk()? {
                         break;
                     }
-                    let counted = self.count_chunk_from_index()?;
+                    let counted = self.access.count_index_groups(&mut self.groups, &self.limits.cancel)?;
                     total = total.checked_add(counted).ok_or_else(|| {
                         DbError::NumericOverflow { operation: "integer arithmetic".into() }
                     })?;
@@ -1052,16 +637,15 @@ impl Executor for IndexedNestedLoopExec {
                 };
                 self.active_positions = positions;
                 self.active_coerced = coerced;
-                self.active_scan = Some(timed(Phase::ProbeSetup, || self.build_probe(&key_values))?);
+                self.active_scan = Some(timed(Phase::ProbeSetup, || self.access.open(&key_values))?);
             }
             let mut right_count: u64 = 0;
             let scan = self.active_scan.as_mut().expect("active scan");
-            while let Some(located) = timed(Phase::ProbeNext, || scan.next_row())? {
+            while let Some(right) = timed(Phase::ProbeNext, || scan.next_row())? {
                 self.examined += 1;
                 if self.examined.is_multiple_of(256) {
                     self.limits.cancel.check()?;
                 }
-                let right = Row::new(located.values);
                 if timed(Phase::KeyCheck, || {
                     Self::key_matches_in(&self.right_keys, &self.key_domains, &right, &self.active_coerced)
                 })? {
@@ -1069,14 +653,14 @@ impl Executor for IndexedNestedLoopExec {
                 }
             }
             total = add_matches(total, self.active_positions.len(), right_count)?;
-            self.spare_scan = self.active_scan.take();
+            if let Some(scan) = self.active_scan.take() { self.access.recycle(scan); }
         }
         Ok(Some(total))
     }
 }
 
 /// `total + multiplicity * matches` with the engine's integer overflow error.
-fn add_matches(total: u64, multiplicity: usize, matches: u64) -> Result<u64, DbError> {
+pub fn add_matches(total: u64, multiplicity: usize, matches: u64) -> Result<u64, DbError> {
     (multiplicity as u64)
         .checked_mul(matches)
         .and_then(|delta| total.checked_add(delta))
@@ -1093,13 +677,13 @@ fn add_matches(total: u64, multiplicity: usize, matches: u64) -> Result<u64, DbE
 /// skipped on either side. Correctness never depends on the ordering proof
 /// being exploited for anything beyond emission order: the key comparison
 /// itself decides every match.
-pub(crate) struct MergeJoinExec {
+pub struct MergeJoinExec<E: VolcanoExpr> {
     left: Box<dyn Executor>,
     right: Box<dyn Executor>,
     left_key: usize,
     right_key: usize,
     key_domain: NumericDomain,
-    residual: Option<BoundExpr>,
+    residual: Option<E>,
     schema: Vec<ColumnMeta>,
     limits: OperatorLimits,
     current_left: Option<Row>,
@@ -1111,14 +695,14 @@ pub(crate) struct MergeJoinExec {
     examined: u64,
 }
 
-impl MergeJoinExec {
-    pub(crate) fn new(
+impl<E: VolcanoExpr> MergeJoinExec<E> {
+    pub fn new(
         left: Box<dyn Executor>,
         right: Box<dyn Executor>,
         left_key: usize,
         right_key: usize,
         key_domain: NumericDomain,
-        residual: Option<BoundExpr>,
+        residual: Option<E>,
         schema: Vec<ColumnMeta>,
     ) -> Self {
         Self {
@@ -1140,7 +724,7 @@ impl MergeJoinExec {
         }
     }
 
-    pub(crate) fn with_limits(mut self, limits: OperatorLimits) -> Self {
+    pub fn with_limits(mut self, limits: OperatorLimits) -> Self {
         self.limits = limits;
         self
     }
@@ -1223,12 +807,12 @@ impl MergeJoinExec {
     fn residual_matches(&self, combined: &Row) -> Result<bool, DbError> {
         match &self.residual {
             None => Ok(true),
-            Some(residual) => Ok(residual.eval(combined, None)?.truthy() == Some(true)),
+            Some(residual) => Ok(residual.eval_row(combined, None)?.truthy() == Some(true)),
         }
     }
 }
 
-impl Executor for MergeJoinExec {
+impl<E: VolcanoExpr> Executor for MergeJoinExec<E> {
     fn schema(&self) -> &[ColumnMeta] {
         &self.schema
     }
@@ -1330,100 +914,8 @@ enum SplitTruth {
 }
 
 #[inline]
-fn split_col_or_lit<'a>(
-    expr: &'a BoundExpr,
-    left: &'a [Value],
-    right: &'a [Value],
-) -> Option<&'a Value> {
-    match expr {
-        BoundExpr::Column { index, .. } => {
-            if *index < left.len() {
-                left.get(*index)
-            } else {
-                right.get(*index - left.len())
-            }
-        }
-        BoundExpr::Literal(v) => Some(v),
-        _ => None,
-    }
-}
 
 #[inline]
-fn eval_split_truth(
-    expr: &BoundExpr,
-    left: &[Value],
-    right: &[Value],
-) -> Result<SplitTruth, DbError> {
-    use trixdb_ir::BinaryOp;
-    match expr {
-        BoundExpr::IsNull { expr, negated } => {
-            let Some(v) = split_col_or_lit(expr, left, right) else {
-                return Ok(SplitTruth::Fallback);
-            };
-            Ok(SplitTruth::Bool(if *negated {
-                !v.is_null()
-            } else {
-                v.is_null()
-            }))
-        }
-        BoundExpr::Binary {
-            left: a,
-            op: BinaryOp::And,
-            right: b,
-        } => {
-            let ta = eval_split_truth(a, left, right)?;
-            if ta == SplitTruth::Fallback {
-                return Ok(SplitTruth::Fallback);
-            }
-            let tb = eval_split_truth(b, left, right)?;
-            if tb == SplitTruth::Fallback {
-                return Ok(SplitTruth::Fallback);
-            }
-            Ok(match (ta, tb) {
-                (SplitTruth::Bool(false), _) | (_, SplitTruth::Bool(false)) => {
-                    SplitTruth::Bool(false)
-                }
-                (SplitTruth::Bool(true), SplitTruth::Bool(true)) => SplitTruth::Bool(true),
-                _ => SplitTruth::Null,
-            })
-        }
-        BoundExpr::Binary {
-            left: a,
-            op: BinaryOp::Or,
-            right: b,
-        } => {
-            let ta = eval_split_truth(a, left, right)?;
-            if ta == SplitTruth::Fallback {
-                return Ok(SplitTruth::Fallback);
-            }
-            let tb = eval_split_truth(b, left, right)?;
-            if tb == SplitTruth::Fallback {
-                return Ok(SplitTruth::Fallback);
-            }
-            Ok(match (ta, tb) {
-                (SplitTruth::Bool(true), _) | (_, SplitTruth::Bool(true)) => {
-                    SplitTruth::Bool(true)
-                }
-                (SplitTruth::Bool(false), SplitTruth::Bool(false)) => SplitTruth::Bool(false),
-                _ => SplitTruth::Null,
-            })
-        }
-        BoundExpr::Binary { left: a, op, right: b } if op.is_comparison() => {
-            let (Some(va), Some(vb)) = (
-                split_col_or_lit(a, left, right),
-                split_col_or_lit(b, left, right),
-            ) else {
-                return Ok(SplitTruth::Fallback);
-            };
-            let Some(ord) = crate::expr::compare_sql_values(va, vb)? else {
-                return Ok(SplitTruth::Null);
-            };
-            let matched = op.comparison().is_some_and(|cmp| cmp.holds(ord));
-            Ok(SplitTruth::Bool(matched))
-        }
-        _ => Ok(SplitTruth::Fallback),
-    }
-}
 
 fn push_bucket(span_opt: Option<&mut BucketSpan>, next: &mut [u32], row_u32: u32) -> Option<BucketSpan> {
     if let Some(span) = span_opt {
@@ -1438,7 +930,84 @@ fn push_bucket(span_opt: Option<&mut BucketSpan>, next: &mut [u32], row_u32: u32
     }
 }
 
-pub struct HashJoinExec {
+
+fn split_col_or_lit<'a, E: VolcanoExpr>(
+    expr: &'a E,
+    left: &'a [Value],
+    right: &'a [Value],
+) -> Option<&'a Value> {
+    if let Some(index) = expr.column_index() {
+        if index < left.len() {
+            left.get(index)
+        } else {
+            right.get(index - left.len())
+        }
+    } else {
+        expr.literal_value()
+    }
+}
+
+fn eval_split_truth<E: VolcanoExpr>(
+    expr: &E,
+    left: &[Value],
+    right: &[Value],
+) -> Result<SplitTruth, DbError> {
+    if let Some((inner, negated)) = expr.null_test() {
+        let Some(value) = split_col_or_lit(inner, left, right) else {
+            return Ok(SplitTruth::Fallback);
+        };
+        return Ok(SplitTruth::Bool(if negated {
+            !value.is_null()
+        } else {
+            value.is_null()
+        }));
+    }
+    if let Some((left_expr, right_expr)) = expr.logical_and() {
+        let left_truth = eval_split_truth(left_expr, left, right)?;
+        if left_truth == SplitTruth::Fallback {
+            return Ok(SplitTruth::Fallback);
+        }
+        let right_truth = eval_split_truth(right_expr, left, right)?;
+        if right_truth == SplitTruth::Fallback {
+            return Ok(SplitTruth::Fallback);
+        }
+        return Ok(match (left_truth, right_truth) {
+            (SplitTruth::Bool(false), _) | (_, SplitTruth::Bool(false)) => SplitTruth::Bool(false),
+            (SplitTruth::Bool(true), SplitTruth::Bool(true)) => SplitTruth::Bool(true),
+            _ => SplitTruth::Null,
+        });
+    }
+    if let Some((left_expr, right_expr)) = expr.logical_or() {
+        let left_truth = eval_split_truth(left_expr, left, right)?;
+        if left_truth == SplitTruth::Fallback {
+            return Ok(SplitTruth::Fallback);
+        }
+        let right_truth = eval_split_truth(right_expr, left, right)?;
+        if right_truth == SplitTruth::Fallback {
+            return Ok(SplitTruth::Fallback);
+        }
+        return Ok(match (left_truth, right_truth) {
+            (SplitTruth::Bool(true), _) | (_, SplitTruth::Bool(true)) => SplitTruth::Bool(true),
+            (SplitTruth::Bool(false), SplitTruth::Bool(false)) => SplitTruth::Bool(false),
+            _ => SplitTruth::Null,
+        });
+    }
+    if let Some((left_expr, op, right_expr)) = expr.comparison() {
+        let (Some(left_value), Some(right_value)) = (
+            split_col_or_lit(left_expr, left, right),
+            split_col_or_lit(right_expr, left, right),
+        ) else {
+            return Ok(SplitTruth::Fallback);
+        };
+        let Some(ordering) = E::compare_sql(left_value, right_value)? else {
+            return Ok(SplitTruth::Null);
+        };
+        return Ok(SplitTruth::Bool(op.holds(ordering)));
+    }
+    Ok(SplitTruth::Fallback)
+}
+
+pub struct HashJoinExec<E: VolcanoExpr> {
     left: Box<dyn Executor>,
     right: Option<Box<dyn Executor>>,
     right_rows: Vec<Row>,
@@ -1455,7 +1024,7 @@ pub struct HashJoinExec {
     key_domains: Vec<Option<NumericDomain>>,
     right_keys_coerced: Vec<Option<Vec<Value>>>,
     probe_key_values: Option<Vec<Value>>,
-    residual: Option<BoundExpr>,
+    residual: Option<E>,
     join_type: JoinType,
     schema: Vec<ColumnMeta>,
     matched_right: Vec<bool>,
@@ -1468,7 +1037,7 @@ pub struct HashJoinExec {
     examined: u64,
 }
 
-impl HashJoinExec {
+impl<E: VolcanoExpr> HashJoinExec<E> {
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         left: Box<dyn Executor>,
@@ -1476,7 +1045,7 @@ impl HashJoinExec {
         join_type: JoinType,
         left_keys: Vec<usize>,
         right_keys: Vec<usize>,
-        residual: Option<BoundExpr>,
+        residual: Option<E>,
     ) -> Self {
         assert_eq!(left_keys.len(), right_keys.len());
         assert!(!left_keys.is_empty());
@@ -1544,7 +1113,7 @@ impl HashJoinExec {
     }
 
     /// Attach cancellation and a byte budget over the build side.
-    pub(crate) fn with_limits(mut self, limits: OperatorLimits) -> Self {
+    pub fn with_limits(mut self, limits: OperatorLimits) -> Self {
         self.limits = limits;
         self
     }
@@ -1720,7 +1289,7 @@ impl HashJoinExec {
     }
 }
 
-impl Executor for HashJoinExec {
+impl<E: VolcanoExpr> Executor for HashJoinExec<E> {
     fn schema(&self) -> &[ColumnMeta] {
         &self.schema
     }
@@ -1794,7 +1363,7 @@ impl Executor for HashJoinExec {
                         }
                         SplitTruth::Fallback => {
                             Self::combine_into(self.left_scratch.as_row(), right, out.values_mut());
-                            if pred.eval(out.as_row(), None)?.truthy() == Some(true) {
+                            if pred.eval_row(out.as_row(), None)?.truthy() == Some(true) {
                                 self.current_left_matched = true;
                                 self.matched_right[right_index] = true;
                                 return Ok(true);
@@ -1873,7 +1442,7 @@ impl Executor for HashJoinExec {
                                 vals.truncate(left_width);
                             }
                             vals.extend_from_slice(&right.values);
-                            let matched = pred.eval(out.as_row(), None)?.truthy() == Some(true);
+                            let matched = pred.eval_row(out.as_row(), None)?.truthy() == Some(true);
                             if matched {
                                 left_matched = true;
                                 matched_right[right_index] = true;
@@ -1934,9 +1503,9 @@ impl Executor for HashJoinExec {
 /// own order, so a limit above stops the join early and an ordering of the
 /// outer side survives it. Probed rows are remembered (within a byte bound),
 /// so a small inner table is read once however many outer rows reference it.
-pub(crate) struct LookupJoinExec {
+pub struct LookupJoinExec<E: VolcanoExpr, P: UniqueLookup> {
     left: Box<dyn Executor>,
-    state: LookupProbeState,
+    state: LookupProbeState<E, P>,
     keep_unmatched: bool,
     inner_width: usize,
     schema: Vec<ColumnMeta>,
@@ -1944,11 +1513,11 @@ pub(crate) struct LookupJoinExec {
     examined: u64,
 }
 
-struct LookupProbeState {
-    probe: crate::rowstore::UniqueProbe,
+struct LookupProbeState<E: VolcanoExpr, P: UniqueLookup> {
+    probe: P,
     /// Outer column supplying each key column of the probe, in key order.
     left_keys: Vec<usize>,
-    residual: Option<BoundExpr>,
+    residual: Option<E>,
     cache: FxHashMap<Vec<u8>, Option<Box<[Value]>>>,
     cache_bytes: u64,
     key: Vec<u8>,
@@ -1958,7 +1527,7 @@ struct LookupProbeState {
 /// Bytes of probed inner rows one join keeps.
 const LOOKUP_CACHE_BYTES: u64 = 4 * 1024 * 1024;
 
-impl LookupProbeState {
+impl<E: VolcanoExpr, P: UniqueLookup> LookupProbeState<E, P> {
     /// Probe the inner table/cache for the outer values in `values`, checking
     /// any pre-combine residual predicate BEFORE extending `values` with cloned
     /// inner strings. Returns `true` when both match & residual succeed.
@@ -1979,11 +1548,11 @@ impl LookupProbeState {
                 .collect::<Vec<_>>();
             &spilled
         };
-        if !self.probe.encode(keys, &mut self.key) {
+        if !self.probe.encode_key(keys, &mut self.key) {
             return Ok(false);
         }
         let check_and_append =
-            |residual: Option<&BoundExpr>, values: &mut Vec<Value>, inner: &[Value]| -> Result<bool, DbError> {
+            |residual: Option<&E>, values: &mut Vec<Value>, inner: &[Value]| -> Result<bool, DbError> {
                 match residual {
                     None => {
                         values.extend_from_slice(inner);
@@ -1998,7 +1567,7 @@ impl LookupProbeState {
                         SplitTruth::Fallback => {
                             values.extend_from_slice(inner);
                             let row = Row::new(std::mem::take(values));
-                            let ok = pred.eval(&row, None)?.truthy() == Some(true);
+                            let ok = pred.eval_row(&row, None)?.truthy() == Some(true);
                             *values = row.values;
                             if !ok {
                                 values.truncate(outer_width);
@@ -2015,7 +1584,7 @@ impl LookupProbeState {
                 None => Ok(false),
             };
         }
-        let found = self.probe.fetch(&self.key, &mut self.inner)?;
+        let found = self.probe.fetch_row(&self.key, &mut self.inner)?;
         let accepted = if found {
             check_and_append(self.residual.as_ref(), values, &self.inner)?
         } else {
@@ -2034,12 +1603,12 @@ impl LookupProbeState {
     }
 }
 
-impl LookupJoinExec {
-    pub(crate) fn new(
+impl<E: VolcanoExpr, P: UniqueLookup> LookupJoinExec<E, P> {
+    pub fn new(
         left: Box<dyn Executor>,
-        probe: crate::rowstore::UniqueProbe,
+        probe: P,
         left_keys: Vec<usize>,
-        residual: Option<BoundExpr>,
+        residual: Option<E>,
         keep_unmatched: bool,
         inner_width: usize,
         schema: Vec<ColumnMeta>,
@@ -2063,13 +1632,13 @@ impl LookupJoinExec {
         }
     }
 
-    pub(crate) fn with_limits(mut self, limits: OperatorLimits) -> Self {
+    pub fn with_limits(mut self, limits: OperatorLimits) -> Self {
         self.limits = limits;
         self
     }
 }
 
-impl Executor for LookupJoinExec {
+impl<E: VolcanoExpr, P: UniqueLookup> Executor for LookupJoinExec<E, P> {
     fn schema(&self) -> &[ColumnMeta] {
         &self.schema
     }
@@ -2123,142 +1692,5 @@ impl Executor for LookupJoinExec {
         });
         self.examined = examined;
         res
-    }
-}
-
-#[cfg(test)]
-mod merge_join_tests {
-    use super::*;
-    use crate::executor::VecExec;
-
-    fn int_row(id: i64, payload: i64) -> Row {
-        Row::new(vec![Value::Int64(id), Value::Int64(payload)])
-    }
-
-    fn null_key_row(payload: i64) -> Row {
-        Row::new(vec![Value::Null, Value::Int64(payload)])
-    }
-
-    fn schema() -> Vec<ColumnMeta> {
-        vec![
-            ColumnMeta::new("k".to_string(), trixdb_core::DataType::Int64, true),
-            ColumnMeta::new("v".to_string(), trixdb_core::DataType::Int64, true),
-        ]
-    }
-
-    fn merge_exec(
-        left_rows: Vec<Row>,
-        right_rows: Vec<Row>,
-    ) -> MergeJoinExec {
-        let left: Box<dyn Executor> = Box::new(VecExec::new(schema(), left_rows));
-        let right: Box<dyn Executor> = Box::new(VecExec::new(schema(), right_rows));
-        MergeJoinExec::new(left, right, 0, 0, NumericDomain::Int, None, schema())
-    }
-
-    fn collect(mut exec: MergeJoinExec) -> Vec<(i64, i64)> {
-        let mut out = Vec::new();
-        while let Some(row) = exec.next_row().unwrap() {
-            // combined: left k, left v, right k, right v — keys at 0 and 2.
-            let left_key = match &row.values[0] {
-                Value::Int64(v) => *v,
-                other => panic!("left key {other:?}"),
-            };
-            let right_key = match &row.values[2] {
-                Value::Int64(v) => *v,
-                other => panic!("right key {other:?}"),
-            };
-            out.push((left_key, right_key));
-        }
-        out
-    }
-
-    #[test]
-    fn merge_matches_exactly_the_intersection() {
-        let left = vec![int_row(1, 10), int_row(3, 30), int_row(5, 50), int_row(7, 70)];
-        let right = vec![int_row(2, 20), int_row(3, 31), int_row(5, 51), int_row(9, 90)];
-        let pairs = collect(merge_exec(left, right));
-        assert_eq!(pairs, vec![(3, 3), (5, 5)]);
-    }
-
-    #[test]
-    fn merge_streams_right_duplicates_against_unique_left() {
-        let left = vec![int_row(1, 10), int_row(3, 30)];
-        let right = vec![
-            int_row(1, 100),
-            int_row(1, 101),
-            int_row(1, 102),
-            int_row(3, 300),
-        ];
-        let pairs = collect(merge_exec(left, right));
-        assert_eq!(pairs, vec![(1, 1), (1, 1), (1, 1), (3, 3)]);
-    }
-
-    #[test]
-    fn merge_skips_null_keys_on_both_sides() {
-        let left = vec![null_key_row(1), int_row(2, 20), int_row(4, 40)];
-        let right = vec![null_key_row(9), int_row(2, 21), int_row(3, 30)];
-        let pairs = collect(merge_exec(left, right));
-        assert_eq!(pairs, vec![(2, 2)]);
-    }
-
-    #[test]
-    fn merge_empty_inputs_emit_nothing() {
-        assert!(collect(merge_exec(vec![], vec![int_row(1, 1)])).is_empty());
-        assert!(collect(merge_exec(vec![int_row(1, 1)], vec![])).is_empty());
-        assert!(collect(merge_exec(vec![], vec![])).is_empty());
-    }
-
-    #[test]
-    fn merge_disjoint_ranges_no_cross_emit() {
-        let left = vec![int_row(1, 10), int_row(2, 20)];
-        let right = vec![int_row(5, 50), int_row(6, 60)];
-        assert!(collect(merge_exec(left, right)).is_empty());
-        let left = vec![int_row(5, 50), int_row(6, 60)];
-        let right = vec![int_row(1, 10), int_row(2, 20)];
-        assert!(collect(merge_exec(left, right)).is_empty());
-    }
-
-    #[test]
-    fn merge_count_matches_row_production() {
-        let build = || {
-            let left = vec![int_row(1, 10), int_row(3, 30), int_row(5, 50)];
-            let right = vec![
-                int_row(1, 100),
-                int_row(1, 101),
-                int_row(2, 200),
-                int_row(3, 300),
-                int_row(5, 500),
-                int_row(5, 501),
-                int_row(5, 502),
-                int_row(7, 700),
-            ];
-            (left, right)
-        };
-        let (left, right) = build();
-        let row_count = collect(merge_exec(left, right)).len() as u64;
-        let (left, right) = build();
-        let mut exec = merge_exec(left, right);
-        let counted = exec.count_output_exact().unwrap();
-        assert_eq!(counted, Some(row_count));
-        assert_eq!(row_count, 6);
-    }
-
-    #[test]
-    fn merge_count_empty_is_zero() {
-        let mut exec = merge_exec(vec![int_row(1, 1)], vec![]);
-        assert_eq!(exec.count_output_exact().unwrap(), Some(0));
-    }
-
-    #[test]
-    fn merge_left_keys_must_advance_monotonically() {
-        // Large interleaved gap walk: the smaller side advances each step.
-        let left: Vec<Row> = (0..100i64).step_by(2).map(|k| int_row(k, k)).collect();
-        let right: Vec<Row> = (0..100i64).step_by(3).map(|k| int_row(k, k)).collect();
-        let pairs = collect(merge_exec(left, right));
-        let expected: Vec<(i64, i64)> = (0..100i64)
-            .filter(|k| k % 2 == 0 && k % 3 == 0)
-            .map(|k| (k, k))
-            .collect();
-        assert_eq!(pairs, expected);
     }
 }

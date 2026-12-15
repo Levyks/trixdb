@@ -1,21 +1,17 @@
 //! Hierarchical START WITH / CONNECT BY execution operator.
 
-
 use trixdb_core::{ColumnMeta, DbError, Row, Value};
 
-use crate::expr::{BoundExpr, HierarchyPath, WindowOrderKey};
-use crate::expr::HierarchyExtras;
-use crate::values::value_to_display_string;
-use super::sort::compare_values_for_sort;
 use super::{
-    Executor, OperatorLimits, RowBuf, estimate_row_bytes,
+    Executor, HierarchyExtras, HierarchyPath, OperatorLimits, RowBuf, VolcanoExpr, WindowOrderKey,
+    compare_values_for_sort, estimate_row_bytes,
 };
 
-pub struct ConnectByExec {
+pub struct ConnectByExec<E: VolcanoExpr> {
     input: Option<Box<dyn Executor>>,
     schema: Vec<ColumnMeta>,
-    condition: BoundExpr,
-    start_with: Option<BoundExpr>,
+    condition: E,
+    start_with: Option<E>,
     nocycle: bool,
     /// Oracle activates loop detection only when the connect condition
     /// references PRIOR — verified against Oracle XE 11: the row-generator
@@ -39,8 +35,8 @@ pub struct ConnectByExec {
     stack: Vec<ConnectByFrame>,
     initialized: bool,
     limits: OperatorLimits,
-    siblings: Vec<WindowOrderKey>,
-    paths: Vec<HierarchyPath>,
+    siblings: Vec<WindowOrderKey<E>>,
+    paths: Vec<HierarchyPath<E>>,
     wants_leaf: bool,
 }
 
@@ -57,11 +53,11 @@ struct ConnectByFrame {
     path_values: Vec<Value>,
 }
 
-impl ConnectByExec {
+impl<E: VolcanoExpr> ConnectByExec<E> {
     pub fn new(
         input: Box<dyn Executor>,
-        condition: BoundExpr,
-        start_with: Option<BoundExpr>,
+        condition: E,
+        start_with: Option<E>,
         nocycle: bool,
         detect_loops: bool,
         scan_width: usize,
@@ -86,7 +82,7 @@ impl ConnectByExec {
         }
     }
 
-    pub(crate) fn with_extras(mut self, extras: HierarchyExtras, schema: Vec<ColumnMeta>) -> Self {
+    pub fn with_extras(mut self, extras: HierarchyExtras<E>, schema: Vec<ColumnMeta>) -> Self {
         self.siblings = extras.siblings;
         self.paths = extras.paths;
         self.wants_leaf = extras.wants_leaf;
@@ -94,7 +90,7 @@ impl ConnectByExec {
         self
     }
 
-    pub(crate) fn with_limits(mut self, limits: OperatorLimits) -> Self {
+    pub fn with_limits(mut self, limits: OperatorLimits) -> Self {
         self.limits = limits;
         self
     }
@@ -124,7 +120,7 @@ impl ConnectByExec {
                     let keys = self
                         .siblings
                         .iter()
-                        .map(|key| key.expr.eval(&row, None))
+                        .map(|key| key.expr.eval_row(&row, None))
                         .collect::<Result<Vec<_>, _>>()?;
                     Ok((keys, row))
                 })
@@ -147,7 +143,7 @@ impl ConnectByExec {
         let mut roots = Vec::new();
         for (index, row) in rows.iter().enumerate() {
             let is_root = match &self.start_with {
-                Some(expr) => expr.eval(row, None)?.truthy() == Some(true),
+                Some(expr) => expr.eval_row(row, None)?.truthy() == Some(true),
                 None => true,
             };
             if is_root {
@@ -178,7 +174,7 @@ impl ConnectByExec {
         scratch.push(Value::Int64(parent_level));
         debug_assert_eq!(scratch.len(), 2 * (width + 1));
         let scratch_row = Row::new(scratch);
-        Ok(self.condition.eval(&scratch_row, None)?.truthy() == Some(true))
+        Ok(self.condition.eval_row(&scratch_row, None)?.truthy() == Some(true))
     }
 
     /// Whether `index`, just entered at `level`, has no child, and whether
@@ -213,17 +209,17 @@ impl ConnectByExec {
             .enumerate()
             .map(|(at, path)| {
                 Ok(match (path, parent) {
-                    (HierarchyPath::Root(_), Some(parent)) => parent[at].clone(),
-                    (HierarchyPath::Root(expr), None) => expr.eval(base, None)?,
-                    (HierarchyPath::Path(expr, separator), parent) => {
+                    (HierarchyPath<E>::Root(_), Some(parent)) => parent[at].clone(),
+                    (HierarchyPath<E>::Root(expr), None) => expr.eval_row(base, None)?,
+                    (HierarchyPath<E>::Path(expr, separator), parent) => {
                         let mut text = match parent {
-                            Some(parent) => value_to_display_string(&parent[at]),
+                            Some(parent) => E::display(&parent[at]),
                             None => String::new(),
                         };
                         text.push_str(separator);
-                        let value = expr.eval(base, None)?;
+                        let value = expr.eval_row(base, None)?;
                         if !value.is_null() {
-                            text.push_str(&value_to_display_string(&value));
+                            text.push_str(&E::display(&value));
                         }
                         Value::Varchar(text)
                     }
@@ -317,7 +313,7 @@ impl ConnectByExec {
     }
 }
 
-impl Executor for ConnectByExec {
+impl<E: VolcanoExpr> Executor for ConnectByExec<E> {
     fn schema(&self) -> &[ColumnMeta] {
         &self.schema
     }

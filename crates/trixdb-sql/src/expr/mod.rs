@@ -23,60 +23,7 @@ pub use trixdb_ir::{BinaryOp, Scope, ScopeColumn, UnaryOp};
 pub type SortKey = trixdb_ir::SortSpec<BoundExpr>;
 use trixdb_core::{DataType, DbError, Value};
 
-/// One analytic function call: what to compute and over which window.
-#[derive(Debug, Clone)]
-pub struct WindowSpec {
-    pub func: WindowFunc,
-    pub args: Vec<BoundExpr>,
-    pub partition: Vec<BoundExpr>,
-    pub order: Vec<WindowOrderKey>,
-    /// `None` is Oracle's default: the whole partition without ORDER BY,
-    /// otherwise the start of the partition through the last peer.
-    pub frame: Option<WindowFrame>,
-    /// Type of the appended column.
-    pub data_type: DataType,
-}
 
-#[derive(Debug, Clone, PartialEq)]
-pub struct WindowOrderKey {
-    pub expr: BoundExpr,
-    pub desc: bool,
-    pub nulls_first: bool,
-}
-
-#[derive(Debug, Clone, Copy)]
-pub struct WindowFrame {
-    /// `ROWS` counts rows; otherwise `RANGE`, where CURRENT ROW means peers.
-    pub rows: bool,
-    pub start: FrameBound,
-    pub end: FrameBound,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum FrameBound {
-    UnboundedPreceding,
-    Preceding(u64),
-    CurrentRow,
-    Following(u64),
-    UnboundedFollowing,
-}
-
-#[derive(Debug, Clone)]
-pub enum WindowFunc {
-    RowNumber,
-    Rank,
-    DenseRank,
-    PercentRank,
-    CumeDist,
-    Ntile,
-    Lag,
-    Lead,
-    FirstValue,
-    LastValue,
-    NthValue,
-    RatioToReport,
-    Aggregate(Box<AggregateSpec>),
-}
 
 /// Whether a sequence reference allocates (`NEXTVAL`) or reads the current
 /// session value (`CURRVAL`).
@@ -199,6 +146,16 @@ pub enum BoundExpr {
     Aggregate(AggregateSpec),
     AggregateRef(usize),
 }
+
+pub use trixdb_executor::volcano::{AggregateFunc, FrameBound, KeepInner, WindowFrame};
+pub type WindowSpec = trixdb_executor::volcano::WindowSpec<BoundExpr>;
+pub type WindowOrderKey = trixdb_executor::volcano::WindowOrderKey<BoundExpr>;
+pub type WindowFunc = trixdb_executor::volcano::WindowFunc<BoundExpr>;
+pub type AggregateSpec = trixdb_executor::volcano::AggregateSpec<BoundExpr>;
+pub type OrderedAggregate = trixdb_executor::volcano::OrderedAggregate<BoundExpr>;
+pub type HierarchyPath = trixdb_executor::volcano::HierarchyPath<BoundExpr>;
+pub(crate) type HierarchyExtras = trixdb_executor::volcano::HierarchyExtras<BoundExpr>;
+
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ScalarFunc {
@@ -342,93 +299,6 @@ pub enum ExtractField {
     DayOfYear,
     Microsecond,
     Epoch,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum AggregateFunc {
-    Count,
-    Sum,
-    Min,
-    Max,
-    Avg,
-    /// Oracle `LISTAGG(x, sep) WITHIN GROUP (ORDER BY ...)`.
-    ListAgg,
-    /// `PERCENTILE_CONT` / `PERCENTILE_DISC`; `MEDIAN` is the continuous 0.5.
-    Percentile { continuous: bool },
-    /// Oracle `agg(x) KEEP (DENSE_RANK FIRST|LAST ORDER BY ...)`: `inner`
-    /// over only the rows that rank first (or last) under the ordering.
-    Keep { first: bool, inner: KeepInner },
-}
-
-/// The aggregates Oracle allows before a `KEEP` clause.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum KeepInner {
-    Count,
-    Sum,
-    Min,
-    Max,
-    Avg,
-}
-
-impl KeepInner {
-    pub fn aggregate(self) -> AggregateFunc {
-        match self {
-            Self::Count => AggregateFunc::Count,
-            Self::Sum => AggregateFunc::Sum,
-            Self::Min => AggregateFunc::Min,
-            Self::Max => AggregateFunc::Max,
-            Self::Avg => AggregateFunc::Avg,
-        }
-    }
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub struct AggregateSpec {
-    pub func: AggregateFunc,
-    /// `None` represents `COUNT(*)`.
-    pub arg: Option<Box<BoundExpr>>,
-    pub distinct: bool,
-    /// Parameters of the order-sensitive aggregates.
-    pub ordered: Option<Box<OrderedAggregate>>,
-}
-
-/// A column a hierarchical query computes from the path to each row.
-#[derive(Debug, Clone, PartialEq)]
-pub enum HierarchyPath {
-    /// `CONNECT_BY_ROOT expr`: the expression on the row's root.
-    Root(BoundExpr),
-    /// `SYS_CONNECT_BY_PATH(expr, separator)`.
-    Path(BoundExpr, String),
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub struct OrderedAggregate {
-    /// `LISTAGG` delimiter.
-    pub separator: String,
-    /// Percentile position in `0..=1`.
-    pub fraction: f64,
-    /// `WITHIN GROUP` ordering. A percentile orders its argument, so only the
-    /// direction of its single key is read.
-    pub keys: Vec<WindowOrderKey>,
-}
-
-impl AggregateSpec {
-    /// Every expression the aggregate evaluates per input row.
-    pub fn inputs(&self) -> impl Iterator<Item = &BoundExpr> {
-        self.arg
-            .as_deref()
-            .into_iter()
-            .chain(self.ordered.iter().flat_map(|o| o.keys.iter().map(|k| &k.expr)))
-    }
-}
-
-/// The parts of a hierarchical query beyond its connect condition.
-#[derive(Debug, Clone)]
-pub(crate) struct HierarchyExtras {
-    pub siblings: Vec<WindowOrderKey>,
-    pub paths: Vec<HierarchyPath>,
-    /// Whether `CONNECT_BY_ISLEAF` or `CONNECT_BY_ISCYCLE` is referenced.
-    pub wants_leaf: bool,
 }
 
 /// A scalar subquery captured during binding: the raw query AST plus the

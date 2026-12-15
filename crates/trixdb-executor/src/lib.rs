@@ -17,6 +17,8 @@ use trixdb_ir::{
 };
 use trixdb_storage::{Storage, Transaction};
 
+pub mod volcano;
+
 /// Per-execution mutable state for running a shared immutable [`Program`] (G16.A).
 /// Independent across sessions, overlapping cursors, and nested correlated calls.
 pub struct Execution<'a> {

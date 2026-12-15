@@ -1,5 +1,4 @@
-//! Analytic (window) functions. The operator materializes its input, computes
-//! every window over it, and appends one column per window to each row.
+//! Analytic (window) functions.
 
 use std::cmp::Ordering;
 use std::collections::VecDeque;
@@ -7,21 +6,23 @@ use std::collections::VecDeque;
 use trixdb_core::{ColumnMeta, DbError, Row, Value};
 
 use super::agg::AggState;
-use super::{Executor, OperatorLimits, RowBuf, estimate_row_bytes};
-use crate::expr::{AggregateSpec, BoundExpr, FrameBound, WindowFunc, WindowSpec, value_to_i64};
+use super::{
+    AggregateSpec, Executor, FrameBound, OperatorLimits, RowBuf, VolcanoExpr, WindowFunc,
+    WindowSpec, estimate_row_bytes,
+};
 
-pub struct WindowExec {
+pub struct WindowExec<E: VolcanoExpr> {
     input: Option<Box<dyn Executor>>,
-    specs: Vec<WindowSpec>,
+    specs: Vec<WindowSpec<E>>,
     schema: Vec<ColumnMeta>,
     rows: VecDeque<Row>,
     limits: OperatorLimits,
 }
 
-impl WindowExec {
-    pub(crate) fn new(
+impl<E: VolcanoExpr> WindowExec<E> {
+    pub fn new(
         input: Box<dyn Executor>,
-        specs: Vec<WindowSpec>,
+        specs: Vec<WindowSpec<E>>,
         schema: Vec<ColumnMeta>,
         limits: OperatorLimits,
     ) -> Self {
@@ -57,7 +58,7 @@ impl WindowExec {
     }
 }
 
-impl Executor for WindowExec {
+impl<E: VolcanoExpr> Executor for WindowExec<E> {
     fn schema(&self) -> &[ColumnMeta] {
         &self.schema
     }
@@ -91,7 +92,7 @@ fn compare_partition(a: &Keys, b: &Keys) -> Ordering {
         .unwrap_or(Ordering::Equal)
 }
 
-fn compare_order(spec: &WindowSpec, a: &Keys, b: &Keys) -> Ordering {
+fn compare_order<E: VolcanoExpr>(spec: &WindowSpec<E>, a: &Keys, b: &Keys) -> Ordering {
     for (i, key) in spec.order.iter().enumerate() {
         let (x, y) = (&a.order[i], &b.order[i]);
         let ordering = match (x.is_null(), y.is_null()) {
@@ -105,10 +106,10 @@ fn compare_order(spec: &WindowSpec, a: &Keys, b: &Keys) -> Ordering {
     Ordering::Equal
 }
 
-fn evaluate(spec: &WindowSpec, rows: &[Row], limits: &mut OperatorLimits) -> Result<Vec<Value>, DbError> {
+fn evaluate<E: VolcanoExpr>(spec: &WindowSpec<E>, rows: &[Row], limits: &mut OperatorLimits) -> Result<Vec<Value>, DbError> {
     let mut keys = Vec::with_capacity(rows.len());
     for (index, row) in rows.iter().enumerate() {
-        let eval = |e: &BoundExpr| e.eval(row, None);
+        let eval = |e: &E| e.eval_row(row, None);
         keys.push(Keys {
             partition: spec.partition.iter().map(eval).collect::<Result<_, _>>()?,
             order: spec
@@ -146,15 +147,15 @@ fn evaluate(spec: &WindowSpec, rows: &[Row], limits: &mut OperatorLimits) -> Res
     Ok(out)
 }
 
-fn argument(spec: &WindowSpec, i: usize, row: &Row) -> Result<Value, DbError> {
+fn argument<E: VolcanoExpr>(spec: &WindowSpec<E>, i: usize, row: &Row) -> Result<Value, DbError> {
     spec.args
         .get(i)
-        .map_or(Ok(Value::Null), |e| e.eval(row, None))
+        .map_or(Ok(Value::Null), |e| e.eval_row(row, None))
 }
 
 #[allow(clippy::too_many_arguments)]
-fn partition_values(
-    spec: &WindowSpec,
+fn partition_values<E: VolcanoExpr>(
+    spec: &WindowSpec<E>,
     rows: &[Row],
     partition: &[Keys],
     peers: &[(usize, usize)],
@@ -199,21 +200,21 @@ fn partition_values(
 
     let mut dense = 0;
     match &spec.func {
-        WindowFunc::RowNumber
-        | WindowFunc::Rank
-        | WindowFunc::DenseRank
-        | WindowFunc::PercentRank
-        | WindowFunc::CumeDist => {
+        WindowFunc<E>::RowNumber
+        | WindowFunc<E>::Rank
+        | WindowFunc<E>::DenseRank
+        | WindowFunc<E>::PercentRank
+        | WindowFunc<E>::CumeDist => {
             for i in 0..n {
                 tick(1)?;
                 if peers[i].0 == i {
                     dense += 1;
                 }
                 out[partition[i].index] = match spec.func {
-                    WindowFunc::RowNumber => Value::Int64(i as i64 + 1),
-                    WindowFunc::Rank => Value::Int64(peers[i].0 as i64 + 1),
-                    WindowFunc::DenseRank => Value::Int64(dense),
-                    WindowFunc::PercentRank => Value::Float64(if n == 1 {
+                    WindowFunc<E>::RowNumber => Value::Int64(i as i64 + 1),
+                    WindowFunc<E>::Rank => Value::Int64(peers[i].0 as i64 + 1),
+                    WindowFunc<E>::DenseRank => Value::Int64(dense),
+                    WindowFunc<E>::PercentRank => Value::Float64(if n == 1 {
                         0.0
                     } else {
                         peers[i].0 as f64 / (n - 1) as f64
@@ -222,13 +223,13 @@ fn partition_values(
                 };
             }
         }
-        WindowFunc::Ntile => {
+        WindowFunc<E>::Ntile => {
             let first = &rows[partition[0].index];
             let value = argument(spec, 0, first)?;
             if value.is_null() {
                 return Ok(());
             }
-            let buckets = value_to_i64(&value, "NTILE")?;
+            let buckets = E::value_to_i64(&value, "NTILE")?;
             if buckets <= 0 {
                 return Err(DbError::InvalidBucketCount { requested: buckets });
             }
@@ -245,7 +246,7 @@ fn partition_values(
                 out[partition[i].index] = Value::Int64(bucket as i64 + 1);
             }
         }
-        WindowFunc::Lag | WindowFunc::Lead => {
+        WindowFunc<E>::Lag | WindowFunc<E>::Lead => {
             for i in 0..n {
                 tick(1)?;
                 let row = &rows[partition[i].index];
@@ -255,11 +256,11 @@ fn partition_values(
                         if value.is_null() {
                             continue;
                         }
-                        value_to_i64(&value, "LAG/LEAD")?
+                        E::value_to_i64(&value, "LAG/LEAD")?
                     }
                     None => 1,
                 };
-                let target = if matches!(spec.func, WindowFunc::Lag) {
+                let target = if matches!(spec.func, WindowFunc<E>::Lag) {
                     (i as i64).checked_sub(offset)
                 } else {
                     (i as i64).checked_add(offset)
@@ -270,16 +271,16 @@ fn partition_values(
                 };
             }
         }
-        WindowFunc::FirstValue | WindowFunc::LastValue | WindowFunc::NthValue => {
+        WindowFunc<E>::FirstValue | WindowFunc<E>::LastValue | WindowFunc<E>::NthValue => {
             for i in 0..n {
                 tick(1)?;
                 let (lo, hi) = frame(i);
                 let target = match spec.func {
-                    WindowFunc::FirstValue => Some(lo),
-                    WindowFunc::LastValue => hi.checked_sub(1),
+                    WindowFunc<E>::FirstValue => Some(lo),
+                    WindowFunc<E>::LastValue => hi.checked_sub(1),
                     _ => {
                         let value = argument(spec, 1, &rows[partition[i].index])?;
-                        let k = value_to_i64(&value, "NTH_VALUE")?;
+                        let k = E::value_to_i64(&value, "NTH_VALUE")?;
                         usize::try_from(k - 1).ok().map(|k| lo + k)
                     }
                 };
@@ -288,12 +289,12 @@ fn partition_values(
                 }
             }
         }
-        WindowFunc::RatioToReport => {
+        WindowFunc<E>::RatioToReport => {
             let mut total = 0.0;
             for key in partition {
                 let value = argument(spec, 0, &rows[key.index])?;
                 if !value.is_null() {
-                    total += crate::expr::value_to_f64(&value, "RATIO_TO_REPORT")?;
+                    total += E::value_to_f64(&value, "RATIO_TO_REPORT")?;
                 }
             }
             for key in partition {
@@ -301,21 +302,21 @@ fn partition_values(
                 let value = argument(spec, 0, &rows[key.index])?;
                 if !value.is_null() && total != 0.0 {
                     out[key.index] = Value::Float64(
-                        crate::expr::value_to_f64(&value, "RATIO_TO_REPORT")? / total,
+                        E::value_to_f64(&value, "RATIO_TO_REPORT")? / total,
                     );
                 }
             }
         }
-        WindowFunc::Aggregate(aggregate) => {
-            let aggregate: &AggregateSpec = aggregate;
+        WindowFunc<E>::Aggregate(aggregate) => {
+            let aggregate: &AggregateSpec<E> = aggregate;
             // Frames that only grow reuse one running state.
             let growing = spec.frame.is_none_or(|f| f.start == FrameBound::UnboundedPreceding);
-            let mut state = AggState::new(aggregate);
+            let mut state = AggState<E>::new(aggregate);
             let mut filled = 0;
             for i in 0..n {
                 let (lo, hi) = frame(i);
                 if !growing {
-                    state = AggState::new(aggregate);
+                    state = AggState<E>::new(aggregate);
                     filled = lo;
                 }
                 for key in &partition[filled.min(hi)..hi] {

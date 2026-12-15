@@ -2,26 +2,23 @@
 
 use std::collections::VecDeque;
 
+use trixdb_core::numeric::{NumericDomain, coerce_key_value};
 use trixdb_core::{ColumnMeta, DataType, DbError, Row, Value};
 
-use crate::expr::{AggregateFunc, AggregateSpec, OrderedAggregate, BoundExpr};
-use trixdb_core::numeric::{
-    NumericDomain, coerce_key_value,
-};
-use crate::values::{NumericOp, numeric_binary};
 use super::{
-    Executor, FxHashMap, FxHasher, OperatorLimits, RowBuf, estimate_row_bytes, coerce_key_row,
-    hash_key_row, hash_key_position, key_position_eq, key_rows_equal, collect_expr_columns,
+    AggregateFunc, AggregateSpec, Executor, FxHashMap, FxHasher, OperatorLimits, OrderedAggregate,
+    RowBuf, VolcanoExpr, coerce_key_row, compare_values_for_sort, estimate_row_bytes,
+    hash_key_position, hash_key_row, key_position_eq, key_rows_equal,
 };
 
-pub struct HashAggregateExec {
+pub struct HashAggregateExec<E: VolcanoExpr> {
     input: Option<Box<dyn Executor>>,
     input_width: usize,
-    group_exprs: Vec<BoundExpr>,
+    group_exprs: Vec<E>,
     key_domains: Vec<Option<NumericDomain>>,
-    aggregates: Vec<AggregateSpec>,
-    output_exprs: Vec<BoundExpr>,
-    having: Option<BoundExpr>,
+    aggregates: Vec<AggregateSpec<E>>,
+    output_exprs: Vec<E>,
+    having: Option<E>,
     schema: Vec<ColumnMeta>,
     rows: VecDeque<Row>,
     initialized: bool,
@@ -29,20 +26,20 @@ pub struct HashAggregateExec {
     limits: OperatorLimits,
 }
 
-impl HashAggregateExec {
+impl<E: VolcanoExpr> HashAggregateExec<E> {
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         input: Box<dyn Executor>,
         input_width: usize,
-        group_exprs: Vec<BoundExpr>,
-        aggregates: Vec<AggregateSpec>,
-        output_exprs: Vec<BoundExpr>,
-        having: Option<BoundExpr>,
+        group_exprs: Vec<E>,
+        aggregates: Vec<AggregateSpec<E>>,
+        output_exprs: Vec<E>,
+        having: Option<E>,
         schema: Vec<ColumnMeta>,
     ) -> Self {
         let key_domains = group_exprs
             .iter()
-            .map(|expr| NumericDomain::for_type(&expr.data_type()))
+            .map(|expr| NumericDomain::for_type(&expr.expr_type()))
             .collect();
         Self {
             input: Some(input),
@@ -66,7 +63,7 @@ impl HashAggregateExec {
     }
 
     /// Attach cancellation and a byte budget over the grouping workspace.
-    pub(crate) fn with_limits(mut self, limits: OperatorLimits) -> Self {
+    pub fn with_limits(mut self, limits: OperatorLimits) -> Self {
         self.limits = limits;
         self
     }
@@ -92,7 +89,7 @@ impl HashAggregateExec {
                 && self
                     .output_exprs
                     .iter()
-                    .all(|expr| matches!(expr, BoundExpr::AggregateRef(_)));
+                    .all(|expr| expr.is_aggregate_ref());
             if pure_count_star
                 && let Some(count) = input.count_output_exact()?
             {
@@ -100,14 +97,14 @@ impl HashAggregateExec {
                 let base_row = Row::new(vec![Value::Null; self.input_width]);
                 let mut values = Vec::with_capacity(self.output_exprs.len());
                 for expression in &self.output_exprs {
-                    values.push(expression.eval(&base_row, Some(&aggregate_values))?);
+                    values.push(expression.eval_row(&base_row, Some(&aggregate_values))?);
                 }
                 self.rows.push_back(Row::new(values));
                 self.initialized = true;
                 return Ok(());
             }
             let mut row_count = 0usize;
-            let mut states: Vec<AggState> = self.aggregates.iter().map(AggState::new).collect();
+            let mut states: Vec<AggState<E>> = self.aggregates.iter().map(AggState<E>::new).collect();
             let mut base_row = Row::new(vec![Value::Null; self.input_width]);
             let mut saw_row = false;
             // Drain pushes rows through the input — scans reuse one scratch
@@ -145,10 +142,10 @@ impl HashAggregateExec {
             // for an empty input: COUNT(*) is zero, everything else NULL.
             let aggregate_values = states
                 .iter()
-                .map(AggState::finish)
+                .map(AggState<E>::finish)
                 .collect::<Result<Vec<_>, _>>()?;
             if let Some(having) = &self.having
-                && having.eval(&base_row, Some(&aggregate_values))?.truthy() != Some(true)
+                && having.eval_row(&base_row, Some(&aggregate_values))?.truthy() != Some(true)
             {
                 self.initialized = true;
                 return Ok(());
@@ -156,7 +153,7 @@ impl HashAggregateExec {
             {
                 let mut values = Vec::with_capacity(self.output_exprs.len());
                 for expression in &self.output_exprs {
-                    values.push(expression.eval(&base_row, Some(&aggregate_values))?);
+                    values.push(expression.eval_row(&base_row, Some(&aggregate_values))?);
                 }
                 if self.carry_input_row {
                     values.extend(base_row.values);
@@ -171,10 +168,10 @@ impl HashAggregateExec {
         // NULL — same width (positional evaluation), no payload retention.
         let mut referenced: Vec<usize> = Vec::new();
         for expression in &self.output_exprs {
-            collect_expr_columns(expression, &mut referenced);
+            expression.collect_columns( &mut referenced);
         }
         if let Some(having) = &self.having {
-            collect_expr_columns(having, &mut referenced);
+            having.collect_columns( &mut referenced);
         }
         let mut retention_mask = vec![false; self.input_width];
         // carry_input_row appends the entire representative row downstream,
@@ -210,7 +207,7 @@ impl HashAggregateExec {
             )
         };
 
-        let mut groups: Vec<(Vec<Value>, Row, Vec<AggState>)> = Vec::new();
+        let mut groups: Vec<(Vec<Value>, Row, Vec<AggState<E>>)> = Vec::new();
         // Single exact-integer / exact-string key specializations: typed map
         // plus a separate NULL slot, no per-row key vector, coercion or Value
         // hashing on hot GROUP BY paths (P3.2 / Goal 3).
@@ -219,12 +216,9 @@ impl HashAggregateExec {
         let single_str_key = !single_int_key
             && self.group_exprs.len() == 1
             && self.key_domains[0].is_none()
-            && matches!(self.group_exprs[0].data_type(), DataType::Varchar { .. });
+            && matches!(self.group_exprs[0].expr_type(), DataType::Varchar { .. });
         let single_key_col = if single_int_key || single_str_key {
-            match &self.group_exprs[0] {
-                BoundExpr::Column { index, .. } => Some(*index),
-                _ => None,
-            }
+            self.group_exprs[0].column_index()
         } else {
             None
         };
@@ -269,7 +263,7 @@ impl HashAggregateExec {
                         }
                     }
                 } else {
-                    match group_exprs[0].eval(row, None)? {
+                    match group_exprs[0].eval_row(row, None)? {
                         Value::Int64(key) => Some(key),
                         Value::Null => None,
                         other => {
@@ -289,7 +283,7 @@ impl HashAggregateExec {
                             groups.push((
                                 vec![Value::Int64(key)],
                                 representative,
-                                aggregates.iter().map(AggState::new).collect(),
+                                aggregates.iter().map(AggState<E>::new).collect(),
                             ));
                             int_map.insert(key, index);
                             index
@@ -304,7 +298,7 @@ impl HashAggregateExec {
                             groups.push((
                                 vec![Value::Null],
                                 representative,
-                                aggregates.iter().map(AggState::new).collect(),
+                                aggregates.iter().map(AggState<E>::new).collect(),
                             ));
                             null_group = Some(index);
                             index
@@ -316,7 +310,7 @@ impl HashAggregateExec {
                 let value_ref = if let Some(col_idx) = single_key_col {
                     &row.values[col_idx]
                 } else {
-                    eval_holder = group_exprs[0].eval(row, None)?;
+                    eval_holder = group_exprs[0].eval_row(row, None)?;
                     &eval_holder
                 };
                 match value_ref {
@@ -330,7 +324,7 @@ impl HashAggregateExec {
                             groups.push((
                                 vec![owned_key],
                                 representative,
-                                aggregates.iter().map(AggState::new).collect(),
+                                aggregates.iter().map(AggState<E>::new).collect(),
                             ));
                             str_map.insert(s.clone(), index);
                             index
@@ -345,7 +339,7 @@ impl HashAggregateExec {
                             groups.push((
                                 vec![Value::Null],
                                 representative,
-                                aggregates.iter().map(AggState::new).collect(),
+                                aggregates.iter().map(AggState<E>::new).collect(),
                             ));
                             null_group = Some(index);
                             index
@@ -370,7 +364,7 @@ impl HashAggregateExec {
                                 groups.push((
                                     key,
                                     representative,
-                                    aggregates.iter().map(AggState::new).collect(),
+                                    aggregates.iter().map(AggState<E>::new).collect(),
                                 ));
                                 hash_table.entry(hash).or_default().push(index);
                                 index
@@ -381,7 +375,7 @@ impl HashAggregateExec {
             } else {
                 key_scratch.clear();
                 for expression in group_exprs {
-                    key_scratch.push(expression.eval(row, None)?);
+                    key_scratch.push(expression.eval_row(row, None)?);
                 }
                 let key = coerce_key_row(&key_scratch, key_domains)?;
                 let hash = hash_key_row(&key, key_domains);
@@ -401,7 +395,7 @@ impl HashAggregateExec {
                         groups.push((
                             key,
                             representative,
-                            aggregates.iter().map(AggState::new).collect(),
+                            aggregates.iter().map(AggState<E>::new).collect(),
                         ));
                         hash_table.entry(hash).or_default().push(index);
                         index
@@ -422,7 +416,7 @@ impl HashAggregateExec {
             groups.push((
                 Vec::new(),
                 base,
-                self.aggregates.iter().map(AggState::new).collect(),
+                self.aggregates.iter().map(AggState<E>::new).collect(),
             ));
         }
         let _ = row_count;
@@ -430,16 +424,16 @@ impl HashAggregateExec {
         for (_, base_row, states) in groups {
             let aggregate_values = states
                 .iter()
-                .map(AggState::finish)
+                .map(AggState<E>::finish)
                 .collect::<Result<Vec<_>, _>>()?;
             if let Some(having) = &self.having
-                && having.eval(&base_row, Some(&aggregate_values))?.truthy() != Some(true)
+                && having.eval_row(&base_row, Some(&aggregate_values))?.truthy() != Some(true)
             {
                 continue;
             }
             let mut values = Vec::with_capacity(self.output_exprs.len());
             for expression in &self.output_exprs {
-                values.push(expression.eval(&base_row, Some(&aggregate_values))?);
+                values.push(expression.eval_row(&base_row, Some(&aggregate_values))?);
             }
             if self.carry_input_row {
                 values.extend(base_row.values);
@@ -451,7 +445,7 @@ impl HashAggregateExec {
     }
 }
 
-impl Executor for HashAggregateExec {
+impl<E: VolcanoExpr> Executor for HashAggregateExec<E> {
     fn schema(&self) -> &[ColumnMeta] {
         &self.schema
     }
@@ -471,7 +465,7 @@ impl Executor for HashAggregateExec {
 }
 
 #[derive(Debug)]
-pub(super) struct AggState {
+pub struct AggState<E: VolcanoExpr> {
     func: AggregateFunc,
     count: u64,
     sum: Value,
@@ -500,29 +494,29 @@ pub(super) struct AggState {
     distinct_buckets: FxHashMap<u64, Vec<usize>>,
     /// Order-sensitive aggregates keep their non-null inputs, each with its
     /// `WITHIN GROUP` key values.
-    ordered: Option<Box<OrderedState>>,
+    ordered: Option<Box<OrderedState<E>>>,
     /// `KEEP (DENSE_RANK FIRST|LAST ...)`: the aggregate runs over only the
     /// rows that rank first (or last).
-    keep: Option<Box<KeepState>>,
+    keep: Option<Box<KeepState<E>>>,
 }
 
 #[derive(Debug)]
-struct KeepState {
+struct KeepState<E: VolcanoExpr> {
     first: bool,
     best: Option<Vec<Value>>,
-    inner_spec: AggregateSpec,
-    inner: AggState,
+    inner_spec: AggregateSpec<E>,
+    inner: AggState<E>,
 }
 
-impl KeepState {
-    fn update(&mut self, spec: &AggregateSpec, row: &Row) -> Result<(), DbError> {
+impl<E: VolcanoExpr> KeepState<E> {
+    fn update(&mut self, spec: &AggregateSpec<E>, row: &Row) -> Result<(), DbError> {
         let Some(ordered) = spec.ordered.as_deref() else {
             return Ok(());
         };
         let keys = ordered
             .keys
             .iter()
-            .map(|key| key.expr.eval(row, None))
+            .map(|key| key.expr.eval_row(row, None))
             .collect::<Result<Vec<_>, _>>()?;
         let ordering = match &self.best {
             None => std::cmp::Ordering::Less,
@@ -531,7 +525,7 @@ impl KeepState {
                 .iter()
                 .zip(keys.iter().zip(best))
                 .map(|(key, (x, y))| {
-                    super::sort::compare_values_for_sort(x, y, key.desc, key.nulls_first)
+                    compare_values_for_sort(x, y, key.desc, key.nulls_first)
                 })
                 .find(|ordering| ordering.is_ne())
                 .unwrap_or(std::cmp::Ordering::Equal),
@@ -542,7 +536,7 @@ impl KeepState {
             ordering == std::cmp::Ordering::Greater
         } || self.best.is_none();
         if better {
-            self.inner = AggState::new(&self.inner_spec);
+            self.inner = AggState<E>::new(&self.inner_spec);
             self.best = Some(keys);
         } else if ordering != std::cmp::Ordering::Equal {
             return Ok(());
@@ -552,15 +546,15 @@ impl KeepState {
 }
 
 #[derive(Debug)]
-struct OrderedState {
-    spec: OrderedAggregate,
+struct OrderedState<E: VolcanoExpr> {
+    spec: OrderedAggregate<E>,
     items: Vec<(Vec<Value>, Value)>,
 }
 
 /// Oracle's `VARCHAR2` limit on a `LISTAGG` result.
 const LISTAGG_LIMIT: usize = 4000;
 
-impl OrderedState {
+impl<E: VolcanoExpr> OrderedState<E> {
     fn sorted(&self) -> Vec<&(Vec<Value>, Value)> {
         let mut items: Vec<_> = self.items.iter().collect();
         items.sort_by(|a, b| {
@@ -569,7 +563,7 @@ impl OrderedState {
                 .iter()
                 .zip(a.0.iter().zip(&b.0))
                 .map(|(key, (x, y))| {
-                    super::sort::compare_values_for_sort(x, y, key.desc, key.nulls_first)
+                    compare_values_for_sort(x, y, key.desc, key.nulls_first)
                 })
                 .find(|ordering| ordering.is_ne())
                 .unwrap_or(std::cmp::Ordering::Equal)
@@ -584,7 +578,7 @@ impl OrderedState {
         let parts: Vec<String> = self
             .sorted()
             .into_iter()
-            .map(|(_, value)| crate::values::value_to_display_string(value))
+            .map(|(_, value)| E::display(value))
             .collect();
         let joined = parts.join(&self.spec.separator);
         if joined.len() > LISTAGG_LIMIT {
@@ -616,30 +610,27 @@ impl OrderedState {
             return Ok(lower.clone());
         }
         let weight = trixdb_core::numeric::parse_exact_decimal(&format!("{:.12}", position - low as f64))?;
-        let step = numeric_binary(&items[high].1, lower, NumericOp::Sub)?;
-        let part = numeric_binary(&step, &Value::Decimal(weight), NumericOp::Mul)?;
-        numeric_binary(lower, &part, NumericOp::Add)
+        let step = E::num_sub(&items[high].1, lower)?;
+        let part = E::num_mul(&step, &Value::Decimal(weight))?;
+        E::num_add(lower, &part)
     }
 }
 
-impl AggState {
-    pub(super) fn new(spec: &AggregateSpec) -> Self {
-        let input_column = spec.arg.as_ref().map(|arg| match arg.as_ref() {
-            BoundExpr::Column { index, .. } => Some(*index),
-            _ => None,
-        });
+impl<E: VolcanoExpr> AggState<E> {
+    pub(super) fn new(spec: &AggregateSpec<E>) -> Self {
+        let input_column = spec.arg.as_ref().map(|arg| arg.column_index());
         let keep = match spec.func {
             AggregateFunc::Keep { first, inner } => {
-                let inner_spec = AggregateSpec {
+                let inner_spec = AggregateSpec<E> {
                     func: inner.aggregate(),
                     arg: spec.arg.clone(),
                     distinct: spec.distinct,
                     ordered: None,
                 };
-                Some(Box::new(KeepState {
+                Some(Box::new(KeepState<E> {
                     first,
                     best: None,
-                    inner: AggState::new(&inner_spec),
+                    inner: AggState<E>::new(&inner_spec),
                     inner_spec,
                 }))
             }
@@ -656,7 +647,7 @@ impl AggState {
             distinct_seen: Vec::new(),
             distinct_buckets: FxHashMap::default(),
             ordered: spec.ordered.as_deref().map(|ordered| {
-                Box::new(OrderedState {
+                Box::new(OrderedState<E> {
                     spec: ordered.clone(),
                     items: Vec::new(),
                 })
@@ -664,7 +655,7 @@ impl AggState {
         }
     }
 
-    pub(super) fn update(&mut self, spec: &AggregateSpec, row: &Row) -> Result<(), DbError> {
+    pub(super) fn update(&mut self, spec: &AggregateSpec<E>, row: &Row) -> Result<(), DbError> {
         if let Some(keep) = self.keep.as_mut() {
             return keep.update(spec, row);
         }
@@ -676,14 +667,14 @@ impl AggState {
             (Some(Some(index)), Some(_)) => row.values.get(index).cloned().ok_or_else(|| {
                 DbError::Internal(format!("row column index {index} out of bounds"))
             })?,
-            (_, Some(arg)) => arg.eval(row, None)?,
+            (_, Some(arg)) => arg.eval_row(row, None)?,
             (_, None) => Value::Int64(1),
         };
         if spec.distinct && spec.arg.is_some() {
             let domain = spec
                 .arg
                 .as_ref()
-                .and_then(|arg| NumericDomain::for_type(&arg.data_type()));
+                .and_then(|arg| NumericDomain::for_type(&arg.expr_type()));
             let identity = coerce_key_value(value.clone(), domain)?;
             use std::hash::Hasher;
             let mut hasher = FxHasher::default();
@@ -710,7 +701,7 @@ impl AggState {
                             .spec
                             .keys
                             .iter()
-                            .map(|key| key.expr.eval(row, None))
+                            .map(|key| key.expr.eval_row(row, None))
                             .collect::<Result<Vec<_>, _>>()?,
                         _ => vec![value.clone()],
                     };
@@ -740,12 +731,12 @@ impl AggState {
                     if self.sum.is_null() {
                         self.sum = match self.sum_int.take() {
                             Some(acc) => {
-                                numeric_binary(&Value::Int64(acc), &value, NumericOp::Add)?
+                                E::num_add(&Value::Int64(acc), &value)?
                             }
                             None => value,
                         };
                     } else {
-                        self.sum = numeric_binary(&self.sum, &value, NumericOp::Add)?;
+                        self.sum = E::num_add(&self.sum, &value)?;
                     }
                 }
             }
@@ -754,7 +745,7 @@ impl AggState {
                     if self.extreme.is_null() {
                         self.extreme = value;
                     } else {
-                        let ordering = crate::expr::compare_sql_values(&value, &self.extreme)?;
+                        let ordering = E::compare_sql(&value, &self.extreme)?;
                         let replace = match (self.func, ordering) {
                             (AggregateFunc::Min, Some(std::cmp::Ordering::Less)) => true,
                             (AggregateFunc::Max, Some(std::cmp::Ordering::Greater)) => true,
@@ -803,10 +794,9 @@ impl AggState {
                 if self.count == 0 || sum.is_null() {
                     Value::Null
                 } else {
-                    numeric_binary(
+                    E::num_div(
                         &sum,
                         &Value::Decimal(trixdb_core::Decimal::from(self.count)),
-                        NumericOp::Div,
                     )?
                 }
             }

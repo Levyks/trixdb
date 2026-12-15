@@ -450,17 +450,7 @@ pub(crate) fn compare_values_for_sort(
     desc: bool,
     nulls_first: bool,
 ) -> std::cmp::Ordering {
-    match (av.is_null(), bv.is_null()) {
-        (true, true) => std::cmp::Ordering::Equal,
-        (true, false) if nulls_first => std::cmp::Ordering::Less,
-        (true, false) => std::cmp::Ordering::Greater,
-        (false, true) if nulls_first => std::cmp::Ordering::Greater,
-        (false, true) => std::cmp::Ordering::Less,
-        (false, false) => {
-            let ordering = av.cmp_sort(bv, true);
-            if desc { ordering.reverse() } else { ordering }
-        }
-    }
+    trixdb_executor::volcano::compare_values_for_sort(av, bv, desc, nulls_first)
 }
 
 fn compare_rows_for_sort(

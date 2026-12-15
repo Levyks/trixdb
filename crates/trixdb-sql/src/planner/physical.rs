@@ -391,20 +391,24 @@ fn build_node(
             output_reachable,
         } => {
             let left_exec = build_node(*left, ctx, None)?;
+            let access = crate::executor::SqlInlAccess::new(
+                Arc::clone(ctx.frozen),
+                table,
+                partitions,
+                right_keys.clone(),
+                needed_columns,
+                ctx.instr.clone(),
+                Some(output_reachable),
+            );
             Box::new(
                 IndexedNestedLoopExec::new(
                     left_exec,
-                    Arc::clone(ctx.frozen),
-                    table,
-                    partitions,
+                    Box::new(access),
                     left_keys,
                     right_keys,
                     residual,
                     schema,
-                    needed_columns,
-                    ctx.instr.clone(),
                     &left_key_types,
-                    Some(output_reachable),
                 )
                 .with_limits(limits()),
             )
