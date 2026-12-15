@@ -5,12 +5,16 @@ edition = "2024"
 license = "Apache-2.0"
 publish = false
 default-run = "trixdb-bench"
+build = "build.rs"
 
 # This benchmark harness is deliberately a separate workspace so database
 # benchmark dependencies never become dependencies of the embedded trixdb crates.
 [workspace]
 
 [features]
+default = ["wire"]
+# TNS client/listener for the Wire layer (self-owned loopback listener + oracle-rs client).
+wire = ["trixdb/tns", "dep:oracle-rs"]
 join-profile = ["trixdb-sql/join-profile"]
 duckdb = ["dep:duckdb"]
 jemalloc = ["dep:tikv-jemallocator"]
@@ -18,6 +22,9 @@ mimalloc = ["dep:mimalloc"]
 
 [profile.dev]
 incremental = false
+
+[build-dependencies]
+sha2 = "0.10"
 
 [dependencies]
 trixdb = { path = "../crates/trixdb" }
@@ -28,6 +35,10 @@ trixdb-sql = { path = "../crates/trixdb-sql", features = ["test-support"] }
 trixdb-core = { path = "../crates/trixdb-core" }
 trixdb-storage = { path = "../crates/trixdb-storage" }
 anyhow = "1"
+redb = "2"
+sqlparser = "0.62"
+sha2 = "0.10"
+oracle-rs = { version = "0.1", optional = true }
 duckdb = { version = "1.20001.0", optional = true }
 tikv-jemallocator = { version = "0.6", optional = true }
 mimalloc = { version = "0.1", optional = true }
@@ -50,3 +61,16 @@ path = "src/bin/payload_probe.rs"
 [[bin]]
 name = "decode_probe"
 path = "src/bin/decode_probe.rs"
+
+[lib]
+name = "g07"
+path = "src/g07/mod.rs"
+
+[[bin]]
+name = "layer_baseline"
+path = "src/bin/layer_baseline.rs"
+
+[[bin]]
+name = "g07_compare"
+path = "src/bin/g07_compare.rs"
+
