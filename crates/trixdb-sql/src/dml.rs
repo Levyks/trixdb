@@ -24,9 +24,10 @@ use crate::planner::{
     ReadContext, analyze_query_column_usage, collect_planned_maybe_deferred, object_name_parts,
     plan_query_with_column_usage, resolve_schema_name,
 };
-use crate::rowstore::{
-    delete_row_and_indexes, find_or_create_partition, partitions_for_scan, scan_table_rows,
-    write_row_and_indexes_visible,
+use crate::rowstore::{find_or_create_partition, partitions_for_scan, scan_table_rows};
+use trixdb_executor::{
+    publish_visible_row as write_row_and_indexes_visible,
+    remove_visible_row as delete_row_and_indexes,
 };
 use crate::values::{coerce_column, localize};
 
@@ -721,6 +722,7 @@ fn insert_input_rows(
                 for_update: None,
                 cte_rows: &[],
                 rights: rights.clone(),
+                slots: None,
             };
             let (schema, rows, deferred) = collect_planned_maybe_deferred(source, &ctx)?;
             if schema.len() != width {
@@ -1473,6 +1475,7 @@ impl<'a> DmlSubqueryEval<'a> {
                 for_update: None,
                 cte_rows: &[],
                 rights: rights.clone(),
+                slots: None,
             };
             let usage = analyze_query_column_usage(&capture.query, config.dialect);
             let probe_logical = crate::planner::bind::bind_query(&capture.query, &probe_ctx, &usage)?;
@@ -1590,6 +1593,7 @@ impl<'a> DmlSubqueryEval<'a> {
                 for_update: None,
                 cte_rows: &[],
                 rights: self.rights.clone(),
+                slots: None,
             };
             let planned =
                 plan_query_with_column_usage(&spec.query, &ctx, &spec.column_usage)?;
@@ -1647,6 +1651,7 @@ impl<'a> DmlSubqueryEval<'a> {
             for_update: None,
             cte_rows: &[],
             rights: self.rights.clone(),
+            slots: None,
         };
         let planned = plan_query_with_column_usage(&spec.query, &ctx, &spec.column_usage)?;
         let mut limits = crate::executor::OperatorLimits::new(
@@ -2081,6 +2086,7 @@ fn materialize_merge_source(
         for_update: None,
         cte_rows: &[],
         rights: std::sync::Arc::clone(rights),
+        slots: None,
     };
     let (schema, rows, deferred) = collect_planned_maybe_deferred(&dummy_query, &ctx)?;
     let rows = match deferred {
@@ -3048,6 +3054,7 @@ pub(crate) fn try_execute_insert_all(
         for_update: None,
         cte_rows: &[],
         rights: env.rights.clone(),
+        slots: None,
     };
     let (schema, source_rows, deferred) = collect_planned_maybe_deferred(source_query, &read_ctx)?;
     let source_rows = match deferred {

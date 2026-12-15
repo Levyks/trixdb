@@ -58,7 +58,16 @@ pub enum Param<'a> {
 }
 
 impl Param<'_> {
-    /// Convert into an owned [`Value`] for execution retention (G19.B).
+    /// Retain a bind, including the domain of a typed NULL (G19.B).
+    pub fn to_owned_bind(&self) -> trixdb_core::OwnedBind {
+        match self {
+            Self::Null(domain) => trixdb_core::OwnedBind::null(domain.clone()),
+            other => trixdb_core::OwnedBind::value(other.to_owned_value()),
+        }
+    }
+
+    /// Convert into an owned [`Value`]. Typed NULL domains are dropped;
+    /// [`Self::to_owned_bind`] is the retention path.
     pub fn to_owned_value(&self) -> Value {
         match self {
             Self::Null(_) => Value::Null,
@@ -150,10 +159,10 @@ impl ToParam for Value {
 #[macro_export]
 macro_rules! params {
     () => {
-        Vec::<$crate::Value>::new()
+        Vec::<$crate::OwnedBind>::new()
     };
     ($($arg:expr),+ $(,)?) => {
-        vec![$($crate::ToParam::to_param(&$arg).to_owned_value()),+]
+        vec![$($crate::ToParam::to_param(&$arg).to_owned_bind()),+]
     };
 }
 

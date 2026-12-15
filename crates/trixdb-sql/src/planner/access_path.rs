@@ -283,6 +283,7 @@ fn lower_node(
                 for_update: None,
                 cte_rows: &[],
                 rights: ctx.rights.clone(),
+                slots: None,
             };
             let child_usage = super::QueryColumnUsage::default();
             let sub = lower_query(*view.query, &view_ctx, &child_usage)?;

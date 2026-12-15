@@ -140,6 +140,7 @@ impl SubqueryRunner for AstSubqueryRunner {
             pending_stat_churn: None,
             for_update: None,
             cte_rows: &[],
+            slots: None,
         };
         let planned =
             crate::planner::plan_query_with_column_usage(&spec.query, &ctx, &spec.column_usage)?;
@@ -208,6 +209,7 @@ impl SubqueryRunner for AstSubqueryRunner {
             pending_stat_churn: None,
             for_update: None,
             cte_rows: &[],
+            slots: None,
         };
         let planned =
             crate::planner::plan_query_with_column_usage(&spec.query, &ctx, &spec.column_usage)?;

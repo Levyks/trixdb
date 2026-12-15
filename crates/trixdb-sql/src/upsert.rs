@@ -17,9 +17,10 @@ use crate::dml::{WriteEnv, acquire_dml_row_lock};
 use crate::expr::{Binder, BoundExpr};
 use crate::ident::normalize_ident;
 use crate::planner::object_name_parts;
-use crate::rowstore::{
-    ConflictingRow, delete_row_and_indexes, find_conflicting_row, find_or_create_partition,
-    write_row_and_indexes_visible,
+use crate::rowstore::{ConflictingRow, find_conflicting_row, find_or_create_partition};
+use trixdb_executor::{
+    publish_visible_row as write_row_and_indexes_visible,
+    remove_visible_row as delete_row_and_indexes,
 };
 use crate::values::coerce_column;
 

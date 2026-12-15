@@ -1364,6 +1364,18 @@ impl Storage {
         self.inner.kv.ensure_partition(partition)
     }
 
+    /// Whether an ordinary successful commit on this backend is crash-durable.
+    /// Memory and relaxed redb modes return false. This is the value a commit
+    /// receipt reports; it is not a constant.
+    pub fn ordinary_commits_durable(&self) -> bool {
+        self.inner.kv.ordinary_commit_durable()
+    }
+
+    /// Physical partitions that hold committed data, including partition zero.
+    pub fn live_partition_ids(&self) -> Result<Vec<PartitionId>, DbError> {
+        self.inner.kv.live_partition_ids()
+    }
+
     pub fn mark_partition_dropped(&self, partition: PartitionId) -> Result<(), DbError> {
         self.inner.kv.mark_partition_dropped(partition)
     }
@@ -1608,6 +1620,49 @@ impl Transaction {
 
     pub fn get(&self, partition: PartitionId, key: &[u8]) -> Result<Option<Vec<u8>>, DbError> {
         merged_get(&self.ctx.snapshot, &self.ctx.write_buf, partition, key)
+    }
+
+    /// Visit every key visible in this transaction, overlay included.
+    /// An empty write buffer walks the snapshot directly.
+    pub fn for_each_key(
+        &self,
+        partition: PartitionId,
+        visitor: &mut dyn FnMut(&[u8], &[u8]) -> Result<(), DbError>,
+    ) -> Result<(), DbError> {
+        let snapshot = self
+            .ctx
+            .snapshot
+            .as_ref()
+            .expect("transaction snapshot is present before commit");
+        let overlay_empty = self
+            .ctx
+            .write_buf
+            .get(&partition)
+            .is_none_or(|part| part.is_empty());
+        if overlay_empty {
+            return snapshot.for_each(partition, visitor);
+        }
+        let overlay = self.ctx.write_buf.get(&partition);
+        let mut seen = std::collections::HashSet::new();
+        snapshot.for_each(partition, &mut |key, value| {
+            seen.insert(key.to_vec());
+            match overlay.and_then(|part| part.get(key)) {
+                Some(WriteOp::Delete) => Ok(()),
+                Some(WriteOp::Put(updated)) => visitor(key, updated),
+                None => visitor(key, value),
+            }
+        })?;
+        if let Some(part) = overlay {
+            for (key, op) in part {
+                if seen.contains(key) {
+                    continue;
+                }
+                if let WriteOp::Put(value) = op {
+                    visitor(key, value)?;
+                }
+            }
+        }
+        Ok(())
     }
 
     pub fn get_with(

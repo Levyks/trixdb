@@ -111,6 +111,9 @@ pub struct ReadContext<'a, 't> {
     /// security view they were checked on. Always present: a context without a
     /// session behind it says so with [`crate::rights::RightsContext::trusted`].
     pub rights: std::sync::Arc<crate::rights::RightsContext>,
+    /// Dynamic session values captured once at the statement boundary.
+    /// `None` captures from `config` at instantiation.
+    pub slots: Option<&'a trixdb_ir::RuntimeSlotFrame>,
 }
 
 /// The rows a recursive common table expression name stands for.
@@ -160,6 +163,7 @@ impl<'a, 't> ReadContext<'a, 't> {
             for_update: self.for_update.clone(),
             cte_rows,
             rights: self.rights.clone(),
+            slots: self.slots,
         }
     }
 }
@@ -236,7 +240,14 @@ pub(crate) fn plan_from_logical_template<'t>(
     ctx: &ReadContext<'_, 't>,
     column_usage: &QueryColumnUsage,
 ) -> Result<PlannedQuery, DbError> {
-    let logical = instantiate_logical_query(template, ctx.binds, ctx.config)?;
+    let captured;
+    let slots = if let Some(slots) = ctx.slots {
+        slots
+    } else {
+        captured = crate::session::execute::capture_runtime_frame(ctx.config);
+        &captured
+    };
+    let logical = instantiate_logical_query(template, ctx.binds, ctx.config, slots)?;
     let optimized = optimize::optimize_logical(logical);
     let physical = access_path::lower_query(optimized, ctx, column_usage)?;
     physical::build_query_executor(physical, ctx)
@@ -246,8 +257,9 @@ pub(crate) fn instantiate_logical_query(
     template: &logical::LogicalQuery,
     binds: &[Value],
     config: &SessionConfig,
+    slots: &trixdb_ir::RuntimeSlotFrame,
 ) -> Result<logical::LogicalQuery, DbError> {
-    let body = Box::new(instantiate_plan((*template.body).clone(), binds, config)?);
+    let body = Box::new(instantiate_plan((*template.body).clone(), binds, config, slots)?);
     let order_by = template
         .order_by
         .as_ref()
@@ -255,7 +267,7 @@ pub(crate) fn instantiate_logical_query(
             keys.iter()
                 .map(|key| {
                     Ok(crate::expr::SortKey {
-                        expr: instantiate_expr(key.expr.clone(), binds, config)?,
+                        expr: instantiate_expr(key.expr.clone(), binds, config, slots)?,
                         desc: key.desc,
                         nulls_first: key.nulls_first,
                     })
@@ -267,7 +279,7 @@ pub(crate) fn instantiate_logical_query(
         .projection
         .iter()
         .cloned()
-        .map(|expr| instantiate_expr(expr, binds, config))
+        .map(|expr| instantiate_expr(expr, binds, config, slots))
         .collect::<Result<Vec<_>, _>>()?;
     let deferred_projection = template
         .deferred_projection
@@ -276,7 +288,7 @@ pub(crate) fn instantiate_logical_query(
             exprs
                 .iter()
                 .cloned()
-                .map(|expr| instantiate_expr(expr, binds, config))
+                .map(|expr| instantiate_expr(expr, binds, config, slots))
                 .collect::<Result<Vec<_>, _>>()
         })
         .transpose()?;
@@ -299,6 +311,7 @@ fn instantiate_plan(
     plan: logical::LogicalPlan,
     binds: &[Value],
     config: &SessionConfig,
+    slots: &trixdb_ir::RuntimeSlotFrame,
 ) -> Result<logical::LogicalPlan, DbError> {
     use logical::LogicalPlan as P;
     Ok(match plan {
@@ -306,18 +319,18 @@ fn instantiate_plan(
         P::TableScan(mut scan) => {
             scan.scan_predicate = scan
                 .scan_predicate
-                .map(|e| instantiate_expr(e, binds, config))
+                .map(|e| instantiate_expr(e, binds, config, slots))
                 .transpose()?;
             scan.bound_filter = scan
                 .bound_filter
-                .map(|e| instantiate_expr(e, binds, config))
+                .map(|e| instantiate_expr(e, binds, config, slots))
                 .transpose()?;
             P::TableScan(scan)
         }
         P::SysRelScan(mut sys) => {
             sys.bound_filter = sys
                 .bound_filter
-                .map(|e| instantiate_expr(e, binds, config))
+                .map(|e| instantiate_expr(e, binds, config, slots))
                 .transpose()?;
             P::SysRelScan(sys)
         }
@@ -325,14 +338,14 @@ fn instantiate_plan(
             query,
             output_schema,
         } => P::Derived {
-            query: Box::new(instantiate_logical_query(&query, binds, config)?),
+            query: Box::new(instantiate_logical_query(&query, binds, config, slots)?),
             output_schema,
         },
         P::View(mut view) => {
-            view.query = Box::new(instantiate_logical_query(&view.query, binds, config)?);
+            view.query = Box::new(instantiate_logical_query(&view.query, binds, config, slots)?);
             view.bound_filter = view
                 .bound_filter
-                .map(|e| instantiate_expr(e, binds, config))
+                .map(|e| instantiate_expr(e, binds, config, slots))
                 .transpose()?;
             P::View(view)
         }
@@ -347,21 +360,21 @@ fn instantiate_plan(
             output_schema,
         } => {
             for key in &mut extras.siblings {
-                key.expr = instantiate_expr(key.expr.clone(), binds, config)?;
+                key.expr = instantiate_expr(key.expr.clone(), binds, config, slots)?;
             }
             for path in &mut extras.paths {
                 match path {
                     crate::expr::HierarchyPath::Root(e)
                     | crate::expr::HierarchyPath::Path(e, _) => {
-                        *e = instantiate_expr(e.clone(), binds, config)?;
+                        *e = instantiate_expr(e.clone(), binds, config, slots)?;
                     }
                 }
             }
             P::ConnectBy {
-                input: Box::new(instantiate_plan(*input, binds, config)?),
-                condition: instantiate_expr(condition, binds, config)?,
+                input: Box::new(instantiate_plan(*input, binds, config, slots)?),
+                condition: instantiate_expr(condition, binds, config, slots)?,
                 start_with: start_with
-                    .map(|e| instantiate_expr(e, binds, config))
+                    .map(|e| instantiate_expr(e, binds, config, slots))
                     .transpose()?,
                 nocycle,
                 has_prior,
@@ -388,15 +401,15 @@ fn instantiate_plan(
                 cand.constraint_on = cand
                     .constraint_on
                     .take()
-                    .map(|e| instantiate_expr(e, binds, config))
+                    .map(|e| instantiate_expr(e, binds, config, slots))
                     .transpose()?;
             }
             P::Join {
-                left: Box::new(instantiate_plan(*left, binds, config)?),
-                right: Box::new(instantiate_plan(*right, binds, config)?),
+                left: Box::new(instantiate_plan(*left, binds, config, slots)?),
+                right: Box::new(instantiate_plan(*right, binds, config, slots)?),
                 join_type,
                 predicate: predicate
-                    .map(|e| instantiate_expr(e, binds, config))
+                    .map(|e| instantiate_expr(e, binds, config, slots))
                     .transpose()?,
                 coalesce_pairs,
                 left_width,
@@ -417,13 +430,13 @@ fn instantiate_plan(
             has_rownum,
         } => {
             for conjunct in &mut post_conjuncts {
-                conjunct.expr = instantiate_expr(conjunct.expr.clone(), binds, config)?;
+                conjunct.expr = instantiate_expr(conjunct.expr.clone(), binds, config, slots)?;
             }
             P::Selection {
-                input: Box::new(instantiate_plan(*input, binds, config)?),
+                input: Box::new(instantiate_plan(*input, binds, config, slots)?),
                 scope,
                 direct_filter: direct_filter
-                    .map(|e| instantiate_expr(e, binds, config))
+                    .map(|e| instantiate_expr(e, binds, config, slots))
                     .transpose()?,
                 post_conjuncts,
                 subqueries,
@@ -440,22 +453,22 @@ fn instantiate_plan(
             physical_schema,
             carry_input_for_order,
         } => P::Aggregate {
-            input: Box::new(instantiate_plan(*input, binds, config)?),
+            input: Box::new(instantiate_plan(*input, binds, config, slots)?),
             input_width,
             group_exprs: group_exprs
                 .into_iter()
-                .map(|e| instantiate_expr(e, binds, config))
+                .map(|e| instantiate_expr(e, binds, config, slots))
                 .collect::<Result<Vec<_>, _>>()?,
             specs: specs
                 .into_iter()
-                .map(|s| instantiate_aggregate_spec(s, binds, config))
+                .map(|s| instantiate_aggregate_spec(s, binds, config, slots))
                 .collect::<Result<Vec<_>, _>>()?,
             output_exprs: output_exprs
                 .into_iter()
-                .map(|e| instantiate_expr(e, binds, config))
+                .map(|e| instantiate_expr(e, binds, config, slots))
                 .collect::<Result<Vec<_>, _>>()?,
             having: having
-                .map(|e| instantiate_expr(e, binds, config))
+                .map(|e| instantiate_expr(e, binds, config, slots))
                 .transpose()?,
             physical_schema,
             carry_input_for_order,
@@ -467,10 +480,10 @@ fn instantiate_plan(
             physical_schema,
             carry_input_for_order,
         } => P::Project {
-            input: Box::new(instantiate_plan(*input, binds, config)?),
+            input: Box::new(instantiate_plan(*input, binds, config, slots)?),
             exprs: exprs
                 .into_iter()
-                .map(|e| instantiate_expr(e, binds, config))
+                .map(|e| instantiate_expr(e, binds, config, slots))
                 .collect::<Result<Vec<_>, _>>()?,
             subqueries,
             physical_schema,
@@ -481,10 +494,10 @@ fn instantiate_plan(
             specs,
             output_schema,
         } => P::Window {
-            input: Box::new(instantiate_plan(*input, binds, config)?),
+            input: Box::new(instantiate_plan(*input, binds, config, slots)?),
             specs: specs
                 .into_iter()
-                .map(|s| instantiate_window_spec(s, binds, config))
+                .map(|s| instantiate_window_spec(s, binds, config, slots))
                 .collect::<Result<Vec<_>, _>>()?,
             output_schema,
         },
@@ -493,7 +506,7 @@ fn instantiate_plan(
             width,
             output_schema,
         } => P::Distinct {
-            input: Box::new(instantiate_plan(*input, binds, config)?),
+            input: Box::new(instantiate_plan(*input, binds, config, slots)?),
             width,
             output_schema,
         },
@@ -505,8 +518,8 @@ fn instantiate_plan(
             right_coercions,
             output_schema,
         } => P::SetOp {
-            left: Box::new(instantiate_plan(*left, binds, config)?),
-            right: Box::new(instantiate_plan(*right, binds, config)?),
+            left: Box::new(instantiate_plan(*left, binds, config, slots)?),
+            right: Box::new(instantiate_plan(*right, binds, config, slots)?),
             op,
             left_coercions,
             right_coercions,
@@ -519,14 +532,15 @@ fn instantiate_aggregate_spec(
     mut spec: crate::expr::AggregateSpec,
     binds: &[Value],
     config: &SessionConfig,
+    slots: &trixdb_ir::RuntimeSlotFrame,
 ) -> Result<crate::expr::AggregateSpec, DbError> {
     spec.arg = spec
         .arg
-        .map(|e| instantiate_expr(*e, binds, config).map(Box::new))
+        .map(|e| instantiate_expr(*e, binds, config, slots).map(Box::new))
         .transpose()?;
     if let Some(ordered) = &mut spec.ordered {
         for key in &mut ordered.keys {
-            key.expr = instantiate_expr(key.expr.clone(), binds, config)?;
+            key.expr = instantiate_expr(key.expr.clone(), binds, config, slots)?;
         }
     }
     Ok(spec)
@@ -536,24 +550,25 @@ fn instantiate_window_spec(
     mut spec: crate::expr::WindowSpec,
     binds: &[Value],
     config: &SessionConfig,
+    slots: &trixdb_ir::RuntimeSlotFrame,
 ) -> Result<crate::expr::WindowSpec, DbError> {
     if let crate::expr::WindowFunc::Aggregate(agg) = spec.func {
         spec.func = crate::expr::WindowFunc::Aggregate(Box::new(
-            instantiate_aggregate_spec(*agg, binds, config)?,
+            instantiate_aggregate_spec(*agg, binds, config, slots)?,
         ));
     }
     spec.args = spec
         .args
         .into_iter()
-        .map(|e| instantiate_expr(e, binds, config))
+        .map(|e| instantiate_expr(e, binds, config, slots))
         .collect::<Result<Vec<_>, _>>()?;
     spec.partition = spec
         .partition
         .into_iter()
-        .map(|e| instantiate_expr(e, binds, config))
+        .map(|e| instantiate_expr(e, binds, config, slots))
         .collect::<Result<Vec<_>, _>>()?;
     for key in &mut spec.order {
-        key.expr = instantiate_expr(key.expr.clone(), binds, config)?;
+        key.expr = instantiate_expr(key.expr.clone(), binds, config, slots)?;
     }
     Ok(spec)
 }
@@ -562,6 +577,7 @@ fn instantiate_expr(
     expr: BoundExpr,
     binds: &[Value],
     config: &SessionConfig,
+    slots: &trixdb_ir::RuntimeSlotFrame,
 ) -> Result<BoundExpr, DbError> {
     if let BoundExpr::BindSlot { index, .. } = expr {
         let Some(raw) = binds.get(index) else {
@@ -577,45 +593,20 @@ fn instantiate_expr(
         return Ok(BoundExpr::Literal(normalized));
     }
     if let BoundExpr::RuntimeSlot { slot, .. } = expr {
-        let resolved = match slot {
-            trixdb_ir::RuntimeSlot::User => Value::Varchar(config.user.clone()),
-            trixdb_ir::RuntimeSlot::UserId => {
-                let id = config
-                    .user
-                    .bytes()
-                    .fold(0_i64, |acc, b| (acc * 31 + i64::from(b)) % 60_000);
-                Value::Int64(100 + id)
+        let resolved = match &slot {
+            trixdb_ir::RuntimeSlot::SystemVariable(name)
+                if !slots.system_variables.contains_key(name) =>
+            {
+                crate::mysql_vars::system_variable(config, name)?
             }
-            trixdb_ir::RuntimeSlot::CurrentSchema => Value::Varchar(config.schema.clone()),
-            trixdb_ir::RuntimeSlot::SessionTimeZone => match &config.time_zone_region {
-                Some(region) => Value::Varchar(region.clone()),
-                None => {
-                    let minutes = config.time_zone_minutes;
-                    let sign = if minutes < 0 { '-' } else { '+' };
-                    let abs = minutes.unsigned_abs();
-                    Value::Varchar(format!("{sign}{:02}:{:02}", abs / 60, abs % 60))
-                }
-            },
-            trixdb_ir::RuntimeSlot::TimeZoneMinutes => {
-                Value::Int64(i64::from(config.time_zone_minutes))
-            }
-            trixdb_ir::RuntimeSlot::LastInsertId => {
-                Value::Int64(i64::try_from(config.last_insert_id).unwrap_or(i64::MAX))
-            }
-            trixdb_ir::RuntimeSlot::PreviousRowCount => Value::Int64(config.row_count),
-            trixdb_ir::RuntimeSlot::ClockMicros => {
-                Value::Timestamp(chrono::Utc::now().timestamp_micros())
-            }
-            trixdb_ir::RuntimeSlot::UserVariable(name) => {
-                crate::mysql_vars::user_variable(config, &name)
-            }
-            trixdb_ir::RuntimeSlot::SystemVariable(name) => {
-                crate::mysql_vars::system_variable(config, &name)?
+            _ => {
+                let ctx = trixdb_ir::EvalCtx::EMPTY.with_slots(slots);
+                ctx.slot(&slot)?
             }
         };
         return Ok(BoundExpr::Literal(resolved));
     }
-    let mapped = map_bound_children_pub(expr, |child| instantiate_expr(child, binds, config))?;
+    let mapped = map_bound_children_pub(expr, |child| instantiate_expr(child, binds, config, slots))?;
     Ok(match mapped {
         BoundExpr::Binary {
             mut left,

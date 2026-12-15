@@ -25,8 +25,10 @@ use crate::config::SessionConfig;
 use crate::expr::{Binder, BoundExpr};
 use crate::ident::normalize_ident;
 use crate::planner::{object_name_parts, resolve_schema_name};
-use crate::rowstore::{
-    delete_row_and_indexes, partitions_for_scan, scan_table_rows, write_row_and_indexes_visible,
+use crate::rowstore::{partitions_for_scan, scan_table_rows};
+use trixdb_executor::{
+    publish_visible_row as write_row_and_indexes_visible,
+    remove_visible_row as delete_row_and_indexes,
 };
 
 /// Signal namespace: a child row referencing this parent key was written.

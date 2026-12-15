@@ -180,11 +180,11 @@ pub(super) fn eval(
     func: MySqlFunc,
     args: &[BoundExpr],
     row: &Row,
-    aggregate_values: Option<&[Value]>,
+    ctx: &trixdb_ir::EvalCtx<'_>,
 ) -> Result<Value, DbError> {
     let values = args
         .iter()
-        .map(|arg| arg.eval(row, aggregate_values))
+        .map(|arg| arg.eval_ctx(row, ctx))
         .collect::<Result<Vec<_>, _>>()?;
     if let MySqlFunc::Basic(basic) = func {
         return super::mysql_basic::eval(basic, &values);

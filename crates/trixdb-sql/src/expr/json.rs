@@ -376,7 +376,7 @@ fn eval_spec(
     func: JsonFunc,
     args: &[BoundExpr],
     row: &Row,
-    aggregate_values: Option<&[Value]>,
+    ctx: &trixdb_ir::EvalCtx<'_>,
 ) -> Result<Option<Value>, DbError> {
     use crate::json_clause::{Act, Wrapper};
     let Some(BoundExpr::Literal(Value::Varchar(encoded))) = args.get(2) else {
@@ -397,7 +397,7 @@ fn eval_spec(
         match act {
             Act::Error => Err(error),
             Act::Default => match default {
-                Some(expr) => expr.eval(row, aggregate_values),
+                Some(expr) => expr.eval_ctx(row, ctx),
                 None => Ok(Value::Null),
             },
             Act::EmptyArray if func == JsonFunc::Query => Ok(Value::Varchar("[]".into())),
@@ -410,7 +410,7 @@ fn eval_spec(
     };
     let mut texts = Vec::with_capacity(2);
     for arg in &args[..2] {
-        match arg.eval(row, aggregate_values)? {
+        match arg.eval_ctx(row, ctx)? {
             Value::Null => {
                 return Ok(Some(if func == JsonFunc::Exists {
                     Value::Bool(false)
@@ -484,17 +484,17 @@ pub(super) fn eval(
     func: JsonFunc,
     args: &[BoundExpr],
     row: &Row,
-    aggregate_values: Option<&[Value]>,
+    ctx: &trixdb_ir::EvalCtx<'_>,
 ) -> Result<Value, DbError> {
     if matches!(func, JsonFunc::Value | JsonFunc::Query | JsonFunc::Exists)
         && args.len() > 2
-        && let Some(value) = eval_spec(func, args, row, aggregate_values)?
+        && let Some(value) = eval_spec(func, args, row, ctx)?
     {
         return Ok(value);
     }
     let mut values = Vec::with_capacity(args.len());
     for arg in args {
-        match arg.eval(row, aggregate_values)? {
+        match arg.eval_ctx(row, ctx)? {
             Value::Null => return Ok(Value::Null),
             Value::Varchar(text) => values.push(text),
             Value::Bytes(bytes) => values.push(String::from_utf8_lossy(&bytes).into_owned()),

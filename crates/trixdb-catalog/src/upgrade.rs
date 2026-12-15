@@ -152,11 +152,36 @@ pub fn upgrade_catalog_copy(source: &Storage, dest: &Storage) -> Result<CatalogI
             source_report.header
         )));
     }
+    let partitions = source.live_partition_ids()?;
     let src_txn = source.begin()?;
+    // Refuse a destination that already holds data. The copy publishes only
+    // by committing; dropping this transaction leaves both stores unchanged.
+    {
+        let probe = dest.begin()?;
+        for partition in &partitions {
+            let mut occupied = false;
+            probe.for_each_key(*partition, &mut |_key, _value| {
+                occupied = true;
+                Ok(())
+            })?;
+            if occupied {
+                return Err(DbError::Storage(
+                    "catalog upgrade requires an empty destination; source was not modified".into(),
+                ));
+            }
+        }
+    }
     let mut dst_txn = dest.begin()?;
-    // Copy partition 0 metadata entries verbatim, then stamp v2 CatalogHeader.
-    for (k, v) in src_txn.scan_all(0)? {
-        dst_txn.put(0, k, v);
+    let mut copied = std::collections::BTreeMap::<trixdb_core::PartitionId, u64>::new();
+    for partition in &partitions {
+        dest.ensure_partition(*partition)?;
+        let mut count = 0u64;
+        src_txn.for_each_key(*partition, &mut |key, value| {
+            dst_txn.put(*partition, key.to_vec(), value.to_vec());
+            count += 1;
+            Ok(())
+        })?;
+        copied.insert(*partition, count);
     }
     let header = CatalogHeader::default();
     let mut hdr_bytes = Vec::with_capacity(12);
@@ -164,17 +189,33 @@ pub fn upgrade_catalog_copy(source: &Storage, dest: &Storage) -> Result<CatalogI
     hdr_bytes.extend_from_slice(&header.minor.to_be_bytes());
     hdr_bytes.extend_from_slice(&header.required.0.to_be_bytes());
     dst_txn.put(0, vec![tag_registry::META_CATALOG_HEADER], hdr_bytes);
-    dst_txn.commit()?;
-
-    // Verify destination loads cleanly before exposing it.
-    let dest_report = inspect_catalog(dest)?;
-    if dest_report.table_count != source_report.table_count
-        || dest_report.view_count != source_report.view_count
-        || dest_report.principal_count != source_report.principal_count
+    for (partition, expected) in &copied {
+        let mut seen = 0u64;
+        dst_txn.for_each_key(*partition, &mut |_key, _value| {
+            seen += 1;
+            Ok(())
+        })?;
+        // The header key is already present in a v1/v2 partition-zero copy,
+        // so stamping it does not change the key count. A missing header adds one.
+        let header_added = *partition == 0 && seen == expected + 1;
+        if seen != *expected && !header_added {
+            return Err(DbError::Storage(format!(
+                "catalog upgrade copied {expected} keys in partition {partition} but read back {seen}; destination not published"
+            )));
+        }
+    }
+    let decoded = Catalog::read_state(&dst_txn)?;
+    if decoded.tables().count() != source_report.table_count
+        || decoded.views().count() != source_report.view_count
+        || decoded.sequences().count() != source_report.sequence_count
+        || decoded.principals().count() != source_report.principal_count
+        || decoded.program_units().count() != source_report.program_unit_count
     {
         return Err(DbError::Storage(
-            "catalog upgrade verification mismatch between source and destination".into(),
+            "catalog upgrade object counts do not match the source; destination not published"
+                .into(),
         ));
     }
-    Ok(dest_report)
+    dst_txn.commit()?;
+    inspect_catalog(dest)
 }

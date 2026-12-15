@@ -1,6 +1,8 @@
 //! Bound expression evaluation, type inference, and tree-rewriting utilities.
 
 use std::borrow::Cow;
+use std::cell::RefCell;
+use std::sync::Arc;
 
 use trixdb_ir::{BinaryOp, UnaryOp};
 use trixdb_core::{DataType, DbError, Row, Value};
@@ -10,6 +12,40 @@ use crate::values::{NumericOp, coerce_value, negate_numeric, numeric_binary, val
 use super::coerce::compare_sql_values;
 use super::functions::{eval_scalar, scalar_data_type};
 use super::{AggregateFunc, AggregateSpec, BoundExpr, SequenceOp};
+
+
+struct StatementEvalFrame {
+    binds: Arc<[Value]>,
+    slots: Arc<trixdb_ir::RuntimeSlotFrame>,
+}
+
+thread_local! {
+    static STATEMENT_EVAL: RefCell<Vec<Arc<StatementEvalFrame>>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Pins binds and runtime slots for every [`BoundExpr::eval`] on this thread.
+/// Nested statements push another frame and restore the parent on drop.
+pub struct StatementEvalGuard;
+
+impl StatementEvalGuard {
+    pub fn install(binds: &[Value], slots: &trixdb_ir::RuntimeSlotFrame) -> Self {
+        STATEMENT_EVAL.with(|stack| {
+            stack.borrow_mut().push(Arc::new(StatementEvalFrame {
+                binds: Arc::from(binds),
+                slots: Arc::new(slots.clone()),
+            }));
+        });
+        Self
+    }
+}
+
+impl Drop for StatementEvalGuard {
+    fn drop(&mut self) {
+        STATEMENT_EVAL.with(|stack| {
+            stack.borrow_mut().pop();
+        });
+    }
+}
 
 impl BoundExpr {
     /// Evaluate for a consumer that only reads the value using the unified D10
@@ -32,17 +68,6 @@ impl BoundExpr {
         }
     }
 
-    /// Evaluate using the unified D10 [`trixdb_ir::EvalCtx`].
-    pub fn eval_ctx(&self, row: &Row, ctx: &trixdb_ir::EvalCtx<'_>) -> Result<Value, DbError> {
-        match self {
-            Self::Literal(value) => Ok(value.clone()),
-            Self::BindSlot { index, .. } => ctx.bind(*index).cloned(),
-            Self::RuntimeSlot { slot, .. } => ctx.slot(slot),
-            Self::ScalarSubquery { slot, .. } => ctx.eval_subquery(*slot, row),
-            _ => self.eval(row, ctx.aggregate_values),
-        }
-    }
-
     /// Evaluate for a consumer that only reads the value: column references
     /// and literals are borrowed, so comparing text allocates nothing.
     pub fn eval_ref<'a>(
@@ -61,21 +86,34 @@ impl BoundExpr {
         }
     }
 
+    /// Evaluate with aggregate inputs only. Binds and runtime slots come from
+    /// the active [`StatementEvalGuard`] when one is installed on this thread.
     pub fn eval(&self, row: &Row, aggregate_values: Option<&[Value]>) -> Result<Value, DbError> {
+        let frame = STATEMENT_EVAL.with(|stack| stack.borrow().last().cloned());
+        match &frame {
+            Some(frame) => {
+                let ctx = trixdb_ir::EvalCtx {
+                    aggregate_values,
+                    binds: Some(frame.binds.as_ref()),
+                    slots: Some(frame.slots.as_ref()),
+                    subquery_runner: None,
+                };
+                self.eval_ctx(row, &ctx)
+            }
+            None => self.eval_ctx(row, &trixdb_ir::EvalCtx::from_aggregates(aggregate_values)),
+        }
+    }
+
+    /// Nested evaluation keeps binds, runtime slots, aggregates, and the subquery runner.
+    pub fn eval_ctx(&self, row: &Row, ctx: &trixdb_ir::EvalCtx<'_>) -> Result<Value, DbError> {
         match self {
             Self::Literal(value) => Ok(value.clone()),
-            Self::BindSlot { index, .. } => Err(DbError::Internal(format!(
-                "bind slot {index} reached scalar evaluation uninstantiated"
-            ))),
-            Self::RuntimeSlot { slot, .. } => Err(DbError::Internal(format!(
-                "runtime slot {slot:?} reached scalar evaluation without EvalCtx"
-            ))),
+            Self::BindSlot { index, .. } => ctx.bind(*index).cloned(),
+            Self::RuntimeSlot { slot, .. } => ctx.slot(slot),
             Self::SequenceRef { schema, name, .. } => Err(DbError::Internal(format!(
                 "sequence reference {schema}.{name} reached scalar evaluation unresolved"
             ))),
-            Self::ScalarSubquery { slot, .. } => Err(DbError::Internal(format!(
-                "scalar subquery slot {slot} reached scalar evaluation without planner rewrite"
-            ))),
+            Self::ScalarSubquery { slot, .. } => ctx.eval_subquery(*slot, row),
             Self::ScalarSubqueryEval {
                 slot, evaluator, ..
             } => evaluator.eval_slot(*slot, row),
@@ -83,16 +121,16 @@ impl BoundExpr {
                 DbError::Internal(format!("row column index {index} out of bounds"))
             }),
             Self::Unary { op, expr } => {
-                let value = expr.eval(row, aggregate_values)?;
+                let value = expr.eval_ctx(row, ctx)?;
                 eval_unary(*op, &value)
             }
             Self::Binary { left, op, right } => {
-                let a = left.eval_ref(row, aggregate_values)?;
-                let b = right.eval_ref(row, aggregate_values)?;
+                let a = left.eval_ref_ctx(row, ctx)?;
+                let b = right.eval_ref_ctx(row, ctx)?;
                 eval_binary(&a, op, &b)
             }
             Self::IsNull { expr, negated } => {
-                let is_null = expr.eval_ref(row, aggregate_values)?.is_null();
+                let is_null = expr.eval_ref_ctx(row, ctx)?.is_null();
                 Ok(Value::Bool(if *negated { !is_null } else { is_null }))
             }
             Self::IsBool {
@@ -100,7 +138,7 @@ impl BoundExpr {
                 value,
                 negated,
             } => {
-                let v = expr.eval(row, aggregate_values)?;
+                let v = expr.eval_ctx(row, ctx)?;
                 let result = match v.truthy() {
                     Some(actual) => actual == *value,
                     None => false,
@@ -113,9 +151,9 @@ impl BoundExpr {
                 low,
                 high,
             } => {
-                let value = expr.eval_ref(row, aggregate_values)?;
-                let low = low.eval_ref(row, aggregate_values)?;
-                let high = high.eval_ref(row, aggregate_values)?;
+                let value = expr.eval_ref_ctx(row, ctx)?;
+                let low = low.eval_ref_ctx(row, ctx)?;
+                let high = high.eval_ref_ctx(row, ctx)?;
                 let lower = compare_sql_values(&value, &low)?;
                 let upper = compare_sql_values(&value, &high)?;
                 let result = match (lower, upper) {
@@ -134,11 +172,11 @@ impl BoundExpr {
                 list,
                 negated,
             } => {
-                let needle = expr.eval_ref(row, aggregate_values)?;
+                let needle = expr.eval_ref_ctx(row, ctx)?;
                 let mut saw_null = needle.is_null();
                 let mut found = false;
                 for item in list {
-                    let candidate = item.eval_ref(row, aggregate_values)?;
+                    let candidate = item.eval_ref_ctx(row, ctx)?;
                     match compare_sql_values(&needle, &candidate)? {
                         Some(std::cmp::Ordering::Equal) => found = true,
                         None => saw_null = true,
@@ -168,7 +206,7 @@ impl BoundExpr {
                 if candidates.is_empty() {
                     return Ok(Value::Bool(*negated));
                 }
-                let needle = expr.eval(row, aggregate_values)?;
+                let needle = expr.eval_ctx(row, ctx)?;
                 let mut saw_null = needle.is_null();
                 for candidate in candidates.iter() {
                     match compare_sql_values(&needle, candidate)? {
@@ -190,8 +228,8 @@ impl BoundExpr {
                 case_insensitive,
                 escape_char,
             } => {
-                let value = expr.eval_ref(row, aggregate_values)?;
-                let pattern = pattern.eval_ref(row, aggregate_values)?;
+                let value = expr.eval_ref_ctx(row, ctx)?;
+                let pattern = pattern.eval_ref_ctx(row, ctx)?;
                 match (value.as_ref(), pattern.as_ref()) {
                     (Value::Null, _) | (_, Value::Null) => Ok(Value::Null),
                     (Value::Varchar(value), Value::Varchar(pattern)) => {
@@ -203,9 +241,9 @@ impl BoundExpr {
                     )),
                 }
             }
-            Self::Scalar { func, args } => eval_scalar(*func, args, row, aggregate_values),
+            Self::Scalar { func, args } => eval_scalar(*func, args, row, ctx),
             Self::Cast { expr, data_type } => {
-                coerce_value(expr.eval(row, aggregate_values)?, data_type)
+                coerce_value(expr.eval_ctx(row, ctx)?, data_type)
             }
             Self::Case {
                 operand,
@@ -214,29 +252,29 @@ impl BoundExpr {
             } => {
                 let operand_value = operand
                     .as_ref()
-                    .map(|expr| expr.eval(row, aggregate_values))
+                    .map(|expr| expr.eval_ctx(row, ctx))
                     .transpose()?;
                 for (condition, result) in conditions {
                     let matched = if let Some(operand_value) = &operand_value {
-                        let condition = condition.eval(row, aggregate_values)?;
+                        let condition = condition.eval_ctx(row, ctx)?;
                         compare_sql_values(operand_value, &condition)?
                             == Some(std::cmp::Ordering::Equal)
                     } else {
-                        condition.eval(row, aggregate_values)?.truthy() == Some(true)
+                        condition.eval_ctx(row, ctx)?.truthy() == Some(true)
                     };
                     if matched {
-                        return result.eval(row, aggregate_values);
+                        return result.eval_ctx(row, ctx);
                     }
                 }
                 match else_result {
-                    Some(expr) => expr.eval(row, aggregate_values),
+                    Some(expr) => expr.eval_ctx(row, ctx),
                     None => Ok(Value::Null),
                 }
             }
             Self::Aggregate(_) => Err(DbError::Internal(
                 "aggregate evaluated outside aggregate executor".into(),
             )),
-            Self::AggregateRef(index) => aggregate_values
+            Self::AggregateRef(index) => ctx.aggregate_values
                 .and_then(|values| values.get(*index))
                 .cloned()
                 .ok_or_else(|| DbError::Internal("aggregate reference out of bounds".into())),

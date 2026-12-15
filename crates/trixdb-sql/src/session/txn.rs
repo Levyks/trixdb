@@ -16,6 +16,13 @@ fn invalidated_session_error(batch_id: Option<u64>) -> DbError {
 
 use super::*;
 
+/// What a successful [`Session::commit_outcome`] established.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CommitSettlement {
+    /// False for in-memory storage and for relaxed redb durability.
+    pub durable: bool,
+}
+
 impl Session {
     pub(super) fn merge_additive_partitions(&mut self) {
         let Some(pinned) = self.pinned_catalog.clone() else {
@@ -177,7 +184,7 @@ impl Session {
     /// active transaction first and flips the configured flag only when the
     /// commit succeeds; switching to 0 changes the session setting without
     /// opening an eager transaction.
-    pub(super) fn set_autocommit(&mut self, values: &[sqlparser::ast::Expr]) -> Result<(), DbError> {
+    pub(super) fn apply_autocommit_values(&mut self, values: &[sqlparser::ast::Expr]) -> Result<(), DbError> {
         if matches!(self.config.dialect, trixdb_core::Dialect::Oracle) {
             return Err(DbError::Unsupported(
                 "SET autocommit is MySQL syntax".into(),
@@ -221,6 +228,13 @@ impl Session {
     }
 
     pub fn commit(&mut self) -> Result<(), DbError> {
+        self.commit_outcome().map(|_| ())
+    }
+
+    /// Commit and report whether the successful commit is crash-durable.
+    /// Memory and relaxed redb modes return `durable: false`. An error,
+    /// including an unknown outcome, does not report success.
+    pub fn commit_outcome(&mut self) -> Result<CommitSettlement, DbError> {
         self.begin_call();
         self.repair_pending_statement()?;
         self.txn_isolation = None;
@@ -233,7 +247,9 @@ impl Session {
             if !self.identity_is_live() {
                 return Err(self.dead_identity_error());
             }
-            return Ok(());
+            return Ok(CommitSettlement {
+                durable: self.engine.inner.storage.ordinary_commits_durable(),
+            });
         };
         let preserved = self.take_temp_writes(&mut txn);
         self.pinned_catalog = None;
@@ -253,7 +269,10 @@ impl Session {
         if commit_result.is_ok() {
             self.temp_rows = preserved;
         }
-        commit_result
+        commit_result?;
+        Ok(CommitSettlement {
+            durable: self.engine.inner.storage.ordinary_commits_durable(),
+        })
     }
 
     /// Discard a live private DDL transaction wholesale. Used both by the

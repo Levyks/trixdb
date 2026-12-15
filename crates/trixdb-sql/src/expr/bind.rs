@@ -178,6 +178,9 @@ pub struct Binder<'a> {
     /// When true, placeholders compile to `BoundExpr::BindSlot` instead of
     /// reading `self.binds`, allowing bind-independent `LogicalQuery` templates.
     pub defer_binds: bool,
+    /// When true, `USER` / `UID` / `LAST_INSERT_ID` / session zone compile to
+    /// runtime slots resolved once from the statement frame, not literals.
+    pub capture_bind_slots: bool,
     /// Set if binding observed constructs whose structure depends on the
     /// execution moment or bind value types (statement clock, temporal `+/-` bind).
     pub template_uncacheable: bool,
@@ -204,6 +207,7 @@ impl<'a> Binder<'a> {
             used_outer: false,
             statement_instant: now_micros(),
             defer_binds: false,
+            capture_bind_slots: false,
             template_uncacheable: false,
         }
     }

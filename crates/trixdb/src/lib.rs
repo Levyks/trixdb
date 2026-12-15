@@ -65,8 +65,8 @@ pub use trixdb_server_mysql::{MysqlHandle, MysqlOptions};
 /// Approved semantic error and diagnostic exports (G09, G18).
 /// Internal dialect renderer modules are NOT re-exported on the public facade.
 pub use trixdb_core::{
-    ColumnMeta, DataType, DbError, Decimal, Diagnostic, Dialect, Fault, FaultContext, Phase,
-    Retry, Row, Value, Vendor,
+    ColumnMeta, DataType, DbError, Decimal, Diagnostic, Dialect, Domain, Fault, FaultContext,
+    OwnedBind, Phase, Retry, Row, Value, Vendor,
 };
 #[cfg(any(feature = "tns", feature = "tns-smol"))]
 pub use trixdb_server_tns::{AsyncRuntime, TnsError, TnsHandle, TnsOptions};
@@ -203,7 +203,6 @@ pub struct TransactionGuard<'s> {
     session: &'s mut Session,
     scope_id: ScopeId,
     prior_autocommit: bool,
-    durable: bool,
     settled: bool,
 }
 
@@ -224,7 +223,6 @@ impl<'s> TransactionGuard<'s> {
             session,
             scope_id,
             prior_autocommit,
-            durable: true,
             settled: false,
         })
     }
@@ -249,14 +247,23 @@ impl<'s> TransactionGuard<'s> {
     }
 
     /// Commit the owned transaction scope once, returning a [`CommitReceipt`].
+    /// Durability comes from the storage commit contract. An error leaves the
+    /// receipt unissued. An unknown outcome is settled so `Drop` does not
+    /// roll it back, and is still returned as an error.
     pub fn commit(mut self) -> Result<CommitReceipt, DbError> {
-        let res = self.session.commit();
-        self.settled = true;
-        self.session.set_autocommit(self.prior_autocommit);
-        res?;
+        let outcome = self.session.commit_outcome();
+        let uncertain = matches!(
+            outcome,
+            Err(DbError::CommitOutcomeUnknown { .. }) | Err(DbError::RecoveryRequired(_))
+        );
+        if outcome.is_ok() || uncertain || !self.session.in_transaction() {
+            self.settled = true;
+            self.session.set_autocommit(self.prior_autocommit);
+        }
+        let outcome = outcome?;
         Ok(CommitReceipt {
             scope_id: self.scope_id,
-            durable: self.durable,
+            durable: outcome.durable,
         })
     }
 

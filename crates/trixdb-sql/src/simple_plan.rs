@@ -126,6 +126,28 @@ impl SimpleSelectPlan {
     pub(crate) fn has_direct_path(&self) -> bool {
         self.direct_point.is_some() || self.direct_index_range.is_some()
     }
+
+    /// Column type of each bind slot this plan compares, when a comparison
+    /// proves it. Used to check a typed NULL against the prepared parameter.
+    pub(crate) fn bind_data_types(&self, arity: usize) -> Vec<Option<DataType>> {
+        let mut types = vec![None; arity];
+        let mut record = |ty: &DataType, op: &SimpleOperand| {
+            if let SimpleOperand::Bind { index, .. } = op
+                && let Some(slot) = types.get_mut(*index)
+                && slot.is_none()
+            {
+                *slot = Some(ty.clone());
+            }
+        };
+        for cmp in &self.predicate {
+            match (&cmp.left, &cmp.right) {
+                (SimpleOperand::Column { data_type, .. }, other)
+                | (other, SimpleOperand::Column { data_type, .. }) => record(data_type, other),
+                _ => {}
+            }
+        }
+        types
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -1188,6 +1210,7 @@ pub(crate) fn execute_simple_select_with_outer(
             config,
             binds,
             instr,
+            cancel,
         )?
     {
         return Ok(fast);
@@ -1837,7 +1860,12 @@ impl SimpleIndexExec {
 
                 let mut accepted = false;
                 let mut inner_err: Option<DbError> = None;
-                let found = view.get_with(0, row_key_scratch, &mut |bytes| {
+                let found = trixdb_executor::read_row_bytes_with(
+                    trixdb_executor::PointRead::Frozen(view.as_ref()),
+                    0,
+                    row_key_scratch,
+                    cancel,
+                    &mut |bytes| {
                     match eval_residual_and_decode(
                         bytes,
                         plan,
@@ -1851,7 +1879,8 @@ impl SimpleIndexExec {
                         Err(e) => inner_err = Some(e),
                     }
                     Ok(())
-                })?;
+                    },
+                )?;
                 if let Some(e) = inner_err {
                     return Err(e);
                 }
@@ -1946,6 +1975,7 @@ pub(crate) fn execute_fast_snapshot(
             config,
             binds,
             instr_ref,
+            cancel,
         )?
     {
         return Ok(Some(FastSimpleOutput::Rows(schema, rows)));
@@ -1996,6 +2026,7 @@ pub(crate) fn execute_fast_txn(
             config,
             binds,
             instr_ref,
+            cancel,
         )?
     {
         return Ok(Some(FastSimpleOutput::Rows(schema, rows)));
@@ -2074,7 +2105,12 @@ fn try_execute_direct_index_range(
 
                 let mut accepted = false;
                 let mut inner_err: Option<DbError> = None;
-                let found = view.get_with(0, &row_key_scratch, &mut |bytes| {
+                let found = trixdb_executor::read_row_bytes_with(
+                    point_read(view),
+                    0,
+                    &row_key_scratch,
+                    cancel,
+                    &mut |bytes| {
                     match eval_residual_and_decode(
                         bytes,
                         plan,
@@ -2088,7 +2124,8 @@ fn try_execute_direct_index_range(
                         Err(e) => inner_err = Some(e),
                     }
                     Ok(())
-                })?;
+                    },
+                )?;
                 if let Some(e) = inner_err {
                     return Err(e);
                 }
@@ -2141,6 +2178,13 @@ fn try_execute_direct_index_range(
     )))
 }
 
+fn point_read<'a>(view: SimpleReadView<'a>) -> trixdb_executor::PointRead<'a> {
+    match view {
+        SimpleReadView::Txn(txn) => trixdb_executor::PointRead::Txn(txn),
+        SimpleReadView::Snapshot(snapshot) => trixdb_executor::PointRead::Snapshot(snapshot),
+    }
+}
+
 fn try_execute_direct_point(
     plan: &SimpleSelectPlan,
     direct: &DirectPointSpec,
@@ -2148,6 +2192,7 @@ fn try_execute_direct_point(
     config: &SessionConfig,
     binds: &[Value],
     instr: Option<&PlanInstrumentation>,
+    cancel: &trixdb_core::cancel::Cancel,
 ) -> Result<Option<DirectQueryRows>, DbError> {
     let mut stack_i64_key = [0u8; 14];
     let mut heap_row_key = Vec::new();
@@ -2241,7 +2286,12 @@ fn try_execute_direct_point(
     let mut row_vals = Vec::with_capacity(plan.table.columns.len());
     let mut accepted = false;
     let mut decode_err: Option<DbError> = None;
-    let found = view.get_with(0, row_key, &mut |bytes| {
+    let found = trixdb_executor::read_row_bytes_with(
+        point_read(view),
+        0,
+        row_key,
+        cancel,
+        &mut |bytes| {
         match eval_residual_and_decode(
             bytes,
             plan,
@@ -2255,7 +2305,8 @@ fn try_execute_direct_point(
             Err(e) => decode_err = Some(e),
         }
         Ok(())
-    })?;
+        },
+    )?;
     if let Some(e) = decode_err {
         return Err(e);
     }

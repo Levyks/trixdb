@@ -85,6 +85,9 @@ pub(crate) struct StatementEnv<'a> {
     /// Zero-based row the statement's own DML loop was processing when it
     /// failed; fresh for every attempt.
     pub(crate) fault_row: std::cell::Cell<Option<u64>>,
+    /// Session values captured once for this statement. Nested statements
+    /// receive their own frame.
+    pub(crate) slots: &'a trixdb_ir::RuntimeSlotFrame,
 }
 
 impl<'a> StatementEnv<'a> {
@@ -103,6 +106,7 @@ impl<'a> StatementEnv<'a> {
             rc_retry: std::sync::Arc::clone(&self.rc_retry),
             trigger_depth: std::cell::Cell::new(self.trigger_depth.get()),
             fault_row: std::cell::Cell::new(None),
+            slots: self.slots,
         }
     }
 }
@@ -181,9 +185,20 @@ impl TriggerHost<'_, '_> {
             &def_config,
             &parsed,
         )?;
+        let nested_slots = capture_runtime_frame(&def_config);
         let def_env = StatementEnv {
+            engine: self.env.engine,
             config: &def_config,
-            ..*self.env
+            catalog: self.env.catalog,
+            catalog_pin: self.env.catalog_pin,
+            cancel: self.env.cancel.clone(),
+            pending_stat_churn: self.env.pending_stat_churn,
+            read_committed: self.env.read_committed,
+            snapshot_seq: self.env.snapshot_seq,
+            rc_retry: std::sync::Arc::clone(&self.env.rc_retry),
+            trigger_depth: std::cell::Cell::new(self.env.trigger_depth.get()),
+            fault_row: std::cell::Cell::new(None),
+            slots: &nested_slots,
         };
         let mut compiled = None;
         let mut churn = Vec::new();
@@ -269,6 +284,54 @@ impl crate::plsql::PlsqlHost for TriggerHost<'_, '_> {
 
     fn leave_routine(&mut self) {
         self.frames.leave();
+    }
+}
+
+/// One statement-boundary snapshot of dynamic session values. Prepared
+/// instantiation and nested trigger statements both call this so `USER`,
+/// `LAST_INSERT_ID` and the statement clock do not move mid-statement.
+pub(crate) fn capture_runtime_frame(config: &SessionConfig) -> trixdb_ir::RuntimeSlotFrame {
+    let user_id = 100
+        + config
+            .user
+            .bytes()
+            .fold(0_i64, |acc, b| (acc * 31 + i64::from(b)) % 60_000);
+    let session_time_zone = match &config.time_zone_region {
+        Some(region) => region.clone(),
+        None => {
+            let minutes = config.time_zone_minutes;
+            let sign = if minutes < 0 { '-' } else { '+' };
+            let abs = minutes.unsigned_abs();
+            format!("{sign}{:02}:{:02}", abs / 60, abs % 60)
+        }
+    };
+    let mut user_variables = std::collections::HashMap::new();
+    let mut system_variables = std::collections::HashMap::new();
+    for (name, text) in &config.session_params {
+        if let Some(variable) = name.strip_prefix('@') {
+            user_variables.insert(
+                variable.to_string(),
+                crate::mysql_vars::decode_user_variable(text),
+            );
+        } else {
+            let value = text
+                .parse::<i64>()
+                .map(trixdb_core::Value::Int64)
+                .unwrap_or_else(|_| trixdb_core::Value::Varchar(text.clone()));
+            system_variables.insert(name.clone(), value);
+        }
+    }
+    trixdb_ir::RuntimeSlotFrame {
+        user: config.user.clone(),
+        user_id,
+        current_schema: config.schema.clone(),
+        clock_micros: chrono::Utc::now().timestamp_micros(),
+        session_time_zone,
+        time_zone_minutes: config.time_zone_minutes,
+        last_insert_id: i64::try_from(config.last_insert_id).unwrap_or(i64::MAX),
+        previous_row_count: config.row_count,
+        user_variables,
+        system_variables,
     }
 }
 
@@ -685,7 +748,7 @@ impl Session {
                 .and_then(|part| part.as_ident())
                 .is_some_and(|ident| ident.value.eq_ignore_ascii_case("autocommit")) =>
             {
-                self.set_autocommit(values)?;
+                self.apply_autocommit_values(values)?;
                 return Ok(StatementOutput::Done(DoneOutput::Affected(0)));
             }
             _ => {}
@@ -919,6 +982,7 @@ impl Session {
             }
             let mut newly_compiled_template: Option<Option<Arc<CompiledQueryTemplate>>> = None;
             let mut failed_row = None;
+            let statement_slots = self.capture_runtime_slots();
             let result = {
                 let txn = self.txn.as_mut().expect("transaction ensured");
                 let snapshot_seq = txn.snapshot_seq();
@@ -936,6 +1000,7 @@ impl Session {
                     rc_retry: std::sync::Arc::clone(&rc_retry),
                     trigger_depth: std::cell::Cell::new(0),
                     fault_row: std::cell::Cell::new(None),
+                    slots: &statement_slots,
                 };
                 let outcome = Self::execute_statement(
                     &env,
@@ -1162,6 +1227,21 @@ impl Session {
         self.execute_prepared_inner(stmt, args)
     }
 
+    /// Execute a prepared handle with owned binds. A NULL keeps the domain
+    /// the caller supplied and is checked against the handle's parameter
+    /// metadata before any side effect. The value stored for the cell is
+    /// still [`Value::Null`].
+    pub fn execute_prepared_typed(
+        &mut self,
+        stmt: &crate::prepared::Prepared,
+        args: &[trixdb_core::OwnedBind],
+    ) -> Result<crate::prepared::Execution, DbError> {
+        let domains = args.iter().map(|arg| arg.null_domain.clone()).collect();
+        let _typed = TypedNullGuard::push(domains);
+        let values: Vec<Value> = args.iter().map(|arg| arg.value.clone()).collect();
+        self.execute_prepared(stmt, &values)
+    }
+
     /// The checks every prepared execution shares, single or batched: the
     /// handle belongs to this engine, was compiled under this session's
     /// context and matches the catalog generation the transaction (or the next
@@ -1226,6 +1306,7 @@ impl Session {
         self.validate_handle(stmt)?;
         let compiled = &stmt.inner;
         check_exact_bind_arity(compiled.parsed.bind_layout.arity, args)?;
+        check_typed_nulls(&compiled.description.parameters, args)?;
         let result = self.execute_parsed_core_with(
             &compiled.sql,
             Arc::clone(&compiled.parsed),
@@ -1418,33 +1499,7 @@ impl Session {
     /// Capture the per-execution dynamic session slot frame once at the
     /// statement boundary (G05.C, D10).
     pub(crate) fn capture_runtime_slots(&self) -> trixdb_ir::RuntimeSlotFrame {
-        let user_id = 100
-            + self
-                .config
-                .user
-                .bytes()
-                .fold(0_i64, |acc, b| (acc * 31 + i64::from(b)) % 60_000);
-        let session_time_zone = match &self.config.time_zone_region {
-            Some(region) => region.clone(),
-            None => {
-                let minutes = self.config.time_zone_minutes;
-                let sign = if minutes < 0 { '-' } else { '+' };
-                let abs = minutes.unsigned_abs();
-                format!("{sign}{:02}:{:02}", abs / 60, abs % 60)
-            }
-        };
-        trixdb_ir::RuntimeSlotFrame {
-            user: self.config.user.clone(),
-            user_id,
-            current_schema: self.config.schema.clone(),
-            clock_micros: chrono::Utc::now().timestamp_micros(),
-            session_time_zone,
-            time_zone_minutes: self.config.time_zone_minutes,
-            last_insert_id: i64::try_from(self.config.last_insert_id).unwrap_or(i64::MAX),
-            previous_row_count: self.config.row_count,
-            user_variables: std::collections::HashMap::new(),
-            system_variables: std::collections::HashMap::new(),
-        }
+        capture_runtime_frame(&self.config)
     }
 
     fn execute_batch(
@@ -1790,7 +1845,7 @@ impl Session {
                         &row_buf,
                     )?;
                     constraints.row_written(&row_buf)?;
-                    crate::rowstore::write_row_and_indexes_visible_with_scratch(
+                    trixdb_executor::publish_visible_row_with_scratch(
                         txn,
                         &pinned,
                         &program.table,
@@ -1986,7 +2041,7 @@ impl Session {
             &row,
         )?;
         constraints.row_written(&row)?;
-        crate::rowstore::write_row_and_indexes_visible(
+        trixdb_executor::publish_visible_row(
             txn,
             pinned,
             &program.table,
@@ -2018,6 +2073,9 @@ impl Session {
             }
             std::borrow::Cow::Borrowed(_) => env,
         };
+        // One statement frame for binds and dynamic slots. Nested statements
+        // push their own frame and restore this one when they return.
+        let _statement_eval = crate::expr::StatementEvalGuard::install(binds, env.slots);
         let engine = env.engine;
         let config = env.config;
         let catalog_state = env.catalog;
@@ -2197,6 +2255,7 @@ impl Session {
                     for_update,
                     cte_rows: &[],
                     rights: authorized.context(),
+                    slots: Some(env.slots),
                 };
                 if let Some(handle) = lock_handle {
                     let drain_res: Result<StatementOutput, DbError> = (|| {
@@ -2349,6 +2408,7 @@ impl Session {
                         for_update: None,
                         cte_rows: &[],
                         rights: authorized.context(),
+                        slots: Some(env.slots),
                     };
                     // Build and validate the ordinary physical plan, including
                     // access-path selection and pruning, but do not pull rows.
@@ -2670,6 +2730,78 @@ impl Session {
     }
 }
 
+struct TypedNullFrame {
+    domains: Vec<Option<trixdb_core::Domain>>,
+    used: bool,
+}
+
+thread_local! {
+    static TYPED_NULLS: std::cell::RefCell<Vec<TypedNullFrame>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Stacks typed-NULL domains for the next bind check on this thread.
+/// The first check whose arity matches consumes the frame so a nested
+/// statement does not reuse the caller's domains.
+struct TypedNullGuard;
+
+impl TypedNullGuard {
+    fn push(domains: Vec<Option<trixdb_core::Domain>>) -> Self {
+        TYPED_NULLS.with(|stack| {
+            stack.borrow_mut().push(TypedNullFrame {
+                domains,
+                used: false,
+            });
+        });
+        Self
+    }
+}
+
+impl Drop for TypedNullGuard {
+    fn drop(&mut self) {
+        TYPED_NULLS.with(|stack| {
+            stack.borrow_mut().pop();
+        });
+    }
+}
+
+fn check_typed_nulls(
+    parameters: &[crate::prepared::ParameterMeta],
+    binds: &[Value],
+) -> Result<(), DbError> {
+    TYPED_NULLS.with(|stack| {
+        let mut stack = stack.borrow_mut();
+        let Some(frame) = stack.last_mut() else {
+            return Ok(());
+        };
+        if frame.used || frame.domains.len() != binds.len() {
+            return Ok(());
+        }
+        frame.used = true;
+        for (index, domain) in frame.domains.iter().enumerate() {
+            let Some(domain) = domain else {
+                continue;
+            };
+            if !binds.get(index).is_some_and(Value::is_null) {
+                return Err(DbError::TypeMismatch(format!(
+                    "bind slot {index} carries a NULL domain but the value is not NULL"
+                )));
+            }
+            let Some(expected) = parameters.get(index).and_then(|meta| meta.data_type.as_ref())
+            else {
+                continue;
+            };
+            let expected_domain = trixdb_core::Domain::from_data_type(expected);
+            if !expected_domain.accepts_null_from(domain) {
+                return Err(DbError::TypeMismatch(format!(
+                    "typed NULL {domain:?} is not valid for parameter {index} ({expected:?})"
+                )));
+            }
+        }
+        Ok(())
+    })
+}
+
 /// The one bind-boundary check every entry path runs before any effect (text on
 /// first sight and from the cache, prepared handles, batch rows): the number of
 /// values is exactly the number of placeholders, and no float is non-finite
@@ -2967,6 +3099,7 @@ fn instead_of_insert(
                 for_update: None,
                 cte_rows: &[],
                 rights: triggers.authorized.context(),
+                slots: Some(env.slots),
             };
             let (_, rows) = crate::planner::collect_planned(source, &ctx)?;
             rows.into_iter().map(|row| row.values).collect()

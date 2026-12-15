@@ -265,7 +265,7 @@ fn run_op(
             for expr_id in key_exprs {
                 key_vals.push(eval_ir_expr(&program.exprs, *expr_id, &empty_row, &ctx)?);
             }
-            let pk_key = trixdb_rowstore::encode::row_key_for_values(table, &key_vals)?;
+            let pk_key = trixdb_rowstore::encode::row_key_for_pk_values(table, &key_vals)?;
             let mut out = Vec::new();
             for part_id in partition_ids_for_table(catalog, table) {
                 exec.check_cancelled()?;
@@ -414,11 +414,100 @@ pub fn execute_compiled_insert_row(
         table,
         &values,
     )?;
-    trixdb_rowstore::mutate::write_row_and_indexes(txn, part.id, table, &values, false)?;
+    publish_visible_row(txn, catalog, table, part.id, &values)?;
     Ok(MutationCounts {
         matched: 0,
         changed: 0,
         inserted: 1,
         deleted: 0,
     })
+}
+
+/// Where a point lookup reads. Unpartitioned production plans use partition 0.
+pub enum PointRead<'a> {
+    Txn(&'a Transaction),
+    Snapshot(&'a dyn trixdb_storage::KvSnapshot),
+    Frozen(&'a trixdb_storage::FrozenReadView),
+}
+
+impl PointRead<'_> {
+    fn get_with(
+        &self,
+        partition: trixdb_core::PartitionId,
+        key: &[u8],
+        f: &mut dyn FnMut(&[u8]) -> Result<(), DbError>,
+    ) -> Result<bool, DbError> {
+        match self {
+            Self::Txn(txn) => txn.get_with(partition, key, f),
+            Self::Snapshot(snapshot) => snapshot.get_with(partition, key, f),
+            Self::Frozen(view) => view.get_with(partition, key, f),
+        }
+    }
+}
+
+/// Fetch one primary-key row. The key encoding is the rowstore write codec.
+/// Callers apply residuals and projection to the raw bytes.
+pub fn read_primary_key_with(
+    source: PointRead<'_>,
+    table: &TableDef,
+    pk_values: &[Value],
+    partition: trixdb_core::PartitionId,
+    cancel: &Cancel,
+    f: &mut dyn FnMut(&[u8]) -> Result<(), DbError>,
+) -> Result<bool, DbError> {
+    cancel.check()?;
+    let key = trixdb_rowstore::encode::row_key_for_pk_values(table, pk_values)?;
+    read_row_bytes_with(source, partition, &key, cancel, f)
+}
+
+/// Point-read an already encoded row key. Unique-index probes and covering
+/// misses resolve the primary row through this after they have the key.
+pub fn read_row_bytes_with(
+    source: PointRead<'_>,
+    partition: trixdb_core::PartitionId,
+    key: &[u8],
+    cancel: &Cancel,
+    f: &mut dyn FnMut(&[u8]) -> Result<(), DbError>,
+) -> Result<bool, DbError> {
+    cancel.check()?;
+    source.get_with(partition, key, f)
+}
+
+/// Publish one row and its secondary indexes under the committed catalog cut.
+/// INSERT, UPDATE, MERGE, upsert and cascade writes all go through here.
+pub fn publish_visible_row(
+    txn: &mut Transaction,
+    catalog: &CatalogState,
+    table: &TableDef,
+    partition: trixdb_core::PartitionId,
+    row: &[Value],
+) -> Result<(), DbError> {
+    trixdb_rowstore::mutate::write_row_and_indexes_visible(txn, catalog, table, partition, row)
+}
+
+/// Same publication as [`publish_visible_row`], reusing the caller's key scratch.
+/// The prepared-batch fast path uses this so it does not keep a private writer.
+pub fn publish_visible_row_with_scratch(
+    txn: &mut Transaction,
+    catalog: &CatalogState,
+    table: &TableDef,
+    partition: trixdb_core::PartitionId,
+    row: &[Value],
+    scratch: &mut trixdb_rowstore::encode::WriteScratch,
+) -> Result<(), DbError> {
+    trixdb_rowstore::mutate::write_row_and_indexes_visible_with_scratch(
+        txn, catalog, table, partition, row, scratch,
+    )
+}
+
+/// Delete one located row and its index entries. DELETE, MERGE, upsert
+/// replacement and cascades share this.
+pub fn remove_visible_row(
+    txn: &mut Transaction,
+    table: &TableDef,
+    partition: trixdb_core::PartitionId,
+    row_key: Vec<u8>,
+    row: &[Value],
+) -> Result<(), DbError> {
+    trixdb_rowstore::mutate::delete_row_and_indexes(txn, table, partition, row_key, row)
 }

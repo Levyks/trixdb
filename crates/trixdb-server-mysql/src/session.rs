@@ -438,14 +438,15 @@ impl<W: AsyncWrite + Send + Unpin> AsyncMysqlShim<W> for TrixdbShim {
                 .error(ErrorKind::ER_UNKNOWN_STMT_HANDLER, b"Unknown prepared statement handler")
                 .await;
         };
-        let binds: Result<Vec<Value>, DbError> = params.into_iter().map(param_value).collect();
+        let binds: Result<Vec<trixdb_core::OwnedBind>, DbError> =
+            params.into_iter().map(param_value).collect();
         let reply = match (binds, self.session()) {
             (Ok(binds), Ok(session)) => {
                 let max_batch_bytes = self.options.max_batch_bytes;
                 let accounting = Arc::clone(&self.accounting);
                 let cancel = self.cancel_handle.clone();
                 blocking(session, move |s| {
-                    let execution = s.execute_prepared(&prepared, &binds)?;
+                    let execution = s.execute_prepared_typed(&prepared, &binds)?;
                     let in_transaction = execution.status.in_transaction;
                     let autocommit = s.config().autocommit;
                     stream_outcome(

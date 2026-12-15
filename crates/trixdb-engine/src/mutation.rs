@@ -34,7 +34,11 @@ pub fn execute_unified_delete(
     table: &TableDef,
     old_row: &[Value],
 ) -> Result<MutationCounts, DbError> {
-    trixdb_rowstore::mutate::delete_row_and_indexes(txn, partition_id, table, old_row)?;
+    trixdb_executor::remove_visible_row(txn, table, u64::from(partition_id), {
+        let pk = table.pk_values(old_row);
+        let pk = trixdb_storage::key_codec::canonical_key_tuple(&table.pk_types(), &pk)?;
+        trixdb_storage::key_codec::row_key(table.id, &pk)
+    }, old_row)?;
     Ok(MutationCounts {
         matched: 1,
         changed: 1,

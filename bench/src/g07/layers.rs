@@ -461,6 +461,7 @@ fn physical_run(
         for_update: None,
         cte_rows: &[],
         rights: trixdb_sql::rights::RightsContext::trusted(Arc::clone(catalog)),
+        slots: None,
     };
     let mut planned = plan_query(query, &ctx)?;
     ensure!(planned.deferred.is_none(), "unexpected deferred projection");

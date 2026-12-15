@@ -12,6 +12,7 @@ pub mod sqltext;
 mod types;
 
 pub use dialect::Dialect;
+pub use domain::{Domain, OwnedBind};
 pub use error::{
     ConstraintAction, DbError, DevelopmentRefusal, Diagnostic, Fault, FaultContext, ForeignKeyRef, IdentityFault, LengthUnit, NotNullColumn, ObjectKind,
     Phase, RangeDomain, ReferencedTarget, Retry, Rule, SequenceFault,

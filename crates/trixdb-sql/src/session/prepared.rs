@@ -425,7 +425,7 @@ impl Session {
             )));
         }
         let parsed = self.parse_statement_cached(&statements[0], &statements[0])?;
-        let parameters = (0..parsed.bind_layout.arity)
+        let mut parameters: Vec<ParameterMeta> = (0..parsed.bind_layout.arity)
             .map(|position| ParameterMeta {
                 position,
                 data_type: None,
@@ -500,6 +500,7 @@ impl Session {
                     cte_rows: &[],
                     // The probe plans with what running the statement would.
                     rights: self.rights_context(&pin),
+                    slots: None,
                 };
                 let planned = plan_query(query, &ctx)?;
                 let schema = match &planned.deferred {
@@ -560,6 +561,16 @@ impl Session {
                 )));
             }
         };
+        if let Some(plan) = &prepared_simple {
+            for (meta, data_type) in parameters
+                .iter_mut()
+                .zip(plan.bind_data_types(parameters.len()))
+            {
+                if meta.data_type.is_none() {
+                    meta.data_type = data_type;
+                }
+            }
+        }
         let fingerprint = ContextFingerprint::from_config(&self.config);
         let (simple_plan, column_usage, logical_template) =
             (prepared_simple, prepared_usage, prepared_template);

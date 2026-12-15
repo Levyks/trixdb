@@ -107,6 +107,7 @@ impl MysqlOptions {
 pub struct MysqlHandle {
     addr: SocketAddr,
     stop: Arc<Notify>,
+    force: Arc<Notify>,
     accounting: Arc<WorkerAccounting>,
     task: tokio::task::JoinHandle<()>,
 }
@@ -121,19 +122,39 @@ impl MysqlHandle {
         self.accounting.active_workers.load(Ordering::Acquire)
     }
 
-    /// Orderly shutdown: stop accepting, wait up to `grace` for active
-    /// connections and blocking workers to settle, and return an honest
-    /// accounting report (G20.C).
+    /// Orderly shutdown: stop accepting, let in-flight connections finish
+    /// during `grace`, then force-cancel only what is still running. After
+    /// the connection tasks have left, wait until blocking engine workers
+    /// drop their guards. The report's `outstanding_workers` is that observed
+    /// remainder, not a snapshot taken at the signal (G20.C).
     pub async fn shutdown(self, grace: Duration) -> MysqlShutdownReport {
         self.stop.notify_waiters();
         self.stop.notify_one();
-        let timed_out = tokio::time::timeout(grace, self.task).await.is_err();
+        let mut task = self.task;
+        let timed_out = tokio::select! {
+            biased;
+            _ = &mut task => false,
+            _ = tokio::time::sleep(grace) => {
+                self.force.notify_waiters();
+                self.force.notify_one();
+                let _ = task.await;
+                true
+            }
+        };
+        let settle_step = Duration::from_millis(2);
+        let settle_until = tokio::time::Instant::now() + grace;
+        while self.accounting.active_workers.load(Ordering::Acquire) > 0
+            && tokio::time::Instant::now() < settle_until
+        {
+            tokio::time::sleep(settle_step).await;
+        }
+        let outstanding_workers = self.accounting.active_workers.load(Ordering::Acquire);
         MysqlShutdownReport {
             accepted: self.accounting.accepted.load(Ordering::Acquire),
             drained: self.accounting.drained.load(Ordering::Acquire),
             cancelled: self.accounting.cancelled.load(Ordering::Acquire),
-            outstanding_workers: self.accounting.active_workers.load(Ordering::Acquire),
-            timed_out,
+            outstanding_workers,
+            timed_out: timed_out || outstanding_workers > 0,
             errors: self.accounting.errors.load(Ordering::Acquire),
         }
     }
@@ -177,10 +198,12 @@ pub async fn serve_with_listener(
     trixdb_engine::validate_listener_bind(addr, &options.auth)
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::PermissionDenied, e.to_string()))?;
     let stop = Arc::new(Notify::new());
+    let force = Arc::new(Notify::new());
     let accounting = Arc::new(WorkerAccounting::default());
     let limit = options.max_sessions.map(|n| Arc::new(Semaphore::new(n)));
     let options = Arc::new(options);
     let accept_stop = Arc::clone(&stop);
+    let accept_force = Arc::clone(&force);
     let accept_accounting = Arc::clone(&accounting);
     let task = tokio::spawn(async move {
         let mut connections = tokio::task::JoinSet::new();
@@ -235,12 +258,27 @@ pub async fn serve_with_listener(
                 }
             }
         }
-        connections.abort_all();
-        while connections.join_next().await.is_some() {}
+        // Admission has stopped. In-flight connections finish on their own
+        // unless shutdown's grace expires and signals `force`.
+        tokio::select! {
+            biased;
+            _ = async {
+                while connections.join_next().await.is_some() {}
+            } => {}
+            _ = accept_force.notified() => {
+                let still_running = connections.len() as u64;
+                if still_running > 0 {
+                    accept_accounting.cancelled.fetch_add(still_running, Ordering::AcqRel);
+                }
+                connections.abort_all();
+                while connections.join_next().await.is_some() {}
+            }
+        }
     });
     Ok(MysqlHandle {
         addr,
         stop,
+        force,
         accounting,
         task,
     })

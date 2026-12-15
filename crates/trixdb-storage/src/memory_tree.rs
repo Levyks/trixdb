@@ -278,6 +278,34 @@ impl Tree {
         }
     }
 
+    /// Visit every key in ascending order. Used by catalog copy, which must
+    /// see keys that have no representable exclusive end.
+    pub fn for_each<E>(
+        &self,
+        f: &mut dyn FnMut(&[u8], &[u8]) -> Result<(), E>,
+    ) -> Result<(), E> {
+        fn walk<E>(
+            node: &Node,
+            f: &mut dyn FnMut(&[u8], &[u8]) -> Result<(), E>,
+        ) -> Result<(), E> {
+            match node {
+                Node::Leaf(entries) => {
+                    for (key, value) in entries {
+                        f(key.as_ref(), value.as_ref())?;
+                    }
+                    Ok(())
+                }
+                Node::Branch(children) => {
+                    for child in children {
+                        walk(&child.ptr, f)?;
+                    }
+                    Ok(())
+                }
+            }
+        }
+        walk(&self.root, f)
+    }
+
     /// Height in nodes: a leaf-only tree has height 1.
     pub fn height(&self) -> usize {
         let mut height = 1;

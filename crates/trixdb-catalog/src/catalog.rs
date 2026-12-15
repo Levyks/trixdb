@@ -919,13 +919,20 @@ impl Catalog {
     /// Load all committed catalog objects from partition zero.
     pub fn load(storage: &Storage) -> Result<Self, DbError> {
         let txn = storage.begin()?;
-        let state = Self::load_state(&txn)?;
+        let state = Self::read_state(&txn)?;
         txn.rollback();
         let generation = state.generation;
         Ok(Self {
             state: Arc::new(RwLock::new(Arc::new(state))),
             next_generation: Arc::new(AtomicU64::new(generation + 1)),
         })
+    }
+
+    /// Decode catalog objects visible to `txn`, including its uncommitted
+    /// partition-zero writes. Copy-upgrade uses this to verify a destination
+    /// before that destination is committed.
+    pub fn read_state(txn: &Transaction) -> Result<CatalogState, DbError> {
+        Self::load_state(txn)
     }
 
     /// Read the committed catalog contents from an open partition-zero

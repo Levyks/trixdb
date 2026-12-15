@@ -118,6 +118,19 @@ pub trait KvSnapshot: Send + Sync {
         start: &[u8],
         end: &[u8],
     ) -> Result<Box<dyn Iterator<Item = Result<KvPair, DbError>> + Send>, DbError>;
+
+    /// Visit every committed key in `partition`, in ascending order.
+    /// The default refuses rather than silently scanning an empty range.
+    fn for_each(
+        &self,
+        partition: PartitionId,
+        visitor: &mut dyn FnMut(&[u8], &[u8]) -> Result<(), DbError>,
+    ) -> Result<(), DbError> {
+        let _ = (partition, visitor);
+        Err(DbError::Unsupported(
+            "this snapshot has no full-partition walk".into(),
+        ))
+    }
 }
 
 pub trait OrderedKv: Send + Sync + 'static {
@@ -142,6 +155,19 @@ pub trait OrderedKv: Send + Sync + 'static {
     /// Backends with no external resources use the default no-op.
     fn close(&self) -> Result<(), DbError> {
         Ok(())
+    }
+
+    /// Whether an ordinary successful commit of this backend is crash-durable.
+    /// In-memory storage and relaxed redb modes report false. The default is
+    /// durable so a custom backend does not invent volatility.
+    fn ordinary_commit_durable(&self) -> bool {
+        true
+    }
+
+    /// Physical partitions that currently hold committed data, including
+    /// partition zero. Dropped partitions are omitted.
+    fn live_partition_ids(&self) -> Result<Vec<PartitionId>, DbError> {
+        Ok(vec![0])
     }
 
     /// Capture a frozen committed in-memory image for database fixtures.
@@ -322,9 +348,29 @@ impl KvSnapshot for InMemorySnapshot {
         }
         Ok(())
     }
+
+    fn for_each(
+        &self,
+        partition: PartitionId,
+        visitor: &mut dyn FnMut(&[u8], &[u8]) -> Result<(), DbError>,
+    ) -> Result<(), DbError> {
+        let Some(tree) = self.partitions.get(&partition) else {
+            return Ok(());
+        };
+        tree.for_each(visitor)
+    }
 }
 
 impl OrderedKv for InMemoryKv {
+    fn ordinary_commit_durable(&self) -> bool {
+        false
+    }
+
+    fn live_partition_ids(&self) -> Result<Vec<PartitionId>, DbError> {
+        let guard = self.partitions.read().unwrap_or_else(|e| e.into_inner());
+        Ok(guard.keys().copied().collect())
+    }
+
     fn snapshot(&self) -> Result<Arc<dyn KvSnapshot>, DbError> {
         let guard = self.partitions.read().unwrap_or_else(|e| e.into_inner());
         Ok(Arc::new(InMemorySnapshot {
@@ -447,6 +493,14 @@ pub enum RedbDurability {
     Immediate,
     Eventual,
     None,
+}
+
+impl RedbDurability {
+    /// `Immediate` is the only mode whose ordinary commits are crash-durable
+    /// by contract. `Eventual` and `None` are relaxed and report false.
+    pub fn ordinary_commit_is_durable(self) -> bool {
+        matches!(self, Self::Immediate)
+    }
 }
 
 #[cfg(feature = "redb")]
@@ -1478,9 +1532,43 @@ impl KvSnapshot for RedbSnapshot {
         }
         Ok(())
     }
+
+    fn for_each(
+        &self,
+        partition: PartitionId,
+        visitor: &mut dyn FnMut(&[u8], &[u8]) -> Result<(), DbError>,
+    ) -> Result<(), DbError> {
+        let Some(partition) = self.partitions.get(&partition) else {
+            return Ok(());
+        };
+        let table = partition.table()?;
+        for item in table.range::<&[u8]>(..).map_err(storage_error)? {
+            let (key, value) = item.map_err(storage_error)?;
+            visitor(key.value(), value.value())?;
+        }
+        Ok(())
+    }
 }
 
 impl OrderedKv for RedbKv {
+    fn ordinary_commit_durable(&self) -> bool {
+        self.durability.ordinary_commit_is_durable()
+    }
+
+    fn live_partition_ids(&self) -> Result<Vec<PartitionId>, DbError> {
+        let states = self.lifecycle.read().unwrap_or_else(|e| e.into_inner());
+        let mut ids: Vec<PartitionId> = states
+            .iter()
+            .filter(|(_, state)| **state == PartitionLifecycle::Live)
+            .map(|(id, _)| *id)
+            .collect();
+        if !ids.contains(&0) {
+            ids.push(0);
+        }
+        ids.sort_unstable();
+        Ok(ids)
+    }
+
     fn sync(&self) -> Result<(), DbError> {
         self.ensure_not_in_doubt()?;
         let _consistency = self.consistency.write().unwrap_or_else(|e| e.into_inner());

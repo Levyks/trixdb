@@ -241,21 +241,19 @@ impl Domain {
                 padding: Pad::None,
                 collation: CollationId::Binary,
             },
-            DataType::Char { max_len } => Self::Text {
-                limit: *max_len,
-                unit: LengthUnit::Chars,
-                padding: Pad::SpaceRight,
-                collation: CollationId::Binary,
-            },
             DataType::Bytes => Self::Binary {
                 limit: None,
                 padding: Pad::None,
             },
             DataType::Bool => Self::Bool,
-            DataType::Timestamp { precision } => Self::DateTime {
-                precision: *precision,
+            DataType::Date | DataType::Timestamp { .. } => Self::DateTime {
+                precision: match data_type {
+                    DataType::Timestamp { precision } => *precision,
+                    _ => 0,
+                },
                 zone: ZonePolicy::Local,
             },
+            DataType::DateOnly => Self::CalendarDate,
             DataType::TimestampTz { precision } => Self::DateTime {
                 precision: *precision,
                 zone: ZonePolicy::StoredOffset,
@@ -264,30 +262,52 @@ impl Domain {
                 precision: *precision,
                 zone: ZonePolicy::Instant,
             },
-            DataType::IntervalYearToMonth { year_precision } => {
-                Self::Interval(IntervalSpec::YearToMonth {
-                    year_precision: *year_precision,
-                })
-            }
-            DataType::IntervalDayToSecond {
+            DataType::Time { precision } => Self::Time {
+                precision: *precision,
+            },
+            DataType::IntervalYm { precision } => Self::Interval(IntervalSpec::YearToMonth {
+                year_precision: *precision,
+            }),
+            DataType::IntervalDs {
                 day_precision,
                 fraction_precision,
             } => Self::Interval(IntervalSpec::DayToSecond {
                 day_precision: *day_precision,
                 frac_precision: *fraction_precision,
             }),
-            DataType::Enum(members) => Self::Enum(members.clone()),
-            DataType::Clob => Self::Text {
-                limit: None,
-                unit: LengthUnit::Chars,
-                padding: Pad::None,
-                collation: CollationId::Binary,
-            },
-            DataType::Blob => Self::Binary {
-                limit: None,
-                padding: Pad::None,
-            },
+            DataType::Unsigned { bits } => Self::Unsigned { bits: *bits },
+            DataType::Enum { members } => Self::Enum(members.clone()),
             DataType::Json => Self::Json,
+            DataType::Uuid => Self::Uuid,
+        }
+    }
+
+    /// Whether a typed NULL of `self` may be bound to a value of `expected`.
+    /// NULL has no magnitude, so integer width and decimal scale are not
+    /// distinguished. Text, binary, boolean, calendar, and interval domains
+    /// stay distinct.
+    pub fn accepts_null_from(&self, supplied: &Domain) -> bool {
+        match (self.null_family(), supplied.null_family()) {
+            (NullFamily::Numeric, NullFamily::Numeric) => true,
+            (left, right) => left == right,
+        }
+    }
+
+    fn null_family(&self) -> NullFamily {
+        match self {
+            Self::Signed { .. }
+            | Self::Unsigned { .. }
+            | Self::Decimal { .. }
+            | Self::BinaryFloat { .. } => NullFamily::Numeric,
+            Self::Text { .. } => NullFamily::Text,
+            Self::Binary { .. } => NullFamily::Binary,
+            Self::Bool => NullFamily::Bool,
+            Self::CalendarDate => NullFamily::Calendar,
+            Self::DateTime { .. } | Self::Time { .. } | Self::Year { .. } => NullFamily::DateTime,
+            Self::Interval(_) => NullFamily::Interval,
+            Self::Enum(_) => NullFamily::Enum,
+            Self::Json => NullFamily::Json,
+            Self::Uuid => NullFamily::Uuid,
         }
     }
 
@@ -382,6 +402,44 @@ impl Domain {
                 Ok(value)
             }
             _ => Ok(value),
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum NullFamily {
+    Numeric,
+    Text,
+    Binary,
+    Bool,
+    Calendar,
+    DateTime,
+    Interval,
+    Enum,
+    Json,
+    Uuid,
+}
+
+/// One owned bind value. A typed NULL keeps its [`Domain`] through layout
+/// checks; the stored cell is still [`Value::Null`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct OwnedBind {
+    pub value: Value,
+    pub null_domain: Option<Domain>,
+}
+
+impl OwnedBind {
+    pub fn value(value: Value) -> Self {
+        Self {
+            value,
+            null_domain: None,
+        }
+    }
+
+    pub fn null(domain: Domain) -> Self {
+        Self {
+            value: Value::Null,
+            null_domain: Some(domain),
         }
     }
 }

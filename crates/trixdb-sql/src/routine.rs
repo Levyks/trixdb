@@ -431,6 +431,7 @@ impl PlsqlHost for ReadOnlyHost<'_> {
             for_update: None,
             cte_rows: &[],
             rights: frame,
+            slots: None,
         };
         crate::planner::collect_planned(query, &ctx)
     }

@@ -180,6 +180,7 @@ fn bind_query_impl<'t>(
     }
     let mut binder = Binder::new(ctx.binds, ctx.config, ctx.layout);
     binder.defer_binds = defer_binds;
+    binder.capture_bind_slots = defer_binds;
     if let Some((outer_scope, outer_values)) = &ctx.subquery_outer {
         binder.outer_scope = Some(outer_scope.clone());
         binder.outer_values = outer_values.clone();
@@ -2243,6 +2244,7 @@ fn bind_table_factor<'t>(
             // A view runs with its owner's rights: stored functions in its
             // body need EXECUTE for the owner, not for the caller.
             rights: ctx.rights.definer(&view.schema),
+            slots: None,
         };
         let view_usage = analyze_query_column_usage(&query, child_ctx.config.dialect);
         let inner = bind_query(&query, &child_ctx, &view_usage)

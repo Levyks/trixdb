@@ -237,7 +237,24 @@ impl TnsHandle {
             .server
             .take()
             .expect("TnsHandle server present until shutdown");
-        server.shutdown(grace).await
+        let report = server.shutdown(grace).await?;
+        // Wire-session abort is not engine-worker settlement. Wait until the
+        // blocking workers this listener started have dropped their guards.
+        let settle_until = std::time::Instant::now() + grace;
+        while self.active_workers.load(std::sync::atomic::Ordering::Acquire) > 0
+            && std::time::Instant::now() < settle_until
+        {
+            // Shutdown only. A short blocking pause stays free of the optional
+            // Tokio dependency so the smol runtime can settle the same way.
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        if self.active_workers.load(std::sync::atomic::Ordering::Acquire) > 0 {
+            tracing::warn!(
+                outstanding = self.active_workers.load(std::sync::atomic::Ordering::Acquire),
+                "TNS shutdown returned with engine workers still running"
+            );
+        }
+        Ok(report)
     }
 
     /// Immediate shutdown with zero grace. Replaces the historical `stop`,

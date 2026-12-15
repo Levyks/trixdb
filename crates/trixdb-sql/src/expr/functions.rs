@@ -345,20 +345,20 @@ pub(super) fn eval_scalar(
     func: ScalarFunc,
     args: &[BoundExpr],
     row: &Row,
-    aggregate_values: Option<&[Value]>,
+    ctx: &trixdb_ir::EvalCtx<'_>,
 ) -> Result<Value, DbError> {
     match func {
         ScalarFunc::Nvl => {
-            let first = args[0].eval(row, aggregate_values)?;
+            let first = args[0].eval_ctx(row, ctx)?;
             if !first.is_null() {
                 Ok(first)
             } else {
-                args[1].eval(row, aggregate_values)
+                args[1].eval_ctx(row, ctx)
             }
         }
         ScalarFunc::Coalesce => {
             for arg in args {
-                let value = arg.eval(row, aggregate_values)?;
+                let value = arg.eval_ctx(row, ctx)?;
                 if !value.is_null() {
                     return Ok(value);
                 }
@@ -366,8 +366,8 @@ pub(super) fn eval_scalar(
             Ok(Value::Null)
         }
         ScalarFunc::NullIf => {
-            let a = args[0].eval(row, aggregate_values)?;
-            let b = args[1].eval(row, aggregate_values)?;
+            let a = args[0].eval_ctx(row, ctx)?;
+            let b = args[1].eval_ctx(row, ctx)?;
             if matches!(compare_sql_values(&a, &b)?, Some(std::cmp::Ordering::Equal)) {
                 Ok(Value::Null)
             } else {
@@ -375,7 +375,7 @@ pub(super) fn eval_scalar(
             }
         }
         ScalarFunc::Upper | ScalarFunc::Lower => {
-            let value = args[0].eval(row, aggregate_values)?;
+            let value = args[0].eval_ctx(row, ctx)?;
             match value {
                 Value::Null => Ok(Value::Null),
                 Value::Varchar(s) => Ok(Value::Varchar(if func == ScalarFunc::Upper {
@@ -388,7 +388,7 @@ pub(super) fn eval_scalar(
                 ))),
             }
         }
-        ScalarFunc::Length => match args[0].eval(row, aggregate_values)? {
+        ScalarFunc::Length => match args[0].eval_ctx(row, ctx)? {
             Value::Null => Ok(Value::Null),
             Value::Varchar(s) => Ok(Value::Int64(s.chars().count() as i64)),
             Value::Bytes(v) => Ok(Value::Int64(v.len() as i64)),
@@ -400,7 +400,7 @@ pub(super) fn eval_scalar(
             let mut pieces = Vec::with_capacity(args.len());
             let mut any_non_null = false;
             for arg in args {
-                let value = arg.eval(row, aggregate_values)?;
+                let value = arg.eval_ctx(row, ctx)?;
                 match value {
                     Value::Null => {
                         if matches!(mode, ConcatMode::MysqlPropagateNull) {
@@ -420,7 +420,7 @@ pub(super) fn eval_scalar(
             Ok(Value::Varchar(pieces.concat()))
         }
         ScalarFunc::Substr => {
-            let value = args[0].eval(row, aggregate_values)?;
+            let value = args[0].eval_ctx(row, ctx)?;
             let Value::Varchar(text) = value else {
                 if value.is_null() {
                     return Ok(Value::Null);
@@ -429,7 +429,7 @@ pub(super) fn eval_scalar(
                     "SUBSTR requires a string input, got {value:?}"
                 )));
             };
-            let position = match args[1].eval(row, aggregate_values)? {
+            let position = match args[1].eval_ctx(row, ctx)? {
                 Value::Int64(v) => v,
                 Value::Decimal(v) => v.trunc().to_i64().unwrap_or(0),
                 Value::Null => return Ok(Value::Null),
@@ -440,7 +440,7 @@ pub(super) fn eval_scalar(
                 }
             };
             let length = if args.len() == 3 {
-                match args[2].eval(row, aggregate_values)? {
+                match args[2].eval_ctx(row, ctx)? {
                     Value::Int64(v) => Some(v),
                     Value::Decimal(v) => Some(v.trunc().to_i64().unwrap_or(0)),
                     Value::Null => return Ok(Value::Null),
@@ -456,13 +456,13 @@ pub(super) fn eval_scalar(
             Ok(Value::Varchar(substr_oracle(&text, position, length)))
         }
         ScalarFunc::Decode => {
-            let target = args[0].eval(row, aggregate_values)?;
+            let target = args[0].eval_ctx(row, ctx)?;
             // (search, result) pairs fill indices 1.., and a trailing
             // default exists exactly when the total count is even.
             let pair_count = (args.len() - 1) / 2;
             for pair in 0..pair_count {
                 let index = 1 + pair * 2;
-                let search = args[index].eval(row, aggregate_values)?;
+                let search = args[index].eval_ctx(row, ctx)?;
                 // Oracle DECODE equality: NULL equals NULL, otherwise the
                 // ordinary SQL comparison domains apply.
                 let equal = if target.is_null() && search.is_null() {
@@ -474,11 +474,11 @@ pub(super) fn eval_scalar(
                     )
                 };
                 if equal {
-                    return args[index + 1].eval(row, aggregate_values);
+                    return args[index + 1].eval_ctx(row, ctx);
                 }
             }
             if args.len().is_multiple_of(2) {
-                args[args.len() - 1].eval(row, aggregate_values)
+                args[args.len() - 1].eval_ctx(row, ctx)
             } else {
                 Ok(Value::Null)
             }
@@ -489,7 +489,7 @@ pub(super) fn eval_scalar(
             } else {
                 "TO_TIMESTAMP"
             };
-            let value = args[0].eval(row, aggregate_values)?;
+            let value = args[0].eval_ctx(row, ctx)?;
             if value.is_null() {
                 return Ok(Value::Null);
             }
@@ -499,7 +499,7 @@ pub(super) fn eval_scalar(
                 )));
             };
             let format = if args.len() == 2 {
-                match args[1].eval(row, aggregate_values)? {
+                match args[1].eval_ctx(row, ctx)? {
                     Value::Varchar(format) => Some(format),
                     Value::Null => None,
                     other => {
@@ -516,23 +516,23 @@ pub(super) fn eval_scalar(
                 format.as_deref(),
             )?))
         }
-        ScalarFunc::Trunc => eval_trunc(args, row, aggregate_values),
-        ScalarFunc::ToChar => eval_to_char(args, row, aggregate_values),
-        ScalarFunc::Trim(side) => eval_trim(side, args, row, aggregate_values),
-        ScalarFunc::Replace(mode) => eval_replace(mode, args, row, aggregate_values),
-        ScalarFunc::Lpad => eval_pad(true, args, row, aggregate_values),
-        ScalarFunc::Rpad => eval_pad(false, args, row, aggregate_values),
-        ScalarFunc::Left => eval_left_right(true, args, row, aggregate_values),
-        ScalarFunc::Right => eval_left_right(false, args, row, aggregate_values),
+        ScalarFunc::Trunc => eval_trunc(args, row, ctx),
+        ScalarFunc::ToChar => eval_to_char(args, row, ctx),
+        ScalarFunc::Trim(side) => eval_trim(side, args, row, ctx),
+        ScalarFunc::Replace(mode) => eval_replace(mode, args, row, ctx),
+        ScalarFunc::Lpad => eval_pad(true, args, row, ctx),
+        ScalarFunc::Rpad => eval_pad(false, args, row, ctx),
+        ScalarFunc::Left => eval_left_right(true, args, row, ctx),
+        ScalarFunc::Right => eval_left_right(false, args, row, ctx),
         ScalarFunc::Initcap => {
-            let Some(text) = eval_varchar_or_null(&args[0], row, aggregate_values, "INITCAP")?
+            let Some(text) = eval_varchar_or_null(&args[0], row, ctx, "INITCAP")?
             else {
                 return Ok(Value::Null);
             };
             Ok(Value::Varchar(initcap(&text)))
         }
         ScalarFunc::Chr => {
-            let value = args[0].eval(row, aggregate_values)?;
+            let value = args[0].eval_ctx(row, ctx)?;
             if value.is_null() {
                 return Ok(Value::Null);
             }
@@ -546,7 +546,7 @@ pub(super) fn eval_scalar(
         ScalarFunc::Char => {
             let mut out = String::new();
             for arg in args {
-                let value = arg.eval(row, aggregate_values)?;
+                let value = arg.eval_ctx(row, ctx)?;
                 if value.is_null() {
                     continue;
                 }
@@ -562,26 +562,26 @@ pub(super) fn eval_scalar(
             Ok(Value::Varchar(out))
         }
         ScalarFunc::Ascii => {
-            let Some(text) = eval_varchar_or_null(&args[0], row, aggregate_values, "ASCII")? else {
+            let Some(text) = eval_varchar_or_null(&args[0], row, ctx, "ASCII")? else {
                 return Ok(Value::Null);
             };
             let code = text.as_bytes().first().copied().map_or(0, i64::from);
             Ok(Value::Int64(code))
         }
         ScalarFunc::Reverse => {
-            let Some(text) = eval_varchar_or_null(&args[0], row, aggregate_values, "REVERSE")?
+            let Some(text) = eval_varchar_or_null(&args[0], row, ctx, "REVERSE")?
             else {
                 return Ok(Value::Null);
             };
             Ok(Value::Varchar(text.chars().rev().collect()))
         }
-        ScalarFunc::Instr => eval_instr(args, row, aggregate_values),
-        ScalarFunc::Round => eval_round(args, row, aggregate_values),
-        ScalarFunc::Oracle(func) => oracle::eval(func, args, row, aggregate_values),
-        ScalarFunc::MySql(func) => super::mysql::eval(func, args, row, aggregate_values),
-        ScalarFunc::Json(func) => super::json::eval(func, args, row, aggregate_values),
+        ScalarFunc::Instr => eval_instr(args, row, ctx),
+        ScalarFunc::Round => eval_round(args, row, ctx),
+        ScalarFunc::Oracle(func) => oracle::eval(func, args, row, ctx),
+        ScalarFunc::MySql(func) => super::mysql::eval(func, args, row, ctx),
+        ScalarFunc::Json(func) => super::json::eval(func, args, row, ctx),
         ScalarFunc::EnumOrdinal => {
-            let value = args[0].eval(row, aggregate_values)?;
+            let value = args[0].eval_ctx(row, ctx)?;
             let (DataType::Enum { members }, Value::Varchar(text)) = (args[0].data_type(), &value)
             else {
                 return Ok(Value::Null);
@@ -590,18 +590,18 @@ pub(super) fn eval_scalar(
             Ok(at.map_or(Value::Null, |at| Value::Int64(at as i64 + 1)))
         }
         ScalarFunc::LocalTimestamp(minutes) => {
-            Ok(match args[0].eval(row, aggregate_values)? {
+            Ok(match args[0].eval_ctx(row, ctx)? {
                 Value::Timestamp(utc) => Value::Timestamp(utc + i64::from(minutes) * 60_000_000),
                 other => other,
             })
         }
-        ScalarFunc::Floor => eval_floor_ceil(false, &args[0], row, aggregate_values),
-        ScalarFunc::Ceil => eval_floor_ceil(true, &args[0], row, aggregate_values),
-        ScalarFunc::Abs => eval_abs(&args[0], row, aggregate_values),
-        ScalarFunc::Mod(mode) => eval_mod(mode, args, row, aggregate_values),
+        ScalarFunc::Floor => eval_floor_ceil(false, &args[0], row, ctx),
+        ScalarFunc::Ceil => eval_floor_ceil(true, &args[0], row, ctx),
+        ScalarFunc::Abs => eval_abs(&args[0], row, ctx),
+        ScalarFunc::Mod(mode) => eval_mod(mode, args, row, ctx),
         ScalarFunc::Power => {
-            let a = args[0].eval(row, aggregate_values)?;
-            let b = args[1].eval(row, aggregate_values)?;
+            let a = args[0].eval_ctx(row, ctx)?;
+            let b = args[1].eval_ctx(row, ctx)?;
             if a.is_null() || b.is_null() {
                 return Ok(Value::Null);
             }
@@ -616,7 +616,7 @@ pub(super) fn eval_scalar(
             Ok(Value::Float64(result))
         }
         ScalarFunc::Sqrt(mode) => {
-            let value = args[0].eval(row, aggregate_values)?;
+            let value = args[0].eval_ctx(row, ctx)?;
             if value.is_null() {
                 return Ok(Value::Null);
             }
@@ -631,21 +631,21 @@ pub(super) fn eval_scalar(
             }
             Ok(Value::Float64(x.sqrt()))
         }
-        ScalarFunc::Sign => eval_sign(&args[0], row, aggregate_values),
-        ScalarFunc::Greatest(mode) => eval_extremum(true, mode, args, row, aggregate_values),
-        ScalarFunc::Least(mode) => eval_extremum(false, mode, args, row, aggregate_values),
-        ScalarFunc::ToNumber => eval_to_number(args, row, aggregate_values),
-        ScalarFunc::AddMonths => eval_add_months(args, row, aggregate_values),
+        ScalarFunc::Sign => eval_sign(&args[0], row, ctx),
+        ScalarFunc::Greatest(mode) => eval_extremum(true, mode, args, row, ctx),
+        ScalarFunc::Least(mode) => eval_extremum(false, mode, args, row, ctx),
+        ScalarFunc::ToNumber => eval_to_number(args, row, ctx),
+        ScalarFunc::AddMonths => eval_add_months(args, row, ctx),
         ScalarFunc::LastDay { strip_time } => {
-            eval_last_day(strip_time, &args[0], row, aggregate_values)
+            eval_last_day(strip_time, &args[0], row, ctx)
         }
-        ScalarFunc::Extract(field) => eval_extract(field, &args[0], row, aggregate_values),
-        ScalarFunc::DateAddDays => eval_date_add_days(false, args, row, aggregate_values),
-        ScalarFunc::DateSubDays => eval_date_add_days(true, args, row, aggregate_values),
-        ScalarFunc::DateDiffDays => eval_date_diff_days(args, row, aggregate_values),
+        ScalarFunc::Extract(field) => eval_extract(field, &args[0], row, ctx),
+        ScalarFunc::DateAddDays => eval_date_add_days(false, args, row, ctx),
+        ScalarFunc::DateSubDays => eval_date_add_days(true, args, row, ctx),
+        ScalarFunc::DateDiffDays => eval_date_diff_days(args, row, ctx),
         ScalarFunc::TimestampDiff => {
-            let left = args[0].eval(row, aggregate_values)?;
-            let right = args[1].eval(row, aggregate_values)?;
+            let left = args[0].eval_ctx(row, ctx)?;
+            let right = args[1].eval_ctx(row, ctx)?;
             if left.is_null() || right.is_null() {
                 return Ok(Value::Null);
             }
@@ -661,10 +661,10 @@ pub(super) fn eval_scalar(
 fn eval_varchar_or_null(
     expr: &BoundExpr,
     row: &Row,
-    aggregate_values: Option<&[Value]>,
+    ctx: &trixdb_ir::EvalCtx<'_>,
     fn_name: &str,
 ) -> Result<Option<String>, DbError> {
-    match expr.eval(row, aggregate_values)? {
+    match expr.eval_ctx(row, ctx)? {
         Value::Null => Ok(None),
         Value::Varchar(s) => Ok(Some(s)),
         other => Err(DbError::TypeMismatch(format!(
@@ -695,9 +695,9 @@ fn substr_oracle(text: &str, position: i64, length: Option<i64>) -> String {
 fn eval_trunc(
     args: &[BoundExpr],
     row: &Row,
-    aggregate_values: Option<&[Value]>,
+    ctx: &trixdb_ir::EvalCtx<'_>,
 ) -> Result<Value, DbError> {
-    let value = args[0].eval(row, aggregate_values)?;
+    let value = args[0].eval_ctx(row, ctx)?;
     if value.is_null() {
         return Ok(Value::Null);
     }
@@ -706,7 +706,7 @@ fn eval_trunc(
     // Oracle 23.4), while omitting the argument truncates to the
     // integer/day default.
     let second = if args.len() == 2 {
-        match args[1].eval(row, aggregate_values)? {
+        match args[1].eval_ctx(row, ctx)? {
             Value::Null => return Ok(Value::Null),
             other => Some(other),
         }
@@ -794,9 +794,9 @@ fn eval_trunc(
 fn eval_to_char(
     args: &[BoundExpr],
     row: &Row,
-    aggregate_values: Option<&[Value]>,
+    ctx: &trixdb_ir::EvalCtx<'_>,
 ) -> Result<Value, DbError> {
-    let value = args[0].eval(row, aggregate_values)?;
+    let value = args[0].eval_ctx(row, ctx)?;
     if value.is_null() {
         return Ok(Value::Null);
     }
@@ -805,7 +805,7 @@ fn eval_to_char(
     // stripped.
     if args.len() == 2 {
         // Oracle: a NULL format model yields a NULL result.
-        let format = match args[1].eval(row, aggregate_values)? {
+        let format = match args[1].eval_ctx(row, ctx)? {
             Value::Null => return Ok(Value::Null),
             Value::Varchar(format) => format,
             other => {
@@ -863,13 +863,13 @@ fn eval_trim(
     side: TrimSide,
     args: &[BoundExpr],
     row: &Row,
-    aggregate_values: Option<&[Value]>,
+    ctx: &trixdb_ir::EvalCtx<'_>,
 ) -> Result<Value, DbError> {
-    let Some(text) = eval_varchar_or_null(&args[0], row, aggregate_values, "TRIM")? else {
+    let Some(text) = eval_varchar_or_null(&args[0], row, ctx, "TRIM")? else {
         return Ok(Value::Null);
     };
     let trim_chars: Vec<char> = if args.len() == 2 {
-        let Some(set) = eval_varchar_or_null(&args[1], row, aggregate_values, "TRIM")? else {
+        let Some(set) = eval_varchar_or_null(&args[1], row, ctx, "TRIM")? else {
             return Ok(Value::Null);
         };
         set.chars().collect()
@@ -889,12 +889,12 @@ fn eval_replace(
     mode: ReplaceMode,
     args: &[BoundExpr],
     row: &Row,
-    aggregate_values: Option<&[Value]>,
+    ctx: &trixdb_ir::EvalCtx<'_>,
 ) -> Result<Value, DbError> {
-    let Some(text) = eval_varchar_or_null(&args[0], row, aggregate_values, "REPLACE")? else {
+    let Some(text) = eval_varchar_or_null(&args[0], row, ctx, "REPLACE")? else {
         return Ok(Value::Null);
     };
-    let from = match args[1].eval(row, aggregate_values)? {
+    let from = match args[1].eval_ctx(row, ctx)? {
         Value::Null => match mode {
             ReplaceMode::OracleNullToEmpty => return Ok(Value::Varchar(text)),
             ReplaceMode::MysqlPropagateNull => return Ok(Value::Null),
@@ -909,7 +909,7 @@ fn eval_replace(
     let to = if args.len() == 2 {
         String::new()
     } else {
-        match args[2].eval(row, aggregate_values)? {
+        match args[2].eval_ctx(row, ctx)? {
             Value::Null => match mode {
                 ReplaceMode::OracleNullToEmpty => String::new(),
                 ReplaceMode::MysqlPropagateNull => return Ok(Value::Null),
@@ -932,19 +932,19 @@ fn eval_pad(
     left_pad: bool,
     args: &[BoundExpr],
     row: &Row,
-    aggregate_values: Option<&[Value]>,
+    ctx: &trixdb_ir::EvalCtx<'_>,
 ) -> Result<Value, DbError> {
     let fn_name = if left_pad { "LPAD" } else { "RPAD" };
-    let Some(text) = eval_varchar_or_null(&args[0], row, aggregate_values, fn_name)? else {
+    let Some(text) = eval_varchar_or_null(&args[0], row, ctx, fn_name)? else {
         return Ok(Value::Null);
     };
-    let len_val = args[1].eval(row, aggregate_values)?;
+    let len_val = args[1].eval_ctx(row, ctx)?;
     if len_val.is_null() {
         return Ok(Value::Null);
     }
     let target_len = value_to_i64(&len_val, fn_name)?;
     let pad_str = if args.len() == 3 {
-        let Some(p) = eval_varchar_or_null(&args[2], row, aggregate_values, fn_name)? else {
+        let Some(p) = eval_varchar_or_null(&args[2], row, ctx, fn_name)? else {
             return Ok(Value::Null);
         };
         p
@@ -990,13 +990,13 @@ fn eval_left_right(
     is_left: bool,
     args: &[BoundExpr],
     row: &Row,
-    aggregate_values: Option<&[Value]>,
+    ctx: &trixdb_ir::EvalCtx<'_>,
 ) -> Result<Value, DbError> {
     let fn_name = if is_left { "LEFT" } else { "RIGHT" };
-    let Some(text) = eval_varchar_or_null(&args[0], row, aggregate_values, fn_name)? else {
+    let Some(text) = eval_varchar_or_null(&args[0], row, ctx, fn_name)? else {
         return Ok(Value::Null);
     };
-    let len_val = args[1].eval(row, aggregate_values)?;
+    let len_val = args[1].eval_ctx(row, ctx)?;
     if len_val.is_null() {
         return Ok(Value::Null);
     }
@@ -1035,16 +1035,16 @@ fn initcap(text: &str) -> String {
 fn eval_instr(
     args: &[BoundExpr],
     row: &Row,
-    aggregate_values: Option<&[Value]>,
+    ctx: &trixdb_ir::EvalCtx<'_>,
 ) -> Result<Value, DbError> {
-    let Some(haystack) = eval_varchar_or_null(&args[0], row, aggregate_values, "INSTR")? else {
+    let Some(haystack) = eval_varchar_or_null(&args[0], row, ctx, "INSTR")? else {
         return Ok(Value::Null);
     };
-    let Some(needle) = eval_varchar_or_null(&args[1], row, aggregate_values, "INSTR")? else {
+    let Some(needle) = eval_varchar_or_null(&args[1], row, ctx, "INSTR")? else {
         return Ok(Value::Null);
     };
     let pos = if args.len() >= 3 {
-        let v = args[2].eval(row, aggregate_values)?;
+        let v = args[2].eval_ctx(row, ctx)?;
         if v.is_null() {
             return Ok(Value::Null);
         }
@@ -1053,7 +1053,7 @@ fn eval_instr(
         1
     };
     let occ = if args.len() == 4 {
-        let v = args[3].eval(row, aggregate_values)?;
+        let v = args[3].eval_ctx(row, ctx)?;
         if v.is_null() {
             return Ok(Value::Null);
         }
@@ -1117,12 +1117,12 @@ fn eval_instr(
 fn eval_round(
     args: &[BoundExpr],
     row: &Row,
-    aggregate_values: Option<&[Value]>,
+    ctx: &trixdb_ir::EvalCtx<'_>,
 ) -> Result<Value, DbError> {
-    if let Value::Timestamp(micros) = args[0].eval(row, aggregate_values)? {
+    if let Value::Timestamp(micros) = args[0].eval_ctx(row, ctx)? {
         let unit = match args.get(1) {
             None => None,
-            Some(arg) => match arg.eval(row, aggregate_values)? {
+            Some(arg) => match arg.eval_ctx(row, ctx)? {
                 Value::Null => return Ok(Value::Null),
                 Value::Varchar(unit) => Some(unit),
                 other => {
@@ -1137,12 +1137,12 @@ fn eval_round(
             unit.as_deref(),
         )?));
     }
-    let value = args[0].eval(row, aggregate_values)?;
+    let value = args[0].eval_ctx(row, ctx)?;
     if value.is_null() {
         return Ok(Value::Null);
     }
     let second = if args.len() == 2 {
-        match args[1].eval(row, aggregate_values)? {
+        match args[1].eval_ctx(row, ctx)? {
             Value::Null => return Ok(Value::Null),
             other => Some(other),
         }
@@ -1206,10 +1206,10 @@ fn eval_floor_ceil(
     is_ceil: bool,
     arg: &BoundExpr,
     row: &Row,
-    aggregate_values: Option<&[Value]>,
+    ctx: &trixdb_ir::EvalCtx<'_>,
 ) -> Result<Value, DbError> {
     let fn_name = if is_ceil { "CEIL" } else { "FLOOR" };
-    match arg.eval(row, aggregate_values)? {
+    match arg.eval_ctx(row, ctx)? {
         Value::Null => Ok(Value::Null),
         Value::Int64(v) => Ok(Value::Int64(v)),
         Value::Decimal(d) => Ok(Value::Decimal(if is_ceil { d.ceil() } else { d.floor() })),
@@ -1230,9 +1230,9 @@ fn eval_floor_ceil(
 fn eval_abs(
     arg: &BoundExpr,
     row: &Row,
-    aggregate_values: Option<&[Value]>,
+    ctx: &trixdb_ir::EvalCtx<'_>,
 ) -> Result<Value, DbError> {
-    match arg.eval(row, aggregate_values)? {
+    match arg.eval_ctx(row, ctx)? {
         Value::Null => Ok(Value::Null),
         Value::Int64(v) => v
             .checked_abs()
@@ -1250,10 +1250,10 @@ fn eval_mod(
     mode: ModZeroMode,
     args: &[BoundExpr],
     row: &Row,
-    aggregate_values: Option<&[Value]>,
+    ctx: &trixdb_ir::EvalCtx<'_>,
 ) -> Result<Value, DbError> {
-    let left = args[0].eval(row, aggregate_values)?;
-    let right = args[1].eval(row, aggregate_values)?;
+    let left = args[0].eval_ctx(row, ctx)?;
+    let right = args[1].eval_ctx(row, ctx)?;
     if left.is_null() || right.is_null() {
         return Ok(Value::Null);
     }
@@ -1294,9 +1294,9 @@ fn eval_mod(
 fn eval_sign(
     arg: &BoundExpr,
     row: &Row,
-    aggregate_values: Option<&[Value]>,
+    ctx: &trixdb_ir::EvalCtx<'_>,
 ) -> Result<Value, DbError> {
-    match arg.eval(row, aggregate_values)? {
+    match arg.eval_ctx(row, ctx)? {
         Value::Null => Ok(Value::Null),
         Value::Int64(v) => Ok(Value::Int64(v.signum())),
         Value::Decimal(d) => Ok(Value::Int64(if d.is_zero() {
@@ -1329,11 +1329,11 @@ fn eval_extremum(
     mode: ExtremumNullMode,
     args: &[BoundExpr],
     row: &Row,
-    aggregate_values: Option<&[Value]>,
+    ctx: &trixdb_ir::EvalCtx<'_>,
 ) -> Result<Value, DbError> {
     let mut best: Option<Value> = None;
     for arg in args {
-        let value = arg.eval(row, aggregate_values)?;
+        let value = arg.eval_ctx(row, ctx)?;
         if value.is_null() {
             match mode {
                 ExtremumNullMode::ReturnNullIfAnyNull => return Ok(Value::Null),
@@ -1361,14 +1361,14 @@ fn eval_extremum(
 fn eval_to_number(
     args: &[BoundExpr],
     row: &Row,
-    aggregate_values: Option<&[Value]>,
+    ctx: &trixdb_ir::EvalCtx<'_>,
 ) -> Result<Value, DbError> {
-    let value = args[0].eval(row, aggregate_values)?;
+    let value = args[0].eval_ctx(row, ctx)?;
     if value.is_null() {
         return Ok(Value::Null);
     }
     let format = if args.len() == 2 {
-        match args[1].eval(row, aggregate_values)? {
+        match args[1].eval_ctx(row, ctx)? {
             Value::Null => return Ok(Value::Null),
             Value::Varchar(s) => Some(s),
             other => {
@@ -1409,10 +1409,10 @@ fn days_in_month(year: i32, month: u32) -> u32 {
 fn eval_add_months(
     args: &[BoundExpr],
     row: &Row,
-    aggregate_values: Option<&[Value]>,
+    ctx: &trixdb_ir::EvalCtx<'_>,
 ) -> Result<Value, DbError> {
-    let d = args[0].eval(row, aggregate_values)?;
-    let n = args[1].eval(row, aggregate_values)?;
+    let d = args[0].eval_ctx(row, ctx)?;
+    let n = args[1].eval_ctx(row, ctx)?;
     if d.is_null() || n.is_null() {
         return Ok(Value::Null);
     }
@@ -1450,9 +1450,9 @@ fn eval_last_day(
     strip_time: bool,
     arg: &BoundExpr,
     row: &Row,
-    aggregate_values: Option<&[Value]>,
+    ctx: &trixdb_ir::EvalCtx<'_>,
 ) -> Result<Value, DbError> {
-    let d = arg.eval(row, aggregate_values)?;
+    let d = arg.eval_ctx(row, ctx)?;
     if d.is_null() {
         return Ok(Value::Null);
     }
@@ -1473,9 +1473,9 @@ fn eval_extract(
     field: ExtractField,
     arg: &BoundExpr,
     row: &Row,
-    aggregate_values: Option<&[Value]>,
+    ctx: &trixdb_ir::EvalCtx<'_>,
 ) -> Result<Value, DbError> {
-    let d = arg.eval(row, aggregate_values)?;
+    let d = arg.eval_ctx(row, ctx)?;
     if d.is_null() {
         return Ok(Value::Null);
     }
@@ -1525,10 +1525,10 @@ fn eval_date_add_days(
     subtract: bool,
     args: &[BoundExpr],
     row: &Row,
-    aggregate_values: Option<&[Value]>,
+    ctx: &trixdb_ir::EvalCtx<'_>,
 ) -> Result<Value, DbError> {
-    let d = args[0].eval(row, aggregate_values)?;
-    let n = args[1].eval(row, aggregate_values)?;
+    let d = args[0].eval_ctx(row, ctx)?;
+    let n = args[1].eval_ctx(row, ctx)?;
     if d.is_null() || n.is_null() {
         return Ok(Value::Null);
     }
@@ -1588,10 +1588,10 @@ fn eval_date_add_days(
 fn eval_date_diff_days(
     args: &[BoundExpr],
     row: &Row,
-    aggregate_values: Option<&[Value]>,
+    ctx: &trixdb_ir::EvalCtx<'_>,
 ) -> Result<Value, DbError> {
-    let left = args[0].eval(row, aggregate_values)?;
-    let right = args[1].eval(row, aggregate_values)?;
+    let left = args[0].eval_ctx(row, ctx)?;
+    let right = args[1].eval_ctx(row, ctx)?;
     if left.is_null() || right.is_null() {
         return Ok(Value::Null);
     }

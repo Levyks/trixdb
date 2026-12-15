@@ -216,6 +216,48 @@ pub fn encode_row_key_scratch(
     Ok(())
 }
 
+/// Encode a primary-key tuple (one value per primary-key column, in key
+/// order) with the same canonicalization as a full-row write.
+pub fn row_key_for_pk_values(table: &TableDef, pk_values: &[Value]) -> Result<Vec<u8>, DbError> {
+    if pk_values.len() != table.primary_key.len() {
+        return Err(DbError::Internal(format!(
+            "primary key of {} has {} columns, but {} values were supplied",
+            table.qualified_name(),
+            table.primary_key.len(),
+            pk_values.len()
+        )));
+    }
+    if let [pk_idx] = table.primary_key.as_slice() {
+        let value = &pk_values[0];
+        if value.is_null() {
+            return Err(pk_null(table, *pk_idx));
+        }
+        if let (trixdb_core::DataType::Int64, Value::Int64(id)) =
+            (&table.columns[*pk_idx].data_type, value)
+        {
+            return Ok(key_codec::row_key_i64_buf(table.id, *id).to_vec());
+        }
+        let canon = key_codec::canonical_key_value(&table.columns[*pk_idx].data_type, value)?;
+        let mut key = Vec::new();
+        key_codec::row_key_into(table.id, std::slice::from_ref(&canon), &mut key);
+        return Ok(key);
+    }
+    let mut canonical = Vec::with_capacity(pk_values.len());
+    for (ordinal, &col_idx) in table.primary_key.iter().enumerate() {
+        let value = &pk_values[ordinal];
+        if value.is_null() {
+            return Err(pk_null(table, col_idx));
+        }
+        canonical.push(key_codec::canonical_key_value(
+            &table.columns[col_idx].data_type,
+            value,
+        )?);
+    }
+    let mut key = Vec::new();
+    key_codec::row_key_into(table.id, &canonical, &mut key);
+    Ok(key)
+}
+
 /// Decode only the specified `col_indices` (in the requested order) into `out`,
 /// skipping deserialization of unused columns and reusing `out`'s existing
 /// buffer capacity across rows.

@@ -212,6 +212,7 @@ pub(crate) fn build_subquery_specs(
             for_update: None,
             cte_rows: &[],
             rights: ctx.rights.clone(),
+            slots: None,
         };
         let probe_usage = analyze_query_column_usage(&capture.query, ctx.config.dialect);
         let probe_logical = bind::bind_query(&capture.query, &probe_ctx, &probe_usage)?;

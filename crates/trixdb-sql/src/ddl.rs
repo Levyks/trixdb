@@ -44,9 +44,10 @@ use crate::parser::PartitionClause;
 use crate::planner::{
     ReadContext, collect_planned_maybe_deferred, object_name_parts, plan_query, resolve_schema_name,
 };
-use crate::rowstore::{
-    delete_row_and_indexes, drop_partition_data_and_metadata, partitions_for_scan, scan_table_rows,
-    write_row_and_indexes_visible,
+use crate::rowstore::{drop_partition_data_and_metadata, partitions_for_scan, scan_table_rows};
+use trixdb_executor::{
+    publish_visible_row as write_row_and_indexes_visible,
+    remove_visible_row as delete_row_and_indexes,
 };
 use crate::values::{coerce_value, convert_data_type};
 
@@ -818,6 +819,7 @@ pub fn create_table_as_select(
             for_update: None,
             cte_rows: &[],
             rights: std::sync::Arc::clone(rights),
+            slots: None,
         };
         let (schema_meta, rows, deferred) = collect_planned_maybe_deferred(query, &ctx)?;
         let rows = match deferred {
@@ -1368,6 +1370,7 @@ pub fn create_view(
             for_update: None,
             cte_rows: &[],
             rights: std::sync::Arc::clone(rights),
+            slots: None,
         };
         let planned = plan_query(&create.query, &ctx)?;
         if planned.deferred.is_some() {
