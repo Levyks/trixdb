@@ -165,6 +165,7 @@ DELETE FROM del_all
 
 -- case: insert_with_default_and_explicit_mix
 -- source: dml::insert_with_default_and_explicit_mix
+-- clock: mix_demo.created
 -- setup: CREATE TABLE mix_demo (id NUMBER, created DATE DEFAULT SYSDATE, note VARCHAR2(20) DEFAULT 'auto')
 -- setup: INSERT INTO mix_demo (id, note) VALUES (1, 'explicit')
 -- setup: INSERT INTO mix_demo (id) VALUES (2)

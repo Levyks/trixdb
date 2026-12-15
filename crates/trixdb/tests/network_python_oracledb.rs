@@ -1,9 +1,10 @@
 #![cfg(feature = "tns")]
 use std::process::Command;
 
-use trixdb::Database;
+#[path = "support/facade.rs"]
+mod facade;
 
-fn python_probe(port: u16) -> Result<String, String> {
+fn python_probe(port: u16, user: &str, password: &str) -> Result<String, String> {
     let script = r#"
 import sys
 import datetime
@@ -14,7 +15,7 @@ except Exception as exc:
     sys.exit(0)
 
 dsn = f'127.0.0.1:{sys.argv[1]}/TRIXDB'
-conn = oracledb.connect(user='scott', password='trixdb', dsn=dsn)
+conn = oracledb.connect(user=sys.argv[2], password=sys.argv[3], dsn=dsn)
 cur = conn.cursor()
 cur.execute('SELECT 1 FROM DUAL')
 one = cur.fetchone()
@@ -47,6 +48,8 @@ print('RESULT', repr(one), repr(name), 'TYPES_OK')
         .arg("-c")
         .arg(script)
         .arg(port.to_string())
+        .arg(user)
+        .arg(password)
         .output()
         .map_err(|e| format!("python could not start: {e}"))?;
     let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
@@ -63,11 +66,15 @@ print('RESULT', repr(one), repr(name), 'TYPES_OK')
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn python_oracledb_thin_connects_and_executes() {
-    let db = Database::in_memory().unwrap();
+    let db = facade::developer_database();
     let listener = db.serve_tns("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().port();
 
-    let output = match python_probe(port) {
+    let output = match python_probe(
+        port,
+        facade::accounts::DEVELOPER,
+        facade::accounts::DEVELOPER_PASSWORD,
+    ) {
         Ok(output) => output,
         Err(error) => panic!("python-oracledb probe failed: {error}"),
     };

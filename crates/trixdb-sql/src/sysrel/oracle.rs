@@ -1177,7 +1177,7 @@ impl OracleCursor {
         projection: Option<&[usize]>,
     ) -> Result<Self, DbError> {
         let user = session_user(ctx.session);
-        let access = scan_access(catalog, user, ctx.principal)?;
+        let access = scan_access(catalog, &ctx.rights)?;
         let scope = table.scope();
         if scope == ViewScope::Dba
             && let Some(ref acc) = access

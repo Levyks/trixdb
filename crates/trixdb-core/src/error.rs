@@ -257,6 +257,9 @@ pub enum DbError {
     /// not run.
     #[error("session is poisoned: statement atomicity could not be proved; roll back the transaction before continuing")]
     SessionPoisoned,
+    /// GRANT named a procedure, function or package that does not exist.
+    #[error("program unit does not exist: {0}")]
+    ProgramUnitNotFound(String),
     /// ROLLBACK TO or RELEASE named a savepoint that does not exist.
     #[error("savepoint {0} does not exist")]
     SavepointMissing(String),
@@ -372,6 +375,12 @@ pub enum Rule {
     IndexEnforcesKey(String),
     /// A primary-key column cannot be made nullable.
     PrimaryKeyColumnNull(String),
+    /// Transaction control, an implicit commit or DDL inside a trigger. Names
+    /// the construct (`COMMIT`, `ROLLBACK`, `SET SAVEPOINT`, `SET TRANSACTION`).
+    TransactionControlInTrigger(String),
+    /// Statistics cannot be gathered: insufficient privileges or the table
+    /// does not exist.
+    StatisticsUnavailable { schema: String, name: String },
 }
 
 impl std::fmt::Display for Rule {
@@ -463,6 +472,13 @@ impl std::fmt::Display for Rule {
             Self::PrimaryKeyColumnNull(c) => {
                 write!(f, "column {c} is part of primary key and cannot be NULL")
             }
+            Self::TransactionControlInTrigger(what) => {
+                write!(f, "cannot {what} in a trigger")
+            }
+            Self::StatisticsUnavailable { schema, name } => write!(
+                f,
+                "Unable to analyze TABLE \"{schema}\".\"{name}\", insufficient privileges or does not exist"
+            ),
             Self::PivotAggregate => {
                 f.write_str("expect aggregate function inside pivot operation")
             }

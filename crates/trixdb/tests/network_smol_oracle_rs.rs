@@ -6,7 +6,10 @@ use std::sync::mpsc;
 use std::time::Duration;
 
 use oracle_rs::{Config as OracleConfig, Connection as OracleConnection, Value as OracleValue};
-use trixdb::{Database, SmolRuntime};
+use trixdb::SmolRuntime;
+
+#[path = "support/facade.rs"]
+mod facade;
 
 fn row_i64(row: &oracle_rs::Row, index: usize) -> Option<i64> {
     match row.get(index)? {
@@ -24,8 +27,8 @@ async fn connect(port: u16) -> OracleConnection {
             "127.0.0.1",
             port,
             "TRIXDB",
-            "scott",
-            "trixdb",
+            facade::accounts::DEVELOPER,
+            facade::accounts::DEVELOPER_PASSWORD,
         ))
         .await
         {
@@ -49,7 +52,7 @@ fn smol_runtime_serves_oracle_rs_end_to_end() {
         // threads or LocalExecutor+block_on; smol::spawn uses the global multi-threaded
         // smol executor automatically).
         smol::block_on(async move {
-            let db = Database::in_memory().unwrap();
+            let db = facade::developer_database();
             let handle = db
                 .serve_tns_with_runtime("127.0.0.1:0", SmolRuntime)
                 .await

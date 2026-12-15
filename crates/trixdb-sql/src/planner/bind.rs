@@ -2,7 +2,7 @@
 //! type checking, and subquery capture) with zero storage or executor coupling.
 
 use crate::expr::{ScalarFunc, HierarchyPath, WindowOrderKey};
-use crate::planner::logical::HierarchyExtras;
+use crate::expr::HierarchyExtras;
 use crate::executor::{FetchCount, FetchWindow};
 use trixdb_core::Decimal;
 use std::collections::BTreeMap;
@@ -27,7 +27,7 @@ use crate::ident::{fold_unquoted, normalize_ident};
 
 use super::logical::{
     LogicalConjunct, LogicalPlan, LogicalQuery, LogicalRightJoinCandidate, LogicalSetOpKind,
-    LogicalSortKey, LogicalSubqueryBatch, LogicalSysRelScan, LogicalTableScan, LogicalViewScan,
+    LogicalSubqueryBatch, LogicalSysRelScan, LogicalTableScan, LogicalViewScan,
 };
 use super::subquery::{expr_has_subquery_syntax, map_bound_children_pub};
 use super::{
@@ -272,7 +272,7 @@ fn bind_query_impl<'t>(
                     bound_expr
                 };
                 let desc = order.options.asc == Some(false);
-                keys.push(LogicalSortKey {
+                keys.push(crate::expr::SortKey {
                     expr,
                     desc,
                     nulls_first: order
@@ -1863,7 +1863,7 @@ fn build_using_predicate(
                 index: l,
                 data_type: left.columns[l].data_type.clone(),
             }),
-            op: BinaryOperator::Eq,
+            op: trixdb_ir::BinaryOp::Eq,
             right: Box::new(BoundExpr::Column {
                 index: r,
                 data_type: right.columns[r - left_width].data_type.clone(),
@@ -1873,7 +1873,7 @@ fn build_using_predicate(
             None => equality,
             Some(existing) => BoundExpr::Binary {
                 left: Box::new(existing),
-                op: BinaryOperator::And,
+                op: trixdb_ir::BinaryOp::And,
                 right: Box::new(equality),
             },
         });
@@ -2230,7 +2230,6 @@ fn bind_table_factor<'t>(
             layout: &parsed.bind_layout,
             partition_trace: ctx.partition_trace,
             explain_only: ctx.explain_only,
-            principal: ctx.principal,
             view_path: &view_path,
             instr: ctx.instr.clone(),
             cancel: ctx.cancel.clone(),
@@ -2241,6 +2240,9 @@ fn bind_table_factor<'t>(
             pending_stat_churn: ctx.pending_stat_churn,
             for_update: None,
             cte_rows: &[],
+            // A view runs with its owner's rights: stored functions in its
+            // body need EXECUTE for the owner, not for the caller.
+            rights: ctx.rights.definer(&view.schema),
         };
         let view_usage = analyze_query_column_usage(&query, child_ctx.config.dialect);
         let inner = bind_query(&query, &child_ctx, &view_usage)

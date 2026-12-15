@@ -105,23 +105,21 @@ async fn run() -> Result<()> {
         "CREATE TABLE bench_big (id NUMBER PRIMARY KEY, amount NUMBER, label VARCHAR2(40))",
         "CREATE TABLE bench_scratch (id NUMBER PRIMARY KEY, amount NUMBER, label VARCHAR2(40))",
     ] {
-        session.execute(sql, &[]).await?;
+        session.execute(sql, &[])?;
     }
-    session.commit().await?;
+    session.commit()?;
 
     // ---- seed bench_small ----
     let seed = Instant::now();
     let insert_small = session
-        .prepare("INSERT INTO bench_small VALUES (?, ?, ?)")
-        .await?;
+        .prepare("INSERT INTO bench_small VALUES (?, ?, ?)")?;
     let mut base = 1i64;
     while base <= SMALL_ROWS {
         let rows = batch_rows(base, 500.min(SMALL_ROWS - base + 1), "label");
         session
             .execute_many(&insert_small, &rows)
-            .await
             .map_err(|e| anyhow::anyhow!(e.error.to_string()))?;
-        session.commit().await?;
+        session.commit()?;
         base += 500;
     }
     println!("seeded bench_small in {:?}", seed.elapsed());
@@ -129,17 +127,15 @@ async fn run() -> Result<()> {
     // ---- seed bench_big ----
     let seed = Instant::now();
     let insert_big = session
-        .prepare("INSERT INTO bench_big VALUES (?, ?, ?)")
-        .await?;
+        .prepare("INSERT INTO bench_big VALUES (?, ?, ?)")?;
     let rows_total = big_rows();
     let mut base = 1i64;
     while base <= rows_total {
         let rows = batch_rows(base, 1000.min(rows_total - base + 1), "big-label");
         session
             .execute_many(&insert_big, &rows)
-            .await
             .map_err(|e| anyhow::anyhow!(e.error.to_string()))?;
-        session.commit().await?;
+        session.commit()?;
         base += 1000;
     }
     println!(
@@ -160,8 +156,7 @@ async fn run() -> Result<()> {
             .execute(
                 "SELECT amount, label FROM bench_small WHERE id = :1",
                 &[Value::Int64(key)],
-            )
-            .await?;
+            )?;
         let Outcome::Rows(rows) = outcome.outcome else {
             panic!("point select returned no rows")
         };
@@ -187,9 +182,8 @@ async fn run() -> Result<()> {
                     Value::Int64(4242),
                     Value::Varchar("scratch".into()),
                 ],
-            )
-            .await?;
-        session.commit().await?;
+            )?;
+        session.commit()?;
         if i >= 200 {
             stats.record(started);
         }
@@ -205,9 +199,8 @@ async fn run() -> Result<()> {
             .execute(
                 "UPDATE bench_small SET amount = amount + 1 WHERE id = :1",
                 &[Value::Int64(key)],
-            )
-            .await?;
-        session.commit().await?;
+            )?;
+        session.commit()?;
         if i >= 200 {
             stats.record(started);
         }
@@ -216,8 +209,7 @@ async fn run() -> Result<()> {
 
     // ---- throughput: bulk insert rows/sec ----
     let insert_scratch = session
-        .prepare("INSERT INTO bench_scratch VALUES (?, ?, ?)")
-        .await?;
+        .prepare("INSERT INTO bench_scratch VALUES (?, ?, ?)")?;
     let mut stats = Stats::new();
     let mut bulk_rows_total = 0u64;
     for i in 0..heavy + 3 {
@@ -226,9 +218,8 @@ async fn run() -> Result<()> {
         let started = Instant::now();
         session
             .execute_many(&insert_scratch, &rows)
-            .await
             .map_err(|e| anyhow::anyhow!(e.error.to_string()))?;
-        session.commit().await?;
+        session.commit()?;
         if i >= 3 {
             stats.record(started);
             bulk_rows_total += 1000;
@@ -251,8 +242,7 @@ async fn run() -> Result<()> {
     for i in 0..heavy + 3 {
         let started = Instant::now();
         let outcome = session
-            .execute("SELECT COUNT(*) FROM bench_big", &[])
-            .await?;
+            .execute("SELECT COUNT(*) FROM bench_big", &[])?;
         let Outcome::Rows(rows) = outcome.outcome else {
             panic!("count returned no rows")
         };
@@ -273,8 +263,7 @@ async fn run() -> Result<()> {
     for i in 0..heavy + 3 {
         let started = Instant::now();
         let outcome = session
-            .execute("SELECT SUM(amount) FROM bench_big", &[])
-            .await?;
+            .execute("SELECT SUM(amount) FROM bench_big", &[])?;
         let Outcome::Rows(rows) = outcome.outcome else {
             panic!("sum returned no rows")
         };
@@ -293,8 +282,7 @@ async fn run() -> Result<()> {
             .execute(
                 "SELECT id, amount FROM bench_big ORDER BY id DESC FETCH FIRST 10 ROWS ONLY",
                 &[],
-            )
-            .await?;
+            )?;
         let Outcome::Rows(rows) = outcome.outcome else {
             panic!("ordered scan returned no rows")
         };

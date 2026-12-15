@@ -30,7 +30,7 @@ pub(crate) struct LogicalLockSpec {
 #[derive(Debug, Clone)]
 pub(crate) struct LogicalQuery {
     pub(crate) body: Box<LogicalPlan>,
-    pub(crate) order_by: Option<Vec<LogicalSortKey>>,
+    pub(crate) order_by: Option<Vec<SortKey>>,
     pub(crate) carry_input_for_order: bool,
     pub(crate) output_schema: Vec<ColumnMeta>,
     pub(crate) projection: Vec<BoundExpr>,
@@ -44,12 +44,7 @@ pub(crate) struct LogicalQuery {
     pub(crate) locks: Option<LogicalLockSpec>,
 }
 
-#[derive(Debug, Clone)]
-pub(crate) struct LogicalSortKey {
-    pub(crate) expr: BoundExpr,
-    pub(crate) desc: bool,
-    pub(crate) nulls_first: bool,
-}
+use crate::expr::SortKey;
 
 /// Subquery captures waiting to be lowered into demand-driven runtime evaluators.
 #[derive(Debug, Clone)]
@@ -119,14 +114,7 @@ pub(crate) struct LogicalConjunct {
     pub(crate) expr: BoundExpr,
 }
 
-/// The parts of a hierarchical query beyond its connect condition.
-#[derive(Debug, Clone)]
-pub(crate) struct HierarchyExtras {
-    pub siblings: Vec<crate::expr::WindowOrderKey>,
-    pub paths: Vec<crate::expr::HierarchyPath>,
-    /// Whether `CONNECT_BY_ISLEAF` or `CONNECT_BY_ISCYCLE` is referenced.
-    pub wants_leaf: bool,
-}
+use crate::expr::HierarchyExtras;
 
 #[derive(Debug, Clone)]
 pub(crate) enum LogicalPlan {

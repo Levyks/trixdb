@@ -4,7 +4,6 @@ use std::collections::VecDeque;
 
 use trixdb_core::{Decimal, ColumnMeta, DbError, Row, Value};
 
-use crate::expr::BoundExpr;
 use trixdb_core::numeric::NumericDomain;
 use super::{
     Executor, FxHashMap, OperatorLimits, RowBuf, estimate_row_bytes,
@@ -237,14 +236,7 @@ impl Executor for SetOpExec {
     }
 }
 
-#[derive(Debug, Clone)]
-pub struct SortKey {
-    pub expr: BoundExpr,
-    pub desc: bool,
-    /// NULL placement resolved once at plan time: explicit NULLS FIRST/LAST
-    /// wins, otherwise the session dialect default applies (D3.4).
-    pub nulls_first: bool,
-}
+use crate::expr::SortKey;
 
 /// How many rows of a sorted result `FETCH FIRST` keeps.
 #[derive(Debug, Clone, Copy)]

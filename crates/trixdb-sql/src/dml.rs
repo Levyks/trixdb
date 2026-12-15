@@ -63,6 +63,9 @@ pub struct WriteEnv<'a> {
     /// processing. `None` for nested trigger statements, whose inner rows are
     /// not rows of the statement the client sent.
     pub(crate) fault_row: Option<&'a std::cell::Cell<Option<u64>>>,
+    /// The rights the statement runs with: what stored functions called from
+    /// its expressions, subqueries and source queries run under.
+    pub(crate) rights: std::sync::Arc<crate::rights::RightsContext>,
 }
 
 impl WriteEnv<'_> {
@@ -169,6 +172,7 @@ pub(crate) fn insert_tracked(
         target_columns.len(),
         sequence_currval,
         env.cancel.clone(),
+        env.rights.clone(),
     )?;
     // VALUES expressions evaluate here — once per row at the async boundary —
     // so sequence references allocate exactly once per inserted row in
@@ -636,6 +640,7 @@ fn insert_input_rows(
     width: usize,
     sequence_currval: &mut crate::seqproj::SequenceCurrval,
     cancel: trixdb_core::cancel::Cancel,
+    rights: std::sync::Arc<crate::rights::RightsContext>,
 ) -> Result<InsertInputRows, DbError> {
     let Some(source) = &insert.source else {
         if width == 0 {
@@ -705,7 +710,6 @@ fn insert_input_rows(
                 layout,
                 partition_trace: None,
                 explain_only: false,
-            principal: None,
                 instr: None,
                 view_path: &[],
                 cancel,
@@ -716,6 +720,7 @@ fn insert_input_rows(
                 pending_stat_churn: None,
                 for_update: None,
                 cte_rows: &[],
+                rights: rights.clone(),
             };
             let (schema, rows, deferred) = collect_planned_maybe_deferred(source, &ctx)?;
             if schema.len() != width {
@@ -907,6 +912,7 @@ pub(crate) fn update_tracked(
             binds,
             layout,
             &env.cancel,
+            env.rights.clone(),
         )?),
     };
     // A view of its own, released before the first write.
@@ -1059,8 +1065,12 @@ pub fn delete(
     delete: &Delete,
     cancel: &trixdb_core::cancel::Cancel,
 ) -> Result<u64, DbError> {
+    // The embedded API has no session behind it: the embedded owner.
+    let rights = crate::rights::RightsContext::trusted(std::sync::Arc::new(
+        catalog.with_security_of(catalog),
+    ));
     let (table_id, affected) =
-        delete_tracked(txn, catalog, config, inputs, delete, cancel, None, None)?;
+        delete_tracked(txn, catalog, config, inputs, delete, cancel, None, None, rights)?;
     catalog.statistics().note_churn(table_id, affected);
     Ok(affected)
 }
@@ -1075,6 +1085,7 @@ pub(crate) fn delete_tracked(
     cancel: &trixdb_core::cancel::Cancel,
     read_committed_ctx: Option<(&Storage, u64, &std::sync::atomic::AtomicBool)>,
     trigger_driver: Option<&dyn crate::trigger::TriggerDriver>,
+    rights: std::sync::Arc<crate::rights::RightsContext>,
 ) -> Result<(u32, u64), DbError> {
     let binds = inputs.values;
     let layout = inputs.layout;
@@ -1126,6 +1137,7 @@ pub(crate) fn delete_tracked(
             binds,
             layout,
             cancel,
+            rights,
         )?),
     };
     // A view of its own, released before the first write.
@@ -1385,7 +1397,7 @@ fn strip_subquery_conjuncts(expr: &BoundExpr) -> Option<BoundExpr> {
     match expr {
         BoundExpr::Binary {
             left,
-            op: sqlparser::ast::BinaryOperator::And,
+            op: trixdb_ir::BinaryOp::And,
             right,
         } => match (
             strip_subquery_conjuncts(left),
@@ -1393,7 +1405,7 @@ fn strip_subquery_conjuncts(expr: &BoundExpr) -> Option<BoundExpr> {
         ) {
             (Some(l), Some(r)) => Some(BoundExpr::Binary {
                 left: Box::new(l),
-                op: sqlparser::ast::BinaryOperator::And,
+                op: trixdb_ir::BinaryOp::And,
                 right: Box::new(r),
             }),
             (Some(l), None) => Some(l),
@@ -1409,7 +1421,7 @@ fn strip_subquery_conjuncts(expr: &BoundExpr) -> Option<BoundExpr> {
 /// Reuses the statement transaction and a pre-mutation frozen read view so
 /// subqueries observe statement-start consistency without needing a side txn.
 struct DmlSubqueryEval<'a> {
-    specs: Vec<crate::executor::ScalarSubquerySpec>,
+    specs: Vec<crate::subquery_runner::ScalarSubquerySpec>,
     frozen: &'a std::sync::Arc<FrozenReadView>,
     catalog_pin: std::sync::Arc<crate::catalog::CatalogState>,
     storage: Option<&'a Storage>,
@@ -1417,6 +1429,7 @@ struct DmlSubqueryEval<'a> {
     binds: &'a [Value],
     layout: &'a crate::params::BindLayout,
     cancel: &'a trixdb_core::cancel::Cancel,
+    rights: std::sync::Arc<crate::rights::RightsContext>,
     scalar_cache: Vec<Option<Value>>,
     list_cache: Vec<Option<Vec<Value>>>,
 }
@@ -1433,6 +1446,7 @@ impl<'a> DmlSubqueryEval<'a> {
         binds: &'a [Value],
         layout: &'a crate::params::BindLayout,
         cancel: &'a trixdb_core::cancel::Cancel,
+        rights: std::sync::Arc<crate::rights::RightsContext>,
     ) -> Result<Self, DbError> {
         let catalog_pin = std::sync::Arc::new(catalog.with_security_of(catalog));
         let mut specs = Vec::with_capacity(captures.len());
@@ -1447,7 +1461,6 @@ impl<'a> DmlSubqueryEval<'a> {
                 layout,
                 partition_trace: None,
                 explain_only: true,
-            principal: None,
                 view_path: &[],
                 instr: None,
                 cancel: cancel.clone(),
@@ -1458,6 +1471,7 @@ impl<'a> DmlSubqueryEval<'a> {
                 pending_stat_churn: None,
                 for_update: None,
                 cte_rows: &[],
+                rights: rights.clone(),
             };
             let usage = analyze_query_column_usage(&capture.query, config.dialect);
             let probe_logical = crate::planner::bind::bind_query(&capture.query, &probe_ctx, &usage)?;
@@ -1481,7 +1495,7 @@ impl<'a> DmlSubqueryEval<'a> {
                 )
                 .map(std::sync::Arc::new)
             };
-            specs.push(crate::executor::ScalarSubquerySpec {
+            specs.push(crate::subquery_runner::ScalarSubquerySpec {
                 routine: None,
                 query: (*capture.query).clone(),
                 outer_scope: capture.outer_scope.clone(),
@@ -1503,6 +1517,7 @@ impl<'a> DmlSubqueryEval<'a> {
             binds,
             layout,
             cancel,
+            rights,
             scalar_cache: vec![None; n],
             list_cache: vec![None; n],
         })
@@ -1563,7 +1578,6 @@ impl<'a> DmlSubqueryEval<'a> {
                 layout: self.layout,
                 partition_trace: None,
                 explain_only: false,
-            principal: None,
                 view_path: &[],
                 instr: None,
                 cancel: self.cancel.clone(),
@@ -1574,6 +1588,7 @@ impl<'a> DmlSubqueryEval<'a> {
                 pending_stat_churn: None,
                 for_update: None,
                 cte_rows: &[],
+                rights: self.rights.clone(),
             };
             let planned =
                 plan_query_with_column_usage(&spec.query, &ctx, &spec.column_usage)?;
@@ -1620,7 +1635,6 @@ impl<'a> DmlSubqueryEval<'a> {
             layout: self.layout,
             partition_trace: None,
             explain_only: false,
-            principal: None,
             view_path: &[],
             instr: None,
             cancel: self.cancel.clone(),
@@ -1631,6 +1645,7 @@ impl<'a> DmlSubqueryEval<'a> {
             pending_stat_churn: None,
             for_update: None,
             cte_rows: &[],
+            rights: self.rights.clone(),
         };
         let planned = plan_query_with_column_usage(&spec.query, &ctx, &spec.column_usage)?;
         let mut limits = crate::executor::OperatorLimits::new(
@@ -1693,7 +1708,7 @@ impl<'a> DmlSubqueryEval<'a> {
             }
             BoundExpr::Binary {
                 left,
-                op: sqlparser::ast::BinaryOperator::And,
+                op: trixdb_ir::BinaryOp::And,
                 right,
             } => {
                 let l = self.eval(txn, left, row)?;
@@ -1709,7 +1724,7 @@ impl<'a> DmlSubqueryEval<'a> {
             }
             BoundExpr::Binary {
                 left,
-                op: sqlparser::ast::BinaryOperator::Or,
+                op: trixdb_ir::BinaryOp::Or,
                 right,
             } => {
                 let l = self.eval(txn, left, row)?;
@@ -2015,6 +2030,7 @@ fn materialize_merge_source(
     inputs: crate::params::BindInputs<'_>,
     sequence_currval: &mut crate::seqproj::SequenceCurrval,
     cancel: &trixdb_core::cancel::Cancel,
+    rights: &std::sync::Arc<crate::rights::RightsContext>,
 ) -> Result<MergeSource, DbError> {
     let dummy_parsed = parse_statement("SELECT * FROM DUAL", config.dialect)?;
     let Statement::Query(mut dummy_query) = dummy_parsed.statement else {
@@ -2053,7 +2069,6 @@ fn materialize_merge_source(
         layout: inputs.layout,
         partition_trace: None,
         explain_only: false,
-            principal: None,
         view_path: &[],
         instr: None,
         cancel: cancel.clone(),
@@ -2064,6 +2079,7 @@ fn materialize_merge_source(
         pending_stat_churn: None,
         for_update: None,
         cte_rows: &[],
+        rights: std::sync::Arc::clone(rights),
     };
     let (schema, rows, deferred) = collect_planned_maybe_deferred(&dummy_query, &ctx)?;
     let rows = match deferred {
@@ -2142,6 +2158,7 @@ pub(crate) fn merge_tracked(
         inputs,
         sequence_currval,
         &env.cancel,
+        &env.rights,
     )?;
     let source_scope = Scope {
         columns: source_schema
@@ -2340,6 +2357,7 @@ pub(crate) fn merge_tracked(
             inputs.values,
             inputs.layout,
             &env.cancel,
+            env.rights.clone(),
         )?)
     };
 
@@ -3018,7 +3036,6 @@ pub(crate) fn try_execute_insert_all(
         layout: effective_layout,
         partition_trace: None,
         explain_only: false,
-            principal: None,
         view_path: &[],
         instr: None,
         cancel: env.cancel.clone(),
@@ -3029,6 +3046,7 @@ pub(crate) fn try_execute_insert_all(
         pending_stat_churn: None,
         for_update: None,
         cte_rows: &[],
+        rights: env.rights.clone(),
     };
     let (schema, source_rows, deferred) = collect_planned_maybe_deferred(source_query, &read_ctx)?;
     let source_rows = match deferred {
@@ -3129,6 +3147,7 @@ pub(crate) fn try_execute_insert_all(
             binds,
             effective_layout,
             &env.cancel,
+            env.rights.clone(),
         )?)
     };
 

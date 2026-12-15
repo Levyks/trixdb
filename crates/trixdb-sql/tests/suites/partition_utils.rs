@@ -2,8 +2,9 @@ use sqlparser::ast::{Expr, SetExpr, Statement};
 use sqlparser::dialect::GenericDialect;
 use sqlparser::parser::Parser;
 use trixdb_core::{IntervalUnit, PartitionMeta};
+use trixdb_ir::CompareOp;
 use trixdb_sql::partition::{
-    CompareOp, MICROS_PER_DAY, MICROS_PER_HOUR, TimestampComparison, add_interval,
+    MICROS_PER_DAY, MICROS_PER_HOUR, TimestampComparison, add_interval,
     anchored_bucket_bounds, bounds_from_comparisons, bucket_bounds, expired_partitions,
     extract_partition_bounds, parse_timestamp_literal_micros, partition_name, prune_partitions,
     retention_cutoff, subtract_interval,

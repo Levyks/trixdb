@@ -23,6 +23,7 @@ smol = "2"
 tempfile = "3"
 chrono.workspace = true
 oracle-rs = "0.1"
+mysql_async = { version = "0.36", default-features = false, features = ["default-rustls"] }
 
 [features]
 default = ["redb"]

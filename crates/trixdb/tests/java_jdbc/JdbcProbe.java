@@ -15,11 +15,11 @@ public class JdbcProbe {
     }
 
     public static void main(String[] args) throws Exception {
-        if (args.length != 1) {
-            throw new IllegalArgumentException("usage: JdbcProbe <port>");
+        if (args.length != 3) {
+            throw new IllegalArgumentException("usage: JdbcProbe <port> <user> <password>");
         }
         String url = "jdbc:oracle:thin:@//127.0.0.1:" + args[0] + "/TRIXDB";
-        try (Connection conn = DriverManager.getConnection(url, "scott", "trixdb")) {
+        try (Connection conn = DriverManager.getConnection(url, args[1], args[2])) {
             conn.setAutoCommit(false);
             try (Statement stmt = conn.createStatement();
                  ResultSet rs = stmt.executeQuery("SELECT 1 FROM DUAL")) {

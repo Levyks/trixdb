@@ -52,6 +52,27 @@ impl Effects {
         }
     }
 
+    /// Runs stored code and nothing the code does not itself do: the effect of
+    /// an anonymous block or `CALL`. Each statement inside is admitted on its
+    /// own, so a restriction applies to what the code writes and not to the
+    /// fact that it ran.
+    pub const fn code() -> Effects {
+        Effects {
+            invokes_code: true,
+            ..Self::NONE
+        }
+    }
+
+    /// Gathers optimizer statistics (`ANALYZE`, `DBMS_STATS`). They are
+    /// published in memory and nothing is written to storage, so no session or
+    /// transaction restriction applies; it reads the table.
+    pub const fn statistics() -> Effects {
+        Effects {
+            reads: true,
+            ..Self::NONE
+        }
+    }
+
     /// A definition change.
     pub const fn schema() -> Effects {
         Effects {
@@ -125,8 +146,13 @@ pub fn classify(statement: &Statement) -> Effects {
             inner.reads = true;
             inner
         }
-        // Definitions. ANALYZE publishes optimizer statistics, which Oracle
-        // treats as a dictionary change.
+        // ANALYZE and DBMS_STATS gather the same in-memory statistics and are
+        // admitted the same way: allowed in a read-only session. Oracle treats
+        // ANALYZE as DDL (an implicit commit); this engine writes nothing, so
+        // there is nothing to commit and none is run. No live reference run
+        // covers that difference.
+        Statement::Analyze(_) => Effects::statistics(),
+        // Definitions.
         Statement::CreateTable(_)
         | Statement::CreateView(_)
         | Statement::CreateIndex(_)
@@ -135,8 +161,7 @@ pub fn classify(statement: &Statement) -> Effects {
         | Statement::CreateSchema { .. }
         | Statement::Drop { .. }
         | Statement::AlterTable(_)
-        | Statement::Truncate(_)
-        | Statement::Analyze(_) => Effects::schema(),
+        | Statement::Truncate(_) => Effects::schema(),
         _ => Effects::write(),
     }
 }

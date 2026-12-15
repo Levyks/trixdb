@@ -694,14 +694,14 @@ impl IndexedNestedLoopExec {
                     index: *right_key,
                     data_type: self.table.columns[*right_key].data_type.clone(),
                 }),
-                op: sqlparser::ast::BinaryOperator::Eq,
+                op: trixdb_ir::BinaryOp::Eq,
                 right: Box::new(BoundExpr::Literal(value.clone())),
             };
             predicate = match predicate {
                 None => Some(equality),
                 Some(existing) => Some(BoundExpr::Binary {
                     left: Box::new(existing),
-                    op: sqlparser::ast::BinaryOperator::And,
+                    op: trixdb_ir::BinaryOp::And,
                     right: Box::new(equality),
                 }),
             };
@@ -1354,7 +1354,7 @@ fn eval_split_truth(
     left: &[Value],
     right: &[Value],
 ) -> Result<SplitTruth, DbError> {
-    use sqlparser::ast::BinaryOperator;
+    use trixdb_ir::BinaryOp;
     match expr {
         BoundExpr::IsNull { expr, negated } => {
             let Some(v) = split_col_or_lit(expr, left, right) else {
@@ -1368,7 +1368,7 @@ fn eval_split_truth(
         }
         BoundExpr::Binary {
             left: a,
-            op: BinaryOperator::And,
+            op: BinaryOp::And,
             right: b,
         } => {
             let ta = eval_split_truth(a, left, right)?;
@@ -1389,7 +1389,7 @@ fn eval_split_truth(
         }
         BoundExpr::Binary {
             left: a,
-            op: BinaryOperator::Or,
+            op: BinaryOp::Or,
             right: b,
         } => {
             let ta = eval_split_truth(a, left, right)?;
@@ -1408,17 +1408,7 @@ fn eval_split_truth(
                 _ => SplitTruth::Null,
             })
         }
-        BoundExpr::Binary { left: a, op, right: b }
-            if matches!(
-                op,
-                BinaryOperator::Eq
-                    | BinaryOperator::NotEq
-                    | BinaryOperator::Lt
-                    | BinaryOperator::LtEq
-                    | BinaryOperator::Gt
-                    | BinaryOperator::GtEq
-            ) =>
-        {
+        BoundExpr::Binary { left: a, op, right: b } if op.is_comparison() => {
             let (Some(va), Some(vb)) = (
                 split_col_or_lit(a, left, right),
                 split_col_or_lit(b, left, right),
@@ -1428,15 +1418,7 @@ fn eval_split_truth(
             let Some(ord) = crate::expr::compare_sql_values(va, vb)? else {
                 return Ok(SplitTruth::Null);
             };
-            let matched = match op {
-                BinaryOperator::Eq => ord == std::cmp::Ordering::Equal,
-                BinaryOperator::NotEq => ord != std::cmp::Ordering::Equal,
-                BinaryOperator::Lt => ord == std::cmp::Ordering::Less,
-                BinaryOperator::LtEq => ord != std::cmp::Ordering::Greater,
-                BinaryOperator::Gt => ord == std::cmp::Ordering::Greater,
-                BinaryOperator::GtEq => ord != std::cmp::Ordering::Less,
-                _ => unreachable!(),
-            };
+            let matched = op.comparison().is_some_and(|cmp| cmp.holds(ord));
             Ok(SplitTruth::Bool(matched))
         }
         _ => Ok(SplitTruth::Fallback),

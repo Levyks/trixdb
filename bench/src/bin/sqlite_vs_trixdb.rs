@@ -41,7 +41,7 @@ use rusqlite::Connection;
 use rusqlite::types::{ToSql, ToSqlOutput, Value as LiteValue, ValueRef};
 use serde_json::json;
 use trixdb_core::{Row, Value};
-use trixdb_sql::{Engine, EngineOptions, Outcome, Session, SessionConfig, prepared::Prepared};
+use trixdb_sql::{Engine, EngineOptions, IsolationLevel, Outcome, Session, SessionConfig, prepared::Prepared};
 use trixdb_storage::RedbDurability;
 
 const SEED: u64 = 0x5452_4958_4442_2026;
@@ -237,17 +237,21 @@ fn trix_err(error: impl std::fmt::Display) -> anyhow::Error {
     anyhow!("{error}")
 }
 
-fn trix_db(engine: Engine) -> Db {
+/// Every TrixDB session starts with isolation and autocommit set explicitly
+/// and read back, never inherited from a dialect default.
+fn trix_db(engine: Engine) -> Result<Db> {
     let config = SessionConfig {
         autocommit: true,
         ..SessionConfig::oracle()
     };
     let session = Box::new(engine.session(config));
-    Db::Trix {
+    let mut db = Db::Trix {
         engine,
         session,
         prepared: HashMap::new(),
-    }
+    };
+    db.set_isolation(IsolationLevel::ReadCommitted)?;
+    Ok(db)
 }
 
 fn lite_file(path: &Path) -> Result<Db> {
@@ -264,7 +268,7 @@ fn lite_file(path: &Path) -> Result<Db> {
 impl Db {
     fn open(index: usize, dir: &Path) -> Result<Db> {
         Ok(match index {
-            0 => trix_db(Engine::in_memory().map_err(trix_err)?),
+            0 => trix_db(Engine::in_memory().map_err(trix_err)?)?,
             1 => {
                 let options = EngineOptions {
                     redb_durability: RedbDurability::Immediate,
@@ -272,7 +276,7 @@ impl Db {
                 };
                 trix_db(
                     Engine::open_with_options(dir.join("trix.redb"), options).map_err(trix_err)?,
-                )
+                )?
             }
             2 => Db::Lite {
                 conn: Connection::open_in_memory()?,
@@ -281,11 +285,21 @@ impl Db {
         })
     }
 
-    fn read_committed(&mut self) -> Result<()> {
+    /// Set the TrixDB session isolation explicitly and assert it (and
+    /// autocommit) by reading both back. SQLite has one mode; nothing to set.
+    fn set_isolation(&mut self, level: IsolationLevel) -> Result<()> {
         if let Db::Trix { session, .. } = self {
-            session
-                .execute("ALTER SESSION SET ISOLATION_LEVEL = READ COMMITTED", &[])
-                .map_err(trix_err)?;
+            let sql = match level {
+                IsolationLevel::ReadCommitted => "ALTER SESSION SET ISOLATION_LEVEL = READ COMMITTED",
+                IsolationLevel::Snapshot => "ALTER SESSION SET ISOLATION_LEVEL = SERIALIZABLE",
+            };
+            session.execute(sql, &[]).map_err(trix_err)?;
+            if session.isolation_level() != level {
+                bail!("isolation read back {:?}, expected {level:?}", session.isolation_level());
+            }
+            if !session.config().autocommit {
+                bail!("autocommit read back false, expected true");
+            }
         }
         Ok(())
     }
@@ -524,7 +538,7 @@ enum Shape {
     Serial {
         mode: Mode,
         ordered: bool,
-        read_committed: bool,
+        snapshot: bool,
         ops: Box<dyn Fn(u64, usize) -> Vec<Op>>,
     },
     Mixed {
@@ -568,7 +582,7 @@ fn read_mode(
         shape: Shape::Serial {
             mode,
             ordered,
-            read_committed: false,
+            snapshot: false,
             // Same parameter stream for the three point-lookup modes.
             ops: Box::new(move |sample, batch| {
                 let mut rng = Rng::new(&[2, sample]);
@@ -583,7 +597,7 @@ fn read_mode(
 fn write(
     name: &'static str,
     batch: usize,
-    read_committed: bool,
+    snapshot: bool,
     ops: impl Fn(u64, usize) -> Vec<Op> + 'static,
 ) -> Workload {
     Workload {
@@ -594,7 +608,7 @@ fn write(
         shape: Shape::Serial {
             mode: Mode::Prepared,
             ordered: true,
-            read_committed,
+            snapshot,
             ops: Box::new(ops),
         },
     }
@@ -631,7 +645,7 @@ fn workloads() -> Vec<Workload> {
         shape: Shape::Serial {
             mode: Mode::Literal,
             ordered: false,
-            read_committed: false,
+            snapshot: false,
             ops: Box::new(|sample, batch| {
                 let mut rng = Rng::new(&[2, sample]);
                 (0..batch)
@@ -735,8 +749,14 @@ fn workloads() -> Vec<Workload> {
              FROM orders WHERE status = 'PAID') ranked WHERE rn <= :1",
             |_| vec![int(3)],
         ),
+        // The same single-row inserts in three labelled modes. `insert_single` is
+        // the session as loaded (READ COMMITTED, set explicitly and asserted at
+        // load); `insert_single_read_committed` re-sets and re-asserts READ
+        // COMMITTED so it matches the committed baselines' variant name;
+        // `insert_single_snapshot` is the additional SERIALIZABLE/snapshot variant.
         write("insert_single", 10, false, single_inserts),
-        write("insert_single_read_committed", 10, true, single_inserts),
+        write("insert_single_read_committed", 10, false, single_inserts),
+        write("insert_single_snapshot", 10, true, single_inserts),
         write("insert_batch_1000", 1000, false, |sample, batch| {
             let mut rng = Rng::new(&[4, sample]);
             let rows = new_orders(1_000_000 + sample as i64 * batch as i64, batch, &mut rng);
@@ -839,13 +859,13 @@ fn workers(index: usize, loaded: &Loaded, threads: usize) -> Result<Vec<Arc<Mute
         .map(|_| {
             let mut db = match index {
                 0 | 1 => match &*loaded.db.lock().unwrap() {
-                    Db::Trix { engine, .. } => trix_db(engine.clone()),
+                    Db::Trix { engine, .. } => trix_db(engine.clone())?,
                     Db::Lite { .. } => unreachable!(),
                 },
                 2 => return Ok(loaded.db.clone()),
                 _ => lite_file(&loaded.dir.path().join("lite.db"))?,
             };
-            db.read_committed()?;
+            db.set_isolation(IsolationLevel::ReadCommitted)?;
             Ok(Arc::new(Mutex::new(db)))
         })
         .collect()
@@ -1032,10 +1052,12 @@ fn run_workload(
                 Shape::Mixed { threads } => {
                     threads_dbs[index] = workers(index, loaded, *threads)?;
                 }
-                Shape::Serial {
-                    read_committed: true,
-                    ..
-                } => loaded.db.lock().unwrap().read_committed()?,
+                Shape::Serial { snapshot: true, .. } => {
+                    loaded.db.lock().unwrap().set_isolation(IsolationLevel::Snapshot)?
+                }
+                Shape::Serial { .. } if workload.name == "insert_single_read_committed" => {
+                    loaded.db.lock().unwrap().set_isolation(IsolationLevel::ReadCommitted)?
+                }
                 Shape::Serial { .. } => {}
             }
             Ok(())
@@ -1281,6 +1303,36 @@ fn markdown(reports: &[Report], quick: bool) -> String {
     out
 }
 
+/// Per-workload execution settings. TrixDB's isolation and autocommit are
+/// set and asserted in `trix_db` / `Db::set_isolation`; everything else is
+/// what the workload definition above does.
+fn settings(name: &str) -> serde_json::Value {
+    let snapshot = name == "insert_single_snapshot";
+    let prepare = match name {
+        "point_pk_text" => "text_with_binds_each_call",
+        n if n.contains("literal") => "literal_sql_parsed_each_call",
+        _ => "prepared_handle",
+    };
+    let txn_rows = if name == "insert_batch_1000" { json!(1000) } else { json!("1 statement per transaction (autocommit)") };
+    json!({
+        "isolation": {
+            "trixdb": if snapshot { "snapshot" } else { "read_committed" },
+            "trixdb_set_explicitly_and_read_back": true,
+            "sqlite": "serializable (WAL, single writer)",
+        },
+        "autocommit": {"trixdb": true, "trixdb_read_back": true, "sqlite": true},
+        "prepare": prepare,
+        "durability": {
+            "trixdb-memory": "not_applicable",
+            "trixdb-file": "redb:Immediate (set at open; no engine getter to read it back)",
+            "sqlite-memory": "not_applicable",
+            "sqlite-file": "journal_mode=WAL synchronous=FULL (asserted at open)",
+        },
+        "result_ownership": "owned values materialized inside the timed region",
+        "txn_size_rows": txn_rows,
+    })
+}
+
 fn to_json(reports: &[Report], quick: bool) -> serde_json::Value {
     let workloads: Vec<_> = reports
         .iter()
@@ -1302,6 +1354,7 @@ fn to_json(reports: &[Report], quick: bool) -> serde_json::Value {
                 .collect();
             json!({
                 "name": r.name,
+                "settings": settings(r.name),
                 "samples": r.samples,
                 "ops_per_sample": r.ops_per_sample,
                 "rows_per_op": r.rows_per_op,
@@ -1312,7 +1365,15 @@ fn to_json(reports: &[Report], quick: bool) -> serde_json::Value {
             })
         })
         .collect();
+    let mut comparable = std::collections::BTreeMap::new();
+    comparable.insert("sqlite_version".to_string(), rusqlite::version().to_string());
+    comparable.insert("data".to_string(), format!("customers={CUSTOMERS} orders={ORDERS} wide={WIDE}"));
+    let manifest = g07::manifest::build_manifest("sqlite_vs_trixdb", SEED, Vec::new(), quick, comparable);
     json!({
+        "schema_version": 2,
+        "kind": "trixdb.g07.sqlite-vs-trixdb",
+        "schema_note": "version 1 was the unversioned file without manifest or per-workload settings; insert_single_read_committed is the explicitly asserted READ COMMITTED variant (as in the committed baselines); insert_single_snapshot is an additional SERIALIZABLE/snapshot variant",
+        "manifest": manifest,
         "seed": SEED,
         "quick": quick,
         "sqlite_version": rusqlite::version(),

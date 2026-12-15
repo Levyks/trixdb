@@ -73,17 +73,19 @@ pub mod diagnostics {
     pub use trixdb_sql::dialect::{mysql, oracle};
 }
 #[cfg(any(feature = "tns", feature = "tns-smol"))]
-pub use trixdb_server_tns::{AsyncRuntime, Credentials, TnsError, TnsHandle, TnsOptions};
+pub use trixdb_server_tns::{AsyncRuntime, TnsError, TnsHandle, TnsOptions};
 #[cfg(feature = "tns-smol")]
-pub use trixdb_server_tns::SmolRuntime;
+pub use trixdb_server_tns::{SmolRuntime, SmolTcpListener};
 #[cfg(feature = "tns")]
-pub use trixdb_server_tns::TokioRuntime;
+pub use trixdb_server_tns::{TokioRuntime, TokioTcpListener};
 pub use trixdb_core::Dialect;
 pub use trixdb_sql::{
     EngineOptions, Execution, MutationResult, Outcome, QueryCursor, Session,
     SessionConfig, StatementKind,
 };
 pub use trixdb_sql::prepared;
+#[cfg(any(feature = "tns", feature = "tns-smol", feature = "mysql"))]
+pub use trixdb_sql::auth::ListenerAuth;
 pub use trixdb_storage::RedbDurability;
 
 use trixdb_sql::Engine;
@@ -353,16 +355,22 @@ impl Database {
     }
 
     /// Start an Oracle-compatible TNS/TTI listener sharing this exact embedded
-    /// engine instance. The default development credential is password
-    /// `trixdb` for any user; use [`Database::serve_tns_with_options`] and a
-    /// real credential store for non-loopback deployments.
+    /// engine instance, with the default [`TnsOptions`]: catalog-only
+    /// authentication. Only users created with `CREATE USER ... IDENTIFIED BY`
+    /// that hold `CREATE SESSION` can log in (see
+    /// [`Database::ensure_bootstrap_admin`]); there is no default password.
+    /// Loopback-only development access is an explicit option
+    /// ([`TnsOptions::development_loopback`]). The listener is plaintext
+    /// (no TLS, no native encryption): bind loopback or tunnel it.
     #[cfg(feature = "tns")]
     pub async fn serve_tns(&self, listen_addr: &str) -> Result<TnsHandle, TnsError> {
         self.serve_tns_with_options(listen_addr, TnsOptions::default())
             .await
     }
 
-    /// Start an Oracle-compatible TNS/TTI listener with explicit options.
+    /// Start an Oracle-compatible TNS/TTI listener with explicit options. The
+    /// address the socket is actually bound to is validated against
+    /// `options.auth` before any connection is accepted.
     #[cfg(feature = "tns")]
     pub async fn serve_tns_with_options(
         &self,
@@ -372,17 +380,30 @@ impl Database {
         trixdb_server_tns::serve(self.engine.clone(), listen_addr, options).await
     }
 
-    /// Start a MySQL-protocol listener sharing this exact embedded engine. The
-    /// default development credential is password `trixdb` for any user that
-    /// was not created with `CREATE USER`; users that were authenticate
-    /// against their stored verifiers. Needs the `mysql` feature and Tokio.
+    /// Start a TNS listener on a socket the caller bound, validated against
+    /// `options.auth` by its actual local address before accepting.
+    #[cfg(feature = "tns")]
+    pub async fn serve_tns_with_listener(
+        &self,
+        listener: std::net::TcpListener,
+        options: TnsOptions,
+    ) -> Result<TnsHandle, TnsError> {
+        trixdb_server_tns::serve_with_std_listener(self.engine.clone(), listener, options).await
+    }
+
+    /// Start a MySQL-protocol listener sharing this exact embedded engine with
+    /// catalog-only authentication: users created with `CREATE USER` that hold
+    /// `CREATE SESSION` authenticate against their stored verifiers, nobody
+    /// else does. Needs the `mysql` feature and Tokio. Plaintext: SSL is not
+    /// offered, so bind loopback or tunnel it.
     #[cfg(feature = "mysql")]
     pub async fn serve_mysql(&self, listen_addr: &str) -> std::io::Result<MysqlHandle> {
         self.serve_mysql_with_options(listen_addr, MysqlOptions::default())
             .await
     }
 
-    /// Start a MySQL-protocol listener with explicit options.
+    /// Start a MySQL-protocol listener with explicit options; the bound
+    /// address is validated against `options.auth` before accepting.
     #[cfg(feature = "mysql")]
     pub async fn serve_mysql_with_options(
         &self,
@@ -392,8 +413,19 @@ impl Database {
         trixdb_server_mysql::serve(self.engine.clone(), listen_addr, options).await
     }
 
+    /// Start a MySQL-protocol listener on a socket the caller bound, validated
+    /// against `options.auth` by its actual local address before accepting.
+    #[cfg(feature = "mysql")]
+    pub async fn serve_mysql_with_listener(
+        &self,
+        listener: std::net::TcpListener,
+        options: MysqlOptions,
+    ) -> std::io::Result<MysqlHandle> {
+        trixdb_server_mysql::serve_with_std_listener(self.engine.clone(), listener, options).await
+    }
+
     /// Start an Oracle-compatible TNS/TTI listener using an explicit [`AsyncRuntime`]
-    /// (for example `TokioRuntime` or `SmolRuntime`).
+    /// (for example `TokioRuntime` or `SmolRuntime`) and catalog-only authentication.
     #[cfg(any(feature = "tns", feature = "tns-smol"))]
     pub async fn serve_tns_with_runtime<R: AsyncRuntime>(
         &self,
@@ -414,6 +446,25 @@ impl Database {
     ) -> Result<TnsHandle, TnsError> {
         trixdb_server_tns::serve_with_runtime(self.engine.clone(), listen_addr, options, runtime)
             .await
+    }
+
+    /// Start a TNS listener on a runtime listener the caller bound (for
+    /// example `smol::net::TcpListener` wrapped by the runtime), validated
+    /// against `options.auth` by its actual local address before accepting.
+    #[cfg(any(feature = "tns", feature = "tns-smol"))]
+    pub async fn serve_tns_with_listener_and_runtime<R: AsyncRuntime>(
+        &self,
+        listener: R::Listener,
+        options: TnsOptions,
+        runtime: R,
+    ) -> Result<TnsHandle, TnsError> {
+        trixdb_server_tns::serve_with_listener_and_runtime(
+            self.engine.clone(),
+            listener,
+            options,
+            runtime,
+        )
+        .await
     }
 
     /// Flush backend-level volatile committed state. With default immediate

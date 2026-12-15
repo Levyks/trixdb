@@ -5,15 +5,13 @@ use trixdb_core::Value;
 use trixdb_sql::{Engine, SessionConfig};
 
 fn main() {
-    let rt = tokio::runtime::Runtime::new().unwrap();
-    rt.block_on(async {
+    {
         let engine = Engine::in_memory().unwrap();
         let mut session = engine.session(SessionConfig::oracle());
         session
             .execute("CREATE TABLE acct (id NUMBER(10) PRIMARY KEY, branch NUMBER(10), balance NUMBER(10,2))", &[])
-            .await
             .unwrap();
-        let insert = session.prepare("INSERT INTO acct VALUES(?, ?, ?)").await.unwrap();
+        let insert = session.prepare("INSERT INTO acct VALUES(?, ?, ?)").unwrap();
         let batch: Vec<Vec<Value>> = (1..=5000i64)
             .map(|i| {
                 vec![
@@ -23,18 +21,18 @@ fn main() {
                 ]
             })
             .collect();
-        session.execute_many(&insert, &batch).await.unwrap();
-        session.execute("COMMIT", &[]).await.unwrap();
+        session.execute_many(&insert, &batch).unwrap();
+        session.execute("COMMIT", &[]).unwrap();
 
         let sql = "SELECT branch, COUNT(*), SUM(balance) FROM acct GROUP BY branch";
         for _ in 0..3 {
-            let _ = session.execute(sql, &[]).await.unwrap();
+            let _ = session.execute(sql, &[]).unwrap();
         }
         let mut times = Vec::new();
         let mut row_len = 0usize;
         for _ in 0..15 {
             let start = Instant::now();
-            let result = session.execute(sql, &[]).await.unwrap();
+            let result = session.execute(sql, &[]).unwrap();
             times.push(start.elapsed().as_secs_f64() * 1e6);
             if let trixdb_sql::Outcome::Rows(rows) = result.outcome {
                 row_len = rows.into_rows().unwrap().len();
@@ -50,13 +48,13 @@ fn main() {
 
         let sql = "SELECT branch * 100000 + id / 2, COUNT(*) FROM acct GROUP BY branch * 100000 + id / 2";
         for _ in 0..2 {
-            let _ = session.execute(sql, &[]).await.unwrap();
+            let _ = session.execute(sql, &[]).unwrap();
         }
         let mut times = Vec::new();
         let mut row_len = 0usize;
         for _ in 0..12 {
             let start = Instant::now();
-            let result = session.execute(sql, &[]).await.unwrap();
+            let result = session.execute(sql, &[]).unwrap();
             times.push(start.elapsed().as_secs_f64() * 1e6);
             if let trixdb_sql::Outcome::Rows(rows) = result.outcome {
                 row_len = rows.into_rows().unwrap().len();
@@ -69,5 +67,5 @@ fn main() {
             times[times.len() / 2],
             times[0]
         );
-    });
+    }
 }

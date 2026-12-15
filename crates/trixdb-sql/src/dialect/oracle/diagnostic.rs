@@ -135,6 +135,8 @@ fn classify(error: &DbError) -> (u32, String) {
             Rule::CurrvalBeforeNextval { .. } => 8002,
             Rule::PivotAggregate => 56902,
             Rule::ZonedKey => 2329,
+            Rule::TransactionControlInTrigger(_) => 4092,
+            Rule::StatisticsUnavailable { .. } => 20000,
             Rule::IndexEnforcesKey(_) => 2429,
             // Numbers below need reference evidence.
             Rule::DefaultWithGenerated => 900,
@@ -142,6 +144,7 @@ fn classify(error: &DbError) -> (u32, String) {
         }),
         DbError::SavepointMissing(_) => plain(1086),
         DbError::SessionPoisoned => plain(600),
+        DbError::ProgramUnitNotFound(_) => plain(4042),
         // Authentication-time refusals are ORA-01017; a principal that
         // vanished under an open session keeps the privilege number.
         DbError::Identity(IdentityFault::PrincipalGone { .. }) => plain(1031),

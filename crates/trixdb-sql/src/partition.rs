@@ -479,15 +479,8 @@ impl RangeBounds {
     }
 }
 
-/// Comparison operators that can produce one contiguous timestamp range.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum CompareOp {
-    Eq,
-    Gt,
-    GtEq,
-    Lt,
-    LtEq,
-}
+/// Comparison operators; `<>` never produces a contiguous timestamp range.
+use trixdb_ir::CompareOp;
 
 /// A constant comparison against the partition timestamp column. The
 /// operator is oriented as `partition_column OP micros`.
@@ -517,6 +510,7 @@ pub fn apply_comparison(bounds: &mut RangeBounds, comparison: TimestampCompariso
         CompareOp::GtEq => bounds.tighten_min_incl(comparison.micros),
         CompareOp::Lt => bounds.tighten_max_excl(comparison.micros),
         CompareOp::LtEq => bounds.tighten_max_incl(comparison.micros),
+        CompareOp::NotEq => {}
     }
 }
 
@@ -631,21 +625,11 @@ fn comparison_from_binary(
     if is_partition_column(right, partition_column) {
         let micros = constant_timestamp_micros(left)?;
         return Some(TimestampComparison::new(
-            flip_comparison(comparison_op),
+            comparison_op.flip(),
             micros,
         ));
     }
     None
-}
-
-fn flip_comparison(op: CompareOp) -> CompareOp {
-    match op {
-        CompareOp::Eq => CompareOp::Eq,
-        CompareOp::Gt => CompareOp::Lt,
-        CompareOp::GtEq => CompareOp::LtEq,
-        CompareOp::Lt => CompareOp::Gt,
-        CompareOp::LtEq => CompareOp::GtEq,
-    }
 }
 
 fn is_partition_column(expr: &Expr, partition_column: &str) -> bool {

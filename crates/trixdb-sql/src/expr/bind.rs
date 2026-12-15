@@ -17,6 +17,7 @@ use crate::ident::normalize_ident;
 use crate::values::{coerce_value, convert_data_type, hex_decode};
 
 use super::JsonFunc;
+use trixdb_ir::{BinaryOp, UnaryOp};
 use super::eval::shift_bound_columns;
 use super::functions::{BuiltinKind, builtin_def};
 use super::{MySqlFunc, TimeUnit, 
@@ -427,7 +428,7 @@ impl<'a> Binder<'a> {
             }
             Expr::Interval(interval) => interval_literal(interval).map(BoundExpr::Literal),
             Expr::UnaryOp { op, expr } => Ok(BoundExpr::Unary {
-                op: *op,
+                op: ir_unary_op(op)?,
                 expr: Box::new(self.bind(expr, scope)?),
             }),
             Expr::BinaryOp { left, op, right }
@@ -569,7 +570,7 @@ impl<'a> Binder<'a> {
                 }
                 Ok(BoundExpr::Binary {
                     left: Box::new(bound_left),
-                    op: op.clone(),
+                    op: ir_binary_op(op)?,
                     right: Box::new(bound_right),
                 })
             }
@@ -1986,4 +1987,47 @@ fn keep_aggregate(name: &str) -> Option<(bool, super::KeepInner)> {
         _ => return None,
     };
     Some((first, inner))
+}
+
+/// The one parser-to-IR conversion for unary operators. Anything the engine
+/// cannot evaluate is rejected here.
+fn ir_unary_op(op: &sqlparser::ast::UnaryOperator) -> Result<UnaryOp, DbError> {
+    use sqlparser::ast::UnaryOperator as P;
+    Ok(match op {
+        P::Minus => UnaryOp::Minus,
+        P::Plus => UnaryOp::Plus,
+        P::Not | P::BangNot => UnaryOp::Not,
+        _ => {
+            return Err(DbError::Unsupported(format!(
+                "unsupported unary operator `{op}`"
+            )))
+        }
+    })
+}
+
+/// The one parser-to-IR conversion for binary operators. Anything the engine
+/// cannot evaluate is rejected here.
+fn ir_binary_op(op: &BinaryOperator) -> Result<BinaryOp, DbError> {
+    use BinaryOperator as P;
+    Ok(match op {
+        P::Eq => BinaryOp::Eq,
+        P::NotEq => BinaryOp::NotEq,
+        P::Lt => BinaryOp::Lt,
+        P::LtEq => BinaryOp::LtEq,
+        P::Gt => BinaryOp::Gt,
+        P::GtEq => BinaryOp::GtEq,
+        P::And => BinaryOp::And,
+        P::Or => BinaryOp::Or,
+        P::Plus => BinaryOp::Plus,
+        P::Minus => BinaryOp::Minus,
+        P::Multiply => BinaryOp::Multiply,
+        P::Divide => BinaryOp::Divide,
+        P::Modulo => BinaryOp::Modulo,
+        P::StringConcat => BinaryOp::StringConcat,
+        _ => {
+            return Err(DbError::Unsupported(format!(
+                "unsupported binary operator `{op}`"
+            )))
+        }
+    })
 }

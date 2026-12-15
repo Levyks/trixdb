@@ -54,7 +54,7 @@ Use the `Execution`, `Outcome`, `MutationResult`, `Prepared` and `QueryCursor` c
 
 ## W1–W3 — coordinated breaking changes
 
-Keep `serve_tns` for loopback development and `serve_tns_with_options` for explicit options under the feature. Expose `local_addr`, `stop_accepting` and `shutdown(grace).await?` with a result-bearing report. Use `Duration::ZERO` for immediate cancellation. Remove the ambiguous `stop()` and fix tests to check shutdown. In tnswire converge on a single session contract. Convert the mock, TrixDB adapter and both DbSaci backends together. Share only the Oracle-facing request, response, bind, codec and server machinery. Preserve real client interoperability. Avoid long-lived adapters or parallel interfaces for old Rust callers.
+Keep `serve_tns` (catalog-only authentication; loopback development access is the explicit `TnsOptions::development_loopback`) and `serve_tns_with_options` for explicit options under the feature. Expose `local_addr`, `stop_accepting` and `shutdown(grace).await?` with a result-bearing report. Use `Duration::ZERO` for immediate cancellation. Remove the ambiguous `stop()` and fix tests to check shutdown. In tnswire converge on a single session contract. Convert the mock, TrixDB adapter and both DbSaci backends together. Share only the Oracle-facing request, response, bind, codec and server machinery. Preserve real client interoperability. Avoid long-lived adapters or parallel interfaces for old Rust callers.
 
 ## R1 — prove the API is usable
 

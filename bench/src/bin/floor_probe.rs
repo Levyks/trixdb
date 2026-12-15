@@ -9,22 +9,22 @@ fn main() {
     rt.block_on(async {
         let engine = Engine::in_memory().unwrap();
         let mut session = engine.session(SessionConfig::oracle());
-        session.execute("CREATE TABLE bench_accounts(id NUMBER PRIMARY KEY, branch NUMBER, balance NUMBER)", &[]).await.unwrap();
-        let insert = session.prepare("INSERT INTO bench_accounts VALUES(?, ?, ?)").await.unwrap();
+        session.execute("CREATE TABLE bench_accounts(id NUMBER PRIMARY KEY, branch NUMBER, balance NUMBER)", &[]).unwrap();
+        let insert = session.prepare("INSERT INTO bench_accounts VALUES(?, ?, ?)").unwrap();
         let batch: Vec<Vec<Value>> = (1..=100i64).map(|i| vec![Value::Int64(i), Value::Int64(i), Value::Int64(i)]).collect();
-        session.execute_many(&insert, &batch).await.unwrap();
-        session.execute("COMMIT", &[]).await.unwrap();
+        session.execute_many(&insert, &batch).unwrap();
+        session.execute("COMMIT", &[]).unwrap();
         let queries = [
             ("select 1 dual", "SELECT 1 FROM DUAL"),
             ("point pk count", "SELECT COUNT(*) FROM bench_accounts WHERE id = 7"),
             ("point pk row", "SELECT id FROM bench_accounts WHERE id = 7"),
         ];
         for (name, sql) in queries {
-            for _ in 0..5 { let _ = session.execute(sql, &[]).await.unwrap(); }
+            for _ in 0..5 { let _ = session.execute(sql, &[]).unwrap(); }
             let mut times = Vec::new();
             for _ in 0..50 {
                 let start = Instant::now();
-                let _ = session.execute(sql, &[]).await.unwrap();
+                let _ = session.execute(sql, &[]).unwrap();
                 times.push(start.elapsed().as_nanos());
             }
             times.sort();

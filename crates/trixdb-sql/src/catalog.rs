@@ -541,31 +541,31 @@ impl TableExtras {
 /// atomic pointer swap.
 #[derive(Debug, Default, Clone)]
 pub struct CatalogState {
-    tables: BTreeMap<(String, String), Arc<TableDef>>,
-    views: BTreeMap<(String, String), Arc<ViewDef>>,
-    sequences: BTreeMap<(String, String), Arc<SequenceDef>>,
+    tables: Arc<BTreeMap<(String, String), Arc<TableDef>>>,
+    views: Arc<BTreeMap<(String, String), Arc<ViewDef>>>,
+    sequences: Arc<BTreeMap<(String, String), Arc<SequenceDef>>>,
     /// Latest committed partition metadata by table. Partition DDL and
     /// interval-partition creation are catalog operations; Oracle exposes
     /// their committed effects globally rather than making namespace membership
     /// part of a reader's row snapshot.
-    partitions: BTreeMap<u32, Vec<PartitionMeta>>,
+    partitions: Arc<BTreeMap<u32, Vec<PartitionMeta>>>,
     /// Stable namespace identities: schema name → user id assigned once at
     /// first registration and never renumbered, persisted in the catalog
     /// keyspace. Oracle user ids are arbitrary unique integers; allocation
     /// order, not name order, decides them.
-    namespaces: BTreeMap<String, u64>,
-    principals: BTreeMap<String, crate::security::Principal>,
+    namespaces: Arc<BTreeMap<String, u64>>,
+    principals: Arc<BTreeMap<String, crate::security::Principal>>,
     /// Grant records and whether each carries its grant or admin option.
-    grants: BTreeMap<crate::security::GrantKey, bool>,
+    grants: Arc<BTreeMap<crate::security::GrantKey, bool>>,
     /// Table/view/column comments (`COMMENT ON TABLE / COLUMN`).
-    comments: BTreeMap<CommentTarget, String>,
+    comments: Arc<BTreeMap<CommentTarget, String>>,
     /// Oracle synonyms (`CREATE [OR REPLACE] [PUBLIC] SYNONYM`).
-    synonyms: BTreeMap<(String, String), Arc<SynonymDef>>,
+    synonyms: Arc<BTreeMap<(String, String), Arc<SynonymDef>>>,
     /// Stored procedures, functions, packages and triggers.
-    program_units: BTreeMap<(String, ProgramUnitKind, String), Arc<ProgramUnitDef>>,
+    program_units: Arc<BTreeMap<(String, ProgramUnitKind, String), Arc<ProgramUnitDef>>>,
     /// Additive per-table / per-column Oracle DDL metadata (GTT scope,
     /// identity columns, DEFAULT ON NULL, virtual generated columns).
-    table_extras: BTreeMap<u32, Arc<TableExtras>>,
+    table_extras: Arc<BTreeMap<u32, Arc<TableExtras>>>,
     /// Monotonic committed-catalog version. SQL plan caches key on this
     /// generation so DDL and interval-partition publication invalidate cached
     /// object shapes without every read paying a catalog reload. Never
@@ -621,9 +621,9 @@ impl CatalogState {
         if !anything_new {
             return None;
         }
-        let mut merged = self.partitions.clone();
+        let mut merged = (*self.partitions).clone();
         let mut changed = false;
-        for (table_id, parts) in &live.partitions {
+        for (table_id, parts) in live.partitions.iter() {
             let entry = merged.entry(*table_id).or_default();
             for part in parts {
                 if !entry.iter().any(|p| p.id == part.id) {
@@ -642,7 +642,7 @@ impl CatalogState {
             tables: self.tables.clone(),
             views: self.views.clone(),
             sequences: self.sequences.clone(),
-            partitions: merged,
+            partitions: Arc::new(merged),
             namespaces: self.namespaces.clone(),
             principals: self.principals.clone(),
             grants: self.grants.clone(),
@@ -1008,17 +1008,17 @@ impl Catalog {
             table_extras.insert(table_id, Arc::new(extras));
         }
         Ok(CatalogState {
-            tables,
-            views,
-            sequences,
-            partitions,
-            namespaces,
-            principals,
-            grants,
-            comments,
-            synonyms,
-            program_units,
-            table_extras,
+            tables: Arc::new(tables),
+            views: Arc::new(views),
+            sequences: Arc::new(sequences),
+            partitions: Arc::new(partitions),
+            namespaces: Arc::new(namespaces),
+            principals: Arc::new(principals),
+            grants: Arc::new(grants),
+            comments: Arc::new(comments),
+            synonyms: Arc::new(synonyms),
+            program_units: Arc::new(program_units),
+            table_extras: Arc::new(table_extras),
             generation: 0,
             statistics: Arc::default(),
         })
@@ -1059,11 +1059,11 @@ impl Catalog {
     #[doc(hidden)]
     pub fn insert_table_cache(&self, table: TableDef) {
         let current = self.pin();
-        let mut tables = current.tables.clone();
+        let mut tables = (*current.tables).clone();
         tables.insert((table.schema.clone(), table.name.clone()), Arc::new(table));
         let generation = self.next_generation.fetch_add(1, Ordering::AcqRel);
         *self.state.write().unwrap_or_else(|e| e.into_inner()) = Arc::new(CatalogState {
-            tables,
+            tables: Arc::new(tables),
             views: current.views.clone(),
             sequences: current.sequences.clone(),
             partitions: current.partitions.clone(),
@@ -2126,9 +2126,9 @@ impl CatalogDiff {
                         })
                         .map(|(k, _)| k.clone());
                     if let Some(stale_key) = stale {
-                        tables.remove(&stale_key);
+                        Arc::make_mut(&mut tables).remove(&stale_key);
                     }
-                    tables.insert((table.schema.clone(), table.name.clone()), table.clone());
+                    Arc::make_mut(&mut tables).insert((table.schema.clone(), table.name.clone()), table.clone());
                 }
                 CatalogDiffOp::DropTable(id) => {
                     let key = tables
@@ -2136,12 +2136,12 @@ impl CatalogDiff {
                         .find(|(_, t)| t.id == *id)
                         .map(|(k, _)| k.clone());
                     if let Some(key) = key {
-                        tables.remove(&key);
+                        Arc::make_mut(&mut tables).remove(&key);
                     }
-                    partitions.remove(id);
+                    Arc::make_mut(&mut partitions).remove(id);
                 }
                 CatalogDiffOp::PutView(view) => {
-                    views.insert((view.schema.clone(), view.name.clone()), view.clone());
+                    Arc::make_mut(&mut views).insert((view.schema.clone(), view.name.clone()), view.clone());
                 }
                 CatalogDiffOp::DropView(id) => {
                     let key = views
@@ -2149,20 +2149,20 @@ impl CatalogDiff {
                         .find(|(_, v)| v.id == *id)
                         .map(|(k, _)| k.clone());
                     if let Some(key) = key {
-                        views.remove(&key);
+                        Arc::make_mut(&mut views).remove(&key);
                     }
                 }
                 CatalogDiffOp::PutSequence(sequence) => {
-                    sequences.insert(
+                    Arc::make_mut(&mut sequences).insert(
                         (sequence.schema.clone(), sequence.name.clone()),
                         sequence.clone(),
                     );
                 }
                 CatalogDiffOp::DropSequence(schema, name) => {
-                    sequences.remove(&(schema.clone(), name.clone()));
+                    Arc::make_mut(&mut sequences).remove(&(schema.clone(), name.clone()));
                 }
                 CatalogDiffOp::PutPartition(table_id, meta) => {
-                    let entry = partitions.entry(*table_id).or_default();
+                    let entry = Arc::make_mut(&mut partitions).entry(*table_id).or_default();
                     match entry.iter_mut().find(|p| p.id == meta.id) {
                         Some(existing) => *existing = meta.clone(),
                         None => entry.push(meta.clone()),
@@ -2170,57 +2170,57 @@ impl CatalogDiff {
                     entry.sort_by_key(|part| part.low_bound);
                 }
                 CatalogDiffOp::DropPartition(table_id, partition_id) => {
-                    if let Some(entry) = partitions.get_mut(table_id) {
+                    if let Some(entry) = Arc::make_mut(&mut partitions).get_mut(table_id) {
                         entry.retain(|p| p.id != *partition_id);
                         if entry.is_empty() {
-                            partitions.remove(table_id);
+                            Arc::make_mut(&mut partitions).remove(table_id);
                         }
                     }
                 }
                 CatalogDiffOp::PutNamespace(schema, user_id) => {
-                    namespaces.insert(schema.clone(), *user_id);
+                    Arc::make_mut(&mut namespaces).insert(schema.clone(), *user_id);
                 }
                 CatalogDiffOp::DropNamespace(schema) => {
-                    namespaces.remove(schema);
+                    Arc::make_mut(&mut namespaces).remove(schema);
                 }
                 CatalogDiffOp::PutPrincipal(name, principal) => {
-                    principals.insert(name.clone(), *principal);
+                    Arc::make_mut(&mut principals).insert(name.clone(), *principal);
                 }
                 CatalogDiffOp::DropPrincipal(name) => {
-                    principals.remove(name);
+                    Arc::make_mut(&mut principals).remove(name);
                 }
                 CatalogDiffOp::PutGrant(grant, option) => {
-                    grants.insert(grant.clone(), *option);
+                    Arc::make_mut(&mut grants).insert(grant.clone(), *option);
                 }
                 CatalogDiffOp::DropGrant(grant) => {
-                    grants.remove(grant);
+                    Arc::make_mut(&mut grants).remove(grant);
                 }
                 CatalogDiffOp::PutComment(target, text) => {
-                    comments.insert(target.clone(), text.clone());
+                    Arc::make_mut(&mut comments).insert(target.clone(), text.clone());
                 }
                 CatalogDiffOp::DropComment(target) => {
-                    comments.remove(target);
+                    Arc::make_mut(&mut comments).remove(target);
                 }
                 CatalogDiffOp::PutSynonym(syn) => {
-                    synonyms.insert((syn.schema.clone(), syn.name.clone()), syn.clone());
+                    Arc::make_mut(&mut synonyms).insert((syn.schema.clone(), syn.name.clone()), syn.clone());
                 }
                 CatalogDiffOp::DropSynonym(schema, name) => {
-                    synonyms.remove(&(schema.clone(), name.clone()));
+                    Arc::make_mut(&mut synonyms).remove(&(schema.clone(), name.clone()));
                 }
                 CatalogDiffOp::PutProgramUnit(unit) => {
-                    program_units.insert(
+                    Arc::make_mut(&mut program_units).insert(
                         (unit.schema.clone(), unit.kind, unit.name.clone()),
                         unit.clone(),
                     );
                 }
                 CatalogDiffOp::DropProgramUnit(schema, kind, name) => {
-                    program_units.remove(&(schema.clone(), *kind, name.clone()));
+                    Arc::make_mut(&mut program_units).remove(&(schema.clone(), *kind, name.clone()));
                 }
                 CatalogDiffOp::PutTableExtras(table_id, extras) => {
-                    table_extras.insert(*table_id, extras.clone());
+                    Arc::make_mut(&mut table_extras).insert(*table_id, extras.clone());
                 }
                 CatalogDiffOp::DropTableExtras(table_id) => {
-                    table_extras.remove(table_id);
+                    Arc::make_mut(&mut table_extras).remove(table_id);
                 }
             }
         }
@@ -2347,4 +2347,34 @@ pub fn prefix_successor(prefix: &[u8]) -> Option<Vec<u8>> {
         }
     }
     None
+}
+
+#[cfg(test)]
+mod shared_maps {
+    use super::*;
+
+    /// Deriving a security view or cloning a state copies no map: every map is
+    /// shared with the published state, whatever principals exist.
+    #[test]
+    fn security_views_and_clones_share_the_published_maps() {
+        let mut live = CatalogState::default();
+        Arc::make_mut(&mut live.principals).insert(
+            "BOB".into(),
+            crate::security::Principal {
+                id: 1,
+                kind: crate::security::PrincipalKind::User,
+            },
+        );
+        live.generation = 7;
+        let cut = CatalogState { generation: 3, ..CatalogState::default() };
+        let view = cut.with_security_of(&live);
+        assert!(Arc::ptr_eq(&view.principals, &live.principals));
+        assert!(Arc::ptr_eq(&view.grants, &live.grants));
+        assert!(Arc::ptr_eq(&view.namespaces, &live.namespaces));
+        assert!(Arc::ptr_eq(&view.tables, &cut.tables));
+        assert!(Arc::ptr_eq(&view.program_units, &cut.program_units));
+        let copy = live.clone();
+        assert!(Arc::ptr_eq(&copy.principals, &live.principals));
+        assert!(Arc::ptr_eq(&copy.tables, &live.tables));
+    }
 }

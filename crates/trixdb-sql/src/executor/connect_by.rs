@@ -4,7 +4,7 @@
 use trixdb_core::{ColumnMeta, DbError, Row, Value};
 
 use crate::expr::{BoundExpr, HierarchyPath, WindowOrderKey};
-use crate::planner::logical::HierarchyExtras;
+use crate::expr::HierarchyExtras;
 use crate::values::value_to_display_string;
 use super::sort::compare_values_for_sort;
 use super::{

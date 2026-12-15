@@ -12,11 +12,9 @@ fn main() {
             let mut session = engine.session(SessionConfig::oracle());
             session
                 .execute("CREATE TABLE blk (id NUMBER PRIMARY KEY, v NUMBER, w NUMBER)", &[])
-                .await
                 .unwrap();
             let insert = session
                 .prepare("INSERT INTO blk VALUES(?, ?, ?)")
-                .await
                 .unwrap();
             let total = 10_000usize;
             let mut inserted = 0usize;
@@ -30,7 +28,7 @@ fn main() {
                         row
                     })
                     .collect();
-                session.execute_many(&insert, &batch).await.unwrap();
+                session.execute_many(&insert, &batch).unwrap();
                 inserted += batch_size;
             }
             let start = Instant::now();
@@ -42,7 +40,7 @@ fn main() {
                         row
                     })
                     .collect();
-                session.execute_many(&insert, &batch).await.unwrap();
+                session.execute_many(&insert, &batch).unwrap();
                 inserted += batch_size;
             }
             let elapsed = start.elapsed().as_secs_f64();

@@ -4,12 +4,14 @@
 
 use std::sync::Arc;
 
-use sqlparser::ast::{BinaryOperator, Expr};
+use sqlparser::ast::Expr;
+use trixdb_ir::BinaryOp;
 use trixdb_core::{ColumnMeta, DataType, DbError, PartitionMeta};
 
 use crate::catalog::{TableDef, scan_partitions_visible};
 use crate::config::SessionConfig;
-use crate::executor::{JoinType, SortKey};
+use crate::executor::JoinType;
+use crate::expr::SortKey;
 use crate::expr::{BoundExpr, Scope, child_exprs};
 use trixdb_core::numeric::NumericDomain;
 use crate::rowstore::{AccessDecision, LazyScan, ScanOrderKey, UniqueKey};
@@ -52,15 +54,7 @@ pub(crate) fn lower_query(
     }
 
     if logical.order_by.is_some() || logical.window.is_some() {
-        let order_keys = logical.order_by.take().unwrap_or_default();
-        let keys: Vec<SortKey> = order_keys
-            .into_iter()
-            .map(|k| SortKey {
-                expr: k.expr,
-                desc: k.desc,
-                nulls_first: k.nulls_first,
-            })
-            .collect();
+        let keys: Vec<SortKey> = logical.order_by.take().unwrap_or_default();
         let eliminate = logical.window.is_none()
             && (body.scan_ordering.as_ref().is_some_and(|(ordering, scan_desc)| {
                 keys.len() <= ordering.len()
@@ -278,7 +272,6 @@ fn lower_node(
                 layout: ctx.layout,
                 partition_trace: ctx.partition_trace,
                 explain_only: ctx.explain_only,
-                principal: ctx.principal,
                 view_path: ctx.view_path,
                 instr: ctx.instr.clone(),
                 cancel: ctx.cancel.clone(),
@@ -289,6 +282,7 @@ fn lower_node(
                 pending_stat_churn: ctx.pending_stat_churn,
                 for_update: None,
                 cte_rows: &[],
+                rights: ctx.rights.clone(),
             };
             let child_usage = super::QueryColumnUsage::default();
             let sub = lower_query(*view.query, &view_ctx, &child_usage)?;
@@ -1159,7 +1153,7 @@ fn check_unique_lookup(
                     index: *left,
                     data_type: left_scope.columns[*left].data_type.clone(),
                 }),
-                op: BinaryOperator::Eq,
+                op: BinaryOp::Eq,
                 right: Box::new(BoundExpr::Column {
                     index: left_width + right,
                     data_type: table.columns[*right].data_type.clone(),
@@ -1201,13 +1195,13 @@ fn cannot_fail(expr: &BoundExpr) -> bool {
     };
     match expr {
         BoundExpr::Binary { left, op, right } => match op {
-            BinaryOperator::And | BinaryOperator::Or => cannot_fail(left) && cannot_fail(right),
-            BinaryOperator::Eq
-            | BinaryOperator::NotEq
-            | BinaryOperator::Lt
-            | BinaryOperator::LtEq
-            | BinaryOperator::Gt
-            | BinaryOperator::GtEq => comparable(left, right),
+            BinaryOp::And | BinaryOp::Or => cannot_fail(left) && cannot_fail(right),
+            BinaryOp::Eq
+            | BinaryOp::NotEq
+            | BinaryOp::Lt
+            | BinaryOp::LtEq
+            | BinaryOp::Gt
+            | BinaryOp::GtEq => comparable(left, right),
             _ => false,
         },
         BoundExpr::IsNull { expr, .. } => operand(expr),
@@ -1300,7 +1294,7 @@ fn push_into_input(plan: &mut PhysicalPlan, conjunct: BoundExpr) {
         let existing = std::mem::replace(predicate, conjunct.clone());
         *predicate = BoundExpr::Binary {
             left: Box::new(existing),
-            op: BinaryOperator::And,
+            op: BinaryOp::And,
             right: Box::new(conjunct),
         };
         return;
@@ -1464,7 +1458,7 @@ fn hash_join_types_compatible(left: &DataType, right: &DataType) -> bool {
 fn collect_conjuncts<'a>(expr: &'a BoundExpr, out: &mut Vec<&'a BoundExpr>) {
     if let BoundExpr::Binary {
         left,
-        op: BinaryOperator::And,
+        op: BinaryOp::And,
         right,
     } = expr
     {
@@ -1488,7 +1482,7 @@ fn extract_hash_join(
     for conjunct in conjuncts {
         let key = if let BoundExpr::Binary {
             left,
-            op: BinaryOperator::Eq,
+            op: BinaryOp::Eq,
             right,
         } = conjunct
         {
@@ -1524,7 +1518,7 @@ fn combine_and(left: Option<BoundExpr>, right: Option<BoundExpr>) -> Option<Boun
     match (left, right) {
         (Some(left), Some(right)) => Some(BoundExpr::Binary {
             left: Box::new(left),
-            op: BinaryOperator::And,
+            op: BinaryOp::And,
             right: Box::new(right),
         }),
         (Some(expr), None) | (None, Some(expr)) => Some(expr),
@@ -1575,7 +1569,7 @@ fn split_rownum_predicate(expr: BoundExpr, scope: &Scope) -> (Option<BoundExpr>,
     }
     if let BoundExpr::Binary {
         left,
-        op: BinaryOperator::And,
+        op: BinaryOp::And,
         right,
     } = expr
     {

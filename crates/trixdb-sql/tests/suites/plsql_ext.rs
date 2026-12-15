@@ -60,6 +60,12 @@ impl<'a> PlsqlHost for SessionHost<'a> {
     fn schema_name(&self) -> &str {
         &self.schema
     }
+
+    fn gather_table_stats(&mut self, schema: &str, table: &str) -> Result<(), DbError> {
+        self.session
+            .execute(&format!("ANALYZE TABLE \"{schema}\".\"{table}\""), &[])
+            .map(|_| ())
+    }
 }
 
 fn fixture() -> Session {

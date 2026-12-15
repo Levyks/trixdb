@@ -22,27 +22,22 @@ fn main() {
                 "CREATE TABLE bench_accounts(id NUMBER PRIMARY KEY, branch NUMBER, balance NUMBER)",
                 &[],
             )
-            .await
             .unwrap();
         session
             .execute("CREATE INDEX idx_accounts_branch ON bench_accounts(branch)", &[])
-            .await
             .unwrap();
         session
             .execute(
                 "CREATE TABLE bench_audit(id NUMBER PRIMARY KEY, account_id NUMBER, amount NUMBER)",
                 &[],
             )
-            .await
             .unwrap();
         session
             .execute("CREATE INDEX idx_audit_account ON bench_audit(account_id)", &[])
-            .await
             .unwrap();
         // 5,000 accounts over 100 branches — 50 ids per branch.
         let insert = session
             .prepare("INSERT INTO bench_accounts VALUES(?, ?, ?)")
-            .await
             .unwrap();
         let batch: Vec<Vec<Value>> = (1..=5000i64)
             .map(|i| {
@@ -53,10 +48,9 @@ fn main() {
                 ]
             })
             .collect();
-        session.execute_many(&insert, &batch).await.unwrap();
+        session.execute_many(&insert, &batch).unwrap();
         let insert = session
             .prepare("INSERT INTO bench_audit VALUES(?, ?, ?)")
-            .await
             .unwrap();
         let batch: Vec<Vec<Value>> = (1..=audit_rows)
             .map(|i| {
@@ -67,14 +61,14 @@ fn main() {
                 ]
             })
             .collect();
-        session.execute_many(&insert, &batch).await.unwrap();
-        session.execute("COMMIT", &[]).await.unwrap();
+        session.execute_many(&insert, &batch).unwrap();
+        session.execute("COMMIT", &[]).unwrap();
 
         let sql = "SELECT COUNT(*) FROM bench_accounts a JOIN bench_audit t ON t.account_id = a.id WHERE a.branch = 7";
         let mut times = Vec::new();
         for round in 0..8 {
             let start = Instant::now();
-            let result = session.execute(sql, &[]).await.unwrap();
+            let result = session.execute(sql, &[]).unwrap();
             let elapsed = start.elapsed();
             if round >= 1 {
                 times.push(elapsed);

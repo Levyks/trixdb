@@ -2,7 +2,8 @@
 use oracle_rs::{
     Config as OracleConfig, Connection as OracleConnection, OracleType, Value as OracleValue,
 };
-use trixdb::Database;
+#[path = "support/facade.rs"]
+mod facade;
 
 fn row_i64(row: &oracle_rs::Row, index: usize) -> Option<i64> {
     match row.get(index)? {
@@ -22,8 +23,8 @@ async fn connect(port: u16) -> OracleConnection {
             "127.0.0.1",
             port,
             "TRIXDB",
-            "scott",
-            "trixdb",
+            facade::accounts::DEVELOPER,
+            facade::accounts::DEVELOPER_PASSWORD,
         ))
         .await
         {
@@ -39,7 +40,7 @@ async fn connect(port: u16) -> OracleConnection {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn oracle_rs_connects_and_executes_over_tns() {
-    let db = Database::in_memory().unwrap();
+    let db = facade::developer_database();
     let listener = db.serve_tns("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().port();
 
@@ -107,7 +108,7 @@ async fn oracle_rs_connects_and_executes_over_tns() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn oracle_rs_transaction_rollback_over_tns() {
-    let db = Database::in_memory().unwrap();
+    let db = facade::developer_database();
     let listener = db.serve_tns("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().port();
     let conn = connect(port).await;
@@ -136,7 +137,7 @@ async fn oracle_rs_transaction_rollback_over_tns() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn shutdown_ends_live_sessions_and_reports() {
     use std::time::Duration;
-    let db = Database::in_memory().unwrap();
+    let db = facade::developer_database();
     let listener = db.serve_tns("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().port();
 
@@ -169,7 +170,7 @@ async fn shutdown_ends_live_sessions_and_reports() {
 /// stops the listener — connecting afterwards must fail.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn dropped_handle_stops_listener() {
-    let db = Database::in_memory().unwrap();
+    let db = facade::developer_database();
     let listener = db.serve_tns("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().port();
     let conn = connect(port).await;
@@ -183,8 +184,8 @@ async fn dropped_handle_stops_listener() {
         "127.0.0.1",
         port,
         "TRIXDB",
-        "scott",
-        "trixdb",
+        facade::accounts::DEVELOPER,
+        facade::accounts::DEVELOPER_PASSWORD,
     ))
     .await;
     assert!(outcome.is_err(), "connect after handle drop must fail");
@@ -196,7 +197,7 @@ async fn oracle_rs_many_rows_stream_across_fetch_batches() {
     // streams through protocol round-trips without server-side
     // materialization. Content correctness across batch boundaries is the
     // observable proof.
-    let db = Database::in_memory().unwrap();
+    let db = facade::developer_database();
     let listener = db.serve_tns("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().port();
     let conn = connect(port).await;
@@ -281,7 +282,7 @@ async fn oracle_rs_abandoned_cursor_then_successful_query() {
     // A cursor abandoned mid-stream (client drops the result early) must
     // release server resources without poisoning the session: a subsequent
     // query on the same connection succeeds.
-    let db = Database::in_memory().unwrap();
+    let db = facade::developer_database();
     let listener = db.serve_tns("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().port();
     let conn = connect(port).await;

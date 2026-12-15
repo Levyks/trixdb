@@ -1,0 +1,393 @@
+//! Measurement rig shared by every layer and grid workload.
+//!
+//! One run = N worker threads, each owning a [`Worker`]. Warmup operations
+//! run first and are excluded; allocator scope, commit-metric deltas and
+//! per-session counters start after all workers finished warmup. Timed
+//! operations are bracketed by two clock reads each (the cost of that pair is
+//! recorded in the manifest as `timer_overhead_ns`).
+
+use std::collections::BTreeMap;
+use std::sync::{Arc, Barrier, Mutex};
+use std::time::{Duration, Instant};
+
+use anyhow::{Result, anyhow};
+use trixdb_sql::PlanStatsSnapshot;
+
+use crate::alloc::{self, AllocReport, Role};
+use crate::hist::Histogram;
+use crate::report::*;
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct OpOut {
+    pub rows: u64,
+    /// Commutative contribution to the result checksum.
+    pub sink: u64,
+    pub ttfr_ns: Option<u64>,
+}
+
+#[derive(Default)]
+pub struct WorkerExtra {
+    pub plan: Option<PlanDelta>,
+    pub stmt: Option<StmtSections>,
+    pub profile: Option<Vec<PhaseTotal>>,
+}
+
+pub trait Worker: Send {
+    fn op(&mut self, i: usize) -> Result<OpOut>;
+    /// Runs before each operation, outside its timed bracket (barriers, pauses).
+    fn before(&mut self, _i: usize) {}
+    /// Called on the worker thread before warmup: create the resources the layer hoists out of the operation.
+    fn setup(&mut self) {}
+    /// Called on the worker thread after warmup, immediately before timing: reset counters.
+    fn begin(&mut self) {}
+    /// Called on the worker thread after the last timed operation.
+    fn finish(&mut self) -> WorkerExtra {
+        WorkerExtra::default()
+    }
+}
+
+pub struct RunSpec {
+    pub warmup: usize,
+    pub ops: usize,
+    /// Total paced offered rate across all workers; `None` = closed loop.
+    pub pace_ops_per_s: Option<f64>,
+    /// Operations that may fail without invalidating the run (contention).
+    pub tolerate_errors: bool,
+}
+
+pub struct RunResult {
+    pub latencies: Vec<u64>,
+    pub ttfr: Vec<u64>,
+    pub queue_wait: Vec<u64>,
+    pub rows: u64,
+    pub sink: u64,
+    pub errors: u64,
+    pub first_error: Option<String>,
+    pub elapsed_ns: u64,
+    pub extras: Vec<WorkerExtra>,
+    pub alloc: Option<AllocReport>,
+    pub commit: CommitDelta,
+    pub offered: Option<f64>,
+    pub threads: usize,
+    pub ops: u64,
+}
+
+pub fn commit_now() -> trixdb_storage::CommitMetrics {
+    trixdb_storage::commit_metrics()
+}
+
+pub fn commit_delta(a: &trixdb_storage::CommitMetrics, b: &trixdb_storage::CommitMetrics) -> CommitDelta {
+    CommitDelta {
+        enqueued: b.enqueued - a.enqueued,
+        batches: b.batches - a.batches,
+        batch_transactions: b.batch_transactions - a.batch_transactions,
+        validations: b.validations - a.validations,
+        validation_nanos: b.validation_nanos - a.validation_nanos,
+        applies: b.applies - a.applies,
+        apply_nanos: b.apply_nanos - a.apply_nanos,
+        publications: b.publications - a.publications,
+        publication_nanos: b.publication_nanos - a.publication_nanos,
+        replies: b.replies - a.replies,
+        payload_bytes_cloned: b.payload_bytes_cloned - a.payload_bytes_cloned,
+        history_keys_retained: b.history_keys_retained - a.history_keys_retained,
+    }
+}
+
+pub fn plan_delta(s: &PlanStatsSnapshot) -> PlanDelta {
+    PlanDelta {
+        simple_selects: s.simple_selects,
+        generic_selects: s.generic_selects,
+        point_scans: s.point_scans,
+        index_scans: s.index_scans,
+        covering_index_scans: s.covering_index_scans,
+        full_scans: s.full_scans,
+        join_lookup_scans: s.join_lookup_scans,
+        projected_row_decodes: s.projected_row_decodes,
+        full_row_decodes: s.full_row_decodes,
+        parse_cache_hits: s.parse_cache_hits,
+        simple_plan_cache_hits: s.simple_plan_cache_hits,
+        partitions_pruned: s.partitions_pruned,
+        scan_visit_calls: s.scan_visit_calls,
+        cost_hash_joins: s.cost_hash_joins,
+    }
+}
+
+fn add_plan(a: &mut PlanDelta, b: &PlanDelta) {
+    a.simple_selects += b.simple_selects;
+    a.generic_selects += b.generic_selects;
+    a.point_scans += b.point_scans;
+    a.index_scans += b.index_scans;
+    a.covering_index_scans += b.covering_index_scans;
+    a.full_scans += b.full_scans;
+    a.join_lookup_scans += b.join_lookup_scans;
+    a.projected_row_decodes += b.projected_row_decodes;
+    a.full_row_decodes += b.full_row_decodes;
+    a.parse_cache_hits += b.parse_cache_hits;
+    a.simple_plan_cache_hits += b.simple_plan_cache_hits;
+    a.partitions_pruned += b.partitions_pruned;
+    a.scan_visit_calls += b.scan_visit_calls;
+    a.cost_hash_joins += b.cost_hash_joins;
+}
+
+/// Run `workers` (one thread each) through warmup then the timed region.
+pub fn run(spec: &RunSpec, workers: Vec<Box<dyn Worker>>) -> Result<RunResult> {
+    let threads = workers.len();
+    assert!(threads > 0);
+    let warm = Arc::new(Barrier::new(threads + 1));
+    let start = Arc::new(Barrier::new(threads + 1));
+    let per_thread_rate = spec.pace_ops_per_s.map(|r| r / threads as f64);
+    let (warmup, ops) = (spec.warmup, spec.ops);
+    type Out = (Vec<u64>, Vec<u64>, Vec<u64>, u64, u64, u64, Option<String>, Instant, Instant, WorkerExtra);
+    let outs: Mutex<Vec<Out>> = Mutex::new(Vec::new());
+    let mut alloc_report = None;
+    let mut commit = CommitDelta::default();
+    std::thread::scope(|scope| {
+        for (t, mut worker) in workers.into_iter().enumerate() {
+            let (warm, start, outs) = (warm.clone(), start.clone(), &outs);
+            scope.spawn(move || {
+                alloc::set_role(Role::Worker(t as u16));
+                let mut first_error: Option<String> = None;
+                let guarded = |what: &str, f: &mut dyn FnMut()| {
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).map_err(|p| {
+                        let m = p.downcast_ref::<String>().cloned().or_else(|| p.downcast_ref::<&str>().map(|s| s.to_string())).unwrap_or_default();
+                        format!("{what} panicked: {m}")
+                    })
+                };
+                if let Err(e) = guarded("setup", &mut || worker.setup()) {
+                    first_error.get_or_insert(e);
+                }
+                for i in 0..warmup {
+                    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        worker.before(i);
+                        worker.op(i)
+                    }));
+                    match r {
+                        Ok(Ok(_)) => {}
+                        Ok(Err(e)) => {
+                            first_error.get_or_insert_with(|| format!("warmup: {e:#}"));
+                        }
+                        Err(_) => {
+                            first_error.get_or_insert_with(|| "warmup: panic".to_string());
+                        }
+                    }
+                }
+                if let Err(e) = guarded("begin", &mut || worker.begin()) {
+                    first_error.get_or_insert(e);
+                }
+                warm.wait();
+                start.wait();
+                let t0 = Instant::now();
+                let mut lat = Vec::with_capacity(ops);
+                let mut ttfr = Vec::new();
+                let mut queue = Vec::new();
+                let (mut rows, mut sink, mut errors) = (0u64, 0u64, first_error.is_some() as u64);
+                for k in 0..ops {
+                    let before = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| worker.before(warmup + k)));
+                    if before.is_err() {
+                        errors += 1;
+                        first_error.get_or_insert_with(|| "before() panicked".to_string());
+                        lat.push(0);
+                        continue;
+                    }
+                    let mut begun = Instant::now();
+                    if let Some(rate) = per_thread_rate {
+                        let intended = t0 + Duration::from_secs_f64(k as f64 / rate);
+                        while Instant::now() < intended {
+                            std::hint::spin_loop();
+                        }
+                        begun = Instant::now();
+                        queue.push(begun.saturating_duration_since(intended).as_nanos() as u64);
+                    }
+                    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| worker.op(warmup + k)))
+                        .unwrap_or_else(|_| Err(anyhow!("operation panicked")));
+                    let took = begun.elapsed().as_nanos() as u64;
+                    match result {
+                        Ok(out) => {
+                            rows += out.rows;
+                            sink = sink.wrapping_add(out.sink);
+                            if let Some(f) = out.ttfr_ns {
+                                ttfr.push(f);
+                            }
+                        }
+                        Err(e) => {
+                            errors += 1;
+                            first_error.get_or_insert_with(|| format!("{e:#}"));
+                        }
+                    }
+                    lat.push(took);
+                }
+                let t1 = Instant::now();
+                let extra = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| worker.finish())).unwrap_or_default();
+                outs.lock().unwrap().push((lat, ttfr, queue, rows, sink, errors, first_error, t0, t1, extra));
+            });
+        }
+        warm.wait();
+        let c0 = commit_now();
+        alloc::begin_scope();
+        start.wait();
+        // Workers run; the scope joins them at the end of this closure, so
+        // sample the allocator and commit counters once all outputs exist.
+        loop {
+            if outs.lock().unwrap().len() == threads {
+                break;
+            }
+            std::thread::sleep(Duration::from_micros(200));
+        }
+        alloc_report = alloc::end_scope();
+        commit = commit_delta(&c0, &commit_now());
+    });
+    let outs = outs.into_inner().unwrap();
+    let t_min = outs.iter().map(|o| o.7).min().unwrap();
+    let t_max = outs.iter().map(|o| o.8).max().unwrap();
+    let mut result = RunResult {
+        latencies: Vec::new(),
+        ttfr: Vec::new(),
+        queue_wait: Vec::new(),
+        rows: 0,
+        sink: 0,
+        errors: 0,
+        first_error: None,
+        elapsed_ns: t_max.duration_since(t_min).as_nanos() as u64,
+        extras: Vec::new(),
+        alloc: alloc_report,
+        commit,
+        offered: spec.pace_ops_per_s,
+        threads,
+        ops: (ops * threads) as u64,
+    };
+    for (lat, ttfr, queue, rows, sink, errors, first, _, _, extra) in outs {
+        result.latencies.extend(lat);
+        result.ttfr.extend(ttfr);
+        result.queue_wait.extend(queue);
+        result.rows += rows;
+        result.sink = result.sink.wrapping_add(sink);
+        result.errors += errors;
+        if result.first_error.is_none() {
+            result.first_error = first;
+        }
+        result.extras.push(extra);
+    }
+    if result.errors > 0 && !spec.tolerate_errors {
+        return Err(anyhow!("{} operation(s) failed, first: {}", result.errors, result.first_error.clone().unwrap_or_default()));
+    }
+    Ok(result)
+}
+
+/// Static description of one measured workload.
+pub struct Descriptor {
+    pub layer: Layer,
+    pub workload: String,
+    pub variant: Variant,
+    pub params: BTreeMap<String, String>,
+    pub seed: u64,
+    pub contract: ExecContract,
+    pub expected_sink: u64,
+    pub notes: Vec<String>,
+    /// `copied` is only knowable for some layers; the reason otherwise.
+    pub copied_unavailable: Option<String>,
+    pub extra_unavailable: BTreeMap<String, String>,
+}
+
+pub fn hex(v: u64) -> String {
+    format!("{v:016x}")
+}
+
+pub fn to_sample(d: Descriptor, r: RunResult) -> Sample {
+    let mut unavailable = d.extra_unavailable;
+    let (allocs, bytes, high_water, alloc_threads) = match &r.alloc {
+        Some(a) => (Some(a.allocs), Some(a.bytes), Some(a.high_water), Some(a.threads.clone())),
+        None => {
+            for f in ["allocs", "bytes", "high_water", "alloc_threads"] {
+                unavailable.insert(f.into(), "counting allocator not installed in this binary".into());
+            }
+            (None, None, None, None)
+        }
+    };
+    let copied = if d.copied_unavailable.is_none() { Some(r.commit.payload_bytes_cloned) } else { None };
+    if let Some(reason) = d.copied_unavailable {
+        unavailable.insert("copied".into(), reason);
+    }
+    let mut plan: Option<PlanDelta> = None;
+    for e in &r.extras {
+        if let Some(p) = &e.plan {
+            add_plan(plan.get_or_insert_with(PlanDelta::default), p);
+        }
+    }
+    if plan.is_none() {
+        unavailable.insert("counters.plan".into(), "layer does not run through a Session (PlanStats are per session)".into());
+    }
+    let stmt = r.extras.iter().filter_map(|e| e.stmt.as_ref()).fold(None::<StmtSections>, |acc, s| {
+        let mut a = acc.unwrap_or(StmtSections { entry_nanos: 0, plan_nanos: 0, exec_nanos: 0, close_nanos: 0, statements: 0 });
+        a.entry_nanos += s.entry_nanos;
+        a.plan_nanos += s.plan_nanos;
+        a.exec_nanos += s.exec_nanos;
+        a.close_nanos += s.close_nanos;
+        a.statements += s.statements;
+        Some(a)
+    });
+    if stmt.is_none() {
+        unavailable.insert("counters.stmt_sections".into(), "layer does not run through a Session".into());
+    }
+    let profile = {
+        let mut totals: BTreeMap<String, (u64, u64)> = BTreeMap::new();
+        let mut any = false;
+        for e in &r.extras {
+            for p in e.profile.iter().flatten() {
+                any = true;
+                let t = totals.entry(p.phase.clone()).or_default();
+                t.0 += p.nanos;
+                t.1 += p.calls;
+            }
+        }
+        any.then(|| totals.into_iter().map(|(phase, (nanos, calls))| PhaseTotal { phase, nanos, calls }).collect::<Vec<_>>())
+    };
+    if profile.is_none() {
+        unavailable.insert(
+            "counters.storage_profile".into(),
+            "trixdb-storage `join-profile` feature is off (build bench with --features trixdb-sql/join-profile) or layer has no storage phases".into(),
+        );
+    }
+    let latency = Histogram::from_ns(r.latencies);
+    let ttfr = (!r.ttfr.is_empty()).then(|| Histogram::from_ns(r.ttfr));
+    if ttfr.is_none() {
+        unavailable.insert("ttfr".into(), "time to first row is not observable here: single-row result, or rows are collected by the layer before the harness sees any".into());
+    }
+    let queue_wait = (!r.queue_wait.is_empty()).then(|| Histogram::from_ns(r.queue_wait));
+    if queue_wait.is_none() {
+        unavailable.insert("queue_wait".into(), "closed-loop run (no --pace); offered rate and queue wait are undefined".into());
+        unavailable.insert("offered_ops_per_s".into(), "closed-loop run".into());
+    }
+    let achieved = r.ops as f64 / (r.elapsed_ns.max(1) as f64 / 1e9);
+    let ok = r.sink == d.expected_sink && r.errors == 0;
+    let mut notes = d.notes;
+    if let Some(e) = &r.first_error {
+        notes.push(format!("first error: {e}"));
+    }
+    Sample {
+        layer: d.layer,
+        workload: d.workload,
+        variant: d.variant,
+        params: d.params,
+        seed: d.seed,
+        threads: r.threads as u16,
+        ops: r.ops,
+        rows: r.rows,
+        elapsed_ns: r.elapsed_ns,
+        allocs,
+        bytes,
+        copied,
+        high_water,
+        alloc_threads,
+        latency,
+        ttfr,
+        queue_wait,
+        offered_ops_per_s: r.offered,
+        achieved_ops_per_s: achieved,
+        errors: r.errors,
+        counters: Counters { commit: Some(r.commit), plan, storage_profile: profile, stmt_sections: stmt },
+        contract: d.contract,
+        checksum: Checksum { expected: hex(d.expected_sink), observed: hex(r.sink), ok },
+        notes,
+        unavailable,
+    }
+}

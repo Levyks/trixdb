@@ -11,11 +11,11 @@ use crate::executor::{
     MergeJoinExec,
     OperatorLimits, ProjectExec, RownumExec, RownumFilterExec, SemiJoinExec, SetOpExec, SetOpKind,
     SortExec,
-    SortKey, UsingCoalesceExec, VecExec,
+    ScanExec, UsingCoalesceExec, VecExec,
 };
-use crate::expr::{AggregateSpec, BoundExpr};
+use crate::expr::{AggregateSpec, BoundExpr, SortKey};
 use trixdb_core::numeric::NumericDomain;
-use crate::rowstore::{LazyScan, ScanExec, UniqueKey, UniqueProbe};
+use crate::rowstore::{LazyScan, UniqueKey, UniqueProbe};
 
 use super::logical::LogicalSetOpKind;
 use super::{DeferredProjection, PlannedQuery, ReadContext, map_bound_children_pub};
@@ -87,7 +87,7 @@ pub(crate) enum PhysicalPlan {
         nocycle: bool,
         has_prior: bool,
         scan_width: usize,
-        extras: Box<super::logical::HierarchyExtras>,
+        extras: Box<crate::expr::HierarchyExtras>,
         output_schema: Vec<ColumnMeta>,
     },
     MergeJoin {
@@ -291,7 +291,7 @@ fn build_node(
                 catalog_pin: ctx.catalog_pin.clone(),
                 cancel: ctx.cancel.clone(),
                 explain_only: ctx.explain_only,
-                principal: ctx.principal,
+                rights: std::sync::Arc::clone(&ctx.rights),
             };
             let rows = resolved.relation.scan(&scan_ctx, None)?;
             Box::new(

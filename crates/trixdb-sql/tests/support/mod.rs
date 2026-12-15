@@ -201,6 +201,7 @@ pub fn error_category(error: &DbError) -> &'static str {
         DbError::Rule(_) => "rule",
         DbError::Identity(_) => "identity",
         DbError::SessionPoisoned => "session_poisoned",
+        DbError::ProgramUnitNotFound(_) => "program_unit_not_found",
         DbError::StaleStatement(_) => "stale_statement",
         DbError::WrongEngine(_) => "wrong_engine",
     }

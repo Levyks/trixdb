@@ -11,21 +11,21 @@ fn main() {
         let engine = Engine::in_memory().unwrap();
         let mut session = engine.session(SessionConfig::oracle());
         // INTEGER columns — exact-reconstruction types.
-        session.execute("CREATE TABLE a(id INTEGER PRIMARY KEY, branch INTEGER, balance INTEGER)", &[]).await.unwrap();
-        session.execute("CREATE TABLE t(id INTEGER PRIMARY KEY, account_id INTEGER, amount INTEGER)", &[]).await.unwrap();
-        session.execute("CREATE INDEX idx_a_branch ON a(branch)", &[]).await.unwrap();
-        session.execute("CREATE INDEX idx_t_account ON t(account_id)", &[]).await.unwrap();
-        let ins_a = session.prepare("INSERT INTO a VALUES(?, ?, ?)").await.unwrap();
+        session.execute("CREATE TABLE a(id INTEGER PRIMARY KEY, branch INTEGER, balance INTEGER)", &[]).unwrap();
+        session.execute("CREATE TABLE t(id INTEGER PRIMARY KEY, account_id INTEGER, amount INTEGER)", &[]).unwrap();
+        session.execute("CREATE INDEX idx_a_branch ON a(branch)", &[]).unwrap();
+        session.execute("CREATE INDEX idx_t_account ON t(account_id)", &[]).unwrap();
+        let ins_a = session.prepare("INSERT INTO a VALUES(?, ?, ?)").unwrap();
         let batch: Vec<Vec<Value>> = (1..=500i64)
             .map(|i| vec![Value::Int64(i), Value::Int64(i % 10), Value::Int64(i * 3)])
             .collect();
-        session.execute_many(&ins_a, &batch).await.unwrap();
-        let ins_t = session.prepare("INSERT INTO t VALUES(?, ?, ?)").await.unwrap();
+        session.execute_many(&ins_a, &batch).unwrap();
+        let ins_t = session.prepare("INSERT INTO t VALUES(?, ?, ?)").unwrap();
         let batch: Vec<Vec<Value>> = (1..=500i64)
             .map(|i| vec![Value::Int64(i), Value::Int64((i * 37 % 500) + 1), Value::Int64(i * 7)])
             .collect();
-        session.execute_many(&ins_t, &batch).await.unwrap();
-        session.execute("COMMIT", &[]).await.unwrap();
+        session.execute_many(&ins_t, &batch).unwrap();
+        session.execute("COMMIT", &[]).unwrap();
 
         // Correctness: counts and SUM over the join, values must match base-table truth.
         println!("correctness:");
@@ -34,14 +34,14 @@ fn main() {
             "SELECT COUNT(*) FROM t WHERE account_id = 42",
             "SELECT SUM(amount) FROM t WHERE account_id = 42",
         ] {
-            let result = session.execute(sql, &[]).await.unwrap();
+            let result = session.execute(sql, &[]).unwrap();
             if let Outcome::Rows(mut rows) = result.outcome {
                 let row = rows.next_row().unwrap().expect("one row");
                 println!("  {sql} -> {:?}", row);
             }
         }
         // Output correctness: select actual values through the index.
-        let result = session.execute("SELECT id, amount FROM t WHERE account_id = 42 ORDER BY id", &[]).await.unwrap();
+        let result = session.execute("SELECT id, amount FROM t WHERE account_id = 42 ORDER BY id", &[]).unwrap();
         if let Outcome::Rows(mut rows) = result.outcome {
             let mut count = 0;
             while let Some(row) = rows.next_row().unwrap() {
@@ -57,7 +57,7 @@ fn main() {
         for round in 0..10 {
             let start = Instant::now();
             for _ in 0..30 {
-                let _ = session.execute(sql, &[]).await.unwrap();
+                let _ = session.execute(sql, &[]).unwrap();
             }
             if round >= 2 {
                 times.push(start.elapsed().as_secs_f64() * 1e6 / 30.0);
@@ -71,7 +71,7 @@ fn main() {
         for round in 0..10 {
             let start = Instant::now();
             for _ in 0..100 {
-                let _ = session.execute(sql, &[]).await.unwrap();
+                let _ = session.execute(sql, &[]).unwrap();
             }
             if round >= 2 {
                 times.push(start.elapsed().as_secs_f64() * 1e6 / 100.0);
@@ -96,7 +96,7 @@ fn main() {
             for round in 0..10 {
                 let start = Instant::now();
                 for _ in 0..100 {
-                    let _ = session.execute(sql, &[]).await.unwrap();
+                    let _ = session.execute(sql, &[]).unwrap();
                 }
                 if round >= 2 {
                     times.push(start.elapsed().as_secs_f64() * 1e6 / 100.0);

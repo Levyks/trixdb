@@ -226,7 +226,7 @@ fn user_ids_are_stable_and_dropping_a_user_removes_its_objects_and_grants() {
     assert!(engine.catalog().pin().table("BOB", "MINE").is_none());
     assert!(matches!(
         fail(&mut bob, "SELECT 1 FROM dual"),
-        DbError::InsufficientPrivileges(_)
+        DbError::Identity(trixdb_core::IdentityFault::PrincipalGone { .. })
     ));
     // A new user of the same name inherits nothing.
     run(&mut admin, "CREATE USER bob");
@@ -442,11 +442,11 @@ fn a_login_session_follows_its_principal_not_its_name() {
     }
     assert!(matches!(
         fail(&mut bob, "SELECT sal FROM emp"),
-        DbError::InsufficientPrivileges(_)
+        DbError::Identity(trixdb_core::IdentityFault::PrincipalGone { .. })
     ));
     assert!(matches!(
         fail(&mut bob, "ALTER SESSION SET CURRENT_SCHEMA = bob"),
-        DbError::InsufficientPrivileges(_)
+        DbError::Identity(trixdb_core::IdentityFault::PrincipalGone { .. })
     ));
     let mut again = engine.login(config("BOB")).unwrap();
     assert_eq!(values(&mut again, "SELECT sal FROM scott.emp").len(), 1);

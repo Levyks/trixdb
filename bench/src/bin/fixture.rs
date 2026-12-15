@@ -44,7 +44,7 @@ async fn seed(storage: &Storage, rows: u64) {
         for index in chunk * 256..((chunk + 1) * 256).min(rows) {
             txn.put(0, key(index), vec![1u8; 32]);
         }
-        txn.commit().await.unwrap();
+        txn.commit().unwrap();
     }
 }
 
@@ -126,7 +126,7 @@ async fn measure_n(workload: &'static str, seed_rows: u64, concurrency: usize, t
                         let child = image.open_storage().unwrap();
                         let mut txn = child.begin().unwrap();
                         txn.put(0, key(9_000_000 + test_index as u64), b"w".to_vec());
-                        txn.commit().await.unwrap();
+                        txn.commit().unwrap();
                         drop(child);
                     }
                 }

@@ -86,10 +86,10 @@ index d3a516c..22d3eb3 100644
      }
  }
 diff --git a/src/credentials.rs b/src/credentials.rs
-index e0bf3dd..d750347 100644
+index e0bf3dd..cb5febf 100644
 --- a/src/credentials.rs
 +++ b/src/credentials.rs
-@@ -62,6 +62,67 @@ impl std::fmt::Debug for AuthSecret {
+@@ -62,6 +62,79 @@ impl std::fmt::Debug for AuthSecret {
      }
  }
  
@@ -118,6 +118,18 @@ index e0bf3dd..d750347 100644
 +    /// The evidence may hold credential material; it never prints.
 +    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
 +        f.write_str("AuthProof(<opaque>)")
++    }
++}
++
++/// `127.0.0.0/8` or exactly `::1`. A wildcard (`0.0.0.0`, `::`,
++/// `::ffff:0.0.0.0`), an external address and every IPv4-mapped IPv6 address
++/// (even `::ffff:127.0.0.1`, which a dual-stack socket serves to the network)
++/// are not literal loopback. The embedding crate applies the same rule to its
++/// own listener policy.
++pub fn is_literal_loopback(ip: std::net::IpAddr) -> bool {
++    match ip {
++        std::net::IpAddr::V4(v4) => v4.is_loopback(),
++        std::net::IpAddr::V6(v6) => v6 == std::net::Ipv6Addr::LOCALHOST,
 +    }
 +}
 +
@@ -157,7 +169,7 @@ index e0bf3dd..d750347 100644
  /// Credential lookup boundary used by the server during login.
  ///
  /// Oracle authentication is challenge/response: the password never crosses
-@@ -85,6 +146,20 @@ pub trait CredentialSource: Send + Sync {
+@@ -85,6 +158,20 @@ pub trait CredentialSource: Send + Sync {
          self.password_for(user).map(AuthSecret::Password)
      }
  
@@ -195,10 +207,24 @@ index b0b98e6..f89e46b 100644
  pub use runtime::{AsyncJoinHandle, AsyncRuntime, AsyncTcpListener, TaskJoinError};
  pub use server::{
 diff --git a/src/server.rs b/src/server.rs
-index 9b2a464..08f30fa 100644
+index 9b2a464..ed1c1af 100644
 --- a/src/server.rs
 +++ b/src/server.rs
-@@ -846,6 +846,15 @@ fn count_outcome(
+@@ -436,9 +436,11 @@ impl Server {
+         // every user — is convenient exactly as long as it cannot be reached
+         // from the network. Refuse to serve it on a wildcard or non-loopback
+         // bind rather than trusting deployments to notice.
+-        if self.config.credentials.is_development_fallback() && !local_addr.ip().is_loopback() {
++        if self.config.credentials.is_development_fallback()
++            && !crate::credentials::is_literal_loopback(local_addr.ip())
++        {
+             return Err(Error::Protocol(format!(
+-                "development fallback credentials are refused on non-loopback bind {local_addr};                  configure per-user credentials or bind to loopback"
++                "development fallback credentials are refused on non-loopback bind {local_addr}; configure per-user credentials or bind to loopback"
+             )));
+         }
+         info!("tnswire server listening on {}", local_addr);
+@@ -846,6 +848,15 @@ fn count_outcome(
      }
  }
  
@@ -214,7 +240,61 @@ index 9b2a464..08f30fa 100644
  async fn run_connection<R: AsyncRuntime>(
      runtime: R,
      stream: R::Stream,
-@@ -1281,8 +1290,8 @@ async fn handle_connection<R: AsyncRuntime>(
+@@ -876,8 +887,21 @@ async fn run_connection<R: AsyncRuntime>(
+     }
+     #[cfg(not(feature = "tcps"))]
+     let _ = acceptor;
++    let mut plain = crate::tns::TnsStream::new(stream, runtime);
++    // A plaintext listener refuses TLS clients explicitly (see
++    // `refuse_tls_client_hello`); the handshake budget bounds the wait.
++    plain.set_deadline(Some(Instant::now() + config.handshake_timeout));
++    plain.set_idle_timeout(config.idle_timeout);
++    if plain.refuse_tls_client_hello().await? {
++        warn!(
++            session_id,
++            "refused a TLS (tcps) client: this listener is plaintext only; \
++             use plain tcp over loopback or a tunnel"
++        );
++        return Ok(());
++    }
+     handle_connection(
+-        crate::tns::TnsStream::new(stream, runtime),
++        plain,
+         session_id,
+         addr,
+         config,
+@@ -1156,7 +1180,29 @@ async fn handle_connection<R: AsyncRuntime>(
+         // set `TNS_NSI_DISABLE_NA`). Reply with the null-adapter response a
+         // wallet-less server sends. This alone does NOT identify OCI.
+         if wire::is_ano_negotiation(&pkt.payload) {
+-            debug!("NA negotiation packet; replying with null adapters");
++            // This server provides no encryption and no checksumming. A
++            // client that REQUIRES either cannot be served: refuse with
++            // ORA-12660 (the code a listener raises on incompatible
++            // protection parameters) when the offer positively parses as
++            // REQUIRED. ACCEPTED / REQUESTED clients negotiate down to none.
++            let ano = match wire::parse_ano_request(&pkt.payload) {
++                Ok(ano) => ano,
++                Err(error) => {
++                    // An offer this parser cannot read keeps the null-adapter
++                    // reply; a client that truly requires protection refuses
++                    // that reply itself.
++                    warn!(session_id, %error, "unreadable ANO offer; replying with null adapters");
++                    wire::AnoRequest::default()
++                }
++            };
++            if let Some(what) = ano.unsatisfiable_requirement() {
++                warn!(session_id, what, "client requires a protection this listener cannot provide");
++                tns.write_refuse(12660).await?;
++                return Err(Error::Protocol(format!(
++                    "ORA-12660: client requires {what}; this listener is plaintext only"
++                )));
++            }
++            debug!(?ano, "NA negotiation packet; replying with null adapters");
+             did_na_negotiation = true;
+             tns.write_packet(PacketType::Data, &wire::build_ano_negotiation_response())
+                 .await?;
+@@ -1281,8 +1327,8 @@ async fn handle_connection<R: AsyncRuntime>(
      // verifier. The login is a challenge/response, so the server must hold the
      // password or verifier locally to verify the client's proof. An unknown
      // user with no fallback configured is rejected up front.
@@ -225,7 +305,7 @@ index 9b2a464..08f30fa 100644
          None => {
              debug!("no credential for user {username:?}");
              tns.write_packet(
-@@ -1417,7 +1426,17 @@ async fn handle_connection<R: AsyncRuntime>(
+@@ -1417,7 +1463,17 @@ async fn handle_connection<R: AsyncRuntime>(
          .await?;
          return Err(Error::AuthenticationFailed(error));
      }
@@ -244,7 +324,7 @@ index 9b2a464..08f30fa 100644
          tns.write_packet(
              PacketType::Data,
              &build_error_response(
-@@ -1448,6 +1467,42 @@ async fn handle_connection<R: AsyncRuntime>(
+@@ -1448,6 +1504,42 @@ async fn handle_connection<R: AsyncRuntime>(
          return Err(Error::AuthenticationFailed(error));
      }
  
@@ -287,7 +367,7 @@ index 9b2a464..08f30fa 100644
      // 8. Authentication succeeded: hand the verified login to the backend
      // factory before sending the phase-two ack so connect-phase backend
      // rejections (such as ORA-01045 missing CREATE SESSION) surface as the
-@@ -1460,6 +1515,7 @@ async fn handle_connection<R: AsyncRuntime>(
+@@ -1460,6 +1552,7 @@ async fn handle_connection<R: AsyncRuntime>(
          oracle_version: config.oracle_version,
          session_id,
          profile: profile.clone(),
@@ -296,10 +376,27 @@ index 9b2a464..08f30fa 100644
      // The session loop drives the typed session contract: factories vend
      // native typed sessions directly.
 diff --git a/src/tns.rs b/src/tns.rs
-index a39ba5e..f94c3b1 100644
+index a39ba5e..3c5fb20 100644
 --- a/src/tns.rs
 +++ b/src/tns.rs
-@@ -158,6 +158,11 @@ pub struct TnsStream<R: AsyncRuntime> {
+@@ -123,6 +123,16 @@ async fn timeout_with<R: AsyncRuntime, F: Future>(
+     }
+ }
+ 
++/// The first six bytes of a TLS record carrying a ClientHello: handshake
++/// record type 0x16, version 3.0 to 3.4, a non-zero record length, and
++/// handshake type 0x01. A TNS Connect whose total length is 0x1603 begins
++/// `16 03 00 00 01 00` and fails the last test (its sixth byte is the zero
++/// packet flags), so it is never mistaken for TLS.
++pub fn looks_like_tls_client_hello(prefix: [u8; 6]) -> bool {
++    let record_len = u16::from_be_bytes([prefix[3], prefix[4]]);
++    prefix[0] == 0x16 && prefix[1] == 0x03 && prefix[2] <= 0x04 && record_len != 0 && prefix[5] == 0x01
++}
++
+ pub struct TnsStream<R: AsyncRuntime> {
+     inner: TnsInner<R::Stream>,
+     runtime: R,
+@@ -158,6 +168,11 @@ pub struct TnsStream<R: AsyncRuntime> {
  const READ_CHUNK: usize = 16 * 1024;
  
  impl<R: AsyncRuntime> TnsStream<R> {
@@ -311,11 +408,193 @@ index a39ba5e..f94c3b1 100644
      pub fn new(stream: R::Stream, runtime: R) -> Self {
          Self {
              inner: TnsInner::Plain(stream),
+@@ -414,6 +429,58 @@ impl<R: AsyncRuntime> TnsStream<R> {
+         }
+     }
+ 
++    /// Wait for the first bytes of a plaintext connection and refuse a TLS
++    /// ClientHello (`tcps://` or `ssl_server_dn_match` clients): this listener
++    /// does not terminate TLS, and TNS framing would otherwise read the
++    /// handshake as a garbage packet header. A fatal `handshake_failure`
++    /// alert is written so the client reports a TLS failure at once, and
++    /// `Ok(true)` is returned. `Ok(false)` means the stream is not TLS; the
++    /// inspected bytes stay buffered for [`TnsStream::read_packet`].
++    pub async fn refuse_tls_client_hello(&mut self) -> Result<bool> {
++        // One byte decides almost every connection: a TNS packet whose length
++        // is below 0x1600 does not start with 0x16. Only a first byte of 0x16
++        // followed by 0x03 needs the full six-byte record prefix, because a
++        // legitimate TNS Connect of length 0x1603 starts `16 03 00 00 01 00`.
++        while self.incoming.is_empty() {
++            self.fill_incoming().await?;
++        }
++        if self.incoming[0] != 0x16 {
++            return Ok(false);
++        }
++        while self.incoming.len() < 2 {
++            self.fill_incoming().await?;
++        }
++        if self.incoming[1] != 0x03 {
++            return Ok(false);
++        }
++        while self.incoming.len() < 6 {
++            self.fill_incoming().await?;
++        }
++        let b = &self.incoming;
++        if looks_like_tls_client_hello(b[..6].try_into().expect("six bytes")) {
++            let alert = [0x15u8, 0x03, 0x03, 0x00, 0x02, 0x02, 0x28];
++            let _ = self.inner.io_write_all(&alert).await;
++            let _ = self.inner.io_flush().await;
++            return Ok(true);
++        }
++        Ok(false)
++    }
++
++    /// Refuse the connection with a TNS REFUSE packet naming `ora_code`, the
++    /// way a listener refuses a connect it cannot serve; clients report it as
++    /// `ORA-<code>`.
++    pub async fn write_refuse(&mut self, ora_code: u32) -> Result<()> {
++        let data = format!(
++            "(DESCRIPTION=(TMP=)(VSNNUM=0)(ERR={ora_code})(ERROR_STACK=(ERROR=(CODE={ora_code})(EMFI=4))))"
++        );
++        let mut payload = Vec::with_capacity(4 + data.len());
++        payload.push(0x00); // user reason
++        payload.push(0x00); // system reason
++        payload.extend_from_slice(&(data.len() as u16).to_be_bytes());
++        payload.extend_from_slice(data.as_bytes());
++        self.write_packet(PacketType::Refuse, &payload).await
++    }
++
+     pub async fn write_packet(&mut self, packet_type: PacketType, payload: &[u8]) -> Result<()> {
+         self.write_packet_flags(packet_type, 0x00, payload).await
+     }
+@@ -771,6 +838,20 @@ mod tests {
+         smol::block_on(fut);
+     }
+ 
++    #[test]
++    fn tls_hello_detection_does_not_mistake_a_long_tns_connect() {
++        use super::looks_like_tls_client_hello as hello;
++        // TLS 1.0 / 1.2 ClientHello record prefixes.
++        assert!(hello([0x16, 0x03, 0x01, 0x02, 0x00, 0x01]));
++        assert!(hello([0x16, 0x03, 0x03, 0x00, 0xf8, 0x01]));
++        // A 5635-byte (0x1603) TNS Connect: length, zero checksum, type 1, flags 0.
++        let connect = [0x16, 0x03, 0x00, 0x00, 0x01, 0x00];
++        assert_eq!(u16::from_be_bytes([connect[0], connect[1]]), 5635);
++        assert!(!hello(connect));
++        // A zero record length is not a record.
++        assert!(!hello([0x16, 0x03, 0x01, 0x00, 0x00, 0x01]));
++    }
++
+     #[test]
+     fn accepts_legacy_small_header_while_in_large_sdu_mode() {
+         // oracle-rs FetchMessage::new(1, 100): its header says 15 bytes, then
 diff --git a/src/wire.rs b/src/wire.rs
-index dfee14b..245bb41 100644
+index dfee14b..3912019 100644
 --- a/src/wire.rs
 +++ b/src/wire.rs
-@@ -3855,10 +3855,9 @@ fn write_end_of_call_ext(
+@@ -78,6 +78,101 @@ pub fn is_ano_negotiation(payload: &[u8]) -> bool {
+     payload.len() >= 6 && payload[2..6] == [0xde, 0xad, 0xbe, 0xef]
+ }
+ 
++/// A client's requested level for one Secure Network Services feature
++/// (`SQLNET.ENCRYPTION_CLIENT`, `SQLNET.CRYPTO_CHECKSUM_CLIENT`).
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++pub enum AnoLevel {
++    Accepted,
++    Rejected,
++    Requested,
++    Required,
++}
++
++/// What the client asked of the encryption and data-integrity services in
++/// its ANO offer. `None` means the offer carried no such service.
++#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
++pub struct AnoRequest {
++    pub encryption: Option<AnoLevel>,
++    pub integrity: Option<AnoLevel>,
++}
++
++impl AnoRequest {
++    /// The first protection the client insists on but this null-adapter
++    /// server cannot provide, if any.
++    pub fn unsatisfiable_requirement(&self) -> Option<&'static str> {
++        if self.encryption == Some(AnoLevel::Required) {
++            Some("encryption")
++        } else if self.integrity == Some(AnoLevel::Required) {
++            Some("crypto-checksumming")
++        } else {
++            None
++        }
++    }
++}
++
++const ANO_SERVICE_ENCRYPTION: u16 = 2;
++const ANO_SERVICE_INTEGRITY: u16 = 3;
++const ANO_SUB_ARRAY: u16 = 1;
++
++/// Parse the encryption / data-integrity demands out of an ANO offer (the
++/// payload [`is_ano_negotiation`] recognised, including the two data-flag
++/// bytes). Layout: magic, u16 length, u32 version, u16 service count, u8
++/// error; per service u16 type, u16 sub-packet count, u32 error; per
++/// sub-packet u16 length, u16 type, data.
++///
++/// A client does not send its level: it sends the algorithm ids it can
++/// accept for the service as a type-1 array. Observed from ojdbc thin 23.5
++/// (offers in the tests): ACCEPTED/REQUESTED offers include id 0 (no
++/// algorithm), `oracle.net.encryption_client=REQUIRED` and
++/// `oracle.net.crypto_checksum_client=REQUIRED` offers omit it. An offer
++/// without id 0 cannot be answered with a null adapter, so it is reported as
++/// [`AnoLevel::Required`]; every other offer as [`AnoLevel::Accepted`].
++/// A body that does not parse is an error: the server logs it and keeps the
++/// null-adapter reply, which a client that truly requires protection refuses
++/// by itself.
++pub fn parse_ano_request(payload: &[u8]) -> crate::error::Result<AnoRequest> {
++    let bad = |what: &str| crate::error::Error::Protocol(format!("malformed ANO request: {what}"));
++    let u16_at = |at: usize| -> crate::error::Result<usize> {
++        payload
++            .get(at..at + 2)
++            .map(|b| u16::from_be_bytes([b[0], b[1]]) as usize)
++            .ok_or_else(|| bad("truncated"))
++    };
++    if !is_ano_negotiation(payload) {
++        return Err(bad("missing magic"));
++    }
++    let services = u16_at(12)?;
++    let mut at = 15;
++    let mut request = AnoRequest::default();
++    for _ in 0..services {
++        let service = u16_at(at)? as u16;
++        let subs = u16_at(at + 2)?;
++        at += 8;
++        let mut level = None;
++        for _ in 0..subs {
++            let len = u16_at(at)?;
++            let kind = u16_at(at + 2)? as u16;
++            let data = payload
++                .get(at + 4..at + 4 + len)
++                .ok_or_else(|| bad("sub-packet overruns body"))?;
++            if kind == ANO_SUB_ARRAY && level.is_none() && matches!(service, ANO_SERVICE_ENCRYPTION | ANO_SERVICE_INTEGRITY) {
++                level = Some(if !data.is_empty() && !data.contains(&0) {
++                    AnoLevel::Required
++                } else {
++                    AnoLevel::Accepted
++                });
++            }
++            at += 4 + len;
++        }
++        match service {
++            ANO_SERVICE_ENCRYPTION => request.encryption = level,
++            ANO_SERVICE_INTEGRITY => request.integrity = level,
++            _ => {}
++        }
++    }
++    Ok(request)
++}
++
+ /// The reply to [`is_ano_negotiation`]: a Data packet carrying the null-adapter
+ /// ANO response.
+ pub fn build_ano_negotiation_response() -> Bytes {
+@@ -3855,10 +3950,9 @@ fn write_end_of_call_ext(
  fn write_dalc(buf: &mut WriteBuffer, bytes: &[u8]) {
      buf.write_ub4(bytes.len() as u32);
      if !bytes.is_empty() {
@@ -329,3 +608,47 @@ index dfee14b..245bb41 100644
      }
  }
  
+@@ -4375,6 +4469,43 @@ pub fn encode_oracle_number_decimal(value: &str) -> Result<Vec<u8>> {
+ 
+ #[cfg(test)]
+ mod tests {
++    fn unhex(h: &str) -> Vec<u8> {
++        (0..h.len()).step_by(2).map(|i| u8::from_str_radix(&h[i..i + 2], 16).unwrap()).collect()
++    }
++
++    // Offers captured from ojdbc11 23.5.0.24.07 thin (Java 25) connecting to
++    // this server: default configuration, then with
++    // `oracle.net.encryption_client=REQUIRED`, then with
++    // `oracle.net.crypto_checksum_client=REQUIRED`.
++    const OJDBC_DEFAULT: &str = "0000deadbeef008c175018070004000004000300000000000400051750180700080001090909090909090900120001deadbeef00030000000400040001000200030001000300000000000400051750180700020003e0e100020006fcff0002000200000000000400051750180700040001000f101100030002000000000004000517501807000500010003040506";
++    const OJDBC_ENC_REQUIRED: &str = "0000deadbeef008b175018070004000004000300000000000400051750180700080001090909090909090900120001deadbeef00030000000400040001000200030001000300000000000400051750180700020003e0e100020006fcff00020002000000000004000517501807000300010f101100030002000000000004000517501807000500010003040506";
++    const OJDBC_SUM_REQUIRED: &str = "0000deadbeef008b175018070004000004000300000000000400051750180700080001090909090909090900120001deadbeef00030000000400040001000200030001000300000000000400051750180700020003e0e100020006fcff0002000200000000000400051750180700040001000f1011000300020000000000040005175018070004000103040506";
++
++    #[test]
++    fn real_ojdbc_offers_are_classified_by_their_algorithm_lists() {
++        use super::{AnoLevel, parse_ano_request};
++        let r = parse_ano_request(&unhex(OJDBC_DEFAULT)).unwrap();
++        assert_eq!((r.encryption, r.integrity), (Some(AnoLevel::Accepted), Some(AnoLevel::Accepted)));
++        assert_eq!(r.unsatisfiable_requirement(), None);
++        let r = parse_ano_request(&unhex(OJDBC_ENC_REQUIRED)).unwrap();
++        assert_eq!(r.unsatisfiable_requirement(), Some("encryption"));
++        let r = parse_ano_request(&unhex(OJDBC_SUM_REQUIRED)).unwrap();
++        assert_eq!(r.unsatisfiable_requirement(), Some("crypto-checksumming"));
++        let mut truncated = unhex(OJDBC_DEFAULT);
++        truncated.truncate(40);
++        assert!(parse_ano_request(&truncated).is_err(), "unreadable offers are errors; the server keeps the null reply");
++    }
++
++    #[test]
++    fn literal_loopback_excludes_wildcards_and_mapped_addresses() {
++        use crate::credentials::is_literal_loopback as lb;
++        for (ip, want) in [
++            ("127.0.0.1", true), ("127.9.9.9", true), ("::1", true), ("0.0.0.0", false), ("::", false),
++            ("::ffff:127.0.0.1", false), ("::ffff:0.0.0.0", false), ("10.0.0.5", false),
++        ] {
++            assert_eq!(lb(ip.parse().unwrap()), want, "{ip}");
++        }
++    }
+     #[test]
+     fn compile_caps_advertise_big_chunk_clr() {
+         // write_bytes_with_length always emits big-chunk CLR framing; the

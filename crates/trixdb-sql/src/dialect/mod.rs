@@ -18,12 +18,7 @@ pub mod oracle;
 
 use trixdb_core::Dialect;
 
-/// Where NULLs sort relative to non-NULL values.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum NullPlacement {
-    First,
-    Last,
-}
+use trixdb_ir::NullPlacement;
 
 /// String concatenation NULL behavior.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -43,15 +38,6 @@ pub enum UniqueNulls {
     ExemptAllNull,
     /// MySQL-style: any key containing NULL is exempt.
     ExemptAnyNull,
-}
-
-/// One resolved ORDER BY key after binding.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct BoundSort {
-    /// Zero-based position in the input row.
-    pub slot: usize,
-    pub descending: bool,
-    pub nulls: NullPlacement,
 }
 
 /// Zero-based bind-parameter slot. Slot assignment is lexical and fixed

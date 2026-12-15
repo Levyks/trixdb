@@ -10,6 +10,10 @@
 //! -- expect: … -- end | -- rows: N | -- rowcount: N | -- ok | -- error: ORA-nnnnn
 //!  | -- expect-regex: <re> | -- differential
 //! -- ordered | -- unordered         (default: ordered iff a top-level ORDER BY)
+//! -- order-keys: 0,1                (partial order: rows with equal keys in
+//!                                    these result columns may permute)
+//! -- clock: 0 | table.column        (projected / stored clock value: checked
+//!                                    against the wall clock, not compared)
 //! -- verify: <SQL> => <scalar>
 //! -- end
 //! ```
@@ -59,6 +63,18 @@ pub enum Expect {
     Differential,
 }
 
+/// A clock-valued field whose value legitimately differs between targets run
+/// one after another. It is checked by relation (within an hour of the
+/// observer's clock), never by equality. Only these named fields are relaxed:
+/// everything else, stored data included, is compared as observed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ClockRef {
+    /// A column of the case's own result set.
+    Result(usize),
+    /// A stored column, read through the state snapshot of that table.
+    Stored { table: String, column: String },
+}
+
 #[derive(Clone, Debug)]
 pub struct Case {
     pub name: String,
@@ -67,6 +83,8 @@ pub struct Case {
     pub sql: String,
     pub expect: Expect,
     pub ordered: Option<bool>,
+    pub order_keys: Option<Vec<usize>>,
+    pub clock: Vec<ClockRef>,
     pub verify: Option<(String, String)>,
     pub skip: bool,
 }
@@ -74,6 +92,15 @@ pub struct Case {
 impl Case {
     pub fn is_ordered(&self) -> bool {
         self.ordered.unwrap_or_else(|| has_top_level_order_by(&self.sql))
+    }
+
+    pub fn order(&self) -> crate::compare::Order {
+        use crate::compare::Order;
+        match (&self.order_keys, self.is_ordered()) {
+            (Some(keys), _) => Order::Partial(keys.clone()),
+            (None, true) => Order::Ordered,
+            (None, false) => Order::Unordered,
+        }
     }
 
     pub fn is_query(&self) -> bool {
@@ -167,6 +194,8 @@ const KEYS: &[&str] = &[
     "-- differential",
     "-- ordered",
     "-- unordered",
+    "-- order-keys:",
+    "-- clock:",
     "-- ok",
     "-- end",
 ];
@@ -214,6 +243,8 @@ pub fn parse_group(name: &str, text: &str) -> Result<Group, String> {
             sql: String::new(),
             expect: Expect::Differential,
             ordered: None,
+            order_keys: None,
+            clock: Vec::new(),
             verify: None,
             skip: false,
         };
@@ -240,6 +271,23 @@ pub fn parse_group(name: &str, text: &str) -> Result<Group, String> {
             } else if let Some(v) = directive(l, "bind") {
                 case.binds.push(parse_bind(v).map_err(|e| format!("{at}: {e}"))?);
             } else if directive(l, "source").is_some() {
+            } else if let Some(v) = directive(l, "order-keys") {
+                case.order_keys = Some(
+                    v.split(',')
+                        .map(|k| k.trim().parse().map_err(|_| format!("{at}: bad order key `{k}`")))
+                        .collect::<Result<_, _>>()?,
+                );
+            } else if let Some(v) = directive(l, "clock") {
+                for r in v.split(',').map(str::trim) {
+                    case.clock.push(match (r.parse::<usize>(), r.split_once('.')) {
+                        (Ok(i), _) => ClockRef::Result(i),
+                        (_, Some((t, c))) if !t.is_empty() && !c.is_empty() => ClockRef::Stored {
+                            table: t.to_ascii_lowercase(),
+                            column: c.to_ascii_lowercase(),
+                        },
+                        _ => return Err(format!("{at}: bad clock reference `{r}`")),
+                    });
+                }
             } else if let Some(v) = directive(l, "tag") {
                 case.skip = v == "skip";
             } else if let Some(v) = directive(l, "verify") {
@@ -367,4 +415,103 @@ pub fn load(dir: &Path) -> Result<Vec<Group>, String> {
             parse_group(&name, &text)
         })
         .collect()
+}
+
+fn render_bind(bind: &Bind) -> String {
+    match bind {
+        Bind::Null => "null".into(),
+        Bind::Int(v) => format!("int {v}"),
+        Bind::Float(v) => format!("float {v:?}"),
+        Bind::Str(s) => format!("str {s}"),
+        Bind::Bytes(b) => format!("bytes {}", b.iter().map(|x| format!("{x:02x}")).collect::<String>()),
+        Bind::Date(y, mo, d, h, mi, s) => format!("date {y:04}-{mo:02}-{d:02} {h:02}:{mi:02}:{s:02}"),
+    }
+}
+
+/// One case in the corpus file format, with the fixtures of its group, so a
+/// minimized failure can be saved and run with `--corpus`. Parsing the text
+/// gives the case back (see the round-trip test).
+pub fn render_corpus(group: &Group, case: &Case) -> String {
+    let one_line = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut out = String::new();
+    for f in &group.fixtures {
+        out.push_str(&format!("-- fixture: {}\n", one_line(f)));
+    }
+    out.push_str(&format!("-- case: {}\n", case.name));
+    for step in &case.setup {
+        let (key, sql) = match step {
+            Step::Run(s) => ("setup", s),
+            Step::Tolerated(s) => ("setup?", s),
+            Step::Concurrent(s) => ("concurrent", s),
+            Step::Hold(s) => ("hold", s),
+        };
+        out.push_str(&format!("-- {key}: {}\n", one_line(sql)));
+    }
+    for bind in &case.binds {
+        out.push_str(&format!("-- bind: {}\n", render_bind(bind)));
+    }
+    if let Some(ordered) = case.ordered {
+        out.push_str(if ordered { "-- ordered\n" } else { "-- unordered\n" });
+    }
+    if let Some(keys) = &case.order_keys {
+        out.push_str(&format!("-- order-keys: {}\n", keys.iter().map(ToString::to_string).collect::<Vec<_>>().join(",")));
+    }
+    if !case.clock.is_empty() {
+        let refs: Vec<String> = case
+            .clock
+            .iter()
+            .map(|c| match c {
+                ClockRef::Result(i) => i.to_string(),
+                ClockRef::Stored { table, column } => format!("{table}.{column}"),
+            })
+            .collect();
+        out.push_str(&format!("-- clock: {}\n", refs.join(", ")));
+    }
+    if let Some((q, want)) = &case.verify {
+        out.push_str(&format!("-- verify: {} => {want}\n", one_line(q)));
+    }
+    out.push_str(&case.sql);
+    out.push('\n');
+    let mut ends = true;
+    match &case.expect {
+        Expect::Differential => out.push_str("-- differential\n"),
+        Expect::Ok => out.push_str("-- ok\n"),
+        Expect::RowRegex(re) => out.push_str(&format!("-- expect-regex: {re}\n")),
+        Expect::RowsExactly(n) => out.push_str(&format!("-- rows: {n}\n")),
+        Expect::RowCount(n) => out.push_str(&format!("-- rowcount: {n}\n")),
+        Expect::Error(t) => out.push_str(&format!("-- error: {t}\n")),
+        Expect::Rows(rows) => {
+            out.push_str("-- expect:\n");
+            for r in rows {
+                out.push_str(r);
+                out.push('\n');
+            }
+            out.push_str("-- end\n");
+            ends = false;
+        }
+    }
+    if ends {
+        out.push_str("-- end\n");
+    }
+    out
+}
+
+#[cfg(test)]
+mod render_tests {
+    use super::*;
+
+    #[test]
+    fn a_rendered_case_parses_back_to_the_same_case() {
+        let text = "-- fixture: CREATE TABLE t (a NUMBER)\n-- fixture: INSERT INTO t VALUES (1)\n\
+                    -- case: c\n-- setup: UPDATE t SET a = 2\n-- setup?: DELETE FROM t\n-- bind: int 3\n-- bind: str x y\n\
+                    -- unordered\n-- clock: 0, t.a\n-- verify: SELECT a FROM t => 2\nSELECT a FROM t WHERE a = :1\n-- expect:\n2\n-- end\n\
+                    -- case: d\nSELECT 1 FROM dual\n-- differential\n-- end\n";
+        let group = parse_group("g", text).unwrap();
+        for case in &group.cases {
+            let again = parse_group("g", &render_corpus(&group, case)).unwrap();
+            let back = &again.cases[0];
+            assert_eq!(again.fixtures, group.fixtures);
+            assert_eq!(format!("{back:?}"), format!("{case:?}"));
+        }
+    }
 }

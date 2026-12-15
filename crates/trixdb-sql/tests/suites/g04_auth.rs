@@ -125,6 +125,19 @@ fn listener_bind_validation_and_secret_redaction() {
         &auth
     )
     .is_err());
+    // IPv4-mapped IPv6 (including mapped loopback and mapped wildcard) is
+    // refused; the rest of 127.0.0.0/8 is loopback.
+    for (addr, ok) in [
+        ("[::ffff:127.0.0.1]:1521", false),
+        ("[::ffff:0.0.0.0]:1521", false),
+        ("[::ffff:10.0.0.5]:1521", false),
+        ("127.0.0.2:1521", true),
+        ("127.255.255.254:1521", true),
+    ] {
+        let addr: SocketAddr = addr.parse().unwrap();
+        assert_eq!(validate_listener_bind(addr, &auth).is_ok(), ok, "{addr}");
+        assert!(validate_listener_bind(addr, &ListenerAuth::CatalogOnly).is_ok(), "{addr}");
+    }
     // CatalogOnly allows any bind address
     assert!(validate_listener_bind(
         SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 3306),
@@ -174,7 +187,7 @@ fn same_name_recreation_is_another_principal_at_open_and_for_open_sessions() {
     // later statement of every kind is refused.
     for sql in ["SELECT 1 FROM dual", "CREATE TABLE t (id INTEGER)", "COMMIT"] {
         assert!(
-            matches!(open.execute(sql, &[]), Err(DbError::InsufficientPrivileges(_))),
+            matches!(open.execute(sql, &[]), Err(DbError::Identity(trixdb_core::IdentityFault::PrincipalGone { .. }))),
             "{sql}"
         );
     }
@@ -518,7 +531,7 @@ fn assert_rolled_back(admin: &mut Session, label: &str) {
 }
 
 fn refused(result: Result<impl std::fmt::Debug, DbError>, label: &str) {
-    assert!(matches!(result, Err(DbError::InsufficientPrivileges(_))), "{label}: {result:?}");
+    assert!(matches!(result, Err(DbError::Identity(trixdb_core::IdentityFault::PrincipalGone { .. }))), "{label}: {result:?}");
 }
 
 #[test]

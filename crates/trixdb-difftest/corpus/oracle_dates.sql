@@ -107,12 +107,14 @@ SELECT TRUNC(DATE '2024-05-17', 'YYYY') FROM DUAL
 
 -- case: sysdate_returns_a_value
 -- source: oracle_dates::sysdate_returns_a_value
+-- clock: 0
 SELECT SYSDATE FROM DUAL
 -- ok
 -- end
 
 -- case: current_date_returns_a_value
 -- source: oracle_dates::current_date_returns_a_value
+-- clock: 0
 SELECT CURRENT_DATE FROM DUAL
 -- ok
 -- end

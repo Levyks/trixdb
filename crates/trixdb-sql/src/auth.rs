@@ -229,28 +229,54 @@ pub enum AuthenticatedIdentity {
     DevelopmentLoopback { user: String },
 }
 
-/// Listener authentication policy.
+/// Listener authentication policy, shared by the Oracle and MySQL listeners.
+///
+/// Both transports are plaintext (no TLS, no native encryption or
+/// checksumming): a listener is meant for loopback or a tunnel that the
+/// operator provides. Catalog authentication is the only default.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub enum ListenerAuth {
     /// Authenticate strictly against catalog users with stored verifiers.
+    /// Unknown names, roles and users without a verifier are refused.
     #[default]
     CatalogOnly,
-    /// Allow fallback credentials ONLY on loopback sockets (`127.0.0.1` / `::1`).
+    /// Names that are not catalog principals log in with one shared
+    /// development password and act as an unrestricted development identity
+    /// (not limited to their own schema; not a security boundary). Catalog users still authenticate against their verifiers.
+    /// Only permitted on loopback sockets, see [`validate_listener_bind`].
     DevelopmentLoopback(DevCredentials),
 }
 
-/// Validate that `addr` is permitted under `auth`.
+impl ListenerAuth {
+    /// Development mode with the shared `password`. An empty password is an
+    /// error: it is never downgraded to catalog-only.
+    pub fn development_loopback(password: impl Into<String>) -> Result<Self, DbError> {
+        DevCredentials::new(password).map(Self::DevelopmentLoopback)
+    }
+}
+
+/// Validate the address a listener is actually bound to against `auth`. Every
+/// listener (Oracle or MySQL, Tokio or smol, bound from a string or handed a
+/// pre-bound socket) calls this with `local_addr()` of the bound socket before
+/// it accepts a connection.
 ///
-/// `DevelopmentLoopback` refuses wildcard (`0.0.0.0`, `::`) and any
-/// non-loopback address.
+/// `DevelopmentLoopback` requires a literal loopback address: `127.0.0.0/8` or
+/// `::1`. Wildcards (`0.0.0.0`, `::`, `::ffff:0.0.0.0`), external addresses
+/// and every IPv4-mapped IPv6 address (including `::ffff:127.0.0.1`, which a
+/// dual-stack socket would reach from outside) are refused.
 pub fn validate_listener_bind(addr: SocketAddr, auth: &ListenerAuth) -> Result<(), DbError> {
-    if matches!(auth, ListenerAuth::DevelopmentLoopback(_)) {
-        let ip = addr.ip();
-        if ip.is_unspecified() || !ip.is_loopback() {
-            return Err(DbError::Identity(trixdb_core::IdentityFault::DevelopmentRefused(
-                trixdb_core::DevelopmentRefusal::NonLoopbackBind { addr: addr.to_string() },
-            )));
-        }
+    if matches!(auth, ListenerAuth::DevelopmentLoopback(_)) && !is_literal_loopback(addr.ip()) {
+        return Err(DbError::Identity(trixdb_core::IdentityFault::DevelopmentRefused(
+            trixdb_core::DevelopmentRefusal::NonLoopbackBind { addr: addr.to_string() },
+        )));
     }
     Ok(())
+}
+
+/// `127.0.0.0/8` or exactly `::1`; never a wildcard or an IPv4-mapped form.
+pub fn is_literal_loopback(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => v4.is_loopback(),
+        std::net::IpAddr::V6(v6) => v6 == std::net::Ipv6Addr::LOCALHOST,
+    }
 }

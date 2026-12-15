@@ -44,7 +44,7 @@ tracing = "0.1"
 [profile.dev]
 opt-level = 0
 debug = "line-tables-only"
-incremental = false
+incremental = true
 
 [profile.dev.package."*"]
 opt-level = 2

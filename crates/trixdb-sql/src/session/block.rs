@@ -11,6 +11,42 @@ use crate::prepared::{Execution, Outcome, QueryCursor, SessionStatus};
 const BLOCK_SAVEPOINT: &str = "TRIXDB$BLOCK";
 
 impl Session {
+    /// A block or `CALL` entered as text, through the same stages as any
+    /// statement: pending-work repair, admission, authorization, then the
+    /// block. Its effect is only that it may run stored code, so a read-only
+    /// session or transaction still runs a block that writes nothing; each
+    /// statement the block issues is admitted on its own, and a write among
+    /// them is refused there. A `CALL` needs `EXECUTE` on its callee before
+    /// anything runs.
+    pub(super) fn execute_admitted_block(
+        &mut self,
+        sql: &str,
+        binds: &[Value],
+        callee: Option<String>,
+    ) -> Result<Execution, DbError> {
+        self.repair_pending_statement()?;
+        // A dead identity runs nothing, not even the EXECUTE check of a callee:
+        // the rule rolls the open transaction back and refuses.
+        self.require_live_identity()?;
+        let _permit = self.admit(crate::effects::Effects::code())?;
+        if let Some(callee) = callee {
+            let rights = self.effective_rights();
+            if rights.is_restricted() {
+                let live = self.engine.inner.catalog.pin();
+                let cut = self.pinned_catalog.clone().unwrap_or_else(|| Arc::clone(&live));
+                let security = cut.with_security_of(&live);
+                if let Some(code) =
+                    crate::routine::resolve_callable(&cut, &self.config.schema, &callee)
+                {
+                    let unit = code.unit();
+                    rights.check_execute(&security, &unit.owner, &unit.name)?;
+                }
+            }
+        }
+        self.note(AdmissionEvent::Authorized);
+        self.execute_block(sql, binds)
+    }
+
     pub(super) fn execute_block(
         &mut self,
         sql: &str,
@@ -36,6 +72,7 @@ impl Session {
             self.savepoint(BLOCK_SAVEPOINT)?;
         }
         self.block_cancel = Some(cancel.clone());
+        let frames = self.definer_frames.len();
         let result = execute_block_with_host(
             &mut SessionHost {
                 session: self,
@@ -44,6 +81,8 @@ impl Session {
             sql,
             binds,
         );
+        // Whatever the block did, the rights of its stored units end with it.
+        self.unwind_frames(frames);
         self.block_cancel = outer;
         let mut out_binds = match result {
             Ok(out_binds) => {
@@ -108,11 +147,12 @@ impl Session {
         }
     }
 
-    /// `DBMS_STATS.GATHER_TABLE_STATS`: the same collection `ANALYZE` runs.
-    /// The statistics are published in memory and nothing is written to
-    /// storage, so read-only sessions may run it.
+    /// `DBMS_STATS.GATHER_TABLE_STATS`: the same collection and the same
+    /// admission as `ANALYZE` (`Effects::statistics`). The statistics are
+    /// published in memory and nothing is written to storage, so read-only
+    /// sessions may run either.
     fn gather_table_stats(&mut self, schema: &str, name: &str) -> Result<(), DbError> {
-        let permit = self.admit(crate::effects::Effects::read())?;
+        let permit = self.admit(crate::effects::Effects::statistics())?;
         self.ensure_txn()?;
         let catalog = self
             .pinned_catalog
@@ -121,7 +161,7 @@ impl Session {
         let (schema, name) = catalog.resolve_object_name(schema, name);
         let authorized = self.authorize_statistics(&permit, &catalog, &schema, &name)?;
         let Some(table) = catalog.table(&schema, &name) else {
-            return Err(admission::statistics_denied(&schema, &name));
+            return Err(crate::rights::statistics_denied(&schema, &name));
         };
         self.publish_statistics(&authorized, &table)
     }
@@ -213,6 +253,25 @@ impl PlsqlHost for SessionHost<'_> {
             &self.session.config.schema,
             &name.to_uppercase(),
         ))
+    }
+
+    fn enter_routine(&mut self, unit: &crate::plsql::UnitIdentity) -> Result<(), DbError> {
+        // EXECUTE is checked for the rights running now, on the grants current
+        // now; the unit then runs with its owner's rights (or the caller's
+        // under AUTHID CURRENT_USER). USER stays the session's user.
+        let cut = self
+            .session
+            .pinned_catalog
+            .clone()
+            .unwrap_or_else(|| self.session.engine.inner.catalog.pin());
+        let context = self.session.rights_context(&cut);
+        let next = context.enter(unit)?;
+        self.session.push_frame(next.rights.clone());
+        Ok(())
+    }
+
+    fn leave_routine(&mut self) {
+        self.session.pop_frame();
     }
 
     fn materialized_view(&mut self, name: &str) -> Result<(String, String), DbError> {

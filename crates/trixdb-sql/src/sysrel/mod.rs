@@ -51,29 +51,26 @@ pub struct ScanContext<'a> {
     pub catalog_pin: Option<Arc<CatalogState>>,
     pub cancel: trixdb_core::cancel::Cancel,
     pub explain_only: bool,
-    /// The principal id the statement was authorized as, when it is a created
-    /// user: dictionary visibility must be that principal's, not whatever
-    /// user the session name denotes by now.
-    pub principal: Option<u64>,
+    /// The rights the statement runs with: dictionary visibility is that of
+    /// the subject they name (the session's user, or the owner of the stored
+    /// unit running the statement), by stable principal id.
+    pub rights: Arc<crate::rights::RightsContext>,
 }
 
-/// The access of the statement's user on `catalog`. A statement run for a
-/// created user carries that principal's id, so a user dropped and created
-/// again under the same name is refused instead of being read as "no access
-/// record", which dictionary views treat as the unrestricted owner.
+/// The access of the subject the statement's rights name, on `catalog`. A
+/// created user is held to the principal id it was authorized as, so a user
+/// dropped and created again under the same name is refused instead of being
+/// read as "no access record", which dictionary views treat as the
+/// unrestricted owner. `None` is the unrestricted embedded owner.
 pub(crate) fn scan_access<'a>(
     catalog: &'a CatalogState,
-    user: &'a str,
-    principal: Option<u64>,
+    rights: &'a crate::rights::RightsContext,
 ) -> Result<Option<crate::security::Access<'a>>, DbError> {
-    match principal {
-        None => Ok(crate::security::Access::of(catalog, user)),
-        Some(id) => crate::security::Access::of_subject(
-            catalog,
-            crate::security::Subject { name: user, id: Some(id) },
-        )
-        .map(Some)
-        .ok_or_else(|| DbError::Identity(trixdb_core::IdentityFault::PrincipalGone { user: user.to_string() })),
+    match &rights.rights.principal {
+        None => Ok(None),
+        Some(who) => crate::security::Access::of_subject(catalog, who.as_subject())
+            .map(Some)
+            .ok_or_else(|| crate::rights::no_longer_exists(&who.name)),
     }
 }
 
