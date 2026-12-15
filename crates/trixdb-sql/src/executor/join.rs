@@ -1566,6 +1566,143 @@ impl Executor for HashJoinExec {
 }
 
 
+/// Join against at most one inner row per outer row, found by primary key or
+/// unique index. Outer rows are consumed one at a time and emitted in their
+/// own order, so a limit above stops the join early and an ordering of the
+/// outer side survives it. Probed rows are remembered (within a byte bound),
+/// so a small inner table is read once however many outer rows reference it.
+pub(crate) struct LookupJoinExec {
+    left: Box<dyn Executor>,
+    probe: crate::rowstore::UniqueProbe,
+    /// Outer column supplying each key column of the probe, in key order.
+    left_keys: Vec<usize>,
+    residual: Option<BoundExpr>,
+    keep_unmatched: bool,
+    inner_width: usize,
+    schema: Vec<ColumnMeta>,
+    cache: HashMap<Vec<u8>, Option<Box<[Value]>>>,
+    cache_bytes: u64,
+    key: Vec<u8>,
+    inner: Vec<Value>,
+    limits: OperatorLimits,
+    examined: u64,
+}
+
+/// Bytes of probed inner rows one join keeps.
+const LOOKUP_CACHE_BYTES: u64 = 4 * 1024 * 1024;
+
+impl LookupJoinExec {
+    pub(crate) fn new(
+        left: Box<dyn Executor>,
+        probe: crate::rowstore::UniqueProbe,
+        left_keys: Vec<usize>,
+        residual: Option<BoundExpr>,
+        keep_unmatched: bool,
+        inner_width: usize,
+        schema: Vec<ColumnMeta>,
+    ) -> Self {
+        Self {
+            left,
+            probe,
+            left_keys,
+            residual,
+            keep_unmatched,
+            inner_width,
+            schema,
+            cache: HashMap::new(),
+            cache_bytes: 0,
+            key: Vec::new(),
+            inner: Vec::new(),
+            limits: OperatorLimits::default(),
+            examined: 0,
+        }
+    }
+
+    pub(crate) fn with_limits(mut self, limits: OperatorLimits) -> Self {
+        self.limits = limits;
+        self
+    }
+
+    /// Append the inner row matching the outer values in `values`; false if
+    /// there is none.
+    fn append_match(&mut self, values: &mut Vec<Value>) -> Result<bool, DbError> {
+        let mut keys = [&Value::Null; 4];
+        let spilled;
+        let keys: &[&Value] = if self.left_keys.len() <= keys.len() {
+            for (slot, column) in keys.iter_mut().zip(&self.left_keys) {
+                *slot = &values[*column];
+            }
+            &keys[..self.left_keys.len()]
+        } else {
+            spilled = self
+                .left_keys
+                .iter()
+                .map(|column| &values[*column])
+                .collect::<Vec<_>>();
+            &spilled
+        };
+        if !self.probe.encode(keys, &mut self.key) {
+            return Ok(false);
+        }
+        if let Some(cached) = self.cache.get(&self.key) {
+            return Ok(match cached {
+                Some(row) => {
+                    values.extend_from_slice(row);
+                    true
+                }
+                None => false,
+            });
+        }
+        let found = self.probe.fetch(&self.key, &mut self.inner)?;
+        if found {
+            values.extend_from_slice(&self.inner);
+        }
+        if self.cache_bytes < LOOKUP_CACHE_BYTES.min(self.limits.budget_bytes / 4) {
+            let row = found.then(|| Row::new(std::mem::take(&mut self.inner)));
+            self.cache_bytes +=
+                self.key.len() as u64 + row.as_ref().map_or(8, estimate_row_bytes);
+            self.cache.insert(
+                self.key.clone(),
+                row.map(|row| row.values.into_boxed_slice()),
+            );
+        }
+        Ok(found)
+    }
+}
+
+impl Executor for LookupJoinExec {
+    fn schema(&self) -> &[ColumnMeta] {
+        &self.schema
+    }
+
+    fn next_into(&mut self, out: &mut RowBuf) -> Result<bool, DbError> {
+        while self.left.next_into(out)? {
+            self.examined += 1;
+            if self.examined.is_multiple_of(256) {
+                self.limits.cancel.check()?;
+            }
+            let outer_width = out.values().len();
+            if self.append_match(out.values_mut())? {
+                match &self.residual {
+                    None => return Ok(true),
+                    Some(residual) => {
+                        if residual.eval(out.as_row(), None)?.truthy() == Some(true) {
+                            return Ok(true);
+                        }
+                    }
+                }
+            }
+            if self.keep_unmatched {
+                let values = out.values_mut();
+                values.truncate(outer_width);
+                values.resize(outer_width + self.inner_width, Value::Null);
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+}
+
 #[cfg(test)]
 mod merge_join_tests {
     use super::*;
@@ -1702,4 +1839,3 @@ mod merge_join_tests {
         assert_eq!(pairs, expected);
     }
 }
-

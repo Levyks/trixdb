@@ -127,6 +127,8 @@ mod plsql;
 mod plsql_ext;
 #[path = "suites/primary_alias.rs"]
 mod primary_alias;
+#[path = "suites/query_paths.rs"]
+mod query_paths;
 #[path = "suites/read_committed.rs"]
 mod read_committed;
 #[path = "suites/release_batch_matrix.rs"]

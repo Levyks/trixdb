@@ -251,7 +251,9 @@ async fn cancel_during_long_fetch_terminates_engine_work_early() {
     }
     backend.commit().await.unwrap();
 
-    let sql = "SELECT a.a, b.b FROM cancel_a a, cancel_b b WHERE a.a = b.b AND a.a < 0";
+    // The range condition reads both sides so it cannot be pushed below the
+    // join, which would empty it early.
+    let sql = "SELECT a.a, b.b FROM cancel_a a, cancel_b b WHERE a.a = b.b AND a.a + b.b < 0";
 
     // Control: the uncancelled fetch scans to completion.
     let control_start = std::time::Instant::now();

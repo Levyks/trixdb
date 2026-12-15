@@ -56,7 +56,7 @@ impl Session {
                 .map(|(key, _)| key.clone())
                 .collect();
             for key in keys {
-                let Some(write) = context.write_buf.remove(&key) else {
+                let Some(write) = std::sync::Arc::make_mut(&mut context.write_buf).remove(&key) else {
                     continue;
                 };
                 match write {

@@ -439,8 +439,75 @@ pub fn decode_row_projected_into(
     out.clear();
     out.reserve(len);
     for index in 0..len {
-        let decode = needed.get(index).copied().unwrap_or(true);
-        out.push(cursor.value(decode)?);
+        if needed.get(index).copied().unwrap_or(true) {
+            out.push(cursor.value(true)?);
+        } else {
+            cursor.skip()?;
+            out.push(Value::Null);
+        }
+    }
+    if cursor.pos != payload.len() {
+        return Err(DbError::Storage(format!(
+            "row value has {} trailing bytes",
+            payload.len() - cursor.pos
+        )));
+    }
+    Ok(())
+}
+
+/// Projected decode into a slot vector that persists across rows: a text
+/// slot keeps its allocation, so a scan that rejects most rows on a string
+/// comparison does not allocate per row. Slots not in `needed` become NULL.
+pub fn decode_row_projected_reuse(
+    bytes: &[u8],
+    needed: &[bool],
+    out: &mut Vec<Value>,
+) -> Result<(), DbError> {
+    if out.len() != needed.len() {
+        out.clear();
+        out.resize(needed.len(), Value::Null);
+    }
+    let (version, payload) = bytes
+        .split_first()
+        .ok_or_else(|| DbError::Storage("empty encoded row".into()))?;
+    if *version != ROW_FORMAT_V1 {
+        return Err(DbError::Storage(format!(
+            "unsupported row format version 0x{version:02x}"
+        )));
+    }
+    let mut cursor = PostcardValueCursor {
+        bytes: payload,
+        pos: 0,
+    };
+    let len = cursor.varint_usize()?;
+    if len != needed.len() {
+        return Err(DbError::Storage(format!(
+            "row value has {len} columns, expected {}",
+            needed.len()
+        )));
+    }
+    for (slot, needed) in out.iter_mut().zip(needed.iter().copied()) {
+        // Variant 5 is VARCHAR: refill the existing buffer in place.
+        if needed
+            && let Value::Varchar(text) = slot
+            && cursor.bytes.get(cursor.pos) == Some(&5)
+        {
+            cursor.pos += 1;
+            let bytes = cursor.bytes_with_len()?;
+            let value = std::str::from_utf8(bytes)
+                .map_err(|_| DbError::Storage("varchar row value is not valid UTF-8".into()))?;
+            text.clear();
+            text.push_str(value);
+            continue;
+        }
+        if needed {
+            *slot = cursor.value(true)?;
+        } else {
+            cursor.skip()?;
+            if !matches!(slot, Value::Null) {
+                *slot = Value::Null;
+            }
+        }
     }
     if cursor.pos != payload.len() {
         return Err(DbError::Storage(format!(
@@ -499,6 +566,46 @@ impl PostcardValueCursor<'_> {
     fn bytes_with_len(&mut self) -> Result<&[u8], DbError> {
         let len = self.varint_usize()?;
         self.take(len)
+    }
+
+    /// Advance past one value without building it. Booleans and text are
+    /// still validated, so a damaged row fails whichever columns are read.
+    fn skip(&mut self) -> Result<(), DbError> {
+        let variant = self.byte()?;
+        match variant {
+            0 => Ok(()),
+            1 => match self.byte()? {
+                0 | 1 => Ok(()),
+                _ => Err(DbError::Storage("invalid boolean row value".into())),
+            },
+            2 | 6 | 9 | 10 | 11 => self.skip_varint(),
+            3 => self.take(8).map(drop),
+            4 => std::str::from_utf8(self.bytes_with_len()?)
+                .map(drop)
+                .map_err(|_| DbError::Storage("decimal row value is not valid UTF-8".into())),
+            5 => std::str::from_utf8(self.bytes_with_len()?)
+                .map(drop)
+                .map_err(|_| DbError::Storage("varchar row value is not valid UTF-8".into())),
+            7 => self.bytes_with_len().map(drop),
+            8 => {
+                self.skip_varint()?;
+                self.skip_varint()
+            }
+            other => Err(DbError::Storage(format!(
+                "unknown row value variant {other}"
+            ))),
+        }
+    }
+
+    fn skip_varint(&mut self) -> Result<(), DbError> {
+        let rest = self.bytes.get(self.pos..).unwrap_or_default();
+        match rest.iter().take(10).position(|byte| byte & 0x80 == 0) {
+            Some(last) => {
+                self.pos += last + 1;
+                Ok(())
+            }
+            None => Err(DbError::Storage("truncated row value".into())),
+        }
     }
 
     fn value(&mut self, decode: bool) -> Result<Value, DbError> {
@@ -949,6 +1056,38 @@ mod tests {
         assert!(matches!(err, DbError::Storage(_)));
         let err = decode_row_into(&[ROW_FORMAT_V1, 3, 0], &mut out).expect_err("truncated");
         assert!(matches!(err, DbError::Storage(_)));
+    }
+
+    #[test]
+    fn reused_slot_decode_matches_fresh_decode_across_rows() {
+        let rows = [
+            vec![Value::Int64(1), Value::Varchar("long text value".into()), Value::Null],
+            vec![Value::Null, Value::Varchar("ab".into()), Value::Varchar("x".into())],
+            vec![Value::Int64(3), Value::Null, Value::Bytes(vec![1, 2])],
+            vec![Value::Int64(4), Value::Varchar("again".into()), Value::Bool(true)],
+        ];
+        for needed in [[true, true, true], [false, true, false], [true, false, true]] {
+            let mut reused = Vec::new();
+            for row in &rows {
+                let encoded = encode_row(row).unwrap();
+                decode_row_projected_reuse(&encoded, &needed, &mut reused).unwrap();
+                assert_eq!(reused, decode_row_projected(&encoded, &needed).unwrap());
+            }
+        }
+    }
+
+    #[test]
+    fn skipped_columns_are_still_validated() {
+        let mut text = encode_row(&[Value::Varchar("ab".into()), Value::Int64(1)]).unwrap();
+        // version, column count, variant, length, then the first text byte.
+        text[4] = 0xff;
+        let mut boolean = encode_row(&[Value::Bool(true), Value::Int64(1)]).unwrap();
+        boolean[3] = 7;
+        for damaged in [text, boolean] {
+            let needed = [false, true];
+            assert!(decode_row_projected(&damaged, &needed).is_err());
+            assert!(decode_row_projected_reuse(&damaged, &needed, &mut Vec::new()).is_err());
+        }
     }
 
     #[test]

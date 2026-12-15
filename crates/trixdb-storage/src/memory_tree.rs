@@ -176,24 +176,21 @@ impl Tree {
 
     /// Delete a key. Missing keys are a no-op.
     pub fn remove(&mut self, key: &[u8]) {
-        let (root, removed) = remove_recursive(&mut self.root, key);
-        if removed {
-            self.len -= 1;
+        // A missing key must not copy the path to it.
+        if self.get(key).is_none() {
+            return;
         }
+        remove_recursive(&mut self.root, key);
+        self.len -= 1;
         // Collapse single-child branch roots until the root is a leaf or a
         // branch with at least two children.
-        let mut root = root;
         loop {
-            let next = match &root {
-                Node::Branch(children) if children.len() == 1 => Some((*children[0].ptr).clone()),
-                _ => None,
+            let next = match &*self.root {
+                Node::Branch(children) if children.len() == 1 => Arc::clone(&children[0].ptr),
+                _ => break,
             };
-            match next {
-                Some(child) => root = child,
-                None => break,
-            }
+            self.root = next;
         }
-        self.root = Arc::new(root);
     }
 
     /// Iterate the half-open range `[start, end)` in key order. An empty or
@@ -383,39 +380,15 @@ fn child_index(children: &[Child], key: &[u8]) -> usize {
     index.min(children.len() - 1)
 }
 
-/// Copy-on-write helper: returns a mutable owned copy of the node, cloning
-/// only this node's shell when shared. Children stay shared `Arc`s.
-fn cow(node: &Arc<Node>) -> Node {
-    let slots = match &**node {
-        Node::Leaf(entries) => entries.len() as u64,
-        Node::Branch(children) => children.len() as u64,
-    };
-    record_node_copy(slots);
-    // Payload bytes are never copied: every key/value in a slot is an Arc
-    // clone by pointer, which is exactly what PAYLOAD_BYTES_COPIED proves
-    // stays zero.
-    (**node).clone()
-}
-
 /// Returns (new_node, optional split as (right_high, right_node), inserted).
 fn insert_recursive(
     node: &mut Arc<Node>,
     key: Bytes,
     value: Bytes,
 ) -> (Option<(Bytes, Node)>, bool) {
-    // Copy-on-write boundary: a node shared with any snapshot or sibling
-    // tree version is cloned before mutation; a uniquely held node is
-    // mutated in place. Either way `node` is unique afterwards, so the
-    // mutation below can never perturb a historical version.
-    if Arc::strong_count(node) != 1 {
-        let slots = match &**node {
-            Node::Leaf(entries) => entries.len() as u64,
-            Node::Branch(children) => children.len() as u64,
-        };
-        record_node_copy(slots);
-        *node = Arc::new((**node).clone());
-    }
-    match Arc::get_mut(node).expect("node is unique after the copy-on-write check") {
+    // Copy-on-write boundary: `node` is unique afterwards, so the mutation
+    // below can never perturb a historical version.
+    match unique(node) {
         Node::Leaf(entries) => {
             let position = entries.partition_point(|(probe, _)| probe.as_ref() < key.as_ref());
             let inserted = if position < entries.len() && entries[position].0 == key {
@@ -465,128 +438,67 @@ fn insert_recursive(
     }
 }
 
-/// Returns (new_node, removed). Rebalancing: borrow from an adjacent sibling
-/// that stays above half full afterwards, otherwise merge within capacity.
-fn remove_recursive(node: &mut Arc<Node>, key: &[u8]) -> (Node, bool) {
-    enum Action {
-        None,
-        BorrowLeft,
-        BorrowRight,
-        MergeLeft,
-        MergeRight,
-    }
-    match &**node {
-        Node::Leaf(_) => {
-            let mut leaf = match cow(node) {
-                Node::Leaf(entries) => entries,
-                Node::Branch(_) => unreachable!(),
-            };
-            let position = leaf.partition_point(|(probe, _)| probe.as_ref() < key);
-            let removed = position < leaf.len() && leaf[position].0.as_ref() == key;
-            if removed {
-                leaf.remove(position);
-            }
-            (Node::Leaf(leaf), removed)
+/// Remove a key known to be present below `node`, rebalancing on the way up.
+/// Like insertion, only nodes shared with another tree version are copied.
+fn remove_recursive(node: &mut Arc<Node>, key: &[u8]) {
+    match unique(node) {
+        Node::Leaf(entries) => {
+            let position = entries.partition_point(|(probe, _)| probe.as_ref() < key);
+            entries.remove(position);
         }
-        Node::Branch(_) => {
-            let mut children = match cow(node) {
-                Node::Branch(children) => children,
-                Node::Leaf(_) => unreachable!(),
-            };
-            let index = child_index(&children, key);
-            let mut child_ptr = children[index].ptr.clone();
-            let (new_child, removed) = remove_recursive(&mut child_ptr, key);
-            if !removed {
-                return (Node::Branch(children), false);
+        Node::Branch(children) => {
+            let index = child_index(children, key);
+            remove_recursive(&mut children[index].ptr, key);
+            if !children[index].ptr.is_underfull() {
+                refresh_high(&mut children[index]);
+                return;
             }
-            let child = new_child;
-            // Determine rebalance action when the child is underfull. The
-            // root branch is exempt — the caller collapses it.
-            let action = if !child.is_underfull() {
-                Action::None
+            // Borrow from or merge with an adjacent sibling. An empty child
+            // (possible only for leaves) can never lend, so it always merges.
+            // The root branch is exempt; the caller collapses it.
+            if index > 0 && !sibling_would_underflow(&children[index - 1].ptr) {
+                let (left, right) = children.split_at_mut(index);
+                borrow_from_left(unique(&mut left[index - 1].ptr), unique(&mut right[0].ptr));
+                refresh_high(&mut left[index - 1]);
+                refresh_high(&mut right[0]);
+            } else if index + 1 < children.len()
+                && !sibling_would_underflow(&children[index + 1].ptr)
+            {
+                let (left, right) = children.split_at_mut(index + 1);
+                borrow_from_right(unique(&mut left[index].ptr), unique(&mut right[0].ptr));
+                refresh_high(&mut left[index]);
+                refresh_high(&mut right[0]);
+            } else if children.len() > 1 {
+                // Merge the right node of the pair into the left one.
+                let left = index.saturating_sub(1);
+                let other = children.remove(left + 1);
+                let other = Arc::unwrap_or_clone(other.ptr);
+                merge_nodes(unique(&mut children[left].ptr), other);
+                refresh_high(&mut children[left]);
             } else {
-                // Choose borrow/merge with adjacent siblings. An empty child
-                // (possible only for leaves) can never lend, so it always
-                // merges.
-                let left_full = index > 0 && !sibling_would_underflow(&children[index - 1].ptr);
-                let right_full = index + 1 < children.len()
-                    && !sibling_would_underflow(&children[index + 1].ptr);
-                if left_full {
-                    Action::BorrowLeft
-                } else if right_full {
-                    Action::BorrowRight
-                } else if index > 0 {
-                    Action::MergeLeft
-                } else {
-                    Action::MergeRight
-                }
-            };
-            match action {
-                Action::None => {
-                    let high = child
-                        .maximum()
-                        .cloned()
-                        .unwrap_or_else(|| children[index].high.clone());
-                    children[index] = Child {
-                        high,
-                        ptr: Arc::new(child),
-                    };
-                }
-                Action::BorrowLeft => {
-                    let mut left = cow(&children[index - 1].ptr);
-                    let mut current = child;
-                    borrow_from_left(&mut left, &mut current);
-                    children[index - 1] = Child {
-                        high: left.maximum().expect("left non-empty").clone(),
-                        ptr: Arc::new(left),
-                    };
-                    children[index] = Child {
-                        high: current.maximum().expect("current non-empty").clone(),
-                        ptr: Arc::new(current),
-                    };
-                }
-                Action::BorrowRight => {
-                    let mut right = cow(&children[index + 1].ptr);
-                    let mut current = child;
-                    borrow_from_right(&mut current, &mut right);
-                    children[index] = Child {
-                        high: current.maximum().expect("current non-empty").clone(),
-                        ptr: Arc::new(current),
-                    };
-                    children[index + 1] = Child {
-                        high: right.maximum().expect("right non-empty").clone(),
-                        ptr: Arc::new(right),
-                    };
-                }
-                Action::MergeLeft => {
-                    let mut left = cow(&children[index - 1].ptr);
-                    merge_nodes(&mut left, child);
-                    children[index - 1] = Child {
-                        high: left.maximum().expect("merged non-empty").clone(),
-                        ptr: Arc::new(left),
-                    };
-                    children.remove(index);
-                }
-                Action::MergeRight => {
-                    let mut current = child;
-                    let right = cow(&children[index + 1].ptr);
-                    merge_nodes(&mut current, right);
-                    children[index] = Child {
-                        high: current.maximum().expect("merged non-empty").clone(),
-                        ptr: Arc::new(current),
-                    };
-                    children.remove(index + 1);
-                }
+                refresh_high(&mut children[index]);
             }
-            // Refresh high keys up the path.
-            for child in children.iter_mut() {
-                if let Some(maximum) = child.ptr.maximum() {
-                    child.high = maximum.clone();
-                }
-            }
-            (Node::Branch(children), true)
         }
     }
+}
+
+fn refresh_high(child: &mut Child) {
+    if let Some(maximum) = child.ptr.maximum() {
+        child.high = maximum.clone();
+    }
+}
+
+/// The node itself, first copied if another tree version shares it.
+fn unique(node: &mut Arc<Node>) -> &mut Node {
+    if Arc::strong_count(node) != 1 {
+        let slots = match &**node {
+            Node::Leaf(entries) => entries.len() as u64,
+            Node::Branch(children) => children.len() as u64,
+        };
+        record_node_copy(slots);
+        *node = Arc::new((**node).clone());
+    }
+    Arc::get_mut(node).expect("node is unique after the copy-on-write check")
 }
 
 /// Would lending one entry/child push this sibling under half full?

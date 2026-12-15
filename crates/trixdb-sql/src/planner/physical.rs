@@ -7,13 +7,15 @@ use trixdb_core::{ColumnMeta, DataType, DbError, PartitionMeta, Row};
 use crate::catalog::{CatalogState, TableDef};
 use crate::executor::{
     CoerceExec, ConcatExec, ConnectByExec, DistinctExec, Executor, FilterExec, HashAggregateExec,
-    HashJoinExec, IndexedNestedLoopExec, JoinExec, JoinType, LimitExec, MergeJoinExec,
-    OperatorLimits, ProjectExec, RownumExec, RownumFilterExec, SetOpExec, SetOpKind, SortExec,
+    HashJoinExec, IndexedNestedLoopExec, JoinExec, JoinType, LimitExec, LookupJoinExec,
+    MergeJoinExec,
+    OperatorLimits, ProjectExec, RownumExec, RownumFilterExec, SemiJoinExec, SetOpExec, SetOpKind,
+    SortExec,
     SortKey, UsingCoalesceExec, VecExec,
 };
 use crate::expr::{AggregateSpec, BoundExpr};
 use crate::numeric::NumericDomain;
-use crate::rowstore::{LazyScan, ScanExec};
+use crate::rowstore::{LazyScan, ScanExec, UniqueKey, UniqueProbe};
 
 use super::logical::LogicalSetOpKind;
 use super::{DeferredProjection, PlannedQuery, ReadContext, map_bound_children_pub};
@@ -27,6 +29,8 @@ pub(crate) struct PhysicalQuery {
 pub(crate) struct PhysicalScanSpec {
     pub(crate) scan: Option<LazyScan>,
     pub(crate) schema: Vec<ColumnMeta>,
+    /// What the rows of this scan are filtered by, for order planning.
+    pub(crate) predicate: Option<BoundExpr>,
 }
 
 #[allow(clippy::large_enum_variant)]
@@ -54,6 +58,17 @@ pub(crate) enum PhysicalPlan {
     Filter {
         input: Box<PhysicalPlan>,
         predicate: BoundExpr,
+        output_schema: Vec<ColumnMeta>,
+    },
+    SemiJoin {
+        input: Box<PhysicalPlan>,
+        inner: Box<PhysicalPlan>,
+        probes: Vec<BoundExpr>,
+        types: Vec<DataType>,
+        negated: bool,
+        needle: bool,
+        fallback: BoundExpr,
+        eager: u64,
         output_schema: Vec<ColumnMeta>,
     },
     Rownum {
@@ -103,6 +118,20 @@ pub(crate) enum PhysicalPlan {
         left_keys: Vec<usize>,
         right_keys: Vec<usize>,
         residual: Option<BoundExpr>,
+        schema: Vec<ColumnMeta>,
+    },
+    LookupJoin {
+        left: Box<PhysicalPlan>,
+        table: Arc<TableDef>,
+        partition: u64,
+        key: UniqueKey,
+        left_keys: Vec<usize>,
+        residual: Option<BoundExpr>,
+        /// LEFT OUTER: outer rows without a match are null-extended.
+        keep_unmatched: bool,
+        needed_columns: Option<Vec<bool>>,
+        /// Predicate over the inner table alone, applied while probing.
+        inner_filter: Option<BoundExpr>,
         schema: Vec<ColumnMeta>,
     },
     NestedLoopJoin {
@@ -157,6 +186,8 @@ pub(crate) enum PhysicalPlan {
         input: Box<PhysicalPlan>,
         keys: Vec<SortKey>,
         window: Option<crate::executor::FetchWindow>,
+        /// Rows of the sorted result the limit above can consume.
+        top: Option<u64>,
         output_schema: Vec<ColumnMeta>,
     },
     Limit {
@@ -182,6 +213,7 @@ impl PhysicalPlan {
                 ..
             }
             | Self::Filter { output_schema, .. }
+            | Self::SemiJoin { output_schema, .. }
             | Self::Rownum { output_schema, .. }
             | Self::RownumFilter { output_schema, .. }
             | Self::ConnectBy { output_schema, .. }
@@ -198,6 +230,7 @@ impl PhysicalPlan {
             | Self::MergeJoin { schema, .. }
             | Self::IndexedNestedLoop { schema, .. }
             | Self::HashJoin { schema, .. }
+            | Self::LookupJoin { schema, .. }
             | Self::NestedLoopJoin { schema, .. }
             | Self::Project { schema, .. }
             | Self::ProjectWithInputCarry { schema, .. } => schema,
@@ -267,9 +300,37 @@ fn build_node(
         }
         PhysicalPlan::Filter {
             input, predicate, ..
+        } => match *input {
+            // A predicate over one base row is applied by the scan itself,
+            // before the rest of a rejected row is ever decoded.
+            PhysicalPlan::Scan(mut spec) if spec.scan.is_some() && is_row_local(&predicate) => {
+                if let Some(scan) = spec.scan.as_mut() {
+                    scan.push_filter(predicate, ctx.cancel.clone());
+                }
+                build_node(PhysicalPlan::Scan(spec), ctx, row_loc_tracker)?
+            }
+            input => {
+                let child = build_node(input, ctx, row_loc_tracker)?;
+                Box::new(FilterExec::new(child, predicate).with_limits(limits()))
+            }
+        },
+        PhysicalPlan::SemiJoin {
+            input,
+            inner,
+            probes,
+            types,
+            negated,
+            needle,
+            fallback,
+            eager,
+            ..
         } => {
             let child = build_node(*input, ctx, row_loc_tracker)?;
-            Box::new(FilterExec::new(child, predicate).with_limits(limits()))
+            let inner = build_node(*inner, ctx, None)?;
+            Box::new(
+                SemiJoinExec::new(child, inner, probes, types, negated, needle, fallback, eager)
+                    .with_limits(limits()),
+            )
         }
         PhysicalPlan::Rownum { input, .. } => {
             let child = build_node(*input, ctx, row_loc_tracker)?;
@@ -343,6 +404,44 @@ fn build_node(
                     ctx.instr.clone(),
                     &left_key_types,
                     Some(output_reachable),
+                )
+                .with_limits(limits()),
+            )
+        }
+        PhysicalPlan::LookupJoin {
+            left,
+            table,
+            partition,
+            key,
+            left_keys,
+            residual,
+            keep_unmatched,
+            needed_columns,
+            inner_filter,
+            schema,
+        } => {
+            let left_exec = build_node(*left, ctx, None)?;
+            let inner_width = table.columns.len();
+            let mut probe = UniqueProbe::new(
+                Arc::clone(ctx.frozen),
+                table,
+                key,
+                partition,
+                needed_columns,
+                ctx.instr.clone(),
+            );
+            if let Some(filter) = inner_filter {
+                probe.push_filter(filter, ctx.cancel.clone());
+            }
+            Box::new(
+                LookupJoinExec::new(
+                    left_exec,
+                    probe,
+                    left_keys,
+                    residual,
+                    keep_unmatched,
+                    inner_width,
+                    schema,
                 )
                 .with_limits(limits()),
             )
@@ -478,10 +577,16 @@ fn build_node(
             input,
             keys,
             window,
+            top,
             ..
         } => {
             let child = build_node(*input, ctx, None)?;
-            Box::new(SortExec::new(child, keys).with_window(window).with_limits(limits()))
+            Box::new(
+                SortExec::new(child, keys)
+                    .with_window(window)
+                    .with_top(top)
+                    .with_limits(limits()),
+            )
         }
         PhysicalPlan::Limit {
             input,
@@ -515,6 +620,20 @@ fn build_node(
             }
         }
     })
+}
+
+/// Whether an expression reads nothing but the current row: no subqueries,
+/// sequences or aggregates, whose evaluation has effects or needs other state.
+pub(crate) fn is_row_local(expr: &BoundExpr) -> bool {
+    !matches!(
+        expr,
+        BoundExpr::SequenceRef { .. }
+            | BoundExpr::ScalarSubquery { .. }
+            | BoundExpr::ScalarSubqueryEval { .. }
+            | BoundExpr::InSubquery { .. }
+            | BoundExpr::Aggregate(_)
+            | BoundExpr::AggregateRef(_)
+    ) && crate::expr::child_exprs(expr).into_iter().all(is_row_local)
 }
 
 fn resolve_sequence_identities(

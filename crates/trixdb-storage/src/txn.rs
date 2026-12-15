@@ -234,7 +234,10 @@ pub struct TxnContext {
     pub snapshot_seq: u64,
     pub snapshot: Option<Arc<dyn KvSnapshot>>,
     /// Uncommitted writes for this session, keyed by `(partition, key)`.
-    pub write_buf: BTreeMap<ConflictKey, WriteOp>,
+    /// Shared with the read views captured from this transaction, so a capture
+    /// is a pointer copy and only a write made while a view is alive copies
+    /// the buffer.
+    pub write_buf: Arc<BTreeMap<ConflictKey, WriteOp>>,
     /// Keys modified or explicitly locked by this transaction. They are checked
     /// against committed write sets at commit time (optimistic concurrency).
     pub conflict_keys: Vec<ConflictKey>,
@@ -1232,7 +1235,7 @@ impl Storage {
                 ctx: TxnContext {
                     snapshot_seq,
                     snapshot: Some(snapshot),
-                    write_buf: BTreeMap::new(),
+                    write_buf: Arc::default(),
                     conflict_keys: Vec::new(),
                     savepoints: Vec::new(),
                     lock_log: Vec::new(),
@@ -1579,14 +1582,12 @@ impl Transaction {
 
     pub fn put(&mut self, partition: PartitionId, key: Vec<u8>, value: Vec<u8>) {
         self.record_undo(partition, &key);
-        self.ctx
-            .write_buf
-            .insert((partition, key), WriteOp::Put(value));
+        Arc::make_mut(&mut self.ctx.write_buf).insert((partition, key), WriteOp::Put(value));
     }
 
     pub fn delete(&mut self, partition: PartitionId, key: Vec<u8>) {
         self.record_undo(partition, &key);
-        self.ctx.write_buf.insert((partition, key), WriteOp::Delete);
+        Arc::make_mut(&mut self.ctx.write_buf).insert((partition, key), WriteOp::Delete);
     }
 
     fn record_undo(&mut self, partition: PartitionId, key: &[u8]) {
@@ -1616,10 +1617,10 @@ impl Transaction {
             for (compound, prior) in frame.undo {
                 match prior {
                     Some(op) => {
-                        self.ctx.write_buf.insert(compound, op);
+                        Arc::make_mut(&mut self.ctx.write_buf).insert(compound, op);
                     }
                     None => {
-                        self.ctx.write_buf.remove(&compound);
+                        Arc::make_mut(&mut self.ctx.write_buf).remove(&compound);
                     }
                 }
             }
@@ -1759,7 +1760,7 @@ impl Transaction {
         self.finished = true;
         let lease = self.lease.take();
         let mut grouped: BTreeMap<PartitionId, Vec<(Vec<u8>, WriteOp)>> = BTreeMap::new();
-        for ((partition, key), op) in std::mem::take(&mut self.ctx.write_buf) {
+        for ((partition, key), op) in Arc::unwrap_or_clone(std::mem::take(&mut self.ctx.write_buf)) {
             grouped.entry(partition).or_default().push((key, op));
         }
         let writes: Vec<_> = grouped.into_iter().collect();
@@ -1822,7 +1823,7 @@ impl Transaction {
     /// to the backend before commit, so no physical undo is needed.
     pub fn rollback(mut self) {
         self.finished = true;
-        self.ctx.write_buf.clear();
+        self.ctx.write_buf = Arc::default();
         self.ctx.conflict_keys.clear();
         self.ctx.savepoints.clear();
         self.ctx.lock_log.clear();
@@ -1835,7 +1836,7 @@ impl Drop for Transaction {
         // Dropping without commit is rollback-by-abandonment. The snapshot Arc
         // is released here, which also allows a dropped redb partition file to
         // unlink once it was the last reader.
-        self.ctx.write_buf.clear();
+        self.ctx.write_buf = Arc::default();
         if !self.finished {
             self.ctx.lock_log.clear();
             self.lock_table.release_all(self.txn_id);
@@ -2614,17 +2615,17 @@ pub(crate) fn merged_scan_visit_reverse(
 #[derive(Clone)]
 pub struct FrozenReadView {
     snapshot: Option<Arc<dyn KvSnapshot>>,
-    overlay: BTreeMap<ConflictKey, WriteOp>,
+    overlay: Arc<BTreeMap<ConflictKey, WriteOp>>,
     snapshot_seq: u64,
 }
 
 impl FrozenReadView {
     /// Freeze a transaction's read position: the same snapshot Arc (no copy)
-    /// and an owned clone of the overlay.
+    /// and the overlay as it is now.
     pub fn capture(txn: &Transaction) -> Self {
         Self {
             snapshot: txn.ctx.snapshot.clone(),
-            overlay: txn.ctx.write_buf.clone(),
+            overlay: Arc::clone(&txn.ctx.write_buf),
             snapshot_seq: txn.ctx.snapshot_seq,
         }
     }

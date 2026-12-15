@@ -1,0 +1,543 @@
+//! The optimized read paths (filtering scans, ordered index scans, bounded
+//! top-N sorts, unique-lookup joins, hash semi-joins) must answer exactly as
+//! the plain ones. Expected results are computed here from the same rows.
+
+use std::collections::HashSet;
+
+use trixdb_core::Value;
+use trixdb_sql::{Engine, Outcome, Session, SessionConfig};
+
+fn text(value: &Value) -> String {
+    match value {
+        Value::Null => "NULL".to_string(),
+        Value::Int64(v) => v.to_string(),
+        Value::Decimal(v) => v.to_string(),
+        other => format!("{other:?}"),
+    }
+}
+
+fn query(session: &mut Session, sql: &str) -> Vec<Vec<String>> {
+    let outcome = session.execute(sql, &[]).unwrap().outcome;
+    rows_of(outcome, sql)
+}
+
+fn rows_of(outcome: Outcome, sql: &str) -> Vec<Vec<String>> {
+    let Outcome::Rows(mut rows) = outcome else {
+        panic!("{sql}: expected rows");
+    };
+    let mut out = Vec::new();
+    while let Some(row) = rows.next_row().unwrap() {
+        out.push(row.values.iter().map(text).collect());
+    }
+    out
+}
+
+fn ids(session: &mut Session, sql: &str) -> Vec<i64> {
+    query(session, sql)
+        .into_iter()
+        .map(|row| row[0].parse().unwrap())
+        .collect()
+}
+
+fn run(session: &mut Session, sql: &str) {
+    session.execute(sql, &[]).unwrap();
+}
+
+fn sql_number(value: Option<i64>) -> String {
+    value.map_or_else(|| "NULL".to_string(), |v| v.to_string())
+}
+
+#[derive(Clone, Copy)]
+struct Item {
+    id: i64,
+    a: Option<i64>,
+    b: Option<i64>,
+}
+
+/// Small value ranges so ties and NULLs are common.
+fn items(n: i64) -> Vec<Item> {
+    (0..n)
+        .map(|id| Item {
+            id,
+            a: (id % 11 != 3).then_some((id * 37) % 23),
+            b: (id % 7 != 2).then_some((id * 13) % 5),
+        })
+        .collect()
+}
+
+fn insert_item(session: &mut Session, item: Item) {
+    let sql = format!(
+        "INSERT INTO items (id, a, b, c) VALUES ({}, {}, {}, {})",
+        item.id,
+        sql_number(item.a),
+        sql_number(item.b),
+        sql_number(item.b),
+    );
+    run(session, &sql);
+}
+
+/// Order by one nullable column, then `id`, the way Oracle places NULLs.
+fn sorted(
+    items: &[Item],
+    key: impl Fn(&Item) -> Option<i64>,
+    desc: bool,
+    nulls_first: bool,
+    keep: impl Fn(&Item) -> bool,
+) -> Vec<i64> {
+    let mut selected: Vec<Item> = items.iter().copied().filter(|i| keep(i)).collect();
+    selected.sort_by(|x, y| {
+        use std::cmp::Ordering::{Equal, Greater, Less};
+        let by_key = match (key(x), key(y)) {
+            (None, None) => Equal,
+            (None, _) => {
+                if nulls_first {
+                    Less
+                } else {
+                    Greater
+                }
+            }
+            (_, None) => {
+                if nulls_first {
+                    Greater
+                } else {
+                    Less
+                }
+            }
+            (Some(x), Some(y)) => {
+                if desc {
+                    y.cmp(&x)
+                } else {
+                    x.cmp(&y)
+                }
+            }
+        };
+        by_key.then(x.id.cmp(&y.id))
+    });
+    selected.into_iter().map(|i| i.id).collect()
+}
+
+fn page(ids: Vec<i64>, offset: usize, limit: usize) -> Vec<i64> {
+    ids.into_iter().skip(offset).take(limit).collect()
+}
+
+fn check_ordering(session: &mut Session, items: &[Item], context: &str) {
+    // `a` is indexed, `b` is indexed together with `a`, `c` mirrors `b`
+    // without an index so it always sorts.
+    type Key = fn(&Item) -> Option<i64>;
+    let columns: [(&str, Key); 3] =
+        [("a", |i| i.a), ("b", |i| i.b), ("c", |i| i.b)];
+    for (column, key) in columns {
+        // (ORDER BY suffix, descending, NULLs first); Oracle's default puts
+        // NULLs last ascending and first descending.
+        for (suffix, desc, nulls_first) in [
+            ("", false, false),
+            (" DESC", true, true),
+            (" NULLS FIRST", false, true),
+            (" DESC NULLS LAST", true, false),
+        ] {
+            for (offset, limit) in [(0, 1), (0, 10), (7, 5), (0, 1000), (250, 100)] {
+                let sql = format!(
+                    "SELECT id FROM items ORDER BY {column}{suffix}, id \
+                     OFFSET {offset} ROWS FETCH FIRST {limit} ROWS ONLY"
+                );
+                assert_eq!(
+                    ids(session, &sql),
+                    page(sorted(items, key, desc, nulls_first, |_| true), offset, limit),
+                    "{context}: {sql}"
+                );
+                let sql = format!(
+                    "SELECT id FROM items WHERE a BETWEEN 4 AND 15 AND id > 20 \
+                     ORDER BY {column}{suffix}, id \
+                     OFFSET {offset} ROWS FETCH FIRST {limit} ROWS ONLY"
+                );
+                let keep = |i: &Item| i.a.is_some_and(|a| (4..=15).contains(&a)) && i.id > 20;
+                assert_eq!(
+                    ids(session, &sql),
+                    page(sorted(items, key, desc, nulls_first, keep), offset, limit),
+                    "{context}: {sql}"
+                );
+                let sql = format!(
+                    "SELECT id FROM items WHERE a = 9 ORDER BY {column}{suffix}, id \
+                     OFFSET {offset} ROWS FETCH FIRST {limit} ROWS ONLY"
+                );
+                assert_eq!(
+                    ids(session, &sql),
+                    page(
+                        sorted(items, key, desc, nulls_first, |i| i.a == Some(9)),
+                        offset,
+                        limit
+                    ),
+                    "{context}: {sql}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn top_n_and_ordered_index_scans_match_a_full_sort() {
+    let engine = Engine::in_memory().unwrap();
+    let mut session = engine.session(SessionConfig::oracle());
+    run(
+        &mut session,
+        "CREATE TABLE items (id INTEGER PRIMARY KEY, a INTEGER, b INTEGER, c INTEGER)",
+    );
+    run(&mut session, "CREATE INDEX items_a ON items (a)");
+    run(&mut session, "CREATE INDEX items_b ON items (b, a DESC)");
+    let mut rows = items(600);
+    for item in &rows {
+        insert_item(&mut session, *item);
+    }
+    run(&mut session, "COMMIT");
+    check_ordering(&mut session, &rows, "committed");
+
+    // The same answers must include this transaction's own writes.
+    run(&mut session, "DELETE FROM items WHERE id BETWEEN 30 AND 60");
+    rows.retain(|i| !(30..=60).contains(&i.id));
+    run(&mut session, "UPDATE items SET a = 9 WHERE id = 100");
+    for item in &mut rows {
+        if item.id == 100 {
+            item.a = Some(9);
+        }
+    }
+    for id in 1000..1010 {
+        let item = Item {
+            id,
+            a: Some(id % 3 * 9),
+            b: None,
+        };
+        insert_item(&mut session, item);
+        rows.push(item);
+    }
+    check_ordering(&mut session, &rows, "uncommitted");
+}
+
+#[test]
+fn ordering_over_partitions_and_contradictory_ranges() {
+    let engine = Engine::in_memory().unwrap();
+    let mut session = engine.session(SessionConfig::oracle());
+    run(
+        &mut session,
+        "CREATE TABLE p (id INTEGER PRIMARY KEY, ts TIMESTAMP NOT NULL, v INTEGER) \
+         PARTITION BY RANGE (ts) INTERVAL (NUMTODSINTERVAL(1, 'DAY')) \
+         (PARTITION p0 VALUES LESS THAN (TIMESTAMP '2024-01-01 00:00:00'))",
+    );
+    for id in 0..100 {
+        run(
+            &mut session,
+            &format!(
+                "INSERT INTO p VALUES ({id}, TIMESTAMP '2024-01-0{} 12:00:00', {})",
+                1 + id % 5,
+                id % 9
+            ),
+        );
+    }
+    let mut expected: Vec<(i64, i64)> = (0..100).map(|id| (id % 9, id)).collect();
+    expected.sort_by(|x, y| y.0.cmp(&x.0).then(x.1.cmp(&y.1)));
+    assert_eq!(
+        ids(
+            &mut session,
+            "SELECT id FROM p ORDER BY v DESC, id FETCH FIRST 12 ROWS ONLY"
+        ),
+        expected.iter().take(12).map(|e| e.1).collect::<Vec<_>>()
+    );
+    assert_eq!(
+        ids(&mut session, "SELECT id FROM p WHERE id > 40 AND id < 20"),
+        Vec::<i64>::new()
+    );
+    assert_eq!(
+        ids(
+            &mut session,
+            "SELECT id FROM p WHERE id > 40 AND id < 20 ORDER BY id DESC"
+        ),
+        Vec::<i64>::new()
+    );
+}
+
+/// `(id, customer, amount)`.
+type Order = (i64, Option<i64>, i64);
+/// `(id, code, region)`.
+type Customer = (i64, i64, i64);
+
+fn join_fixture(session: &mut Session) -> (Vec<Order>, Vec<Customer>) {
+    run(
+        session,
+        "CREATE TABLE cust (id NUMBER(10) PRIMARY KEY, code INTEGER NOT NULL, region INTEGER)",
+    );
+    run(session, "CREATE UNIQUE INDEX cust_code ON cust (code)");
+    run(
+        session,
+        "CREATE TABLE ord (id INTEGER PRIMARY KEY, cust_id INTEGER, amount INTEGER)",
+    );
+    let custs: Vec<Customer> = (0..40).map(|id| (id, id * 10, id % 4)).collect();
+    for (id, code, region) in &custs {
+        run(
+            session,
+            &format!("INSERT INTO cust VALUES ({id}, {code}, {region})"),
+        );
+    }
+    // Some customers are NULL, some do not exist.
+    let orders: Vec<Order> = (0..300)
+        .map(|id| {
+            (
+                id,
+                (id % 13 != 5).then_some((id * 7) % 55),
+                (id * 31) % 101,
+            )
+        })
+        .collect();
+    for (id, cust, amount) in &orders {
+        run(
+            session,
+            &format!(
+                "INSERT INTO ord VALUES ({id}, {}, {amount})",
+                sql_number(*cust)
+            ),
+        );
+    }
+    (orders, custs)
+}
+
+#[test]
+fn unique_lookup_joins_match_a_nested_loop() {
+    let engine = Engine::in_memory().unwrap();
+    let mut session = engine.session(SessionConfig::oracle());
+    let (orders, custs) = join_fixture(&mut session);
+    let region_of = |cust: Option<i64>| {
+        cust.and_then(|c| custs.iter().find(|x| x.0 == c))
+            .map(|x| x.2)
+    };
+    let cell = |v: Option<i64>| v.map_or_else(|| "NULL".to_string(), |v| v.to_string());
+
+    for (join, keep_unmatched) in [("JOIN", false), ("LEFT JOIN", true)] {
+        // By primary key, filtering the outer side, then limiting.
+        let got = query(
+            &mut session,
+            &format!(
+                "SELECT o.id, c.region FROM ord o {join} cust c ON c.id = o.cust_id \
+                 WHERE o.amount > 50 ORDER BY o.id DESC FETCH FIRST 25 ROWS ONLY"
+            ),
+        );
+        let expected: Vec<Vec<String>> = orders
+            .iter()
+            .rev()
+            .filter(|o| o.2 > 50)
+            .filter(|o| keep_unmatched || region_of(o.1).is_some())
+            .take(25)
+            .map(|o| vec![o.0.to_string(), cell(region_of(o.1))])
+            .collect();
+        assert_eq!(got, expected, "{join} by primary key");
+
+        // By unique index, with a filter on the inner side.
+        let got = query(
+            &mut session,
+            &format!(
+                "SELECT o.id, c.id FROM ord o {join} cust c ON c.code = o.cust_id \
+                 WHERE c.region = 2 OR c.region IS NULL ORDER BY o.id"
+            ),
+        );
+        let expected: Vec<Vec<String>> = orders
+            .iter()
+            .filter_map(|o| {
+                let found = o.1.and_then(|c| custs.iter().find(|x| x.1 == c));
+                match found {
+                    Some(c) if c.2 == 2 => Some(vec![o.0.to_string(), c.0.to_string()]),
+                    None if keep_unmatched => Some(vec![o.0.to_string(), "NULL".to_string()]),
+                    _ => None,
+                }
+            })
+            .collect();
+        assert_eq!(got, expected, "{join} by unique index");
+
+        // A residual ON condition keeps unmatched outer rows in a left join.
+        let got = query(
+            &mut session,
+            &format!(
+                "SELECT o.id, c.region FROM ord o {join} cust c \
+                 ON c.id = o.cust_id AND c.region > 0 AND o.amount < 40 ORDER BY o.id"
+            ),
+        );
+        let expected: Vec<Vec<String>> = orders
+            .iter()
+            .filter_map(|o| {
+                let matched = region_of(o.1).filter(|r| *r > 0 && o.2 < 40);
+                (keep_unmatched || matched.is_some())
+                    .then(|| vec![o.0.to_string(), cell(matched)])
+            })
+            .collect();
+        assert_eq!(got, expected, "{join} with residual");
+    }
+
+    // Own uncommitted writes are visible to the probes.
+    run(&mut session, "COMMIT");
+    run(&mut session, "UPDATE cust SET region = 9 WHERE id = 7");
+    run(&mut session, "DELETE FROM cust WHERE id = 14");
+    assert_eq!(
+        query(
+            &mut session,
+            "SELECT DISTINCT o.cust_id, c.region FROM ord o LEFT JOIN cust c ON c.id = o.cust_id \
+             WHERE o.cust_id IN (7, 14) ORDER BY o.cust_id"
+        ),
+        vec![
+            vec!["7".to_string(), "9".to_string()],
+            vec!["14".to_string(), "NULL".to_string()]
+        ]
+    );
+}
+
+#[test]
+fn pushed_down_join_filters_match_filtering_after_the_join() {
+    let engine = Engine::in_memory().unwrap();
+    let mut session = engine.session(SessionConfig::oracle());
+    let (orders, _) = join_fixture(&mut session);
+    // No unique key on the join column of either side: a hash join.
+    let got = query(
+        &mut session,
+        "SELECT a.id, b.id FROM ord a JOIN ord b ON a.cust_id = b.cust_id \
+         WHERE a.amount < 10 AND b.amount BETWEEN 90 AND 100 AND a.id <> b.id \
+         ORDER BY a.id, b.id",
+    );
+    let mut expected = Vec::new();
+    for a in orders.iter().filter(|o| o.2 < 10 && o.1.is_some()) {
+        for b in orders.iter().filter(|o| (90..=100).contains(&o.2)) {
+            if a.1 == b.1 && a.0 != b.0 {
+                expected.push(vec![a.0.to_string(), b.0.to_string()]);
+            }
+        }
+    }
+    assert_eq!(got, expected);
+    // A filter on the nullable side of a left join must not move below it.
+    let got = ids(
+        &mut session,
+        "SELECT a.id FROM ord a LEFT JOIN ord b ON a.cust_id = b.id AND b.amount > 1000 \
+         WHERE b.amount IS NULL ORDER BY a.id",
+    );
+    assert_eq!(got, orders.iter().map(|o| o.0).collect::<Vec<_>>());
+}
+
+#[test]
+fn semi_joins_match_per_row_evaluation() {
+    let engine = Engine::in_memory().unwrap();
+    let mut session = engine.session(SessionConfig::oracle());
+    let (orders, custs) = join_fixture(&mut session);
+    let amounts_of = |cust: i64| {
+        orders
+            .iter()
+            .filter(move |o| o.1 == Some(cust))
+            .map(|o| o.2)
+    };
+
+    // Correlated through a column with no index, and through the primary key.
+    for (negated, word) in [(false, "EXISTS"), (true, "NOT EXISTS")] {
+        let got = ids(
+            &mut session,
+            &format!(
+                "SELECT c.id FROM cust c WHERE {word} \
+                 (SELECT 1 FROM ord o WHERE o.cust_id = c.id AND o.amount > 60) ORDER BY c.id"
+            ),
+        );
+        let expected: Vec<i64> = custs
+            .iter()
+            .filter(|c| amounts_of(c.0).any(|a| a > 60) != negated)
+            .map(|c| c.0)
+            .collect();
+        assert_eq!(got, expected, "{word}");
+
+        let got = ids(
+            &mut session,
+            &format!(
+                "SELECT o.id FROM ord o WHERE {word} \
+                 (SELECT 1 FROM cust c WHERE c.id = o.cust_id AND c.region = 1) ORDER BY o.id"
+            ),
+        );
+        let expected: Vec<i64> = orders
+            .iter()
+            .filter(|o| {
+                o.1.is_some_and(|c| custs.iter().any(|x| x.0 == c && x.2 == 1)) != negated
+            })
+            .map(|o| o.0)
+            .collect();
+        assert_eq!(got, expected, "{word} by primary key");
+    }
+
+    // Uncorrelated IN / NOT IN with NULLs on the needle side.
+    let in_set: HashSet<i64> = orders.iter().filter(|o| o.2 > 80).filter_map(|o| o.1).collect();
+    for (negated, word) in [(false, "IN"), (true, "NOT IN")] {
+        let got = ids(
+            &mut session,
+            &format!(
+                "SELECT o.id FROM ord o WHERE o.cust_id {word} \
+                 (SELECT p.cust_id FROM ord p WHERE p.amount > 80 AND p.cust_id IS NOT NULL) \
+                 ORDER BY o.id"
+            ),
+        );
+        let expected: Vec<i64> = orders
+            .iter()
+            .filter(|o| o.1.is_some_and(|c| in_set.contains(&c) != negated))
+            .map(|o| o.0)
+            .collect();
+        assert_eq!(got, expected, "{word}");
+    }
+    // A NULL in the list makes every NOT IN unknown; an empty list makes it
+    // true even for a NULL needle.
+    assert_eq!(
+        ids(
+            &mut session,
+            "SELECT o.id FROM ord o WHERE o.cust_id NOT IN (SELECT p.cust_id FROM ord p)"
+        ),
+        Vec::<i64>::new()
+    );
+    assert_eq!(
+        ids(
+            &mut session,
+            "SELECT o.id FROM ord o WHERE o.cust_id NOT IN \
+             (SELECT p.cust_id FROM ord p WHERE p.amount > 1000) ORDER BY o.id"
+        ),
+        orders.iter().map(|o| o.0).collect::<Vec<_>>()
+    );
+    // Correlated IN.
+    let got = ids(
+        &mut session,
+        "SELECT o.id FROM ord o WHERE o.amount IN \
+         (SELECT p.amount FROM ord p WHERE p.cust_id = o.cust_id AND p.id <> 0 AND p.amount < 30) \
+         ORDER BY o.id",
+    );
+    let expected: Vec<i64> = orders
+        .iter()
+        .filter(|o| {
+            o.1.is_some_and(|c| {
+                orders
+                    .iter()
+                    .any(|p| p.1 == Some(c) && p.0 != 0 && p.2 < 30 && p.2 == o.2)
+            })
+        })
+        .map(|o| o.0)
+        .collect();
+    assert_eq!(got, expected, "correlated IN");
+}
+
+#[test]
+fn prepared_statements_run_subqueries() {
+    let engine = Engine::in_memory().unwrap();
+    let mut session = engine.session(SessionConfig::oracle());
+    let (orders, custs) = join_fixture(&mut session);
+    let sql = "SELECT c.id FROM cust c WHERE EXISTS \
+               (SELECT 1 FROM ord o WHERE o.cust_id = c.id AND o.amount > :1) ORDER BY c.id";
+    let prepared = session.prepare(sql).unwrap();
+    for floor in [10i64, 95, 1000] {
+        let outcome = session
+            .execute_prepared(&prepared, &[Value::Int64(floor)])
+            .unwrap()
+            .outcome;
+        let got: Vec<i64> = rows_of(outcome, sql)
+            .into_iter()
+            .map(|row| row[0].parse().unwrap())
+            .collect();
+        let expected: Vec<i64> = custs
+            .iter()
+            .filter(|c| orders.iter().any(|o| o.1 == Some(c.0) && o.2 > floor))
+            .map(|c| c.0)
+            .collect();
+        assert_eq!(got, expected, "floor {floor}");
+    }
+}
