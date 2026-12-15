@@ -1,82 +1,50 @@
-//! Dialect semantics as compile-time value types.
+//! Dialect semantics and closed frontend dispatch (G14, T13).
 //!
-//! Execution consumes these lowered values; nothing dispatches dynamically
-//! per cell. The match over the two supported dialects is closed and lives
-//! here — adding a dialect or a semantic dimension fails compilation in this
-//! module rather than scattering behavior across the executor.
-//!
-//! Scope note: this module currently hosts the semantic *descriptions* and
-//! the compilation fingerprint. Full behavioral adoption of every dimension
-//! (NULL ordering placement, concatenation modes, unique-NULL policy) is
-//! roadmap item D3; until then the values document the target semantics and
-//! the fingerprint already captures every dimension that affects
-//! compilation, so cached plans can never be silently reused across a
-//! semantic boundary.
+//! Both Oracle and MySQL frontends now live in their own crates:
+//! `trixdb-dialect-oracle` and `trixdb-dialect-mysql`.
 
-pub mod mysql;
-pub mod oracle;
+pub use trixdb_dialect_mysql as mysql;
+pub use trixdb_dialect_oracle as oracle;
+pub use trixdb_ir::dialect::{
+    ConcatMode, DialectSemantics, ParamSlot, SEMANTICS_VERSION, UniqueNulls,
+};
 
 use trixdb_core::Dialect;
 
-use trixdb_ir::NullPlacement;
-
-/// String concatenation NULL behavior.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum ConcatMode {
-    /// Oracle `||`/`CONCAT` treats one NULL operand as the empty string; two
-    /// NULL operands produce NULL.
-    EmptyIfOneNull,
-    /// MySQL `CONCAT` produces NULL when any operand is NULL.
-    PropagateNull,
+/// Closed dispatch over the supported SQL frontends (G14.B).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Frontend {
+    Oracle(trixdb_dialect_oracle::OracleProfile),
+    MySql(trixdb_dialect_mysql::MysqlProfile),
 }
 
-/// UNIQUE constraint NULL participation policy.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum UniqueNulls {
-    /// Oracle-style: rows whose key is entirely NULL are exempt from the
-    /// unique constraint; partial-NULL composite keys still conflict.
-    ExemptAllNull,
-    /// MySQL-style: any key containing NULL is exempt.
-    ExemptAnyNull,
-}
-
-/// Zero-based bind-parameter slot. Slot assignment is lexical and fixed
-/// before planning; see roadmap item D2.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub struct ParamSlot(pub u32);
-
-/// Semantic version of the dialect implementation. Bumped whenever any
-/// semantic decision changes, so persisted or cached compilation artifacts
-/// can never silently cross a behavior boundary.
-pub const SEMANTICS_VERSION: u32 = 1;
-
-/// The complete set of dialect semantics relevant to compilation. Produced
-/// once per session configuration and consumed as plain values.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct DialectSemantics {
-    pub dialect: Dialect,
-    pub null_ordering_ascending: NullPlacement,
-    pub null_ordering_descending: NullPlacement,
-    pub concat: ConcatMode,
-    pub unique_nulls: UniqueNulls,
-    /// Oracle-compatible normalization of `''` to SQL NULL. Remains an
-    /// explicit user override in `SessionConfig`; the dialect default only
-    /// seeds it.
-    pub empty_string_as_null: bool,
-}
-
-impl DialectSemantics {
-    /// Closed dispatch over the supported dialects.
+impl Frontend {
     pub fn for_dialect(dialect: Dialect) -> Self {
         match dialect {
-            Dialect::Oracle => oracle::SEMANTICS,
-            Dialect::MySql => mysql::SEMANTICS,
+            Dialect::Oracle => Self::Oracle(trixdb_dialect_oracle::OracleProfile::default()),
+            Dialect::MySql => Self::MySql(trixdb_dialect_mysql::MysqlProfile::default()),
+        }
+    }
+
+    pub fn semantics(&self) -> DialectSemantics {
+        match self {
+            Self::Oracle(_) => trixdb_dialect_oracle::SEMANTICS,
+            Self::MySql(_) => trixdb_dialect_mysql::SEMANTICS,
+        }
+    }
+
+    pub fn diagnose(&self, fault: &trixdb_core::Fault) -> trixdb_core::Diagnostic {
+        match self {
+            Self::Oracle(p) => trixdb_dialect_oracle::diagnose(fault, p),
+            Self::MySql(p) => trixdb_dialect_mysql::diagnose(fault, p),
         }
     }
 }
 
-/// Compilation-relevant fingerprint of a session configuration. Two sessions
-/// with equal fingerprints compile identically; any difference — including
-/// Semantics version for the unified [`crate::prepared::ContextFingerprint`] /
-/// [`trixdb_ir::BindKey`] (G05). `DialectFingerprint` has been retired so one
-/// dependency key governs both prepared handles and plan caches.
+/// Convenience helper retaining closed semantics dispatch for callers.
+pub fn semantics_for(dialect: Dialect) -> DialectSemantics {
+    match dialect {
+        Dialect::Oracle => trixdb_dialect_oracle::SEMANTICS,
+        Dialect::MySql => trixdb_dialect_mysql::SEMANTICS,
+    }
+}

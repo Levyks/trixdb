@@ -8,6 +8,7 @@
 //! rejects any operator the engine cannot evaluate.
 
 pub mod controls;
+pub mod dialect;
 pub mod plan;
 pub mod scope;
 pub use plan::{

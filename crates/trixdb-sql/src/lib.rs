@@ -34,7 +34,7 @@ pub mod statistics;
 mod simple_plan;
 pub mod subquery_runner;
 pub(crate) mod mysql_vars;
-pub mod mysql_type;
+pub use trixdb_dialect_mysql::mysql_type;
 pub mod rights;
 pub(crate) mod routine;
 pub(crate) mod trigger;

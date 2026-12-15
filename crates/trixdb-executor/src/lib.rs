@@ -1,0 +1,424 @@
+//! Immutable [`trixdb_ir::Program`] interpreter, per-execution [`Execution`]
+//! runtime frame, parser-free IR expression evaluator, and unified mutation
+//! runner (T12, G16, G17).
+//!
+//! Enforced acyclic boundary: depends ONLY on `trixdb-core`, `trixdb-ir`,
+//! `trixdb-rowstore`, `trixdb-catalog`, and `trixdb-storage`. Zero `sqlparser`,
+//! zero `trixdb-planner`, zero dialect/session imports.
+
+use std::sync::Arc;
+
+use trixdb_catalog::{Catalog, CatalogState, TableDef};
+use trixdb_core::cancel::Cancel;
+use trixdb_core::{DbError, Row, Value};
+use trixdb_ir::{
+    BinaryOp, CompareOp, EvalCtx, ExprId, ExprNode, ExprOp, MutationCounts, Program, ProgramOp,
+    RuntimeSlotFrame, SubqueryRunner, UnaryOp,
+};
+use trixdb_storage::{Storage, Transaction};
+
+/// Per-execution mutable state for running a shared immutable [`Program`] (G16.A).
+/// Independent across sessions, overlapping cursors, and nested correlated calls.
+pub struct Execution<'a> {
+    pub program: Arc<Program>,
+    pub params: &'a [Value],
+    pub slots: &'a RuntimeSlotFrame,
+    pub subquery_runner: Option<&'a dyn SubqueryRunner>,
+    pub cancel: Cancel,
+    pub memory_budget_bytes: u64,
+    pub memory_used_bytes: u64,
+}
+
+impl<'a> Execution<'a> {
+    pub fn new(
+        program: Arc<Program>,
+        params: &'a [Value],
+        slots: &'a RuntimeSlotFrame,
+        cancel: Cancel,
+        memory_budget_bytes: u64,
+    ) -> Self {
+        Self {
+            program,
+            params,
+            slots,
+            subquery_runner: None,
+            cancel,
+            memory_budget_bytes,
+            memory_used_bytes: 0,
+        }
+    }
+
+    pub fn eval_ctx(&self) -> EvalCtx<'_> {
+        EvalCtx {
+            aggregate_values: None,
+            binds: Some(self.params),
+            slots: Some(self.slots),
+            subquery_runner: self.subquery_runner,
+        }
+    }
+
+    #[inline]
+    pub fn check_cancelled(&self) -> Result<(), DbError> {
+        self.cancel.check()
+    }
+
+    #[inline]
+    pub fn account_memory(&mut self, bytes: u64) -> Result<(), DbError> {
+        self.memory_used_bytes = self.memory_used_bytes.saturating_add(bytes);
+        if self.memory_used_bytes > self.memory_budget_bytes {
+            return Err(DbError::ResourceExceeded(format!(
+                "operator memory budget {} bytes exceeded",
+                self.memory_budget_bytes
+            )));
+        }
+        Ok(())
+    }
+}
+
+/// Evaluate a parser-free [`trixdb_ir::ExprNode`] arena node using D10 [`EvalCtx`].
+pub fn eval_ir_expr(
+    exprs: &[ExprNode],
+    id: ExprId,
+    row: &Row,
+    ctx: &EvalCtx<'_>,
+) -> Result<Value, DbError> {
+    let node = exprs.get(id.0 as usize).ok_or_else(|| {
+        DbError::Internal(format!("IR ExprId({}) out of bounds", id.0))
+    })?;
+    match &node.op {
+        ExprOp::Constant(v) => Ok(v.clone()),
+        ExprOp::Input(slot) => row
+            .values
+            .get(slot.0 as usize)
+            .cloned()
+            .ok_or_else(|| DbError::Internal(format!("input slot {} out of bounds", slot.0))),
+        ExprOp::Outer { slot, .. } => row
+            .values
+            .get(slot.0 as usize)
+            .cloned()
+            .ok_or_else(|| DbError::Internal(format!("outer slot {} out of bounds", slot.0))),
+        ExprOp::Bind(idx) => ctx.bind(*idx).cloned(),
+        ExprOp::Runtime(slot) => ctx.slot(slot),
+        ExprOp::Subquery(sub) => ctx.eval_subquery(sub.0 as usize, row),
+        ExprOp::Unary { op, expr } => {
+            let v = eval_ir_expr(exprs, *expr, row, ctx)?;
+            match (op, v) {
+                (_, Value::Null) => Ok(Value::Null),
+                (UnaryOp::Plus, other) => Ok(other),
+                (UnaryOp::Minus, Value::Int64(i)) => i
+                    .checked_neg()
+                    .map(Value::Int64)
+                    .ok_or_else(|| DbError::Internal("integer negation overflow".into())),
+                (UnaryOp::Minus, Value::Float64(f)) => Ok(Value::Float64(-f)),
+                (UnaryOp::Not, Value::Bool(b)) => Ok(Value::Bool(!b)),
+                (op, other) => Err(DbError::TypeMismatch(format!(
+                    "unary {op:?} unsupported on {other:?}"
+                ))),
+            }
+        }
+        ExprOp::Compare {
+            op, left, right, ..
+        } => {
+            let l = eval_ir_expr(exprs, *left, row, ctx)?;
+            let r = eval_ir_expr(exprs, *right, row, ctx)?;
+            if l.is_null() || r.is_null() {
+                return Ok(Value::Null);
+            }
+            let ord = trixdb_core::numeric::compare_values(&l, &r).ok_or_else(|| {
+                DbError::TypeMismatch(format!("incomparable values {l:?} and {r:?}"))
+            })?;
+            Ok(Value::Bool(op.holds(ord)))
+        }
+        ExprOp::Binary { op, left, right } => {
+            let l = eval_ir_expr(exprs, *left, row, ctx)?;
+            if *op == BinaryOp::And && matches!(l, Value::Bool(false)) {
+                return Ok(Value::Bool(false));
+            }
+            if *op == BinaryOp::Or && matches!(l, Value::Bool(true)) {
+                return Ok(Value::Bool(true));
+            }
+            let r = eval_ir_expr(exprs, *right, row, ctx)?;
+            if let Some(cmp) = op.comparison() {
+                if l.is_null() || r.is_null() {
+                    return Ok(Value::Null);
+                }
+                let ord = trixdb_core::numeric::compare_values(&l, &r).ok_or_else(|| {
+                    DbError::TypeMismatch(format!("incomparable values {l:?} and {r:?}"))
+                })?;
+                return Ok(Value::Bool(cmp.holds(ord)));
+            }
+            match op {
+                BinaryOp::And => match (l, r) {
+                    (Value::Bool(false), _) | (_, Value::Bool(false)) => Ok(Value::Bool(false)),
+                    (Value::Bool(true), Value::Bool(true)) => Ok(Value::Bool(true)),
+                    _ => Ok(Value::Null),
+                },
+                BinaryOp::Or => match (l, r) {
+                    (Value::Bool(true), _) | (_, Value::Bool(true)) => Ok(Value::Bool(true)),
+                    (Value::Bool(false), Value::Bool(false)) => Ok(Value::Bool(false)),
+                    _ => Ok(Value::Null),
+                },
+                BinaryOp::Plus => match (l, r) {
+                    (Value::Null, _) | (_, Value::Null) => Ok(Value::Null),
+                    (Value::Int64(a), Value::Int64(b)) => a
+                        .checked_add(b)
+                        .map(Value::Int64)
+                        .ok_or_else(|| DbError::Internal("integer overflow in addition".into())),
+                    (a, b) => Err(DbError::TypeMismatch(format!("cannot add {a:?} and {b:?}"))),
+                },
+                BinaryOp::Minus => match (l, r) {
+                    (Value::Null, _) | (_, Value::Null) => Ok(Value::Null),
+                    (Value::Int64(a), Value::Int64(b)) => a
+                        .checked_sub(b)
+                        .map(Value::Int64)
+                        .ok_or_else(|| DbError::Internal("integer overflow in subtraction".into())),
+                    (a, b) => Err(DbError::TypeMismatch(format!("cannot sub {a:?} and {b:?}"))),
+                },
+                BinaryOp::Multiply => match (l, r) {
+                    (Value::Null, _) | (_, Value::Null) => Ok(Value::Null),
+                    (Value::Int64(a), Value::Int64(b)) => a
+                        .checked_mul(b)
+                        .map(Value::Int64)
+                        .ok_or_else(|| {
+                            DbError::Internal("integer overflow in multiplication".into())
+                        }),
+                    (a, b) => Err(DbError::TypeMismatch(format!("cannot mul {a:?} and {b:?}"))),
+                },
+                BinaryOp::Divide => match (l, r) {
+                    (Value::Null, _) | (_, Value::Null) => Ok(Value::Null),
+                    (_, Value::Int64(0)) => Err(DbError::Rule(trixdb_core::Rule::DivisionByZero)),
+                    (Value::Int64(a), Value::Int64(b)) => Ok(Value::Int64(a / b)),
+                    (a, b) => Err(DbError::TypeMismatch(format!("cannot div {a:?} and {b:?}"))),
+                },
+                BinaryOp::Modulo => match (l, r) {
+                    (Value::Null, _) | (_, Value::Null) => Ok(Value::Null),
+                    (_, Value::Int64(0)) => Err(DbError::Rule(trixdb_core::Rule::DivisionByZero)),
+                    (Value::Int64(a), Value::Int64(b)) => Ok(Value::Int64(a % b)),
+                    (a, b) => Err(DbError::TypeMismatch(format!("cannot mod {a:?} and {b:?}"))),
+                },
+                BinaryOp::StringConcat => match (l, r) {
+                    (Value::Varchar(a), Value::Varchar(b)) => Ok(Value::Varchar(format!("{a}{b}"))),
+                    (Value::Varchar(a), Value::Null) | (Value::Null, Value::Varchar(a)) => {
+                        Ok(Value::Varchar(a))
+                    }
+                    (Value::Null, Value::Null) => Ok(Value::Null),
+                    (a, b) => Err(DbError::TypeMismatch(format!("cannot concat {a:?} and {b:?}"))),
+                },
+                _ => unreachable!("comparison variants handled above"),
+            }
+        }
+        ExprOp::LazyCase {
+            branches,
+            else_expr,
+        } => {
+            for (cond, then_expr) in branches {
+                if matches!(eval_ir_expr(exprs, *cond, row, ctx)?, Value::Bool(true)) {
+                    return eval_ir_expr(exprs, *then_expr, row, ctx);
+                }
+            }
+            match else_expr {
+                Some(e) => eval_ir_expr(exprs, *e, row, ctx),
+                None => Ok(Value::Null),
+            }
+        }
+        ExprOp::Cast { expr, target } => {
+            let v = eval_ir_expr(exprs, *expr, row, ctx)?;
+            target.enforce("cast", v)
+        }
+        ExprOp::Builtin { name, .. } | ExprOp::Routine { name, .. } => Err(DbError::Unsupported(
+            format!("IR builtin/routine `{name}` requires engine host dispatch"),
+        )),
+    }
+}
+
+/// Execute an immutable [`Program`] using its isolated per-call [`Execution`]
+/// state against `txn` and `catalog` (G16.A/C).
+pub fn execute_program(
+    exec: &mut Execution<'_>,
+    txn: &Transaction,
+    catalog: &CatalogState,
+) -> Result<Vec<Row>, DbError> {
+    let program = Arc::clone(&exec.program);
+    run_op(exec, &program, &program.root, txn, catalog)
+}
+
+fn run_op(
+    exec: &mut Execution<'_>,
+    program: &Program,
+    op: &ProgramOp,
+    txn: &Transaction,
+    catalog: &CatalogState,
+) -> Result<Vec<Row>, DbError> {
+    exec.check_cancelled()?;
+    match op {
+        ProgramOp::PkGet {
+            table_id,
+            key_exprs,
+            projection,
+        } => {
+            let table = catalog.table_by_id(*table_id).ok_or_else(|| {
+                DbError::TableNotFound(format!("table id {table_id}"))
+            })?;
+            let empty_row = Row { values: Vec::new() };
+            let ctx = exec.eval_ctx();
+            let mut key_vals = Vec::with_capacity(key_exprs.len());
+            for expr_id in key_exprs {
+                key_vals.push(eval_ir_expr(&program.exprs, *expr_id, &empty_row, &ctx)?);
+            }
+            let pk_key = trixdb_rowstore::encode::row_key_for_values(table, &key_vals)?;
+            let mut out = Vec::new();
+            for part_id in partition_ids_for_table(catalog, table) {
+                exec.check_cancelled()?;
+                if let Some(bytes) = txn.get(part_id, &pk_key)? {
+                    let mut values = Vec::new();
+                    if projection.is_empty() {
+                        trixdb_rowstore::encode::decode_scanned_row_into(
+                            &bytes, None, None, &mut values,
+                        )?;
+                    } else {
+                        trixdb_rowstore::encode::decode_projected_into(
+                            &bytes, projection, &mut values,
+                        )?;
+                    }
+                    exec.account_memory((values.len() * 32) as u64)?;
+                    out.push(Row { values });
+                    break;
+                }
+            }
+            Ok(out)
+        }
+        ProgramOp::Scan {
+            table_id,
+            projection,
+            residual,
+        } => {
+            let table = catalog.table_by_id(*table_id).ok_or_else(|| {
+                DbError::TableNotFound(format!("table id {table_id}"))
+            })?;
+            let prefix = trixdb_storage::key_codec::table_row_prefix(table.id);
+            let mut out = Vec::new();
+            for part_id in partition_ids_for_table(catalog, table) {
+                for (_, bytes) in txn.scan_prefix(part_id, &prefix)? {
+                    exec.check_cancelled()?;
+                    let mut full = Vec::new();
+                    trixdb_rowstore::encode::decode_scanned_row_into(
+                        &bytes, None, None, &mut full,
+                    )?;
+                    let row = Row { values: full };
+                    if let Some(pred) = residual {
+                        let ctx = exec.eval_ctx();
+                        if !matches!(
+                            eval_ir_expr(&program.exprs, *pred, &row, &ctx)?,
+                            Value::Bool(true)
+                        ) {
+                            continue;
+                        }
+                    }
+                    let projected = if projection.is_empty() {
+                        row
+                    } else {
+                        Row {
+                            values: projection
+                                .iter()
+                                .map(|&i| row.values.get(i).cloned().unwrap_or(Value::Null))
+                                .collect(),
+                        }
+                    };
+                    exec.account_memory((projected.values.len() * 32) as u64)?;
+                    out.push(projected);
+                }
+            }
+            Ok(out)
+        }
+        ProgramOp::FilterProject {
+            input,
+            filter,
+            project,
+        } => {
+            let rows = run_op(exec, program, input, txn, catalog)?;
+            let mut out = Vec::with_capacity(rows.len());
+            for row in rows {
+                exec.check_cancelled()?;
+                let ctx = exec.eval_ctx();
+                if let Some(pred) = filter
+                    && !matches!(
+                        eval_ir_expr(&program.exprs, *pred, &row, &ctx)?,
+                        Value::Bool(true)
+                    )
+                {
+                    continue;
+                }
+                if project.is_empty() {
+                    out.push(row);
+                } else {
+                    let mut vals = Vec::with_capacity(project.len());
+                    for e in project {
+                        vals.push(eval_ir_expr(&program.exprs, *e, &row, &ctx)?);
+                    }
+                    out.push(Row { values: vals });
+                }
+            }
+            Ok(out)
+        }
+        ProgramOp::GuardedChoice {
+            guard,
+            fast,
+            fallback,
+        } => {
+            let empty_row = Row { values: Vec::new() };
+            let take_fast = matches!(
+                eval_ir_expr(&program.exprs, *guard, &empty_row, &exec.eval_ctx())?,
+                Value::Bool(true)
+            );
+            if take_fast {
+                run_op(exec, program, fast, txn, catalog)
+            } else {
+                run_op(exec, program, fallback, txn, catalog)
+            }
+        }
+        other => Err(DbError::Unsupported(format!(
+            "executor operator {other:?} routed through engine physical pipeline"
+        ))),
+    }
+}
+
+fn partition_ids_for_table(catalog: &CatalogState, table: &TableDef) -> Vec<u32> {
+    if table.partition.is_none() {
+        return vec![0];
+    }
+    catalog.partitions(table.id).iter().map(|p| p.id).collect()
+}
+
+/// Unified compiled row write helper routed through `trixdb-rowstore` (G17.B/C).
+/// Validates domains, finds or creates the target partition via the fixed
+/// live-catalog check, writes row + secondary indexes + uniqueness guards, and
+/// returns structured [`MutationCounts`].
+pub fn execute_compiled_insert_row(
+    txn: &mut Transaction,
+    storage: &Storage,
+    catalog: &CatalogState,
+    live_catalog: &Catalog,
+    table: &TableDef,
+    values: Vec<Value>,
+) -> Result<MutationCounts, DbError> {
+    for (col, val) in table.columns.iter().zip(values.iter()) {
+        let domain =
+            trixdb_core::domain::Domain::from_data_type_and_declared(&col.data_type, &col.declared);
+        domain.enforce(col.display_spelling(), val.clone())?;
+    }
+    let part = trixdb_rowstore::mutate::find_or_create_partition(
+        txn,
+        storage,
+        catalog,
+        live_catalog,
+        table,
+        &values,
+    )?;
+    trixdb_rowstore::mutate::write_row_and_indexes(txn, part.id, table, &values, false)?;
+    Ok(MutationCounts {
+        matched: 0,
+        changed: 0,
+        inserted: 1,
+        deleted: 0,
+    })
+}
