@@ -16,7 +16,7 @@ TrixDB is a pure-Rust embedded OLTP SQL database with an Oracle-compatible TNS/T
 - Never translate SQL strings into another database dialect. Parse `sqlparser::ast` and execute it directly.
 - Never use postcard/bincode/serde_json for KV keys; keys must use the order-preserving codec. Postcard is for row values/catalog values only.
 - Do not hold redb write transactions across `.await` or across SQL statements. Physical writes go through the commit coordinator.
-- MySQL wire/protocol support is intentionally out of scope for this implementation phase.
+- The MySQL wire listener is `crates/trixdb-server-mysql` (opensrv-mysql on Tokio, feature `mysql`); see `review/oracle/ACCEPTANCE.md` for what it is verified against.
 
 ## Verification
 

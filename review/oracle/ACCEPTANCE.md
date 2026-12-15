@@ -212,3 +212,38 @@ sensitivity noted under Lane 1); it passed 5 of 5 reruns of that group and in
 the whole `integration` binary with `--test-threads=4` (605 passed). `clippy
 --workspace --all-targets --all-features -- -D warnings`: clean.
 
+
+## MySQL track (state at the commit that added this section)
+
+Not complete. What exists and what was measured:
+
+- `crates/trixdb-server-mysql`: MySQL protocol over `opensrv-mysql` 0.7 on
+  Tokio, `mysql_native_password` against the stored `PasswordVerifiers` (a
+  development fallback password for names never created with `CREATE USER`),
+  text and prepared statements, read-only option, connection limit.
+  `Database::serve_mysql` behind the `mysql` feature. Driver test:
+  `check.py root 900 test -p trixdb-server-mysql` with `mysql_async` (wrong
+  password refused, DDL/DML, binary-protocol prepared statements, error code
+  1146): passed. No other driver (libmysqlclient, JDBC, PyMySQL) was run.
+- `difftest --dialect mysql` runs the embedded MySQL dialect, TrixDB behind
+  its MySQL listener and a disposable MariaDB 11.8.10 as the reference.
+  Command: `docker run -d --rm --name trixdb-maria -p 13306:3306 -e
+  MARIADB_ROOT_PASSWORD=root mariadb:11.8`, then
+  `TRIXDB_MYSQL=127.0.0.1:13306 TRIXDB_MYSQL_DISPOSABLE=1 check.py root 1500
+  run -p trixdb-difftest -- --dialect mysql --ledger
+  crates/trixdb-difftest/expected-failures.mysql-8.txt`.
+- Corpus `crates/trixdb-difftest/corpus/mysql/`: 221 cases with no authored
+  goldens, so the reference server decides every result. Against MariaDB:
+  **142 pass, 79 are ledgered** in `expected-failures.mysql-8.txt`, each with
+  its first difference. MySQL 8.4 itself was not run (the image was not
+  available locally and was not downloaded); MariaDB differs from MySQL in
+  places, so a 8.4 run may move some ledger lines either way.
+- Known gaps behind the ledger: division by zero in a `SELECT` should give
+  `NULL`; DML forms (`INSERT ... SET`, `UPDATE ... ORDER BY/LIMIT`, joined
+  `UPDATE`, `DELETE ... LIMIT`, `REPLACE`); foreign-key and range errors map
+  to code 1105 instead of 1451/1452/1264/1406; `RENAME TABLE`, `CREATE TABLE
+  ... LIKE`; view/`CREATE TABLE AS` column spelling; `WEEK`, `MAKETIME`,
+  `ADDTIME`, hashes, most JSON constructors; information_schema column and
+  key content; `DATABASE()` is the schema key (`DEFAULT`), not a
+  user-created database name. Routines and triggers on the MySQL dialect and
+  MySQL type coverage beyond the cases above are not started.
