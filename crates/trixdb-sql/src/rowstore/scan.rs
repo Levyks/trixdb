@@ -649,6 +649,73 @@ pub fn scan_table_rows_reachable(
     Ok(out)
 }
 
+/// One ORDER BY term over a table column.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct ScanOrderKey {
+    pub column: usize,
+    pub desc: bool,
+    pub nulls_first: bool,
+}
+
+/// Whether reading row keys forward (`false`) or backward (`true`) satisfies
+/// `keys`, which must be a primary-key prefix in one direction.
+fn pk_order_direction(table: &TableDef, keys: &[ScanOrderKey]) -> Option<bool> {
+    if keys.len() > table.primary_key.len() {
+        return None;
+    }
+    let reverse = keys.first()?.desc;
+    keys.iter()
+        .zip(&table.primary_key)
+        .all(|(key, column)| key.column == *column && key.desc == reverse)
+        .then_some(reverse)
+}
+
+/// Whether walking `index` forward or backward satisfies `keys`. Leading
+/// index columns pinned by an equality are constants and may be skipped; past
+/// the last index column, entries order by primary key ascending.
+fn index_order_direction(
+    table: &TableDef,
+    index: &crate::catalog::IndexDef,
+    keys: &[ScanOrderKey],
+    analysis: &PredicateAnalysis,
+) -> Option<bool> {
+    let mut position = 0;
+    while position < index.columns.len()
+        && analysis.equality(index.columns[position].column_idx).is_some()
+        && keys
+            .first()
+            .is_some_and(|key| key.column != index.columns[position].column_idx)
+    {
+        position += 1;
+    }
+    let mut pk = table.primary_key.iter();
+    let mut reverse = None;
+    for key in keys {
+        let (column, stored_desc) = match index.columns.get(position) {
+            Some(column) => (column.column_idx, column.desc),
+            None => (*pk.next()?, false),
+        };
+        position += 1;
+        if column != key.column {
+            return None;
+        }
+        let direction = key.desc != stored_desc;
+        if *reverse.get_or_insert(direction) != direction {
+            return None;
+        }
+        // NULL encodes below every value, and a descending column inverts the
+        // bytes, so the scan meets NULLs first exactly when this holds.
+        let definition = table.columns.get(column)?;
+        let never_null = !definition.nullable
+            || analysis.equality(column).is_some()
+            || analysis.ranges_for(column).is_some();
+        if !never_null && key.nulls_first != (stored_desc == direction) {
+            return None;
+        }
+    }
+    reverse
+}
+
 fn full_pk_lookup_key(table: &TableDef, analysis: &PredicateAnalysis) -> Option<Vec<u8>> {
     if table.primary_key.is_empty() {
         return None;
@@ -1044,10 +1111,13 @@ pub(crate) fn decide_access(
     }
 }
 
-/// Rows pulled per resume cycle. Bounded memory with amortized seek cost:
-/// a scan re-enters the ordered store at the exclusive successor of the last
-/// consumed physical key, never materializing more than one chunk.
-const SCAN_CHUNK: usize = 128;
+/// Rows pulled per resume cycle. Bounded memory with amortized seek cost: a
+/// scan re-enters the ordered store at the exclusive successor of the last
+/// consumed physical key, never materializing more than one chunk. Chunks
+/// grow from the first size to the maximum, so short consumers stay cheap and
+/// long ones amortize the re-seek.
+const FIRST_CHUNK: usize = 16;
+const MAX_CHUNK: usize = 256;
 
 enum ScanPhase {
     /// Currently draining buffered row bytes.
@@ -1204,9 +1274,6 @@ pub struct LazyScan {
     access: AccessDecision,
     needed_columns: Option<Vec<bool>>,
     instr: Option<std::sync::Arc<PlanInstrumentation>>,
-    /// Whether any consumer reads a column value. When false (COUNT(*)
-    /// shape) chunk rows store no value bytes at all.
-    copy_values: bool,
     /// Reverse row-range scans walk each partition descending, resuming by
     /// exclusive upper bound (P3.1.3). Only the planner's ordering analysis
     /// may set this; scan order is otherwise the forward physical order.
@@ -1215,10 +1282,21 @@ pub struct LazyScan {
     /// position source. Reused across chunks so resume tracking never
     /// allocates per row (P3.2 scratch reuse).
     key_scratch: Vec<u8>,
-    /// Buffered raw row (key, bytes) pairs of the current chunk. Row-range
-    /// scans store EMPTY keys: ScanExec is the only consumer of this scan
-    /// and never reads them, so copying them per row would be pure waste.
-    row_chunk: std::collections::VecDeque<(Vec<u8>, Vec<u8>)>,
+    /// Decoded rows of the current chunk that passed the filter. Row bytes
+    /// are decoded inside the storage visitor, straight from its borrowed
+    /// slices; keys and raw bytes are retained only for callers that need
+    /// the physical row (mutation and `FOR UPDATE`).
+    row_chunk: std::collections::VecDeque<ChunkRow>,
+    /// Row buffers handed back by consumers, reused by later chunks so a
+    /// scan settles on a bounded set of allocations.
+    spare: Vec<Vec<Value>>,
+    /// Rows the next chunk may hold. Starts small so an early-stopping
+    /// consumer does not pay for rows it never reads.
+    chunk_limit: usize,
+    /// Residual predicate evaluated by the scan itself.
+    filter: Option<ScanFilter>,
+    /// Whether chunk rows must carry their physical key.
+    keep_keys: bool,
     /// Buffered index keys of the current chunk awaiting row probes.
     index_chunk: std::collections::VecDeque<Vec<u8>>,
     /// Set when the last index scan returned fewer entries than the chunk
@@ -1253,7 +1331,343 @@ pub struct LazyScan {
 
 pub(crate) type RowLocation = (trixdb_core::PartitionId, Vec<u8>, Vec<u8>);
 
+struct ChunkRow {
+    key: Vec<u8>,
+    bytes: Vec<u8>,
+    values: Vec<Value>,
+}
+
+/// A predicate the scan applies while reading: rows it rejects are decoded
+/// only as far as the columns the predicate reads, into a reused buffer.
+struct ScanFilter {
+    predicate: BoundExpr,
+    mask: Vec<bool>,
+    /// Whether the columns in `mask` are every column the query needs, so an
+    /// accepted row needs no second decode.
+    complete: bool,
+    cancel: crate::cancel::Cancel,
+    scratch: trixdb_core::Row,
+    examined: u64,
+}
+
+impl ScanFilter {
+    fn new(
+        predicate: BoundExpr,
+        width: usize,
+        needed_columns: Option<&[bool]>,
+        cancel: crate::cancel::Cancel,
+    ) -> Self {
+        let mut referenced = Vec::new();
+        crate::executor::collect_expr_columns(&predicate, &mut referenced);
+        let mut mask = vec![false; width];
+        for column in referenced {
+            if let Some(slot) = mask.get_mut(column) {
+                *slot = true;
+            }
+        }
+        let complete = needed_columns
+            .is_some_and(|needed| needed.iter().zip(&mask).all(|(needed, have)| !needed || *have));
+        Self {
+            predicate,
+            mask,
+            complete,
+            cancel,
+            scratch: trixdb_core::Row::new(Vec::new()),
+            examined: 0,
+        }
+    }
+
+    fn poll(&mut self) -> Result<(), DbError> {
+        self.examined += 1;
+        if self.examined.is_multiple_of(256) {
+            self.cancel.check()?;
+        }
+        Ok(())
+    }
+
+    fn accepts_row(&self, row: &trixdb_core::Row) -> Result<bool, DbError> {
+        Ok(self.predicate.eval(row, None)?.truthy() == Some(true))
+    }
+
+    fn accepts_values(&mut self, values: &mut Vec<Value>) -> Result<bool, DbError> {
+        self.poll()?;
+        let row = trixdb_core::Row::new(std::mem::take(values));
+        let accepted = self.accepts_row(&row);
+        *values = row.values;
+        accepted
+    }
+}
+
+/// Apply the filter and decode an accepted row into `out`.
+fn decode_accepted(
+    filter: Option<&mut ScanFilter>,
+    bytes: &[u8],
+    needed: Option<&[bool]>,
+    instr: Option<&PlanInstrumentation>,
+    out: &mut Vec<Value>,
+) -> Result<bool, DbError> {
+    if let Some(filter) = filter {
+        if instr.is_some_and(|instr| instr.controls.full_decode) {
+            decode_scanned_row_into(bytes, None, instr, out)?;
+            return filter.accepts_values(out);
+        }
+        filter.poll()?;
+        key_codec::decode_row_projected_reuse(bytes, &filter.mask, &mut filter.scratch.values)?;
+        if !filter.accepts_row(&filter.scratch)? {
+            if let Some(instr) = instr {
+                instr.stats.count(&instr.stats.projected_row_decodes, 1);
+            }
+            return Ok(false);
+        }
+        if filter.complete {
+            out.clone_from(&filter.scratch.values);
+            if let Some(instr) = instr {
+                instr.stats.count(&instr.stats.projected_row_decodes, 1);
+            }
+            return Ok(true);
+        }
+    }
+    decode_scanned_row_into(bytes, needed, instr, out)?;
+    Ok(true)
+}
+
+/// The unique key a [`UniqueProbe`] looks rows up by.
+pub(crate) enum UniqueKey {
+    Primary,
+    Index(crate::catalog::IndexDef),
+}
+
+/// Point lookups of one unpartitioned table by a unique key, without building
+/// a predicate or a scan per key.
+pub(crate) struct UniqueProbe {
+    read: std::sync::Arc<FrozenReadView>,
+    table: std::sync::Arc<TableDef>,
+    key: UniqueKey,
+    partition: PartitionId,
+    needed_columns: Option<Vec<bool>>,
+    filter: Option<ScanFilter>,
+    instr: Option<std::sync::Arc<PlanInstrumentation>>,
+}
+
+impl UniqueProbe {
+    pub(crate) fn new(
+        read: std::sync::Arc<FrozenReadView>,
+        table: std::sync::Arc<TableDef>,
+        key: UniqueKey,
+        partition: PartitionId,
+        needed_columns: Option<Vec<bool>>,
+        instr: Option<std::sync::Arc<PlanInstrumentation>>,
+    ) -> Self {
+        let needed_columns =
+            needed_columns.filter(|_| !instr.as_ref().is_some_and(|i| i.controls.full_decode));
+        Self {
+            read,
+            table,
+            key,
+            partition,
+            needed_columns,
+            filter: None,
+            instr,
+        }
+    }
+
+    /// Drop probed rows `predicate` (bound over this table) does not accept.
+    pub(crate) fn push_filter(&mut self, predicate: BoundExpr, cancel: crate::cancel::Cancel) {
+        self.filter = Some(ScanFilter::new(
+            predicate,
+            self.table.columns.len(),
+            self.needed_columns.as_deref(),
+            cancel,
+        ));
+    }
+
+
+    /// Encode the lookup key for `values` (one per key column) into `out`.
+    /// False when some value equals no stored value: NULL, or not exactly
+    /// representable in the column's type.
+    pub(crate) fn encode(&self, values: &[&Value], out: &mut Vec<u8>) -> bool {
+        out.clear();
+        let columns: &[crate::catalog::IndexColumnDef] = match &self.key {
+            UniqueKey::Primary => {
+                out.extend_from_slice(&self.table.id.to_be_bytes());
+                out.push(key_codec::KIND_ROW);
+                &[]
+            }
+            UniqueKey::Index(index) => {
+                out.extend_from_slice(&key_codec::index_prefix(self.table.id, index.id));
+                &index.columns
+            }
+        };
+        for (position, value) in values.iter().enumerate() {
+            let (column, desc) = match columns.get(position) {
+                Some(column) => (column.column_idx, column.desc),
+                None => (self.table.primary_key[position], false),
+            };
+            let data_type = &self.table.columns[column].data_type;
+            let Some(value) = convert_probe_value(value, data_type) else {
+                return false;
+            };
+            key_codec::encode_composite_key_into(std::slice::from_ref(&value), &[desc], out);
+        }
+        true
+    }
+
+    /// Read the row under an encoded key into `out`; false if there is none or
+    /// the filter rejects it.
+    pub(crate) fn fetch(&mut self, key: &[u8], out: &mut Vec<Value>) -> Result<bool, DbError> {
+        let row_key;
+        let row_key = match &self.key {
+            UniqueKey::Primary => key,
+            UniqueKey::Index(index) => {
+                let Some(end) = key_codec::prefix_successor(key) else {
+                    return Ok(false);
+                };
+                let mut entry = None;
+                self.read
+                    .scan_visit(self.partition, key, &end, &mut |found, _| {
+                        entry = Some(found.to_vec());
+                        Ok(trixdb_storage::Visit::Stop)
+                    })?;
+                let Some(entry) = entry else {
+                    return Ok(false);
+                };
+                let index_columns = index
+                    .columns
+                    .iter()
+                    .map(|column| {
+                        (
+                            self.table.columns[column.column_idx].data_type.clone(),
+                            column.desc,
+                        )
+                    })
+                    .collect::<Vec<_>>();
+                let suffix =
+                    index_key_pk_suffix(&entry, self.table.id, index.id, &index_columns)?;
+                row_key = row_key_for_pk_suffix(self.table.id, &suffix);
+                &row_key
+            }
+        };
+        match self.read.get(self.partition, row_key)? {
+            Some(bytes) => decode_accepted(
+                self.filter.as_mut(),
+                &bytes,
+                self.needed_columns.as_deref(),
+                self.instr.as_deref(),
+                out,
+            ),
+            None => Ok(false),
+        }
+    }
+}
+
 impl LazyScan {
+    /// Have the scan drop rows `predicate` does not accept. The predicate is
+    /// bound over this table's columns and must not need anything beyond the
+    /// row (no subqueries or sequences). Adds to any predicate already set.
+    pub(crate) fn push_filter(&mut self, predicate: BoundExpr, cancel: crate::cancel::Cancel) {
+        let predicate = match self.filter.take() {
+            Some(filter) => BoundExpr::Binary {
+                left: Box::new(filter.predicate),
+                op: sqlparser::ast::BinaryOperator::And,
+                right: Box::new(predicate),
+            },
+            None => predicate,
+        };
+        self.filter = Some(ScanFilter::new(
+            predicate,
+            self.table.columns.len(),
+            self.needed_columns.as_deref(),
+            cancel,
+        ));
+    }
+
+    pub(crate) fn has_filter(&self) -> bool {
+        self.filter.is_some()
+    }
+
+    /// Make the scan yield rows in `keys` order, if a key or index order
+    /// provides it. `predicate` is what the scan's rows are filtered by;
+    /// `limited` says the consumer stops early, which is what makes walking a
+    /// whole index (one row probe per entry) cheaper than scanning and
+    /// sorting. Returns false, leaving the scan unchanged, when it cannot.
+    pub(crate) fn order_by(
+        &mut self,
+        keys: &[ScanOrderKey],
+        predicate: Option<&BoundExpr>,
+        limited: bool,
+    ) -> bool {
+        if keys.is_empty() || self.partition_list.len() != 1 || self.last_row_loc.is_some() {
+            return false;
+        }
+        if self
+            .instr
+            .as_ref()
+            .is_some_and(|instr| instr.controls.force_base_scan)
+        {
+            return false;
+        }
+        let analysis = analyze_predicate(predicate, &self.table);
+        match &self.access {
+            AccessDecision::Point { .. } => true,
+            AccessDecision::RowRange { start, end } => {
+                if let Some(reverse) = pk_order_direction(&self.table, keys) {
+                    self.desc = reverse;
+                    return true;
+                }
+                let full = *start == key_codec::row_prefix(self.table.id)
+                    && *end == key_codec::row_prefix_end(self.table.id);
+                if !full || !limited {
+                    return false;
+                }
+                let found = self.table.physical_indexes().find_map(|index| {
+                    let reverse = index_order_direction(&self.table, index, keys, &analysis)?;
+                    Some((index.clone(), reverse))
+                });
+                let Some((index, reverse)) = found else {
+                    return false;
+                };
+                let start = key_codec::index_prefix(self.table.id, index.id);
+                let Some(end) = key_codec::prefix_successor(&start) else {
+                    return false;
+                };
+                let index_columns = index
+                    .columns
+                    .iter()
+                    .map(|column| {
+                        (
+                            self.table.columns[column.column_idx].data_type.clone(),
+                            column.desc,
+                        )
+                    })
+                    .collect::<Vec<_>>();
+                self.covering = analyze_covering(
+                    &self.table,
+                    &index,
+                    &index_columns,
+                    self.needed_columns.as_deref(),
+                    None,
+                )
+                .map(std::sync::Arc::new);
+                self.access = AccessDecision::IndexRange {
+                    index,
+                    start,
+                    end,
+                    index_columns,
+                };
+                self.desc = reverse;
+                true
+            }
+            AccessDecision::IndexRange { index, .. } => {
+                match index_order_direction(&self.table, index, keys, &analysis) {
+                    Some(reverse) => {
+                        self.desc = reverse;
+                        true
+                    }
+                    None => false,
+                }
+            }
+        }
+    }
     /// Constructor with explicit scan direction. `desc` reverses only
     /// row-range scans — point lookups are direction-neutral and index
     /// scans never reverse (their order is index order either way).
@@ -1303,9 +1717,6 @@ impl LazyScan {
                 }
             }
         }
-        let copy_values = needed_columns
-            .as_ref()
-            .is_none_or(|needed| needed.iter().any(|needed| *needed));
         let desc = desc && matches!(access, AccessDecision::RowRange { .. });
         // Covering probes are exact-type-only here (J1): no planner
         // permission means decimal/float columns conservatively count as
@@ -1340,11 +1751,14 @@ impl LazyScan {
             current_partition: None,
             access,
             needed_columns,
-            copy_values,
             desc,
             instr,
             key_scratch: Vec::new(),
             row_chunk: std::collections::VecDeque::new(),
+            spare: Vec::new(),
+            chunk_limit: FIRST_CHUNK,
+            filter: None,
+            keep_keys: false,
             index_chunk: std::collections::VecDeque::new(),
             index_range_done: false,
             resume: None,
@@ -1460,9 +1874,6 @@ impl LazyScan {
                 }
             }
         }
-        let copy_values = needed_columns
-            .as_ref()
-            .is_none_or(|needed| needed.iter().any(|needed| *needed));
         let covering = layout_override.or_else(|| match &access {
             AccessDecision::IndexRange {
                 index,
@@ -1493,11 +1904,14 @@ impl LazyScan {
             current_partition: None,
             access,
             needed_columns,
-            copy_values,
             desc: false,
             instr,
             key_scratch: Vec::new(),
             row_chunk: std::collections::VecDeque::new(),
+            spare: Vec::new(),
+            chunk_limit: FIRST_CHUNK,
+            filter: None,
+            keep_keys: false,
             index_chunk: std::collections::VecDeque::new(),
             index_range_done: false,
             resume: None,
@@ -1518,6 +1932,7 @@ impl LazyScan {
     /// partition. All storage access is chunked and resumable.
     #[doc(hidden)]
     pub fn next_row(&mut self) -> Result<Option<LocatedRow>, DbError> {
+        self.keep_keys = true;
         loop {
             if let Some((key, values)) = self.covering_rows.pop_front() {
                 let partition = self
@@ -1531,21 +1946,16 @@ impl LazyScan {
                     values,
                 }));
             }
-            if let Some((key, bytes)) = self.row_chunk.pop_front() {
+            if let Some(row) = self.row_chunk.pop_front() {
                 let partition = self
                     .current_partition
                     .as_ref()
                     .expect("active partition")
                     .id;
-                let values = decode_scanned_row(
-                    &bytes,
-                    self.needed_columns.as_deref(),
-                    self.instr.as_deref(),
-                )?;
                 return Ok(Some(LocatedRow {
                     partition,
-                    key,
-                    values,
+                    key: row.key,
+                    values: row.values,
                 }));
             }
             match self.phase {
@@ -1579,20 +1989,18 @@ impl LazyScan {
                 out.extend(values);
                 return Ok(true);
             }
-            if let Some((key, bytes)) = self.row_chunk.pop_front() {
-                decode_scanned_row_into(
-                    &bytes,
-                    self.needed_columns.as_deref(),
-                    self.instr.as_deref(),
-                    out,
-                )?;
+            if let Some(mut row) = self.row_chunk.pop_front() {
+                std::mem::swap(out, &mut row.values);
+                if self.spare.len() < MAX_CHUNK {
+                    self.spare.push(row.values);
+                }
                 if let Some(tracker) = &self.last_row_loc {
                     let pid = self
                         .current_partition
                         .as_ref()
                         .map_or(0, |part| part.id);
                     *tracker.lock().unwrap_or_else(|e| e.into_inner()) =
-                        Some((pid, key, bytes));
+                        Some((pid, row.key, row.bytes));
                 }
                 return Ok(true);
             }
@@ -1630,7 +2038,7 @@ impl LazyScan {
                 let key = key.clone();
                 let partition_id = self.current_partition.as_ref().expect("partition").id;
                 if let Some(bytes) = self.read.get(partition_id, &key)? {
-                    self.row_chunk.push_back((key, bytes));
+                    self.buffer_row(key, bytes)?;
                 }
                 self.phase = ScanPhase::PartitionDone;
             }
@@ -1646,7 +2054,12 @@ impl LazyScan {
                 self.phase = ScanPhase::Rows;
             }
             AccessDecision::IndexRange { start, end, .. } => {
-                self.resume = Some(start.clone());
+                if self.desc {
+                    self.resume = Some(end.clone());
+                    self.range_start = Some(start.clone());
+                } else {
+                    self.resume = Some(start.clone());
+                }
                 self.range_end = end.clone();
                 self.phase = ScanPhase::IndexEntries;
             }
@@ -1685,6 +2098,7 @@ impl LazyScan {
         access_end.extend_from_slice(&end);
         self.partition_pos = 0;
         self.current_partition = None;
+        self.chunk_limit = FIRST_CHUNK;
         self.row_chunk.clear();
         self.index_chunk.clear();
         self.index_range_done = false;
@@ -1753,31 +2167,37 @@ impl LazyScan {
         let desc = self.desc;
         let covering = self.covering.clone();
         let column_count = self.table.columns.len();
+        let index_id = self.index_id();
+        let filter = &mut self.filter;
         while let Some(partition) = self.partition_list.get(self.partition_pos).cloned() {
             self.partition_pos += 1;
             let partition_id = partition.id;
             match &shape {
                 AccessShape::Point(key) => {
-                    if let Some(bytes) = self.read.get(partition_id, key)? {
-                        decode_scanned_row_into(
+                    if let Some(bytes) = self.read.get(partition_id, key)?
+                        && decode_accepted(
+                            filter.as_mut(),
                             &bytes,
                             needed.as_deref(),
                             instr_ref,
                             &mut row.values,
-                        )?;
+                        )?
+                    {
                         sink(row)?;
                     }
                 }
                 AccessShape::RowRange(start, end) => {
                     let mut visitor = |key: &[u8], value: &[u8]| {
                         let _ = key;
-                        decode_scanned_row_into(
+                        if decode_accepted(
+                            filter.as_mut(),
                             value,
                             needed.as_deref(),
                             instr_ref,
                             &mut row.values,
-                        )?;
-                        sink(row)?;
+                        )? {
+                            sink(row)?;
+                        }
                         Ok(trixdb_storage::Visit::Continue)
                     };
                     if let Some(instr) = instr_ref {
@@ -1792,7 +2212,10 @@ impl LazyScan {
                     }
                 }
                 AccessShape::IndexRange(start, end, index_columns) => {
-                    let index_id = self.index_id()?;
+                    let index_id = match &index_id {
+                        Ok(id) => *id,
+                        Err(_) => return Err(DbError::Internal("not an index scan".into())),
+                    };
                     // Mirror the pull path exactly: walk index entries in
                     // index order, probe the row by its primary key, skip
                     // entries whose row is gone.
@@ -1800,8 +2223,7 @@ impl LazyScan {
                     if let Some(instr) = instr_ref {
                         instr.stats.count(&instr.stats.scan_visit_calls, 1);
                     }
-                    self.read
-                        .scan_visit(partition_id, start, end, &mut |index_key, _value| {
+                    let mut visitor = |index_key: &[u8], _value: &[u8]| {
                             if probe_error.is_some() {
                                 return Ok(trixdb_storage::Visit::Stop);
                             }
@@ -1819,7 +2241,12 @@ impl LazyScan {
                                         index_key,
                                     )?;
                                     row.values = values;
-                                    sink(row)?;
+                                    if match filter.as_mut() {
+                                        Some(filter) => filter.accepts_values(&mut row.values)?,
+                                        None => true,
+                                    } {
+                                        sink(row)?;
+                                    }
                                     return Ok(true);
                                 }
                                 let suffix = index_key_pk_suffix(
@@ -1829,13 +2256,15 @@ impl LazyScan {
                                     index_columns,
                                 )?;
                                 let row_key = row_key_for_pk_suffix(table_id, &suffix);
-                                if let Some(bytes) = self.read.get(partition_id, &row_key)? {
-                                    decode_scanned_row_into(
+                                if let Some(bytes) = self.read.get(partition_id, &row_key)?
+                                    && decode_accepted(
+                                        filter.as_mut(),
                                         &bytes,
                                         needed.as_deref(),
                                         instr_ref,
                                         &mut row.values,
-                                    )?;
+                                    )?
+                                {
                                     sink(row)?;
                                 }
                                 Ok(true)
@@ -1847,7 +2276,14 @@ impl LazyScan {
                                     Ok(trixdb_storage::Visit::Stop)
                                 }
                             }
-                        })?;
+                        };
+                    if desc {
+                        self.read
+                            .scan_visit_reverse(partition_id, start, end, &mut visitor)?;
+                    } else {
+                        self.read
+                            .scan_visit(partition_id, start, end, &mut visitor)?;
+                    }
                     if let Some(error) = probe_error {
                         return Err(error);
                     }
@@ -1857,142 +2293,101 @@ impl LazyScan {
         Ok(())
     }
 
-    /// Pull one chunk of row bytes for the current row-range scan. Fewer
-    /// than a full chunk means the range is exhausted.
-    fn refill_rows(&mut self) -> Result<(), DbError> {
-        if self.desc {
-            return self.refill_rows_reverse();
-        }
-        let partition = self.current_partition.as_ref().expect("partition").id;
-        let start = self.resume.clone().expect("resume position");
-        let end = self.range_end.clone();
-        if start >= end {
-            self.phase = ScanPhase::PartitionDone;
-            return Ok(());
-        }
-        let mut count = 0usize;
-        let copy_values = self.copy_values;
-        let mut key_scratch = std::mem::take(&mut self.key_scratch);
-        key_scratch.clear();
-        let mut chunk: std::collections::VecDeque<(Vec<u8>, Vec<u8>)> =
-            std::collections::VecDeque::new();
-        let retain_keys = self.last_row_loc.is_some();
-        self.read
-            .scan_visit(partition, &start, &end, &mut |key, value| {
-                key_scratch.clear();
-                key_scratch.extend_from_slice(key);
-                chunk.push_back((
-                    if retain_keys {
-                        key.to_vec()
-                    } else {
-                        Vec::new()
-                    },
-                    if copy_values || retain_keys {
-                        value.to_vec()
-                    } else {
-                        Vec::new()
-                    },
-                ));
-                count += 1;
-                if count >= SCAN_CHUNK {
-                    Ok(trixdb_storage::Visit::Stop)
-                } else {
-                    Ok(trixdb_storage::Visit::Continue)
-                }
-            })?;
-        let last_key = if count > 0 {
-            Some(key_scratch.clone())
+    /// Decode one fetched base row into the chunk if the filter accepts it.
+    fn buffer_row(&mut self, key: Vec<u8>, bytes: Vec<u8>) -> Result<(), DbError> {
+        let mut values = self.spare.pop().unwrap_or_default();
+        if decode_accepted(
+            self.filter.as_mut(),
+            &bytes,
+            self.needed_columns.as_deref(),
+            self.instr.as_deref(),
+            &mut values,
+        )? {
+            let tracked = self.last_row_loc.is_some();
+            self.row_chunk.push_back(ChunkRow {
+                key,
+                bytes: if tracked { bytes } else { Vec::new() },
+                values,
+            });
         } else {
-            None
-        };
-        self.key_scratch = key_scratch;
-        self.row_chunk = chunk;
-        match last_key {
-            Some(key) if count >= SCAN_CHUNK => {
-                // Exclusive resume: key + zero byte skips exactly this key.
-                let mut next = key;
-                next.push(0);
-                self.resume = Some(next);
-            }
-            _ => {
-                self.phase = ScanPhase::PartitionDone;
-            }
-        }
-        if self.row_chunk.is_empty() {
-            self.phase = ScanPhase::PartitionDone;
+            self.spare.push(values);
         }
         Ok(())
     }
 
-    /// Reverse counterpart of [`LazyScan::refill_rows`]: pulls one chunk in
-    /// descending key order. The resume position is an EXCLUSIVE upper
-    /// bound — after a chunk stops at its smallest yielded key K the next
-    /// chunk scans `[start, K)`, so K is never re-emitted and no valid key
-    /// is skipped (P3.1.3).
-    fn refill_rows_reverse(&mut self) -> Result<(), DbError> {
+    /// Fill the chunk from the current row-range scan, decoding accepted rows
+    /// inside the visitor. A reverse scan resumes from an EXCLUSIVE upper
+    /// bound — the smallest key visited — so no key is repeated or skipped
+    /// (P3.1.3); a forward scan resumes just past the largest.
+    fn refill_rows(&mut self) -> Result<(), DbError> {
         let partition = self.current_partition.as_ref().expect("partition").id;
-        let start = self.range_start.clone().expect("range start");
-        let end = self.resume.clone().expect("resume position");
+        let (start, end) = if self.desc {
+            (
+                self.range_start.clone().expect("range start"),
+                self.resume.take().expect("resume position"),
+            )
+        } else {
+            (
+                self.resume.take().expect("resume position"),
+                self.range_end.clone(),
+            )
+        };
         if start >= end {
             self.phase = ScanPhase::PartitionDone;
             return Ok(());
         }
-        let mut count = 0usize;
-        let copy_values = self.copy_values;
-        let mut key_scratch = std::mem::take(&mut self.key_scratch);
-        key_scratch.clear();
-        let mut chunk: std::collections::VecDeque<(Vec<u8>, Vec<u8>)> =
-            std::collections::VecDeque::new();
-        // Keys arrive descending; the chunk drains in that same order. The
-        // smallest key of the chunk is the LAST one visited — the scratch
-        // therefore ends holding exactly the exclusive resume bound.
-        if let Some(instr) = &self.instr {
+        if self.desc
+            && let Some(instr) = &self.instr
+        {
             instr.stats.count(&instr.stats.scan_visit_calls, 1);
         }
-        let retain_keys = self.last_row_loc.is_some();
-        self.read
-            .scan_visit_reverse(partition, &start, &end, &mut |key, value| {
-                key_scratch.clear();
-                key_scratch.extend_from_slice(key);
-                chunk.push_back((
-                    if retain_keys {
-                        key.to_vec()
-                    } else {
-                        Vec::new()
-                    },
-                    if copy_values || retain_keys {
-                        value.to_vec()
-                    } else {
-                        Vec::new()
-                    },
-                ));
-                count += 1;
-                if count >= SCAN_CHUNK {
-                    Ok(trixdb_storage::Visit::Stop)
-                } else {
-                    Ok(trixdb_storage::Visit::Continue)
+        let limit = self.chunk_limit;
+        self.chunk_limit = (limit * 4).min(MAX_CHUNK);
+        let keep_keys = self.keep_keys || self.last_row_loc.is_some();
+        let tracked = self.last_row_loc.is_some();
+        let mut last = std::mem::take(&mut self.key_scratch);
+        let mut stopped = false;
+        let filter = &mut self.filter;
+        let needed = self.needed_columns.as_deref();
+        let instr = self.instr.as_deref();
+        let spare = &mut self.spare;
+        let chunk = &mut self.row_chunk;
+        let mut values = spare.pop().unwrap_or_default();
+        let mut visitor = |key: &[u8], bytes: &[u8]| {
+            if decode_accepted(filter.as_mut(), bytes, needed, instr, &mut values)? {
+                chunk.push_back(ChunkRow {
+                    key: if keep_keys { key.to_vec() } else { Vec::new() },
+                    bytes: if tracked { bytes.to_vec() } else { Vec::new() },
+                    values: std::mem::replace(&mut values, spare.pop().unwrap_or_default()),
+                });
+                if chunk.len() >= limit {
+                    last.clear();
+                    last.extend_from_slice(key);
+                    stopped = true;
+                    return Ok(trixdb_storage::Visit::Stop);
                 }
-            })?;
-        let last_key = if count > 0 {
-            Some(key_scratch.clone())
-        } else {
-            None
+            }
+            Ok(trixdb_storage::Visit::Continue)
         };
-        self.key_scratch = key_scratch;
-        self.row_chunk = chunk;
-        match last_key {
-            Some(key) if count >= SCAN_CHUNK => {
-                // Exclusive upper bound resume: [start, key) never re-emits
-                // this key and never skips a valid one.
-                self.resume = Some(key);
-            }
-            _ => {
-                self.phase = ScanPhase::PartitionDone;
-            }
+        if self.desc {
+            self.read
+                .scan_visit_reverse(partition, &start, &end, &mut visitor)?;
+        } else {
+            self.read
+                .scan_visit(partition, &start, &end, &mut visitor)?;
         }
-        if self.row_chunk.is_empty() {
+        self.spare.push(values);
+        if stopped {
+            let mut next = last.clone();
+            if !self.desc {
+                // Exclusive resume: key + zero byte skips exactly this key.
+                next.push(0);
+            }
+            self.resume = Some(next);
+        } else {
             self.phase = ScanPhase::PartitionDone;
         }
+        self.key_scratch = last;
         Ok(())
     }
 
@@ -2072,10 +2467,14 @@ impl LazyScan {
                 // popped key's own allocation becomes the resume position —
                 // every decode use of it finishes in the statements below
                 // before the move, so tracking never clones (J2).
+                // A reverse scan resumes from the key itself, its exclusive
+                // upper bound.
                 macro_rules! track_resume {
                     ($key:expr) => {{
                         let mut next = $key;
-                        next.push(0);
+                        if !self.desc {
+                            next.push(0);
+                        }
                         self.resume = Some(next);
                     }};
                 }
@@ -2097,11 +2496,16 @@ impl LazyScan {
                     // copy, no payload decode. Index entries are written in
                     // the same commit as their base rows, so snapshot
                     // visibility is identical either way.
-                    let values = trixdb_storage::profile::timed(
+                    let mut values = trixdb_storage::profile::timed(
                         trixdb_storage::profile::Phase::KeyDecode,
                         || self.decode_covering_row(&index_key),
                     )?;
                     track_resume!(index_key);
+                    if let Some(filter) = self.filter.as_mut()
+                        && !filter.accepts_values(&mut values)?
+                    {
+                        continue;
+                    }
                     self.covering_rows.push_back((row_key, values));
                     return Ok(());
                 }
@@ -2112,8 +2516,10 @@ impl LazyScan {
                 )?;
                 track_resume!(index_key);
                 if let Some(bytes) = probe_bytes {
-                    self.row_chunk.push_back((row_key, bytes));
-                    return Ok(());
+                    self.buffer_row(row_key, bytes)?;
+                    if !self.row_chunk.is_empty() {
+                        return Ok(());
+                    }
                 }
                 continue;
             }
@@ -2129,32 +2535,52 @@ impl LazyScan {
             // borrows the bounds for the duration of the visit, and the
             // per-entry progress update reassigns `resume` anyway — so the
             // clone was one allocation per probe for no benefit (J2).
-            let start = self.resume.take().expect("resume position");
-            let end = std::mem::take(&mut self.range_end);
+            let (start, end) = if self.desc {
+                (
+                    self.range_start.clone().expect("range start"),
+                    self.resume.take().expect("resume position"),
+                )
+            } else {
+                (
+                    self.resume.take().expect("resume position"),
+                    std::mem::take(&mut self.range_end),
+                )
+            };
             if start >= end {
-                self.range_end = end;
+                if !self.desc {
+                    self.range_end = end;
+                }
                 self.phase = ScanPhase::PartitionDone;
                 return Ok(());
             }
+            let limit = self.chunk_limit;
+            self.chunk_limit = (limit * 4).min(MAX_CHUNK);
             let mut count = 0usize;
             let mut entries: std::collections::VecDeque<Vec<u8>> =
                 std::collections::VecDeque::new();
             if let Some(instr) = &self.instr {
                 instr.stats.count(&instr.stats.scan_visit_calls, 1);
             }
-            let scan_outcome = self.read
-                .scan_visit(partition, &start, &end, &mut |key, _value| {
-                    entries.push_back(key.to_vec());
-                    count += 1;
-                    if count >= SCAN_CHUNK {
-                        Ok(trixdb_storage::Visit::Stop)
-                    } else {
-                        Ok(trixdb_storage::Visit::Continue)
-                    }
-                });
-            self.range_end = end;
+            let mut visitor = |key: &[u8], _value: &[u8]| {
+                entries.push_back(key.to_vec());
+                count += 1;
+                if count >= limit {
+                    Ok(trixdb_storage::Visit::Stop)
+                } else {
+                    Ok(trixdb_storage::Visit::Continue)
+                }
+            };
+            let scan_outcome = if self.desc {
+                self.read
+                    .scan_visit_reverse(partition, &start, &end, &mut visitor)
+            } else {
+                self.read.scan_visit(partition, &start, &end, &mut visitor)
+            };
+            if !self.desc {
+                self.range_end = end;
+            }
             scan_outcome?;
-            if count < SCAN_CHUNK {
+            if count < limit {
                 self.index_range_done = true;
             }
             if entries.is_empty() {
@@ -2356,6 +2782,9 @@ impl crate::executor::Executor for ScanExec {
     /// never reach this operator as residuals — the planner keeps those in
     /// a filter above, which does not forward the count.
     fn count_output_exact(&mut self) -> Result<Option<u64>, DbError> {
+        if self.scan.has_filter() {
+            return Ok(None);
+        }
         let count = self.scan.count_rows_exact()?;
         self.examined = self.examined.saturating_add(count);
         self.cancel.check()?;

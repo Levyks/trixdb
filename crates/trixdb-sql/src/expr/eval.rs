@@ -1,5 +1,7 @@
 //! Bound expression evaluation, type inference, and tree-rewriting utilities.
 
+use std::borrow::Cow;
+
 use sqlparser::ast::{BinaryOperator, UnaryOperator};
 use trixdb_core::{DataType, DbError, Row, Value};
 
@@ -10,6 +12,24 @@ use super::functions::{eval_scalar, scalar_data_type};
 use super::{AggregateFunc, AggregateSpec, BoundExpr, SequenceOp};
 
 impl BoundExpr {
+    /// Evaluate for a consumer that only reads the value: column references
+    /// and literals are borrowed, so comparing text allocates nothing.
+    pub fn eval_ref<'a>(
+        &'a self,
+        row: &'a Row,
+        aggregate_values: Option<&[Value]>,
+    ) -> Result<Cow<'a, Value>, DbError> {
+        match self {
+            Self::Literal(value) => Ok(Cow::Borrowed(value)),
+            Self::Column { index, .. } => {
+                row.values.get(*index).map(Cow::Borrowed).ok_or_else(|| {
+                    DbError::Internal(format!("row column index {index} out of bounds"))
+                })
+            }
+            _ => self.eval(row, aggregate_values).map(Cow::Owned),
+        }
+    }
+
     pub fn eval(&self, row: &Row, aggregate_values: Option<&[Value]>) -> Result<Value, DbError> {
         match self {
             Self::Literal(value) => Ok(value.clone()),
@@ -30,12 +50,12 @@ impl BoundExpr {
                 eval_unary(*op, &value)
             }
             Self::Binary { left, op, right } => {
-                let a = left.eval(row, aggregate_values)?;
-                let b = right.eval(row, aggregate_values)?;
+                let a = left.eval_ref(row, aggregate_values)?;
+                let b = right.eval_ref(row, aggregate_values)?;
                 eval_binary(&a, op, &b)
             }
             Self::IsNull { expr, negated } => {
-                let is_null = expr.eval(row, aggregate_values)?.is_null();
+                let is_null = expr.eval_ref(row, aggregate_values)?.is_null();
                 Ok(Value::Bool(if *negated { !is_null } else { is_null }))
             }
             Self::IsBool {
@@ -56,9 +76,9 @@ impl BoundExpr {
                 low,
                 high,
             } => {
-                let value = expr.eval(row, aggregate_values)?;
-                let low = low.eval(row, aggregate_values)?;
-                let high = high.eval(row, aggregate_values)?;
+                let value = expr.eval_ref(row, aggregate_values)?;
+                let low = low.eval_ref(row, aggregate_values)?;
+                let high = high.eval_ref(row, aggregate_values)?;
                 let lower = compare_sql_values(&value, &low)?;
                 let upper = compare_sql_values(&value, &high)?;
                 let result = match (lower, upper) {
@@ -77,11 +97,11 @@ impl BoundExpr {
                 list,
                 negated,
             } => {
-                let needle = expr.eval(row, aggregate_values)?;
+                let needle = expr.eval_ref(row, aggregate_values)?;
                 let mut saw_null = needle.is_null();
                 let mut found = false;
                 for item in list {
-                    let candidate = item.eval(row, aggregate_values)?;
+                    let candidate = item.eval_ref(row, aggregate_values)?;
                     match compare_sql_values(&needle, &candidate)? {
                         Some(std::cmp::Ordering::Equal) => found = true,
                         None => saw_null = true,
@@ -133,9 +153,9 @@ impl BoundExpr {
                 case_insensitive,
                 escape_char,
             } => {
-                let value = expr.eval(row, aggregate_values)?;
-                let pattern = pattern.eval(row, aggregate_values)?;
-                match (&value, &pattern) {
+                let value = expr.eval_ref(row, aggregate_values)?;
+                let pattern = pattern.eval_ref(row, aggregate_values)?;
+                match (value.as_ref(), pattern.as_ref()) {
                     (Value::Null, _) | (_, Value::Null) => Ok(Value::Null),
                     (Value::Varchar(value), Value::Varchar(pattern)) => {
                         let matched = like_match(value, pattern, *case_insensitive, *escape_char);

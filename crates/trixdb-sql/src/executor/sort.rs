@@ -246,6 +246,8 @@ pub struct FetchWindow {
 
 pub struct SortExec {
     window: Option<FetchWindow>,
+    /// Only the first `top` rows of the sorted result are consumed.
+    top: Option<usize>,
     input: Option<Box<dyn Executor>>,
     keys: Vec<SortKey>,
     schema: Vec<ColumnMeta>,
@@ -261,6 +263,7 @@ impl SortExec {
         let schema = input.schema().to_vec();
         Self {
             window: None,
+            top: None,
             input: Some(input),
             keys,
             schema,
@@ -275,6 +278,62 @@ impl SortExec {
     pub(crate) fn with_window(mut self, window: Option<FetchWindow>) -> Self {
         self.window = window;
         self
+    }
+
+    /// Keep only the first `top` rows in sort order, in O(`top`) memory.
+    pub(crate) fn with_top(mut self, top: Option<u64>) -> Self {
+        self.top = top.map(|top| usize::try_from(top).unwrap_or(usize::MAX));
+        self
+    }
+
+    /// Stable sort, so rows with equal keys keep their arrival order.
+    fn sort_rows(&self, rows: &mut [Row]) -> Result<(), DbError> {
+        let mut error = None;
+        rows.sort_by(|a, b| {
+            if error.is_some() {
+                return std::cmp::Ordering::Equal;
+            }
+            compare_rows_for_sort(a, b, &self.keys).unwrap_or_else(|err| {
+                error = Some(err);
+                std::cmp::Ordering::Equal
+            })
+        });
+        error.map_or(Ok(()), Err)
+    }
+
+    /// Bounded top-N: buffer up to twice `top` rows, then sort and drop the
+    /// tail. Once a full `top` is held, a row not strictly before the last of
+    /// them can never be emitted and is not even copied.
+    fn initialize_top(&mut self, mut input: Box<dyn Executor>, top: usize) -> Result<(), DbError> {
+        let batch = top.saturating_mul(2).max(64);
+        let mut rows: Vec<Row> = Vec::new();
+        let mut bounded = false;
+        let mut buf = RowBuf::with_capacity(self.schema.len());
+        while top > 0 && input.next_into(&mut buf)? {
+            self.examined += 1;
+            self.limits.poll_cancel(self.examined)?;
+            if bounded
+                && compare_rows_for_sort(buf.as_row(), &rows[top - 1], &self.keys)?
+                    != std::cmp::Ordering::Less
+            {
+                continue;
+            }
+            self.limits
+                .charge_workspace(estimate_row_bytes(buf.as_row()), "sort")?;
+            rows.push(buf.to_row());
+            if rows.len() >= batch {
+                self.sort_rows(&mut rows)?;
+                for dropped in rows.drain(top..) {
+                    self.limits.release_workspace(estimate_row_bytes(&dropped));
+                }
+                bounded = true;
+            }
+        }
+        self.sort_rows(&mut rows)?;
+        rows.truncate(top);
+        self.rows = rows.into();
+        self.initialized = true;
+        Ok(())
     }
 
     fn apply_window(&self, rows: &mut Vec<Row>, window: FetchWindow) -> Result<(), DbError> {
@@ -319,6 +378,11 @@ impl SortExec {
         let Some(mut input) = self.input.take() else {
             return Ok(());
         };
+        if let Some(top) = self.top
+            && self.window.is_none()
+        {
+            return self.initialize_top(input, top);
+        }
         let mut rows: Vec<Row> = Vec::new();
         let mut input_sorted = true;
         let mut buf = RowBuf::with_capacity(self.schema.len());
@@ -334,23 +398,7 @@ impl SortExec {
             rows.push(buf.to_row());
         }
         if !input_sorted {
-            let keys = self.keys.clone();
-            let mut error = None;
-            rows.sort_by(|a, b| {
-                if error.is_some() {
-                    return std::cmp::Ordering::Equal;
-                }
-                match compare_rows_for_sort(a, b, &keys) {
-                    Ok(ordering) => ordering,
-                    Err(err) => {
-                        error = Some(err);
-                        std::cmp::Ordering::Equal
-                    }
-                }
-            });
-            if let Some(err) = error {
-                return Err(err);
-            }
+            self.sort_rows(&mut rows)?;
         }
         if let Some(window) = self.window {
             self.apply_window(&mut rows, window)?;
@@ -412,8 +460,8 @@ fn compare_rows_for_sort(
     keys: &[SortKey],
 ) -> Result<std::cmp::Ordering, DbError> {
     for key in keys {
-        let av = key.expr.eval(a, None)?;
-        let bv = key.expr.eval(b, None)?;
+        let av = key.expr.eval_ref(a, None)?;
+        let bv = key.expr.eval_ref(b, None)?;
         let ordering = compare_values_for_sort(&av, &bv, key.desc, key.nulls_first);
         if ordering != std::cmp::Ordering::Equal {
             return Ok(ordering);

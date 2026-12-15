@@ -20,6 +20,7 @@ pub(crate) mod physical;
 mod recursive;
 mod pivot;
 pub(crate) mod rewrite;
+mod semijoin;
 pub(crate) mod subquery;
 
 use std::collections::HashSet;
