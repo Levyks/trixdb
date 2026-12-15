@@ -278,6 +278,7 @@ fn lower_node(
                 layout: ctx.layout,
                 partition_trace: ctx.partition_trace,
                 explain_only: ctx.explain_only,
+                principal: ctx.principal,
                 view_path: ctx.view_path,
                 instr: ctx.instr.clone(),
                 cancel: ctx.cancel.clone(),

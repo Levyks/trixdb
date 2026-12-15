@@ -2244,6 +2244,7 @@ fn bind_table_factor<'t>(
             layout: &parsed.bind_layout,
             partition_trace: ctx.partition_trace,
             explain_only: ctx.explain_only,
+            principal: ctx.principal,
             view_path: &view_path,
             instr: ctx.instr.clone(),
             cancel: ctx.cancel.clone(),

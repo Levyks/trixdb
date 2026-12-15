@@ -214,6 +214,9 @@ impl Session {
             // scope: the transaction is over either way (D3.6).
             self.txn_scope = TxnScope::Idle;
             self.pinned_catalog = None;
+            if !self.identity_is_live() {
+                return Err(self.dead_identity_error());
+            }
             return Ok(());
         };
         let preserved = self.take_temp_writes(&mut txn);
@@ -308,6 +311,12 @@ impl Session {
         if !has_work {
             // Read-only transactions carry nothing a schema change could
             // invalidate; their commit is a no-op at the coordinator.
+            // The identity is still checked, under shared admission like a
+            // writer's, so the answer cannot straddle a DROP USER.
+            if self.identity_is_live_under_admission().is_err() {
+                txn.rollback();
+                return Err(self.dead_identity_error());
+            }
             txn.commit()?;
             return Ok(());
         }
@@ -322,6 +331,16 @@ impl Session {
             .inner
             .schema_admission
             .read_owned();
+        // Decided against the cut this commit is validated under: DROP USER
+        // publishes inside exclusive admission, so with the shared guard held
+        // the principal is either gone for good or the drop waits for this
+        // commit to publish. This check precedes the stale-generation test,
+        // which a drop also trips, so the caller sees the identity refusal
+        // and never a SerializationConflict for it.
+        if !self.identity_is_live() {
+            txn.rollback();
+            return Err(self.dead_identity_error());
+        }
         let current = self
             .engine
             .inner
@@ -370,6 +389,16 @@ impl Session {
         self.pending_commit = None;
         result?;
         Ok(())
+    }
+
+    /// [`Session::identity_is_live`] while holding shared schema admission.
+    /// Unrestricted owners skip the lock.
+    fn identity_is_live_under_admission(&self) -> Result<(), ()> {
+        if self.identity == SessionIdentity::Owner {
+            return Ok(());
+        }
+        let _admission = self.engine.inner.schema_admission.read_owned();
+        if self.identity_is_live() { Ok(()) } else { Err(()) }
     }
 
     pub fn rollback(&mut self) -> Result<(), DbError> {

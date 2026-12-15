@@ -12,6 +12,7 @@ use trixdb_core::DbError;
 use crate::catalog::CatalogState;
 use crate::effects::Effects;
 use crate::parser::ParsedStatement;
+use super::SessionIdentity;
 
 #[cfg(feature = "test-support")]
 use std::sync::{Arc, Mutex};
@@ -113,6 +114,12 @@ impl<'cut> Authorized<'cut> {
         self.effects
     }
 
+    /// The principal id the work was authorized as; `None` for the owner.
+    #[inline]
+    pub(super) fn principal(&self) -> Option<u64> {
+        self.principal
+    }
+
     /// The catalog cut the statement was authorized on.
     #[inline]
     pub(super) fn cut(&self) -> &'cut CatalogState {
@@ -203,7 +210,7 @@ impl super::Session {
     /// Whether the session is a created user checked against its grants.
     #[inline]
     pub(super) fn restricted(&self) -> bool {
-        self.principal.is_some()
+        matches!(self.identity, SessionIdentity::Principal(_))
     }
 
     /// The identity privilege checks are made for: the user name together
@@ -211,26 +218,62 @@ impl super::Session {
     /// the unrestricted owner.
     #[inline]
     pub(super) fn subject(&self) -> Option<crate::security::Subject<'_>> {
-        self.principal.map(|id| crate::security::Subject {
+        self.principal_id().map(|id| crate::security::Subject {
             name: &self.config.user,
             id: Some(id),
         })
     }
 
-    /// Refuse the statement unless the session's principal still exists.
-    /// Session-control statements (`COMMIT`, `ALTER SESSION`, ...) run before
-    /// any privilege check, so this gate is what makes a dropped principal's
-    /// session refuse every later statement.
-    pub(super) fn require_live_principal(&self) -> Result<(), DbError> {
-        match self.subject() {
-            Some(who) if who.principal(&self.engine.inner.catalog.pin()).is_none() => {
-                Err(DbError::InsufficientPrivileges(format!(
-                    "user {} no longer exists",
-                    self.config.user
-                )))
-            }
-            _ => Ok(()),
+    /// The principal id of a [`SessionIdentity::Principal`] session.
+    #[inline]
+    pub(super) fn principal_id(&self) -> Option<u64> {
+        match self.identity {
+            SessionIdentity::Principal(id) => Some(id),
+            _ => None,
         }
+    }
+
+    /// Whether the session's identity still is what it was opened for on the
+    /// committed catalog: a principal session needs that very principal (a
+    /// same-name recreate is another one), a development session needs its
+    /// name to still be unregistered. The embedded owner is always live and
+    /// costs one comparison.
+    pub(super) fn identity_is_live(&self) -> bool {
+        match self.identity {
+            SessionIdentity::Owner => true,
+            SessionIdentity::Development => self
+                .engine
+                .inner
+                .catalog
+                .pin()
+                .grantee_id(&self.config.user)
+                .is_none(),
+            SessionIdentity::Principal(_) => self.subject().is_some_and(|who| {
+                who.principal(&self.engine.inner.catalog.pin()).is_some()
+            }),
+        }
+    }
+
+    /// The refusal of every statement and commit of a dead identity.
+    pub(super) fn dead_identity_error(&self) -> DbError {
+        DbError::InsufficientPrivileges(format!(
+            "user {} no longer exists or is no longer the account this session was opened for",
+            self.config.user
+        ))
+    }
+
+    /// The one rule for a session whose identity is no longer live: a full
+    /// `ROLLBACK` is the only thing it can do; a commit, and any other
+    /// statement of any kind (including session-control statements and
+    /// blocks that run no SQL), rolls the open transaction back - releasing
+    /// its locks - and is refused with [`Session::dead_identity_error`].
+    /// Open cursors keep the snapshot they froze and can still be fetched.
+    pub(super) fn require_live_identity(&mut self) -> Result<(), DbError> {
+        if self.identity_is_live() {
+            return Ok(());
+        }
+        let _ = self.rollback();
+        Err(self.dead_identity_error())
     }
 
     /// What the session's user may do on `cut`. This is the one live lookup
@@ -284,7 +327,7 @@ impl super::Session {
             generation: cut.generation(),
             read_only: self.read_only,
             txn_read_only: self.txn_read_only,
-            principal: self.principal,
+            principal: self.principal_id(),
         })
     }
 
@@ -314,7 +357,7 @@ impl super::Session {
             generation: cut.generation(),
             read_only: self.read_only,
             txn_read_only: self.txn_read_only,
-            principal: self.principal,
+            principal: self.principal_id(),
         })
     }
 
@@ -343,7 +386,7 @@ impl super::Session {
             generation: cut.generation(),
             read_only: self.read_only,
             txn_read_only: self.txn_read_only,
-            principal: self.principal,
+            principal: self.principal_id(),
         })
     }
 

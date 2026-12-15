@@ -812,6 +812,7 @@ pub fn create_table_as_select(
             layout: crate::params::BindLayout::empty(),
             partition_trace: None,
             explain_only: false,
+            principal: None,
             instr: None,
             view_path: &[],
             cancel: crate::cancel::Cancel::never(),
@@ -1364,6 +1365,7 @@ pub fn create_view(
             layout: crate::params::BindLayout::empty(),
             partition_trace: None,
             explain_only: true,
+            principal: None,
             instr: None,
             view_path: &self_path,
             // Validation is explain-only: no row is ever pulled, so an inert

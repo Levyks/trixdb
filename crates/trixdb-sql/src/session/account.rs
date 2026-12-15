@@ -151,7 +151,7 @@ impl Engine {
             config.schema = lease.name;
         }
         let mut session = self.session(config);
-        session.principal = Some(lease.id);
+        session.identity = SessionIdentity::Principal(lease.id);
         Ok(session)
     }
 
@@ -174,7 +174,9 @@ impl Engine {
             )));
         }
         config.user = name;
-        Ok(self.session(config))
+        let mut session = self.session(config);
+        session.identity = SessionIdentity::Development;
+        Ok(session)
     }
 
     /// Atomically and idempotently create the user `user` with `DBA` if no
@@ -223,7 +225,7 @@ impl Engine {
             if !access.has_system("CREATE SESSION") {
                 return Err(DbError::CreateSessionDenied(user));
             }
-            session.principal = Some(access.id());
+            session.identity = SessionIdentity::Principal(access.id());
         }
         Ok(session)
     }
@@ -331,7 +333,7 @@ impl Session {
             }
         };
         self.note(AdmissionEvent::FirstEffect);
-        let subject = self.principal.map(|id| Subject {
+        let subject = self.principal_id().map(|id| Subject {
             name: &self.config.user,
             id: Some(id),
         });

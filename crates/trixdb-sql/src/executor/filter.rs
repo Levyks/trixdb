@@ -415,6 +415,8 @@ pub struct ScalarSubqueryRuntime {
     pub binds: Vec<Value>,
     pub layout: crate::params::BindLayout,
     pub cancel: crate::cancel::Cancel,
+    /// Principal id the enclosing statement was authorized as.
+    pub principal: Option<u64>,
 }
 
 /// One scalar subquery captured in a projection: the original query AST
@@ -540,6 +542,7 @@ impl ScalarSubqueryEvaluator {
             layout: &self.runtime.layout,
             partition_trace: None,
             explain_only: false,
+            principal: self.runtime.principal,
             view_path: &[],
             instr: None,
             cancel: self.runtime.cancel.clone(),
@@ -618,6 +621,7 @@ impl ScalarSubqueryEvaluator {
             layout: &self.runtime.layout,
             partition_trace: None,
             explain_only: false,
+            principal: self.runtime.principal,
             view_path: &[],
             instr: None,
             cancel: self.runtime.cancel.clone(),
