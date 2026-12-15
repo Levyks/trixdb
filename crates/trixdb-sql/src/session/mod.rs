@@ -1,6 +1,7 @@
 //! Public embedded engine, session, transaction, and result API.
 
 mod account;
+mod admission;
 mod block;
 mod mysql_stmt;
 pub mod execute;
@@ -8,7 +9,11 @@ pub mod prepared;
 mod temp;
 pub mod txn;
 
+pub use admission::AdmissionEvent;
+#[cfg(feature = "test-support")]
+pub use admission::AdmissionRecorder;
 pub(crate) use execute::statement_kind_name;
+use admission::{Authorized, Permit};
 pub(crate) use prepared::TextCache;
 
 use std::sync::{Arc, Mutex as StdMutex};
@@ -293,6 +298,8 @@ impl Engine {
             poisoned: false,
             #[cfg(feature = "test-support")]
             batch_observer: None,
+            #[cfg(feature = "test-support")]
+            admission_recorder: None,
             txn_scope: TxnScope::Idle,
             invalidated: false,
             namespace_ensured: false,
@@ -773,6 +780,10 @@ pub struct Session {
     /// of sleeping. Absent in production builds.
     #[cfg(feature = "test-support")]
     pub(super) batch_observer: Option<std::sync::Arc<dyn Fn() + Send + Sync>>,
+    /// Test control (per instance): the admission event log. Absent in
+    /// production builds.
+    #[cfg(feature = "test-support")]
+    pub(super) admission_recorder: Option<std::sync::Arc<AdmissionRecorder>>,
     /// Set when a commit outcome is unknown (C1 fencing): the writes may or
     /// may not be durable, so no statement state can be trusted. An
     /// invalidated session rejects everything â€” there is no automatic retry,

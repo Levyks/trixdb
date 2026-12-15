@@ -518,7 +518,7 @@ impl Session {
         };
         // Describing a statement reveals columns, so it needs the privileges
         // running it does.
-        self.authorize(&pin, &parsed)?;
+        self.check_privileges(&pin, &parsed)?;
         let fingerprint = ContextFingerprint {
             dialect: self.config.dialect,
             schema: self.config.schema.clone(),

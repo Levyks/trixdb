@@ -46,6 +46,8 @@ pub struct ParsedStatement {
     pub extension: Option<Box<StatementExtension>>,
     /// Oracle `CREATE TABLE` clauses the sqlparser AST has no place for.
     pub create_hints: crate::ddl::OracleCreateHints,
+    /// What the statement can do, classified once when it is built.
+    effects: crate::effects::Effects,
 }
 
 #[derive(Debug, Clone)]
@@ -87,37 +89,51 @@ impl ParsedStatement {
         )
     }
 
+    /// What the statement can do: reads, writes, definition changes, sequence
+    /// allocation, row locks and code it may run. Computed once.
+    pub fn effects(&self) -> crate::effects::Effects {
+        self.effects
+    }
+
     /// Whether a read-only session may run the statement.
     pub fn is_read_only(&self) -> bool {
-        use sqlparser::ast::Set;
-        if let Some(account) = &self.account {
-            return matches!(
+        !self.effects.refused_by_read_only_session()
+    }
+
+    /// Classify the statement; every constructor ends here.
+    fn finish(mut self) -> Self {
+        self.effects = if let Some(account) = &self.account {
+            if matches!(
                 account.as_ref(),
                 crate::account::AccountStatement::AlterSession(_)
-            );
+            ) {
+                crate::effects::Effects::NONE
+            } else {
+                crate::effects::Effects::schema()
+            }
+        } else {
+            match self.extension.as_deref() {
+                Some(StatementExtension::Ddl(_)) => crate::effects::Effects::schema(),
+                Some(StatementExtension::InsertAll) => crate::effects::Effects {
+                    reads: true,
+                    writes: true,
+                    invokes_code: true,
+                    allocates_sequence: self.original_sql.to_ascii_uppercase().contains("NEXTVAL"),
+                    ..crate::effects::Effects::NONE
+                },
+                None => crate::effects::classify(&self.statement),
+            }
+        };
+        self
+    }
+
+    /// A statement a session command builds itself instead of parsing text.
+    pub(crate) fn synthetic(statement: Statement, sql: &str) -> Self {
+        Self {
+            statement,
+            ..Self::placeholder(sql, Default::default(), None)
         }
-        if self.extension.is_some() {
-            return false;
-        }
-        match &self.statement {
-            Statement::Query(_)
-            | Statement::Explain { .. }
-            | Statement::Commit { .. }
-            | Statement::Rollback { .. }
-            | Statement::Savepoint { .. }
-            | Statement::ReleaseSavepoint { .. }
-            | Statement::StartTransaction { .. }
-            | Statement::ShowTables { .. }
-            | Statement::ShowColumns { .. }
-            | Statement::ShowCreate { .. }
-            | Statement::Set(Set::SetTransaction { .. }) => true,
-            Statement::Set(Set::SingleAssignment { variable, .. }) => variable
-                .0
-                .last()
-                .and_then(|part| part.as_ident())
-                .is_some_and(|ident| ident.value.eq_ignore_ascii_case("autocommit")),
-            _ => false,
-        }
+        .finish()
     }
 
     fn placeholder(
@@ -136,6 +152,7 @@ impl ParsedStatement {
             for_update_wait: None,
             extension: extension.map(Box::new),
             create_hints: Default::default(),
+            effects: crate::effects::Effects::NONE,
         }
     }
 }
@@ -1071,7 +1088,8 @@ pub fn parse_statement(sql: &str, dialect: Dialect) -> Result<ParsedStatement, D
         return Ok(ParsedStatement {
             account: Some(Box::new(account?)),
             ..ParsedStatement::placeholder(sql, Default::default(), None)
-        });
+        }
+        .finish());
     }
     let original = sql;
     let mut create_hints = crate::ddl::OracleCreateHints::default();
@@ -1086,14 +1104,16 @@ pub fn parse_statement(sql: &str, dialect: Dialect) -> Result<ParsedStatement, D
                 sql,
                 Default::default(),
                 Some(StatementExtension::Ddl(command)),
-            ));
+            )
+            .finish());
         }
         if let Some(layout) = crate::dml::scan_insert_all(sql, dialect)? {
             return Ok(ParsedStatement::placeholder(
                 sql,
                 layout,
                 Some(StatementExtension::InsertAll),
-            ));
+            )
+            .finish());
         }
         if let Some(preprocessed) = crate::ddl::preprocess_oracle_ddl(sql, dialect)? {
             create_hints = preprocessed.hints;
@@ -1243,7 +1263,9 @@ pub fn parse_statement(sql: &str, dialect: Dialect) -> Result<ParsedStatement, D
         for_update_wait,
         extension: None,
         create_hints,
-    })
+        effects: crate::effects::Effects::NONE,
+    }
+    .finish())
 }
 
 /// The source text of each item in the select list of the outermost query of

@@ -45,6 +45,15 @@ pub(crate) enum StatementOutput {
     },
 }
 
+/// Query artifacts a prepared handle compiled once; the caller has already
+/// validated that they belong to the current generation.
+#[derive(Default)]
+pub(crate) struct Precompiled {
+    pub(crate) usage: Option<Arc<QueryColumnUsage>>,
+    pub(crate) plan: Option<Arc<SimpleSelectPlan>>,
+    pub(crate) template: Option<Arc<CompiledQueryTemplate>>,
+}
+
 pub(crate) struct PreparedQuery<'a> {
     pub(crate) column_usage: Option<&'a QueryColumnUsage>,
     pub(crate) simple_plan: Option<Arc<SimpleSelectPlan>>,
@@ -79,6 +88,9 @@ pub(crate) struct StatementEnv<'a> {
 /// [`Session::execute_statement`] in the triggering statement's transaction.
 struct SessionTriggers<'a, 'e> {
     env: &'a StatementEnv<'e>,
+    /// The parent statement's authorization; nested statements derive theirs
+    /// from it.
+    authorized: &'a Authorized<'a>,
 }
 
 impl crate::trigger::TriggerDriver for SessionTriggers<'_, '_> {
@@ -101,6 +113,7 @@ impl crate::trigger::TriggerDriver for SessionTriggers<'_, '_> {
         self.env.trigger_depth.set(depth + 1);
         let mut host = TriggerHost {
             env: self.env,
+            authorized: self.authorized,
             txn,
             sequence_currval: crate::seqproj::SequenceCurrval::default(),
             output: crate::plsql::DbmsOutputBuffer::new(),
@@ -115,6 +128,7 @@ impl crate::trigger::TriggerDriver for SessionTriggers<'_, '_> {
 /// The SQL a trigger body issues runs as nested statements of the same transaction.
 struct TriggerHost<'a, 'e> {
     env: &'a StatementEnv<'e>,
+    authorized: &'a Authorized<'a>,
     txn: &'a mut Transaction,
     sequence_currval: crate::seqproj::SequenceCurrval,
     output: crate::plsql::DbmsOutputBuffer,
@@ -124,10 +138,17 @@ struct TriggerHost<'a, 'e> {
 impl TriggerHost<'_, '_> {
     fn run(&mut self, sql: &str, binds: &[Value]) -> Result<StatementOutput, DbError> {
         let parsed = crate::parser::parse_statement(sql, self.env.config.dialect)?;
+        let nested = Authorized::authorize_nested(
+            self.authorized,
+            &self.env.config.user,
+            self.env.config,
+            &parsed,
+        )?;
         let mut compiled = None;
         let mut churn = Vec::new();
         let (output, _) = Session::execute_statement(
             self.env,
+            &nested,
             &mut *self.txn,
             &mut self.sequence_currval,
             &parsed,
@@ -225,8 +246,21 @@ impl Session {
             return Ok(execution);
         }
         let (text, parsed, eff_binds) = self.prepare_execution_with_norm(sql, binds)?;
-        let result = self
-            .execute_parsed_core_with(&text, parsed.clone(), &eff_binds, None, None, None)?;
+        let result = self.execute_parsed_core_with(
+            &text,
+            parsed.clone(),
+            &eff_binds,
+            Precompiled::default(),
+        )?;
+        Ok(self.execution_of(&parsed, result))
+    }
+
+    /// Wrap a finished statement's output as the public result.
+    fn execution_of(
+        &mut self,
+        parsed: &ParsedStatement,
+        result: StatementOutput,
+    ) -> crate::prepared::Execution {
         let status = crate::prepared::SessionStatus {
             in_transaction: self.txn.is_some(),
             autocommit: self.effective_autocommit(),
@@ -257,7 +291,24 @@ impl Session {
                 }
             }
         };
-        Ok(crate::prepared::Execution { outcome, status })
+        crate::prepared::Execution { outcome, status }
+    }
+
+    /// Run a statement a session command built as syntax tree, through the
+    /// same driver as text: admission, authorization and all.
+    pub(super) fn execute_synthetic(
+        &mut self,
+        parsed: ParsedStatement,
+    ) -> Result<crate::prepared::Execution, DbError> {
+        self.repair_pending_statement()?;
+        let parsed = Arc::new(parsed);
+        let result = self.execute_parsed_core_with(
+            &parsed.original_sql,
+            Arc::clone(&parsed),
+            &[],
+            Precompiled::default(),
+        )?;
+        Ok(self.execution_of(&parsed, result))
     }
 
     /// Execute one row-producing statement and return its cursor directly
@@ -278,8 +329,12 @@ impl Session {
                 statement_kind_name(&parsed.statement),
             )));
         }
-        let result = self
-            .execute_parsed_core_with(&text, parsed, &eff_binds, None, None, None)?;
+        let result = self.execute_parsed_core_with(
+            &text,
+            parsed,
+            &eff_binds,
+            Precompiled::default(),
+        )?;
         match result {
             StatementOutput::Stream {
                 exec,
@@ -460,27 +515,41 @@ impl Session {
         sql: &str,
         parsed: Arc<ParsedStatement>,
         binds: &[Value],
-        precompiled_usage: Option<Arc<QueryColumnUsage>>,
-        precompiled_plan: Option<Arc<SimpleSelectPlan>>,
-        precompiled_template: Option<Arc<CompiledQueryTemplate>>,
+        precompiled: Precompiled,
     ) -> Result<StatementOutput, DbError> {
+        let st_entry_start = st_clock();
+        // Admission comes first: a refusal precedes the namespace write, any
+        // commit, the transaction, sequence values, locks and rowids.
+        let permit = self.admit(parsed.effects())?;
+        self.run_admitted(&permit, None, st_entry_start, sql, parsed, binds, precompiled)
+    }
+
+    /// The statement driver after admission: transaction control, DDL
+    /// pre-commit, catalog cut, authorization, statement frame, execution and
+    /// completion. `inherited` is the authorization a batch took once for its
+    /// cut; it covers the first attempt of each row, and a restart on a new cut
+    /// authorizes again.
+    #[allow(clippy::too_many_arguments)]
+    fn run_admitted(
+        &mut self,
+        permit: &Permit,
+        inherited: Option<&Authorized<'_>>,
+        st_entry_start: Option<std::time::Instant>,
+        sql: &str,
+        parsed: Arc<ParsedStatement>,
+        binds: &[Value],
+        precompiled: Precompiled,
+    ) -> Result<StatementOutput, DbError> {
+        let Precompiled {
+            usage: precompiled_usage,
+            plan: precompiled_plan,
+            template: precompiled_template,
+        } = precompiled;
         // One cancellation generation per statement. The signal half lives in
         // the session slot for the wire layer; the token half threads into
         // every executor this statement builds. The slot clears when the
         // boundary exits by any path, so a break can never cancel the wrong
         // generation.
-        let st_entry_start = st_clock();
-        if self.read_only && !parsed.is_read_only() {
-            return Err(DbError::InsufficientPrivileges(
-                "connection is read-only".into(),
-            ));
-        }
-        if self.txn_read_only && parsed.is_dml() {
-            return Err(DbError::Oracle {
-                code: 1456,
-                message: "may not perform insert/delete/update operation inside a READ ONLY transaction".into(),
-            });
-        }
         // A statement inside a PL/SQL block shares the block's generation.
         let in_block = self.block_cancel.is_some();
         let (cancel, slot_guard) = match &self.block_cancel {
@@ -492,16 +561,12 @@ impl Session {
             }
         };
         // Stable namespace identity: the session schema is registered once
-        // per database through a metadata mini-transaction â€” invisible to
-        // user transactions exactly like counter allocation â€” so dictionary
-        // user ids never renumber when unrelated schemas appear.
-        if !self.namespace_ensured {
-            crate::catalog::ensure_namespace_registered(
-                self.engine.storage(),
-                self.engine.catalog(),
-                &self.config.schema,
-            )?;
-            self.namespace_ensured = true;
+        // per database through a metadata mini-transaction (invisible to user
+        // transactions exactly like counter allocation), so dictionary user
+        // ids never renumber when unrelated schemas appear. A restricted user
+        // registers only after its statement was authorized, below.
+        if !self.restricted {
+            self.register_namespace(permit)?;
         }
         // SQL transaction-control statements are session operations rather
         // than ordinary savepoint-wrapped work (D3.6). They dispatch before
@@ -601,7 +666,7 @@ impl Session {
             _ => {}
         }
         if let Some(account) = &parsed.account {
-            self.execute_account(account)?;
+            self.execute_account(permit, account)?;
             return Ok(StatementOutput::Done(DoneOutput::Affected(0)));
         }
 
@@ -693,6 +758,7 @@ impl Session {
             // Oracle implicit pre-commit of preceding user work. This is a
             // normal DML commit: shared admission and staleness validation
             // apply to it.
+            self.note(AdmissionEvent::PreCommit);
             self.commit()?;
         }
         // Destructive DDL holds exclusive schema admission across the fresh
@@ -758,6 +824,35 @@ impl Session {
         self.sequence_currval.generated_id = None;
         let mut attempt = 0usize;
         loop {
+            // The catalog cut of this attempt, then the privilege check against
+            // current grants on it. A refusal precedes the statement frame, so
+            // an open transaction, its savepoints and pending rows stay as
+            // they were.
+            let pinned = self
+                .pinned_catalog
+                .clone()
+                .unwrap_or_else(|| self.engine.inner.catalog.pin());
+            let fresh;
+            let authorized: &Authorized<'_> = match inherited {
+                Some(batch) if attempt == 0 => batch,
+                _ => match self.authorize(permit, &pinned, &parsed) {
+                    Ok(token) => {
+                        fresh = token;
+                        &fresh
+                    }
+                    Err(error) => {
+                        if is_ddl {
+                            self.discard_ddl_private_txn();
+                        } else if self.effective_autocommit() {
+                            self.rollback()?;
+                        }
+                        return Err(error);
+                    }
+                },
+            };
+            if self.restricted {
+                self.register_namespace(permit)?;
+            }
             let frame_token = self
                 .txn
                 .as_mut()
@@ -774,10 +869,6 @@ impl Session {
             if stale_txn && let Some(instr) = std::sync::Arc::get_mut(&mut self.instrumentation) {
                 instr.controls.force_base_scan = true;
             }
-            let pinned = self
-                .pinned_catalog
-                .clone()
-                .unwrap_or_else(|| self.engine.inner.catalog.pin());
             if attempt == 0 {
                 let st_entry_end = st_clock();
                 if let (Some(end), Some(start)) = (st_entry_end, st_entry_start) {
@@ -791,9 +882,11 @@ impl Session {
             }
             let mut stmt_churn: Vec<(u32, u64)> = Vec::new();
             let rc_retry = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-            let authorized = self.authorize(&pinned, &parsed);
+            if inherited.is_none() && authorized.effects().has_effect() {
+                self.note(AdmissionEvent::FirstEffect);
+            }
             let mut newly_compiled_template: Option<Option<Arc<CompiledQueryTemplate>>> = None;
-            let result = authorized.and_then(|()| {
+            let result = {
                 let txn = self.txn.as_mut().expect("transaction ensured");
                 let snapshot_seq = txn.snapshot_seq();
                 let sequence_currval = &mut self.sequence_currval;
@@ -811,6 +904,7 @@ impl Session {
                         rc_retry: std::sync::Arc::clone(&rc_retry),
                         trigger_depth: std::cell::Cell::new(0),
                     },
+                    authorized,
                     txn,
                     sequence_currval,
                     &parsed,
@@ -825,7 +919,7 @@ impl Session {
                     },
                     &mut stmt_churn,
                 )
-            });
+            };
             let result = result.and_then(|value| {
                 if is_read_committed {
                     let txn = self.txn.as_mut().expect("transaction ensured");
@@ -845,6 +939,9 @@ impl Session {
                 st_add(&ST_EXEC, st_elapsed(st_entry_start));
             }
             if result.is_ok() {
+                if inherited.is_none() {
+                    self.note(AdmissionEvent::Executed);
+                }
                 self.merge_additive_partitions();
             }
             if self.instrumentation.controls.force_base_scan != saved_controls.force_base_scan
@@ -1014,16 +1111,17 @@ impl Session {
         self.execute_prepared_inner(stmt, args)
     }
 
-    /// The repair-free interior of execute_prepared. `execute_many` drives
-    /// its rows through this path: repair exists for futures DROPPED between
-    /// operations, and a live batch driving its own statements is precisely
-    /// not that â€” re-entering repair here would destroy the batch's own
-    /// undo scope while the batch is still running (E2).
-    fn execute_prepared_inner(
-        &mut self,
-        stmt: &crate::prepared::Prepared,
-        args: &[Value],
-    ) -> Result<crate::prepared::Execution, DbError> {
+    /// The checks every prepared execution shares, single or batched: the
+    /// handle belongs to this engine, was compiled under this session's
+    /// context and matches the catalog generation the transaction (or the next
+    /// one) pins. A failing handle fails before any side effect.
+    fn validate_handle(&self, stmt: &crate::prepared::Prepared) -> Result<(), DbError> {
+        self.validate_handle_identity(stmt)?;
+        self.validate_handle_generation(stmt)
+    }
+
+    /// Whose handle it is: this engine, compiled under this session context.
+    fn validate_handle_identity(&self, stmt: &crate::prepared::Prepared) -> Result<(), DbError> {
         let compiled = &stmt.inner;
         if !Arc::ptr_eq(&compiled.engine, &self.engine.inner) {
             return Err(DbError::Internal(
@@ -1038,6 +1136,13 @@ impl Session {
                 "prepared statement was compiled under a different session context (dialect, schema or empty-string policy); re-prepare it".into(),
             ));
         }
+        Ok(())
+    }
+
+    /// Whether the catalog the handle was compiled against is still the one the
+    /// transaction (or the next one) pins.
+    fn validate_handle_generation(&self, stmt: &crate::prepared::Prepared) -> Result<(), DbError> {
+        let compiled = &stmt.inner;
         let pinned_generation = self
             .pinned_catalog
             .as_ref()
@@ -1049,6 +1154,21 @@ impl Session {
                 compiled.generation, pinned_generation
             )));
         }
+        Ok(())
+    }
+
+    /// The repair-free interior of execute_prepared. `execute_many` drives
+    /// its rows through this path: repair exists for futures DROPPED between
+    /// operations, and a live batch driving its own statements is precisely
+    /// not that â€” re-entering repair here would destroy the batch's own
+    /// undo scope while the batch is still running (E2).
+    fn execute_prepared_inner(
+        &mut self,
+        stmt: &crate::prepared::Prepared,
+        args: &[Value],
+    ) -> Result<crate::prepared::Execution, DbError> {
+        self.validate_handle(stmt)?;
+        let compiled = &stmt.inner;
         let layout = &compiled.parsed.bind_layout;
         if args.len() != layout.arity {
             return Err(DbError::TypeMismatch(format!(
@@ -1065,15 +1185,16 @@ impl Session {
                 "non-finite FLOAT bind values are not supported".to_string(),
             ));
         }
-        let result = self
-            .execute_parsed_core_with(
-                &compiled.sql,
-                Arc::clone(&compiled.parsed),
-                args,
-                compiled.column_usage.clone(),
-                compiled.simple_plan.clone(),
-                compiled.logical_template.clone(),
-            )?;
+        let result = self.execute_parsed_core_with(
+            &compiled.sql,
+            Arc::clone(&compiled.parsed),
+            args,
+            Precompiled {
+                usage: compiled.column_usage.clone(),
+                plan: compiled.simple_plan.clone(),
+                template: compiled.logical_template.clone(),
+            },
+        )?;
         let status = crate::prepared::SessionStatus {
             in_transaction: self.txn.is_some(),
             autocommit: self.effective_autocommit(),
@@ -1113,6 +1234,16 @@ impl Session {
     /// failure the original error is returned with the zero-based row index
     /// and every batch effect is undone; independent sequence allocations
     /// persist, matching ordinary statement atomicity.
+    ///
+    /// The batch is admitted once against the session restrictions (read-only
+    /// session, `READ ONLY` transaction) and authorized once per catalog cut,
+    /// before a transaction is opened or any sequence value, rowid or lock is
+    /// taken; its rows reuse that authorization on the compiled path and on
+    /// the per-row path alike.
+    ///
+    /// An empty batch validates the handle and returns zero affected rows. It
+    /// is not admitted and has no effect: no transaction, namespace write or
+    /// sequence value, and no privilege check.
     pub fn execute_many(
         &mut self,
         stmt: &crate::prepared::Prepared,
@@ -1128,6 +1259,8 @@ impl Session {
             });
         }
         if rows.is_empty() {
+            self.validate_handle(stmt)
+                .map_err(|error| crate::prepared::BatchFailure { row: 0, error })?;
             return Ok(crate::prepared::MutationResult {
                 affected: 0,
                 matched: None,
@@ -1160,6 +1293,9 @@ impl Session {
     /// Test hook (see `batch_observer`); free in production builds.
     #[inline]
     fn notify_first_batch_write(&self, index: usize) {
+        if index == 0 {
+            self.note(AdmissionEvent::FirstEffect);
+        }
         #[cfg(feature = "test-support")]
         if index == 0
             && let Some(observer) = &self.batch_observer
@@ -1176,6 +1312,44 @@ impl Session {
         self.batch_observer = Some(observer);
     }
 
+    /// One row of a batch that does not use the compiled insert program: the
+    /// ordinary driver under the batch's admission and authorization.
+    fn run_batch_row(
+        &mut self,
+        permit: &Permit,
+        authorized: &Authorized<'_>,
+        stmt: &crate::prepared::Prepared,
+        args: &[Value],
+    ) -> Result<u64, DbError> {
+        if args
+            .iter()
+            .any(|value| matches!(value, Value::Float64(v) if !v.is_finite()))
+        {
+            return Err(DbError::TypeMismatch(
+                "non-finite FLOAT bind values are not supported".to_string(),
+            ));
+        }
+        let compiled = &stmt.inner;
+        let output = self.run_admitted(
+            permit,
+            Some(authorized),
+            st_clock(),
+            &compiled.sql,
+            Arc::clone(&compiled.parsed),
+            args,
+            Precompiled {
+                usage: compiled.column_usage.clone(),
+                plan: compiled.simple_plan.clone(),
+                template: compiled.logical_template.clone(),
+            },
+        )?;
+        self.sequence_currval.generated_id = None;
+        Ok(match output {
+            StatementOutput::Done(DoneOutput::Affected(affected)) => affected,
+            _ => 0,
+        })
+    }
+
     fn execute_batch(
         &mut self,
         stmt: &crate::prepared::Prepared,
@@ -1188,6 +1362,8 @@ impl Session {
         // effective.
         let autocommit = self.effective_autocommit();
         let fail = |error| crate::prepared::BatchFailure { row: 0, error };
+        // Admission precedes the transaction: a refused batch opens nothing.
+        let permit = self.admit(stmt.inner.parsed.effects()).map_err(fail)?;
         let read_committed = self.effective_isolation() == IsolationLevel::ReadCommitted;
         let had_txn = self.txn.is_some();
         self.ensure_txn().map_err(fail)?;
@@ -1215,60 +1391,75 @@ impl Session {
         self.saved_stat_churn = Some(saved_batch_churn.clone());
         let mut affected_total = 0u64;
         let mut failure: Option<crate::prepared::BatchFailure> = None;
-        // E9d fast path: a single-row VALUES insert drives the whole batch
-        // through one compiled program â€” table resolution, target columns and
-        // default expressions compile once, and rows share one statement
-        // scope instead of a full prepared dispatch per row. Eligibility is
-        // exact; every other shape falls back to per-row dispatch.
-        let has_triggers = crate::trigger::any_triggers(
-            &self
-                .pinned_catalog
-                .clone()
-                .unwrap_or_else(|| self.engine.inner.catalog.pin()),
-        );
-        let insert_ast = match &stmt.inner.parsed.statement {
-            Statement::Insert(insert) if !has_triggers && batch_insert_eligible(insert) => {
-                Some(insert.clone())
-            }
-            _ => None,
-        };
-        if let Some(insert) = insert_ast {
-            let pinned = self
-                .pinned_catalog
-                .clone()
-                .unwrap_or_else(|| self.engine.inner.catalog.pin());
-            if let Err(error) = self.authorize(&pinned, &stmt.inner.parsed) {
-                failure = Some(crate::prepared::BatchFailure { row: 0, error });
-            }
-            let layout = stmt.inner.parsed.bind_layout.clone();
-            let batch_result = match failure.take() {
-                Some(refused) => Err(refused),
-                None => self.drive_insert_batch(stmt, &insert, rows, &layout),
-            };
-            match batch_result {
-                Ok(affected) => affected_total = affected,
-                Err(batch_failure) => failure = Some(batch_failure),
+        // The same handle checks as a single execution, then one privilege
+        // check for the batch's catalog cut. Both execution paths below run
+        // under it, so a concurrent revoke gives the same result on either.
+        // Staleness is judged after authorization, as it always was for
+        // batches: a REVOKE makes every handle stale, and the revoked user
+        // must be told it lost access, not that its handle is old.
+        if let Err(error) = self.validate_handle_identity(stmt) {
+            failure = Some(fail(error));
+        }
+        let pinned = self
+            .pinned_catalog
+            .clone()
+            .unwrap_or_else(|| self.engine.inner.catalog.pin());
+        let authorized = if failure.is_none() {
+            match self.authorize(&permit, &pinned, &stmt.inner.parsed) {
+                Ok(token) => match self.validate_handle_generation(stmt) {
+                    Ok(()) => Some(token),
+                    Err(error) => {
+                        failure = Some(fail(error));
+                        None
+                    }
+                },
+                Err(error) => {
+                    failure = Some(fail(error));
+                    None
+                }
             }
         } else {
-            for (index, args) in rows.iter().enumerate() {
-                // Executor fairness across long batches (G): each row is one
-                // statement generation, so cancellation is observed inside
-                // the row in flight when the break lands â€” but the loop
-                // itself must yield or the wire task never gets to read the
-                // break packet off the socket in the first place.
-                if index % 256 == 0 && index != 0 {
-                    std::thread::yield_now();
+            None
+        };
+        if let Some(authorized) = &authorized {
+            // E9d fast path: a single-row VALUES insert drives the whole batch
+            // through one compiled program: table resolution, target columns
+            // and default expressions compile once, and rows share one
+            // statement scope instead of a full prepared dispatch per row.
+            // Eligibility is exact; every other shape falls back to per-row
+            // dispatch.
+            let has_triggers = crate::trigger::any_triggers(&pinned);
+            let insert_ast = match &stmt.inner.parsed.statement {
+                Statement::Insert(insert) if !has_triggers && batch_insert_eligible(insert) => {
+                    Some(insert.clone())
                 }
-                match self.execute_prepared_inner(stmt, args) {
-                    Ok(execution) => {
-                        if let crate::prepared::Outcome::Mutation(mutation) = execution.outcome {
-                            affected_total = affected_total.saturating_add(mutation.affected);
-                        }
-                        self.notify_first_batch_write(index);
+                _ => None,
+            };
+            if let Some(insert) = insert_ast {
+                let layout = stmt.inner.parsed.bind_layout.clone();
+                match self.drive_insert_batch(authorized, &insert, rows, &layout) {
+                    Ok(affected) => affected_total = affected,
+                    Err(batch_failure) => failure = Some(batch_failure),
+                }
+            } else {
+                for (index, args) in rows.iter().enumerate() {
+                    // Executor fairness across long batches (G): each row is
+                    // one statement generation, so cancellation is observed
+                    // inside the row in flight when the break lands, but the
+                    // loop itself must yield or the wire task never gets to
+                    // read the break packet off the socket in the first place.
+                    if index % 256 == 0 && index != 0 {
+                        std::thread::yield_now();
                     }
-                    Err(error) => {
-                        failure = Some(crate::prepared::BatchFailure { row: index, error });
-                        break;
+                    match self.run_batch_row(&permit, authorized, stmt, args) {
+                        Ok(affected) => {
+                            affected_total = affected_total.saturating_add(affected);
+                            self.notify_first_batch_write(index);
+                        }
+                        Err(error) => {
+                            failure = Some(crate::prepared::BatchFailure { row: index, error });
+                            break;
+                        }
                     }
                 }
             }
@@ -1320,6 +1511,7 @@ impl Session {
                     return Err(crate::prepared::BatchFailure { row: 0, error });
                 }
                 self.saved_stat_churn = None;
+                self.note(AdmissionEvent::Executed);
                 if autocommit && let Err(error) = self.commit() {
                     return Err(crate::prepared::BatchFailure { row: 0, error });
                 }
@@ -1341,45 +1533,23 @@ impl Session {
     /// the caller's batch-frame rollback, matching per-row dispatch exactly.
     fn drive_insert_batch(
         &mut self,
-        stmt: &crate::prepared::Prepared,
+        authorized: &Authorized<'_>,
         insert: &sqlparser::ast::Insert,
         rows: &[Vec<Value>],
         layout: &crate::params::BindLayout,
     ) -> Result<u64, crate::prepared::BatchFailure> {
-        // The per-row dispatch validation gates, hoisted: they are
-        // per-statement constants, so one check covers the whole batch.
-        let validation = (|| {
-            let compiled = &stmt.inner;
-            if !std::sync::Arc::ptr_eq(&compiled.engine, &self.engine.inner) {
-                return Err(DbError::Internal(
-                    "prepared statement belongs to a different engine; forked template children and other databases must prepare their own handles".into(),
-                ));
-            }
-            if compiled.fingerprint.dialect != self.config.dialect
-                || compiled.fingerprint.schema != self.config.schema
-                || compiled.fingerprint.empty_string_as_null != self.config.empty_string_as_null
-            {
-                return Err(DbError::Unsupported(
-                    "prepared statement was compiled under a different session context (dialect, schema or empty-string policy); re-prepare it".into(),
-                ));
-            }
-            Ok(())
-        })();
-        if let Err(error) = validation {
-            return Err(crate::prepared::BatchFailure { row: 0, error });
-        }
+        // The handle was validated and the batch authorized for this cut by
+        // `execute_batch`; those per-statement constants cover every row.
         let pinned = self
             .pinned_catalog
             .clone()
             .unwrap_or_else(|| self.engine.inner.catalog.pin());
-        if stmt.inner.generation != pinned.generation() {
+        if !authorized.covers(&pinned) {
             return Err(crate::prepared::BatchFailure {
                 row: 0,
-                error: DbError::Internal(format!(
-                    "stale prepared statement: compiled at catalog generation {} but the transaction pins {}; re-prepare and re-describe",
-                    stmt.inner.generation,
-                    pinned.generation()
-                )),
+                error: DbError::Internal(
+                    "batch was authorized against a different catalog cut".into(),
+                ),
             });
         }
         let program = crate::dml::InsertProgram::compile(&pinned, &self.config, insert).map_err(
@@ -1697,6 +1867,7 @@ impl Session {
 
     fn execute_statement(
         env: &StatementEnv<'_>,
+        authorized: &Authorized<'_>,
         txn: &mut Transaction,
         sequence_currval: &mut crate::seqproj::SequenceCurrval,
         parsed: &ParsedStatement,
@@ -1707,12 +1878,18 @@ impl Session {
         let engine = env.engine;
         let config = env.config;
         let catalog_state = env.catalog;
+        // Execution requires the token of the cut it runs on.
+        if !authorized.covers(catalog_state) {
+            return Err(DbError::Internal(
+                "statement was authorized against a different catalog cut".into(),
+            ));
+        }
         // Statement-level read consistency (P3.1.3): scan operators read one
         // frozen position captured at statement start; the capture is lazy per
         // branch so the simple OLTP fast path (which scans directly) does not
         // pay for it. Writes the statement itself performs never feed back
         // into its scans.
-        let triggers = SessionTriggers { env };
+        let triggers = SessionTriggers { env, authorized };
         let write_env = crate::dml::WriteEnv {
             storage: &engine.inner.storage,
             catalog: catalog_state,

@@ -3,12 +3,16 @@
 //! They read or change session state rather than data, so they are parsed
 //! with `sqlparser` and answered here instead of going through the planner.
 
-use sqlparser::ast::{Expr, ObjectName, Set, Statement, Use};
+use sqlparser::ast::{
+    Expr, ObjectName, Set, ShowStatementIn, ShowStatementInClause, ShowStatementOptions,
+    Statement, Use,
+};
 use sqlparser::dialect::MySqlDialect;
 use sqlparser::parser::Parser;
 use trixdb_core::{ColumnMeta, DataType, DbError, Row, Value};
 
-use super::Session;
+use super::{AdmissionEvent, Session};
+use crate::parser::ParsedStatement;
 use crate::prepared::{Execution, Outcome, QueryCursor, SessionStatus};
 
 fn first_keyword(sql: &str) -> String {
@@ -53,7 +57,8 @@ impl Session {
         if statements.len() != 1 {
             return Ok(None);
         }
-        match statements.remove(0) {
+        let statement = statements.remove(0);
+        match statement {
             Statement::Set(Set::SingleAssignment {
                 variable, values, ..
             }) => {
@@ -130,14 +135,36 @@ impl Session {
                 names,
                 ..
             } => {
-                for name in &names {
-                    self.drop_database(name, if_exists)?;
-                }
+                // One name only, as in MariaDB and MySQL (error 1064). Nothing
+                // has been committed or dropped when this is refused.
+                let [name] = names.as_slice() else {
+                    return Err(DbError::Syntax(
+                        "DROP DATABASE takes exactly one database name".into(),
+                    ));
+                };
+                self.drop_database(name, if_exists)?;
                 Ok(Some(self.session_done()))
             }
             Statement::ExplainTable { table_name, .. } => {
-                let target = name_text(&table_name);
-                self.execute(&format!("SHOW COLUMNS FROM {target}"), &[]).map(Some)
+                // DESCRIBE is SHOW COLUMNS: build that statement from the name
+                // as parsed (quoting kept) and run it through the shared driver.
+                let sql = format!("SHOW COLUMNS FROM {table_name}");
+                let show = Statement::ShowColumns {
+                    extended: false,
+                    full: false,
+                    show_options: ShowStatementOptions {
+                        show_in: Some(ShowStatementIn {
+                            clause: ShowStatementInClause::FROM,
+                            parent_type: None,
+                            parent_name: Some(table_name),
+                        }),
+                        starts_with: None,
+                        limit: None,
+                        limit_from: None,
+                        filter_position: None,
+                    },
+                };
+                self.execute_synthetic(ParsedStatement::synthetic(show, &sql)).map(Some)
             }
             _ => Ok(None),
         }
@@ -176,12 +203,19 @@ impl Session {
             .unwrap_or(Value::Null))
     }
 
-    /// `CREATE DATABASE`: register a namespace. MySQL DDL commits implicitly.
+    /// `CREATE DATABASE`: register a namespace. A schema is a user here, so a
+    /// restricted session needs `CREATE USER`. MySQL DDL commits implicitly,
+    /// and it does so even when the statement is then refused or finds the
+    /// database in place; a read-only refusal comes first and commits nothing.
     fn create_database(&mut self, name: &ObjectName, if_not_exists: bool) -> Result<(), DbError> {
         let schema = crate::ident::object_last_name(name, crate::Dialect::MySql)?;
-        if self.txn.is_some() {
-            self.commit()?;
-        }
+        let permit = self.admit(crate::effects::Effects::schema())?;
+        self.precommit_for_namespace_ddl()?;
+        // Existence check and registration happen under exclusive schema
+        // admission on a fresh cut, so nothing can appear in between.
+        let admission = self.engine.inner.schema_admission.clone().write_owned();
+        let live = self.engine.catalog().pin();
+        let _authorized = self.authorize_system(&permit, &live, Some("CREATE USER"))?;
         if self.mysql_database_exists(&schema) {
             if if_not_exists {
                 return Ok(());
@@ -191,25 +225,34 @@ impl Session {
                 message: format!("Can't create database '{}'; database exists", schema.to_lowercase()),
             });
         }
+        self.note(AdmissionEvent::FirstEffect);
+        self.note(AdmissionEvent::NamespaceWrite);
         crate::catalog::ensure_namespace_registered(
             self.engine.storage(),
             self.engine.catalog(),
             &schema,
         )?;
+        drop(admission);
+        self.note(AdmissionEvent::Executed);
         Ok(())
     }
 
-    /// `DROP DATABASE`. Only an empty namespace is dropped, in one validated
-    /// catalog mutation. Dropping a populated one would need every table, view,
-    /// index, trigger, grant and dependency removed atomically; the earlier
-    /// implementation issued one committing DROP per object, so a failure in
-    /// the middle left a half-dropped database. It is refused until G38 can do
-    /// it atomically (see review/architecture-v2/results/G02.md).
+    /// `DROP DATABASE` (one name; `DROP USER` for a restricted session). Only
+    /// an empty namespace is dropped, in one validated catalog mutation.
+    /// Dropping a populated one would need every table, view, index, trigger,
+    /// grant and dependency removed atomically; the earlier implementation
+    /// issued one committing DROP per object, so a failure in the middle left a
+    /// half-dropped database. It is refused until G38 can do it atomically (see
+    /// review/architecture-v2/results/G02.md). The emptiness check and the
+    /// deletion run under exclusive schema admission on one fresh cut, so a
+    /// concurrent CREATE TABLE cannot slip in between.
     fn drop_database(&mut self, name: &ObjectName, if_exists: bool) -> Result<(), DbError> {
         let schema = crate::ident::object_last_name(name, crate::Dialect::MySql)?;
-        if self.txn.is_some() {
-            self.commit()?;
-        }
+        let permit = self.admit(crate::effects::Effects::schema())?;
+        self.precommit_for_namespace_ddl()?;
+        let admission = self.engine.inner.schema_admission.clone().write_owned();
+        let live = self.engine.catalog().pin();
+        let authorized = self.authorize_system(&permit, &live, Some("DROP USER"))?;
         if !self.mysql_database_exists(&schema) || schema.eq_ignore_ascii_case("information_schema") {
             if if_exists {
                 return Ok(());
@@ -220,7 +263,7 @@ impl Session {
             });
         }
         let holds_objects = {
-            let state = self.engine.catalog().pin();
+            let state = authorized.cut();
             state.views().any(|v| v.schema == schema) || state.tables().any(|t| t.schema == schema)
         };
         if holds_objects {
@@ -237,10 +280,23 @@ impl Session {
             self.config.schema = "DEFAULT".into();
             self.namespace_ensured = false;
         }
+        self.note(AdmissionEvent::FirstEffect);
         crate::catalog::commit_metadata_mutation(self.engine.storage(), Some(self.engine.catalog()), |txn| {
             crate::catalog::delete_namespace_in_txn(txn, &schema);
             Ok(())
         })?;
+        drop(admission);
+        self.note(AdmissionEvent::Executed);
+        Ok(())
+    }
+
+    /// MySQL DDL commits what is pending before it runs, whatever happens to
+    /// it next.
+    fn precommit_for_namespace_ddl(&mut self) -> Result<(), DbError> {
+        if self.txn.is_some() {
+            self.note(AdmissionEvent::PreCommit);
+            self.commit()?;
+        }
         Ok(())
     }
 

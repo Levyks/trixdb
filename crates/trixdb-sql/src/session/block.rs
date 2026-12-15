@@ -106,33 +106,35 @@ impl Session {
     }
 
     /// `DBMS_STATS.GATHER_TABLE_STATS`: the same collection `ANALYZE` runs.
-    /// It changes no data, so read-only sessions may run it.
+    /// The statistics are published in memory and nothing is written to
+    /// storage, so read-only sessions may run it.
     fn gather_table_stats(&mut self, schema: &str, name: &str) -> Result<(), DbError> {
+        let permit = self.admit(crate::effects::Effects::read())?;
         self.ensure_txn()?;
         let catalog = self
             .pinned_catalog
             .clone()
             .unwrap_or_else(|| self.engine.inner.catalog.pin());
         let (schema, name) = catalog.resolve_object_name(schema, name);
-        let live = self.engine.inner.catalog.pin();
-        let allowed = !self.restricted
-            || schema == self.config.user
-            || crate::security::Access::of(&live, &self.config.user)
-                .is_some_and(|access| access.has_system("ANALYZE ANY"));
-        let Some(table) = catalog.table(&schema, &name).filter(|_| allowed) else {
-            return Err(DbError::Oracle {
-                code: 20000,
-                message: format!(
-                    "Unable to analyze TABLE \"{schema}\".\"{name}\", insufficient privileges or does not exist"
-                ),
-            });
+        let authorized = self.authorize_statistics(&permit, &catalog, &schema, &name)?;
+        let Some(table) = catalog.table(&schema, &name) else {
+            return Err(admission::statistics_denied(&schema, &name));
         };
+        self.publish_statistics(&authorized, &table)
+    }
+
+    fn publish_statistics(
+        &mut self,
+        authorized: &admission::Authorized<'_>,
+        table: &Arc<crate::catalog::TableDef>,
+    ) -> Result<(), DbError> {
+        let catalog = authorized.cut();
         let cancel = self
             .block_cancel
             .clone()
             .unwrap_or_else(crate::cancel::Cancel::never);
         let txn = self.txn.as_mut().expect("transaction ensured");
-        let gathered = crate::statistics::gather(txn, &catalog, &table, &cancel)?;
+        let gathered = crate::statistics::gather(txn, catalog, table, &cancel)?;
         catalog.statistics().publish(table.id, gathered);
         Ok(())
     }

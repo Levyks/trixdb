@@ -14,6 +14,7 @@ pub mod datetime;
 pub mod ddl;
 pub mod dialect;
 pub mod dml;
+pub mod effects;
 pub mod executor;
 pub mod expr;
 pub mod ident;

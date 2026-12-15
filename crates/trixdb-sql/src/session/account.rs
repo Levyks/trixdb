@@ -85,43 +85,14 @@ impl Session {
         Ok(())
     }
 
-    /// Refuse a statement a restricted user may not run. Objects are those of
-    /// `pinned`; grants are the committed ones, so a revoke applies at once.
-    pub(super) fn authorize(
-        &self,
-        pinned: &crate::catalog::CatalogState,
-        parsed: &crate::parser::ParsedStatement,
-    ) -> Result<(), DbError> {
-        if !self.restricted {
-            return Ok(());
-        }
-        let live = self.engine.inner.catalog.pin();
-        let catalog = pinned.with_security_of(&live);
-        let context = crate::config::CreationContext::capture(&self.config);
-        match &parsed.extension {
-            Some(extension) => crate::security::authorize_extension(
-                &catalog,
-                &self.config.user,
-                extension,
-                &parsed.original_sql,
-                &context,
-            ),
-            None => crate::security::authorize(
-                &catalog,
-                &self.config.user,
-                &parsed.statement,
-                &context,
-            ),
-        }
-    }
-
     pub(super) fn execute_account(
         &mut self,
+        permit: &Permit,
         statement: &AccountStatement,
     ) -> Result<(), DbError> {
         match statement {
             AccountStatement::AlterSession(setting) => self.alter_session(setting),
-            _ => self.execute_account_ddl(statement),
+            _ => self.execute_account_ddl(permit, statement),
         }
     }
 
@@ -166,7 +137,12 @@ impl Session {
         Ok(())
     }
 
-    fn execute_account_ddl(&mut self, statement: &AccountStatement) -> Result<(), DbError> {
+    fn execute_account_ddl(
+        &mut self,
+        permit: &Permit,
+        statement: &AccountStatement,
+    ) -> Result<(), DbError> {
+        self.note(AdmissionEvent::PreCommit);
         self.commit()?;
         let admission = self.engine.inner.schema_admission.clone().write_owned();
         self.ensure_txn()?;
@@ -175,10 +151,20 @@ impl Session {
             .pinned_catalog
             .clone()
             .unwrap_or_else(|| self.engine.inner.catalog.pin());
+        // The cut is fresh under exclusive admission. Which account change the
+        // user may make is decided against it inside `apply`.
+        let authorized = match self.authorize_system(permit, &pinned, None) {
+            Ok(token) => token,
+            Err(error) => {
+                self.discard_ddl_private_txn();
+                return Err(error);
+            }
+        };
+        self.note(AdmissionEvent::FirstEffect);
         let txn = self.txn.as_mut().expect("transaction ensured");
         let partitions = match crate::account::apply(
             txn,
-            &pinned,
+            authorized.cut(),
             &self.config,
             self.restricted,
             statement,
