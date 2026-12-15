@@ -4,11 +4,9 @@ TrixDB is a pure-Rust embedded OLTP SQL database with an Oracle-compatible TNS/T
 
 ## Workspace layout
 
-- `crates/trixdb-core`: canonical `Value`, `DataType`, `Row`, `ColumnMeta`, partition metadata, and `DbError` / protocol error-code mapping.
-- `crates/trixdb-storage`: order-preserving key codec, `OrderedKv` implementations (`InMemoryKv`, `RedbKv`), MVCC transaction merge, savepoints, and group commit.
-- `crates/trixdb-sql`: catalog, Oracle-dialect parsing/binding/planning/execution, transactions, virtual dictionary tables, interval partitioning and retention.
-- `crates/trixdb-server-tns`: thin conversion/session adapter between `trixdb-sql` and the sibling `tnswire` crate.
-- `crates/trixdb`: embedded facade (`Database::open`, `Database::in_memory`, sessions, `serve_tns`).
+- `trixdb-core`, `trixdb-storage`, `trixdb-catalog` and `trixdb-rowstore` hold shared types, storage, catalog and row access.
+- `trixdb-dialect-oracle`, `trixdb-dialect-mysql`, `trixdb-ir`, `trixdb-planner`, `trixdb-executor` and `trixdb-engine` are partially extracted. Follow real callers in `trixdb-sql`, which still owns substantial binding, planning, execution and session code.
+- `trixdb` is the embedded facade. `trixdb-server-tns` and `trixdb-server-mysql` are the wire adapters. `trixdb-difftest` contains the comparison harness.
 
 ## Hard rules
 
@@ -20,7 +18,7 @@ TrixDB is a pure-Rust embedded OLTP SQL database with an Oracle-compatible TNS/T
 
 ## Current assignment through G20
 
-[Source implementation plan](review/architecture-v2/THROUGH-G20.md) and [live record](review/architecture-v2/results/THROUGH-G20.md) control this pass. Grok implements directly from `6e61bfe`. Follow [production paths](review/architecture-v2/results/INTEGRATION.md) from actual callers and retain working prior changes. No Cargo commands, wrappers, metadata, dependency checker, compilers, builds, tests, benchmarks, formatting tools, servers or Docker. Use Git, file edits and source searches. The old progress checker accepted disconnected code and cannot establish completion. Breaking API changes and temporary build failures are accepted. Preserve real production behavior and replace owners in place. Defer all execution to a separate stabilization assignment.
+[Source implementation plan](review/architecture-v2/THROUGH-G20.md) and [live record](review/architecture-v2/results/THROUGH-G20.md) control this pass. Continue directly from `1f7e57a` or its descendants. Prefer one maintainable implementation per responsibility. Remove superseded paths, compatibility shims and campaign-specific naming as consumers migrate. Follow [production paths](review/architecture-v2/results/INTEGRATION.md) from actual callers and retain working prior changes. No Cargo commands, wrappers, metadata, dependency checker, compilers, builds, tests, benchmarks, formatting tools, servers or Docker. Use Git, file edits and source searches. The old progress checker accepted disconnected code and cannot establish completion. Breaking API changes and temporary build failures are accepted. Preserve real production behavior and replace owners in place. Defer all execution to a separate stabilization assignment.
 
 ## Verification after the source pass
 

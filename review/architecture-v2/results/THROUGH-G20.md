@@ -2,22 +2,21 @@
 
 [Current plan](../THROUGH-G20.md) · [Production paths](INTEGRATION.md) · [Opening record](RECOVERY-G04.md) · [Extraction map](EXTRACTION-MAP.md)
 
-**Resume here** — G07 harness source defects from the `cd6c484` handoff are edited and not checked. Checked boxes remain 24 of 70. Next action is G20.A/B backpressure, cancellation, and worker-exit settlement on both protocols, beyond the MySQL channel of depth 2. Do not run Cargo. G07.A–D stay open: no measurement was run.
+## Resume from the source review of `1f7e57a`
 
-## Checkpoint handoff at `cd6c484`
+**18 of 70 accepted at the last independent baseline.** Six additional claims from `1cfb1e2` need another pass, alongside 46 already open items. The six unchecked entries retain the author's original traces as leads. Replace those notes when the entire letter is defensible. All three focused runs remain OPEN. This is a source review, with no new runtime results.
 
-- **Progress.** 24 of 70 (34%). The original 18 stay accepted: R1, 3A–3D, 4A–4E, G06.A–D, G08.A, G09.A–C. This campaign checked six more: G05.C, G11.C, G12.C, G18.C, G19.B, G20.C. The G05–F4 list in this file has 14 `[x]` marks; the other 10 of the 24 sit in the earlier R/3/4 set. Nothing else is checked.
+Begin with the second execution of a prepared point read and the cursor that outlives its statement. Follow the [current plan](../THROUGH-G20.md) through F4. Update this paragraph with the next concrete change at each handoff. See [production paths](INTEGRATION.md) for the work worth keeping. `c8f0a86` changed the harness and `1f7e57a` committed the root lockfile and SQL corpus. Preserve them. Inspect actual Git status before touching other files.
+
+## Historical checkpoint at `1cfb1e2`
+
+The following notes describe earlier revisions. Current scope, open items and worktree instructions are above. The original 70/70 self-assessment is available at `6e61bfe` and was withdrawn because F1 included unreachable paths.
+
 - **What landed, in order.** `89d2d05` wires prepared point reads, `publish_visible_row` / `remove_visible_row`, typed NULL binds, shutdown that waits on worker guards, and `upgrade_catalog_copy` of every live user partition. `24d8a53` moves join, window, aggregate, and hierarchy operators into `trixdb-executor`; `build_query_executor` is the production constructor. `48bc187` routes in-place payload rewrites through `rewrite_visible_payload` and deletes the unused unified mutation helpers. `8b50101` makes `Session::txn_scope` `trixdb_core::TxnState`. `c5e8128` puts SQL savepoints and `Session::reset` on that state. `5b106b0` routes stored keys and declared probes through `Domain::canonical_key`. `8f95c0f` routes grouping, distinct, and join hashes through `Domain::hash_grouped` / `eq_grouped`, routes `mysql_type::enforce` through `Domain::enforce`, and sends prepared primary-key reads through `trixdb_sql::compile_and_execute_plan`.
 - **Production path at this commit.** `Database::session_with` → `Session::prepare` → `execute_prepared_inner` → `execute_statement`. A primary-key point read calls `simple_plan::try_execute_direct_point` → `program_exec::execute_primary_key` → `compile_and_execute_plan` → `execute_program` (`PkGet`) → `read_row_bytes_with`. The engine function is a one-line delegate to the sql function. Unique indexes, index ranges, joins, windows, and aggregates stay on the volcano operators. `execute_program` still implements only `PkGet`, `Scan`, `FilterProject`, and `GuardedChoice`. Do not send the rest of SQL into that interpreter. Do not check G10 or G16.
 - **Left open.** G05.A/B, G07.A–D, G08.B/C, G10.A–C, G11.A/B/D, G12.A/B/D, G13.A–C, G14.A–D, G15.A–C, G16.A–D, G17.A–D, G18.A/B, G19.A/C/D, G20.A/B, F1–F4. `LanguageState` is still unused. The statement pipeline stays in `dml.rs`. Three-valued compare is still `cmp_sql`.
 - **G07, source defects edited after this handoff, letters still open.** Already in source before that edit, so do not re-fix and do not check the letters: `bench/build.rs` rerun-if-changed plus lock hash, in-memory write backends, `instrument` off by default, pace `<= 0` bail, `catch_unwind`, allocator slot recycle, `Role::Client` on wire writes, `size=1m` as 1_000_000 rows, compare order alternation, release/`quick` refusal, and truncated-histogram refusal. The later edit separates those three workloads into role series, folds row checksums after the timed bracket, compares each wire-written row, skips the three environment aliases, and tags the measuring thread `Role::Harness` outside the allocator totals. No benchmark was run, so the letters stay open.
-- **G20, not started past the existing stream.** MySQL `stream_outcome` already uses a channel of depth 2, `FetchLimits`, session and byte caps, `ActiveWorkerGuard`, explicit `Eof`/`Failed`, and cancels the cursor when `blocking_send` fails. TNS pulls `fetch_bounded` with a byte cap and an idle timeout, and has no pending-batch credit. G20.A and G20.B stay open. G20.C stays checked. Next protocol work is credit, cancellation, and worker-exit settlement beyond that MySQL channel, on both listeners.
-- **Do not touch.** Sibling `../tnswire` (auth at `78f0860`). Dirty `Cargo.lock`. Untracked `crates/trixdb-sql/tests/corpus/` and `review/oracle/convert_sybil_corpus.py`, `validate_ported_corpus.py`. Do not run Cargo, tests, or benchmarks. Unrun regression files already in the tree: `crates/trixdb/tests/g19_typed_null.rs`, `g17_inplace_update.rs`, `g12_savepoint_reset.rs`, `g10_domain_key.rs`.
-
-18 items remain accepted. The 52 later self-assessments are reopened for source review. The implementation remains in the checkout. Reuse valid changes. Retrieve the prior claims with `git show 6e61bfe:review/architecture-v2/results/THROUGH-G20.md`. The old F1 trace is contradicted by the absence of callers of `compile_and_execute_plan` and `execute_unified_insert` at that revision.
-
-Use the four-line format in the [current plan](../THROUGH-G20.md) and link the appropriate trace in [INTEGRATION](INTEGRATION.md). Leave all three run lines OPEN until stabilization. The earlier handoff below describes `f96a9e6`. Its assignments and findings predate Gemini's partial integration.
-
+- **G20, not started past the existing stream.** MySQL `stream_outcome` already uses a channel of depth 2, `FetchLimits`, session and byte caps, `ActiveWorkerGuard`, explicit `Eof`/`Failed`, and cancels the cursor when `blocking_send` fails. TNS pulls `fetch_bounded` with a byte cap and an idle timeout, and has no pending-batch credit. G20.A and G20.B stay open. G20.C was subsequently reopened for worker accounting.
 ## Opus handoff at `f96a9e6`
 
 - **State.** Last source revision `6a1ccf7` (merges: ext-core `341c10b`, G04-W1 `cee6925`, G08 `6dd90b8`, G04 policy `a07c8d0`, ir-ops `25b7868`, G03 `d8cedde`, G07 `cf37e99`, G06 `9ec1067`, G09 `1aa03a0`; graph epoch 4 at `6a1ccf7`). The tnswire sibling `../tnswire` is on local branch `trixdb-v2` at `78f0860`. Incremental dev builds are re-enabled (`46dff19`). `cat-format` is an empty marker branch and G11 has no code. Checked: R1, 3A-3D, 4A-4E, G06.A-D, G08.A, G09.A-C (18 of 70; no round was run and G05 is unimplemented). Decisions D1-D12 are in [EXTRACTION-MAP.md](EXTRACTION-MAP.md) (that file is audit input as of `8edfd1c` plus the decisions, not evidence). Before editing, check `.git/MERGE_HEAD` and wait if a merge is in progress.
@@ -78,11 +77,12 @@ Items that need a live reference run before they can be claimed; until then they
 
 - [ ] **G05.A** Schema, setting and cross-session cases
 - [ ] **G05.B** One validity key against the pinned cut
-- [x] **G05.C** Execution slots, stale handles and bounded caches
+- [ ] **G05.C** Execution slots, stale handles and bounded caches
   - Path `Session::execute_statement` captures `capture_runtime_slots` → `capture_runtime_frame` onto `StatementEnv.slots`; `StatementEvalGuard::install` makes `BoundExpr::eval` build an `EvalCtx`; `eval_ctx` resolves binds, runtime slots, and nested scalar calls. Trigger bodies capture a nested frame in `SessionTriggers::run`.
   - Previous `eval_ctx` fell through to `eval(row, aggregate_values)`, and `capture_runtime_slots` had no caller. Stale-handle checks in `validate_handle` are unchanged.
   - Witness A prepared expression that reads a session slot or bind must change when the guard is removed; nested evaluation no longer drops the frame. `crates/trixdb/tests/g19_typed_null.rs` is unrun.
   - Review 89d2d05 SOURCE crates/trixdb-sql/src/expr/eval.rs eval_ctx
+  - Reopened at `1f7e57a`. The eval stack is thread-local and the guard ends at statement return. Follow delayed fetch and nested evaluation with two distinct bind sets. Check stale handles and cache budgets too.
 
 ## [G06 — Build the equivalence matrix](../G06.md)
 
@@ -154,22 +154,24 @@ Items that need a live reference run before they can be claimed; until then they
 
 - [ ] **G11.A** Existing format and version inventory
 - [ ] **G11.B** Stable encoding and provenance
-- [x] **G11.C** Inspection and copy-based upgrade
+- [ ] **G11.C** Inspection and copy-based upgrade
   - Path `trixdb_engine::upgrade_database_catalog` → `upgrade_catalog_copy` → `live_partition_ids` / `for_each_key` / `Catalog::read_state` → `dst_txn.commit` → `inspect_catalog`.
   - Previous The copy walked only partition zero and called a missing `scan_all`. That walk is gone.
   - Witness An incomplete destination is not committed. The source transaction never puts. Empty-destination refusal returns before the copy commit.
   - Review 89d2d05 SOURCE crates/trixdb-catalog/src/upgrade.rs upgrade_catalog_copy
+  - Reopened at `1f7e57a`. Destination probes cover source partition IDs only. Counts cannot establish a valid typed migration. Require a coherent cut, fresh staging, verified contents and normal reopen before exposure.
 - [ ] **G11.D** Catalog ownership, persistence and fork consistency
 
 ## [G12 — Split session state and transaction lifecycle](../G12.md)
 
 - [ ] **G12.A** Single owner for each session field
 - [ ] **G12.B** Transaction transitions
-- [x] **G12.C** Commit settlement and uncertainty
+- [ ] **G12.C** Commit settlement and uncertainty
   - Path `TransactionGuard::commit` → `Session::commit_outcome` → `CommitSettlement.durable` from `Storage::ordinary_commits_durable`. In-memory and non-immediate redb modes report false. `CommitOutcomeUnknown` and `RecoveryRequired` set `settled` and still return the error.
   - Previous `TransactionGuard` stored `durable: true` on construction. `Session::commit` still returns `Result<(), DbError>` and discards the flag; the guard is the receipt caller.
   - Witness An in-memory commit receipt has `durable == false` (`crates/trixdb/tests/g19_typed_null.rs`, unrun). An ordinary commit error leaves `settled` false so `Drop` rolls back.
   - Review 89d2d05 SOURCE crates/trixdb/src/lib.rs TransactionGuard::commit
+  - Reopened at `1f7e57a`. The durability flag improved. `TransactionGuard::drop` discards rollback errors. Trace cleanup failure observability, commit waiter ownership, uncertain outcomes and attempted reuse through every entry.
 - [ ] **G12.D** Pool reset and invalidation
 
 ## [G13 — Persist executable definition contexts](../G13.md)
@@ -209,20 +211,22 @@ Items that need a live reference run before they can be claimed; until then they
 
 - [ ] **G18.A** Builder and lifecycle contract
 - [ ] **G18.B** Session and statement ownership
-- [x] **G18.C** Guarded transactions and savepoints
+- [ ] **G18.C** Guarded transactions and savepoints
   - Path `TransactionGuard::execute` / `query` call `enforce_guard_sql` before `Session::execute`. `apply_autocommit_values` is the MySQL `SET` path; `Session::set_autocommit(bool)` is the guard's flag and does not commit. Savepoints still run `SAVEPOINT` / `ROLLBACK TO` on the owned session.
   - Previous Two inherent `set_autocommit` methods collided, and the guard hardcoded a durable receipt.
   - Witness Transaction-control SQL and implicit DDL fail closed inside the guard. The receipt's `durable` is the commit result, not a constant.
   - Review 89d2d05 SOURCE crates/trixdb/src/lib.rs TransactionGuard::commit
+  - Reopened at `1f7e57a`. `SavepointGuard::release` returns success after changing only a flag. Use session savepoint operations, bind guards to live scope identity and check implicit commits and nested calls.
 
 ## [G19 — Implement typed parameters and results](../G19.md)
 
 - [ ] **G19.A** Typed bind layout and borrowed values
-- [x] **G19.B** Parameter shapes and retention
+- [ ] **G19.B** Parameter shapes and retention
   - Path MySQL `on_execute` → `param_value` → `OwnedBind` → `Session::execute_prepared_typed` → `TypedNullGuard` → `check_typed_nulls` against `ParameterMeta.data_type`. Simple-plan comparisons fill that type via `SimpleSelectPlan::bind_data_types`. `params!` builds `Vec<OwnedBind>`.
   - Previous `Param::Null(Domain)` became `Value::Null` in `to_owned_value`, and the macro used that. `to_owned_value` remains for untyped callers and drops the domain.
   - Witness `prepared_point_read_rejects_text_null_for_numeric_key` in `crates/trixdb/tests/g19_typed_null.rs` (unrun). A text NULL against a numeric simple-plan bind must error before a read.
   - Review 89d2d05 SOURCE crates/trixdb-sql/src/session/execute.rs execute_prepared_typed
+  - Reopened at `1f7e57a`. The macro produces `Vec<OwnedBind>` while guarded and scalar calls still take `&[Value]`. Migrate every promised parameter shape and check typed NULL retention through deferred fetch.
 - [ ] **G19.C** Result classification and cardinality
 - [ ] **G19.D** Bounded cursor fetch and row lifetime
 
@@ -230,11 +234,12 @@ Items that need a live reference run before they can be claimed; until then they
 
 - [ ] **G20.A** Connection ownership and worker limits
 - [ ] **G20.B** Byte and row backpressure on both protocols
-- [x] **G20.C** Actual status, cancellation and shutdown settlement
+- [ ] **G20.C** Actual status, cancellation and shutdown settlement
   - Path MySQL `MysqlHandle::shutdown` notifies admission to stop, waits `grace` for connection tasks, signals `force` only after that, `abort_all` only then, then polls `active_workers` until the `ActiveWorkerGuard`s drop. TNS `TnsHandle::shutdown` waits on its worker counter after `server.shutdown`. A MySQL stream without `StreamEvent::Eof` calls `finish_error`.
   - Previous The accept loop called `abort_all` as soon as admission stopped, and shutdown treated the task timeout as settlement.
   - Witness `outstanding_workers` after shutdown is the count still inside `spawn_blocking`, not the count at the stop signal. A timed-out report stays `timed_out` when workers remain.
   - Review 89d2d05 SOURCE crates/trixdb-server-mysql/src/lib.rs MysqlHandle::shutdown
+  - Reopened at `1f7e57a`. TNS sleeps inside async shutdown and only logs remaining engine workers. Account for queued workers, timeout, actual status and abandoned streams on both protocols.
 
 ## Focused rounds deferred until stabilization
 

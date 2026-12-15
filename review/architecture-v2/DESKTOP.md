@@ -4,7 +4,7 @@ The `v2` branch contains the stopped agents' work. The historical pre-G03 checkp
 
 ## Preserve the existing sibling
 
-For the current desktop, leave `../tnswire` on its existing reviewed branch `trixdb-v2` at `78f0860` or its intended successor. Leave the three untracked items alone. Skip restoration when resuming there. The instructions below are only for an absent dependency on a new host.
+For the current desktop, leave `../tnswire` on its existing reviewed branch `trixdb-v2` at `78f0860` or its intended successor. Preserve any untracked work. The corpus and root lockfile were committed at `1f7e57a`. Skip restoration when resuming there. The instructions below are only for an absent dependency on a new host.
 
 Start at the TrixDB root on `v2`. Cargo resolves `../tnswire` by path even for a focused build. The separate repository is unchanged on its remote. This branch carries the [full sibling patch](results/artifacts/tnswire-v2.patch), the complete `git diff ff00f84 78f0860` that includes the long-heading change and the login-proof work. The earlier [long-heading-only patch](results/artifacts/tnswire-wire.patch) is kept as history. Use two sibling directories. Inspect an existing checkout before any changes.
 
@@ -33,16 +33,16 @@ Check the exit code after each command. If the existing sibling has unrelated ch
 
 ## Resume point
 
-Keep all changes at `6e61bfe`. Use the [Grok integration plan](THROUGH-G20.md), [source traces](results/INTEGRATION.md) and [live work record](results/THROUGH-G20.md). Reopen claims, preserve code and continue through G20. No Cargo or runtime checks.
+On the desktop, inspect `git status --short --branch`. On a clean `v2` tracking `origin/v2`, use `git pull --ff-only origin v2`. Preserve divergent or local work. The current [source plan](THROUGH-G20.md) starts with the [production paths](results/INTEGRATION.md) at `1f7e57a`. Use the [live record](results/THROUGH-G20.md) for subsequent resumes.
 
 ## Copy this prompt after pulling
 
 ```text
-/goal Finish TrixDB's production integration through G20 inclusive on branch v2. Start from 6e61bfe or its descendants. Read AGENTS.md, review/architecture-v2/THROUGH-G20.md and results/INTEGRATION.md under that directory. Follow the current plan over all earlier prompts. Work directly in the checkout, commit locally and continue across goals without pausing. Preserve existing code, untracked work and the local tnswire branch. No push.
+/goal Finish TrixDB's production implementation through G20 and F1–F4 on v2 in one continuous assignment. Read AGENTS.md and review/architecture-v2/{THROUGH-G20.md,results/INTEGRATION.md,results/THROUGH-G20.md}, then the full applicable goal specs. Use the current plan over older handoffs. Inspect the actual checkout. Preserve local work and the tnswire sibling. Commit locally as you go. No push.
 
-The previous agent achieved 70/70 on a textual checker while public queries still bypassed its new planner and executor. Keep useful work. Independently assess the 52 reopened claims against the full goal specs. Credit working code in place. Never treat the checker, a manifest edge, a re-export or a function with no real caller as proof.
+Start with the second execution of a prepared primary-key query. Replace per-call synthetic planning with reusable typed access and explicit execution state in the real production path. Never cache the first key. Trace fresh binds, overlapping cursors, selective decoding, invalidation and forced-generic parity. Then keep going through all 52 open items, including the six reopened claims. Do not stop between goals.
 
-Start by tracing Database::session_with -> Session::prepare -> execute_prepared_inner -> actual cursor and storage read. Make the first implementation commit migrate a real prepared primary-key read and its production consumer. Preserve optimized and generic strategies. Do not redirect all SQL to the incomplete parallel interpreter. Move the mature algorithms, integrate callers and retire duplicate owners. Continue through writes, session state, catalog and language boundaries, facade, both wire protocols, tooling and F1–F4. Fix the unsafe upgrade and false durability receipt.
+Prioritize correctness, performance, maintainability and extensibility over speed. Explain consequential tradeoffs. Keep proven algorithms, break APIs in place, migrate every caller and delete superseded paths. No compatibility layers, v2 product names, fake metadata, pass-through architecture or silent success. Review both success and failure paths. Write regression cases. Record the real caller, consumed result, retired path, deferred assertion and source commit for each completed item. Recheck the assembled product from public entry points.
 
-Zero Cargo commands including metadata, tree and wrappers. No compilers, tests, linters, benchmarks, Docker or verification runs, even at the end. Build breakage is acceptable. Missing implementation stays in scope. Use Git and source inspection. Record real callers, consumed results, retired paths and deferred assertions as you work. Resume from the earliest open dependency after compaction. Stop before G21. Report source-only progress honestly and never claim completion with open implementation gaps.
+Source only, even at the end. No Cargo of any kind, compiler tooling, builds, tests, linters, benchmarks, servers, Docker or audit scripts. Fix visible defects. Keep verification OPEN. Resume after compaction from the live record. Stop before G21. Report remaining risks and precise gaps honestly.
 ```
