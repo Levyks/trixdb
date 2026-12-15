@@ -388,7 +388,7 @@ impl Session {
             ContextFingerprint, ParameterMeta, Prepared, ResultColumn, StatementKind,
         };
 
-        if self.config.dialect == crate::Dialect::Oracle && crate::plsql::is_plsql_block(sql) {
+        if self.config.dialect == trixdb_core::Dialect::Oracle && crate::plsql::is_plsql_block(sql) {
             return Err(DbError::Unsupported(
                 "PL/SQL blocks are direct-only and cannot be prepared; execute them as text".into(),
             ));
@@ -448,7 +448,7 @@ impl Session {
                     instr: None,
                     // Describe probes never pull a row; cancellation is
                     // irrelevant and the token is inert.
-                    cancel: crate::cancel::Cancel::never(),
+                    cancel: trixdb_core::cancel::Cancel::never(),
                     subquery_outer: None,
                     outer_used_out: None,
                     storage: Some(self.engine.inner.storage.clone()),
@@ -548,7 +548,7 @@ impl Session {
 /// depend on literal form (e.g. `ORDER BY 1`, arithmetic, typed literals, subqueries).
 pub(super) fn try_normalize_literals(
     sql: &str,
-    dialect: crate::Dialect,
+    dialect: trixdb_core::Dialect,
     empty_string_as_null: bool,
 ) -> Option<(String, Vec<Value>)> {
     if sql.len() > 8192 {
@@ -642,7 +642,7 @@ pub(super) fn try_normalize_literals(
             i += 1; // consume closing '\''
             if expect_rhs_literal
                 && in_where
-                && !(dialect == crate::Dialect::MySql && has_backslash)
+                && !(dialect == trixdb_core::Dialect::MySql && has_backslash)
                 && next_is_conj_or_end(i)
             {
                 let raw = &sql[start + 1..content_end];
@@ -660,7 +660,7 @@ pub(super) fn try_normalize_literals(
                 if binds.len() > 32 {
                     return None;
                 }
-                if dialect == crate::Dialect::Oracle {
+                if dialect == trixdb_core::Dialect::Oracle {
                     use std::fmt::Write;
                     let _ = write!(&mut out, ":{}", binds.len());
                 } else {
@@ -717,7 +717,7 @@ pub(super) fn try_normalize_literals(
                 if binds.len() > 32 {
                     return None;
                 }
-                if dialect == crate::Dialect::Oracle {
+                if dialect == trixdb_core::Dialect::Oracle {
                     use std::fmt::Write;
                     let _ = write!(&mut out, ":{}", binds.len());
                 } else {

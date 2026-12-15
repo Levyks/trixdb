@@ -31,7 +31,7 @@ default = ["redb"]
 redb = ["trixdb-storage/redb"]
 # Enables per-session planner controls and execution counters used by the
 # differential correctness suite. Off by default; production API unchanged.
-test-support = []
+test-support = ["trixdb-core/test-support"]
 join-profile = ["trixdb-storage/join-profile"]
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]

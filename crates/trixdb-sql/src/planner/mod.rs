@@ -78,7 +78,7 @@ pub struct ReadContext<'a, 't> {
     pub instr: Option<std::sync::Arc<crate::controls::PlanInstrumentation>>,
     /// Cooperative cancellation token for the executing statement. Scan and
     /// blocking operators poll it at least every 256 examined rows.
-    pub cancel: crate::cancel::Cancel,
+    pub cancel: trixdb_core::cancel::Cancel,
     /// Correlation context for planning a scalar subquery body: the outer
     /// scope references cascade into, plus the row values to substitute as
     /// literals (None = probe planning, which substitutes NULL purely for
@@ -665,7 +665,7 @@ pub(crate) struct QueryColumnUsage {
 /// Collect every column reference in the query before binding.
 pub(crate) fn analyze_query_column_usage(
     query: &Query,
-    dialect: crate::Dialect,
+    dialect: trixdb_core::Dialect,
 ) -> QueryColumnUsage {
     let mut usage = QueryColumnUsage::default();
     if let SetExpr::Select(select) = query.body.as_ref() {
@@ -893,7 +893,7 @@ pub fn object_name_parts(
 
 pub fn object_name_parts_for_dialect(
     name: &sqlparser::ast::ObjectName,
-    dialect: crate::Dialect,
+    dialect: trixdb_core::Dialect,
 ) -> Result<Vec<String>, DbError> {
     let mut out = Vec::new();
     for part in &name.0 {

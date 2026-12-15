@@ -11,7 +11,7 @@ use crate::catalog::{TableDef, scan_partitions_visible};
 use crate::config::SessionConfig;
 use crate::executor::{JoinType, SortKey};
 use crate::expr::{BoundExpr, Scope, child_exprs};
-use crate::numeric::NumericDomain;
+use trixdb_core::numeric::NumericDomain;
 use crate::rowstore::{AccessDecision, LazyScan, ScanOrderKey, UniqueKey};
 
 use super::bind::collect_ast_conjuncts;

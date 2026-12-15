@@ -17,7 +17,8 @@ use crate::security::{
     Privilege, SYS_ID, SYSTEM_PRIVILEGES, decode_grant_key, encode_principal, grant_key,
     principal_key,
 };
-use crate::{Dialect, SessionConfig};
+use trixdb_core::Dialect;
+use crate::SessionConfig;
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum AccountStatement {

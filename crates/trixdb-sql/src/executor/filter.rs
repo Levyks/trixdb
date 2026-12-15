@@ -414,7 +414,7 @@ pub struct ScalarSubqueryRuntime {
     pub config: crate::SessionConfig,
     pub binds: Vec<Value>,
     pub layout: crate::params::BindLayout,
-    pub cancel: crate::cancel::Cancel,
+    pub cancel: trixdb_core::cancel::Cancel,
 }
 
 /// One scalar subquery captured in a projection: the original query AST

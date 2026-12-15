@@ -7,7 +7,7 @@ use trixdb_core::{ColumnMeta, DataType, DbError, Row, Value};
 use trixdb_storage::profile::{Phase, timed};
 
 use crate::expr::BoundExpr;
-use crate::numeric::{
+use trixdb_core::numeric::{
     NumericDomain, domain_value_cmp,
 };
 use super::{

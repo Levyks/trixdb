@@ -3,7 +3,6 @@
 pub use trixdb_ir as ir;
 
 pub mod auth;
-pub mod cancel;
 pub mod account;
 pub mod password;
 pub mod catalog;
@@ -13,7 +12,6 @@ pub mod config;
 pub mod consistency;
 pub mod constraints;
 pub mod controls;
-pub mod datetime;
 pub mod ddl;
 pub mod dialect;
 pub mod dml;
@@ -23,7 +21,6 @@ pub mod expr;
 pub mod ident;
 mod json_clause;
 pub mod keyutil;
-pub mod numeric;
 pub mod params;
 pub mod parser;
 pub mod partition;
@@ -45,6 +42,6 @@ pub mod security;
 pub mod sysrel;
 
 pub use prepared::{Execution, MutationResult, Outcome, QueryCursor, StatementKind};
-pub use config::{Dialect, EngineOptions, SessionConfig};
+pub use config::{EngineOptions, SessionConfig};
 pub use controls::{PlanControls, PlanStats, PlanStatsSnapshot};
 pub use session::{Engine, IsolationLevel, Session};

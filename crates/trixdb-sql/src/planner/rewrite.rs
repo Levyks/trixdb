@@ -19,7 +19,7 @@ use sqlparser::ast::{
 use trixdb_core::DbError;
 
 use super::{ReadContext, object_name_parts, resolve_schema_name};
-use crate::Dialect;
+use trixdb_core::Dialect;
 use crate::ident::normalize_ident;
 
 fn ora(code: u32, message: &str) -> DbError {

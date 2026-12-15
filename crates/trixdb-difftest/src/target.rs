@@ -166,7 +166,7 @@ fn family(data_type: &DataType) -> &'static str {
 }
 
 pub fn interval_ds(micros: i64) -> String {
-    let text = trixdb_sql::datetime::interval_ds_to_string(micros);
+    let text = trixdb_core::datetime::interval_ds_to_string(micros);
     match text.split_once('.') {
         Some((head, fraction)) => format!("{head}.{fraction:0<6}"),
         None => format!("{text}.000000"),
@@ -190,7 +190,7 @@ fn embedded_value(value: &Value, data_type: &DataType) -> String {
             utc_micros,
             offset_minutes,
         } => micros_text(utc_micros + i64::from(*offset_minutes) * 60_000_000),
-        Value::IntervalYm(months) => trixdb_sql::datetime::interval_ym_to_string(*months),
+        Value::IntervalYm(months) => trixdb_core::datetime::interval_ym_to_string(*months),
         // A default-precision interval column shows six fraction digits.
         Value::IntervalDs(micros) => interval_ds(*micros),
         #[allow(unreachable_patterns)]

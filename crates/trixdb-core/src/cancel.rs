@@ -16,7 +16,7 @@ use std::sync::atomic::AtomicI64;
 
 /// Shared state of one statement generation.
 #[derive(Debug)]
-pub(crate) struct CancelFlag {
+pub struct CancelFlag {
     cancelled: AtomicBool,
     /// Polls remaining before the generation cancels itself. Only a test
     /// control arms it (see [`CancelHandle::cancel_after_polls`]); absent from
@@ -35,7 +35,7 @@ impl CancelFlag {
     }
 }
 
-use trixdb_core::DbError;
+use crate::DbError;
 
 /// Cheaply cloneable cancellation token polled by executors.
 #[derive(Clone, Default)]
@@ -68,7 +68,7 @@ impl Cancel {
             .is_some_and(|flag| flag.cancelled.load(Ordering::Relaxed))
     }
 
-    pub(crate) fn flag_arc(&self) -> Option<Arc<CancelFlag>> {
+    pub fn flag_arc(&self) -> Option<Arc<CancelFlag>> {
         self.flag.clone()
     }
 
@@ -133,7 +133,7 @@ impl CancelHandle {
             Some(i64::try_from(polls).unwrap_or(i64::MAX));
     }
 
-    pub(crate) fn install(&self, signal: CancelSignal) {
+    pub fn install(&self, signal: CancelSignal) {
         #[cfg(feature = "test-support")]
         if let Some(polls) = self.armed.lock().unwrap_or_else(|e| e.into_inner()).take() {
             signal.flag.polls_left.store(polls, Ordering::Relaxed);
@@ -141,7 +141,7 @@ impl CancelHandle {
         *self.slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(signal);
     }
 
-    pub(crate) fn clear(&self) {
+    pub fn clear(&self) {
         *self.slot.lock().unwrap_or_else(|e| e.into_inner()) = None;
     }
 
@@ -149,7 +149,7 @@ impl CancelHandle {
     /// belongs to. Streaming cursors own their generation after the
     /// statement boundary; a cursor dropped after a newer statement took
     /// the slot must never clear the newer work.
-    pub(crate) fn clear_if(&self, flag: &Arc<CancelFlag>) {
+    pub fn clear_if(&self, flag: &Arc<CancelFlag>) {
         let mut slot = self.slot.lock().unwrap_or_else(|e| e.into_inner());
         if slot
             .as_ref()

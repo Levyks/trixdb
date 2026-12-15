@@ -101,7 +101,7 @@ fn check_read_only(sql: &str) -> Result<()> {
         return Ok(());
     };
     for stmt in statements {
-        match trixdb_sql::parser::parse_statement(&stmt, trixdb_sql::Dialect::Oracle) {
+        match trixdb_sql::parser::parse_statement(&stmt, trixdb_core::Dialect::Oracle) {
             Ok(parsed) if parsed.is_read_only() => {}
             Ok(_) => return Err(read_only_error()),
             Err(_) if looks_mutating_keyword(&stmt) => return Err(read_only_error()),

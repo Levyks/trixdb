@@ -76,7 +76,7 @@ impl Session {
                 Ok(Some(self.session_done()))
             }
             Statement::Use(Use::Object(name) | Use::Database(name) | Use::Schema(name)) => {
-                let schema = crate::ident::object_last_name(&name, crate::Dialect::MySql)?;
+                let schema = crate::ident::object_last_name(&name, trixdb_core::Dialect::MySql)?;
                 if !self.mysql_database_exists(&schema) {
                     return Err(DbError::UnknownSchema(schema));
                 }
@@ -209,7 +209,7 @@ impl Session {
     /// and it does so even when the statement is then refused or finds the
     /// database in place; a read-only refusal comes first and commits nothing.
     fn create_database(&mut self, name: &ObjectName, if_not_exists: bool) -> Result<(), DbError> {
-        let schema = crate::ident::object_last_name(name, crate::Dialect::MySql)?;
+        let schema = crate::ident::object_last_name(name, trixdb_core::Dialect::MySql)?;
         let permit = self.admit(crate::effects::Effects::schema())?;
         self.precommit_for_namespace_ddl()?;
         // Existence check and registration happen under exclusive schema
@@ -248,7 +248,7 @@ impl Session {
     /// deletion run under exclusive schema admission on one fresh cut, so a
     /// concurrent CREATE TABLE cannot slip in between.
     fn drop_database(&mut self, name: &ObjectName, if_exists: bool) -> Result<(), DbError> {
-        let schema = crate::ident::object_last_name(name, crate::Dialect::MySql)?;
+        let schema = crate::ident::object_last_name(name, trixdb_core::Dialect::MySql)?;
         let permit = self.admit(crate::effects::Effects::schema())?;
         self.precommit_for_namespace_ddl()?;
         let admission = self.engine.inner.schema_admission.clone().write_owned();

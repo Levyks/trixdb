@@ -16,7 +16,7 @@ use std::sync::Arc;
 
 use trixdb_core::{ColumnMeta, DbError, Row, Value};
 
-use crate::config::Dialect;
+use trixdb_core::Dialect;
 use crate::parser::ParsedStatement;
 
 /// What kind of statement a prepared handle represents.
@@ -222,14 +222,14 @@ impl QueryCursor {
 }
 
 pub(crate) struct CursorCancelGuard {
-    handle: crate::cancel::CancelHandle,
-    flag: std::sync::Arc<crate::cancel::CancelFlag>,
+    handle: trixdb_core::cancel::CancelHandle,
+    flag: std::sync::Arc<trixdb_core::cancel::CancelFlag>,
 }
 
 impl CursorCancelGuard {
     pub(crate) fn new(
-        handle: crate::cancel::CancelHandle,
-        flag: std::sync::Arc<crate::cancel::CancelFlag>,
+        handle: trixdb_core::cancel::CancelHandle,
+        flag: std::sync::Arc<trixdb_core::cancel::CancelFlag>,
     ) -> Self {
         Self { handle, flag }
     }

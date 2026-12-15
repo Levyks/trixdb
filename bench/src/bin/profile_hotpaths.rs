@@ -15,7 +15,7 @@ use trixdb_core::Value;
 use trixdb_sql::{
     Engine, EngineOptions, Outcome, Session, SessionConfig,
     prepared::Prepared,
-    session::{reset_stmt_section_times, stmt_extra_times, stmt_section_times},
+    session::{reset_stmt_section_times, stmt_section_times},
 };
 use trixdb_storage::{RedbDurability, profile};
 
@@ -553,7 +553,7 @@ fn profile_backend(label: &str, engine: &Engine, cases: &[Case]) -> Result<()> {
         }
         let elapsed_ns = t0.elapsed().as_nanos() as u64;
         let sec = stmt_section_times();
-        let extra = stmt_extra_times();
+        let extra = [0u64; 16]; // fine-grained interior sections removed in G08.B
         let prof = profile::take();
         let stats_after = session.plan_stats();
 

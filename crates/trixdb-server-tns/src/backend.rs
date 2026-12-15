@@ -54,7 +54,7 @@ impl<R: AsyncRuntime> TrixdbBackendFactory<R> {
         // whenever the user exists as a catalog principal.
         let username = trixdb_sql::ident::fold_unquoted(
             login.username.trim(),
-            trixdb_sql::Dialect::Oracle,
+            trixdb_core::Dialect::Oracle,
         );
         config.schema = username.clone();
         config.user = username.clone();
@@ -111,20 +111,20 @@ pub struct TrixdbBackend<R: AsyncRuntime> {
     /// Generation-scoped cancellation handle captured before the session
     /// enters its mutex — backend cancellation never needs the session lock
     /// that `execute` holds for the whole statement (W1.2).
-    cancellation: trixdb_sql::cancel::CancelHandle,
+    cancellation: trixdb_core::cancel::CancelHandle,
     pub(crate) runtime: R,
     pub(crate) read_only: bool,
 }
 
 impl<R: AsyncRuntime> TrixdbBackend<R> {
     /// The generation-scoped cancellation handle (W1.2).
-    pub(crate) fn cancel_handle(&self) -> trixdb_sql::cancel::CancelHandle {
+    pub(crate) fn cancel_handle(&self) -> trixdb_core::cancel::CancelHandle {
         self.cancellation.clone()
     }
 }
 
 pub(crate) fn alter_session_setting(oracle_sql: &str) -> Option<String> {
-    let normalized = trixdb_sql::parser::skip_leading_comments(oracle_sql.trim_end().trim_end_matches(';'));
+    let normalized = trixdb_core::sqltext::skip_leading_comments(oracle_sql.trim_end().trim_end_matches(';'));
     let upper = normalized.to_ascii_uppercase();
     let mut words = upper.split_whitespace();
     if words.next() != Some("ALTER")

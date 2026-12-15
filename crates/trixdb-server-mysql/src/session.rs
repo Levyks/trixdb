@@ -85,7 +85,7 @@ impl TrixdbShim {
         let mut config = SessionConfig::mysql();
         if let Some(database) = lock(&self.database).clone() {
             config.schema =
-                trixdb_sql::ident::fold_unquoted(&database, trixdb_sql::Dialect::Oracle);
+                trixdb_sql::ident::fold_unquoted(&database, trixdb_core::Dialect::Oracle);
         }
         let mut session = match identity {
             trixdb_sql::auth::AuthenticatedIdentity::Catalog(lease) => {
@@ -93,7 +93,7 @@ impl TrixdbShim {
             }
             trixdb_sql::auth::AuthenticatedIdentity::DevelopmentLoopback { user } => {
                 config.user =
-                    trixdb_sql::ident::fold_unquoted(&user, trixdb_sql::Dialect::Oracle);
+                    trixdb_sql::ident::fold_unquoted(&user, trixdb_core::Dialect::Oracle);
                 self.engine.login(config)?
             }
         };
@@ -276,7 +276,7 @@ impl<W: AsyncWrite + Send + Unpin> AsyncMysqlShim<W> for TrixdbShim {
         let Ok(user) = std::str::from_utf8(username) else {
             return false;
         };
-        let key = trixdb_sql::ident::fold_unquoted(user, trixdb_sql::Dialect::Oracle);
+        let key = trixdb_sql::ident::fold_unquoted(user, trixdb_core::Dialect::Oracle);
         if self.engine.catalog().pin().principal(&key).is_some() {
             let stored = match self.engine.verifiers(&key) {
                 Ok(Some(verifiers)) => Some(verifiers.mysql_native),
@@ -409,7 +409,7 @@ impl<W: AsyncWrite + Send + Unpin> AsyncMysqlShim<W> for TrixdbShim {
     }
 
     async fn on_init<'a>(&'a mut self, database: &'a str, writer: InitWriter<'a, W>) -> io::Result<()> {
-        let schema = trixdb_sql::ident::fold_unquoted(database, trixdb_sql::Dialect::Oracle);
+        let schema = trixdb_sql::ident::fold_unquoted(database, trixdb_core::Dialect::Oracle);
         *lock(&self.database) = Some(database.to_string());
         let switched = match self.session() {
             Ok(session) => {

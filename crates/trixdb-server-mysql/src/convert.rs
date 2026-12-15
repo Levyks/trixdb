@@ -88,8 +88,8 @@ pub(crate) fn cell(value: Value, data_type: &DataType) -> Cell {
             datetime(utc_micros).map_or(Cell::Null, Cell::DateTime)
         }
         Value::Time(micros) => Cell::Time(micros),
-        Value::IntervalYm(months) => Cell::Text(trixdb_sql::datetime::interval_ym_to_string(months)),
-        Value::IntervalDs(micros) => Cell::Text(trixdb_sql::datetime::interval_ds_to_string(micros)),
+        Value::IntervalYm(months) => Cell::Text(trixdb_core::datetime::interval_ym_to_string(months)),
+        Value::IntervalDs(micros) => Cell::Text(trixdb_core::datetime::interval_ds_to_string(micros)),
     }
 }
 

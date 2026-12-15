@@ -18,8 +18,8 @@ use crate::catalog::{
     CatalogState, CheckDef, ConstraintProvenance, DeleteRule, ForeignKeyDef, SequenceDef, TableDef,
     ViewDef, scan_partitions_visible,
 };
-use crate::config::Dialect;
-use crate::datetime::timestamp_to_string;
+use trixdb_core::Dialect;
+use trixdb_core::datetime::timestamp_to_string;
 use crate::ident::normalize_ident;
 use crate::security::{Access, ObjectClass, ObjectRef, PUBLIC_ID, Privilege, SYS_ID};
 use crate::sysrel::{
@@ -2257,7 +2257,7 @@ impl OracleCursor {
 struct OracleRowStream {
     catalog: Arc<CatalogState>,
     cursor: OracleCursor,
-    cancel: crate::cancel::Cancel,
+    cancel: trixdb_core::cancel::Cancel,
     polled: usize,
 }
 

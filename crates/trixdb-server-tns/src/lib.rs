@@ -103,7 +103,7 @@ struct TrixdbCredentialSource {
 impl CredentialSource for TrixdbCredentialSource {
     fn password_for(&self, user: &str) -> Option<String> {
         let normalized =
-            trixdb_sql::ident::fold_unquoted(user.trim(), trixdb_sql::Dialect::Oracle);
+            trixdb_sql::ident::fold_unquoted(user.trim(), trixdb_core::Dialect::Oracle);
         if self.engine.catalog().pin().principal(&normalized).is_some() {
             return None;
         }
@@ -112,7 +112,7 @@ impl CredentialSource for TrixdbCredentialSource {
 
     fn secret_for(&self, user: &str) -> Option<AuthSecret> {
         let normalized =
-            trixdb_sql::ident::fold_unquoted(user.trim(), trixdb_sql::Dialect::Oracle);
+            trixdb_sql::ident::fold_unquoted(user.trim(), trixdb_core::Dialect::Oracle);
         if self.engine.catalog().pin().principal(&normalized).is_some() {
             return match self.engine.verifiers(&normalized) {
                 Ok(Some(v)) => Some(AuthSecret::Verifier(PasswordVerifier {

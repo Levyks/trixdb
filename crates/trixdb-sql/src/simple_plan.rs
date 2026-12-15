@@ -931,10 +931,10 @@ fn literal_from_ast(value: &sqlparser::ast::ValueWithSpan, config: &SessionConfi
                 if let Ok(v) = text.parse::<i64>() {
                     Some(Value::Int64(v))
                 } else {
-                    crate::numeric::parse_exact_decimal(text).ok().map(Value::Decimal)
+                    trixdb_core::numeric::parse_exact_decimal(text).ok().map(Value::Decimal)
                 }
             } else {
-                crate::numeric::parse_exact_decimal(text).ok().map(Value::Decimal)
+                trixdb_core::numeric::parse_exact_decimal(text).ok().map(Value::Decimal)
             }
         }
         AstValue::SingleQuotedString(s)
@@ -1138,7 +1138,7 @@ pub(crate) fn execute_simple_select(
     config: &SessionConfig,
     binds: &[Value],
     instr: Option<&crate::controls::PlanInstrumentation>,
-    cancel: &crate::cancel::Cancel,
+    cancel: &trixdb_core::cancel::Cancel,
 ) -> Result<(Vec<ColumnMeta>, Vec<Row>), DbError> {
     execute_simple_select_with_outer(
         plan,
@@ -1165,7 +1165,7 @@ pub(crate) fn execute_simple_select_with_outer(
     outer_row: Option<&[Value]>,
     row_limit: Option<usize>,
     instr: Option<&crate::controls::PlanInstrumentation>,
-    cancel: &crate::cancel::Cancel,
+    cancel: &trixdb_core::cancel::Cancel,
 ) -> Result<(Vec<ColumnMeta>, Vec<Row>), DbError> {
     if plan.catalog_generation != catalog.generation() {
         return Err(DbError::Internal(
@@ -1193,10 +1193,7 @@ pub(crate) fn execute_simple_select_with_outer(
     {
         return Ok(fast);
     }
-    let sc = crate::session::st_clock_pub();
     let predicate = instantiate_predicate(plan, binds, outer_row, config)?;
-    crate::session::st_add_extra(0, crate::session::st_elapsed_pub(sc));
-    let sc = crate::session::st_clock_pub();
     let partition_list = crate::rowstore::partitions_for_scan_controlled(
         txn,
         catalog,
@@ -1204,8 +1201,6 @@ pub(crate) fn execute_simple_select_with_outer(
         predicate.as_ref(),
         instr,
     )?;
-    crate::session::st_add_extra(1, crate::session::st_elapsed_pub(sc));
-    let sc = crate::session::st_clock_pub();
     let owned_frozen;
     let frozen = match frozen_override {
         Some(f) => f,
@@ -1214,8 +1209,6 @@ pub(crate) fn execute_simple_select_with_outer(
             &owned_frozen
         }
     };
-    crate::session::st_add_extra(2, crate::session::st_elapsed_pub(sc));
-    let sc = crate::session::st_clock_pub();
     let exact = predicate
         .as_ref()
         .is_some_and(|pred| crate::rowstore::scan_exactly_enforces(pred, &plan.table, instr));
@@ -1235,8 +1228,6 @@ pub(crate) fn execute_simple_select_with_outer(
         instr,
         cancel,
     )?;
-    crate::session::st_add_extra(3, crate::session::st_elapsed_pub(sc));
-    let sc_proj = crate::session::st_clock_pub();
     // The residual filter may only be skipped when the scan actually
     // performed enforces the predicate exactly; `scan_exactly_enforces` is
     // the single decision point shared with the scan operator.
@@ -1260,7 +1251,6 @@ pub(crate) fn execute_simple_select_with_outer(
         } else {
             rows.len() as i64
         };
-        crate::session::st_add_extra(4, crate::session::st_elapsed_pub(sc_proj));
         return Ok((
             plan.output_schema.clone(),
             vec![Row::new(vec![Value::Int64(count)])],
@@ -1361,7 +1351,6 @@ pub(crate) fn execute_simple_select_with_outer(
         }
         out.push(Row::new(values));
     }
-    crate::session::st_add_extra(4, crate::session::st_elapsed_pub(sc_proj));
     Ok((plan.output_schema.clone(), out))
 }
 
@@ -1776,7 +1765,7 @@ struct SimpleIndexExec {
     config: SessionConfig,
     binds: Vec<Value>,
     instr: Option<Arc<PlanInstrumentation>>,
-    cancel: crate::cancel::Cancel,
+    cancel: trixdb_core::cancel::Cancel,
     start: Vec<u8>,
     end: Vec<u8>,
     resume: Vec<u8>,
@@ -1801,7 +1790,7 @@ impl SimpleIndexExec {
         config: SessionConfig,
         binds: Vec<Value>,
         instr: Option<Arc<PlanInstrumentation>>,
-        cancel: crate::cancel::Cancel,
+        cancel: trixdb_core::cancel::Cancel,
         start: Vec<u8>,
         end: Vec<u8>,
         reverse: bool,
@@ -1975,7 +1964,7 @@ pub(crate) fn execute_fast_snapshot(
     config: &SessionConfig,
     binds: &[Value],
     instr: Option<&Arc<PlanInstrumentation>>,
-    cancel: &crate::cancel::Cancel,
+    cancel: &trixdb_core::cancel::Cancel,
 ) -> Result<Option<FastSimpleOutput>, DbError> {
     if plan.catalog_generation != catalog.generation() {
         return Ok(None);
@@ -2025,7 +2014,7 @@ pub(crate) fn execute_fast_txn(
     config: &SessionConfig,
     binds: &[Value],
     instr: Option<&Arc<PlanInstrumentation>>,
-    cancel: &crate::cancel::Cancel,
+    cancel: &trixdb_core::cancel::Cancel,
 ) -> Result<Option<FastSimpleOutput>, DbError> {
     if plan.catalog_generation != catalog.generation() {
         return Ok(None);
@@ -2076,7 +2065,7 @@ fn try_execute_direct_index_range(
     config: &SessionConfig,
     binds: &[Value],
     instr: Option<&Arc<PlanInstrumentation>>,
-    cancel: &crate::cancel::Cancel,
+    cancel: &trixdb_core::cancel::Cancel,
 ) -> Result<Option<FastSimpleOutput>, DbError> {
     let instr_ref = instr.map(|i| i.as_ref());
     let (start, end) = match build_index_range_bounds(plan, spec, binds, config)? {

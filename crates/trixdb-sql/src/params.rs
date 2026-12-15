@@ -28,7 +28,7 @@ use sqlparser::dialect::{Dialect as SqlpDialect, MySqlDialect, OracleDialect};
 use sqlparser::tokenizer::{Location, Span, Token, TokenWithSpan, Tokenizer};
 use trixdb_core::DbError;
 
-use crate::Dialect;
+use trixdb_core::Dialect;
 
 /// Maximum number of bind slots in one statement.
 pub const MAX_BIND_SLOTS: u32 = 65_535;

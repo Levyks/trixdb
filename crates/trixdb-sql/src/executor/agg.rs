@@ -5,7 +5,7 @@ use std::collections::VecDeque;
 use trixdb_core::{ColumnMeta, DataType, DbError, Row, Value};
 
 use crate::expr::{AggregateFunc, AggregateSpec, OrderedAggregate, BoundExpr};
-use crate::numeric::{
+use trixdb_core::numeric::{
     NumericDomain, coerce_key_value,
 };
 use crate::values::{NumericOp, numeric_binary};
@@ -615,7 +615,7 @@ impl OrderedState {
         if low == high {
             return Ok(lower.clone());
         }
-        let weight = crate::numeric::parse_exact_decimal(&format!("{:.12}", position - low as f64))?;
+        let weight = trixdb_core::numeric::parse_exact_decimal(&format!("{:.12}", position - low as f64))?;
         let step = numeric_binary(&items[high].1, lower, NumericOp::Sub)?;
         let part = numeric_binary(&step, &Value::Decimal(weight), NumericOp::Mul)?;
         numeric_binary(lower, &part, NumericOp::Add)

@@ -5,8 +5,9 @@ use sqlparser::dialect::{MySqlDialect, OracleDialect};
 use sqlparser::parser::Parser;
 use trixdb_core::{DbError, IntervalUnit};
 
-use crate::config::Dialect;
-use crate::datetime::parse_timestamp;
+use trixdb_core::Dialect;
+use trixdb_core::datetime::parse_timestamp;
+use trixdb_core::sqltext::{INTERVAL_DS_TYPE, INTERVAL_YM_TYPE, LOCAL_TIMESTAMP_TYPE, skip_leading_comments};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InitialPartitionClause {
@@ -154,23 +155,6 @@ impl ParsedStatement {
             create_hints: Default::default(),
             effects: crate::effects::Effects::NONE,
         }
-    }
-}
-
-/// The text from its first significant character on. Clients often send a
-/// comment before a statement, while what recognizes statements looks at their
-/// first word. `/*!` is not a comment: MySQL runs what it contains.
-pub fn skip_leading_comments(sql: &str) -> &str {
-    let mut rest = sql.trim_start();
-    loop {
-        let end = if rest.starts_with("--") {
-            rest.find('\n')
-        } else if rest.starts_with("/*") && !rest.starts_with("/*!") {
-            rest[2..].find("*/").map(|at| at + 4)
-        } else {
-            return rest;
-        };
-        rest = end.map_or("", |at| rest[at..].trim_start());
     }
 }
 
@@ -657,10 +641,6 @@ fn ddl_item_has_constraint_anchor(words: &[&DdlWord]) -> bool {
     false
 }
 
-/// Internal type names produced by [`rewrite_interval_types`].
-pub(crate) const INTERVAL_YM_TYPE: &str = "TRIX$IYM";
-pub(crate) const INTERVAL_DS_TYPE: &str = "TRIX$IDS";
-pub(crate) const LOCAL_TIMESTAMP_TYPE: &str = "TRIX$LTZ";
 
 /// Neutralize Oracle constraint-state suffixes in CREATE/ALTER DDL that
 /// sqlparser 0.62 cannot parse (`NOT NULL ENABLE`, `... ENABLE VALIDATE`).
@@ -2647,7 +2627,7 @@ fn expect_token(tokens: &[Token], pos: &mut usize, expected: &Token) -> Result<(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::Dialect;
+    use trixdb_core::Dialect;
 
     #[test]
     fn splits_semicolons_outside_strings() {
@@ -2667,14 +2647,6 @@ mod tests {
             ]
         );
         assert!(split_statements("-- nothing\n/* here */").unwrap().is_empty());
-    }
-
-    #[test]
-    fn leading_comments_end_where_they_should() {
-        assert_eq!(skip_leading_comments("/*/ a */ select 1"), "select 1");
-        assert_eq!(skip_leading_comments("/* a"), "");
-        assert_eq!(skip_leading_comments("/*! select 1 */"), "/*! select 1 */");
-        assert_eq!(skip_leading_comments("-- café\r\n select 1"), "select 1");
     }
 
     #[test]

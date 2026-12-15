@@ -68,7 +68,7 @@ fn cancelled_token_fails_scan_fast() {
     // in-flight generation deterministically by installing a token through
     // the public handle during a paused statement is not possible from
     // outside; instead exercise the token semantics at unit level.
-    use trixdb_sql::cancel::Cancel;
+    use trixdb_core::cancel::Cancel;
     let (token, signal) = Cancel::new();
     assert!(!token.is_cancelled());
     token.check().unwrap();
