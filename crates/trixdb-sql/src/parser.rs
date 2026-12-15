@@ -140,8 +140,26 @@ impl ParsedStatement {
     }
 }
 
+/// The text from its first significant character on. Clients often send a
+/// comment before a statement, while what recognizes statements looks at their
+/// first word. `/*!` is not a comment: MySQL runs what it contains.
+pub fn skip_leading_comments(sql: &str) -> &str {
+    let mut rest = sql.trim_start();
+    loop {
+        let end = if rest.starts_with("--") {
+            rest.find('\n')
+        } else if rest.starts_with("/*") && !rest.starts_with("/*!") {
+            rest[2..].find("*/").map(|at| at + 4)
+        } else {
+            return rest;
+        };
+        rest = end.map_or("", |at| rest[at..].trim_start());
+    }
+}
+
 /// Split input at top-level semicolons while respecting strings, quoted
-/// identifiers, and line/block comments.
+/// identifiers, and line/block comments. Comments before a statement are
+/// dropped, so nothing but comments is no statement at all.
 pub fn split_statements(sql: &str) -> Result<Vec<String>, DbError> {
     let mut statements = Vec::new();
     let mut current = String::new();
@@ -234,7 +252,7 @@ pub fn split_statements(sql: &str) -> Result<Vec<String>, DbError> {
                 current.push(chars.next().expect("peeked star"));
             }
             ';' => {
-                let trimmed = current.trim();
+                let trimmed = skip_leading_comments(&current).trim_end();
                 if !trimmed.is_empty() {
                     statements.push(trimmed.to_string());
                 }
@@ -246,7 +264,7 @@ pub fn split_statements(sql: &str) -> Result<Vec<String>, DbError> {
     if single || double || backtick || block_comment {
         return Err(DbError::Syntax("unterminated string or comment".into()));
     }
-    let trimmed = current.trim();
+    let trimmed = skip_leading_comments(&current).trim_end();
     if !trimmed.is_empty() {
         statements.push(trimmed.to_string());
     }
@@ -844,6 +862,7 @@ fn is_plain_statement(sql: &str) -> bool {
 }
 
 pub fn parse_statement(sql: &str, dialect: Dialect) -> Result<ParsedStatement, DbError> {
+    let sql = skip_leading_comments(sql);
     if crate::security::account_dialect(dialect)
         && let Some(account) = crate::account::parse(sql)
     {
@@ -1967,6 +1986,28 @@ mod tests {
     fn splits_semicolons_outside_strings() {
         let parts = split_statements("select ';'; select 2;").unwrap();
         assert_eq!(parts.len(), 2);
+    }
+
+    #[test]
+    fn splitting_drops_comments_around_statements_only() {
+        let script = "-- one; not two\nselect 1 /* kept */ from dual; /* a */ -- b\n\
+                      select '-- text' from dual;\n-- the end";
+        assert_eq!(
+            split_statements(script).unwrap(),
+            [
+                "select 1 /* kept */ from dual",
+                "select '-- text' from dual"
+            ]
+        );
+        assert!(split_statements("-- nothing\n/* here */").unwrap().is_empty());
+    }
+
+    #[test]
+    fn leading_comments_end_where_they_should() {
+        assert_eq!(skip_leading_comments("/*/ a */ select 1"), "select 1");
+        assert_eq!(skip_leading_comments("/* a"), "");
+        assert_eq!(skip_leading_comments("/*! select 1 */"), "/*! select 1 */");
+        assert_eq!(skip_leading_comments("-- café\r\n select 1"), "select 1");
     }
 
     #[test]

@@ -104,7 +104,7 @@ impl<R: AsyncRuntime> TrixdbBackend<R> {
 }
 
 pub(crate) fn alter_session_setting(oracle_sql: &str) -> Option<String> {
-    let normalized = oracle_sql.trim().trim_end_matches(';').trim_start();
+    let normalized = trixdb_sql::parser::skip_leading_comments(oracle_sql.trim_end().trim_end_matches(';'));
     let upper = normalized.to_ascii_uppercase();
     let mut words = upper.split_whitespace();
     if words.next() != Some("ALTER")

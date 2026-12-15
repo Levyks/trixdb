@@ -5,6 +5,8 @@ mod support;
 
 #[path = "suites/dialect_types.rs"]
 mod dialect_types;
+#[path = "suites/leading_comments.rs"]
+mod leading_comments;
 #[path = "suites/analyze_stats.rs"]
 mod analyze_stats;
 #[path = "suites/audit_correctness.rs"]

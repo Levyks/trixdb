@@ -26,28 +26,7 @@ fn utf8_len(first: u8) -> usize {
 /// Is this statement text an anonymous PL/SQL block? Oracle dialect only;
 /// the leading significant word decides.
 pub fn is_plsql_block(sql: &str) -> bool {
-    let bytes = sql.as_bytes();
-    let mut i = 0usize;
-    // skip whitespace and comments
-    while i < bytes.len() {
-        match bytes[i] {
-            b' ' | b'\t' | b'\r' | b'\n' => i += 1,
-            b'-' if i + 1 < bytes.len() && bytes[i + 1] == b'-' => {
-                while i < bytes.len() && bytes[i] != b'\n' {
-                    i += 1;
-                }
-            }
-            b'/' if i + 1 < bytes.len() && bytes[i + 1] == b'*' => {
-                i += 2;
-                while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
-                    i += 1;
-                }
-                i = (i + 2).min(bytes.len());
-            }
-            _ => break,
-        }
-    }
-    let rest = sql.get(i..).unwrap_or("");
+    let rest = crate::parser::skip_leading_comments(sql);
     let upper = rest.to_uppercase();
     for keyword in ["DECLARE", "BEGIN"] {
         if let Some(after) = upper.strip_prefix(keyword) {
