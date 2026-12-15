@@ -30,6 +30,7 @@ pub mod seqproj;
 pub mod session;
 pub mod statistics;
 mod simple_plan;
+pub(crate) mod mysql_vars;
 pub(crate) mod routine;
 pub(crate) mod trigger;
 mod upsert;

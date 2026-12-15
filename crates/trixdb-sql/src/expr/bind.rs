@@ -819,6 +819,15 @@ impl<'a> Binder<'a> {
 
     fn bind_identifier(&mut self, ident: &Ident, scope: &Scope) -> Result<BoundExpr, DbError> {
         let name = normalize_ident(ident, self.config.dialect);
+        if ident.quote_style.is_none()
+            && matches!(self.config.dialect, Dialect::MySql)
+            && let Some(variable) = name.strip_prefix("@@")
+        {
+            return Ok(BoundExpr::Literal(crate::mysql_vars::system_variable(
+                self.config,
+                variable,
+            )?));
+        }
         if ident.quote_style.is_none() && matches!(self.config.dialect, Dialect::Oracle) {
             match name.as_str() {
                 "SYSDATE" => {

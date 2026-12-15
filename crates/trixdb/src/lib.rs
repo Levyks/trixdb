@@ -57,6 +57,8 @@
 #[cfg(feature = "redb")]
 use std::path::Path;
 
+#[cfg(feature = "mysql")]
+pub use trixdb_server_mysql::{MysqlHandle, MysqlOptions};
 pub use trixdb_core::{ColumnMeta, DataType, DbError, Row, Value};
 #[cfg(any(feature = "tns", feature = "tns-smol"))]
 pub use trixdb_server_tns::{AsyncRuntime, Credentials, TnsError, TnsHandle, TnsOptions};
@@ -256,6 +258,26 @@ impl Database {
         options: TnsOptions,
     ) -> Result<TnsHandle, TnsError> {
         trixdb_server_tns::serve(self.engine.clone(), listen_addr, options).await
+    }
+
+    /// Start a MySQL-protocol listener sharing this exact embedded engine. The
+    /// default development credential is password `trixdb` for any user that
+    /// was not created with `CREATE USER`; users that were authenticate
+    /// against their stored verifiers. Needs the `mysql` feature and Tokio.
+    #[cfg(feature = "mysql")]
+    pub async fn serve_mysql(&self, listen_addr: &str) -> std::io::Result<MysqlHandle> {
+        self.serve_mysql_with_options(listen_addr, MysqlOptions::default())
+            .await
+    }
+
+    /// Start a MySQL-protocol listener with explicit options.
+    #[cfg(feature = "mysql")]
+    pub async fn serve_mysql_with_options(
+        &self,
+        listen_addr: &str,
+        options: MysqlOptions,
+    ) -> std::io::Result<MysqlHandle> {
+        trixdb_server_mysql::serve(self.engine.clone(), listen_addr, options).await
     }
 
     /// Start an Oracle-compatible TNS/TTI listener using an explicit [`AsyncRuntime`]

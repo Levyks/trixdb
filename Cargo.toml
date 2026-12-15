@@ -5,6 +5,7 @@ members = [
     "crates/trixdb-storage",
     "crates/trixdb-sql",
     "crates/trixdb-server-tns",
+    "crates/trixdb-server-mysql",
     "crates/trixdb",
     "crates/trixdb-difftest",
 ]
@@ -20,6 +21,7 @@ trixdb-core = { version = "0.1.0", path = "crates/trixdb-core" }
 trixdb-storage = { version = "0.1.0", path = "crates/trixdb-storage", default-features = false }
 trixdb-sql = { version = "0.1.0", path = "crates/trixdb-sql", default-features = false }
 trixdb-server-tns = { version = "0.1.0", path = "crates/trixdb-server-tns", default-features = false }
+trixdb-server-mysql = { version = "0.1.0", path = "crates/trixdb-server-mysql" }
 tnswire = { version = "0.1.0", path = "../tnswire", default-features = false }
 async-trait = "0.1"
 bytes = "1"

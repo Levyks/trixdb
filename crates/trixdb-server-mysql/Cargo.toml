@@ -1,0 +1,19 @@
+[package]
+name = "trixdb-server-mysql"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+trixdb-core.workspace = true
+trixdb-sql.workspace = true
+async-trait.workspace = true
+chrono.workspace = true
+opensrv-mysql = { version = "0.7", default-features = false }
+rand.workspace = true
+sha1.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+mysql_async = { version = "0.36", default-features = false, features = ["default-rustls"] }
