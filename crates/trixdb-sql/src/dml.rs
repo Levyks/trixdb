@@ -774,7 +774,7 @@ pub(crate) fn update_tracked(
         Some(frozen) => Some(DmlSubqueryEval::new(
             &captures,
             txn,
-            &frozen,
+            frozen,
             catalog,
             Some(storage),
             config,
@@ -941,7 +941,7 @@ pub(crate) fn delete_tracked(
         Some(frozen) => Some(DmlSubqueryEval::new(
             &captures,
             txn,
-            &frozen,
+            frozen,
             catalog,
             read_committed_ctx.map(|(s, _, _)| s),
             config,
