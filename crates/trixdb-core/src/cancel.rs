@@ -9,6 +9,7 @@
 //! statement and signals it when a client break arrives; dropping the handle
 //! never cancels anything.
 
+use crate::DbError;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 #[cfg(feature = "test-support")]
@@ -34,8 +35,6 @@ impl CancelFlag {
         }
     }
 }
-
-use crate::DbError;
 
 /// Cheaply cloneable cancellation token polled by executors.
 #[derive(Clone, Default)]
