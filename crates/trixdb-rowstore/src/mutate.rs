@@ -6,7 +6,7 @@ use trixdb_core::{DbError, PartitionId, PartitionMeta, UniqueKey, Value};
 use trixdb_storage::key_codec;
 use trixdb_storage::{Storage, Transaction};
 
-use crate::catalog::{
+use trixdb_catalog::{
     Catalog, IndexDef, TableDef, allocate_counter_range, commit_metadata_mutation,
     delete_partition_metadata, persist_partition, scan_partitions, scan_partitions_visible,
     write_partition_bucket_guard,
@@ -15,18 +15,18 @@ use crate::keyutil::{
     index_key_pk_suffix, partitioned_primary_key_guard_key,
     row_key_for_pk_suffix, unique_index_guard_key,
 };
-use crate::partition::{
+use crate::partition_runtime::{
     anchored_bucket_bounds,
     partition_name,
 };
 
-use super::row_and_index_keys;
+use crate::encode::row_and_index_keys;
 
 pub fn find_or_create_partition(
     txn: &Transaction,
     storage: &Storage,
-    catalog: &crate::catalog::CatalogState,
-    live_catalog: &crate::catalog::Catalog,
+    catalog: &trixdb_catalog::CatalogState,
+    live_catalog: &trixdb_catalog::Catalog,
     table: &TableDef,
     row: &[Value],
 ) -> Result<PartitionMeta, DbError> {
@@ -63,6 +63,22 @@ pub fn find_or_create_partition(
     if let Some(part) = parts
         .iter()
         .find(|part| part.low_bound == low && part.high_bound == high)
+    {
+        return Ok(part.clone());
+    }
+    // Check live_catalog before opening a durable metadata write transaction:
+    // an earlier row in the same transaction may have already created and
+    // committed this interval partition in live_catalog even though the
+    // transaction's pinned catalog cut predates it (fixes 92ms/row repeat
+    // partition creation in partition_load_probe).
+    if let Some(part) = live_catalog
+        .pin()
+        .partitions(table.id)
+        .iter()
+        .find(|part| {
+            (part.low_bound <= *ts && *ts < part.high_bound)
+                || (part.low_bound == low && part.high_bound == high)
+        })
     {
         return Ok(part.clone());
     }
@@ -134,9 +150,9 @@ pub fn write_row_and_indexes(
 /// Write a row using committed-current partition metadata for constraint
 /// enforcement. DML uses this variant; the catalog-free wrapper remains for
 /// low-level planner smoke tests and unpartitioned manual construction.
-pub(crate) fn write_row_and_indexes_visible(
+pub fn write_row_and_indexes_visible(
     txn: &mut Transaction,
-    catalog: &crate::catalog::CatalogState,
+    catalog: &trixdb_catalog::CatalogState,
     table: &TableDef,
     partition: PartitionId,
     row: &[Value],
@@ -190,7 +206,7 @@ fn unique_violation(table: &TableDef, index: Option<&IndexDef>, row: &[Value]) -
 
 fn validate_guard_claim(
     txn: &Transaction,
-    catalog: Option<&crate::catalog::CatalogState>,
+    catalog: Option<&trixdb_catalog::CatalogState>,
     table: &TableDef,
     guard_key: &[u8],
     violation: impl FnOnce() -> DbError,
@@ -224,7 +240,7 @@ fn validate_guard_claim(
 
 pub fn write_row_and_indexes_visible_with_scratch(
     txn: &mut Transaction,
-    catalog: &crate::catalog::CatalogState,
+    catalog: &trixdb_catalog::CatalogState,
     table: &TableDef,
     partition: PartitionId,
     row: &[Value],
@@ -235,7 +251,7 @@ pub fn write_row_and_indexes_visible_with_scratch(
 
 fn write_row_and_indexes_scratch_impl(
     txn: &mut Transaction,
-    catalog: Option<&crate::catalog::CatalogState>,
+    catalog: Option<&trixdb_catalog::CatalogState>,
     table: &TableDef,
     partition: PartitionId,
     row: &[Value],
@@ -312,7 +328,7 @@ fn write_row_and_indexes_scratch_impl(
 
 fn write_row_and_indexes_impl(
     txn: &mut Transaction,
-    catalog: Option<&crate::catalog::CatalogState>,
+    catalog: Option<&trixdb_catalog::CatalogState>,
     table: &TableDef,
     partition: PartitionId,
     row: &[Value],
@@ -433,7 +449,7 @@ pub fn enforce_unique_indexes(
 
 fn enforce_unique_indexes_impl(
     txn: &Transaction,
-    catalog: Option<&crate::catalog::CatalogState>,
+    catalog: Option<&trixdb_catalog::CatalogState>,
     table: &TableDef,
     partition: PartitionId,
     row: &[Value],
@@ -468,7 +484,7 @@ fn enforce_unique_indexes_impl(
             key_codec::canonical_key_tuple(&table.index_types(index), &index_values)?;
         let mut start = key_codec::index_prefix(table.id, index.id);
         start.extend_from_slice(&key_codec::encode_composite_key(&index_values, &desc));
-        let end = crate::catalog::prefix_successor(&start)
+        let end = trixdb_catalog::prefix_successor(&start)
             .ok_or_else(|| DbError::Internal("unique index prefix has no successor".into()))?;
         for scan_partition in &partitions {
             for (key, _) in txn.scan(*scan_partition, &start, &end)? {
@@ -512,7 +528,7 @@ pub fn delete_row_and_indexes(
 /// Remove partition-zero uniqueness guards belonging to one row. Whole-partition
 /// retention/drop operations must call this before physically discarding the
 /// partition because these guard keys intentionally live outside it.
-pub(crate) fn delete_constraint_guards(
+pub fn delete_constraint_guards(
     txn: &mut Transaction,
     table: &TableDef,
     row: &[Value],
@@ -542,14 +558,14 @@ pub fn drop_partition_data_and_metadata(
         .into_iter()
         .find(|meta| meta.id == partition)
     {
-        crate::catalog::delete_partition_bucket_guard(txn, table.id, &meta);
+        trixdb_catalog::delete_partition_bucket_guard(txn, table.id, &meta);
     }
     delete_partition_metadata(txn, table.id, partition);
     Ok(())
 }
 
 /// A stored row that stands in the way of an insert.
-pub(crate) struct ConflictingRow {
+pub struct ConflictingRow {
     pub partition: PartitionId,
     pub key: Vec<u8>,
     pub values: Vec<Value>,
@@ -557,9 +573,9 @@ pub(crate) struct ConflictingRow {
 
 /// The row holding `row`'s primary key or one of its unique keys, if any: the
 /// rows `write_row_and_indexes` would refuse to duplicate.
-pub(crate) fn find_conflicting_row(
+pub fn find_conflicting_row(
     txn: &Transaction,
-    catalog: &crate::catalog::CatalogState,
+    catalog: &trixdb_catalog::CatalogState,
     table: &TableDef,
     partition: PartitionId,
     row: &[Value],

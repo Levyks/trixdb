@@ -7,7 +7,14 @@
 //! enums: the single parser-to-IR conversion lives in expression binding, which
 //! rejects any operator the engine cannot evaluate.
 
+pub mod controls;
+pub mod plan;
 pub mod scope;
+pub use plan::{
+    ConflictPolicy, ExprId, ExprNode, ExprOp, ExprProps, JoinKind, MutationCounts, MutationPlan,
+    OutputSlot, Plan, PlanProperties, Program, ProgramOp, Rel, RelId, SetOpKind, SlotId,
+    SubplanId, verify_plan,
+};
 pub use scope::{Scope, ScopeColumn};
 
 use std::collections::HashMap;

@@ -9,6 +9,7 @@ trixdb-core.workspace = true
 trixdb-ir.workspace = true
 trixdb-storage.workspace = true
 trixdb-catalog.workspace = true
+trixdb-rowstore.workspace = true
 bytes.workspace = true
 chrono.workspace = true
 chrono-tz.workspace = true

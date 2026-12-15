@@ -445,7 +445,7 @@ pub fn decode_canonical_key_component(
                     Value::Float64(f64::from_bits(bits))
                 }
                 DataType::Decimal { .. } => {
-                    crate::values::number_value(decode_decimal_order(payload)?)
+                    trixdb_core::numeric::number_value(decode_decimal_order(payload)?)
                 }
                 DataType::TimestampTz { .. } => {
                     let bytes: [u8; 8] = payload
@@ -641,7 +641,7 @@ mod tests {
                 assert_eq!(end, key.len());
                 assert_eq!(
                     decoded,
-                    crate::values::number_value(original),
+                    trixdb_core::numeric::number_value(original),
                     "numeric mismatch for {text} desc={desc}"
                 );
             }

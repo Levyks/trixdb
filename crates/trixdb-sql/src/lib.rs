@@ -3,6 +3,8 @@
 pub use trixdb_catalog::catalog;
 pub use trixdb_catalog::catalog_codec;
 pub use trixdb_ir as ir;
+pub use trixdb_ir::controls;
+pub use trixdb_rowstore::keyutil;
 
 pub mod auth;
 pub mod account;
@@ -11,7 +13,6 @@ pub mod config;
 #[cfg(feature = "test-support")]
 pub mod consistency;
 pub mod constraints;
-pub mod controls;
 pub mod ddl;
 pub mod dialect;
 pub mod dml;
@@ -20,7 +21,6 @@ pub mod executor;
 pub mod expr;
 pub mod ident;
 mod json_clause;
-pub mod keyutil;
 pub mod params;
 pub mod parser;
 pub mod partition;

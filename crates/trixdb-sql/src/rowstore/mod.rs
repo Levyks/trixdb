@@ -1,9 +1,9 @@
 //! Table row access paths, partition routing, encoding, and secondary-index access.
+//! Core key encoding, projected row decoding, partition bounds, and mutation
+//! primitives have been extracted to `trixdb-rowstore` (T10).
 
-mod encode;
-mod mutate;
 mod scan;
 
-pub use encode::*;
-pub use mutate::*;
 pub use scan::*;
+pub use trixdb_rowstore::encode::*;
+pub use trixdb_rowstore::mutate::*;

@@ -5,7 +5,7 @@ use trixdb_core::{DbError, Value};
 use trixdb_storage::key_codec;
 
 /// A NULL in a primary-key column: the NOT NULL condition, named by column.
-fn pk_null(table: &crate::catalog::TableDef, slot: usize) -> DbError {
+fn pk_null(table: &trixdb_catalog::TableDef, slot: usize) -> DbError {
     let column = &table.columns[slot];
     DbError::NotNullViolation(trixdb_core::NotNullColumn {
         description: format!("{}.{}", table.qualified_name(), column.name),
@@ -13,13 +13,13 @@ fn pk_null(table: &crate::catalog::TableDef, slot: usize) -> DbError {
     })
 }
 
-use crate::catalog::TableDef;
-use crate::controls::PlanInstrumentation;
+use trixdb_catalog::TableDef;
+use trixdb_ir::controls::PlanInstrumentation;
 
 /// Scratch-filling variant of [`decode_scanned_row`] used by the push-scan
 /// walker: identical decode, instrumentation and poison behavior, but the
 /// row memory is the caller's reused buffer (P3.2).
-pub(crate) fn decode_scanned_row_into(
+pub fn decode_scanned_row_into(
     bytes: &[u8],
     needed_columns: Option<&[bool]>,
     instr: Option<&PlanInstrumentation>,
@@ -56,7 +56,7 @@ pub(crate) fn decode_scanned_row_into(
 /// normal test fixtures, so any appearance of this value in comparisons or
 /// output proves an omitted-slot read.
 #[cfg(feature = "test-support")]
-pub(crate) const OMITTED_SLOT_POISON: &[u8] = b"TRIXDB_OMITTED_SLOT_POISON";
+pub const OMITTED_SLOT_POISON: &[u8] = b"TRIXDB_OMITTED_SLOT_POISON";
 
 pub(super) fn decode_scanned_row(
     bytes: &[u8],

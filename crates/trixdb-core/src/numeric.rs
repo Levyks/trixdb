@@ -403,3 +403,12 @@ mod tests {
         assert!(opaque_key_eq(&Value::Null, &Value::Null));
     }
 }
+
+/// Convert an exact [`Number`] into `Value::Int64` when it is an exact integer
+/// fitting `i64`, otherwise `Value::Decimal`.
+pub fn number_value(decimal: crate::Decimal) -> crate::Value {
+    match decimal.to_i64() {
+        Some(small) if decimal.is_integer() => crate::Value::Int64(small),
+        _ => crate::Value::Decimal(decimal),
+    }
+}
