@@ -140,40 +140,7 @@ pub fn encode_composite_key_into(values: &[Value], desc: &[bool], out: &mut Vec<
 /// never be applied to unvalidated search values; probe exactness is proven
 /// upstream in the scan analysis.
 pub fn canonical_key_value(ty: &DataType, value: &Value) -> Result<Value, DbError> {
-    trixdb_core::Domain::from_data_type(ty).canonical_key(value)
-}
-
-/// Key form for a catalog column, including a MySQL declaration such as
-/// `YEAR` or `FLOAT` that [`DataType`] alone does not carry.
-pub fn canonical_column_key(
-    ty: &DataType,
-    declared: &str,
-    value: &Value,
-) -> Result<Value, DbError> {
-    let domain = if declared.is_empty() {
-        trixdb_core::Domain::from_data_type(ty)
-    } else {
-        trixdb_core::Domain::from_data_type_and_declared(ty, declared)
-    };
-    domain.canonical_key(value)
-}
-
-/// Canonicalize a tuple of values against their declared types for key
-/// encoding. Arity is enforced: a missing or extra component is a bug in the
-/// key-construction path, not a partial key.
-pub fn canonical_key_tuple(types: &[DataType], values: &[Value]) -> Result<Vec<Value>, DbError> {
-    if types.len() != values.len() {
-        return Err(DbError::TypeMismatch(format!(
-            "key tuple arity mismatch: {} types for {} values",
-            types.len(),
-            values.len()
-        )));
-    }
-    types
-        .iter()
-        .zip(values)
-        .map(|(ty, value)| canonical_key_value(ty, value))
-        .collect()
+    trixdb_core::Domain::from_data_type(ty)?.canonical_key(value)
 }
 
 pub fn row_key(table_id: u32, pk_values: &[Value]) -> Vec<u8> {

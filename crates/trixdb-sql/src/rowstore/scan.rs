@@ -20,7 +20,7 @@ use crate::partition::{
     TimestampComparison, bounds_from_comparisons, prune_partitions,
 };
 
-use super::{decode_scanned_row, decode_scanned_row_into};
+use super::{decode_scanned_row, decode_scanned_row_into, probe_column_key};
 
 #[derive(Debug, Clone)]
 pub struct LocatedRow {
@@ -158,46 +158,6 @@ fn normalize_bound_comparison(
     None
 }
 
-/// Whether a literal probe can be used as an exact key constraint for the
-/// column: the SQL comparison domain for the pair must coincide with key
-/// equality of the type-directed conversion.
-///
-/// - Integer/decimal columns compare exactly inside the decimal domain, so
-///   integer and decimal probes are exact (non-integral decimal probes fail
-///   conversion and fall back to a residual scan).
-/// - Float columns compare inside the finite f64 domain after promotion, so
-///   any numeric probe converts once to the probe's promoted f64 key.
-/// - Float probes against integer/decimal columns are never exact: many
-///   exact values promote to the same f64, so no single key implements the
-///   comparison.
-/// - Non-numeric types are exact only within the same type family; directed
-///   cross-type conversion must never decide row visibility.
-fn probe_exactly_comparable(column_type: &DataType, probe: &Value) -> bool {
-    match column_type {
-        DataType::Unsigned { .. } => matches!(probe, Value::Int64(_) | Value::Decimal(_)),
-        DataType::Uuid => matches!(probe, Value::Varchar(_)),
-        // Compared through their text forms, never probed.
-        DataType::Json | DataType::Enum { .. } | DataType::TimestampLtz { .. } => false,
-        DataType::Int64 | DataType::Decimal { .. } => {
-            matches!(probe, Value::Int64(_) | Value::Decimal(_))
-        }
-        DataType::Float64 => matches!(
-            probe,
-            Value::Int64(_) | Value::Decimal(_) | Value::Float64(_)
-        ),
-        DataType::Varchar { .. } => matches!(probe, Value::Varchar(_)),
-        DataType::Timestamp { .. } | DataType::Date | DataType::DateOnly => {
-            matches!(probe, Value::Timestamp(_))
-        }
-        DataType::TimestampTz { .. } => matches!(probe, Value::TimestampTz { .. }),
-        DataType::Time { .. } => matches!(probe, Value::Time(_)),
-        DataType::IntervalYm { .. } => matches!(probe, Value::IntervalYm(_)),
-        DataType::IntervalDs { .. } => matches!(probe, Value::IntervalDs(_)),
-        DataType::Bool => matches!(probe, Value::Bool(_)),
-        DataType::Bytes => matches!(probe, Value::Bytes(_)),
-    }
-}
-
 #[derive(Default)]
 struct ExactPredicateStats {
     total: usize,
@@ -207,74 +167,18 @@ struct ExactPredicateStats {
     columns: BTreeSet<usize>,
 }
 
-/// Convert a probe literal for key extraction without lossy assignment
-/// semantics. Assignment coercion rounds decimal input to the column scale;
-/// comparison must never do that — `stored 1.23 = probe 1.234` is false in
-/// the exact decimal domain, and rounding the probe to 1.23 would invent a
-/// match. Probes therefore keep their exact decimal representation (decimal
-/// key encoding is scale-normalized, so range and equality boundaries stay
-/// correct across scales). Returns `None` when the probe cannot be represented
-/// exactly, in which case the scan must fall back to residual evaluation.
+/// Exact probe conversion for an expression type with no column record. See
+/// [`trixdb_rowstore::encode::probe_column_key`].
 pub(crate) fn convert_probe_value(probe: &Value, column_type: &DataType) -> Option<Value> {
-    convert_probe_declared(probe, column_type, "")
-}
-
-/// Probe conversion for a catalog column, so a declared domain such as
-/// `YEAR` or `FLOAT` rewrites the probe the same way assignment did.
-pub(crate) fn convert_column_probe(
-    probe: &Value,
-    column: &crate::catalog::ColumnDef,
-) -> Option<Value> {
-    convert_probe_declared(probe, &column.data_type, &column.declared)
-}
-
-pub(crate) fn convert_probe_declared(
-    probe: &Value,
-    column_type: &DataType,
-    declared: &str,
-) -> Option<Value> {
-    if probe.is_null() || !probe_exactly_comparable(column_type, probe) {
-        return None;
-    }
-    let domain = if declared.is_empty() {
-        trixdb_core::Domain::from_data_type(column_type)
-    } else {
-        trixdb_core::Domain::from_data_type_and_declared(column_type, declared)
-    };
-    // Exact lifts that are probe-only. Stored rows are already in the
-    // physical representation; a non-integral decimal is not an integer key.
-    let prepared = match (&domain, probe) {
-        (
-            trixdb_core::Domain::Signed { .. } | trixdb_core::Domain::Year { .. },
-            Value::Decimal(v),
-        ) => {
-            if !v.fract().is_zero() {
-                return None;
-            }
-            Value::Int64(v.to_i64()?)
-        }
-        (trixdb_core::Domain::BinaryFloat { .. }, Value::Int64(v)) => Value::Float64(*v as f64),
-        (trixdb_core::Domain::BinaryFloat { .. }, Value::Decimal(v)) => {
-            let converted = v.to_f64();
-            if !converted.is_finite() {
-                return None;
-            }
-            Value::Float64(converted)
-        }
-        (trixdb_core::Domain::Uuid, Value::Varchar(v)) => Value::Varchar(v.to_ascii_lowercase()),
-        _ => probe.clone(),
-    };
-    domain
-        .canonical_key(&prepared)
-        .ok()
-        .filter(|value| !value.is_null())
+    let domain = trixdb_core::Domain::from_data_type(column_type).ok()?;
+    trixdb_rowstore::encode::probe_domain_key(column_type, &domain, probe)
 }
 
 fn exact_comparison_literal(table: &TableDef, column_idx: usize, value: &Value) -> bool {
     table
         .columns
         .get(column_idx)
-        .is_some_and(|column| convert_column_probe(value, column).is_some())
+        .is_some_and(|column| probe_column_key(column, value).is_some())
 }
 
 fn record_exact_comparison(stats: &mut ExactPredicateStats, column_idx: usize, op: RangeOp) {
@@ -427,7 +331,7 @@ fn record_column_comparison(
     let Some(column) = table.columns.get(column_idx) else {
         return;
     };
-    let Some(value) = convert_column_probe(&literal, column) else {
+    let Some(value) = probe_column_key(column, &literal) else {
         return;
     };
     if value.is_null() {
@@ -1771,7 +1675,7 @@ impl UniqueProbe {
                 None => (self.table.primary_key[position], false),
             };
             let column = &self.table.columns[column];
-            let Some(value) = convert_column_probe(value, column) else {
+            let Some(value) = probe_column_key(column, value) else {
                 return false;
             };
             key_codec::encode_composite_key_into(std::slice::from_ref(&value), &[desc], out);

@@ -13,7 +13,9 @@ pub mod txn_state;
 mod types;
 
 pub use dialect::Dialect;
-pub use domain::{Domain, OwnedBind};
+pub use domain::{
+    CoercionPlan, CollationId, Comparison, ComparisonDomain, Domain, DomainProvenance, OwnedBind,
+};
 pub use error::{
     ConstraintAction, DbError, DevelopmentRefusal, Diagnostic, Fault, FaultContext, ForeignKeyRef, IdentityFault, LengthUnit, NotNullColumn, ObjectKind,
     Phase, RangeDomain, ReferencedTarget, Retry, Rule, SequenceFault,

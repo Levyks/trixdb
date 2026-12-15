@@ -229,7 +229,9 @@ impl Engine {
         let kv = self.inner.storage.kv();
         let (_, (image, pin)) = self.inner.storage.begin_with(|| {
             let image = kv.memory_image();
-            let pin = catalog.pin();
+            // Statistics are the one mutable part of a catalog state; copy
+            // them here so later parent activity cannot reach the template.
+            let pin = Arc::new(catalog.pin().with_forked_statistics());
             (image, pin)
         })?;
         Ok((image?, pin))

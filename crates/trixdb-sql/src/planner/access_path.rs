@@ -2,6 +2,7 @@
 //! partition pruning, covering/index/PK scans, MergeJoin / IndexedNestedLoop /
 //! HashJoin / NestedLoop selection, and Sort elimination.
 
+use crate::CatalogScope;
 use std::sync::Arc;
 
 use sqlparser::ast::Expr;
@@ -818,12 +819,12 @@ fn lower_join(
                 schema: right_schema,
                 predicate: None,
             });
-            let domain = Domain::join_comparison(
-                &Domain::from_data_type(&left_scope.columns[left_key].data_type),
-                &Domain::from_data_type(&plan.table.columns[right_key].data_type),
-            )
-            .and_then(|domain| domain.comparison_numeric())
-            .expect("merge eligibility proved a numeric domain");
+            let left_domain = Domain::from_data_type(&left_scope.columns[left_key].data_type)?;
+            let right_domain =
+                Domain::from_data_type(&plan.table.columns[right_key].data_type)?;
+            let domain = Domain::join_comparison(&left_domain, &right_domain)
+                .and_then(|domain| domain.comparison_numeric())
+                .expect("merge eligibility proved a numeric domain");
             let schema = merged_scope.column_meta(true);
             return Ok(LoweredNode {
                 plan: PhysicalPlan::MergeJoin {
@@ -1063,11 +1064,14 @@ fn check_merge_join(
     if !lookup_types_exactly_compatible(left_type, right_type) {
         return reject("join key types are not exactly compatible");
     }
-    let domain = Domain::join_comparison(
-        &Domain::from_data_type(left_type),
-        &Domain::from_data_type(right_type),
-    )
-    .and_then(|domain| domain.comparison_numeric());
+    let Ok(left_domain) = Domain::from_data_type(left_type) else {
+        return reject("invalid left join key domain");
+    };
+    let Ok(right_domain) = Domain::from_data_type(right_type) else {
+        return reject("invalid right join key domain");
+    };
+    let domain = Domain::join_comparison(&left_domain, &right_domain)
+        .and_then(|domain| domain.comparison_numeric());
     if !matches!(domain, Some(NumericDomain::Int | NumericDomain::Decimal)) {
         return reject("merge v1 requires exact integer or decimal key domains");
     }

@@ -174,6 +174,9 @@ fn unsigned_type(bits: u8, dialect: Dialect) -> Result<DataType, DbError> {
 
 /// An integer in `0..2^bits`; fractions round as MySQL rounds them.
 fn coerce_unsigned(value: Value, bits: u8, target: &DataType) -> Result<Value, DbError> {
+    // Check the width through the domain constructor: an invalid width must
+    // fail instead of underflowing a shift.
+    let domain = trixdb_core::Domain::unsigned(bits)?;
     let integer = DataType::Decimal {
         precision: None,
         scale: Some(0),
@@ -184,18 +187,17 @@ fn coerce_unsigned(value: Value, bits: u8, target: &DataType) -> Result<Value, D
         Value::Decimal(v) => *v,
         _ => return type_err(&rounded, target),
     };
-    let limit = Decimal::from((1u64 << (bits.min(64) - 1)) - 1);
-    // 2^bits - 1 without leaving u64.
-    let max = limit
-        .checked_add(limit)
-        .and_then(|doubled| doubled.checked_add(Decimal::from(1u64)));
-    if number < Decimal::from(0u64) || max.is_none_or(|max| number > max) {
+    let max = trixdb_core::Domain::unsigned_max(bits)
+        .ok_or_else(|| DbError::TypeMismatch(format!("invalid unsigned width {bits}")))?;
+    let max = Decimal::from(max as u64);
+    if number.is_sign_negative() || !number.is_integer() || number > max {
         return Err(DbError::OutOfRange {
             domain: RangeDomain::Unsigned,
             column: None,
         });
     }
-    Ok(number.to_i64().map_or(Value::Decimal(number), Value::Int64))
+    // Validate once against the stored domain without re-rounding.
+    domain.enforce("", number.to_i64().map_or(Value::Decimal(number), Value::Int64))
 }
 
 fn coerce_uuid(value: Value, target: &DataType) -> Result<Value, DbError> {
@@ -237,28 +239,19 @@ pub(crate) fn localize(
     })
 }
 
-/// Coerce to the column's canonical type, then enforce its typed [`trixdb_core::domain::Domain`]
-/// (checked integer widths, `FLOAT`, `YEAR`, text length limits) without re-parsing
-/// display strings on every write (G10.B).
+/// The one assignment coercion path for every write (literal, bind, default,
+/// generated column, CTAS/backfill, trigger NEW, cascade, upsert and ALTER):
+/// canonical type conversion first, then the column's pre-resolved
+/// [`trixdb_core::Domain`] through [`trixdb_core::CoercionPlan`]. The
+/// declaration string supplies diagnostics only and is never re-parsed here
+/// (G10.B).
 pub fn coerce_column(
     value: Value,
     column: &crate::catalog::ColumnDef,
 ) -> Result<Value, DbError> {
-    let value = coerce_value(value, &column.data_type)
-        .map_err(|error| error.with_column(column.display_spelling()))?;
-    let domain = trixdb_core::domain::Domain::from_data_type_and_declared(
-        &column.data_type,
-        &column.declared,
-    );
-    let plan = trixdb_core::domain::CoercionPlan::compile(
-        column.display_spelling(),
-        column.data_type.clone(),
-        domain,
-        column.declared.clone(),
-        false,
-    );
-    let value = plan.validate(value)?;
-    crate::mysql_type::enforce(&column.declared, column.display_spelling(), value)
+    let name = column.display_spelling();
+    let converted = coerce_value(value, &column.data_type).map_err(|error| error.with_column(name))?;
+    trixdb_core::CoercionPlan::new(name, &column.domain, &column.declared, false).validate(converted)
 }
 
 /// Oracle integer spellings are `NUMBER(38,0)`; MySQL integers are machine
@@ -316,6 +309,15 @@ fn decimal_type(info: ExactNumberInfo, dialect: Dialect) -> Result<DataType, DbE
         .map(i64::try_from)
         .transpose()
         .map_err(|_| DbError::TypeMismatch("numeric precision is out of range".into()))?;
+    // Oracle allows a negative scale or one above the precision; MySQL does not.
+    if dialect == Dialect::MySql
+        && let (Some(precision), Some(scale)) = (precision, scale)
+        && (scale < 0 || scale > precision)
+    {
+        return Err(DbError::TypeMismatch(format!(
+            "DECIMAL({precision},{scale}) needs a scale between 0 and the precision"
+        )));
+    }
     number_type(precision, scale)
 }
 

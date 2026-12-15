@@ -10,6 +10,7 @@
 //! race is carried by commit-time signal keys (see
 //! [`trixdb_storage::SIGNAL_CHECK`]).
 
+use crate::CatalogScope;
 use std::collections::HashSet;
 use std::sync::Arc;
 
@@ -325,11 +326,7 @@ fn key_bytes(
     if values.iter().any(Value::is_null) {
         return Ok(None);
     }
-    let types: Vec<DataType> = parent_columns
-        .iter()
-        .map(|slot| parent.columns[*slot].data_type.clone())
-        .collect();
-    let values = key_codec::canonical_key_tuple(&types, &values)?;
+    let values = parent.canonical_slots(parent_columns, &values)?;
     let bytes = key_codec::encode_composite_key(&values, &[]);
     Ok(Some((values, bytes)))
 }

@@ -462,7 +462,6 @@ fn commit_wal_range() -> ([u8; 1], [u8; 1]) {
     ([META_2PC_WAL], [META_2PC_WAL + 1])
 }
 
-#[cfg(feature = "redb")]
 const STORAGE_PARTITION_LIFECYCLE: u8 = 0x17;
 
 /// First supported format marker: a fixed key in partition zero carrying the
@@ -473,6 +472,15 @@ const STORAGE_PARTITION_LIFECYCLE: u8 = 0x17;
 /// convert anything.
 pub const FORMAT_MARKER_KEY: [u8; 1] = [0x1a];
 pub const FORMAT_MARKER_VALUE: &[u8] = b"TRIXDB";
+
+/// Whether `key` belongs to a backend's own bookkeeping (format marker or
+/// partition lifecycle record) rather than to database content. A logical copy
+/// between stores must neither carry these nor count them.
+pub fn is_storage_private_key(partition: PartitionId, key: &[u8]) -> bool {
+    partition == 0
+        && (key == &FORMAT_MARKER_KEY[..]
+            || (key.len() == 9 && key[0] == STORAGE_PARTITION_LIFECYCLE))
+}
 /// Durability requested for ordinary redb commits.
 ///
 /// `Immediate` is the default and preserves the database contract that a

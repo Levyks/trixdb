@@ -2,12 +2,12 @@
 
 
 use trixdb_catalog::{ColumnDef, TableDef};
-use trixdb_core::{DataType, DbError, Value};
+use trixdb_core::{DataType, DbError, Domain, Value};
 use trixdb_ir::controls::PlanInstrumentation;
 use trixdb_storage::key_codec;
 
 fn column_key(column: &ColumnDef, value: &Value) -> Result<Value, DbError> {
-    key_codec::canonical_column_key(&column.data_type, &column.declared, value)
+    column.domain.canonical_key(value)
 }
 
 /// A NULL in a primary-key column: the NOT NULL condition, named by column.
@@ -249,6 +249,7 @@ fn probe_exactly_comparable(column_type: &DataType, probe: &Value) -> bool {
     match column_type {
         DataType::Unsigned { .. } => matches!(probe, Value::Int64(_) | Value::Decimal(_)),
         DataType::Uuid => matches!(probe, Value::Varchar(_)),
+        // Compared through their text forms, never probed.
         DataType::Json | DataType::Enum { .. } | DataType::TimestampLtz { .. } => false,
         DataType::Int64 | DataType::Decimal { .. } => {
             matches!(probe, Value::Int64(_) | Value::Decimal(_))
@@ -271,37 +272,41 @@ fn probe_exactly_comparable(column_type: &DataType, probe: &Value) -> bool {
 }
 
 /// Exact probe key conversion for a catalog column, without assignment
-/// rounding. Used by compiled program access operators (PkGet/UniqueGet/
-/// IndexRange) so their keys match the rowstore write codec while preserving
-/// comparison semantics. Returns `None` when the probe is not exactly
-/// representable and the caller must fall back to a scan.
+/// rounding. Every access path (compiled PkGet/UniqueGet/IndexRange, direct
+/// point reads, scan range extraction) converts through this, so their keys
+/// match the rowstore write codec while preserving comparison semantics.
+/// Returns `None` when the probe is not exactly representable and the caller
+/// must fall back to a scan.
 pub fn probe_column_key(column: &ColumnDef, probe: &Value) -> Option<Value> {
-    if probe.is_null() || !probe_exactly_comparable(&column.data_type, probe) {
+    probe_domain_key(&column.data_type, &column.domain, probe)
+}
+
+/// [`probe_column_key`] for callers that hold a resolved type and domain
+/// rather than the column record.
+pub fn probe_domain_key(data_type: &DataType, domain: &Domain, probe: &Value) -> Option<Value> {
+    if probe.is_null() || !probe_exactly_comparable(data_type, probe) {
         return None;
     }
-    let domain = if column.declared.is_empty() {
-        trixdb_core::Domain::from_data_type(&column.data_type)
-    } else {
-        trixdb_core::Domain::from_data_type_and_declared(&column.data_type, &column.declared)
-    };
-    let prepared = match (&domain, probe) {
-        (trixdb_core::Domain::Signed { .. } | trixdb_core::Domain::Year { .. }, Value::Decimal(v)) => {
+    // Exact lifts that are probe-only. Stored rows are already in the
+    // physical representation; a non-integral decimal is not an integer key.
+    let prepared = match (domain, probe) {
+        (Domain::Signed { .. } | Domain::Year { .. }, Value::Decimal(v)) => {
             if !v.fract().is_zero() {
                 return None;
             }
             Value::Int64(v.to_i64()?)
         }
-        (trixdb_core::Domain::BinaryFloat { .. }, Value::Int64(v)) => Value::Float64(*v as f64),
-        (trixdb_core::Domain::BinaryFloat { .. }, Value::Decimal(v)) => {
+        (Domain::BinaryFloat { .. }, Value::Int64(v)) => Value::Float64(*v as f64),
+        (Domain::BinaryFloat { .. }, Value::Decimal(v)) => {
             let converted = v.to_f64();
             if !converted.is_finite() {
                 return None;
             }
             Value::Float64(converted)
         }
-        (trixdb_core::Domain::Uuid, Value::Varchar(v)) => Value::Varchar(v.to_ascii_lowercase()),
         _ => probe.clone(),
     };
+    let prepared = domain.normalize_input("", prepared).ok()?;
     domain
         .canonical_key(&prepared)
         .ok()

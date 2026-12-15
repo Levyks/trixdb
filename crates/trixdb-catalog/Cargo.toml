@@ -9,5 +9,6 @@ description = "Versioned immutable catalog, persisted metadata, principals, stat
 [dependencies]
 trixdb-core.workspace = true
 trixdb-storage.workspace = true
+# No longer used by this crate; kept until Cargo.lock can be regenerated.
 trixdb-ir.workspace = true
 serde.workspace = true

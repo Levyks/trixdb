@@ -22,11 +22,13 @@ fn table(id: u32, name: &str, columns: Vec<ColumnDef>, primary_key: Vec<usize>) 
         creation: trixdb_sql::config::CreationContext::capture(&SessionConfig::oracle()),
         checks: Vec::new(),
         foreign_keys: Vec::new(),
+        definition_version: 1,
+        dependencies: Vec::new(),
     }
 }
 
 fn visible(name: &str, data_type: DataType) -> ColumnDef {
-    ColumnDef::visible(name, data_type, true)
+    ColumnDef::visible(name, data_type, true).unwrap()
 }
 
 fn config() -> SessionConfig {

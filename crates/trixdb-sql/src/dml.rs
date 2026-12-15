@@ -1,5 +1,6 @@
 //! INSERT, UPDATE, and DELETE execution.
 
+use crate::CatalogScope;
 use sqlparser::ast::{
     AssignmentTarget, Delete, Expr, FromTable, Insert, Merge, MergeAction, MergeClauseKind,
     MergeInsertKind, ObjectName, Query, SelectItem, SetExpr, Statement, TableFactor, TableObject,
@@ -294,7 +295,7 @@ pub(crate) fn insert_tracked(
         if env.row_locks(table.id) && !table.primary_key.is_empty() {
             let pk_vals = table.pk_values(&row);
             if !pk_vals.iter().any(Value::is_null) {
-                let pk_vals = key_codec::canonical_key_tuple(&table.pk_types(), &pk_vals)?;
+                let pk_vals = table.canonical_pk(&pk_vals)?;
                 let row_key = key_codec::row_key(table.id, &pk_vals);
                 acquire_dml_row_lock(
                     txn,
@@ -2691,7 +2692,7 @@ pub(crate) fn merge_tracked(
                 if env.row_locks(table.id) && !table.primary_key.is_empty() {
                     let pk_vals = table.pk_values(&new_row);
                     if !pk_vals.iter().any(Value::is_null) {
-                        let pk_vals = key_codec::canonical_key_tuple(&table.pk_types(), &pk_vals)?;
+                        let pk_vals = table.canonical_pk(&pk_vals)?;
                         let row_key = key_codec::row_key(table.id, &pk_vals);
                         acquire_dml_row_lock(
                             txn,
@@ -3327,7 +3328,7 @@ fn emit_multi_into_row<'a>(
     if env.row_locks(table.id) && !table.primary_key.is_empty() {
         let pk_vals = table.pk_values(&new_row);
         if !pk_vals.iter().any(Value::is_null) {
-            let pk_vals = key_codec::canonical_key_tuple(&table.pk_types(), &pk_vals)?;
+            let pk_vals = table.canonical_pk(&pk_vals)?;
             let row_key = key_codec::row_key(table.id, &pk_vals);
             acquire_dml_row_lock(
                 txn,

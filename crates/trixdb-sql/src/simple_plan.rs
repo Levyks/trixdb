@@ -14,7 +14,7 @@ use sqlparser::ast::{
     SelectItem, SetExpr, TableFactor, Value as AstValue,
 };
 use trixdb_core::domain::{CollationId, Comparison, ComparisonDomain};
-use trixdb_core::{ColumnMeta, DataType, DbError, Row, Value};
+use trixdb_core::{ColumnMeta, DataType, DbError, Domain, Row, Value};
 use trixdb_ir::{
     BinaryOp, CompareOp, ExprId, ExprNode, ExprOp, ExprProps, OutputSlot, Plan, PlanProperties,
     Program, Rel, RelId, SlotId,
@@ -117,7 +117,7 @@ pub(crate) struct SimpleSelectPlan {
 struct DirectIndexRangeSpec {
     index_id: u32,
     col_type: DataType,
-    col_declared: String,
+    col_domain: Domain,
     col_desc: bool,
     col_nullable: bool,
     col_strictly_constrained: bool,
@@ -170,11 +170,11 @@ struct DirectPointSpec {
 #[derive(Debug, Clone)]
 enum DirectPointTarget {
     PrimaryKey {
-        keys: Vec<(DataType, String, SimpleOperand)>,
+        keys: Vec<(DataType, Domain, SimpleOperand)>,
     },
     UniqueIndex {
         index_id: u32,
-        keys: Vec<(DataType, String, bool, SimpleOperand)>,
+        keys: Vec<(DataType, Domain, bool, SimpleOperand)>,
     },
 }
 
@@ -207,6 +207,8 @@ enum SimpleOperand {
         /// MySQL declaration (`year`, `float`, `tinyint`, …). Empty when the
         /// column has only its canonical [`DataType`].
         declared: String,
+        /// The column's resolved domain, copied once at plan compile time.
+        domain: Domain,
     },
     OuterCol { index: usize },
     Bind { index: usize, text: String },
@@ -703,10 +705,7 @@ fn compile_direct_point_program(
             slot: SlotId(index as u32),
             name: column.name.clone(),
             data_type: column.data_type.clone(),
-            domain: trixdb_core::Domain::from_data_type_and_declared(
-                &column.data_type,
-                &column.declared,
-            ),
+            domain: column.domain.clone(),
             nullable: column.nullable,
             hidden: false,
         })
@@ -895,7 +894,7 @@ fn build_direct_index_range_spec(
         Some(DirectIndexRangeSpec {
             index_id: index.id,
             col_type: table.columns[col_idx].data_type.clone(),
-            col_declared: table.columns[col_idx].declared.clone(),
+            col_domain: table.columns[col_idx].domain.clone(),
             col_desc: first.desc,
             col_nullable,
             col_strictly_constrained: any_strict_cmp,
@@ -962,7 +961,7 @@ fn build_direct_point_spec(
             if let Some((pred_idx, op)) = find_eq(pk_col) {
                 keys.push((
                     table.columns[pk_col].data_type.clone(),
-                    table.columns[pk_col].declared.clone(),
+                    table.columns[pk_col].domain.clone(),
                     op,
                 ));
                 covered.push(pred_idx);
@@ -990,7 +989,7 @@ fn build_direct_point_spec(
             if let Some((pred_idx, op)) = find_eq(col.column_idx) {
                 keys.push((
                     table.columns[col.column_idx].data_type.clone(),
-                    table.columns[col.column_idx].declared.clone(),
+                    table.columns[col.column_idx].domain.clone(),
                     col.desc,
                     op,
                 ));
@@ -1209,6 +1208,7 @@ fn simple_operand(
             index,
             data_type: table.columns[index].data_type.clone(),
             declared: table.columns[index].declared.clone(),
+            domain: table.columns[index].domain.clone(),
         });
     }
     if let Expr::Value(value) = expr {
@@ -1269,6 +1269,7 @@ fn operand_bound(
             index,
             data_type,
             declared,
+            ..
         } => Ok(BoundExpr::Column {
             index: *index,
             data_type: data_type.clone(),
@@ -1606,8 +1607,10 @@ fn eval_simple_operand_value<'a>(
     }
 }
 
+/// Rewrite a comparison operand the way assignment to the column would (two-
+/// digit YEAR, `TRUE` against `TINYINT(1)`) for columns with a declaration.
 fn align_declared<'a>(
-    data_type: &DataType,
+    domain: &Domain,
     declared: &str,
     value: std::borrow::Cow<'a, Value>,
 ) -> std::borrow::Cow<'a, Value> {
@@ -1615,8 +1618,7 @@ fn align_declared<'a>(
     if declared.is_empty() || value.as_ref().is_null() {
         return value;
     }
-    let domain = trixdb_core::Domain::from_data_type_and_declared(data_type, declared);
-    match domain.enforce("", value.as_ref().clone()) {
+    match domain.normalize_input("", value.as_ref().clone()) {
         Ok(next) => Cow::Owned(next),
         Err(_) => value,
     }
@@ -1631,11 +1633,11 @@ fn eval_simple_comparison_on_row(
     let mut left = eval_simple_operand_value(&cmp.left, Some(row_vals), binds, config)?;
     let mut right = eval_simple_operand_value(&cmp.right, Some(row_vals), binds, config)?;
     match (&cmp.left, &cmp.right) {
-        (SimpleOperand::Column { data_type, declared, .. }, _) => {
-            right = align_declared(data_type, declared, right);
+        (SimpleOperand::Column { domain, declared, .. }, _) => {
+            right = align_declared(domain, declared, right);
         }
-        (_, SimpleOperand::Column { data_type, declared, .. }) => {
-            left = align_declared(data_type, declared, left);
+        (_, SimpleOperand::Column { domain, declared, .. }) => {
+            left = align_declared(domain, declared, left);
         }
         _ => {}
     }
@@ -1655,12 +1657,12 @@ fn eval_simple_cmp_raw(
     config: &SessionConfig,
 ) -> Result<RawEvalResult, DbError> {
     use key_codec::RawCol;
-    let (col_idx, col_ty, declared, raw_op, other) = match (&cmp.left, &cmp.right) {
-        (SimpleOperand::Column { index, data_type, declared }, other) => {
-            (*index, data_type, declared.as_str(), cmp.op, other)
+    let (col_idx, col_ty, domain, declared, raw_op, other) = match (&cmp.left, &cmp.right) {
+        (SimpleOperand::Column { index, data_type, declared, domain }, other) => {
+            (*index, data_type, domain, declared.as_str(), cmp.op, other)
         }
-        (other, SimpleOperand::Column { index, data_type, declared }) => {
-            (*index, data_type, declared.as_str(), cmp.op.flip(), other)
+        (other, SimpleOperand::Column { index, data_type, declared, domain }) => {
+            (*index, data_type, domain, declared.as_str(), cmp.op.flip(), other)
         }
         _ => return Ok(RawEvalResult::Fallback),
     };
@@ -1668,7 +1670,7 @@ fn eval_simple_cmp_raw(
         return Ok(RawEvalResult::Fallback);
     }
     let rhs = align_declared(
-        col_ty,
+        domain,
         declared,
         eval_simple_operand_value(other, None, binds, config)?,
     );
@@ -1843,7 +1845,7 @@ fn build_index_range_bounds(
         if raw.is_null() {
             return Ok(None); // SQL NULL comparison is empty
         }
-        let Some(canon) = crate::rowstore::convert_probe_declared(&raw, &spec.col_type, &spec.col_declared) else {
+        let Some(canon) = trixdb_rowstore::encode::probe_domain_key(&spec.col_type, &spec.col_domain, &raw) else {
             return Ok(Some(None)); // cannot represent as exact key bound -> fallback
         };
         Ok(Some(Some(canon)))
@@ -2379,12 +2381,12 @@ fn try_execute_direct_point(
     let params: Vec<Value> = match &direct.target {
         DirectPointTarget::PrimaryKey { keys } => {
             let mut pk_vals = Vec::with_capacity(keys.len());
-            for (dt, declared, op) in keys {
+            for (dt, domain, op) in keys {
                 let raw = eval_simple_operand_value(op, None, binds, config)?;
                 if raw.is_null() {
                     return Ok(Some((plan.output_schema.clone(), Vec::new())));
                 }
-                let Some(canon) = crate::rowstore::convert_probe_declared(&raw, dt, declared) else {
+                let Some(canon) = trixdb_rowstore::encode::probe_domain_key(dt, domain, &raw) else {
                     return Ok(None);
                 };
                 pk_vals.push(canon);
@@ -2396,12 +2398,12 @@ fn try_execute_direct_point(
         }
         DirectPointTarget::UniqueIndex { keys, .. } => {
             let mut key_vals = Vec::with_capacity(keys.len());
-            for (dt, declared, _is_desc, op) in keys {
+            for (dt, domain, _is_desc, op) in keys {
                 let raw = eval_simple_operand_value(op, None, binds, config)?;
                 if raw.is_null() {
                     return Ok(Some((plan.output_schema.clone(), Vec::new())));
                 }
-                let Some(canon) = crate::rowstore::convert_probe_declared(&raw, dt, declared) else {
+                let Some(canon) = trixdb_rowstore::encode::probe_domain_key(dt, domain, &raw) else {
                     return Ok(None);
                 };
                 key_vals.push(canon);

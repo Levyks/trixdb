@@ -2,6 +2,7 @@
 //! `REPLACE INTO` and `INSERT IGNORE`. A conflict is any row already holding
 //! the new row's primary key or one of its unique keys.
 
+use crate::CatalogScope;
 use std::ops::ControlFlow;
 
 use sqlparser::ast::{

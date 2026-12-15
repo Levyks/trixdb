@@ -693,7 +693,7 @@ pub enum RangeDomain {
 }
 
 /// Unit in which a length limit is counted.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub enum LengthUnit {
     Characters,
     Bytes,

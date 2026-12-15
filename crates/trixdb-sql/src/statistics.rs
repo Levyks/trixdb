@@ -74,7 +74,7 @@ pub fn gather(
             // Key the canonical form of the column type, as the index does: a
             // NUMBER column may hold either representation in its rows.
             let canonical =
-                crate::rowstore::convert_column_probe(value, &table.columns[*column]);
+                crate::rowstore::probe_column_key(&table.columns[*column], value);
             let key = ColumnStats::key_of(canonical.as_ref().unwrap_or(value));
             if let Some(count) = tally.values.get_mut(&key) {
                 *count += 1;

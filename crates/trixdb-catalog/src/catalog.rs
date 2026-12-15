@@ -5,39 +5,25 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 
 use serde::{Deserialize, Serialize};
-use trixdb_core::{DataType, DbError, PartitionMeta, PartitionSpec};
+use trixdb_core::{
+    CollationId, DataType, DbError, Domain, DomainProvenance, PartitionMeta, PartitionSpec,
+};
 use trixdb_storage::key_codec;
 use trixdb_storage::{Storage, Transaction};
 
-use trixdb_ir::{Scope, ScopeColumn};
 
-/// Catalog key namespace extensions used for internal counters and namespace
-/// guards. The storage codec reserves `0x10..=0x14`; `0x15`, `0x16`, `0x18`,
-/// and `0x19` are SQL-engine metadata extensions and never overlap user row keys because
-/// those live behind `[table_id][0x01|0x02]` prefixes.
-const META_COUNTER: u8 = 0x15;
-const META_SEQUENCE_CATALOG: u8 = 0x16;
-const META_PARTITION_BUCKET: u8 = 0x18;
-const META_VIEW_CATALOG: u8 = 0x19;
-/// Namespace (user/schema) registry entries: stable user identities.
-/// Key layout: tag, schema bytes. Value: 8-byte big-endian user id.
-/// 0x1B — 0x1A is the storage format marker (kv.rs), not catalog keyspace.
-const META_NAMESPACE_CATALOG: u8 = 0x1B;
-/// Table/view/column comments.
-/// Key layout:
-/// - table:  [0x1F, 1, schema..., 0, table...]
-/// - column: [0x1F, 2, schema..., 0, table..., 0, column...]
-const META_COMMENT_CATALOG: u8 = 0x1F;
-/// Oracle synonyms.
-/// Key layout: [0x20, schema..., 0, name...], Value: [target_schema..., 0, target_name...].
-const META_SYNONYM_CATALOG: u8 = 0x20;
-/// Extended per-table / per-column Oracle DDL metadata (GTT scope, identity
-/// columns, DEFAULT ON NULL, virtual generated columns).
-/// Key layout: [0x21, table_id: u32 BE].
-const META_TABLE_EXT_CATALOG: u8 = 0x21;
-/// Stored program units (procedures, functions, packages, triggers).
-/// Key layout: [0x22, kind, schema..., 0, name...], Value: the source text.
-const META_PROGRAM_UNIT_CATALOG: u8 = 0x22;
+/// Catalog key namespace extensions. All tags are owned by the documented
+/// registry in [`crate::upgrade::tag_registry`] (G11.A); storage reserves
+/// `0x10..=0x14`, and `0x1A` is the storage format marker (kv.rs).
+const META_COUNTER: u8 = crate::upgrade::tag_registry::META_COUNTER;
+const META_SEQUENCE_CATALOG: u8 = crate::upgrade::tag_registry::META_SEQUENCE_CATALOG;
+const META_PARTITION_BUCKET: u8 = crate::upgrade::tag_registry::META_PARTITION_BUCKET;
+const META_VIEW_CATALOG: u8 = crate::upgrade::tag_registry::META_VIEW_CATALOG;
+const META_NAMESPACE_CATALOG: u8 = crate::upgrade::tag_registry::META_NAMESPACE_CATALOG;
+const META_COMMENT_CATALOG: u8 = crate::upgrade::tag_registry::META_COMMENT_CATALOG;
+const META_SYNONYM_CATALOG: u8 = crate::upgrade::tag_registry::META_SYNONYM_CATALOG;
+const META_TABLE_EXT_CATALOG: u8 = crate::upgrade::tag_registry::META_TABLE_EXT_CATALOG;
+const META_PROGRAM_UNIT_CATALOG: u8 = crate::upgrade::tag_registry::META_PROGRAM_UNIT_CATALOG;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ColumnDef {
@@ -56,14 +42,25 @@ pub struct ColumnDef {
     pub spelling: String,
     /// MySQL `COLUMN_TYPE` the column was declared with (`int`, `tinyint(1)`,
     /// `char(5)`...); empty for columns created without a MySQL declaration.
-    /// The canonical `data_type` stays dialect-free; this is what MySQL
-    /// clients are shown and held to. See `crate::mysql_type`.
+    /// Kept as dictionary/provenance spelling only: assignment, comparison,
+    /// hashing and keys use the validated typed [`Self::domain`] resolved once
+    /// at definition or catalog load (G10.B, G11.B).
     pub declared: String,
+    /// Validated logical domain resolved from the declaration and canonical
+    /// type at definition or migration time. Never re-parsed on hot paths.
+    pub domain: Domain,
+    /// Provenance of [`Self::domain`] for stable legacy migration.
+    pub domain_provenance: DomainProvenance,
 }
 
 impl ColumnDef {
-    pub fn visible(name: impl Into<String>, data_type: DataType, nullable: bool) -> Self {
-        Self {
+    pub fn visible(
+        name: impl Into<String>,
+        data_type: DataType,
+        nullable: bool,
+    ) -> Result<Self, DbError> {
+        let domain = Domain::from_data_type(&data_type)?;
+        Ok(Self {
             name: name.into(),
             data_type,
             nullable,
@@ -71,7 +68,71 @@ impl ColumnDef {
             default_sql: None,
             spelling: String::new(),
             declared: String::new(),
+            domain,
+            domain_provenance: DomainProvenance::CanonicalType,
+        })
+    }
+
+    /// Attach a captured declaration and resolve the stored domain once.
+    pub fn set_declared(&mut self, declared: impl Into<String>) -> Result<(), DbError> {
+        let declared = declared.into();
+        if declared.trim().is_empty() {
+            self.declared = String::new();
+            self.domain = Domain::from_data_type(&self.data_type)?;
+            self.domain_provenance = DomainProvenance::CanonicalType;
+        } else {
+            let resolved = Domain::from_data_type_and_declared(&self.data_type, &declared)?;
+            let provenance = if resolved == Domain::from_data_type(&self.data_type)? {
+                DomainProvenance::CanonicalType
+            } else {
+                DomainProvenance::Declaration
+            };
+            self.declared = declared;
+            self.domain = resolved;
+            self.domain_provenance = provenance;
         }
+        Ok(())
+    }
+
+    /// Re-resolve after a type change (ALTER ... MODIFY).
+    pub fn set_data_type(&mut self, data_type: DataType) -> Result<(), DbError> {
+        self.data_type = data_type;
+        let declared = self.declared.clone();
+        self.set_declared(declared)
+    }
+
+    /// Reopen-time validation of the typed domain against its canonical type
+    /// and (when present) its declaration. Legacy records migrated without a
+    /// declaration still carry the canonical effective domain.
+    pub fn validate_domain(&self) -> Result<(), DbError> {
+        self.domain.validate()?;
+        // Operator keys (group, join, sort) and predicates compare text bytes.
+        // A case-insensitive column would disagree with its own index keys, so
+        // the catalog refuses one until operators carry a collation.
+        if matches!(
+            self.domain,
+            Domain::Text {
+                collation: CollationId::Utf8mb4GeneralCi,
+                ..
+            }
+        ) {
+            return Err(DbError::Unsupported(format!(
+                "column {} uses a case-insensitive collation, which is not supported",
+                self.name
+            )));
+        }
+        let expected = if self.declared.trim().is_empty() {
+            Domain::from_data_type(&self.data_type)?
+        } else {
+            Domain::from_data_type_and_declared(&self.data_type, &self.declared)?
+        };
+        if self.domain != expected && self.domain_provenance != DomainProvenance::LegacyUnknown {
+            return Err(DbError::Storage(format!(
+                "column {} typed domain does not match its stored type/declaration",
+                self.name
+            )));
+        }
+        Ok(())
     }
 
     /// The declared spelling when captured, else the canonical key. Oracle
@@ -94,6 +155,8 @@ impl ColumnDef {
             default_sql: None,
             spelling: String::new(),
             declared: String::new(),
+            domain: Domain::Signed { bits: 64 },
+            domain_provenance: DomainProvenance::CanonicalType,
         }
     }
 }
@@ -190,6 +253,65 @@ impl IndexDef {
     }
 }
 
+/// Kind of a table-local catalog dependency edge (G11.B). Lists are persisted
+/// with the immutable table record and published only from commit completion.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum DependencyKind {
+    Trigger,
+    Check,
+    ForeignKey,
+    View,
+    Routine,
+    Partition,
+    Statistics,
+}
+
+impl DependencyKind {
+    pub fn tag(self) -> u8 {
+        match self {
+            Self::Trigger => 1,
+            Self::Check => 2,
+            Self::ForeignKey => 3,
+            Self::View => 4,
+            Self::Routine => 5,
+            Self::Partition => 6,
+            Self::Statistics => 7,
+        }
+    }
+
+    pub fn from_tag(tag: u8) -> Option<Self> {
+        Some(match tag {
+            1 => Self::Trigger,
+            2 => Self::Check,
+            3 => Self::ForeignKey,
+            4 => Self::View,
+            5 => Self::Routine,
+            6 => Self::Partition,
+            7 => Self::Statistics,
+            _ => return None,
+        })
+    }
+}
+
+/// One entry in a table's dependency list: stable name, kind, optional object
+/// id and the referenced definition version observed at capture time.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct ObjectDependency {
+    pub kind: DependencyKind,
+    pub name: String,
+    pub target_id: Option<u32>,
+    pub definition_version: u64,
+}
+
+fn check_key_arity(columns: usize, values: usize) -> Result<(), DbError> {
+    if columns != values {
+        return Err(DbError::TypeMismatch(format!(
+            "key tuple arity mismatch: {columns} columns for {values} values"
+        )));
+    }
+    Ok(())
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TableDef {
     pub id: u32,
@@ -209,6 +331,13 @@ pub struct TableDef {
     pub creation: crate::creation::CreationContext,
     pub checks: Vec<CheckDef>,
     pub foreign_keys: Vec<ForeignKeyDef>,
+    /// Per-object definition version, incremented on every committed rewrite
+    /// of the persisted record. Zero denotes a legacy record written before
+    /// versions were tracked; persist bumps it to one on the next write.
+    pub definition_version: u64,
+    /// Table-local dependency records (triggers, checks, foreign keys, views,
+    /// routines, partitions and statistics). Immutable on each published cut.
+    pub dependencies: Vec<ObjectDependency>,
 }
 
 /// Declared CHECK constraint. The predicate is stored as SQL text and bound
@@ -273,21 +402,45 @@ impl TableDef {
             .filter(|index| index.is_physical_secondary())
     }
 
-    /// Declared types of the primary-key columns in key order, for
-    /// schema-directed canonical key encoding.
-    pub fn pk_types(&self) -> Vec<DataType> {
-        self.primary_key
+    /// Canonical key form of `values`, component `i` taken in the resolved
+    /// domain of column `slots[i]`. Writes, probes, uniqueness guards and
+    /// referential checks all encode through this (G10.C). A missing or extra
+    /// component is a bug in the key-construction path, not a partial key.
+    pub fn canonical_slots(
+        &self,
+        slots: &[usize],
+        values: &[trixdb_core::Value],
+    ) -> Result<Vec<trixdb_core::Value>, DbError> {
+        check_key_arity(slots.len(), values.len())?;
+        slots
             .iter()
-            .map(|index| self.columns[*index].data_type.clone())
+            .zip(values)
+            .map(|(slot, value)| self.columns[*slot].domain.canonical_key(value))
             .collect()
     }
 
-    /// Declared types of one index's columns in key order.
-    pub fn index_types(&self, index: &IndexDef) -> Vec<DataType> {
+    pub fn canonical_pk(
+        &self,
+        values: &[trixdb_core::Value],
+    ) -> Result<Vec<trixdb_core::Value>, DbError> {
+        self.canonical_slots(&self.primary_key, values)
+    }
+
+    pub fn canonical_index(
+        &self,
+        index: &IndexDef,
+        values: &[trixdb_core::Value],
+    ) -> Result<Vec<trixdb_core::Value>, DbError> {
+        check_key_arity(index.columns.len(), values.len())?;
         index
             .columns
             .iter()
-            .map(|column| self.columns[column.column_idx].data_type.clone())
+            .zip(values)
+            .map(|(column, value)| {
+                self.columns[column.column_idx]
+                    .domain
+                    .canonical_key(value)
+            })
             .collect()
     }
 
@@ -303,30 +456,65 @@ impl TableDef {
             .collect()
     }
 
-    pub fn scope(&self, qualifier: Option<String>) -> Scope {
-        Scope {
-            columns: self
-                .columns
-                .iter()
-                .map(|column| {
-                    ScopeColumn::new(
-                        column.name.clone(),
-                        qualifier.clone().or_else(|| Some(self.name.clone())),
-                        column.data_type.clone(),
-                        column.hidden,
-                    )
-                    .with_spelling(column.display_spelling())
-                    .with_declared(&column.declared)
-                })
-                .collect(),
-        }
-    }
-
     pub fn partition_column_name(&self) -> Option<&str> {
         self.partition
             .as_ref()
             .and_then(|spec| self.columns.get(spec.column_idx))
             .map(|column| column.name.as_str())
+    }
+
+    /// Replace one dependency edge kind from local definition records and
+    /// keep the list sorted for deterministic persistence. Checks, foreign
+    /// keys and the partition spec are derivable locally; callers add
+    /// trigger/view/routine/statistics edges when those owners change.
+    pub fn refresh_local_dependencies(&mut self) {
+        self.dependencies
+            .retain(|dep| !matches!(dep.kind, DependencyKind::Check | DependencyKind::ForeignKey | DependencyKind::Partition));
+        for check in &self.checks {
+            self.dependencies.push(ObjectDependency {
+                kind: DependencyKind::Check,
+                name: check.name.clone(),
+                target_id: None,
+                definition_version: self.definition_version,
+            });
+        }
+        for key in &self.foreign_keys {
+            self.dependencies.push(ObjectDependency {
+                kind: DependencyKind::ForeignKey,
+                name: key.name.clone(),
+                target_id: None,
+                definition_version: self.definition_version,
+            });
+        }
+        if self.partition.is_some()
+            && let Some(column) = self.partition_column_name()
+        {
+            self.dependencies.push(ObjectDependency {
+                kind: DependencyKind::Partition,
+                name: column.to_string(),
+                target_id: None,
+                definition_version: self.definition_version,
+            });
+        }
+        self.dependencies.sort_by(|a, b| {
+            (a.kind.tag(), &a.name, a.target_id).cmp(&(b.kind.tag(), &b.name, b.target_id))
+        });
+        self.dependencies.dedup();
+    }
+
+    /// Drop one external dependency edge.
+    pub fn remove_dependency(&mut self, kind: DependencyKind, name: &str) {
+        self.dependencies
+            .retain(|existing| !(existing.kind == kind && existing.name == name));
+    }
+
+    /// Add or refresh one external dependency edge (trigger, view, routine,
+    /// statistics) without disturbing local derivations.
+    pub fn record_dependency(&mut self, dependency: ObjectDependency) {
+        self.dependencies
+            .retain(|existing| !(existing.kind == dependency.kind && existing.name == dependency.name));
+        self.dependencies.push(dependency);
+        self.refresh_local_dependencies();
     }
 }
 
@@ -348,6 +536,8 @@ pub struct ViewDef {
     /// text re-parses and re-binds against this context at every use, never
     /// the caller's dialect.
     pub creation: crate::creation::CreationContext,
+    /// Per-object definition version (0 = legacy record).
+    pub definition_version: u64,
 }
 
 impl ViewDef {
@@ -364,23 +554,6 @@ impl ViewDef {
         }
     }
 
-    pub fn scope(&self, qualifier: Option<String>) -> Scope {
-        Scope {
-            columns: self
-                .columns
-                .iter()
-                .map(|column| {
-                    ScopeColumn::new(
-                        column.name.clone(),
-                        qualifier.clone().or_else(|| Some(self.name.clone())),
-                        column.data_type.clone(),
-                        false,
-                    )
-                    .with_declared(&column.declared)
-                })
-                .collect(),
-        }
-    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -393,6 +566,8 @@ pub struct SequenceDef {
     pub min_value: Option<i64>,
     pub max_value: Option<i64>,
     pub cycle: bool,
+    /// Per-object definition version (0 = legacy record).
+    pub definition_version: u64,
 }
 
 /// Target of a `COMMENT ON TABLE` or `COMMENT ON COLUMN` metadata entry.
@@ -941,12 +1116,24 @@ impl Catalog {
     /// partition-zero writes. Copy-upgrade uses this to verify a destination
     /// before that destination is committed.
     pub fn read_state(txn: &Transaction) -> Result<CatalogState, DbError> {
-        Self::load_state(txn)
+        Self::load_state_checked(txn, true)
+    }
+
+    /// Read-only inspection entry used before reporting compatibility: it
+    /// decodes objects without failing the inspection on a newer header.
+    pub(crate) fn read_state_for_inspection(txn: &Transaction) -> Result<CatalogState, DbError> {
+        Self::load_state_checked(txn, false)
     }
 
     /// Read the committed catalog contents from an open partition-zero
     /// snapshot into one immutable state.
-    fn load_state(txn: &Transaction) -> Result<CatalogState, DbError> {
+    fn load_state_checked(txn: &Transaction, check_header: bool) -> Result<CatalogState, DbError> {
+        if check_header {
+            // Compatibility is checked on every normal open: a newer
+            // major/minor or unknown required feature fails closed before any
+            // object decode.
+            crate::upgrade::check_header_in_txn(txn)?;
+        }
         let mut tables = BTreeMap::new();
         let mut views = BTreeMap::new();
         let mut sequences = BTreeMap::new();
@@ -1183,13 +1370,24 @@ impl Catalog {
     }
 }
 
+fn next_definition_version(version: u64) -> u64 {
+    match version.saturating_add(1) {
+        0 => 1,
+        next => next,
+    }
+}
+
 pub fn persist_table(txn: &mut Transaction, table: &TableDef) -> Result<(), DbError> {
-    let payload = crate::catalog_codec::encode_table(table);
-    txn.put(0, key_codec::meta_table_catalog_key(table.id), payload);
+    crate::upgrade::stamp_header_in_txn(txn)?;
+    let mut record = table.clone();
+    record.definition_version = next_definition_version(table.definition_version);
+    record.refresh_local_dependencies();
+    let payload = crate::catalog_codec::encode_table(&record);
+    txn.put(0, key_codec::meta_table_catalog_key(record.id), payload);
     txn.put(
         0,
-        key_codec::meta_name_index_key(&table.schema, &table.name),
-        table.id.to_be_bytes().to_vec(),
+        key_codec::meta_name_index_key(&record.schema, &record.name),
+        record.id.to_be_bytes().to_vec(),
     );
     Ok(())
 }
@@ -1209,15 +1407,18 @@ fn view_catalog_key(view_id: u32) -> Vec<u8> {
 }
 
 pub fn persist_view(txn: &mut Transaction, view: &ViewDef) -> Result<(), DbError> {
-    let payload = crate::catalog_codec::encode_view(view);
-    txn.put(0, view_catalog_key(view.id), payload);
+    crate::upgrade::stamp_header_in_txn(txn)?;
+    let mut record = view.clone();
+    record.definition_version = next_definition_version(view.definition_version);
+    let payload = crate::catalog_codec::encode_view(&record);
+    txn.put(0, view_catalog_key(record.id), payload);
     // Tables and views share Oracle's schema-object namespace. Writing the same
     // deterministic name key from either object type makes concurrent creation
     // of conflicting names collide at the commit coordinator.
     txn.put(
         0,
-        key_codec::meta_name_index_key(&view.schema, &view.name),
-        view.id.to_be_bytes().to_vec(),
+        key_codec::meta_name_index_key(&record.schema, &record.name),
+        record.id.to_be_bytes().to_vec(),
     );
     Ok(())
 }
@@ -1236,10 +1437,13 @@ fn sequence_catalog_key(schema: &str, name: &str) -> Vec<u8> {
 }
 
 pub fn persist_sequence(txn: &mut Transaction, sequence: &SequenceDef) -> Result<(), DbError> {
-    let payload = crate::catalog_codec::encode_sequence(sequence);
+    crate::upgrade::stamp_header_in_txn(txn)?;
+    let mut record = sequence.clone();
+    record.definition_version = next_definition_version(sequence.definition_version);
+    let payload = crate::catalog_codec::encode_sequence(&record);
     txn.put(
         0,
-        sequence_catalog_key(&sequence.schema, &sequence.name),
+        sequence_catalog_key(&record.schema, &record.name),
         payload,
     );
     Ok(())
@@ -1486,12 +1690,17 @@ fn decode_program_unit_entry(key: &[u8], value: &[u8]) -> Result<ProgramUnitDef,
     })
 }
 
-pub fn persist_program_unit(txn: &mut Transaction, unit: &ProgramUnitDef) {
+pub fn persist_program_unit(
+    txn: &mut Transaction,
+    unit: &ProgramUnitDef,
+) -> Result<(), DbError> {
+    crate::upgrade::stamp_header_in_txn(txn)?;
     txn.put(
         0,
         program_unit_catalog_key(&unit.schema, unit.kind, &unit.name),
         unit.source.as_bytes().to_vec(),
     );
+    Ok(())
 }
 
 pub fn delete_program_unit(
@@ -1504,6 +1713,7 @@ pub fn delete_program_unit(
 }
 
 pub fn persist_synonym(txn: &mut Transaction, synonym: &SynonymDef) -> Result<(), DbError> {
+    crate::upgrade::stamp_header_in_txn(txn)?;
     let mut payload = Vec::with_capacity(synonym.target_schema.len() + synonym.target_name.len() + 1);
     payload.extend_from_slice(synonym.target_schema.as_bytes());
     payload.push(0);
@@ -1526,16 +1736,22 @@ fn table_extras_key(table_id: u32) -> Vec<u8> {
     out
 }
 
-pub fn persist_table_extras(txn: &mut Transaction, table_id: u32, extras: &TableExtras) {
+pub fn persist_table_extras(
+    txn: &mut Transaction,
+    table_id: u32,
+    extras: &TableExtras,
+) -> Result<(), DbError> {
     if extras.is_empty() {
         txn.delete(0, table_extras_key(table_id));
     } else {
+        crate::upgrade::stamp_header_in_txn(txn)?;
         txn.put(
             0,
             table_extras_key(table_id),
             crate::catalog_codec::encode_table_extras(extras),
         );
     }
+    Ok(())
 }
 
 pub fn delete_table_extras(txn: &mut Transaction, table_id: u32) {

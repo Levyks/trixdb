@@ -22,14 +22,16 @@ fn prepared_point_read_rejects_text_null_for_numeric_key() {
     let prepared = session
         .prepare("SELECT name FROM items WHERE id = :1")
         .unwrap();
-    let text_null = OwnedBind::null(Domain::from_data_type(&DataType::Varchar { max_len: None }));
+    let text_null = OwnedBind::null(
+        Domain::from_data_type(&DataType::Varchar { max_len: None }).unwrap(),
+    );
     let rejected = session.execute_prepared_typed(&prepared, &[text_null]);
     assert!(
         rejected.is_err(),
         "a text NULL must not bind to a numeric key"
     );
 
-    let numeric_null = OwnedBind::null(Domain::from_data_type(&DataType::Int64));
+    let numeric_null = OwnedBind::null(Domain::from_data_type(&DataType::Int64).unwrap());
     let execution = session
         .execute_prepared_typed(&prepared, &[numeric_null])
         .unwrap();

@@ -101,7 +101,7 @@ fn scan_plan(
             slot: SlotId(index as u32),
             name: format!("C{index}"),
             data_type: DataType::Int64,
-            domain: trixdb_core::Domain::from_data_type(&DataType::Int64),
+            domain: trixdb_core::Domain::from_data_type(&DataType::Int64).unwrap(),
             nullable: false,
             hidden: false,
         })

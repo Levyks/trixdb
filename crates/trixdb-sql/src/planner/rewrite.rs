@@ -7,6 +7,7 @@
 //!
 //! Queries using neither are returned borrowed.
 
+use crate::CatalogScope;
 use std::borrow::Cow;
 use std::collections::BTreeSet;
 use std::ops::ControlFlow;

@@ -117,7 +117,7 @@ pub fn check_table_consistency(
             if !index.nulls.guard_required(&values) {
                 continue;
             }
-            let values = key_codec::canonical_key_tuple(&table.index_types(index), &values)?;
+            let values = table.canonical_index(index, &values)?;
             expected_guards.insert(
                 unique_index_guard_key(table.id, index.id, &values),
                 owner.clone(),
@@ -133,7 +133,7 @@ pub fn check_table_consistency(
         {
             let pk_values = table.pk_values(&row);
             if !pk_values.iter().any(trixdb_core::Value::is_null) {
-                let pk_values = key_codec::canonical_key_tuple(&table.pk_types(), &pk_values)?;
+                let pk_values = table.canonical_pk(&pk_values)?;
                 expected_guards.insert(
                     partitioned_primary_key_guard_key(table.id, &pk_values),
                     owner.clone(),

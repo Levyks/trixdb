@@ -2891,7 +2891,12 @@ fn check_typed_nulls(
             else {
                 continue;
             };
-            let expected_domain = trixdb_core::Domain::from_data_type(expected);
+            let expected_domain = trixdb_core::Domain::from_data_type(expected)
+                .map_err(|error| {
+                    DbError::TypeMismatch(format!(
+                        "parameter {index} has an invalid expected domain {expected:?}: {error}"
+                    ))
+                })?;
             if !expected_domain.accepts_null_from(domain) {
                 return Err(DbError::TypeMismatch(format!(
                     "typed NULL {domain:?} is not valid for parameter {index} ({expected:?})"
@@ -3234,7 +3239,8 @@ fn instead_of_insert(
             .map(|column| (column.name.to_uppercase(), Value::Null))
             .collect();
         for (index, value) in targets.iter().zip(values) {
-            image[*index].1 = crate::values::coerce_value(value, &view.columns[*index].data_type)?;
+            image[*index].1 =
+                crate::values::coerce_column(value, &view.columns[*index])?;
         }
         for (header, owner) in &headers {
             triggers.run(
