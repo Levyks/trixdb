@@ -12,7 +12,7 @@ use super::coerce::{
     value_to_f64, value_to_i64, value_to_timestamp_micros, widened_numeric_type,
 };
 use super::oracle::{self, trunc_datetime};
-use super::OracleFunc;
+use super::{MySqlFunc, OracleFunc};
 use super::{
     BoundExpr, ConcatMode, ExtractField, ExtremumNullMode, ModZeroMode, ReplaceMode, ScalarFunc,
     SqrtNegativeMode, TrimSide,
@@ -138,6 +138,7 @@ pub(super) fn builtin_def(dialect: Dialect, name: &str) -> Option<BuiltinDef> {
                 2,
                 2,
             )),
+            "SYS_GUID" => Some(scalar(ScalarFunc::Oracle(OracleFunc::SysGuid), 0, 0)),
             "TO_CLOB" => Some(scalar(ScalarFunc::Oracle(OracleFunc::ToClob), 1, 1)),
             "TO_DATE" => Some(scalar(ScalarFunc::ToDate, 1, 2)),
             "TO_TIMESTAMP" => Some(scalar(ScalarFunc::ToTimestamp, 1, 2)),
@@ -187,6 +188,13 @@ pub(super) fn builtin_def(dialect: Dialect, name: &str) -> Option<BuiltinDef> {
             )),
             "CHAR" => Some(scalar(ScalarFunc::Char, 1, usize::MAX)),
             "INSTR" => Some(scalar(ScalarFunc::Instr, 2, 2)),
+            "DATEDIFF" => Some(scalar(ScalarFunc::MySql(MySqlFunc::DateDiff), 2, 2)),
+            "DATE_FORMAT" => Some(scalar(ScalarFunc::MySql(MySqlFunc::DateFormat), 2, 2)),
+            "STR_TO_DATE" => Some(scalar(ScalarFunc::MySql(MySqlFunc::StrToDate), 2, 2)),
+            "FROM_UNIXTIME" => Some(scalar(ScalarFunc::MySql(MySqlFunc::FromUnixtime), 1, 1)),
+            "UUID" => Some(scalar(ScalarFunc::MySql(MySqlFunc::Uuid), 0, 0)),
+            "UUID_TO_BIN" => Some(scalar(ScalarFunc::MySql(MySqlFunc::UuidToBin), 1, 2)),
+            "BIN_TO_UUID" => Some(scalar(ScalarFunc::MySql(MySqlFunc::BinToUuid), 1, 2)),
             "MOD" => Some(scalar(ScalarFunc::Mod(ModZeroMode::ReturnNull), 2, 2)),
             "SQRT" => Some(scalar(ScalarFunc::Sqrt(SqrtNegativeMode::ReturnNull), 1, 1)),
             "LAST_DAY" => Some(scalar(ScalarFunc::LastDay { strip_time: true }, 1, 1)),
@@ -238,13 +246,25 @@ pub(super) fn scalar_data_type(func: ScalarFunc, args: &[BoundExpr]) -> DataType
             OracleFunc::RegexpInstr | OracleFunc::RegexpCount => DataType::Int64,
             OracleFunc::NextDay => DataType::Date,
             OracleFunc::RegexpLike | OracleFunc::Lnnvl => DataType::Bool,
-            OracleFunc::HexToRaw => DataType::Bytes,
+            OracleFunc::HexToRaw | OracleFunc::SysGuid => DataType::Bytes,
             OracleFunc::Translate
             | OracleFunc::RegexpReplace
             | OracleFunc::RegexpSubstr
             | OracleFunc::RawToHex => DataType::Varchar { max_len: None },
         },
         ScalarFunc::ToTimestamp => DataType::timestamp(),
+        ScalarFunc::MySql(func) => match func {
+            MySqlFunc::DateAdd { .. } | MySqlFunc::StrToDate | MySqlFunc::FromUnixtime => {
+                DataType::timestamp()
+            }
+            MySqlFunc::DateDiff | MySqlFunc::TimestampDiff(_) | MySqlFunc::UnixTimestamp => {
+                DataType::Int64
+            }
+            MySqlFunc::DateFormat | MySqlFunc::Uuid | MySqlFunc::BinToUuid => {
+                DataType::Varchar { max_len: None }
+            }
+            MySqlFunc::UuidToBin => DataType::Bytes,
+        },
         ScalarFunc::LastDay { strip_time } => {
             if strip_time {
                 DataType::DateOnly
@@ -539,6 +559,7 @@ pub(super) fn eval_scalar(
         ScalarFunc::Instr => eval_instr(args, row, aggregate_values),
         ScalarFunc::Round => eval_round(args, row, aggregate_values),
         ScalarFunc::Oracle(func) => oracle::eval(func, args, row, aggregate_values),
+        ScalarFunc::MySql(func) => super::mysql::eval(func, args, row, aggregate_values),
         ScalarFunc::Floor => eval_floor_ceil(false, &args[0], row, aggregate_values),
         ScalarFunc::Ceil => eval_floor_ceil(true, &args[0], row, aggregate_values),
         ScalarFunc::Abs => eval_abs(&args[0], row, aggregate_values),

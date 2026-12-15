@@ -2,7 +2,7 @@
 
 use sqlparser::ast::{
     BinaryOperator, CaseWhen, CastKind, CeilFloorKind, DataType as AstDataType, DateTimeField,
-    Expr, FunctionArg, FunctionArgExpr, FunctionArguments, Ident, TrimWhereField,
+    Expr, FunctionArg, FunctionArgExpr, FunctionArgumentClause, FunctionArguments, Ident, TrimWhereField,
     Value as AstValue,
 };
 use trixdb_core::{DataType, DbError, Value};
@@ -17,7 +17,7 @@ use crate::values::{coerce_value, convert_data_type, hex_decode};
 
 use super::eval::shift_bound_columns;
 use super::functions::{BuiltinKind, builtin_def};
-use super::{
+use super::{MySqlFunc, TimeUnit, 
     AggregateFunc, AggregateSpec, BoundExpr, ExtractField, FrameBound, ScalarFunc,
     OrderedAggregate, ScalarSubqueryCapture, Scope, SequenceOp, TrimSide, WindowFrame, WindowFunc, WindowOrderKey,
     WindowSpec, value_to_i64,
@@ -911,6 +911,70 @@ impl<'a> Binder<'a> {
         })
     }
 
+    /// The MySQL calls whose arguments are not plain values, plus the
+    /// statement clock readings. `None` leaves the call to the registry.
+    fn bind_mysql_function(
+        &mut self,
+        function: &sqlparser::ast::Function,
+        name: &str,
+        scope: &Scope,
+    ) -> Result<Option<BoundExpr>, DbError> {
+        let args: Vec<&Expr> = match &function.args {
+            FunctionArguments::List(list) => list
+                .args
+                .iter()
+                .filter_map(|arg| match arg {
+                    FunctionArg::Unnamed(FunctionArgExpr::Expr(expr)) => Some(expr),
+                    _ => None,
+                })
+                .collect(),
+            _ => Vec::new(),
+        };
+        let wrong_arguments =
+            || DbError::TypeMismatch(format!("wrong arguments to function {name}"));
+        let call = |func: MySqlFunc, args: Vec<BoundExpr>| BoundExpr::Scalar {
+            func: ScalarFunc::MySql(func),
+            args,
+        };
+        Ok(Some(match (name, args.len()) {
+            ("CURDATE", 0) => BoundExpr::Literal(Value::Timestamp(
+                self.statement_instant - self.statement_instant.rem_euclid(86_400_000_000),
+            )),
+            ("UTC_TIMESTAMP", 0) => self.statement_timestamp(),
+            ("UNIX_TIMESTAMP", 0) => call(MySqlFunc::UnixTimestamp, vec![self.statement_timestamp()]),
+            ("UNIX_TIMESTAMP", 1) => {
+                let date = self.bind(args[0], scope)?;
+                call(MySqlFunc::UnixTimestamp, vec![date])
+            }
+            ("TIMESTAMPDIFF", 3) => {
+                let Expr::Identifier(unit) = args[0] else {
+                    return Err(wrong_arguments());
+                };
+                let unit = TimeUnit::parse(&unit.value).ok_or_else(wrong_arguments)?;
+                let bounds = vec![self.bind(args[1], scope)?, self.bind(args[2], scope)?];
+                call(MySqlFunc::TimestampDiff(unit), bounds)
+            }
+            ("DATE_ADD" | "ADDDATE" | "DATE_SUB" | "SUBDATE", 2) => {
+                let sign = if name.contains("SUB") { -1 } else { 1 };
+                let Expr::Interval(interval) = args[1] else {
+                    return Err(wrong_arguments());
+                };
+                let unit = interval
+                    .leading_field
+                    .as_ref()
+                    .filter(|_| interval.last_field.is_none())
+                    .and_then(|field| TimeUnit::parse(&field.to_string()))
+                    .ok_or_else(|| {
+                        DbError::Unsupported("this INTERVAL unit is not supported".into())
+                    })?;
+                let date = self.bind(args[0], scope)?;
+                let count = self.bind(&interval.value, scope)?;
+                call(MySqlFunc::DateAdd { unit, sign }, vec![date, count])
+            }
+            _ => return Ok(None),
+        }))
+    }
+
     /// `wrap_connect_by` adds a hidden column named by each path expression.
     fn hierarchy_column(&self, expr: &Expr, scope: &Scope) -> Result<BoundExpr, DbError> {
         let index = scope.resolve(None, &expr.to_string()).map_err(|_| DbError::Oracle {
@@ -957,6 +1021,9 @@ impl<'a> Binder<'a> {
     }
 
     fn is_ordered_aggregate(&self, name: &str) -> bool {
+        if matches!(self.config.dialect, Dialect::MySql) {
+            return name == "GROUP_CONCAT";
+        }
         matches!(self.config.dialect, Dialect::Oracle)
             && matches!(
                 name,
@@ -1001,6 +1068,40 @@ impl<'a> Binder<'a> {
                 if matches!(list.duplicate_treatment, Some(sqlparser::ast::DuplicateTreatment::Distinct))
         );
         let (func, arg, separator, fraction, keys) = match name {
+            "GROUP_CONCAT" => {
+                let FunctionArguments::List(list) = &function.args else {
+                    return Err(wrong_arguments());
+                };
+                if args.len() != 1 || distinct {
+                    return Err(DbError::Unsupported(
+                        "GROUP_CONCAT takes one expression without DISTINCT".into(),
+                    ));
+                }
+                let (mut separator, mut keys) = (",".to_string(), keys);
+                for clause in &list.clauses {
+                    match clause {
+                        FunctionArgumentClause::Separator(value) => {
+                            separator = match &value.value {
+                                sqlparser::ast::Value::SingleQuotedString(text)
+                                | sqlparser::ast::Value::DoubleQuotedString(text) => text.clone(),
+                                _ => return Err(wrong_arguments()),
+                            };
+                        }
+                        FunctionArgumentClause::OrderBy(order) => {
+                            for key in order {
+                                let desc = key.options.asc == Some(false);
+                                keys.push(WindowOrderKey {
+                                    expr: self.bind(&key.expr, scope)?,
+                                    desc,
+                                    nulls_first: !desc,
+                                });
+                            }
+                        }
+                        _ => return Err(wrong_arguments()),
+                    }
+                }
+                (AggregateFunc::ListAgg, args.swap_remove(0), separator, 0.0, keys)
+            }
             "LISTAGG" => {
                 if args.is_empty() || args.len() > 2 {
                     return Err(wrong_arguments());
@@ -1308,6 +1409,12 @@ impl<'a> Binder<'a> {
         }
         if matches!(self.config.dialect, Dialect::Oracle) && name == "SYS_CONNECT_BY_PATH" {
             return self.hierarchy_column(&Expr::Function(function.clone()), scope);
+        }
+        if matches!(self.config.dialect, Dialect::MySql)
+            && function.over.is_none()
+            && let Some(bound) = self.bind_mysql_function(function, &name, scope)?
+        {
+            return Ok(bound);
         }
         if let Some(over) = &function.over {
             return self.bind_window(function, &name, over, scope);

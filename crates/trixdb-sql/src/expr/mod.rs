@@ -4,6 +4,8 @@ mod bind;
 mod coerce;
 mod eval;
 mod functions;
+mod mysql;
+pub use mysql::{MySqlFunc, TimeUnit};
 mod oracle;
 
 pub use bind::*;
@@ -271,6 +273,7 @@ pub enum BoundExpr {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ScalarFunc {
+    MySql(MySqlFunc),
     Nvl,
     Coalesce,
     Upper,
@@ -321,6 +324,7 @@ pub enum ScalarFunc {
 /// Oracle-only builtins evaluated by the `oracle` module.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OracleFunc {
+    SysGuid,
     MonthsBetween,
     NextDay,
     Translate,

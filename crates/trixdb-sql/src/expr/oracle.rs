@@ -42,6 +42,9 @@ pub(super) fn eval(
         .collect::<Result<Vec<_>, _>>()?;
     // LNNVL and NANVL inspect NULL or unknown inputs themselves.
     match func {
+        OracleFunc::SysGuid => {
+            return Ok(Value::Bytes(super::mysql::random_uuid().to_vec()));
+        }
         OracleFunc::Lnnvl => return Ok(Value::Bool(values[0].truthy() != Some(true))),
         OracleFunc::RegexpReplace => return regexp_replace(&values),
         // NULL optional arguments take their defaults.
@@ -56,7 +59,9 @@ pub(super) fn eval(
         return Ok(Value::Null);
     }
     match func {
-        OracleFunc::Lnnvl | OracleFunc::RegexpReplace => unreachable!("handled above"),
+        OracleFunc::SysGuid | OracleFunc::Lnnvl | OracleFunc::RegexpReplace => {
+            unreachable!("handled above")
+        }
         OracleFunc::MonthsBetween => months_between(&values),
         OracleFunc::NumToDsInterval => num_to_interval(&values, true),
         OracleFunc::NumToYmInterval => num_to_interval(&values, false),

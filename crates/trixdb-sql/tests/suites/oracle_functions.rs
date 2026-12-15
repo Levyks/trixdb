@@ -185,3 +185,43 @@ fn pivot_and_unpivot() {
         ["MATH|-", "S|42"]
     );
 }
+
+#[test]
+fn mysql_date_uuid_and_group_concat_functions() {
+    let (engine, mut oracle) = session();
+    let mut s = engine.session(SessionConfig::mysql());
+    assert_eq!(
+        rows(
+            &mut s,
+            "SELECT DATE_FORMAT(DATE_ADD('2024-01-31', INTERVAL 1 MONTH), '%Y-%m-%d'), \
+             DATE_FORMAT(DATE_SUB('2024-03-01 01:00:00', INTERVAL 2 HOUR), '%d/%m %H:%i'), \
+             DATEDIFF('2024-02-01 00:00:00', '2024-01-01 23:59:59'), \
+             TIMESTAMPDIFF(MONTH, '2024-01-31', '2024-02-29'), \
+             TIMESTAMPDIFF(DAY, '2024-02-01', '2024-01-01'), \
+             UNIX_TIMESTAMP('1970-01-02'), \
+             DATE_FORMAT(STR_TO_DATE('02/01/2024', '%d/%m/%Y'), '%Y%m%d'), \
+             STR_TO_DATE('nope', '%Y'), \
+             BIN_TO_UUID(UUID_TO_BIN('6ccd780c-baba-1026-9564-5b8c656024db', 1), 1)"
+        ),
+        ["2024-02-29|29/02 23:00|31|0|-31|86400|20240102|-|6ccd780c-baba-1026-9564-5b8c656024db"]
+    );
+    assert_eq!(
+        rows(&mut s, "SELECT LENGTH(UUID())"),
+        ["36"]
+    );
+    oracle
+        .execute("CREATE TABLE words (w VARCHAR2(5))", &[])
+        .unwrap();
+    s.execute("CREATE TABLE w (v VARCHAR(5))", &[]).unwrap();
+    s.execute("INSERT INTO w VALUES ('a'), ('c'), ('b')", &[])
+        .unwrap();
+    assert_eq!(
+        rows(
+            &mut s,
+            "SELECT GROUP_CONCAT(v ORDER BY v DESC SEPARATOR ';'), GROUP_CONCAT(v) FROM w"
+        ),
+        ["c;b;a|a,c,b"]
+    );
+    let guids = rows(&mut oracle, "SELECT RAWTOHEX(SYS_GUID()) FROM emp");
+    assert!(guids.iter().all(|g| g.len() == 32) && guids[0] != guids[1], "{guids:?}");
+}
