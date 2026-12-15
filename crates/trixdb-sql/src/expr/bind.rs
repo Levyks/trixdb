@@ -222,6 +222,19 @@ impl<'a> Binder<'a> {
         BoundExpr::Literal(Value::Timestamp(self.statement_instant))
     }
 
+    /// Oracle describes `DATE` literals, `SYSDATE` and `CURRENT_DATE` as
+    /// `DATE`, not `TIMESTAMP`; the value representation is shared.
+    fn oracle_date(&self, expr: BoundExpr, is_date: bool) -> BoundExpr {
+        if is_date && matches!(self.config.dialect, Dialect::Oracle) {
+            BoundExpr::Cast {
+                expr: Box::new(expr),
+                data_type: DataType::Date,
+            }
+        } else {
+            expr
+        }
+    }
+
     fn zoned_timestamp(&mut self, offset_minutes: i16) -> BoundExpr {
         self.template_uncacheable = true;
         BoundExpr::Literal(Value::TimestampTz {
@@ -384,7 +397,11 @@ impl<'a> Binder<'a> {
                     .ok_or_else(|| DbError::Syntax("typed literal must be a string".into()))?;
                 match typed.data_type {
                     AstDataType::Date | AstDataType::TimestampNtz(_) => {
-                        Ok(BoundExpr::Literal(Value::Timestamp(parse_timestamp(&raw)?)))
+                        let literal = BoundExpr::Literal(Value::Timestamp(parse_timestamp(&raw)?));
+                        Ok(self.oracle_date(
+                            literal,
+                            matches!(typed.data_type, AstDataType::Date),
+                        ))
                     }
                     // A literal carrying an offset is zone-aware.
                     AstDataType::Timestamp(_, _) => {
@@ -798,7 +815,8 @@ impl<'a> Binder<'a> {
         if ident.quote_style.is_none() && matches!(self.config.dialect, Dialect::Oracle) {
             match name.as_str() {
                 "SYSDATE" => {
-                    return Ok(self.statement_timestamp());
+                    let now = self.statement_timestamp();
+                    return Ok(self.oracle_date(now, true));
                 }
                 "SYSTIMESTAMP" => {
                     return Ok(self.zoned_timestamp(0));
@@ -823,7 +841,11 @@ impl<'a> Binder<'a> {
                         minutes % 60
                     ))));
                 }
-                "CURRENT_DATE" | "LOCALTIMESTAMP" => {
+                "CURRENT_DATE" => {
+                    let now = self.statement_timestamp();
+                    return Ok(self.oracle_date(now, true));
+                }
+                "LOCALTIMESTAMP" => {
                     return Ok(self.statement_timestamp());
                 }
                 _ => {}
