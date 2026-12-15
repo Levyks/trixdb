@@ -954,3 +954,16 @@ fn zero_argument_package_function() {
     run(&mut session, "CREATE OR REPLACE PACKAGE BODY dbsaci_pkg AS FUNCTION answer RETURN NUMBER AS BEGIN RETURN 42; END; END;");
     assert_eq!(query(&mut session, "SELECT dbsaci_pkg.answer() FROM DUAL")[0][0], "42");
 }
+
+#[test]
+fn source_headings_keep_comments_and_q_literals() {
+    let engine = Engine::in_memory().unwrap();
+    let mut session = engine.session(SessionConfig::oracle());
+    let heading = |session: &mut trixdb_sql::Session, sql: &str| match session.execute(sql, &[]).unwrap().outcome {
+        Outcome::Rows(cursor) => cursor.schema()[0].name.clone(),
+        _ => panic!("rows expected"),
+    };
+    assert_eq!(heading(&mut session, "SELECT q'[x]' AS \"AB\" FROM DUAL"), "AB");
+    assert_eq!(heading(&mut session, "SELECT q'[O'Reilly]' FROM DUAL"), "Q'[O'REILLY]'");
+    assert_eq!(heading(&mut session, "SELECT 1 /* it's */ FROM DUAL"), "1/*IT'S*/");
+}

@@ -558,6 +558,11 @@ pub(super) fn try_normalize_literals(
     if sql.len() > 8192 {
         return None;
     }
+    // A comment or `q'...'` literal shapes the column heading, which the
+    // normalized text would lose.
+    if sql.contains("/*") || sql.contains("--") || sql.to_ascii_lowercase().contains("q'") {
+        return None;
+    }
     let bytes = sql.as_bytes();
     let n = bytes.len();
     let mut i = 0usize;

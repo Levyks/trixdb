@@ -2421,6 +2421,11 @@ fn expand_projection(
     Ok(out)
 }
 
+/// The heading Oracle gives an expression column written as `text`.
+pub(crate) fn oracle_heading_of(text: &str) -> String {
+    oracle_heading(text, &crate::params::BindLayout::default())
+}
+
 /// A query that the lowering passes will rewrite (a stored function call, a
 /// `ROWID`) heads its unaliased expression columns with the text the client
 /// wrote, not the rewritten form. Give those columns the heading as an alias

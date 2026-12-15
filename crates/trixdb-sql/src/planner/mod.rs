@@ -39,6 +39,7 @@ use crate::expr::BoundExpr;
 use crate::ident::normalize_ident;
 
 pub use subquery::map_bound_children_pub;
+pub(crate) use bind::oracle_heading_of;
 
 pub struct ReadContext<'a, 't> {
     pub txn: &'t Transaction,
