@@ -389,7 +389,8 @@ impl Session {
                 cancel,
             } => crate::prepared::Outcome::Rows(crate::prepared::QueryCursor::streaming(
                 schema, exec, cancel,
-            )),
+            )
+            .owned_by(self.engine.clone())),
             StatementOutput::Done(DoneOutput::Rows { schema, rows }) => {
                 crate::prepared::Outcome::Rows(crate::prepared::QueryCursor::from_parts(schema, rows))
             }
@@ -487,7 +488,8 @@ impl Session {
                 exec,
                 schema,
                 cancel,
-            } => Ok(crate::prepared::QueryCursor::streaming(schema, exec, cancel)),
+            } => Ok(crate::prepared::QueryCursor::streaming(schema, exec, cancel)
+                .owned_by(self.engine.clone())),
             StatementOutput::Done(DoneOutput::Rows { schema, rows }) => {
                 Ok(crate::prepared::QueryCursor::from_parts(schema, rows))
             }
@@ -1425,7 +1427,8 @@ impl Session {
                 cancel,
             } => crate::prepared::Outcome::Rows(crate::prepared::QueryCursor::streaming(
                 schema, exec, cancel,
-            )),
+            )
+            .owned_by(self.engine.clone())),
             StatementOutput::Done(DoneOutput::Rows { schema, rows }) => {
                 crate::prepared::Outcome::Rows(crate::prepared::QueryCursor::from_parts(schema, rows))
             }

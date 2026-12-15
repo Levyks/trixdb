@@ -92,11 +92,40 @@ pub use typed::{
 
 use trixdb_engine::Engine;
 
+// Intended thread-safety bounds of the public handles (G18.B). A session and
+// its cursors move between threads but are used by one operation at a time.
+const _: () = {
+    const fn shareable<T: Send + Sync>() {}
+    const fn movable<T: Send>() {}
+    shareable::<Database>();
+    shareable::<MemoryTemplate>();
+    shareable::<Prepared>();
+    shareable::<Program>();
+    shareable::<CancelHandle>();
+    movable::<Session>();
+    movable::<QueryCursor>();
+};
+
 /// A database instance embedded in the current process.
 ///
 /// Cloning is cheap: every clone shares the same underlying engine, storage,
 /// transaction coordinator, and catalog. Network listeners created through the
 /// server crate share that same engine rather than opening another database.
+///
+/// Storage lifetime: live sessions hold the engine, so dropping the last
+/// `Database` handle does not invalidate them. The backend closes and the
+/// maintenance janitor stops when the last handle and session are gone. A
+/// streaming [`QueryCursor`] owns its snapshot and stays readable after later
+/// statements, commits and rollbacks on its session; it also holds the engine,
+/// so it stays readable after its session and every handle are dropped. Dropping an uncommitted
+/// session discards its transaction. No drop path commits or syncs; call
+/// [`Database::sync`] or [`Database::close`] when a relaxed durability mode
+/// must be flushed and its error observed.
+///
+/// A [`Session`] is exclusively borrowed by every operation and owns the one
+/// transaction of its connection. [`Session::cancellation`] returns the handle
+/// that cancels the statement in flight, and [`Session::transaction_status`]
+/// reports the typed transaction state.
 #[derive(Clone)]
 pub struct Database {
     engine: Engine,
@@ -152,28 +181,13 @@ impl MemoryTemplate {
 /// Fallible builder for configuring [`Database`] options (G18.A).
 ///
 /// Defaults are validated: immediate persistence durability, a nonzero unique
-/// build workspace budget, a nonzero background maintenance interval, and no
+/// build workspace budget, the engine's 60-second retention janitor, and no
 /// listener of any kind (listeners are only ever started by an explicit
 /// `serve_*` call). Every terminal operation returns a `Result` so invalid
 /// options fail before opening storage or spawning maintenance.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct DatabaseBuilder {
     options: EngineOptions,
-}
-
-impl Default for DatabaseBuilder {
-    fn default() -> Self {
-        // Embedded builder defaults are deterministic: immediate persistence
-        // durability and no implicit background maintenance. Callers opt into
-        // the janitor with `retention_janitor_interval(Some(..))` and can run
-        // retention/sweeps explicitly.
-        Self {
-            options: EngineOptions {
-                retention_janitor_interval: None,
-                ..EngineOptions::default()
-            },
-        }
-    }
 }
 
 impl DatabaseBuilder {
@@ -485,11 +499,11 @@ impl Database {
         Database::builder().open(path)
     }
 
-    /// Create an ephemeral in-memory database using validated builder
-    /// defaults. Startup may spawn the database's own commit coordinator
-    /// thread for concurrent commits; background retention maintenance is
-    /// disabled unless explicitly requested through the builder, and can be
-    /// invoked explicitly with [`Self::run_retention_now`]. No listener is
+    /// Create an ephemeral in-memory database intended for tests and embedded
+    /// short-lived workloads. Startup spawns the database's own commit
+    /// coordinator thread, and the engine may spawn a retention janitor when
+    /// constructed inside a Tokio runtime; use the builder or a
+    /// [`MemoryTemplate`] fork to control that background work. No listener is
     /// started.
     pub fn in_memory() -> Result<Self, DbError> {
         Database::builder().in_memory()
@@ -579,11 +593,6 @@ impl Database {
         lease: PrincipalLease,
         options: impl Into<SessionOptions>,
     ) -> Result<Session, DbError> {
-        if self.engine.is_shutdown() {
-            return Err(DbError::Unsupported(
-                "database has been shut down; no new sessions can be opened".into(),
-            ));
-        }
         let options = options.into();
         let config = options.to_session_config()?;
         let mut session = self.engine.open_authenticated(lease, config)?;
@@ -598,11 +607,6 @@ impl Database {
         identity: AuthenticatedIdentity,
         options: impl Into<SessionOptions>,
     ) -> Result<Session, DbError> {
-        if self.engine.is_shutdown() {
-            return Err(DbError::Unsupported(
-                "database has been shut down; no new sessions can be opened".into(),
-            ));
-        }
         let options = options.into();
         let config = options.to_session_config()?;
         let mut session = self.engine.open_session(identity, config)?;
@@ -740,8 +744,9 @@ impl Database {
         self.engine.sync()
     }
 
-    /// Consume this handle after stopping background maintenance and flushing
-    /// volatile committed state (G18.A). Other cheap clones, live sessions and
+    /// Consume this handle after stopping background maintenance (for the
+    /// whole engine, including other clones) and flushing volatile committed
+    /// state (G18.A). Other cheap clones, live sessions and
     /// their cursors remain valid and keep the storage alive; this does not
     /// roll back or close live sessions, and it does not mark the engine shut
     /// down. The backend closes when the last shared handle/session drops.

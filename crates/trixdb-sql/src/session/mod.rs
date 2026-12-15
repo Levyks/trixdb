@@ -169,6 +169,14 @@ pub struct Engine {
     inner: Arc<EngineInner>,
 }
 
+impl std::fmt::Debug for Engine {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Engine")
+            .field("engine_id", &self.inner.engine_id)
+            .finish_non_exhaustive()
+    }
+}
+
 impl Engine {
     pub fn in_memory() -> Result<Self, DbError> {
         Self::new(Storage::in_memory()?)
@@ -381,12 +389,18 @@ impl Engine {
     /// sessions and cursors opened before shutdown continue; new sessions are
     /// refused with a structured error.
     pub fn try_session(&self, config: SessionConfig) -> Result<Session, DbError> {
+        self.ensure_open()?;
+        Ok(self.session(config))
+    }
+
+    /// Refuse to open a session on a shut-down engine.
+    pub(super) fn ensure_open(&self) -> Result<(), DbError> {
         if self.is_shutdown() {
             return Err(DbError::Unsupported(
                 "database has been shut down; no new sessions can be opened".into(),
             ));
         }
-        Ok(self.session(config))
+        Ok(())
     }
 
     /// Whether explicit shutdown has stopped new sessions on this engine.

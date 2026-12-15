@@ -118,6 +118,7 @@ impl Engine {
         lease: crate::auth::PrincipalLease,
         mut config: SessionConfig,
     ) -> Result<Session, DbError> {
+        self.ensure_open()?;
         if lease.engine_id != self.inner.engine_id {
             return Err(DbError::WrongEngine(
                 "principal lease belongs to a different engine instance".into(),
@@ -165,6 +166,7 @@ impl Engine {
         user: &str,
         mut config: SessionConfig,
     ) -> Result<Session, DbError> {
+        self.ensure_open()?;
         let name = crate::ident::fold_unquoted(user.trim(), trixdb_core::Dialect::Oracle);
         let _admission = self.inner.schema_admission.clone().read_owned();
         if self.catalog().pin().grantee_id(&name).is_some() {
@@ -217,7 +219,7 @@ impl Engine {
     /// listeners never use this: they open the identity they verified with
     /// [`Engine::open_session`].
     pub fn login(&self, config: SessionConfig) -> Result<Session, DbError> {
-        let mut session = self.session(config);
+        let mut session = self.try_session(config)?;
         let catalog = self.catalog().pin();
         let user = session.config.user.clone();
         if let Some(access) = Access::of(&catalog, &user) {

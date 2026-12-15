@@ -803,10 +803,17 @@ impl Session {
                     if chunk.is_empty() {
                         break;
                     }
-                    let result = self.execute_many(stmt, &chunk).map_err(|mut failure| {
-                        failure.row += chunk_start;
-                        failure
-                    })?;
+                    let result = match self.execute_many(stmt, &chunk) {
+                        Ok(result) => result,
+                        Err(mut failure) => {
+                            failure.row += chunk_start;
+                            // No transaction preceded this batch, so the
+                            // scope left open by the failed chunk is ours.
+                            // A rollback failure must not hide the row error.
+                            let _ = self.rollback();
+                            return Err(failure);
+                        }
+                    };
                     affected_total = affected_total.saturating_add(result.affected);
                     if first_generated.is_none() {
                         first_generated = result.generated_id;
@@ -901,7 +908,15 @@ pub fn validate_bound_params(
             if let Some(expected) = &meta.data_type {
                 let expected_domain = trixdb_core::Domain::from_data_type(expected);
                 let given_domain = trixdb_core::Domain::from_data_type(given_type);
-                if !expected_domain.accepts_null_from(&given_domain) {
+                // ENUM, JSON and UUID cells are written as text.
+                let textual = matches!(given_type, trixdb_core::DataType::Varchar { .. })
+                    && matches!(
+                        expected,
+                        trixdb_core::DataType::Enum { .. }
+                            | trixdb_core::DataType::Json
+                            | trixdb_core::DataType::Uuid
+                    );
+                if !textual && !expected_domain.accepts_null_from(&given_domain) {
                     return Err(DbError::TypeMismatch(format!(
                         "bind type {given_type:?} is not valid for parameter {index} ({expected:?})"
                     )));

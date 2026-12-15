@@ -4,7 +4,7 @@
 use trixdb_core::domain::Domain;
 use trixdb_core::{ColumnMeta, DataType, DbError, Decimal, OwnedBind, Row, Value};
 use trixdb_engine::{
-    BoundParam, FetchLimits, FetchedBatch, Prepared, QueryCursor, Session, StatementRef,
+    BoundParam, FetchLimits, FetchedBatch, QueryCursor, Session, StatementRef,
 };
 
 /// Borrowed reference to one canonical cell value or bound value (G19.A).
@@ -415,6 +415,10 @@ macro_rules! params_bound {
 }
 
 /// Input accepted by the typed statement and query helpers (G19.A/C).
+///
+/// Only `Value` has an array-reference implementation, so the empty literal
+/// `&[]` infers without annotation. Pass other bind kinds as a `Vec` (the
+/// `params!` and `params_bound!` forms) or an explicit slice.
 pub trait BindParams {
     fn into_bound_params(self) -> Vec<BoundParam>;
 }
@@ -434,12 +438,6 @@ impl BindParams for &[OwnedBind] {
     }
 }
 
-impl<const N: usize> BindParams for &[OwnedBind; N] {
-    fn into_bound_params(self) -> Vec<BoundParam> {
-        self.as_slice().into_bound_params()
-    }
-}
-
 impl BindParams for &Vec<OwnedBind> {
     fn into_bound_params(self) -> Vec<BoundParam> {
         self.as_slice().into_bound_params()
@@ -455,12 +453,6 @@ impl BindParams for Vec<BoundParam> {
 impl BindParams for &[BoundParam] {
     fn into_bound_params(self) -> Vec<BoundParam> {
         self.to_vec()
-    }
-}
-
-impl<const N: usize> BindParams for &[BoundParam; N] {
-    fn into_bound_params(self) -> Vec<BoundParam> {
-        self.as_slice().to_vec()
     }
 }
 

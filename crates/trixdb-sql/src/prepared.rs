@@ -438,6 +438,11 @@ pub struct QueryCursor {
     /// buffered into a batch: delivered on the next fetch so prior rows are
     /// never lost (G19.D).
     pending_error: Option<DbError>,
+    /// Keeps storage open while a streaming cursor outlives its session and
+    /// every database handle. Declared after `source` so the operator tree
+    /// drops first.
+    #[allow(dead_code)]
+    owner: Option<crate::session::Engine>,
 }
 
 enum CursorSource {
@@ -512,6 +517,7 @@ impl QueryCursor {
             schema,
             source: CursorSource::Materialized(rows.into()),
             pending_error: None,
+            owner: None,
         }
     }
 
@@ -528,7 +534,14 @@ impl QueryCursor {
                 cancel,
             },
             pending_error: None,
+            owner: None,
         }
+    }
+
+    /// Retain `engine` for as long as this streaming cursor lives.
+    pub(crate) fn owned_by(mut self, engine: crate::session::Engine) -> Self {
+        self.owner = Some(engine);
+        self
     }
 
     pub fn schema(&self) -> &[ColumnMeta] {
@@ -574,6 +587,7 @@ impl QueryCursor {
             schema,
             source,
             pending_error,
+            owner: _owner,
         } = self;
         if let Some(err) = pending_error {
             return Err(err);
@@ -613,7 +627,8 @@ impl QueryCursor {
     ///   as exactly one deferred pending row and emitted by the next fetch,
     ///   even when that next fetch is short, empty of new source rows, or
     ///   byte-capped. It is never dropped or decoded twice.
-    /// - A row larger than `hard_value_cap_bytes` is a hard error. If prior
+    /// - A row larger than `hard_value_cap_bytes` is a hard error and stays
+    ///   queued (never skipped). If prior
     ///   rows were already admitted in the same call, those rows are returned
     ///   first (`eof == false`) and the error is deferred to the next call so
     ///   no admitted row is ever discarded.
@@ -645,7 +660,8 @@ impl QueryCursor {
                             "row size {row_bytes} exceeds hard value cap {}",
                             limits.hard_value_cap_bytes
                         ));
-                        rows.pop_front();
+                        // The row stays queued: a later call with a
+                        // sufficient cap can still emit it.
                         if out.is_empty() {
                             return Err(err);
                         }
@@ -695,6 +711,9 @@ impl QueryCursor {
                                     "row size {row_bytes} exceeds hard value cap {}",
                                     limits.hard_value_cap_bytes
                                 ));
+                                // Retain the pulled row as the deferred row so
+                                // the hard-cap failure never skips it.
+                                *pending = Some(buf.to_row());
                                 if out.is_empty() {
                                     return Err(err);
                                 }

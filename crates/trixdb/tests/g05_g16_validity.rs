@@ -27,7 +27,7 @@ fn prepared_rows(
 #[test]
 fn prepared_primary_and_unique_index_reads_reuse_programs_and_reject_changed_cut() {
     let db = Database::in_memory().unwrap();
-    let mut session = db.session_with(SessionConfig::oracle());
+    let mut session = db.session_with(SessionConfig::oracle()).unwrap();
     session
         .execute(
             "CREATE TABLE items (id NUMBER PRIMARY KEY, email VARCHAR2(64) UNIQUE)",
@@ -129,7 +129,7 @@ fn prepared_primary_and_unique_index_reads_reuse_programs_and_reject_changed_cut
 #[test]
 fn shared_prepared_unique_handle_uses_each_sessions_runtime_slots() {
     let db = Database::in_memory().unwrap();
-    let mut admin = db.session_with(SessionConfig::oracle());
+    let mut admin = db.session_with(SessionConfig::oracle()).unwrap();
     admin
         .execute(
             "CREATE TABLE contacts (id NUMBER PRIMARY KEY, email VARCHAR2(64) UNIQUE)",
@@ -143,10 +143,10 @@ fn shared_prepared_unique_handle_uses_each_sessions_runtime_slots() {
 
     let mut cfg1 = SessionConfig::oracle();
     cfg1.user = "ALPHA".into();
-    let mut s1 = db.session_with(cfg1);
+    let mut s1 = db.session_with(cfg1).unwrap();
     let mut cfg2 = SessionConfig::oracle();
     cfg2.user = "BETA".into();
-    let mut s2 = db.session_with(cfg2);
+    let mut s2 = db.session_with(cfg2).unwrap();
 
     let shared = s1
         .prepare("SELECT USER, id FROM contacts WHERE email = :1")

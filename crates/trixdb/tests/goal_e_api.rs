@@ -373,7 +373,8 @@ fn query_helpers_distinguish_cardinality_and_absent_from_null() {
             let row = row.unwrap();
             match row.values[0] {
                 Value::Int64(id) => id,
-                _ => panic!("expected Int64"),
+                Value::Decimal(id) => id.to_i64().expect("integral id"),
+                ref other => panic!("expected a number, got {other:?}"),
             }
         })
         .collect();
@@ -431,7 +432,7 @@ fn streaming_batch_has_explicit_atomic_and_chunk_commit_modes() {
     let chunk = BatchMode::ChunkCommit {
         max_rows: NonZeroUsize::new(2).unwrap(),
     };
-    let chunk_rows = (1..=5).map(|id| Ok::<_, DbError>(vec![Value::Int64(id), Value::Int64(id)]));
+    let chunk_rows = (101..=105).map(|id| Ok::<_, DbError>(vec![Value::Int64(id), Value::Int64(id)]));
     let result = session
         .execute_many_stream(&insert, chunk_rows, chunk)
         .unwrap();
@@ -472,4 +473,65 @@ fn streaming_batch_has_explicit_atomic_and_chunk_commit_modes() {
     assert!(matches!(error.error, DbError::Unsupported(_)));
     assert_eq!(error.row, 0);
     session.rollback().unwrap();
+}
+
+#[test]
+fn open_cursor_keeps_its_cut_across_later_statements_and_commit() {
+    let db = Database::in_memory().unwrap();
+    let mut session = db.session();
+    seed_people(&mut session);
+    let mut cursor = session
+        .query("SELECT id FROM ppl ORDER BY id", &[])
+        .unwrap();
+    assert_eq!(cursor.fetch(1, 4096).unwrap().len(), 1);
+    session
+        .execute("INSERT INTO ppl VALUES (4, 'Barbara', NULL)", &[])
+        .unwrap();
+    session.commit().unwrap();
+    assert_eq!(cursor.into_rows().unwrap().len(), 2);
+}
+
+#[test]
+fn shutdown_refuses_every_way_of_opening_a_session() {
+    let db = Database::in_memory().unwrap();
+    db.ensure_bootstrap_admin("ADMIN", "pw_one").unwrap();
+    let lease = db.authenticate("ADMIN", "pw_one").unwrap();
+    let survivor = db.clone();
+    db.shutdown().unwrap();
+    assert!(matches!(
+        survivor.login(SessionOptions::oracle("ADMIN")),
+        Err(DbError::Unsupported(_))
+    ));
+    assert!(matches!(
+        survivor.session_authenticated(lease, SessionOptions::oracle("ADMIN")),
+        Err(DbError::Unsupported(_))
+    ));
+    assert!(survivor.session().execute("SELECT 1 FROM DUAL", &[]).is_err());
+}
+
+#[test]
+fn transaction_guard_accepts_an_empty_bind_literal() {
+    let db = Database::in_memory().unwrap();
+    let mut session = db.session();
+    session
+        .execute("CREATE TABLE g (id NUMBER)", &[])
+        .unwrap();
+    let mut tx = trixdb::TransactionGuard::begin(&mut session).unwrap();
+    tx.execute("INSERT INTO g VALUES (1)", &[]).unwrap();
+    tx.rollback().unwrap();
+    let count: i64 = query_scalar(&mut session, "SELECT COUNT(*) FROM g", &[]).unwrap();
+    assert_eq!(count, 0);
+}
+
+#[test]
+fn streaming_cursor_outlives_its_session_and_database() {
+    let db = Database::in_memory().unwrap();
+    let mut session = db.session();
+    seed_people(&mut session);
+    let cursor = session
+        .query("SELECT id FROM ppl ORDER BY id", &[])
+        .unwrap();
+    drop(session);
+    drop(db);
+    assert_eq!(cursor.into_rows().unwrap().len(), 3);
 }

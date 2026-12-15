@@ -179,7 +179,7 @@ pub mod wire {
                 schema: USER.into(),
                 user: USER.into(),
                 ..SessionConfig::oracle()
-            });
+            })?;
             configure(&mut s, isolation, autocommit)?;
             Ok(s)
         }

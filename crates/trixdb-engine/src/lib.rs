@@ -12,7 +12,6 @@ pub mod classify;
 pub mod invocation;
 pub mod lifecycle;
 
-use trixdb_core::cancel::Cancel;
 use trixdb_core::{DbError, Diagnostic, Dialect, Fault, Row, Value};
 use trixdb_storage::{Storage, Transaction};
 
