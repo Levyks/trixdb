@@ -1,5 +1,7 @@
 # TrixDB Architecture V2 — Implementation Sprint (G03–G20)
 
+> **Superseded. All implementation status claims below are withdrawn pending production evidence.** This is a historical inventory from `0bfc8cb`. See the [review and recovery plan](../RECOVERY.md) and [current checklist](RECOVERY-G04.md). The original `6a49afc` checkpoint is unsuitable as the measured G07 baseline.
+
 Mode: **SPEEDRUN MODE** (zero Cargo/compilation/test/benchmark invocations; verification deferred to stabilization sprint).
 **Pre-G08 Baseline Commit**: `6a49afc`
 

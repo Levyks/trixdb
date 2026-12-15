@@ -2,7 +2,9 @@
 
 Build one embedded OLTP database with two independently verified SQL frontends, two optional network protocols and a shared transactional catalog. Keep the existing memory tree, forkable fixtures and redb through the redesign. Make the persistent layout decision with measurements in G31. This is a pre-release engineering plan. Checked goals link to their evidence. The campaign table in VERIFY.md tracks the broader checks still due.
 
-**Resuming from this branch?** Start with [the desktop setup and next prompt](DESKTOP.md). G01 is complete. Finish the narrow G02 handoff and proceed to [G03](G03.md).
+**Current assignment** — [Recover the production engine and finish G04](RECOVERY.md) · [Live checklist](results/RECOVERY-G04.md) · [Desktop setup and prompt](DESKTOP.md)
+
+G01 and G02 are closed. G03 needs verification and G04 is partial. G05–G20 remain open. The historical sprint inventory does not establish delivery. Follow the [completion rules](EVIDENCE.md) on every goal. Once the recovery checklist closes, continue in queue order from G05.
 
 Use the [engineering contract](CONTRACT.md) and [fast verification policy](VERIFY.md). The 42 detailed goals are organized into ten campaigns. Run targeted checks during implementation and consolidate expensive suites at campaign boundaries. Follow the [short handoff format](EVIDENCE.md). The [original inventory](HANDOFF.md) describes the earlier dirty checkout.
 
@@ -26,8 +28,8 @@ The [case index](CASES.md) maps all three handoff ledgers and the interrupted Or
 |---|---|---|
 | [x] | [G01 · Isolate the MySQL reference runner](G01.md) | Owned disposable instances and failure-path tests. [Result](results/G01.md): implemented and live-verified; gate D clippy went green with the G02 `json.rs` fix |
 | [x] | [G02 · Recover the interrupted integration](G02.md) | Reproductions, preserved fixes and a green local baseline. [Result](results/G02.md): focused desktop checks verified (28 integration tests, feature-off compile gated); all-features sweep deferred to G05 |
-| [ ] | [G03 · Unify statement admission](G03.md) | Effect checks shared by all execution paths |
-| [ ] | [G04 · Separate trusted and authenticated access](G04.md) | Explicit listener credentials and principal lifecycle |
+| [ ] | [G03 · Unify statement admission](G03.md) | Effect checks shared by all execution paths. [Evidence in progress](results/RECOVERY-G04.md) |
+| [ ] | [G04 · Separate trusted and authenticated access](G04.md) | Explicit listener credentials and principal lifecycle. [Evidence in progress](results/RECOVERY-G04.md) |
 | [ ] | [G05 · Fix plan validity and session values](G05.md) | One dependency key and dynamic value slots |
 | [ ] | [G06 · Build the equivalence matrix](G06.md) | Typed observations and reference provenance |
 | [ ] | [G07 · Measure the actual baseline](G07.md) | Layer profiles, workload traces and a regression policy |

@@ -18,6 +18,10 @@ TrixDB is a pure-Rust embedded OLTP SQL database with an Oracle-compatible TNS/T
 - Do not hold redb write transactions across `.await` or across SQL statements. Physical writes go through the commit coordinator.
 - The MySQL wire listener is `crates/trixdb-server-mysql` (opensrv-mysql on Tokio, feature `mysql`); see `review/oracle/ACCEPTANCE.md` for what it is verified against.
 
+## Architecture work
+
+Read the [current queue](review/architecture-v2/README.md) before starting. The earlier G03–G20 sprint report is superseded. While recovery is open, follow [RECOVERY.md](review/architecture-v2/RECOVERY.md). Use the [completion rules](review/architecture-v2/EVIDENCE.md) for every goal. Replace behavior in place and migrate production callers. Keep one public API. The roadmap name belongs in planning documents only. Internal file formats may carry explicit versions.
+
 ## Verification
 
 For the v2 rewrite, start at [the roadmap](review/architecture-v2/README.md) and follow [the verification schedule](review/architecture-v2/VERIFY.md). On a new host follow [DESKTOP.md](review/architecture-v2/DESKTOP.md) first. Batch related edits and run focused behavioral checks during implementation. Consolidate workspace, strict lint, feature, driver and benchmark sweeps at campaign boundaries. Always test affected integrity, authorization and recovery invariants. Use the watchdog for Cargo from the TrixDB root, including in the separate benchmark workspace.
@@ -26,7 +30,7 @@ For the v2 rewrite, start at [the roadmap](review/architecture-v2/README.md) and
 python -B review/roadmap/check.py root 1200 test --locked -p trixdb-sql --features test-support --test integration -- cancel_budget:: g02_namespace::
 ```
 
-The network integration tests use `oracle-rs`, Python `oracledb` thin mode, ODP.NET managed, and Oracle JDBC Thin against `Database::serve_tns("127.0.0.1:0")`; they require no Docker or external Oracle server. The JDBC probe uses `JAVA_HOME` or `PATH`, honors `TRIXDB_OJDBC_JAR`, and otherwise downloads pinned `ojdbc11` 23.5.0.24.07 into the ignored workspace `target/` directory. The default development wire password is `trixdb` unless explicit `TnsOptions` credentials are supplied.
+The network integration tests use `oracle-rs`, Python `oracledb` thin mode, ODP.NET managed, and Oracle JDBC Thin against `Database::serve_tns("127.0.0.1:0")`; they require no Docker or external Oracle server. The JDBC probe uses `JAVA_HOME` or `PATH`, honors `TRIXDB_OJDBC_JAR`, and otherwise downloads pinned `ojdbc11` 23.5.0.24.07 into the ignored workspace `target/` directory. G04 requires catalog-only defaults on both protocols. Provision test accounts or explicitly request isolated loopback development access.
 
 ## Benchmarks
 

@@ -1,6 +1,25 @@
 # Handoff and evidence format
 
-After a goal, add `review/architecture-v2/results/GNN.md` and link it from the queue. Append partial checkpoints to that file. Do not create empty result files. Track status as planned, in progress, blocked, verified or measured rejection. Check a goal only when all required checkpoints have evidence, including any retained negative results. Keep large raw artifacts in a named private evidence directory and record relative paths, checksums and generation commands. Share only sanitized data.
+When work starts, use the assigned checklist or create `review/architecture-v2/results/GNN.md` and link it from the queue. Append partial checkpoints to that file. Do not create empty result files. Track status as planned, in progress, blocked, verified or measured rejection. Check a goal only when all required checkpoints have evidence, including any retained negative results. Keep large raw artifacts in a named private evidence directory and record relative paths, checksums and generation commands. Share only sanitized data.
+
+## Completion rules for every goal
+
+Break the goal into observable behaviors. Use one Markdown checkbox per checkpoint, splitting unrelated claims. Update the same file as work lands. Leave partial items unchecked with a precise remaining action. Use the [recovery checklist](results/RECOVERY-G04.md) as an example.
+
+```md
+- [ ] **ID** Behavioral requirement in the goal.
+  - Change — what the actual caller now does and where the previous implementation went.
+  - Path — entry point → changed implementation → observable effect, with file and symbol names.
+  - Evidence — check ID, concrete observation, exercised variant and remaining gap if any.
+```
+
+Use these criteria before checking a box.
+
+1. Inspect the diff against the starting revision. Identify the actual caller you changed. For a replacement, account for the old owner and migrate consumers. For a new capability, demonstrate how a user or the intended tool invokes it. A public type, workspace membership or a demonstration calling only the helper proves no production integration.
+2. Compile affected targets and exercise the actual behavior through the nearest real entry point. Use a focused test as the build when possible. Verify success and a relevant negative case, including post-failure state for mutations. Use the watchdog. A compile-only structural requirement needs a real consumer build or a negative compile fixture.
+3. Demonstrate which implementation ran. Use a deterministic observation that would fail if the new path were disconnected, such as a test-only event, an actual wire response, a targeted failure injection or a measured counter. For optimized paths compare against forced generic execution and check selection of both. Never add a production compatibility switch just to prove a test.
+4. Record the exact command or recipe, source revision, result, counts and observed values once. Reference its ID from all covered boxes. A passing command that selects no relevant tests leaves the box open. Measurements, driver behavior and reference comparisons require actual observations.
+5. If the old path still handles the behavior, the proof is missing or a required check fails, keep the box open. Continue fixing the implementation. Review the queue against the evidence at the end. Broad qualification follows [VERIFY](VERIFY.md). Never claim a deferred run passed.
 
 ## Routine handoff
 

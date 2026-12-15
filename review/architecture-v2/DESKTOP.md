@@ -1,6 +1,6 @@
 # Resume on the desktop
 
-The `v2` branch contains the stopped agents' work. The source checkpoint is `fc76c4bb5f1331d334c679f02fe6ee7efc0e4a17`. It includes the unfinished dialect changes, G01 isolation, G02 fixes, previously untracked modules and tests. No previous host's build cache, Claude history, temporary snapshot or Docker state is required.
+The `v2` branch contains the stopped agents' work. The historical pre-G03 checkpoint was `fc76c4bb5f1331d334c679f02fe6ee7efc0e4a17`. It includes the unfinished dialect changes, G01 isolation, G02 fixes, previously untracked modules and tests. No previous host's build cache, Claude history, temporary snapshot or Docker state is required.
 
 ## Restore the sibling once
 
@@ -32,20 +32,10 @@ Check the exit code after each command. Require the patched blob above. If the e
 
 ## Resume point
 
-- **G01 closed.** Managed MariaDB and MySQL runs already exercised isolation. Do not recreate snapshots or rerun reference setup for this handoff.
-- **G02 checkpoint.** The [original report](results/G02.md) predates its final cancellation and namespace work. Latest default workspace run reported 1,058 passed, 0 failed and 1 ignored. Workspace Clippy finished clean. The last all-features log ends during execution. The previous all-features result covered an earlier tree. Repository-wide formatting drift is known. Keep it separate.
-- **First task.** Use one focused test binary to cover the changed cancellation and namespace behavior. Confirm the tests exercise the intended branches. Run a targeted difftest check only if its previously recorded evidence is missing or code changes.
-
-```sh
-python -B review/roadmap/check.py root 1800 test --locked -p trixdb-sql --features test-support --test integration -- cancel_budget:: ddl_cancellation:: ddl_exit_matrix:: statement_undo:: g02_namespace::
-```
-
-The new poll hooks require `test-support`. Inspect ordinary package builds for unguarded calls to those test-only APIs. The workspace can hide this through feature unification. When needed use `python -B review/roadmap/check.py root 900 check --locked -p trixdb-sql --tests` once to check normal test compilation. Place test-support cases in the correct test target or gate just the test-specific hooks and retain equivalent coverage. Never enable the hooks in production to solve a test build.
-
-Finish any demonstrated G02 gaps, append a short result and start [G03](G03.md). The active [verification policy](VERIFY.md) defers the interrupted all-features rerun to the first campaign boundary. No full sweep before G03.
+G01 and G02 are closed. Read [the recovery assignment](RECOVERY.md) and [its checklist](results/RECOVERY-G04.md). The original sprint report is historical. Keep the current checkout on `v2` and use the forward cleanup there. Once recovery is closed, use the [queue](README.md).
 
 ## Copy this prompt after pulling
 
 ```text
-/goal On trixdb branch v2, follow review/architecture-v2/DESKTOP.md. Read AGENTS.md, CONTRACT.md, VERIFY.md and the G02 result. Restore the pinned sibling safely if needed. Close only remaining G02 gaps with focused tests, then fully implement G03.md including admission for optimized batches, read-only restrictions, nested work and MySQL commands. Follow the fast verification policy. Use check.py, batch related edits, keep behavioral regressions and record concise evidence. Do not repeat G01, run full qualification or modify existing containers. Stop after G03 with the handoff for G04. No push.
+/goal On trixdb branch v2, execute review/architecture-v2/RECOVERY.md through G04 inclusive. Read AGENTS.md, CONTRACT.md, G03.md, G04.md and results/RECOVERY-G04.md. The speedrun is over. Remove the disconnected prototypes in a forward commit, preserve G03 and repair G04 on the real embedded, MySQL and TNS paths. Replace behavior in place. No parallel implementations or versioned public API. Run the required focused builds and behavioral tests through check.py. Prove the intended paths ran, including denials, rollback and both wire handshakes. For every box record what changed, production symbols, retired behavior and actual test evidence. Keep failures and unverified items open. Fix attributable failures and continue until the requirements are met or a concrete blocker remains. Commit locally in coherent slices. Stop after G04 with a G05 handoff. No push.
 ```

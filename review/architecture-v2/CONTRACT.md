@@ -2,7 +2,7 @@
 
 ## Scope and priorities
 
-Protect data and transaction outcomes first. Preserve exact result and metadata semantics next. Improve cost under those constraints. Preserve useful interfaces through migration shims until the new facade replaces them. Breaking public API changes are welcome. Destructive in-place database upgrades require an explicit migration operation.
+Protect data and transaction outcomes first. Preserve exact result and metadata semantics next. Improve cost under those constraints. Replace the public API in place and migrate all in-tree consumers with it. Breaking public API changes are welcome. No parallel `v2` namespace, legacy facade, public alias layer or compatibility switch. Keep one production implementation per behavior. Persisted format versions and vendor profiles are independent of the roadmap name. Destructive in-place database upgrades require an explicit migration operation.
 
 Read the applicable [AGENTS.md](../../AGENTS.md). Use pure Rust for the product. Keep the embedded dependency graph synchronous, runtime-free and buildable without redb for wasm32. Keep C-backed reference engines confined to the separate benchmark workspace. Parse `sqlparser::ast` and execute via binding and lowering. No translation of SQL into a different dialect or external execution as a product implementation. Preserve source spans for vendor extensions. Use ordered key encodings, versioned catalog values and checked row codecs. No physical redb write transaction across statements, callbacks into clients or await boundaries. The coordinator owns physical commit.
 
@@ -24,7 +24,7 @@ trixdb-server-{tns,mysql}     engine consumers, framing and bounded streaming
 trixdb-difftest, bench         external observers
 ```
 
-This is an ownership map. The precise acyclic edges are in [G08](G08.md). Migrate modules behind internal ports before extracting packages. Keep `trixdb-sql` as an integration shim until its users have moved. A crate split is complete only when the forbidden edges fail CI. Avoid creating an abstraction for each function or a dynamic dialect callback per row.
+This is an ownership map. The precise acyclic edges are in [G08](G08.md). Migrate modules behind internal ports before extracting packages. During extraction `trixdb-sql` may internally forward to the new owner. Name the remaining callers and removal milestone. Remove the forwarding code with the last caller. Preserve rollback through Git and recoverable data copies. A crate split is complete only when the forbidden edges fail CI. Avoid creating an abstraction for each function or a dynamic dialect callback per row.
 
 ## Semantic decisions
 
@@ -55,4 +55,4 @@ Keep object lookup keys separate from declared spelling, quoting and stable obje
 
 ## Decision protocol
 
-When a model in this plan conflicts with observed semantics, produce a minimized versioned vendor case or invariant test. Record the competing designs, costs, selected behavior, compatibility impact and migration. Keep rollback paths until equivalence, performance and recovery evidence is committed to the handoff. Track new gaps by case and owner. Explicitly distinguish an intentional product boundary from a pending investigation.
+When a model in this plan conflicts with observed semantics, produce a minimized versioned vendor case or invariant test. Record the competing designs, costs, selected behavior, compatibility impact and migration. Keep recoverable source revisions and data snapshots through qualification. Restrict side-by-side execution to isolated test fixtures. Track new gaps by case and owner. Explicitly distinguish an intentional product boundary from a pending investigation.
