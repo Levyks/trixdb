@@ -1145,6 +1145,12 @@ impl<'a> Binder<'a> {
                 self.statement_instant - self.statement_instant.rem_euclid(86_400_000_000),
             )),
             ("UTC_TIMESTAMP", 0) => self.statement_timestamp(),
+            ("DATABASE" | "SCHEMA", 0) => BoundExpr::Literal(Value::Varchar(self.config.schema.clone())),
+            ("VERSION", 0) => BoundExpr::Literal(Value::Varchar(crate::mysql_vars::SERVER_VERSION.into())),
+            ("USER" | "CURRENT_USER" | "SESSION_USER" | "SYSTEM_USER", 0) => {
+                BoundExpr::Literal(Value::Varchar(format!("{}@%", self.config.user)))
+            }
+            ("CONNECTION_ID", 0) => BoundExpr::Literal(Value::Int64(1)),
             ("UNIX_TIMESTAMP", 0) => call(MySqlFunc::UnixTimestamp, vec![self.statement_timestamp()]),
             ("UNIX_TIMESTAMP", 1) => {
                 let date = self.bind(args[0], scope)?;

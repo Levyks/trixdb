@@ -308,6 +308,7 @@ impl TableDef {
                         column.data_type.clone(),
                         column.hidden,
                     )
+                    .with_spelling(column.display_spelling())
                 })
                 .collect(),
         }

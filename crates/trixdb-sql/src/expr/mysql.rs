@@ -46,6 +46,7 @@ pub enum MySqlFunc {
     Uuid,
     UuidToBin,
     BinToUuid,
+    Basic(super::mysql_basic::Basic),
 }
 
 fn out_of_range() -> DbError {
@@ -185,6 +186,9 @@ pub(super) fn eval(
         .iter()
         .map(|arg| arg.eval(row, aggregate_values))
         .collect::<Result<Vec<_>, _>>()?;
+    if let MySqlFunc::Basic(basic) = func {
+        return super::mysql_basic::eval(basic, &values);
+    }
     if values.iter().any(Value::is_null) {
         return Ok(Value::Null);
     }
@@ -255,6 +259,7 @@ pub(super) fn eval(
                 .checked_mul(1_000_000)
                 .ok_or_else(out_of_range)?,
         ),
+        MySqlFunc::Basic(_) => unreachable!("handled above"),
         MySqlFunc::Uuid => Value::Varchar(uuid_text(&random_uuid())),
         MySqlFunc::UuidToBin => {
             let bytes = uuid_bytes(&value_to_display_string(&values[0]))?;

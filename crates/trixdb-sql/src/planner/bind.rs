@@ -2350,6 +2350,15 @@ fn bind_table_factor<'t>(
     Err(DbError::TableNotFound(format!("{schema}.{table_name}")))
 }
 
+/// The heading of a column a `*` expands to: MySQL shows the declared
+/// spelling, Oracle the upper-case key.
+fn star_heading(column: &ScopeColumn, dialect: Dialect) -> String {
+    match (&column.spelling, dialect) {
+        (Some(spelling), Dialect::MySql) => spelling.clone(),
+        _ => column.name.clone(),
+    }
+}
+
 fn expand_projection(
     projection: &[SelectItem],
     scope: &Scope,
@@ -2365,7 +2374,7 @@ fn expand_projection(
                     }
                     out.push((
                         binder.column_read(index, column.data_type.clone()),
-                        column.name.clone(),
+                        star_heading(column, binder.dialect()),
                     ));
                 }
             }
@@ -2391,7 +2400,7 @@ fn expand_projection(
                     matched = true;
                     out.push((
                         binder.column_read(index, column.data_type.clone()),
-                        column.name.clone(),
+                        star_heading(column, binder.dialect()),
                     ));
                 }
                 if !matched {

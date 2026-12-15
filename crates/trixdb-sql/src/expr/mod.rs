@@ -8,7 +8,9 @@ mod json;
 pub use json::JsonFunc;
 pub(crate) use json::canonical as canonical_json;
 mod mysql;
+mod mysql_basic;
 pub use mysql::{MySqlFunc, TimeUnit};
+pub use mysql_basic::Basic as MySqlBasic;
 mod oracle;
 
 pub use bind::*;
@@ -28,9 +30,17 @@ pub struct ScopeColumn {
     /// Set on the common column a USING or NATURAL join exposes: a qualified
     /// reference to a key of such a join is an error. `true` for NATURAL.
     pub join_key: Option<bool>,
+    /// The spelling the column was declared with, which MySQL shows as the
+    /// heading of a `*` expansion. `name` stays the resolution key.
+    pub spelling: Option<String>,
 }
 
 impl ScopeColumn {
+    pub fn with_spelling(mut self, spelling: &str) -> Self {
+        self.spelling = Some(spelling.to_string());
+        self
+    }
+
     pub fn new(
         name: impl Into<String>,
         qualifier: Option<String>,
@@ -43,6 +53,7 @@ impl ScopeColumn {
             data_type,
             hidden,
             join_key: None,
+            spelling: None,
         }
     }
 }
