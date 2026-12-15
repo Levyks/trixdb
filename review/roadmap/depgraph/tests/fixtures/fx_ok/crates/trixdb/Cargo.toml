@@ -1,0 +1,17 @@
+[package]
+name = "trixdb"
+version.workspace = true
+edition.workspace = true
+publish = false
+
+[dependencies]
+trixdb-core = { path = "../trixdb-core" }
+trixdb-engine = { path = "../trixdb-engine", default-features = false }
+trixdb-server-tns = { path = "../trixdb-server-tns", default-features = false, optional = true }
+trixdb-server-mysql = { path = "../trixdb-server-mysql", optional = true }
+[features]
+default = ["redb"]
+redb = ["trixdb-engine/redb"]
+tns = ["dep:trixdb-server-tns", "trixdb-server-tns/runtime-tokio"]
+tns-smol = ["dep:trixdb-server-tns", "trixdb-server-tns/runtime-smol"]
+mysql = ["dep:trixdb-server-mysql"]

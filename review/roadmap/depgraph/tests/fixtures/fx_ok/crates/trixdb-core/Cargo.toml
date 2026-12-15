@@ -1,0 +1,9 @@
+[package]
+name = "trixdb-core"
+version.workspace = true
+edition.workspace = true
+publish = false
+
+[dependencies]
+
+
