@@ -59,12 +59,8 @@ struct ScanSelectionMode {
     desc_order_hint: bool,
 }
 
-fn normalize_derived_column_name(name: &str, dialect: Dialect) -> String {
-    if matches!(dialect, Dialect::Oracle) {
-        name.to_uppercase()
-    } else {
-        name.to_string()
-    }
+fn normalize_derived_column_name(name: &str, _dialect: Dialect) -> String {
+    name.to_uppercase()
 }
 
 fn bind_preserving(
@@ -2081,12 +2077,15 @@ fn bind_table_factor<'t>(
         }
         let mut scope = Scope::default();
         for column in &inner.output_schema {
-            scope.columns.push(ScopeColumn::new(
-                normalize_derived_column_name(&column.name, ctx.config.dialect),
-                qualifier.clone(),
-                column.data_type.clone(),
-                false,
-            ));
+            scope.columns.push(
+                ScopeColumn::new(
+                    normalize_derived_column_name(&column.name, ctx.config.dialect),
+                    qualifier.clone(),
+                    column.data_type.clone(),
+                    false,
+                )
+                .with_spelling(&column.name),
+            );
         }
         let output_schema = inner.output_schema.clone();
         return Ok(Some(BoundRelation {
@@ -2142,12 +2141,15 @@ fn bind_table_factor<'t>(
     {
         let mut scope = Scope::default();
         for column in &cte.columns {
-            scope.columns.push(ScopeColumn::new(
-                column.name.clone(),
-                Some(qualifier.clone()),
-                column.data_type.clone(),
-                false,
-            ));
+            scope.columns.push(
+                ScopeColumn::new(
+                    normalize_derived_column_name(&column.name, ctx.config.dialect),
+                    Some(qualifier.clone()),
+                    column.data_type.clone(),
+                    false,
+                )
+                .with_spelling(&column.name),
+            );
         }
         return Ok(Some(BoundRelation {
             plan: LogicalPlan::Materialized {

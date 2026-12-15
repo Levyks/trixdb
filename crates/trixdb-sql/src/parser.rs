@@ -1450,7 +1450,16 @@ fn pin_mysql_headings(statement: &mut Statement, sql: &str) {
         return;
     };
     let sources = select_item_sources(sql).filter(|items| items.len() == select.projection.len());
+    let mut aliases: Vec<String> = Vec::new();
     for (at, item) in select.projection.iter_mut().enumerate() {
+        if let SelectItem::ExprWithAlias { alias, .. } = item {
+            // The alias as written; `ORDER BY` below is respelled to match.
+            if alias.quote_style.is_none() {
+                aliases.push(alias.value.clone());
+                alias.quote_style = Some('"');
+            }
+            continue;
+        }
         let SelectItem::UnnamedExpr(expr) = item else {
             continue;
         };
@@ -1469,6 +1478,19 @@ fn pin_mysql_headings(statement: &mut Statement, sql: &str) {
             expr: expr.clone(),
             alias: Ident::with_quote('"', heading),
         };
+    }
+    // `ORDER BY alias` names the alias whatever its case.
+    if let Some(order_by) = query.order_by.as_mut()
+        && let sqlparser::ast::OrderByKind::Expressions(exprs) = &mut order_by.kind
+    {
+        for order in exprs {
+            if let Expr::Identifier(ident) = &mut order.expr
+                && ident.quote_style.is_none()
+                && let Some(alias) = aliases.iter().find(|a| a.eq_ignore_ascii_case(&ident.value))
+            {
+                *ident = Ident::with_quote('"', alias.clone());
+            }
+        }
     }
 }
 

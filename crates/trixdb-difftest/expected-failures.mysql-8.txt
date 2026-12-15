@@ -71,14 +71,11 @@ meta::use_database  # [mysql] setup `USE corpus`: unsupported operation: unsuppo
 meta::use_unknown_database  # [mysql] error code differs: want ERR-1049 got ERR-1235
 meta::user_variable  # [mysql] setup `SET @x = 5`: unsupported operation: unsupported SQL statement `SET @x = 5`
 meta::user_variable_expr  # [mysql] setup `SET @x = 5`: unsupported operation: unsupported SQL statement `SET @x = 5`
-select::column_alias_order  # [mysql] columns differ: want [("n", "CHAR")] got [("N", "CHAR")]
 select::comments  # [mysql] columns differ: want [("1", "NUMBER")] got [("1 -- trailing", "NUMBER")]
 select::cte  # [mysql] columns differ: want [("team_id", "NUMBER"), ("c", "NUMBER")] got [("TEAM_ID", "NUMBER"), ("C", "NUMBER")]
-select::group_by_having  # [mysql] columns differ: want [("team_id", "NUMBER"), ("c", "NUMBER")] got [("team_id", "NUMBER"), ("C", "NUMBER")]
 select::like_case_insensitive  # [mysql] rows differ: want
 select::literal_arithmetic  # [mysql] outcome differs: want rows:
 select::null_safe_equal  # [mysql] outcome differs: want rows:
-select::select_without_from  # [mysql] columns differ: want [("one", "NUMBER"), ("letter", "CHAR")] got [("ONE", "NUMBER"), ("LETTER", "CHAR")]
 select::string_literals  # [mysql] columns differ: want [("abc", "CHAR"), ("dq", "CHAR"), ("it's", "CHAR"), ("a\\nb", "CHAR")] got [("'abc'", "CHAR"), ("\"dq\"", "CHAR
 select::union_all  # [mysql] outcome differs: want rows:
 types::blob_roundtrip  # [mysql-wire] rows differ: want
