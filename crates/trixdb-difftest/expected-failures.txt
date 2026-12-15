@@ -1,6 +1,5 @@
 ansi_joins::lateral_join  # LATERAL derived tables are not implemented
 ansi_joins::natural_join  # Oracle refuses a qualified NATURAL JOIN column (ORA-25155); TrixDB accepts it
-ansi_window::rank_keep_dense_rank_first  # KEEP (DENSE_RANK FIRST/LAST) is not parsed
 binds::named_bind_reused_twice  # tns only: the listener renumbers placeholders, so an unaliased heading reads :1+:1
 data_dictionary::all_triggers_reports_timing_event_action_type  # row and INSTEAD OF triggers are not implemented (CREATE TRIGGER is rejected)
 intervals::interval_day_to_second_result_column  # TNS target only: the harness client (oracle-rs 0.1.7) cannot decode INTERVAL columns; embedded targets pass, wire bytes unverified against Oracle

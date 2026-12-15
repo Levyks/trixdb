@@ -1209,10 +1209,10 @@ impl<'a> Binder<'a> {
             return name == "GROUP_CONCAT";
         }
         matches!(self.config.dialect, Dialect::Oracle)
-            && matches!(
+            && (matches!(
                 name,
                 "LISTAGG" | "MEDIAN" | "PERCENTILE_CONT" | "PERCENTILE_DISC"
-            )
+            ) || keep_aggregate(name).is_some())
     }
 
     fn bind_ordered_aggregate(
@@ -1300,6 +1300,19 @@ impl<'a> Binder<'a> {
                     }
                 };
                 (AggregateFunc::ListAgg, args.swap_remove(0), separator, 0.0, keys)
+            }
+            keep if keep_aggregate(keep).is_some() => {
+                if args.len() != 1 || keys.is_empty() {
+                    return Err(wrong_arguments());
+                }
+                let (first, inner) = keep_aggregate(keep).expect("checked by the guard");
+                (
+                    AggregateFunc::Keep { first, inner },
+                    args.remove(0),
+                    String::new(),
+                    0.0,
+                    keys,
+                )
             }
             "MEDIAN" => {
                 if args.len() != 1 || !keys.is_empty() {
@@ -1854,4 +1867,24 @@ fn interval_literal(interval: &sqlparser::ast::Interval) -> Result<Value, DbErro
             "this INTERVAL qualifier is not supported".into(),
         )),
     }
+}
+
+/// `KEEP_FIRST_MAX` and its siblings: the internal spelling the parser gives
+/// `MAX(x) KEEP (DENSE_RANK FIRST ORDER BY ...)`.
+fn keep_aggregate(name: &str) -> Option<(bool, super::KeepInner)> {
+    use super::KeepInner;
+    let (first, rest) = if let Some(rest) = name.strip_prefix("KEEP_FIRST_") {
+        (true, rest)
+    } else {
+        (false, name.strip_prefix("KEEP_LAST_")?)
+    };
+    let inner = match rest {
+        "COUNT" => KeepInner::Count,
+        "SUM" => KeepInner::Sum,
+        "MIN" => KeepInner::Min,
+        "MAX" => KeepInner::Max,
+        "AVG" => KeepInner::Avg,
+        _ => return None,
+    };
+    Some((first, inner))
 }

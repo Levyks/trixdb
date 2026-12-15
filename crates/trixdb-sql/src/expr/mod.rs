@@ -435,6 +435,31 @@ pub enum AggregateFunc {
     ListAgg,
     /// `PERCENTILE_CONT` / `PERCENTILE_DISC`; `MEDIAN` is the continuous 0.5.
     Percentile { continuous: bool },
+    /// Oracle `agg(x) KEEP (DENSE_RANK FIRST|LAST ORDER BY ...)`: `inner`
+    /// over only the rows that rank first (or last) under the ordering.
+    Keep { first: bool, inner: KeepInner },
+}
+
+/// The aggregates Oracle allows before a `KEEP` clause.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeepInner {
+    Count,
+    Sum,
+    Min,
+    Max,
+    Avg,
+}
+
+impl KeepInner {
+    pub fn aggregate(self) -> AggregateFunc {
+        match self {
+            Self::Count => AggregateFunc::Count,
+            Self::Sum => AggregateFunc::Sum,
+            Self::Min => AggregateFunc::Min,
+            Self::Max => AggregateFunc::Max,
+            Self::Avg => AggregateFunc::Avg,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]

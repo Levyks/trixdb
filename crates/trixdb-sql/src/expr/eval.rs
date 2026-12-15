@@ -312,6 +312,17 @@ impl BoundExpr {
             Self::Aggregate(spec) => match spec.func {
                 AggregateFunc::Count => DataType::Int64,
                 AggregateFunc::ListAgg => DataType::Varchar { max_len: None },
+                AggregateFunc::Keep { inner, .. } => match inner {
+                    super::KeepInner::Count => DataType::Int64,
+                    super::KeepInner::Sum | super::KeepInner::Avg => DataType::Decimal {
+                        precision: None,
+                        scale: None,
+                    },
+                    super::KeepInner::Min | super::KeepInner::Max => spec
+                        .arg
+                        .as_ref()
+                        .map_or(DataType::Varchar { max_len: None }, |arg| arg.data_type()),
+                },
                 AggregateFunc::Percentile { continuous: true } => DataType::number(),
                 AggregateFunc::Percentile { continuous: false } => spec
                     .arg

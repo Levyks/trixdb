@@ -501,6 +501,54 @@ pub(super) struct AggState {
     /// Order-sensitive aggregates keep their non-null inputs, each with its
     /// `WITHIN GROUP` key values.
     ordered: Option<Box<OrderedState>>,
+    /// `KEEP (DENSE_RANK FIRST|LAST ...)`: the aggregate runs over only the
+    /// rows that rank first (or last).
+    keep: Option<Box<KeepState>>,
+}
+
+#[derive(Debug)]
+struct KeepState {
+    first: bool,
+    best: Option<Vec<Value>>,
+    inner_spec: AggregateSpec,
+    inner: AggState,
+}
+
+impl KeepState {
+    fn update(&mut self, spec: &AggregateSpec, row: &Row) -> Result<(), DbError> {
+        let Some(ordered) = spec.ordered.as_deref() else {
+            return Ok(());
+        };
+        let keys = ordered
+            .keys
+            .iter()
+            .map(|key| key.expr.eval(row, None))
+            .collect::<Result<Vec<_>, _>>()?;
+        let ordering = match &self.best {
+            None => std::cmp::Ordering::Less,
+            Some(best) => ordered
+                .keys
+                .iter()
+                .zip(keys.iter().zip(best))
+                .map(|(key, (x, y))| {
+                    super::sort::compare_values_for_sort(x, y, key.desc, key.nulls_first)
+                })
+                .find(|ordering| ordering.is_ne())
+                .unwrap_or(std::cmp::Ordering::Equal),
+        };
+        let better = if self.first {
+            ordering == std::cmp::Ordering::Less
+        } else {
+            ordering == std::cmp::Ordering::Greater
+        } || self.best.is_none();
+        if better {
+            self.inner = AggState::new(&self.inner_spec);
+            self.best = Some(keys);
+        } else if ordering != std::cmp::Ordering::Equal {
+            return Ok(());
+        }
+        self.inner.update(&self.inner_spec, row)
+    }
 }
 
 #[derive(Debug)]
@@ -580,7 +628,25 @@ impl AggState {
             BoundExpr::Column { index, .. } => Some(*index),
             _ => None,
         });
+        let keep = match spec.func {
+            AggregateFunc::Keep { first, inner } => {
+                let inner_spec = AggregateSpec {
+                    func: inner.aggregate(),
+                    arg: spec.arg.clone(),
+                    distinct: spec.distinct,
+                    ordered: None,
+                };
+                Some(Box::new(KeepState {
+                    first,
+                    best: None,
+                    inner: AggState::new(&inner_spec),
+                    inner_spec,
+                }))
+            }
+            _ => None,
+        };
         Self {
+            keep,
             func: spec.func,
             count: 0,
             sum: Value::Null,
@@ -599,6 +665,9 @@ impl AggState {
     }
 
     pub(super) fn update(&mut self, spec: &AggregateSpec, row: &Row) -> Result<(), DbError> {
+        if let Some(keep) = self.keep.as_mut() {
+            return keep.update(spec, row);
+        }
         // Bare-column inputs read the slot directly (P3.2) — same value the
         // evaluator would produce, without the dispatch. Small scalar clones
         // are memcpy-cheap; allocation-bearing values only clone where the
@@ -631,6 +700,7 @@ impl AggState {
             self.distinct_seen.push(identity);
         }
         match self.func {
+            AggregateFunc::Keep { .. } => {}
             AggregateFunc::ListAgg | AggregateFunc::Percentile { .. } => {
                 if !value.is_null()
                     && let Some(state) = self.ordered.as_mut()
@@ -707,6 +777,10 @@ impl AggState {
 
     pub(super) fn finish(&self) -> Result<Value, DbError> {
         Ok(match self.func {
+            AggregateFunc::Keep { .. } => match &self.keep {
+                Some(keep) => keep.inner.finish()?,
+                None => Value::Null,
+            },
             AggregateFunc::ListAgg => match &self.ordered {
                 Some(state) => state.list()?,
                 None => Value::Null,

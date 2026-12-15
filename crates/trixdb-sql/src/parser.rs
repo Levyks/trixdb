@@ -685,6 +685,128 @@ fn neutralize_constraint_states(sql: &str) -> Result<Option<String>, DbError> {
         .map_err(|_| DbError::Internal("constraint-state blanking produced invalid UTF-8".into()))
 }
 
+/// `agg(x) KEEP (DENSE_RANK FIRST|LAST ORDER BY k)` is Oracle syntax
+/// sqlparser 0.62 cannot read. Respell it as the equivalent
+/// `KEEP_FIRST_AGG(x) WITHIN GROUP (ORDER BY k)` call, which the binder
+/// turns into a KEEP aggregate. Returns `None` when there is no such clause.
+fn rewrite_keep_clauses(sql: &str) -> Option<String> {
+    // The same text with string and quoted-identifier contents blanked, so
+    // structure can be found without tripping over literals.
+    let bytes = sql.as_bytes();
+    let mut masked = bytes.to_vec();
+    let mut quote: Option<u8> = None;
+    for (i, byte) in bytes.iter().enumerate() {
+        match quote {
+            Some(q) => {
+                if *byte == q {
+                    quote = None;
+                } else {
+                    masked[i] = b' ';
+                }
+            }
+            None if *byte == b'\'' || *byte == b'"' => quote = Some(*byte),
+            None => {}
+        }
+    }
+    let upper: Vec<u8> = masked.iter().map(u8::to_ascii_uppercase).collect();
+    let find_word = |from: usize, word: &[u8]| -> Option<usize> {
+        let mut at = from;
+        while at + word.len() <= upper.len() {
+            if &upper[at..at + word.len()] == word
+                && (at == 0 || !is_ident_byte(upper[at - 1]))
+                && upper.get(at + word.len()).is_none_or(|b| !is_ident_byte(*b))
+            {
+                return Some(at);
+            }
+            at += 1;
+        }
+        None
+    };
+    let matching_close = |open: usize| -> Option<usize> {
+        let mut depth = 0i32;
+        for (i, b) in masked.iter().enumerate().skip(open) {
+            match b {
+                b'(' => depth += 1,
+                b')' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return Some(i);
+                    }
+                }
+                _ => {}
+            }
+        }
+        None
+    };
+    let mut out = String::with_capacity(sql.len() + 32);
+    let mut copied = 0usize;
+    let mut search = 0usize;
+    let mut changed = false;
+    while let Some(keep) = find_word(search, b"KEEP") {
+        search = keep + 4;
+        // `) KEEP (DENSE_RANK FIRST|LAST ORDER BY ... )`
+        let before = upper[..keep].trim_ascii_end();
+        if !before.ends_with(b")") {
+            continue;
+        }
+        let call_close = before.len() - 1;
+        let Some(open) = (0..=call_close).rev().find(|&i| {
+            masked[i] == b'(' && matching_close(i) == Some(call_close)
+        }) else {
+            continue;
+        };
+        let name_end = upper[..open].trim_ascii_end().len();
+        let name_start = (0..name_end)
+            .rev()
+            .take_while(|&i| is_ident_byte(upper[i]))
+            .last()
+            .unwrap_or(name_end);
+        let Some(clause_open) = upper[keep + 4..]
+            .iter()
+            .position(|b| !b.is_ascii_whitespace())
+            .map(|p| keep + 4 + p)
+            .filter(|&p| upper[p] == b'(')
+        else {
+            continue;
+        };
+        let Some(clause_close) = matching_close(clause_open) else {
+            continue;
+        };
+        let body = &upper[clause_open + 1..clause_close];
+        let body_text = String::from_utf8_lossy(body).to_string();
+        let words: Vec<&str> = body_text.split_whitespace().collect();
+        if words.len() < 5
+            || words[0] != "DENSE_RANK"
+            || !matches!(words[1], "FIRST" | "LAST")
+            || words[2] != "ORDER"
+            || words[3] != "BY"
+        {
+            continue;
+        }
+        let first = words[1] == "FIRST";
+        let Some(order_at) = find_word(clause_open + 1, b"ORDER") else {
+            continue;
+        };
+        if name_start >= name_end || order_at > clause_close {
+            continue;
+        }
+        out.push_str(&sql[copied..name_start]);
+        out.push_str(if first { "KEEP_FIRST_" } else { "KEEP_LAST_" });
+        out.push_str(&sql[name_start..=call_close]);
+        out.push_str(" WITHIN GROUP (");
+        out.push_str(&sql[order_at..clause_close]);
+        out.push(')');
+        copied = clause_close + 1;
+        search = clause_close + 1;
+        changed = true;
+    }
+    if !changed {
+        return None;
+    }
+    out.push_str(&sql[copied..]);
+    Some(out)
+}
+
 /// sqlparser 0.62 reads interval qualifiers only for PostgreSQL, and never
 /// with Oracle's precisions (`INTERVAL DAY(2) TO SECOND(6)`). Rewrite each
 /// such type to an internal custom type of the same byte length, which
@@ -970,7 +1092,18 @@ pub fn parse_statement(sql: &str, dialect: Dialect) -> Result<ParsedStatement, D
         attempt = parse_with(&rewritten);
         interval_text = Some(rewritten);
     }
-    let base_sql: &str = interval_text.as_deref().unwrap_or(base_sql);
+    let mut keep_text = None;
+    if attempt.is_err()
+        && dialect == Dialect::Oracle
+        && let Some(rewritten) = rewrite_keep_clauses(interval_text.as_deref().unwrap_or(base_sql))
+    {
+        attempt = parse_with(&rewritten);
+        keep_text = Some(rewritten);
+    }
+    let base_sql: &str = keep_text
+        .as_deref()
+        .or(interval_text.as_deref())
+        .unwrap_or(base_sql);
     let (mut statements, bind_layout) = match attempt {
         Ok(pair) => pair,
         Err(first_error) => {

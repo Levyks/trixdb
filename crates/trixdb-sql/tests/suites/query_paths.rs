@@ -653,3 +653,33 @@ fn session_time_zone_accepts_named_regions() {
     // 12:00 UTC is 09:00 in Sao Paulo (UTC-3, no DST in January 2026).
     assert_eq!(at, vec![vec!["Varchar(\"09:00\")".to_string()]]);
 }
+
+/// `KEEP (DENSE_RANK FIRST|LAST ORDER BY ...)` aggregates over only the rows
+/// ranking first/last, per group, with ties all contributing.
+#[test]
+fn keep_dense_rank_aggregates() {
+    let engine = Engine::in_memory().unwrap();
+    let mut session = engine.session(SessionConfig::oracle());
+    run(&mut session, "CREATE TABLE kp (g NUMBER, d NUMBER, v NUMBER, s VARCHAR2(8))");
+    for row in [
+        "(1, 1, 10, 'a')",
+        "(1, 1, 20, 'b')",
+        "(1, 2, 30, 'c')",
+        "(2, 5, 7, 'x')",
+        "(2, 3, 9, 'y')",
+    ] {
+        run(&mut session, &format!("INSERT INTO kp VALUES {row}"));
+    }
+    let rows = query(
+        &mut session,
+        "SELECT g, SUM(v) KEEP (DENSE_RANK FIRST ORDER BY d), \
+                MAX(s) KEEP (DENSE_RANK LAST ORDER BY d), \
+                COUNT(v) KEEP (DENSE_RANK FIRST ORDER BY d DESC) \
+         FROM kp GROUP BY g ORDER BY g",
+    );
+    assert_eq!(rows.len(), 2);
+    assert!(rows[0][1].contains("30"), "first rank of g=1 sums 10+20: {rows:?}");
+    assert!(rows[0][2].contains("\"c\""), "last rank of g=1 is d=2: {rows:?}");
+    assert!(rows[0][3].contains('1'), "{rows:?}");
+    assert!(rows[1][1].contains('9'), "{rows:?}");
+}

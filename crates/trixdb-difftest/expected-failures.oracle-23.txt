@@ -1,6 +1,5 @@
 ansi_joins::lateral_join  # [memory] outcome differs: want rows:
 ansi_joins::natural_join  # [memory] outcome differs: want ORA-25155 at Execute: ORA-25155: column used in NATURAL join cannot have qualifier
-ansi_window::rank_keep_dense_rank_first  # [memory] outcome differs: want rows:
 binds::date_bind_roundtrip  # [memory] columns differ: want [(":1", "DATE")] got [(":1", "TIMESTAMP")]
 binds::named_bind_reused_twice  # [tns] columns differ: want [(":P+:P", "NUMBER")] got [(":1+:1", "NUMBER")]
 cte::with_referenced_twice  # [memory] columns differ: want [("(SELECTCOUNT(*)FROMT)+(SELECTMAX(ID)FROMT)", "NUMBER")] got [("(SELECTCOUNT(*)FROM(SELECTIDFROMPEOPLE)T)+(S
