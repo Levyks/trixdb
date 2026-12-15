@@ -44,7 +44,7 @@ pub(crate) fn compile(
     if insert.on.is_none() && !insert.replace_into && !insert.ignore {
         return Ok(None);
     }
-    if config.dialect != crate::Dialect::MySql {
+    if config.dialect != trixdb_core::Dialect::MySql {
         return Err(DbError::Unsupported(
             "ON DUPLICATE KEY UPDATE, REPLACE and INSERT IGNORE are MySQL syntax".into(),
         ));

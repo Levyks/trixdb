@@ -893,7 +893,7 @@ fn duplicate_view_columns_and_column_count_are_rejected() {
                 "CREATE VIEW bad_shape AS SELECT a AS x, b AS x FROM shape_base",
                 &[]
             ),
-        Err(trixdb_core::DbError::Constraint(_))
+        Err(trixdb_core::DbError::ColumnAlreadyExists(_))
     ));
     assert!(matches!(
         session

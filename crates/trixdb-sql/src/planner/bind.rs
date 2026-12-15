@@ -17,7 +17,8 @@ use sqlparser::ast::{
 use trixdb_core::{ColumnMeta, DataType, DbError, Row, Value};
 
 use crate::catalog::ViewDef;
-use crate::config::{Dialect, SessionConfig};
+use trixdb_core::Dialect;
+use crate::config::SessionConfig;
 use crate::executor::JoinType;
 use crate::expr::{
     AggregateSpec, Binder, BoundExpr, Scope, ScopeColumn, collect_aggregates, contains_aggregate,
@@ -1666,7 +1667,7 @@ fn bind_table_with_joins<'t>(
                     common.hidden = false;
                     // Oracle rejects a qualified NATURAL join key (ORA-25155); other
                     // dialects, and USING here, accept it.
-                    if ctx.config.dialect == crate::Dialect::Oracle
+                    if ctx.config.dialect == trixdb_core::Dialect::Oracle
                         && matches!(constraint, JoinConstraint::Natural)
                     {
                         common.join_key = Some(true);
@@ -1923,7 +1924,7 @@ pub(crate) fn collect_ast_conjuncts<'a>(expr: &'a Expr, out: &mut Vec<&'a Expr>)
     }
 }
 
-fn ast_column_belongs_to_qualifier(expr: &Expr, qualifier: &str, dialect: crate::Dialect) -> bool {
+fn ast_column_belongs_to_qualifier(expr: &Expr, qualifier: &str, dialect: trixdb_core::Dialect) -> bool {
     let Expr::CompoundIdentifier(parts) = expr else {
         return false;
     };
@@ -1947,7 +1948,7 @@ fn constant_ast_expr(expr: &Expr) -> bool {
     }
 }
 
-fn simple_local_scan_predicate(expr: &Expr, qualifier: &str, dialect: crate::Dialect) -> bool {
+fn simple_local_scan_predicate(expr: &Expr, qualifier: &str, dialect: trixdb_core::Dialect) -> bool {
     match expr {
         Expr::BinaryOp {
             left,
@@ -1991,7 +1992,7 @@ fn combine_ast_conjunct(left: Option<Expr>, right: Expr) -> Option<Expr> {
 fn extract_scan_pushdown(
     selection: &Expr,
     qualifier: &str,
-    dialect: crate::Dialect,
+    dialect: trixdb_core::Dialect,
 ) -> Option<Expr> {
     let mut conjuncts = Vec::new();
     collect_ast_conjuncts(selection, &mut conjuncts);
@@ -2229,6 +2230,7 @@ fn bind_table_factor<'t>(
             layout: &parsed.bind_layout,
             partition_trace: ctx.partition_trace,
             explain_only: ctx.explain_only,
+            principal: ctx.principal,
             view_path: &view_path,
             instr: ctx.instr.clone(),
             cancel: ctx.cancel.clone(),
@@ -2541,8 +2543,8 @@ fn oracle_heading(text: &str, layout: &crate::params::BindLayout) -> String {
     }
     // Interval types were respelled for the parser; head them as Oracle does.
     for (token, spelled) in [
-        (crate::parser::INTERVAL_DS_TYPE, "INTERVALDAYTOSECOND"),
-        (crate::parser::INTERVAL_YM_TYPE, "INTERVALYEARTOMONTH"),
+        (trixdb_core::sqltext::INTERVAL_DS_TYPE, "INTERVALDAYTOSECOND"),
+        (trixdb_core::sqltext::INTERVAL_YM_TYPE, "INTERVALYEARTOMONTH"),
     ] {
         while let Some(at) = out.find(token) {
             let end = out[at..].find(')').map_or(out.len(), |close| at + close + 1);

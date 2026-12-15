@@ -22,7 +22,7 @@ use crate::catalog::{CatalogState, ProgramUnitKind};
 use crate::executor::ScalarSubqueryRuntime;
 use crate::planner::ReadContext;
 use crate::plsql::{DbmsOutputBuffer, PlsqlHost, StoredCode};
-use crate::Dialect;
+use trixdb_core::Dialect;
 
 /// Alias of the first projection item of a lowered routine call; it carries
 /// the routine's qualified name as a string literal.
@@ -354,6 +354,7 @@ impl PlsqlHost for ReadOnlyHost<'_> {
             layout: &parsed.bind_layout,
             partition_trace: None,
             explain_only: false,
+            principal: None,
             view_path: &[],
             instr: None,
             cancel: self.runtime.cancel.clone(),

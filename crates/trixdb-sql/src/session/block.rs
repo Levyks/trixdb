@@ -17,13 +17,16 @@ impl Session {
         binds: &[Value],
     ) -> Result<Execution, DbError> {
         self.repair_pending_statement()?;
+        // A block that runs no SQL reaches no privilege check; the identity
+        // rule refuses it here.
+        self.require_live_identity()?;
         // One cancellation generation covers the whole block; a block run by
         // EXECUTE IMMEDIATE shares its caller's.
         let outer = self.block_cancel.clone();
         let (cancel, slot_guard) = match &outer {
             Some(cancel) => (cancel.clone(), CancelSlotGuard(None)),
             None => {
-                let (cancel, signal) = crate::cancel::Cancel::new();
+                let (cancel, signal) = trixdb_core::cancel::Cancel::new();
                 self.cancel_handle.install(signal);
                 (cancel, CancelSlotGuard(Some(self.cancel_handle.clone())))
             }
@@ -132,7 +135,7 @@ impl Session {
         let cancel = self
             .block_cancel
             .clone()
-            .unwrap_or_else(crate::cancel::Cancel::never);
+            .unwrap_or_else(trixdb_core::cancel::Cancel::never);
         let txn = self.txn.as_mut().expect("transaction ensured");
         let gathered = crate::statistics::gather(txn, catalog, table, &cancel)?;
         catalog.statistics().publish(table.id, gathered);
@@ -142,7 +145,7 @@ impl Session {
 
 struct SessionHost<'a> {
     session: &'a mut Session,
-    cancel: crate::cancel::Cancel,
+    cancel: trixdb_core::cancel::Cancel,
 }
 
 impl SessionHost<'_> {

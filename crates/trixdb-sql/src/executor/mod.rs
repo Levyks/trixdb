@@ -92,7 +92,7 @@ pub(crate) type FxHashMap<K, V> = std::collections::HashMap<K, V, FxBuildHasher>
 pub(crate) type FxHashSet<T> = std::collections::HashSet<T, FxBuildHasher>;
 
 use crate::expr::BoundExpr;
-use crate::numeric::{
+use trixdb_core::numeric::{
     NumericDomain, coerce_key_value, domain_value_eq, domain_value_hash,
     opaque_key_eq, opaque_key_hash,
 };
@@ -245,7 +245,7 @@ pub(crate) fn estimate_row_bytes(row: &Row) -> u64 {
 /// polled at input rows, and a byte budget over materialized input.
 #[derive(Clone)]
 pub(crate) struct OperatorLimits {
-    pub cancel: crate::cancel::Cancel,
+    pub cancel: trixdb_core::cancel::Cancel,
     pub budget_bytes: u64,
     charged: u64,
 }
@@ -253,7 +253,7 @@ pub(crate) struct OperatorLimits {
 impl Default for OperatorLimits {
     fn default() -> Self {
         Self {
-            cancel: crate::cancel::Cancel::never(),
+            cancel: trixdb_core::cancel::Cancel::never(),
             budget_bytes: u64::MAX,
             charged: 0,
         }
@@ -261,7 +261,7 @@ impl Default for OperatorLimits {
 }
 
 impl OperatorLimits {
-    pub(crate) fn new(cancel: crate::cancel::Cancel, budget_bytes: u64) -> Self {
+    pub(crate) fn new(cancel: trixdb_core::cancel::Cancel, budget_bytes: u64) -> Self {
         Self {
             cancel,
             budget_bytes,

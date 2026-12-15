@@ -16,7 +16,7 @@
 use std::cmp::Ordering;
 use std::hash::{Hash, Hasher};
 
-use trixdb_core::{DataType, DbError, Decimal, NumberError, Value};
+use crate::{DataType, DbError, Decimal, NumberError, Value};
 
 /// Parse a decimal input exactly, including scientific notation. Nothing is
 /// ever rounded: input with more than 38 significant digits, or outside the

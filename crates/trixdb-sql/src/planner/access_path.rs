@@ -11,7 +11,7 @@ use crate::catalog::{TableDef, scan_partitions_visible};
 use crate::config::SessionConfig;
 use crate::executor::{JoinType, SortKey};
 use crate::expr::{BoundExpr, Scope, child_exprs};
-use crate::numeric::NumericDomain;
+use trixdb_core::numeric::NumericDomain;
 use crate::rowstore::{AccessDecision, LazyScan, ScanOrderKey, UniqueKey};
 
 use super::bind::collect_ast_conjuncts;
@@ -278,6 +278,7 @@ fn lower_node(
                 layout: ctx.layout,
                 partition_trace: ctx.partition_trace,
                 explain_only: ctx.explain_only,
+                principal: ctx.principal,
                 view_path: ctx.view_path,
                 instr: ctx.instr.clone(),
                 cancel: ctx.cancel.clone(),

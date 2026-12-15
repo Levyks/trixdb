@@ -155,7 +155,6 @@ pub fn error_category(error: &DbError) -> &'static str {
         DbError::NameConflict(_) => "name_conflict",
         DbError::NotGranted(_) => "not_granted",
         DbError::Unsupported(_) => "unsupported",
-        DbError::Constraint(_) => "constraint",
         DbError::Internal(_) => "internal",
         DbError::CommitOutcomeUnknown { .. } => "commit_outcome_unknown",
         DbError::Cancelled => "cancelled",
@@ -200,7 +199,20 @@ pub fn error_category(error: &DbError) -> &'static str {
         DbError::SessionInvalidated { .. } => "session_invalidated",
         DbError::SavepointMissing(_) => "savepoint_missing",
         DbError::Rule(_) => "rule",
+        DbError::Identity(_) => "identity",
+        DbError::SessionPoisoned => "session_poisoned",
         DbError::StaleStatement(_) => "stale_statement",
         DbError::WrongEngine(_) => "wrong_engine",
     }
+}
+
+/// Log in as a created user the way a listener does: verify the password
+/// against the stored verifiers, then open the session that proof allows.
+pub fn login_as(
+    engine: &Engine,
+    user: &str,
+    password: &str,
+    config: SessionConfig,
+) -> Result<Session, DbError> {
+    engine.open_authenticated(engine.authenticate(user, password)?, config)
 }

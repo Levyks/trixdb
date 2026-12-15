@@ -501,7 +501,7 @@ pub fn scan_table_rows(
     table: &TableDef,
     partitions: &[PartitionMeta],
     predicate: Option<&BoundExpr>,
-    cancel: &crate::cancel::Cancel,
+    cancel: &trixdb_core::cancel::Cancel,
 ) -> Result<Vec<LocatedRow>, DbError> {
     scan_table_rows_projected(view, table, partitions, predicate, None, None, cancel)
 }
@@ -516,7 +516,7 @@ pub fn scan_table_rows_projected(
     predicate: Option<&BoundExpr>,
     needed_columns: Option<&[bool]>,
     instr: Option<&PlanInstrumentation>,
-    cancel: &crate::cancel::Cancel,
+    cancel: &trixdb_core::cancel::Cancel,
 ) -> Result<Vec<LocatedRow>, DbError> {
     scan_table_rows_reachable(
         view,
@@ -541,7 +541,7 @@ pub fn scan_table_rows_reachable(
     predicate: Option<&BoundExpr>,
     needed_columns: Option<&[bool]>,
     instr: Option<&PlanInstrumentation>,
-    cancel: &crate::cancel::Cancel,
+    cancel: &trixdb_core::cancel::Cancel,
     output_reachable: Option<&[bool]>,
 ) -> Result<Vec<LocatedRow>, DbError> {
     if needed_columns.is_some_and(|needed| needed.len() != table.columns.len()) {
@@ -562,9 +562,7 @@ pub fn scan_table_rows_reachable(
     // optimizations. Disabling them must leave every row visible exactly once,
     // which the sequential row scan below satisfies.
     let force_base = instr.is_some_and(|instr| instr.controls.force_base_scan);
-    let sc = crate::session::st_clock_pub();
     let analysis = analyze_predicate(predicate, table);
-    crate::session::st_add_extra(7, crate::session::st_elapsed_pub(sc));
     let mut out = Vec::new();
     let mut examined = 0u64;
     for partition in partitions {
@@ -574,22 +572,16 @@ pub fn scan_table_rows_reachable(
         if examined.is_multiple_of(256) {
             cancel.check()?;
         }
-        let sc = crate::session::st_clock_pub();
         let lookup_key = full_pk_lookup_key(table, &analysis);
-        crate::session::st_add_extra(8, crate::session::st_elapsed_pub(sc));
         if !force_base && let Some(key) = lookup_key {
             if let Some(instr) = instr {
                 instr.stats.count(&instr.stats.point_scans, 1);
             }
-            let sc = crate::session::st_clock_pub();
             let mut decoded: Option<Vec<Value>> = None;
             let found = view.get_with(partition.id, &key, &mut |bytes| {
-                let sc_dec = crate::session::st_clock_pub();
                 decoded = Some(decode_scanned_row(bytes, needed_columns, instr)?);
-                crate::session::st_add_extra(6, crate::session::st_elapsed_pub(sc_dec));
                 Ok(())
             })?;
-            crate::session::st_add_extra(5, crate::session::st_elapsed_pub(sc));
             if found && let Some(values) = decoded {
                 out.push(LocatedRow {
                     partition: partition.id,
@@ -912,7 +904,7 @@ fn index_scan_range<'a>(
 struct ScanRead<'a> {
     needed_columns: Option<&'a [bool]>,
     instr: Option<&'a PlanInstrumentation>,
-    cancel: &'a crate::cancel::Cancel,
+    cancel: &'a trixdb_core::cancel::Cancel,
     output_reachable: Option<&'a [bool]>,
 }
 
@@ -1603,7 +1595,7 @@ struct ScanFilter {
     /// Whether the columns in `mask` are every column the query needs, so an
     /// accepted row needs no second decode.
     complete: bool,
-    cancel: crate::cancel::Cancel,
+    cancel: trixdb_core::cancel::Cancel,
     scratch: trixdb_core::Row,
     examined: u64,
 }
@@ -1613,7 +1605,7 @@ impl ScanFilter {
         predicate: BoundExpr,
         width: usize,
         needed_columns: Option<&[bool]>,
-        cancel: crate::cancel::Cancel,
+        cancel: trixdb_core::cancel::Cancel,
     ) -> Self {
         let mut referenced = Vec::new();
         crate::executor::collect_expr_columns(&predicate, &mut referenced);
@@ -1784,7 +1776,7 @@ impl UniqueProbe {
     }
 
     /// Drop probed rows `predicate` (bound over this table) does not accept.
-    pub(crate) fn push_filter(&mut self, predicate: BoundExpr, cancel: crate::cancel::Cancel) {
+    pub(crate) fn push_filter(&mut self, predicate: BoundExpr, cancel: trixdb_core::cancel::Cancel) {
         self.filter = Some(ScanFilter::new(
             predicate,
             self.table.columns.len(),
@@ -1878,7 +1870,7 @@ impl LazyScan {
     /// Have the scan drop rows `predicate` does not accept. The predicate is
     /// bound over this table's columns and must not need anything beyond the
     /// row (no subqueries or sequences). Adds to any predicate already set.
-    pub(crate) fn push_filter(&mut self, predicate: BoundExpr, cancel: crate::cancel::Cancel) {
+    pub(crate) fn push_filter(&mut self, predicate: BoundExpr, cancel: trixdb_core::cancel::Cancel) {
         let predicate = match self.filter.take() {
             Some(filter) => BoundExpr::Binary {
                 left: Box::new(filter.predicate),
@@ -3049,7 +3041,7 @@ impl LazyScan {
 pub(crate) struct ScanExec {
     scan: LazyScan,
     schema: Vec<trixdb_core::ColumnMeta>,
-    cancel: crate::cancel::Cancel,
+    cancel: trixdb_core::cancel::Cancel,
     examined: u64,
 }
 
@@ -3067,7 +3059,7 @@ impl ScanExec {
     pub(crate) fn new(
         scan: LazyScan,
         schema: Vec<trixdb_core::ColumnMeta>,
-        cancel: crate::cancel::Cancel,
+        cancel: trixdb_core::cancel::Cancel,
     ) -> Self {
         Self {
             scan,

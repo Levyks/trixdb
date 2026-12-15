@@ -74,7 +74,7 @@ pub(crate) struct StatementEnv<'a> {
     pub(crate) catalog_pin: &'a std::sync::Arc<crate::catalog::CatalogState>,
     /// Cooperative cancellation token of the executing statement, threaded
     /// into scan and blocking operators.
-    pub(crate) cancel: crate::cancel::Cancel,
+    pub(crate) cancel: trixdb_core::cancel::Cancel,
     /// Uncommitted table churn in this transaction, visible only to the owning session.
     pub(crate) pending_stat_churn: &'a std::collections::BTreeMap<u32, u64>,
     pub(crate) read_committed: bool,
@@ -82,6 +82,11 @@ pub(crate) struct StatementEnv<'a> {
     pub(crate) rc_retry: std::sync::Arc<std::sync::atomic::AtomicBool>,
     /// Nesting of trigger bodies that issued DML which fired further triggers.
     pub(crate) trigger_depth: std::cell::Cell<usize>,
+    /// Zero-based row the statement's own DML loop was processing when it
+    /// failed; fresh for every attempt.
+    pub(crate) fault_row: std::cell::Cell<Option<u64>>,
+    /// The principal id the statement is authorized as (see `ReadContext`).
+    pub(crate) principal: Option<u64>,
 }
 
 /// Runs trigger bodies for one statement: each body's SQL executes through
@@ -229,7 +234,7 @@ impl Session {
         // Anonymous PL/SQL blocks route to the procedural executor before any
         // SQL parsing â€” DECLARE/BEGIN never reach sqlparser. Oracle dialect
         // only; the detection is lexical (first significant word).
-        if matches!(self.config.dialect, crate::Dialect::Oracle) {
+        if matches!(self.config.dialect, trixdb_core::Dialect::Oracle) {
             if crate::plsql::is_plsql_block(sql) {
                 return self.execute_block(sql, binds);
             }
@@ -237,7 +242,7 @@ impl Session {
                 return self.execute_block(&block, binds);
             }
         }
-        if matches!(self.config.dialect, crate::Dialect::MySql)
+        if matches!(self.config.dialect, trixdb_core::Dialect::MySql)
             && let Some(execution) = self.try_mysql_session_statement(sql)?
         {
             return Ok(execution);
@@ -549,10 +554,13 @@ impl Session {
         // generation.
         // A statement inside a PL/SQL block shares the block's generation.
         let in_block = self.block_cancel.is_some();
+        if !in_block {
+            self.last_fault_row = None;
+        }
         let (cancel, slot_guard) = match &self.block_cancel {
             Some(cancel) => (cancel.clone(), CancelSlotGuard(None)),
             None => {
-                let (cancel, signal) = crate::cancel::Cancel::new();
+                let (cancel, signal) = trixdb_core::cancel::Cancel::new();
                 self.cancel_handle.install(signal);
                 (cancel, CancelSlotGuard(Some(self.cancel_handle.clone())))
             }
@@ -562,8 +570,16 @@ impl Session {
         // transactions exactly like counter allocation), so dictionary user
         // ids never renumber when unrelated schemas appear. A restricted user
         // registers only after its statement was authorized, below.
-        if !self.restricted {
+        if !self.restricted() {
             self.register_namespace(permit)?;
+        }
+        // A full ROLLBACK and COMMIT reach their own checks (commit() applies
+        // the identity rule under the commit's own schema admission).
+        if !matches!(
+            parsed.statement,
+            Statement::Commit { .. } | Statement::Rollback { savepoint: None, .. }
+        ) {
+            self.require_live_identity()?;
         }
         // SQL transaction-control statements are session operations rather
         // than ordinary savepoint-wrapped work (D3.6). They dispatch before
@@ -611,7 +627,7 @@ impl Session {
                         ) => {}
                         sqlparser::ast::TransactionMode::AccessMode(
                             sqlparser::ast::TransactionAccessMode::ReadOnly,
-                        ) if self.config.dialect == crate::Dialect::Oracle => {
+                        ) if self.config.dialect == trixdb_core::Dialect::Oracle => {
                             read_only = true;
                         }
                         sqlparser::ast::TransactionMode::IsolationLevel(level) => match level {
@@ -619,7 +635,7 @@ impl Session {
                                 requested_iso = Some(IsolationLevel::ReadCommitted);
                             }
                             sqlparser::ast::TransactionIsolationLevel::Serializable
-                                if self.config.dialect == crate::Dialect::Oracle =>
+                                if self.config.dialect == trixdb_core::Dialect::Oracle =>
                             {
                                 requested_iso = Some(IsolationLevel::Snapshot);
                             }
@@ -671,7 +687,7 @@ impl Session {
         let scope_was_idle = self.txn.is_none();
         if scope_was_idle
             && self.effective_autocommit()
-            && !self.restricted
+            && !self.restricted()
             && self.temp_rows.is_empty()
             && self.batch_scope.is_none()
             && !in_block
@@ -844,7 +860,7 @@ impl Session {
                     }
                 },
             };
-            if self.restricted {
+            if self.restricted() {
                 self.register_namespace(permit)?;
             }
             let frame_token = self
@@ -880,24 +896,28 @@ impl Session {
                 self.note(AdmissionEvent::FirstEffect);
             }
             let mut newly_compiled_template: Option<Option<Arc<CompiledQueryTemplate>>> = None;
+            let mut failed_row = None;
             let result = {
                 let txn = self.txn.as_mut().expect("transaction ensured");
                 let snapshot_seq = txn.snapshot_seq();
                 let sequence_currval = &mut self.sequence_currval;
                 let pending_stat_churn = &self.pending_stat_churn;
-                Self::execute_statement(
-                    &StatementEnv {
-                        engine: &self.engine,
-                        config: &self.config,
-                        catalog: &pinned,
-                        catalog_pin: &pinned,
-                        cancel: cancel.clone(),
-                        pending_stat_churn,
-                        read_committed: is_read_committed,
-                        snapshot_seq,
-                        rc_retry: std::sync::Arc::clone(&rc_retry),
-                        trigger_depth: std::cell::Cell::new(0),
-                    },
+                let env = StatementEnv {
+                    engine: &self.engine,
+                    config: &self.config,
+                    catalog: &pinned,
+                    catalog_pin: &pinned,
+                    cancel: cancel.clone(),
+                    pending_stat_churn,
+                    read_committed: is_read_committed,
+                    snapshot_seq,
+                    rc_retry: std::sync::Arc::clone(&rc_retry),
+                    trigger_depth: std::cell::Cell::new(0),
+                    fault_row: std::cell::Cell::new(None),
+                    principal: authorized.principal(),
+                };
+                let outcome = Self::execute_statement(
+                    &env,
                     authorized,
                     txn,
                     sequence_currval,
@@ -912,7 +932,9 @@ impl Session {
                         instr: &self.instrumentation,
                     },
                     &mut stmt_churn,
-                )
+                );
+                failed_row = env.fault_row.take();
+                outcome
             };
             let result = result.and_then(|value| {
                 if is_read_committed {
@@ -924,6 +946,11 @@ impl Session {
                 }
                 Ok(value)
             });
+            // The row belongs to the attempt that ended the statement: a
+            // restart that later succeeds, or a nested statement, leaves none.
+            if !in_block {
+                self.last_fault_row = if result.is_err() { failed_row } else { None };
+            }
             if compile_template && let Some(compiled_tpl) = newly_compiled_template {
                 self.text_cache
                     .set_logical_template(sql, pinned.generation(), compiled_tpl);
@@ -1563,7 +1590,7 @@ impl Session {
         } else {
             None
         };
-        let (cancel, signal) = crate::cancel::Cancel::new();
+        let (cancel, signal) = trixdb_core::cancel::Cancel::new();
         self.cancel_handle.install(signal);
         let _slot_guard = CancelSlotGuard(Some(self.cancel_handle.clone()));
         let has_sequence = insert_values_has_sequence(insert);
@@ -1890,6 +1917,7 @@ impl Session {
             snapshot_seq: env.snapshot_seq,
             retry_flag: Some(env.rc_retry.as_ref()),
             triggers: Some(&triggers),
+            fault_row: (env.trigger_depth.get() == 0).then_some(&env.fault_row),
         };
         match parsed.extension.as_deref() {
             Some(StatementExtension::Ddl(command)) => {
@@ -1931,7 +1959,7 @@ impl Session {
             // this â€” sqlparser's Oracle dialect does not even produce these
             // statement shapes, and the gate is explicit regardless.
             Statement::ShowTables { .. } | Statement::ShowColumns { .. } | Statement::ShowCreate { .. }
-                if matches!(config.dialect, crate::Dialect::MySql) =>
+                if matches!(config.dialect, trixdb_core::Dialect::MySql) =>
             {
                 let (schema, rows) = crate::sysrel::mysql::execute_show(
                     &parsed.statement,
@@ -2032,6 +2060,7 @@ impl Session {
                     layout: &parsed.bind_layout,
                     partition_trace: None,
                     explain_only: false,
+                    principal: env.principal,
                     view_path: &[],
                     instr: Some(std::sync::Arc::clone(instr)),
                     cancel: env.cancel.clone(),
@@ -2183,6 +2212,7 @@ impl Session {
                         layout: &parsed.bind_layout,
                         partition_trace: Some(&trace),
                         explain_only: true,
+                    principal: env.principal,
                         view_path: &[],
                         instr: Some(std::sync::Arc::clone(prepared_query.instr)),
                         cancel: env.cancel.clone(),
@@ -2767,6 +2797,7 @@ fn instead_of_insert(
                 layout,
                 partition_trace: None,
                 explain_only: false,
+                    principal: env.principal,
                 view_path: &[],
                 instr: None,
                 cancel: env.cancel.clone(),

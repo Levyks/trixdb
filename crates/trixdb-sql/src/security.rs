@@ -16,7 +16,7 @@ use trixdb_storage::Transaction;
 
 use crate::catalog::CatalogState;
 use crate::ident::normalize_ident;
-use crate::Dialect;
+use trixdb_core::Dialect;
 use crate::config::CreationContext;
 
 /// Catalog tags for principal and grant records in partition zero.
@@ -300,10 +300,36 @@ impl CatalogState {
     }
 }
 
+/// Who a privilege check is made for: a user name and, for a session, the
+/// stable principal id it was opened for. A name alone can be dropped and
+/// created again by someone else, so a session's checks compare the id too.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Subject<'a> {
+    pub(crate) name: &'a str,
+    pub(crate) id: Option<u64>,
+}
+
+impl<'a> Subject<'a> {
+    /// A user known only by name, such as the owner a view runs as.
+    pub(crate) fn named(name: &'a str) -> Self {
+        Self { name, id: None }
+    }
+
+    /// The created user this subject is on `catalog`: the name must be a
+    /// user and, when the subject carries an id, have that id.
+    pub(crate) fn principal(&self, catalog: &CatalogState) -> Option<Principal> {
+        catalog
+            .principal(self.name)
+            .filter(|principal| principal.kind == PrincipalKind::User)
+            .filter(|principal| self.id.is_none_or(|id| id == principal.id))
+    }
+}
+
 /// What one user may do under one catalog cut.
 pub struct Access<'a> {
     catalog: &'a CatalogState,
     user: &'a str,
+    id: u64,
     /// The user, `PUBLIC` and every role held directly or through roles.
     holders: BTreeSet<u64>,
 }
@@ -311,9 +337,16 @@ pub struct Access<'a> {
 impl<'a> Access<'a> {
     /// `None` when `user` is not (or is no longer) a created user.
     pub fn of(catalog: &'a CatalogState, user: &'a str) -> Option<Self> {
-        let principal = catalog
-            .principal(user)
-            .filter(|principal| principal.kind == PrincipalKind::User)?;
+        Self::of_subject(catalog, Subject::named(user))
+    }
+
+    /// The single place a session's identity is checked against live
+    /// principals: `None` unless `who.name` is a created user and, when the
+    /// subject carries the id it was opened with, that user still is that
+    /// principal.
+    pub(crate) fn of_subject(catalog: &'a CatalogState, who: Subject<'a>) -> Option<Self> {
+        let user = who.name;
+        let principal = who.principal(catalog)?;
         let mut holders = BTreeSet::from([principal.id, PUBLIC_ID]);
         loop {
             let found: Vec<u64> = catalog
@@ -332,12 +365,13 @@ impl<'a> Access<'a> {
         Some(Self {
             catalog,
             user,
+            id: principal.id,
             holders,
         })
     }
 
     pub fn id(&self) -> u64 {
-        self.catalog.principal(self.user).map_or(0, |p| p.id)
+        self.id
     }
 
     pub fn is_dba(&self) -> bool {
@@ -520,12 +554,13 @@ fn sequences(statement: &Statement, context: &CreationContext) -> Vec<(String, S
 /// current schema. Statement kinds not listed here are refused.
 pub(crate) fn authorize(
     catalog: &CatalogState,
-    user: &str,
+    who: Subject<'_>,
     statement: &Statement,
     context: &CreationContext,
 ) -> Result<(), DbError> {
-    let access = Access::of(catalog, user)
-        .ok_or_else(|| DbError::InsufficientPrivileges(format!("user {user} no longer exists")))?;
+    let user = who.name;
+    let access = Access::of_subject(catalog, who)
+        .ok_or_else(|| DbError::Identity(trixdb_core::IdentityFault::PrincipalGone { user: user.to_string() }))?;
     // Sources need SELECT; `target`, named once among them, needs `action`.
     let data = |target: Option<(&ObjectName, Action)>| -> Result<(), DbError> {
         let resolve =
@@ -611,7 +646,7 @@ pub(crate) fn authorize(
             )?;
             data(Some((&name, Action::Delete)))
         }
-        Statement::Explain { statement, .. } => authorize(catalog, user, statement, context),
+        Statement::Explain { statement, .. } => authorize(catalog, who, statement, context),
         Statement::Merge(merge) => {
             let (schema, name) = qualified(&relation_target(&merge.table)?, context);
             let (schema, name) = catalog.resolve_object_name(&schema, &name);
@@ -682,15 +717,16 @@ pub(crate) fn authorize(
 /// [`authorize`] for the statements sqlparser cannot represent.
 pub(crate) fn authorize_extension(
     catalog: &CatalogState,
-    user: &str,
+    who: Subject<'_>,
     extension: &crate::parser::StatementExtension,
     sql: &str,
     context: &CreationContext,
 ) -> Result<(), DbError> {
     use crate::ddl::OracleDdlCommand;
     use crate::parser::StatementExtension;
-    let access = Access::of(catalog, user)
-        .ok_or_else(|| DbError::InsufficientPrivileges(format!("user {user} no longer exists")))?;
+    let user = who.name;
+    let access = Access::of_subject(catalog, who)
+        .ok_or_else(|| DbError::Identity(trixdb_core::IdentityFault::PrincipalGone { user: user.to_string() }))?;
     let system = |privilege: &str| {
         if access.has_system(privilege) {
             Ok(())

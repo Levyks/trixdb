@@ -199,6 +199,7 @@ pub(crate) fn build_subquery_specs(
             layout: ctx.layout,
             partition_trace: None,
             explain_only: true,
+            principal: ctx.principal,
             view_path: ctx.view_path,
             instr: None,
             cancel: ctx.cancel.clone(),
@@ -266,6 +267,7 @@ pub(crate) fn subquery_runtime(ctx: &ReadContext<'_, '_>) -> Result<ScalarSubque
         binds: ctx.binds.to_vec(),
         layout: ctx.layout.clone(),
         cancel: ctx.cancel.clone(),
+        principal: ctx.principal,
     })
 }
 

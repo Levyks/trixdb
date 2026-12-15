@@ -19,7 +19,7 @@ use sqlparser::ast::{
 use trixdb_core::{DataType, DbError, ForeignKeyRef, Row, Value};
 use trixdb_storage::{FrozenReadView, SIGNAL_CHECK, SIGNAL_PUBLISH, Transaction, key_codec};
 
-use crate::cancel::Cancel;
+use trixdb_core::cancel::Cancel;
 use crate::catalog::{CatalogState, CheckDef, DeleteRule, ForeignKeyDef, TableDef};
 use crate::config::SessionConfig;
 use crate::expr::{Binder, BoundExpr};

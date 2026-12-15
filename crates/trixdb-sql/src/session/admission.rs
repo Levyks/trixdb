@@ -12,6 +12,7 @@ use trixdb_core::DbError;
 use crate::catalog::CatalogState;
 use crate::effects::Effects;
 use crate::parser::ParsedStatement;
+use super::SessionIdentity;
 
 #[cfg(feature = "test-support")]
 use std::sync::{Arc, Mutex};
@@ -102,13 +103,21 @@ pub(super) struct Authorized<'cut> {
     generation: u64,
     read_only: bool,
     txn_read_only: bool,
-    restricted: bool,
+    /// The stable id of the created user the work runs for; `None` for the
+    /// unrestricted owner.
+    principal: Option<u64>,
 }
 
 impl<'cut> Authorized<'cut> {
     #[inline]
     pub(super) fn effects(&self) -> Effects {
         self.effects
+    }
+
+    /// The principal id the work was authorized as; `None` for the owner.
+    #[inline]
+    pub(super) fn principal(&self) -> Option<u64> {
+        self.principal
     }
 
     /// The catalog cut the statement was authorized on.
@@ -141,19 +150,25 @@ impl<'cut> Authorized<'cut> {
         if parent.txn_read_only && effects.refused_by_read_only_transaction() {
             return Err(read_only_transaction_error());
         }
-        if parent.restricted {
+        if let Some(session_principal) = parent.principal {
             let context = crate::config::CreationContext::capture(config);
+            // The session's own user is held to its id; a definer or owner the
+            // work runs as is known by the name the catalog cut gives it.
+            let who = crate::security::Subject {
+                name: effective_user,
+                id: (effective_user == config.user).then_some(session_principal),
+            };
             match &parsed.extension {
                 Some(extension) => crate::security::authorize_extension(
                     parent.cut,
-                    effective_user,
+                    who,
                     extension,
                     &parsed.original_sql,
                     &context,
                 )?,
                 None => crate::security::authorize(
                     parent.cut,
-                    effective_user,
+                    who,
                     &parsed.statement,
                     &context,
                 )?,
@@ -165,7 +180,7 @@ impl<'cut> Authorized<'cut> {
             generation: parent.generation,
             read_only: parent.read_only,
             txn_read_only: parent.txn_read_only,
-            restricted: parent.restricted,
+            principal: parent.principal,
         })
     }
 }
@@ -183,6 +198,93 @@ fn read_only_transaction_error() -> DbError {
 }
 
 impl super::Session {
+    /// Whether the session is a created user checked against its grants.
+    #[inline]
+    pub(super) fn restricted(&self) -> bool {
+        matches!(self.identity, SessionIdentity::Principal(_))
+    }
+
+    /// The identity privilege checks are made for: the user name together
+    /// with the stable principal id the session was opened for. `None` for
+    /// the unrestricted owner.
+    #[inline]
+    pub(super) fn subject(&self) -> Option<crate::security::Subject<'_>> {
+        self.principal_id().map(|id| crate::security::Subject {
+            name: &self.config.user,
+            id: Some(id),
+        })
+    }
+
+    /// The principal id of a [`SessionIdentity::Principal`] session.
+    #[inline]
+    pub(super) fn principal_id(&self) -> Option<u64> {
+        match self.identity {
+            SessionIdentity::Principal(id) => Some(id),
+            _ => None,
+        }
+    }
+
+    /// Whether the session's identity still is what it was opened for on the
+    /// committed catalog: a principal session needs that very principal (a
+    /// same-name recreate is another one), a development session needs its
+    /// name to still be unregistered. The embedded owner is always live and
+    /// costs one comparison.
+    pub(super) fn identity_is_live(&self) -> bool {
+        match self.identity {
+            SessionIdentity::Owner => true,
+            SessionIdentity::Development => self
+                .engine
+                .inner
+                .catalog
+                .pin()
+                .grantee_id(&self.config.user)
+                .is_none(),
+            SessionIdentity::Principal(_) => self.subject().is_some_and(|who| {
+                who.principal(&self.engine.inner.catalog.pin()).is_some()
+            }),
+        }
+    }
+
+    /// The refusal of every statement and commit of a dead identity.
+    pub(super) fn dead_identity_error(&self) -> DbError {
+        DbError::InsufficientPrivileges(format!(
+            "user {} no longer exists or is no longer the account this session was opened for",
+            self.config.user
+        ))
+    }
+
+    /// The one rule for a session whose identity is no longer live: a full
+    /// `ROLLBACK` is the only thing it can do; a commit, and any other
+    /// statement of any kind (including session-control statements and
+    /// blocks that run no SQL), rolls the open transaction back - releasing
+    /// its locks - and is refused with [`Session::dead_identity_error`].
+    /// Open cursors keep the snapshot they froze and can still be fetched.
+    pub(super) fn require_live_identity(&mut self) -> Result<(), DbError> {
+        if self.identity_is_live() {
+            return Ok(());
+        }
+        let _ = self.rollback();
+        Err(self.dead_identity_error())
+    }
+
+    /// What the session's user may do on `cut`. This is the one live lookup
+    /// of the session's identity: it fails when the user was dropped, even
+    /// when someone created another user with the same name since, because
+    /// the principal id must still be the one the session was opened for.
+    pub(super) fn live_access<'c>(
+        &'c self,
+        cut: &'c CatalogState,
+    ) -> Result<crate::security::Access<'c>, DbError> {
+        self.subject()
+            .and_then(|who| crate::security::Access::of_subject(cut, who))
+            .ok_or_else(|| {
+                DbError::InsufficientPrivileges(format!(
+                    "user {} no longer exists",
+                    self.config.user
+                ))
+            })
+    }
+
     /// Check the session restrictions for a statement with these effects.
     /// Refusal happens before anything else: no commit, namespace write,
     /// transaction, sequence value, lock or rowid.
@@ -216,7 +318,7 @@ impl super::Session {
             generation: cut.generation(),
             read_only: self.read_only,
             txn_read_only: self.txn_read_only,
-            restricted: self.restricted,
+            principal: self.principal_id(),
         })
     }
 
@@ -231,13 +333,8 @@ impl super::Session {
         cut: &'cut CatalogState,
         privilege: Option<&str>,
     ) -> Result<Authorized<'cut>, DbError> {
-        if self.restricted {
-            let access = crate::security::Access::of(cut, &self.config.user).ok_or_else(|| {
-                DbError::InsufficientPrivileges(format!(
-                    "user {} no longer exists",
-                    self.config.user
-                ))
-            })?;
+        if self.restricted() {
+            let access = self.live_access(cut)?;
             if let Some(privilege) = privilege
                 && !access.has_system(privilege)
             {
@@ -251,7 +348,7 @@ impl super::Session {
             generation: cut.generation(),
             read_only: self.read_only,
             txn_read_only: self.txn_read_only,
-            restricted: self.restricted,
+            principal: self.principal_id(),
         })
     }
 
@@ -265,10 +362,10 @@ impl super::Session {
         schema: &str,
         name: &str,
     ) -> Result<Authorized<'cut>, DbError> {
-        let allowed = !self.restricted || schema == self.config.user || {
+        let allowed = !self.restricted() || schema == self.config.user || {
             let live = self.engine.inner.catalog.pin();
-            crate::security::Access::of(&live, &self.config.user)
-                .is_some_and(|access| access.has_system("ANALYZE ANY"))
+            self.live_access(&live)
+                .is_ok_and(|access| access.has_system("ANALYZE ANY"))
         };
         if !allowed {
             return Err(statistics_denied(schema, name));
@@ -280,7 +377,7 @@ impl super::Session {
             generation: cut.generation(),
             read_only: self.read_only,
             txn_read_only: self.txn_read_only,
-            restricted: self.restricted,
+            principal: self.principal_id(),
         })
     }
 
@@ -294,36 +391,29 @@ impl super::Session {
         pinned: &CatalogState,
         parsed: &ParsedStatement,
     ) -> Result<(), DbError> {
-        if !self.restricted {
+        let Some(who) = self.subject() else {
             return Ok(());
-        }
+        };
         let live = self.engine.inner.catalog.pin();
         let catalog = pinned.with_security_of(&live);
         if parsed.account.is_some() {
             // Which account change the user may make is decided by the account
             // module under the same exclusive schema admission; here only the
             // principal must still exist.
-            return crate::security::Access::of(&catalog, &self.config.user)
-                .map(|_| ())
-                .ok_or_else(|| {
-                    DbError::InsufficientPrivileges(format!(
-                        "user {} no longer exists",
-                        self.config.user
-                    ))
-                });
+            return self.live_access(&catalog).map(|_| ());
         }
         let context = crate::config::CreationContext::capture(&self.config);
         match &parsed.extension {
             Some(extension) => crate::security::authorize_extension(
                 &catalog,
-                &self.config.user,
+                who,
                 extension,
                 &parsed.original_sql,
                 &context,
             ),
             None => crate::security::authorize(
                 &catalog,
-                &self.config.user,
+                who,
                 &parsed.statement,
                 &context,
             ),

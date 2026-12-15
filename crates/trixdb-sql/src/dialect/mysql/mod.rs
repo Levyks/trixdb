@@ -1,7 +1,7 @@
 //! MySQL dialect semantics.
 
 use super::{ConcatMode, DialectSemantics, NullPlacement, UniqueNulls};
-use crate::Dialect;
+use trixdb_core::Dialect;
 
 /// MySQL: NULLs sort first ascending and last descending by default; CONCAT
 /// propagates NULL; unique constraints exempt any key containing NULL;

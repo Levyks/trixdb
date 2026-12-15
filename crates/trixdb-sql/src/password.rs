@@ -77,7 +77,7 @@ impl PasswordVerifiers {
             salt_12c,
             rounds_12c: ROUNDS_12C,
             key_12c: key_12c(password, &salt_12c, ROUNDS_12C),
-            mysql_native: Sha1::digest(Sha1::digest(password)).into(),
+            mysql_native: native_password_stored(password),
             mysql_sha2: Sha256::digest(Sha256::digest(password)).into(),
         }
     }
@@ -87,6 +87,12 @@ impl PasswordVerifiers {
         let mut key = [0; 64];
         key.copy_from_slice(self.key_12c.as_flattened());
         key
+    }
+
+    /// Whether `scramble` answers the MySQL `mysql_native_password` challenge
+    /// `salt` for the password these were derived from.
+    pub fn matches_mysql_native(&self, salt: &[u8], scramble: &[u8]) -> bool {
+        native_password_matches(&self.mysql_native, salt, scramble)
     }
 
     /// Whether `password` is the one these were derived from.
@@ -99,6 +105,30 @@ impl PasswordVerifiers {
             .fold(0, |different, (a, b)| different | (a ^ b))
             == 0
     }
+}
+
+/// Whether `scramble` proves knowledge of the password whose double SHA-1 is
+/// `stored`: `scramble = SHA1(pw) XOR SHA1(salt || SHA1(SHA1(pw)))`.
+pub(crate) fn native_password_matches(stored: &[u8; 20], salt: &[u8], scramble: &[u8]) -> bool {
+    if scramble.len() != 20 {
+        return false;
+    }
+    let mask = Sha1::new().chain_update(salt).chain_update(stored).finalize();
+    let stage1: Vec<u8> = scramble.iter().zip(mask.iter()).map(|(a, b)| a ^ b).collect();
+    let check: [u8; 20] = Sha1::digest(&stage1).into();
+    // Compare every byte so the time taken says nothing about a prefix.
+    check.iter().zip(stored).fold(0, |d, (a, b)| d | (a ^ b)) == 0
+}
+
+/// `SHA1(SHA1(password))`, the stored form `mysql_native_password` checks.
+pub(crate) fn native_password_stored(password: &[u8]) -> [u8; 20] {
+    Sha1::digest(Sha1::digest(password)).into()
+}
+
+/// Version of a stored verifier record: the SHA-256 of its exact bytes. Every
+/// derivation draws fresh salts, so each password change yields a new one.
+pub(crate) fn credential_version(record: &[u8]) -> [u8; 32] {
+    Sha256::digest(record).into()
 }
 
 fn key_12c(password: &[u8], salt: &[u8], rounds: u32) -> [[u8; 32]; 2] {

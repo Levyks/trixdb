@@ -1,0 +1,331 @@
+diff --git a/src/auth.rs b/src/auth.rs
+index fcfb6b5..ee59457 100644
+--- a/src/auth.rs
++++ b/src/auth.rs
+@@ -204,17 +204,40 @@ impl AuthState {
+     }
+ 
+     pub fn verify_password(&self, auth_password_hex: &str) -> Result<(), String> {
++        self.verify_password_recovering(auth_password_hex)
++            .map(|mut password| password.fill(0))
++    }
++
++    /// [`AuthState::verify_password`] that also hands back the plaintext
++    /// password the client proved knowledge of (the bytes after the 16-byte
++    /// random prefix of the decrypted `AUTH_PASSWORD`), for a caller that must
++    /// check it against a verifier of its own. The caller owns the secret: it
++    /// must not log it and should overwrite it once used.
++    pub fn verify_password_recovering(&self, auth_password_hex: &str) -> Result<Vec<u8>, String> {
+         let ciphertext = hex::decode(auth_password_hex).map_err(|e| e.to_string())?;
+         let combo_key = self.combo_key();
+         tracing::debug!(
+             ciphertext_len = ciphertext.len(),
+             "verifying password proof"
+         );
+-        let plaintext = match self.verifier {
++        let mut plaintext = match self.verifier {
+             Verifier::V11G => aes192_decrypt_pkcs7(&combo_key, &ciphertext)?,
+             Verifier::V12C => aes256_decrypt_pkcs7(&combo_key, &ciphertext)?,
+         };
+         tracing::debug!(plaintext_len = plaintext.len(), "password proof decrypted");
++        if let Err(error) = self.check_password_plaintext(&plaintext) {
++            plaintext.fill(0);
++            return Err(error);
++        }
++        let recovered = match &self.secret {
++            AuthMaterial::Password(password) => plaintext.get(16..16 + password.len()).map(<[u8]>::to_vec),
++            _ => plaintext.get(16..).map(<[u8]>::to_vec),
++        };
++        plaintext.fill(0);
++        recovered.ok_or_else(|| "password plaintext too short".to_string())
++    }
++
++    fn check_password_plaintext(&self, plaintext: &[u8]) -> Result<(), String> {
+         match &self.secret {
+             AuthMaterial::Password(password) => {
+                 if plaintext.len() < 16 + password.len() {
+@@ -464,6 +487,8 @@ mod tests {
+         proof_plain.extend_from_slice(password);
+         let proof_hex = hex_upper(&aes192_encrypt_pkcs7(&combo_key, &proof_plain));
+         state.verify_password(&proof_hex).unwrap();
++        // The plaintext the client proved is recoverable, in this verifier mode too.
++        assert_eq!(state.verify_password_recovering(&proof_hex).unwrap(), password);
+ 
+         let svr = state.svr_response();
+         let marker = aes192_decrypt_pkcs7_client(&combo_key, &svr);
+@@ -516,6 +541,8 @@ mod tests {
+         proof_plain.extend_from_slice(password);
+         let proof_hex = hex_upper(&aes256_encrypt_pkcs7(&combo_key, &proof_plain));
+         state.verify_password(&proof_hex).unwrap();
++        // The plaintext the client proved is recoverable, in this verifier mode too.
++        assert_eq!(state.verify_password_recovering(&proof_hex).unwrap(), password);
+ 
+         let mut speedy_plain = vec![0x8Cu8; 16];
+         speedy_plain.extend_from_slice(&client_speedy);
+diff --git a/src/backend.rs b/src/backend.rs
+index d3a516c..22d3eb3 100644
+--- a/src/backend.rs
++++ b/src/backend.rs
+@@ -41,6 +41,10 @@ pub struct LoginContext {
+     /// `TIMESTAMP WITH TIME ZONE` values need `profile.oci_dialect()`; the
+     /// describe-fidelity caps are already digested into [`DescribeCaps`].
+     pub profile: WireProfile,
++    /// Evidence the credential source attached to the secret this login was
++    /// verified against (see [`crate::credentials::CredentialSource::resolve`]).
++    /// `None` when the source attached none.
++    pub proof: Option<crate::credentials::AuthProof>,
+ }
+ 
+ impl std::fmt::Debug for LoginContext {
+@@ -52,6 +56,7 @@ impl std::fmt::Debug for LoginContext {
+             .field("peer_addr", &self.peer_addr)
+             .field("oracle_version", &self.oracle_version)
+             .field("session_id", &self.session_id)
++            .field("proof", &self.proof)
+             .finish_non_exhaustive()
+     }
+ }
+diff --git a/src/credentials.rs b/src/credentials.rs
+index e0bf3dd..d750347 100644
+--- a/src/credentials.rs
++++ b/src/credentials.rs
+@@ -62,6 +62,67 @@ impl std::fmt::Debug for AuthSecret {
+     }
+ }
+ 
++/// Opaque evidence a [`CredentialSource`] attaches to the secret it resolved.
++///
++/// The server never looks inside it. It travels unchanged from the credential
++/// lookup, through the challenge/response, to [`crate::LoginContext::proof`],
++/// so the backend factory opens the session for exactly the identity whose
++/// secret was verified instead of looking the user name up a second time.
++#[derive(Clone)]
++pub struct AuthProof(std::sync::Arc<dyn std::any::Any + Send + Sync>);
++
++impl AuthProof {
++    /// Wrap `evidence`.
++    pub fn new<T: std::any::Any + Send + Sync>(evidence: T) -> Self {
++        Self(std::sync::Arc::new(evidence))
++    }
++
++    /// The evidence, if it is a `T`.
++    pub fn downcast_ref<T: std::any::Any>(&self) -> Option<&T> {
++        self.0.downcast_ref::<T>()
++    }
++}
++
++impl std::fmt::Debug for AuthProof {
++    /// The evidence may hold credential material; it never prints.
++    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
++        f.write_str("AuthProof(<opaque>)")
++    }
++}
++
++/// A check the credential source runs on the plaintext password once the
++/// wire layer has recovered it from the client's `AUTH_PASSWORD` and proved it
++/// against the resolved secret. It lets the source verify the password against
++/// its own record and answer with the proof that identifies exactly what it
++/// verified. The wire layer never logs or keeps the password and overwrites
++/// its copy right after the call; implementations must do the same.
++pub trait PasswordVerification: Send + Sync {
++    /// The proof for `password`, or `None` to reject the login (ORA-01017).
++    fn verify(&self, password: &[u8]) -> Option<AuthProof>;
++}
++
++/// A resolved secret together with the evidence of whose secret it is.
++#[derive(Clone)]
++pub struct ResolvedAuth {
++    pub secret: AuthSecret,
++    /// Evidence handed to the backend as is. Replaced by the answer of
++    /// `verification` when there is one.
++    pub proof: Option<AuthProof>,
++    /// Checked against the recovered plaintext password after the challenge
++    /// succeeded; its answer becomes [`crate::LoginContext::proof`].
++    pub verification: Option<std::sync::Arc<dyn PasswordVerification>>,
++}
++
++impl std::fmt::Debug for ResolvedAuth {
++    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
++        f.debug_struct("ResolvedAuth")
++            .field("secret", &self.secret)
++            .field("proof", &self.proof)
++            .field("verification", &self.verification.as_ref().map(|_| "<callback>"))
++            .finish()
++    }
++}
++
+ /// Credential lookup boundary used by the server during login.
+ ///
+ /// Oracle authentication is challenge/response: the password never crosses
+@@ -85,6 +146,20 @@ pub trait CredentialSource: Send + Sync {
+         self.password_for(user).map(AuthSecret::Password)
+     }
+ 
++    /// [`CredentialSource::secret_for`] plus opaque evidence of the identity
++    /// the secret belongs to. The server calls this one; the default carries
++    /// no evidence. A source whose identity can change between the lookup and
++    /// the backend open (a database catalog) overrides it and returns the
++    /// secret and the evidence from one consistent read.
++    fn resolve(&self, user: &str) -> Option<ResolvedAuth> {
++        self.secret_for(user)
++            .map(|secret| ResolvedAuth {
++                secret,
++                proof: None,
++                verification: None,
++            })
++    }
++
+     /// Whether this source accepts a single shared password for every user —
+     /// a development convenience that must never be reachable from outside
+     /// loopback (W1.3). Default `false`: exotic sources opt in explicitly.
+diff --git a/src/lib.rs b/src/lib.rs
+index b0b98e6..f89e46b 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -110,7 +110,10 @@ pub mod ttc;
+ pub mod wire;
+ 
+ pub use backend::{DescribeCaps, LoginContext, OracleBackendFactory, OracleCursor};
+-pub use credentials::{AuthSecret, CredentialSource, Credentials, PasswordVerifier};
++pub use credentials::{
++    AuthProof, AuthSecret, CredentialSource, Credentials, PasswordVerification, PasswordVerifier,
++    ResolvedAuth,
++};
+ pub use error::{Error, Result};
+ pub use runtime::{AsyncJoinHandle, AsyncRuntime, AsyncTcpListener, TaskJoinError};
+ pub use server::{
+diff --git a/src/server.rs b/src/server.rs
+index 9b2a464..08f30fa 100644
+--- a/src/server.rs
++++ b/src/server.rs
+@@ -846,6 +846,15 @@ fn count_outcome(
+     }
+ }
+ 
++/// A recovered plaintext password, overwritten when dropped on any path.
++struct Zeroing(Vec<u8>);
++
++impl Drop for Zeroing {
++    fn drop(&mut self) {
++        self.0.fill(0);
++    }
++}
++
+ async fn run_connection<R: AsyncRuntime>(
+     runtime: R,
+     stream: R::Stream,
+@@ -1281,8 +1290,8 @@ async fn handle_connection<R: AsyncRuntime>(
+     // verifier. The login is a challenge/response, so the server must hold the
+     // password or verifier locally to verify the client's proof. An unknown
+     // user with no fallback configured is rejected up front.
+-    let auth_secret = match config.credentials.secret_for(&username) {
+-        Some(secret) => secret,
++    let (auth_secret, mut auth_proof, auth_verification) = match config.credentials.resolve(&username) {
++        Some(resolved) => (resolved.secret, resolved.proof, resolved.verification),
+         None => {
+             debug!("no credential for user {username:?}");
+             tns.write_packet(
+@@ -1417,7 +1426,17 @@ async fn handle_connection<R: AsyncRuntime>(
+         .await?;
+         return Err(Error::AuthenticationFailed(error));
+     }
+-    if let Err(error) = auth_state.verify_password(&auth_password) {
++    // The plaintext password is recovered only for a source that verifies it
++    // itself; it is overwritten right after that call and never logged.
++    let mut recovered_password = None;
++    let password_result = if auth_verification.is_some() {
++        auth_state
++            .verify_password_recovering(&auth_password)
++            .map(|password| recovered_password = Some(Zeroing(password)))
++    } else {
++        auth_state.verify_password(&auth_password)
++    };
++    if let Err(error) = password_result {
+         tns.write_packet(
+             PacketType::Data,
+             &build_error_response(
+@@ -1448,6 +1467,42 @@ async fn handle_connection<R: AsyncRuntime>(
+         return Err(Error::AuthenticationFailed(error));
+     }
+ 
++    if let Some(verification) = &auth_verification {
++        // The verification can run a slow key derivation, so it runs on the
++        // runtime's blocking pool. The password moves into a guard that
++        // overwrites it however the task ends, including a task that fails or
++        // never runs; a failed task rejects the login.
++        let password = recovered_password.take().unwrap_or_else(|| Zeroing(Vec::new()));
++        let verification = std::sync::Arc::clone(verification);
++        let proof = match tns
++            .runtime()
++            .spawn_blocking(move || verification.verify(&password.0))
++            .await
++        {
++            Ok(proof) => proof,
++            Err(_) => None,
++        };
++        match proof {
++            Some(proof) => auth_proof = Some(proof),
++            None => {
++                tns.write_packet(
++                    PacketType::Data,
++                    &build_error_response(
++                        response_completion,
++                        newer_describe_framing,
++                        oci_dialect,
++                        1017,
++                        "invalid username/password",
++                    ),
++                )
++                .await?;
++                return Err(Error::AuthenticationFailed(
++                    "credential source rejected the password".to_string(),
++                ));
++            }
++        }
++    }
++
+     // 8. Authentication succeeded: hand the verified login to the backend
+     // factory before sending the phase-two ack so connect-phase backend
+     // rejections (such as ORA-01045 missing CREATE SESSION) surface as the
+@@ -1460,6 +1515,7 @@ async fn handle_connection<R: AsyncRuntime>(
+         oracle_version: config.oracle_version,
+         session_id,
+         profile: profile.clone(),
++        proof: auth_proof,
+     };
+     // The session loop drives the typed session contract: factories vend
+     // native typed sessions directly.
+diff --git a/src/tns.rs b/src/tns.rs
+index a39ba5e..f94c3b1 100644
+--- a/src/tns.rs
++++ b/src/tns.rs
+@@ -158,6 +158,11 @@ pub struct TnsStream<R: AsyncRuntime> {
+ const READ_CHUNK: usize = 16 * 1024;
+ 
+ impl<R: AsyncRuntime> TnsStream<R> {
++    /// The runtime this stream runs on.
++    pub(crate) fn runtime(&self) -> &R {
++        &self.runtime
++    }
++
+     pub fn new(stream: R::Stream, runtime: R) -> Self {
+         Self {
+             inner: TnsInner::Plain(stream),
+diff --git a/src/wire.rs b/src/wire.rs
+index dfee14b..245bb41 100644
+--- a/src/wire.rs
++++ b/src/wire.rs
+@@ -3855,10 +3855,9 @@ fn write_end_of_call_ext(
+ fn write_dalc(buf: &mut WriteBuffer, bytes: &[u8]) {
+     buf.write_ub4(bytes.len() as u32);
+     if !bytes.is_empty() {
+-        // CLR short form: a length byte then the bytes (values below 64).
+-        debug_assert!(bytes.len() < 0x40);
+-        buf.write_u8(bytes.len() as u8);
+-        buf.write_bytes(bytes);
++        // CLR: a length byte and the bytes up to 252 of them, the chunked
++        // long form beyond (a long column heading).
++        buf.write_bytes_with_length(Some(bytes));
+     }
+ }
+ 

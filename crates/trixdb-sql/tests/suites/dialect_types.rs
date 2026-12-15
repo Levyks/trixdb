@@ -43,7 +43,7 @@ fn rows(s: &mut Session, sql: &str) -> Vec<String> {
                     Value::Int64(v) => v.to_string(),
                     Value::Decimal(v) => v.to_string(),
                     Value::Bool(v) => v.to_string(),
-                    Value::Timestamp(v) => trixdb_sql::datetime::timestamp_to_string(*v),
+                    Value::Timestamp(v) => trixdb_core::datetime::timestamp_to_string(*v),
                     other => format!("{other:?}"),
                 })
                 .collect::<Vec<_>>()

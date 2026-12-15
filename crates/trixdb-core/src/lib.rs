@@ -1,12 +1,18 @@
 //! Shared types and structured errors for TrixDB.
 
+pub mod cancel;
+pub mod datetime;
+mod dialect;
 mod error;
 mod number;
+pub mod numeric;
 mod partition;
+pub mod sqltext;
 mod types;
 
+pub use dialect::Dialect;
 pub use error::{
-    ConstraintAction, DbError, Diagnostic, Fault, FaultContext, ForeignKeyRef, LengthUnit, NotNullColumn, ObjectKind,
+    ConstraintAction, DbError, DevelopmentRefusal, Diagnostic, Fault, FaultContext, ForeignKeyRef, IdentityFault, LengthUnit, NotNullColumn, ObjectKind,
     Phase, RangeDomain, ReferencedTarget, Retry, Rule, SequenceFault,
     Span, StaleReason, TemporalFault, UniqueKey, Vendor, WriteKind,
 };

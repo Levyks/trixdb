@@ -58,8 +58,6 @@ pub enum DbError {
     CreateSessionDenied(String),
     #[error("unsupported operation: {0}")]
     Unsupported(String),
-    #[error("constraint violation: {0}")]
-    Constraint(String),
     #[error("internal error: {0}")]
     Internal(String),
     /// ORA-01436: hierarchical traversal reached a row already on its own
@@ -251,6 +249,14 @@ pub enum DbError {
         batch_id: Option<u64>,
         cause: String,
     },
+    /// A login or session identity was refused or is no longer valid.
+    #[error("{0}")]
+    Identity(IdentityFault),
+    /// A failed statement could not be proved atomic, so the transaction
+    /// must be rolled back before the session continues. The statement did
+    /// not run.
+    #[error("session is poisoned: statement atomicity could not be proved; roll back the transaction before continuing")]
+    SessionPoisoned,
     /// ROLLBACK TO or RELEASE named a savepoint that does not exist.
     #[error("savepoint {0} does not exist")]
     SavepointMissing(String),
@@ -264,6 +270,56 @@ pub enum DbError {
     /// A handle or token was issued by another engine instance.
     #[error("{0}")]
     WrongEngine(String),
+}
+
+/// Why an identity was refused.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum IdentityFault {
+    /// The password or scramble does not match.
+    InvalidCredentials { user: String },
+    /// The user has no stored verifier to authenticate against.
+    NoVerifier { user: String },
+    /// The verifier changed between authentication and opening the session.
+    CredentialsChanged { user: String },
+    /// The principal behind an open session no longer exists.
+    PrincipalGone { user: String },
+    /// A development (loopback) identity was refused.
+    DevelopmentRefused(DevelopmentRefusal),
+    /// The connection carries no verified identity.
+    Unauthenticated,
+}
+
+/// Why a development identity was refused.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DevelopmentRefusal {
+    /// The listener is bound to a non-loopback or wildcard address.
+    NonLoopbackBind { addr: String },
+    /// The name is a catalog principal and must use its verifiers.
+    CatalogPrincipal { user: String },
+}
+
+impl std::fmt::Display for IdentityFault {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::InvalidCredentials { user } => write!(f, "invalid credentials for user {user}"),
+            Self::NoVerifier { user } => {
+                write!(f, "user {user} has no stored password verifier")
+            }
+            Self::CredentialsChanged { user } => {
+                write!(f, "credentials of user {user} changed after authentication")
+            }
+            Self::PrincipalGone { user } => write!(f, "user {user} no longer exists"),
+            Self::DevelopmentRefused(DevelopmentRefusal::NonLoopbackBind { addr }) => write!(
+                f,
+                "development loopback authentication refused on non-loopback address {addr}"
+            ),
+            Self::DevelopmentRefused(DevelopmentRefusal::CatalogPrincipal { user }) => write!(
+                f,
+                "development login {user} is a catalog principal and must authenticate against its verifiers"
+            ),
+            Self::Unauthenticated => f.write_str("connection carries no verified identity"),
+        }
+    }
 }
 
 /// Whether a write is an insert or an update.
@@ -308,6 +364,14 @@ pub enum Rule {
     WindowRequiresOrder(String),
     CurrvalBeforeNextval { schema: String, name: String },
     PivotAggregate,
+    /// A column cannot both have a DEFAULT and be generated or an identity.
+    DefaultWithGenerated,
+    /// A TIMESTAMP WITH TIME ZONE column cannot be unique or a primary key.
+    ZonedKey,
+    /// The index enforces a primary or unique key and cannot be dropped.
+    IndexEnforcesKey(String),
+    /// A primary-key column cannot be made nullable.
+    PrimaryKeyColumnNull(String),
 }
 
 impl std::fmt::Display for Rule {
@@ -385,6 +449,19 @@ impl std::fmt::Display for Rule {
             }
             Self::CurrvalBeforeNextval { schema, name } => {
                 write!(f, "CURRVAL before NEXTVAL for sequence {schema}.{name}")
+            }
+            Self::DefaultWithGenerated => {
+                f.write_str("DEFAULT cannot be combined with GENERATED/IDENTITY column")
+            }
+            Self::ZonedKey => f.write_str(
+                "a TIMESTAMP WITH TIME ZONE column cannot be unique or a primary key",
+            ),
+            Self::IndexEnforcesKey(n) => write!(
+                f,
+                "cannot drop index {n} used for enforcement of the primary key"
+            ),
+            Self::PrimaryKeyColumnNull(c) => {
+                write!(f, "column {c} is part of primary key and cannot be NULL")
             }
             Self::PivotAggregate => {
                 f.write_str("expect aggregate function inside pivot operation")
@@ -702,6 +779,7 @@ impl DbError {
             Self::StaleStatement(StaleReason::ContextChanged) => Retry::Reprepare,
             Self::CommitOutcomeUnknown { .. } | Self::RecoveryRequired(_) => Retry::OutcomeUnknown,
             Self::SessionInvalidated { .. } => Retry::ReopenSession,
+            Self::SessionPoisoned => Retry::Transaction,
             _ => Retry::Never,
         }
     }

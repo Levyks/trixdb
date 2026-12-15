@@ -1,7 +1,7 @@
 //! UTC timestamp parsing and formatting helpers.
 
 use chrono::{DateTime, NaiveDate, NaiveDateTime, NaiveTime, Utc};
-use trixdb_core::DbError;
+use crate::DbError;
 
 pub fn now_micros() -> i64 {
     Utc::now().timestamp_micros()
@@ -223,7 +223,7 @@ pub fn interval_ds_to_string(micros: i64) -> String {
 pub fn shift_months(micros: i64, months: i64) -> Result<i64, DbError> {
     use chrono::Datelike;
     let out_of_range = |text: String| DbError::InvalidTemporal {
-        fault: trixdb_core::TemporalFault::YearOutOfRange,
+        fault: crate::TemporalFault::YearOutOfRange,
         text,
     };
     let dt = chrono::DateTime::from_timestamp_micros(micros)
@@ -241,7 +241,7 @@ pub fn shift_months(micros: i64, months: i64) -> Result<i64, DbError> {
     chrono::NaiveDate::from_ymd_opt(year, month, dt.day())
         .map(|date| date.and_time(dt.time()).and_utc().timestamp_micros())
         .ok_or_else(|| DbError::InvalidTemporal {
-            fault: trixdb_core::TemporalFault::DayInvalidForMonth,
+            fault: crate::TemporalFault::DayInvalidForMonth,
             text: format!("{year}-{month:02}-{:02}", dt.day()),
         })
 }
@@ -295,9 +295,9 @@ pub fn parse_timestamp_with_format(text: &str, format: Option<&str>) -> Result<i
     }
     // Oracle reads the year first: text without one is a bad year.
     let fault = if text.starts_with(|c: char| c.is_ascii_digit()) {
-        trixdb_core::TemporalFault::NonNumeric
+        crate::TemporalFault::NonNumeric
     } else {
-        trixdb_core::TemporalFault::YearOutOfRange
+        crate::TemporalFault::YearOutOfRange
     };
     Err(DbError::InvalidTemporal {
         fault,

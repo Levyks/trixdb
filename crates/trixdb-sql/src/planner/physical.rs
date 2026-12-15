@@ -14,7 +14,7 @@ use crate::executor::{
     SortKey, UsingCoalesceExec, VecExec,
 };
 use crate::expr::{AggregateSpec, BoundExpr};
-use crate::numeric::NumericDomain;
+use trixdb_core::numeric::NumericDomain;
 use crate::rowstore::{LazyScan, ScanExec, UniqueKey, UniqueProbe};
 
 use super::logical::LogicalSetOpKind;
@@ -291,6 +291,7 @@ fn build_node(
                 catalog_pin: ctx.catalog_pin.clone(),
                 cancel: ctx.cancel.clone(),
                 explain_only: ctx.explain_only,
+                principal: ctx.principal,
             };
             let rows = resolved.relation.scan(&scan_ctx, None)?;
             Box::new(

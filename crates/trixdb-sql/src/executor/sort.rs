@@ -5,7 +5,7 @@ use std::collections::VecDeque;
 use trixdb_core::{Decimal, ColumnMeta, DbError, Row, Value};
 
 use crate::expr::BoundExpr;
-use crate::numeric::NumericDomain;
+use trixdb_core::numeric::NumericDomain;
 use super::{
     Executor, FxHashMap, OperatorLimits, RowBuf, estimate_row_bytes,
     key_domains_for_types, coerce_key_row, hash_key_row, key_rows_equal,

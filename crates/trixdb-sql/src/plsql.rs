@@ -26,7 +26,7 @@ fn utf8_len(first: u8) -> usize {
 /// Is this statement text an anonymous PL/SQL block? Oracle dialect only;
 /// the leading significant word decides.
 pub fn is_plsql_block(sql: &str) -> bool {
-    let rest = crate::parser::skip_leading_comments(sql);
+    let rest = trixdb_core::sqltext::skip_leading_comments(sql);
     let upper = rest.to_uppercase();
     for keyword in ["DECLARE", "BEGIN"] {
         if let Some(after) = upper.strip_prefix(keyword) {
@@ -43,7 +43,7 @@ pub fn is_plsql_block(sql: &str) -> bool {
 /// `CALL name(args)` and `EXEC[UTE] name(args)` as the anonymous block that
 /// runs the same call. `None` when `sql` is neither form.
 pub fn call_statement_as_block(sql: &str) -> Option<String> {
-    let rest = crate::parser::skip_leading_comments(sql).trim_end();
+    let rest = trixdb_core::sqltext::skip_leading_comments(sql).trim_end();
     let rest = rest.trim_end_matches(';').trim_end();
     let word_end = rest.find(|c: char| c.is_whitespace()).unwrap_or(rest.len());
     let word = rest[..word_end].to_uppercase();

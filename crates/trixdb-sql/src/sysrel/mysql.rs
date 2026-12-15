@@ -21,7 +21,7 @@ use crate::catalog::{CatalogState, ConstraintProvenance, DeleteRule, TableDef, V
 use crate::security::{Access, ObjectClass, ObjectRef};
 use crate::sysrel::{
     ResolvedSystemRelation, RowStream, ScanContext, SystemRelation, SystemRelationProvider,
-    project_row, session_user,
+    project_row, scan_access, session_user,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -394,13 +394,13 @@ impl MysqlCursor {
         catalog: &CatalogState,
         ctx: &ScanContext<'_>,
         projection: Option<&[usize]>,
-    ) -> Self {
+    ) -> Result<Self, DbError> {
         let proj = projection.map(|p| p.to_vec());
         if ctx.explain_only {
-            return Self::empty(table, proj);
+            return Ok(Self::empty(table, proj));
         }
         let user = session_user(ctx.session);
-        let access = Access::of(catalog, user);
+        let access = scan_access(catalog, user, ctx.principal)?;
         let access_ref = access.as_ref();
 
         let mut tables = Vec::new();
@@ -431,7 +431,7 @@ impl MysqlCursor {
             }
         }
 
-        Self {
+        Ok(Self {
             table,
             projection: proj,
             tables,
@@ -442,7 +442,7 @@ impl MysqlCursor {
             sub_idx: 0,
             sub_sub_idx: 0,
             ordinal: 0,
-        }
+        })
     }
 
     fn empty(table: IsTable, projection: Option<Vec<usize>>) -> Self {
@@ -753,7 +753,7 @@ impl MysqlCursor {
 struct MysqlRowStream {
     catalog: Arc<CatalogState>,
     cursor: MysqlCursor,
-    cancel: crate::cancel::Cancel,
+    cancel: trixdb_core::cancel::Cancel,
     polled: usize,
 }
 
@@ -785,7 +785,7 @@ impl SystemRelation for IsRelation {
         ctx: &ScanContext<'_>,
         projection: Option<&[usize]>,
     ) -> Result<RowStream, DbError> {
-        let mut cursor = MysqlCursor::open(self.table, ctx.catalog, ctx, projection);
+        let mut cursor = MysqlCursor::open(self.table, ctx.catalog, ctx, projection)?;
         if ctx.explain_only {
             return Ok(Box::new(std::iter::empty()));
         }
@@ -888,7 +888,7 @@ fn show_table_key(name: &sqlparser::ast::ObjectName) -> String {
         .iter()
         .filter_map(|part| part.as_ident())
         .next_back()
-        .map(|ident| crate::ident::normalize_ident(ident, crate::config::Dialect::MySql))
+        .map(|ident| crate::ident::normalize_ident(ident, trixdb_core::Dialect::MySql))
         .unwrap_or_default()
 }
 

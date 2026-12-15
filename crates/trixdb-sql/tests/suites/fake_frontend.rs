@@ -8,7 +8,8 @@
 //! nothing else.
 
 use trixdb_core::DbError;
-use trixdb_sql::{Dialect, Engine, prepared::Outcome as Outcome, SessionConfig};
+use trixdb_core::Dialect;
+use trixdb_sql::{Engine, prepared::Outcome as Outcome, SessionConfig};
 use trixdb_storage::Storage;
 
 fn new_session() -> trixdb_sql::Session {

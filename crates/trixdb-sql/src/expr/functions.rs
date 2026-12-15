@@ -3,8 +3,8 @@
 use chrono::{DateTime, Datelike, NaiveDate, NaiveTime, Timelike};
 use trixdb_core::{Decimal, RoundingStrategy, DataType, DbError, Row, Value};
 
-use crate::config::Dialect;
-use crate::datetime::parse_timestamp_with_format;
+use trixdb_core::Dialect;
+use trixdb_core::datetime::parse_timestamp_with_format;
 use crate::values::{NumericOp, numeric_binary, value_to_display_string};
 
 use super::JsonFunc;
@@ -719,7 +719,7 @@ fn eval_trunc(
         Value::TimestampTz {
             utc_micros,
             offset_minutes,
-        } => Value::Timestamp(crate::datetime::local_micros(utc_micros, offset_minutes)),
+        } => Value::Timestamp(trixdb_core::datetime::local_micros(utc_micros, offset_minutes)),
         other => other,
     };
     match value {
@@ -820,7 +820,7 @@ fn eval_to_char(
                 utc_micros,
                 offset_minutes,
             } => oracle::format_datetime(
-                crate::datetime::local_micros(utc_micros, offset_minutes),
+                trixdb_core::datetime::local_micros(utc_micros, offset_minutes),
                 Some(offset_minutes),
                 &format,
             )?,
@@ -1541,7 +1541,7 @@ fn eval_date_add_days(
         Value::TimestampTz {
             utc_micros,
             offset_minutes,
-        } => crate::datetime::local_micros(utc_micros, offset_minutes),
+        } => trixdb_core::datetime::local_micros(utc_micros, offset_minutes),
         ref other => value_to_timestamp_micros(other, "DATE arithmetic")?,
     };
     let delta_micros: i128 = match n {
@@ -1609,7 +1609,8 @@ mod tests {
     use super::*;
     use crate::expr::{Binder, Scope};
     use crate::params::BindLayout;
-    use crate::{Dialect, SessionConfig};
+    use trixdb_core::Dialect;
+    use crate::SessionConfig;
     use sqlparser::ast::{SelectItem, SetExpr, Statement};
     use sqlparser::dialect::{MySqlDialect, OracleDialect};
     use sqlparser::parser::Parser;

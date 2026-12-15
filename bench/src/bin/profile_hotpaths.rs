@@ -15,7 +15,7 @@ use trixdb_core::Value;
 use trixdb_sql::{
     Engine, EngineOptions, Outcome, Session, SessionConfig,
     prepared::Prepared,
-    session::{reset_stmt_section_times, stmt_extra_times, stmt_section_times},
+    session::{reset_stmt_section_times, stmt_section_times},
 };
 use trixdb_storage::{RedbDurability, profile};
 
@@ -553,7 +553,6 @@ fn profile_backend(label: &str, engine: &Engine, cases: &[Case]) -> Result<()> {
         }
         let elapsed_ns = t0.elapsed().as_nanos() as u64;
         let sec = stmt_section_times();
-        let extra = stmt_extra_times();
         let prof = profile::take();
         let stats_after = session.plan_stats();
 
@@ -590,7 +589,6 @@ fn profile_backend(label: &str, engine: &Engine, cases: &[Case]) -> Result<()> {
                 total_rows,
                 elapsed_ns,
                 &sec,
-                &extra,
                 &prof,
                 &stats_before,
                 &stats_after,
@@ -612,7 +610,6 @@ fn profile_backend(label: &str, engine: &Engine, cases: &[Case]) -> Result<()> {
             total_rows,
             elapsed_ns,
             &sec,
-            &extra,
             &prof,
             &stats_before,
             &stats_after,
@@ -631,7 +628,6 @@ fn print_report(
     total_rows: usize,
     elapsed_ns: u64,
     sec: &trixdb_sql::session::StmtSectionTimes,
-    extra: &[u64; 16],
     prof: &[(profile::Phase, u64, u64)],
     sb: &trixdb_sql::PlanStatsSnapshot,
     sa: &trixdb_sql::PlanStatsSnapshot,
@@ -677,16 +673,6 @@ fn print_report(
         "  counters/{}ops: simple={} generic={} | point={} idx={} cov={} full={} jlook={} | proj_dec={} full_dec={} visits={}",
         case.iters, simple, generic, point, idx, cov, full, jlook, proj_dec, full_dec, visits
     );
-
-    let extra_nonzero: Vec<String> = extra
-        .iter()
-        .enumerate()
-        .filter(|(_, v)| **v > 0)
-        .map(|(i, v)| format!("e{i}={:.2}us", (*v as f64 / 1000.0) / n))
-        .collect();
-    if !extra_nonzero.is_empty() {
-        println!("  simple/scan extra/op: {}", extra_nonzero.join(" "));
-    }
 
     let prof_nonzero: Vec<String> = prof
         .iter()

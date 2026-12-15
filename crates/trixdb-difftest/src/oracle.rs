@@ -98,7 +98,7 @@ fn cell(encoded: &str) -> String {
         "n" => number(&value),
         "y" => value
             .parse()
-            .map(trixdb_sql::datetime::interval_ym_to_string)
+            .map(trixdb_core::datetime::interval_ym_to_string)
             .unwrap_or(value),
         "i" => value.parse().map_or(value, crate::target::interval_ds),
         _ => value,

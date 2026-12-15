@@ -7,7 +7,7 @@
 //! made.
 
 use trixdb_core::{
-    DbError, Diagnostic, Fault, FaultContext, LengthUnit, ObjectKind, RangeDomain, ReferencedTarget,
+    DbError, Diagnostic, Fault, FaultContext, IdentityFault, LengthUnit, ObjectKind, RangeDomain, ReferencedTarget,
     Rule, SequenceFault, StaleReason, TemporalFault, Vendor,
 };
 
@@ -134,8 +134,18 @@ fn classify(error: &DbError) -> (u32, String) {
             Rule::WindowRequiresOrder(_) => 30485,
             Rule::CurrvalBeforeNextval { .. } => 8002,
             Rule::PivotAggregate => 56902,
+            Rule::ZonedKey => 2329,
+            Rule::IndexEnforcesKey(_) => 2429,
+            // Numbers below need reference evidence.
+            Rule::DefaultWithGenerated => 900,
+            Rule::PrimaryKeyColumnNull(_) => 1451,
         }),
         DbError::SavepointMissing(_) => plain(1086),
+        DbError::SessionPoisoned => plain(600),
+        // Authentication-time refusals are ORA-01017; a principal that
+        // vanished under an open session keeps the privilege number.
+        DbError::Identity(IdentityFault::PrincipalGone { .. }) => plain(1031),
+        DbError::Identity(_) => plain(1017),
         DbError::DmlInQuery => plain(14551),
         DbError::ReadOnlyTransaction => plain(1456),
         DbError::UnknownTimeZone(_) => plain(1882),
@@ -172,7 +182,6 @@ fn classify(error: &DbError) -> (u32, String) {
         // Catch-all constraint failures that have no structured condition yet
         // (sequence exhaustion and similar); ORA-02290 is the number they have
         // always carried.
-        DbError::Constraint(_) => plain(2290),
         DbError::Internal(_) => ora(600, "internal error code"),
         DbError::ConnectByLoop => plain(1436),
         // Generic internal-error numbers with reconcile-before-retry text;

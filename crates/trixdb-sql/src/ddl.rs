@@ -30,8 +30,9 @@ use crate::catalog::{
     persist_sequence, persist_synonym, persist_table, persist_table_comment, persist_table_extras,
     persist_view, read_sequence_state, scan_partitions, write_partition_bucket_guard,
 };
-use crate::config::{Dialect, SessionConfig};
+use crate::config::SessionConfig;
 use crate::dialect::oracle::raise;
+use trixdb_core::Dialect;
 use crate::constraints::{Declared, referencing};
 use crate::expr::{Binder, Scope};
 use crate::ident::normalize_ident;
@@ -55,8 +56,8 @@ use crate::values::{coerce_value, convert_data_type};
 /// constraint definition; writers never consult the session dialect.
 fn creation_null_policy(config: &SessionConfig) -> crate::catalog::UniqueNulls {
     match config.dialect {
-        crate::config::Dialect::Oracle => crate::catalog::UniqueNulls::ExemptAllNull,
-        crate::config::Dialect::MySql => crate::catalog::UniqueNulls::ExemptAnyNull,
+        trixdb_core::Dialect::Oracle => crate::catalog::UniqueNulls::ExemptAllNull,
+        trixdb_core::Dialect::MySql => crate::catalog::UniqueNulls::ExemptAnyNull,
     }
 }
 
@@ -192,9 +193,7 @@ pub fn create_table_with_hints(
                 ColumnOption::NotNull => nullable = false,
                 ColumnOption::Default(expr) => {
                     if has_identity || has_virtual {
-                        return Err(DbError::Constraint(
-                            "DEFAULT cannot be combined with GENERATED/IDENTITY column".into(),
-                        ));
+                        return Err(DbError::Rule(trixdb_core::Rule::DefaultWithGenerated));
                     }
                     // Parameters are rejected in stored defaults for the same
                     // reason as in stored views: the serialized text is
@@ -215,9 +214,7 @@ pub fn create_table_with_hints(
                     ..
                 } => {
                     if default_sql.is_some() {
-                        return Err(DbError::Constraint(
-                            "DEFAULT cannot be combined with GENERATED/IDENTITY column".into(),
-                        ));
+                        return Err(DbError::Rule(trixdb_core::Rule::DefaultWithGenerated));
                     }
                     if let Some(expr) = generation_expr {
                         if matches!(generation_expr_mode, Some(GeneratedExpressionMode::Stored)) {
@@ -307,7 +304,7 @@ pub fn create_table_with_hints(
                     key,
                 }),
                 ColumnOption::DialectSpecific(tokens)
-                    if config.dialect == crate::Dialect::MySql
+                    if config.dialect == trixdb_core::Dialect::MySql
                         && tokens
                             .iter()
                             .any(|t| t.to_string().eq_ignore_ascii_case("AUTO_INCREMENT")) =>
@@ -342,7 +339,7 @@ pub fn create_table_with_hints(
         }
         let mut column = ColumnDef::visible(column_name, data_type, nullable);
         column.spelling = crate::ident::raw_spelling(&ast_column.name);
-        if config.dialect == crate::Dialect::MySql {
+        if config.dialect == trixdb_core::Dialect::MySql {
             column.declared = crate::mysql_type::declared_type(&ast_column.data_type).unwrap_or_default();
         }
         column.default_sql = default_sql;
@@ -443,9 +440,7 @@ pub fn create_table_with_hints(
         0 => Vec::new(),
         1 => pk_sets.remove(0),
         _ => {
-            return Err(DbError::Constraint(
-                "multiple PRIMARY KEY constraints".into(),
-            ));
+            return Err(DbError::PrimaryKeyExists);
         }
     };
     for index in &primary_key {
@@ -808,9 +803,10 @@ pub fn create_table_as_select(
             layout: crate::params::BindLayout::empty(),
             partition_trace: None,
             explain_only: false,
+            principal: None,
             instr: None,
             view_path: &[],
-            cancel: crate::cancel::Cancel::never(),
+            cancel: trixdb_core::cancel::Cancel::never(),
             subquery_outer: None,
             outer_used_out: None,
             storage: Some(storage.clone()),
@@ -945,9 +941,7 @@ pub fn create_table_as_select(
                 )
             };
         if columns.iter().any(|c: &ColumnDef| c.name == col_name) {
-            return Err(DbError::Constraint(format!(
-                "duplicate column name {col_name}"
-            )));
+            return Err(DbError::ColumnAlreadyExists(col_name.to_string()));
         }
         let mut col = ColumnDef::visible(col_name, data_type, nullable);
         col.spelling = spelling;
@@ -1014,9 +1008,7 @@ pub fn create_table_as_select(
         0 => Vec::new(),
         1 => pk_sets.remove(0),
         _ => {
-            return Err(DbError::Constraint(
-                "multiple PRIMARY KEY constraints".into(),
-            ));
+            return Err(DbError::PrimaryKeyExists);
         }
     };
     for index in &primary_key {
@@ -1235,7 +1227,7 @@ pub fn create_table_as_select(
             stmt_constraints.row_written(&phys_row)?;
             write_row_and_indexes_visible(txn, catalog, &table, partition_id, &phys_row)?;
         }
-        stmt_constraints.finish(txn, &crate::cancel::Cancel::never())?;
+        stmt_constraints.finish(txn, &trixdb_core::cancel::Cancel::never())?;
     }
 
     Ok(Some(table))
@@ -1357,11 +1349,12 @@ pub fn create_view(
             layout: crate::params::BindLayout::empty(),
             partition_trace: None,
             explain_only: true,
+            principal: None,
             instr: None,
             view_path: &self_path,
             // Validation is explain-only: no row is ever pulled, so an inert
             // token is correct here.
-            cancel: crate::cancel::Cancel::never(),
+            cancel: trixdb_core::cancel::Cancel::never(),
             subquery_outer: None,
             outer_used_out: None,
             storage: None,
@@ -1405,7 +1398,7 @@ pub fn create_view(
         // A MySQL heading keeps the spelling the query wrote (`id`), but the
         // resolution key is the shared fold, or another dialect could never
         // name the column. The written spelling is kept for display.
-        let mysql_inferred = config.dialect == crate::Dialect::MySql && index >= explicit_names.len();
+        let mysql_inferred = config.dialect == trixdb_core::Dialect::MySql && index >= explicit_names.len();
         let column_name = explicit_names.get(index).cloned().unwrap_or_else(|| {
             if mysql_inferred {
                 crate::ident::fold_unquoted(&runtime.name, config.dialect)
@@ -1414,9 +1407,7 @@ pub fn create_view(
             }
         });
         if !seen.insert(column_name.clone()) {
-            return Err(DbError::Constraint(format!(
-                "duplicate view column name {column_name}"
-            )));
+            return Err(DbError::ColumnAlreadyExists(column_name.to_string()));
         }
         let mut column = ColumnDef::visible(column_name.clone(), runtime.data_type.clone(), runtime.nullable);
         if mysql_inferred && runtime.name != column_name {
@@ -1514,9 +1505,7 @@ fn reject_zoned_key(
     mut key: impl Iterator<Item = usize>,
 ) -> Result<(), DbError> {
     if key.any(|idx| matches!(columns[idx].data_type, DataType::TimestampTz { .. })) {
-        return Err(DbError::Constraint(
-            "a TIMESTAMP WITH TIME ZONE column cannot be unique or a primary key".into(),
-        ));
+        return Err(DbError::Rule(trixdb_core::Rule::ZonedKey));
     }
     Ok(())
 }
@@ -1527,7 +1516,7 @@ pub fn create_index(
     config: &SessionConfig,
     create: &CreateIndex,
     unique_build_budget: usize,
-    cancel: &crate::cancel::Cancel,
+    cancel: &trixdb_core::cancel::Cancel,
 ) -> Result<Option<(TableDef, IndexDef)>, DbError> {
     if create.concurrently
         || !create.include.is_empty()
@@ -2055,11 +2044,7 @@ pub fn drop_object(
                 // with ORA-02429 (cannot drop index used for enforcement of
                 // primary/unique key); the constraint must be dropped instead.
                 if index.is_primary_alias() {
-                    return Err(DbError::Constraint(format!(
-                        "cannot drop index {} used for enforcement of the primary key on {}",
-                        index.name,
-                        table.qualified_name()
-                    )));
+                    return Err(DbError::Rule(trixdb_core::Rule::IndexEnforcesKey(index.name.clone())));
                 }
                 drop_index(txn, &table, &index)?;
                 dropped.push(DroppedObject {
@@ -2292,7 +2277,7 @@ pub fn create_sequence(
     sequence_options: &[SequenceOptions],
     owned_by: Option<&sqlparser::ast::ObjectName>,
 ) -> Result<Option<SequenceDef>, DbError> {
-    if matches!(config.dialect, crate::config::Dialect::MySql) {
+    if matches!(config.dialect, trixdb_core::Dialect::MySql) {
         return Err(DbError::Unsupported(
             "sequences are Oracle-only syntax in this project subset".into(),
         ));
@@ -3283,7 +3268,7 @@ fn alter_add_columns(
         shift_slots_for_insert(table, insert_pos);
         let mut new_col = ColumnDef::visible(col_name.clone(), data_type, nullable);
         new_col.spelling = crate::ident::raw_spelling(&ast_col.name);
-        if config.dialect == crate::Dialect::MySql {
+        if config.dialect == trixdb_core::Dialect::MySql {
             new_col.declared = crate::mysql_type::declared_type(&ast_col.data_type).unwrap_or_default();
         }
         new_col.default_sql = default_sql;
@@ -3459,7 +3444,7 @@ fn backfill_unique_index(
         table,
         &partitions,
         None,
-        &crate::cancel::Cancel::never(),
+        &trixdb_core::cancel::Cancel::never(),
     )?;
     let desc: Vec<bool> = index.columns.iter().map(|c| c.desc).collect();
     let mut seen = HashSet::new();
@@ -3676,7 +3661,7 @@ fn alter_add_constraints(
                     for (_, _, values) in &rows {
                         stmt.row_written(values)?;
                     }
-                    stmt.finish(txn, &crate::cancel::Cancel::never())?;
+                    stmt.finish(txn, &trixdb_core::cancel::Cancel::never())?;
                 }
                 table.foreign_keys.push(new_fk);
             }
@@ -4153,7 +4138,7 @@ fn alter_modify_columns(
             // BIGINT, both i64 canonically): the declaration and what it
             // enforces must follow, and every stored value must satisfy it
             // before anything is written.
-            let new_declared = if config.dialect == crate::Dialect::MySql {
+            let new_declared = if config.dialect == trixdb_core::Dialect::MySql {
                 crate::mysql_type::declared_type(ast_dt).unwrap_or_default()
             } else {
                 table.columns[col_idx].declared.clone()
@@ -4219,10 +4204,7 @@ fn alter_modify_columns(
                 }
                 ColumnOption::Null => {
                     if table.primary_key.contains(&col_idx) {
-                        return Err(DbError::Constraint(format!(
-                            "column {} is part of primary key and cannot be NULL",
-                            table.columns[col_idx].name
-                        )));
+                        return Err(DbError::Rule(trixdb_core::Rule::PrimaryKeyColumnNull(table.columns[col_idx].name.clone())));
                     }
                     table.columns[col_idx].nullable = true;
                 }

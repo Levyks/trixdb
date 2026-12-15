@@ -11,7 +11,8 @@ use crate::support;
 use support::rows;
 use trixdb_core::{DbError, Value};
 use trixdb_sql::controls::PlanControls;
-use trixdb_sql::{Dialect, Engine, prepared::Outcome as Outcome, SessionConfig};
+use trixdb_core::Dialect;
+use trixdb_sql::{Engine, prepared::Outcome as Outcome, SessionConfig};
 use trixdb_storage::Storage;
 
 fn engine_with_items() -> Engine {

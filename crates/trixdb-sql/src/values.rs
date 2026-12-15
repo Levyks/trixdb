@@ -9,13 +9,13 @@ use trixdb_core::{
     RoundingStrategy, Value,
 };
 
-use crate::Dialect;
-use crate::datetime::{
+use trixdb_core::Dialect;
+use trixdb_core::datetime::{
     parse_interval_ds, parse_interval_ym, parse_time, parse_timestamp, parse_timestamp_tz,
     round_to_precision,
 };
 use crate::ident::normalize_ident;
-use crate::parser::{INTERVAL_DS_TYPE, INTERVAL_YM_TYPE};
+use trixdb_core::sqltext::{INTERVAL_DS_TYPE, INTERVAL_YM_TYPE};
 
 pub fn convert_data_type(ast: &AstDataType, dialect: Dialect) -> Result<DataType, DbError> {
     use AstDataType::*;
@@ -132,7 +132,7 @@ pub fn convert_data_type(ast: &AstDataType, dialect: Dialect) -> Result<DataType
                 "BINARY_DOUBLE" | "BINARY_FLOAT" => DataType::Float64,
                 "JSON" => DataType::Json,
                 "UUID" => DataType::Uuid,
-                crate::parser::LOCAL_TIMESTAMP_TYPE if dialect == Dialect::Oracle => {
+                trixdb_core::sqltext::LOCAL_TIMESTAMP_TYPE if dialect == Dialect::Oracle => {
                     DataType::TimestampLtz {
                         precision: modifiers.first().and_then(|v| v.parse().ok()).unwrap_or(6),
                     }
@@ -411,7 +411,7 @@ pub fn coerce_value(value: Value, target: &DataType) -> Result<Value, DbError> {
                     DbError::TypeMismatch(format!("cannot cast float `{v}` to NUMBER"))
                 })?,
                 Value::Varchar(s) => {
-                    crate::numeric::parse_exact_decimal(s.trim()).map_err(|_| {
+                    trixdb_core::numeric::parse_exact_decimal(s.trim()).map_err(|_| {
                         DbError::TypeMismatch(format!(
                             "cannot cast `{s}` to DECIMAL without losing nonzero digits"
                         ))
@@ -464,14 +464,14 @@ pub fn coerce_value(value: Value, target: &DataType) -> Result<Value, DbError> {
                         "FALSE".into()
                     }
                 }
-                Value::Timestamp(v) => crate::datetime::timestamp_to_string(v),
+                Value::Timestamp(v) => trixdb_core::datetime::timestamp_to_string(v),
                 Value::TimestampTz {
                     utc_micros,
                     offset_minutes,
-                } => crate::datetime::timestamp_tz_to_string(utc_micros, offset_minutes),
-                Value::Time(v) => crate::datetime::time_to_string(v),
-                Value::IntervalYm(v) => crate::datetime::interval_ym_to_string(v),
-                Value::IntervalDs(v) => crate::datetime::interval_ds_to_string(v),
+                } => trixdb_core::datetime::timestamp_tz_to_string(utc_micros, offset_minutes),
+                Value::Time(v) => trixdb_core::datetime::time_to_string(v),
+                Value::IntervalYm(v) => trixdb_core::datetime::interval_ym_to_string(v),
+                Value::IntervalDs(v) => trixdb_core::datetime::interval_ds_to_string(v),
                 other => return type_err(&other, target),
             };
             if let Some(max_len) = max_len
@@ -611,7 +611,7 @@ fn local_datetime(value: Value, target: &DataType) -> Result<i64, DbError> {
         Value::TimestampTz {
             utc_micros,
             offset_minutes,
-        } => Ok(crate::datetime::local_micros(utc_micros, offset_minutes)),
+        } => Ok(trixdb_core::datetime::local_micros(utc_micros, offset_minutes)),
         Value::Varchar(s) => parse_timestamp(&s),
         other => type_err(&other, target),
     }
@@ -687,14 +687,14 @@ pub fn value_to_display_string(value: &Value) -> String {
         Value::Float64(v) => v.to_string(),
         Value::Decimal(v) => v.to_string(),
         Value::Varchar(v) => v.clone(),
-        Value::Timestamp(v) => crate::datetime::timestamp_to_string(*v),
+        Value::Timestamp(v) => trixdb_core::datetime::timestamp_to_string(*v),
         Value::TimestampTz {
             utc_micros,
             offset_minutes,
-        } => crate::datetime::timestamp_tz_to_string(*utc_micros, *offset_minutes),
-        Value::Time(v) => crate::datetime::time_to_string(*v),
-        Value::IntervalYm(v) => crate::datetime::interval_ym_to_string(*v),
-        Value::IntervalDs(v) => crate::datetime::interval_ds_to_string(*v),
+        } => trixdb_core::datetime::timestamp_tz_to_string(*utc_micros, *offset_minutes),
+        Value::Time(v) => trixdb_core::datetime::time_to_string(*v),
+        Value::IntervalYm(v) => trixdb_core::datetime::interval_ym_to_string(*v),
+        Value::IntervalDs(v) => trixdb_core::datetime::interval_ds_to_string(*v),
         Value::Bytes(v) => hex_encode(v),
     }
 }
@@ -743,7 +743,7 @@ fn implicit_number(value: &Value) -> Result<Option<Value>, DbError> {
     };
     Ok(Some(match text.trim().parse::<i64>() {
         Ok(integer) => Value::Int64(integer),
-        Err(_) => Value::Decimal(crate::numeric::parse_exact_decimal(text)?),
+        Err(_) => Value::Decimal(trixdb_core::numeric::parse_exact_decimal(text)?),
     }))
 }
 
@@ -766,7 +766,7 @@ fn temporal_binary(left: &Value, right: &Value, op: NumericOp) -> Result<Option<
             .ok_or_else(overflow)
     };
     let shift_months = |micros: i64, months: i32| {
-        crate::datetime::shift_months(micros, i64::from(months) * sign)
+        trixdb_core::datetime::shift_months(micros, i64::from(months) * sign)
     };
     Ok(Some(match (left, right) {
         (Timestamp(t), IntervalDs(d)) => Timestamp(shift_micros(*t, *d)?),

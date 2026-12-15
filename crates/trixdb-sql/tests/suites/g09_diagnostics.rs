@@ -303,7 +303,7 @@ fn stale_and_foreign_handles_are_semantic_conditions() {
     let engine = Engine::in_memory().unwrap();
     let other = Engine::in_memory().unwrap();
     for config in [SessionConfig::oracle(), SessionConfig::mysql()] {
-        let mysql_session = config.dialect == trixdb_sql::Dialect::MySql;
+        let mysql_session = config.dialect == trixdb_core::Dialect::MySql;
         let mut session = engine.session(config.clone());
         let mut ddl = engine.session(config.clone());
         let mut elsewhere = other.session(config);
@@ -498,7 +498,7 @@ fn ddl_and_binding_conditions_are_structured_for_both_renderers() {
         let mut both = pair(setup);
         let error = provoke(&mut both.oracle, sql);
         let ctx = FaultContext::default();
-        if matches!(error, DbError::Oracle { .. } | DbError::Mysql { .. } | DbError::Constraint(_)) {
+        if matches!(error, DbError::Oracle { .. } | DbError::Mysql { .. }) {
             failures.push(format!("`{sql}` raised a raw or catch-all error: {error:?}"));
             continue;
         }
@@ -576,39 +576,44 @@ fn invalidated_session_is_distinct_from_an_ambiguous_commit() {
 }
 
 #[test]
-fn multi_row_failures_report_the_failing_row() {
+fn multi_row_failures_report_the_failing_row_per_session() {
     let engine = Engine::in_memory().unwrap();
     let mut ora = engine.session(SessionConfig::oracle());
-    let mut my = engine.session(SessionConfig::mysql());
+    let mut first = engine.session(SessionConfig::mysql());
+    let mut second = engine.session(SessionConfig::mysql());
     run(&mut ora, "CREATE TABLE mr (c VARCHAR2(3))");
     run(&mut ora, "COMMIT");
-    trixdb_sql::fault_row::clear_row();
-    let error = provoke(&mut my, "INSERT INTO mr VALUES ('a'), ('b'), ('too long')");
-    let mut context = FaultContext::in_phase(Phase::Execute);
-    context.row = trixdb_sql::fault_row::take_row();
+    let error = provoke(&mut first, "INSERT INTO mr VALUES ('a'), ('b'), ('too long')");
+    let context = first.last_fault_context();
     assert_eq!(context.row, Some(2), "zero-based row of the failing VALUES tuple");
-    assert!(mysql_diag(&error, &context).text.ends_with("at row 3"), "{:?}", mysql_diag(&error, &context));
-    // A statement that fails before any row does not inherit a stale row.
-    trixdb_sql::fault_row::clear_row();
-    run(&mut my, "INSERT INTO mr VALUES ('a'), ('b')");
-    assert_eq!(trixdb_sql::fault_row::take_row(), None);
-    trixdb_sql::fault_row::clear_row();
-    let error = provoke(&mut my, "UPDATE mr SET c = CASE WHEN c = 'b' THEN 'too long' ELSE c END");
-    assert_eq!(trixdb_sql::fault_row::take_row(), Some(1));
-    assert_eq!(mysql_diag(&error, &FaultContext::default()).code, 1406);
+    assert!(mysql_diag(&error, &context).text.ends_with("at row 3"));
+    // Another session failing on one row does not touch the first one's.
+    provoke(&mut second, "INSERT INTO mr VALUES ('too long')");
+    assert_eq!(second.last_fault_context().row, Some(0));
+    assert_eq!(first.last_fault_context().row, Some(2));
+    // The next statement on the same session clears the row.
+    provoke(&mut first, "SELECT * FROM nowhere");
+    assert_eq!(first.last_fault_context().row, None);
+    // UPDATE reports the visited row.
+    run(&mut first, "INSERT INTO mr VALUES ('a'), ('b')");
+    provoke(&mut first, "UPDATE mr SET c = CASE WHEN c = 'b' THEN 'too long' ELSE c END");
+    assert_eq!(first.last_fault_context().row, Some(1));
+    // A statement that succeeds leaves no row behind.
+    run(&mut first, "SELECT 1");
+    assert_eq!(first.last_fault_context().row, None);
 }
 
 #[test]
 fn date_arithmetic_and_month_shift_conditions_are_temporal() {
-    let micros = trixdb_sql::datetime::parse_timestamp("9999-12-31 00:00:00").unwrap();
-    let year = trixdb_sql::datetime::shift_months(micros, 12 * 400_000).unwrap_err();
+    let micros = trixdb_core::datetime::parse_timestamp("9999-12-31 00:00:00").unwrap();
+    let year = trixdb_core::datetime::shift_months(micros, 12 * 400_000).unwrap_err();
     assert!(
         matches!(&year, DbError::InvalidTemporal { fault: TemporalFault::YearOutOfRange, text } if !text.is_empty()),
         "{year:?}"
     );
     assert_eq!(oracle_diag(&year, &FaultContext::default()).code, 1841);
-    let jan31 = trixdb_sql::datetime::parse_timestamp("2023-01-31 00:00:00").unwrap();
-    let day = trixdb_sql::datetime::shift_months(jan31, 1).unwrap_err();
+    let jan31 = trixdb_core::datetime::parse_timestamp("2023-01-31 00:00:00").unwrap();
+    let day = trixdb_core::datetime::shift_months(jan31, 1).unwrap_err();
     assert!(
         matches!(&day, DbError::InvalidTemporal { fault: TemporalFault::DayInvalidForMonth, text } if !text.is_empty()),
         "{day:?}"

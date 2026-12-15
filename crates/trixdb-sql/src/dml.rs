@@ -51,7 +51,7 @@ pub struct WriteEnv<'a> {
     /// Cooperative cancellation token of the executing statement. DML source
     /// scans (INSERT..SELECT, UPDATE/DELETE driving scans) poll it through
     /// their executors.
-    pub cancel: crate::cancel::Cancel,
+    pub cancel: trixdb_core::cancel::Cancel,
     /// When true, DML acquires exclusive row locks and signals
     /// SerializationConflict + `retry_flag` if a locked row changed after `snapshot_seq`.
     pub read_committed: bool,
@@ -59,9 +59,27 @@ pub struct WriteEnv<'a> {
     pub retry_flag: Option<&'a std::sync::atomic::AtomicBool>,
     /// Runs trigger bodies; `None` where triggers do not apply.
     pub(crate) triggers: Option<&'a dyn crate::trigger::TriggerDriver>,
+    /// The statement's own slot for the zero-based row a multi-row loop is
+    /// processing. `None` for nested trigger statements, whose inner rows are
+    /// not rows of the statement the client sent.
+    pub(crate) fault_row: Option<&'a std::cell::Cell<Option<u64>>>,
 }
 
 impl WriteEnv<'_> {
+    /// Record the zero-based row the loop is processing.
+    pub(crate) fn note_row(&self, row: usize) {
+        if let Some(slot) = self.fault_row {
+            slot.set(Some(row as u64));
+        }
+    }
+
+    /// The loop is past its rows: later failures are not row failures.
+    pub(crate) fn clear_row(&self) {
+        if let Some(slot) = self.fault_row {
+            slot.set(None);
+        }
+    }
+
     /// Whether writes to `table_id` take row locks: only under READ
     /// COMMITTED, and never for the private rows of a temporary table.
     pub(crate) fn row_locks(&self, table_id: u32) -> bool {
@@ -162,7 +180,7 @@ pub(crate) fn insert_tracked(
             let empty_row = Row::new(Vec::new());
             let mut out = Vec::with_capacity(rows.len());
             for (row_number, row) in rows.into_iter().enumerate() {
-                crate::fault_row::note(row_number);
+                env.note_row(row_number);
                 let exprs: Vec<crate::expr::BoundExpr> = row
                     .iter()
                     .filter_map(|cell| match cell {
@@ -219,7 +237,7 @@ pub(crate) fn insert_tracked(
         // the loop body is effectively synchronous — its awaits resolve
         // immediately — so without an explicit yield a large batch starves
         // the wire task racing a client break on the same connection.
-        crate::fault_row::note(row_number);
+        env.note_row(row_number);
         if row_number % 256 == 0 {
             env.cancel.check()?;
             if row_number != 0 {
@@ -300,7 +318,7 @@ pub(crate) fn insert_tracked(
         affected += 1;
     }
     // Deferred checks and statement triggers are not row failures.
-    crate::fault_row::clear_row();
+    env.clear_row();
     constraints.finish(txn, &env.cancel)?;
     if let Some(triggers) = &triggers {
         triggers.statement(txn, &table, TriggerTiming::After, TriggerEvent::Insert, &[])?;
@@ -617,7 +635,7 @@ fn insert_input_rows(
     insert: &Insert,
     width: usize,
     sequence_currval: &mut crate::seqproj::SequenceCurrval,
-    cancel: crate::cancel::Cancel,
+    cancel: trixdb_core::cancel::Cancel,
 ) -> Result<InsertInputRows, DbError> {
     let Some(source) = &insert.source else {
         if width == 0 {
@@ -687,6 +705,7 @@ fn insert_input_rows(
                 layout,
                 partition_trace: None,
                 explain_only: false,
+            principal: None,
                 instr: None,
                 view_path: &[],
                 cancel,
@@ -791,7 +810,7 @@ pub(crate) fn update_tracked(
         || update.returning.is_some()
         || update.output.is_some()
         || update.or.is_some()
-        || (config.dialect != crate::Dialect::MySql
+        || (config.dialect != trixdb_core::Dialect::MySql
             && (!update.order_by.is_empty() || update.limit.is_some()))
     {
         return Err(DbError::Unsupported(
@@ -929,7 +948,7 @@ pub(crate) fn update_tracked(
     }
     let mut affected = 0u64;
     for (visited, located) in rows.into_iter().enumerate() {
-        crate::fault_row::note(visited);
+        env.note_row(visited);
         // Same cooperative contract as the insert loop (G): long updates
         // must observe client breaks and must not starve the wire task.
         if visited.is_multiple_of(256) {
@@ -1020,11 +1039,11 @@ pub(crate) fn update_tracked(
             )?;
         }
         // MySQL reports the rows an UPDATE changed, Oracle the rows it matched.
-        if config.dialect != crate::Dialect::MySql || new_values != located.values {
+        if config.dialect != trixdb_core::Dialect::MySql || new_values != located.values {
             affected += 1;
         }
     }
-    crate::fault_row::clear_row();
+    env.clear_row();
     constraints.finish(txn, &env.cancel)?;
     if let Some(triggers) = &triggers {
         triggers.statement(txn, &table, TriggerTiming::After, TriggerEvent::Update, &changed)?;
@@ -1038,7 +1057,7 @@ pub fn delete(
     config: &SessionConfig,
     inputs: crate::params::BindInputs<'_>,
     delete: &Delete,
-    cancel: &crate::cancel::Cancel,
+    cancel: &trixdb_core::cancel::Cancel,
 ) -> Result<u64, DbError> {
     let (table_id, affected) =
         delete_tracked(txn, catalog, config, inputs, delete, cancel, None, None)?;
@@ -1053,7 +1072,7 @@ pub(crate) fn delete_tracked(
     config: &SessionConfig,
     inputs: crate::params::BindInputs<'_>,
     delete: &Delete,
-    cancel: &crate::cancel::Cancel,
+    cancel: &trixdb_core::cancel::Cancel,
     read_committed_ctx: Option<(&Storage, u64, &std::sync::atomic::AtomicBool)>,
     trigger_driver: Option<&dyn crate::trigger::TriggerDriver>,
 ) -> Result<(u32, u64), DbError> {
@@ -1062,7 +1081,7 @@ pub(crate) fn delete_tracked(
     if delete.returning.is_some()
         || delete.output.is_some()
         || delete.using.is_some()
-        || (config.dialect != crate::Dialect::MySql
+        || (config.dialect != trixdb_core::Dialect::MySql
             && (!delete.order_by.is_empty() || delete.limit.is_some()))
         || !delete.tables.is_empty()
     {
@@ -1397,7 +1416,7 @@ struct DmlSubqueryEval<'a> {
     config: &'a SessionConfig,
     binds: &'a [Value],
     layout: &'a crate::params::BindLayout,
-    cancel: &'a crate::cancel::Cancel,
+    cancel: &'a trixdb_core::cancel::Cancel,
     scalar_cache: Vec<Option<Value>>,
     list_cache: Vec<Option<Vec<Value>>>,
 }
@@ -1413,7 +1432,7 @@ impl<'a> DmlSubqueryEval<'a> {
         config: &'a SessionConfig,
         binds: &'a [Value],
         layout: &'a crate::params::BindLayout,
-        cancel: &'a crate::cancel::Cancel,
+        cancel: &'a trixdb_core::cancel::Cancel,
     ) -> Result<Self, DbError> {
         let catalog_pin = std::sync::Arc::new(catalog.with_security_of(catalog));
         let mut specs = Vec::with_capacity(captures.len());
@@ -1428,6 +1447,7 @@ impl<'a> DmlSubqueryEval<'a> {
                 layout,
                 partition_trace: None,
                 explain_only: true,
+            principal: None,
                 view_path: &[],
                 instr: None,
                 cancel: cancel.clone(),
@@ -1543,6 +1563,7 @@ impl<'a> DmlSubqueryEval<'a> {
                 layout: self.layout,
                 partition_trace: None,
                 explain_only: false,
+            principal: None,
                 view_path: &[],
                 instr: None,
                 cancel: self.cancel.clone(),
@@ -1599,6 +1620,7 @@ impl<'a> DmlSubqueryEval<'a> {
             layout: self.layout,
             partition_trace: None,
             explain_only: false,
+            principal: None,
             view_path: &[],
             instr: None,
             cancel: self.cancel.clone(),
@@ -1871,7 +1893,7 @@ fn compile_insert_program_for_columns(
             let mut creation_config = table.creation.binding_config();
             // An identity default is the engine's own `NEXTVAL` reference.
             if catalog.column_identity(table.id, &column.name).is_some() {
-                creation_config.dialect = crate::config::Dialect::Oracle;
+                creation_config.dialect = trixdb_core::Dialect::Oracle;
             }
             let expr = parse_default_expr(default_sql, &creation_config)?;
             let mut binder =
@@ -1992,7 +2014,7 @@ fn materialize_merge_source(
     config: &SessionConfig,
     inputs: crate::params::BindInputs<'_>,
     sequence_currval: &mut crate::seqproj::SequenceCurrval,
-    cancel: &crate::cancel::Cancel,
+    cancel: &trixdb_core::cancel::Cancel,
 ) -> Result<MergeSource, DbError> {
     let dummy_parsed = parse_statement("SELECT * FROM DUAL", config.dialect)?;
     let Statement::Query(mut dummy_query) = dummy_parsed.statement else {
@@ -2031,6 +2053,7 @@ fn materialize_merge_source(
         layout: inputs.layout,
         partition_trace: None,
         explain_only: false,
+            principal: None,
         view_path: &[],
         instr: None,
         cancel: cancel.clone(),
@@ -2729,7 +2752,7 @@ fn parse_multi_table_into_clause(parser: &mut Parser<'_>) -> Result<MultiTableIn
 
 fn parse_multi_table_insert_all(
     sql: &str,
-    dialect: crate::Dialect,
+    dialect: trixdb_core::Dialect,
 ) -> Result<Option<(MultiTableInsertAst, crate::params::BindLayout)>, DbError> {
     let scanned = crate::params::scan_statement(sql, dialect)?;
     let mut non_ws = scanned
@@ -2752,8 +2775,8 @@ fn parse_multi_table_insert_all(
     }
 
     let dialect_impl: Box<dyn SqlpDialect> = match dialect {
-        crate::Dialect::Oracle => Box::new(OracleDialect {}),
-        crate::Dialect::MySql => Box::new(MySqlDialect {}),
+        trixdb_core::Dialect::Oracle => Box::new(OracleDialect {}),
+        trixdb_core::Dialect::MySql => Box::new(MySqlDialect {}),
     };
     let mut parser =
         Parser::new(dialect_impl.as_ref()).with_tokens_with_locations(scanned.tokens);
@@ -2849,7 +2872,7 @@ fn parse_multi_table_insert_all(
 /// The bind layout of `sql` when it is a multitable insert.
 pub(crate) fn scan_insert_all(
     sql: &str,
-    dialect: crate::Dialect,
+    dialect: trixdb_core::Dialect,
 ) -> Result<Option<crate::params::BindLayout>, DbError> {
     Ok(parse_multi_table_insert_all(sql, dialect)?.map(|(_, layout)| layout))
 }
@@ -2857,7 +2880,7 @@ pub(crate) fn scan_insert_all(
 /// The tables a multitable insert writes and the relations it reads.
 pub(crate) fn insert_all_objects(
     sql: &str,
-    dialect: crate::Dialect,
+    dialect: trixdb_core::Dialect,
 ) -> Result<(Vec<ObjectName>, Vec<ObjectName>), DbError> {
     let Some((ast, _)) = parse_multi_table_insert_all(sql, dialect)? else {
         return Ok((Vec::new(), Vec::new()));
@@ -2995,6 +3018,7 @@ pub(crate) fn try_execute_insert_all(
         layout: effective_layout,
         partition_trace: None,
         explain_only: false,
+            principal: None,
         view_path: &[],
         instr: None,
         cancel: env.cancel.clone(),

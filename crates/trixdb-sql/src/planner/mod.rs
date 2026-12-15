@@ -68,6 +68,10 @@ pub struct ReadContext<'a, 't> {
     /// The executor is never pulled in this mode; EXPLAIN uses it only to
     /// validate bindability and observe deterministic scan decisions.
     pub explain_only: bool,
+    /// The stable principal id of the created user the statement runs for
+    /// (`None` for the owner and development sessions), so dictionary
+    /// visibility resolves the same identity the statement was authorized as.
+    pub principal: Option<u64>,
     /// Canonical `(schema, view)` expansion chain. Views are re-planned from
     /// their stored SQL at execution time; this immutable path rejects direct
     /// and indirect recursive definitions without relying on a depth heuristic.
@@ -78,7 +82,7 @@ pub struct ReadContext<'a, 't> {
     pub instr: Option<std::sync::Arc<crate::controls::PlanInstrumentation>>,
     /// Cooperative cancellation token for the executing statement. Scan and
     /// blocking operators poll it at least every 256 examined rows.
-    pub cancel: crate::cancel::Cancel,
+    pub cancel: trixdb_core::cancel::Cancel,
     /// Correlation context for planning a scalar subquery body: the outer
     /// scope references cascade into, plus the row values to substitute as
     /// literals (None = probe planning, which substitutes NULL purely for
@@ -145,6 +149,7 @@ impl<'a, 't> ReadContext<'a, 't> {
             layout: self.layout,
             partition_trace: self.partition_trace,
             explain_only: self.explain_only,
+            principal: self.principal,
             view_path: self.view_path,
             instr: self.instr.clone(),
             cancel: self.cancel.clone(),
@@ -665,7 +670,7 @@ pub(crate) struct QueryColumnUsage {
 /// Collect every column reference in the query before binding.
 pub(crate) fn analyze_query_column_usage(
     query: &Query,
-    dialect: crate::Dialect,
+    dialect: trixdb_core::Dialect,
 ) -> QueryColumnUsage {
     let mut usage = QueryColumnUsage::default();
     if let SetExpr::Select(select) = query.body.as_ref() {
@@ -893,7 +898,7 @@ pub fn object_name_parts(
 
 pub fn object_name_parts_for_dialect(
     name: &sqlparser::ast::ObjectName,
-    dialect: crate::Dialect,
+    dialect: trixdb_core::Dialect,
 ) -> Result<Vec<String>, DbError> {
     let mut out = Vec::new();
     for part in &name.0 {

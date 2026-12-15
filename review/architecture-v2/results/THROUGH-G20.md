@@ -2,7 +2,7 @@
 
 [Supervisor instructions](../SUPERVISOR.md) · [Opening work](RECOVERY-G04.md) · [Light verification](../THROUGH-G20.md)
 
-**Resume here** — Starting source `4562a06`. R1 already completed. Dispatch the opening reviews and keep the current code. The Sonnet recorder updates this line with the latest integrated revision, active owners, outstanding findings and next dispatch.
+**Resume here** — `v2` is at `cee6925`: ext-core (`341c10b`, fix `b7f38dd`) and G04-W1 merged; 4B and 4D recorded (REV-G04A). D5 still explains why earlier run reports do not describe `9a66756`..`8edfd1c`. Audit input: [EXTRACTION-MAP.md](EXTRACTION-MAP.md). Active: G03-W2, G04-W2 (4C/4E correction), G06-W2, G07-W2, G08-W1 re-review, G09-W2, G15-T7, G11-W1. Awaiting merge: 4A (`eng-g04-policy`), 3A and 3C (`4fc24ce`). Sibling: `../tnswire` is on local branch `trixdb-v2` at `3e90f3e`. Subagent transcripts live in `C:\Users\Levyks\.claude\projects\C--Users-Levyks-dev-libs-trixdb\bc1ac292-f008-4b34-9458-27ed0e48f444\subagents\` (the `tasks/*.output` files are empty). Next dispatch: see below.
 
 The earlier completion claim is withdrawn. The previous record is available with `git show 4562a06:review/architecture-v2/results/THROUGH-G20.md`. Its first round reported 29 tests. The second reported three tests but lacked an actual index path observation. The third reported one embedded test and two server compilation checks. Neither socket was exercised in that round. Reuse applicable observations only after reviewing their source and scope.
 
@@ -12,6 +12,41 @@ Use the original goal specifications. A box represents the full implementation o
 
 | Assignment | Owned paths | Base | State | Candidate | Independent verdict |
 |---|---|---|---|---|---|
+| AUD-A G03/G05 audit | read-only | `8edfd1c` | done | report | 3A ACCEPT with two tests; 3B, 3C, 3D, G05.A-C REWORK |
+| AUD-B G04 audit | read-only | `8edfd1c` | done | report | all IDs REWORK |
+| AUD-C G06-G07 audit | read-only | `8edfd1c` | done | report | all IDs REWORK |
+| AUD-D G08-G17 map | read-only | `8edfd1c` | done | report (EXTRACTION-MAP.md) | all IDs REWORK |
+| AUD-E G18-G20 audit | read-only | `8edfd1c` | done | report | all IDs REWORK |
+| G03-W1 (3A-3D) | worktree trixdb-wt-g03 branch `eng-g03`; session/admission, execute, routine, effects, security, block, g03 tests | `6bf51c0` | done | `4fc24ce` | 3A and 3C ACCEPT (REV-G03A, awaiting merge); 3B and 3D REWORK |
+| G04-W1 (4B, 4D, part of 4A) | worktree trixdb-eng/trixdb branch `eng-g04`; trixdb-eng/tnswire branch `trixdb-login-proof` | `8edfd1c` | merged `cee6925` | `a30229a` plus tnswire `3e90f3e` | ACCEPT (4B and 4D, REV-G04A) |
+| G06-W1 | worktree trixdb-wt-difftest branch `g06-typed`; `crates/trixdb-difftest` | `8edfd1c` | done | `44f9e1c` | REWORK |
+| G07-W1 | worktree trixdb-wt-bench branch `g07-bench`; `bench/` | `8edfd1c` | done | `7db858f` | REWORK |
+| G08-W1 | worktree trixdb-wt-graph branch `g08-graph`; review/roadmap graph tool | `8edfd1c` | in re-review | `221e05e` | pending (earlier `19546d4` REWORK, REV-G08A) |
+| G09-W1 | worktree trixdb-wt-diag branch `g09-diag`; core errors, renderers, producers except plsql/ddl/account | `8edfd1c` | done | `8f35953` | REWORK |
+| G04-W2 (4A rest, 4C, 4E) | worktree trixdb-pol/trixdb branch `eng-g04-policy`; trixdb-pol/tnswire branch `trixdb-policy` | `e4b8b94` | 4C and 4E correction running | `2ca57ab` | 4A ACCEPT (awaiting merge); 4C and 4E REWORK |
+| G08-T2 (leaf modules to trixdb-core) | worktree trixdb-wt-core branch `ext-core` | `6bf51c0` | merged `341c10b` (fix `b7f38dd`) | `0a70bd6` | merged into `cee6925` |
+| G03-W2 (3B, 3D) | continues G03-W1 findings | `4fc24ce` | running | none | pending |
+| G06-W2 | continues G06-W1 findings | `44f9e1c` | running | none | pending |
+| G07-W2 | continues G07-W1 findings | `7db858f` | running | none | pending |
+| G09-W2 | continues G09-W1 findings | `8f35953` | running | none | pending |
+| G15-T7 (BoundExpr operators and subquery port, D1) | worktree trixdb-wt-ir branch `ir-ops` | `0a70bd6` | running | none | pending |
+| G11-W1 (catalog format) | worktree trixdb-wt-cat branch `cat-format` | current `v2` | running | none | pending |
+
+**Next dispatch**
+
+- Independent review of each W1 candidate by a different Sonnet reviewer.
+- Merge G03-W1 (3A and 3C) and G04-W2 4A when ready; the G05 writer waits for the G03 merge, since both edit `session/execute.rs` and the prepared paths.
+- G04-W2: 4A, 4C and 4E policy, protection modes, fixtures, consumers and docs.
+- G06-W2: reference profiles, variants and shrinking.
+- G07-W2: engine spans.
+- T2 and T3 leaf moves after G04, G03 and G05 integrate, then T5 onward (see EXTRACTION-MAP.md).
+
+**Suites due at integration** (run once on merged `v2`, per D9; extend per assignment)
+
+- `accounts`, `g03_admission`, `dictionary`, `sysrel_cross`
+- trigger, plsql, view and batch suites
+- `trixdb-server-tns`, `trixdb-server-mysql`
+- `network_auth_readonly` and the migrated network fixtures
 
 ## [G05 — Fix plan validity and session values](../G05.md)
 
@@ -128,6 +163,16 @@ Use the [actual target observations](../THROUGH-G20.md). Keep one summary line p
 ## Command log
 
 Record commands, revision, target observations, exits, passed, failed, skipped and ignored counts here.
+
+### Merged run at `cee6925` (G04-W1, ext-core and bench fix on `v2`)
+
+- Reviewed source `a30229a` with tnswire `3e90f3e`; integrated `cee6925`. Sibling `../tnswire` on local branch `trixdb-v2`.
+- Cargo runs went through `python -B review/roadmap/check.py root <timeout> test --locked ...` (watchdog).
+- `trixdb-sql` integration suite (`--features test-support --test integration`): 680 passed, 0 failed, 1 ignored.
+- `trixdb-server-tns`: 12 + 11 passed (as reported by the merging Sonnet; the two figures are the lib and the integration targets).
+- `trixdb-server-mysql` lib: 3 passed.
+- `trixdb` `network_auth_readonly`: 4 passed.
+- Counts are as reported by the integrating assignment; the recorder did not rerun them. They cover 4B and 4D only; the G05, G17 and G20 rounds stay OPEN.
 
 ## Final review
 
