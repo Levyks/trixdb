@@ -59,7 +59,19 @@ use std::path::Path;
 
 #[cfg(feature = "mysql")]
 pub use trixdb_server_mysql::{MysqlHandle, MysqlOptions};
-pub use trixdb_core::{ColumnMeta, DataType, DbError, Row, Value};
+pub use trixdb_core::{
+    ColumnMeta, DataType, DbError, Diagnostic, Fault, FaultContext, Phase, Retry, Row, Value,
+    Vendor,
+};
+
+/// Client-facing renderings of an error. [`DbError`] is the semantic
+/// condition: match it for a stable kind, ask [`DbError::retry`] and
+/// [`DbError::outcome_unknown`] whether and how to retry. These modules turn
+/// a condition into the number, SQLSTATE and text an Oracle or a MySQL client
+/// would see.
+pub mod diagnostics {
+    pub use trixdb_sql::dialect::{mysql, oracle};
+}
 #[cfg(any(feature = "tns", feature = "tns-smol"))]
 pub use trixdb_server_tns::{AsyncRuntime, Credentials, TnsError, TnsHandle, TnsOptions};
 #[cfg(feature = "tns-smol")]

@@ -227,7 +227,11 @@ fn virtual_column_and_oracle_types_and_ora_12899() {
     let err = session
         .execute("INSERT INTO ddl_len (label) VALUES ('toolong')", &[])
         .unwrap_err();
-    assert!(matches!(err, DbError::Oracle { code: 12899, .. }), "got {err:?}");
+    assert!(
+        matches!(err, DbError::ValueTooLong { .. })
+            && trixdb_sql::dialect::oracle::code(&err) == 12899,
+        "got {err:?}"
+    );
 }
 
 #[test]

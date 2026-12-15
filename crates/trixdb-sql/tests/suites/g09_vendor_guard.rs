@@ -79,8 +79,10 @@ fn all_sources() -> Vec<(String, String)> {
         .collect()
 }
 
-/// Lines that are not comments.
+/// Production code: comment lines and everything from the first
+/// `#[cfg(test)]` module on are not part of it.
 fn code(text: &str) -> String {
+    let text = text.split("#[cfg(test)]").next().unwrap_or_default();
     text.lines()
         .filter(|line| !line.trim_start().starts_with("//"))
         .collect::<Vec<_>>()

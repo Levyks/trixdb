@@ -513,7 +513,10 @@ fn number_precision_accounts_for_scale_and_negative_scale_rounds() {
     ] {
         let error = session.execute(sql, &[]).unwrap_err();
         assert!(
-            matches!(error, DbError::Oracle { code: 1438, .. }),
+            matches!(
+                error,
+                DbError::OutOfRange { domain: trixdb_core::RangeDomain::Decimal { .. }, .. }
+            ) && trixdb_sql::dialect::oracle::code(&error) == 1438,
             "{sql}: {error}"
         );
     }
@@ -528,10 +531,10 @@ fn number_precision_accounts_for_scale_and_negative_scale_rounds() {
     };
     let value = trixdb_sql::values::coerce_value(Value::Int64(123456), &negative_scale).unwrap();
     assert_eq!(value, Value::Int64(123_500));
-    assert!(matches!(
-        trixdb_sql::values::coerce_value(Value::Int64(9999999), &negative_scale),
-        Err(DbError::Oracle { code: 1438, .. })
-    ));
+    let overflow =
+        trixdb_sql::values::coerce_value(Value::Int64(9999999), &negative_scale).unwrap_err();
+    assert!(matches!(overflow, DbError::OutOfRange { .. }));
+    assert_eq!(trixdb_sql::dialect::oracle::code(&overflow), 1438);
 }
 
 #[test]

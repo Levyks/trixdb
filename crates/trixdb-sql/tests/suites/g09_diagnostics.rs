@@ -84,7 +84,7 @@ const CASES: &[Case] = &[
         oracle_code: 1,
         mysql_code: 1062,
         mysql_state: "23000",
-        mysql_text: "Duplicate entry '1' for key 'U.PRIMARY'",
+        mysql_text: "Duplicate entry '1' for key 'u.PRIMARY'",
         oracle_text: "primary key on",
         retry: Retry::Never,
     },
@@ -99,7 +99,7 @@ const CASES: &[Case] = &[
         oracle_code: 1,
         mysql_code: 1062,
         mysql_state: "23000",
-        mysql_text: "Duplicate entry 'x' for key 'U.UX'",
+        mysql_text: "Duplicate entry 'x' for key 'u.UX'",
         oracle_text: "unique index UX",
         retry: Retry::Never,
     },
@@ -110,7 +110,7 @@ const CASES: &[Case] = &[
         oracle_code: 1400,
         mysql_code: 1048,
         mysql_state: "23000",
-        mysql_text: "Column 'C' cannot be null",
+        mysql_text: "Column 'c' cannot be null",
         oracle_text: "cannot insert NULL",
         retry: Retry::Never,
     },
@@ -124,7 +124,7 @@ const CASES: &[Case] = &[
         oracle_code: 2291,
         mysql_code: 1452,
         mysql_state: "23000",
-        mysql_text: "Cannot add or update a child row: a foreign key constraint fails (`SYS`.`CH`",
+        mysql_text: "Cannot add or update a child row: a foreign key constraint fails (`DEFAULT`.`ch`",
         oracle_text: "integrity constraint (",
         retry: Retry::Never,
     },
@@ -140,7 +140,7 @@ const CASES: &[Case] = &[
         oracle_code: 2292,
         mysql_code: 1451,
         mysql_state: "23000",
-        mysql_text: "Cannot delete or update a parent row: a foreign key constraint fails (`SYS`.`CH`",
+        mysql_text: "Cannot delete or update a parent row: a foreign key constraint fails (`DEFAULT`.`ch`",
         oracle_text: "child record found",
         retry: Retry::Never,
     },
@@ -162,7 +162,7 @@ const CASES: &[Case] = &[
         oracle_code: 12899,
         mysql_code: 1406,
         mysql_state: "22001",
-        mysql_text: "Data too long for column 'C' at row 1",
+        mysql_text: "Data too long for column 'c' at row 1",
         oracle_text: "(actual: 4, maximum: 3)",
         retry: Retry::Never,
     },
@@ -173,7 +173,7 @@ const CASES: &[Case] = &[
         oracle_code: 1438,
         mysql_code: 1264,
         mysql_state: "22003",
-        mysql_text: "Out of range value for column 'V' at row 1",
+        mysql_text: "Out of range value for column 'v' at row 1",
         oracle_text: "NUMBER precision 3 exceeded",
         retry: Retry::Never,
     },
@@ -217,50 +217,44 @@ const CASES: &[Case] = &[
 
 #[test]
 fn every_family_renders_independently_for_both_dialects() {
+    let mut failures: Vec<String> = Vec::new();
     for case in CASES {
         let mut both = pair(case.setup);
         let from_oracle = provoke(&mut both.oracle, case.sql);
         let from_mysql = provoke(&mut both.mysql, case.sql);
         let context = FaultContext::in_phase(Phase::Execute);
         for (who, error) in [("oracle session", &from_oracle), ("mysql session", &from_mysql)] {
+            let family = case.family;
+            let mut check = |ok: bool, what: String| {
+                if !ok {
+                    failures.push(format!("{family}: {who}: {what}"));
+                }
+            };
             // The condition is the same whichever dialect raised it.
-            assert_eq!(
-                std::mem::discriminant(error),
-                std::mem::discriminant(&from_oracle),
-                "{}: {who}: {error:?}",
-                case.family
+            check(
+                std::mem::discriminant(error) == std::mem::discriminant(&from_oracle),
+                format!("different condition {error:?}"),
             );
             let ora = oracle_diag(error, &context);
-            assert_eq!(ora.vendor, Vendor::Oracle, "{}", case.family);
-            assert_eq!(ora.code, case.oracle_code, "{}: {who}: {error:?}", case.family);
-            assert_eq!(ora.state, None, "{}: Oracle carries no SQLSTATE", case.family);
-            assert!(
-                ora.text.contains(case.oracle_text),
-                "{}: oracle text {:?}",
-                case.family,
-                ora.text
-            );
+            check(ora.vendor == Vendor::Oracle, "oracle vendor".into());
+            check(ora.code == case.oracle_code, format!("oracle code {} for {error:?}", ora.code));
+            check(ora.state.is_none(), "Oracle carries no SQLSTATE".into());
+            check(ora.text.contains(case.oracle_text), format!("oracle text {:?}", ora.text));
 
             let my = mysql_diag(error, &context);
-            assert_eq!(my.vendor, Vendor::Mysql, "{}", case.family);
-            assert_eq!(my.code, case.mysql_code, "{}: {who}: {error:?}", case.family);
-            assert_eq!(my.state, Some(case.mysql_state), "{}: {who}", case.family);
-            assert!(
-                my.text.contains(case.mysql_text),
-                "{}: mysql text {:?}",
-                case.family,
-                my.text
-            );
-            assert!(
+            check(my.vendor == Vendor::Mysql, "mysql vendor".into());
+            check(my.code == case.mysql_code, format!("mysql code {} for {error:?}", my.code));
+            check(my.state == Some(case.mysql_state), format!("mysql state {:?}", my.state));
+            check(my.text.contains(case.mysql_text), format!("mysql text {:?}", my.text));
+            check(
                 !my.text.contains("ORA-"),
-                "{}: MySQL client text must not carry Oracle wording: {:?}",
-                case.family,
-                my.text
+                format!("MySQL client text must not carry Oracle wording: {:?}", my.text),
             );
-            assert_eq!(error.retry(), case.retry, "{}", case.family);
-            assert!(!error.outcome_unknown(), "{}", case.family);
+            check(error.retry() == case.retry, format!("retry {:?}", error.retry()));
+            check(!error.outcome_unknown(), "outcome unknown".into());
         }
     }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
 #[test]
@@ -313,12 +307,13 @@ fn stale_and_foreign_handles_are_semantic_conditions() {
         let mut session = engine.session(config.clone());
         let mut ddl = engine.session(config.clone());
         let mut elsewhere = other.session(config);
-        run(&mut session, if mysql_session { "CREATE TABLE s1 (id int)" } else { "CREATE TABLE s1 (id NUMBER)" });
-        let stmt = session.prepare("SELECT id FROM s1").unwrap();
+        let suffix = if mysql_session { "my" } else { "ora" };
+        run(&mut session, &format!("CREATE TABLE s1{suffix} (id int)"));
+        let stmt = session.prepare(&format!("SELECT id FROM s1{suffix}")).unwrap();
         let foreign = elsewhere.execute_prepared(&stmt, &[]).unwrap_err();
         assert!(matches!(foreign, DbError::WrongEngine(_)), "{foreign:?}");
         assert!(foreign.to_string().contains("different engine"));
-        run(&mut ddl, if mysql_session { "CREATE TABLE s2 (id int)" } else { "CREATE TABLE s2 (id NUMBER)" });
+        run(&mut ddl, &format!("CREATE TABLE s2{suffix} (id int)"));
         let stale = session.execute_prepared(&stmt, &[]).unwrap_err();
         assert!(
             matches!(stale, DbError::StaleStatement(StaleReason::CatalogChanged { .. })),
@@ -335,7 +330,7 @@ fn stale_and_foreign_handles_are_semantic_conditions() {
         let wrong = mysql_diag(&foreign, &FaultContext::default());
         assert_eq!(wrong.code, 1105);
         // Re-preparing recovers.
-        let again = session.prepare("SELECT id FROM s1").unwrap();
+        let again = session.prepare(&format!("SELECT id FROM s1{suffix}")).unwrap();
         session.execute_prepared(&again, &[]).unwrap();
     }
 }
