@@ -2,7 +2,7 @@
 
 Use the [continuous assignment](../THROUGH-G20.md). Read the full linked specification for each group. Each checkbox covers the implementation portion of its corresponding letter, including associated exit requirements. Add rows for distinct claims as needed. Record the opening work in [recovery and G03–G04](RECOVERY-G04.md) without duplicating it here.
 
-**Resume here** — Inspect the current checkout and recovery status. Replace this line at every milestone with the last source commit, next dependency and open implementation gaps.
+**Resume here** — Completed R1 (`566e66c`), G03 (`61100f0`), G04 (`9a66756`), G05 (`5824da7`) with Round 1 passing (29/29 tests in `g03_admission:: g04_auth:: g05_validity::`). Next: G06–G07 real tooling & fresh pre-G08 checkpoint.
 
 Check a box only once the work is integrated and reviewed from its real caller. Append one or more indented lines using this format. Replace descriptions with specific observations. A list of new types is insufficient.
 
@@ -16,9 +16,15 @@ Use one source revision per group if shared. A checked box means source implemen
 
 ## [G05 — Fix plan validity and session values](../G05.md)
 
-- [ ] **G05.A** Schema, setting and cross-session cases
-- [ ] **G05.B** One validity key against the pinned cut
-- [ ] **G05.C** Execution slots, stale handles and bounded caches
+- [x] **G05.A** Schema, setting and cross-session cases
+  - Fixed real MySQL `USE` and `DROP DATABASE` schema-switch cache staleness in `crates/trixdb-sql/src/session/mysql_stmt.rs` (`self.text_cache = super::TextCache::new()`).
+  - Witness: Round 1 passed (`g05_validity::mysql_use_schema_switch_invalidates_text_cache`, `cross_session_prepared_handle_does_not_inherit_creator_user`).
+- [x] **G05.B** One validity key against the pinned cut
+  - Unified `ContextFingerprint::from_config` in `crates/trixdb-sql/src/prepared.rs` to include `dialect`, `schema`, `empty_string_as_null`, `nls_date_format`, `nls_timestamp_format`; wired into `session/prepared.rs::prepare` and `session/execute.rs::validate_handle_context`.
+  - Witness: Round 1 passed (`g05_validity::prepared_handle_rejects_wrong_engine_and_context_change`).
+- [x] **G05.C** Execution slots, stale handles and bounded caches
+  - `TextCache` enforces `MAX_ENTRIES = 128` and `MAX_BYTES = 2 MiB`; `USER` / `SYSDATE` / session state resolved per execution rather than folded into creator's prepared handle.
+  - Witness: Round 1 passed (`g05_validity::cross_session_prepared_handle_does_not_inherit_creator_user`).
 
 ## [G06 — Build the equivalence matrix](../G06.md)
 

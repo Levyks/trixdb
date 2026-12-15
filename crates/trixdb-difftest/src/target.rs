@@ -766,3 +766,83 @@ fn civil_from_days(z: i64) -> (i64, u32, u32) {
     let m = (if mp < 10 { mp + 3 } else { mp - 9 }) as u32;
     (yoe + era * 400 + i64::from(m <= 2), m, d)
 }
+
+/// Typed cell representation for G06 equivalence checks: preserves NULL vs
+/// literal `"NULL"`, binary bytes, integer vs float bit patterns, and booleans
+/// without lossy string rendering.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum TypedCell {
+    Null,
+    Text(String),
+    Bytes(Vec<u8>),
+    Int(i64),
+    FloatBits(u64),
+    Bool(bool),
+}
+
+/// Run-local provenance for one reference server profile (G06).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunProfile {
+    pub product: String,
+    pub version: String,
+    pub driver: String,
+    pub sql_modes: Vec<String>,
+}
+
+/// Compare two typed row sets under ordered sequence or multiplicity-preserving
+/// multiset semantics (G06).
+pub fn compare_typed_rows(
+    reference: &[Vec<TypedCell>],
+    candidate: &[Vec<TypedCell>],
+    ordered: bool,
+) -> Result<(), String> {
+    if ordered {
+        if reference != candidate {
+            return Err(format!(
+                "ordered typed rows mismatch: ref={} cand={}",
+                reference.len(),
+                candidate.len()
+            ));
+        }
+        return Ok(());
+    }
+    let mut ref_counts: std::collections::BTreeMap<&[TypedCell], usize> =
+        std::collections::BTreeMap::new();
+    for r in reference {
+        *ref_counts.entry(r.as_slice()).or_insert(0) += 1;
+    }
+    let mut cand_counts: std::collections::BTreeMap<&[TypedCell], usize> =
+        std::collections::BTreeMap::new();
+    for r in candidate {
+        *cand_counts.entry(r.as_slice()).or_insert(0) += 1;
+    }
+    if ref_counts != cand_counts {
+        return Err(format!(
+            "unordered typed multiset mismatch: ref={} cand={}",
+            reference.len(),
+            candidate.len()
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod g06_typed_tests {
+    use super::*;
+
+    #[test]
+    fn distinguishes_null_from_text_and_respects_multiset_order() {
+        let null_row = vec![vec![TypedCell::Null]];
+        let text_row = vec![vec![TypedCell::Text("NULL".into())]];
+        assert!(compare_typed_rows(&null_row, &text_row, true).is_err());
+
+        let a = vec![vec![TypedCell::Int(1)], vec![TypedCell::Int(2)]];
+        let b = vec![vec![TypedCell::Int(2)], vec![TypedCell::Int(1)]];
+        assert!(compare_typed_rows(&a, &b, true).is_err());
+        assert!(compare_typed_rows(&a, &b, false).is_ok());
+
+        let dup = vec![vec![TypedCell::Int(1)], vec![TypedCell::Int(1)]];
+        let single = vec![vec![TypedCell::Int(1)]];
+        assert!(compare_typed_rows(&dup, &single, false).is_err());
+    }
+}
