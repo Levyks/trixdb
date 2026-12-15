@@ -11,18 +11,39 @@ use std::sync::{Arc, Barrier, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::{Result, anyhow};
+use trixdb_core::Value;
 use trixdb_sql::PlanStatsSnapshot;
 
 use crate::alloc::{self, AllocReport, Role};
+use crate::data::fold_row;
 use crate::hist::Histogram;
 use crate::report::*;
 
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Default)]
 pub struct OpOut {
     pub rows: u64,
-    /// Commutative contribution to the result checksum.
+    /// Commutative contribution to the result checksum. A row fold is applied
+    /// after the timed bracket, from [`Self::pending_fold`].
     pub sink: u64,
     pub ttfr_ns: Option<u64>,
+    /// Owned row values whose checksum is folded after the operation's clock stops.
+    pub pending_fold: Vec<Vec<Value>>,
+}
+
+impl OpOut {
+    pub fn count(rows: u64, sink: u64) -> Self {
+        Self { rows, sink, ttfr_ns: None, pending_fold: Vec::new() }
+    }
+}
+
+/// One role's timed operations inside a mixed run.
+pub struct RoleAccum {
+    pub role: String,
+    pub primary: bool,
+    pub ops: u64,
+    pub rows: u64,
+    pub sink: u64,
+    pub latencies: Vec<u64>,
 }
 
 #[derive(Default)]
@@ -33,6 +54,10 @@ pub struct WorkerExtra {
 }
 
 pub trait Worker: Send {
+    /// Series name for latency and checksum. Workers that share a name are pooled.
+    fn series(&self) -> &'static str {
+        "op"
+    }
     fn op(&mut self, i: usize) -> Result<OpOut>;
     /// Runs before each operation, outside its timed bracket (barriers, pauses).
     fn before(&mut self, _i: usize) {}
@@ -70,6 +95,8 @@ pub struct RunResult {
     pub offered: Option<f64>,
     pub threads: usize,
     pub ops: u64,
+    /// Filled only when the run mixes series names. The primary series is also `latencies`.
+    pub roles: Vec<RoleAccum>,
 }
 
 pub fn commit_now() -> trixdb_storage::CommitMetrics {
@@ -142,7 +169,7 @@ pub fn run(spec: &RunSpec, workers: Vec<Box<dyn Worker>>) -> Result<RunResult> {
     }
     let per_thread_rate = spec.pace_ops_per_s.map(|r| r / threads as f64);
     let (warmup, ops) = (spec.warmup, spec.ops);
-    type Out = (Vec<u64>, Vec<u64>, Vec<u64>, u64, u64, u64, Option<String>, Instant, Instant, WorkerExtra);
+    type Out = (usize, String, Vec<u64>, Vec<u64>, Vec<u64>, u64, u64, u64, Option<String>, Instant, Instant, WorkerExtra);
     let outs: Mutex<Vec<Out>> = Mutex::new(Vec::new());
     let mut alloc_report = None;
     let mut commit = CommitDelta::default();
@@ -150,6 +177,7 @@ pub fn run(spec: &RunSpec, workers: Vec<Box<dyn Worker>>) -> Result<RunResult> {
         for (t, mut worker) in workers.into_iter().enumerate() {
             let (warm, start, outs) = (warm.clone(), start.clone(), &outs);
             scope.spawn(move || {
+                let series = worker.series().to_string();
                 alloc::set_role(Role::Worker(t as u16));
                 let mut first_error: Option<String> = None;
                 let guarded = |what: &str, f: &mut dyn FnMut()| {
@@ -207,7 +235,11 @@ pub fn run(spec: &RunSpec, workers: Vec<Box<dyn Worker>>) -> Result<RunResult> {
                         .unwrap_or_else(|_| Err(anyhow!("operation panicked")));
                     let took = begun.elapsed().as_nanos() as u64;
                     match result {
-                        Ok(out) => {
+                        Ok(mut out) => {
+                            // The row checksum is not part of the service latency.
+                            for values in out.pending_fold.drain(..) {
+                                out.sink = out.sink.wrapping_add(fold_row(&values));
+                            }
                             rows += out.rows;
                             sink = sink.wrapping_add(out.sink);
                             if let Some(f) = out.ttfr_ns {
@@ -223,10 +255,12 @@ pub fn run(spec: &RunSpec, workers: Vec<Box<dyn Worker>>) -> Result<RunResult> {
                 }
                 let t1 = Instant::now();
                 let extra = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| worker.finish())).unwrap_or_default();
-                outs.lock().unwrap().push((lat, ttfr, queue, rows, sink, errors, first_error, t0, t1, extra));
+                outs.lock().unwrap().push((t, series, lat, ttfr, queue, rows, sink, errors, first_error, t0, t1, extra));
             });
         }
         warm.wait();
+        // The poll below allocates. Tag it before the scope so it is not a worker.
+        alloc::set_role(Role::Harness);
         let c0 = commit_now();
         alloc::begin_scope();
         start.wait();
@@ -242,8 +276,10 @@ pub fn run(spec: &RunSpec, workers: Vec<Box<dyn Worker>>) -> Result<RunResult> {
         commit = commit_delta(&c0, &commit_now());
     });
     let outs = outs.into_inner().unwrap();
-    let t_min = outs.iter().map(|o| o.7).min().unwrap();
-    let t_max = outs.iter().map(|o| o.8).max().unwrap();
+    let t_min = outs.iter().map(|o| o.9).min().unwrap();
+    let t_max = outs.iter().map(|o| o.10).max().unwrap();
+    let primary_series = outs.iter().find(|o| o.0 == 0).map(|o| o.1.clone()).unwrap_or_default();
+    let mixed = outs.iter().any(|o| o.1 != primary_series);
     let mut result = RunResult {
         latencies: Vec::new(),
         ttfr: Vec::new(),
@@ -259,23 +295,72 @@ pub fn run(spec: &RunSpec, workers: Vec<Box<dyn Worker>>) -> Result<RunResult> {
         offered: spec.pace_ops_per_s,
         threads,
         ops: (ops * threads) as u64,
+        roles: Vec::new(),
     };
-    for (lat, ttfr, queue, rows, sink, errors, first, _, _, extra) in outs {
-        result.latencies.extend(lat);
-        result.ttfr.extend(ttfr);
+    let mut role_map: BTreeMap<String, RoleAccum> = BTreeMap::new();
+    for (_idx, series, lat, ttfr, queue, rows, sink, errors, first, _, _, extra) in outs {
+        let primary = series == primary_series;
+        if mixed {
+            let g = role_map.entry(series.clone()).or_insert_with(|| RoleAccum {
+                role: series.clone(),
+                primary,
+                ops: 0,
+                rows: 0,
+                sink: 0,
+                latencies: Vec::new(),
+            });
+            g.primary = primary;
+            g.ops += lat.len() as u64;
+            g.rows += rows;
+            g.sink = g.sink.wrapping_add(sink);
+            g.latencies.extend_from_slice(&lat);
+        }
+        // A mixed run keeps the published histogram and checksum on the primary series.
+        if !mixed || primary {
+            result.latencies.extend(lat);
+            result.ttfr.extend(ttfr);
+            result.rows += rows;
+            result.sink = result.sink.wrapping_add(sink);
+        }
         result.queue_wait.extend(queue);
-        result.rows += rows;
-        result.sink = result.sink.wrapping_add(sink);
         result.errors += errors;
         if result.first_error.is_none() {
             result.first_error = first;
         }
         result.extras.push(extra);
     }
+    result.roles = role_map.into_values().collect();
     if result.errors > 0 && !spec.tolerate_errors {
         return Err(anyhow!("{} operation(s) failed, first: {}", result.errors, result.first_error.clone().unwrap_or_default()));
     }
     Ok(result)
+}
+
+/// Names a worker's series so a mixed run does not pool its latency or checksum.
+pub struct RoleWorker {
+    pub role: &'static str,
+    pub inner: Box<dyn Worker>,
+}
+
+impl Worker for RoleWorker {
+    fn series(&self) -> &'static str {
+        self.role
+    }
+    fn before(&mut self, i: usize) {
+        self.inner.before(i);
+    }
+    fn setup(&mut self) {
+        self.inner.setup();
+    }
+    fn begin(&mut self) {
+        self.inner.begin();
+    }
+    fn op(&mut self, i: usize) -> Result<OpOut> {
+        self.inner.op(i)
+    }
+    fn finish(&mut self) -> WorkerExtra {
+        self.inner.finish()
+    }
 }
 
 /// Static description of one measured workload.
@@ -352,6 +437,18 @@ pub fn to_sample(d: Descriptor, r: RunResult) -> Sample {
             "trixdb-storage `join-profile` feature is off (build bench with --features trixdb-sql/join-profile) or layer has no storage phases".into(),
         );
     }
+    let roles: Vec<RoleSeries> = r
+        .roles
+        .into_iter()
+        .map(|a| RoleSeries {
+            role: a.role,
+            primary: a.primary,
+            ops: a.ops,
+            rows: a.rows,
+            sink: a.sink,
+            latency: Histogram::from_ns(a.latencies),
+        })
+        .collect();
     let latency = Histogram::from_ns(r.latencies);
     let ttfr = (!r.ttfr.is_empty()).then(|| Histogram::from_ns(r.ttfr));
     if ttfr.is_none() {
@@ -365,6 +462,9 @@ pub fn to_sample(d: Descriptor, r: RunResult) -> Sample {
     let achieved = r.ops as f64 / (r.elapsed_ns.max(1) as f64 / 1e9);
     let ok = r.sink == d.expected_sink && r.errors == 0;
     let mut notes = d.notes;
+    if !roles.is_empty() {
+        notes.push("service latency and the checksum are the primary role only; other roles are in `roles` and are not pooled".into());
+    }
     if let Some(e) = &r.first_error {
         notes.push(format!("first error: {e}"));
     }
@@ -384,6 +484,7 @@ pub fn to_sample(d: Descriptor, r: RunResult) -> Sample {
         high_water,
         alloc_threads,
         latency,
+        roles,
         ttfr,
         queue_wait,
         offered_ops_per_s: r.offered,

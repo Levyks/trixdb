@@ -112,8 +112,32 @@ pub fn load_report(path: &Path) -> Result<Report, CompareError> {
         if s.errors > 0 && !s.notes.iter().any(|n| n.contains("conflict_retries")) {
             return Err(CompareError::Corrupt(path.into(), format!("{} recorded {} errors", sample_key(s), s.errors)));
         }
-        if s.latency.count != s.ops {
-            return Err(CompareError::Corrupt(path.into(), format!("{}: latency count {} != ops {}", sample_key(s), s.latency.count, s.ops)));
+        if s.roles.is_empty() {
+            if s.latency.count != s.ops {
+                return Err(CompareError::Corrupt(path.into(), format!("{}: latency count {} != ops {}", sample_key(s), s.latency.count, s.ops)));
+            }
+        } else {
+            let primary = s.roles.iter().find(|r| r.primary).ok_or_else(|| {
+                CompareError::Corrupt(path.clone(), format!("{}: mixed-role sample has no primary series", sample_key(s)))
+            })?;
+            if s.latency.count != primary.ops || primary.latency.count != primary.ops {
+                return Err(CompareError::Corrupt(
+                    path.clone(),
+                    format!("{}: primary latency count {} != primary ops {}", sample_key(s), s.latency.count, primary.ops),
+                ));
+            }
+            let summed: u64 = s.roles.iter().map(|r| r.ops).sum();
+            if summed != s.ops {
+                return Err(CompareError::Corrupt(path.clone(), format!("{}: role ops {summed} != sample ops {}", sample_key(s), s.ops)));
+            }
+            for role in &s.roles {
+                if role.latency.count != role.ops {
+                    return Err(CompareError::Corrupt(
+                        path.clone(),
+                        format!("{}: role {} latency count {} != ops {}", sample_key(s), role.role, role.latency.count, role.ops),
+                    ));
+                }
+            }
         }
         if !s.latency.raw_ns.is_empty() && s.latency.raw_ns.len() as u64 != s.latency.count {
             return Err(CompareError::Corrupt(
@@ -518,6 +542,7 @@ pub mod testing {
             high_water: Some(1),
             alloc_threads: Some(vec![ThreadAlloc { slot: 0, role: "harness".into(), allocs: 1, bytes: 1, frees: 0 }]),
             latency: Histogram::from_ns(raw),
+            roles: Vec::new(),
             ttfr: None,
             queue_wait: None,
             offered_ops_per_s: None,

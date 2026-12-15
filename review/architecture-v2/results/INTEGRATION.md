@@ -20,4 +20,4 @@ Start at `6e61bfe`. The [current assignment](../THROUGH-G20.md) specifies the wo
 
 ## E. Tools and final reconciliation
 
-**Open at `cd6c484`.** A source read of the harness (no measurements) is in the checkpoint handoff in [THROUGH-G20](THROUGH-G20.md). Several REV-G07A items are already fixed in `bench/`; pooled latency, mixed sinks, the timed row fold, wire `COUNT`/`SUM` verify, environment aliases, and the untagged harness thread are not. G20.A/B are not started past the MySQL channel of depth 2. F1–F4 stay unrecorded. Keep executable verification separate.
+**Open.** The harness no longer pools reader and writer latency or sinks in `slow_reader`, `partition_retention_point`, and `long_cursor`. The row fold runs after the timed bracket. Wire writes compare each stored row. `windows`, `linux`, and `allocator_default` are skips, not a second warm run. The measuring thread is `Role::Harness` and is left out of allocator totals. G07.A–D stay open because nothing was measured. G20.A/B are not started past the MySQL channel of depth 2. F1–F4 stay unrecorded. Keep executable verification separate.

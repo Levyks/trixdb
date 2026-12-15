@@ -134,12 +134,21 @@ pub fn grid() -> Vec<Point> {
     g.push(run("environment", "warm", true, |c| environment_point(c, "warm")));
     g.push(run("environment", "cold_start", false, |c| environment_point(c, "cold_start")));
     for os in ["windows", "linux"] {
-        match skip_reason_for_os(os) {
-            None => g.push(run("environment", os, false, |c| environment_point(c, "warm"))),
-            Some(reason) => g.push(skip("environment", os, &reason, None)),
-        }
+        let why = match skip_reason_for_os(os) {
+            Some(host) => format!("{host} The warm point is the measurement for this host; environment={os} is not a second workload."),
+            None => format!("this host is {os}. The warm point already records that host. A second pk matrix would alias environment=warm."),
+        };
+        g.push(skip("environment", os, &why, None));
     }
-    g.push(run("environment", "allocator_default", false, |c| environment_point(c, "warm")));
+    g.push(skip(
+        "environment",
+        "allocator_default",
+        &format!(
+            "the warm point already runs on allocator '{}'. allocator_default would repeat that run. jemalloc and mimalloc stay separate rebuilds.",
+            crate::alloc::inner_name()
+        ),
+        None,
+    ));
     for (feature, name) in [("jemalloc", "allocator_jemalloc"), ("mimalloc", "allocator_mimalloc")] {
         let built = crate::alloc::inner_name() == feature;
         if built {

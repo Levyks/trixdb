@@ -192,7 +192,8 @@ fn read_contract(env: &Env, prepared: &str, ownership: &str, rb: &[&str], iso: &
 
 fn sink_values(out: &mut OpOut, values: &[Value]) {
     out.rows += 1;
-    out.sink = out.sink.wrapping_add(fold_row(values));
+    // The harness folds this after the timed bracket.
+    out.pending_fold.push(values.to_vec());
 }
 
 // ---------------------------------------------------------------------------
@@ -797,7 +798,7 @@ fn write_contract(env: &Env, iso: &str, ac: Option<bool>, prepared: &str, rows: 
 }
 
 pub fn written(set: &WriteSet) -> OpOut {
-    OpOut { rows: set.rows.len() as u64, sink: set.rows.len() as u64, ttfr_ns: None }
+    OpOut::count(set.rows.len() as u64, set.rows.len() as u64)
 }
 
 struct RedbWrite {
@@ -1024,12 +1025,21 @@ pub fn wire_write_run(env: &Env, txn_rows: usize, sets: Arc<Vec<WriteSet>>, e2e:
     let (fix2, sets2) = (fix.clone(), sets.clone());
     let verify = Box::new(move || {
         let mut s = fix2.loader(IsolationLevel::ReadCommitted, true)?;
-        let want: i64 = sets2.iter().map(|x| x.rows.len() as i64).sum();
-        let got = scalar_i64(&mut s, "SELECT COUNT(*) FROM g07_wr")?;
-        ensure!(got == want, "wire write verify: {got} rows stored, expected {want}");
-        let want_v: i64 = sets2.iter().flat_map(|x| x.rows.iter()).map(|r| if let Value::Int64(v) = r[2] { v } else { 0 }).sum();
-        let got_v = scalar_i64(&mut s, "SELECT SUM(v) FROM g07_wr")?;
-        ensure!(got_v == want_v, "wire write verify: sum(v) {got_v}, expected {want_v}");
+        let mut want_n = 0i64;
+        for (n, set) in sets2.iter().enumerate() {
+            for row in &set.rows {
+                want_n += 1;
+                let Value::Int64(id) = row[0] else { bail!("op {n}: write row id is not an integer") };
+                let got = rows_of(s.execute(&format!("SELECT grp, v, s FROM g07_wr WHERE id = {id}"), &[])?)?;
+                ensure!(got.len() == 1, "op {n}: id {id} missing or duplicated after the wire write");
+                ensure!(got[0].values.len() == 3, "op {n}: id {id} returned the wrong width");
+                ensure!(got[0].values[0] == row[1], "op {n}: id {id} grp differs from the precomputed row");
+                ensure!(got[0].values[1] == row[2], "op {n}: id {id} v differs from the precomputed row");
+                ensure!(got[0].values[2] == row[3], "op {n}: id {id} s differs from the precomputed row");
+            }
+        }
+        let got_n = scalar_i64(&mut s, "SELECT COUNT(*) FROM g07_wr")?;
+        ensure!(got_n == want_n, "wire write verify: {got_n} rows stored, expected {want_n}");
         Ok(())
     });
     let mut c = write_contract(env, "server_default", None, if e2e { "connection_per_operation" } else { "client_statement_per_row" }, txn_rows, &[]);

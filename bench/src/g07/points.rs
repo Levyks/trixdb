@@ -357,7 +357,7 @@ pub fn write_variant_point(ctx: &mut Ctx, variant: &str) -> Result<()> {
         op: Box::new(move |s: &mut Session, i: usize| {
             s.execute_many(&prepared, &b2[i]).map_err(|e| anyhow!("{e}"))?;
             s.commit()?;
-            Ok(OpOut { rows: rows_per as u64, sink: rows_per as u64, ttfr_ns: None })
+            Ok(OpOut::count(rows_per as u64, rows_per as u64))
         }),
     };
     let contract = contract(
@@ -530,7 +530,7 @@ pub fn partition_retention_point(ctx: &mut Ctx) -> Result<()> {
         fn op(&mut self, _i: usize) -> Result<OpOut> {
             let n = self.engine.run_retention_at(self.now)?;
             self.dropped.fetch_add(n, Ordering::Relaxed);
-            Ok(OpOut { rows: 0, sink: 0, ttfr_ns: None })
+            Ok(OpOut::count(0, 0))
         }
     }
     let dropped = Arc::new(AtomicU64::new(0));
@@ -540,9 +540,20 @@ pub fn partition_retention_point(ctx: &mut Ctx) -> Result<()> {
     let p = params(&[("axis_partition", "retention_concurrent".into()), ("partitions", parts.to_string()), ("rows", rows.to_string())]);
     let sample = with_ops(ctx, 40, |ctx| {
         measure(
-            ctx, Layer::Session, &plan.name, Variant::Close, p, vec![reader, Box::new(sweeper)], c, plan.one_sink.unwrap().wrapping_mul(ctx.env.ops as u64),
-            vec![format!("worker 1 runs Engine::run_retention_at every operation concurrently with the reader; the scanned newest partitions are never swept")],
-            Some("retention sweeps and reads run concurrently; the process-wide commit counter cannot be attributed to either role"), false,
+            ctx,
+            Layer::Session,
+            &plan.name,
+            Variant::Close,
+            p,
+            vec![
+                Box::new(RoleWorker { role: "reader", inner: reader }),
+                Box::new(RoleWorker { role: "sweeper", inner: Box::new(sweeper) }),
+            ],
+            c,
+            plan.one_sink.unwrap().wrapping_mul(ctx.env.ops as u64),
+            vec!["the sweeper runs Engine::run_retention_at every operation concurrently with the reader; the scanned newest partitions are never swept. Reader and sweeper latencies are separate series.".into()],
+            Some("retention sweeps and reads run concurrently; the process-wide commit counter cannot be attributed to either role"),
+            false,
         )
     });
     let mut sample = sample?;
@@ -601,7 +612,7 @@ pub fn concurrency_point(ctx: &mut Ctx, pattern: &str, threads: usize) -> Result
                         let id = 1 + (i * threads + t) as i64;
                         s.execute_prepared(p, &[Value::Int64(new_v(seed, id as u64)), Value::Int64(id)])?;
                         s.commit()?;
-                        Ok(OpOut { rows: 1, sink: 1, ttfr_ns: None })
+                        Ok(OpOut::count(1, 1))
                     }),
                 }));
             }
@@ -643,7 +654,7 @@ pub fn concurrency_point(ctx: &mut Ctx, pattern: &str, threads: usize) -> Result
                             let r = s.execute_prepared(p, &[Value::Int64((h % 1_000_000) as i64), Value::Int64(id)]).and_then(|_| s.commit());
                             match r {
                                 Ok(()) => {
-                                    return Ok(OpOut { rows: 1, sink: 1, ttfr_ns: None });
+                                    return Ok(OpOut::count(1, 1));
                                 }
                                 Err(e) if is_conflict(&e) => {
                                     conflicts.fetch_add(1, Ordering::Relaxed);
@@ -674,7 +685,9 @@ pub fn concurrency_point(ctx: &mut Ctx, pattern: &str, threads: usize) -> Result
             let s = mk(IsolationLevel::ReadCommitted)?;
             let batch = 100usize;
             let mut cursor: Option<trixdb_sql::QueryCursor> = None;
-            workers.push(Box::new(SessionClosure {
+            workers.push(Box::new(RoleWorker {
+                role: "reader",
+                inner: Box::new(SessionClosure {
                 session: s,
                 op: Box::new(move |s: &mut Session, _i: usize| {
                     if cursor.is_none() {
@@ -686,10 +699,11 @@ pub fn concurrency_point(ctx: &mut Ctx, pattern: &str, threads: usize) -> Result
                     let mut out = OpOut::default();
                     for row in got {
                         out.rows += 1;
-                        out.sink = out.sink.wrapping_add(fold_row(&row.values));
+                        out.pending_fold.push(row.values);
                     }
                     Ok(out)
                 }),
+            }),
             }));
             // Reader rows from the original data: pulled in measured ops only.
             let first = ctx.env.warmup * batch;
@@ -701,7 +715,9 @@ pub fn concurrency_point(ctx: &mut Ctx, pattern: &str, threads: usize) -> Result
             for t in 1..threads {
                 let s = mk(IsolationLevel::ReadCommitted)?;
                 let mut upd = None;
-                workers.push(Box::new(SessionClosure {
+                workers.push(Box::new(RoleWorker {
+                    role: "writer",
+                    inner: Box::new(SessionClosure {
                     session: s,
                     op: Box::new(move |s: &mut Session, i: usize| {
                         let p = match &upd {
@@ -712,12 +728,12 @@ pub fn concurrency_point(ctx: &mut Ctx, pattern: &str, threads: usize) -> Result
                         let id = 1 + (rows / 2) as i64 + (i * threads + t) as i64;
                         s.execute_prepared(p, &[Value::Int64(new_v(seed ^ 0x99, id as u64) + 1_000_000), Value::Int64(id)])?;
                         s.commit()?;
-                        Ok(OpOut { rows: 0, sink: 1, ttfr_ns: None })
+                        Ok(OpOut::count(0, 1))
+                    }),
                     }),
                 }));
             }
-            expected = expected.wrapping_add((ops * (threads - 1)) as u64);
-            notes.push("reader checksum covers rows pulled from a cursor opened before the writers committed; any post-open value leaking in changes it".into());
+            notes.push("reader checksum covers rows pulled from a cursor opened before the writers committed; any post-open value leaking in changes it. Writer completions are a separate series and are not added to the checksum.".into());
             // Writers use distinct ids in the upper half of the table, so no conflicts are expected.
         }
         "commit_bursts" => {
@@ -739,7 +755,7 @@ pub fn concurrency_point(ctx: &mut Ctx, pattern: &str, threads: usize) -> Result
                             let rows: Vec<Vec<Value>> = (0..burst).map(|r| pk_row(seed, base + r as i64).to_vec()).collect();
                             s.execute_many(p, &rows).map_err(|e| anyhow!("{e}"))?;
                             s.commit()?;
-                            Ok(OpOut { rows: burst as u64, sink: burst as u64, ttfr_ns: None })
+                            Ok(OpOut::count(burst as u64, burst as u64))
                         }),
                     },
                     barrier: b,
@@ -757,8 +773,10 @@ pub fn concurrency_point(ctx: &mut Ctx, pattern: &str, threads: usize) -> Result
         }
         other => bail!("unknown concurrency pattern {other}"),
     }
-    let mut contract = contract(iso_label(IsolationLevel::ReadCommitted), Some(false), ctx.env.file, "prepared", "none", 1, "operations completed (count) / cursor rows fold", &["isolation", "autocommit"]);
-    contract.sink = "operations completed; long_cursor adds a fold of the frozen cursor rows".into();
+    let mut contract = contract(iso_label(IsolationLevel::ReadCommitted), Some(false), ctx.env.file, "prepared", "none", 1, "operations completed (count)", &["isolation", "autocommit"]);
+    if pattern == "long_cursor" {
+        contract.sink = "fold of rows from the cursor opened before the writers committed. Writer completions are a separate series.".into();
+    }
     let mut sample = measure(
         ctx, Layer::Session, &format!("concurrency_{pattern}"), Variant::Close,
         params(&[("axis_concurrency", pattern.to_string()), ("workers", threads.to_string()), ("rows", rows.to_string())]),
@@ -767,6 +785,20 @@ pub fn concurrency_point(ctx: &mut Ctx, pattern: &str, threads: usize) -> Result
     let r = retries.load(Ordering::Relaxed);
     if pattern == "hot_key" || pattern == "skew" {
         sample.notes.push(format!("conflict_retries={r} (each retry rolls back and re-executes the statement)"));
+    }
+    if pattern == "long_cursor" {
+        let want = (ops * (threads - 1)) as u64;
+        match sample.roles.iter().find(|role| role.role == "writer") {
+            Some(role) if role.sink == want => sample.notes.push(format!("writer series completed {want} updates")),
+            Some(role) => {
+                sample.checksum.ok = false;
+                sample.notes.push(format!("writer series sink {} expected {want} completed updates", role.sink));
+            }
+            None => {
+                sample.checksum.ok = false;
+                sample.notes.push("writer series missing from the long_cursor sample".into());
+            }
+        }
     }
     if let Err(e) = verify(&mut check) {
         sample.checksum.ok = false;
@@ -886,7 +918,7 @@ fn slow_reader(ctx: &mut Ctx, rows: u64) -> Result<()> {
                 }
                 for row in batch {
                     out.rows += 1;
-                    out.sink = out.sink.wrapping_add(fold_row(&row.values));
+                    out.pending_fold.push(row.values);
                 }
                 // A slow consumer: the server-side cursor stays open between fetches.
                 std::thread::sleep(std::time::Duration::from_micros(300));
@@ -906,22 +938,43 @@ fn slow_reader(ctx: &mut Ctx, rows: u64) -> Result<()> {
             let rows: Vec<Vec<Value>> = (0..10).map(|k| pk_row(seed, WRITE_BASE_ID + (i * 10 + k) as i64).to_vec()).collect();
             s.execute_many(p, &rows).map_err(|e| anyhow!("{e}"))?;
             s.commit()?;
-            Ok(OpOut { rows: 10, sink: 10, ttfr_ns: None })
+            Ok(OpOut::count(10, 10))
         }),
     };
-    let mut c = contract(iso_label(IsolationLevel::ReadCommitted), Some(true), ctx.env.file, "unprepared_text_each_call", "streamed_rows", 0, "reader: fold of rows; writer: rows inserted (count)", &["isolation", "autocommit"]);
+    let mut c = contract(iso_label(IsolationLevel::ReadCommitted), Some(true), ctx.env.file, "unprepared_text_each_call", "streamed_rows", 0, "fold of the reader's projected rows", &["isolation", "autocommit"]);
     c.prepared = "reader (autocommit on): unprepared text each call; writer (autocommit off): prepared statement, explicit commit".into();
-    let sample = with_ops(ctx, 30, |ctx| {
-        let writes = (ctx.env.ops * 10) as u64;
-        let expected = plan.one_sink.unwrap().wrapping_mul(ctx.env.ops as u64).wrapping_add(writes);
+    let measured_ops = ctx.env.ops.min(30).max(2);
+    let mut sample = with_ops(ctx, 30, |ctx| {
+        let expected = plan.one_sink.unwrap().wrapping_mul(ctx.env.ops as u64);
         measure(
             ctx, Layer::Session, "slow_reader", Variant::Close,
             params(&[("axis_client", "slow_reader".into()), ("rows", rows.to_string()), ("reader_pause_us_per_100_rows", "300".into())]),
-            vec![Box::new(r), Box::new(writer)], c, expected, vec!["the scan cursor stays open and is read in 100-row fetches with a 300us pause while the other worker commits inserts; copied is the process-wide commit counter (writer commits, reader contributes none)".into()],
-            None, false,
+            vec![
+                Box::new(RoleWorker { role: "reader", inner: Box::new(r) }),
+                Box::new(RoleWorker { role: "writer", inner: Box::new(writer) }),
+            ],
+            c,
+            expected,
+            vec!["the scan cursor stays open and is read in 100-row fetches with a 300us pause while the other worker commits inserts. The checksum is the reader fold. Writer insert counts are the writer series. copied is the process-wide commit counter.".into()],
+            None,
+            false,
         )
-    });
-    ctx.push(sample?);
+    })?;
+    let want_writes = (measured_ops * 10) as u64;
+    match sample.roles.iter().find(|role| role.role == "writer") {
+        Some(role) if role.sink == want_writes && role.rows == want_writes => {
+            sample.notes.push(format!("writer series inserted {want_writes} rows"));
+        }
+        Some(role) => {
+            sample.checksum.ok = false;
+            sample.notes.push(format!("writer series sink {} rows {} expected {want_writes} inserted rows", role.sink, role.rows));
+        }
+        None => {
+            sample.checksum.ok = false;
+            sample.notes.push("writer series missing from the slow_reader sample".into());
+        }
+    }
+    ctx.push(sample);
     Ok(())
 }
 
@@ -952,7 +1005,7 @@ fn disconnected_reader(ctx: &mut Ctx, rows: u64) -> Result<()> {
             let n = crate::fixture::wire::row_i64(&r.rows[0], 0).ok_or_else(|| anyhow!("count missing"))?;
             ensure!(n as u64 == self.rows, "count {n} after disconnect");
             self.fix.rt.block_on(conn.close()).ok();
-            Ok(OpOut { rows: 1, sink: 1, ttfr_ns: None })
+            Ok(OpOut::count(1, 1))
         }
     }
     let w = Disc { fix: fix.clone(), sql: plan.sql.clone(), count_sql: verify_sql.into(), rows };

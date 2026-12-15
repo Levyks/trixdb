@@ -152,8 +152,11 @@ pub struct Sample {
     pub copied: Option<u64>,
     pub high_water: Option<u64>,
     pub alloc_threads: Option<Vec<ThreadAlloc>>,
-    /// Per-request service latency.
+    /// Per-request service latency. When [`Self::roles`] is non-empty this is the primary role only.
     pub latency: Histogram,
+    /// One histogram per series when a run mixes roles. Empty when every worker shares one series.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub roles: Vec<RoleSeries>,
     /// Time to first row per request, for multi-row results only.
     pub ttfr: Option<Histogram>,
     /// Wait between the intended and actual start under a paced workload.
@@ -167,6 +170,17 @@ pub struct Sample {
     pub notes: Vec<String>,
     /// field name -> why it is null.
     pub unavailable: BTreeMap<String, String>,
+}
+
+/// Latency, row count and checksum of one series inside a mixed run.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RoleSeries {
+    pub role: String,
+    pub primary: bool,
+    pub ops: u64,
+    pub rows: u64,
+    pub sink: u64,
+    pub latency: Histogram,
 }
 
 /// A combination that was not run, with the reason and (if any) the hook needed.

@@ -273,9 +273,15 @@ pub fn end_scope() -> Option<AllocReport> {
             continue;
         }
         let bytes = slot.bytes.load(Relaxed);
-        report.allocs += allocs;
-        report.bytes += bytes;
-        report.frees += frees;
+        let stored = slot.role.load(Relaxed);
+        // The measuring thread is Role::Harness (stored as code + 1). Its poll
+        // allocations stay visible on the thread line and out of the sample totals.
+        let harness = stored == Role::Harness.code() + 1;
+        if !harness {
+            report.allocs += allocs;
+            report.bytes += bytes;
+            report.frees += frees;
+        }
         report.threads.push(ThreadAlloc {
             slot: index as u32,
             role: Role::name(slot.role.load(Relaxed).saturating_sub(1)),
