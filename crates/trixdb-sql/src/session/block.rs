@@ -121,7 +121,6 @@ impl Session {
                 cursor.attach_cancel(crate::prepared::CursorCancelGuard::new(
                     self.cancel_handle.clone(),
                     flag,
-                    &self.cursor_registry,
                 ));
                 guard.disarm();
             }

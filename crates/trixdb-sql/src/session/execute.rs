@@ -391,9 +391,10 @@ impl Session {
                 exec,
                 schema,
                 cancel,
-            } => crate::prepared::Outcome::Rows(crate::prepared::QueryCursor::streaming(
-                schema, exec, cancel,
-            )),
+            } => crate::prepared::Outcome::Rows(
+                crate::prepared::QueryCursor::streaming(schema, exec, cancel)
+                    .tracked(&self.cursor_registry),
+            ),
             StatementOutput::Done(DoneOutput::Rows { schema, rows }) => {
                 crate::prepared::Outcome::Rows(crate::prepared::QueryCursor::from_parts(schema, rows))
             }
@@ -478,7 +479,8 @@ impl Session {
                 exec,
                 schema,
                 cancel,
-            } => Ok(crate::prepared::QueryCursor::streaming(schema, exec, cancel)),
+            } => Ok(crate::prepared::QueryCursor::streaming(schema, exec, cancel)
+                .tracked(&self.cursor_registry)),
             StatementOutput::Done(DoneOutput::Rows { schema, rows }) => {
                 Ok(crate::prepared::QueryCursor::from_parts(schema, rows))
             }
@@ -845,7 +847,6 @@ impl Session {
                                     crate::prepared::CursorCancelGuard::new(
                                         self.cancel_handle.clone(),
                                         flag,
-                                        &self.cursor_registry,
                                     )
                                 });
                                 StatementOutput::Stream {
@@ -1183,7 +1184,6 @@ impl Session {
                         *slot = Some(crate::prepared::CursorCancelGuard::new(
                             self.cancel_handle.clone(),
                             flag,
-                            &self.cursor_registry,
                         ));
                         slot_guard.disarm();
                     }
@@ -1431,9 +1431,10 @@ impl Session {
                 exec,
                 schema,
                 cancel,
-            } => crate::prepared::Outcome::Rows(crate::prepared::QueryCursor::streaming(
-                schema, exec, cancel,
-            )),
+            } => crate::prepared::Outcome::Rows(
+                crate::prepared::QueryCursor::streaming(schema, exec, cancel)
+                    .tracked(&self.cursor_registry),
+            ),
             StatementOutput::Done(DoneOutput::Rows { schema, rows }) => {
                 crate::prepared::Outcome::Rows(crate::prepared::QueryCursor::from_parts(schema, rows))
             }

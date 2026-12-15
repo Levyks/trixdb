@@ -152,17 +152,28 @@ impl Session {
                 None => None,
             };
             self.pending_commit = None;
-            if let Some(Err(error)) = settled
-                && matches!(
-                    error,
-                    DbError::CommitOutcomeUnknown { .. } | DbError::RecoveryRequired(_)
-                )
-            {
-                self.mark_invalidated(&error);
-                return Err(DbError::CommitOutcomeUnknown {
-                    batch_id: self.invalidated_batch_id(),
-                    detail: "session is invalidated because a commit outcome is unknown; close it instead of retrying".into(),
-                });
+            match settled {
+                Some(Err(error))
+                    if matches!(
+                        error,
+                        DbError::CommitOutcomeUnknown { .. } | DbError::RecoveryRequired(_)
+                    ) =>
+                {
+                    self.mark_invalidated(&error);
+                    return Err(DbError::CommitOutcomeUnknown {
+                        batch_id: self.invalidated_batch_id(),
+                        detail: "session is invalidated because a commit outcome is unknown; close it instead of retrying".into(),
+                    });
+                }
+                // Leave `Committing` once the accepted commit has an answer.
+                Some(Err(_)) => {
+                    self.txn_scope
+                        .apply_event(trixdb_core::TxnEvent::CommitRolledBack)?;
+                }
+                _ => {
+                    self.txn_scope
+                        .apply_event(trixdb_core::TxnEvent::CommitSettled)?;
+                }
             }
         }
         // A dropped DDL execute leaves its private transaction behind; the

@@ -279,6 +279,8 @@ pub struct QueryCursor {
     /// buffered into a batch: delivered on the next fetch so prior rows are
     /// never lost (G19.D).
     pending_error: Option<DbError>,
+    /// Present on streaming cursors opened by a session.
+    registration: Option<CursorRegistration>,
 }
 
 enum CursorSource {
@@ -326,38 +328,38 @@ impl CursorRegistry {
         self.active.load(std::sync::atomic::Ordering::Acquire)
     }
 
-    fn register(self: &std::sync::Arc<Self>) -> std::sync::Arc<Self> {
+    fn register(self: &std::sync::Arc<Self>) -> CursorRegistration {
         self.active.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
-        std::sync::Arc::clone(self)
+        CursorRegistration(std::sync::Arc::clone(self))
+    }
+}
+
+/// Held by one live streaming cursor.
+struct CursorRegistration(std::sync::Arc<CursorRegistry>);
+
+impl Drop for CursorRegistration {
+    fn drop(&mut self) {
+        self.0.active.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
     }
 }
 
 pub(crate) struct CursorCancelGuard {
     handle: trixdb_core::cancel::CancelHandle,
     flag: std::sync::Arc<trixdb_core::cancel::CancelFlag>,
-    registry: std::sync::Arc<CursorRegistry>,
 }
 
 impl CursorCancelGuard {
     pub(crate) fn new(
         handle: trixdb_core::cancel::CancelHandle,
         flag: std::sync::Arc<trixdb_core::cancel::CancelFlag>,
-        registry: &std::sync::Arc<CursorRegistry>,
     ) -> Self {
-        Self {
-            handle,
-            flag,
-            registry: registry.register(),
-        }
+        Self { handle, flag }
     }
 }
 
 impl Drop for CursorCancelGuard {
     fn drop(&mut self) {
         self.handle.clear_if(&self.flag);
-        self.registry
-            .active
-            .fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
     }
 }
 
@@ -385,6 +387,7 @@ impl QueryCursor {
             schema,
             source: CursorSource::Materialized(rows.into()),
             pending_error: None,
+            registration: None,
         }
     }
 
@@ -401,7 +404,15 @@ impl QueryCursor {
                 cancel,
             },
             pending_error: None,
+            registration: None,
         }
+    }
+
+    /// Count this cursor against its session until it is dropped, so a pool
+    /// reset cannot leave it behind for the next borrower.
+    pub(crate) fn tracked(mut self, registry: &std::sync::Arc<CursorRegistry>) -> Self {
+        self.registration = Some(registry.register());
+        self
     }
 
     pub fn schema(&self) -> &[ColumnMeta] {

@@ -274,7 +274,8 @@ impl Session {
         self.language = LanguageState::from_config(&self.config);
         self.definer_frames.clear();
         self.block_cancel = None;
-        self.read_only = false;
+        // `read_only` stays: it is a restriction the host put on this
+        // connection, not state a borrower may shed by resetting.
         self.last_fault_row = None;
         self.cancel_handle.reset_generation();
         self.clear_plan_caches();
