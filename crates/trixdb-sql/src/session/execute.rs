@@ -700,18 +700,18 @@ impl Session {
             && let Statement::Query(query) = &parsed.statement
             && query.locks.is_empty()
         {
+            let catalog = &self.engine.inner.catalog;
+            let (snapshot_seq, snapshot, pinned) =
+                self.engine.inner.storage.read_snapshot_with(|| catalog.pin())?;
             let fast_plan = precompiled_plan
                 .as_ref()
                 .filter(|p| p.has_direct_path())
                 .cloned()
                 .or_else(|| {
-                    self.simple_plan_cached(sql, query, &parsed.bind_layout)
+                    self.simple_plan_cached(sql, query, &parsed.bind_layout, &pinned)
                         .filter(|p| p.has_direct_path())
                 });
             if let Some(plan) = fast_plan {
-                let catalog = &self.engine.inner.catalog;
-                let (snapshot_seq, snapshot, pinned) =
-                    self.engine.inner.storage.read_snapshot_with(|| catalog.pin())?;
                 if plan.catalog_generation == pinned.generation() {
                     if let Some(st_entry_end) = st_clock()
                         && let Some(start) = st_entry_start
@@ -807,11 +807,16 @@ impl Session {
             }
             _ => None,
         };
+        let cut_pin = self
+            .pinned_catalog
+            .clone()
+            .unwrap_or_else(|| self.engine.inner.catalog.pin());
         let simple_plan = match &parsed.statement {
             Statement::Query(query) => precompiled_plan
-                .or_else(|| self.simple_plan_cached(sql, query, &parsed.bind_layout)),
+                .or_else(|| self.simple_plan_cached(sql, query, &parsed.bind_layout, &cut_pin)),
             _ => None,
         };
+        let fp = crate::prepared::ContextFingerprint::from_config(&self.config);
         let (logical_template, compile_template) = match &parsed.statement {
             Statement::Query(_) => {
                 if is_prepared {
@@ -821,12 +826,8 @@ impl Session {
                 {
                     (None, false)
                 } else {
-                    let generation = self
-                        .pinned_catalog
-                        .as_ref()
-                        .map(|pin| pin.generation())
-                        .unwrap_or_else(|| self.engine.inner.catalog.generation());
-                    match self.text_cache.logical_template_get(sql, generation, &self.config.schema) {
+                    let generation = cut_pin.generation();
+                    match self.text_cache.logical_template_get(sql, generation, &fp) {
                         Some(cached) => (cached, false),
                         None => (None, true),
                     }
@@ -961,8 +962,12 @@ impl Session {
                 self.last_fault_row = if result.is_err() { failed_row } else { None };
             }
             if compile_template && let Some(compiled_tpl) = newly_compiled_template {
-                self.text_cache
-                    .set_logical_template(sql, pinned.generation(), &self.config.schema, compiled_tpl);
+                self.text_cache.set_logical_template(
+                    sql,
+                    pinned.generation(),
+                    crate::prepared::ContextFingerprint::from_config(&self.config),
+                    compiled_tpl,
+                );
             }
             let st_exec_end = st_clock();
             if attempt == 0 {
@@ -1172,19 +1177,25 @@ impl Session {
     }
 
     /// Whether the catalog the handle was compiled against is still the one the
-    /// transaction (or the next one) pins.
+    /// transaction (or the next one after an RC refresh) pins (G05.B).
     fn validate_handle_generation(&self, stmt: &crate::prepared::Prepared) -> Result<(), DbError> {
         let compiled = &stmt.inner;
-        let pinned_generation = self
-            .pinned_catalog
-            .as_ref()
-            .map(|pin| pin.generation())
-            .unwrap_or_else(|| self.engine.inner.catalog.generation());
-        if compiled.generation != pinned_generation {
+        let effective_generation = if self.txn.is_some()
+            && self.effective_isolation() == IsolationLevel::ReadCommitted
+            && self.batch_scope.is_none()
+        {
+            self.engine.inner.catalog.generation()
+        } else {
+            self.pinned_catalog
+                .as_ref()
+                .map(|pin| pin.generation())
+                .unwrap_or_else(|| self.engine.inner.catalog.generation())
+        };
+        if compiled.generation != effective_generation {
             return Err(DbError::StaleStatement(
                 trixdb_core::StaleReason::CatalogChanged {
                     compiled: compiled.generation,
-                    pinned: pinned_generation,
+                    pinned: effective_generation,
                 },
             ));
         }
@@ -1386,11 +1397,42 @@ impl Session {
         }
     }
 
-    /// Cached plans bake session values, so a new id drops them.
+    /// Publish `LAST_INSERT_ID()` without wiping `text_cache`: dynamic session
+    /// values evaluate through [`trixdb_ir::RuntimeSlot::LastInsertId`] at
+    /// execution time rather than being baked into cached plans (G05.B/C).
     fn publish_last_insert_id(&mut self, id: u64) {
-        if id != self.config.last_insert_id {
-            self.config.last_insert_id = id;
-            self.text_cache = TextCache::new();
+        self.config.last_insert_id = id;
+    }
+
+    /// Capture the per-execution dynamic session slot frame once at the
+    /// statement boundary (G05.C, D10).
+    pub(crate) fn capture_runtime_slots(&self) -> trixdb_ir::RuntimeSlotFrame {
+        let user_id = 100
+            + self
+                .config
+                .user
+                .bytes()
+                .fold(0_i64, |acc, b| (acc * 31 + i64::from(b)) % 60_000);
+        let session_time_zone = match &self.config.time_zone_region {
+            Some(region) => region.clone(),
+            None => {
+                let minutes = self.config.time_zone_minutes;
+                let sign = if minutes < 0 { '-' } else { '+' };
+                let abs = minutes.unsigned_abs();
+                format!("{sign}{:02}:{:02}", abs / 60, abs % 60)
+            }
+        };
+        trixdb_ir::RuntimeSlotFrame {
+            user: self.config.user.clone(),
+            user_id,
+            current_schema: self.config.schema.clone(),
+            clock_micros: chrono::Utc::now().timestamp_micros(),
+            session_time_zone,
+            time_zone_minutes: self.config.time_zone_minutes,
+            last_insert_id: i64::try_from(self.config.last_insert_id).unwrap_or(i64::MAX),
+            previous_row_count: self.config.row_count,
+            user_variables: std::collections::HashMap::new(),
+            system_variables: std::collections::HashMap::new(),
         }
     }
 

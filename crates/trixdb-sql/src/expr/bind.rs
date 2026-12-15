@@ -880,9 +880,16 @@ impl<'a> Binder<'a> {
     }
 
     fn last_insert_id(&self) -> BoundExpr {
-        BoundExpr::Literal(Value::Int64(
-            i64::try_from(self.config.last_insert_id).unwrap_or(i64::MAX),
-        ))
+        if self.capture_bind_slots {
+            BoundExpr::RuntimeSlot {
+                slot: trixdb_ir::RuntimeSlot::LastInsertId,
+                data_type: DataType::Int64,
+            }
+        } else {
+            BoundExpr::Literal(Value::Int64(
+                i64::try_from(self.config.last_insert_id).unwrap_or(i64::MAX),
+            ))
+        }
     }
 
     fn bind_identifier(&mut self, ident: &Ident, scope: &Scope) -> Result<BoundExpr, DbError> {
@@ -923,6 +930,12 @@ impl<'a> Binder<'a> {
                 }
                 // A stable numeric id derived from the session user.
                 "UID" if scope.resolve(None, &name).is_err() => {
+                    if self.capture_bind_slots {
+                        return Ok(BoundExpr::RuntimeSlot {
+                            slot: trixdb_ir::RuntimeSlot::UserId,
+                            data_type: DataType::Int64,
+                        });
+                    }
                     let id = self
                         .config
                         .user
@@ -931,11 +944,23 @@ impl<'a> Binder<'a> {
                     return Ok(BoundExpr::Literal(Value::Int64(100 + id)));
                 }
                 "USER" if scope.resolve(None, &name).is_err() => {
+                    if self.capture_bind_slots {
+                        return Ok(BoundExpr::RuntimeSlot {
+                            slot: trixdb_ir::RuntimeSlot::User,
+                            data_type: DataType::Varchar { max_len: None },
+                        });
+                    }
                     return Ok(BoundExpr::Literal(Value::Varchar(self.config.user.clone())));
                 }
                 // The database stores UTC.
                 "DBTIMEZONE" => {
                     return Ok(BoundExpr::Literal(Value::Varchar("+00:00".into())));
+                }
+                "SESSIONTIMEZONE" if self.capture_bind_slots => {
+                    return Ok(BoundExpr::RuntimeSlot {
+                        slot: trixdb_ir::RuntimeSlot::SessionTimeZone,
+                        data_type: DataType::Varchar { max_len: None },
+                    });
                 }
                 "SESSIONTIMEZONE" if self.config.time_zone_region.is_some() => {
                     let region = self.config.time_zone_region.clone().unwrap_or_default();
@@ -1794,10 +1819,24 @@ impl<'a> Binder<'a> {
             }
             return match key.as_str() {
                 "CURRENT_SCHEMA" | "SESSION_SCHEMA" => {
-                    Ok(BoundExpr::Literal(Value::Varchar(self.config.schema.clone())))
+                    if self.capture_bind_slots {
+                        Ok(BoundExpr::RuntimeSlot {
+                            slot: trixdb_ir::RuntimeSlot::CurrentSchema,
+                            data_type: DataType::Varchar { max_len: None },
+                        })
+                    } else {
+                        Ok(BoundExpr::Literal(Value::Varchar(self.config.schema.clone())))
+                    }
                 }
                 "SESSION_USER" | "CURRENT_USER" | "AUTHENTICATED_IDENTITY" => {
-                    Ok(BoundExpr::Literal(Value::Varchar(self.config.user.clone())))
+                    if self.capture_bind_slots {
+                        Ok(BoundExpr::RuntimeSlot {
+                            slot: trixdb_ir::RuntimeSlot::User,
+                            data_type: DataType::Varchar { max_len: None },
+                        })
+                    } else {
+                        Ok(BoundExpr::Literal(Value::Varchar(self.config.user.clone())))
+                    }
                 }
                 other => Err(DbError::Unsupported(format!(
                     "SYS_CONTEXT parameter `{other}` is not supported"

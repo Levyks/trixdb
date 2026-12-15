@@ -1351,6 +1351,7 @@ fn contains_subquery_marker(expr: &BoundExpr) -> bool {
         BoundExpr::ScalarSubquery { .. } | BoundExpr::ScalarSubqueryEval { .. } => true,
         BoundExpr::Literal(_)
         | BoundExpr::BindSlot { .. }
+        | BoundExpr::RuntimeSlot { .. }
         | BoundExpr::Column { .. }
         | BoundExpr::SequenceRef { .. } => false,
         BoundExpr::AggregateRef(_) => false,

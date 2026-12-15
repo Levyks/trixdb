@@ -17,6 +17,7 @@ pub fn map_bound_children_pub(
     Ok(match expr {
         BoundExpr::Literal(_)
         | BoundExpr::BindSlot { .. }
+        | BoundExpr::RuntimeSlot { .. }
         | BoundExpr::Column { .. }
         | BoundExpr::SequenceRef { .. }
         | BoundExpr::ScalarSubquery { .. }

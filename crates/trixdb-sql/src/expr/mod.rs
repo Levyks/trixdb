@@ -211,6 +211,13 @@ pub enum BoundExpr {
         index: usize,
         data_type: DataType,
     },
+    /// Dynamic session value slot resolved per execution from [`trixdb_ir::RuntimeSlotFrame`]
+    /// (G05.C, D10). Never folded into compiled literals, so prepared handles
+    /// shared across sessions never inherit creator session state.
+    RuntimeSlot {
+        slot: trixdb_ir::RuntimeSlot,
+        data_type: DataType,
+    },
     /// Unresolved-at-eval sequence pseudocolumn reference. Binding produces
     /// these only in legal positions; the execution pipeline resolves the
     /// catalog identity and materializes per-row values into literals before
@@ -624,6 +631,7 @@ pub(crate) fn collect_expr_columns(expr: &BoundExpr, out: &mut Vec<usize>) {
         }
         BoundExpr::Literal(_)
         | BoundExpr::BindSlot { .. }
+        | BoundExpr::RuntimeSlot { .. }
         | BoundExpr::SequenceRef { .. }
         | BoundExpr::AggregateRef(_) => {}
     }

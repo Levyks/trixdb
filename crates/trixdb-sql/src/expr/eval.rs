@@ -12,6 +12,37 @@ use super::functions::{eval_scalar, scalar_data_type};
 use super::{AggregateFunc, AggregateSpec, BoundExpr, SequenceOp};
 
 impl BoundExpr {
+    /// Evaluate for a consumer that only reads the value using the unified D10
+    /// [`trixdb_ir::EvalCtx`] (aggregate values, bind frame, runtime slots,
+    /// subquery runner). Column references and literals borrow without allocating.
+    pub fn eval_ref_ctx<'a>(
+        &'a self,
+        row: &'a Row,
+        ctx: &trixdb_ir::EvalCtx<'a>,
+    ) -> Result<Cow<'a, Value>, DbError> {
+        match self {
+            Self::Literal(value) => Ok(Cow::Borrowed(value)),
+            Self::BindSlot { index, .. } => ctx.bind(*index).map(Cow::Borrowed),
+            Self::Column { index, .. } => {
+                row.values.get(*index).map(Cow::Borrowed).ok_or_else(|| {
+                    DbError::Internal(format!("row column index {index} out of bounds"))
+                })
+            }
+            _ => self.eval_ctx(row, ctx).map(Cow::Owned),
+        }
+    }
+
+    /// Evaluate using the unified D10 [`trixdb_ir::EvalCtx`].
+    pub fn eval_ctx(&self, row: &Row, ctx: &trixdb_ir::EvalCtx<'_>) -> Result<Value, DbError> {
+        match self {
+            Self::Literal(value) => Ok(value.clone()),
+            Self::BindSlot { index, .. } => ctx.bind(*index).cloned(),
+            Self::RuntimeSlot { slot, .. } => ctx.slot(slot),
+            Self::ScalarSubquery { slot, .. } => ctx.eval_subquery(*slot, row),
+            _ => self.eval(row, ctx.aggregate_values),
+        }
+    }
+
     /// Evaluate for a consumer that only reads the value: column references
     /// and literals are borrowed, so comparing text allocates nothing.
     pub fn eval_ref<'a>(
@@ -35,6 +66,9 @@ impl BoundExpr {
             Self::Literal(value) => Ok(value.clone()),
             Self::BindSlot { index, .. } => Err(DbError::Internal(format!(
                 "bind slot {index} reached scalar evaluation uninstantiated"
+            ))),
+            Self::RuntimeSlot { slot, .. } => Err(DbError::Internal(format!(
+                "runtime slot {slot:?} reached scalar evaluation without EvalCtx"
             ))),
             Self::SequenceRef { schema, name, .. } => Err(DbError::Internal(format!(
                 "sequence reference {schema}.{name} reached scalar evaluation unresolved"
@@ -233,7 +267,8 @@ impl BoundExpr {
                 Value::Bytes(_) => DataType::Bytes,
             },
             Self::Column { data_type, .. }
-            | Self::BindSlot { data_type, .. } => data_type.clone(),
+            | Self::BindSlot { data_type, .. }
+            | Self::RuntimeSlot { data_type, .. } => data_type.clone(),
             Self::ScalarSubqueryEval { data_type, .. } => data_type.clone(),
             Self::Unary { op, expr } => match op {
                 UnaryOp::Not => DataType::Bool,
@@ -559,6 +594,7 @@ pub fn child_exprs(expr: &BoundExpr) -> Vec<&BoundExpr> {
         BoundExpr::Aggregate(spec) => spec.inputs().collect(),
         BoundExpr::Literal(_)
         | BoundExpr::BindSlot { .. }
+        | BoundExpr::RuntimeSlot { .. }
         | BoundExpr::Column { .. }
         | BoundExpr::AggregateRef(_) => Vec::new(),
     }
@@ -811,6 +847,7 @@ pub fn materialize_sequence_refs(
         }
         BoundExpr::Literal(_)
         | BoundExpr::BindSlot { .. }
+        | BoundExpr::RuntimeSlot { .. }
         | BoundExpr::Column { .. }
         | BoundExpr::AggregateRef(_) => {
             expr.clone()

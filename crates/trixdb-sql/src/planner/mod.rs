@@ -576,6 +576,45 @@ fn instantiate_expr(
         };
         return Ok(BoundExpr::Literal(normalized));
     }
+    if let BoundExpr::RuntimeSlot { slot, .. } = expr {
+        let resolved = match slot {
+            trixdb_ir::RuntimeSlot::User => Value::Varchar(config.user.clone()),
+            trixdb_ir::RuntimeSlot::UserId => {
+                let id = config
+                    .user
+                    .bytes()
+                    .fold(0_i64, |acc, b| (acc * 31 + i64::from(b)) % 60_000);
+                Value::Int64(100 + id)
+            }
+            trixdb_ir::RuntimeSlot::CurrentSchema => Value::Varchar(config.schema.clone()),
+            trixdb_ir::RuntimeSlot::SessionTimeZone => match &config.time_zone_region {
+                Some(region) => Value::Varchar(region.clone()),
+                None => {
+                    let minutes = config.time_zone_minutes;
+                    let sign = if minutes < 0 { '-' } else { '+' };
+                    let abs = minutes.unsigned_abs();
+                    Value::Varchar(format!("{sign}{:02}:{:02}", abs / 60, abs % 60))
+                }
+            },
+            trixdb_ir::RuntimeSlot::TimeZoneMinutes => {
+                Value::Int64(i64::from(config.time_zone_minutes))
+            }
+            trixdb_ir::RuntimeSlot::LastInsertId => {
+                Value::Int64(i64::try_from(config.last_insert_id).unwrap_or(i64::MAX))
+            }
+            trixdb_ir::RuntimeSlot::PreviousRowCount => Value::Int64(config.row_count),
+            trixdb_ir::RuntimeSlot::ClockMicros => {
+                Value::Timestamp(chrono::Utc::now().timestamp_micros())
+            }
+            trixdb_ir::RuntimeSlot::UserVariable(name) => {
+                crate::mysql_vars::user_variable(config, &name)
+            }
+            trixdb_ir::RuntimeSlot::SystemVariable(name) => {
+                crate::mysql_vars::system_variable(config, &name)?
+            }
+        };
+        return Ok(BoundExpr::Literal(resolved));
+    }
     let mapped = map_bound_children_pub(expr, |child| instantiate_expr(child, binds, config))?;
     Ok(match mapped {
         BoundExpr::Binary {

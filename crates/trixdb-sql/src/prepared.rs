@@ -51,21 +51,25 @@ pub struct Description {
     pub kind: StatementKind,
 }
 
-/// The compilation context a handle is valid in. Sessions must match on
-/// every field: dialect determines parsing and builtin semantics, schema
-/// resolves unqualified names, and the empty-string policy changes literal
-/// semantics.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// The unified compilation context a prepared handle or cached plan is valid in (G05.B).
+///
+/// Replaces the former split `ContextFingerprint` / `DialectFingerprint` with
+/// one immutable key covering every compilation-affecting session setting.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct ContextFingerprint {
     pub dialect: Dialect,
     pub schema: String,
     pub empty_string_as_null: bool,
     pub nls_date_format: Option<String>,
     pub nls_timestamp_format: Option<String>,
+    pub time_zone_minutes: i16,
+    pub time_zone_region: Option<String>,
+    pub routine_package: Option<String>,
+    pub semantics_version: u32,
 }
 
 impl ContextFingerprint {
-    /// Capture the unified binding fingerprint from a session configuration (G05).
+    /// Capture the unified binding fingerprint from a session configuration (G05.B).
     pub fn from_config(config: &crate::config::SessionConfig) -> Self {
         Self {
             dialect: config.dialect,
@@ -73,6 +77,25 @@ impl ContextFingerprint {
             empty_string_as_null: config.empty_string_as_null,
             nls_date_format: config.date_format.clone(),
             nls_timestamp_format: config.timestamp_format.clone(),
+            time_zone_minutes: config.time_zone_minutes,
+            time_zone_region: config.time_zone_region.clone(),
+            routine_package: config.routine_package.clone(),
+            semantics_version: crate::dialect::SEMANTICS_VERSION,
+        }
+    }
+
+    /// Convert to the crate-independent IR [`trixdb_ir::BindKey`].
+    pub fn to_bind_key(&self) -> trixdb_ir::BindKey {
+        trixdb_ir::BindKey {
+            dialect: self.dialect,
+            schema: self.schema.clone(),
+            empty_string_as_null: self.empty_string_as_null,
+            date_format: self.nls_date_format.clone(),
+            timestamp_format: self.nls_timestamp_format.clone(),
+            time_zone_minutes: self.time_zone_minutes,
+            time_zone_region: self.time_zone_region.clone(),
+            routine_package: self.routine_package.clone(),
+            semantics_version: self.semantics_version,
         }
     }
 }

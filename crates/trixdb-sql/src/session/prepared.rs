@@ -25,11 +25,15 @@ pub(crate) struct TextCacheEntry {
     /// Bound literals extracted when an exact text entry aliases a normalized template.
     norm_binds: Option<Arc<[Value]>>,
     usage: Option<Arc<QueryColumnUsage>>,
-    /// Plans are valid for one catalog generation and one current schema: the
-    /// same text names other objects where the schema differs (inside a stored
-    /// unit of another owner, after `ALTER SESSION SET CURRENT_SCHEMA`).
-    simple_plan: Option<(u64, Arc<str>, Arc<SimpleSelectPlan>)>,
-    logical_template: Option<(u64, Arc<str>, Option<Arc<CompiledQueryTemplate>>)>,
+    /// Plans are valid for one catalog generation and one unified
+    /// [`crate::prepared::ContextFingerprint`] (schema, dialect, empty-string
+    /// policy, NLS formats, time zone, package context).
+    simple_plan: Option<(u64, crate::prepared::ContextFingerprint, Arc<SimpleSelectPlan>)>,
+    logical_template: Option<(
+        u64,
+        crate::prepared::ContextFingerprint,
+        Option<Arc<CompiledQueryTemplate>>,
+    )>,
     tick: u64,
     estimated_bytes: usize,
 }
@@ -49,6 +53,8 @@ pub(crate) struct TextCache {
 impl TextCache {
     const MAX_ENTRIES: usize = 128;
     const MAX_BYTES: usize = 2 * 1024 * 1024;
+    const SIMPLE_PLAN_BYTES: usize = 1024;
+    const TEMPLATE_BYTES: usize = 2048;
 
     pub(super) fn new() -> Self {
         Self::default()
@@ -125,6 +131,7 @@ impl TextCache {
             existing.tick = tick;
             return text;
         }
+        self.total_bytes += estimated;
         self.norm_entries.insert(
             norm_sql.to_string(),
             TextCacheEntry {
@@ -138,16 +145,17 @@ impl TextCache {
                 estimated_bytes: estimated,
             },
         );
-        while self.norm_entries.len() > Self::MAX_ENTRIES {
-            let Some(victim) = self
+        while self.norm_entries.len() > Self::MAX_ENTRIES || self.total_bytes > Self::MAX_BYTES {
+            let Some((victim, bytes)) = self
                 .norm_entries
                 .iter()
                 .min_by_key(|(_, entry)| entry.tick)
-                .map(|(key, _)| key.clone())
+                .map(|(key, entry)| (key.clone(), entry.estimated_bytes))
             else {
                 break;
             };
             self.norm_entries.remove(&victim);
+            self.total_bytes = self.total_bytes.saturating_sub(bytes);
         }
         text
     }
@@ -264,16 +272,17 @@ impl TextCache {
         query: &sqlparser::ast::Query,
         layout: &crate::params::BindLayout,
         config: &SessionConfig,
-        generation: u64,
-        catalog: &crate::catalog::Catalog,
+        pinned: &crate::catalog::CatalogState,
     ) -> Option<Arc<SimpleSelectPlan>> {
+        let generation = pinned.generation();
+        let fp = crate::prepared::ContextFingerprint::from_config(config);
         let cached = self
             .entries
             .get(sql)
             .or_else(|| self.norm_entries.get(sql))
             .and_then(|entry| entry.simple_plan.clone());
-        if let Some((plan_generation, plan_schema, plan)) = cached {
-            if plan_generation == generation && *plan_schema == *config.schema {
+        if let Some((plan_generation, plan_fp, plan)) = cached {
+            if plan_generation == generation && plan_fp == fp {
                 self.touch(sql);
                 return Some(plan);
             }
@@ -282,10 +291,16 @@ impl TextCache {
                 entry.simple_plan = None;
             }
         }
-        let plan = compile_simple_select(query, &catalog.pin(), config, layout).map(Arc::new)?;
+        // Compile strictly against the caller's pinned catalog cut so the
+        // cached generation label always matches the compiled definitions (G05.B).
+        let plan = compile_simple_select(query, pinned, config, layout).map(Arc::new)?;
         self.compilations += 1;
         if let Some(entry) = self.entries.get_mut(sql).or_else(|| self.norm_entries.get_mut(sql)) {
-            entry.simple_plan = Some((generation, Arc::from(config.schema.as_str()), Arc::clone(&plan)));
+            if entry.simple_plan.is_none() {
+                entry.estimated_bytes += Self::SIMPLE_PLAN_BYTES;
+                self.total_bytes += Self::SIMPLE_PLAN_BYTES;
+            }
+            entry.simple_plan = Some((generation, fp, Arc::clone(&plan)));
         }
         Some(plan)
     }
@@ -294,15 +309,15 @@ impl TextCache {
         &mut self,
         sql: &str,
         generation: u64,
-        schema: &str,
+        fp: &crate::prepared::ContextFingerprint,
     ) -> Option<Option<Arc<CompiledQueryTemplate>>> {
         let cached = self
             .entries
             .get(sql)
             .or_else(|| self.norm_entries.get(sql))
             .and_then(|entry| entry.logical_template.clone());
-        if let Some((tpl_generation, tpl_schema, tpl)) = cached {
-            if tpl_generation == generation && *tpl_schema == *schema {
+        if let Some((tpl_generation, tpl_fp, tpl)) = cached {
+            if tpl_generation == generation && tpl_fp == *fp {
                 self.touch(sql);
                 return Some(tpl);
             }
@@ -318,12 +333,16 @@ impl TextCache {
         &mut self,
         sql: &str,
         generation: u64,
-        schema: &str,
+        fp: crate::prepared::ContextFingerprint,
         tpl: Option<Arc<CompiledQueryTemplate>>,
     ) {
         self.compilations += 1;
         if let Some(entry) = self.entries.get_mut(sql).or_else(|| self.norm_entries.get_mut(sql)) {
-            entry.logical_template = Some((generation, Arc::from(schema), tpl));
+            if entry.logical_template.is_none() && tpl.is_some() {
+                entry.estimated_bytes += Self::TEMPLATE_BYTES;
+                self.total_bytes += Self::TEMPLATE_BYTES;
+            }
+            entry.logical_template = Some((generation, fp, tpl));
         }
     }
 }
@@ -367,12 +386,12 @@ impl Session {
         sql: &str,
         query: &sqlparser::ast::Query,
         layout: &crate::params::BindLayout,
+        pinned: &crate::catalog::CatalogState,
     ) -> Option<Arc<SimpleSelectPlan>> {
         if self.instrumentation.controls.disable_cache || self.instrumentation.controls.generic_only
         {
             return None;
         }
-        let generation = self.engine.inner.catalog.generation();
         let instr = &self.instrumentation;
         // Compiled for the schema the statement is authorized on: the frame's.
         let rights = (!self.definer_frames.is_empty()).then(|| self.effective_rights());
@@ -381,14 +400,7 @@ impl Session {
             None => std::borrow::Cow::Borrowed(&self.config),
         };
         self.text_cache
-            .simple_plan(
-                sql,
-                query,
-                layout,
-                &config,
-                generation,
-                &self.engine.inner.catalog,
-            )
+            .simple_plan(sql, query, layout, &config, pinned)
             .inspect(|_| {
                 instr.stats.count(&instr.stats.simple_plan_cache_hits, 1);
             })

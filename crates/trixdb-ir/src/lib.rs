@@ -7,7 +7,11 @@
 //! enums: the single parser-to-IR conversion lives in expression binding, which
 //! rejects any operator the engine cannot evaluate.
 
+use std::collections::HashMap;
+use std::sync::Arc;
+
 use serde::{Deserialize, Serialize};
+use trixdb_core::{DataType, DbError, Dialect, Row, Value};
 
 /// Binary operators the engine evaluates. Comparisons and boolean connectives
 /// are included; anything else is rejected when the expression is bound.
@@ -151,4 +155,233 @@ pub trait SubqueryRunner: Send + Sync + std::fmt::Debug {
         outer: &trixdb_core::Row,
         sink: &mut dyn FnMut(trixdb_core::Row) -> Result<(), trixdb_core::DbError>,
     ) -> Result<(), trixdb_core::DbError>;
+}
+
+/// When an expression or runtime slot may be evaluated (G05).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum EvalTime {
+    /// Pure constant foldable at compile time.
+    Compile,
+    /// Captured once at statement execution boundary.
+    Execution,
+    /// Evaluated per row.
+    PerRow,
+    /// Non-deterministic or side-effecting (sequences, random).
+    Volatile,
+}
+
+/// Dynamic session values that must NEVER be folded into compiled literals (G05, D10).
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum RuntimeSlot {
+    /// Authenticated caller username (`USER`, `SESSION_USER`).
+    User,
+    /// Stable numeric user identifier (`UID`).
+    UserId,
+    /// Effective authorization schema (`CURRENT_SCHEMA`).
+    CurrentSchema,
+    /// Statement-boundary UTC clock in microseconds since Unix epoch.
+    ClockMicros,
+    /// Session time zone display string (`SESSIONTIMEZONE`).
+    SessionTimeZone,
+    /// Session time zone offset in minutes east of UTC.
+    TimeZoneMinutes,
+    /// `LAST_INSERT_ID()` value from previous auto-increment statement.
+    LastInsertId,
+    /// `ROW_COUNT()` value from previous statement.
+    PreviousRowCount,
+    /// MySQL session user variable (`@name`).
+    UserVariable(String),
+    /// MySQL system variable (`@@name`).
+    SystemVariable(String),
+}
+
+impl RuntimeSlot {
+    /// Return the SQL data type produced by evaluating this slot.
+    pub fn data_type(&self) -> DataType {
+        match self {
+            Self::User
+            | Self::CurrentSchema
+            | Self::SessionTimeZone
+            | Self::UserVariable(_)
+            | Self::SystemVariable(_) => DataType::Varchar { max_len: None },
+            Self::UserId | Self::TimeZoneMinutes | Self::LastInsertId | Self::PreviousRowCount => {
+                DataType::Int64
+            }
+            Self::ClockMicros => DataType::Timestamp {
+                precision: trixdb_core::DEFAULT_TIMESTAMP_PRECISION,
+            },
+        }
+    }
+
+    pub fn eval_time(&self) -> EvalTime {
+        EvalTime::Execution
+    }
+}
+
+/// Per-execution frame of dynamic session values populated once at the statement
+/// boundary (and freshly for nested calls). Prepared plans and `BoundExpr`
+/// trees never own a `RuntimeSlotFrame` (G05.C, D10).
+#[derive(Debug, Clone, Default)]
+pub struct RuntimeSlotFrame {
+    pub user: String,
+    pub user_id: i64,
+    pub current_schema: String,
+    pub clock_micros: i64,
+    pub session_time_zone: String,
+    pub time_zone_minutes: i16,
+    pub last_insert_id: i64,
+    pub previous_row_count: i64,
+    pub user_variables: HashMap<String, Value>,
+    pub system_variables: HashMap<String, Value>,
+}
+
+impl RuntimeSlotFrame {
+    /// Resolve a [`RuntimeSlot`] from this statement's captured frame.
+    pub fn resolve(&self, slot: &RuntimeSlot) -> Value {
+        match slot {
+            RuntimeSlot::User => Value::Varchar(self.user.clone()),
+            RuntimeSlot::UserId => Value::Int64(self.user_id),
+            RuntimeSlot::CurrentSchema => Value::Varchar(self.current_schema.clone()),
+            RuntimeSlot::ClockMicros => Value::Timestamp(self.clock_micros),
+            RuntimeSlot::SessionTimeZone => Value::Varchar(self.session_time_zone.clone()),
+            RuntimeSlot::TimeZoneMinutes => Value::Int64(i64::from(self.time_zone_minutes)),
+            RuntimeSlot::LastInsertId => Value::Int64(self.last_insert_id),
+            RuntimeSlot::PreviousRowCount => Value::Int64(self.previous_row_count),
+            RuntimeSlot::UserVariable(name) => self
+                .user_variables
+                .get(name)
+                .cloned()
+                .unwrap_or(Value::Null),
+            RuntimeSlot::SystemVariable(name) => self
+                .system_variables
+                .get(name)
+                .cloned()
+                .unwrap_or(Value::Null),
+        }
+    }
+}
+
+/// Unified borrowed expression evaluation context (Decision D10).
+///
+/// Replaces `aggregate_values: Option<&[Value]>` across scalar evaluation so
+/// `BoundExpr` trees stay immutable, parser-free, and reusable across sessions
+/// and executions without per-execution AST/template instantiation.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct EvalCtx<'a> {
+    /// Aggregate values computed for the current group, if evaluating post-aggregation.
+    pub aggregate_values: Option<&'a [Value]>,
+    /// Bind parameter values for the current execution (`BindSlot`).
+    pub binds: Option<&'a [Value]>,
+    /// Dynamic session slots captured once at the statement boundary (`RuntimeSlot`).
+    pub slots: Option<&'a RuntimeSlotFrame>,
+    /// Subquery / stored-function port for demand-driven evaluation (`ScalarSubquery`).
+    pub subquery_runner: Option<&'a dyn SubqueryRunner>,
+}
+
+impl<'a> EvalCtx<'a> {
+    pub const EMPTY: Self = Self {
+        aggregate_values: None,
+        binds: None,
+        slots: None,
+        subquery_runner: None,
+    };
+
+    #[inline]
+    pub fn from_aggregates(aggregate_values: Option<&'a [Value]>) -> Self {
+        Self {
+            aggregate_values,
+            ..Self::EMPTY
+        }
+    }
+
+    #[inline]
+    pub fn with_binds(mut self, binds: &'a [Value]) -> Self {
+        self.binds = Some(binds);
+        self
+    }
+
+    #[inline]
+    pub fn with_slots(mut self, slots: &'a RuntimeSlotFrame) -> Self {
+        self.slots = Some(slots);
+        self
+    }
+
+    #[inline]
+    pub fn with_subquery_runner(mut self, runner: &'a dyn SubqueryRunner) -> Self {
+        self.subquery_runner = Some(runner);
+        self
+    }
+
+    /// Resolve a bind parameter slot or return an explicit internal error.
+    #[inline]
+    pub fn bind(&self, index: usize) -> Result<&'a Value, DbError> {
+        self.binds
+            .and_then(|b| b.get(index))
+            .ok_or_else(|| DbError::Internal(format!("bind slot {index} out of bounds or unbound")))
+    }
+
+    /// Resolve a runtime slot from the execution frame.
+    #[inline]
+    pub fn slot(&self, slot: &RuntimeSlot) -> Result<Value, DbError> {
+        self.slots
+            .map(|frame| frame.resolve(slot))
+            .ok_or_else(|| {
+                DbError::Internal(format!(
+                    "runtime slot {slot:?} evaluated without a RuntimeSlotFrame"
+                ))
+            })
+    }
+
+    /// Evaluate a demand-driven scalar subquery slot.
+    #[inline]
+    pub fn eval_subquery(&self, slot: usize, outer: &Row) -> Result<Value, DbError> {
+        let runner = self.subquery_runner.ok_or_else(|| {
+            DbError::Internal(format!(
+                "scalar subquery slot {slot} reached evaluation without a SubqueryRunner"
+            ))
+        })?;
+        runner.scalar(slot, outer)
+    }
+}
+
+/// Object or negative-resolution dependency recorded during binding (G05.B).
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct ObjectVersion {
+    pub schema: String,
+    pub name: String,
+    /// `None` denotes negative resolution (guards against shadowing by a later CREATE).
+    pub object_id: Option<u32>,
+    pub definition_version: u64,
+}
+
+/// Immutable binding environment key shared by prepared handles and plan caches (G05.B).
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct BindKey {
+    pub dialect: Dialect,
+    pub schema: String,
+    pub empty_string_as_null: bool,
+    pub date_format: Option<String>,
+    pub timestamp_format: Option<String>,
+    pub time_zone_minutes: i16,
+    pub time_zone_region: Option<String>,
+    pub routine_package: Option<String>,
+    pub semantics_version: u32,
+}
+
+/// Complete validity proof checked against the execution's pinned catalog cut (G05.B).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Validity {
+    pub engine_id: u64,
+    pub bind: BindKey,
+    pub catalog_generation: u64,
+    pub objects: Arc<[ObjectVersion]>,
+}
+
+impl Validity {
+    #[inline]
+    pub fn matches(&self, engine_id: u64, bind: &BindKey, pinned_generation: u64) -> bool {
+        self.engine_id == engine_id
+            && self.catalog_generation == pinned_generation
+            && self.bind == *bind
+    }
 }

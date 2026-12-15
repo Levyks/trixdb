@@ -77,27 +77,6 @@ impl DialectSemantics {
 
 /// Compilation-relevant fingerprint of a session configuration. Two sessions
 /// with equal fingerprints compile identically; any difference — including
-/// future collation, time zone or mode options — must be added here and in
-/// the comparison before artifacts may be shared.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub struct DialectFingerprint {
-    pub dialect: Dialect,
-    /// Normalized (canonical) default schema.
-    pub schema: String,
-    pub empty_string_as_null: bool,
-    pub semantics_version: u32,
-}
-
-impl crate::SessionConfig {
-    /// Fingerprint capturing every compilation-relevant configuration input.
-    /// Mutable autocommit is transaction state, not compilation input, and is
-    /// deliberately excluded.
-    pub fn fingerprint(&self) -> DialectFingerprint {
-        DialectFingerprint {
-            dialect: self.dialect,
-            schema: crate::ident::fold_unquoted(&self.schema, self.dialect),
-            empty_string_as_null: self.empty_string_as_null,
-            semantics_version: SEMANTICS_VERSION,
-        }
-    }
-}
+/// Semantics version for the unified [`crate::prepared::ContextFingerprint`] /
+/// [`trixdb_ir::BindKey`] (G05). `DialectFingerprint` has been retired so one
+/// dependency key governs both prepared handles and plan caches.

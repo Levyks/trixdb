@@ -6,8 +6,7 @@
 //! A failing trigger fails the triggering statement, whose own changes the
 //! engine then undoes.
 
-use std::collections::HashMap;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::Arc;
 
 use trixdb_core::{DbError, Value};
 use trixdb_storage::Transaction;
@@ -32,21 +31,10 @@ pub(crate) trait TriggerDriver {
     ) -> Result<Option<Vec<(String, Value)>>, DbError>;
 }
 
-/// Parsed trigger headers by `CREATE` text, so a statement parses each source
-/// once rather than once per row.
-fn parse_cached(source: &str) -> Result<Arc<TriggerHeader>, DbError> {
-    static CACHE: OnceLock<Mutex<HashMap<String, Arc<TriggerHeader>>>> = OnceLock::new();
-    let cache = CACHE.get_or_init(Default::default);
-    if let Some(found) = cache.lock().unwrap().get(source) {
-        return Ok(found.clone());
-    }
-    let header = Arc::new(crate::plsql::parse_trigger(source)?);
-    let mut cache = cache.lock().unwrap();
-    if cache.len() > 1024 {
-        cache.clear();
-    }
-    cache.insert(source.to_string(), header.clone());
-    Ok(header)
+/// Parse one trigger header without process-global mutable cache state (G05, CONTRACT).
+/// Catalog-owned pre-parsed trigger definitions live on `CatalogState` (G13).
+fn parse_header(source: &str) -> Result<Arc<TriggerHeader>, DbError> {
+    Ok(Arc::new(crate::plsql::parse_trigger(source)?))
 }
 
 /// The triggers defined on one table and the driver that runs them.
@@ -71,7 +59,7 @@ impl<'a> TableTriggers<'a> {
             .program_units()
             .filter(|unit| unit.kind == ProgramUnitKind::Trigger)
         {
-            let header = parse_cached(&unit.source)?;
+            let header = parse_header(&unit.source)?;
             let (schema, name) = match header.table.as_slice() {
                 [name] => (unit.schema.as_str(), name.as_str()),
                 [schema, name] => (schema.as_str(), name.as_str()),

@@ -120,3 +120,73 @@ fn cross_session_prepared_handle_does_not_inherit_creator_user() {
     assert_eq!(r1.values, vec![Value::Varchar("U1".into())]);
     assert_eq!(r2.values, vec![Value::Varchar("U2".into())]);
 }
+
+#[test]
+fn oracle_current_schema_switch_and_time_zone_invalidation() {
+    let engine = Engine::in_memory().unwrap();
+    let mut s = engine.session(SessionConfig::oracle());
+    s.execute("CREATE USER sch_a IDENTIFIED BY \"pa\"", &[]).unwrap();
+    s.execute("CREATE USER sch_b IDENTIFIED BY \"pb\"", &[]).unwrap();
+    s.execute("ALTER SESSION SET CURRENT_SCHEMA = sch_a", &[]).unwrap();
+    s.execute("CREATE TABLE t (id NUMBER PRIMARY KEY, tag VARCHAR2(16))", &[]).unwrap();
+    s.execute("INSERT INTO t VALUES (1, 'A')", &[]).unwrap();
+    s.execute("ALTER SESSION SET CURRENT_SCHEMA = sch_b", &[]).unwrap();
+    s.execute("CREATE TABLE t (id NUMBER PRIMARY KEY, tag VARCHAR2(16))", &[]).unwrap();
+    s.execute("INSERT INTO t VALUES (1, 'B')", &[]).unwrap();
+    s.commit().unwrap();
+
+    // A -> B -> A with identical text and parameters
+    s.execute("ALTER SESSION SET CURRENT_SCHEMA = sch_a", &[]).unwrap();
+    let ra1 = s.query("SELECT tag FROM t WHERE id = :1", &[Value::Int64(1)]).unwrap().next_row().unwrap().unwrap();
+    assert_eq!(ra1.values, vec![Value::Varchar("A".into())]);
+    s.execute("ALTER SESSION SET CURRENT_SCHEMA = sch_b", &[]).unwrap();
+    let rb = s.query("SELECT tag FROM t WHERE id = :1", &[Value::Int64(1)]).unwrap().next_row().unwrap().unwrap();
+    assert_eq!(rb.values, vec![Value::Varchar("B".into())]);
+    s.execute("ALTER SESSION SET CURRENT_SCHEMA = sch_a", &[]).unwrap();
+    let ra2 = s.query("SELECT tag FROM t WHERE id = :1", &[Value::Int64(1)]).unwrap().next_row().unwrap().unwrap();
+    assert_eq!(ra2.values, vec![Value::Varchar("A".into())]);
+
+    // TIME_ZONE change produces typed StaleStatement(ContextChanged)
+    let handle = s.prepare("SELECT tag FROM t WHERE id = :1").unwrap();
+    s.execute("ALTER SESSION SET TIME_ZONE = '+03:00'", &[]).unwrap();
+    let err = s.execute_prepared(&handle, &[Value::Int64(1)]).unwrap_err();
+    assert!(matches!(
+        err,
+        trixdb_core::DbError::StaleStatement(trixdb_core::StaleReason::ContextChanged)
+    ));
+}
+
+#[test]
+fn shared_prepared_handle_evaluates_runtime_slots_per_session() {
+    let engine = Engine::in_memory().unwrap();
+    let mut admin = engine.session(SessionConfig::oracle());
+    admin.execute("CREATE TABLE shared_t (id NUMBER PRIMARY KEY)", &[]).unwrap();
+    admin.execute("INSERT INTO shared_t VALUES (1)", &[]).unwrap();
+    admin.execute("CREATE USER s1_u IDENTIFIED BY \"p1\"", &[]).unwrap();
+    admin.execute("CREATE USER s2_u IDENTIFIED BY \"p2\"", &[]).unwrap();
+    admin.execute("GRANT CREATE SESSION TO s1_u", &[]).unwrap();
+    admin.execute("GRANT CREATE SESSION TO s2_u", &[]).unwrap();
+    admin.execute("GRANT SELECT ON shared_t TO s1_u", &[]).unwrap();
+    admin.execute("GRANT SELECT ON shared_t TO s2_u", &[]).unwrap();
+    admin.commit().unwrap();
+
+    let mut cfg1 = SessionConfig::oracle();
+    cfg1.schema = "DEFAULT".into();
+    let mut s1 = engine.open_authenticated(engine.authenticate("S1_U", "p1").unwrap(), cfg1).unwrap();
+    let mut cfg2 = SessionConfig::oracle();
+    cfg2.schema = "DEFAULT".into();
+    let mut s2 = engine.open_authenticated(engine.authenticate("S2_U", "p2").unwrap(), cfg2).unwrap();
+
+    // s1 prepares the handle; s2 executes the exact same handle and sees S2_U, never S1_U!
+    let shared_stmt = s1.prepare("SELECT USER, id FROM shared_t WHERE id = :1").unwrap();
+    let r1 = match s1.execute_prepared(&shared_stmt, &[Value::Int64(1)]).unwrap().outcome {
+        trixdb_sql::prepared::Outcome::Rows(mut c) => c.next_row().unwrap().unwrap(),
+        _ => panic!("expected rows"),
+    };
+    let r2 = match s2.execute_prepared(&shared_stmt, &[Value::Int64(1)]).unwrap().outcome {
+        trixdb_sql::prepared::Outcome::Rows(mut c) => c.next_row().unwrap().unwrap(),
+        _ => panic!("expected rows"),
+    };
+    assert_eq!(r1.values[0], Value::Varchar("S1_U".into()));
+    assert_eq!(r2.values[0], Value::Varchar("S2_U".into()));
+}
