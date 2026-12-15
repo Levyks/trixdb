@@ -2332,7 +2332,7 @@ impl SystemRelationProvider for OracleSystemRelations {
     fn resolve(
         &self,
         parts: &[String],
-        _session: &crate::config::SessionConfig,
+        _session: &crate::config::LanguageState,
     ) -> Option<ResolvedSystemRelation> {
         let name = match parts {
             [name] => name.clone(),
@@ -2349,13 +2349,9 @@ impl SystemRelationProvider for OracleSystemRelations {
 
 /// The recorded value of an `ALTER SESSION SET` parameter, else its default.
 fn session_param<'a>(
-    session: &'a crate::config::SessionConfig,
+    session: &'a crate::config::LanguageState,
     name: &str,
     default: &'a str,
 ) -> &'a str {
-    session
-        .session_params
-        .get(name)
-        .map(String::as_str)
-        .unwrap_or(default)
+    session.display_parameter(name).unwrap_or(default)
 }

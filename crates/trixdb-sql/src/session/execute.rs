@@ -6,7 +6,7 @@ use sqlparser::ast::Statement;
 use trixdb_core::{ColumnMeta, DataType, DbError, Row, Value};
 use trixdb_storage::Transaction;
 
-use crate::config::SessionConfig;
+use crate::config::LanguageState;
 use crate::ddl::{
     create_index, create_sequence, create_view, drop_object, truncate_table_partitions,
 };
@@ -34,6 +34,23 @@ pub(crate) enum DoneOutput {
         rows: Vec<Row>,
     },
     Affected(u64),
+    /// Mutation completion carrying matched/changed counts when the
+    /// frontend distinguishes them (G17.C).
+    Write {
+        affected: u64,
+        matched: Option<u64>,
+        changed: Option<u64>,
+    },
+}
+
+impl DoneOutput {
+    pub(crate) fn affected(&self) -> Option<u64> {
+        match self {
+            Self::Affected(n) => Some(*n),
+            Self::Write { affected, .. } => Some(*affected),
+            Self::Rows { .. } => None,
+        }
+    }
 }
 
 pub(crate) enum StatementOutput {
@@ -67,7 +84,7 @@ pub(crate) struct PreparedQuery<'a> {
 /// session configuration and the transaction-pinned catalog cut.
 pub(crate) struct StatementEnv<'a> {
     pub(crate) engine: &'a Engine,
-    pub(crate) config: &'a SessionConfig,
+    pub(crate) config: &'a LanguageState,
     pub(crate) catalog: &'a crate::catalog::CatalogState,
     /// The pinned catalog cut as an Arc: scalar-subquery evaluation operators
     /// are 'static and capture this for runtime re-planning.
@@ -93,7 +110,7 @@ pub(crate) struct StatementEnv<'a> {
 impl<'a> StatementEnv<'a> {
     /// The same environment with another session configuration (the schema of
     /// a stored unit's frame). The trigger nesting depth carries over.
-    fn with_config<'b>(&'b self, config: &'b SessionConfig) -> StatementEnv<'b> {
+    fn with_config<'b>(&'b self, config: &'b LanguageState) -> StatementEnv<'b> {
         StatementEnv {
             engine: self.engine,
             config,
@@ -231,7 +248,9 @@ impl crate::plsql::PlsqlHost for TriggerHost<'_, '_> {
     ) -> Result<(Vec<ColumnMeta>, Vec<Row>), DbError> {
         match self.run(sql, binds)? {
             StatementOutput::Done(DoneOutput::Rows { schema, rows }) => Ok((schema, rows)),
-            StatementOutput::Done(DoneOutput::Affected(_)) => Ok((Vec::new(), Vec::new())),
+            StatementOutput::Done(DoneOutput::Affected(_) | DoneOutput::Write { .. }) => {
+                Ok((Vec::new(), Vec::new()))
+            }
             StatementOutput::Stream {
                 mut exec, schema, ..
             } => {
@@ -247,6 +266,7 @@ impl crate::plsql::PlsqlHost for TriggerHost<'_, '_> {
     fn execute_sql(&mut self, sql: &str, binds: &[Value]) -> Result<u64, DbError> {
         match self.run(sql, binds)? {
             StatementOutput::Done(DoneOutput::Affected(n)) => Ok(n),
+            StatementOutput::Done(DoneOutput::Write { affected, .. }) => Ok(affected),
             StatementOutput::Done(DoneOutput::Rows { rows, .. }) => Ok(rows.len() as u64),
             StatementOutput::Stream { mut exec, .. } => {
                 let mut n = 0;
@@ -290,7 +310,7 @@ impl crate::plsql::PlsqlHost for TriggerHost<'_, '_> {
 /// One statement-boundary snapshot of dynamic session values. Prepared
 /// instantiation and nested trigger statements both call this so `USER`,
 /// `LAST_INSERT_ID` and the statement clock do not move mid-statement.
-pub(crate) fn capture_runtime_frame(config: &SessionConfig) -> trixdb_ir::RuntimeSlotFrame {
+pub(crate) fn capture_runtime_frame(config: &LanguageState) -> trixdb_ir::RuntimeSlotFrame {
     let user_id = 100
         + config
             .user
@@ -306,20 +326,14 @@ pub(crate) fn capture_runtime_frame(config: &SessionConfig) -> trixdb_ir::Runtim
         }
     };
     let mut user_variables = std::collections::HashMap::new();
-    let mut system_variables = std::collections::HashMap::new();
-    for (name, text) in &config.session_params {
+    for (name, value) in &config.user_variables {
         if let Some(variable) = name.strip_prefix('@') {
-            user_variables.insert(
-                variable.to_string(),
-                crate::mysql_vars::decode_user_variable(text),
-            );
-        } else {
-            let value = text
-                .parse::<i64>()
-                .map(trixdb_core::Value::Int64)
-                .unwrap_or_else(|_| trixdb_core::Value::Varchar(text.clone()));
-            system_variables.insert(name.clone(), value);
+            user_variables.insert(variable.to_string(), value.clone());
         }
+    }
+    let mut system_variables = std::collections::HashMap::new();
+    for (name, value) in &config.system_variables {
+        system_variables.insert(name.clone(), value.clone());
     }
     trixdb_ir::RuntimeSlotFrame {
         user: config.user.clone(),
@@ -345,7 +359,7 @@ impl Session {
         // Anonymous PL/SQL blocks route to the procedural executor before any
         // SQL parsing â€” DECLARE/BEGIN never reach sqlparser. Oracle dialect
         // only; the detection is lexical (first significant word).
-        if matches!(self.config.dialect, trixdb_core::Dialect::Oracle) {
+        if matches!(self.language.dialect, trixdb_core::Dialect::Oracle) {
             if crate::plsql::is_plsql_block(sql) {
                 return self.execute_admitted_block(sql, binds, None);
             }
@@ -353,7 +367,7 @@ impl Session {
                 return self.execute_admitted_block(&block, binds, crate::plsql::call_target(sql));
             }
         }
-        if matches!(self.config.dialect, trixdb_core::Dialect::MySql)
+        if matches!(self.language.dialect, trixdb_core::Dialect::MySql)
             && let Some(execution) = self.try_mysql_session_statement(sql)?
         {
             return Ok(execution);
@@ -377,7 +391,7 @@ impl Session {
         let status = crate::prepared::SessionStatus {
             in_transaction: self.txn.is_some(),
             autocommit: self.effective_autocommit(),
-            warning_count: 0,
+            warning_count: self.language.warning_count,
         };
         let outcome = match result {
             StatementOutput::Stream {
@@ -396,6 +410,23 @@ impl Session {
                         affected,
                         matched: None,
                         changed: None,
+                        generated_id: self.sequence_currval.generated_id.take(),
+                        outputs: Vec::new(),
+                    })
+                } else {
+                    crate::prepared::Outcome::Command
+                }
+            }
+            StatementOutput::Done(DoneOutput::Write {
+                affected,
+                matched,
+                changed,
+            }) => {
+                if parsed.is_dml() {
+                    crate::prepared::Outcome::Mutation(crate::prepared::MutationResult {
+                        affected,
+                        matched,
+                        changed,
                         generated_id: self.sequence_currval.generated_id.take(),
                         outputs: Vec::new(),
                     })
@@ -458,9 +489,11 @@ impl Session {
             StatementOutput::Done(DoneOutput::Rows { schema, rows }) => {
                 Ok(crate::prepared::QueryCursor::from_parts(schema, rows))
             }
-            StatementOutput::Done(DoneOutput::Affected(_)) => Err(DbError::Internal(
-                "SELECT execution produced a mutation completion".into(),
-            )),
+            StatementOutput::Done(DoneOutput::Affected(_) | DoneOutput::Write { .. }) => {
+                Err(DbError::Internal(
+                    "SELECT execution produced a mutation completion".into(),
+                ))
+            }
         }
     }
 
@@ -499,15 +532,15 @@ impl Session {
             if binds.is_empty()
                 && let Some((norm_sql, norm_binds)) = crate::session::prepared::try_normalize_literals(
                     sql,
-                    self.config.dialect,
-                    self.config.empty_string_as_null,
+                    self.language.dialect,
+                    self.language.empty_string_as_null,
                 )
             {
                 self.repair_pending_statement()?;
                 let (parsed, norm_text) = if let Some(hit) = self.text_cache.probe_norm(&norm_sql) {
                     hit
                 } else {
-                    let parsed = Arc::new(crate::parser::parse_statement(&norm_sql, self.config.dialect)?);
+                    let parsed = Arc::new(crate::parser::parse_statement(&norm_sql, self.language.dialect)?);
                     let text = if parsed.account.is_none() {
                         self.text_cache.insert_norm(&norm_sql, &parsed)
                     } else {
@@ -702,7 +735,7 @@ impl Session {
                         ) => {}
                         sqlparser::ast::TransactionMode::AccessMode(
                             sqlparser::ast::TransactionAccessMode::ReadOnly,
-                        ) if self.config.dialect == trixdb_core::Dialect::Oracle => {
+                        ) if self.language.dialect == trixdb_core::Dialect::Oracle => {
                             read_only = true;
                         }
                         sqlparser::ast::TransactionMode::IsolationLevel(level) => match level {
@@ -710,7 +743,7 @@ impl Session {
                                 requested_iso = Some(IsolationLevel::ReadCommitted);
                             }
                             sqlparser::ast::TransactionIsolationLevel::Serializable
-                                if self.config.dialect == trixdb_core::Dialect::Oracle =>
+                                if self.language.dialect == trixdb_core::Dialect::Oracle =>
                             {
                                 requested_iso = Some(IsolationLevel::Snapshot);
                             }
@@ -795,7 +828,7 @@ impl Session {
                         &snapshot,
                         snapshot_seq,
                         &pinned,
-                        &self.config,
+                        &self.language,
                         binds,
                         Some(&self.instrumentation),
                         &cancel,
@@ -815,6 +848,7 @@ impl Session {
                                     crate::prepared::CursorCancelGuard::new(
                                         self.cancel_handle.clone(),
                                         flag,
+                                        &self.cursor_registry,
                                     )
                                 });
                                 StatementOutput::Stream {
@@ -834,6 +868,11 @@ impl Session {
         if scope_was_idle && self.txn_scope.is_idle() {
             self.enter_implicit_scope();
         }
+        // Statement boundary through the authoritative TxnState model: READ
+        // COMMITTED records its statement cut refresh, snapshot holds its
+        // transaction cut. A failed statement later records StatementFailed.
+        self.txn_scope
+            .apply_event(trixdb_core::TxnEvent::StatementStart)?;
 
         // Oracle DDL performs an implicit commit before and after the DDL
         // statement. Start the DDL in a fresh transaction so a later rollback
@@ -887,7 +926,7 @@ impl Session {
                 .or_else(|| self.simple_plan_cached(sql, query, &parsed.bind_layout, &cut_pin)),
             _ => None,
         };
-        let fp = crate::prepared::ContextFingerprint::from_config(&self.config);
+        let fp = crate::prepared::ContextFingerprint::from_config(&self.language);
         let (logical_template, compile_template) = match &parsed.statement {
             Statement::Query(_) => {
                 if is_prepared {
@@ -987,7 +1026,7 @@ impl Session {
                 let pending_stat_churn = &self.pending_stat_churn;
                 let env = StatementEnv {
                     engine: &self.engine,
-                    config: &self.config,
+                    config: &self.language,
                     catalog: &pinned,
                     catalog_pin: &pinned,
                     cancel: cancel.clone(),
@@ -1038,7 +1077,7 @@ impl Session {
                 self.text_cache.set_logical_template(
                     sql,
                     pinned.generation(),
-                    crate::prepared::ContextFingerprint::from_config(&self.config),
+                    crate::prepared::ContextFingerprint::from_config(&self.language),
                     compiled_tpl,
                 );
             }
@@ -1109,9 +1148,12 @@ impl Session {
                     // A row of a batch publishes nothing: the batch publishes
                     // its total once, the same way on every path.
                     if inherited.is_none() {
-                        self.config.row_count = match &result {
+                        self.language.row_count = match &result {
                             StatementOutput::Done(DoneOutput::Affected(n)) => {
                                 i64::try_from(*n).unwrap_or(i64::MAX)
+                            }
+                            StatementOutput::Done(DoneOutput::Write { affected, .. }) => {
+                                i64::try_from(*affected).unwrap_or(i64::MAX)
                             }
                             _ => -1,
                         };
@@ -1126,6 +1168,7 @@ impl Session {
                         *slot = Some(crate::prepared::CursorCancelGuard::new(
                             self.cancel_handle.clone(),
                             flag,
+                            &self.cursor_registry,
                         ));
                         slot_guard.disarm();
                     }
@@ -1151,6 +1194,9 @@ impl Session {
                     continue;
                 }
                 Err(error) => {
+                    let _ = self
+                        .txn_scope
+                        .apply_event(trixdb_core::TxnEvent::StatementFailed);
                     if is_ddl {
                         self.discard_ddl_private_txn();
                         return Err(error);
@@ -1256,7 +1302,7 @@ impl Session {
                 "prepared statement belongs to a different engine; forked template children and other databases must prepare their own handles".into(),
             ));
         }
-        if compiled.fingerprint != crate::prepared::ContextFingerprint::from_config(&self.config) {
+        if compiled.fingerprint != crate::prepared::ContextFingerprint::from_config(&self.language) {
             return Err(DbError::StaleStatement(
                 trixdb_core::StaleReason::ContextChanged,
             ));
@@ -1317,7 +1363,7 @@ impl Session {
         let status = crate::prepared::SessionStatus {
             in_transaction: self.txn.is_some(),
             autocommit: self.effective_autocommit(),
-            warning_count: 0,
+            warning_count: self.language.warning_count,
         };
         let outcome = match result {
             StatementOutput::Stream {
@@ -1337,6 +1383,23 @@ impl Session {
                         affected,
                         matched: None,
                         changed: None,
+                        generated_id: self.sequence_currval.generated_id.take(),
+                        outputs: Vec::new(),
+                    })
+                }
+                _ => crate::prepared::Outcome::Command,
+            },
+            StatementOutput::Done(DoneOutput::Write {
+                affected,
+                matched,
+                changed,
+            }) => match stmt.describe().kind {
+                crate::prepared::StatementKind::Mutation
+                | crate::prepared::StatementKind::MutationReturning => {
+                    crate::prepared::Outcome::Mutation(crate::prepared::MutationResult {
+                        affected,
+                        matched,
+                        changed,
                         generated_id: self.sequence_currval.generated_id.take(),
                         outputs: Vec::new(),
                     })
@@ -1470,6 +1533,7 @@ impl Session {
         Ok((
             match output {
                 StatementOutput::Done(DoneOutput::Affected(affected)) => affected,
+                StatementOutput::Done(DoneOutput::Write { affected, .. }) => affected,
                 _ => 0,
             },
             generated,
@@ -1480,7 +1544,7 @@ impl Session {
     /// published once. `ROW_COUNT` is the batch's total and `LAST_INSERT_ID`
     /// the first id the batch generated.
     fn publish_batch_status(&mut self, affected: u64, first_generated: Option<u64>) {
-        self.config.row_count = i64::try_from(affected).unwrap_or(i64::MAX);
+        self.language.row_count = i64::try_from(affected).unwrap_or(i64::MAX);
         if let Some(id) = first_generated {
             self.publish_last_insert_id(id);
         }
@@ -1490,13 +1554,13 @@ impl Session {
     /// values evaluate through [`trixdb_ir::RuntimeSlot::LastInsertId`] at
     /// execution time rather than being baked into cached plans (G05.B/C).
     fn publish_last_insert_id(&mut self, id: u64) {
-        self.config.last_insert_id = id;
+        self.language.last_insert_id = id;
     }
 
     /// Capture the per-execution dynamic session slot frame once at the
     /// statement boundary (G05.C, D10).
     pub(crate) fn capture_runtime_slots(&self) -> trixdb_ir::RuntimeSlotFrame {
-        capture_runtime_frame(&self.config)
+        capture_runtime_frame(&self.language)
     }
 
     fn execute_batch(
@@ -1592,7 +1656,7 @@ impl Session {
             // statement scope instead of a full prepared dispatch per row.
             // Eligibility is exact; every other shape falls back to per-row
             // dispatch.
-            let has_triggers = crate::trigger::any_triggers(&pinned);
+            let has_triggers = self.engine.inner.trigger_index.any(&pinned);
             let insert_ast = match &stmt.inner.parsed.statement {
                 Statement::Insert(insert) if !has_triggers && batch_insert_eligible(insert) => {
                     Some(insert.clone())
@@ -1728,7 +1792,7 @@ impl Session {
             self.authorize(permit, &pinned, parsed)
                 .map_err(|error| crate::prepared::BatchFailure { row: 0, error })?;
         }
-        let program = crate::dml::InsertProgram::compile(&pinned, &self.config, insert).map_err(
+        let program = crate::dml::InsertProgram::compile(&pinned, &self.language, insert).map_err(
             |error| crate::prepared::BatchFailure { row: 0, error },
         )?;
         // Hidden rowids allocate in one block for the whole batch, exactly as
@@ -1756,7 +1820,7 @@ impl Session {
             && let Some(batch_cells) = compile_batch_insert_cells(
                 insert,
                 program.target_columns.len(),
-                &self.config,
+                &self.language,
                 layout,
             )
         {
@@ -1764,7 +1828,7 @@ impl Session {
             let mut constraints = crate::constraints::Statement::new(&pinned, &program.table)
                 .map_err(|error| crate::prepared::BatchFailure { row: 0, error })?;
             let has_partitions = program.table.partition.is_some();
-            let empty_as_null = self.config.empty_string_as_null;
+            let empty_as_null = self.language.empty_string_as_null;
             let mut input: Vec<InputCell> = Vec::with_capacity(batch_cells.len());
             let mut assign_buf: Vec<InputCell> = Vec::new();
             let mut row_buf: Vec<Value> = Vec::new();
@@ -1833,22 +1897,18 @@ impl Session {
                         &mut row_buf,
                     )?;
                     let txn = self.txn.as_mut().expect("batch transaction ensured");
-                    let partition = crate::rowstore::find_or_create_partition(
+                    crate::dml::insert_row_effects_parts(
                         txn,
                         &self.engine.inner.storage,
                         &pinned,
                         self.engine.inner.catalog.as_ref(),
                         &program.table,
                         &row_buf,
-                    )?;
-                    constraints.row_written(&row_buf)?;
-                    trixdb_executor::publish_visible_row_with_scratch(
-                        txn,
-                        &pinned,
-                        &program.table,
-                        partition.id,
-                        &row_buf,
-                        &mut write_scratch,
+                        false,
+                        0,
+                        None,
+                        &mut constraints,
+                        Some(&mut write_scratch),
                     )?;
                     constraints.finish(txn, &cancel)
                 })();
@@ -1976,7 +2036,7 @@ impl Session {
         // the row boundary. Sequence identities resolve once per row here â€”
         // binding rebuilds the tree per row â€” and allocation still happens
         // exactly once per row in first-use order (Q2.2).
-        let mut binder = crate::expr::Binder::new(args, &self.config, layout);
+        let mut binder = crate::expr::Binder::new(args, &self.language, layout);
         binder.allow_sequence_refs = true;
         let empty_scope = crate::expr::Scope::default();
         let mut cells: Vec<Option<crate::expr::BoundExpr>> = Vec::with_capacity(ast_row.content.len());
@@ -2029,21 +2089,18 @@ impl Session {
                 &mut self.sequence_currval,
             )?;
         let txn = self.txn.as_mut().expect("batch transaction ensured");
-        let partition = crate::rowstore::find_or_create_partition(
+        crate::dml::insert_row_effects_parts(
             txn,
             &self.engine.inner.storage,
             pinned,
             self.engine.inner.catalog.as_ref(),
             &program.table,
             &row,
-        )?;
-        constraints.row_written(&row)?;
-        trixdb_executor::publish_visible_row(
-            txn,
-            pinned,
-            &program.table,
-            partition.id,
-            &row,
+            false,
+            0,
+            None,
+            constraints,
+            None,
         )?;
         Ok(())
     }
@@ -2099,6 +2156,7 @@ impl Session {
             triggers: Some(&triggers),
             fault_row: (env.trigger_depth.get() == 0).then_some(&env.fault_row),
             rights: authorized.context(),
+            trigger_index: &engine.inner.trigger_index,
         };
         match parsed.extension.as_deref() {
             Some(StatementExtension::Ddl(command)) => {
@@ -2452,10 +2510,21 @@ impl Session {
                 ))
             }
             Statement::Insert(statement)
-                if instead_of_targets(catalog_state, config, statement)?.is_some() =>
+                if instead_of_targets(
+                    catalog_state,
+                    config,
+                    statement,
+                    &engine.inner.trigger_index,
+                )?
+                .is_some() =>
             {
-                let (view_schema, view_name) = instead_of_targets(catalog_state, config, statement)?
-                    .expect("checked above");
+                let (view_schema, view_name) = instead_of_targets(
+                    catalog_state,
+                    config,
+                    statement,
+                    &engine.inner.trigger_index,
+                )?
+                .expect("checked above");
                 let affected = instead_of_insert(
                     env,
                     &triggers,
@@ -2486,7 +2555,7 @@ impl Session {
                 ))
             }
             Statement::Update(statement) => {
-                let (table_id, affected) = update_tracked(
+                let (table_id, counts) = update_tracked(
                     txn,
                     &write_env,
                     config,
@@ -2494,14 +2563,18 @@ impl Session {
                     statement,
                     sequence_currval,
                 )?;
-                stat_churn_out.push((table_id, affected));
+                stat_churn_out.push((table_id, counts.affected));
                 Ok((
-                    StatementOutput::Done(DoneOutput::Affected(affected)),
+                    StatementOutput::Done(DoneOutput::Write {
+                        affected: counts.affected,
+                        matched: Some(counts.matched),
+                        changed: Some(counts.changed),
+                    }),
                     Vec::new(),
                 ))
             }
             Statement::Delete(statement) => {
-                let (table_id, affected) = delete_tracked(
+                let (table_id, counts) = delete_tracked(
                     txn,
                     catalog_state,
                     config,
@@ -2514,11 +2587,16 @@ impl Session {
                         env.rc_retry.as_ref(),
                     )),
                     Some(&triggers),
+                    Some(&engine.inner.trigger_index),
                     authorized.context(),
                 )?;
-                stat_churn_out.push((table_id, affected));
+                stat_churn_out.push((table_id, counts.affected));
                 Ok((
-                    StatementOutput::Done(DoneOutput::Affected(affected)),
+                    StatementOutput::Done(DoneOutput::Write {
+                        affected: counts.affected,
+                        matched: Some(counts.matched),
+                        changed: Some(counts.changed),
+                    }),
                     Vec::new(),
                 ))
             }
@@ -2906,7 +2984,7 @@ enum BatchInsertCell {
 fn compile_batch_insert_cells(
     insert: &sqlparser::ast::Insert,
     target_width: usize,
-    config: &SessionConfig,
+    config: &LanguageState,
     layout: &crate::params::BindLayout,
 ) -> Option<Vec<BatchInsertCell>> {
     let source = insert.source.as_ref()?;
@@ -2995,10 +3073,11 @@ fn lock_new_writes(
 /// The view an `INSERT` targets when an `INSTEAD OF INSERT` trigger handles it.
 fn instead_of_targets(
     catalog: &crate::catalog::CatalogState,
-    config: &SessionConfig,
+    config: &LanguageState,
     insert: &sqlparser::ast::Insert,
+    trigger_index: &crate::trigger::TriggerIndex,
 ) -> Result<Option<(String, String)>, DbError> {
-    if !crate::trigger::any_triggers(catalog) {
+    if !trigger_index.any(catalog) {
         return Ok(None);
     }
     let sqlparser::ast::TableObject::TableName(name) = &insert.table else {
@@ -3010,16 +3089,17 @@ fn instead_of_targets(
     if catalog.view(&schema, &object).is_none() {
         return Ok(None);
     }
-    let handled = crate::trigger::triggers_on(catalog, &schema, &object)
-        .iter()
-        .filter_map(|unit| crate::plsql::parse_trigger(&unit.source).ok())
-        .any(|header| {
-            header.timing == crate::plsql::TriggerTiming::InsteadOf
-                && header
+    let entries = trigger_index.for_table(catalog, &schema, &object)?;
+    let handled = entries.is_some_and(|entries| {
+        entries.iter().any(|entry| {
+            entry.header.timing == crate::plsql::TriggerTiming::InsteadOf
+                && entry
+                    .header
                     .events
                     .iter()
                     .any(|(event, _)| *event == crate::plsql::TriggerEvent::Insert)
-        });
+        })
+    });
     Ok(handled.then_some((schema, object)))
 }
 
@@ -3102,21 +3182,26 @@ fn instead_of_insert(
             rows.into_iter().map(|row| row.values).collect()
         }
     };
-    let headers: Vec<_> = crate::trigger::triggers_on(env.catalog, schema, name)
-        .iter()
-        .filter_map(|unit| {
-            crate::plsql::parse_trigger(&unit.source)
-                .ok()
-                .map(|header| (header, unit.schema.clone()))
+    let headers: Vec<_> = env
+        .engine
+        .inner
+        .trigger_index
+        .for_table(env.catalog, schema, name)?
+        .map(|entries| {
+            entries
+                .iter()
+                .filter(|entry| {
+                    entry.header.timing == crate::plsql::TriggerTiming::InsteadOf
+                        && entry
+                            .header
+                            .events
+                            .iter()
+                            .any(|(event, _)| *event == crate::plsql::TriggerEvent::Insert)
+                })
+                .map(|entry| (Arc::clone(&entry.header), entry.owner.clone()))
+                .collect()
         })
-        .filter(|(header, _)| {
-            header.timing == crate::plsql::TriggerTiming::InsteadOf
-                && header
-                    .events
-                    .iter()
-                    .any(|(event, _)| *event == crate::plsql::TriggerEvent::Insert)
-        })
-        .collect();
+        .unwrap_or_default();
     let mut affected = 0u64;
     for values in source_rows {
         if values.len() != targets.len() {

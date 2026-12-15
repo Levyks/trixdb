@@ -6,7 +6,7 @@ use std::sync::Arc;
 use sqlparser::ast::Statement;
 use trixdb_core::{DbError, Value};
 
-use crate::config::SessionConfig;
+use crate::config::LanguageState;
 use crate::parser::{ParsedStatement, parse_statement, split_statements};
 use crate::planner::{
     CompiledQueryTemplate, QueryColumnUsage, ReadContext, analyze_query_column_usage,
@@ -249,7 +249,7 @@ impl TextCache {
         &mut self,
         sql: &str,
         query: &sqlparser::ast::Query,
-        config: &SessionConfig,
+        config: &LanguageState,
     ) -> Arc<QueryColumnUsage> {
         if let Some(entry) = self.entries.get(sql).or_else(|| self.norm_entries.get(sql))
             && let Some(usage) = &entry.usage
@@ -271,7 +271,7 @@ impl TextCache {
         sql: &str,
         query: &sqlparser::ast::Query,
         layout: &crate::params::BindLayout,
-        config: &SessionConfig,
+        config: &LanguageState,
         pinned: &crate::catalog::CatalogState,
     ) -> Option<Arc<SimpleSelectPlan>> {
         let generation = pinned.generation();
@@ -354,7 +354,7 @@ impl Session {
         sql: &str,
     ) -> Result<Arc<ParsedStatement>, DbError> {
         if self.instrumentation.controls.disable_cache {
-            return Ok(Arc::new(parse_statement(sql, self.config.dialect)?));
+            return Ok(Arc::new(parse_statement(sql, self.language.dialect)?));
         }
         if let Some(parsed) = self.text_cache.parsed(key) {
             self.instrumentation
@@ -362,7 +362,7 @@ impl Session {
                 .count(&self.instrumentation.stats.parse_cache_hits, 1);
             return Ok(parsed);
         }
-        let parsed = Arc::new(parse_statement(sql, self.config.dialect)?);
+        let parsed = Arc::new(parse_statement(sql, self.language.dialect)?);
         // Account statements can carry a password; keep no copy of their text.
         if parsed.account.is_none() {
             self.text_cache.insert(key, Arc::from(sql), &parsed);
@@ -376,9 +376,9 @@ impl Session {
         query: &sqlparser::ast::Query,
     ) -> Arc<QueryColumnUsage> {
         if self.instrumentation.controls.disable_cache {
-            return Arc::new(analyze_query_column_usage(query, self.config.dialect));
+            return Arc::new(analyze_query_column_usage(query, self.language.dialect));
         }
-        self.text_cache.usage(sql, query, &self.config)
+        self.text_cache.usage(sql, query, &self.language)
     }
 
     pub(super) fn simple_plan_cached(
@@ -396,8 +396,8 @@ impl Session {
         // Compiled for the schema the statement is authorized on: the frame's.
         let rights = (!self.definer_frames.is_empty()).then(|| self.effective_rights());
         let config = match &rights {
-            Some(rights) => rights.scoped_config(&self.config),
-            None => std::borrow::Cow::Borrowed(&self.config),
+            Some(rights) => rights.scoped_config(&self.language),
+            None => std::borrow::Cow::Borrowed(&self.language),
         };
         self.text_cache
             .simple_plan(sql, query, layout, &config, pinned)
@@ -412,7 +412,7 @@ impl Session {
             ContextFingerprint, ParameterMeta, Prepared, ResultColumn, StatementKind,
         };
 
-        if self.config.dialect == trixdb_core::Dialect::Oracle && crate::plsql::is_plsql_block(sql) {
+        if self.language.dialect == trixdb_core::Dialect::Oracle && crate::plsql::is_plsql_block(sql) {
             return Err(DbError::Unsupported(
                 "PL/SQL blocks are direct-only and cannot be prepared; execute them as text".into(),
             ));
@@ -481,7 +481,7 @@ impl Session {
                     txn: &mut probe,
                     frozen: &probe_frozen,
                     catalog: &pin,
-                    config: &self.config,
+                    config: &self.language,
                     binds: &nulls,
                     layout: &parsed.bind_layout,
                     partition_trace: None,
@@ -508,8 +508,8 @@ impl Session {
                     None => planned.exec.schema().to_vec(),
                 };
                 drop(planned);
-                let usage = Arc::new(analyze_query_column_usage(query, self.config.dialect));
-                let simple = compile_simple_select(query, &pin, &self.config, &parsed.bind_layout)
+                let usage = Arc::new(analyze_query_column_usage(query, self.language.dialect));
+                let simple = compile_simple_select(query, &pin, &self.language, &parsed.bind_layout)
                     .map(Arc::new);
                 let logical_tpl = if !simple.as_ref().is_some_and(|p| p.uniquely_bounded) {
                     compile_logical_template(query, &ctx, &usage)?
@@ -571,7 +571,7 @@ impl Session {
                 }
             }
         }
-        let fingerprint = ContextFingerprint::from_config(&self.config);
+        let fingerprint = ContextFingerprint::from_config(&self.language);
         let (simple_plan, column_usage, logical_template) =
             (prepared_simple, prepared_usage, prepared_template);
         Ok(Prepared::new(crate::prepared::CompiledParts {

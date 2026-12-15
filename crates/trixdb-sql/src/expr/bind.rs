@@ -8,7 +8,7 @@ use sqlparser::ast::{
 use trixdb_core::{DataType, DbError, Value};
 
 use trixdb_core::Dialect;
-use crate::config::SessionConfig;
+use crate::config::LanguageState;
 use trixdb_core::datetime::{
     local_micros, now_micros, parse_interval_ds, parse_interval_ym, parse_timestamp,
     parse_timestamp_tz,
@@ -140,7 +140,7 @@ fn is_numeric_or_null_expr(expr: &BoundExpr) -> bool {
 #[derive(Clone)]
 pub struct Binder<'a> {
     binds: &'a [Value],
-    config: &'a SessionConfig,
+    config: &'a LanguageState,
     /// Lexical slot assignment fixed at parse time. The binder never
     /// allocates positions: every placeholder already carries an internal
     /// occurrence id, and this map is the only way to resolve it.
@@ -199,7 +199,7 @@ pub struct Binder<'a> {
 impl<'a> Binder<'a> {
     pub fn new(
         binds: &'a [Value],
-        config: &'a SessionConfig,
+        config: &'a LanguageState,
         layout: &'a crate::params::BindLayout,
     ) -> Self {
         Self {

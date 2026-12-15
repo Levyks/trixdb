@@ -12,16 +12,12 @@ use trixdb_core::{DbError, Row, Value};
 use trixdb_storage::Transaction;
 
 use crate::catalog::TableDef;
-use crate::config::SessionConfig;
+use crate::config::LanguageState;
 use crate::dml::{WriteEnv, acquire_dml_row_lock};
 use crate::expr::{Binder, BoundExpr};
 use crate::ident::normalize_ident;
 use crate::planner::object_name_parts;
-use crate::rowstore::{ConflictingRow, find_conflicting_row, find_or_create_partition};
-use trixdb_executor::{
-    publish_visible_row as write_row_and_indexes_visible,
-    remove_visible_row as delete_row_and_indexes,
-};
+use crate::rowstore::{ConflictingRow, find_conflicting_row};
 use crate::values::coerce_column;
 
 /// Qualifier of the rejected row inside `ON DUPLICATE KEY UPDATE`.
@@ -39,7 +35,7 @@ pub(crate) enum Upsert {
 pub(crate) fn compile(
     insert: &Insert,
     table: &TableDef,
-    config: &SessionConfig,
+    config: &LanguageState,
     inputs: crate::params::BindInputs<'_>,
 ) -> Result<Option<Upsert>, DbError> {
     if insert.on.is_none() && !insert.replace_into && !insert.ignore {
@@ -145,8 +141,14 @@ pub(crate) fn apply(
         match upsert {
             Upsert::Ignore => return Ok(Some(0)),
             Upsert::Replace => {
-                delete_row_and_indexes(txn, table, found.partition, found.key, &found.values)?;
-                constraints.row_removed(&found.values);
+                crate::dml::delete_row_effects(
+                    txn,
+                    table,
+                    found.partition,
+                    found.key,
+                    &found.values,
+                    Some(constraints),
+                )?;
                 *removed += 1;
             }
             Upsert::Update(assignments) => {
@@ -179,18 +181,20 @@ fn update(
     if new_values == found.values {
         return Ok(0);
     }
-    crate::dml::validate_not_null(table, &new_values)?;
-    constraints.row_written(&new_values)?;
-    constraints.row_removed(&found.values);
-    let partition = find_or_create_partition(
+    let dependencies = crate::dml::update_dependency_columns(table);
+    let in_place = assignments
+        .iter()
+        .all(|(column, _)| !dependencies.contains(column));
+    crate::dml::update_row_effects(
         txn,
-        env.storage,
-        env.catalog,
-        env.live_catalog,
+        env,
         table,
+        found.partition,
+        &found.key,
+        &found.values,
         &new_values,
+        in_place,
+        constraints,
     )?;
-    delete_row_and_indexes(txn, table, found.partition, found.key, &found.values)?;
-    write_row_and_indexes_visible(txn, env.catalog, table, partition.id, &new_values)?;
     Ok(2)
 }

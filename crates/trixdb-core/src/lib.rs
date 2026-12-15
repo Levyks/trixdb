@@ -21,7 +21,10 @@ pub use error::{
 };
 pub use partition::{IntervalUnit, PartitionId, PartitionMeta, PartitionSpec};
 pub use types::{ColumnMeta, DEFAULT_TIMESTAMP_PRECISION, DataType, Row, Value};
-pub use txn_state::{IsolationLevel, Scope, ScopeId, TxnState};
+pub use txn_state::{
+    ActiveCut, EventKind, IsolationLevel, Scope, ScopeId, StateKind, TransitionEffect,
+    TransitionRow, TxnEvent, TxnState, transition_table,
+};
 
 pub use number::{MAX_DIGITS, Number, NumberError, RoundingStrategy};
 /// The exact decimal carried by `Value::Decimal`.

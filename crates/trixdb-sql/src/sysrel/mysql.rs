@@ -822,7 +822,7 @@ impl SystemRelationProvider for MySqlSystemRelations {
     fn resolve(
         &self,
         parts: &[String],
-        _session: &crate::config::SessionConfig,
+        _session: &crate::config::LanguageState,
     ) -> Option<ResolvedSystemRelation> {
         let name = match parts {
             [schema, name] if schema == "INFORMATION_SCHEMA" => name.clone(),

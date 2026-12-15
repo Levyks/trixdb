@@ -46,6 +46,6 @@ pub mod security;
 pub mod sysrel;
 
 pub use prepared::{Execution, MutationResult, Outcome, QueryCursor, StatementKind};
-pub use config::{EngineOptions, SessionConfig};
+pub use config::{EngineOptions, LanguageState, SessionConfig};
 pub use controls::{PlanControls, PlanStats, PlanStatsSnapshot};
 pub use session::{Engine, IsolationLevel, Session};

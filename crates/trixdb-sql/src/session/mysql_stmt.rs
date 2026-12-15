@@ -79,7 +79,8 @@ impl Session {
             }
             Statement::Set(Set::SetNames { .. } | Set::SetNamesDefault {}) => {
                 for name in ["CHARACTER_SET_CLIENT", "CHARACTER_SET_CONNECTION", "CHARACTER_SET_RESULTS"] {
-                    self.config.session_params.insert(name.into(), "utf8mb4".into());
+                    self.language
+                        .set_system_variable(name, Value::Varchar("utf8mb4".into()));
                 }
                 Ok(Some(self.session_done()))
             }
@@ -88,7 +89,7 @@ impl Session {
                 if !self.mysql_database_exists(&schema) {
                     return Err(DbError::UnknownSchema(schema));
                 }
-                self.config.schema = schema;
+                self.language.schema = schema;
                 self.namespace_ensured = None;
                 self.text_cache = super::TextCache::new();
                 Ok(Some(self.session_done()))
@@ -182,21 +183,10 @@ impl Session {
     fn assign_variable(&mut self, name: &str, value: &Expr) -> Result<(), DbError> {
         let evaluated = self.scalar_of(&value.to_string())?;
         if let Some(user) = name.strip_prefix('@').filter(|n| !n.starts_with('@')) {
-            self.config.session_params.insert(
-                format!("@{}", user.to_uppercase()),
-                crate::mysql_vars::encode_user_variable(&evaluated),
-            );
+            self.language.set_user_variable(user, evaluated);
             return Ok(());
         }
-        let key = name
-            .trim_start_matches("@@")
-            .rsplit('.')
-            .next()
-            .unwrap_or(name)
-            .to_uppercase();
-        self.config
-            .session_params
-            .insert(key, crate::values::value_to_display_string(&evaluated));
+        self.language.set_system_variable(name, evaluated);
         Ok(())
     }
 
@@ -273,8 +263,8 @@ impl Session {
             // ER_DB_DROP_RMDIR; nothing has been changed.
             return Err(crate::dialect::mysql::raise::database_not_empty(&schema));
         }
-        if self.config.schema == schema {
-            self.config.schema = "DEFAULT".into();
+        if self.language.schema == schema {
+            self.language.schema = "DEFAULT".into();
             self.namespace_ensured = None;
             self.text_cache = super::TextCache::new();
         }
@@ -304,7 +294,7 @@ impl Session {
             }
         }
         names.retain(|n| n != "default");
-        let current = self.config.schema.to_lowercase();
+        let current = self.language.schema.to_lowercase();
         if current != "default" && !names.contains(&current) {
             names.push(current);
         }
@@ -314,7 +304,7 @@ impl Session {
 
     fn mysql_database_exists(&self, schema: &str) -> bool {
         schema.eq_ignore_ascii_case("information_schema")
-            || schema.eq_ignore_ascii_case(&self.config.schema)
+            || schema.eq_ignore_ascii_case(&self.language.schema)
             || self.mysql_databases().iter().any(|n| n.eq_ignore_ascii_case(schema))
     }
 
@@ -322,7 +312,7 @@ impl Session {
         SessionStatus {
             in_transaction: self.txn.is_some(),
             autocommit: self.effective_autocommit(),
-            warning_count: 0,
+            warning_count: self.language.warning_count,
         }
     }
 

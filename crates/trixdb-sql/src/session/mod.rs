@@ -22,7 +22,7 @@ use trixdb_core::DbError;
 use trixdb_storage::{Storage, Transaction, key_codec};
 
 use crate::catalog::{Catalog, delete_partition_bucket_guard, scan_partitions};
-use crate::config::{EngineOptions, SessionConfig};
+use crate::config::{EngineOptions, LanguageState, SessionConfig};
 use crate::partition::{expired_partitions, retention_cutoff};
 
 pub(crate) type EngineInnerToken = EngineInner;
@@ -47,6 +47,8 @@ pub(crate) struct EngineInner {
     janitor: StdMutex<Option<JanitorHandle>>,
     pub(super) unique_build_budget: usize,
     pub(super) sweep_barrier: std::sync::Arc<SweepBarrierSlot>,
+    /// Versioned, target-specific trigger dependency cache (G17.D).
+    pub(super) trigger_index: crate::trigger::TriggerIndex,
 }
 
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
@@ -224,6 +226,7 @@ impl Engine {
             janitor: StdMutex::new(None),
             unique_build_budget: options.unique_build_budget,
             sweep_barrier: std::sync::Arc::new(StdMutex::new(None)),
+            trigger_index: crate::trigger::TriggerIndex::new(),
         });
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(period) = options.retention_janitor_interval {
@@ -290,11 +293,12 @@ impl Engine {
             config.user = config.schema.clone();
         }
         let opened_dialect = config.dialect;
+        let language = LanguageState::from_config(&config);
         Session {
             engine: self.clone(),
-            opened_with: config.clone(),
             identity: SessionIdentity::Owner,
             config,
+            language,
             txn: None,
             pending_statement_frame: None,
             poisoned: false,
@@ -304,12 +308,11 @@ impl Engine {
             admission_recorder: None,
             txn_scope: trixdb_core::TxnState::Idle,
             scope_seq: 0,
-            invalidated: false,
-            invalidated_batch: None,
             last_fault_row: None,
             namespace_ensured: None,
             pinned_catalog: None,
             cancel_handle: trixdb_core::cancel::CancelHandle::default(),
+            cursor_registry: crate::prepared::CursorRegistry::new(),
             sequence_currval: crate::seqproj::SequenceCurrval::new(),
             ddl_private_txn: false,
             pending_commit: None,
@@ -710,9 +713,11 @@ pub(super) struct DefinerFrame {
 
 pub struct Session {
     pub(super) engine: Engine,
+    /// Immutable opening options; `language` is the mutable runtime state.
     pub(super) config: SessionConfig,
-    /// The configuration `reset` returns to.
-    pub(super) opened_with: SessionConfig,
+    /// Single owner of mutable language, identity, display and last-result
+    /// state (G12.A). Reset rebuilds it from `config`.
+    pub(super) language: LanguageState,
     /// Whose session this is; see [`SessionIdentity`]. Reset keeps it.
     pub(super) identity: SessionIdentity,
     /// The rights of the stored units running inside this session's current
@@ -741,13 +746,6 @@ pub struct Session {
     /// production builds.
     #[cfg(feature = "test-support")]
     pub(super) admission_recorder: Option<std::sync::Arc<AdmissionRecorder>>,
-    /// Set when a commit outcome is unknown (C1 fencing): the writes may or
-    /// may not be durable, so no statement state can be trusted. An
-    /// invalidated session rejects everything â€” there is no automatic retry,
-    /// because retrying could double-apply the uncertain writes.
-    pub(super) invalidated: bool,
-    /// Batch id of the ambiguous commit that invalidated the session.
-    pub(super) invalidated_batch: Option<u64>,
     /// Zero-based row at which the last statement failed, if its own
     /// multi-row loop knew it. Reset when the next statement starts.
     pub(super) last_fault_row: Option<u64>,
@@ -787,6 +785,9 @@ pub struct Session {
     /// Session-stable cancellation slot: the wire layer holds a clone and
     /// cancels whatever statement generation is in flight right now.
     pub(super) cancel_handle: trixdb_core::cancel::CancelHandle,
+    /// Live streaming cursors owning a read generation. Reset refuses while
+    /// non-zero instead of transferring a cursor to the next borrower.
+    pub(super) cursor_registry: std::sync::Arc<crate::prepared::CursorRegistry>,
     /// Destructive schema generation captured when the current transaction
     /// began. A commit that finds the generation advanced must be rejected:
     /// the transaction's reads and writes were planned against object
@@ -854,8 +855,9 @@ impl Session {
         context
     }
 
-    pub fn config(&self) -> &SessionConfig {
-        &self.config
+    /// Current mutable session language/state (single owner, G12.A).
+    pub fn config(&self) -> &LanguageState {
+        &self.language
     }
 
     /// Refuse statements that change data or definitions, including those
@@ -917,8 +919,13 @@ impl Session {
         self.txn.is_some()
     }
 
+    /// Configured autocommit setting, without transaction or batch scope (D3.6).
+    pub fn autocommit(&self) -> bool {
+        self.language.autocommit
+    }
+
     /// Set whether statements commit implicitly when no explicit transaction guard is active (G18).
     pub fn set_autocommit(&mut self, enabled: bool) {
-        self.config.autocommit = enabled;
+        self.language.autocommit = enabled;
     }
 }

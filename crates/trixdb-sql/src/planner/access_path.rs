@@ -9,7 +9,7 @@ use trixdb_ir::BinaryOp;
 use trixdb_core::{ColumnMeta, DataType, DbError, PartitionMeta};
 
 use crate::catalog::{TableDef, scan_partitions_visible};
-use crate::config::SessionConfig;
+use crate::config::LanguageState;
 use crate::executor::JoinType;
 use crate::expr::SortKey;
 use crate::expr::{BoundExpr, Scope, child_exprs};
@@ -1621,4 +1621,4 @@ fn resolve_scan_position(
 }
 
 #[allow(dead_code)]
-fn _keep_session_config_used(_: &SessionConfig) {}
+fn _keep_session_config_used(_: &LanguageState) {}

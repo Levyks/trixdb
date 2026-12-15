@@ -30,7 +30,7 @@ use crate::catalog::{
     persist_sequence, persist_synonym, persist_table, persist_table_comment, persist_table_extras,
     persist_view, read_sequence_state, scan_partitions, write_partition_bucket_guard,
 };
-use crate::config::SessionConfig;
+use crate::config::LanguageState;
 use crate::dialect::oracle::raise;
 use trixdb_core::Dialect;
 use crate::constraints::{Declared, referencing};
@@ -55,7 +55,7 @@ use crate::values::{coerce_value, convert_data_type};
 /// creation-time dialect (K3.2): Oracle exempts only all-NULL keys while
 /// MySQL exempts any key containing NULL. The policy persists with the
 /// constraint definition; writers never consult the session dialect.
-fn creation_null_policy(config: &SessionConfig) -> crate::catalog::UniqueNulls {
+fn creation_null_policy(config: &LanguageState) -> crate::catalog::UniqueNulls {
     match config.dialect {
         trixdb_core::Dialect::Oracle => crate::catalog::UniqueNulls::ExemptAllNull,
         trixdb_core::Dialect::MySql => crate::catalog::UniqueNulls::ExemptAnyNull,
@@ -99,7 +99,7 @@ pub fn create_table(
     txn: &mut Transaction,
     storage: &Storage,
     catalog: &crate::catalog::CatalogState,
-    config: &SessionConfig,
+    config: &LanguageState,
     rights: &std::sync::Arc<crate::rights::RightsContext>,
     create: &CreateTable,
     partition_clause: Option<&PartitionClause>,
@@ -114,7 +114,7 @@ pub fn create_table_with_hints(
     txn: &mut Transaction,
     storage: &Storage,
     catalog: &crate::catalog::CatalogState,
-    config: &SessionConfig,
+    config: &LanguageState,
     rights: &std::sync::Arc<crate::rights::RightsContext>,
     create: &CreateTable,
     partition_clause: Option<&PartitionClause>,
@@ -683,7 +683,7 @@ fn check_characteristics(
 fn validate_virtual_expr(
     expr: &Expr,
     scope: &Scope,
-    config: &SessionConfig,
+    config: &LanguageState,
 ) -> Result<(), DbError> {
     use sqlparser::ast::visit_expressions;
     let mut failure: Option<DbError> = None;
@@ -757,7 +757,7 @@ pub fn create_table_as_select(
     txn: &mut Transaction,
     storage: &Storage,
     catalog: &crate::catalog::CatalogState,
-    config: &SessionConfig,
+    config: &LanguageState,
     rights: &std::sync::Arc<crate::rights::RightsContext>,
     create: &CreateTable,
     partition_clause: Option<&PartitionClause>,
@@ -1246,7 +1246,7 @@ pub fn create_materialized_view(
     txn: &mut Transaction,
     storage: &Storage,
     catalog: &crate::catalog::CatalogState,
-    config: &SessionConfig,
+    config: &LanguageState,
     rights: &std::sync::Arc<crate::rights::RightsContext>,
     create: &CreateView,
 ) -> Result<(), DbError> {
@@ -1291,7 +1291,7 @@ pub fn create_view(
     txn: &mut Transaction,
     storage: &Storage,
     catalog: &crate::catalog::CatalogState,
-    config: &SessionConfig,
+    config: &LanguageState,
     rights: &std::sync::Arc<crate::rights::RightsContext>,
     create: &CreateView,
 ) -> Result<Option<ViewDef>, DbError> {
@@ -1480,7 +1480,7 @@ fn validate_initial_partition_bounds(clause: &PartitionClause) -> Result<(), DbE
 fn resolve_index_columns(
     columns: &[ColumnDef],
     index_columns: &[IndexColumn],
-    config: &SessionConfig,
+    config: &LanguageState,
 ) -> Result<Vec<usize>, DbError> {
     let mut out = Vec::new();
     for index_column in index_columns {
@@ -1522,7 +1522,7 @@ fn reject_zoned_key(
 pub fn create_index(
     txn: &mut Transaction,
     catalog: &crate::catalog::CatalogState,
-    config: &SessionConfig,
+    config: &LanguageState,
     create: &CreateIndex,
     unique_build_budget: usize,
     cancel: &trixdb_core::cancel::Cancel,
@@ -1687,7 +1687,7 @@ fn normalized_expr_text(expr: &str) -> String {
 /// over it. Returns the hidden column's name, reusing an identical one.
 fn function_index_column(
     txn: &mut Transaction,
-    config: &SessionConfig,
+    config: &LanguageState,
     table: &mut TableDef,
     extras: &mut TableExtras,
     expr: &Expr,
@@ -1748,7 +1748,7 @@ fn function_index_column(
 fn resolve_index_columns_with_direction(
     table: &TableDef,
     index_columns: &[IndexColumn],
-    config: &SessionConfig,
+    config: &LanguageState,
 ) -> Result<Vec<IndexColumnDef>, DbError> {
     let mut out = Vec::new();
     for index_column in index_columns {
@@ -1784,7 +1784,7 @@ fn resolve_index_columns_with_direction(
     Ok(out)
 }
 
-fn maintenance_partition_name(expr: &Expr, config: &SessionConfig) -> Result<String, DbError> {
+fn maintenance_partition_name(expr: &Expr, config: &LanguageState) -> Result<String, DbError> {
     match expr {
         Expr::Identifier(ident) => Ok(normalize_ident(ident, config.dialect)),
         other => Err(DbError::Unsupported(format!(
@@ -1795,7 +1795,7 @@ fn maintenance_partition_name(expr: &Expr, config: &SessionConfig) -> Result<Str
 
 fn partitioned_maintenance_table(
     catalog: &crate::catalog::CatalogState,
-    config: &SessionConfig,
+    config: &LanguageState,
     table_name: &sqlparser::ast::ObjectName,
 ) -> Result<TableDef, DbError> {
     let parts = object_name_parts(table_name, config)?;
@@ -1817,7 +1817,7 @@ fn partitioned_maintenance_table(
 pub fn drop_table_partitions(
     txn: &mut Transaction,
     catalog: &crate::catalog::CatalogState,
-    config: &SessionConfig,
+    config: &LanguageState,
     table_name: &sqlparser::ast::ObjectName,
     partition_exprs: &[Expr],
     if_exists: bool,
@@ -1864,7 +1864,7 @@ pub fn drop_table_partitions(
 pub fn truncate_table_partitions(
     txn: &mut Transaction,
     catalog: &crate::catalog::CatalogState,
-    config: &SessionConfig,
+    config: &LanguageState,
     table_name: &sqlparser::ast::ObjectName,
     partition_exprs: Option<&[Expr]>,
 ) -> Result<u64, DbError> {
@@ -1950,7 +1950,7 @@ pub struct DroppedObject {
 pub fn drop_object(
     txn: &mut Transaction,
     catalog: &crate::catalog::CatalogState,
-    config: &SessionConfig,
+    config: &LanguageState,
     object_type: &ObjectType,
     if_exists: bool,
     names: &[sqlparser::ast::ObjectName],
@@ -2202,7 +2202,7 @@ fn build_sequence_def(
     schema: String,
     name: String,
     sequence_options: &[SequenceOptions],
-    config: &SessionConfig,
+    config: &LanguageState,
 ) -> Result<SequenceDef, DbError> {
     let mut start = 1i64;
     let mut increment = 1i64;
@@ -2278,7 +2278,7 @@ pub fn create_sequence(
     txn: &mut Transaction,
     storage: &Storage,
     catalog: &crate::catalog::CatalogState,
-    config: &SessionConfig,
+    config: &LanguageState,
     temporary: bool,
     if_not_exists: bool,
     name_object: &sqlparser::ast::ObjectName,
@@ -2312,7 +2312,7 @@ pub fn create_sequence(
     Ok(Some(sequence))
 }
 
-fn sequence_i64(expr: &Expr, config: &SessionConfig) -> Result<i64, DbError> {
+fn sequence_i64(expr: &Expr, config: &LanguageState) -> Result<i64, DbError> {
     let mut binder = Binder::new(&[], config, crate::params::BindLayout::empty());
     let bound = binder.bind(expr, &Scope::default())?;
     match bound.eval(&trixdb_core::Row::new(Vec::new()), None)? {
@@ -2446,7 +2446,7 @@ pub fn purge_temporary_table_rows(
 pub fn alter_sequence(
     txn: &mut Transaction,
     catalog: &CatalogState,
-    config: &SessionConfig,
+    config: &LanguageState,
     name_object: &ObjectName,
     options: &[AlterSequenceOption],
 ) -> Result<SequenceDef, DbError> {
@@ -2532,7 +2532,7 @@ pub fn alter_sequence(
 pub fn comment_on_table(
     txn: &mut Transaction,
     catalog: &CatalogState,
-    config: &SessionConfig,
+    config: &LanguageState,
     target: &ObjectName,
     comment: Option<&str>,
 ) -> Result<(), DbError> {
@@ -2548,7 +2548,7 @@ pub fn comment_on_table(
 pub fn comment_on_column(
     txn: &mut Transaction,
     catalog: &CatalogState,
-    config: &SessionConfig,
+    config: &LanguageState,
     target: &ObjectName,
     comment: Option<&str>,
 ) -> Result<(), DbError> {
@@ -2584,7 +2584,7 @@ pub fn comment_on_column(
 pub fn execute_comment(
     txn: &mut Transaction,
     catalog: &CatalogState,
-    config: &SessionConfig,
+    config: &LanguageState,
     object_type: &CommentObject,
     object_name: &ObjectName,
     comment: Option<&str>,
@@ -2601,7 +2601,7 @@ pub fn execute_comment(
 pub fn create_synonym(
     txn: &mut Transaction,
     catalog: &CatalogState,
-    config: &SessionConfig,
+    config: &LanguageState,
     or_replace: bool,
     public: bool,
     name_object: &ObjectName,
@@ -2649,7 +2649,7 @@ pub fn create_synonym(
 pub fn drop_synonym(
     txn: &mut Transaction,
     catalog: &CatalogState,
-    config: &SessionConfig,
+    config: &LanguageState,
     public: bool,
     if_exists: bool,
     name_object: &ObjectName,
@@ -2688,7 +2688,7 @@ pub fn alter_table(
     txn: &mut Transaction,
     storage: &Storage,
     catalog: &CatalogState,
-    config: &SessionConfig,
+    config: &LanguageState,
     alter: &AlterTable,
 ) -> Result<Vec<u64>, DbError> {
     if alter.operations.is_empty() {
@@ -2927,7 +2927,7 @@ pub fn alter_table_oracle(
     txn: &mut Transaction,
     storage: &Storage,
     catalog: &CatalogState,
-    config: &SessionConfig,
+    config: &LanguageState,
     alter: &OracleAlterTable,
 ) -> Result<Vec<u64>, DbError> {
     if alter.operations.is_empty() {
@@ -3103,7 +3103,7 @@ fn alter_add_columns(
     txn: &mut Transaction,
     storage: &Storage,
     catalog: &CatalogState,
-    config: &SessionConfig,
+    config: &LanguageState,
     table: &mut TableDef,
     extras: &mut TableExtras,
     items: &[(AstColumnDef, bool)],
@@ -3490,7 +3490,7 @@ fn alter_add_constraints(
     txn: &mut Transaction,
     storage: &Storage,
     catalog: &CatalogState,
-    config: &SessionConfig,
+    config: &LanguageState,
     table: &mut TableDef,
     constraints: &[TableConstraint],
 ) -> Result<(), DbError> {
@@ -3781,7 +3781,7 @@ fn alter_drop_columns(
     txn: &mut Transaction,
     storage: &Storage,
     catalog: &CatalogState,
-    config: &SessionConfig,
+    config: &LanguageState,
     table: &mut TableDef,
     extras: &mut TableExtras,
     column_names: &[Ident],
@@ -4009,7 +4009,7 @@ fn alter_drop_columns(
 fn alter_set_unused_columns(
     txn: &mut Transaction,
     catalog: &CatalogState,
-    config: &SessionConfig,
+    config: &LanguageState,
     table: &mut TableDef,
     extras: &mut TableExtras,
     column_names: &[Ident],
@@ -4126,7 +4126,7 @@ fn data_type_family(dt: &DataType) -> u8 {
 fn alter_modify_columns(
     txn: &mut Transaction,
     _catalog: &CatalogState,
-    config: &SessionConfig,
+    config: &LanguageState,
     table: &mut TableDef,
     extras: &mut TableExtras,
     mods: &[OracleModifyColumn],
@@ -4251,7 +4251,7 @@ fn alter_modify_columns(
 fn alter_column_op(
     txn: &mut Transaction,
     _catalog: &CatalogState,
-    config: &SessionConfig,
+    config: &LanguageState,
     table: &mut TableDef,
     extras: &mut TableExtras,
     column_name: &Ident,
@@ -4321,7 +4321,7 @@ fn alter_column_op(
 
 fn alter_rename_column(
     txn: &mut Transaction,
-    config: &SessionConfig,
+    config: &LanguageState,
     table: &mut TableDef,
     extras: &mut TableExtras,
     old_ident: &Ident,
@@ -4373,7 +4373,7 @@ fn alter_rename_column(
 fn alter_rename_table(
     txn: &mut Transaction,
     catalog: &CatalogState,
-    config: &SessionConfig,
+    config: &LanguageState,
     table: &mut TableDef,
     target_name: &ObjectName,
 ) -> Result<(), DbError> {
@@ -4439,7 +4439,7 @@ pub fn execute_oracle_ddl_command(
     txn: &mut Transaction,
     storage: &Storage,
     catalog: &CatalogState,
-    config: &SessionConfig,
+    config: &LanguageState,
     command: &OracleDdlCommand,
 ) -> Result<Vec<u64>, DbError> {
     match command {
@@ -4616,7 +4616,7 @@ pub fn try_handle_oracle_ddl(
     txn: &mut Transaction,
     storage: &Storage,
     catalog: &CatalogState,
-    config: &SessionConfig,
+    config: &LanguageState,
     sql: &str,
 ) -> Result<Option<Vec<u64>>, DbError> {
     let Some(cmd) = parse_oracle_ddl_statement(sql, config.dialect)? else {
@@ -5620,11 +5620,11 @@ mod tests {
     use crate::parser::parse_statement;
     use trixdb_storage::Storage;
 
-    fn oracle_cfg() -> SessionConfig {
-        SessionConfig::oracle()
+    fn oracle_cfg() -> LanguageState {
+        LanguageState::oracle()
     }
 
-    fn run_sql_ddl(storage: &Storage, catalog: &crate::catalog::Catalog, cfg: &SessionConfig, sql: &str) {
+    fn run_sql_ddl(storage: &Storage, catalog: &crate::catalog::Catalog, cfg: &LanguageState, sql: &str) {
         let mut txn = storage.begin().unwrap();
         let state = catalog.pin();
         if let Some(cmd) = parse_oracle_ddl_statement(sql, cfg.dialect).unwrap() {

@@ -191,7 +191,7 @@ impl<'cut> Authorized<'cut> {
     pub(super) fn authorize_nested(
         parent: &Authorized<'cut>,
         frame: &Arc<RightsContext>,
-        config: &crate::config::SessionConfig,
+        config: &crate::config::LanguageState,
         parsed: &ParsedStatement,
     ) -> Result<Self, DbError> {
         let effects = parsed.effects();
@@ -227,7 +227,7 @@ impl super::Session {
     #[inline]
     pub(super) fn subject(&self) -> Option<crate::security::Subject<'_>> {
         self.principal_id().map(|id| crate::security::Subject {
-            name: &self.config.user,
+            name: &self.language.user,
             id: Some(id),
         })
     }
@@ -254,7 +254,7 @@ impl super::Session {
                 .inner
                 .catalog
                 .pin()
-                .grantee_id(&self.config.user)
+                .grantee_id(&self.language.user)
                 .is_none(),
             SessionIdentity::Principal(_) => self.subject().is_some_and(|who| {
                 who.principal(&self.engine.inner.catalog.pin()).is_some()
@@ -264,7 +264,7 @@ impl super::Session {
 
     /// The refusal of every statement and commit of a dead identity.
     pub(super) fn dead_identity_error(&self) -> DbError {
-        crate::rights::no_longer_exists(&self.config.user)
+        crate::rights::no_longer_exists(&self.language.user)
     }
 
     /// The one rule for a session whose identity is no longer live: a full
@@ -303,9 +303,9 @@ impl super::Session {
     /// they name (the owner's for a definer frame; see
     /// `EffectiveRights::scoped_config`).
     pub(super) fn push_frame(&mut self, rights: EffectiveRights) {
-        let outer_schema = self.config.schema.clone();
+        let outer_schema = self.language.schema.clone();
         if let Some(schema) = rights.frame_schema() {
-            self.config.schema = schema.to_string();
+            self.language.schema = schema.to_string();
         }
         self.definer_frames.push(super::DefinerFrame { rights, outer_schema });
     }
@@ -321,7 +321,7 @@ impl super::Session {
         if self.definer_frames.len() > depth {
             let outer = self.definer_frames[depth].outer_schema.clone();
             self.definer_frames.truncate(depth);
-            self.config.schema = outer;
+            self.language.schema = outer;
         }
     }
 
@@ -388,7 +388,7 @@ impl super::Session {
             let context = token.context();
             token
                 .rights
-                .check_statement(&context.security, parsed, &self.config)?;
+                .check_statement(&context.security, parsed, &self.language)?;
         }
         self.note(AdmissionEvent::Authorized);
         Ok(token)
@@ -465,7 +465,7 @@ impl super::Session {
         };
         let live = self.engine.inner.catalog.pin();
         let catalog = pinned.with_security_of(&live);
-        rights.check_statement(&catalog, parsed, &self.config)
+        rights.check_statement(&catalog, parsed, &self.language)
     }
 
     /// Commit the work pending before a definition statement runs.
@@ -490,6 +490,10 @@ impl super::Session {
             self.note(AdmissionEvent::PreCommit);
             self.commit()?;
         }
+        // DDL pre-commit policy is recorded through the same transition
+        // model (Idle -> Idle, CommitFinished).
+        self.txn_scope
+            .apply_event(trixdb_core::TxnEvent::DdlPrecommit)?;
         Ok(())
     }
 
@@ -518,14 +522,14 @@ impl super::Session {
     /// session. For a restricted user callers reach it only after the
     /// statement was authorized, so a refused statement leaves no trace.
     pub(super) fn register_namespace(&mut self, _permit: &Permit) -> Result<(), DbError> {
-        if self.read_only || self.namespace_ensured.as_deref() == Some(self.config.schema.as_str()) {
+        if self.read_only || self.namespace_ensured.as_deref() == Some(self.language.schema.as_str()) {
             return Ok(());
         }
         if self
             .engine
             .catalog()
             .pin()
-            .namespace_user_id(&self.config.schema)
+            .namespace_user_id(&self.language.schema)
             .is_none()
         {
             self.note(AdmissionEvent::NamespaceWrite);
@@ -533,9 +537,9 @@ impl super::Session {
         crate::catalog::ensure_namespace_registered(
             self.engine.storage(),
             self.engine.catalog(),
-            &self.config.schema,
+            &self.language.schema,
         )?;
-        self.namespace_ensured = Some(self.config.schema.clone());
+        self.namespace_ensured = Some(self.language.schema.clone());
         Ok(())
     }
 }

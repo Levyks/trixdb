@@ -105,21 +105,53 @@ impl CancelSignal {
 /// Session-stable handle for cancelling whatever statement is currently in
 /// flight. Cloning shares the same slot; cancellation targets only the
 /// generation executing right now, never a future statement.
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub struct CancelHandle {
     slot: Arc<std::sync::Mutex<Option<CancelSignal>>>,
+    /// Monotonic generation of this cancellation slot. Reset bumps it so a
+    /// pooled borrower can never observe or cancel the previous borrower's
+    /// statement generation.
+    generation: Arc<std::sync::atomic::AtomicU64>,
     /// Test control: poll budget for the next statement generation installed.
     #[cfg(feature = "test-support")]
     armed: Arc<std::sync::Mutex<Option<i64>>>,
 }
 
+impl Default for CancelHandle {
+    fn default() -> Self {
+        Self {
+            slot: Arc::new(std::sync::Mutex::new(None)),
+            generation: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            #[cfg(feature = "test-support")]
+            armed: Arc::new(std::sync::Mutex::new(None)),
+        }
+    }
+}
+
 impl CancelHandle {
     /// Cancel the in-flight statement, if any. Cancelling between statements
-    /// is a no-op — a break never reaches into a future request.
+    /// is a no-op - a break never reaches into a future request.
     pub fn cancel(&self) {
         if let Some(signal) = self.slot.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
             signal.cancel();
         }
+    }
+
+    /// The current statement/reset generation of this slot.
+    pub fn generation(&self) -> u64 {
+        self.generation
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Deterministically close the previous cancellation generation and
+    /// start a fresh one for the next pool borrower.
+    pub fn reset_generation(&self) -> u64 {
+        let next = self
+            .generation
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel)
+            .wrapping_add(1);
+        self.clear();
+        next
     }
 
     /// Test control, deterministic and free of timing: the next statement
@@ -133,6 +165,8 @@ impl CancelHandle {
     }
 
     pub fn install(&self, signal: CancelSignal) {
+        self.generation
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
         #[cfg(feature = "test-support")]
         if let Some(polls) = self.armed.lock().unwrap_or_else(|e| e.into_inner()).take() {
             signal.flag.polls_left.store(polls, Ordering::Relaxed);

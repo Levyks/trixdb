@@ -19,7 +19,7 @@ use trixdb_ir::{
 use trixdb_core::domain::{CollationId, Comparison, ComparisonDomain};
 
 use crate::catalog::{CatalogState, TableDef};
-use crate::config::SessionConfig;
+use crate::config::LanguageState;
 
 /// Compile `plan` and execute the lowered program.
 ///
@@ -62,7 +62,7 @@ pub fn compile_and_execute_plan(
 pub(crate) fn execute_primary_key(
     table: &TableDef,
     pk_values: &[Value],
-    config: &SessionConfig,
+    config: &LanguageState,
     cancel: &Cancel,
     read: PointRead<'_>,
     catalog: &CatalogState,
@@ -90,7 +90,7 @@ pub(crate) fn execute_primary_key(
     )
 }
 
-fn validity_for(config: &SessionConfig, catalog: &CatalogState) -> Validity {
+fn validity_for(config: &LanguageState, catalog: &CatalogState) -> Validity {
     Validity {
         engine_id: 0,
         bind: BindKey {

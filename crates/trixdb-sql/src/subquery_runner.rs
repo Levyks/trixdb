@@ -27,7 +27,7 @@ pub struct ScalarSubqueryRuntime {
     pub storage: trixdb_storage::Storage,
     pub catalog: std::sync::Arc<crate::catalog::CatalogState>,
     pub frozen: std::sync::Arc<trixdb_storage::FrozenReadView>,
-    pub config: crate::SessionConfig,
+    pub config: crate::LanguageState,
     pub binds: Vec<Value>,
     pub layout: crate::params::BindLayout,
     pub cancel: trixdb_core::cancel::Cancel,

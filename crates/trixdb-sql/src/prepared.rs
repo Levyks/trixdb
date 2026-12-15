@@ -70,7 +70,7 @@ pub struct ContextFingerprint {
 
 impl ContextFingerprint {
     /// Capture the unified binding fingerprint from a session configuration (G05.B).
-    pub fn from_config(config: &crate::config::SessionConfig) -> Self {
+    pub fn from_config(config: &crate::config::LanguageState) -> Self {
         Self {
             dialect: config.dialect,
             schema: config.schema.clone(),
@@ -297,23 +297,55 @@ impl QueryCursor {
     }
 }
 
+/// Session-owned count of live streaming cursors. Reset refuses while any
+/// cursor still owns a frozen read generation, so a cursor is never silently
+/// transferred to the next pool borrower.
+#[derive(Debug, Default)]
+pub(crate) struct CursorRegistry {
+    active: std::sync::atomic::AtomicUsize,
+}
+
+impl CursorRegistry {
+    pub(crate) fn new() -> std::sync::Arc<Self> {
+        std::sync::Arc::new(Self::default())
+    }
+
+    pub(crate) fn active(&self) -> usize {
+        self.active.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    fn register(self: &std::sync::Arc<Self>) -> std::sync::Arc<Self> {
+        self.active.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        std::sync::Arc::clone(self)
+    }
+}
+
 pub(crate) struct CursorCancelGuard {
     handle: trixdb_core::cancel::CancelHandle,
     flag: std::sync::Arc<trixdb_core::cancel::CancelFlag>,
+    registry: std::sync::Arc<CursorRegistry>,
 }
 
 impl CursorCancelGuard {
     pub(crate) fn new(
         handle: trixdb_core::cancel::CancelHandle,
         flag: std::sync::Arc<trixdb_core::cancel::CancelFlag>,
+        registry: &std::sync::Arc<CursorRegistry>,
     ) -> Self {
-        Self { handle, flag }
+        Self {
+            handle,
+            flag,
+            registry: registry.register(),
+        }
     }
 }
 
 impl Drop for CursorCancelGuard {
     fn drop(&mut self) {
         self.handle.clear_if(&self.flag);
+        self.registry
+            .active
+            .fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
     }
 }
 
