@@ -151,6 +151,15 @@ fn embedded_value(value: &Value) -> String {
             utc_micros,
             offset_minutes,
         } => micros_text(utc_micros + i64::from(*offset_minutes) * 60_000_000),
+        Value::IntervalYm(months) => trixdb_sql::datetime::interval_ym_to_string(*months),
+        // A default-precision interval column shows six fraction digits.
+        Value::IntervalDs(micros) => {
+            let text = trixdb_sql::datetime::interval_ds_to_string(*micros);
+            match text.split_once('.') {
+                Some((head, fraction)) => format!("{head}.{fraction:0<6}"),
+                None => format!("{text}.000000"),
+            }
+        }
         #[allow(unreachable_patterns)]
         other => number(&match other {
             Value::Decimal(d) => d.to_string(),
@@ -442,8 +451,14 @@ fn wire_family(debug: &str) -> &'static str {
         "NUMBER"
     } else if t.contains("char") || t.contains("clob") || t.contains("long") {
         "CHAR"
+    } else if t == "timestamptz" {
+        "TIMESTAMP WITH TIME ZONE"
     } else if t.contains("timestamp") {
         "TIMESTAMP"
+    } else if t == "intervalym" {
+        "INTERVAL YEAR TO MONTH"
+    } else if t == "intervalds" {
+        "INTERVAL DAY TO SECOND"
     } else if t == "date" {
         "DATE"
     } else if t.contains("raw") || t.contains("blob") {

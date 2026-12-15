@@ -142,13 +142,17 @@ fn num_to_interval(values: &[Value], day_second: bool) -> Result<Value, DbError>
 }
 
 fn optional_text(values: &[Value], index: usize) -> Result<String, DbError> {
-    values.get(index).map_or(Ok(String::new()), text)
+    match values.get(index) {
+        None | Some(Value::Null) => Ok(String::new()),
+        Some(value) => text(value),
+    }
 }
 
 fn optional_int(values: &[Value], index: usize, default: i64) -> Result<i64, DbError> {
-    values
-        .get(index)
-        .map_or(Ok(default), |v| value_to_i64(v, "REGEXP argument"))
+    match values.get(index) {
+        None | Some(Value::Null) => Ok(default),
+        Some(value) => value_to_i64(value, "REGEXP argument"),
+    }
 }
 
 fn months_between(values: &[Value]) -> Result<Value, DbError> {

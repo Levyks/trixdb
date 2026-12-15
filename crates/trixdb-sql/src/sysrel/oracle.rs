@@ -387,6 +387,12 @@ fn virtual_schema(table: VirtualTable) -> Vec<ColumnMeta> {
                 meta("TABLE_OWNER", varchar()),
                 meta("DISTINCT_KEYS", int()),
                 meta("LEAF_BLOCKS", int()),
+                // NULL: there are no domain or function-based indexes.
+                meta("ITYP_OWNER", varchar()),
+                meta("ITYP_NAME", varchar()),
+                meta("PARAMETERS", varchar()),
+                meta("FUNCIDX_STATUS", varchar()),
+                meta("VISIBILITY", varchar()),
             ]);
             cols
         }
@@ -1507,7 +1513,7 @@ impl OracleCursor {
                     let t = self.tables.get(self.idx)?;
                     if let Some(index) = t.indexes.get(self.sub_idx) {
                         self.sub_idx += 1;
-                        let mut values = Vec::with_capacity(if all { 7 } else { 6 });
+                        let mut values = Vec::with_capacity(if all { 12 } else { 11 });
                         if all {
                             values.push(Value::Varchar(t.schema.clone()));
                         }
@@ -1518,6 +1524,11 @@ impl OracleCursor {
                             Value::Varchar(t.schema.clone()),
                             Value::Null,
                             Value::Null,
+                            Value::Null,
+                            Value::Null,
+                            Value::Null,
+                            Value::Null,
+                            Value::Varchar("VISIBLE".into()),
                         ]);
                         return Some(self.project(Row::new(values)));
                     }

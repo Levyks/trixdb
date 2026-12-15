@@ -773,7 +773,7 @@ fn bind_select<'t>(
     };
 
     if !select.connect_by.is_empty() {
-        relation = wrap_connect_by(relation, select, ctx, binder)?;
+        relation = wrap_connect_by(relation, select, ctx, binder, column_usage)?;
     }
 
     let has_rownum = relation
@@ -1100,6 +1100,7 @@ fn wrap_connect_by(
     select: &sqlparser::ast::Select,
     ctx: &ReadContext<'_, '_>,
     binder: &mut Binder<'_>,
+    column_usage: &QueryColumnUsage,
 ) -> Result<BoundRelation, DbError> {
     if ctx.config.dialect != Dialect::Oracle {
         return Err(DbError::Unsupported(
@@ -1199,14 +1200,14 @@ fn wrap_connect_by(
         })
         .collect::<Result<Vec<_>, DbError>>()?;
 
-    let (mut paths, mut names, mut wants_leaf) = (Vec::new(), Vec::<String>::new(), false);
+    let (mut paths, mut names) = (Vec::new(), Vec::<String>::new());
+    let wants_leaf = column_usage
+        .unqualified
+        .iter()
+        .any(|name| name.starts_with("CONNECT_BY_IS"));
     let mut path_error = None;
     let _ = visit_expressions(select, |expr| {
         let found = match expr {
-            Expr::Identifier(ident) => {
-                wants_leaf |= ident.value.to_ascii_uppercase().starts_with("CONNECT_BY_IS");
-                None
-            }
             Expr::Prefixed { prefix, value }
                 if prefix.value.eq_ignore_ascii_case("CONNECT_BY_ROOT") =>
             {
