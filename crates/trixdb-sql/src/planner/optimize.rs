@@ -200,6 +200,7 @@ fn optimize_plan(plan: LogicalPlan) -> LogicalPlan {
 pub(crate) fn fold_constants(expr: BoundExpr) -> BoundExpr {
     match &expr {
         BoundExpr::Literal(_)
+        | BoundExpr::BindSlot { .. }
         | BoundExpr::Column { .. }
         | BoundExpr::SequenceRef { .. }
         | BoundExpr::ScalarSubquery { .. }

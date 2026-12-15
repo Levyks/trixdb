@@ -42,6 +42,26 @@ pub(crate) struct SimpleSelectPlan {
     sort_keys: Vec<SimpleSortKey>,
     needed_columns: Vec<bool>,
     output_schema: Vec<ColumnMeta>,
+    direct_point: Option<DirectPointSpec>,
+}
+
+#[derive(Debug, Clone)]
+struct DirectPointSpec {
+    target: DirectPointTarget,
+    /// Indices into `SimpleSelectPlan::predicate` that still need in-memory
+    /// checking after decoding the single row.
+    residual_indices: Vec<usize>,
+}
+
+#[derive(Debug, Clone)]
+enum DirectPointTarget {
+    PrimaryKey {
+        keys: Vec<(DataType, SimpleOperand)>,
+    },
+    UniqueIndex {
+        index_id: u32,
+        keys: Vec<(DataType, bool, SimpleOperand)>,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -362,6 +382,16 @@ fn compile_simple_select_internal(
     }
 
     let uniquely_bounded = uniquely_bounded_by_equality(&table, &predicate);
+    let direct_point = if !is_count_star
+        && outer_scope.is_none()
+        && sort_keys.is_empty()
+        && table.partition.is_none()
+        && !predicate.is_empty()
+    {
+        build_direct_point_spec(&table, &predicate)
+    } else {
+        None
+    };
 
     Some(SimpleSelectPlan {
         catalog_generation,
@@ -374,7 +404,87 @@ fn compile_simple_select_internal(
         sort_keys,
         needed_columns,
         output_schema,
+        direct_point,
     })
+}
+
+fn build_direct_point_spec(
+    table: &TableDef,
+    predicate: &[SimpleComparison],
+) -> Option<DirectPointSpec> {
+    let find_eq = |col_idx: usize| -> Option<(usize, SimpleOperand)> {
+        predicate.iter().enumerate().find_map(|(pred_idx, cmp)| {
+            if cmp.op != BinaryOperator::Eq {
+                return None;
+            }
+            match (&cmp.left, &cmp.right) {
+                (SimpleOperand::Column { index, .. }, other) if *index == col_idx => {
+                    Some((pred_idx, other.clone()))
+                }
+                (other, SimpleOperand::Column { index, .. }) if *index == col_idx => {
+                    Some((pred_idx, other.clone()))
+                }
+                _ => None,
+            }
+        })
+    };
+
+    if !table.primary_key.is_empty() {
+        let mut keys = Vec::with_capacity(table.primary_key.len());
+        let mut covered = Vec::with_capacity(table.primary_key.len());
+        let mut ok = true;
+        for &pk_col in &table.primary_key {
+            if let Some((pred_idx, op)) = find_eq(pk_col) {
+                keys.push((table.columns[pk_col].data_type.clone(), op));
+                covered.push(pred_idx);
+            } else {
+                ok = false;
+                break;
+            }
+        }
+        if ok {
+            let residual_indices = (0..predicate.len())
+                .filter(|idx| !covered.contains(idx))
+                .collect();
+            return Some(DirectPointSpec {
+                target: DirectPointTarget::PrimaryKey { keys },
+                residual_indices,
+            });
+        }
+    }
+
+    for index in table.physical_indexes().filter(|idx| idx.unique) {
+        let mut keys = Vec::with_capacity(index.columns.len());
+        let mut covered = Vec::with_capacity(index.columns.len());
+        let mut ok = true;
+        for col in &index.columns {
+            if let Some((pred_idx, op)) = find_eq(col.column_idx) {
+                keys.push((
+                    table.columns[col.column_idx].data_type.clone(),
+                    col.desc,
+                    op,
+                ));
+                covered.push(pred_idx);
+            } else {
+                ok = false;
+                break;
+            }
+        }
+        if ok {
+            let residual_indices = (0..predicate.len())
+                .filter(|idx| !covered.contains(idx))
+                .collect();
+            return Some(DirectPointSpec {
+                target: DirectPointTarget::UniqueIndex {
+                    index_id: index.id,
+                    keys,
+                },
+                residual_indices,
+            });
+        }
+    }
+
+    None
 }
 
 fn simple_select_shape(select: &Select) -> bool {
@@ -726,6 +836,16 @@ pub(crate) fn execute_simple_select_with_outer(
             "stale simple SELECT plan reached execution".into(),
         ));
     }
+    if row_limit == Some(0) {
+        return Ok((plan.output_schema.clone(), Vec::new()));
+    }
+    if let Some(direct) = &plan.direct_point
+        && frozen_override.is_none()
+        && !instr.is_some_and(|i| i.controls.force_base_scan)
+        && let Some(fast) = try_execute_direct_point(plan, direct, txn, config, binds, instr)?
+    {
+        return Ok(fast);
+    }
     let sc = crate::session::st_clock_pub();
     let predicate = instantiate_predicate(plan, binds, outer_row, config)?;
     crate::session::st_add_extra(0, crate::session::st_elapsed_pub(sc));
@@ -906,4 +1026,218 @@ fn compare_simple_rows_for_sort(a: &Row, b: &Row, keys: &[SimpleSortKey]) -> std
         }
     }
     std::cmp::Ordering::Equal
+}
+
+fn eval_simple_operand_value<'a>(
+    operand: &'a SimpleOperand,
+    row_vals: Option<&'a [Value]>,
+    binds: &'a [Value],
+    config: &SessionConfig,
+) -> Result<std::borrow::Cow<'a, Value>, DbError> {
+    use std::borrow::Cow;
+    match operand {
+        SimpleOperand::Column { index, .. } => {
+            let row = row_vals.ok_or_else(|| {
+                DbError::Internal("column operand in point key lookup".into())
+            })?;
+            Ok(Cow::Borrowed(&row[*index]))
+        }
+        SimpleOperand::OuterCol { .. } => Err(DbError::Internal(
+            "outer column operand in non-subquery direct lookup".into(),
+        )),
+        SimpleOperand::Literal(v) => Ok(Cow::Borrowed(v)),
+        SimpleOperand::Bind { index, text } => {
+            let Some(val) = binds.get(*index) else {
+                return Err(DbError::TypeMismatch(format!(
+                    "bind `{text}` requires value at index {index}, but only {} values were supplied",
+                    binds.len()
+                )));
+            };
+            match val {
+                Value::Varchar(s) if config.empty_string_as_null && s.is_empty() => {
+                    Ok(Cow::Owned(Value::Null))
+                }
+                other => Ok(Cow::Borrowed(other)),
+            }
+        }
+    }
+}
+
+fn canonical_point_probe(ty: &DataType, val: &Value) -> Option<Value> {
+    use trixdb_storage::key_codec;
+    match (ty, val) {
+        (_, Value::Null) => None,
+        (DataType::Int64, Value::Int64(n)) => Some(Value::Int64(*n)),
+        (DataType::Int64, Value::Decimal(d)) => d.to_i64().map(Value::Int64),
+        (DataType::Decimal { .. } | DataType::Unsigned { .. }, Value::Int64(_)) => {
+            key_codec::canonical_key_value(ty, val).ok()
+        }
+        (DataType::Decimal { .. } | DataType::Unsigned { .. }, Value::Decimal(_)) => {
+            Some(val.clone())
+        }
+        (DataType::Varchar { .. } | DataType::Uuid | DataType::Enum { .. }, Value::Varchar(_)) => {
+            Some(val.clone())
+        }
+        (DataType::Bool, Value::Bool(_)) => Some(val.clone()),
+        (DataType::Float64, Value::Float64(f)) if f.is_finite() => Some(Value::Float64(*f)),
+        (
+            DataType::Timestamp { .. } | DataType::Date | DataType::DateOnly | DataType::TimestampLtz { .. },
+            Value::Timestamp(_),
+        ) => Some(val.clone()),
+        (DataType::TimestampTz { .. }, Value::TimestampTz { .. }) => Some(val.clone()),
+        (DataType::Time { .. }, Value::Time(_)) => Some(val.clone()),
+        (DataType::IntervalYm { .. }, Value::IntervalYm(_)) => Some(val.clone()),
+        (DataType::IntervalDs { .. }, Value::IntervalDs(_)) => Some(val.clone()),
+        (DataType::Bytes, Value::Bytes(_)) => Some(val.clone()),
+        _ => None,
+    }
+}
+
+fn eval_simple_comparison_on_row(
+    cmp: &SimpleComparison,
+    row_vals: &[Value],
+    binds: &[Value],
+    config: &SessionConfig,
+) -> Result<bool, DbError> {
+    let left = eval_simple_operand_value(&cmp.left, Some(row_vals), binds, config)?;
+    let right = eval_simple_operand_value(&cmp.right, Some(row_vals), binds, config)?;
+    let Some(ord) = crate::expr::compare_sql_values(&left, &right)? else {
+        return Ok(false);
+    };
+    Ok(match cmp.op {
+        BinaryOperator::Eq => ord == std::cmp::Ordering::Equal,
+        BinaryOperator::NotEq => ord != std::cmp::Ordering::Equal,
+        BinaryOperator::Gt => ord == std::cmp::Ordering::Greater,
+        BinaryOperator::GtEq => ord != std::cmp::Ordering::Less,
+        BinaryOperator::Lt => ord == std::cmp::Ordering::Less,
+        BinaryOperator::LtEq => ord != std::cmp::Ordering::Greater,
+        _ => return Ok(false),
+    })
+}
+
+type DirectQueryRows = (Vec<ColumnMeta>, Vec<Row>);
+
+fn try_execute_direct_point(
+    plan: &SimpleSelectPlan,
+    direct: &DirectPointSpec,
+    txn: &Transaction,
+    config: &SessionConfig,
+    binds: &[Value],
+    instr: Option<&crate::controls::PlanInstrumentation>,
+) -> Result<Option<DirectQueryRows>, DbError> {
+    use trixdb_storage::key_codec;
+    let row_key: Vec<u8> = match &direct.target {
+        DirectPointTarget::PrimaryKey { keys } => {
+            if let [(dt, op)] = keys.as_slice() {
+                let raw = eval_simple_operand_value(op, None, binds, config)?;
+                if raw.is_null() {
+                    return Ok(Some((plan.output_schema.clone(), Vec::new())));
+                }
+                let Some(canon) = canonical_point_probe(dt, &raw) else {
+                    return Ok(None);
+                };
+                key_codec::row_key(plan.table.id, std::slice::from_ref(&canon))
+            } else {
+                let mut pk_vals = Vec::with_capacity(keys.len());
+                for (dt, op) in keys {
+                    let raw = eval_simple_operand_value(op, None, binds, config)?;
+                    if raw.is_null() {
+                        return Ok(Some((plan.output_schema.clone(), Vec::new())));
+                    }
+                    let Some(canon) = canonical_point_probe(dt, &raw) else {
+                        return Ok(None);
+                    };
+                    pk_vals.push(canon);
+                }
+                key_codec::row_key(plan.table.id, &pk_vals)
+            }
+        }
+        DirectPointTarget::UniqueIndex { index_id, keys } => {
+            let mut idx_vals = Vec::with_capacity(keys.len());
+            let mut desc = Vec::with_capacity(keys.len());
+            for (dt, is_desc, op) in keys {
+                let raw = eval_simple_operand_value(op, None, binds, config)?;
+                if raw.is_null() {
+                    return Ok(Some((plan.output_schema.clone(), Vec::new())));
+                }
+                let Some(canon) = canonical_point_probe(dt, &raw) else {
+                    return Ok(None);
+                };
+                idx_vals.push(canon);
+                desc.push(*is_desc);
+            }
+            let mut start = key_codec::index_prefix(plan.table.id, *index_id);
+            start.extend_from_slice(&key_codec::encode_composite_key(&idx_vals, &desc));
+            let Some(end) = crate::catalog::prefix_successor(&start) else {
+                return Ok(None);
+            };
+            let prefix_len = start.len();
+            let mut found_row_key: Option<Vec<u8>> = None;
+            let mut visitor = |k: &[u8], _v: &[u8]| -> Result<trixdb_storage::Visit, DbError> {
+                if k.len() >= prefix_len {
+                    let mut rk = key_codec::row_prefix(plan.table.id);
+                    rk.extend_from_slice(&k[prefix_len..]);
+                    found_row_key = Some(rk);
+                }
+                Ok(trixdb_storage::Visit::Stop)
+            };
+            txn.scan_visit(0, &start, &end, &mut visitor)?;
+            let Some(rk) = found_row_key else {
+                return Ok(Some((plan.output_schema.clone(), Vec::new())));
+            };
+            rk
+        }
+    };
+    if let Some(instr) = instr {
+        match &direct.target {
+            DirectPointTarget::PrimaryKey { .. } => {
+                instr.stats.count(&instr.stats.point_scans, 1);
+            }
+            DirectPointTarget::UniqueIndex { .. } => {
+                instr.stats.count(&instr.stats.index_scans, 1);
+                instr.stats.count(&instr.stats.scan_visit_calls, 1);
+            }
+        }
+    }
+
+    let Some(bytes) = txn.get(0, &row_key)? else {
+        return Ok(Some((plan.output_schema.clone(), Vec::new())));
+    };
+    let needed = if instr.is_some_and(|i| i.controls.full_decode) {
+        None
+    } else {
+        Some(plan.needed_columns.as_slice())
+    };
+    let mut row_vals = Vec::with_capacity(plan.table.columns.len());
+    crate::rowstore::decode_scanned_row_into(&bytes, needed, instr, &mut row_vals)?;
+
+    for &pred_idx in &direct.residual_indices {
+        if !eval_simple_comparison_on_row(&plan.predicate[pred_idx], &row_vals, binds, config)? {
+            return Ok(Some((plan.output_schema.clone(), Vec::new())));
+        }
+    }
+
+    let mut out_vals = Vec::with_capacity(plan.projection.len());
+    if plan.projection_unique {
+        for proj in &plan.projection {
+            match proj {
+                SimpleProjection::Column { source_idx } => {
+                    out_vals.push(std::mem::replace(&mut row_vals[*source_idx], Value::Null));
+                }
+                SimpleProjection::Literal(lit) => out_vals.push(lit.clone()),
+                SimpleProjection::CountStar => return Ok(None),
+            }
+        }
+    } else {
+        for proj in &plan.projection {
+            match proj {
+                SimpleProjection::Column { source_idx } => {
+                    out_vals.push(row_vals[*source_idx].clone());
+                }
+                SimpleProjection::Literal(lit) => out_vals.push(lit.clone()),
+                SimpleProjection::CountStar => return Ok(None),
+            }
+        }
+    }
+    Ok(Some((plan.output_schema.clone(), vec![Row::new(out_vals)])))
 }

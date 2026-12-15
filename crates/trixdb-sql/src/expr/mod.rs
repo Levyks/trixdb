@@ -176,6 +176,12 @@ pub enum SequenceOp {
 #[derive(Debug, Clone, PartialEq)]
 pub enum BoundExpr {
     Literal(Value),
+    /// Placeholder reference captured in a compiled `LogicalQuery` template and
+    /// instantiated with the caller's runtime bind value before physical lowering.
+    BindSlot {
+        index: usize,
+        data_type: DataType,
+    },
     /// Unresolved-at-eval sequence pseudocolumn reference. Binding produces
     /// these only in legal positions; the execution pipeline resolves the
     /// catalog identity and materializes per-row values into literals before

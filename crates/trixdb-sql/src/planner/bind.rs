@@ -88,6 +88,24 @@ pub(crate) fn bind_query<'t>(
     ctx: &ReadContext<'_, 't>,
     column_usage: &QueryColumnUsage,
 ) -> Result<LogicalQuery, DbError> {
+    bind_query_impl(query, ctx, column_usage, false)?
+        .ok_or_else(|| DbError::Internal("uncacheable path hit in non-template bind".into()))
+}
+
+pub(crate) fn bind_query_template<'t>(
+    query: &Query,
+    ctx: &ReadContext<'_, 't>,
+    column_usage: &QueryColumnUsage,
+) -> Result<Option<LogicalQuery>, DbError> {
+    bind_query_impl(query, ctx, column_usage, true)
+}
+
+fn bind_query_impl<'t>(
+    query: &Query,
+    ctx: &ReadContext<'_, 't>,
+    column_usage: &QueryColumnUsage,
+    defer_binds: bool,
+) -> Result<Option<LogicalQuery>, DbError> {
     let query = &*super::rewrite::lower_query(query, ctx)?;
     if query.for_clause.is_some() || !query.pipe_operators.is_empty() {
         return Err(DbError::Unsupported(
@@ -95,6 +113,9 @@ pub(crate) fn bind_query<'t>(
         ));
     }
     let locks = if !query.locks.is_empty() {
+        if defer_binds {
+            return Ok(None);
+        }
         let lock = &query.locks[0];
         let mode = match lock.lock_type {
             sqlparser::ast::LockType::Update => trixdb_storage::LockMode::Exclusive,
@@ -125,20 +146,23 @@ pub(crate) fn bind_query<'t>(
             && query.limit_clause.is_none()
             && query.fetch.is_none();
         if outer_bare {
-            return bind_query(inner, ctx, column_usage);
+            return bind_query_impl(inner, ctx, column_usage, defer_binds);
         }
         if inner.order_by.is_none() && inner.limit_clause.is_none() && inner.fetch.is_none() {
             let mut merged = inner.as_ref().clone();
             merged.order_by = query.order_by.clone();
             merged.limit_clause = query.limit_clause.clone();
             merged.fetch = query.fetch.clone();
-            return bind_query(&merged, ctx, column_usage);
+            return bind_query_impl(&merged, ctx, column_usage, defer_binds);
         }
     }
     let (query, sibling_order) = split_sibling_order(query);
     let query = &*query;
     // Lowering leaves only recursive entries on a query.
     if let Some(with) = &query.with {
+        if defer_binds {
+            return Ok(None);
+        }
         let mut tables = ctx.cte_rows.to_vec();
         for cte in &with.cte_tables {
             let table = super::recursive::materialize(cte, &tables, ctx)?;
@@ -146,7 +170,7 @@ pub(crate) fn bind_query<'t>(
         }
         let mut body = query.clone();
         body.with = None;
-        return bind_query(&body, &ctx.with_cte_rows(&tables), column_usage);
+        return bind_query_impl(&body, &ctx.with_cte_rows(&tables), column_usage, false);
     }
     let is_set_operation = matches!(query.body.as_ref(), SetExpr::SetOperation { .. });
     if !is_set_operation && !matches!(query.body.as_ref(), SetExpr::Select(_)) {
@@ -155,6 +179,7 @@ pub(crate) fn bind_query<'t>(
         ));
     }
     let mut binder = Binder::new(ctx.binds, ctx.config, ctx.layout);
+    binder.defer_binds = defer_binds;
     if let Some((outer_scope, outer_values)) = &ctx.subquery_outer {
         binder.outer_scope = Some(outer_scope.clone());
         binder.outer_values = outer_values.clone();
@@ -195,17 +220,27 @@ pub(crate) fn bind_query<'t>(
                 OrderByKind::All(_) => false,
             });
     let bound = match query.body.as_ref() {
-        SetExpr::Select(select) => bind_select(
-            select,
-            ctx,
-            &mut binder,
-            carry_input_for_order,
-            column_usage,
-            true,
-            desc_order_hint,
-        )?,
+        SetExpr::Select(select) => {
+            let Some(bound) = bind_select(
+                select,
+                ctx,
+                &mut binder,
+                carry_input_for_order,
+                column_usage,
+                true,
+                desc_order_hint,
+            )?
+            else {
+                return Ok(None);
+            };
+            bound
+        }
         SetExpr::SetOperation { .. } => {
-            bind_set_operation_body(&query.body, ctx, &mut binder, column_usage)?
+            let Some(bound) = bind_set_operation_body(&query.body, ctx, &mut binder, column_usage)?
+            else {
+                return Ok(None);
+            };
+            bound
         }
         other => unreachable!(
             "validated query body shape: {:?}",
@@ -267,10 +302,13 @@ pub(crate) fn bind_query<'t>(
         }
         (limit, offset) = (None, 0);
     }
+    if defer_binds && binder.template_uncacheable {
+        return Ok(None);
+    }
     if let Some(used_out) = &ctx.outer_used_out {
         used_outer_store(used_out, binder.used_outer);
     }
-    Ok(LogicalQuery {
+    Ok(Some(LogicalQuery {
         body: Box::new(bound.plan),
         order_by,
         carry_input_for_order: carry_input_for_order && deferred_exprs.is_none(),
@@ -282,7 +320,7 @@ pub(crate) fn bind_query<'t>(
         deferred_projection: bound.deferred_projection,
         used_outer: binder.used_outer,
         locks,
-    })
+    }))
 }
 
 fn rebase_order_key(
@@ -411,6 +449,10 @@ fn fetch_window(
     let count = match &fetch.quantity {
         Some(expr) if fetch.percent => {
             let bound = binder.bind(expr, &Scope::default())?;
+            if binder.defer_binds && crate::expr::contains_bind_slot(&bound) {
+                binder.template_uncacheable = true;
+                return Ok(None);
+            }
             let value = bound.eval(&Row::new(Vec::new()), None)?;
             let percent = match value {
                 Value::Int64(v) => Decimal::from(v),
@@ -474,6 +516,10 @@ fn limit_offset(query: &Query, binder: &mut Binder<'_>) -> Result<(Option<u64>, 
 
 fn eval_u64_constant(expr: &Expr, binder: &mut Binder<'_>, context: &str) -> Result<u64, DbError> {
     let bound = binder.bind(expr, &Scope::default())?;
+    if binder.defer_binds && crate::expr::contains_bind_slot(&bound) {
+        binder.template_uncacheable = true;
+        return Ok(0);
+    }
     let value = bound.eval(&Row::new(Vec::new()), None)?;
     let negative = DbError::TypeMismatch(format!("{context} must be a non-negative integer"));
     match value {
@@ -539,38 +585,46 @@ fn bind_set_branch<'t>(
     ctx: &ReadContext<'_, 't>,
     binder: &mut Binder<'_>,
     column_usage: &QueryColumnUsage,
-) -> Result<(LogicalPlan, Vec<ColumnMeta>), DbError> {
+) -> Result<Option<(LogicalPlan, Vec<ColumnMeta>)>, DbError> {
     match body {
         SetExpr::Select(select) => {
-            let bound = bind_select(select, ctx, binder, false, column_usage, true, false)?;
+            let Some(bound) = bind_select(select, ctx, binder, false, column_usage, true, false)?
+            else {
+                return Ok(None);
+            };
             if bound.deferred_projection.is_some() {
                 return Err(DbError::Unsupported(
                     "sequence pseudocolumns in set-operation branches are not supported".into(),
                 ));
             }
-            Ok((bound.plan, bound.output_schema))
+            Ok(Some((bound.plan, bound.output_schema)))
         }
         SetExpr::Query(query) => {
             let usage = analyze_query_column_usage(query, ctx.config.dialect);
             let _ = column_usage;
-            let bound = bind_query(query, ctx, &usage)?;
+            let Some(bound) = bind_query_impl(query, ctx, &usage, binder.defer_binds)? else {
+                binder.template_uncacheable = true;
+                return Ok(None);
+            };
             if bound.deferred_projection.is_some() {
                 return Err(DbError::Unsupported(
                     "sequence pseudocolumns in set-operation branches are not supported".into(),
                 ));
             }
             let schema = bound.output_schema.clone();
-            Ok((
+            Ok(Some((
                 LogicalPlan::Derived {
                     query: Box::new(bound),
                     output_schema: schema.clone(),
                 },
                 schema,
-            ))
+            )))
         }
         SetExpr::SetOperation { .. } => {
-            let bound = bind_set_operation_body(body, ctx, binder, column_usage)?;
-            Ok((bound.plan, bound.output_schema))
+            let Some(bound) = bind_set_operation_body(body, ctx, binder, column_usage)? else {
+                return Ok(None);
+            };
+            Ok(Some((bound.plan, bound.output_schema)))
         }
         other => Err(DbError::Unsupported(format!(
             "set-operation branch shape {other:?} is not supported"
@@ -583,7 +637,7 @@ fn bind_set_operation_body<'t>(
     ctx: &ReadContext<'_, 't>,
     binder: &mut Binder<'_>,
     column_usage: &QueryColumnUsage,
-) -> Result<BoundSelect, DbError> {
+) -> Result<Option<BoundSelect>, DbError> {
     let SetExpr::SetOperation {
         left,
         op,
@@ -609,8 +663,13 @@ fn bind_set_operation_body<'t>(
         ));
     }
 
-    let (left_plan, left_schema) = bind_set_branch(left, ctx, binder, column_usage)?;
-    let (right_plan, right_schema) = bind_set_branch(right, ctx, binder, column_usage)?;
+    let Some((left_plan, left_schema)) = bind_set_branch(left, ctx, binder, column_usage)? else {
+        return Ok(None);
+    };
+    let Some((right_plan, right_schema)) = bind_set_branch(right, ctx, binder, column_usage)?
+    else {
+        return Ok(None);
+    };
     if left_schema.len() != right_schema.len() {
         return Err(DbError::SetOperationColumnCount {
             left: left_schema.len(),
@@ -692,14 +751,14 @@ fn bind_set_operation_body<'t>(
         },
     };
 
-    Ok(BoundSelect {
+    Ok(Some(BoundSelect {
         plan,
         output_schema: output_schema.clone(),
         projection: Vec::new(),
         input_scope: scope_from_meta(&output_schema),
         distinct: false,
         deferred_projection: None,
-    })
+    }))
 }
 
 fn bind_select<'t>(
@@ -710,7 +769,7 @@ fn bind_select<'t>(
     column_usage: &QueryColumnUsage,
     allow_sequences: bool,
     desc_order_hint: bool,
-) -> Result<BoundSelect, DbError> {
+) -> Result<Option<BoundSelect>, DbError> {
     if select.into.is_some()
         || select.prewhere.is_some()
         || !select.lateral_views.is_empty()
@@ -757,7 +816,7 @@ fn bind_select<'t>(
     } else {
         let mut bound: Option<BoundRelation> = None;
         for table_with_joins in &select.from {
-            let one = bind_table_with_joins(
+            let Some(one) = bind_table_with_joins(
                 table_with_joins,
                 ctx,
                 binder,
@@ -769,7 +828,10 @@ fn bind_select<'t>(
                     desc_order_hint: desc_order_hint && simple_table,
                 },
                 column_usage,
-            )?;
+            )?
+            else {
+                return Ok(None);
+            };
             bound = Some(match bound {
                 None => one,
                 Some(left) => cross_join_relation(left, one),
@@ -954,14 +1016,14 @@ fn bind_select<'t>(
             .zip(&output_names)
             .map(|(expr, name)| ColumnMeta::new(name.clone(), expr.data_type(), true))
             .collect();
-        return Ok(BoundSelect {
+        return Ok(Some(BoundSelect {
             plan: relation.plan,
             output_schema,
             input_scope,
             projection: Vec::new(),
             distinct: false,
             deferred_projection: Some(output_exprs),
-        });
+        }));
     }
 
     let projection_snapshot = output_exprs.clone();
@@ -1033,14 +1095,14 @@ fn bind_select<'t>(
     } else {
         projection_snapshot
     };
-    Ok(BoundSelect {
+    Ok(Some(BoundSelect {
         plan: relation.plan,
         output_schema,
         input_scope,
         projection,
         distinct: matches!(select.distinct, Some(Distinct::Distinct)),
         deferred_projection: None,
-    })
+    }))
 }
 
 fn schema_with_input_carry(
@@ -1463,7 +1525,7 @@ fn bind_table_with_joins<'t>(
     selection: Option<&Expr>,
     mode: ScanSelectionMode,
     column_usage: &QueryColumnUsage,
-) -> Result<BoundRelation, DbError> {
+) -> Result<Option<BoundRelation>, DbError> {
     let scan_selection = selection.filter(|_| {
         table.joins.iter().all(|join| {
             matches!(
@@ -1472,14 +1534,17 @@ fn bind_table_with_joins<'t>(
             )
         })
     });
-    let mut left = bind_table_factor(
+    let Some(mut left) = bind_table_factor(
         &table.relation,
         ctx,
         binder,
         scan_selection,
         mode,
         column_usage,
-    )?;
+    )?
+    else {
+        return Ok(None);
+    };
     for join in &table.joins {
         let (join_type, constraint) = match &join.join_operator {
             JoinOperator::Join(constraint) | JoinOperator::Inner(constraint) => {
@@ -1501,7 +1566,7 @@ fn bind_table_with_joins<'t>(
         };
         let right_candidate =
             bind_right_join_candidate(&left.scope, &join.relation, constraint, join_type, ctx, binder);
-        let right = bind_table_factor(
+        let Some(right) = bind_table_factor(
             &join.relation,
             ctx,
             binder,
@@ -1513,7 +1578,10 @@ fn bind_table_with_joins<'t>(
                 desc_order_hint: false,
             },
             column_usage,
-        )?;
+        )?
+        else {
+            return Ok(None);
+        };
         let left_width = left.scope.columns.len();
         let right_width = right.scope.columns.len();
         let mut merged_scope = left.scope.merge(&right.scope);
@@ -1622,7 +1690,7 @@ fn bind_table_with_joins<'t>(
             output_schema,
         };
     }
-    Ok(left)
+    Ok(Some(left))
 }
 
 fn build_using_predicate(
@@ -1792,7 +1860,16 @@ fn bind_table_factor<'t>(
     selection: Option<&Expr>,
     mode: ScanSelectionMode,
     column_usage: &QueryColumnUsage,
-) -> Result<BoundRelation, DbError> {
+) -> Result<Option<BoundRelation>, DbError> {
+    if binder.defer_binds
+        && matches!(
+            factor,
+            TableFactor::Pivot { .. } | TableFactor::Unpivot { .. }
+        )
+    {
+        binder.template_uncacheable = true;
+        return Ok(None);
+    }
     if let Some(derived) = super::pivot::lower(factor, ctx)? {
         return bind_table_factor(&derived, ctx, binder, selection, mode, column_usage);
     }
@@ -1812,7 +1889,10 @@ fn bind_table_factor<'t>(
             .as_ref()
             .map(|alias| normalize_ident(&alias.name, ctx.config.dialect));
         let usage = analyze_query_column_usage(subquery, ctx.config.dialect);
-        let inner = bind_query(subquery, ctx, &usage)?;
+        let Some(inner) = bind_query_impl(subquery, ctx, &usage, binder.defer_binds)? else {
+            binder.template_uncacheable = true;
+            return Ok(None);
+        };
         if inner.deferred_projection.is_some() {
             return Err(DbError::Unsupported(
                 "sequence pseudocolumns in derived-table projections are not supported".into(),
@@ -1842,7 +1922,7 @@ fn bind_table_factor<'t>(
             ));
         }
         let output_schema = inner.output_schema.clone();
-        return Ok(BoundRelation {
+        return Ok(Some(BoundRelation {
             plan: LogicalPlan::Derived {
                 query: Box::new(inner),
                 output_schema: output_schema.clone(),
@@ -1850,7 +1930,7 @@ fn bind_table_factor<'t>(
             scope,
             filter: None,
             output_schema,
-        });
+        }));
     }
 
     let TableFactor::Table {
@@ -1902,7 +1982,7 @@ fn bind_table_factor<'t>(
                 false,
             ));
         }
-        return Ok(BoundRelation {
+        return Ok(Some(BoundRelation {
             plan: LogicalPlan::Materialized {
                 rows: cte.rows.clone(),
                 output_schema: cte.columns.clone(),
@@ -1910,7 +1990,7 @@ fn bind_table_factor<'t>(
             scope,
             filter: None,
             output_schema: cte.columns.clone(),
-        });
+        }));
     }
 
     // A synonym stands for its target; columns stay qualified by the name
@@ -1941,7 +2021,7 @@ fn bind_table_factor<'t>(
         if mode.needs_rownum {
             scan_schema.pop();
         }
-        return Ok(BoundRelation {
+        return Ok(Some(BoundRelation {
             plan: LogicalPlan::TableScan(Box::new(LogicalTableScan {
                 table,
                 qualifier,
@@ -1959,10 +2039,14 @@ fn bind_table_factor<'t>(
             scope,
             filter: bound_filter,
             output_schema: scan_schema,
-        });
+        }));
     }
 
     if let Some(view) = ctx.catalog.view(&object_schema, &object) {
+        if binder.defer_binds {
+            binder.template_uncacheable = true;
+            return Ok(None);
+        }
         let key = (object_schema.clone(), object.clone());
         if ctx.view_path.contains(&key) {
             return Err(DbError::InvalidObject(format!(
@@ -2032,7 +2116,7 @@ fn bind_table_factor<'t>(
                 .transpose()?
         };
         let output_schema = inner.output_schema.clone();
-        return Ok(BoundRelation {
+        return Ok(Some(BoundRelation {
             plan: LogicalPlan::View(LogicalViewScan {
                 _view: view,
                 query: Box::new(inner),
@@ -2043,10 +2127,14 @@ fn bind_table_factor<'t>(
             scope,
             filter: bound_filter,
             output_schema,
-        });
+        }));
     }
 
     if let Some(resolved) = crate::sysrel::resolve(ctx.config.dialect, &parts, ctx.config) {
+        if binder.defer_binds {
+            binder.template_uncacheable = true;
+            return Ok(None);
+        }
         let columns = resolved.relation.columns();
         let mut scope = Scope {
             columns: columns
@@ -2079,7 +2167,7 @@ fn bind_table_factor<'t>(
                 .map(|expr| binder.clone().bind(expr, &scope))
                 .transpose()?
         };
-        return Ok(BoundRelation {
+        return Ok(Some(BoundRelation {
             plan: LogicalPlan::SysRelScan(LogicalSysRelScan {
                 parts,
                 columns: columns.clone(),
@@ -2089,7 +2177,7 @@ fn bind_table_factor<'t>(
             scope,
             filter: bound_filter,
             output_schema: columns,
-        });
+        }));
     }
 
     Err(DbError::TableNotFound(format!("{schema}.{table_name}")))

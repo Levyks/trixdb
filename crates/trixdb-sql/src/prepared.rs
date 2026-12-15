@@ -72,6 +72,8 @@ pub(crate) struct Compiled {
     pub(crate) simple_plan: Option<Arc<crate::simple_plan::SimpleSelectPlan>>,
     /// Column usage analysis computed once at prepare.
     pub(crate) column_usage: Option<Arc<crate::planner::QueryColumnUsage>>,
+    /// Reusable bind-slot logical template for queries that bypass `simple_plan`.
+    pub(crate) logical_template: Option<Arc<crate::planner::CompiledQueryTemplate>>,
     /// Identity token of the engine this handle was compiled against. The
     /// strong reference keeps the comparison unambiguous for the handle's
     /// lifetime; sessions holding the engine anyway make this free.
@@ -90,6 +92,7 @@ pub(crate) struct CompiledParts {
     pub(crate) parsed: Arc<ParsedStatement>,
     pub(crate) simple_plan: Option<Arc<crate::simple_plan::SimpleSelectPlan>>,
     pub(crate) column_usage: Option<Arc<crate::planner::QueryColumnUsage>>,
+    pub(crate) logical_template: Option<Arc<crate::planner::CompiledQueryTemplate>>,
     pub(crate) engine: Arc<crate::session::EngineInnerToken>,
     pub(crate) generation: u64,
     pub(crate) fingerprint: ContextFingerprint,
@@ -115,6 +118,7 @@ impl Prepared {
                 parsed: parts.parsed,
                 simple_plan: parts.simple_plan,
                 column_usage: parts.column_usage,
+                logical_template: parts.logical_template,
                 engine: parts.engine,
                 generation: parts.generation,
                 fingerprint: parts.fingerprint,

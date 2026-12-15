@@ -15,6 +15,7 @@ pub fn map_bound_children_pub(
     let t = transform;
     Ok(match expr {
         BoundExpr::Literal(_)
+        | BoundExpr::BindSlot { .. }
         | BoundExpr::Column { .. }
         | BoundExpr::SequenceRef { .. }
         | BoundExpr::ScalarSubquery { .. }

@@ -33,6 +33,9 @@ impl BoundExpr {
     pub fn eval(&self, row: &Row, aggregate_values: Option<&[Value]>) -> Result<Value, DbError> {
         match self {
             Self::Literal(value) => Ok(value.clone()),
+            Self::BindSlot { index, .. } => Err(DbError::Internal(format!(
+                "bind slot {index} reached scalar evaluation uninstantiated"
+            ))),
             Self::SequenceRef { schema, name, .. } => Err(DbError::Internal(format!(
                 "sequence reference {schema}.{name} reached scalar evaluation unresolved"
             ))),
@@ -229,7 +232,8 @@ impl BoundExpr {
                 },
                 Value::Bytes(_) => DataType::Bytes,
             },
-            Self::Column { data_type, .. } => data_type.clone(),
+            Self::Column { data_type, .. }
+            | Self::BindSlot { data_type, .. } => data_type.clone(),
             Self::ScalarSubqueryEval { data_type, .. } => data_type.clone(),
             Self::Unary { op, expr } => match op {
                 UnaryOperator::Not | UnaryOperator::BangNot => DataType::Bool,
@@ -549,7 +553,10 @@ pub fn child_exprs(expr: &BoundExpr) -> Vec<&BoundExpr> {
             out
         }
         BoundExpr::Aggregate(spec) => spec.inputs().collect(),
-        BoundExpr::Literal(_) | BoundExpr::Column { .. } | BoundExpr::AggregateRef(_) => Vec::new(),
+        BoundExpr::Literal(_)
+        | BoundExpr::BindSlot { .. }
+        | BoundExpr::Column { .. }
+        | BoundExpr::AggregateRef(_) => Vec::new(),
     }
 }
 
@@ -710,6 +717,14 @@ pub fn contains_sequence_ref(expr: &BoundExpr) -> bool {
     child_exprs(expr).into_iter().any(contains_sequence_ref)
 }
 
+/// True when the expression tree contains any deferred `BindSlot` reference.
+pub fn contains_bind_slot(expr: &BoundExpr) -> bool {
+    if matches!(expr, BoundExpr::BindSlot { .. }) {
+        return true;
+    }
+    child_exprs(expr).into_iter().any(contains_bind_slot)
+}
+
 /// Distinct sequence identities referenced with `NEXTVAL`, in first-use
 /// (lexical evaluation) order. Per-row allocation follows this order exactly
 /// so duplicate references in one row share a single allocated value (Q2.2).
@@ -790,7 +805,10 @@ pub fn materialize_sequence_refs(
             };
             BoundExpr::Literal(Value::Int64(value))
         }
-        BoundExpr::Literal(_) | BoundExpr::Column { .. } | BoundExpr::AggregateRef(_) => {
+        BoundExpr::Literal(_)
+        | BoundExpr::BindSlot { .. }
+        | BoundExpr::Column { .. }
+        | BoundExpr::AggregateRef(_) => {
             expr.clone()
         }
         BoundExpr::Unary { op, expr: inner } => BoundExpr::Unary {

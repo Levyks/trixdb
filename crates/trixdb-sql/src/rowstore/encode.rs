@@ -10,7 +10,7 @@ use crate::controls::PlanInstrumentation;
 /// Scratch-filling variant of [`decode_scanned_row`] used by the push-scan
 /// walker: identical decode, instrumentation and poison behavior, but the
 /// row memory is the caller's reused buffer (P3.2).
-pub(super) fn decode_scanned_row_into(
+pub(crate) fn decode_scanned_row_into(
     bytes: &[u8],
     needed_columns: Option<&[bool]>,
     instr: Option<&PlanInstrumentation>,

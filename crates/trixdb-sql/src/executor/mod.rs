@@ -369,7 +369,10 @@ pub(crate) fn collect_expr_columns(expr: &BoundExpr, out: &mut Vec<usize>) {
                 collect_expr_columns(input, out);
             }
         }
-        BoundExpr::Literal(_) | BoundExpr::SequenceRef { .. } | BoundExpr::AggregateRef(_) => {}
+        BoundExpr::Literal(_)
+        | BoundExpr::BindSlot { .. }
+        | BoundExpr::SequenceRef { .. }
+        | BoundExpr::AggregateRef(_) => {}
     }
 }
 

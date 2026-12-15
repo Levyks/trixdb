@@ -9,7 +9,8 @@ use trixdb_core::{DbError, Value};
 use crate::config::SessionConfig;
 use crate::parser::{ParsedStatement, parse_statement, split_statements};
 use crate::planner::{
-    QueryColumnUsage, ReadContext, analyze_query_column_usage, plan_query,
+    CompiledQueryTemplate, QueryColumnUsage, ReadContext, analyze_query_column_usage,
+    compile_logical_template, plan_query,
 };
 use crate::simple_plan::{SimpleSelectPlan, compile_simple_select};
 use super::*;
@@ -21,6 +22,7 @@ pub(crate) struct TextCacheEntry {
     text: Arc<str>,
     usage: Option<Arc<QueryColumnUsage>>,
     simple_plan: Option<(u64, Arc<SimpleSelectPlan>)>,
+    logical_template: Option<(u64, Option<Arc<CompiledQueryTemplate>>)>,
     tick: u64,
     estimated_bytes: usize,
 }
@@ -98,6 +100,7 @@ impl TextCache {
                 text,
                 usage: None,
                 simple_plan: None,
+                logical_template: None,
                 tick,
                 estimated_bytes: estimated,
             },
@@ -171,6 +174,40 @@ impl TextCache {
             entry.simple_plan = Some((generation, Arc::clone(&plan)));
         }
         Some(plan)
+    }
+
+    pub(super) fn logical_template_get(
+        &mut self,
+        sql: &str,
+        generation: u64,
+    ) -> Option<Option<Arc<CompiledQueryTemplate>>> {
+        let cached = self
+            .entries
+            .get(sql)
+            .and_then(|entry| entry.logical_template.clone());
+        if let Some((tpl_generation, tpl)) = cached {
+            if tpl_generation == generation {
+                self.touch(sql);
+                return Some(tpl);
+            }
+            self.invalidations += 1;
+            if let Some(entry) = self.entries.get_mut(sql) {
+                entry.logical_template = None;
+            }
+        }
+        None
+    }
+
+    pub(super) fn set_logical_template(
+        &mut self,
+        sql: &str,
+        generation: u64,
+        tpl: Option<Arc<CompiledQueryTemplate>>,
+    ) {
+        self.compilations += 1;
+        if let Some(entry) = self.entries.get_mut(sql) {
+            entry.logical_template = Some((generation, tpl));
+        }
     }
 }
 
@@ -260,6 +297,9 @@ impl Session {
             .collect();
         let pin = self.engine.inner.catalog.pin();
         let generation = pin.generation();
+        let mut prepared_usage: Option<Arc<QueryColumnUsage>> = None;
+        let mut prepared_simple: Option<Arc<SimpleSelectPlan>> = None;
+        let mut prepared_template: Option<Arc<CompiledQueryTemplate>> = None;
         let (kind, columns) = match &parsed.statement {
             _ if matches!(
                 parsed.extension.as_deref(),
@@ -311,6 +351,18 @@ impl Session {
                     None => planned.exec.schema().to_vec(),
                 };
                 drop(planned);
+                let usage = Arc::new(analyze_query_column_usage(query, self.config.dialect));
+                let simple = compile_simple_select(query, &pin, &self.config, &parsed.bind_layout)
+                    .map(Arc::new);
+                let logical_tpl = if !simple.as_ref().is_some_and(|p| p.uniquely_bounded) {
+                    compile_logical_template(query, &ctx, &usage)?
+                        .map(Arc::new)
+                } else {
+                    None
+                };
+                prepared_usage = Some(usage);
+                prepared_simple = simple;
+                prepared_template = logical_tpl;
                 drop(probe);
                 (
                     StatementKind::Query,
@@ -360,23 +412,14 @@ impl Session {
             schema: self.config.schema.clone(),
             empty_string_as_null: self.config.empty_string_as_null,
         };
-        // Compile the reusable artifacts once here: the handle validation
-        // (pinned generation equality) implies the simple plan's generation
-        // check, so prepared re-execution skips every text-keyed lookup.
-        let (simple_plan, column_usage) = match &parsed.statement {
-            Statement::Query(query) => {
-                let usage = Arc::new(analyze_query_column_usage(query, self.config.dialect));
-                let plan = compile_simple_select(query, &pin, &self.config, &parsed.bind_layout)
-                    .map(Arc::new);
-                (plan, Some(usage))
-            }
-            _ => (None, None),
-        };
+        let (simple_plan, column_usage, logical_template) =
+            (prepared_simple, prepared_usage, prepared_template);
         Ok(Prepared::new(crate::prepared::CompiledParts {
             sql: statements[0].clone(),
             parsed,
             simple_plan,
             column_usage,
+            logical_template,
             engine: Arc::clone(&self.engine.inner),
             generation,
             fingerprint,

@@ -1141,7 +1141,10 @@ fn insert_arity_error(config: &SessionConfig, found: usize, expected: usize) -> 
 fn contains_subquery_marker(expr: &BoundExpr) -> bool {
     match expr {
         BoundExpr::ScalarSubquery { .. } | BoundExpr::ScalarSubqueryEval { .. } => true,
-        BoundExpr::Literal(_) | BoundExpr::Column { .. } | BoundExpr::SequenceRef { .. } => false,
+        BoundExpr::Literal(_)
+        | BoundExpr::BindSlot { .. }
+        | BoundExpr::Column { .. }
+        | BoundExpr::SequenceRef { .. } => false,
         BoundExpr::AggregateRef(_) => false,
         BoundExpr::Unary { expr, .. }
         | BoundExpr::IsNull { expr, .. }

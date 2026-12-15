@@ -107,7 +107,7 @@ fn is_timestamp_operand(written: &Expr, bound: &BoundExpr) -> bool {
 }
 
 /// Put a literal compared with a UUID or ENUM `side` into the stored spelling.
-fn normalize_literal(side: &BoundExpr, literal: &mut BoundExpr) {
+pub(crate) fn normalize_literal(side: &BoundExpr, literal: &mut BoundExpr) {
     let data_type = side.data_type();
     if matches!(data_type, DataType::Uuid | DataType::Enum { .. })
         && let BoundExpr::Literal(value @ Value::Varchar(_)) = literal
@@ -173,6 +173,12 @@ pub struct Binder<'a> {
     /// statement boundary — prepared-plan caching (P2) must re-capture per
     /// execution and is documented in the roadmap ledger.
     statement_instant: i64,
+    /// When true, placeholders compile to `BoundExpr::BindSlot` instead of
+    /// reading `self.binds`, allowing bind-independent `LogicalQuery` templates.
+    pub defer_binds: bool,
+    /// Set if binding observed constructs whose structure depends on the
+    /// execution moment or bind value types (statement clock, temporal `+/-` bind).
+    pub template_uncacheable: bool,
 }
 
 impl<'a> Binder<'a> {
@@ -195,6 +201,8 @@ impl<'a> Binder<'a> {
             outer_values: None,
             used_outer: false,
             statement_instant: now_micros(),
+            defer_binds: false,
+            template_uncacheable: false,
         }
     }
 
@@ -209,11 +217,13 @@ impl<'a> Binder<'a> {
     /// The statement clock reading substituted for NOW()/SYSDATE/
     /// SYSTIMESTAMP: one stable UTC instant shared by every occurrence and
     /// every row of the executing statement (D3.3).
-    fn statement_timestamp(&self) -> BoundExpr {
+    fn statement_timestamp(&mut self) -> BoundExpr {
+        self.template_uncacheable = true;
         BoundExpr::Literal(Value::Timestamp(self.statement_instant))
     }
 
-    fn zoned_timestamp(&self, offset_minutes: i16) -> BoundExpr {
+    fn zoned_timestamp(&mut self, offset_minutes: i16) -> BoundExpr {
+        self.template_uncacheable = true;
         BoundExpr::Literal(Value::TimestampTz {
             utc_micros: self.statement_instant,
             offset_minutes,
@@ -482,6 +492,15 @@ impl<'a> Binder<'a> {
                         }
                         _ => {}
                     }
+                }
+                if self.defer_binds
+                    && (matches!(bound_left, BoundExpr::BindSlot { .. })
+                        || matches!(bound_right, BoundExpr::BindSlot { .. }))
+                    && matches!(op, BinaryOperator::Plus | BinaryOperator::Minus)
+                    && (bound_left.data_type().is_temporal()
+                        || bound_right.data_type().is_temporal())
+                {
+                    self.template_uncacheable = true;
                 }
                 if matches!(
                     op,
@@ -969,7 +988,12 @@ impl<'a> Binder<'a> {
             AstValue::HexStringLiteral(s) => Value::Bytes(hex_decode(s)?),
             AstValue::Boolean(v) => Value::Bool(*v),
             AstValue::Null => Value::Null,
-            AstValue::Placeholder(text) => self.bind_value_for_placeholder(text)?,
+            AstValue::Placeholder(text) => {
+                if self.defer_binds {
+                    return self.bind_placeholder_slot(text);
+                }
+                self.bind_value_for_placeholder(text)?
+            }
             other => {
                 return Err(DbError::Unsupported(format!(
                     "unsupported literal `{other}`"
@@ -985,6 +1009,21 @@ impl<'a> Binder<'a> {
         } else {
             Value::Varchar(value)
         }
+    }
+
+    fn bind_placeholder_slot(&self, text: &str) -> Result<BoundExpr, DbError> {
+        let id = crate::params::BindLayout::decode_internal(text).ok_or_else(|| {
+            DbError::Internal(format!(
+                "placeholder `{text}` was not assigned a lexical occurrence at parse time"
+            ))
+        })?;
+        let occurrence = self.layout.occurrence(id).ok_or_else(|| {
+            DbError::Internal(format!("unknown bind occurrence id {id} in this statement"))
+        })?;
+        Ok(BoundExpr::BindSlot {
+            index: occurrence.slot as usize,
+            data_type: DataType::Varchar { max_len: None },
+        })
     }
 
     fn bind_value_for_placeholder(&mut self, text: &str) -> Result<Value, DbError> {

@@ -14,7 +14,7 @@ use crate::dml::{delete_tracked, insert_tracked, update_tracked};
 use crate::executor::collect;
 use crate::parser::{ParsedStatement, StatementExtension, split_statements};
 use crate::planner::{
-    QueryColumnUsage, ReadContext, plan_query,
+    CompiledQueryTemplate, QueryColumnUsage, ReadContext, compile_logical_template, plan_from_logical_template, plan_query,
     plan_query_with_column_usage,
 };
 use crate::simple_plan::{SimpleSelectPlan, execute_simple_select};
@@ -43,6 +43,9 @@ pub(crate) enum StatementOutput {
 pub(crate) struct PreparedQuery<'a> {
     pub(crate) column_usage: Option<&'a QueryColumnUsage>,
     pub(crate) simple_plan: Option<Arc<SimpleSelectPlan>>,
+    pub(crate) logical_template: Option<Arc<CompiledQueryTemplate>>,
+    pub(crate) compile_template: bool,
+    pub(crate) compiled_template_out: &'a mut Option<Option<Arc<CompiledQueryTemplate>>>,
     pub(crate) instr: &'a std::sync::Arc<crate::controls::PlanInstrumentation>,
 }
 
@@ -79,7 +82,7 @@ impl Session {
         }
         let (text, parsed) = self.prepare_execution(sql, binds)?;
         let result = self
-            .execute_parsed_core_with(&text, parsed.clone(), binds, None, None)?;
+            .execute_parsed_core_with(&text, parsed.clone(), binds, None, None, None)?;
         let status = crate::prepared::SessionStatus {
             in_transaction: self.txn.is_some(),
             autocommit: self.effective_autocommit(),
@@ -132,7 +135,7 @@ impl Session {
             )));
         }
         let result = self
-            .execute_parsed_core_with(&text, parsed, binds, None, None)?;
+            .execute_parsed_core_with(&text, parsed, binds, None, None, None)?;
         match result {
             StatementOutput::Stream {
                 exec,
@@ -249,6 +252,7 @@ impl Session {
         binds: &[Value],
         precompiled_usage: Option<Arc<QueryColumnUsage>>,
         precompiled_plan: Option<Arc<SimpleSelectPlan>>,
+        precompiled_template: Option<Arc<CompiledQueryTemplate>>,
     ) -> Result<StatementOutput, DbError> {
         // One cancellation generation per statement. The signal half lives in
         // the session slot for the wire layer; the token half threads into
@@ -434,6 +438,7 @@ impl Session {
             self.refresh_read_committed()?;
         }
 
+        let is_prepared = precompiled_usage.is_some();
         let query_usage = match &parsed.statement {
             Statement::Query(query) => {
                 Some(precompiled_usage.unwrap_or_else(|| self.query_usage_cached(sql, query)))
@@ -444,6 +449,28 @@ impl Session {
             Statement::Query(query) => precompiled_plan
                 .or_else(|| self.simple_plan_cached(sql, query, &parsed.bind_layout)),
             _ => None,
+        };
+        let (logical_template, compile_template) = match &parsed.statement {
+            Statement::Query(_) => {
+                if is_prepared {
+                    (precompiled_template, false)
+                } else if self.instrumentation.controls.disable_cache
+                    || simple_plan.as_ref().is_some_and(|p| p.uniquely_bounded)
+                {
+                    (None, false)
+                } else {
+                    let generation = self
+                        .pinned_catalog
+                        .as_ref()
+                        .map(|pin| pin.generation())
+                        .unwrap_or_else(|| self.engine.inner.catalog.generation());
+                    match self.text_cache.logical_template_get(sql, generation) {
+                        Some(cached) => (cached, false),
+                        None => (None, true),
+                    }
+                }
+            }
+            _ => (None, false),
         };
 
         self.sequence_currval.generated_id = None;
@@ -483,6 +510,7 @@ impl Session {
             let mut stmt_churn: Vec<(u32, u64)> = Vec::new();
             let rc_retry = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
             let authorized = self.authorize(&pinned, &parsed);
+            let mut newly_compiled_template: Option<Option<Arc<CompiledQueryTemplate>>> = None;
             let result = authorized.and_then(|()| {
                 let txn = self.txn.as_mut().expect("transaction ensured");
                 let snapshot_seq = txn.snapshot_seq();
@@ -507,6 +535,9 @@ impl Session {
                     PreparedQuery {
                         column_usage: query_usage.as_deref(),
                         simple_plan: simple_plan.clone(),
+                        logical_template: logical_template.clone(),
+                        compile_template,
+                        compiled_template_out: &mut newly_compiled_template,
                         instr: &self.instrumentation,
                     },
                     &mut stmt_churn,
@@ -522,6 +553,10 @@ impl Session {
                 }
                 Ok(value)
             });
+            if compile_template && let Some(compiled_tpl) = newly_compiled_template {
+                self.text_cache
+                    .set_logical_template(sql, pinned.generation(), compiled_tpl);
+            }
             let st_exec_end = st_clock();
             if attempt == 0 {
                 st_add(&ST_EXEC, st_elapsed(st_entry_start));
@@ -748,6 +783,7 @@ impl Session {
                 args,
                 compiled.column_usage.clone(),
                 compiled.simple_plan.clone(),
+                compiled.logical_template.clone(),
             )?;
         let status = crate::prepared::SessionStatus {
             in_transaction: self.txn.is_some(),
@@ -1475,7 +1511,24 @@ impl Session {
                 };
                 if let Some(handle) = lock_handle {
                     let drain_res: Result<StatementOutput, DbError> = (|| {
-                        let planned = if let Some(usage) = prepared_query.column_usage {
+                        let planned = if let Some(tpl) = prepared_query
+                    .logical_template
+                    .as_ref()
+                    .filter(|tpl| tpl.catalog_generation == catalog_state.generation())
+                {
+                    let usage = prepared_query.column_usage.expect("query column usage");
+                    plan_from_logical_template(&tpl.logical, &ctx, usage)?
+                } else if prepared_query.compile_template
+                    && let Some(usage) = prepared_query.column_usage
+                {
+                    let compiled = compile_logical_template(query, &ctx, usage)?.map(Arc::new);
+                    *prepared_query.compiled_template_out = Some(compiled.clone());
+                    if let Some(tpl) = compiled {
+                        plan_from_logical_template(&tpl.logical, &ctx, usage)?
+                    } else {
+                        plan_query_with_column_usage(query, &ctx, usage)?
+                    }
+                } else if let Some(usage) = prepared_query.column_usage {
                             plan_query_with_column_usage(query, &ctx, usage)?
                         } else {
                             plan_query(query, &ctx)?
@@ -1510,7 +1563,24 @@ impl Session {
                         }
                     };
                 }
-                let planned = if let Some(usage) = prepared_query.column_usage {
+                let planned = if let Some(tpl) = prepared_query
+                    .logical_template
+                    .as_ref()
+                    .filter(|tpl| tpl.catalog_generation == catalog_state.generation())
+                {
+                    let usage = prepared_query.column_usage.expect("query column usage");
+                    plan_from_logical_template(&tpl.logical, &ctx, usage)?
+                } else if prepared_query.compile_template
+                    && let Some(usage) = prepared_query.column_usage
+                {
+                    let compiled = compile_logical_template(query, &ctx, usage)?.map(Arc::new);
+                    *prepared_query.compiled_template_out = Some(compiled.clone());
+                    if let Some(tpl) = compiled {
+                        plan_from_logical_template(&tpl.logical, &ctx, usage)?
+                    } else {
+                        plan_query_with_column_usage(query, &ctx, usage)?
+                    }
+                } else if let Some(usage) = prepared_query.column_usage {
                     plan_query_with_column_usage(query, &ctx, usage)?
                 } else {
                     plan_query(query, &ctx)?
