@@ -29,16 +29,113 @@ impl Engine {
             .is_some_and(|verifiers| verifiers.matches(password)))
     }
 
+    /// Stable process-unique identifier for this engine instance.
+    #[inline]
+    pub fn engine_id(&self) -> u64 {
+        self.inner.engine_id
+    }
+
+    /// Authenticate a catalog user with a plaintext password, returning an
+    /// opaque [`crate::auth::PrincipalLease`] bound to this engine instance,
+    /// stable principal ID, and credential epoch.
+    pub fn authenticate(
+        &self,
+        user: &str,
+        password: &str,
+    ) -> Result<crate::auth::PrincipalLease, DbError> {
+        let catalog = self.catalog().pin();
+        let Some(principal) = catalog
+            .principal(user)
+            .filter(|p| p.kind == PrincipalKind::User)
+        else {
+            return Err(DbError::UnknownPrincipal(user.to_string()));
+        };
+        let txn = self.inner.storage.begin()?;
+        let Some(bytes) = txn.get(0, &password_key(principal.id))? else {
+            return Err(DbError::InsufficientPrivileges(format!(
+                "user {} has no stored password verifier",
+                principal.name
+            )));
+        };
+        let verifiers = decode_verifiers(&bytes)?;
+        if !verifiers.matches(password) {
+            return Err(DbError::InsufficientPrivileges(format!(
+                "invalid credentials for user {}",
+                principal.name
+            )));
+        }
+        Ok(crate::auth::PrincipalLease {
+            engine_id: self.inner.engine_id,
+            id: principal.id,
+            name: principal.name.clone(),
+            credential_epoch: catalog.generation(),
+        })
+    }
+
+    /// Issue a [`crate::auth::PrincipalLease`] for a catalog user whose
+    /// protocol challenge-response has already been verified against stored
+    /// verifiers.
+    pub fn issue_verified_lease(
+        &self,
+        user: &str,
+    ) -> Result<crate::auth::PrincipalLease, DbError> {
+        let catalog = self.catalog().pin();
+        let Some(principal) = catalog
+            .principal(user)
+            .filter(|p| p.kind == PrincipalKind::User)
+        else {
+            return Err(DbError::UnknownPrincipal(user.to_string()));
+        };
+        Ok(crate::auth::PrincipalLease {
+            engine_id: self.inner.engine_id,
+            id: principal.id,
+            name: principal.name.clone(),
+            credential_epoch: catalog.generation(),
+        })
+    }
+
+    /// Open a session from an authenticated [`crate::auth::PrincipalLease`].
+    /// Re-checks the engine instance, stable principal existence by ID,
+    /// `PrincipalKind::User`, and live `CREATE SESSION` grant without looking
+    /// up by raw username again.
+    pub fn open_authenticated(
+        &self,
+        lease: crate::auth::PrincipalLease,
+        mut config: SessionConfig,
+    ) -> Result<Session, DbError> {
+        if lease.engine_id != self.inner.engine_id {
+            return Err(DbError::InsufficientPrivileges(
+                "principal lease belongs to a different engine instance".into(),
+            ));
+        }
+        let catalog = self.catalog().pin();
+        let Some(principal) = catalog.principal(&lease.name) else {
+            return Err(DbError::UnknownPrincipal(lease.name));
+        };
+        if principal.id != lease.id || principal.kind != PrincipalKind::User {
+            return Err(DbError::UnknownPrincipal(lease.name));
+        }
+        let Some(access) = Access::of(&catalog, &principal.name) else {
+            return Err(DbError::UnknownPrincipal(principal.name.clone()));
+        };
+        if !access.has_system("CREATE SESSION") {
+            return Err(DbError::CreateSessionDenied(principal.name.clone()));
+        }
+        config.user = principal.name.clone();
+        if config.schema.is_empty() {
+            config.schema = principal.name.clone();
+        }
+        let mut session = self.session(config);
+        session.restricted = true;
+        Ok(session)
+    }
+
     /// [`Engine::login`] for someone who authenticated as a database user:
     /// refused unless that user still exists, so dropping it between the
     /// password check and here never yields an unrestricted session.
     pub fn login_user(&self, config: SessionConfig) -> Result<Session, DbError> {
-        let session = self.login(config)?;
-        if session.restricted {
-            Ok(session)
-        } else {
-            Err(DbError::UnknownPrincipal(session.config.user.clone()))
-        }
+        let lease = self.issue_verified_lease(&config.user)?;
+        self.open_authenticated(lease, config)
     }
 
     /// Open a session for the user named by `config.schema`. A name that was

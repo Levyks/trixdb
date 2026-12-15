@@ -1,5 +1,6 @@
 //! SQL parser, binder, planner, executor, catalog, and partitioning.
 
+pub mod auth;
 pub mod cancel;
 pub mod account;
 pub mod password;

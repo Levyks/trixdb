@@ -28,6 +28,7 @@ use crate::partition::{expired_partitions, retention_cutoff};
 pub(crate) type EngineInnerToken = EngineInner;
 
 pub(crate) struct EngineInner {
+    pub(super) engine_id: u64,
     pub(super) storage: Storage,
     pub(super) catalog: Arc<Catalog>,
     pub(super) retention_lock: Arc<StdMutex<()>>,
@@ -214,6 +215,7 @@ impl Engine {
 
     fn with_catalog(storage: Storage, options: EngineOptions, catalog: Catalog) -> Self {
         let inner = Arc::new(EngineInner {
+            engine_id: crate::auth::next_engine_id(),
             storage,
             catalog: Arc::new(catalog),
             retention_lock: Arc::new(StdMutex::new(())),

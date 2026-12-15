@@ -29,10 +29,11 @@ use trixdb_sql::Engine;
 /// Options for an embedded TNS listener.
 #[derive(Clone)]
 pub struct TnsOptions {
+    /// Listener authentication policy (G04). Defaults to `CatalogOnly`;
+    /// `DevelopmentLoopback` is only permitted on loopback sockets.
+    pub auth: trixdb_sql::auth::ListenerAuth,
     /// Credential store used by Oracle challenge/response authentication for
-    /// non-catalog fallback schemas. Catalog users created with
-    /// `CREATE USER ... IDENTIFIED BY ...` always authenticate against their
-    /// stored database verifiers.
+    /// non-catalog fallback schemas when `DevelopmentLoopback` is active.
     pub credentials: Credentials,
     /// Oracle release persona presented to clients.
     pub oracle_version: OracleVersion,
@@ -56,10 +57,8 @@ pub struct TnsOptions {
 impl Default for TnsOptions {
     fn default() -> Self {
         Self {
-            // Development-friendly default matching the facade's no-argument
-            // serve_tns API. Applications exposing a non-loopback port should
-            // provide their own Credentials through TnsOptions.
-            credentials: Credentials::with_fallback("trixdb"),
+            auth: trixdb_sql::auth::ListenerAuth::CatalogOnly,
+            credentials: Credentials::empty(),
             oracle_version: OracleVersion::V19c,
             idle_timeout: Some(Duration::from_secs(15 * 60)),
             max_sessions: None,
@@ -67,6 +66,21 @@ impl Default for TnsOptions {
             service_name: "TRIXDB".into(),
             read_only: false,
             bootstrap_admin: None,
+        }
+    }
+}
+
+impl TnsOptions {
+    /// Opt into loopback-only development fallback credentials.
+    pub fn development_loopback(password: impl Into<String>) -> Self {
+        let password = password.into();
+        let auth = trixdb_sql::auth::DevCredentials::new(password.clone())
+            .map(trixdb_sql::auth::ListenerAuth::DevelopmentLoopback)
+            .unwrap_or(trixdb_sql::auth::ListenerAuth::CatalogOnly);
+        Self {
+            auth,
+            credentials: Credentials::with_fallback(&password),
+            ..Self::default()
         }
     }
 }
@@ -207,6 +221,8 @@ pub async fn serve_with_listener_and_runtime<R: AsyncRuntime>(
             .map_err(crate::convert::db_error)?;
     }
     let local_addr = listener.local_addr()?;
+    trixdb_sql::auth::validate_listener_bind(local_addr, &options.auth)
+        .map_err(crate::convert::db_error)?;
     let credentials: Arc<dyn CredentialSource> = Arc::new(TrixdbCredentialSource {
         engine: engine.clone(),
         fallback: options.credentials,

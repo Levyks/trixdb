@@ -21,6 +21,9 @@ pub use session::TrixdbShim;
 /// Options for an embedded MySQL listener.
 #[derive(Clone)]
 pub struct MysqlOptions {
+    /// Listener authentication policy (G04). Defaults to `CatalogOnly`;
+    /// `DevelopmentLoopback` is only permitted on loopback sockets.
+    pub auth: trixdb_sql::auth::ListenerAuth,
     /// Password accepted for a user that was never created with `CREATE
     /// USER` (the development fallback). `None` refuses such users; catalog
     /// users always authenticate against their stored verifiers.
@@ -36,10 +39,26 @@ pub struct MysqlOptions {
 impl Default for MysqlOptions {
     fn default() -> Self {
         Self {
-            fallback_password: Some("trixdb".into()),
+            auth: trixdb_sql::auth::ListenerAuth::CatalogOnly,
+            fallback_password: None,
             server_version: "8.4.0-trixdb".into(),
             read_only: false,
             max_sessions: None,
+        }
+    }
+}
+
+impl MysqlOptions {
+    /// Opt into loopback-only development fallback credentials.
+    pub fn development_loopback(password: impl Into<String>) -> Self {
+        let password = password.into();
+        let auth = trixdb_sql::auth::DevCredentials::new(password.clone())
+            .map(trixdb_sql::auth::ListenerAuth::DevelopmentLoopback)
+            .unwrap_or(trixdb_sql::auth::ListenerAuth::CatalogOnly);
+        Self {
+            auth,
+            fallback_password: Some(password),
+            ..Self::default()
         }
     }
 }
@@ -82,6 +101,8 @@ pub async fn serve_with_listener(
     options: MysqlOptions,
 ) -> std::io::Result<MysqlHandle> {
     let addr = listener.local_addr()?;
+    trixdb_sql::auth::validate_listener_bind(addr, &options.auth)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::PermissionDenied, e.to_string()))?;
     let stop = Arc::new(Notify::new());
     let limit = options.max_sessions.map(|n| Arc::new(Semaphore::new(n)));
     let options = Arc::new(options);
