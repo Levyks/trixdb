@@ -1042,6 +1042,14 @@ pub struct Storage {
     inner: Arc<StorageInner>,
 }
 
+/// Shared empty overlay buffer reused across read transactions and views
+/// so starting a read query never allocates a fresh `Arc<BTreeMap<..>>`.
+fn empty_write_buf() -> &'static Arc<BTreeMap<ConflictKey, WriteOp>> {
+    static EMPTY: std::sync::OnceLock<Arc<BTreeMap<ConflictKey, WriteOp>>> =
+        std::sync::OnceLock::new();
+    EMPTY.get_or_init(|| Arc::new(BTreeMap::new()))
+}
+
 impl Storage {
     /// Create storage around an ordered KV backend. A small dedicated thread
     /// runs the coordinator, so constructors are safe both inside and outside
@@ -1194,6 +1202,31 @@ impl Storage {
         Ok(txn)
     }
 
+    /// Capture a consistent read-only snapshot plus caller state under the
+    /// publication read gate without creating a `Transaction` or registering a
+    /// `WriterLease`.
+    pub fn read_snapshot_with<T>(
+        &self,
+        capture: impl FnOnce() -> T,
+    ) -> Result<(u64, Arc<dyn KvSnapshot>, T), DbError> {
+        let guard = self
+            .inner
+            .publication
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
+        let snapshot_seq = guard.seq;
+        let captured = capture();
+        let snapshot = match self.inner.kv.snapshot() {
+            Ok(snapshot) => snapshot,
+            Err(error) => {
+                drop(guard);
+                return Err(error);
+            }
+        };
+        drop(guard);
+        Ok((snapshot_seq, snapshot, captured))
+    }
+
     /// Begin a transaction while capturing caller-chosen state inside the
     /// same publication critical section (C3). The closure runs synchronously
     /// under the publication read gate — it must be cheap, infallible and
@@ -1235,7 +1268,7 @@ impl Storage {
                 ctx: TxnContext {
                     snapshot_seq,
                     snapshot: Some(snapshot),
-                    write_buf: Arc::default(),
+                    write_buf: Arc::clone(empty_write_buf()),
                     conflict_keys: Vec::new(),
                     savepoints: Vec::new(),
                     lock_log: Vec::new(),
@@ -1517,6 +1550,15 @@ impl Transaction {
 
     pub fn get(&self, partition: PartitionId, key: &[u8]) -> Result<Option<Vec<u8>>, DbError> {
         merged_get(&self.ctx.snapshot, &self.ctx.write_buf, partition, key)
+    }
+
+    pub fn get_with(
+        &self,
+        partition: PartitionId,
+        key: &[u8],
+        f: &mut dyn FnMut(&[u8]) -> Result<(), DbError>,
+    ) -> Result<bool, DbError> {
+        merged_get_with(&self.ctx.snapshot, &self.ctx.write_buf, partition, key, f)
     }
 
     /// Two-way merged ordered scan over `[start, end)`. Buffered writes shadow
@@ -1823,7 +1865,7 @@ impl Transaction {
     /// to the backend before commit, so no physical undo is needed.
     pub fn rollback(mut self) {
         self.finished = true;
-        self.ctx.write_buf = Arc::default();
+        self.ctx.write_buf = Arc::clone(empty_write_buf());
         self.ctx.conflict_keys.clear();
         self.ctx.savepoints.clear();
         self.ctx.lock_log.clear();
@@ -1836,7 +1878,7 @@ impl Drop for Transaction {
         // Dropping without commit is rollback-by-abandonment. The snapshot Arc
         // is released here, which also allows a dropped redb partition file to
         // unlink once it was the last reader.
-        self.ctx.write_buf = Arc::default();
+        self.ctx.write_buf = Arc::clone(empty_write_buf());
         if !self.finished {
             self.ctx.lock_log.clear();
             self.lock_table.release_all(self.txn_id);
@@ -2311,6 +2353,31 @@ pub(crate) fn merged_get(
         .get(partition, key)
 }
 
+/// Zero-copy point read invoking `f` with the raw value slice.
+pub(crate) fn merged_get_with(
+    snapshot: &Option<Arc<dyn KvSnapshot>>,
+    write_buf: &BTreeMap<ConflictKey, WriteOp>,
+    partition: PartitionId,
+    key: &[u8],
+    f: &mut dyn FnMut(&[u8]) -> Result<(), DbError>,
+) -> Result<bool, DbError> {
+    if !write_buf.is_empty()
+        && let Some(op) = write_buf.get(&(partition, key.to_vec()))
+    {
+        return match op {
+            WriteOp::Put(value) => {
+                f(value)?;
+                Ok(true)
+            }
+            WriteOp::Delete => Ok(false),
+        };
+    }
+    snapshot
+        .as_ref()
+        .expect("transaction snapshot is present before commit")
+        .get_with(partition, key, f)
+}
+
 /// Collecting merged ordered scan over `[start, end)`.
 pub(crate) fn merged_scan(
     snapshot: &Option<Arc<dyn KvSnapshot>>,
@@ -2630,12 +2697,30 @@ impl FrozenReadView {
         }
     }
 
+    /// Wrap an already-captured read-only snapshot with an empty shared overlay.
+    pub fn from_snapshot(snapshot: Arc<dyn KvSnapshot>, snapshot_seq: u64) -> Self {
+        Self {
+            snapshot: Some(snapshot),
+            overlay: Arc::clone(empty_write_buf()),
+            snapshot_seq,
+        }
+    }
+
     pub fn snapshot_seq(&self) -> u64 {
         self.snapshot_seq
     }
 
     pub fn get(&self, partition: PartitionId, key: &[u8]) -> Result<Option<Vec<u8>>, DbError> {
         merged_get(&self.snapshot, &self.overlay, partition, key)
+    }
+
+    pub fn get_with(
+        &self,
+        partition: PartitionId,
+        key: &[u8],
+        f: &mut dyn FnMut(&[u8]) -> Result<(), DbError>,
+    ) -> Result<bool, DbError> {
+        merged_get_with(&self.snapshot, &self.overlay, partition, key, f)
     }
 
     pub fn scan(

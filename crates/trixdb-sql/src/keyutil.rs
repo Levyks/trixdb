@@ -137,14 +137,26 @@ pub fn primary_key_guard_range(table_id: u32) -> (Vec<u8>, Vec<u8>) {
     (start, end)
 }
 
-/// Return the encoded ascending primary-key suffix in an index key.
-pub fn index_key_pk_suffix(
-    key: &[u8],
+/// Return the encoded ascending primary-key suffix slice in an index key without allocating.
+pub fn index_key_pk_suffix_slice<'a>(
+    key: &'a [u8],
     table_id: u32,
     index_id: u32,
     index_columns: &[(DataType, bool)],
-) -> Result<Vec<u8>, DbError> {
-    let prefix = key_codec::index_prefix(table_id, index_id);
+) -> Result<&'a [u8], DbError> {
+    let tb = table_id.to_be_bytes();
+    let ib = index_id.to_be_bytes();
+    let prefix = [
+        tb[0],
+        tb[1],
+        tb[2],
+        tb[3],
+        key_codec::KIND_INDEX,
+        ib[0],
+        ib[1],
+        ib[2],
+        ib[3],
+    ];
     if !key.starts_with(&prefix) {
         return Err(DbError::Storage(
             "index key does not match index prefix".into(),
@@ -157,7 +169,17 @@ pub fn index_key_pk_suffix(
     if pos > key.len() {
         return Err(DbError::Storage("truncated index key".into()));
     }
-    Ok(key[pos..].to_vec())
+    Ok(&key[pos..])
+}
+
+/// Return the encoded ascending primary-key suffix in an index key.
+pub fn index_key_pk_suffix(
+    key: &[u8],
+    table_id: u32,
+    index_id: u32,
+    index_columns: &[(DataType, bool)],
+) -> Result<Vec<u8>, DbError> {
+    index_key_pk_suffix_slice(key, table_id, index_id, index_columns).map(|s| s.to_vec())
 }
 
 /// Construct the row key for an encoded ascending PK suffix copied from an

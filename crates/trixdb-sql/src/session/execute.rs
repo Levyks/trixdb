@@ -17,7 +17,10 @@ use crate::planner::{
     CompiledQueryTemplate, QueryColumnUsage, ReadContext, compile_logical_template, plan_from_logical_template, plan_query,
     plan_query_with_column_usage,
 };
-use crate::simple_plan::{SimpleSelectPlan, execute_simple_select};
+use crate::simple_plan::{
+    FastSimpleOutput, SimpleSelectPlan, execute_fast_snapshot, execute_fast_txn,
+    execute_simple_select,
+};
 use super::*;
 
 /// Completed non-streaming statement output: either materialized rows
@@ -465,7 +468,79 @@ impl Session {
 
         // Ordinary statements open the storage snapshot lazily here. A fresh
         // snapshot in Idle scope is an implicit transaction (D3.6).
+        // Ordinary statements open the storage snapshot lazily here. A fresh
+        // snapshot in Idle scope is an implicit transaction (D3.6).
         let scope_was_idle = self.txn.is_none();
+        if scope_was_idle
+            && self.effective_autocommit()
+            && !self.restricted
+            && self.temp_rows.is_empty()
+            && self.batch_scope.is_none()
+            && !in_block
+            && !self.instrumentation.controls.generic_only
+            && !self.instrumentation.controls.force_base_scan
+            && let Statement::Query(query) = &parsed.statement
+            && query.locks.is_empty()
+        {
+            let fast_plan = precompiled_plan
+                .as_ref()
+                .filter(|p| p.has_direct_path())
+                .cloned()
+                .or_else(|| {
+                    self.simple_plan_cached(sql, query, &parsed.bind_layout)
+                        .filter(|p| p.has_direct_path())
+                });
+            if let Some(plan) = fast_plan {
+                let catalog = &self.engine.inner.catalog;
+                let (snapshot_seq, snapshot, pinned) =
+                    self.engine.inner.storage.read_snapshot_with(|| catalog.pin())?;
+                if plan.catalog_generation == pinned.generation() {
+                    if let Some(st_entry_end) = st_clock()
+                        && let Some(start) = st_entry_start
+                    {
+                        st_add(&ST_ENTRY, st_entry_end.duration_since(start).as_nanos() as u64);
+                    }
+                    st_add(&ST_COUNT, 1);
+                    if let Some(fast) = execute_fast_snapshot(
+                        &plan,
+                        &snapshot,
+                        snapshot_seq,
+                        &pinned,
+                        &self.config,
+                        binds,
+                        Some(&self.instrumentation),
+                        &cancel,
+                    )? {
+                        self.instrumentation
+                            .stats
+                            .count(&self.instrumentation.stats.simple_selects, 1);
+                        let st_exec_end = st_clock();
+                        st_add(&ST_EXEC, st_elapsed(st_entry_start));
+                        let out = match fast {
+                            FastSimpleOutput::Rows(schema, rows) => {
+                                StatementOutput::Done(DoneOutput::Rows { schema, rows })
+                            }
+                            FastSimpleOutput::Stream(exec, schema) => {
+                                let cancel_guard = cancel.flag_arc().map(|flag| {
+                                    slot_guard.disarm();
+                                    crate::prepared::CursorCancelGuard::new(
+                                        self.cancel_handle.clone(),
+                                        flag,
+                                    )
+                                });
+                                StatementOutput::Stream {
+                                    exec,
+                                    schema,
+                                    cancel: cancel_guard,
+                                }
+                            }
+                        };
+                        st_add(&ST_CLOSE, st_elapsed(st_exec_end));
+                        return Ok(out);
+                    }
+                }
+            }
+        }
         self.ensure_txn()?;
         if scope_was_idle && self.txn_scope == TxnScope::Idle {
             self.txn_scope = TxnScope::Implicit;
@@ -1511,22 +1586,51 @@ impl Session {
                 if let Some(plan) = prepared_query.simple_plan
                     && query.locks.is_empty()
                     && plan.catalog_generation == catalog_state.generation()
-                    && plan.uniquely_bounded
+                    && !instr.controls.generic_only
                 {
-                    instr.stats.count(&instr.stats.simple_selects, 1);
-                    let (schema, rows) = execute_simple_select(
-                        &plan,
-                        txn,
-                        catalog_state,
-                        config,
-                        binds,
-                        Some(instr),
-                        &env.cancel,
-                    )?;
-                    return Ok((
-                        StatementOutput::Done(DoneOutput::Rows { schema, rows }),
-                        Vec::new(),
-                    ));
+                    if plan.has_direct_path()
+                        && !instr.controls.force_base_scan
+                        && let Some(fast) = execute_fast_txn(
+                            &plan,
+                            txn,
+                            catalog_state,
+                            config,
+                            binds,
+                            Some(instr),
+                            &env.cancel,
+                        )?
+                    {
+                        instr.stats.count(&instr.stats.simple_selects, 1);
+                        return Ok((
+                            match fast {
+                                FastSimpleOutput::Rows(schema, rows) => {
+                                    StatementOutput::Done(DoneOutput::Rows { schema, rows })
+                                }
+                                FastSimpleOutput::Stream(exec, schema) => StatementOutput::Stream {
+                                    exec,
+                                    schema,
+                                    cancel: None,
+                                },
+                            },
+                            Vec::new(),
+                        ));
+                    }
+                    if plan.uniquely_bounded {
+                        instr.stats.count(&instr.stats.simple_selects, 1);
+                        let (schema, rows) = execute_simple_select(
+                            &plan,
+                            txn,
+                            catalog_state,
+                            config,
+                            binds,
+                            Some(instr),
+                            &env.cancel,
+                        )?;
+                        return Ok((
+                            StatementOutput::Done(DoneOutput::Rows { schema, rows }),
+                            Vec::new(),
+                        ));
+                    }
                 }
                 instr.stats.count(&instr.stats.generic_selects, 1);
                 let has_locks = !query.locks.is_empty();

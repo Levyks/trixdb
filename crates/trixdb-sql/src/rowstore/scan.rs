@@ -582,12 +582,15 @@ pub fn scan_table_rows_reachable(
                 instr.stats.count(&instr.stats.point_scans, 1);
             }
             let sc = crate::session::st_clock_pub();
-            let got = view.get(partition.id, &key)?;
+            let mut decoded: Option<Vec<Value>> = None;
+            let found = view.get_with(partition.id, &key, &mut |bytes| {
+                let sc_dec = crate::session::st_clock_pub();
+                decoded = Some(decode_scanned_row(bytes, needed_columns, instr)?);
+                crate::session::st_add_extra(6, crate::session::st_elapsed_pub(sc_dec));
+                Ok(())
+            })?;
             crate::session::st_add_extra(5, crate::session::st_elapsed_pub(sc));
-            if let Some(bytes) = got {
-                let sc = crate::session::st_clock_pub();
-                let values = decode_scanned_row(&bytes, needed_columns, instr)?;
-                crate::session::st_add_extra(6, crate::session::st_elapsed_pub(sc));
+            if found && let Some(values) = decoded {
                 out.push(LocatedRow {
                     partition: partition.id,
                     key,
@@ -1006,11 +1009,16 @@ fn scan_index_range(
             }
             let suffix = index_key_pk_suffix(key, table_id, index_id, &index_columns)?;
             let row_key = row_key_for_pk_suffix(table_id, &suffix);
-            if let Some(bytes) = view.get(partition, &row_key)? {
+            let mut decoded: Option<Vec<Value>> = None;
+            view.get_with(partition, &row_key, &mut |bytes| {
+                decoded = Some(decode_scanned_row(bytes, needed, instr)?);
+                Ok(())
+            })?;
+            if let Some(values) = decoded {
                 out.push(LocatedRow {
                     partition,
                     key: row_key,
-                    values: decode_scanned_row(&bytes, needed, instr)?,
+                    values,
                 });
             }
             Ok(())
@@ -1347,7 +1355,7 @@ struct ChunkRow {
 }
 
 #[derive(Debug, Clone)]
-enum RawCmpOp {
+pub(crate) enum RawCmpOp {
     Eq,
     NotEq,
     Lt,
@@ -1358,7 +1366,7 @@ enum RawCmpOp {
 
 impl RawCmpOp {
     #[inline]
-    fn matches_ord(&self, ord: std::cmp::Ordering) -> bool {
+    pub(crate) fn matches_ord(&self, ord: std::cmp::Ordering) -> bool {
         use std::cmp::Ordering;
         match self {
             Self::Eq => ord == Ordering::Equal,
@@ -1372,7 +1380,7 @@ impl RawCmpOp {
 }
 
 #[derive(Debug, Clone)]
-enum RawSlicePred {
+pub(crate) enum RawSlicePred {
     AlwaysFalse,
     IsNull {
         col: usize,
@@ -1406,7 +1414,7 @@ enum RawSlicePred {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum RawEvalResult {
+pub(crate) enum RawEvalResult {
     Accept,
     Reject,
     Fallback,
@@ -1541,7 +1549,10 @@ fn compile_raw_preds(expr: &BoundExpr) -> Option<Vec<RawSlicePred>> {
 }
 
 #[inline]
-fn eval_raw_preds(raw: &key_codec::RawV2Row<'_>, preds: &[RawSlicePred]) -> Result<RawEvalResult, DbError> {
+pub(crate) fn eval_raw_preds(
+    raw: &key_codec::RawV2Row<'_>,
+    preds: &[RawSlicePred],
+) -> Result<RawEvalResult, DbError> {
     use key_codec::RawCol;
     for pred in preds {
         let passed = match pred {
@@ -1848,16 +1859,18 @@ impl UniqueProbe {
                 &row_key
             }
         };
-        match self.read.get(self.partition, row_key)? {
-            Some(bytes) => decode_accepted(
+        let mut accepted = false;
+        self.read.get_with(self.partition, row_key, &mut |bytes| {
+            accepted = decode_accepted(
                 self.filter.as_mut(),
-                &bytes,
+                bytes,
                 self.needed_columns.as_deref(),
                 self.instr.as_deref(),
                 out,
-            ),
-            None => Ok(false),
-        }
+            )?;
+            Ok(())
+        })?;
+        Ok(accepted)
     }
 }
 
@@ -2338,8 +2351,14 @@ impl LazyScan {
             AccessDecision::Point { key } => {
                 let key = key.clone();
                 let partition_id = self.current_partition.as_ref().expect("partition").id;
-                if let Some(bytes) = self.read.get(partition_id, &key)? {
-                    self.buffer_row(key, bytes)?;
+                let read = std::sync::Arc::clone(&self.read);
+                let mut buffered: Result<(), DbError> = Ok(());
+                let found = read.get_with(partition_id, &key, &mut |bytes| {
+                    buffered = self.buffer_row_slice(&key, bytes);
+                    Ok(())
+                })?;
+                if found {
+                    buffered?;
                 }
                 self.phase = ScanPhase::PartitionDone;
             }
@@ -2475,15 +2494,18 @@ impl LazyScan {
             let partition_id = partition.id;
             match &shape {
                 AccessShape::Point(key) => {
-                    if let Some(bytes) = self.read.get(partition_id, key)?
-                        && decode_accepted(
+                    let mut accepted = false;
+                    self.read.get_with(partition_id, key, &mut |bytes| {
+                        accepted = decode_accepted(
                             filter.as_mut(),
-                            &bytes,
+                            bytes,
                             needed.as_deref(),
                             instr_ref,
                             &mut row.values,
-                        )?
-                    {
+                        )?;
+                        Ok(())
+                    })?;
+                    if accepted {
                         sink(row)?;
                     }
                 }
@@ -2557,15 +2579,18 @@ impl LazyScan {
                                     index_columns,
                                 )?;
                                 let row_key = row_key_for_pk_suffix(table_id, &suffix);
-                                if let Some(bytes) = self.read.get(partition_id, &row_key)?
-                                    && decode_accepted(
+                                let mut accepted = false;
+                                self.read.get_with(partition_id, &row_key, &mut |bytes| {
+                                    accepted = decode_accepted(
                                         filter.as_mut(),
-                                        &bytes,
+                                        bytes,
                                         needed.as_deref(),
                                         instr_ref,
                                         &mut row.values,
-                                    )?
-                                {
+                                    )?;
+                                    Ok(())
+                                })?;
+                                if accepted {
                                     sink(row)?;
                                 }
                                 Ok(true)
@@ -2594,20 +2619,24 @@ impl LazyScan {
         Ok(())
     }
 
-    /// Decode one fetched base row into the chunk if the filter accepts it.
-    fn buffer_row(&mut self, key: Vec<u8>, bytes: Vec<u8>) -> Result<(), DbError> {
+    /// Decode one fetched base row slice into the chunk if the filter accepts it.
+    fn buffer_row_slice(&mut self, key: &[u8], bytes: &[u8]) -> Result<(), DbError> {
         let mut values = self.spare.pop().unwrap_or_default();
         if decode_accepted(
             self.filter.as_mut(),
-            &bytes,
+            bytes,
             self.needed_columns.as_deref(),
             self.instr.as_deref(),
             &mut values,
         )? {
             let tracked = self.last_row_loc.is_some();
             self.row_chunk.push_back(ChunkRow {
-                key,
-                bytes: if tracked { bytes } else { Vec::new() },
+                key: if self.keep_keys || tracked {
+                    key.to_vec()
+                } else {
+                    Vec::new()
+                },
+                bytes: if tracked { bytes.to_vec() } else { Vec::new() },
                 values,
             });
         } else {
@@ -2811,14 +2840,24 @@ impl LazyScan {
                     return Ok(());
                 }
                 let partition = self.current_partition.as_ref().expect("partition").id;
-                let probe_bytes = trixdb_storage::profile::timed(
+                let read = std::sync::Arc::clone(&self.read);
+                let mut buffered = false;
+                let mut buf_err: Result<(), DbError> = Ok(());
+                let found = trixdb_storage::profile::timed(
                     trixdb_storage::profile::Phase::BaseGet,
-                    || self.read.get(partition, &row_key),
+                    || {
+                        read.get_with(partition, &row_key, &mut |bytes| {
+                            let len_before = self.row_chunk.len();
+                            buf_err = self.buffer_row_slice(&row_key, bytes);
+                            buffered = self.row_chunk.len() > len_before;
+                            Ok(())
+                        })
+                    },
                 )?;
                 track_resume!(index_key);
-                if let Some(bytes) = probe_bytes {
-                    self.buffer_row(row_key, bytes)?;
-                    if !self.row_chunk.is_empty() {
+                if found {
+                    buf_err?;
+                    if buffered {
                         return Ok(());
                     }
                 }

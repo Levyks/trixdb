@@ -39,6 +39,23 @@ pub type Visitor<'a> = dyn FnMut(&[u8], &[u8]) -> Result<Visit, DbError> + 'a;
 pub trait KvSnapshot: Send + Sync {
     fn get(&self, partition: PartitionId, key: &[u8]) -> Result<Option<Vec<u8>>, DbError>;
 
+    /// Zero-copy point lookup invoking `f` with the raw value slice if present.
+    /// Returns `Ok(true)` if the key existed and `f` ran, `Ok(false)` otherwise.
+    fn get_with(
+        &self,
+        partition: PartitionId,
+        key: &[u8],
+        f: &mut dyn FnMut(&[u8]) -> Result<(), DbError>,
+    ) -> Result<bool, DbError> {
+        match self.get(partition, key)? {
+            Some(bytes) => {
+                f(&bytes)?;
+                Ok(true)
+            }
+            None => Ok(false),
+        }
+    }
+
     /// Walk the ordered range invoking the visitor on each pair without
     /// materializing the range. The default implementation drives the eager
     /// iterator for transition only; backends override with native borrowed
@@ -212,6 +229,22 @@ impl KvSnapshot for InMemorySnapshot {
             .partitions
             .get(&partition)
             .and_then(|tree| tree.get(key).map(|value| value.to_vec())))
+    }
+
+    fn get_with(
+        &self,
+        partition: PartitionId,
+        key: &[u8],
+        f: &mut dyn FnMut(&[u8]) -> Result<(), DbError>,
+    ) -> Result<bool, DbError> {
+        let Some(tree) = self.partitions.get(&partition) else {
+            return Ok(false);
+        };
+        let Some(value) = tree.get(key) else {
+            return Ok(false);
+        };
+        f(value.as_ref())?;
+        Ok(true)
     }
 
     fn scan(
@@ -1308,6 +1341,23 @@ impl KvSnapshot for RedbSnapshot {
             .map_err(storage_error)?
             .map(|guard| guard.value().to_vec())
             .map_or(Ok(None), |v| Ok(Some(v)))
+    }
+
+    fn get_with(
+        &self,
+        partition: PartitionId,
+        key: &[u8],
+        f: &mut dyn FnMut(&[u8]) -> Result<(), DbError>,
+    ) -> Result<bool, DbError> {
+        let Some(partition) = self.partitions.get(&partition) else {
+            return Ok(false);
+        };
+        let table = partition.table()?;
+        let Some(guard) = table.get(key).map_err(storage_error)? else {
+            return Ok(false);
+        };
+        f(guard.value())?;
+        Ok(true)
     }
 
     fn scan(

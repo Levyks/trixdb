@@ -64,7 +64,7 @@ pub fn encode_key_component(value: &Value, desc: bool) -> Vec<u8> {
 /// Write one key component into `out`. Descending inversion covers exactly
 /// the bytes of this component, tag included — the ordering contract is
 /// unchanged from the allocating predecessor.
-fn encode_key_component_into(value: &Value, desc: bool, out: &mut Vec<u8>) {
+pub fn encode_key_component_into(value: &Value, desc: bool, out: &mut Vec<u8>) {
     let start = out.len();
     match value {
         Value::Null => out.push(KEY_TAG_NULL),
@@ -184,17 +184,52 @@ pub fn canonical_key_tuple(types: &[DataType], values: &[Value]) -> Result<Vec<V
 
 pub fn row_key(table_id: u32, pk_values: &[Value]) -> Vec<u8> {
     let mut out = Vec::with_capacity(5 + pk_values.len() * 9 + 2);
+    row_key_into(table_id, pk_values, &mut out);
+    out
+}
+
+/// Write a row key into a caller-owned buffer after clearing it.
+pub fn row_key_into(table_id: u32, pk_values: &[Value], out: &mut Vec<u8>) {
+    out.clear();
     out.extend_from_slice(&table_id.to_be_bytes());
     out.push(KIND_ROW);
-    encode_composite_key_into(pk_values, &[], &mut out);
-    out
+    encode_composite_key_into(pk_values, &[], out);
+}
+
+/// Stack-allocated row key for a single ascending `Int64` primary key.
+#[inline]
+pub fn row_key_i64_buf(table_id: u32, id: i64) -> [u8; 14] {
+    let tb = table_id.to_be_bytes();
+    let ib = encode_i64_order(id);
+    [
+        tb[0],
+        tb[1],
+        tb[2],
+        tb[3],
+        KIND_ROW,
+        KEY_TAG_NON_NULL,
+        ib[0],
+        ib[1],
+        ib[2],
+        ib[3],
+        ib[4],
+        ib[5],
+        ib[6],
+        ib[7],
+    ]
 }
 
 pub fn row_prefix(table_id: u32) -> Vec<u8> {
     let mut out = Vec::with_capacity(5);
+    row_prefix_into(table_id, &mut out);
+    out
+}
+
+/// Write `[table_id BE][KIND_ROW]` into `out` after clearing it.
+pub fn row_prefix_into(table_id: u32, out: &mut Vec<u8>) {
+    out.clear();
     out.extend_from_slice(&table_id.to_be_bytes());
     out.push(KIND_ROW);
-    out
 }
 
 /// Alias for [`row_prefix`], using table terminology.
@@ -217,36 +252,74 @@ pub fn index_key(
     index_desc: &[bool],
     pk_values: &[Value],
 ) -> Vec<u8> {
-    let mut out = index_prefix(table_id, index_id);
-    out.extend_from_slice(&encode_composite_key(index_values, index_desc));
+    let mut out = Vec::with_capacity(9 + (index_values.len() + pk_values.len()) * 9 + 4);
+    index_key_into(
+        table_id,
+        index_id,
+        index_values,
+        index_desc,
+        pk_values,
+        &mut out,
+    );
+    out
+}
+
+/// Write a secondary-index key into `out` after clearing it.
+pub fn index_key_into(
+    table_id: u32,
+    index_id: u32,
+    index_values: &[Value],
+    index_desc: &[bool],
+    pk_values: &[Value],
+    out: &mut Vec<u8>,
+) {
+    index_prefix_into(table_id, index_id, out);
+    encode_composite_key_into(index_values, index_desc, out);
     // The primary-key suffix makes every index entry unique and provides the
     // row lookup key payload. It is always ascending: uniqueness/order of the
     // suffix is independent of the indexed column directions.
-    out.extend_from_slice(&encode_composite_key(pk_values, &[]));
-    out
+    encode_composite_key_into(pk_values, &[], out);
 }
 
 pub fn index_prefix(table_id: u32, index_id: u32) -> Vec<u8> {
     let mut out = Vec::with_capacity(9);
+    index_prefix_into(table_id, index_id, &mut out);
+    out
+}
+
+/// Write `[table_id BE][KIND_INDEX][index_id BE]` into `out` after clearing it.
+pub fn index_prefix_into(table_id: u32, index_id: u32, out: &mut Vec<u8>) {
+    out.clear();
     out.extend_from_slice(&table_id.to_be_bytes());
     out.push(KIND_INDEX);
     out.extend_from_slice(&index_id.to_be_bytes());
-    out
 }
 
 /// Smallest strict byte-string successor of `prefix`, or `None` for a prefix
 /// consisting entirely of `0xff` bytes.
 pub fn prefix_successor(prefix: &[u8]) -> Option<Vec<u8>> {
-    let mut out = prefix.to_vec();
+    let mut out = Vec::with_capacity(prefix.len());
+    if prefix_successor_into(prefix, &mut out) {
+        Some(out)
+    } else {
+        None
+    }
+}
+
+/// Write the strict byte-string successor of `prefix` into `out` after clearing it.
+/// Returns `false` when `prefix` consists entirely of `0xff` bytes.
+pub fn prefix_successor_into(prefix: &[u8], out: &mut Vec<u8>) -> bool {
+    out.clear();
+    out.extend_from_slice(prefix);
     while let Some(last) = out.last_mut() {
         if *last == 0xff {
             out.pop();
         } else {
             *last += 1;
-            return Some(out);
+            return true;
         }
     }
-    None
+    false
 }
 
 /// Half-open scan range containing every row of `table_id`.
