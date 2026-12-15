@@ -228,16 +228,20 @@ impl Drop for WriterLease {
     }
 }
 
+/// Uncommitted writes partitioned by `PartitionId` -> sorted key bytes so
+/// point/range probes accept `&[u8]` without allocating a `Vec<u8>`.
+pub type PartitionWriteOverlay = BTreeMap<PartitionId, BTreeMap<Vec<u8>, WriteOp>>;
+
 /// Per-session transaction state. The snapshot is immutable; all mutations are
 /// buffered in memory until the commit coordinator validates and flushes them.
 pub struct TxnContext {
     pub snapshot_seq: u64,
     pub snapshot: Option<Arc<dyn KvSnapshot>>,
-    /// Uncommitted writes for this session, keyed by `(partition, key)`.
+    /// Uncommitted writes for this session, partitioned by `PartitionId`.
     /// Shared with the read views captured from this transaction, so a capture
     /// is a pointer copy and only a write made while a view is alive copies
     /// the buffer.
-    pub write_buf: Arc<BTreeMap<ConflictKey, WriteOp>>,
+    pub write_buf: Arc<PartitionWriteOverlay>,
     /// Keys modified or explicitly locked by this transaction. They are checked
     /// against committed write sets at commit time (optimistic concurrency).
     pub conflict_keys: Vec<ConflictKey>,
@@ -1044,8 +1048,8 @@ pub struct Storage {
 
 /// Shared empty overlay buffer reused across read transactions and views
 /// so starting a read query never allocates a fresh `Arc<BTreeMap<..>>`.
-fn empty_write_buf() -> &'static Arc<BTreeMap<ConflictKey, WriteOp>> {
-    static EMPTY: std::sync::OnceLock<Arc<BTreeMap<ConflictKey, WriteOp>>> =
+fn empty_write_buf() -> &'static Arc<PartitionWriteOverlay> {
+    static EMPTY: std::sync::OnceLock<Arc<PartitionWriteOverlay>> =
         std::sync::OnceLock::new();
     EMPTY.get_or_init(|| Arc::new(BTreeMap::new()))
 }
@@ -1282,6 +1286,7 @@ impl Storage {
                 lease: Some(lease),
                 lock_table: self.inner.locks.clone(),
                 finished: false,
+                suppress_statement_undo: false,
             },
             captured,
         ))
@@ -1425,11 +1430,24 @@ pub struct Transaction {
     lease: Option<WriterLease>,
     lock_table: SharedLockTable,
     finished: bool,
+    suppress_statement_undo: bool,
 }
 
 impl Transaction {
     pub fn txn_id(&self) -> TxnId {
         self.txn_id
+    }
+
+    /// Suppress recording per-key undo entries in statement savepoints for
+    /// callers that guarantee whole-transaction rollback on failure (e.g.
+    /// fresh autocommit non-READ-COMMITTED batches).
+    pub fn set_suppress_statement_undo(&mut self, suppress: bool) {
+        self.suppress_statement_undo = suppress;
+    }
+
+    /// Zero-copy existence check through the overlay-then-snapshot resolution order.
+    pub fn contains_key(&self, partition: PartitionId, key: &[u8]) -> Result<bool, DbError> {
+        self.get_with(partition, key, &mut |_| Ok(()))
     }
 
     pub fn lock_handle(&self) -> TxnLockHandle {
@@ -1624,15 +1642,24 @@ impl Transaction {
 
     pub fn put(&mut self, partition: PartitionId, key: Vec<u8>, value: Vec<u8>) {
         self.record_undo(partition, &key);
-        Arc::make_mut(&mut self.ctx.write_buf).insert((partition, key), WriteOp::Put(value));
+        Arc::make_mut(&mut self.ctx.write_buf)
+            .entry(partition)
+            .or_default()
+            .insert(key, WriteOp::Put(value));
     }
 
     pub fn delete(&mut self, partition: PartitionId, key: Vec<u8>) {
         self.record_undo(partition, &key);
-        Arc::make_mut(&mut self.ctx.write_buf).insert((partition, key), WriteOp::Delete);
+        Arc::make_mut(&mut self.ctx.write_buf)
+            .entry(partition)
+            .or_default()
+            .insert(key, WriteOp::Delete);
     }
 
     fn record_undo(&mut self, partition: PartitionId, key: &[u8]) {
+        if self.suppress_statement_undo {
+            return;
+        }
         let Some(frame) = self.ctx.savepoints.last_mut() else {
             return;
         };
@@ -1640,7 +1667,12 @@ impl Transaction {
         if frame.undo.contains_key(&compound) {
             return;
         }
-        let prior = self.ctx.write_buf.get(&compound).cloned();
+        let prior = self
+            .ctx
+            .write_buf
+            .get(&partition)
+            .and_then(|part| part.get(key))
+            .cloned();
         frame.undo.insert(compound, prior);
     }
 
@@ -1656,13 +1688,19 @@ impl Transaction {
         for frame in frames.into_iter().rev() {
             self.ctx.conflict_keys.truncate(frame.conflict_len);
             self.restore_locks_to(frame.lock_log_len);
-            for (compound, prior) in frame.undo {
+            let overlay = Arc::make_mut(&mut self.ctx.write_buf);
+            for ((partition, key), prior) in frame.undo {
                 match prior {
                     Some(op) => {
-                        Arc::make_mut(&mut self.ctx.write_buf).insert(compound, op);
+                        overlay.entry(partition).or_default().insert(key, op);
                     }
                     None => {
-                        Arc::make_mut(&mut self.ctx.write_buf).remove(&compound);
+                        if let Some(part) = overlay.get_mut(&partition) {
+                            part.remove(&key);
+                            if part.is_empty() {
+                                overlay.remove(&partition);
+                            }
+                        }
                     }
                 }
             }
@@ -1801,11 +1839,16 @@ impl Transaction {
         }
         self.finished = true;
         let lease = self.lease.take();
-        let mut grouped: BTreeMap<PartitionId, Vec<(Vec<u8>, WriteOp)>> = BTreeMap::new();
-        for ((partition, key), op) in Arc::unwrap_or_clone(std::mem::take(&mut self.ctx.write_buf)) {
-            grouped.entry(partition).or_default().push((key, op));
-        }
-        let writes: Vec<_> = grouped.into_iter().collect();
+        let writes: Vec<_> = Arc::unwrap_or_clone(std::mem::take(&mut self.ctx.write_buf))
+            .into_iter()
+            .filter_map(|(partition, ops)| {
+                if ops.is_empty() {
+                    None
+                } else {
+                    Some((partition, ops.into_iter().collect()))
+                }
+            })
+            .collect();
         if writes.is_empty() && self.ctx.conflict_keys.is_empty() {
             drop(lease);
             self.ctx.lock_log.clear();
@@ -2335,12 +2378,12 @@ mod tests {
 /// Point read through the overlay-then-snapshot resolution order.
 pub(crate) fn merged_get(
     snapshot: &Option<Arc<dyn KvSnapshot>>,
-    write_buf: &BTreeMap<ConflictKey, WriteOp>,
+    write_buf: &PartitionWriteOverlay,
     partition: PartitionId,
     key: &[u8],
 ) -> Result<Option<Vec<u8>>, DbError> {
-    if !write_buf.is_empty()
-        && let Some(op) = write_buf.get(&(partition, key.to_vec()))
+    if let Some(part) = write_buf.get(&partition)
+        && let Some(op) = part.get(key)
     {
         return Ok(match op {
             WriteOp::Put(value) => Some(value.clone()),
@@ -2356,13 +2399,13 @@ pub(crate) fn merged_get(
 /// Zero-copy point read invoking `f` with the raw value slice.
 pub(crate) fn merged_get_with(
     snapshot: &Option<Arc<dyn KvSnapshot>>,
-    write_buf: &BTreeMap<ConflictKey, WriteOp>,
+    write_buf: &PartitionWriteOverlay,
     partition: PartitionId,
     key: &[u8],
     f: &mut dyn FnMut(&[u8]) -> Result<(), DbError>,
 ) -> Result<bool, DbError> {
-    if !write_buf.is_empty()
-        && let Some(op) = write_buf.get(&(partition, key.to_vec()))
+    if let Some(part) = write_buf.get(&partition)
+        && let Some(op) = part.get(key)
     {
         return match op {
             WriteOp::Put(value) => {
@@ -2381,7 +2424,7 @@ pub(crate) fn merged_get_with(
 /// Collecting merged ordered scan over `[start, end)`.
 pub(crate) fn merged_scan(
     snapshot: &Option<Arc<dyn KvSnapshot>>,
-    write_buf: &BTreeMap<ConflictKey, WriteOp>,
+    write_buf: &PartitionWriteOverlay,
     partition: PartitionId,
     start: &[u8],
     end: &[u8],
@@ -2389,7 +2432,20 @@ pub(crate) fn merged_scan(
     if start >= end {
         return Ok(Vec::new());
     }
-    if write_buf.is_empty() {
+    let Some(part) = write_buf.get(&partition) else {
+        return snapshot
+            .as_ref()
+            .expect("transaction snapshot is present before commit")
+            .scan(partition, start, end)?
+            .collect();
+    };
+    let mut buffered: std::collections::VecDeque<_> = part
+        .range::<[u8], _>((
+            std::ops::Bound::Included(start),
+            std::ops::Bound::Excluded(end),
+        ))
+        .collect();
+    if buffered.is_empty() {
         return snapshot
             .as_ref()
             .expect("transaction snapshot is present before commit")
@@ -2401,25 +2457,17 @@ pub(crate) fn merged_scan(
         .expect("transaction snapshot is present before commit")
         .scan(partition, start, end)?
         .collect::<Result<_, _>>()?;
-    let start_key = (partition, start.to_vec());
-    let end_key = (partition, end.to_vec());
-    let mut buffered: std::collections::VecDeque<_> = write_buf
-        .range((
-            std::ops::Bound::Included(start_key),
-            std::ops::Bound::Excluded(end_key),
-        ))
-        .collect();
 
     let mut out = Vec::new();
     while !snapshot_rows.is_empty() || !buffered.is_empty() {
-        let Some(((_, buf_key), op)) = buffered.front().copied() else {
+        let Some((buf_key, op)) = buffered.front().copied() else {
             while let Some(row) = snapshot_rows.pop_front() {
                 out.push(row);
             }
             break;
         };
         let Some((snap_key, _)) = snapshot_rows.front() else {
-            while let Some(((_, buf_key), op)) = buffered.pop_front() {
+            while let Some((buf_key, op)) = buffered.pop_front() {
                 if let WriteOp::Put(value) = op {
                     out.push((buf_key.clone(), value.clone()));
                 }
@@ -2453,7 +2501,7 @@ pub(crate) fn merged_scan(
 /// merge that emits pairs in order without any temporary result queue.
 pub(crate) fn merged_scan_visit(
     snapshot: &Option<Arc<dyn KvSnapshot>>,
-    write_buf: &BTreeMap<ConflictKey, WriteOp>,
+    write_buf: &PartitionWriteOverlay,
     partition: PartitionId,
     start: &[u8],
     end: &[u8],
@@ -2462,18 +2510,16 @@ pub(crate) fn merged_scan_visit(
     if start >= end {
         return Ok(());
     }
-    if write_buf.is_empty() {
+    let Some(part) = write_buf.get(&partition) else {
         return snapshot
             .as_ref()
             .expect("transaction snapshot is present before commit")
             .visit(partition, start, end, visitor);
-    }
-    let start_key = (partition, start.to_vec());
-    let end_key = (partition, end.to_vec());
-    let mut buffered = write_buf
-        .range((
-            std::ops::Bound::Included(start_key),
-            std::ops::Bound::Excluded(end_key),
+    };
+    let mut buffered = part
+        .range::<[u8], _>((
+            std::ops::Bound::Included(start),
+            std::ops::Bound::Excluded(end),
         ))
         .peekable();
 
@@ -2507,7 +2553,7 @@ pub(crate) fn merged_scan_visit(
     // entries remaining after the base stream ends drain in order.
     let mut base_visitor =
         |base_key: &[u8], base_value: &[u8]| -> Result<crate::kv::Visit, DbError> {
-            while let Some(((_, buf_key), op)) = buffered.peek().copied() {
+            while let Some((buf_key, op)) = buffered.peek().copied() {
                 if buf_key.as_slice() < base_key {
                     if let WriteOp::Put(value) = op {
                         emit(buf_key, value, visitor, &mut stopped, &mut pending_error);
@@ -2518,7 +2564,7 @@ pub(crate) fn merged_scan_visit(
                 }
             }
             let mut suppress_base = false;
-            if let Some(((_, buf_key), op)) = buffered.peek().copied()
+            if let Some((buf_key, op)) = buffered.peek().copied()
                 && buf_key.as_slice() == base_key
             {
                 if let WriteOp::Put(value) = op {
@@ -2549,7 +2595,7 @@ pub(crate) fn merged_scan_visit(
         .visit(partition, start, end, &mut base_visitor)?;
 
     while !stopped && pending_error.is_none() {
-        let Some(((_, buf_key), op)) = buffered.next() else {
+        let Some((buf_key, op)) = buffered.next() else {
             break;
         };
         if let WriteOp::Put(value) = op {
@@ -2565,7 +2611,7 @@ pub(crate) fn merged_scan_visit(
 /// Reverse counterpart of [`merged_scan_visit`].
 pub(crate) fn merged_scan_visit_reverse(
     snapshot: &Option<Arc<dyn KvSnapshot>>,
-    write_buf: &BTreeMap<ConflictKey, WriteOp>,
+    write_buf: &PartitionWriteOverlay,
     partition: PartitionId,
     start: &[u8],
     end: &[u8],
@@ -2574,18 +2620,16 @@ pub(crate) fn merged_scan_visit_reverse(
     if start >= end {
         return Ok(());
     }
-    if write_buf.is_empty() {
+    let Some(part) = write_buf.get(&partition) else {
         return snapshot
             .as_ref()
             .expect("transaction snapshot is present before commit")
             .visit_reverse(partition, start, end, visitor);
-    }
-    let start_key = (partition, start.to_vec());
-    let end_key = (partition, end.to_vec());
-    let mut buffered = write_buf
-        .range((
-            std::ops::Bound::Included(start_key),
-            std::ops::Bound::Excluded(end_key),
+    };
+    let mut buffered = part
+        .range::<[u8], _>((
+            std::ops::Bound::Included(start),
+            std::ops::Bound::Excluded(end),
         ))
         .rev()
         .peekable();
@@ -2619,7 +2663,7 @@ pub(crate) fn merged_scan_visit_reverse(
     // resolve exactly as the forward merge resolves them.
     let mut base_visitor =
         |base_key: &[u8], base_value: &[u8]| -> Result<crate::kv::Visit, DbError> {
-            while let Some(((_, buf_key), op)) = buffered.peek().copied() {
+            while let Some((buf_key, op)) = buffered.peek().copied() {
                 if buf_key.as_slice() > base_key {
                     if let WriteOp::Put(value) = op {
                         emit(buf_key, value, visitor, &mut stopped, &mut pending_error);
@@ -2630,7 +2674,7 @@ pub(crate) fn merged_scan_visit_reverse(
                 }
             }
             let mut suppress_base = false;
-            if let Some(((_, buf_key), op)) = buffered.peek().copied()
+            if let Some((buf_key, op)) = buffered.peek().copied()
                 && buf_key.as_slice() == base_key
             {
                 if let WriteOp::Put(value) = op {
@@ -2658,7 +2702,7 @@ pub(crate) fn merged_scan_visit_reverse(
         .as_ref()
         .expect("transaction snapshot is present before commit")
         .visit_reverse(partition, start, end, &mut base_visitor)?;
-    for ((_, buf_key), op) in buffered {
+    for (buf_key, op) in buffered {
         if stopped || pending_error.is_some() {
             break;
         }
@@ -2682,7 +2726,7 @@ pub(crate) fn merged_scan_visit_reverse(
 #[derive(Clone)]
 pub struct FrozenReadView {
     snapshot: Option<Arc<dyn KvSnapshot>>,
-    overlay: Arc<BTreeMap<ConflictKey, WriteOp>>,
+    overlay: Arc<PartitionWriteOverlay>,
     snapshot_seq: u64,
 }
 

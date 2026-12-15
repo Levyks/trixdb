@@ -123,7 +123,7 @@ pub fn row_and_index_keys(table: &TableDef, row: &[Value]) -> Result<RowAndIndex
         &pk_buf
     };
     let row_key = key_codec::row_key(table.id, pk_values);
-    let mut indexes = Vec::new();
+    let mut indexes = Vec::with_capacity(table.indexes.len());
     let mut idx_values = Vec::new();
     let mut desc = Vec::new();
     for index in table.physical_indexes() {
@@ -157,6 +157,62 @@ pub fn row_and_index_keys(table: &TableDef, row: &[Value]) -> Result<RowAndIndex
         ));
     }
     Ok((row_key, indexes))
+}
+
+/// Reusable scratch buffers for batch row & key encoding.
+#[derive(Default)]
+pub struct WriteScratch {
+    pub pk_buf: Vec<Value>,
+    pub idx_vals: Vec<Value>,
+    pub idx_desc: Vec<bool>,
+    pub key_buf: Vec<u8>,
+    pub row_bytes: Vec<u8>,
+}
+
+/// Populate `pk_buf` (or a single canonical slice), build `row_key` in
+/// `scratch.key_buf` without allocating intermediates.
+pub fn encode_row_key_scratch(
+    table: &TableDef,
+    row: &[Value],
+    scratch: &mut WriteScratch,
+) -> Result<(), DbError> {
+    scratch.pk_buf.clear();
+    if let [pk_idx] = table.primary_key.as_slice() {
+        let v = &row[*pk_idx];
+        if v.is_null() {
+            return Err(DbError::Constraint(
+                "primary key columns cannot contain NULL".into(),
+            ));
+        }
+        if let (trixdb_core::DataType::Int64, Value::Int64(id)) =
+            (&table.columns[*pk_idx].data_type, v)
+        {
+            scratch.pk_buf.push(Value::Int64(*id));
+            scratch.key_buf.clear();
+            scratch
+                .key_buf
+                .extend_from_slice(&key_codec::row_key_i64_buf(table.id, *id));
+            return Ok(());
+        }
+        let canon = key_codec::canonical_key_value(&table.columns[*pk_idx].data_type, v)?;
+        scratch.pk_buf.push(canon);
+    } else {
+        scratch.pk_buf.reserve(table.primary_key.len());
+        for &col_idx in &table.primary_key {
+            let v = &row[col_idx];
+            if v.is_null() {
+                return Err(DbError::Constraint(
+                    "primary key columns cannot contain NULL".into(),
+                ));
+            }
+            scratch.pk_buf.push(key_codec::canonical_key_value(
+                &table.columns[col_idx].data_type,
+                v,
+            )?);
+        }
+    }
+    key_codec::row_key_into(table.id, &scratch.pk_buf, &mut scratch.key_buf);
+    Ok(())
 }
 
 /// Decode only the specified `col_indices` (in the requested order) into `out`,

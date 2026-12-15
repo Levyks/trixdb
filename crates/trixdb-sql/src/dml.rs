@@ -84,7 +84,12 @@ pub(crate) fn acquire_dml_row_lock(
     if storage.current_seq() <= snapshot_seq {
         return Ok(());
     }
-    if !txn.context().write_buf.contains_key(&(partition, key_owned)) {
+    if !txn
+        .context()
+        .write_buf
+        .get(&partition)
+        .is_some_and(|p| p.contains_key(key_owned.as_slice()))
+    {
         let (latest_seq, latest_bytes) = storage.committed_get(partition, key)?;
         // Without an expected image (an insert), the key conflicts only if it
         // differs from what this transaction's snapshot holds.

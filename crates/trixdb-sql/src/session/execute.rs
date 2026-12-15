@@ -1032,6 +1032,13 @@ impl Session {
         if self.txn_scope == TxnScope::Idle {
             self.txn_scope = TxnScope::Implicit;
         }
+        let suppress_batch_undo = !had_txn && autocommit && !read_committed && self.temp_rows.is_empty();
+        if suppress_batch_undo {
+            self.txn
+                .as_mut()
+                .expect("transaction ensured")
+                .set_suppress_statement_undo(true);
+        }
         let batch_frame = self
             .txn
             .as_mut()
@@ -1094,6 +1101,7 @@ impl Session {
         }
         self.batch_scope = None;
         let txn = self.txn.as_mut().expect("transaction ensured");
+        txn.set_suppress_statement_undo(false);
         if read_committed && failure.is_none() {
             match lock_new_writes(txn, &self.engine.inner, batch_frame) {
                 Ok(false) => {}
@@ -1115,8 +1123,10 @@ impl Session {
         }
         match failure {
             Some(failure) => {
-                if let Err(undo_error) = txn.rollback_statement_frame(batch_frame) {
-                    self.poisoned = true;
+                if !suppress_batch_undo
+                    && let Err(undo_error) = txn.rollback_statement_frame(batch_frame)
+                {
+                        self.poisoned = true;
                     return Err(crate::prepared::BatchFailure {
                         row: failure.row,
                         error: undo_error,
@@ -1238,6 +1248,7 @@ impl Session {
             let mut input: Vec<InputCell> = Vec::with_capacity(batch_cells.len());
             let mut assign_buf: Vec<InputCell> = Vec::new();
             let mut row_buf: Vec<Value> = Vec::new();
+            let mut write_scratch = crate::rowstore::WriteScratch::default();
             let mut affected = 0u64;
             for (index, args) in rows.iter().enumerate() {
                 if index % 256 == 0 {
@@ -1311,12 +1322,13 @@ impl Session {
                         &row_buf,
                     )?;
                     constraints.row_written(&row_buf)?;
-                    crate::rowstore::write_row_and_indexes_visible(
+                    crate::rowstore::write_row_and_indexes_visible_with_scratch(
                         txn,
                         &pinned,
                         &program.table,
                         partition.id,
                         &row_buf,
+                        &mut write_scratch,
                     )?;
                     constraints.finish(txn, &cancel)
                 })();
@@ -1646,8 +1658,8 @@ impl Session {
                         std::sync::Arc::new(
                             txn.context()
                                 .write_buf
-                                .keys()
-                                .map(|(pid, k)| (*pid, k.clone()))
+                                .iter()
+                                .flat_map(|(pid, m)| m.keys().map(move |k| (*pid, k.clone())))
                                 .collect(),
                         )
                     };

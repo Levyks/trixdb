@@ -21,7 +21,8 @@ pub use kv::{
 pub use txn::{SIGNAL_CHECK, SIGNAL_PUBLISH};
 pub use txn::{
     CommitCompletion, CommitMetrics, CommitRequest, CommitWaiter, ConflictKey, FrozenReadView,
-    LeaseRegistry, LockMode, LockWait, Publication, Savepoint, SavepointKind, SavepointUndo,
-    SequenceNumber, StatementFrameToken, Storage, Transaction, TxnContext, TxnLockHandle,
-    commit_metrics, live_commit_coordinators, reset_commit_metrics, run_commit_coordinator,
+    LeaseRegistry, LockMode, LockWait, PartitionWriteOverlay, Publication, Savepoint, SavepointKind,
+    SavepointUndo, SequenceNumber, StatementFrameToken, Storage, Transaction, TxnContext,
+    TxnLockHandle, commit_metrics, live_commit_coordinators, reset_commit_metrics,
+    run_commit_coordinator,
 };

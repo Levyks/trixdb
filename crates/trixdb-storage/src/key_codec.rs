@@ -385,6 +385,14 @@ fn prefixed_u32(tag: u8, value: u32) -> Vec<u8> {
 /// Encode a full row value using `ROW_FORMAT_V2`:
 /// `[0x02][col_count: u16 LE][offsets: (col_count + 1) * u32 LE][payload]`.
 pub fn encode_row(values: &[Value]) -> Result<Vec<u8>, DbError> {
+    let mut out = Vec::with_capacity(1 + 2 + (values.len() + 1) * 4 + values.len() * 12);
+    encode_row_into(values, &mut out)?;
+    Ok(out)
+}
+
+/// Scratch-buffer variant of [`encode_row`]: clears `out`, encodes the row in
+/// `ROW_FORMAT_V2`, and retains capacity across repeated calls.
+pub fn encode_row_into(values: &[Value], out: &mut Vec<u8>) -> Result<(), DbError> {
     if values.len() > u16::MAX as usize {
         return Err(DbError::Storage(format!(
             "row has {} columns, exceeding maximum {}",
@@ -394,7 +402,7 @@ pub fn encode_row(values: &[Value]) -> Result<Vec<u8>, DbError> {
     }
     let col_count = values.len();
     let header_len = 1 + 2 + (col_count + 1) * 4;
-    let mut out = Vec::with_capacity(header_len + col_count * 12);
+    out.clear();
     out.resize(header_len, 0);
     out[0] = ROW_FORMAT_V2;
     out[1..3].copy_from_slice(&(col_count as u16).to_le_bytes());
@@ -404,13 +412,13 @@ pub fn encode_row(values: &[Value]) -> Result<Vec<u8>, DbError> {
         })?;
         let slot = 3 + i * 4;
         out[slot..slot + 4].copy_from_slice(&rel.to_le_bytes());
-        encode_value_into(val, &mut out);
+        encode_value_into(val, out);
     }
     let end_rel = u32::try_from(out.len() - header_len)
         .map_err(|_| DbError::Storage("encoded row exceeds u32 payload size limit".into()))?;
     let end_slot = 3 + col_count * 4;
     out[end_slot..end_slot + 4].copy_from_slice(&end_rel.to_le_bytes());
-    Ok(out)
+    Ok(())
 }
 
 #[cfg(test)]

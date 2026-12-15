@@ -186,30 +186,43 @@ fn validate_guard_claim(
     Ok(())
 }
 
-fn write_row_and_indexes_impl(
+pub fn write_row_and_indexes_visible_with_scratch(
+    txn: &mut Transaction,
+    catalog: &crate::catalog::CatalogState,
+    table: &TableDef,
+    partition: PartitionId,
+    row: &[Value],
+    scratch: &mut super::WriteScratch,
+) -> Result<(), DbError> {
+    write_row_and_indexes_scratch_impl(txn, Some(catalog), table, partition, row, scratch)
+}
+
+fn write_row_and_indexes_scratch_impl(
     txn: &mut Transaction,
     catalog: Option<&crate::catalog::CatalogState>,
     table: &TableDef,
     partition: PartitionId,
     row: &[Value],
+    scratch: &mut super::WriteScratch,
 ) -> Result<(), DbError> {
-    let (row_key, index_keys) = row_and_index_keys(table, row)?;
-    if txn.get(partition, &row_key)?.is_some() {
+    super::encode_row_key_scratch(table, row, scratch)?;
+    if txn.contains_key(partition, &scratch.key_buf)? {
         return Err(DbError::UniqueViolation(format!(
             "primary key on {}",
             table.qualified_name()
         )));
     }
-    // Owner-bearing guards (K3.3): every guard this row writes carries its
-    // identity — partition, incarnation generation (zero until incarnations
-    // exist) and canonical PK key bytes — so conflicts distinguish a live
-    // owner row from retired owner debt, and corruption fails closed.
-    let owner_value = crate::keyutil::encode_guard_owner(
-        partition,
-        0,
-        &row_key[key_codec::row_prefix(table.id).len()..],
-    );
     let pk_guard = partitioned_user_primary_key_guard(table, row)?;
+    let unique_guards = unique_index_guards(table, row)?;
+    let owner_value = if pk_guard.is_some() || !unique_guards.is_empty() {
+        Some(crate::keyutil::encode_guard_owner(
+            partition,
+            0,
+            &scratch.key_buf[5..],
+        ))
+    } else {
+        None
+    };
     if let Some(guard_key) = &pk_guard {
         validate_guard_claim(
             txn,
@@ -219,7 +232,85 @@ fn write_row_and_indexes_impl(
             &format!("primary key on {}", table.qualified_name()),
         )?;
     }
+    for (guard_key, index) in &unique_guards {
+        validate_guard_claim(
+            txn,
+            catalog,
+            table,
+            guard_key,
+            &format!("unique index {} on {}", index.name, table.qualified_name()),
+        )?;
+    }
+    enforce_unique_indexes_impl(txn, catalog, table, partition, row, None)?;
+    key_codec::encode_row_into(row, &mut scratch.row_bytes)?;
+    let encoded_row = scratch.row_bytes.to_vec();
+    let row_key = scratch.key_buf.to_vec();
+    if let Some(owner_value) = owner_value {
+        if let Some(guard_key) = pk_guard {
+            txn.put(0, guard_key, owner_value.clone());
+        }
+        for (guard_key, _) in &unique_guards {
+            txn.put(0, guard_key.clone(), owner_value.clone());
+        }
+    }
+    txn.put(partition, row_key, encoded_row);
+    for index in table.physical_indexes() {
+        scratch.idx_vals.clear();
+        scratch.idx_desc.clear();
+        for column in &index.columns {
+            scratch.idx_vals.push(key_codec::canonical_key_value(
+                &table.columns[column.column_idx].data_type,
+                &row[column.column_idx],
+            )?);
+            scratch.idx_desc.push(column.desc);
+        }
+        key_codec::index_key_into(
+            table.id,
+            index.id,
+            &scratch.idx_vals,
+            &scratch.idx_desc,
+            &scratch.pk_buf,
+            &mut scratch.key_buf,
+        );
+        txn.put(partition, scratch.key_buf.to_vec(), Vec::new());
+    }
+    Ok(())
+}
+
+fn write_row_and_indexes_impl(
+    txn: &mut Transaction,
+    catalog: Option<&crate::catalog::CatalogState>,
+    table: &TableDef,
+    partition: PartitionId,
+    row: &[Value],
+) -> Result<(), DbError> {
+    let (row_key, index_keys) = row_and_index_keys(table, row)?;
+    if txn.contains_key(partition, &row_key)? {
+        return Err(DbError::UniqueViolation(format!(
+            "primary key on {}",
+            table.qualified_name()
+        )));
+    }
+    let pk_guard = partitioned_user_primary_key_guard(table, row)?;
     let unique_guards = unique_index_guards(table, row)?;
+    let owner_value = if pk_guard.is_some() || !unique_guards.is_empty() {
+        Some(crate::keyutil::encode_guard_owner(
+            partition,
+            0,
+            &row_key[5..],
+        ))
+    } else {
+        None
+    };
+    if let Some(guard_key) = &pk_guard {
+        validate_guard_claim(
+            txn,
+            catalog,
+            table,
+            guard_key,
+            &format!("primary key on {}", table.qualified_name()),
+        )?;
+    }
     for (guard_key, index) in &unique_guards {
         validate_guard_claim(
             txn,
@@ -231,11 +322,13 @@ fn write_row_and_indexes_impl(
     }
     enforce_unique_indexes_impl(txn, catalog, table, partition, row, None)?;
     let encoded_row = key_codec::encode_row(row)?;
-    if let Some(guard_key) = pk_guard {
-        txn.put(0, guard_key, owner_value.clone());
-    }
-    for (guard_key, _) in &unique_guards {
-        txn.put(0, guard_key.clone(), owner_value.clone());
+    if let Some(owner_value) = owner_value {
+        if let Some(guard_key) = pk_guard {
+            txn.put(0, guard_key, owner_value.clone());
+        }
+        for (guard_key, _) in &unique_guards {
+            txn.put(0, guard_key.clone(), owner_value.clone());
+        }
     }
     txn.put(partition, row_key, encoded_row);
     for (index_key, _) in index_keys {
@@ -316,6 +409,9 @@ fn enforce_unique_indexes_impl(
     row: &[Value],
     ignore_row_key: Option<&[u8]>,
 ) -> Result<(), DbError> {
+    if !table.physical_indexes().any(|index| index.unique) {
+        return Ok(());
+    }
     let mut partition_ids = BTreeSet::new();
     partition_ids.insert(partition);
     if table.partition.is_some() {

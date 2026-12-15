@@ -1764,13 +1764,13 @@ impl CatalogDiff {
     /// counters — are not catalog state and are ignored here; their presence
     /// never makes a commit catalog-bearing.
     pub(crate) fn from_write_buf(
-        write_buf: &std::collections::BTreeMap<(u64, Vec<u8>), trixdb_storage::WriteOp>,
+        write_buf: &trixdb_storage::PartitionWriteOverlay,
     ) -> Result<Option<CatalogDiff>, DbError> {
         let mut diff = CatalogDiff::default();
-        for ((partition, key), op) in write_buf {
-            if *partition != 0 {
-                continue;
-            }
+        let Some(part0) = write_buf.get(&0) else {
+            return Ok(Some(diff));
+        };
+        for (key, op) in part0 {
             let tag = key[0];
             if tag == key_codec::META_TABLE_CATALOG {
                 let id = parse_prefixed_u32_key(key, tag)
@@ -2098,7 +2098,7 @@ pub fn scan_partitions_visible(
         // stale metadata for a partition dropped after the snapshot opened.
         let key = key_codec::meta_partition_key(table_id, part.id);
         let written_here = matches!(
-            txn.context().write_buf.get(&(0, key.clone())),
+            txn.context().write_buf.get(&0).and_then(|p| p.get(&key)),
             Some(trixdb_storage::WriteOp::Put(_))
         );
         if written_here {

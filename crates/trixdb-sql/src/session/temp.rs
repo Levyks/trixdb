@@ -47,25 +47,37 @@ impl Session {
         }
         for (table_id, scope) in tables {
             // Every row, index and guard key of a table starts with its id.
-            let start: ConflictKey = (0, table_id.to_be_bytes().to_vec());
-            let end: ConflictKey = (0, (table_id + 1).to_be_bytes().to_vec());
+            let start_key = table_id.to_be_bytes().to_vec();
+            let end_key = (table_id + 1).to_be_bytes().to_vec();
+            let start: ConflictKey = (0, start_key.clone());
+            let end: ConflictKey = (0, end_key.clone());
             let context = txn.context_mut();
-            let keys: Vec<ConflictKey> = context
+            let keys: Vec<Vec<u8>> = context
                 .write_buf
-                .range(start.clone()..end.clone())
-                .map(|(key, _)| key.clone())
-                .collect();
-            for key in keys {
-                let Some(write) = std::sync::Arc::make_mut(&mut context.write_buf).remove(&key) else {
-                    continue;
-                };
-                match write {
-                    WriteOp::Put(value) if scope == TempTableScope::PreserveRows => {
-                        preserved.insert(key, value);
+                .get(&0)
+                .map(|part| {
+                    part.range(start_key..end_key)
+                        .map(|(key, _)| key.clone())
+                        .collect()
+                })
+                .unwrap_or_default();
+            if !keys.is_empty() {
+                let overlay = std::sync::Arc::make_mut(&mut context.write_buf);
+                for key in keys {
+                    let Some(write) = overlay.get_mut(&0).and_then(|part| part.remove(&key)) else {
+                        continue;
+                    };
+                    match write {
+                        WriteOp::Put(value) if scope == TempTableScope::PreserveRows => {
+                            preserved.insert((0, key), value);
+                        }
+                        _ => {
+                            preserved.remove(&(0, key));
+                        }
                     }
-                    _ => {
-                        preserved.remove(&key);
-                    }
+                }
+                if overlay.get(&0).is_some_and(|part| part.is_empty()) {
+                    overlay.remove(&0);
                 }
             }
             context
