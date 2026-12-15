@@ -237,6 +237,9 @@ fn concurrent_sessions_snapshot_isolation_and_occ() {
 
     let mut a = db.session();
     let mut b = db.session();
+    b
+        .execute("ALTER SESSION SET ISOLATION_LEVEL = SERIALIZABLE", &[])
+        .unwrap();
     // Open b's snapshot before a commits.
     assert_eq!(
         scalar(&mut b, "SELECT balance FROM occ_accounts WHERE id = 1"),

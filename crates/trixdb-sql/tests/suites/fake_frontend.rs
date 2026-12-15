@@ -91,7 +91,13 @@ fn frontend_rollback_discards_uncommitted_mutation() {
 fn frontend_failed_commit_reports_structured_conflict() {
     let engine = Engine::new(Storage::in_memory().unwrap()).unwrap();
     let mut a = engine.session(SessionConfig::oracle());
+    a
+        .execute("ALTER SESSION SET ISOLATION_LEVEL = SERIALIZABLE", &[])
+        .unwrap();
     let mut b = engine.session(SessionConfig::oracle());
+    b
+        .execute("ALTER SESSION SET ISOLATION_LEVEL = SERIALIZABLE", &[])
+        .unwrap();
     a.execute("CREATE TABLE acct (id NUMBER PRIMARY KEY, bal NUMBER)", &[])
         .unwrap();
     a.execute("INSERT INTO acct VALUES (1, 100)", &[])

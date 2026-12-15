@@ -106,6 +106,9 @@ fn dropped_partition_stays_visible_to_pinned_reader() {
     // contains the row; dropping the partition underneath must not make the
     // pinned read path error or change membership mid-transaction.
     let mut reader = engine.session(SessionConfig::oracle());
+    reader
+        .execute("ALTER SESSION SET ISOLATION_LEVEL = SERIALIZABLE", &[])
+        .unwrap();
     let before = count(&mut reader, "SELECT COUNT(*) FROM dp");
     assert_eq!(before, 1);
 

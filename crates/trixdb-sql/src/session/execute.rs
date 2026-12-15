@@ -427,24 +427,11 @@ impl Session {
             self.ddl_private_txn = true;
         }
 
-        let is_read_committed = !is_ddl
-            && self.batch_scope.is_none()
-            && self.effective_isolation() == IsolationLevel::ReadCommitted;
-        if !scope_was_idle && is_read_committed {
-            let catalog = std::sync::Arc::clone(&self.engine.inner.catalog);
-            let generation = std::sync::Arc::clone(&self.engine.inner.schema_generation);
-            let (_, (new_pinned, new_gen)) = self
-                .txn
-                .as_mut()
-                .expect("transaction ensured")
-                .refresh_snapshot_with(&self.engine.inner.storage, move || {
-                    (
-                        catalog.pin(),
-                        generation.load(std::sync::atomic::Ordering::Acquire),
-                    )
-                })?;
-            self.pinned_catalog = Some(new_pinned);
-            self.txn_generation = new_gen;
+        let is_read_committed =
+            !is_ddl && self.effective_isolation() == IsolationLevel::ReadCommitted;
+        // A batch reads one cut, taken when it starts.
+        if !scope_was_idle && is_read_committed && self.batch_scope.is_none() {
+            self.refresh_read_committed()?;
         }
 
         let query_usage = match &parsed.statement {
@@ -524,6 +511,16 @@ impl Session {
                     &mut stmt_churn,
                 )
             });
+            let result = result.and_then(|value| {
+                if is_read_committed {
+                    let txn = self.txn.as_mut().expect("transaction ensured");
+                    if lock_new_writes(txn, &self.engine.inner, frame_token)? {
+                        rc_retry.store(true, std::sync::atomic::Ordering::Release);
+                        return Err(DbError::SerializationConflict);
+                    }
+                }
+                Ok(value)
+            });
             let st_exec_end = st_clock();
             if attempt == 0 {
                 st_add(&ST_EXEC, st_elapsed(st_entry_start));
@@ -601,7 +598,7 @@ impl Session {
                 Err(DbError::SerializationConflict)
                     if is_read_committed
                         && rc_retry.load(std::sync::atomic::Ordering::Acquire)
-                        && attempt < 16 =>
+                        && attempt < MAX_READ_COMMITTED_RESTARTS =>
                 {
                     if let Err(undo_error) = txn.rollback_statement_frame(frame_token) {
                         self.poisoned = true;
@@ -612,19 +609,7 @@ impl Session {
                     } else {
                         saved_churn
                     };
-                    let catalog = std::sync::Arc::clone(&self.engine.inner.catalog);
-                    let generation = std::sync::Arc::clone(&self.engine.inner.schema_generation);
-                    let (_, (new_pinned, new_gen)) = txn.refresh_snapshot_with(
-                        &self.engine.inner.storage,
-                        move || {
-                            (
-                                catalog.pin(),
-                                generation.load(std::sync::atomic::Ordering::Acquire),
-                            )
-                        },
-                    )?;
-                    self.pinned_catalog = Some(new_pinned);
-                    self.txn_generation = new_gen;
+                    self.refresh_read_committed()?;
                     attempt += 1;
                     continue;
                 }
@@ -656,6 +641,33 @@ impl Session {
         }
     }
 
+
+    /// Give the next statement of a READ COMMITTED transaction a new snapshot
+    /// and catalog, keeping its writes and locks.
+    fn refresh_read_committed(&mut self) -> Result<(), DbError> {
+        let catalog = std::sync::Arc::clone(&self.engine.inner.catalog);
+        let generation = std::sync::Arc::clone(&self.engine.inner.schema_generation);
+        let (_, (new_pinned, new_gen)) = self
+            .txn
+            .as_mut()
+            .expect("transaction ensured")
+            .refresh_snapshot_with(&self.engine.inner.storage, move || {
+                (
+                    catalog.pin(),
+                    generation.load(std::sync::atomic::Ordering::Acquire),
+                )
+            })?;
+        self.pinned_catalog = Some(new_pinned);
+        // Writes already buffered were shaped by the old definitions: keep
+        // their generation so a schema change still rejects them at commit.
+        let written = self.txn.as_ref().is_some_and(|txn| {
+            !txn.context().write_buf.is_empty() || !txn.context().conflict_keys.is_empty()
+        });
+        if !written {
+            self.txn_generation = new_gen;
+        }
+        Ok(())
+    }
 
     /// Execute a prepared handle with argument values (P2). Engine identity,
     /// context fingerprint and schema generation are validated before any
@@ -809,13 +821,27 @@ impl Session {
         }
         self.repair_pending_statement()
             .map_err(|error| crate::prepared::BatchFailure { row: 0, error })?;
+        self.execute_batch(stmt, rows, 0)
+    }
+
+    fn execute_batch(
+        &mut self,
+        stmt: &crate::prepared::Prepared,
+        rows: &[Vec<Value>],
+        restarts: usize,
+    ) -> Result<crate::prepared::MutationResult, crate::prepared::BatchFailure> {
         // Batch undo scope: one statement frame spanning all rows. Autocommit
         // is suppressed for the inner statements so nothing commits
         // mid-batch; the batch commits once at the end when autocommit is
         // effective.
         let autocommit = self.effective_autocommit();
-        self.ensure_txn()
-            .map_err(|error| crate::prepared::BatchFailure { row: 0, error })?;
+        let fail = |error| crate::prepared::BatchFailure { row: 0, error };
+        let read_committed = self.effective_isolation() == IsolationLevel::ReadCommitted;
+        let had_txn = self.txn.is_some();
+        self.ensure_txn().map_err(fail)?;
+        if had_txn && read_committed {
+            self.refresh_read_committed().map_err(fail)?;
+        }
         if self.txn_scope == TxnScope::Idle {
             self.txn_scope = TxnScope::Implicit;
         }
@@ -881,6 +907,25 @@ impl Session {
         }
         self.batch_scope = None;
         let txn = self.txn.as_mut().expect("transaction ensured");
+        if read_committed && failure.is_none() {
+            match lock_new_writes(txn, &self.engine.inner, batch_frame) {
+                Ok(false) => {}
+                Ok(true) if restarts < MAX_READ_COMMITTED_RESTARTS => {
+                    if let Err(error) = txn.rollback_statement_frame(batch_frame) {
+                        self.poisoned = true;
+                        return Err(fail(error));
+                    }
+                    self.pending_stat_churn =
+                        self.saved_stat_churn.take().unwrap_or(saved_batch_churn);
+                    if !had_txn {
+                        self.rollback().map_err(fail)?;
+                    }
+                    return self.execute_batch(stmt, rows, restarts + 1);
+                }
+                Ok(true) => failure = Some(fail(DbError::SerializationConflict)),
+                Err(error) => failure = Some(fail(error)),
+            }
+        }
         match failure {
             Some(failure) => {
                 if let Err(undo_error) = txn.rollback_statement_frame(batch_frame) {
@@ -1766,3 +1811,50 @@ pub(crate) fn insert_values_has_sequence(insert: &sqlparser::ast::Insert) -> boo
         .any(|row| row.content.iter().any(might_be_sequence))
 }
 
+/// Statement restarts after a concurrent commit overtook it. Each one means
+/// another transaction committed, so this only bounds a pathological hot row.
+const MAX_READ_COMMITTED_RESTARTS: usize = 256;
+
+/// READ COMMITTED writers hold an exclusive lock on every key they write:
+/// rows, but also unique guards and index entries, so that a later statement's
+/// newer snapshot cannot hide a competing commit. Returns whether one of the
+/// keys written by the statement was already committed by someone else after
+/// its snapshot, in which case the statement must run again.
+fn lock_new_writes(
+    txn: &mut Transaction,
+    engine: &crate::session::EngineInner,
+    token: trixdb_storage::StatementFrameToken,
+) -> Result<bool, DbError> {
+    let keys = txn.statement_new_keys(token);
+    if keys.is_empty() {
+        return Ok(false);
+    }
+    // Temporary table rows are private: every key of theirs starts with the
+    // table id in partition 0.
+    let temporary: Vec<u32> = engine
+        .catalog
+        .pin()
+        .temporary_tables()
+        .map(|(table_id, _)| table_id)
+        .collect();
+    let mut stale = false;
+    for key in keys {
+        if key.0 == 0
+            && temporary
+                .iter()
+                .any(|table_id| key.1.starts_with(&table_id.to_be_bytes()))
+        {
+            continue;
+        }
+        txn.lock_key(
+            key.clone(),
+            trixdb_storage::LockMode::Exclusive,
+            trixdb_storage::LockWait::Wait(std::time::Duration::from_secs(5)),
+        )?;
+        if engine.storage.committed_seq() > txn.snapshot_seq() {
+            let (_, committed) = engine.storage.committed_get(key.0, &key.1)?;
+            stale |= committed != txn.snapshot_raw_get(key.0, &key.1)?;
+        }
+    }
+    Ok(stale)
+}

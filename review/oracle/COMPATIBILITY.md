@@ -59,7 +59,7 @@ claim of coverage.
 | S-SYSCTX | SYS_CONTEXT('USERENV',...) | unsupported | |
 | S-CURSCHEMA | ALTER SESSION SET CURRENT_SCHEMA | unsupported | |
 | S-NLS | NLS session parameters | unsupported | |
-| S-TXN | Oracle READ COMMITTED statement consistency | incompatible-or-partial | snapshot model audit required (goal §4) |
+| S-TXN | Oracle READ COMMITTED statement consistency | partial | default for Oracle sessions; row, key and unique-value locks with a fixed 5 s wait (Oracle waits without limit) |
 | S-FORUPDATE | SELECT FOR UPDATE / NOWAIT / SKIP LOCKED | unsupported | |
 
 ## Dictionary

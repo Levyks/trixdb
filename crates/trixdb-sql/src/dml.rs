@@ -82,7 +82,13 @@ pub(crate) fn acquire_dml_row_lock(
     )?;
     if !txn.context().write_buf.contains_key(&(partition, key.to_vec())) {
         let (latest_seq, latest_bytes) = storage.committed_get(partition, key)?;
-        if latest_seq > snapshot_seq && latest_bytes.as_deref() != expected_bytes {
+        // Without an expected image (an insert), the key conflicts only if it
+        // differs from what this transaction's snapshot holds.
+        let seen = match expected_bytes {
+            Some(bytes) => Some(bytes.to_vec()),
+            None => txn.snapshot_raw_get(partition, key)?,
+        };
+        if latest_seq > snapshot_seq && latest_bytes != seen {
             if let Some(flag) = retry_flag {
                 flag.store(true, std::sync::atomic::Ordering::Release);
             }

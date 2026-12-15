@@ -277,6 +277,7 @@ impl Engine {
         if config.user.is_empty() {
             config.user = config.schema.clone();
         }
+        let opened_dialect = config.dialect;
         Session {
             engine: self.clone(),
             opened_with: config.clone(),
@@ -300,7 +301,7 @@ impl Engine {
             pending_stat_churn: std::collections::BTreeMap::new(),
             saved_stat_churn: None,
             stat_savepoints: Vec::new(),
-            session_isolation: IsolationLevel::Snapshot,
+            session_isolation: IsolationLevel::default_for(opened_dialect),
             txn_isolation: None,
             temp_rows: Default::default(),
             dbms_output: crate::plsql::DbmsOutputBuffer::new(),
@@ -594,14 +595,17 @@ pub(super) enum TxnScope {
     Explicit,
 }
 
-/// The engine's single transaction isolation model (C4.3).
+/// How a transaction reads.
 ///
-/// `Snapshot` means every transaction reads one consistent catalog-and-data
-/// cut captured atomically at begin: reads are repeatable within the
-/// transaction, writers always read their own writes through the transaction
-/// overlay, and two transactions writing the same physical key conflict â€”
-/// the later commit aborts with `DbError::SerializationConflict` and must be
-/// retried by the caller.
+/// `ReadCommitted`, the Oracle-dialect default, gives every statement a new
+/// snapshot that includes the transaction's own writes; an open cursor keeps
+/// the snapshot it was opened with. Writers lock what they write, wait for a
+/// competing writer and run the statement again if it committed.
+///
+/// `Snapshot`, the MySQL-dialect default and what `SERIALIZABLE` and
+/// `SET TRANSACTION READ ONLY` select, reads one catalog-and-data cut for the
+/// whole transaction. Two transactions writing the same key conflict: the later
+/// commit fails with `DbError::SerializationConflict`.
 ///
 /// Snapshot isolation admits write skew: two concurrent transactions may
 /// each read overlapping state, write disjoint keys, and both commit even
@@ -609,17 +613,21 @@ pub(super) enum TxnScope {
 /// read. Uniqueness constraints are protected against this by owner-bearing
 /// guard keys that force equal logical values onto one shared physical
 /// conflict slot, but application-level invariants across rows are not.
-///
-/// Oracle `READ COMMITTED` semantics â€” a new snapshot per statement â€” are
-/// deliberately not offered: implementing them requires preserving the own
-/// overlay across snapshot refreshes, per-key validation from each original
-/// write, DML rechecks and cursor snapshot lifetimes. `SET TRANSACTION`
-/// requests for anything other than the default read-write access mode are
-/// rejected rather than acknowledged.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum IsolationLevel {
     Snapshot,
     ReadCommitted,
+}
+
+impl IsolationLevel {
+    /// What a session of `dialect` starts with: Oracle reads committed data
+    /// per statement, MySQL (REPEATABLE READ) one cut per transaction.
+    pub(crate) fn default_for(dialect: crate::Dialect) -> Self {
+        match dialect {
+            crate::Dialect::Oracle => Self::ReadCommitted,
+            crate::Dialect::MySql => Self::Snapshot,
+        }
+    }
 }
 
 pub struct StmtSectionTimes {

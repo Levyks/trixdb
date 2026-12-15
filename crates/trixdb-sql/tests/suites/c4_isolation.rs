@@ -1,4 +1,4 @@
-//! C4.3 isolation-level contract: the engine exposes exactly one model Ã¢â‚¬â€
+//! C4.3 isolation-level contract: the MySQL default and Oracle SERIALIZABLE are Ã¢â‚¬â€
 //! snapshot isolation Ã¢â‚¬â€ through an explicit session accessor. These tests
 //! pin the documented guarantees: repeatable reads, read-your-writes, and
 //! same-key write conflicts, plus rejection of unsupported isolation
@@ -32,10 +32,12 @@ fn setup() -> Engine {
 }
 
 #[test]
-fn session_reports_snapshot_isolation() {
+fn sessions_start_at_their_dialects_default_isolation() {
     let engine = Engine::in_memory().unwrap();
-    let session = engine.session(SessionConfig::oracle());
-    assert_eq!(session.isolation_level(), IsolationLevel::Snapshot);
+    let oracle = engine.session(SessionConfig::oracle());
+    assert_eq!(oracle.isolation_level(), IsolationLevel::ReadCommitted);
+    let mysql = engine.session(SessionConfig::mysql());
+    assert_eq!(mysql.isolation_level(), IsolationLevel::Snapshot);
 }
 
 #[test]
@@ -43,6 +45,9 @@ fn repeatable_reads_within_one_transaction() {
     let engine = setup();
     // Oracle mode: no autocommit, so both reads run in one transaction.
     let mut reader = engine.session(SessionConfig::oracle());
+    reader
+        .execute("ALTER SESSION SET ISOLATION_LEVEL = SERIALIZABLE", &[])
+        .unwrap();
     assert_eq!(
         count(&mut reader, "SELECT v FROM iso WHERE id = 1"),
         10
@@ -89,7 +94,13 @@ fn read_your_writes_within_transaction() {
 fn same_key_write_conflict_aborts_later_commit() {
     let engine = setup();
     let mut first = engine.session(SessionConfig::oracle());
+    first
+        .execute("ALTER SESSION SET ISOLATION_LEVEL = SERIALIZABLE", &[])
+        .unwrap();
     let mut second = engine.session(SessionConfig::oracle());
+    second
+        .execute("ALTER SESSION SET ISOLATION_LEVEL = SERIALIZABLE", &[])
+        .unwrap();
 
     // Both transactions begin and write the same physical key.
     first

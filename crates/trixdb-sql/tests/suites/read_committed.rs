@@ -48,16 +48,16 @@ fn setup_rows(rows: &[(i64, i64)]) -> Engine {
 fn isolation_switch_and_ora_01453_lifecycle() {
     let engine = setup_rows(&[(1, 10)]);
     let mut s = engine.session(SessionConfig::oracle());
-    assert_eq!(s.isolation_level(), IsolationLevel::Snapshot);
-
-    s.execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED", &[])
-        .unwrap();
     assert_eq!(s.isolation_level(), IsolationLevel::ReadCommitted);
+
+    s.execute("SET TRANSACTION ISOLATION LEVEL SERIALIZABLE", &[])
+        .unwrap();
+    assert_eq!(s.isolation_level(), IsolationLevel::Snapshot);
     assert_eq!(val_i64(&mut s, "SELECT v FROM rc_t WHERE id = 1"), 10);
 
     // Once a transaction is active (txn is open), SET TRANSACTION must raise ORA-01453.
     let err = s
-        .execute("SET TRANSACTION ISOLATION LEVEL SERIALIZABLE", &[])
+        .execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED", &[])
         .unwrap_err();
     assert!(
         matches!(err, DbError::Oracle { code: 1453, .. }),
@@ -66,26 +66,26 @@ fn isolation_switch_and_ora_01453_lifecycle() {
 
     // Commit clears txn_isolation back to session default.
     s.commit().unwrap();
-    assert_eq!(s.isolation_level(), IsolationLevel::Snapshot);
+    assert_eq!(s.isolation_level(), IsolationLevel::ReadCommitted);
 
     // Rollback also clears txn_isolation.
-    s.execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED", &[])
+    s.execute("SET TRANSACTION ISOLATION LEVEL SERIALIZABLE", &[])
         .unwrap();
-    assert_eq!(s.isolation_level(), IsolationLevel::ReadCommitted);
-    s.rollback().unwrap();
     assert_eq!(s.isolation_level(), IsolationLevel::Snapshot);
+    s.rollback().unwrap();
+    assert_eq!(s.isolation_level(), IsolationLevel::ReadCommitted);
 
     // ALTER SESSION changes session_isolation persistently across commits.
-    s.execute("ALTER SESSION SET ISOLATION_LEVEL = READ COMMITTED", &[])
-        .unwrap();
-    assert_eq!(s.isolation_level(), IsolationLevel::ReadCommitted);
-    let _ = val_i64(&mut s, "SELECT v FROM rc_t WHERE id = 1");
-    s.commit().unwrap();
-    assert_eq!(s.isolation_level(), IsolationLevel::ReadCommitted);
-
     s.execute("ALTER SESSION SET ISOLATION_LEVEL = SERIALIZABLE", &[])
         .unwrap();
     assert_eq!(s.isolation_level(), IsolationLevel::Snapshot);
+    let _ = val_i64(&mut s, "SELECT v FROM rc_t WHERE id = 1");
+    s.commit().unwrap();
+    assert_eq!(s.isolation_level(), IsolationLevel::Snapshot);
+
+    s.execute("ALTER SESSION SET ISOLATION_LEVEL = READ COMMITTED", &[])
+        .unwrap();
+    assert_eq!(s.isolation_level(), IsolationLevel::ReadCommitted);
 }
 
 #[test]
@@ -294,4 +294,78 @@ fn for_update_partial_failure_does_not_leak_first_row_lock() {
     );
     s3.rollback().unwrap();
     s2.rollback().unwrap();
+}
+
+#[test]
+fn an_open_cursor_keeps_its_snapshot_across_later_statements() {
+    let engine = setup_rows(&[(1, 10), (2, 20), (3, 30)]);
+    let mut reader = engine.session(SessionConfig::oracle());
+    reader.execute("INSERT INTO rc_t VALUES (4, 40)", &[]).unwrap();
+    let Outcome::Rows(mut cursor) = reader
+        .execute("SELECT v FROM rc_t", &[])
+        .unwrap()
+        .outcome
+    else {
+        panic!("expected rows");
+    };
+    let mut seen = vec![cursor.next_row().unwrap().unwrap().values[0].clone()];
+
+    let mut writer = engine.session(SessionConfig::oracle());
+    writer.execute("UPDATE rc_t SET v = v + 1 WHERE id < 4", &[]).unwrap();
+    writer.execute("INSERT INTO rc_t VALUES (5, 50)", &[]).unwrap();
+    writer.commit().unwrap();
+
+    // A new statement reads the new commit and refreshes the transaction.
+    assert_eq!(val_i64(&mut reader, "SELECT COUNT(*) FROM rc_t"), 5);
+    while let Some(row) = cursor.next_row().unwrap() {
+        seen.push(row.values[0].clone());
+    }
+    seen.sort_by(|a, b| a.cmp_sort(b, true));
+    assert_eq!(seen, [10, 20, 30, 40].map(Value::Int64));
+}
+
+#[test]
+fn a_concurrent_unique_value_is_refused_not_duplicated() {
+    let engine = setup_rows(&[(1, 10)]);
+    let mut setup = engine.session(SessionConfig::oracle());
+    setup.execute("CREATE TABLE u (id INTEGER PRIMARY KEY, k INTEGER UNIQUE)", &[])
+        .unwrap();
+    let mut first = engine.session(SessionConfig::oracle());
+    first.execute("INSERT INTO u VALUES (1, 7)", &[]).unwrap();
+    let other = engine.clone();
+    let second = std::thread::spawn(move || {
+        let mut second = other.session(SessionConfig::oracle());
+        // Waits for the first writer's lock on the unique value.
+        let result = second.execute("INSERT INTO u VALUES (2, 7)", &[]).map(|_| ());
+        let _ = second.commit();
+        result
+    });
+    std::thread::sleep(std::time::Duration::from_millis(80));
+    first.commit().unwrap();
+    assert!(matches!(
+        second.join().unwrap(),
+        Err(DbError::UniqueViolation(_))
+    ));
+    assert_eq!(val_i64(&mut first, "SELECT COUNT(*) FROM u"), 1);
+}
+
+#[test]
+fn a_parent_removed_after_the_child_was_checked_still_fails_the_commit() {
+    let engine = Engine::in_memory().unwrap();
+    let mut setup = engine.session(SessionConfig::oracle());
+    for sql in [
+        "CREATE TABLE p (id INTEGER PRIMARY KEY)",
+        "CREATE TABLE c (id INTEGER PRIMARY KEY, p INTEGER REFERENCES p(id))",
+        "INSERT INTO p VALUES (1)",
+        "COMMIT",
+    ] {
+        setup.execute(sql, &[]).unwrap();
+    }
+    let mut child = engine.session(SessionConfig::oracle());
+    child.execute("INSERT INTO c VALUES (1, 1)", &[]).unwrap();
+    setup.execute("DELETE FROM p", &[]).unwrap();
+    setup.commit().unwrap();
+    // A later statement takes a newer snapshot; the check must not move with it.
+    assert_eq!(val_i64(&mut child, "SELECT COUNT(*) FROM p"), 0);
+    assert!(child.commit().is_err());
 }

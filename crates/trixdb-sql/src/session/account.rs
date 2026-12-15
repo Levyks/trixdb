@@ -77,7 +77,7 @@ impl Session {
         self.pending_stat_churn.clear();
         self.saved_stat_churn = None;
         self.stat_savepoints.clear();
-        self.session_isolation = IsolationLevel::Snapshot;
+        self.session_isolation = IsolationLevel::default_for(self.config.dialect);
         self.txn_isolation = None;
         self.txn_read_only = false;
         self.temp_rows.clear();

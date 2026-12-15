@@ -154,7 +154,13 @@ fn concurrent_balance_updates_produce_one_winner() {
     session.commit().unwrap();
 
     let mut first = engine.session(SessionConfig::oracle());
+    first
+        .execute("ALTER SESSION SET ISOLATION_LEVEL = SERIALIZABLE", &[])
+        .unwrap();
     let mut second = engine.session(SessionConfig::oracle());
+    second
+        .execute("ALTER SESSION SET ISOLATION_LEVEL = SERIALIZABLE", &[])
+        .unwrap();
     exec(&mut first, "UPDATE up SET balance = 300 WHERE id = 1");
     exec(&mut second, "UPDATE up SET balance = 400 WHERE id = 1");
     first.commit().unwrap();

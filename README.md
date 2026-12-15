@@ -121,12 +121,13 @@ Summary:
 
 ## Isolation, durability, commit certainty, cancellation
 
-- **Isolation**: snapshot isolation per transaction. Concurrent conflicting
-  writes have exactly one winner (optimistic concurrency control enforced at
-  commit validation, primary keys and unique indexes alike, proven by the
-  concurrency suite). Read-your-writes within a transaction; catalog
-  snapshots pin per session — a session that predates a DDL does not see the
-  new object, fresh sessions observe the current cut.
+- **Isolation**: Oracle sessions default to `READ COMMITTED` (a new snapshot
+  per statement plus the transaction's own writes; an open cursor keeps its
+  snapshot). Writers lock what they write, wait up to 5 seconds for a competing
+  writer and restart the statement if it committed. `SERIALIZABLE`, `SET
+  TRANSACTION READ ONLY` and the MySQL dialect read one snapshot per
+  transaction, where the later of two conflicting commits fails. Catalog
+  snapshots pin with the data snapshot.
 - **Durability**: redb backends commit through the group commit coordinator
   with immediate-durability fsync by default; `RedbDurability` volatile mode
   plus explicit `Database::sync()` is available for benchmark/disposable

@@ -27,8 +27,6 @@ time_zones::timestamptz_rendered_in_session_zone  # time zone region names are n
 time_zones::timestamptz_binary_value_follows_session_zone  # time zone region names are not supported, only UTC and fixed offsets
 time_zones::timestamptz_offset_zone  # the stored offset is rendered; the case expects conversion to the session zone (unverified against Oracle)
 time_zones::plain_timestamp_is_not_shifted  # time zone region names are not supported, only UTC and fixed offsets
-transactions_concurrency::committed_row_visible_to_next_statement  # default isolation is snapshot; READ COMMITTED must be selected with ALTER SESSION or SET TRANSACTION
-transactions_concurrency::committed_row_visible_after_own_uncommitted_write  # default isolation is snapshot; READ COMMITTED must be selected with ALTER SESSION or SET TRANSACTION
 triggers::before_insert_row_trigger_modifies_new  # row and INSTEAD OF triggers are not implemented (CREATE TRIGGER is rejected)
 triggers::after_insert_trigger_writes_audit_row  # row and INSTEAD OF triggers are not implemented (CREATE TRIGGER is rejected)
 triggers::before_update_trigger_with_when_clause  # row and INSTEAD OF triggers are not implemented (CREATE TRIGGER is rejected)

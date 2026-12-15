@@ -676,6 +676,10 @@ impl CoordinatorState {
                     key,
                 )
             });
+            let checked_at = req
+                .lease
+                .as_ref()
+                .map_or(req.snapshot_seq, |lease| lease.seq.min(req.snapshot_seq));
             let has_lock_conflict = req.conflict_keys.iter().any(|key| {
                 let signal;
                 let key = match key.0 {
@@ -689,7 +693,7 @@ impl CoordinatorState {
                 key_has_conflict(
                     &self.committed_writers,
                     &batch_written,
-                    req.snapshot_seq,
+                    checked_at,
                     key,
                 )
             });
@@ -1248,6 +1252,15 @@ impl Storage {
     }
 
     /// Read the committed value of a single key at the latest published snapshot.
+    /// Sequence number of the latest published commit.
+    pub fn committed_seq(&self) -> u64 {
+        self.inner
+            .publication
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .seq
+    }
+
     pub fn committed_get(
         &self,
         partition: PartitionId,
@@ -1431,12 +1444,31 @@ impl Transaction {
         let new_seq = guard.seq;
         let captured = capture();
         let new_snapshot = storage.inner.kv.snapshot()?;
-        let new_lease = WriterLease::register_locked(new_seq, &storage.inner.leases);
+        // Checks already recorded (foreign keys, catalog) were made against an
+        // older cut and must still be validated from there: the lease stays
+        // at that cut, and commit reads it back.
+        let checked_at = match &self.lease {
+            Some(lease) if !self.ctx.conflict_keys.is_empty() => lease.seq,
+            _ => new_seq,
+        };
+        let new_lease = WriterLease::register_locked(checked_at, &storage.inner.leases);
         drop(guard);
         self.ctx.snapshot_seq = new_seq;
         self.ctx.snapshot = Some(new_snapshot);
         self.lease = Some(new_lease);
         Ok((new_seq, captured))
+    }
+
+    /// Keys first written by the statement that owns `token`.
+    pub fn statement_new_keys(&self, token: StatementFrameToken) -> Vec<ConflictKey> {
+        self.ctx.savepoints.get(token.depth - 1).map_or_else(Vec::new, |frame| {
+            frame
+                .undo
+                .iter()
+                .filter(|(_, prior)| prior.is_none())
+                .map(|(key, _)| key.clone())
+                .collect()
+        })
     }
 
     /// Acquire a row lock on `key` (`SIGNAL_PUBLISH`/`SIGNAL_CHECK` skipped).
