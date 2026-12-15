@@ -122,6 +122,7 @@ fn failure_on_final_tuple_undoes_entire_statement() {
 /// the repair hook at the next session operation rolls the frame back.
 /// The cancellation lands at a chosen poll of the statement (no timing); a
 /// cancelled statement must leave zero rows, not a partial prefix.
+#[cfg(feature = "test-support")]
 #[test]
 fn cancelled_statement_is_repaired_at_next_entry() {
     let wide = (0..500)

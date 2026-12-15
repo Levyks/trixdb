@@ -3,6 +3,10 @@
 //! Whatever point the cancellation lands at, the engine must stay healthy:
 //! catalog publication is all-or-nothing, the schema admission permit is
 //! never leaked, and subsequent work proceeds normally.
+//!
+//! Every case here drives cancellation through `CancelHandle::cancel_after_polls`,
+//! a test-support hook, so the whole module is compiled only with that feature.
+#![cfg(feature = "test-support")]
 
 use trixdb_core::{DbError, Value};
 use trixdb_sql::{Engine, prepared::Outcome as Outcome, SessionConfig};

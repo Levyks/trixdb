@@ -199,6 +199,7 @@ fn cancelled_error_maps_to_ora_01013() {
     );
 }
 
+#[cfg(feature = "test-support")]
 #[test]
 fn concurrent_cancel_interrupts_running_scan() {
     // Deterministic: the generation cancels itself at its 3rd cooperative
@@ -241,6 +242,7 @@ fn cancel_between_statements_is_noop() {
 /// DbError::Cancelled instead of running to completion. The scan alone
 /// would not exercise this: with a selective-enough predicate the scan
 /// phase ends quickly and only the write loop remains.
+#[cfg(feature = "test-support")]
 #[test]
 fn concurrent_cancel_interrupts_update_write_loop() {
     // Deterministic: cancels at the 3rd poll of the write loop (see the scan
@@ -262,6 +264,7 @@ fn concurrent_cancel_interrupts_update_write_loop() {
 /// release sender also fires on drop, so a failing assertion cannot strand the
 /// writer). The cancellation therefore always lands inside the batch, never
 /// before the statement started and never after it finished.
+#[cfg(feature = "test-support")]
 #[test]
 fn concurrent_cancel_interrupts_insert_batch() {
     use std::sync::{Arc, Mutex, mpsc};

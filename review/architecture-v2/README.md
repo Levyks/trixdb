@@ -25,7 +25,7 @@ The [case index](CASES.md) maps all three handoff ledgers and the interrupted Or
 | Done | Goal | Review artifact |
 |---|---|---|
 | [x] | [G01 · Isolate the MySQL reference runner](G01.md) | Owned disposable instances and failure-path tests. [Result](results/G01.md): implemented and live-verified; gate D clippy went green with the G02 `json.rs` fix |
-| [ ] | [G02 · Recover the interrupted integration](G02.md) | Reproductions, preserved fixes and a green local baseline. [Result](results/G02.md): final cancellation changes are in the branch, focused desktop confirmation pending |
+| [x] | [G02 · Recover the interrupted integration](G02.md) | Reproductions, preserved fixes and a green local baseline. [Result](results/G02.md): focused desktop checks verified (28 integration tests, feature-off compile gated); all-features sweep deferred to G05 |
 | [ ] | [G03 · Unify statement admission](G03.md) | Effect checks shared by all execution paths |
 | [ ] | [G04 · Separate trusted and authenticated access](G04.md) | Explicit listener credentials and principal lifecycle |
 | [ ] | [G05 · Fix plan validity and session values](G05.md) | One dependency key and dynamic value slots |
