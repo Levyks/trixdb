@@ -145,3 +145,70 @@ Verification, 2026-12-14:
 | Behavior compared with a real Oracle | **unverified** | |
 
 Verification, 2026-12-14: workspace tests with all features and `--test-threads=4`: 913 passed, 1 failed, 1 ignored. The failure was the sleep race in `ddl_exit_matrix`; those four tests now wait on a channel and passed 10 of 10 runs. Clippy with `-D warnings`: exit 0.
+
+## Goal 2 follow-up: READ COMMITTED, Part 1 types, first comparison with real Oracle (2026-12-14)
+
+### Verified against Oracle
+
+Servers: Oracle AI Database 26ai Free 23.26.4.0.0 (`gvenzl/oracle-free:23-slim`)
+and Oracle Database 11g XE 11.2.0.2.0 (`gvenzl/oracle-xe:11-slim`), disposable
+containers, removed afterwards. Client: ojdbc11 23.5.0.24.07 through
+`crates/trixdb-difftest/java/OracleBridge.java`. Targets: `memory`,
+`memory-prepared`, `memory-unopt`, `redb`, `tns`, `oracle`; 682 corpus cases.
+
+| Server | Passed | Failed | Known differences |
+|---|---|---|---|
+| 26ai Free | 622 | 60 | `expected-failures.oracle-23.txt` |
+| 11g XE | 613 | 69 | `expected-failures.oracle-11.txt` |
+
+The embedded targets fail 55 (26ai) and 64 (11g) of these; the other five fail
+only on `tns` (the listener renumbers placeholders, respells interval `CAST`s
+and differs on one parenthesised union). The 11g extras are mostly syntax 11g
+does not have (`FETCH FIRST`, identity columns, `DEFAULT ON NULL`).
+
+What still differs on the embedded targets:
+
+- Not implemented: stored functions, procedures, packages and triggers;
+  `ROWID`, `UID`; materialized views; function-based indexes; `DISABLE`
+  constraint state; named time zones; `LATERAL`; `KEEP (DENSE_RANK ...)`;
+  `GET_DDL`; some `ALTER SESSION` settings.
+- Metadata: `DATE` literals, `SYSDATE`, `CURRENT_DATE` and date arithmetic are
+  described as `TIMESTAMP`; `q'[...]'` literals, comments, inlined `WITH`
+  queries and `DBMS_LOB.SUBSTR` head their columns differently.
+- Behavior: a qualified `NATURAL JOIN` column is accepted (Oracle: ORA-25155);
+  `NANVL` of NaN fails; `MONTHS_BETWEEN` carries one digit less.
+- Expected: the `v$version` banner; `(+)` with `OR` raises ORA-01719 as 11g
+  does (26ai: ORA-25556).
+- Harness artifact: one read-only case hits ORA-01466 on a table it just made.
+
+Corpus expectations Oracle contradicted were changed to Oracle's answer
+(stored offset of `TIMESTAMP WITH TIME ZONE`, `CONNECT BY` clause order,
+storage clause order, `TEXT` columns in setups, `all_triggers.before_row`,
+ORA-01841 for a `CAST` of text with no year, ORA-25155).
+
+Not verified against Oracle: anything without a corpus case, including the new
+JSON functions, `WITH LOCAL TIME ZONE`, READ COMMITTED lock waits and write
+conflicts between concurrent sessions (the corpus has only sequential
+visibility cases), and PL/SQL beyond the corpus. The MySQL features were not
+compared with any MySQL or MariaDB server.
+
+### Driver smoke
+
+`check.py root 580 test -p trixdb --features tns,tns-smol --test network_oracle_rs
+--test network_smol_oracle_rs --test network_python_oracledb --test z_py_stream
+--test network_dotnet_odp --test network_jdbc`: 11 passed, none skipped
+(oracle-rs on tokio and smol, python-oracledb thin with the streaming probe,
+ODP.NET managed, ojdbc11 23.5.0.24.07). `network_jdbc` again with
+`TRIXDB_OJDBC_JAR` set to the absolute path of ojdbc8 21.1.0.0 (Maven Central,
+SHA-1 50044485aea10afd7defeee8109c5195b4d3cae2): passed, not skipped. A
+relative path there makes the probe print a skip and report `ok`.
+
+### Workspace verification
+
+`test --workspace --all-features --no-fail-fast`: 1006 passed, 1 failed,
+1 ignored. The failure was
+`cancel_budget::concurrent_cancel_interrupts_insert_batch` (the timing
+sensitivity noted under Lane 1); it passed 5 of 5 reruns of that group and in
+the whole `integration` binary with `--test-threads=4` (605 passed). `clippy
+--workspace --all-targets --all-features -- -D warnings`: clean.
+
