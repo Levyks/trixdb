@@ -682,10 +682,7 @@ impl Session {
                 return Ok(StatementOutput::Done(DoneOutput::Affected(0)));
             }
             Statement::ReleaseSavepoint { name } => {
-                let txn = self.txn.as_mut().ok_or_else(|| {
-                    DbError::SavepointMissing(name.value.clone())
-                })?;
-                txn.release_savepoint(&name.value)?;
+                self.release_savepoint(&name.value)?;
                 return Ok(StatementOutput::Done(DoneOutput::Affected(0)));
             }
             Statement::StartTransaction { modes, .. } => {

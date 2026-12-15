@@ -492,12 +492,19 @@ impl Session {
         self.begin_call();
         self.repair_pending_statement()?;
         self.ensure_txn()?;
+        if self.txn_scope.is_idle() {
+            self.enter_implicit_scope();
+        }
+        // The name stack lives on `TxnState`. Storage still holds the undo
+        // image, and it is not updated when the name is refused.
+        self.txn_scope.push_savepoint(name.to_string())?;
+        let stored = name.to_ascii_uppercase();
         self.txn
             .as_mut()
             .expect("transaction ensured")
-            .savepoint(name);
+            .savepoint(stored.clone());
         self.stat_savepoints
-            .push((name.to_ascii_uppercase(), self.pending_stat_churn.clone()));
+            .push((stored, self.pending_stat_churn.clone()));
         Ok(())
     }
 
@@ -505,18 +512,42 @@ impl Session {
         self.begin_call();
         self.repair_pending_statement()?;
         self.ensure_txn()?;
+        self.txn_scope.rollback_to_savepoint(name)?;
         self.txn
             .as_mut()
             .expect("transaction ensured")
             .rollback_to_savepoint(name)?;
-        let key = name.to_ascii_uppercase();
-        if let Some(pos) = self.stat_savepoints.iter().rposition(|(n, _)| *n == key) {
+        self.restore_stat_savepoint(name, true);
+        Ok(())
+    }
+
+    pub fn release_savepoint(&mut self, name: &str) -> Result<(), DbError> {
+        self.begin_call();
+        self.repair_pending_statement()?;
+        self.release_savepoint_inner(name)
+    }
+
+    pub(super) fn release_savepoint_inner(&mut self, name: &str) -> Result<(), DbError> {
+        self.txn_scope.release_savepoint(name)?;
+        let txn = self.txn.as_mut().ok_or_else(|| DbError::SavepointMissing(name.to_string()))?;
+        txn.release_savepoint(name)?;
+        self.restore_stat_savepoint(name, false);
+        Ok(())
+    }
+
+    fn restore_stat_savepoint(&mut self, name: &str, keep_named: bool) {
+        let Some(pos) = self
+            .stat_savepoints
+            .iter()
+            .rposition(|(n, _)| n.eq_ignore_ascii_case(name))
+        else {
+            return;
+        };
+        if keep_named {
             self.pending_stat_churn = self.stat_savepoints[pos].1.clone();
             self.stat_savepoints.truncate(pos + 1);
+        } else {
+            self.stat_savepoints.truncate(pos);
         }
-        // Savepoint rollback can undo DDL writes in the transaction buffer.
-        // Rebuilding the committed cache and then re-adding cache-only objects
-        // is intentionally conservative; statement-level use never performs DDL.
-        Ok(())
     }
 }

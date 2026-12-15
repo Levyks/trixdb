@@ -236,13 +236,27 @@ impl Session {
         &self.config.user
     }
 
-    /// Return a pooled session to its opening state: roll back, restore the
-    /// schema and `ALTER SESSION` settings and forget sequence values.
+    /// Return a pooled session to its opening state.
+    ///
+    /// `InDoubt`, `Invalidated`, and `Committing` are refused by
+    /// [`trixdb_core::TxnState::check_usable`]. An active scope is rolled
+    /// back, which drops its savepoint names. Caller-owned cursors are not
+    /// stored on the session and are not handed to the next borrower; a
+    /// streaming cursor keeps the snapshot it already opened.
     pub fn reset(&mut self) -> Result<(), DbError> {
+        self.repair_pending_statement()?;
+        self.txn_scope.check_usable()?;
         self.rollback()?;
         self.config = self.opened_with.clone();
         self.end_txn_scope();
+        self.definer_frames.clear();
+        self.block_cancel = None;
+        self.read_only = false;
+        self.last_fault_row = None;
+        self.cancel_handle.clear();
         self.text_cache = TextCache::new();
+        self.instrumentation.controls = crate::controls::PlanControls::default();
+        self.instrumentation.stats.reset();
         self.sequence_currval = crate::seqproj::SequenceCurrval::new();
         self.namespace_ensured = None;
         self.pending_stat_churn.clear();

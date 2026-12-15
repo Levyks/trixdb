@@ -122,6 +122,7 @@ impl TxnState {
 
     pub fn push_savepoint(&mut self, name: String) -> Result<(), DbError> {
         self.check_usable()?;
+        let name = name.to_ascii_uppercase();
         match self {
             Self::Active { savepoints, .. } => {
                 savepoints.push(name);
@@ -131,15 +132,33 @@ impl TxnState {
         }
     }
 
+    fn savepoint_index(savepoints: &[String], name: &str) -> Option<usize> {
+        savepoints
+            .iter()
+            .rposition(|sp| sp.eq_ignore_ascii_case(name))
+    }
+
     pub fn rollback_to_savepoint(&mut self, name: &str) -> Result<(), DbError> {
         self.check_usable()?;
         match self {
             Self::Active { savepoints, .. } => {
-                let pos = savepoints
-                    .iter()
-                    .rposition(|sp| sp == name)
+                let pos = Self::savepoint_index(savepoints, name)
                     .ok_or_else(|| DbError::SavepointMissing(name.to_string()))?;
                 savepoints.truncate(pos + 1);
+                Ok(())
+            }
+            _ => Err(DbError::SavepointMissing(name.to_string())),
+        }
+    }
+
+    /// Drop the named savepoint and every savepoint created after it.
+    pub fn release_savepoint(&mut self, name: &str) -> Result<(), DbError> {
+        self.check_usable()?;
+        match self {
+            Self::Active { savepoints, .. } => {
+                let pos = Self::savepoint_index(savepoints, name)
+                    .ok_or_else(|| DbError::SavepointMissing(name.to_string()))?;
+                savepoints.truncate(pos);
                 Ok(())
             }
             _ => Err(DbError::SavepointMissing(name.to_string())),

@@ -136,15 +136,7 @@ impl Session {
     }
 
     fn release_block_savepoint(&mut self) {
-        if let Some(txn) = self.txn.as_mut()
-            && txn.release_savepoint(BLOCK_SAVEPOINT).is_ok()
-            && let Some(at) = self
-                .stat_savepoints
-                .iter()
-                .rposition(|(name, _)| name == BLOCK_SAVEPOINT)
-        {
-            self.stat_savepoints.truncate(at);
-        }
+        let _ = self.release_savepoint_inner(BLOCK_SAVEPOINT);
     }
 
     /// `DBMS_STATS.GATHER_TABLE_STATS`: the same collection and the same
