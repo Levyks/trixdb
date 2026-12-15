@@ -1968,6 +1968,16 @@ impl Session {
                 // them before commit and risk phantoms if commit failed.
                 Ok((StatementOutput::Done(DoneOutput::Affected(0)), Vec::new()))
             }
+            Statement::CreateView(create) if create.materialized => {
+                crate::ddl::create_materialized_view(
+                    txn,
+                    &engine.inner.storage,
+                    catalog_state,
+                    config,
+                    create,
+                )?;
+                Ok((StatementOutput::Done(DoneOutput::Affected(0)), Vec::new()))
+            }
             Statement::CreateView(create) => {
                 create_view(txn, &engine.inner.storage, catalog_state, config, create)?;
                 Ok((StatementOutput::Done(DoneOutput::Affected(0)), Vec::new()))

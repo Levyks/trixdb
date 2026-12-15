@@ -1162,13 +1162,16 @@ pub fn encode_table_extras(extras: &TableExtras) -> Vec<u8> {
             w.raw(2, &encode_nested_list(&cols));
         }
     }
+    if let Some(query) = &extras.materialized_query {
+        w.strf(3, query);
+    }
     envelope(KIND_TABLE_EXTRAS, w.out)
 }
 
 pub fn decode_table_extras(data: &[u8]) -> Result<TableExtras, DbError> {
     let body = open_envelope(data, KIND_TABLE_EXTRAS)?;
     let r = TlvReader::parse(body)?;
-    r.reject_unknown(&[1, 2])?;
+    r.reject_unknown(&[1, 2, 3])?;
     let temporary = match r.opt_u8f(1)? {
         None => None,
         Some(1) => Some(TempTableScope::DeleteRows),
@@ -1182,7 +1185,12 @@ pub fn decode_table_extras(data: &[u8]) -> Result<TableExtras, DbError> {
             columns.insert(name, col);
         }
     }
-    Ok(TableExtras { temporary, columns })
+    let materialized_query = r.opt_strf(3)?;
+    Ok(TableExtras {
+        temporary,
+        columns,
+        materialized_query,
+    })
 }
 
 #[cfg(test)]
@@ -1194,6 +1202,7 @@ mod tests {
         let mut extras = TableExtras {
             temporary: Some(TempTableScope::PreserveRows),
             columns: BTreeMap::new(),
+            materialized_query: Some("SELECT 1 FROM DUAL".into()),
         };
         extras.columns.insert(
             "ID".into(),

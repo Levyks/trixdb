@@ -455,11 +455,17 @@ pub struct TableExtras {
     pub temporary: Option<TempTableScope>,
     #[serde(default)]
     pub columns: BTreeMap<String, ColumnExtras>,
+    /// The defining query of a materialized view, which is stored as a table
+    /// that `DBMS_MVIEW.REFRESH` repopulates from this text.
+    #[serde(default)]
+    pub materialized_query: Option<String>,
 }
 
 impl TableExtras {
     pub fn is_empty(&self) -> bool {
-        self.temporary.is_none() && self.columns.values().all(ColumnExtras::is_empty)
+        self.temporary.is_none()
+            && self.materialized_query.is_none()
+            && self.columns.values().all(ColumnExtras::is_empty)
     }
 }
 

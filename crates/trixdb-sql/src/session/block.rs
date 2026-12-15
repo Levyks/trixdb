@@ -192,4 +192,33 @@ impl PlsqlHost for SessionHost<'_> {
     fn gather_table_stats(&mut self, schema: &str, table: &str) -> Result<(), DbError> {
         self.session.gather_table_stats(schema, table)
     }
+
+    fn materialized_view(&mut self, name: &str) -> Result<(String, String), DbError> {
+        let catalog = self
+            .session
+            .pinned_catalog
+            .clone()
+            .unwrap_or_else(|| self.session.engine.inner.catalog.pin());
+        let parts: Vec<&str> = name.split('.').collect();
+        let (schema, object) = match parts.as_slice() {
+            [object] => (self.session.config.schema.clone(), object.to_uppercase()),
+            [schema, object] => (schema.to_uppercase(), object.to_uppercase()),
+            _ => return Err(DbError::Syntax(format!("invalid view name `{name}`"))),
+        };
+        let table = catalog.table(&schema, &object);
+        let query = table
+            .as_ref()
+            .and_then(|table| catalog.table_extras(table.id))
+            .and_then(|extras| extras.materialized_query.clone());
+        match (table, query) {
+            (Some(table), Some(query)) => Ok((
+                format!("\"{}\".\"{}\"", table.schema, table.name),
+                query,
+            )),
+            _ => Err(DbError::Oracle {
+                code: 23401,
+                message: format!("materialized view \"{schema}\".\"{object}\" does not exist"),
+            }),
+        }
+    }
 }

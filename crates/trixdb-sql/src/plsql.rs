@@ -250,6 +250,11 @@ mod staged {
 
         fn schema_name(&self) -> &str;
 
+        /// The qualified table name and defining query of a materialized view.
+        fn materialized_view(&mut self, _name: &str) -> Result<(String, String), DbError> {
+            Err(DbError::Unsupported("materialized views".into()))
+        }
+
         /// Open a cursor for `OPEN <rc> FOR <query>`. Defaults to materializing
         /// via [`PlsqlHost::query_rows`] and wrapping in
         /// [`QueryCursor::from_parts`]; real sessions may override to return a
@@ -4808,6 +4813,28 @@ mod staged {
                 | "DBMS_STATS.GATHER_INDEX_STATS" => {
                     for arg in args {
                         let _ = self.eval_expr(&arg.expr)?;
+                    }
+                    Ok(())
+                }
+                "DBMS_MVIEW.REFRESH" | "DBMS_SNAPSHOT.REFRESH" => {
+                    let first = args.first().ok_or_else(|| {
+                        ExecSignal::CompileErr(DbError::PlsqlCompile(
+                            "DBMS_MVIEW.REFRESH requires the view name".into(),
+                        ))
+                    })?;
+                    let list = self.eval_expr(&first.expr)?;
+                    let list = crate::values::value_to_display_string(&list);
+                    for name in list.split(',').map(str::trim).filter(|n| !n.is_empty()) {
+                        let (table, query) = self
+                            .host
+                            .materialized_view(name)
+                            .map_err(ExecSignal::CompileErr)?;
+                        self.host
+                            .execute_sql(&format!("DELETE FROM {table}"), &[])
+                            .map_err(ExecSignal::CompileErr)?;
+                        self.host
+                            .execute_sql(&format!("INSERT INTO {table} {query}"), &[])
+                            .map_err(ExecSignal::CompileErr)?;
                     }
                     Ok(())
                 }

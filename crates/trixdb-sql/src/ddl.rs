@@ -165,6 +165,7 @@ pub fn create_table_with_hints(
     let mut table_extras = TableExtras {
         temporary: temporary_scope,
         columns: BTreeMap::new(),
+        materialized_query: None,
     };
 
     for ast_column in &create.columns {
@@ -1140,6 +1141,7 @@ pub fn create_table_as_select(
     let extras = TableExtras {
         temporary: temporary_scope,
         columns: BTreeMap::new(),
+        materialized_query: None,
     };
     persist_table_extras(txn, table.id, &extras);
 
@@ -1241,6 +1243,49 @@ pub fn create_table_as_select(
     }
 
     Ok(Some(table))
+}
+
+/// `CREATE MATERIALIZED VIEW name AS query`: a table holding the query's rows,
+/// with the query kept so `DBMS_MVIEW.REFRESH` can rebuild them. The view is
+/// never refreshed on its own: it is the `ON DEMAND` kind.
+pub fn create_materialized_view(
+    txn: &mut Transaction,
+    storage: &Storage,
+    catalog: &crate::catalog::CatalogState,
+    config: &SessionConfig,
+    create: &CreateView,
+) -> Result<(), DbError> {
+    if create.or_replace
+        || create.if_not_exists
+        || create.secure
+        || create.temporary
+        || !create.columns.is_empty()
+        || create.to.is_some()
+    {
+        return Err(DbError::Unsupported(
+            "unsupported CREATE MATERIALIZED VIEW form".into(),
+        ));
+    }
+    let query_sql = create.query.to_string();
+    let parsed = crate::parser::parse_statement(
+        &format!("CREATE TABLE {} AS {query_sql}", create.name),
+        config.dialect,
+    )?;
+    let sqlparser::ast::Statement::CreateTable(table) = parsed.statement else {
+        return Err(DbError::Internal(
+            "materialized view build did not parse as CREATE TABLE".into(),
+        ));
+    };
+    let Some(built) = create_table_as_select(txn, storage, catalog, config, &table, None)? else {
+        return Ok(());
+    };
+    let extras = TableExtras {
+        temporary: None,
+        columns: BTreeMap::new(),
+        materialized_query: Some(query_sql),
+    };
+    persist_table_extras(txn, built.id, &extras);
+    Ok(())
 }
 
 /// Create or replace a persistent read-only view. The defining query is
@@ -1911,7 +1956,7 @@ pub fn drop_object(
         let parts = object_name_parts(name, config)?;
         let (schema, object_name) = resolve_schema_name(&parts, config);
         match object_type {
-            ObjectType::Table => {
+            ObjectType::Table | ObjectType::MaterializedView => {
                 let Some(table) = catalog.table(&schema, &object_name) else {
                     if if_exists {
                         continue;

@@ -15,7 +15,6 @@ oracle_dates::date_plus_integer  # [memory] columns differ: want [("DATE'2024-01
 oracle_dates::months_between_shape  # [memory] rows differ: want
 oracle_dates::sysdate_returns_a_value  # [memory] columns differ: want [("SYSDATE", "DATE")] got [("SYSDATE", "TIMESTAMP")]
 oracle_ddl::default_on_null  # [oracle] setup `CREATE TABLE don_demo (id NUMBER, v VARCHAR2(10) DEFAULT ON NULL 'dflt' NOT NULL)`: ORA-00936: missing expression
-oracle_ddl::materialized_view_build_and_refresh  # [memory] setup `CREATE MATERIALIZED VIEW ddl_mv AS SELECT id, name FROM people WHERE team_id = 1`: unsupported operation: unsupported CREATE
 oracle_dialect::fetch_first_rows_only  # [oracle] corpus disagrees with Oracle: expected rows:
 oracle_dialect::parenthesised_union  # [tns] rows differ: want
 oracle_nvl_decode::nanvl_replaces_nan  # [memory] outcome differs: want rows:

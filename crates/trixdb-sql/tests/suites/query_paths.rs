@@ -720,3 +720,21 @@ fn lateral_joins_correlate_per_row() {
     );
     assert_eq!(filtered.len(), 4, "ann x2, bob padded, cy padded: {filtered:?}");
 }
+
+/// A materialized view holds a snapshot until `DBMS_MVIEW.REFRESH` rebuilds
+/// it from the stored defining query; dropping it removes the table.
+#[test]
+fn materialized_view_snapshot_and_refresh() {
+    let engine = Engine::in_memory().unwrap();
+    let mut session = engine.session(SessionConfig::oracle());
+    run(&mut session, "CREATE TABLE mv_src (id NUMBER PRIMARY KEY, n VARCHAR2(8), k NUMBER)");
+    run(&mut session, "INSERT INTO mv_src VALUES (1, 'a', 1)");
+    run(&mut session, "INSERT INTO mv_src VALUES (2, 'b', 2)");
+    run(&mut session, "CREATE MATERIALIZED VIEW mv_k1 AS SELECT id, n FROM mv_src WHERE k = 1");
+    run(&mut session, "INSERT INTO mv_src VALUES (3, 'c', 1)");
+    assert_eq!(query(&mut session, "SELECT id FROM mv_k1 ORDER BY id").len(), 1);
+    run(&mut session, "BEGIN DBMS_MVIEW.REFRESH('MV_K1'); END;");
+    assert_eq!(query(&mut session, "SELECT id FROM mv_k1 ORDER BY id").len(), 2);
+    run(&mut session, "DROP MATERIALIZED VIEW mv_k1");
+    assert!(session.execute("SELECT id FROM mv_k1", &[]).is_err());
+}
