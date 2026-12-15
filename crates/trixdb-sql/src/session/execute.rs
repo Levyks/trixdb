@@ -1567,7 +1567,7 @@ impl Session {
         authorized: &Authorized<'_>,
         stmt: &crate::prepared::Prepared,
         args: &[Value],
-    ) -> Result<(u64, Option<u64>), DbError> {
+    ) -> Result<BatchRow, DbError> {
         if args
             .iter()
             .any(|value| matches!(value, Value::Float64(v) if !v.is_finite()))
@@ -1593,14 +1593,20 @@ impl Session {
         )?;
         let generated = self.sequence_currval.generated_id.take();
         self.note_rows(BatchPath::PerStatement, 1);
-        Ok((
-            match output {
-                StatementOutput::Done(DoneOutput::Affected(affected)) => affected,
-                StatementOutput::Done(DoneOutput::Write { affected, .. }) => affected,
-                _ => 0,
-            },
+        let (affected, counts) = match output {
+            StatementOutput::Done(DoneOutput::Affected(affected)) => (affected, None),
+            StatementOutput::Done(DoneOutput::Write {
+                affected,
+                matched,
+                changed,
+            }) => (affected, matched.zip(changed)),
+            _ => (0, None),
+        };
+        Ok(BatchRow {
+            affected,
+            counts,
             generated,
-        ))
+        })
     }
 
     /// What a finished batch leaves in the session: the same on every path,
@@ -1673,6 +1679,8 @@ impl Session {
         let saved_batch_churn = self.pending_stat_churn.clone();
         self.saved_stat_churn = Some(saved_batch_churn.clone());
         let mut affected_total = 0u64;
+        // Matched and changed totals, for statements that report them.
+        let mut counts_total: Option<(u64, u64)> = None;
         let mut first_generated: Option<u64> = None;
         let mut failure: Option<crate::prepared::BatchFailure> = None;
         // The same handle checks as a single execution, then one privilege
@@ -1759,10 +1767,15 @@ impl Session {
                         std::thread::yield_now();
                     }
                     match self.run_batch_row(&permit, authorized, stmt, args) {
-                        Ok((affected, generated)) => {
-                            affected_total = affected_total.saturating_add(affected);
+                        Ok(row) => {
+                            affected_total = affected_total.saturating_add(row.affected);
+                            if let Some((matched, changed)) = row.counts {
+                                let total = counts_total.get_or_insert((0, 0));
+                                total.0 = total.0.saturating_add(matched);
+                                total.1 = total.1.saturating_add(changed);
+                            }
                             if first_generated.is_none() {
-                                first_generated = generated;
+                                first_generated = row.generated;
                             }
                             self.notify_first_batch_write(index);
                         }
@@ -1826,8 +1839,8 @@ impl Session {
                 }
                 Ok(crate::prepared::MutationResult {
                     affected: affected_total,
-                    matched: None,
-                    changed: None,
+                    matched: counts_total.map(|counts| counts.0),
+                    changed: counts_total.map(|counts| counts.1),
                     generated_id: None,
                     outputs: Vec::new(),
                 })
@@ -3026,6 +3039,14 @@ pub(crate) fn insert_values_has_sequence(insert: &sqlparser::ast::Insert) -> boo
         .rows
         .iter()
         .any(|row| row.content.iter().any(might_be_sequence))
+}
+
+/// What one row of a batch outside the compiled insert driver did.
+struct BatchRow {
+    affected: u64,
+    /// Matched and changed row counts, when the statement reports them.
+    counts: Option<(u64, u64)>,
+    generated: Option<u64>,
 }
 
 /// Statement restarts after a concurrent commit overtook it. Each one means
