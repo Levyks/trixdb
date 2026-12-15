@@ -305,7 +305,8 @@ impl super::Session {
     pub(super) fn push_frame(&mut self, rights: EffectiveRights) {
         let outer_schema = self.config.schema.clone();
         if let Some(schema) = rights.frame_schema() {
-            self.config.schema = schema.to_string();
+            let schema = schema.to_string();
+            self.update_session_config(|config| config.schema = schema);
         }
         self.definer_frames.push(super::DefinerFrame { rights, outer_schema });
     }
@@ -321,7 +322,7 @@ impl super::Session {
         if self.definer_frames.len() > depth {
             let outer = self.definer_frames[depth].outer_schema.clone();
             self.definer_frames.truncate(depth);
-            self.config.schema = outer;
+            self.update_session_config(|config| config.schema = outer);
         }
     }
 

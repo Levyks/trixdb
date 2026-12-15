@@ -1,10 +1,12 @@
 //! Statement preparation and LRU text/plan cache.
 
 use std::collections::HashMap;
+use std::ops::ControlFlow;
 use std::sync::Arc;
 
-use sqlparser::ast::Statement;
+use sqlparser::ast::{Expr, Statement, visit_expressions, visit_relations, visit_statements};
 use trixdb_core::{DbError, Value};
+use trixdb_ir::{ObjectKind, ObjectVersion, Validity};
 
 use crate::config::SessionConfig;
 use crate::parser::{ParsedStatement, parse_statement, split_statements};
@@ -26,12 +28,12 @@ pub(crate) struct TextCacheEntry {
     norm_binds: Option<Arc<[Value]>>,
     usage: Option<Arc<QueryColumnUsage>>,
     /// Plans are valid for one catalog generation and one unified
-    /// [`crate::prepared::ContextFingerprint`] (schema, dialect, empty-string
-    /// policy, NLS formats, time zone, package context).
-    simple_plan: Option<(u64, crate::prepared::ContextFingerprint, Arc<SimpleSelectPlan>)>,
+    /// [`trixdb_ir::BindKey`] (schema, search path, dialect, modes, NLS
+    /// formats, time zone, package context, language epoch and collation).
+    simple_plan: Option<(u64, trixdb_ir::BindKey, Arc<SimpleSelectPlan>)>,
     logical_template: Option<(
         u64,
-        crate::prepared::ContextFingerprint,
+        trixdb_ir::BindKey,
         Option<Arc<CompiledQueryTemplate>>,
     )>,
     tick: u64,
@@ -273,16 +275,17 @@ impl TextCache {
         layout: &crate::params::BindLayout,
         config: &SessionConfig,
         pinned: &crate::catalog::CatalogState,
+        engine_id: u64,
     ) -> Option<Arc<SimpleSelectPlan>> {
         let generation = pinned.generation();
-        let fp = crate::prepared::ContextFingerprint::from_config(config);
+        let bind = crate::prepared::ContextFingerprint::from_config(config).to_bind_key();
         let cached = self
             .entries
             .get(sql)
             .or_else(|| self.norm_entries.get(sql))
             .and_then(|entry| entry.simple_plan.clone());
-        if let Some((plan_generation, plan_fp, plan)) = cached {
-            if plan_generation == generation && plan_fp == fp {
+        if let Some((plan_generation, plan_bind, plan)) = cached {
+            if plan_generation == generation && plan_bind.same_context(&bind) {
                 self.touch(sql);
                 return Some(plan);
             }
@@ -293,14 +296,14 @@ impl TextCache {
         }
         // Compile strictly against the caller's pinned catalog cut so the
         // cached generation label always matches the compiled definitions (G05.B).
-        let plan = compile_simple_select(query, pinned, config, layout).map(Arc::new)?;
+        let plan = compile_simple_select(query, pinned, config, layout, engine_id).map(Arc::new)?;
         self.compilations += 1;
         if let Some(entry) = self.entries.get_mut(sql).or_else(|| self.norm_entries.get_mut(sql)) {
             if entry.simple_plan.is_none() {
                 entry.estimated_bytes += Self::SIMPLE_PLAN_BYTES;
                 self.total_bytes += Self::SIMPLE_PLAN_BYTES;
             }
-            entry.simple_plan = Some((generation, fp, Arc::clone(&plan)));
+            entry.simple_plan = Some((generation, bind, Arc::clone(&plan)));
         }
         Some(plan)
     }
@@ -309,15 +312,15 @@ impl TextCache {
         &mut self,
         sql: &str,
         generation: u64,
-        fp: &crate::prepared::ContextFingerprint,
+        bind: &trixdb_ir::BindKey,
     ) -> Option<Option<Arc<CompiledQueryTemplate>>> {
         let cached = self
             .entries
             .get(sql)
             .or_else(|| self.norm_entries.get(sql))
             .and_then(|entry| entry.logical_template.clone());
-        if let Some((tpl_generation, tpl_fp, tpl)) = cached {
-            if tpl_generation == generation && tpl_fp == *fp {
+        if let Some((tpl_generation, tpl_bind, tpl)) = cached {
+            if tpl_generation == generation && tpl_bind.same_context(bind) {
                 self.touch(sql);
                 return Some(tpl);
             }
@@ -333,7 +336,7 @@ impl TextCache {
         &mut self,
         sql: &str,
         generation: u64,
-        fp: crate::prepared::ContextFingerprint,
+        bind: trixdb_ir::BindKey,
         tpl: Option<Arc<CompiledQueryTemplate>>,
     ) {
         self.compilations += 1;
@@ -342,7 +345,7 @@ impl TextCache {
                 entry.estimated_bytes += Self::TEMPLATE_BYTES;
                 self.total_bytes += Self::TEMPLATE_BYTES;
             }
-            entry.logical_template = Some((generation, fp, tpl));
+            entry.logical_template = Some((generation, bind, tpl));
         }
     }
 }
@@ -400,7 +403,14 @@ impl Session {
             None => std::borrow::Cow::Borrowed(&self.config),
         };
         self.text_cache
-            .simple_plan(sql, query, layout, &config, pinned)
+            .simple_plan(
+                sql,
+                query,
+                layout,
+                &config,
+                pinned,
+                self.engine.inner.engine_id,
+            )
             .inspect(|_| {
                 instr.stats.count(&instr.stats.simple_plan_cache_hits, 1);
             })
@@ -432,7 +442,6 @@ impl Session {
             })
             .collect();
         let pin = self.engine.inner.catalog.pin();
-        let generation = pin.generation();
         // Describing a statement reveals objects and columns, so it needs the
         // privileges running it does, and is checked before anything is
         // planned: a refusal must not depend on what the objects look like.
@@ -509,8 +518,14 @@ impl Session {
                 };
                 drop(planned);
                 let usage = Arc::new(analyze_query_column_usage(query, self.config.dialect));
-                let simple = compile_simple_select(query, &pin, &self.config, &parsed.bind_layout)
-                    .map(Arc::new);
+                let simple = compile_simple_select(
+                    query,
+                    &pin,
+                    &self.config,
+                    &parsed.bind_layout,
+                    self.engine.inner.engine_id,
+                )
+                .map(Arc::new);
                 let logical_tpl = if !simple.as_ref().is_some_and(|p| p.uniquely_bounded) {
                     compile_logical_template(query, &ctx, &usage)?
                         .map(Arc::new)
@@ -572,6 +587,17 @@ impl Session {
             }
         }
         let fingerprint = ContextFingerprint::from_config(&self.config);
+        let bind_types = parameters
+            .iter()
+            .map(|parameter| parameter.data_type.clone())
+            .collect::<Vec<_>>();
+        let objects = collect_object_versions(&parsed.statement, &self.config, &pin);
+        let validity = Validity {
+            engine_id: self.engine.inner.engine_id,
+            bind: fingerprint.to_bind_key_with_types(bind_types),
+            catalog_generation: pin.generation(),
+            objects: Arc::from(objects),
+        };
         let (simple_plan, column_usage, logical_template) =
             (prepared_simple, prepared_usage, prepared_template);
         Ok(Prepared::new(crate::prepared::CompiledParts {
@@ -581,8 +607,7 @@ impl Session {
             column_usage,
             logical_template,
             engine: Arc::clone(&self.engine.inner),
-            generation,
-            fingerprint,
+            validity,
             description: crate::prepared::Description {
                 parameters,
                 columns,
@@ -591,6 +616,174 @@ impl Session {
         }))
     }
 
+}
+
+/// Record the catalog objects a prepared statement resolved (and the names it
+/// failed to resolve) at compile time (G05.B). The catalog generation is kept
+/// as a conservative guard; this list makes the dependencies explicit so a
+/// pinned cut can be checked object-by-object, including negative resolution
+/// and synonyms.
+pub(super) fn collect_object_versions(
+    statement: &Statement,
+    config: &SessionConfig,
+    catalog: &crate::catalog::CatalogState,
+) -> Vec<ObjectVersion> {
+    let mut local_ctes = std::collections::BTreeSet::new();
+    let _ = visit_statements(statement, |inner| {
+        if let Statement::Query(query) = inner
+            && let Some(with) = &query.with
+        {
+            for cte in &with.cte_tables {
+                local_ctes.insert(crate::ident::normalize_ident(&cte.alias.name, config.dialect));
+            }
+        }
+        ControlFlow::<()>::Continue(())
+    });
+    let mut relations = Vec::new();
+    let _ = visit_relations(statement, |name| {
+        let mut parts = Vec::new();
+        for part in &name.0 {
+            if let Some(ident) = part.as_ident() {
+                parts.push(crate::ident::normalize_ident(ident, config.dialect));
+            }
+        }
+        let (schema, object) = crate::planner::resolve_schema_name(&parts, config);
+        if !(name.0.len() == 1 && local_ctes.contains(&object)) {
+            relations.push((schema, object));
+        }
+        ControlFlow::<()>::Continue(())
+    });
+    let mut sequences = Vec::new();
+    let _ = visit_expressions(statement, |expr| {
+        if let Expr::CompoundIdentifier(parts) = expr
+            && let [prefix @ .., last] = parts.as_slice()
+            && (last.value.eq_ignore_ascii_case("nextval")
+                || last.value.eq_ignore_ascii_case("currval"))
+        {
+            let mut names = Vec::new();
+            for part in prefix {
+                names.push(crate::ident::normalize_ident(part, config.dialect));
+            }
+            match names.as_slice() {
+                [name] => sequences.push((config.schema.clone(), name.clone())),
+                [schema, name] => sequences.push((schema.clone(), name.clone())),
+                _ => {}
+            }
+        }
+        ControlFlow::<()>::Continue(())
+    });
+    let mut versions: Vec<ObjectVersion> = Vec::new();
+    let mut record = |kind: ObjectKind,
+                      schema: String,
+                      name: String,
+                      object_id: Option<u32>,
+                      definition_version: u64| {
+        if !versions
+            .iter()
+            .any(|existing| existing.kind == kind && existing.schema == schema && existing.name == name)
+        {
+            versions.push(ObjectVersion {
+                kind,
+                schema,
+                name,
+                object_id,
+                definition_version,
+            });
+        }
+    };
+    let generation = catalog.generation();
+    for (schema, object) in relations {
+        if catalog.resolve_synonym(&schema, &object).is_some() {
+            record(ObjectKind::Synonym, schema.clone(), object.clone(), None, generation);
+        }
+        let (resolved_schema, resolved_name) = catalog.resolve_object_name(&schema, &object);
+        if let Some(table) = catalog.table(&resolved_schema, &resolved_name) {
+            record(
+                ObjectKind::Table,
+                resolved_schema,
+                resolved_name,
+                Some(table.id),
+                generation,
+            );
+        } else if let Some(view) = catalog.view(&resolved_schema, &resolved_name) {
+            record(
+                ObjectKind::View,
+                resolved_schema,
+                resolved_name,
+                Some(view.id),
+                generation,
+            );
+        } else if let Some(sequence) = catalog.sequence(&resolved_schema, &resolved_name) {
+            record(
+                ObjectKind::Sequence,
+                resolved_schema,
+                resolved_name,
+                Some(sequence.id),
+                generation,
+            );
+        } else {
+            // Negative resolution guards against a later CREATE under the name.
+            record(ObjectKind::Table, schema, object, None, 0);
+        }
+    }
+    for (schema, name) in sequences {
+        let (resolved_schema, resolved_name) = catalog.resolve_object_name(&schema, &name);
+        let object_id = catalog
+            .sequence(&resolved_schema, &resolved_name)
+            .map(|sequence| sequence.id);
+        record(
+            ObjectKind::Sequence,
+            resolved_schema,
+            resolved_name,
+            object_id,
+            if object_id.is_some() { generation } else { 0 },
+        );
+    }
+    versions
+}
+
+/// Whether one recorded dependency still matches the execution's pinned cut.
+pub(super) fn object_version_matches(
+    object: &ObjectVersion,
+    catalog: &crate::catalog::CatalogState,
+) -> bool {
+    match object.object_id {
+        Some(id) => {
+            let present = match object.kind {
+                ObjectKind::Table => catalog
+                    .table(&object.schema, &object.name)
+                    .is_some_and(|table| table.id == id),
+                ObjectKind::View => catalog
+                    .view(&object.schema, &object.name)
+                    .is_some_and(|view| view.id == id),
+                ObjectKind::Sequence => catalog
+                    .sequence(&object.schema, &object.name)
+                    .is_some_and(|sequence| sequence.id == id),
+                ObjectKind::Synonym => catalog.synonym(&object.schema, &object.name).is_some(),
+                ObjectKind::ProgramUnit => catalog.program_units().any(|unit| {
+                    unit.schema == object.schema && unit.name == object.name
+                }),
+            };
+            present
+                && (object.definition_version == 0
+                    || object.definition_version == catalog.generation())
+        }
+        None => match object.kind {
+            ObjectKind::Table => {
+                // An unresolved relation name must still resolve to nothing:
+                // a later table, view or sequence with that name shadows it.
+                catalog.table(&object.schema, &object.name).is_none()
+                    && catalog.view(&object.schema, &object.name).is_none()
+                    && catalog.sequence(&object.schema, &object.name).is_none()
+            }
+            ObjectKind::View => catalog.view(&object.schema, &object.name).is_none(),
+            ObjectKind::Sequence => catalog.sequence(&object.schema, &object.name).is_none(),
+            ObjectKind::Synonym => catalog.synonym(&object.schema, &object.name).is_none(),
+            ObjectKind::ProgramUnit => !catalog
+                .program_units()
+                .any(|unit| unit.schema == object.schema && unit.name == object.name),
+        },
+    }
 }
 
 /// Conservatively parameterizes literal-only single `SELECT ... WHERE` equality/range

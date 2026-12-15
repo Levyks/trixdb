@@ -52,6 +52,9 @@ pub(crate) struct Precompiled {
     pub(crate) usage: Option<Arc<QueryColumnUsage>>,
     pub(crate) plan: Option<Arc<SimpleSelectPlan>>,
     pub(crate) template: Option<Arc<CompiledQueryTemplate>>,
+    /// Prepared-handle validity proof rechecked against the statement's
+    /// actual pinned cut immediately before effects (G05.B).
+    pub(crate) validity: Option<trixdb_ir::Validity>,
 }
 
 pub(crate) struct PreparedQuery<'a> {
@@ -624,6 +627,7 @@ impl Session {
             usage: precompiled_usage,
             plan: precompiled_plan,
             template: precompiled_template,
+            validity: precompiled_validity,
         } = precompiled;
         // One cancellation generation per statement. The signal half lives in
         // the session slot for the wire layer; the token half threads into
@@ -774,6 +778,9 @@ impl Session {
             let catalog = &self.engine.inner.catalog;
             let (snapshot_seq, snapshot, pinned) =
                 self.engine.inner.storage.read_snapshot_with(|| catalog.pin())?;
+            let handle_valid_on_cut = precompiled_validity
+                .as_ref()
+                .is_none_or(|validity| self.validity_matches_cut(validity, &pinned));
             let fast_plan = precompiled_plan
                 .as_ref()
                 .filter(|p| p.has_direct_path())
@@ -783,7 +790,7 @@ impl Session {
                         .filter(|p| p.has_direct_path())
                 });
             if let Some(plan) = fast_plan {
-                if plan.catalog_generation == pinned.generation() {
+                if handle_valid_on_cut && plan.catalog_generation == pinned.generation() {
                     if let Some(st_entry_end) = st_clock()
                         && let Some(start) = st_entry_start
                     {
@@ -887,7 +894,7 @@ impl Session {
                 .or_else(|| self.simple_plan_cached(sql, query, &parsed.bind_layout, &cut_pin)),
             _ => None,
         };
-        let fp = crate::prepared::ContextFingerprint::from_config(&self.config);
+        let bind_key = crate::prepared::ContextFingerprint::from_config(&self.config).to_bind_key();
         let (logical_template, compile_template) = match &parsed.statement {
             Statement::Query(_) => {
                 if is_prepared {
@@ -898,7 +905,10 @@ impl Session {
                     (None, false)
                 } else {
                     let generation = cut_pin.generation();
-                    match self.text_cache.logical_template_get(sql, generation, &fp) {
+                    match self
+                        .text_cache
+                        .logical_template_get(sql, generation, &bind_key)
+                    {
                         Some(cached) => (cached, false),
                         None => (None, true),
                     }
@@ -918,6 +928,21 @@ impl Session {
                 .pinned_catalog
                 .clone()
                 .unwrap_or_else(|| self.engine.inner.catalog.pin());
+            // Revalidate the prepared handle against the cut actually pinned
+            // for this attempt, before authorization, frames or any effect.
+            if let Some(validity) = precompiled_validity.as_ref()
+                && let Some(error) = self.stale_validity_error(validity, &pinned)
+            {
+                self.instrumentation
+                    .stats
+                    .count(&self.instrumentation.stats.program_validation_failures, 1);
+                if is_ddl {
+                    self.discard_ddl_private_txn();
+                } else {
+                    self.discard_opened_transaction(scope_was_idle);
+                }
+                return Err(error);
+            }
             let fresh;
             // A batch's token covers its rows only on the cut it was issued
             // for. A row that restarts, or follows a restart that took a new
@@ -1038,7 +1063,7 @@ impl Session {
                 self.text_cache.set_logical_template(
                     sql,
                     pinned.generation(),
-                    crate::prepared::ContextFingerprint::from_config(&self.config),
+                    crate::prepared::ContextFingerprint::from_config(&self.config).to_bind_key(),
                     compiled_tpl,
                 );
             }
@@ -1251,12 +1276,18 @@ impl Session {
     /// Whose handle it is: this engine, compiled under this session context.
     fn validate_handle_identity(&self, stmt: &crate::prepared::Prepared) -> Result<(), DbError> {
         let compiled = &stmt.inner;
-        if !Arc::ptr_eq(&compiled.engine, &self.engine.inner) {
+        if !Arc::ptr_eq(&compiled.engine, &self.engine.inner)
+            || compiled.validity.engine_id != self.engine.inner.engine_id
+        {
             return Err(DbError::WrongEngine(
                 "prepared statement belongs to a different engine; forked template children and other databases must prepare their own handles".into(),
             ));
         }
-        if compiled.fingerprint != crate::prepared::ContextFingerprint::from_config(&self.config) {
+        let bind = crate::prepared::ContextFingerprint::from_config(&self.config).to_bind_key();
+        if !compiled.validity.bind.same_context(&bind) {
+            self.instrumentation
+                .stats
+                .count(&self.instrumentation.stats.program_validation_failures, 1);
             return Err(DbError::StaleStatement(
                 trixdb_core::StaleReason::ContextChanged,
             ));
@@ -1264,28 +1295,65 @@ impl Session {
         Ok(())
     }
 
+    /// Whether a compiled artifact's validity proof still matches `cut`.
+    fn validity_matches_cut(
+        &self,
+        validity: &trixdb_ir::Validity,
+        cut: &crate::catalog::CatalogState,
+    ) -> bool {
+        let bind = crate::prepared::ContextFingerprint::from_config(&self.config).to_bind_key();
+        validity.matches_with_objects(
+            self.engine.inner.engine_id,
+            &bind,
+            cut.generation(),
+            |object| crate::session::prepared::object_version_matches(object, cut),
+        )
+    }
+
+    /// Typed stale-handle error for a proof that no longer matches `cut`.
+    fn stale_validity_error(
+        &self,
+        validity: &trixdb_ir::Validity,
+        cut: &crate::catalog::CatalogState,
+    ) -> Option<DbError> {
+        if self.validity_matches_cut(validity, cut) {
+            return None;
+        }
+        let bind = crate::prepared::ContextFingerprint::from_config(&self.config).to_bind_key();
+        if !validity.bind.same_context(&bind) {
+            Some(DbError::StaleStatement(
+                trixdb_core::StaleReason::ContextChanged,
+            ))
+        } else {
+            Some(DbError::StaleStatement(
+                trixdb_core::StaleReason::CatalogChanged {
+                    compiled: validity.catalog_generation,
+                    pinned: cut.generation(),
+                },
+            ))
+        }
+    }
+
     /// Whether the catalog the handle was compiled against is still the one the
-    /// transaction (or the next one after an RC refresh) pins (G05.B).
+    /// transaction (or the next one after an RC refresh) pins, and every
+    /// recorded object dependency still matches that pinned cut (G05.B).
     fn validate_handle_generation(&self, stmt: &crate::prepared::Prepared) -> Result<(), DbError> {
         let compiled = &stmt.inner;
-        let effective_generation = if self.txn.is_some()
+        let cut = if self.txn.is_some()
             && self.effective_isolation() == IsolationLevel::ReadCommitted
             && self.batch_scope.is_none()
         {
-            self.engine.inner.catalog.generation()
+            self.engine.inner.catalog.pin()
         } else {
             self.pinned_catalog
-                .as_ref()
-                .map(|pin| pin.generation())
-                .unwrap_or_else(|| self.engine.inner.catalog.generation())
+                .clone()
+                .unwrap_or_else(|| self.engine.inner.catalog.pin())
         };
-        if compiled.generation != effective_generation {
-            return Err(DbError::StaleStatement(
-                trixdb_core::StaleReason::CatalogChanged {
-                    compiled: compiled.generation,
-                    pinned: effective_generation,
-                },
-            ));
+        if let Some(error) = self.stale_validity_error(&compiled.validity, &cut) {
+            self.instrumentation
+                .stats
+                .count(&self.instrumentation.stats.program_validation_failures, 1);
+            return Err(error);
         }
         Ok(())
     }
@@ -1312,6 +1380,7 @@ impl Session {
                 usage: compiled.column_usage.clone(),
                 plan: compiled.simple_plan.clone(),
                 template: compiled.logical_template.clone(),
+                validity: Some(compiled.validity.clone()),
             },
         )?;
         let status = crate::prepared::SessionStatus {
@@ -1463,6 +1532,7 @@ impl Session {
                 usage: compiled.column_usage.clone(),
                 plan: compiled.simple_plan.clone(),
                 template: compiled.logical_template.clone(),
+                validity: Some(compiled.validity.clone()),
             },
         )?;
         let generated = self.sequence_currval.generated_id.take();

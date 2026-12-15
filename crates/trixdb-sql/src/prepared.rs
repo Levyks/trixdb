@@ -89,6 +89,7 @@ impl ContextFingerprint {
         trixdb_ir::BindKey {
             dialect: self.dialect,
             schema: self.schema.clone(),
+            search_path: vec![self.schema.clone()],
             empty_string_as_null: self.empty_string_as_null,
             date_format: self.nls_date_format.clone(),
             timestamp_format: self.nls_timestamp_format.clone(),
@@ -96,7 +97,21 @@ impl ContextFingerprint {
             time_zone_region: self.time_zone_region.clone(),
             routine_package: self.routine_package.clone(),
             semantics_version: self.semantics_version,
+            language_epoch: 1,
+            modes: trixdb_ir::ModeBits(0),
+            collation: 0,
+            bind_types: Vec::new(),
         }
+    }
+
+    /// Build the bind key for one prepared descriptor shape.
+    pub fn to_bind_key_with_types(
+        &self,
+        bind_types: Vec<Option<trixdb_core::DataType>>,
+    ) -> trixdb_ir::BindKey {
+        let mut key = self.to_bind_key();
+        key.bind_types = bind_types;
+        key
     }
 }
 
@@ -104,9 +119,9 @@ pub(crate) struct Compiled {
     pub(crate) sql: String,
     pub(crate) parsed: Arc<ParsedStatement>,
     /// Pre-compiled simple-select artifact for queries that qualify, valid
-    /// exactly while the handle's generation matches (the handle validation
+    /// exactly while the handle's validity matches (the handle validation
     /// implies the plan's). Skips text-keyed cache lookups entirely on
-    /// prepared re-execution.
+    /// prepared re-execution. Also owns the compiled direct-point Program.
     pub(crate) simple_plan: Option<Arc<crate::simple_plan::SimpleSelectPlan>>,
     /// Column usage analysis computed once at prepare.
     pub(crate) column_usage: Option<Arc<crate::planner::QueryColumnUsage>>,
@@ -116,10 +131,9 @@ pub(crate) struct Compiled {
     /// strong reference keeps the comparison unambiguous for the handle's
     /// lifetime; sessions holding the engine anyway make this free.
     pub(crate) engine: Arc<crate::session::EngineInnerToken>,
-    /// Catalog generation the statement was validated against. Execution
-    /// compares this against the transaction-pinned generation.
-    pub(crate) generation: u64,
-    pub(crate) fingerprint: ContextFingerprint,
+    /// Unified validity proof: engine identity, binding context, parameter
+    /// shape, catalog generation and recorded object dependencies (G05.B).
+    pub(crate) validity: trixdb_ir::Validity,
     pub(crate) description: Description,
 }
 
@@ -132,8 +146,7 @@ pub(crate) struct CompiledParts {
     pub(crate) column_usage: Option<Arc<crate::planner::QueryColumnUsage>>,
     pub(crate) logical_template: Option<Arc<crate::planner::CompiledQueryTemplate>>,
     pub(crate) engine: Arc<crate::session::EngineInnerToken>,
-    pub(crate) generation: u64,
-    pub(crate) fingerprint: ContextFingerprint,
+    pub(crate) validity: trixdb_ir::Validity,
     pub(crate) description: Description,
 }
 
@@ -158,8 +171,7 @@ impl Prepared {
                 column_usage: parts.column_usage,
                 logical_template: parts.logical_template,
                 engine: parts.engine,
-                generation: parts.generation,
-                fingerprint: parts.fingerprint,
+                validity: parts.validity,
                 description: parts.description,
             }),
         }
@@ -603,8 +615,7 @@ impl std::fmt::Debug for Compiled {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Compiled")
             .field("sql", &self.sql)
-            .field("generation", &self.generation)
-            .field("fingerprint", &self.fingerprint)
+            .field("validity", &self.validity)
             .field("description", &self.description)
             .finish_non_exhaustive()
     }
