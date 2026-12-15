@@ -355,7 +355,7 @@ pub fn inspect_catalog(storage: &Storage) -> Result<CatalogInspection, DbError> 
         legacy_v1_format,
         table_count: state.tables().count(),
         view_count: state.views().count(),
-        sequence_count: state.sequences().count(),
+        sequence_count: state.sequences_list().count(),
         program_unit_count: state.program_units().count(),
         principal_count: state.principals().count(),
         compatible,
@@ -434,7 +434,7 @@ pub fn upgrade_catalog_copy(source: &Storage, dest: &Storage) -> Result<CatalogI
     let decoded = Catalog::read_state(&dst_txn)?;
     if decoded.tables().count() != source_report.table_count
         || decoded.views().count() != source_report.view_count
-        || decoded.sequences().count() != source_report.sequence_count
+        || decoded.sequences_list().count() != source_report.sequence_count
         || decoded.principals().count() != source_report.principal_count
         || decoded.program_units().count() != source_report.program_unit_count
     {
