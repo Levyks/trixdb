@@ -788,6 +788,13 @@ impl CatalogState {
             .cloned()
     }
 
+    /// Find a table by its stable catalog identity. Physical program
+    /// operators carry table ids, so execution resolves them against the
+    /// pinned cut through this lookup rather than trusting a name.
+    pub fn table_by_id(&self, id: u32) -> Option<Arc<TableDef>> {
+        self.tables.values().find(|table| table.id == id).cloned()
+    }
+
     /// Stable user id for a registered namespace, if present.
     pub fn namespace_user_id(&self, schema: &str) -> Option<u64> {
         self.namespaces.get(schema).copied()
