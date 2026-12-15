@@ -834,8 +834,8 @@ impl Session {
             }
         }
         self.ensure_txn()?;
-        if scope_was_idle && self.txn_scope == TxnScope::Idle {
-            self.txn_scope = TxnScope::Implicit;
+        if scope_was_idle && self.txn_scope.is_idle() {
+            self.enter_implicit_scope();
         }
 
         // Oracle DDL performs an implicit commit before and after the DDL
@@ -1081,7 +1081,7 @@ impl Session {
                         let ddl_txn = self.txn.take().expect("DDL transaction ensured");
                         self.ddl_private_txn = false;
                         self.pinned_catalog = None;
-                        self.txn_scope = TxnScope::Idle;
+                        self.end_txn_scope();
                         self.txn_isolation = None;
                         self.txn_read_only = false;
                         let admission = schema_write.take().expect("DDL admission held");
@@ -1528,8 +1528,8 @@ impl Session {
         if had_txn && read_committed {
             self.refresh_read_committed().map_err(fail)?;
         }
-        if self.txn_scope == TxnScope::Idle {
-            self.txn_scope = TxnScope::Implicit;
+        if self.txn_scope.is_idle() {
+            self.enter_implicit_scope();
         }
         let suppress_batch_undo = !had_txn && autocommit && !read_committed && self.temp_rows.is_empty();
         if suppress_batch_undo {

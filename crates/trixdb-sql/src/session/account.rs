@@ -241,7 +241,7 @@ impl Session {
     pub fn reset(&mut self) -> Result<(), DbError> {
         self.rollback()?;
         self.config = self.opened_with.clone();
-        self.txn_scope = TxnScope::Idle;
+        self.end_txn_scope();
         self.text_cache = TextCache::new();
         self.sequence_currval = crate::seqproj::SequenceCurrval::new();
         self.namespace_ensured = None;
@@ -365,7 +365,7 @@ impl Session {
         let txn = self.txn.take().expect("transaction ensured");
         self.ddl_private_txn = false;
         self.pinned_catalog = None;
-        self.txn_scope = TxnScope::Idle;
+        self.end_txn_scope();
         // Only dropping objects can invalidate another transaction's writes.
         let destructive = matches!(statement, AccountStatement::DropUser { .. });
         if let Err(error) = self.commit_ddl_private(txn, admission, destructive) {
@@ -373,7 +373,7 @@ impl Session {
                 error,
                 DbError::CommitOutcomeUnknown { .. } | DbError::RecoveryRequired(_)
             ) {
-                self.invalidated = true;
+                self.mark_invalidated(&error);
             }
             return Err(error);
         }

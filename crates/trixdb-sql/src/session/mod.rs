@@ -302,7 +302,8 @@ impl Engine {
             batch_observer: None,
             #[cfg(feature = "test-support")]
             admission_recorder: None,
-            txn_scope: TxnScope::Idle,
+            txn_scope: trixdb_core::TxnState::Idle,
+            scope_seq: 0,
             invalidated: false,
             invalidated_batch: None,
             last_fault_row: None,
@@ -591,30 +592,13 @@ fn run_retention_pass(
     Ok(dropped)
 }
 
-/// Transaction scope of a session (D3.6). This is the explicit state machine
-/// the spec requires: autocommit behavior is derived, never a loose flag
-/// consulted at random points.
+/// How a transaction reads. The state machine itself is [`trixdb_core::TxnState`].
 ///
 /// ```text
 /// effective autocommit = configured_autocommit && scope != Explicit
 /// START TRANSACTION (MySQL) -> finish active transaction first, enter Explicit
 /// COMMIT or ROLLBACK        -> finish, return Idle, configured flag preserved
 /// ```
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum TxnScope {
-    /// No transaction is active. The next ordinary statement starts one
-    /// lazily, and with effective autocommit every statement finishes its
-    /// own transaction â€” including SELECT, whose cursor pins its own cut.
-    Idle,
-    /// An ordinary implicit transaction is active (Oracle-style multi-
-    /// statement transactions and MySQL with autocommit=0).
-    Implicit,
-    /// MySQL START TRANSACTION scope: autocommit is suspended until the
-    /// transaction ends by COMMIT or ROLLBACK.
-    Explicit,
-}
-
-/// How a transaction reads.
 ///
 /// `ReadCommitted`, the Oracle-dialect default, gives every statement a new
 /// snapshot that includes the transaction's own writes; an open cursor keeps
@@ -632,22 +616,7 @@ pub(super) enum TxnScope {
 /// read. Uniqueness constraints are protected against this by owner-bearing
 /// guard keys that force equal logical values onto one shared physical
 /// conflict slot, but application-level invariants across rows are not.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum IsolationLevel {
-    Snapshot,
-    ReadCommitted,
-}
-
-impl IsolationLevel {
-    /// What a session of `dialect` starts with: Oracle reads committed data
-    /// per statement, MySQL (REPEATABLE READ) one cut per transaction.
-    pub(crate) fn default_for(dialect: trixdb_core::Dialect) -> Self {
-        match dialect {
-            trixdb_core::Dialect::Oracle => Self::ReadCommitted,
-            trixdb_core::Dialect::MySql => Self::Snapshot,
-        }
-    }
-}
+pub use trixdb_core::IsolationLevel;
 
 pub struct StmtSectionTimes {
     pub entry_nanos: u64,
@@ -751,7 +720,10 @@ pub struct Session {
     /// outside stored code. Never holds session restrictions: they are read
     /// from the session when the rights are used.
     pub(super) definer_frames: Vec<DefinerFrame>,
-    pub(super) txn_scope: TxnScope,
+    /// Transaction scope. `InDoubt` and `Invalidated` refuse further work.
+    /// Deleting `trixdb_core::TxnState` stops these transitions.
+    pub(super) txn_scope: trixdb_core::TxnState,
+    pub(super) scope_seq: u64,
     pub(super) txn: Option<Transaction>,
     /// Proof token of a statement frame left behind when an execute future is
     /// dropped mid-statement. Repaired synchronously at the entry of the next

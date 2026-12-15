@@ -69,9 +69,34 @@ impl Session {
     /// keeping the original batch id for reconciliation.
     pub(super) fn mark_invalidated(&mut self, error: &DbError) {
         self.invalidated = true;
-        if let DbError::CommitOutcomeUnknown { batch_id, .. } = error {
+        let token = if let DbError::CommitOutcomeUnknown { batch_id, .. } = error {
             self.invalidated_batch = *batch_id;
-        }
+            batch_id.unwrap_or(0)
+        } else {
+            0
+        };
+        self.txn_scope.mark_in_doubt(token);
+    }
+
+    /// Leave an ordinary scope. An unknown or invalidated outcome stays put.
+    pub(super) fn end_txn_scope(&mut self) {
+        self.txn_scope.settle_rollback();
+    }
+
+    pub(super) fn enter_implicit_scope(&mut self) {
+        self.scope_seq = self.scope_seq.wrapping_add(1);
+        let _ = self
+            .txn_scope
+            .begin_implicit(trixdb_core::ScopeId(self.scope_seq), self.effective_isolation());
+    }
+
+    pub(super) fn enter_explicit_scope(&mut self) -> Result<(), DbError> {
+        self.scope_seq = self.scope_seq.wrapping_add(1);
+        self.txn_scope.begin_explicit(
+            trixdb_core::ScopeId(self.scope_seq),
+            self.effective_isolation(),
+            self.txn_read_only,
+        )
     }
 
     pub(super) fn repair_pending_statement(&mut self) -> Result<(), DbError> {
@@ -176,7 +201,7 @@ impl Session {
         // transaction. The commit finishing the transaction returns the
         // scope to Idle; the explicit scope begins only if that succeeds.
         self.commit()?;
-        self.txn_scope = TxnScope::Explicit;
+        self.enter_explicit_scope()?;
         Ok(())
     }
 
@@ -222,7 +247,7 @@ impl Session {
         // mode is repaired away with the batch frame itself if the driving
         // future is dropped, so no operation can observe stale suppression.
         self.config.autocommit
-            && self.txn_scope != TxnScope::Explicit
+            && !self.txn_scope.is_explicit()
             && self.batch_scope.is_none()
             && self.block_cancel.is_none()
     }
@@ -242,7 +267,7 @@ impl Session {
         let Some(mut txn) = self.txn.take() else {
             // COMMIT with no active transaction still ends any explicit
             // scope: the transaction is over either way (D3.6).
-            self.txn_scope = TxnScope::Idle;
+            self.end_txn_scope();
             self.pinned_catalog = None;
             if !self.identity_is_live() {
                 return Err(self.dead_identity_error());
@@ -256,7 +281,7 @@ impl Session {
         // The transaction is finished by this commit in every outcome:
         // success publishes, failure either discards (ordinary error) or
         // invalidates the session (unknown outcome â€” no retry is safe).
-        self.txn_scope = TxnScope::Idle;
+        self.end_txn_scope();
         let commit_result = self.commit_txn_inner(txn);
         if let Err(error) = &commit_result
             && matches!(
@@ -286,7 +311,7 @@ impl Session {
         self.pending_stat_churn.clear();
         self.saved_stat_churn = None;
         self.stat_savepoints.clear();
-        self.txn_scope = TxnScope::Idle;
+        self.end_txn_scope();
         self.txn_isolation = None;
         self.txn_read_only = false;
         if let Some(txn) = self.txn.take() {
@@ -443,7 +468,7 @@ impl Session {
         }
         self.pending_statement_frame = None;
         self.poisoned = false;
-        self.txn_scope = TxnScope::Idle;
+        self.end_txn_scope();
         self.pinned_catalog = None;
         self.pending_stat_churn.clear();
         self.saved_stat_churn = None;

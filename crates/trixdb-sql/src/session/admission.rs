@@ -508,7 +508,7 @@ impl super::Session {
         self.pending_stat_churn.clear();
         self.saved_stat_churn = None;
         self.stat_savepoints.clear();
-        self.txn_scope = super::TxnScope::Idle;
+        self.end_txn_scope();
         if let Some(txn) = self.txn.take() {
             txn.rollback();
         }

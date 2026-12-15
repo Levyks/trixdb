@@ -9,6 +9,7 @@ mod number;
 pub mod numeric;
 mod partition;
 pub mod sqltext;
+pub mod txn_state;
 mod types;
 
 pub use dialect::Dialect;
@@ -20,6 +21,7 @@ pub use error::{
 };
 pub use partition::{IntervalUnit, PartitionId, PartitionMeta, PartitionSpec};
 pub use types::{ColumnMeta, DEFAULT_TIMESTAMP_PRECISION, DataType, Row, Value};
+pub use txn_state::{IsolationLevel, Scope, ScopeId, TxnState};
 
 pub use number::{MAX_DIGITS, Number, NumberError, RoundingStrategy};
 /// The exact decimal carried by `Value::Decimal`.
