@@ -72,7 +72,7 @@ pub use trixdb_sql::{
 };
 pub use trixdb_sql::prepared;
 #[cfg(any(feature = "tns", feature = "tns-smol", feature = "mysql"))]
-pub use trixdb_sql::auth::{DevCredentials, ListenerAuth};
+pub use trixdb_sql::auth::ListenerAuth;
 pub use trixdb_storage::RedbDurability;
 
 use trixdb_sql::Engine;

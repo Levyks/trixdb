@@ -153,7 +153,7 @@ async fn db_verifiers_and_privileges_and_rotation_work_over_tns() {
         owner.execute("CREATE USER nopass_user", &[]).unwrap();
     }
 
-    // Serve with empty Credentials (no plaintext passwords or dev fallback).
+    // Serve with the default catalog-only authentication.
     let listener = db
         .serve_tns_with_options(
             "127.0.0.1:0",

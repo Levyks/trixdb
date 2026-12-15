@@ -380,6 +380,7 @@ async fn development_bind_policy_uses_the_actual_bound_address() {
         specs.push((SocketAddr::new(ip, 0).to_string(), Bind::Refused));
     }
     let mut table = Vec::new();
+    let mut unbindable: Vec<String> = Vec::new();
     for proto in [Proto::TnsTokio, Proto::TnsSmol, Proto::Mysql] {
         for (spec, want) in &specs {
             for prebound in [false, true] {
@@ -391,6 +392,7 @@ async fn development_bind_policy_uses_the_actual_bound_address() {
                             // The OS could not create this socket at all, so the
                             // policy never saw it; it is not an accepted listener.
                             table.push(format!("| {proto:?} | Development | {spec} | {kind} | os-bind-failed ({e}) |"));
+                            unbindable.push(format!("{proto:?} {spec} {kind}"));
                             assert!(!spec.starts_with("127.") && !spec.starts_with("[::1]"), "{spec}: {e}");
                             continue;
                         }
@@ -404,6 +406,7 @@ async fn development_bind_policy_uses_the_actual_bound_address() {
                     Started::Err(e) if e.contains("development loopback authentication refused") => Bind::Refused,
                     Started::Err(e) if !prebound && !spec.starts_with("127.") && !spec.starts_with("[::1]") => {
                         table.push(format!("| {proto:?} | Development | {spec} | {kind} | os-bind-failed ({e}) |"));
+                        unbindable.push(format!("{proto:?} {spec} {kind}"));
                         continue;
                     }
                     Started::Err(e) => panic!("{proto:?} {spec} {kind}: unexpected error {e}"),
@@ -415,6 +418,14 @@ async fn development_bind_policy_uses_the_actual_bound_address() {
         }
     }
     println!("{}", table.join("\n"));
+    // Specs the OS would not create are reported, never silently skipped, and
+    // only IPv4-mapped forms may be among them (the policy itself refuses
+    // those in `g04_auth::listener_bind_validation_and_secret_redaction`).
+    eprintln!("specs the OS refused to bind (policy not reached): {unbindable:?}");
+    assert!(
+        unbindable.iter().all(|spec| spec.contains("ffff")),
+        "only IPv4-mapped specs may be unbindable: {unbindable:?}"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -512,5 +523,86 @@ async fn mysql_listener_closes_an_unadvertised_ssl_request_before_authenticating
     // A client that requires SSL stops itself because the server never offers it.
     let strict = mysql_opts("127.0.0.1", port, ORDINARY, ORDINARY_PASSWORD).ssl_opts(Some(mysql_async::SslOpts::default()));
     assert!(mysql_async::Conn::new(strict).await.is_err());
+    listener.stop().await;
+}
+
+// ---------------------------------------------------------------------------
+// Native network encryption / checksumming demands (ANO), real ojdbc offers
+
+/// First 66 payload bytes of the TNS Connect ojdbc11 23.5.0.24.07 thin sent
+/// (version, service options 0x0c41, SDU/TDU, flags); the connect
+/// descriptor that follows is generated below so that no host or user name
+/// from the capturing machine is stored.
+const OJDBC_CONNECT_PREFIX: &str = "013f012c0c412000ffff4f980000000100c9004a00000000818100000000000000000000000000000000000000000000000000002000002000000000000000000001";
+/// ANO offers captured from the same driver against this listener.
+const OFFER_DEFAULT: &str = "0000deadbeef008c175018070004000004000300000000000400051750180700080001090909090909090900120001deadbeef00030000000400040001000200030001000300000000000400051750180700020003e0e100020006fcff0002000200000000000400051750180700040001000f101100030002000000000004000517501807000500010003040506";
+const OFFER_REQUESTED: &str = "0000deadbeef008c175018070004000004000300000000000400051750180700080001090909090909090900120001deadbeef00030000000400040001000200030001000300000000000400051750180700020003e0e100020006fcff00020002000000000004000517501807000400010f10110000030002000000000004000517501807000500010304050600";
+const OFFER_ENCRYPTION_REQUIRED: &str = "0000deadbeef008b175018070004000004000300000000000400051750180700080001090909090909090900120001deadbeef00030000000400040001000200030001000300000000000400051750180700020003e0e100020006fcff00020002000000000004000517501807000300010f101100030002000000000004000517501807000500010003040506";
+const OFFER_CHECKSUM_REQUIRED: &str = "0000deadbeef008b175018070004000004000300000000000400051750180700080001090909090909090900120001deadbeef00030000000400040001000200030001000300000000000400051750180700020003e0e100020006fcff0002000200000000000400051750180700040001000f1011000300020000000000040005175018070004000103040506";
+
+fn unhex(h: &str) -> Vec<u8> {
+    let h: String = h.split_whitespace().collect();
+    (0..h.len()).step_by(2).map(|i| u8::from_str_radix(&h[i..i + 2], 16).unwrap()).collect()
+}
+
+/// One TNS packet: 8-byte header (`large` selects the 4-byte length form that
+/// follows ACCEPT) and payload.
+async fn tns_send(s: &mut tokio::net::TcpStream, large: bool, kind: u8, payload: &[u8]) {
+    use tokio::io::AsyncWriteExt;
+    let total = (8 + payload.len()) as u32;
+    let mut p = if large { total.to_be_bytes().to_vec() } else { vec![(total >> 8) as u8, total as u8, 0, 0] };
+    p.extend_from_slice(&[kind, 0, 0, 0]);
+    p.extend_from_slice(payload);
+    s.write_all(&p).await.unwrap();
+}
+
+async fn tns_recv(s: &mut tokio::net::TcpStream, large: bool) -> (u8, Vec<u8>) {
+    use tokio::io::AsyncReadExt;
+    let mut h = [0u8; 8];
+    s.read_exact(&mut h).await.unwrap();
+    let total = if large { u32::from_be_bytes([h[0], h[1], h[2], h[3]]) } else { u16::from_be_bytes([h[0], h[1]]) as u32 };
+    let mut body = vec![0u8; total as usize - 8];
+    s.read_exact(&mut body).await.unwrap();
+    (h[4], body)
+}
+
+/// Connect, answer RESEND if asked, read ACCEPT, send `offer`, return the reply.
+async fn ano_exchange(port: u16, offer: &str) -> (u8, Vec<u8>) {
+    let mut s = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+    let mut connect = unhex(OJDBC_CONNECT_PREFIX);
+    connect.extend_from_slice(b"(DESCRIPTION=(ADDRESS=(PROTOCOL=TCP)(HOST=127.0.0.1)(PORT=1))(CONNECT_DATA=(SERVICE_NAME=TRIXDB)))");
+    tns_send(&mut s, false, 1, &connect).await;
+    let (mut kind, _) = tns_recv(&mut s, false).await;
+    if kind == 11 {
+        tns_send(&mut s, false, 1, &connect).await;
+        kind = tns_recv(&mut s, false).await.0;
+    }
+    assert_eq!(kind, 2, "ACCEPT");
+    tns_send(&mut s, true, 6, &unhex(offer)).await;
+    tns_recv(&mut s, true).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tns_required_protection_is_refused_with_ora_12660_and_the_rest_negotiate_down() {
+    let db = facade::matrix_database();
+    let listener = db.serve_tns("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().port();
+    for (name, offer, refused) in [
+        ("ojdbc default (ACCEPTED)", OFFER_DEFAULT, false),
+        ("ojdbc REQUESTED", OFFER_REQUESTED, false),
+        ("ojdbc encryption REQUIRED", OFFER_ENCRYPTION_REQUIRED, true),
+        ("ojdbc checksum REQUIRED", OFFER_CHECKSUM_REQUIRED, true),
+    ] {
+        let (kind, body) = ano_exchange(port, offer).await;
+        let text = String::from_utf8_lossy(&body).into_owned();
+        println!("| tns/ojdbc-offer | {name} | packet type {kind} | refused={refused} |");
+        if refused {
+            assert_eq!(kind, 4, "{name}: REFUSE packet");
+            assert!(text.contains("ERR=12660"), "{name}: {text}");
+        } else {
+            assert_eq!(kind, 6, "{name}: DATA packet with the null-adapter reply");
+            assert_eq!(&body[2..6], [0xde, 0xad, 0xbe, 0xef], "{name}");
+        }
+    }
     listener.stop().await;
 }

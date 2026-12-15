@@ -184,8 +184,8 @@ async fn dropped_handle_stops_listener() {
         "127.0.0.1",
         port,
         "TRIXDB",
-        "scott",
-        "trixdb",
+        facade::accounts::DEVELOPER,
+        facade::accounts::DEVELOPER_PASSWORD,
     ))
     .await;
     assert!(outcome.is_err(), "connect after handle drop must fail");
