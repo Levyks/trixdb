@@ -6,7 +6,7 @@ use chrono::{DateTime, NaiveDate, NaiveDateTime};
 use opensrv_mysql::{
     Column, ColumnFlags, ColumnType, ErrorKind, ParamValue, ToMysqlValue, ValueInner,
 };
-use trixdb_core::{ColumnMeta, DataType, DbError, Value};
+use trixdb_core::{ColumnMeta, DataType, DbError, FaultContext, Phase, Value};
 
 /// The protocol type and flags a column of `data_type` is described with.
 pub(crate) fn column_type(data_type: &DataType) -> (ColumnType, ColumnFlags) {
@@ -297,14 +297,69 @@ fn parse_time(bytes: &[u8]) -> Result<i64, DbError> {
     Ok(if negative { -total } else { total })
 }
 
-/// The protocol error for a database error.
-///
-/// `opensrv-mysql` has no entry for 3819 (a violated `CHECK`), and a code it
-/// does not know would panic, so that one is sent as the generic error 1105
-/// with the real message.
-pub(crate) fn error_kind(error: &DbError) -> ErrorKind {
-    match trixdb_core::codes::mysql(error) {
-        3819 => ErrorKind::ER_UNKNOWN_ERROR,
-        code => ErrorKind::from(code),
+/// Numbers the renderer emits that `opensrv-mysql` has no `ErrorKind` for
+/// (using one would panic). They travel as the generic error carrying the
+/// rendered text. Every other emitted number is put on the wire as itself.
+const UNSUPPORTED_CODES: &[u16] = &[3105, 3730, 3819];
+
+/// The protocol error for a condition surfaced in `phase`: number, SQLSTATE
+/// and text all come from the MySQL renderer.
+pub(crate) fn wire_error(error: &DbError, phase: Phase) -> (ErrorKind, Vec<u8>) {
+    let diagnostic = trixdb_sql::dialect::mysql::diagnose(
+        error,
+        &FaultContext::in_phase(phase),
+        &Default::default(),
+    );
+    (kind_for(diagnostic.code), diagnostic.text.into_bytes())
+}
+
+/// The protocol error for a fault: the condition rendered with the phase and
+/// failing row it carries.
+pub(crate) fn wire_fault(fault: &trixdb_core::Fault) -> (ErrorKind, Vec<u8>) {
+    let diagnostic = trixdb_sql::dialect::mysql::render(fault, &Default::default());
+    (kind_for(diagnostic.code), diagnostic.text.into_bytes())
+}
+
+fn kind_for(code: u32) -> ErrorKind {
+    match u16::try_from(code) {
+        Ok(code)
+            if !UNSUPPORTED_CODES.contains(&code)
+                && trixdb_sql::dialect::mysql::EMITTED_CODES.contains(&code) =>
+        {
+            ErrorKind::from(code)
+        }
+        _ => ErrorKind::ER_UNKNOWN_ERROR,
+    }
+}
+
+#[cfg(test)]
+mod wire_tests {
+    use super::*;
+
+    fn emitted() -> &'static [u16] {
+        trixdb_sql::dialect::mysql::EMITTED_CODES
+    }
+
+    #[test]
+    fn every_emitted_code_is_supported_or_explicitly_unsupported() {
+        for code in emitted() {
+            if UNSUPPORTED_CODES.contains(code) {
+                assert!(matches!(kind_for(u32::from(*code)), ErrorKind::ER_UNKNOWN_ERROR));
+            } else {
+                // `ErrorKind::from` panics on a number the library lacks.
+                let kind = ErrorKind::from(*code);
+                assert_eq!(kind as u16, *code);
+                assert_eq!(kind_for(u32::from(*code)) as u16, *code);
+            }
+        }
+    }
+
+    #[test]
+    fn library_sqlstate_agrees_with_the_renderer() {
+        for code in emitted().iter().filter(|c| !UNSUPPORTED_CODES.contains(c)) {
+            let ours = trixdb_sql::dialect::mysql::sqlstate(*code);
+            let library = std::str::from_utf8(ErrorKind::from(*code).sqlstate()).unwrap();
+            assert_eq!(ours, library, "SQLSTATE for {code}");
+        }
     }
 }

@@ -437,7 +437,7 @@ fn staged_nested_scope_pragmas_and_raise_application_error() {
         &[],
     )
     .unwrap_err();
-    assert_eq!(trixdb_core::codes::oracle(&err), 20001);
+    assert_eq!(trixdb_sql::dialect::oracle::code(&err), 20001);
     assert!(err.to_string().contains("unhandled"));
 }
 
@@ -602,5 +602,5 @@ fn staged_zero_divide_reraise_dbms_lob_stats_and_compile_errors() {
     )
     .unwrap_err();
     assert!(matches!(err, DbError::PlsqlCompile(_)));
-    assert_eq!(trixdb_core::codes::oracle(&err), 6550);
+    assert_eq!(trixdb_sql::dialect::oracle::code(&err), 6550);
 }

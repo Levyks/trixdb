@@ -52,9 +52,9 @@ impl Engine {
             return Err(DbError::UnknownPrincipal(user.to_string()));
         }
         let Some(record) = txn.get(0, &password_key(principal.id))? else {
-            return Err(DbError::InsufficientPrivileges(format!(
-                "user {user} has no stored password verifier",
-            )));
+            return Err(DbError::Identity(trixdb_core::IdentityFault::NoVerifier {
+                user: user.to_string(),
+            }));
         };
         Ok(Some(crate::auth::LoginTicket {
             engine_id: self.inner.engine_id,
@@ -119,7 +119,7 @@ impl Engine {
         mut config: SessionConfig,
     ) -> Result<Session, DbError> {
         if lease.engine_id != self.inner.engine_id {
-            return Err(DbError::InsufficientPrivileges(
+            return Err(DbError::WrongEngine(
                 "principal lease belongs to a different engine instance".into(),
             ));
         }
@@ -136,10 +136,9 @@ impl Engine {
             .get(0, &password_key(lease.id))?
             .map(|record| crate::password::credential_version(&record));
         if current != Some(lease.credential_version) {
-            return Err(DbError::InsufficientPrivileges(format!(
-                "credentials of user {} changed after authentication",
-                lease.name
-            )));
+            return Err(DbError::Identity(trixdb_core::IdentityFault::CredentialsChanged {
+                user: lease.name,
+            }));
         }
         if !access.has_system("CREATE SESSION") {
             return Err(DbError::CreateSessionDenied(lease.name));
@@ -169,8 +168,8 @@ impl Engine {
         let name = crate::ident::fold_unquoted(user.trim(), trixdb_core::Dialect::Oracle);
         let _admission = self.inner.schema_admission.clone().read_owned();
         if self.catalog().pin().grantee_id(&name).is_some() {
-            return Err(DbError::InsufficientPrivileges(format!(
-                "development login {name} is a catalog principal and must authenticate against its verifiers",
+            return Err(DbError::Identity(trixdb_core::IdentityFault::DevelopmentRefused(
+                trixdb_core::DevelopmentRefusal::CatalogPrincipal { user: name },
             )));
         }
         config.user = name;

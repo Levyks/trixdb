@@ -134,7 +134,10 @@ fn num_to_interval(values: &[Value], day_second: bool) -> Result<Value, DbError>
         _ => return Err(oracle(1760, "illegal argument for function")),
     };
     let amount = numeric_binary(&values[0], &Value::Int64(scale), NumericOp::Mul)?;
-    let out_of_range = || oracle(1873, "the leading precision of the interval is too small");
+    let out_of_range = || DbError::OutOfRange {
+        domain: trixdb_core::RangeDomain::IntervalLeading { precision: None },
+        column: None,
+    };
     let amount = match amount {
         Value::Int64(v) => v,
         Value::Decimal(v) => v
@@ -250,8 +253,8 @@ fn remainder(values: &[Value]) -> Result<Value, DbError> {
     let (a, b) = (number(&values[0])?, number(&values[1])?);
     let exact = a
         .checked_div(b)
-        .ok_or_else(|| oracle(1476, "divisor is equal to zero"))?;
-    let overflow = || oracle(1426, "numeric overflow");
+        .ok_or(DbError::DivisionByZero)?;
+    let overflow = || DbError::NumericOverflow { operation: "remainder".into() };
     let result = b
         .checked_mul(round_half_even(exact).ok_or_else(overflow)?)
         .and_then(|product| a.checked_sub(product))

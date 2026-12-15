@@ -1,4 +1,4 @@
-use trixdb_core::{Value, codes};
+use trixdb_core::Value;
 use trixdb_sql::{Engine, Session, SessionConfig, prepared::Outcome};
 fn q(s: &mut Session, sql: &str) {
     let res: Result<String, trixdb_core::DbError> = (|| {
@@ -16,7 +16,7 @@ fn q(s: &mut Session, sql: &str) {
     })();
     match res {
         Ok(v) => println!("{sql} => {v}"),
-        Err(e) => println!("{sql} => ERR {:?} code={}", e, codes::oracle(&e)),
+        Err(e) => println!("{sql} => ERR {:?} code={}", e, trixdb_sql::dialect::oracle::code(&e)),
     }
 }
 fn run(e: &Engine) {

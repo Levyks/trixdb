@@ -305,12 +305,7 @@ mod staged {
             if let Some(limit) = self.max_bytes
                 && self.total_bytes + add_bytes > limit
             {
-                return Err(DbError::Oracle {
-                    code: 20000,
-                    message: format!(
-                        "ORU-10027: buffer overflow, limit of {limit} bytes"
-                    ),
-                });
+                return Err(crate::dialect::oracle::raise::buffer_overflow(limit));
             }
             Ok(())
         }
@@ -439,12 +434,7 @@ mod staged {
                     ],
                 )?;
                 if rows.is_empty() {
-                    return Err(DbError::Oracle {
-                        code: 31603,
-                        message: format!(
-                            "object \"{target_name}\" of type TABLE not found in schema \"{target_schema}\""
-                        ),
-                    });
+                    return Err(crate::dialect::oracle::raise::metadata_object_not_found("TABLE", &target_schema, &target_name));
                 }
                 let mut col_defs = Vec::with_capacity(rows.len());
                 for row in &rows {
@@ -484,12 +474,7 @@ mod staged {
                     ],
                 )?;
                 let Some(row) = rows.first() else {
-                    return Err(DbError::Oracle {
-                        code: 31603,
-                        message: format!(
-                            "object \"{target_name}\" of type VIEW not found in schema \"{target_schema}\""
-                        ),
-                    });
+                    return Err(crate::dialect::oracle::raise::metadata_object_not_found("VIEW", &target_schema, &target_name));
                 };
                 let text = value_to_plain_string(&row.values[0]).unwrap_or_default();
                 Ok(format!(
@@ -506,12 +491,7 @@ mod staged {
                     ],
                 )?;
                 let Some(row) = rows.first() else {
-                    return Err(DbError::Oracle {
-                        code: 31603,
-                        message: format!(
-                            "object \"{target_name}\" of type SEQUENCE not found in schema \"{target_schema}\""
-                        ),
-                    });
+                    return Err(crate::dialect::oracle::raise::metadata_object_not_found("SEQUENCE", &target_schema, &target_name));
                 };
                 let min_v = value_to_plain_string(&row.values[0]).unwrap_or_else(|| "1".into());
                 let max_v = value_to_plain_string(&row.values[1])
@@ -4006,10 +3986,7 @@ mod staged {
         };
         match rt.call_stored(name, &call_args, true) {
             Ok(Some(value)) => Ok(value),
-            Ok(None) => Err(DbError::Oracle {
-                code: 6576,
-                message: format!("not a valid function or procedure name: {name}"),
-            }),
+            Ok(None) => Err(crate::dialect::oracle::raise::not_a_valid_subprogram(&name)),
             Err(ExecSignal::CompileErr(e)) => Err(e),
             Err(ExecSignal::RuntimeErr(active)) => Err(active.error),
         }
@@ -4119,10 +4096,7 @@ mod staged {
                         let init_val = self.init_declared_var(type_spec, default.as_ref())?;
                         if *not_null && is_runtime_val_null(&init_val) {
                             return Err(ExecSignal::RuntimeErr(ActiveException {
-                                error: DbError::Oracle {
-                                    code: 6502,
-                                    message: "PL/SQL: numeric or value error: NULL cannot be assigned to a NOT NULL variable".into(),
-                                },
+                                error: crate::dialect::oracle::raise::plsql_null_assigned_to_not_null(),
                                 user_exc_id: None,
                             }));
                         }
@@ -4367,10 +4341,7 @@ mod staged {
                         return self.exec_stmt_list(eb);
                     }
                     Err(ExecSignal::RuntimeErr(ActiveException {
-                        error: DbError::Oracle {
-                            code: 6592,
-                            message: "CASE not found while executing CASE statement".into(),
-                        },
+                        error: crate::dialect::oracle::raise::case_not_found(),
                         user_exc_id: None,
                     }))
                 }
@@ -4517,21 +4488,13 @@ mod staged {
                     let code_num = value_to_plsql_i64(&code_val)?;
                     if !(-20999..=-20000).contains(&code_num) {
                         return Err(ExecSignal::RuntimeErr(ActiveException {
-                            error: DbError::Oracle {
-                                code: 21000,
-                                message: format!(
-                                    "error number argument to raise_application_error of {code_num} is out of range"
-                                ),
-                            },
+                            error: crate::dialect::oracle::raise::application_error_out_of_range(code_num),
                             user_exc_id: None,
                         }));
                     }
                     let msg = value_to_plain_string(&msg_val).unwrap_or_default();
                     Err(ExecSignal::RuntimeErr(ActiveException {
-                        error: DbError::Oracle {
-                            code: code_num.unsigned_abs() as u32,
-                            message: msg,
-                        },
+                        error: crate::dialect::oracle::raise::application_error(code_num.unsigned_abs() as u32, msg),
                         user_exc_id: None,
                     }))
                 }
@@ -4606,10 +4569,7 @@ mod staged {
                 {
                     let Some(rc_state) = opt_rc.take() else {
                         return Err(ExecSignal::RuntimeErr(ActiveException {
-                            error: DbError::Oracle {
-                                code: 1001,
-                                message: format!("cursor variable `{var_name}` is not open"),
-                            },
+                            error: crate::dialect::oracle::raise::invalid_cursor(format!("cursor variable `{var_name}` is not open")),
                             user_exc_id: None,
                         }));
                     };
@@ -4669,10 +4629,7 @@ mod staged {
                     }
                     if slot.not_null && val.is_null() {
                         return Err(ExecSignal::RuntimeErr(ActiveException {
-                            error: DbError::Oracle {
-                                code: 6502,
-                                message: "PL/SQL: numeric or value error: NULL cannot be assigned to a NOT NULL variable".into(),
-                            },
+                            error: crate::dialect::oracle::raise::plsql_null_assigned_to_not_null(),
                             user_exc_id: None,
                         }));
                     }
@@ -4759,20 +4716,14 @@ mod staged {
             if rows.is_empty() {
                 self.last_sql_rowcount = Some(0);
                 return Err(ExecSignal::RuntimeErr(ActiveException {
-                    error: DbError::Oracle {
-                        code: 1403,
-                        message: "no data found".into(),
-                    },
+                    error: crate::dialect::oracle::raise::no_data_found(),
                     user_exc_id: None,
                 }));
             }
             if rows.len() > 1 {
                 self.last_sql_rowcount = Some(rows.len() as u64);
                 return Err(ExecSignal::RuntimeErr(ActiveException {
-                    error: DbError::Oracle {
-                        code: 1422,
-                        message: "exact fetch returns more than requested number of rows".into(),
-                    },
+                    error: crate::dialect::oracle::raise::too_many_rows(),
                     user_exc_id: None,
                 }));
             }
@@ -4820,10 +4771,7 @@ mod staged {
                 let dyn_sql_val = self.eval_expr(&expr)?;
                 let dyn_sql = value_to_plain_string(&dyn_sql_val).ok_or_else(|| {
                     ExecSignal::RuntimeErr(ActiveException {
-                        error: DbError::Oracle {
-                            code: 6502,
-                            message: "dynamic SQL string in OPEN FOR is NULL".into(),
-                        },
+                        error: crate::dialect::oracle::raise::plsql_null_dynamic_sql("dynamic SQL string in OPEN FOR"),
                         user_exc_id: None,
                     })
                 })?;
@@ -4870,10 +4818,7 @@ mod staged {
             };
             if is_open {
                 return Err(ExecSignal::RuntimeErr(ActiveException {
-                    error: DbError::Oracle {
-                        code: 6511,
-                        message: format!("PL/SQL: cursor `{name}` already open"),
-                    },
+                    error: crate::dialect::oracle::raise::cursor_already_open(format!("PL/SQL: cursor `{name}` already open")),
                     user_exc_id: None,
                 }));
             }
@@ -5084,10 +5029,7 @@ mod staged {
                     let c = self.lookup_cursor_mut(cursor_name).expect("cursor present");
                     if !c.is_open {
                         return Err(ExecSignal::RuntimeErr(ActiveException {
-                            error: DbError::Oracle {
-                                code: 1001,
-                                message: format!("invalid cursor `{cursor_name}`"),
-                            },
+                            error: crate::dialect::oracle::raise::invalid_cursor(format!("invalid cursor `{cursor_name}`")),
                             user_exc_id: None,
                         }));
                     }
@@ -5120,10 +5062,7 @@ mod staged {
             {
                 let Some(rc) = opt_rc.as_mut() else {
                     return Err(ExecSignal::RuntimeErr(ActiveException {
-                        error: DbError::Oracle {
-                            code: 1001,
-                            message: format!("invalid cursor `{cursor_name}`"),
-                        },
+                        error: crate::dialect::oracle::raise::invalid_cursor(format!("invalid cursor `{cursor_name}`")),
                         user_exc_id: None,
                     }));
                 };
@@ -5151,10 +5090,7 @@ mod staged {
             if let Some(c) = self.lookup_cursor_mut(cursor_name) {
                 if !c.is_open {
                     return Err(ExecSignal::RuntimeErr(ActiveException {
-                        error: DbError::Oracle {
-                            code: 1001,
-                            message: format!("invalid cursor `{cursor_name}`"),
-                        },
+                        error: crate::dialect::oracle::raise::invalid_cursor(format!("invalid cursor `{cursor_name}`")),
                         user_exc_id: None,
                     }));
                 }
@@ -5168,10 +5104,7 @@ mod staged {
             {
                 let Some(rc) = opt_rc.take() else {
                     return Err(ExecSignal::RuntimeErr(ActiveException {
-                        error: DbError::Oracle {
-                            code: 1001,
-                            message: format!("invalid cursor `{cursor_name}`"),
-                        },
+                        error: crate::dialect::oracle::raise::invalid_cursor(format!("invalid cursor `{cursor_name}`")),
                         user_exc_id: None,
                     }));
                 };
@@ -5331,19 +5264,13 @@ mod staged {
                     };
                     if !c.is_open {
                         return Err(ExecSignal::RuntimeErr(ActiveException {
-                            error: DbError::Oracle {
-                                code: 1001,
-                                message: format!("invalid cursor `{cursor_name}`"),
-                            },
+                            error: crate::dialect::oracle::raise::invalid_cursor(format!("invalid cursor `{cursor_name}`")),
                             user_exc_id: None,
                         }));
                     }
                     c.current_locator.clone().ok_or_else(|| {
                         ExecSignal::RuntimeErr(ActiveException {
-                            error: DbError::Oracle {
-                                code: 1410,
-                                message: "invalid ROWID / no current row for WHERE CURRENT OF".into(),
-                            },
+                            error: crate::dialect::oracle::raise::invalid_current_row(),
                             user_exc_id: None,
                         })
                     })?
@@ -5383,10 +5310,7 @@ mod staged {
             let dyn_sql_val = self.eval_expr(sql_expr)?;
             let dyn_sql = value_to_plain_string(&dyn_sql_val).ok_or_else(|| {
                 ExecSignal::RuntimeErr(ActiveException {
-                    error: DbError::Oracle {
-                        code: 6502,
-                        message: "EXECUTE IMMEDIATE string is NULL".into(),
-                    },
+                    error: crate::dialect::oracle::raise::plsql_null_dynamic_sql("EXECUTE IMMEDIATE string"),
                     user_exc_id: None,
                 })
             })?;
@@ -5408,20 +5332,14 @@ mod staged {
                 if rows.is_empty() {
                     self.last_sql_rowcount = Some(0);
                     return Err(ExecSignal::RuntimeErr(ActiveException {
-                        error: DbError::Oracle {
-                            code: 1403,
-                            message: "no data found".into(),
-                        },
+                        error: crate::dialect::oracle::raise::no_data_found(),
                         user_exc_id: None,
                     }));
                 }
                 if rows.len() > 1 {
                     self.last_sql_rowcount = Some(rows.len() as u64);
                     return Err(ExecSignal::RuntimeErr(ActiveException {
-                        error: DbError::Oracle {
-                            code: 1422,
-                            message: "exact fetch returns more than requested number of rows".into(),
-                        },
+                        error: crate::dialect::oracle::raise::too_many_rows(),
                         user_exc_id: None,
                     }));
                 }
@@ -5450,15 +5368,9 @@ mod staged {
 
             if let Some(decl) = self.lookup_exception(exc_name) {
                 let error = if let Some(code) = decl.init_code {
-                    DbError::Oracle {
-                        code,
-                        message: format!("user-defined exception ({exc_name})"),
-                    }
+crate::dialect::oracle::raise::user_exception_with_code(code, exc_name)
                 } else {
-                    DbError::Oracle {
-                        code: 6510,
-                        message: format!("PL/SQL: unhandled user-defined exception ({exc_name})"),
-                    }
+                    crate::dialect::oracle::raise::unhandled_user_exception(exc_name)
                 };
                 return Err(ExecSignal::RuntimeErr(ActiveException {
                     error,
@@ -5467,39 +5379,15 @@ mod staged {
             }
 
             let error = match exc_name {
-                "NO_DATA_FOUND" => DbError::Oracle {
-                    code: 1403,
-                    message: "no data found".into(),
-                },
-                "TOO_MANY_ROWS" => DbError::Oracle {
-                    code: 1422,
-                    message: "exact fetch returns more than requested number of rows".into(),
-                },
+                "NO_DATA_FOUND" => crate::dialect::oracle::raise::no_data_found(),
+                "TOO_MANY_ROWS" => crate::dialect::oracle::raise::too_many_rows(),
                 "DUP_VAL_ON_INDEX" => DbError::UniqueViolation("unique constraint violated".into()),
-                "ZERO_DIVIDE" => DbError::Oracle {
-                    code: 1476,
-                    message: "divisor is equal to zero".into(),
-                },
-                "VALUE_ERROR" => DbError::Oracle {
-                    code: 6502,
-                    message: "PL/SQL: numeric or value error".into(),
-                },
-                "INVALID_NUMBER" => DbError::Oracle {
-                    code: 1722,
-                    message: "invalid number".into(),
-                },
-                "CURSOR_ALREADY_OPEN" => DbError::Oracle {
-                    code: 6511,
-                    message: "PL/SQL: cursor already open".into(),
-                },
-                "INVALID_CURSOR" => DbError::Oracle {
-                    code: 1001,
-                    message: "invalid cursor".into(),
-                },
-                "CASE_NOT_FOUND" => DbError::Oracle {
-                    code: 6592,
-                    message: "CASE not found while executing CASE statement".into(),
-                },
+                "ZERO_DIVIDE" => DbError::DivisionByZero,
+                "VALUE_ERROR" => crate::dialect::oracle::raise::plsql_value_error(""),
+                "INVALID_NUMBER" => crate::dialect::oracle::raise::invalid_number_exception(),
+                "CURSOR_ALREADY_OPEN" => crate::dialect::oracle::raise::cursor_already_open("PL/SQL: cursor already open"),
+                "INVALID_CURSOR" => crate::dialect::oracle::raise::invalid_cursor("invalid cursor"),
+                "CASE_NOT_FOUND" => crate::dialect::oracle::raise::case_not_found(),
                 other => {
                     return Err(ExecSignal::CompileErr(DbError::PlsqlCompile(format!(
                         "identifier `{other}` must be declared"
@@ -5750,30 +5638,14 @@ mod staged {
                 return Ok(None);
             };
             if sub.is_function != want_value {
-                return Err(ExecSignal::CompileErr(DbError::Oracle {
-                    code: 6550,
-                    message: format!(
-                        "PLS-00221: '{}' is not a {}",
-                        sub.name,
-                        if want_value { "function" } else { "procedure" }
-                    ),
-                }));
+                return Err(ExecSignal::CompileErr(crate::dialect::oracle::raise::pls_error(format!( "PLS-00221: '{}' is not a {}", sub.name, if want_value { "function" } else { "procedure" } ))));
             }
             if self.call_depth >= 64 {
-                return Err(ExecSignal::CompileErr(DbError::Oracle {
-                    code: 6512,
-                    message: "PL/SQL: maximum subprogram nesting depth exceeded".into(),
-                }));
+                return Err(ExecSignal::CompileErr(crate::dialect::oracle::raise::subprogram_nesting_depth()));
             }
             // Bind arguments: positional first, then by name.
             let wrong_args = || {
-                ExecSignal::CompileErr(DbError::Oracle {
-                    code: 6550,
-                    message: format!(
-                        "PLS-00306: wrong number or types of arguments in call to '{}'",
-                        sub.name
-                    ),
-                })
+                ExecSignal::CompileErr(crate::dialect::oracle::raise::pls_error(format!( "PLS-00306: wrong number or types of arguments in call to '{}'", sub.name )))
             };
             let mut supplied: Vec<Option<&PlsqlExpr>> = vec![None; sub.params.len()];
             let mut positional = 0usize;
@@ -5811,13 +5683,7 @@ mod staged {
                         }
                         Some(PlsqlExpr::Bind(label)) => StagedTarget::Bind(label.clone()),
                         _ => {
-                            return Err(ExecSignal::CompileErr(DbError::Oracle {
-                                code: 6550,
-                                message: format!(
-                                    "PLS-00363: expression is not a valid target for the OUT parameter `{}`",
-                                    param.name
-                                ),
-                            }));
+                            return Err(ExecSignal::CompileErr(crate::dialect::oracle::raise::pls_error(format!( "PLS-00363: expression is not a valid target for the OUT parameter `{}`", param.name ))));
                         }
                     };
                     copy_back.push((param.name.clone(), target));
@@ -5888,10 +5754,7 @@ mod staged {
                 match returned {
                     Some(value) => Ok(Some(value)),
                     None => Err(ExecSignal::RuntimeErr(ActiveException {
-                        error: DbError::Oracle {
-                            code: 6503,
-                            message: "PL/SQL: Function returned without value".into(),
-                        },
+                        error: crate::dialect::oracle::raise::function_returned_without_value(),
                         user_exc_id: None,
                     })),
                 }
@@ -6093,7 +5956,7 @@ mod staged {
             let Some(active) = &self.active_exception else {
                 return 0;
             };
-            let code = trixdb_core::codes::oracle(&active.error);
+            let code = crate::dialect::oracle::code(&active.error);
             if code == 1403 {
                 100
             } else {
@@ -6105,13 +5968,7 @@ mod staged {
             let Some(active) = &self.active_exception else {
                 return "ORA-0000: normal, successful completion".to_string();
             };
-            match &active.error {
-                DbError::Oracle { code, message } => format!("ORA-{code:05}: {message}"),
-                other => {
-                    let code = trixdb_core::codes::oracle(other);
-                    format!("ORA-{code:05}: {other}")
-                }
-            }
+            crate::dialect::oracle::sqlerrm(&active.error)
         }
 
         fn eval_cursor_attr(
@@ -6143,10 +6000,7 @@ mod staged {
                 }
                 if !c.is_open {
                     return Err(ExecSignal::RuntimeErr(ActiveException {
-                        error: DbError::Oracle {
-                            code: 1001,
-                            message: format!("invalid cursor `{cursor}`"),
-                        },
+                        error: crate::dialect::oracle::raise::invalid_cursor(format!("invalid cursor `{cursor}`")),
                         user_exc_id: None,
                     }));
                 }
@@ -6168,10 +6022,7 @@ mod staged {
                 }
                 let Some(rc) = opt_rc.as_ref() else {
                     return Err(ExecSignal::RuntimeErr(ActiveException {
-                        error: DbError::Oracle {
-                            code: 1001,
-                            message: format!("invalid cursor `{cursor}`"),
-                        },
+                        error: crate::dialect::oracle::raise::invalid_cursor(format!("invalid cursor `{cursor}`")),
                         user_exc_id: None,
                     }));
                 };
@@ -6861,17 +6712,14 @@ mod staged {
 
     fn error_matches_oracle_code(err: &DbError, target_code: u32) -> bool {
         match err {
-            DbError::Oracle { code, .. } => *code == target_code || (target_code == 100 && *code == 1403),
             DbError::UniqueViolation(_) => target_code == 1,
-            DbError::TypeMismatch(msg) if target_code == 1476 => {
-                let lower = msg.to_ascii_lowercase();
-                lower.contains("division by zero") || lower.contains("divide by zero")
+            // ORA-01426 is not VALUE_ERROR; whether PL/SQL's VALUE_ERROR
+            // catches a numeric overflow needs a reference run, so an
+            // overflow keeps its own number whoever raised it.
+            _ => {
+                let code = crate::dialect::oracle::code(err);
+                code == target_code || (target_code == 100 && code == 1403)
             }
-            DbError::TypeMismatch(msg) if target_code == 6502 => {
-                let lower = msg.to_ascii_lowercase();
-                !lower.contains("division by zero") && !lower.contains("divide by zero")
-            }
-            _ => trixdb_core::codes::oracle(err) == target_code,
         }
     }
 
@@ -6910,21 +6758,13 @@ mod staged {
                     Ok(PlsqlNum::Dec(d))
                 } else {
                     Err(ExecSignal::RuntimeErr(ActiveException {
-                        error: DbError::Oracle {
-                            code: 6502,
-                            message: format!(
-                                "PL/SQL: numeric or value error: character to number conversion error (`{s}`)"
-                            ),
-                        },
+                        error: crate::dialect::oracle::raise::plsql_value_error(format!(": character to number conversion error (`{s}`)")),
                         user_exc_id: None,
                     }))
                 }
             }
             other => Err(ExecSignal::RuntimeErr(ActiveException {
-                error: DbError::Oracle {
-                    code: 6502,
-                    message: format!("PL/SQL: numeric or value error (got {other:?})"),
-                },
+                error: crate::dialect::oracle::raise::plsql_value_error(format!(" (got {other:?})")),
                 user_exc_id: None,
             })),
         }
@@ -6935,19 +6775,13 @@ mod staged {
             PlsqlNum::Int(i) => Ok(i),
             PlsqlNum::Dec(d) => d.to_i64().or_else(|| d.round_dp_with_strategy(0, trixdb_core::RoundingStrategy::MidpointAwayFromZero).to_i64()).ok_or_else(|| {
                 ExecSignal::RuntimeErr(ActiveException {
-                    error: DbError::Oracle {
-                        code: 6502,
-                        message: "PL/SQL: numeric or value error: integer overflow".into(),
-                    },
+                    error: crate::dialect::oracle::raise::plsql_value_error(": integer overflow"),
                     user_exc_id: None,
                 })
             }),
             PlsqlNum::Float(f) if f.is_finite() => Ok(f.round() as i64),
             PlsqlNum::Float(_) => Err(ExecSignal::RuntimeErr(ActiveException {
-                error: DbError::Oracle {
-                    code: 6502,
-                    message: "PL/SQL: numeric or value error".into(),
-                },
+                error: crate::dialect::oracle::raise::plsql_value_error(""),
                 user_exc_id: None,
             })),
         }
@@ -7088,20 +6922,14 @@ mod staged {
 
     fn zero_divide() -> ExecSignal {
         ExecSignal::RuntimeErr(ActiveException {
-            error: DbError::Oracle {
-                code: 1476,
-                message: "divisor is equal to zero".into(),
-            },
+            error: DbError::DivisionByZero,
             user_exc_id: None,
         })
     }
 
     fn numeric_overflow() -> ExecSignal {
         ExecSignal::RuntimeErr(ActiveException {
-            error: DbError::Oracle {
-                code: 1426,
-                message: "numeric overflow".into(),
-            },
+            error: DbError::NumericOverflow { operation: "PL/SQL arithmetic".into() },
             user_exc_id: None,
         })
     }
@@ -7459,7 +7287,7 @@ mod staged {
 
             let err_block = "DECLARE n INT := 9; BEGIN CASE n WHEN 1 THEN NULL; END CASE; END;";
             let err = execute_block_with_host(&mut host, err_block, &[]).unwrap_err();
-            assert_eq!(trixdb_core::codes::oracle(&err), 6592);
+            assert_eq!(crate::dialect::oracle::code(&err), 6592);
         }
 
         #[test]

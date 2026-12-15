@@ -187,7 +187,7 @@ fn same_name_recreation_is_another_principal_at_open_and_for_open_sessions() {
     // later statement of every kind is refused.
     for sql in ["SELECT 1 FROM dual", "CREATE TABLE t (id INTEGER)", "COMMIT"] {
         assert!(
-            matches!(open.execute(sql, &[]), Err(DbError::InsufficientPrivileges(_))),
+            matches!(open.execute(sql, &[]), Err(DbError::Identity(trixdb_core::IdentityFault::PrincipalGone { .. }))),
             "{sql}"
         );
     }
@@ -243,7 +243,7 @@ fn rotation_between_verification_and_open_is_refused_but_unrelated_ddl_is_not() 
     run(&mut admin, "ALTER USER alice IDENTIFIED BY \"secret2\"");
     assert!(matches!(
         engine.open_authenticated(lease, SessionConfig::oracle()),
-        Err(DbError::InsufficientPrivileges(_))
+        Err(DbError::Identity(trixdb_core::IdentityFault::CredentialsChanged { .. }))
     ));
     // ... even back to the same text, because every derivation is salted.
     let lease = engine.authenticate("ALICE", "secret2").unwrap();
@@ -279,7 +279,7 @@ fn login_tickets_are_for_users_with_a_verifier_and_verify_before_leasing() {
     ));
     assert!(matches!(
         engine.login_ticket("NOPW"),
-        Err(DbError::InsufficientPrivileges(_))
+        Err(DbError::Identity(trixdb_core::IdentityFault::NoVerifier { .. }))
     ));
     let ticket = engine.login_ticket("ALICE").unwrap().unwrap();
     assert!(ticket.verify_password("wrong").is_err());
@@ -338,7 +338,7 @@ fn development_identity_never_becomes_a_catalog_session() {
         assert!(
             matches!(
                 engine.open_session(dev(name), SessionConfig::oracle()),
-                Err(DbError::InsufficientPrivileges(_))
+                Err(DbError::Identity(trixdb_core::IdentityFault::DevelopmentRefused(_)))
             ),
             "{name}"
         );
@@ -531,7 +531,7 @@ fn assert_rolled_back(admin: &mut Session, label: &str) {
 }
 
 fn refused(result: Result<impl std::fmt::Debug, DbError>, label: &str) {
-    assert!(matches!(result, Err(DbError::InsufficientPrivileges(_))), "{label}: {result:?}");
+    assert!(matches!(result, Err(DbError::Identity(trixdb_core::IdentityFault::PrincipalGone { .. }))), "{label}: {result:?}");
 }
 
 #[test]

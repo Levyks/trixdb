@@ -296,10 +296,7 @@ impl PlsqlHost for SessionHost<'_> {
                 format!("\"{}\".\"{}\"", table.schema, table.name),
                 query,
             )),
-            _ => Err(DbError::Oracle {
-                code: 23401,
-                message: format!("materialized view \"{schema}\".\"{object}\" does not exist"),
-            }),
+            _ => Err(crate::dialect::oracle::raise::materialized_view_missing(&schema, &object)),
         }
     }
 }

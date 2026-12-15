@@ -230,10 +230,7 @@ fn partition_values(
             }
             let buckets = value_to_i64(&value, "NTILE")?;
             if buckets <= 0 {
-                return Err(DbError::Oracle {
-                    code: 30483,
-                    message: "window bucket count must be positive".into(),
-                });
+                return Err(DbError::InvalidBucketCount { requested: buckets });
             }
             let buckets = usize::try_from(buckets).unwrap_or(usize::MAX);
             let (size, extra) = (n / buckets, n % buckets);

@@ -470,12 +470,7 @@ fn alter_session(cursor: &mut Cursor) -> Result<AccountStatement, DbError> {
             } else {
                 let now = chrono::Utc::now().timestamp_micros();
                 let minutes =
-                    crate::config::region_offset_minutes(&value, now).ok_or_else(|| {
-                        DbError::Oracle {
-                            code: 1882,
-                            message: "timezone region not found".into(),
-                        }
-                    })?;
+                    crate::config::region_offset_minutes(&value, now).ok_or_else(|| DbError::UnknownTimeZone(value.to_string()))?;
                 SessionSetting::TimeZone(minutes, Some(value.clone()))
             }
         }
@@ -657,10 +652,7 @@ fn execute_target(
     .into_iter()
     .find_map(|kind| catalog.program_unit(schema, kind, object))
     .map(|unit| (unit.schema.clone(), unit.name.clone()))
-    .ok_or_else(|| DbError::Oracle {
-        code: 4042,
-        message: format!("procedure, function, package, or package body {schema}.{object} does not exist"),
-    })
+    .ok_or_else(|| DbError::ProgramUnitNotFound(format!("{schema}.{object}")))
 }
 
 fn grant_target(
@@ -688,7 +680,7 @@ pub(crate) fn apply(
     let issuer = Issuer {
         access: match subject {
             Some(who) => Some(Access::of_subject(catalog, who).ok_or_else(|| {
-                DbError::InsufficientPrivileges(format!("user {} no longer exists", who.name))
+                DbError::Identity(trixdb_core::IdentityFault::PrincipalGone { user: who.name.to_string() })
             })?),
             None => None,
         },
@@ -990,9 +982,7 @@ fn drop_owned_objects(
         .cloned()
         .collect();
     if !cascade && (owned.iter().any(|(_, names)| !names.is_empty()) || !units.is_empty()) {
-        return Err(DbError::Constraint(format!(
-            "CASCADE must be specified to drop user {owner}"
-        )));
+        return Err(crate::dialect::oracle::raise::cascade_required(&owner));
     }
     // Stored units go with their owner: left behind, they would run
     // unrestricted once the owner has no principal record any more.

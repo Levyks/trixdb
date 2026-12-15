@@ -1766,9 +1766,7 @@ impl Transaction {
                 .user_name()
                 .is_some_and(|n| n.eq_ignore_ascii_case(name))
         }) else {
-            return Err(DbError::Constraint(format!(
-                "savepoint {name} does not exist"
-            )));
+            return Err(DbError::SavepointMissing(name.to_string()));
         };
         let frames = self.ctx.savepoints.split_off(index);
         let target = frames
@@ -1792,9 +1790,7 @@ impl Transaction {
                 .user_name()
                 .is_some_and(|n| n.eq_ignore_ascii_case(name))
         }) else {
-            return Err(DbError::Constraint(format!(
-                "savepoint {name} does not exist"
-            )));
+            return Err(DbError::SavepointMissing(name.to_string()));
         };
         // RELEASE also destroys savepoints nested after the target.
         let released = self.ctx.savepoints.split_off(index);

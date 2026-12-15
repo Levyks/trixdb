@@ -15,3 +15,8 @@ pub const SEMANTICS: DialectSemantics = DialectSemantics {
     unique_nulls: UniqueNulls::ExemptAnyNull,
     empty_string_as_null: false,
 };
+
+mod diagnostic;
+pub mod raise;
+
+pub use diagnostic::{EMITTED_CODES, MysqlProfile, code, diagnose, render, sqlstate};

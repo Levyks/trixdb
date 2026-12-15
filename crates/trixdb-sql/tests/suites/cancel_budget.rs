@@ -122,7 +122,7 @@ fn sort_budget_rejects_oversized_input() {
         "expected resource error, got {err:?}"
     );
     // Oracle mapping: ORA-04030.
-    assert_eq!(trixdb_core::codes::oracle(&err), 4030);
+    assert_eq!(trixdb_sql::dialect::oracle::code(&err), 4030);
 
     // Without the sort the same rows stream fine under the budget.
     let result = session.execute("SELECT v FROM items", &[]).unwrap();
@@ -191,10 +191,10 @@ fn default_budget_allows_ordinary_work() {
 
 #[test]
 fn cancelled_error_maps_to_ora_01013() {
-    assert_eq!(trixdb_core::codes::oracle(&DbError::Cancelled), 1013);
-    assert_eq!(trixdb_core::codes::mysql(&DbError::Cancelled), 1317);
+    assert_eq!(trixdb_sql::dialect::oracle::code(&DbError::Cancelled), 1013);
+    assert_eq!(trixdb_sql::dialect::mysql::code(&DbError::Cancelled), 1317);
     assert_eq!(
-        trixdb_core::codes::oracle(&DbError::ResourceExceeded("x".into())),
+        trixdb_sql::dialect::oracle::code(&DbError::ResourceExceeded("x".into())),
         4030
     );
 }

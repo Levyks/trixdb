@@ -804,7 +804,7 @@ pub fn materialize_sequence_refs(
                     .or_else(|| currval.get(&id))
                     .copied()
                     .ok_or_else(|| {
-                        DbError::Oracle { code: 8002, message: format!("CURRVAL before NEXTVAL for sequence {schema}.{name}") }
+                        DbError::Rule(trixdb_core::Rule::CurrvalBeforeNextval { schema: schema.to_string(), name: name.to_string() })
                     })?,
             };
             BoundExpr::Literal(Value::Int64(value))

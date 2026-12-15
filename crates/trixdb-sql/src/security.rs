@@ -653,7 +653,7 @@ pub(crate) fn authorize(
 ) -> Result<(), DbError> {
     let user = who.name;
     let access = Access::of_subject(catalog, who)
-        .ok_or_else(|| DbError::InsufficientPrivileges(format!("user {user} no longer exists")))?;
+        .ok_or_else(|| DbError::Identity(trixdb_core::IdentityFault::PrincipalGone { user: user.to_string() }))?;
     // Sources need SELECT; `target`, named once among them, needs `action`.
     let data = |target: Option<(&ObjectName, Action)>| -> Result<(), DbError> {
         let resolve =
@@ -871,7 +871,7 @@ pub(crate) fn authorize_extension(
     use crate::parser::StatementExtension;
     let user = who.name;
     let access = Access::of_subject(catalog, who)
-        .ok_or_else(|| DbError::InsufficientPrivileges(format!("user {user} no longer exists")))?;
+        .ok_or_else(|| DbError::Identity(trixdb_core::IdentityFault::PrincipalGone { user: user.to_string() }))?;
     let system = |privilege: &str| {
         if access.has_system(privilege) {
             Ok(())
@@ -932,10 +932,7 @@ pub(crate) fn authorize_extension(
                     // a restricted creator may not hand it code to run.
                     match catalog.principal(&schema) {
                         Some(principal) if principal.kind == PrincipalKind::User => Ok(()),
-                        _ => Err(DbError::Oracle {
-                            code: 1918,
-                            message: format!("user '{schema}' does not exist"),
-                        }),
+                        _ => Err(DbError::UnknownPrincipal(schema.clone())),
                     }
                 }
             }

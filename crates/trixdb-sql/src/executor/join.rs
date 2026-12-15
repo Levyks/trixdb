@@ -1046,7 +1046,7 @@ impl Executor for IndexedNestedLoopExec {
                     }
                     let counted = self.count_chunk_from_index()?;
                     total = total.checked_add(counted).ok_or_else(|| {
-                        DbError::TypeMismatch("integer arithmetic overflow".into())
+                        DbError::NumericOverflow { operation: "integer arithmetic".into() }
                     })?;
                     continue;
                 };
@@ -1080,7 +1080,7 @@ fn add_matches(total: u64, multiplicity: usize, matches: u64) -> Result<u64, DbE
     (multiplicity as u64)
         .checked_mul(matches)
         .and_then(|delta| total.checked_add(delta))
-        .ok_or_else(|| DbError::TypeMismatch("integer arithmetic overflow".into()))
+        .ok_or_else(|| DbError::NumericOverflow { operation: "integer arithmetic".into() })
 }
 
 /// Streaming forward-only merge join (J3): two inputs physically ordered
@@ -1296,7 +1296,7 @@ impl Executor for MergeJoinExec {
                 }
                 std::cmp::Ordering::Equal => {
                     total = total.checked_add(1).ok_or_else(|| {
-                        DbError::TypeMismatch("integer arithmetic overflow".into())
+                        DbError::NumericOverflow { operation: "integer arithmetic".into() }
                     })?;
                     right = self.next_valid_right()?;
                 }

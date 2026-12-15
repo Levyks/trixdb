@@ -413,7 +413,7 @@ fn privilege_filtering_gates_user_all_and_dba_views() {
             matches!(err, DbError::InsufficientPrivileges(_)),
             "{dba_sql} must raise InsufficientPrivileges, got {err:?}"
         );
-        assert_eq!(trixdb_core::codes::oracle(&err), 1031);
+        assert_eq!(trixdb_sql::dialect::oracle::code(&err), 1031);
     }
 
     // Grant direct SELECT on emp, PUBLIC SELECT on emp_v, and role SELECT on emp_seq.

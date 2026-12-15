@@ -113,14 +113,7 @@ impl Scope {
                 .find(|c| c.name == name && !c.hidden && c.qualifier.is_none())
                 .and_then(|c| c.join_key)
         {
-            return Err(DbError::Oracle {
-                code: if key { 25155 } else { 25154 },
-                message: if key {
-                    "column used in NATURAL join cannot have qualifier".into()
-                } else {
-                    "column part of USING clause cannot have qualifier".into()
-                },
-            });
+            return Err(DbError::Rule(trixdb_core::Rule::JoinColumnQualifier { natural: key }));
         }
         match effective.len() {
             0 => Err(DbError::ColumnNotFound(match qualifier {
@@ -128,7 +121,7 @@ impl Scope {
                 None => name.to_string(),
             })),
             1 => Ok(effective[0]),
-            _ if qualifier.is_none() => Err(DbError::Oracle { code: 918, message: format!("ambiguous column reference `{name}`") }),
+            _ if qualifier.is_none() => Err(DbError::Rule(trixdb_core::Rule::AmbiguousColumn(name.to_string()))),
             _ => Err(DbError::ColumnNotFound(format!(
                 "ambiguous qualified column reference `{name}`"
             ))),

@@ -16,7 +16,7 @@ use std::sync::Arc;
 use sqlparser::ast::{
     CheckConstraint, Expr, ForeignKeyConstraint, ReferentialAction, visit_expressions,
 };
-use trixdb_core::{DataType, DbError, Row, Value};
+use trixdb_core::{DataType, DbError, ForeignKeyRef, Row, Value};
 use trixdb_storage::{FrozenReadView, SIGNAL_CHECK, SIGNAL_PUBLISH, Transaction, key_codec};
 
 use trixdb_core::cancel::Cancel;
@@ -34,18 +34,25 @@ const CHILD_ADDED: u8 = b'C';
 /// Signal namespace: this parent key stopped existing.
 const PARENT_REMOVED: u8 = b'P';
 
-fn oracle(code: u32, message: impl Into<String>) -> DbError {
-    DbError::Oracle {
-        code,
-        message: message.into(),
-    }
-}
 
-fn violation(code: u32, schema: &str, name: &str, what: &str) -> DbError {
-    oracle(
-        code,
-        format!("integrity constraint ({schema}.{name}) violated - {what}"),
-    )
+/// The foreign key `key` of `child`, with display names taken from the
+/// pinned table definitions at the point of detection.
+fn fk_ref(child: &TableDef, parent: &TableDef, key: &ForeignKeyDef) -> Box<ForeignKeyRef> {
+    let names = |table: &TableDef, slots: &[usize]| {
+        slots
+            .iter()
+            .map(|slot| table.columns[*slot].display_spelling().to_string())
+            .collect()
+    };
+    Box::new(ForeignKeyRef {
+        constraint: key.name.clone(),
+        child_schema: child.schema.clone(),
+        child_table: child.display_spelling().to_string(),
+        child_columns: names(child, &key.columns),
+        parent_schema: parent.schema.clone(),
+        parent_table: parent.display_spelling().to_string(),
+        parent_columns: names(parent, &key.parent_columns),
+    })
 }
 
 /// A constraint as written in CREATE TABLE, before the table definition exists.
@@ -86,7 +93,7 @@ pub(crate) fn define(
         {
             Ok(name)
         } else {
-            Err(oracle(2264, "name already used by an existing constraint"))
+            Err(DbError::ConstraintNameInUse(name.clone()))
         }
     };
     let mut checks = Vec::new();
@@ -132,7 +139,7 @@ fn validate_check(
         let text = node.to_string().to_ascii_uppercase();
         match node {
             Expr::Subquery(_) | Expr::Exists { .. } | Expr::InSubquery { .. } => {
-                failure = Some(oracle(2251, "subquery not allowed here"));
+                failure = Some(DbError::Rule(trixdb_core::Rule::CheckSubquery));
             }
             Expr::Function(_) | Expr::Identifier(_) => {
                 let head = text.split('(').next().unwrap_or_default();
@@ -145,7 +152,7 @@ fn validate_check(
                         | "LOCALTIMESTAMP"
                         | "USER"
                 ) {
-                    failure = Some(oracle(2436, "date or system variable wrongly specified"));
+                    failure = Some(DbError::Rule(trixdb_core::Rule::CheckSystemVariable));
                 }
             }
             _ => {}
@@ -156,10 +163,7 @@ fn validate_check(
                 .column_index(&referenced)
                 .is_some_and(|slot| slot != column)
             {
-                failure = Some(oracle(
-                    2438,
-                    "column check constraint cannot reference other columns",
-                ));
+                failure = Some(DbError::Rule(trixdb_core::Rule::CheckOtherColumn));
             }
         }
         std::ops::ControlFlow::<()>::Continue(())
@@ -211,7 +215,7 @@ fn foreign_key(
         None | Some(ReferentialAction::NoAction) => DeleteRule::NoAction,
         Some(ReferentialAction::Cascade) => DeleteRule::Cascade,
         Some(ReferentialAction::SetNull) => DeleteRule::SetNull,
-        Some(_) => return Err(oracle(905, "missing keyword")),
+        Some(_) => return Err(DbError::Rule(trixdb_core::Rule::ForeignKeyAction)),
     };
     let parts = object_name_parts(&key.foreign_table, config)?;
     let (schema, parent_name) = resolve_schema_name(&parts, config);
@@ -235,7 +239,7 @@ fn foreign_key(
             .any(|slot| parent.columns[*slot].hidden)
             || parent.primary_key.is_empty()
         {
-            return Err(oracle(2268, "referenced table does not have a primary key"));
+            return Err(DbError::Rule(trixdb_core::Rule::ForeignKeyParentWithoutKey));
         }
         parent.primary_key.clone()
     } else {
@@ -250,10 +254,7 @@ fn foreign_key(
             .collect::<Result<Vec<_>, _>>()?
     };
     if referenced.len() != columns.len() {
-        return Err(oracle(
-            2256,
-            "number of referencing columns must match referenced columns",
-        ));
+        return Err(DbError::Rule(trixdb_core::Rule::ForeignKeyColumnCount));
     }
     // Store both column lists in the order of the referenced key.
     let key_order = std::iter::once(parent.primary_key.clone())
@@ -266,7 +267,7 @@ fn foreign_key(
         .find(|slots: &Vec<usize>| {
             slots.len() == referenced.len() && slots.iter().all(|slot| referenced.contains(slot))
         })
-        .ok_or_else(|| oracle(2270, "no matching unique or primary key for this column-list"))?;
+        .ok_or_else(|| DbError::Rule(trixdb_core::Rule::ForeignKeyNoMatchingKey))?;
     let columns: Vec<usize> = key_order
         .iter()
         .map(|slot| columns[referenced.iter().position(|r| r == slot).expect("checked")])
@@ -274,10 +275,7 @@ fn foreign_key(
     for (child, parent_slot) in columns.iter().zip(&key_order) {
         if family(&table.columns[*child].data_type) != family(&parent.columns[*parent_slot].data_type)
         {
-            return Err(oracle(
-                2267,
-                "column type incompatible with referenced column type",
-            ));
+            return Err(DbError::Rule(trixdb_core::Rule::ForeignKeyTypeMismatch));
         }
     }
     Ok(ForeignKeyDef {
@@ -405,13 +403,11 @@ fn evaluate_checks(table: &TableDef, checks: &[BoundCheck], row: &[Value]) -> Re
     let row = Row::new(row.to_vec());
     for check in checks {
         if check.expr.eval(&row, None)?.truthy() == Some(false) {
-            return Err(oracle(
-                2290,
-                format!(
-                    "check constraint ({}.{}) violated",
-                    table.schema, check.name
-                ),
-            ));
+            return Err(DbError::CheckViolation {
+                schema: table.schema.clone(),
+                table: table.display_spelling().to_string(),
+                constraint: check.name.clone(),
+            });
         }
     }
     Ok(())
@@ -512,12 +508,7 @@ fn verify_parents(
                 continue;
             }
             if !parent_exists(txn, &parent, &key.parent_columns, &values)? {
-                return Err(violation(
-                    2291,
-                    &table.schema,
-                    &key.name,
-                    "parent key not found",
-                ));
+                return Err(DbError::ForeignKeyParentMissing(fk_ref(table, &parent, key)));
             }
             let conflicts = &mut txn.context_mut().conflict_keys;
             conflicts.push((SIGNAL_CHECK, signal(PARENT_REMOVED, &parent, &bytes)));
@@ -579,12 +570,7 @@ fn release_children(
     let mut removed = Vec::with_capacity(matches.len());
     match key.on_delete {
         DeleteRule::NoAction => {
-            return Err(violation(
-                2292,
-                &child.schema,
-                &key.name,
-                "child record found",
-            ));
+            return Err(DbError::ForeignKeyChildExists(fk_ref(child, parent, key)));
         }
         DeleteRule::Cascade => {
             for row in matches {
@@ -598,14 +584,10 @@ fn release_children(
                 let mut values = row.values.clone();
                 for slot in &key.columns {
                     if !child.columns[*slot].nullable {
-                        return Err(oracle(
-                            1407,
-                            format!(
-                                "cannot update ({}.{}) to NULL",
-                                child.qualified_name(),
-                                child.columns[*slot].name
-                            ),
-                        ));
+                        return Err(DbError::SetNullOnNotNull {
+                            table: child.qualified_name(),
+                            column: child.columns[*slot].display_spelling().to_string(),
+                        });
                     }
                     values[*slot] = Value::Null;
                 }

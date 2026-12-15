@@ -264,10 +264,7 @@ impl super::Session {
 
     /// The refusal of every statement and commit of a dead identity.
     pub(super) fn dead_identity_error(&self) -> DbError {
-        DbError::InsufficientPrivileges(format!(
-            "user {} no longer exists or is no longer the account this session was opened for",
-            self.config.user
-        ))
+        crate::rights::no_longer_exists(&self.config.user)
     }
 
     /// The one rule for a session whose identity is no longer live: a full

@@ -341,16 +341,17 @@ pub(crate) fn refuse_in_trigger(parsed: &ParsedStatement) -> Result<(), DbError>
         _ => None,
     };
     match what {
-        Some(what) => Err(DbError::Oracle {
-            code: 4092,
-            message: format!("cannot {what} in a trigger"),
-        }),
+        Some(what) => Err(DbError::Rule(trixdb_core::Rule::TransactionControlInTrigger(
+            what.to_string(),
+        ))),
         None => Ok(()),
     }
 }
 
 pub(crate) fn no_longer_exists(user: &str) -> DbError {
-    DbError::InsufficientPrivileges(format!("user {user} no longer exists"))
+    DbError::Identity(trixdb_core::IdentityFault::PrincipalGone {
+        user: user.to_string(),
+    })
 }
 
 pub(crate) fn read_only_session_error() -> DbError {
@@ -358,18 +359,12 @@ pub(crate) fn read_only_session_error() -> DbError {
 }
 
 pub(crate) fn read_only_transaction_error() -> DbError {
-    DbError::Oracle {
-        code: 1456,
-        message: "may not perform insert/delete/update operation inside a READ ONLY transaction"
-            .into(),
-    }
+    DbError::ReadOnlyTransaction
 }
 
 pub(crate) fn statistics_denied(schema: &str, name: &str) -> DbError {
-    DbError::Oracle {
-        code: 20000,
-        message: format!(
-            "Unable to analyze TABLE \"{schema}\".\"{name}\", insufficient privileges or does not exist"
-        ),
-    }
+    DbError::Rule(trixdb_core::Rule::StatisticsUnavailable {
+        schema: schema.to_string(),
+        name: name.to_string(),
+    })
 }

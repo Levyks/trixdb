@@ -9,7 +9,7 @@ use sqlparser::dialect::{Dialect as SqlpDialect, MySqlDialect, OracleDialect};
 use sqlparser::keywords::Keyword;
 use sqlparser::parser::Parser;
 use sqlparser::tokenizer::Token;
-use trixdb_core::{ColumnMeta, DbError, Row, Value};
+use trixdb_core::{ColumnMeta, DbError, NotNullColumn, Row, Value};
 use trixdb_storage::FrozenReadView;
 use trixdb_storage::key_codec;
 use trixdb_storage::{Storage, Transaction};
@@ -59,12 +59,30 @@ pub struct WriteEnv<'a> {
     pub retry_flag: Option<&'a std::sync::atomic::AtomicBool>,
     /// Runs trigger bodies; `None` where triggers do not apply.
     pub(crate) triggers: Option<&'a dyn crate::trigger::TriggerDriver>,
+    /// The statement's own slot for the zero-based row a multi-row loop is
+    /// processing. `None` for nested trigger statements, whose inner rows are
+    /// not rows of the statement the client sent.
+    pub(crate) fault_row: Option<&'a std::cell::Cell<Option<u64>>>,
     /// The rights the statement runs with: what stored functions called from
     /// its expressions, subqueries and source queries run under.
     pub(crate) rights: std::sync::Arc<crate::rights::RightsContext>,
 }
 
 impl WriteEnv<'_> {
+    /// Record the zero-based row the loop is processing.
+    pub(crate) fn note_row(&self, row: usize) {
+        if let Some(slot) = self.fault_row {
+            slot.set(Some(row as u64));
+        }
+    }
+
+    /// The loop is past its rows: later failures are not row failures.
+    pub(crate) fn clear_row(&self) {
+        if let Some(slot) = self.fault_row {
+            slot.set(None);
+        }
+    }
+
     /// Whether writes to `table_id` take row locks: only under READ
     /// COMMITTED, and never for the private rows of a temporary table.
     pub(crate) fn row_locks(&self, table_id: u32) -> bool {
@@ -165,7 +183,8 @@ pub(crate) fn insert_tracked(
         InsertInputRows::Exprs(rows) => {
             let empty_row = Row::new(Vec::new());
             let mut out = Vec::with_capacity(rows.len());
-            for row in rows {
+            for (row_number, row) in rows.into_iter().enumerate() {
+                env.note_row(row_number);
                 let exprs: Vec<crate::expr::BoundExpr> = row
                     .iter()
                     .filter_map(|cell| match cell {
@@ -222,6 +241,7 @@ pub(crate) fn insert_tracked(
         // the loop body is effectively synchronous — its awaits resolve
         // immediately — so without an explicit yield a large batch starves
         // the wire task racing a client break on the same connection.
+        env.note_row(row_number);
         if row_number % 256 == 0 {
             env.cancel.check()?;
             if row_number != 0 {
@@ -301,6 +321,8 @@ pub(crate) fn insert_tracked(
         }
         affected += 1;
     }
+    // Deferred checks and statement triggers are not row failures.
+    env.clear_row();
     constraints.finish(txn, &env.cancel)?;
     if let Some(triggers) = &triggers {
         triggers.statement(txn, &table, TriggerTiming::After, TriggerEvent::Insert, &[])?;
@@ -388,19 +410,13 @@ fn check_assignable(
     column: usize,
 ) -> Result<(), DbError> {
     if virtuals.contains(column) {
-        return Err(DbError::Oracle {
-            code: 54017,
-            message: "UPDATE operation disallowed on virtual columns".into(),
-        });
+        return Err(DbError::Rule(trixdb_core::Rule::VirtualColumnWrite(trixdb_core::WriteKind::Update)));
     }
     if catalog
         .column_identity(table.id, &table.columns[column].name)
         .is_some_and(|identity| identity.generation == IdentityGeneration::Always)
     {
-        return Err(DbError::Oracle {
-            code: 32796,
-            message: "cannot update a generated always identity column".into(),
-        });
+        return Err(DbError::Rule(trixdb_core::Rule::IdentityAlwaysWrite(trixdb_core::WriteKind::Update)));
     }
     Ok(())
 }
@@ -511,16 +527,10 @@ impl InsertProgram {
                 InputCell::Omitted | InputCell::DefaultKeyword => None,
             };
             if supplied.is_some() && self.virtuals.contains(index) {
-                return Err(DbError::Oracle {
-                    code: 54013,
-                    message: "INSERT operation disallowed on virtual columns".into(),
-                });
+                return Err(DbError::Rule(trixdb_core::Rule::VirtualColumnWrite(trixdb_core::WriteKind::Insert)));
             }
             if supplied.is_some() && self.always[index] {
-                return Err(DbError::Oracle {
-                    code: 32795,
-                    message: "cannot insert into a generated always identity column".into(),
-                });
+                return Err(DbError::Rule(trixdb_core::Rule::IdentityAlwaysWrite(trixdb_core::WriteKind::Insert)));
             }
             let auto = self.auto.as_ref().filter(|(at, _)| *at == index);
             let generates = |value: &Value| match auto {
@@ -598,9 +608,7 @@ fn insert_target_columns(
             .filter(|index| !table.columns[*index].hidden)
             .ok_or_else(|| DbError::ColumnNotFound(name.clone()))?;
         if out.contains(&index) {
-            return Err(DbError::Constraint(format!(
-                "duplicate INSERT column {name}"
-            )));
+            return Err(DbError::DuplicateColumn(name.clone()));
         }
         out.push(index);
     }
@@ -652,7 +660,7 @@ fn insert_input_rows(
             let mut rows = Vec::with_capacity(values.rows.len());
             for row in &values.rows {
                 if row.content.len() != width {
-                    return Err(insert_arity_error(config, row.content.len(), width));
+                    return Err(insert_arity_error(row.content.len(), width));
                 }
                 let mut cells = Vec::with_capacity(width);
                 for expr in &row.content {
@@ -716,7 +724,7 @@ fn insert_input_rows(
             };
             let (schema, rows, deferred) = collect_planned_maybe_deferred(source, &ctx)?;
             if schema.len() != width {
-                return Err(insert_arity_error(config, schema.len(), width));
+                return Err(insert_arity_error(schema.len(), width));
             }
             let rows = match deferred {
                 Some(deferred) => {
@@ -767,11 +775,10 @@ pub(crate) fn parse_default_expr(sql: &str, config: &SessionConfig) -> Result<Ex
 pub(crate) fn validate_not_null(table: &TableDef, row: &[Value]) -> Result<(), DbError> {
     for (index, column) in table.columns.iter().enumerate() {
         if !column.nullable && row.get(index).is_none_or(Value::is_null) {
-            return Err(DbError::NotNullViolation(format!(
-                "{}.{}",
-                table.qualified_name(),
-                column.name
-            )));
+            return Err(DbError::NotNullViolation(NotNullColumn {
+                description: format!("{}.{}", table.qualified_name(), column.name),
+                column: Some(column.display_spelling().to_string()),
+            }));
         }
     }
     Ok(())
@@ -947,6 +954,7 @@ pub(crate) fn update_tracked(
     }
     let mut affected = 0u64;
     for (visited, located) in rows.into_iter().enumerate() {
+        env.note_row(visited);
         // Same cooperative contract as the insert loop (G): long updates
         // must observe client breaks and must not starve the wire task.
         if visited.is_multiple_of(256) {
@@ -1041,6 +1049,7 @@ pub(crate) fn update_tracked(
             affected += 1;
         }
     }
+    env.clear_row();
     constraints.finish(txn, &env.cancel)?;
     if let Some(triggers) = &triggers {
         triggers.statement(txn, &table, TriggerTiming::After, TriggerEvent::Update, &changed)?;
@@ -1333,26 +1342,8 @@ fn single_write_table(
     Ok((table.as_ref().clone(), table.scope(Some(qualifier))))
 }
 
-fn insert_arity_error(config: &SessionConfig, found: usize, expected: usize) -> DbError {
-    if config.dialect == trixdb_core::Dialect::Oracle {
-        if found < expected {
-            DbError::Oracle {
-                code: 947,
-                message: "not enough values".into(),
-            }
-        } else {
-            DbError::Oracle {
-                code: 913,
-                message: "too many values".into(),
-            }
-        }
-    } else {
-        // ER_WRONG_VALUE_COUNT_ON_ROW.
-        DbError::Mysql {
-            code: 1136,
-            message: "Column count doesn't match value count at row 1".into(),
-        }
-    }
+fn insert_arity_error(found: usize, expected: usize) -> DbError {
+    DbError::ColumnCountMismatch { found, expected }
 }
 
 fn contains_subquery_marker(expr: &BoundExpr) -> bool {
@@ -1999,9 +1990,7 @@ fn resolve_target_columns(
             .filter(|i| !table.columns[*i].hidden)
             .ok_or_else(|| DbError::ColumnNotFound(col_name.clone()))?;
         if !seen.insert(idx) {
-            return Err(DbError::Constraint(format!(
-                "duplicate INSERT column {col_name}"
-            )));
+            return Err(DbError::DuplicateColumn(col_name.clone()));
         }
         out.push(idx);
     }
@@ -2258,12 +2247,7 @@ pub(crate) fn merge_tracked(
                         .filter(|i| !table.columns[*i].hidden)
                         .ok_or_else(|| DbError::ColumnNotFound(col_name.clone()))?;
                     if on_columns.contains(&col_idx) {
-                        return Err(DbError::Oracle {
-                            code: 38104,
-                            message: format!(
-                                "Columns referenced in the ON Clause cannot be updated: {col_name}"
-                            ),
-                        });
+                        return Err(DbError::Rule(trixdb_core::Rule::MergeUpdatesJoinColumn(col_name.to_string())));
                     }
                     check_assignable(env.catalog, &table, &virtuals, col_idx)?;
                     let expr = binder.bind(&assignment.value, &combined_scope)?;
@@ -2313,7 +2297,6 @@ pub(crate) fn merge_tracked(
                 for vrow in &values.rows {
                     if vrow.content.len() != program.target_columns.len() {
                         return Err(insert_arity_error(
-                            config,
                             vrow.content.len(),
                             program.target_columns.len(),
                         ));
@@ -2423,10 +2406,7 @@ pub(crate) fn merge_tracked(
     }
 
     // Execute WHEN MATCHED clauses.
-    let unstable = || DbError::Oracle {
-        code: 30926,
-        message: "unable to get a stable set of rows in the source tables".into(),
-    };
+    let unstable = || DbError::Rule(trixdb_core::Rule::MergeUnstableRows);
     for (t_idx, matched_sources) in target_matches.iter().enumerate() {
       // A target row may be changed by one source row only.
       let mut changed = false;
@@ -2976,7 +2956,6 @@ fn compile_multi_into(
         None => {
             if source_scope.columns.len() != program.target_columns.len() {
                 return Err(insert_arity_error(
-                    config,
                     source_scope.columns.len(),
                     program.target_columns.len(),
                 ));
@@ -2986,7 +2965,6 @@ fn compile_multi_into(
         Some(exprs) => {
             if exprs.len() != program.target_columns.len() {
                 return Err(insert_arity_error(
-                    config,
                     exprs.len(),
                     program.target_columns.len(),
                 ));

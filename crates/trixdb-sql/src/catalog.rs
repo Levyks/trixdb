@@ -1742,17 +1742,20 @@ fn advance_sequence_value(current: Option<i64>, sequence: &SequenceDef) -> Resul
         None => sequence.start,
         Some(value) => value
             .checked_add(sequence.increment)
-            .ok_or_else(|| DbError::Constraint(format!("sequence {} overflow", sequence.name)))?,
+            .ok_or_else(|| DbError::Sequence {
+                name: sequence.name.clone(),
+                fault: trixdb_core::SequenceFault::CounterOverflow,
+            })?,
     };
     if sequence.increment > 0 {
         if let Some(max) = sequence.max_value
             && next > max
         {
             if !sequence.cycle {
-                return Err(DbError::Constraint(format!(
-                    "sequence {} exceeds MAXVALUE",
-                    sequence.name
-                )));
+                return Err(DbError::Sequence {
+                    name: sequence.name.clone(),
+                    fault: trixdb_core::SequenceFault::ExceedsMax,
+                });
             }
             next = sequence.min_value.unwrap_or(1);
         }
@@ -1765,10 +1768,10 @@ fn advance_sequence_value(current: Option<i64>, sequence: &SequenceDef) -> Resul
         && next < min
     {
         if !sequence.cycle {
-            return Err(DbError::Constraint(format!(
-                "sequence {} exceeds MINVALUE",
-                sequence.name
-            )));
+            return Err(DbError::Sequence {
+                name: sequence.name.clone(),
+                fault: trixdb_core::SequenceFault::BelowMin,
+            });
         }
         next = sequence.max_value.unwrap_or(-1);
     }

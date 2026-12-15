@@ -177,7 +177,7 @@ fn undeclared_variable_fails_honestly() {
             && err.to_string().contains("must be declared"),
         "unexpected: {err}"
     );
-    assert_eq!(trixdb_core::codes::oracle(&err), 6550);
+    assert_eq!(trixdb_sql::dialect::oracle::code(&err), 6550);
 }
 
 #[test]

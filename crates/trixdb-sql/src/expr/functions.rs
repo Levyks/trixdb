@@ -653,7 +653,7 @@ pub(super) fn eval_scalar(
             let b = value_to_timestamp_micros(&right, "TIMESTAMP subtraction")?;
             a.checked_sub(b)
                 .map(Value::IntervalDs)
-                .ok_or_else(|| DbError::TypeMismatch("TIMESTAMP subtraction overflow".into()))
+                .ok_or_else(|| DbError::NumericOverflow { operation: "TIMESTAMP subtraction".into() })
         }
     }
 }
@@ -748,7 +748,7 @@ fn eval_trunc(
             number
                 .round_to_scale(digits as i32, RoundingStrategy::ToZero)
                 .map(Value::Decimal)
-                .ok_or_else(|| DbError::TypeMismatch("TRUNC overflow".into()))
+                .ok_or_else(|| DbError::NumericOverflow { operation: "TRUNC".into() })
         }
         Value::Int64(v) => {
             let digits = trunc_digit_count(&second)?;
@@ -1154,7 +1154,7 @@ fn eval_round(
         Value::Decimal(number) => number
             .round_to_scale(digits as i32, RoundingStrategy::MidpointAwayFromZero)
             .map(Value::Decimal)
-            .ok_or_else(|| DbError::TypeMismatch("ROUND overflow".into())),
+            .ok_or_else(|| DbError::NumericOverflow { operation: "ROUND".into() }),
         Value::Int64(v) => {
             if digits >= 0 {
                 return Ok(Value::Int64(v));
@@ -1237,7 +1237,7 @@ fn eval_abs(
         Value::Int64(v) => v
             .checked_abs()
             .map(Value::Int64)
-            .ok_or_else(|| DbError::TypeMismatch("integer ABS overflow".into())),
+            .ok_or_else(|| DbError::NumericOverflow { operation: "integer ABS".into() }),
         Value::Decimal(d) => Ok(Value::Decimal(d.abs())),
         Value::Float64(f) => Ok(Value::Float64(f.abs())),
         other => Err(DbError::TypeMismatch(format!(
@@ -1547,12 +1547,12 @@ fn eval_date_add_days(
     let delta_micros: i128 = match n {
         Value::Int64(days) => i128::from(days)
             .checked_mul(MICROS_PER_DAY)
-            .ok_or_else(|| DbError::TypeMismatch("DATE arithmetic overflow".into()))?,
+            .ok_or_else(|| DbError::NumericOverflow { operation: "DATE arithmetic".into() })?,
         Value::Decimal(days) => {
             days.checked_mul(Decimal::from(MICROS_PER_DAY as i64))
                 .map(|v| v.round_dp_with_strategy(0, RoundingStrategy::MidpointAwayFromZero))
                 .and_then(|v| v.to_i128())
-                .ok_or_else(|| DbError::TypeMismatch("DATE arithmetic overflow".into()))?
+                .ok_or_else(|| DbError::NumericOverflow { operation: "DATE arithmetic".into() })?
         }
         Value::Float64(days) => {
             if !days.is_finite() {
@@ -1565,7 +1565,7 @@ fn eval_date_add_days(
                 || scaled < (i64::MIN as f64)
                 || scaled > (i64::MAX as f64)
             {
-                return Err(DbError::TypeMismatch("DATE arithmetic overflow".into()));
+                return Err(DbError::NumericOverflow { operation: "DATE arithmetic".into() });
             }
             scaled as i128
         }
@@ -1581,7 +1581,7 @@ fn eval_date_add_days(
         i128::from(micros).checked_add(delta_micros)
     }
     .and_then(|v| i64::try_from(v).ok())
-    .ok_or_else(|| DbError::TypeMismatch("DATE arithmetic timestamp out of range".into()))?;
+    .ok_or_else(|| DbError::NumericOverflow { operation: "DATE arithmetic".into() })?;
     Ok(Value::Timestamp(result_micros))
 }
 
@@ -1600,7 +1600,7 @@ fn eval_date_diff_days(
     let diff_micros = i128::from(a) - i128::from(b);
     let days = Decimal::from_i128_with_scale(diff_micros, 0)
         .checked_div(Decimal::from(MICROS_PER_DAY as i64))
-        .ok_or_else(|| DbError::TypeMismatch("DATE subtraction overflow".into()))?;
+        .ok_or_else(|| DbError::NumericOverflow { operation: "DATE subtraction".into() })?;
     Ok(Value::Decimal(days))
 }
 

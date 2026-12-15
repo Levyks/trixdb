@@ -187,10 +187,7 @@ fn bind_query_impl<'t>(
     if sibling_order.is_some()
         && !matches!(query.body.as_ref(), SetExpr::Select(s) if !s.connect_by.is_empty())
     {
-        return Err(DbError::Oracle {
-            code: 976,
-            message: "ORDER SIBLINGS BY requires CONNECT BY".into(),
-        });
+        return Err(DbError::Rule(trixdb_core::Rule::SiblingsWithoutConnectBy));
     }
     binder.sibling_order = sibling_order;
     let carry_input_for_order =
@@ -1158,13 +1155,13 @@ fn validate_grouped_references(
 ) -> Result<(), DbError> {
     for expr in output_exprs {
         if !grouped_expression_valid(expr, group_exprs) {
-            return Err(DbError::Oracle { code: 979, message: "SELECT expression must be grouped or wrapped in an aggregate function".into() });
+            return Err(DbError::Rule(trixdb_core::Rule::SelectNotGrouped));
         }
     }
     if let Some(having) = having
         && !grouped_expression_valid(having, group_exprs)
     {
-        return Err(DbError::Oracle { code: 979, message: "HAVING expression must be grouped or wrapped in an aggregate function".into() });
+        return Err(DbError::Rule(trixdb_core::Rule::HavingNotGrouped));
     }
     Ok(())
 }
@@ -1378,16 +1375,10 @@ fn bind_path(
         _ => Vec::new(),
     };
     let [value, separator] = args[..] else {
-        return Err(DbError::Oracle {
-            code: 909,
-            message: "invalid number of arguments to SYS_CONNECT_BY_PATH".into(),
-        });
+        return Err(DbError::Rule(trixdb_core::Rule::SysConnectByPathArguments));
     };
     let BoundExpr::Literal(Value::Varchar(separator)) = binder.bind(separator, scope)? else {
-        return Err(DbError::Oracle {
-            code: 30003,
-            message: "the SYS_CONNECT_BY_PATH separator must be a literal".into(),
-        });
+        return Err(DbError::Rule(trixdb_core::Rule::SysConnectByPathSeparator));
     };
     Ok(HierarchyPath::Path(binder.bind(value, scope)?, separator))
 }
@@ -1755,10 +1746,7 @@ fn bind_lateral_join<'t>(
         && !alias.columns.is_empty()
     {
         if alias.columns.len() != right_schema.len() {
-            return Err(DbError::Oracle {
-                code: 32038,
-                message: "number of column names does not match the query".into(),
-            });
+            return Err(DbError::Rule(trixdb_core::Rule::AliasColumnCount));
         }
         for (column, name) in right_schema.iter_mut().zip(&alias.columns) {
             column.name = normalize_ident(&name.name, dialect);
@@ -2067,10 +2055,7 @@ fn bind_table_factor<'t>(
             && !alias.columns.is_empty()
         {
             if alias.columns.len() != inner.output_schema.len() {
-                return Err(DbError::Oracle {
-                    code: 32038,
-                    message: "number of column names does not match the query".into(),
-                });
+                return Err(DbError::Rule(trixdb_core::Rule::AliasColumnCount));
             }
             for (column, name) in inner.output_schema.iter_mut().zip(&alias.columns) {
                 column.name = normalize_ident(&name.name, ctx.config.dialect);

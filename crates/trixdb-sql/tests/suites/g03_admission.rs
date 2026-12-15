@@ -63,7 +63,7 @@ fn is_read_only_session(error: &DbError) -> bool {
 }
 
 fn is_read_only_transaction(error: &DbError) -> bool {
-    matches!(error, DbError::Oracle { code: 1456, .. })
+    matches!(error, DbError::ReadOnlyTransaction)
 }
 
 /// Whether the session has no open transaction: `SET TRANSACTION` is only
@@ -828,7 +828,7 @@ fn execute_grants_survive_reopen_follow_revoke_and_drop() {
         // revoke of one that was never made says so.
         assert!(matches!(
             fail(&mut admin, "GRANT EXECUTE ON hr.nothing TO bob"),
-            DbError::Oracle { code: 4042, .. }
+            DbError::ProgramUnitNotFound(_)
         ));
         assert!(matches!(
             fail(&mut admin, "REVOKE EXECUTE ON hr.one FROM bob"),
@@ -902,7 +902,7 @@ fn a_dropped_user_takes_its_stored_units_and_their_grants_with_it() {
     assert_eq!(count(&mut bob, "SELECT hr.who() FROM dual"), 1);
     // Left behind, hr's unit would run unrestricted without a principal.
     let error = fail(&mut admin, "DROP USER hr");
-    assert!(matches!(error, DbError::Constraint(_)), "{error:?}");
+    assert!(matches!(error, DbError::Oracle { code: 1922, .. }), "{error:?}");
     run(&mut admin, "DROP USER hr CASCADE");
     // The unit is gone, not merely refused: a user of that name who comes
     // back owns nothing...
@@ -1021,7 +1021,7 @@ fn a_trigger_refuses_ddl_and_transaction_control_before_any_effect() {
         let mut session = engine.login(config("BOB")).unwrap();
         let error = fail(&mut session, "INSERT INTO scott.emp VALUES (50, 1)");
         assert!(
-            matches!(error, DbError::Oracle { code: 4092, .. }),
+            matches!(error, DbError::Rule(trixdb_core::Rule::TransactionControlInTrigger(_))),
             "{name}: {error:?}"
         );
         session.rollback().unwrap();
@@ -1119,9 +1119,9 @@ fn a_definer_unit_reads_the_dictionary_with_its_owners_visibility() {
     run(&mut admin, "GRANT CREATE SESSION TO bob");
     run(&mut admin, "GRANT EXECUTE ON hr.visible TO bob");
     let error = fail(&mut bob, "SELECT hr.visible() FROM dual");
-    assert!(insufficient(&error, "no longer"), "{error:?}");
+    assert!(matches!(error, DbError::Identity(trixdb_core::IdentityFault::PrincipalGone { .. })), "{error:?}");
     let error = fail(&mut bob, "SELECT 1 FROM dual");
-    assert!(insufficient(&error, "no longer"), "{error:?}");
+    assert!(matches!(error, DbError::Identity(trixdb_core::IdentityFault::PrincipalGone { .. })), "{error:?}");
     // A fresh session of the new BOB works.
     let mut again = engine.login(config("BOB")).unwrap();
     assert_eq!(number(&mut again, "SELECT hr.visible() FROM dual"), 1);
@@ -1299,7 +1299,7 @@ fn a_restricted_creator_cannot_put_code_in_a_schema_without_a_principal() {
         "CREATE OR REPLACE TRIGGER scott.sneaky AFTER INSERT ON scott.emp FOR EACH ROW BEGIN NULL; END;",
     ] {
         let error = fail(&mut bob, sql);
-        assert!(matches!(error, DbError::Oracle { code: 1918, .. }), "{sql}: {error:?}");
+        assert!(matches!(error, DbError::UnknownPrincipal(_)), "{sql}: {error:?}");
     }
     // A schema that is a created user is fine, and the embedded owner may
     // still create units in its own schema.

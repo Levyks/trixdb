@@ -227,12 +227,25 @@ fn timestamp_naive(micros: i64) -> Result<NaiveDateTime> {
         .ok_or_else(|| Error::DataConversionError(format!("timestamp out of range: {micros}us")))
 }
 
+/// The Oracle protocol error for a condition raised while executing.
 pub(crate) fn db_error(error: trixdb_core::DbError) -> Error {
+    db_fault(error, trixdb_core::FaultContext::default())
+}
+
+/// The Oracle protocol error for a condition surfaced in `context`. The
+/// number and text come from the Oracle renderer; nothing here chooses them.
+pub(crate) fn db_fault(error: trixdb_core::DbError, context: trixdb_core::FaultContext) -> Error {
+    let diagnostic = trixdb_sql::dialect::oracle::diagnose(&error, &context, &Default::default());
     Error::Ora {
-        code: trixdb_core::codes::oracle(&error),
-        message: error.to_string(),
+        code: diagnostic.code,
+        message: diagnostic.text,
         position: None,
     }
+}
+
+/// An error mapper for one request phase.
+pub(crate) fn in_phase(phase: trixdb_core::Phase) -> impl Fn(trixdb_core::DbError) -> Error + Copy {
+    move |error| db_fault(error, trixdb_core::FaultContext::in_phase(phase))
 }
 
 #[cfg(test)]
@@ -331,5 +344,22 @@ mod tests {
             error.to_string().contains("NUMBER out of Oracle range"),
             "unexpected error message: {error}"
         );
+    }
+}
+
+/// The Oracle protocol error for a failed batch. Number and text come from the
+/// Oracle renderer with the failing row in the fault context.
+///
+/// tnswire's `Error::Ora` has no field for the batch-error row offset, so the
+/// zero-based row is appended to the rendered text until the contract gains
+/// one (needed hook: `Error::Ora { batch_row: Option<u32> }` mapped to the
+/// batch-error offset of the response).
+pub(crate) fn batch_failure_error(failure: &trixdb_sql::prepared::BatchFailure) -> Error {
+    let fault = failure.fault();
+    let diagnostic = trixdb_sql::dialect::oracle::render(&fault, &Default::default());
+    Error::Ora {
+        code: diagnostic.code,
+        message: format!("{} (batch row {})", diagnostic.text, failure.row),
+        position: None,
     }
 }

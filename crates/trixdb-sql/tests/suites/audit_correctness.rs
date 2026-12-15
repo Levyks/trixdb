@@ -103,7 +103,7 @@ fn order_by_non_projected_input_column_preserves_projection_shape() {
         matches!(err, DbError::DistinctOrderByNotSelected(_)),
         "DISTINCT ORDER BY must reference a projected expression, got {err:?}"
     );
-    assert_eq!(trixdb_core::codes::oracle(&err), 1791);
+    assert_eq!(trixdb_sql::dialect::oracle::code(&err), 1791);
 }
 
 #[test]
@@ -261,7 +261,7 @@ fn group_by_rejects_non_grouped_non_aggregate_references() {
     ] {
         let err = session.execute(sql, &[]).unwrap_err();
         assert!(
-            matches!(err, DbError::Oracle { code: 979, .. }),
+            matches!(err, DbError::Rule(trixdb_core::Rule::SelectNotGrouped | trixdb_core::Rule::HavingNotGrouped)),
             "{sql}: expected ORA-00979, got {err:?}"
         );
     }

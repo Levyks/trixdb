@@ -1,0 +1,152 @@
+//! Constructors for conditions that exist in the Oracle language only and are
+//! raised by Oracle-language code: Oracle DDL, PL/SQL, session statements and
+//! account management. The result is the frontend-owned raw
+//! [`DbError::Oracle`]: the Oracle renderer passes it through and the MySQL
+//! renderer wraps it in a defined generic error.
+//!
+//! Shared modules (constraints, DML, binder, planner, evaluator, executor)
+//! must not call these: a condition they detect is a structured [`DbError`]
+//! variant that each renderer maps. A repository test enforces this.
+
+use trixdb_core::DbError;
+
+fn ora(code: u32, message: impl Into<String>) -> DbError {
+    DbError::Oracle {
+        code,
+        message: message.into(),
+    }
+}
+
+
+
+
+
+
+
+// Session and storage objects.
+pub fn recursive_sql_depth(limit: usize) -> DbError {
+    ora(36, format!("maximum number of recursive SQL levels ({limit}) exceeded"))
+}
+pub fn set_transaction_not_first() -> DbError {
+    ora(1453, "SET TRANSACTION must be first statement of transaction")
+}
+pub fn materialized_view_missing(schema: &str, object: &str) -> DbError {
+    ora(23401, format!("materialized view \"{schema}\".\"{object}\" does not exist"))
+}
+
+// Oracle-only DDL rules.
+pub fn virtual_column_impure() -> DbError {
+    ora(54002, "only pure functions can be specified in a virtual column expression")
+}
+pub fn view_column_alias() -> DbError {
+    ora(998, "must name this expression with a column alias")
+}
+pub fn mandatory_column_needs_empty_table() -> DbError {
+    ora(1758, "table must be empty to add mandatory (NOT NULL) column")
+}
+pub fn column_in_multicolumn_constraint() -> DbError {
+    ora(12991, "column is referenced in a multi-column constraint")
+}
+pub fn set_unused_primary_key_column() -> DbError {
+    ora(12988, "cannot set unused column that is part of primary key")
+}
+pub fn modify_datatype_needs_empty_column() -> DbError {
+    ora(1439, "column to be modified must be empty to change datatype")
+}
+pub fn enable_constraint_null_values() -> DbError {
+    ora(2296, "cannot enable constraint - null values found")
+}
+pub fn rename_other_schema() -> DbError {
+    ora(14047, "ALTER TABLE RENAME may not specify a different schema")
+}
+pub fn package_without_specification(package: &str) -> DbError {
+    ora(4067, format!("package {package} has no specification"))
+}
+pub fn trigger_type_for_object(on_view: bool) -> DbError {
+    if on_view {
+        ora(25001, "cannot create this trigger type on views")
+    } else {
+        ora(25000, "INSTEAD OF triggers may only be defined on views")
+    }
+}
+pub fn cascade_required(user: &str) -> DbError {
+    ora(1922, format!("CASCADE must be specified to drop user {user}"))
+}
+pub fn statistics_unavailable(schema: &str, name: &str) -> DbError {
+    ora(
+        20000,
+        format!(
+            "Unable to analyze TABLE \"{schema}\".\"{name}\", insufficient privileges or does not exist"
+        ),
+    )
+}
+
+// PL/SQL runtime and compile conditions. These exist only in the Oracle
+// procedural language; named exceptions map to the numbers below.
+pub fn application_error(code: u32, message: impl Into<String>) -> DbError {
+    ora(code, message)
+}
+pub fn application_error_out_of_range(code: i64) -> DbError {
+    ora(
+        21000,
+        format!("error number argument to raise_application_error of {code} is out of range"),
+    )
+}
+pub fn buffer_overflow(limit: usize) -> DbError {
+    ora(20000, format!("ORU-10027: buffer overflow, limit of {limit} bytes"))
+}
+pub fn metadata_object_not_found(kind: &str, schema: &str, name: &str) -> DbError {
+    ora(
+        31603,
+        format!("object \"{name}\" of type {kind} not found in schema \"{schema}\""),
+    )
+}
+pub fn not_a_valid_subprogram(name: &str) -> DbError {
+    ora(6576, format!("not a valid function or procedure name: {name}"))
+}
+pub fn plsql_value_error(detail: impl std::fmt::Display) -> DbError {
+    ora(6502, format!("PL/SQL: numeric or value error{detail}"))
+}
+pub fn plsql_null_assigned_to_not_null() -> DbError {
+    ora(6502, "PL/SQL: numeric or value error: NULL cannot be assigned to a NOT NULL variable")
+}
+pub fn plsql_null_dynamic_sql(what: &str) -> DbError {
+    ora(6502, format!("{what} is NULL"))
+}
+pub fn case_not_found() -> DbError {
+    ora(6592, "CASE not found while executing CASE statement")
+}
+pub fn invalid_cursor(message: impl Into<String>) -> DbError {
+    ora(1001, message)
+}
+pub fn cursor_already_open(message: impl Into<String>) -> DbError {
+    ora(6511, message)
+}
+pub fn no_data_found() -> DbError {
+    ora(1403, "no data found")
+}
+pub fn too_many_rows() -> DbError {
+    ora(1422, "exact fetch returns more than requested number of rows")
+}
+pub fn invalid_current_row() -> DbError {
+    ora(1410, "invalid ROWID / no current row for WHERE CURRENT OF")
+}
+pub fn user_exception_with_code(code: u32, name: &str) -> DbError {
+    ora(code, format!("user-defined exception ({name})"))
+}
+pub fn unhandled_user_exception(name: &str) -> DbError {
+    ora(6510, format!("PL/SQL: unhandled user-defined exception ({name})"))
+}
+pub fn function_returned_without_value() -> DbError {
+    ora(6503, "PL/SQL: Function returned without value")
+}
+pub fn subprogram_nesting_depth() -> DbError {
+    ora(6512, "PL/SQL: maximum subprogram nesting depth exceeded")
+}
+/// A PLS-nnnnn compile diagnostic, reported under ORA-06550.
+pub fn pls_error(message: impl Into<String>) -> DbError {
+    ora(6550, message)
+}
+pub fn invalid_number_exception() -> DbError {
+    ora(1722, "invalid number")
+}

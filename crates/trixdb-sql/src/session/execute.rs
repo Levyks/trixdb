@@ -82,6 +82,9 @@ pub(crate) struct StatementEnv<'a> {
     pub(crate) rc_retry: std::sync::Arc<std::sync::atomic::AtomicBool>,
     /// Nesting of trigger bodies that issued DML which fired further triggers.
     pub(crate) trigger_depth: std::cell::Cell<usize>,
+    /// Zero-based row the statement's own DML loop was processing when it
+    /// failed; fresh for every attempt.
+    pub(crate) fault_row: std::cell::Cell<Option<u64>>,
 }
 
 impl<'a> StatementEnv<'a> {
@@ -99,6 +102,7 @@ impl<'a> StatementEnv<'a> {
             snapshot_seq: self.snapshot_seq,
             rc_retry: std::sync::Arc::clone(&self.rc_retry),
             trigger_depth: std::cell::Cell::new(self.trigger_depth.get()),
+            fault_row: std::cell::Cell::new(None),
         }
     }
 }
@@ -125,10 +129,7 @@ impl crate::trigger::TriggerDriver for SessionTriggers<'_, '_> {
         const MAX_DEPTH: usize = 32;
         let depth = self.env.trigger_depth.get();
         if depth >= MAX_DEPTH {
-            return Err(DbError::Oracle {
-                code: 36,
-                message: format!("maximum number of recursive SQL levels ({MAX_DEPTH}) exceeded"),
-            });
+            return Err(crate::dialect::oracle::raise::recursive_sql_depth(MAX_DEPTH));
         }
         self.env.trigger_depth.set(depth + 1);
         // A trigger body always runs with the rights of the schema that owns
@@ -266,6 +267,7 @@ impl Session {
         sql: &str,
         binds: &[Value],
     ) -> Result<crate::prepared::Execution, DbError> {
+        self.begin_call();
         // Anonymous PL/SQL blocks route to the procedural executor before any
         // SQL parsing â€” DECLARE/BEGIN never reach sqlparser. Oracle dialect
         // only; the detection is lexical (first significant word).
@@ -359,6 +361,7 @@ impl Session {
         sql: &str,
         binds: &[Value],
     ) -> Result<crate::prepared::QueryCursor, DbError> {
+        self.begin_call();
         let (text, parsed, eff_binds) = self.prepare_execution_with_norm(sql, binds)?;
         if !matches!(parsed.statement, Statement::Query(_)) {
             return Err(DbError::Unsupported(format!(
@@ -555,6 +558,9 @@ impl Session {
         // generation.
         // A statement inside a PL/SQL block shares the block's generation.
         let in_block = self.block_cancel.is_some();
+        if !in_block {
+            self.last_fault_row = None;
+        }
         let (cancel, slot_guard) = match &self.block_cancel {
             Some(cancel) => (cancel.clone(), CancelSlotGuard(None)),
             None => {
@@ -603,7 +609,7 @@ impl Session {
             }
             Statement::ReleaseSavepoint { name } => {
                 let txn = self.txn.as_mut().ok_or_else(|| {
-                    DbError::Constraint(format!("savepoint {} does not exist", name.value))
+                    DbError::SavepointMissing(name.value.clone())
                 })?;
                 txn.release_savepoint(&name.value)?;
                 return Ok(StatementOutput::Done(DoneOutput::Affected(0)));
@@ -614,10 +620,7 @@ impl Session {
             }
             Statement::Set(sqlparser::ast::Set::SetTransaction { modes, .. }) => {
                 if self.txn.is_some() {
-                    return Err(DbError::Oracle {
-                        code: 1453,
-                        message: "SET TRANSACTION must be first statement of transaction".into(),
-                    });
+                    return Err(crate::dialect::oracle::raise::set_transaction_not_first());
                 }
                 let mut requested_iso: Option<IsolationLevel> = None;
                 let mut read_only = false;
@@ -903,24 +906,27 @@ impl Session {
                 self.note(AdmissionEvent::FirstEffect);
             }
             let mut newly_compiled_template: Option<Option<Arc<CompiledQueryTemplate>>> = None;
+            let mut failed_row = None;
             let result = {
                 let txn = self.txn.as_mut().expect("transaction ensured");
                 let snapshot_seq = txn.snapshot_seq();
                 let sequence_currval = &mut self.sequence_currval;
                 let pending_stat_churn = &self.pending_stat_churn;
-                Self::execute_statement(
-                    &StatementEnv {
-                        engine: &self.engine,
-                        config: &self.config,
-                        catalog: &pinned,
-                        catalog_pin: &pinned,
-                        cancel: cancel.clone(),
-                        pending_stat_churn,
-                        read_committed: is_read_committed,
-                        snapshot_seq,
-                        rc_retry: std::sync::Arc::clone(&rc_retry),
-                        trigger_depth: std::cell::Cell::new(0),
-                    },
+                let env = StatementEnv {
+                    engine: &self.engine,
+                    config: &self.config,
+                    catalog: &pinned,
+                    catalog_pin: &pinned,
+                    cancel: cancel.clone(),
+                    pending_stat_churn,
+                    read_committed: is_read_committed,
+                    snapshot_seq,
+                    rc_retry: std::sync::Arc::clone(&rc_retry),
+                    trigger_depth: std::cell::Cell::new(0),
+                    fault_row: std::cell::Cell::new(None),
+                };
+                let outcome = Self::execute_statement(
+                    &env,
                     authorized,
                     txn,
                     sequence_currval,
@@ -935,7 +941,9 @@ impl Session {
                         instr: &self.instrumentation,
                     },
                     &mut stmt_churn,
-                )
+                );
+                failed_row = env.fault_row.take();
+                outcome
             };
             let result = result.and_then(|value| {
                 if is_read_committed {
@@ -947,6 +955,11 @@ impl Session {
                 }
                 Ok(value)
             });
+            // The row belongs to the attempt that ended the statement: a
+            // restart that later succeeds, or a nested statement, leaves none.
+            if !in_block {
+                self.last_fault_row = if result.is_err() { failed_row } else { None };
+            }
             if compile_template && let Some(compiled_tpl) = newly_compiled_template {
                 self.text_cache
                     .set_logical_template(sql, pinned.generation(), &self.config.schema, compiled_tpl);
@@ -997,7 +1010,7 @@ impl Session {
                                 error,
                                 DbError::CommitOutcomeUnknown { .. } | DbError::RecoveryRequired(_)
                             ) {
-                                self.invalidated = true;
+                                self.mark_invalidated(error);
                             }
                             return Err(ddl_commit.expect_err("error branch"));
                         }
@@ -1065,7 +1078,11 @@ impl Session {
                         return Err(error);
                     }
                     if autocommit_active {
+                        // The rollback is an entry point of its own and
+                        // clears the row; this failure's row survives it.
+                        let row = self.last_fault_row;
                         self.rollback()?;
+                        self.last_fault_row = row;
                         return Err(error);
                     }
                     match txn.rollback_statement_frame(frame_token) {
@@ -1124,6 +1141,7 @@ impl Session {
         stmt: &crate::prepared::Prepared,
         args: &[Value],
     ) -> Result<crate::prepared::Execution, DbError> {
+        self.begin_call();
         self.repair_pending_statement()?;
         self.execute_prepared_inner(stmt, args)
     }
@@ -1141,13 +1159,13 @@ impl Session {
     fn validate_handle_identity(&self, stmt: &crate::prepared::Prepared) -> Result<(), DbError> {
         let compiled = &stmt.inner;
         if !Arc::ptr_eq(&compiled.engine, &self.engine.inner) {
-            return Err(DbError::Internal(
+            return Err(DbError::WrongEngine(
                 "prepared statement belongs to a different engine; forked template children and other databases must prepare their own handles".into(),
             ));
         }
         if compiled.fingerprint != crate::prepared::ContextFingerprint::from_config(&self.config) {
-            return Err(DbError::Unsupported(
-                "prepared statement was compiled under a different session context (dialect, schema, empty-string or date/timestamp format policy); re-prepare it".into(),
+            return Err(DbError::StaleStatement(
+                trixdb_core::StaleReason::ContextChanged,
             ));
         }
         Ok(())
@@ -1163,10 +1181,12 @@ impl Session {
             .map(|pin| pin.generation())
             .unwrap_or_else(|| self.engine.inner.catalog.generation());
         if compiled.generation != pinned_generation {
-            return Err(DbError::Internal(format!(
-                "stale prepared statement: compiled at catalog generation {} but the transaction pins {}; re-prepare and re-describe",
-                compiled.generation, pinned_generation
-            )));
+            return Err(DbError::StaleStatement(
+                trixdb_core::StaleReason::CatalogChanged {
+                    compiled: compiled.generation,
+                    pinned: pinned_generation,
+                },
+            ));
         }
         Ok(())
     }
@@ -1248,6 +1268,7 @@ impl Session {
         stmt: &crate::prepared::Prepared,
         rows: &[Vec<Value>],
     ) -> Result<crate::prepared::MutationResult, crate::prepared::BatchFailure> {
+        self.begin_call();
         use crate::prepared::StatementKind;
         if !matches!(stmt.describe().kind, StatementKind::Mutation) {
             return Err(crate::prepared::BatchFailure {
@@ -1949,8 +1970,8 @@ impl Session {
         let catalog_state = env.catalog;
         // Execution requires the token of the cut it runs on.
         if !authorized.covers(catalog_state) {
-            return Err(DbError::Internal(
-                "statement was authorized against a different catalog cut".into(),
+            return Err(DbError::StaleStatement(
+                trixdb_core::StaleReason::CutMismatch,
             ));
         }
         // Statement-level read consistency (P3.1.3): scan operators read one
@@ -1968,6 +1989,7 @@ impl Session {
             snapshot_seq: env.snapshot_seq,
             retry_flag: Some(env.rc_retry.as_ref()),
             triggers: Some(&triggers),
+            fault_row: (env.trigger_depth.get() == 0).then_some(&env.fault_row),
             rights: authorized.context(),
         };
         match parsed.extension.as_deref() {
@@ -2915,9 +2937,9 @@ fn instead_of_insert(
     let mut affected = 0u64;
     for values in source_rows {
         if values.len() != targets.len() {
-            return Err(DbError::Oracle {
-                code: 913,
-                message: "too many values".into(),
+            return Err(DbError::ColumnCountMismatch {
+                found: values.len(),
+                expected: targets.len(),
             });
         }
         let mut image: Vec<(String, Value)> = view

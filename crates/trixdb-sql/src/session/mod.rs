@@ -304,6 +304,8 @@ impl Engine {
             admission_recorder: None,
             txn_scope: TxnScope::Idle,
             invalidated: false,
+            invalidated_batch: None,
+            last_fault_row: None,
             namespace_ensured: None,
             pinned_catalog: None,
             cancel_handle: trixdb_core::cancel::CancelHandle::default(),
@@ -772,6 +774,11 @@ pub struct Session {
     /// invalidated session rejects everything â€” there is no automatic retry,
     /// because retrying could double-apply the uncertain writes.
     pub(super) invalidated: bool,
+    /// Batch id of the ambiguous commit that invalidated the session.
+    pub(super) invalidated_batch: Option<u64>,
+    /// Zero-based row at which the last statement failed, if its own
+    /// multi-row loop knew it. Reset when the next statement starts.
+    pub(super) last_fault_row: Option<u64>,
     pub(super) sequence_currval: crate::seqproj::SequenceCurrval,
     /// The current transaction is a private DDL transaction started after
     /// the Oracle implicit precommit (E1). This marker never grants any
@@ -859,6 +866,22 @@ impl Drop for CancelSlotGuard {
 }
 
 impl Session {
+    /// Where the most recent statement failed, as far as its own multi-row
+    /// loop knew: the phase and the zero-based row. Valid until the next
+    /// statement starts; a servers reads it while it still holds the session
+    /// and hands it to a renderer together with the error.
+    /// Entry of every public statement-running call: whatever the call
+    /// returns, it must not carry the previous failure's row.
+    pub(super) fn begin_call(&mut self) {
+        self.last_fault_row = None;
+    }
+
+    pub fn last_fault_context(&self) -> trixdb_core::FaultContext {
+        let mut context = trixdb_core::FaultContext::in_phase(trixdb_core::Phase::Execute);
+        context.row = self.last_fault_row;
+        context
+    }
+
     pub fn config(&self) -> &SessionConfig {
         &self.config
     }

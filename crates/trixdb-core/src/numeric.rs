@@ -24,9 +24,8 @@ use crate::{DataType, DbError, Decimal, NumberError, Value};
 pub fn parse_exact_decimal(text: &str) -> Result<Decimal, DbError> {
     let text = text.trim();
     text.parse::<Decimal>().map_err(|error| match error {
-        NumberError::Invalid => DbError::Oracle {
-            code: 1722,
-            message: format!("invalid number `{text}`"),
+        NumberError::Invalid => DbError::InvalidNumber {
+            text: text.to_string(),
         },
         NumberError::Precision | NumberError::Range => DbError::Syntax(format!(
             "decimal input `{text}` has nonzero digits outside the exact domain"

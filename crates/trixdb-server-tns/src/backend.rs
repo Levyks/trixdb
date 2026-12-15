@@ -80,9 +80,7 @@ impl<R: AsyncRuntime> TrixdbBackendFactory<R> {
             }
             _ => {
                 return Err(crate::convert::db_error(
-                    trixdb_core::DbError::InsufficientPrivileges(
-                        "login carries no verified identity for this listener".into(),
-                    ),
+                    trixdb_core::DbError::Identity(trixdb_core::IdentityFault::Unauthenticated),
                 ));
             }
         };

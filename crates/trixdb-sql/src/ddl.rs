@@ -12,7 +12,10 @@ use sqlparser::dialect::OracleDialect;
 use sqlparser::keywords::Keyword;
 use sqlparser::parser::Parser;
 use sqlparser::tokenizer::{Token, TokenWithSpan, Tokenizer};
-use trixdb_core::{DataType, DbError, PartitionMeta, PartitionSpec, Row, Value};
+use trixdb_core::{
+    ConstraintAction, DataType, DbError, ObjectKind, PartitionMeta, PartitionSpec, ReferencedTarget,
+    Row, SequenceFault, Value,
+};
 use trixdb_storage::key_codec;
 use trixdb_storage::{FrozenReadView, Storage, Transaction};
 
@@ -27,8 +30,9 @@ use crate::catalog::{
     persist_sequence, persist_synonym, persist_table, persist_table_comment, persist_table_extras,
     persist_view, read_sequence_state, scan_partitions, write_partition_bucket_guard,
 };
-use trixdb_core::Dialect;
 use crate::config::SessionConfig;
+use crate::dialect::oracle::raise;
+use trixdb_core::Dialect;
 use crate::constraints::{Declared, referencing};
 use crate::expr::{Binder, Scope};
 use crate::ident::normalize_ident;
@@ -178,9 +182,7 @@ pub fn create_table_with_hints(
             .iter()
             .any(|column: &ColumnDef| column.name == column_name)
         {
-            return Err(DbError::TableAlreadyExists(format!(
-                "duplicate column {column_name}"
-            )));
+            return Err(DbError::ColumnAlreadyExists(column_name.to_string()));
         }
         let data_type = convert_data_type(&ast_column.data_type, config.dialect)?;
         let mut nullable = true;
@@ -194,9 +196,7 @@ pub fn create_table_with_hints(
                 ColumnOption::NotNull => nullable = false,
                 ColumnOption::Default(expr) => {
                     if has_identity || has_virtual {
-                        return Err(DbError::Constraint(
-                            "DEFAULT cannot be combined with GENERATED/IDENTITY column".into(),
-                        ));
+                        return Err(DbError::Rule(trixdb_core::Rule::DefaultWithGenerated));
                     }
                     // Parameters are rejected in stored defaults for the same
                     // reason as in stored views: the serialized text is
@@ -217,9 +217,7 @@ pub fn create_table_with_hints(
                     ..
                 } => {
                     if default_sql.is_some() {
-                        return Err(DbError::Constraint(
-                            "DEFAULT cannot be combined with GENERATED/IDENTITY column".into(),
-                        ));
+                        return Err(DbError::Rule(trixdb_core::Rule::DefaultWithGenerated));
                     }
                     if let Some(expr) = generation_expr {
                         if matches!(generation_expr_mode, Some(GeneratedExpressionMode::Stored)) {
@@ -445,9 +443,7 @@ pub fn create_table_with_hints(
         0 => Vec::new(),
         1 => pk_sets.remove(0),
         _ => {
-            return Err(DbError::Constraint(
-                "multiple PRIMARY KEY constraints".into(),
-            ));
+            return Err(DbError::PrimaryKeyExists);
         }
     };
     for index in &primary_key {
@@ -693,10 +689,7 @@ fn validate_virtual_expr(
     let _ = visit_expressions(expr, |node| {
         match node {
             Expr::Subquery(_) | Expr::Exists { .. } | Expr::InSubquery { .. } => {
-                failure = Some(DbError::Oracle {
-                    code: 2251,
-                    message: "subquery not allowed here".into(),
-                });
+                failure = Some(DbError::Rule(trixdb_core::Rule::CheckSubquery));
             }
             Expr::Function(_) | Expr::Identifier(_) => {
                 let text = node.to_string().to_ascii_uppercase();
@@ -710,10 +703,7 @@ fn validate_virtual_expr(
                         | "LOCALTIMESTAMP"
                         | "USER"
                 ) {
-                    failure = Some(DbError::Oracle {
-                        code: 54002,
-                        message: "only pure functions can be specified in a virtual column expression".into(),
-                    });
+                    failure = Some(raise::virtual_column_impure());
                 }
             }
             _ => {}
@@ -944,10 +934,7 @@ pub fn create_table_as_select(
                     Dialect::MySql => meta.name.clone(),
                 };
                 if col_name.is_empty() {
-                    return Err(DbError::Oracle {
-                        code: 998,
-                        message: "must name this expression with a column alias".into(),
-                    });
+                    return Err(raise::view_column_alias());
                 }
                 (
                     col_name,
@@ -958,9 +945,7 @@ pub fn create_table_as_select(
                 )
             };
         if columns.iter().any(|c: &ColumnDef| c.name == col_name) {
-            return Err(DbError::Constraint(format!(
-                "duplicate column name {col_name}"
-            )));
+            return Err(DbError::ColumnAlreadyExists(col_name.to_string()));
         }
         let mut col = ColumnDef::visible(col_name, data_type, nullable);
         col.spelling = spelling;
@@ -1027,9 +1012,7 @@ pub fn create_table_as_select(
         0 => Vec::new(),
         1 => pk_sets.remove(0),
         _ => {
-            return Err(DbError::Constraint(
-                "multiple PRIMARY KEY constraints".into(),
-            ));
+            return Err(DbError::PrimaryKeyExists);
         }
     };
     for index in &primary_key {
@@ -1206,7 +1189,7 @@ pub fn create_table_as_select(
                             "{}.{}",
                             table.qualified_name(),
                             col.name
-                        )));
+                        ).into()));
                     }
                     phys_row.push(val);
                 }
@@ -1430,9 +1413,7 @@ pub fn create_view(
             }
         });
         if !seen.insert(column_name.clone()) {
-            return Err(DbError::Constraint(format!(
-                "duplicate view column name {column_name}"
-            )));
+            return Err(DbError::ColumnAlreadyExists(column_name.to_string()));
         }
         let mut column = ColumnDef::visible(column_name.clone(), runtime.data_type.clone(), runtime.nullable);
         if mysql_inferred && runtime.name != column_name {
@@ -1530,9 +1511,7 @@ fn reject_zoned_key(
     mut key: impl Iterator<Item = usize>,
 ) -> Result<(), DbError> {
     if key.any(|idx| matches!(columns[idx].data_type, DataType::TimestampTz { .. })) {
-        return Err(DbError::Constraint(
-            "a TIMESTAMP WITH TIME ZONE column cannot be unique or a primary key".into(),
-        ));
+        return Err(DbError::Rule(trixdb_core::Rule::ZonedKey));
     }
     Ok(())
 }
@@ -1571,9 +1550,7 @@ pub fn create_index(
         if create.if_not_exists {
             return Ok(None);
         }
-        return Err(DbError::TableAlreadyExists(format!(
-            "index {schema}.{index_name}"
-        )));
+        return Err(DbError::IndexAlreadyExists(format!("{schema}.{index_name}")));
     }
     let mut lowered_columns = create.columns.clone();
     let mut extras = catalog.table_extras(table.id).cloned().unwrap_or_default();
@@ -1666,7 +1643,7 @@ pub fn create_index(
                 return Err(DbError::UniqueViolation(format!(
                     "existing rows violate unique index {}",
                     index.name
-                )));
+                ).into()));
             }
         }
         let pk_values = table.pk_values(&row.values);
@@ -1938,9 +1915,10 @@ pub fn truncate_table_partitions(
         .iter()
         .any(|(child, _)| child.id != table.id)
     {
-        return Err(DbError::Oracle {
-            code: 2266,
-            message: "unique/primary keys in table referenced by enabled foreign keys".into(),
+        return Err(DbError::ReferencedKeyInUse {
+            target: ReferencedTarget::Truncate,
+            name: table.display_spelling().to_string(),
+            referencing: None,
         });
     }
 
@@ -1985,39 +1963,24 @@ pub fn drop_object(
                     if if_exists {
                         continue;
                     }
-                    if config.dialect == trixdb_core::Dialect::MySql {
-                        // ER_BAD_TABLE_ERROR.
-                        return Err(DbError::Mysql {
-                            code: 1051,
-                            message: format!(
-                                "Unknown table '{}.{}'",
-                                schema.to_lowercase(),
-                                object_name.to_lowercase()
-                            ),
-                        });
-                    }
-                    return Err(DbError::TableNotFound(format!("{schema}.{object_name}")));
+                    return Err(DbError::DropTargetMissing {
+                        kind: if matches!(object_type, ObjectType::MaterializedView) {
+                            ObjectKind::MaterializedView
+                        } else {
+                            ObjectKind::Table
+                        },
+                        name: format!("{schema}.{object_name}"),
+                    });
                 };
                 for (child, _) in referencing(catalog, &table) {
                     if child.id == table.id {
                         continue;
                     }
-                    if config.dialect == trixdb_core::Dialect::MySql && !cascade_constraints {
-                        // ER_FK_CANNOT_DROP_PARENT.
-                        return Err(DbError::Mysql {
-                            code: 3730,
-                            message: format!(
-                                "Cannot drop table '{}' referenced by a foreign key constraint on table '{}'",
-                                table.display_spelling(),
-                                child.display_spelling()
-                            ),
-                        });
-                    }
                     if !cascade_constraints {
-                        return Err(DbError::Oracle {
-                            code: 2449,
-                            message: "unique/primary keys in table referenced by foreign keys"
-                                .into(),
+                        return Err(DbError::ReferencedKeyInUse {
+                            target: ReferencedTarget::Table,
+                            name: table.display_spelling().to_string(),
+                            referencing: Some(child.display_spelling().to_string()),
                         });
                     }
                     let mut child = child.as_ref().clone();
@@ -2051,19 +2014,10 @@ pub fn drop_object(
                     if if_exists {
                         continue;
                     }
-                    if config.dialect == trixdb_core::Dialect::MySql {
-                        return Err(DbError::Mysql {
-                            code: 1051,
-                            message: format!(
-                                "Unknown table '{}.{}'",
-                                schema.to_lowercase(),
-                                object_name.to_lowercase()
-                            ),
-                        });
-                    }
-                    return Err(DbError::TableNotFound(format!(
-                        "view {schema}.{object_name}"
-                    )));
+                    return Err(DbError::DropTargetMissing {
+                        kind: ObjectKind::View,
+                        name: format!("{schema}.{object_name}"),
+                    });
                 };
                 delete_view_catalog_entry(txn, &view);
                 delete_table_comment(txn, &view.schema, &view.name);
@@ -2086,20 +2040,17 @@ pub fn drop_object(
                     if if_exists {
                         continue;
                     }
-                    return Err(DbError::TableNotFound(format!(
-                        "index {schema}.{object_name}"
-                    )));
+                    return Err(DbError::DropTargetMissing {
+                        kind: ObjectKind::Index,
+                        name: format!("{schema}.{object_name}"),
+                    });
                 };
                 // A primary-key alias is the constraint's catalog identity,
                 // not a droppable physical index — Oracle rejects dropping it
                 // with ORA-02429 (cannot drop index used for enforcement of
                 // primary/unique key); the constraint must be dropped instead.
                 if index.is_primary_alias() {
-                    return Err(DbError::Constraint(format!(
-                        "cannot drop index {} used for enforcement of the primary key on {}",
-                        index.name,
-                        table.qualified_name()
-                    )));
+                    return Err(DbError::Rule(trixdb_core::Rule::IndexEnforcesKey(index.name.clone())));
                 }
                 drop_index(txn, &table, &index)?;
                 dropped.push(DroppedObject {
@@ -2113,9 +2064,10 @@ pub fn drop_object(
                     if if_exists {
                         continue;
                     }
-                    return Err(DbError::TableNotFound(format!(
-                        "sequence {schema}.{object_name}"
-                    )));
+                    return Err(DbError::DropTargetMissing {
+                        kind: ObjectKind::Sequence,
+                        name: format!("{schema}.{object_name}"),
+                    });
                 };
                 delete_sequence_catalog_entry(txn, &sequence);
                 crate::security::purge_object_grants(
@@ -2277,9 +2229,10 @@ fn build_sequence_def(
         }
     }
     if increment == 0 {
-        return Err(DbError::Constraint(
-            "sequence INCREMENT cannot be zero".into(),
-        ));
+        return Err(DbError::Sequence {
+            name: format!("{schema}.{name}"),
+            fault: SequenceFault::IncrementZero,
+        });
     }
     // Oracle assigns bounding defaults when the DDL omits them (and
     // NOMINVALUE/NOMAXVALUE explicitly request these same defaults, not
@@ -2298,9 +2251,10 @@ fn build_sequence_def(
     if let (Some(min), Some(max)) = (min_value, max_value)
         && min > max
     {
-        return Err(DbError::Constraint(
-            "sequence MINVALUE cannot exceed MAXVALUE".into(),
-        ));
+        return Err(DbError::Sequence {
+            name: format!("{schema}.{name}"),
+            fault: SequenceFault::MinExceedsMax,
+        });
     }
     let id = u32::try_from(allocate_counter_range(storage, "SEQUENCE_ID", 1, 1)?)
         .map_err(|_| DbError::Internal("sequence id overflow".into()))?;
@@ -2511,9 +2465,10 @@ pub fn alter_sequence(
         match option {
             AlterSequenceOption::IncrementBy(inc) => {
                 if *inc == 0 {
-                    return Err(DbError::Constraint(
-                        "sequence INCREMENT cannot be zero".into(),
-                    ));
+                    return Err(DbError::Sequence {
+                        name: seq.name.clone(),
+                        fault: SequenceFault::IncrementZero,
+                    });
                 }
                 seq.increment = *inc;
             }
@@ -2531,9 +2486,9 @@ pub fn alter_sequence(
                     // Oracle requires CACHE > 1 when CACHE is explicitly given;
                     // CACHE 0 / negative fails with ORA-04010.
                     if *c <= 0 {
-                        return Err(DbError::Oracle {
-                            code: 4010,
-                            message: "the number of values to CACHE must be greater than 1".into(),
+                        return Err(DbError::Sequence {
+                            name: seq.name.clone(),
+                            fault: SequenceFault::CacheTooSmall,
                         });
                     }
                 }
@@ -2544,26 +2499,27 @@ pub fn alter_sequence(
     if let (Some(min), Some(max)) = (seq.min_value, seq.max_value)
         && min > max
     {
-        return Err(DbError::Constraint(
-            "sequence MINVALUE cannot exceed MAXVALUE".into(),
-        ));
+        return Err(DbError::Sequence {
+            name: seq.name.clone(),
+            fault: SequenceFault::MinExceedsMax,
+        });
     }
     if let Some(current) = read_sequence_state(txn, seq.id)? {
         if let Some(min) = seq.min_value
             && current < min
         {
-            return Err(DbError::Constraint(format!(
-                "sequence {} MINVALUE ({min}) cannot exceed current value ({current})",
-                seq.name
-            )));
+            return Err(DbError::Sequence {
+                name: seq.name.clone(),
+                fault: SequenceFault::MinAboveCurrent { min, current },
+            });
         }
         if let Some(max) = seq.max_value
             && current > max
         {
-            return Err(DbError::Constraint(format!(
-                "sequence {} MAXVALUE ({max}) cannot be less than current value ({current})",
-                seq.name
-            )));
+            return Err(DbError::Sequence {
+                name: seq.name.clone(),
+                fault: SequenceFault::MaxBelowCurrent { max, current },
+            });
         }
     }
     persist_sequence(txn, &seq)?;
@@ -2714,10 +2670,7 @@ pub fn drop_synonym(
         if if_exists {
             return Ok(());
         }
-        return Err(DbError::Oracle {
-            code: if public { 1432 } else { 1434 },
-            message: format!("synonym {schema}.{name} does not exist"),
-        });
+        return Err(DbError::DropTargetMissing { kind: if public { ObjectKind::PublicSynonym } else { ObjectKind::Synonym }, name: format!("{schema}.{name}") });
     }
     delete_synonym_catalog_entry(txn, &schema, &name);
     Ok(())
@@ -2882,10 +2835,7 @@ pub fn alter_table(
                     .iter()
                     .find(|i| i.constraint == Some(ConstraintProvenance::PrimaryKey))
                     .map(|i| i.name.clone())
-                    .ok_or_else(|| DbError::Oracle {
-                        code: 2441,
-                        message: "Cannot drop nonexistent primary key".into(),
-                    })?;
+                    .ok_or_else(|| DbError::ConstraintMissing { name: None, action: ConstraintAction::Drop })?;
                 alter_drop_constraint(txn, storage, catalog, &mut table, &pk_name, false, cascade)?;
                 modified_table = true;
             }
@@ -2952,10 +2902,7 @@ pub fn alter_table(
             AlterTableOperation::ValidateConstraint { name } => {
                 let cname = normalize_ident(name, config.dialect);
                 if !constraint_exists(&table, &cname) {
-                    return Err(DbError::Oracle {
-                        code: 2443,
-                        message: format!("Cannot validate constraint {cname} - nonexistent constraint"),
-                    });
+                    return Err(DbError::ConstraintMissing { name: Some(cname.to_string()), action: ConstraintAction::Validate });
                 }
             }
             other => {
@@ -3164,9 +3111,7 @@ fn alter_add_columns(
             .column_index(&col_name)
             .is_some_and(|idx| !table.columns[idx].hidden)
         {
-            return Err(DbError::TableAlreadyExists(format!(
-                "duplicate column {col_name}"
-            )));
+            return Err(DbError::ColumnAlreadyExists(col_name.to_string()));
         }
         let data_type = convert_data_type(&ast_col.data_type, config.dialect)?;
         let mut nullable = true;
@@ -3275,10 +3220,7 @@ fn alter_add_columns(
         if !nullable && default_sql.is_none() && identity_spec.is_none() && virtual_expr.is_none()
             && has_rows
         {
-            return Err(DbError::Oracle {
-                code: 1758,
-                message: "table must be empty to add mandatory (NOT NULL) column".into(),
-            });
+            return Err(raise::mandatory_column_needs_empty_table());
         }
 
         // Insert visible columns before trailing hidden `_ROWID` if present.
@@ -3451,6 +3393,17 @@ fn constraint_exists(table: &TableDef, name: &str) -> bool {
         || table.foreign_keys.iter().any(|f| f.name == name)
 }
 
+fn program_unit_object_kind(kind: crate::catalog::ProgramUnitKind) -> ObjectKind {
+    use crate::catalog::ProgramUnitKind;
+    match kind {
+        ProgramUnitKind::Procedure => ObjectKind::Procedure,
+        ProgramUnitKind::Function => ObjectKind::Function,
+        ProgramUnitKind::PackageSpec => ObjectKind::Package,
+        ProgramUnitKind::PackageBody => ObjectKind::PackageBody,
+        ProgramUnitKind::Trigger => ObjectKind::Trigger,
+    }
+}
+
 fn ensure_constraint_name_available(
     table: &TableDef,
     catalog: &CatalogState,
@@ -3459,17 +3412,11 @@ fn ensure_constraint_name_available(
     if constraint_exists(table, name)
         || table.indexes.iter().any(|i| i.name == name)
     {
-        return Err(DbError::Oracle {
-            code: 2264,
-            message: "name already used by an existing constraint".into(),
-        });
+        return Err(DbError::ConstraintNameInUse(name.to_string()));
     }
     for other in catalog.tables().filter(|t| t.schema == table.schema && t.id != table.id) {
         if constraint_exists(other, name) || other.indexes.iter().any(|i| i.name == name) {
-            return Err(DbError::Oracle {
-                code: 2264,
-                message: "name already used by an existing constraint".into(),
-            });
+            return Err(DbError::ConstraintNameInUse(name.to_string()));
         }
     }
     Ok(())
@@ -3516,7 +3463,7 @@ fn backfill_unique_index(
                 return Err(DbError::UniqueViolation(format!(
                     "existing rows violate unique constraint {}",
                     index.name
-                )));
+                ).into()));
             }
             let pk_values = key_codec::canonical_key_tuple(
                 &table.pk_types(),
@@ -3555,10 +3502,7 @@ fn alter_add_constraints(
                     .iter()
                     .any(|i| i.constraint == Some(ConstraintProvenance::PrimaryKey))
                 {
-                    return Err(DbError::Oracle {
-                        code: 2260,
-                        message: "table can have only one primary key".into(),
-                    });
+                    return Err(DbError::PrimaryKeyExists);
                 }
                 let pk_cols = resolve_index_columns(&table.columns, &pk.columns, config)?;
                 reject_zoned_key(&table.columns, pk_cols.iter().copied())?;
@@ -3575,9 +3519,8 @@ fn alter_add_constraints(
                 for (_, _, values) in &rows {
                     for &slot in &pk_cols {
                         if values.get(slot).is_none_or(Value::is_null) {
-                            return Err(DbError::Oracle {
-                                code: 1449,
-                                message: "column contains NULL values; cannot alter to NOT NULL".into(),
+                            return Err(DbError::ColumnHasNulls {
+                                column: table.columns.get(slot).map(|c| c.name.clone()),
                             });
                         }
                     }
@@ -3757,9 +3700,10 @@ fn alter_drop_constraint(
         for (child, fk) in referencing(catalog, table) {
             if child.id != table.id && fk.parent_columns == referenced_cols {
                 if !cascade {
-                    return Err(DbError::Oracle {
-                        code: 2273,
-                        message: "this unique/primary key is referenced by some foreign keys".into(),
+                    return Err(DbError::ReferencedKeyInUse {
+                        target: ReferencedTarget::Key,
+                        name: name.to_string(),
+                        referencing: Some(child.display_spelling().to_string()),
                     });
                 }
                 let mut child = child.as_ref().clone();
@@ -3827,10 +3771,7 @@ fn alter_drop_constraint(
     if if_exists {
         return Ok(());
     }
-    Err(DbError::Oracle {
-        code: 2443,
-        message: format!("Cannot drop constraint {name} - nonexistent constraint"),
-    })
+    Err(DbError::ConstraintMissing { name: Some(name.to_string()), action: ConstraintAction::Drop })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3869,10 +3810,7 @@ fn alter_drop_columns(
         .filter(|(idx, c)| !c.hidden && !drop_slots.contains(idx))
         .count();
     if remaining_visible == 0 {
-        return Err(DbError::Oracle {
-            code: 12983,
-            message: "cannot drop all columns in a table".into(),
-        });
+        return Err(DbError::CannotDropAllColumns);
     }
     if let Some(spec) = &table.partition
         && drop_slots.contains(&spec.column_idx)
@@ -3889,9 +3827,17 @@ fn alter_drop_columns(
         }
         if fk.parent_columns.iter().any(|s| drop_slots.contains(s)) {
             if !cascade {
-                return Err(DbError::Oracle {
-                    code: 12992,
-                    message: "cannot drop parent key column referenced by foreign key".into(),
+                let column = fk
+                    .parent_columns
+                    .iter()
+                    .find(|s| drop_slots.contains(s))
+                    .and_then(|s| table.columns.get(*s))
+                    .map(|c| c.name.clone())
+                    .unwrap_or_default();
+                return Err(DbError::ReferencedKeyInUse {
+                    target: ReferencedTarget::Column,
+                    name: column,
+                    referencing: Some(child.display_spelling().to_string()),
                 });
             }
             let mut updated_child = child.as_ref().clone();
@@ -3903,28 +3849,19 @@ fn alter_drop_columns(
     // Check multi-column constraints referencing dropped columns unless CASCADE.
     let pk_drops = table.primary_key.iter().any(|s| drop_slots.contains(s));
     if pk_drops && table.primary_key.len() > 1 && !cascade {
-        return Err(DbError::Oracle {
-            code: 12991,
-            message: "column is referenced in a multi-column constraint".into(),
-        });
+        return Err(raise::column_in_multicolumn_constraint());
     }
     for index in &table.indexes {
         if index.columns.iter().any(|c| drop_slots.contains(&c.column_idx))
             && index.columns.len() > 1
             && !cascade
         {
-            return Err(DbError::Oracle {
-                code: 12991,
-                message: "column is referenced in a multi-column constraint".into(),
-            });
+            return Err(raise::column_in_multicolumn_constraint());
         }
     }
     for fk in &table.foreign_keys {
         if fk.columns.iter().any(|s| drop_slots.contains(s)) && fk.columns.len() > 1 && !cascade {
-            return Err(DbError::Oracle {
-                code: 12991,
-                message: "column is referenced in a multi-column constraint".into(),
-            });
+            return Err(raise::column_in_multicolumn_constraint());
         }
     }
 
@@ -4092,17 +4029,11 @@ fn alter_set_unused_columns(
         .filter(|(idx, c)| !c.hidden && !slots.contains(idx))
         .count();
     if remaining_visible == 0 {
-        return Err(DbError::Oracle {
-            code: 12983,
-            message: "cannot drop all columns in a table".into(),
-        });
+        return Err(DbError::CannotDropAllColumns);
     }
     for &idx in &slots {
         if table.primary_key.contains(&idx) {
-            return Err(DbError::Oracle {
-                code: 12988,
-                message: "cannot set unused column that is part of primary key".into(),
-            });
+            return Err(raise::set_unused_primary_key_column());
         }
         if table.partition.as_ref().is_some_and(|p| p.column_idx == idx) {
             return Err(DbError::Partition(
@@ -4112,10 +4043,10 @@ fn alter_set_unused_columns(
         for (child, fk) in referencing(catalog, table) {
             if child.id != table.id && fk.parent_columns.contains(&idx) {
                 if !cascade {
-                    return Err(DbError::Oracle {
-                        code: 12992,
-                        message: "cannot set unused parent key column referenced by foreign key"
-                            .into(),
+                    return Err(DbError::ReferencedKeyInUse {
+                        target: ReferencedTarget::Column,
+                        name: table.columns[idx].name.clone(),
+                        referencing: Some(child.display_spelling().to_string()),
                     });
                 }
                 let mut updated_child = child.as_ref().clone();
@@ -4234,10 +4165,7 @@ fn alter_modify_columns(
                     None => scan_all_table_rows_raw(txn, table)?,
                 };
                 if !rows.is_empty() && data_type_family(&old_type) != data_type_family(&new_type) {
-                    return Err(DbError::Oracle {
-                        code: 1439,
-                        message: "column to be modified must be empty to change datatype".into(),
-                    });
+                    return Err(raise::modify_datatype_needs_empty_column());
                 }
                 let mut updated_rows = Vec::with_capacity(rows.len());
                 let mut any_value_changed = false;
@@ -4275,20 +4203,14 @@ fn alter_modify_columns(
                         .iter()
                         .any(|(_, _, v)| v.get(col_idx).is_none_or(Value::is_null))
                     {
-                        return Err(DbError::Oracle {
-                            code: 2296,
-                            message: "cannot enable constraint - null values found".into(),
-                        });
+                        return Err(raise::enable_constraint_null_values());
                     }
                     raw_rows = Some(rows);
                     table.columns[col_idx].nullable = false;
                 }
                 ColumnOption::Null => {
                     if table.primary_key.contains(&col_idx) {
-                        return Err(DbError::Constraint(format!(
-                            "column {} is part of primary key and cannot be NULL",
-                            table.columns[col_idx].name
-                        )));
+                        return Err(DbError::Rule(trixdb_core::Rule::PrimaryKeyColumnNull(table.columns[col_idx].name.clone())));
                     }
                     table.columns[col_idx].nullable = true;
                 }
@@ -4409,9 +4331,7 @@ fn alter_rename_column(
         return Ok(());
     }
     if table.column_index(&new_name).is_some() {
-        return Err(DbError::TableAlreadyExists(format!(
-            "duplicate column {new_name}"
-        )));
+        return Err(DbError::ColumnAlreadyExists(new_name.to_string()));
     }
     table.columns[col_idx].name = new_name.clone();
     table.columns[col_idx].spelling = crate::ident::raw_spelling(new_ident);
@@ -4454,10 +4374,7 @@ fn alter_rename_table(
     let parts = object_name_parts(target_name, config)?;
     let (target_schema, new_name) = resolve_schema_name(&parts, config);
     if target_schema != table.schema {
-        return Err(DbError::Oracle {
-            code: 14047,
-            message: "ALTER TABLE RENAME may not specify a different schema".into(),
-        });
+        return Err(raise::rename_other_schema());
     }
     if new_name == table.name {
         return Ok(());
@@ -4569,10 +4486,7 @@ pub fn execute_oracle_ddl_command(
                     .program_unit(&schema, crate::catalog::ProgramUnitKind::PackageSpec, &package)
                     .is_none()
                 {
-                    return Err(DbError::Oracle {
-                        code: 4067,
-                        message: format!("package {package} has no specification"),
-                    });
+                    return Err(raise::package_without_specification(&package));
                 }
             }
             // AUTHID is honored when it is CURRENT_USER or DEFINER and refused
@@ -4602,14 +4516,7 @@ pub fn execute_oracle_ddl_command(
                     return Err(DbError::TableNotFound(format!("{table_schema}.{table_name}")));
                 }
                 if on_view != (header.timing == crate::plsql::TriggerTiming::InsteadOf) {
-                    return Err(DbError::Oracle {
-                        code: if on_view { 25001 } else { 25000 },
-                        message: if on_view {
-                            "cannot create this trigger type on views".into()
-                        } else {
-                            "INSTEAD OF triggers may only be defined on views".into()
-                        },
-                    });
+                    return Err(raise::trigger_type_for_object(on_view));
                 }
                 if header.timing == crate::plsql::TriggerTiming::InsteadOf
                     && header
@@ -4672,12 +4579,7 @@ pub fn execute_oracle_ddl_command(
             let parts = object_name_parts(name, config)?;
             let (schema, name) = resolve_schema_name(&parts, config);
             if catalog.program_unit(&schema, *kind, &name).is_none() {
-                return Err(DbError::Oracle {
-                    code: 4043,
-                    message: format!(
-                        "object {name} does not exist"
-                    ),
-                });
+                return Err(DbError::DropTargetMissing { kind: program_unit_object_kind(*kind), name: format!("{schema}.{name}") });
             }
             crate::catalog::delete_program_unit(txn, &schema, *kind, &name);
             // A unit created later under this name starts without grants.
@@ -4987,7 +4889,10 @@ fn parse_signed_i64(parser: &mut Parser<'_>) -> Result<i64, DbError> {
         .parse()
         .map_err(|_| DbError::Syntax(format!("invalid integer `{num_str}`")))?;
     let signed = if neg { -abs_val } else { abs_val };
-    i64::try_from(signed).map_err(|_| DbError::Constraint("sequence number out of i64 range".into()))
+    i64::try_from(signed).map_err(|_| DbError::Sequence {
+        name: String::new(),
+        fault: SequenceFault::ValueOutOfRange,
+    })
 }
 
 fn parse_alter_sequence(tokens: &[TokenWithSpan]) -> Result<OracleDdlCommand, DbError> {
@@ -5008,10 +4913,7 @@ fn parse_alter_sequence(tokens: &[TokenWithSpan]) -> Result<OracleDdlCommand, Db
             break;
         }
         if parser.parse_keyword(Keyword::START) {
-            return Err(DbError::Oracle {
-                code: 2283,
-                message: "cannot alter starting sequence number".into(),
-            });
+            return Err(DbError::Sequence { name: name.to_string(), fault: SequenceFault::StartNotAlterable });
         } else if parser.parse_keyword(Keyword::INCREMENT) {
             let _ = parser.parse_keyword(Keyword::BY);
             options.push(AlterSequenceOption::IncrementBy(parse_signed_i64(&mut parser)?));
@@ -5905,6 +5807,9 @@ mod tests {
         assert!(seq.cycle);
 
         let err = parse_oracle_ddl_statement("ALTER SEQUENCE s1 START WITH 99", cfg.dialect).unwrap_err();
-        assert!(matches!(err, DbError::Oracle { code: 2283, .. }));
+        assert!(matches!(
+            err,
+            DbError::Sequence { fault: SequenceFault::StartNotAlterable, .. }
+        ));
     }
 }
