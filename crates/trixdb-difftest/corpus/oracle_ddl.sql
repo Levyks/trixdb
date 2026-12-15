@@ -16,6 +16,7 @@ INSERT INTO ddl_ins (id, label, note) VALUES (1, 'schema row', 'long text body')
 
 -- case: oracle_typed_table_roundtrips_values
 -- source: oracle_ddl::oracle_typed_table_roundtrips_values
+-- clock: ddl_rt.created_at
 -- setup: CREATE TABLE ddl_rt (id NUMBER(10) PRIMARY KEY, label VARCHAR2(30) NOT NULL, note CLOB, created_at DATE DEFAULT SYSDATE)
 -- setup: INSERT INTO ddl_rt (id, label, note) VALUES (1, 'schema row', 'long text body')
 SELECT id, label, note FROM ddl_rt

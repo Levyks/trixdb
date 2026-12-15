@@ -99,15 +99,77 @@ fn wire_cell(value: &My, kind: ColumnType, family: Family) -> Result<Cell, Strin
             let nanos = total * 1_000_000_000 + i128::from(*us) * 1000;
             Cell::Time { nanos: if *neg { -nanos } else { nanos } }
         }
+        // The text protocol sends every value as its text; the column type
+        // says how to read it.
         My::Bytes(bytes) => match family {
             Family::Raw => Cell::Bytes(bytes.clone()),
             Family::Number if kind == ColumnType::MYSQL_TYPE_BIT => {
                 Cell::Exact(Decimal::new(false, &bytes.iter().fold(0u128, |a, b| (a << 8) | u128::from(*b)).to_string(), 0))
             }
+            Family::Number if kind == ColumnType::MYSQL_TYPE_FLOAT => {
+                let t = utf8(bytes)?;
+                Cell::Float(Float::f32(t.trim().parse().map_err(|_| format!("not a FLOAT: {t:?}"))?))
+            }
+            Family::Number if kind == ColumnType::MYSQL_TYPE_DOUBLE => {
+                let t = utf8(bytes)?;
+                Cell::Float(Float::f64(t.trim().parse().map_err(|_| format!("not a DOUBLE: {t:?}"))?))
+            }
             Family::Number => Cell::Exact(Decimal::parse(&utf8(bytes)?)?),
+            Family::Date => Cell::Date(parse_datetime(&utf8(bytes)?)?.0),
+            Family::Datetime => {
+                let (date, nanos) = parse_datetime(&utf8(bytes)?)?;
+                Cell::Timestamp(TimeParts { date, nanos, offset_minutes: None })
+            }
+            Family::Time => Cell::Time { nanos: parse_time(&utf8(bytes)?)? },
             _ => Cell::Text(utf8(bytes)?),
         },
     })
+}
+
+fn fraction_nanos(frac: &str) -> Result<u32, String> {
+    if frac.len() > 9 || !frac.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(format!("bad fraction {frac:?}"));
+    }
+    Ok(format!("{frac:0<9}").parse().unwrap_or(0))
+}
+
+/// `YYYY-MM-DD[ HH:MM:SS[.f]]` as the text protocol sends DATE/DATETIME.
+fn parse_datetime(text: &str) -> Result<(DateParts, u32), String> {
+    let bad = || format!("not a DATE/DATETIME: {text:?}");
+    let (day, time) = match text.split_once(' ') {
+        Some((d, t)) => (d, Some(t)),
+        None => (text, None),
+    };
+    let mut d = day.splitn(3, '-').map(|p| p.parse::<i32>());
+    let (Some(Ok(year)), Some(Ok(month)), Some(Ok(dd))) = (d.next(), d.next(), d.next()) else {
+        return Err(bad());
+    };
+    let (mut hour, mut minute, mut second, mut nanos) = (0, 0, 0, 0);
+    if let Some(t) = time {
+        let (hms, frac) = t.split_once('.').unwrap_or((t, ""));
+        let mut p = hms.splitn(3, ':').map(|p| p.parse::<u8>());
+        let (Some(Ok(h)), Some(Ok(m)), Some(Ok(s))) = (p.next(), p.next(), p.next()) else {
+            return Err(bad());
+        };
+        (hour, minute, second, nanos) = (h, m, s, fraction_nanos(frac)?);
+    }
+    Ok((DateParts { year, month: month as u8, day: dd as u8, hour, minute, second }, nanos))
+}
+
+/// `[-]H+:MM:SS[.f]` as the text protocol sends TIME, in nanoseconds.
+fn parse_time(text: &str) -> Result<i128, String> {
+    let bad = || format!("not a TIME: {text:?}");
+    let (negative, body) = match text.strip_prefix('-') {
+        Some(b) => (true, b),
+        None => (false, text),
+    };
+    let (hms, frac) = body.split_once('.').unwrap_or((body, ""));
+    let mut p = hms.splitn(3, ':').map(|p| p.parse::<i128>());
+    let (Some(Ok(h)), Some(Ok(m)), Some(Ok(s))) = (p.next(), p.next(), p.next()) else {
+        return Err(bad());
+    };
+    let nanos = ((h * 60 + m) * 60 + s) * 1_000_000_000 + i128::from(fraction_nanos(frac)?);
+    Ok(if negative { -nanos } else { nanos })
 }
 
 fn wire_error(error: &mysql_async::Error, stage: Stage) -> Outcome {
@@ -388,5 +450,33 @@ impl Target for Reference {
             return Err(format!("seed commit: {message}"));
         }
         Ok(Box::new(env))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn text_protocol_values_are_read_by_column_type() {
+        let b = |t: &str| My::Bytes(t.as_bytes().to_vec());
+        let cell = |t: &str, kind, fam| wire_cell(&b(t), kind, fam).unwrap();
+        assert_eq!(
+            cell("2024-03-05 10:20:30.5", ColumnType::MYSQL_TYPE_DATETIME, Family::Datetime),
+            Cell::Timestamp(TimeParts {
+                date: DateParts { year: 2024, month: 3, day: 5, hour: 10, minute: 20, second: 30 },
+                nanos: 500_000_000,
+                offset_minutes: None
+            })
+        );
+        assert!(matches!(cell("2024-03-05", ColumnType::MYSQL_TYPE_DATE, Family::Date), Cell::Date(_)));
+        assert_eq!(cell("-838:59:59", ColumnType::MYSQL_TYPE_TIME, Family::Time), Cell::Time { nanos: -(838 * 3600 + 59 * 60 + 59) * 1_000_000_000 });
+        assert_eq!(cell("1.9", ColumnType::MYSQL_TYPE_DOUBLE, Family::Number), Cell::Float(Float::f64(1.9)));
+        assert_eq!(cell("1.90", ColumnType::MYSQL_TYPE_NEWDECIMAL, Family::Number), Cell::Exact(Decimal::parse("1.90").unwrap()));
+        // Non-UTF-8 text and malformed temporal text are failures, not cells.
+        assert!(wire_cell(&My::Bytes(vec![0xff, 0xfe]), ColumnType::MYSQL_TYPE_VAR_STRING, Family::Char).is_err());
+        assert!(wire_cell(&b("yesterday"), ColumnType::MYSQL_TYPE_DATE, Family::Date).is_err());
+        // NULL text is not NULL.
+        assert_eq!(cell("NULL", ColumnType::MYSQL_TYPE_VAR_STRING, Family::Char), Cell::Text("NULL".into()));
     }
 }
