@@ -109,6 +109,7 @@ pub(crate) struct SimpleSelectPlan {
 struct DirectIndexRangeSpec {
     index_id: u32,
     col_type: DataType,
+    col_declared: String,
     col_desc: bool,
     col_nullable: bool,
     col_strictly_constrained: bool,
@@ -161,11 +162,11 @@ struct DirectPointSpec {
 #[derive(Debug, Clone)]
 enum DirectPointTarget {
     PrimaryKey {
-        keys: Vec<(DataType, SimpleOperand)>,
+        keys: Vec<(DataType, String, SimpleOperand)>,
     },
     UniqueIndex {
         index_id: u32,
-        keys: Vec<(DataType, bool, SimpleOperand)>,
+        keys: Vec<(DataType, String, bool, SimpleOperand)>,
     },
 }
 
@@ -192,7 +193,13 @@ struct SimpleSortKey {
 
 #[derive(Debug, Clone)]
 enum SimpleOperand {
-    Column { index: usize, data_type: DataType },
+    Column {
+        index: usize,
+        data_type: DataType,
+        /// MySQL declaration (`year`, `float`, `tinyint`, …). Empty when the
+        /// column has only its canonical [`DataType`].
+        declared: String,
+    },
     OuterCol { index: usize },
     Bind { index: usize, text: String },
     /// Compile-time constant. Literals convert exactly once at compilation
@@ -728,6 +735,7 @@ fn build_direct_index_range_spec(
         Some(DirectIndexRangeSpec {
             index_id: index.id,
             col_type: table.columns[col_idx].data_type.clone(),
+            col_declared: table.columns[col_idx].declared.clone(),
             col_desc: first.desc,
             col_nullable,
             col_strictly_constrained: any_strict_cmp,
@@ -792,7 +800,11 @@ fn build_direct_point_spec(
         let mut ok = true;
         for &pk_col in &table.primary_key {
             if let Some((pred_idx, op)) = find_eq(pk_col) {
-                keys.push((table.columns[pk_col].data_type.clone(), op));
+                keys.push((
+                    table.columns[pk_col].data_type.clone(),
+                    table.columns[pk_col].declared.clone(),
+                    op,
+                ));
                 covered.push(pred_idx);
             } else {
                 ok = false;
@@ -818,6 +830,7 @@ fn build_direct_point_spec(
             if let Some((pred_idx, op)) = find_eq(col.column_idx) {
                 keys.push((
                     table.columns[col.column_idx].data_type.clone(),
+                    table.columns[col.column_idx].declared.clone(),
                     col.desc,
                     op,
                 ));
@@ -1035,6 +1048,7 @@ fn simple_operand(
         return Some(SimpleOperand::Column {
             index,
             data_type: table.columns[index].data_type.clone(),
+            declared: table.columns[index].declared.clone(),
         });
     }
     if let Expr::Value(value) = expr {
@@ -1091,9 +1105,14 @@ fn operand_bound(
     config: &SessionConfig,
 ) -> Result<BoundExpr, DbError> {
     match operand {
-        SimpleOperand::Column { index, data_type } => Ok(BoundExpr::Column {
+        SimpleOperand::Column {
+            index,
+            data_type,
+            declared,
+        } => Ok(BoundExpr::Column {
             index: *index,
             data_type: data_type.clone(),
+            declared: declared.clone(),
         }),
         SimpleOperand::OuterCol { index } => {
             let value = outer_row
@@ -1426,33 +1445,19 @@ fn eval_simple_operand_value<'a>(
     }
 }
 
-fn canonical_point_probe(ty: &DataType, val: &Value) -> Option<Value> {
-    use trixdb_storage::key_codec;
-    match (ty, val) {
-        (_, Value::Null) => None,
-        (DataType::Int64, Value::Int64(n)) => Some(Value::Int64(*n)),
-        (DataType::Int64, Value::Decimal(d)) => d.to_i64().map(Value::Int64),
-        (DataType::Decimal { .. } | DataType::Unsigned { .. }, Value::Int64(_)) => {
-            key_codec::canonical_key_value(ty, val).ok()
-        }
-        (DataType::Decimal { .. } | DataType::Unsigned { .. }, Value::Decimal(_)) => {
-            Some(val.clone())
-        }
-        (DataType::Varchar { .. } | DataType::Uuid | DataType::Enum { .. }, Value::Varchar(_)) => {
-            Some(val.clone())
-        }
-        (DataType::Bool, Value::Bool(_)) => Some(val.clone()),
-        (DataType::Float64, Value::Float64(f)) if f.is_finite() => Some(Value::Float64(*f)),
-        (
-            DataType::Timestamp { .. } | DataType::Date | DataType::DateOnly | DataType::TimestampLtz { .. },
-            Value::Timestamp(_),
-        ) => Some(val.clone()),
-        (DataType::TimestampTz { .. }, Value::TimestampTz { .. }) => Some(val.clone()),
-        (DataType::Time { .. }, Value::Time(_)) => Some(val.clone()),
-        (DataType::IntervalYm { .. }, Value::IntervalYm(_)) => Some(val.clone()),
-        (DataType::IntervalDs { .. }, Value::IntervalDs(_)) => Some(val.clone()),
-        (DataType::Bytes, Value::Bytes(_)) => Some(val.clone()),
-        _ => None,
+fn align_declared<'a>(
+    data_type: &DataType,
+    declared: &str,
+    value: std::borrow::Cow<'a, Value>,
+) -> std::borrow::Cow<'a, Value> {
+    use std::borrow::Cow;
+    if declared.is_empty() || value.as_ref().is_null() {
+        return value;
+    }
+    let domain = trixdb_core::Domain::from_data_type_and_declared(data_type, declared);
+    match domain.enforce("", value.as_ref().clone()) {
+        Ok(next) => Cow::Owned(next),
+        Err(_) => value,
     }
 }
 
@@ -1462,8 +1467,17 @@ fn eval_simple_comparison_on_row(
     binds: &[Value],
     config: &SessionConfig,
 ) -> Result<bool, DbError> {
-    let left = eval_simple_operand_value(&cmp.left, Some(row_vals), binds, config)?;
-    let right = eval_simple_operand_value(&cmp.right, Some(row_vals), binds, config)?;
+    let mut left = eval_simple_operand_value(&cmp.left, Some(row_vals), binds, config)?;
+    let mut right = eval_simple_operand_value(&cmp.right, Some(row_vals), binds, config)?;
+    match (&cmp.left, &cmp.right) {
+        (SimpleOperand::Column { data_type, declared, .. }, _) => {
+            right = align_declared(data_type, declared, right);
+        }
+        (_, SimpleOperand::Column { data_type, declared, .. }) => {
+            left = align_declared(data_type, declared, left);
+        }
+        _ => {}
+    }
     let Some(ord) = crate::expr::compare_sql_values(&left, &right)? else {
         return Ok(false);
     };
@@ -1480,19 +1494,23 @@ fn eval_simple_cmp_raw(
     config: &SessionConfig,
 ) -> Result<RawEvalResult, DbError> {
     use key_codec::RawCol;
-    let (col_idx, col_ty, raw_op, other) = match (&cmp.left, &cmp.right) {
-        (SimpleOperand::Column { index, data_type }, other) => {
-            (*index, data_type, cmp.op, other)
+    let (col_idx, col_ty, declared, raw_op, other) = match (&cmp.left, &cmp.right) {
+        (SimpleOperand::Column { index, data_type, declared }, other) => {
+            (*index, data_type, declared.as_str(), cmp.op, other)
         }
-        (other, SimpleOperand::Column { index, data_type }) => {
-            (*index, data_type, cmp.op.flip(), other)
+        (other, SimpleOperand::Column { index, data_type, declared }) => {
+            (*index, data_type, declared.as_str(), cmp.op.flip(), other)
         }
         _ => return Ok(RawEvalResult::Fallback),
     };
     if matches!(other, SimpleOperand::Column { .. } | SimpleOperand::OuterCol { .. }) {
         return Ok(RawEvalResult::Fallback);
     }
-    let rhs = eval_simple_operand_value(other, None, binds, config)?;
+    let rhs = align_declared(
+        col_ty,
+        declared,
+        eval_simple_operand_value(other, None, binds, config)?,
+    );
     if rhs.is_null() {
         return Ok(RawEvalResult::Reject);
     }
@@ -1664,7 +1682,7 @@ fn build_index_range_bounds(
         if raw.is_null() {
             return Ok(None); // SQL NULL comparison is empty
         }
-        let Some(canon) = crate::rowstore::convert_probe_value(&raw, &spec.col_type) else {
+        let Some(canon) = crate::rowstore::convert_probe_declared(&raw, &spec.col_type, &spec.col_declared) else {
             return Ok(Some(None)); // cannot represent as exact key bound -> fallback
         };
         Ok(Some(Some(canon)))
@@ -2200,18 +2218,18 @@ fn try_execute_direct_point(
 
     match &direct.target {
         DirectPointTarget::PrimaryKey { keys } => {
-            if let [(dt, op)] = keys.as_slice() {
+            if let [(dt, declared, op)] = keys.as_slice() {
                 let raw = eval_simple_operand_value(op, None, binds, config)?;
                 if raw.is_null() {
                     return Ok(Some((plan.output_schema.clone(), Vec::new())));
                 }
-                if let (DataType::Int64, Value::Int64(id)) = (dt, raw.as_ref()) {
-                    stack_i64_key = key_codec::row_key_i64_buf(plan.table.id, *id);
+                let Some(canon) = crate::rowstore::convert_probe_declared(&raw, dt, declared) else {
+                    return Ok(None);
+                };
+                if let Value::Int64(id) = canon {
+                    stack_i64_key = key_codec::row_key_i64_buf(plan.table.id, id);
                     use_stack_key = true;
                 } else {
-                    let Some(canon) = canonical_point_probe(dt, &raw) else {
-                        return Ok(None);
-                    };
                     key_codec::row_key_into(
                         plan.table.id,
                         std::slice::from_ref(&canon),
@@ -2220,12 +2238,12 @@ fn try_execute_direct_point(
                 }
             } else {
                 let mut pk_vals = Vec::with_capacity(keys.len());
-                for (dt, op) in keys {
+                for (dt, declared, op) in keys {
                     let raw = eval_simple_operand_value(op, None, binds, config)?;
                     if raw.is_null() {
                         return Ok(Some((plan.output_schema.clone(), Vec::new())));
                     }
-                    let Some(canon) = canonical_point_probe(dt, &raw) else {
+                    let Some(canon) = crate::rowstore::convert_probe_declared(&raw, dt, declared) else {
                         return Ok(None);
                     };
                     pk_vals.push(canon);
@@ -2236,12 +2254,12 @@ fn try_execute_direct_point(
         DirectPointTarget::UniqueIndex { index_id, keys } => {
             let mut start = Vec::with_capacity(24);
             key_codec::index_prefix_into(plan.table.id, *index_id, &mut start);
-            for (dt, is_desc, op) in keys {
+            for (dt, declared, is_desc, op) in keys {
                 let raw = eval_simple_operand_value(op, None, binds, config)?;
                 if raw.is_null() {
                     return Ok(Some((plan.output_schema.clone(), Vec::new())));
                 }
-                let Some(canon) = canonical_point_probe(dt, &raw) else {
+                let Some(canon) = crate::rowstore::convert_probe_declared(&raw, dt, declared) else {
                     return Ok(None);
                 };
                 key_codec::encode_key_component_into(&canon, *is_desc, &mut start);

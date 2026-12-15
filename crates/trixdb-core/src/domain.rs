@@ -322,11 +322,7 @@ impl Domain {
                 if let Some((min, max)) = Self::signed_bounds(*bits) {
                     let v128 = i128::from(*v);
                     if v128 < min || v128 > max {
-                        return Err(DbError::OutOfRange {
-                            domain: RangeDomain::Integer,
-                            column: Some(column.to_string()),
-                            detail: format!("value {v} out of range for signed({bits})"),
-                        });
+                        return Err(self.out_of_range(column));
                     }
                 }
                 Ok(value)
@@ -335,29 +331,17 @@ impl Domain {
                 if *v < 0
                     || Self::unsigned_max(*bits).is_some_and(|max| (*v as u128) > max)
                 {
-                    return Err(DbError::OutOfRange {
-                        domain: RangeDomain::Integer,
-                        column: Some(column.to_string()),
-                        detail: format!("value {v} out of range for unsigned({bits})"),
-                    });
+                    return Err(self.out_of_range(column));
                 }
                 Ok(value)
             }
             (Self::BinaryFloat { width: FloatWidth::F32, specials }, Value::Float64(f)) => {
                 if matches!(specials, SpecialPolicy::Reject) && !f.is_finite() {
-                    return Err(DbError::OutOfRange {
-                        domain: RangeDomain::Float,
-                        column: Some(column.to_string()),
-                        detail: format!("non-finite float {f} rejected by domain"),
-                    });
+                    return Err(self.out_of_range(column));
                 }
                 let narrowed = *f as f32;
                 if narrowed.is_infinite() && f.is_finite() {
-                    return Err(DbError::OutOfRange {
-                        domain: RangeDomain::Float,
-                        column: Some(column.to_string()),
-                        detail: format!("value {f} overflows binary float32"),
-                    });
+                    return Err(self.out_of_range(column));
                 }
                 Ok(Value::Float64(f64::from(narrowed)))
             }
@@ -371,11 +355,7 @@ impl Domain {
                 if normalized != 0
                     && (normalized < i64::from(*min) || normalized > i64::from(*max))
                 {
-                    return Err(DbError::OutOfRange {
-                        domain: RangeDomain::Year,
-                        column: Some(column.to_string()),
-                        detail: format!("year value {v} outside {min}..={max}"),
-                    });
+                    return Err(self.out_of_range(column));
                 }
                 Ok(Value::Int64(normalized))
             }
@@ -402,6 +382,78 @@ impl Domain {
                 Ok(value)
             }
             _ => Ok(value),
+        }
+    }
+
+    fn out_of_range(&self, column: &str) -> DbError {
+        let domain = match self {
+            Self::Unsigned { .. } => RangeDomain::Unsigned,
+            Self::Signed { bits } => RangeDomain::DeclaredType {
+                declared: format!("signed({bits})"),
+            },
+            Self::BinaryFloat { width: FloatWidth::F32, .. } => RangeDomain::DeclaredType {
+                declared: "float".into(),
+            },
+            Self::Year { .. } => RangeDomain::DeclaredType {
+                declared: "year".into(),
+            },
+            _ => RangeDomain::DeclaredType {
+                declared: "domain".into(),
+            },
+        };
+        DbError::OutOfRange {
+            domain,
+            column: Some(column.to_string()),
+        }
+    }
+
+    /// Stored key form of `value` under this domain.
+    ///
+    /// Applies the same rewrites as [`Self::enforce`] (YEAR two-digit years,
+    /// FLOAT32 narrowing, integer bounds), then the representation indexes
+    /// and uniqueness guards encode. Decimal and unsigned integers become
+    /// `Decimal` without a second rounding. Non-finite floats are rejected:
+    /// they have no order-preserving key.
+    pub fn canonical_key(&self, value: &Value) -> Result<Value, DbError> {
+        if value.is_null() {
+            return Ok(Value::Null);
+        }
+        let value = self.enforce("", value.clone())?;
+        match (self, &value) {
+            (_, Value::Null) => Ok(Value::Null),
+            (Self::Decimal { .. } | Self::Unsigned { .. }, Value::Int64(n)) => {
+                Ok(Value::Decimal(crate::Decimal::from(*n)))
+            }
+            (Self::Decimal { .. } | Self::Unsigned { .. }, Value::Decimal(_))
+            | (Self::Uuid | Self::Enum(_), Value::Varchar(_))
+            | (Self::Signed { .. } | Self::Year { .. }, Value::Int64(_))
+            | (Self::Bool, Value::Bool(_))
+            | (Self::Text { .. }, Value::Varchar(_))
+            | (Self::Binary { .. }, Value::Bytes(_))
+            | (
+                Self::DateTime {
+                    zone: ZonePolicy::Local | ZonePolicy::Instant,
+                    ..
+                }
+                | Self::CalendarDate,
+                Value::Timestamp(_),
+            )
+            | (
+                Self::DateTime {
+                    zone: ZonePolicy::StoredOffset,
+                    ..
+                },
+                Value::TimestampTz { .. },
+            )
+            | (Self::Time { .. }, Value::Time(_))
+            | (Self::Interval(IntervalSpec::YearToMonth { .. }), Value::IntervalYm(_))
+            | (Self::Interval(IntervalSpec::DayToSecond { .. }), Value::IntervalDs(_)) => {
+                Ok(value)
+            }
+            (Self::BinaryFloat { .. }, Value::Float64(x)) if x.is_finite() => Ok(value),
+            _ => Err(DbError::TypeMismatch(format!(
+                "key domain mismatch: value {value:?} is not in the domain of {self:?}"
+            ))),
         }
     }
 }
@@ -477,6 +529,10 @@ pub struct CoercionPlan {
     pub target_data_type: DataType,
     pub target_domain: Domain,
     pub column_name: String,
+    /// MySQL `COLUMN_TYPE` spelling. Empty for columns with no declaration.
+    /// Range failures keep [`crate::RangeDomain::DeclaredType`] so client
+    /// diagnostics stay on the declared type.
+    pub declared: String,
     pub empty_string_is_null: bool,
 }
 
@@ -485,23 +541,36 @@ impl CoercionPlan {
         column_name: impl Into<String>,
         target_data_type: DataType,
         target_domain: Domain,
+        declared: impl Into<String>,
         empty_string_is_null: bool,
     ) -> Self {
         Self {
             target_data_type,
             target_domain,
             column_name: column_name.into(),
+            declared: declared.into(),
             empty_string_is_null,
         }
     }
 
     /// Normalize empty text according to input policy, then validate against
-    /// the stored domain.
+    /// the stored domain. This is the assignment path used by `coerce_column`.
     pub fn validate(&self, value: Value) -> Result<Value, DbError> {
         let value = match value {
             Value::Varchar(s) if self.empty_string_is_null && s.is_empty() => Value::Null,
             other => other,
         };
-        self.target_domain.enforce(&self.column_name, value)
+        match self.target_domain.enforce(&self.column_name, value) {
+            Ok(value) => Ok(value),
+            Err(DbError::OutOfRange { column, .. }) if !self.declared.is_empty() => {
+                Err(DbError::OutOfRange {
+                    domain: crate::RangeDomain::DeclaredType {
+                        declared: self.declared.clone(),
+                    },
+                    column,
+                })
+            }
+            Err(error) => Err(error),
+        }
     }
 }

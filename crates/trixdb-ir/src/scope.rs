@@ -16,11 +16,19 @@ pub struct ScopeColumn {
     /// The spelling the column was declared with, which MySQL shows as the
     /// heading of a `*` expansion. `name` stays the resolution key.
     pub spelling: Option<String>,
+    /// MySQL `COLUMN_TYPE` (`year`, `tinyint`, `float`, …). Empty when the
+    /// column has no declaration beyond [`DataType`].
+    pub declared: String,
 }
 
 impl ScopeColumn {
     pub fn with_spelling(mut self, spelling: &str) -> Self {
         self.spelling = Some(spelling.to_string());
+        self
+    }
+
+    pub fn with_declared(mut self, declared: &str) -> Self {
+        self.declared = declared.to_string();
         self
     }
 
@@ -37,6 +45,7 @@ impl ScopeColumn {
             hidden,
             join_key: None,
             spelling: None,
+            declared: String::new(),
         }
     }
 }

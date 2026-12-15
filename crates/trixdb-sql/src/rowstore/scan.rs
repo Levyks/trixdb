@@ -216,60 +216,65 @@ struct ExactPredicateStats {
 /// correct across scales). Returns `None` when the probe cannot be represented
 /// exactly, in which case the scan must fall back to residual evaluation.
 pub(crate) fn convert_probe_value(probe: &Value, column_type: &DataType) -> Option<Value> {
+    convert_probe_declared(probe, column_type, "")
+}
+
+/// Probe conversion for a catalog column, so a declared domain such as
+/// `YEAR` or `FLOAT` rewrites the probe the same way assignment did.
+pub(crate) fn convert_column_probe(
+    probe: &Value,
+    column: &crate::catalog::ColumnDef,
+) -> Option<Value> {
+    convert_probe_declared(probe, &column.data_type, &column.declared)
+}
+
+pub(crate) fn convert_probe_declared(
+    probe: &Value,
+    column_type: &DataType,
+    declared: &str,
+) -> Option<Value> {
     if probe.is_null() || !probe_exactly_comparable(column_type, probe) {
         return None;
     }
-    match (column_type, probe) {
-        // K2 canonical key encoding: probes must encode in the same canonical
-        // representation as stored keys — decimal columns always encode the
-        // decimal form regardless of the row payload's representation. The
-        // Int64→Decimal lift is exact.
-        (DataType::Decimal { .. }, Value::Decimal(v)) => Some(Value::Decimal(*v)),
-        (DataType::Decimal { .. }, Value::Int64(v)) => {
-            Some(Value::Decimal(trixdb_core::Decimal::from(*v)))
-        }
-        (DataType::Unsigned { .. }, Value::Decimal(v)) => Some(Value::Decimal(*v)),
-        (DataType::Unsigned { .. }, Value::Int64(v)) => {
-            Some(Value::Decimal(trixdb_core::Decimal::from(*v)))
-        }
-        (DataType::Uuid, Value::Varchar(v)) => Some(Value::Varchar(v.to_ascii_lowercase())),
-        (DataType::Int64, Value::Int64(v)) => Some(Value::Int64(*v)),
-        (DataType::Int64, Value::Decimal(v)) => {
+    let domain = if declared.is_empty() {
+        trixdb_core::Domain::from_data_type(column_type)
+    } else {
+        trixdb_core::Domain::from_data_type_and_declared(column_type, declared)
+    };
+    // Exact lifts that are probe-only. Stored rows are already in the
+    // physical representation; a non-integral decimal is not an integer key.
+    let prepared = match (&domain, probe) {
+        (
+            trixdb_core::Domain::Signed { .. } | trixdb_core::Domain::Year { .. },
+            Value::Decimal(v),
+        ) => {
             if !v.fract().is_zero() {
                 return None;
             }
-            v.to_i64().map(Value::Int64)
+            Value::Int64(v.to_i64()?)
         }
-        (DataType::Float64, Value::Float64(v)) if v.is_finite() => Some(Value::Float64(*v)),
-        (DataType::Float64, Value::Int64(v)) => Some(Value::Float64(*v as f64)),
-        (DataType::Float64, Value::Decimal(v)) => {
+        (trixdb_core::Domain::BinaryFloat { .. }, Value::Int64(v)) => Value::Float64(*v as f64),
+        (trixdb_core::Domain::BinaryFloat { .. }, Value::Decimal(v)) => {
             let converted = v.to_f64();
-            converted.is_finite().then_some(Value::Float64(converted))
+            if !converted.is_finite() {
+                return None;
+            }
+            Value::Float64(converted)
         }
-        (DataType::Varchar { .. }, Value::Varchar(v)) => Some(Value::Varchar(v.clone())),
-        // Temporal probes keep full microsecond precision. Stored DATE values
-        // are second-aligned by assignment coercion, but exactness must not
-        // rely on that: a fractional probe compares exactly in the index,
-        // which is what makes indexed and unindexed results agree.
-        (DataType::Timestamp { .. } | DataType::Date, Value::Timestamp(v)) => {
-            Some(Value::Timestamp(*v))
-        }
-        // The key orders by instant alone, so the probe offset is immaterial.
-        (DataType::TimestampTz { .. }, Value::TimestampTz { .. })
-        | (DataType::Time { .. }, Value::Time(_))
-        | (DataType::IntervalYm { .. }, Value::IntervalYm(_))
-        | (DataType::IntervalDs { .. }, Value::IntervalDs(_)) => Some(probe.clone()),
-        (DataType::Bool, Value::Bool(v)) => Some(Value::Bool(*v)),
-        (DataType::Bytes, Value::Bytes(v)) => Some(Value::Bytes(v.clone())),
-        _ => None,
-    }
+        (trixdb_core::Domain::Uuid, Value::Varchar(v)) => Value::Varchar(v.to_ascii_lowercase()),
+        _ => probe.clone(),
+    };
+    domain
+        .canonical_key(&prepared)
+        .ok()
+        .filter(|value| !value.is_null())
 }
 
 fn exact_comparison_literal(table: &TableDef, column_idx: usize, value: &Value) -> bool {
     table
         .columns
         .get(column_idx)
-        .is_some_and(|column| convert_probe_value(value, &column.data_type).is_some())
+        .is_some_and(|column| convert_column_probe(value, column).is_some())
 }
 
 fn record_exact_comparison(stats: &mut ExactPredicateStats, column_idx: usize, op: RangeOp) {
@@ -422,7 +427,7 @@ fn record_column_comparison(
     let Some(column) = table.columns.get(column_idx) else {
         return;
     };
-    let Some(value) = convert_probe_value(&literal, &column.data_type) else {
+    let Some(value) = convert_column_probe(&literal, column) else {
         return;
     };
     if value.is_null() {
@@ -1454,13 +1459,13 @@ fn compile_raw_preds(expr: &BoundExpr) -> Option<Vec<RawSlicePred>> {
             }
             BoundExpr::Binary { left, op, right } => {
                 match (left.as_ref(), right.as_ref()) {
-                    (BoundExpr::Column { index, data_type }, BoundExpr::Literal(val)) => {
+                    (BoundExpr::Column { index, data_type, .. }, BoundExpr::Literal(val)) => {
                         let Some(raw_op) = norm_op(op) else {
                             return false;
                         };
                         push_cmp(*index, data_type, raw_op, val, out)
                     }
-                    (BoundExpr::Literal(val), BoundExpr::Column { index, data_type }) => {
+                    (BoundExpr::Literal(val), BoundExpr::Column { index, data_type, .. }) => {
                         let Some(raw_op) = flip_op(op) else {
                             return false;
                         };
@@ -1476,7 +1481,7 @@ fn compile_raw_preds(expr: &BoundExpr) -> Option<Vec<RawSlicePred>> {
                 high,
             } => {
                 if let (
-                    BoundExpr::Column { index, data_type },
+                    BoundExpr::Column { index, data_type, .. },
                     BoundExpr::Literal(lo),
                     BoundExpr::Literal(hi),
                 ) = (expr.as_ref(), low.as_ref(), high.as_ref())
@@ -1765,8 +1770,8 @@ impl UniqueProbe {
                 Some(column) => (column.column_idx, column.desc),
                 None => (self.table.primary_key[position], false),
             };
-            let data_type = &self.table.columns[column].data_type;
-            let Some(value) = convert_probe_value(value, data_type) else {
+            let column = &self.table.columns[column];
+            let Some(value) = convert_column_probe(value, column) else {
                 return false;
             };
             key_codec::encode_composite_key_into(std::slice::from_ref(&value), &[desc], out);

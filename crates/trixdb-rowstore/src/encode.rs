@@ -1,20 +1,23 @@
 //! Row value serialization, index key encoding, and projected decoding.
 
 
+use trixdb_catalog::{ColumnDef, TableDef};
 use trixdb_core::{DbError, Value};
+use trixdb_ir::controls::PlanInstrumentation;
 use trixdb_storage::key_codec;
 
+fn column_key(column: &ColumnDef, value: &Value) -> Result<Value, DbError> {
+    key_codec::canonical_column_key(&column.data_type, &column.declared, value)
+}
+
 /// A NULL in a primary-key column: the NOT NULL condition, named by column.
-fn pk_null(table: &trixdb_catalog::TableDef, slot: usize) -> DbError {
+fn pk_null(table: &TableDef, slot: usize) -> DbError {
     let column = &table.columns[slot];
     DbError::NotNullViolation(trixdb_core::NotNullColumn {
         description: format!("{}.{}", table.qualified_name(), column.name),
         column: Some(column.display_spelling().to_string()),
     })
 }
-
-use trixdb_catalog::TableDef;
-use trixdb_ir::controls::PlanInstrumentation;
 
 /// Scratch-filling variant of [`decode_scanned_row`] used by the push-scan
 /// walker: identical decode, instrumentation and poison behavior, but the
@@ -108,10 +111,7 @@ pub fn row_and_index_keys(table: &TableDef, row: &[Value]) -> Result<RowAndIndex
         if v.is_null() {
             return Err(pk_null(table, *pk_idx));
         }
-        pk_single = [key_codec::canonical_key_value(
-            &table.columns[*pk_idx].data_type,
-            v,
-        )?];
+        pk_single = [column_key(&table.columns[*pk_idx], v)?];
         &pk_single
     } else {
         pk_buf.reserve(table.primary_key.len());
@@ -120,10 +120,7 @@ pub fn row_and_index_keys(table: &TableDef, row: &[Value]) -> Result<RowAndIndex
             if v.is_null() {
                 return Err(pk_null(table, col_idx));
             }
-            pk_buf.push(key_codec::canonical_key_value(
-                &table.columns[col_idx].data_type,
-                v,
-            )?);
+            pk_buf.push(column_key(&table.columns[col_idx], v)?);
         }
         &pk_buf
     };
@@ -133,10 +130,7 @@ pub fn row_and_index_keys(table: &TableDef, row: &[Value]) -> Result<RowAndIndex
     let mut desc = Vec::new();
     for index in table.physical_indexes() {
         if let [col] = index.columns.as_slice() {
-            let canon = key_codec::canonical_key_value(
-                &table.columns[col.column_idx].data_type,
-                &row[col.column_idx],
-            )?;
+            let canon = column_key(&table.columns[col.column_idx], &row[col.column_idx])?;
             let key = key_codec::index_key(
                 table.id,
                 index.id,
@@ -150,8 +144,8 @@ pub fn row_and_index_keys(table: &TableDef, row: &[Value]) -> Result<RowAndIndex
         idx_values.clear();
         desc.clear();
         for column in &index.columns {
-            idx_values.push(key_codec::canonical_key_value(
-                &table.columns[column.column_idx].data_type,
+            idx_values.push(column_key(
+                &table.columns[column.column_idx],
                 &row[column.column_idx],
             )?);
             desc.push(column.desc);
@@ -187,17 +181,15 @@ pub fn encode_row_key_scratch(
         if v.is_null() {
             return Err(pk_null(table, *pk_idx));
         }
-        if let (trixdb_core::DataType::Int64, Value::Int64(id)) =
-            (&table.columns[*pk_idx].data_type, v)
-        {
-            scratch.pk_buf.push(Value::Int64(*id));
+        let canon = column_key(&table.columns[*pk_idx], v)?;
+        if let Value::Int64(id) = canon {
+            scratch.pk_buf.push(Value::Int64(id));
             scratch.key_buf.clear();
             scratch
                 .key_buf
-                .extend_from_slice(&key_codec::row_key_i64_buf(table.id, *id));
+                .extend_from_slice(&key_codec::row_key_i64_buf(table.id, id));
             return Ok(());
         }
-        let canon = key_codec::canonical_key_value(&table.columns[*pk_idx].data_type, v)?;
         scratch.pk_buf.push(canon);
     } else {
         scratch.pk_buf.reserve(table.primary_key.len());
@@ -206,10 +198,7 @@ pub fn encode_row_key_scratch(
             if v.is_null() {
                 return Err(pk_null(table, col_idx));
             }
-            scratch.pk_buf.push(key_codec::canonical_key_value(
-                &table.columns[col_idx].data_type,
-                v,
-            )?);
+            scratch.pk_buf.push(column_key(&table.columns[col_idx], v)?);
         }
     }
     key_codec::row_key_into(table.id, &scratch.pk_buf, &mut scratch.key_buf);
@@ -232,12 +221,10 @@ pub fn row_key_for_pk_values(table: &TableDef, pk_values: &[Value]) -> Result<Ve
         if value.is_null() {
             return Err(pk_null(table, *pk_idx));
         }
-        if let (trixdb_core::DataType::Int64, Value::Int64(id)) =
-            (&table.columns[*pk_idx].data_type, value)
-        {
+        let canon = column_key(&table.columns[*pk_idx], value)?;
+        if let Value::Int64(id) = &canon {
             return Ok(key_codec::row_key_i64_buf(table.id, *id).to_vec());
         }
-        let canon = key_codec::canonical_key_value(&table.columns[*pk_idx].data_type, value)?;
         let mut key = Vec::new();
         key_codec::row_key_into(table.id, std::slice::from_ref(&canon), &mut key);
         return Ok(key);
@@ -248,10 +235,7 @@ pub fn row_key_for_pk_values(table: &TableDef, pk_values: &[Value]) -> Result<Ve
         if value.is_null() {
             return Err(pk_null(table, col_idx));
         }
-        canonical.push(key_codec::canonical_key_value(
-            &table.columns[col_idx].data_type,
-            value,
-        )?);
+        canonical.push(column_key(&table.columns[col_idx], value)?);
     }
     let mut key = Vec::new();
     key_codec::row_key_into(table.id, &canonical, &mut key);

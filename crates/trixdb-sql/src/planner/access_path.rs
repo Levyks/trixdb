@@ -89,6 +89,7 @@ pub(crate) fn lower_query(
             .map(|(index, column)| BoundExpr::Column {
                 index,
                 data_type: column.data_type.clone(),
+                declared: String::new(),
             })
             .collect();
         plan = PhysicalPlan::Project {
@@ -1153,11 +1154,13 @@ fn check_unique_lookup(
                 left: Box::new(BoundExpr::Column {
                     index: *left,
                     data_type: left_scope.columns[*left].data_type.clone(),
+                    declared: left_scope.columns[*left].declared.clone(),
                 }),
                 op: BinaryOp::Eq,
                 right: Box::new(BoundExpr::Column {
                     index: left_width + right,
                     data_type: table.columns[*right].data_type.clone(),
+                    declared: table.columns[*right].declared.clone(),
                 }),
             };
             residual = combine_and(residual, Some(equality));
@@ -1314,10 +1317,16 @@ fn push_into_input(plan: &mut PhysicalPlan, conjunct: BoundExpr) {
 
 /// Rebind columns of a joined row to the right input's own row.
 fn unshift_columns(expr: BoundExpr, width: usize) -> Option<BoundExpr> {
-    if let BoundExpr::Column { index, data_type } = expr {
+    if let BoundExpr::Column {
+        index,
+        data_type,
+        declared,
+    } = expr
+    {
         return Some(BoundExpr::Column {
             index: index.checked_sub(width)?,
             data_type,
+            declared,
         });
     }
     crate::planner::map_bound_children_pub(expr, |child| {
@@ -1424,7 +1433,7 @@ enum JoinColumnSide {
 }
 
 fn join_column_side(expr: &BoundExpr, left_width: usize) -> Option<(JoinColumnSide, &DataType)> {
-    let BoundExpr::Column { index, data_type } = expr else {
+    let BoundExpr::Column { index, data_type, .. } = expr else {
         return None;
     };
     if *index < left_width {

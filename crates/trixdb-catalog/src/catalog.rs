@@ -316,6 +316,7 @@ impl TableDef {
                         column.hidden,
                     )
                     .with_spelling(column.display_spelling())
+                    .with_declared(&column.declared)
                 })
                 .collect(),
         }
@@ -375,6 +376,7 @@ impl ViewDef {
                         column.data_type.clone(),
                         false,
                     )
+                    .with_declared(&column.declared)
                 })
                 .collect(),
         }

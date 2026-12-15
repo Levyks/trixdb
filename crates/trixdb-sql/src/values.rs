@@ -250,7 +250,14 @@ pub fn coerce_column(
         &column.data_type,
         &column.declared,
     );
-    let value = domain.enforce(column.display_spelling(), value)?;
+    let plan = trixdb_core::domain::CoercionPlan::compile(
+        column.display_spelling(),
+        column.data_type.clone(),
+        domain,
+        column.declared.clone(),
+        false,
+    );
+    let value = plan.validate(value)?;
     crate::mysql_type::enforce(&column.declared, column.display_spelling(), value)
 }
 

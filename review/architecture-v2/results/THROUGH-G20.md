@@ -138,6 +138,8 @@ Items that need a live reference run before they can be claimed; until then they
 - [ ] **G10.B** Coercion on every input path
 - [ ] **G10.C** Matching comparison, hash, uniqueness and key semantics
 
+`Domain::enforce` now builds a real `OutOfRange`. `coerce_column` validates through `CoercionPlan`. Row, index, and guard keys call `Domain::canonical_key`. Probes and simple-plan comparisons use that domain when `ColumnDef.declared` is set. Grouping hashes stay on `NumericDomain`. `mysql_type::enforce` still parses the declaration string. These three letters stay open.
+
 ## [G11 — Version the catalog and upgrades](../G11.md)
 
 - [ ] **G11.A** Existing format and version inventory

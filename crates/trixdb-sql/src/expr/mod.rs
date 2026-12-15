@@ -64,6 +64,9 @@ pub enum BoundExpr {
     Column {
         index: usize,
         data_type: DataType,
+        /// MySQL declaration captured from the binder scope. Empty when the
+        /// column has no declaration domain beyond [`DataType`].
+        declared: String,
     },
     /// Scalar subquery placeholder. Binding captures the subquery AST into
     /// the binder's side table and emits this marker; the planner probe-plans

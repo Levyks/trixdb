@@ -22,7 +22,7 @@ use super::eval::shift_bound_columns;
 use super::functions::{BuiltinKind, builtin_def};
 use super::{MySqlFunc, TimeUnit, 
     AggregateFunc, AggregateSpec, BoundExpr, ExtractField, FrameBound, ScalarFunc,
-    OrderedAggregate, ScalarSubqueryCapture, Scope, SequenceOp, TrimSide, WindowFrame, WindowFunc, WindowOrderKey,
+    OrderedAggregate, ScalarSubqueryCapture, Scope, ScopeColumn, SequenceOp, TrimSide, WindowFrame, WindowFunc, WindowOrderKey,
     WindowSpec, value_to_i64,
 };
 
@@ -111,6 +111,16 @@ fn is_timestamp_operand(written: &Expr, bound: &BoundExpr) -> bool {
 /// Put a literal compared with a UUID or ENUM `side` into the stored spelling.
 pub(crate) fn normalize_literal(side: &BoundExpr, literal: &mut BoundExpr) {
     let data_type = side.data_type();
+    if let BoundExpr::Column { declared, .. } = side
+        && !declared.is_empty()
+        && let BoundExpr::Literal(value) = literal
+        && !value.is_null()
+    {
+        let domain = trixdb_core::Domain::from_data_type_and_declared(&data_type, declared);
+        if let Ok(stored) = domain.enforce("", value.clone()) {
+            *value = stored;
+        }
+    }
     if matches!(data_type, DataType::Uuid | DataType::Enum { .. })
         && let BoundExpr::Literal(value @ Value::Varchar(_)) = literal
         && let Ok(stored) = crate::values::coerce_value(value.clone(), &data_type)
@@ -871,8 +881,12 @@ impl<'a> Binder<'a> {
 
     /// A column of an input row as the session reads it: a `WITH LOCAL TIME
     /// ZONE` instant is shown in the session zone.
-    pub(crate) fn column_read(&self, index: usize, data_type: DataType) -> BoundExpr {
-        let column = BoundExpr::Column { index, data_type };
+    pub(crate) fn column_read(&self, index: usize, column: &ScopeColumn) -> BoundExpr {
+        let column = BoundExpr::Column {
+            index,
+            data_type: column.data_type.clone(),
+            declared: column.declared.clone(),
+        };
         let minutes = self.config.time_zone_minutes;
         match column.data_type() {
             DataType::TimestampLtz { .. } if minutes != 0 => BoundExpr::Scalar {
@@ -1002,7 +1016,7 @@ impl<'a> Binder<'a> {
             }
             Err(other) => return Err(other),
         };
-        Ok(self.column_read(index, scope.columns[index].data_type.clone()))
+        Ok(self.column_read(index, &scope.columns[index]))
     }
 
     /// Correlate a reference against the outer scope chain when binding a
@@ -1111,7 +1125,7 @@ impl<'a> Binder<'a> {
             scope.resolve(Some(&alias), &column)
         });
         match resolved {
-            Ok(index) => Ok(self.column_read(index, scope.columns[index].data_type.clone())),
+            Ok(index) => Ok(self.column_read(index, &scope.columns[index])),
             Err(err) => {
                 let alias = qualifier
                     .rsplit('.')
@@ -1307,6 +1321,7 @@ impl<'a> Binder<'a> {
         Ok(BoundExpr::Column {
             index,
             data_type: scope.columns[index].data_type.clone(),
+            declared: scope.columns[index].declared.clone(),
         })
     }
 
@@ -1615,7 +1630,11 @@ impl<'a> Binder<'a> {
                 data_type: data_type.clone(),
             });
             self.windows = Some((base, windows));
-            return Ok(BoundExpr::Column { index, data_type });
+            return Ok(BoundExpr::Column {
+                index,
+                data_type,
+                declared: String::new(),
+            });
         }
         let aggregate = match name {
             "COUNT" => Some(AggregateFunc::Count),
@@ -1702,7 +1721,11 @@ impl<'a> Binder<'a> {
             data_type: data_type.clone(),
         });
         self.windows = Some((base, windows));
-        Ok(BoundExpr::Column { index, data_type })
+        Ok(BoundExpr::Column {
+            index,
+            data_type,
+            declared: String::new(),
+        })
     }
 
     fn bind_function(

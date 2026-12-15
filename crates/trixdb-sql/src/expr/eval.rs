@@ -551,10 +551,16 @@ fn like_match(
 /// transform is total over the tree because the operand's column references
 /// can only mean parent columns — every other leaf kind carries no row index.
 pub fn shift_bound_columns(expr: BoundExpr, shift: usize) -> Result<BoundExpr, DbError> {
-    if let BoundExpr::Column { index, data_type } = expr {
+    if let BoundExpr::Column {
+        index,
+        data_type,
+        declared,
+    } = expr
+    {
         return Ok(BoundExpr::Column {
             index: index + shift,
             data_type,
+            declared,
         });
     }
     crate::planner::map_bound_children_pub(expr, |child| shift_bound_columns(child, shift))

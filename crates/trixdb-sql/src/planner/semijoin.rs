@@ -110,7 +110,7 @@ pub(super) fn decorrelate(
             return None;
         }
         match Binder::new(ctx.binds, ctx.config, ctx.layout).bind(expr, scope) {
-            Ok(BoundExpr::Column { index, data_type }) => Some((index, data_type)),
+            Ok(BoundExpr::Column { index, data_type, .. }) => Some((index, data_type)),
             _ => None,
         }
     };
@@ -170,6 +170,7 @@ pub(super) fn decorrelate(
         probes.push(BoundExpr::Column {
             index: outer_index,
             data_type: outer_type,
+            declared: capture.outer_scope.columns[outer_index].declared.clone(),
         });
         types.push(inner_type);
     }

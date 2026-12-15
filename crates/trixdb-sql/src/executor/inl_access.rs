@@ -120,9 +120,9 @@ impl SqlInlAccess {
                             self.table.primary_key.iter().zip(positions.iter())
                         {
                             let raw = &key_values[*position];
-                            let column_type = &self.table.columns[*pk_column].data_type;
+                            let column = &self.table.columns[*pk_column];
                             let Some(converted) =
-                                crate::rowstore::convert_probe_value(raw, column_type)
+                                crate::rowstore::convert_column_probe(raw, column)
                             else {
                                 return Ok(self.build_probe_analyzed(key_values, false));
                             };
@@ -154,10 +154,9 @@ impl SqlInlAccess {
                         // probe — never the raw value — exactly like the
                         // analyzed path.
                         let column_idx = index.columns.first().expect("indexed column").column_idx;
-                        let column_type = &self.table.columns[column_idx].data_type;
+                        let column = &self.table.columns[column_idx];
                         let raw = &key_values[*value_position];
-                        let Some(converted) =
-                            crate::rowstore::convert_probe_value(raw, column_type)
+                        let Some(converted) = crate::rowstore::convert_column_probe(raw, column)
                         else {
                             return Ok(self.build_probe_analyzed(key_values, false));
                         };
@@ -214,6 +213,7 @@ impl SqlInlAccess {
                 left: Box::new(BoundExpr::Column {
                     index: *right_key,
                     data_type: self.table.columns[*right_key].data_type.clone(),
+                    declared: self.table.columns[*right_key].declared.clone(),
                 }),
                 op: trixdb_ir::BinaryOp::Eq,
                 right: Box::new(BoundExpr::Literal(value.clone())),
@@ -340,7 +340,8 @@ impl trixdb_executor::volcano::InlAccess for SqlInlAccess {
         else {
             return Ok(0);
         };
-        let column_type = &self.table.columns[self.right_keys[0]].data_type;
+        let column = &self.table.columns[self.right_keys[0]];
+        let column_type = &column.data_type;
         if matches!(column_type, DataType::Float64)
             || index.columns.first().map(|column| column.column_idx) != Some(self.right_keys[0])
             || self.partitions.len() != 1
@@ -356,7 +357,7 @@ impl trixdb_executor::volcano::InlAccess for SqlInlAccess {
             if tags.first() != Some(&std::mem::discriminant(raw)) {
                 return true;
             }
-            let Some(converted) = crate::rowstore::convert_probe_value(raw, column_type) else {
+            let Some(converted) = crate::rowstore::convert_column_probe(raw, column) else {
                 return true;
             };
             let start = arena.len();

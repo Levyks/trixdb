@@ -338,9 +338,14 @@ fn rebase_order_key(
             }
             Ok(target.clone())
         }
-        BoundExpr::Column { index, data_type } if index >= output_width => Ok(BoundExpr::Column {
+        BoundExpr::Column {
+            index,
+            data_type,
+            declared,
+        } if index >= output_width => Ok(BoundExpr::Column {
             index: index - output_width,
             data_type,
+            declared,
         }),
         other => map_bound_children_pub(other, |child| {
             rebase_order_key(child, projection, output_width)
@@ -386,6 +391,7 @@ fn bind_order_expr(
         return Ok(BoundExpr::Column {
             index,
             data_type: column.data_type.clone(),
+            declared: column.declared.clone(),
         });
     }
     let mut output_binder = binder.clone();
@@ -405,6 +411,7 @@ fn bind_order_expr(
                     return Ok(BoundExpr::Column {
                         index,
                         data_type: output_scope.columns[index].data_type.clone(),
+                        declared: output_scope.columns[index].declared.clone(),
                     });
                 }
                 return Err(DbError::DistinctOrderByNotSelected(format!("{expr}")));
@@ -1779,7 +1786,7 @@ fn bind_lateral_join<'t>(
     // Read the left side.
     let width = left.scope.columns.len();
     let projection = (0..width)
-        .map(|index| binder.column_read(index, left.scope.columns[index].data_type.clone()))
+        .map(|index| binder.column_read(index, &left.scope.columns[index]))
         .collect();
     let logical = LogicalQuery {
         body: Box::new(left.plan),
@@ -1863,11 +1870,13 @@ fn build_using_predicate(
             left: Box::new(BoundExpr::Column {
                 index: l,
                 data_type: left.columns[l].data_type.clone(),
+                declared: left.columns[l].declared.clone(),
             }),
             op: trixdb_ir::BinaryOp::Eq,
             right: Box::new(BoundExpr::Column {
                 index: r,
                 data_type: right.columns[r - left_width].data_type.clone(),
+                declared: right.columns[r - left_width].declared.clone(),
             }),
         };
         predicate = Some(match predicate {
@@ -2366,7 +2375,7 @@ fn expand_projection(
                         continue;
                     }
                     out.push((
-                        binder.column_read(index, column.data_type.clone()),
+                        binder.column_read(index, column),
                         star_heading(column, binder.dialect()),
                     ));
                 }
@@ -2392,7 +2401,7 @@ fn expand_projection(
                     }
                     matched = true;
                     out.push((
-                        binder.column_read(index, column.data_type.clone()),
+                        binder.column_read(index, column),
                         star_heading(column, binder.dialect()),
                     ));
                 }

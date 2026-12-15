@@ -140,28 +140,22 @@ pub fn encode_composite_key_into(values: &[Value], desc: &[bool], out: &mut Vec<
 /// never be applied to unvalidated search values; probe exactness is proven
 /// upstream in the scan analysis.
 pub fn canonical_key_value(ty: &DataType, value: &Value) -> Result<Value, DbError> {
-    match (ty, value) {
-        (_, Value::Null) => Ok(value.clone()),
-        (DataType::Decimal { .. } | DataType::Unsigned { .. }, Value::Int64(n)) => {
-            Ok(Value::Decimal(Decimal::from(*n)))
-        }
-        (DataType::Decimal { .. } | DataType::Unsigned { .. }, Value::Decimal(_))
-        | (DataType::Uuid | DataType::Enum { .. }, Value::Varchar(_))
-        | (DataType::TimestampLtz { .. }, Value::Timestamp(_))
-        | (DataType::Int64, Value::Int64(_))
-        | (DataType::Bool, Value::Bool(_))
-        | (DataType::Varchar { .. }, Value::Varchar(_))
-        | (DataType::Bytes, Value::Bytes(_))
-        | (DataType::Timestamp { .. } | DataType::Date | DataType::DateOnly, Value::Timestamp(_))
-        | (DataType::TimestampTz { .. }, Value::TimestampTz { .. })
-        | (DataType::Time { .. }, Value::Time(_))
-        | (DataType::IntervalYm { .. }, Value::IntervalYm(_))
-        | (DataType::IntervalDs { .. }, Value::IntervalDs(_)) => Ok(value.clone()),
-        (DataType::Float64, Value::Float64(x)) if x.is_finite() => Ok(value.clone()),
-        _ => Err(DbError::TypeMismatch(format!(
-            "key domain mismatch: value {value:?} is not in the domain of {ty:?}"
-        ))),
-    }
+    trixdb_core::Domain::from_data_type(ty).canonical_key(value)
+}
+
+/// Key form for a catalog column, including a MySQL declaration such as
+/// `YEAR` or `FLOAT` that [`DataType`] alone does not carry.
+pub fn canonical_column_key(
+    ty: &DataType,
+    declared: &str,
+    value: &Value,
+) -> Result<Value, DbError> {
+    let domain = if declared.is_empty() {
+        trixdb_core::Domain::from_data_type(ty)
+    } else {
+        trixdb_core::Domain::from_data_type_and_declared(ty, declared)
+    };
+    domain.canonical_key(value)
 }
 
 /// Canonicalize a tuple of values against their declared types for key
