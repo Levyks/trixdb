@@ -2,7 +2,11 @@
 
 When work starts, use the assigned checklist or create `review/architecture-v2/results/GNN.md` and link it from the queue. Append partial checkpoints to that file. Do not create empty result files. Track status as planned, in progress, blocked, verified or measured rejection. Check a goal only when all required checkpoints have evidence, including any retained negative results. Keep large raw artifacts in a named private evidence directory and record relative paths, checksums and generation commands. Share only sanitized data.
 
-## Completion rules for every goal
+## Implementation tracking during the run through G20
+
+Use [the shared work record](results/THROUGH-G20.md) and its opening checklist. Their boxes record source integration. A trace plus a specific deferred observation can document implementation. It cannot verify runtime behavior. Only the main roadmap boxes require the full standard below. Do not block later implementation on deferred qualification.
+
+## Qualification rules for every goal
 
 Break the goal into observable behaviors. Use one Markdown checkbox per checkpoint, splitting unrelated claims. Update the same file as work lands. Leave partial items unchecked with a precise remaining action. Use the [recovery checklist](results/RECOVERY-G04.md) as an example.
 

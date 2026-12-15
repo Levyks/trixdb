@@ -6,7 +6,7 @@ All paths below start at the TrixDB root. Use the watchdog for every Cargo comma
 
 This policy sets the timing of verification for **all 42 goals**. Letters D, S, N, P, K and W identify recipes. A letter in an exit section selects the relevant checks for that change. Run complete suites at the boundaries below. A small edit, local checkpoint or commit does not trigger the whole recipe. Keep all functional requirements and all eventual qualification work.
 
-Closing any goal requires the [production evidence checklist](EVIDENCE.md). During [recovery through G04](RECOVERY.md), use its targeted command set. The earlier no-build instructions have expired.
+**Active exception for the [continuous run through G20](THROUGH-G20.md).** Use three focused rounds after G05, G17 and G20 in place of per-goal runs and the broader checkpoints below. Track source delivery separately from [full qualification](EVIDENCE.md). Carry outstanding checks to consolidation after G20. Resume the standard schedule after that assignment.
 
 ### Inner loop
 

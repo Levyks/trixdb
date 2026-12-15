@@ -20,7 +20,7 @@ TrixDB is a pure-Rust embedded OLTP SQL database with an Oracle-compatible TNS/T
 
 ## Architecture work
 
-Read the [current queue](review/architecture-v2/README.md) before starting. The earlier G03–G20 sprint report is superseded. While recovery is open, follow [RECOVERY.md](review/architecture-v2/RECOVERY.md). Use the [completion rules](review/architecture-v2/EVIDENCE.md) for every goal. Replace behavior in place and migrate production callers. Keep one public API. The roadmap name belongs in planning documents only. Internal file formats may carry explicit versions.
+Read the [current queue](review/architecture-v2/README.md) before starting. The earlier G03–G20 sprint report is superseded. For the continuous assignment, read [THROUGH-G20.md](review/architecture-v2/THROUGH-G20.md) first. It sets the scope, lightweight check schedule and working checklist through G20. The [completion rules](review/architecture-v2/EVIDENCE.md) govern full qualification. Replace behavior in place and migrate production callers. Keep one public API. The roadmap name belongs in planning documents only. Internal file formats may carry explicit versions.
 
 ## Verification
 

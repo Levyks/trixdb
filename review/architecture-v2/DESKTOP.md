@@ -32,10 +32,16 @@ Check the exit code after each command. Require the patched blob above. If the e
 
 ## Resume point
 
-G01 and G02 are closed. Read [the recovery assignment](RECOVERY.md) and [its checklist](results/RECOVERY-G04.md). The original sprint report is historical. Keep the current checkout on `v2` and use the forward cleanup there. Once recovery is closed, use the [queue](README.md).
+G01 and G02 stay closed. Use [the continuous assignment](THROUGH-G20.md) and [its work record](results/THROUGH-G20.md). Inspect the checkout before applying any recovery steps. The prompt authorizes everything through G20 in a single run.
 
 ## Copy this prompt after pulling
 
 ```text
-/goal On trixdb branch v2, execute review/architecture-v2/RECOVERY.md through G04 inclusive. Read AGENTS.md, CONTRACT.md, G03.md, G04.md and results/RECOVERY-G04.md. The speedrun is over. Remove the disconnected prototypes in a forward commit, preserve G03 and repair G04 on the real embedded, MySQL and TNS paths. Replace behavior in place. No parallel implementations or versioned public API. Run the required focused builds and behavioral tests through check.py. Prove the intended paths ran, including denials, rollback and both wire handshakes. For every box record what changed, production symbols, retired behavior and actual test evidence. Keep failures and unverified items open. Fix attributable failures and continue until the requirements are met or a concrete blocker remains. Commit locally in coherent slices. Stop after G04 with a G05 handoff. No push.
+/goal Own TrixDB on branch v2 from recovery through G20 inclusive in one continuous assignment. Read AGENTS.md and review/architecture-v2/THROUGH-G20.md first. It overrides the old speedrun, individual goal stop prompts and campaign verification schedules. Follow RECOVERY.md once, then implement every substantive checkpoint in G03 through G20. Do not stop for approval between goals.
+
+Migrate the real engine in place. Trace actual callers before and after each change, preserve existing algorithms and remove superseded owners. One public API. No parallel v2 layer, disconnected crates, toy replacements or silent fallbacks.
+
+Maintain the linked checklists as you work. Each tick needs a concrete change, production entry point and symbols, disposition of the old path, and a discriminating observation or test with its actual run status. Leave partial implementation unchecked. Commit coherent slices locally and resume from the work record after compaction.
+
+Keep verification light. Use check.py for focused rounds after G05, G17 and G20. Defer broad qualification. Preserve the pre-G08 revision. Review the assembled product from the facade and both sockets, fix gaps and finish G20 including both protocols. Report implemented versus exercised behavior separately. Stop before G21. No push.
 ```

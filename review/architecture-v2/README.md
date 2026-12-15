@@ -2,9 +2,9 @@
 
 Build one embedded OLTP database with two independently verified SQL frontends, two optional network protocols and a shared transactional catalog. Keep the existing memory tree, forkable fixtures and redb through the redesign. Make the persistent layout decision with measurements in G31. This is a pre-release engineering plan. Checked goals link to their evidence. The campaign table in VERIFY.md tracks the broader checks still due.
 
-**Current assignment** — [Recover the production engine and finish G04](RECOVERY.md) · [Live checklist](results/RECOVERY-G04.md) · [Desktop setup and prompt](DESKTOP.md)
+**Current assignment** — [One continuous run through G20](THROUGH-G20.md) · [Work record](results/THROUGH-G20.md) · [Desktop setup and prompt](DESKTOP.md)
 
-G01 and G02 are closed. G03 needs verification and G04 is partial. G05–G20 remain open. The historical sprint inventory does not establish delivery. Follow the [completion rules](EVIDENCE.md) on every goal. Once the recovery checklist closes, continue in queue order from G05.
+G01 and G02 stay closed. Start with [recovery and G03–G04](RECOVERY.md) once, then continue directly through G20. The earlier sprint report is historical. Check the working record as real functionality lands. This queue records fully evidenced completion. Defer broad qualification during the continuous run.
 
 Use the [engineering contract](CONTRACT.md) and [fast verification policy](VERIFY.md). The 42 detailed goals are organized into ten campaigns. Run targeted checks during implementation and consolidate expensive suites at campaign boundaries. Follow the [short handoff format](EVIDENCE.md). The [original inventory](HANDOFF.md) describes the earlier dirty checkout.
 
@@ -14,7 +14,7 @@ Use the [engineering contract](CONTRACT.md) and [fast verification policy](VERIF
 2. Read the current code before following a path or symbol. These documents use the handoff names as search anchors. Rust fragments specify interfaces and invariants. They omit imports, derives and project-specific plumbing. Adapt them to actual lifetimes and existing types.
 3. Every goal is in scope. Experiments include implementation, comparison and a recorded adoption or rejection. A measured rejection completes an experiment. Do not ship every competing prototype. An unrun experiment stays open.
 4. Each goal ends with working, testable code. Keep the current engine usable during extraction. Replace old paths one feature family at a time with dual execution **in tests on independent databases**. Never dual-apply production writes.
-5. Work on the next goal only when explicitly tasked. If a prerequisite fails, isolate the failure, finish independent work, record the failing command and the smallest remaining action. Do not silently change a target or lower an acceptance threshold.
+5. The continuous assignment explicitly authorizes all goals through G20. Outside that assignment, work on the next goal only when explicitly tasked. If a prerequisite fails, isolate the failure, finish independent work, record the failing command and the smallest remaining action. Do not silently change a target or lower an acceptance threshold.
 
 ## Compatibility routing
 

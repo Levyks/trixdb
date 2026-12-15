@@ -1,6 +1,6 @@
-# Recover the production engine and finish G04
+# Opening work for the continuous run through G20
 
-Start here on branch `v2` after the sprint at `0bfc8cb`. This assignment replaces the speedrun instructions and the individual stop points in G03 and G04. Use the [live checklist](results/RECOVERY-G04.md) throughout. G01 and G02 stay closed. Stop at G04. G05 owns the next broad workspace run.
+Follow [THROUGH-G20](THROUGH-G20.md). This file covers the opening steps only. Use the [opening checklist](results/RECOVERY-G04.md), then continue to G05 in the [work record](results/THROUGH-G20.md). G01 and G02 stay closed. Never repeat a completed cleanup.
 
 ## Why the sprint was reopened
 
@@ -45,23 +45,6 @@ Trace the current paths before editing. Check the actual symbols in the checkout
 - Bind the proof to the principal and verifier actually checked. Carry the proof from that exchange into session creation. A raw name is insufficient. Use a deterministic test interleaving for rotation or replacement between verification and open. Verify live grants after open. Exercise the public path with a real local client on each protocol.
 - If a sibling change is necessary, keep it separately reviewable and reproducible from the pinned base, including the existing heading change. Record the exact dependency revision or portable patch and update desktop setup. Keep sibling changes local. Never record secrets.
 
-## 3. Run focused checks on the desktop
+## 3. Continue with G05
 
-Use [VERIFY](VERIFY.md) and the watchdog. Run these against the final relevant code. Reuse a passing result if no inputs changed. A targeted test also compiles its target. Run a separate check where a different configuration or consumer warrants it. Keep commands individual so failures remain visible.
-
-```sh
-python -B review/roadmap/check.py root 1800 test --locked -p trixdb-sql --features test-support --test integration -- g03_admission:: g04_auth::
-python -B review/roadmap/check.py root 1200 test --locked -p trixdb-server-mysql
-python -B review/roadmap/check.py root 1200 test --locked -p trixdb-server-tns --all-features
-python -B review/roadmap/check.py root 1800 test --locked -p trixdb --features tns,tns-smol,mysql --test network_auth_readonly
-python -B review/roadmap/check.py root 1200 check --locked -p trixdb --no-default-features
-python -B review/roadmap/check.py root 1800 check --locked -p trixdb -p trixdb-difftest --all-targets --all-features
-```
-
-Register the new `g04_auth` module in `tests/integration.rs` or adjust the filter to its actual name. Check that **both** SQL modules ran. Include additional targeted commands for new tests in other binaries, changed sibling contracts or feature-specific paths. Exercise actual TNS and MySQL requests locally. The facade test above uses TNS. The MySQL wire tests belong in the MySQL server package. Compiling a second runtime does not demonstrate its behavior. Use test-owned loopback fixtures and deterministic failure injection. Do not touch existing containers.
-
-No per-edit workspace sweep, strict Clippy, unrelated formatting or benchmarks. Run the smallest affected checks again after repairs. Report any required unavailable check as open. Never downgrade an assertion, silently skip a target or count a zero-test result. A failed required check leaves the goal open.
-
-## 4. Handoff
-
-Update the [live checklist](results/RECOVERY-G04.md) as each behavior is proven. Check G03 and G04 separately in [the queue](README.md) only when each has evidence for all its requirements. Link the same report from both rows. Leave a precise next action and commit the documentation. No push. No work on G05 in this assignment.
+Record real paths and implementation changes in the opening checklist. Carry the admission and identity cases into the G05 round, and real wire tests into the G20 round. Write down any uncovered behavior as deferred verification. Follow the [three focused rounds](THROUGH-G20.md). Proceed to [G05](G05.md) immediately without waiting for approval or full qualification.
