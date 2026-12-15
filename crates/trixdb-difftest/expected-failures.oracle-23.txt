@@ -1,0 +1,60 @@
+ansi_joins::lateral_join  # [memory] outcome differs: want rows:
+ansi_joins::natural_join  # [memory] outcome differs: want ORA-25155 at Execute: ORA-25155: column used in NATURAL join cannot have qualifier
+ansi_window::rank_keep_dense_rank_first  # [memory] outcome differs: want rows:
+binds::date_bind_roundtrip  # [memory] columns differ: want [(":1", "DATE")] got [(":1", "TIMESTAMP")]
+binds::named_bind_reused_twice  # [tns] columns differ: want [(":P+:P", "NUMBER")] got [(":1+:1", "NUMBER")]
+cte::with_referenced_twice  # [memory] columns differ: want [("(SELECTCOUNT(*)FROMT)+(SELECTMAX(ID)FROMT)", "NUMBER")] got [("(SELECTCOUNT(*)FROM(SELECTIDFROMPEOPLE)T)+(S
+data_dictionary::all_triggers_reports_timing_event_action_type  # [oracle] corpus disagrees with Oracle: expected rows:
+data_dictionary::nls_session_parameters_reflects_numeric_and_comparison_settings  # [memory] setup `ALTER SESSION SET NLS_NUMERIC_CHARACTERS = ',.'`: unsupported operation: ALTER SESSION SET NLS_NUMERIC_CHARACTERS is not sup
+data_dictionary::v_version_banner  # [memory] rows differ: want
+intervals::interval_day_to_second_result_column  # [tns] rows differ: want
+intervals::interval_year_to_month_result_column  # [tns] rows differ: want
+intervals::negative_interval_result_column  # [tns] rows differ: want
+mariadb_oracle_mode::oracle_package_function  # [memory] setup `CREATE OR REPLACE PACKAGE dbsaci_pkg AS FUNCTION answer RETURN NUMBER; END;`: syntax error: expected one SQL statement, got 
+oracle_dates::current_date_returns_a_value  # [memory] columns differ: want [("CURRENT_DATE", "DATE")] got [("CURRENT_DATE", "TIMESTAMP")]
+oracle_dates::date_literal_roundtrip  # [memory] columns differ: want [("DATE'2024-02-29'", "DATE")] got [("DATE'2024-02-29'", "TIMESTAMP")]
+oracle_dates::date_plus_integer  # [memory] columns differ: want [("DATE'2024-01-02'+1", "DATE")] got [("DATE'2024-01-02'+1", "TIMESTAMP")]
+oracle_dates::months_between_shape  # [memory] rows differ: want
+oracle_dates::sysdate_returns_a_value  # [memory] columns differ: want [("SYSDATE", "DATE")] got [("SYSDATE", "TIMESTAMP")]
+oracle_ddl::function_based_index_expression  # [memory] setup `CREATE INDEX ddl_fbe_sum ON ddl_fbe (NVL(a, 0) + NVL(b, 0))`: unsupported operation: index expression `NVL(a, 0) + NVL(b, 0)
+oracle_ddl::function_based_index_upper  # [memory] setup `CREATE INDEX ddl_fbi_uname ON ddl_fbi (UPPER(name))`: unsupported operation: index expression `UPPER(name)` is not supported
+oracle_ddl::materialized_view_build_and_refresh  # [memory] setup `CREATE MATERIALIZED VIEW ddl_mv AS SELECT id, name FROM people WHERE team_id = 1`: unsupported operation: unsupported CREATE
+oracle_ddl::not_null_enable_inline_constraint  # [memory] setup `CREATE TABLE ddl_nn_enable (id NUMBER, code VARCHAR2(32) NOT NULL ENABLE, note VARCHAR2(16) NOT NULL DISABLE)`: unsupported 
+oracle_ddl::unique_function_based_index  # [memory] setup `CREATE UNIQUE INDEX ddl_ufbi_email ON ddl_ufbi (LOWER(email))`: unsupported operation: index expression `LOWER(email)` is no
+oracle_dialect::parenthesised_union  # [tns] rows differ: want
+oracle_nvl_decode::nanvl_replaces_nan  # [memory] outcome differs: want rows:
+plsql::create_and_call_function  # [memory] setup `CREATE OR REPLACE FUNCTION add_one(p NUMBER) RETURN NUMBER IS BEGIN RETURN p + 1; END;`: syntax error: expected one SQL stat
+plsql::create_and_call_procedure  # [memory] setup `CREATE OR REPLACE PROCEDURE log_msg(p VARCHAR2) IS BEGIN INSERT INTO proc_log (msg) VALUES (p); END;`: syntax error: expecte
+plsql::function_param_anchored_type  # [memory] setup `CREATE OR REPLACE FUNCTION plq_name(p_id people.id%TYPE) RETURN VARCHAR2 IS r VARCHAR2(100); BEGIN SELECT name INTO r FROM p
+pseudocolumns_session::alter_session_current_schema_changes_userenv  # [memory] setup `ALTER SESSION SET CURRENT_SCHEMA = SYS`: user does not exist: SYS
+pseudocolumns_session::harmless_alter_session_setting_is_accepted  # [memory] setup `ALTER SESSION SET SQL_TRACE = TRUE`: unsupported operation: ALTER SESSION SET SQL_TRACE is not supported
+pseudocolumns_session::rowid_pseudocolumn  # [memory] outcome differs: want rows:
+pseudocolumns_session::uid_is_numeric  # [memory] outcome differs: want rows:
+quoting_identifiers::nq_quote  # [memory] columns differ: want [("NQ'[UNICODEOK]'", "CHAR")] got [("N'UNICODEOK'", "CHAR")]
+quoting_identifiers::q_quote_angle  # [memory] columns differ: want [("Q'<A'B'C>'", "CHAR")] got [("'A''B''C'", "CHAR")]
+quoting_identifiers::q_quote_braces  # [memory] columns differ: want [("Q'{IT'SATEST}'", "CHAR")] got [("'IT''SATEST'", "CHAR")]
+quoting_identifiers::q_quote_bracket_pairs_angle  # [memory] columns differ: want [("Q'<A<B>C>'", "CHAR")] got [("'A<B>C'", "CHAR")]
+quoting_identifiers::q_quote_brackets  # [memory] columns differ: want [("Q'[O'REILLY]'", "CHAR")] got [("'O''REILLY'", "CHAR")]
+quoting_identifiers::q_quote_custom_delimiter  # [memory] columns differ: want [("Q'!PLAIN!'", "CHAR")] got [("'PLAIN'", "CHAR")]
+quoting_identifiers::q_quote_nested_braces  # [memory] columns differ: want [("Q'{OUTER{INNER}OUTER}'", "CHAR")] got [("'OUTER{INNER}OUTER'", "CHAR")]
+quoting_identifiers::q_quote_parens  # [memory] columns differ: want [("Q'(DON'TSTOP)'", "CHAR")] got [("'DON''TSTOP'", "CHAR")]
+quoting_identifiers::q_quote_uppercase_Q  # [memory] columns differ: want [("Q'[UP]'", "CHAR")] got [("'UP'", "CHAR")]
+schemas::get_ddl_resolves_in_the_user_schema  # [memory] outcome differs: want rows:
+time_zones::alter_session_set_time_zone_region  # [memory] setup `ALTER SESSION SET TIME_ZONE = 'America/Sao_Paulo'`: unsupported operation: time zone `America/Sao_Paulo`: only UTC and fixed
+time_zones::plain_timestamp_is_not_shifted  # [memory] setup `ALTER SESSION SET TIME_ZONE = 'America/Sao_Paulo'`: unsupported operation: time zone `America/Sao_Paulo`: only UTC and fixed
+time_zones::timestamptz_binary_value_follows_session_zone  # [memory] setup `ALTER SESSION SET TIME_ZONE = 'America/Sao_Paulo'`: unsupported operation: time zone `America/Sao_Paulo`: only UTC and fixed
+time_zones::timestamptz_rendered_in_session_zone  # [memory] setup `ALTER SESSION SET TIME_ZONE = 'America/Sao_Paulo'`: unsupported operation: time zone `America/Sao_Paulo`: only UTC and fixed
+transactions_concurrency::read_only_transaction_rejects_writes  # [memory] uncommitted state of cc_ro differs: want ORA-01466 at Execute:  got rows: (no rows)
+translator_review::comment_with_apostrophe  # [memory] columns differ: want [("1/*IT'S(+)*/", "NUMBER")] got [("1", "NUMBER")]
+translator_review::outer_join_marker_with_or_is_ora_01719  # [oracle] corpus disagrees with Oracle: expected error ORA-01719; got ORA-25556 at Execute: ORA-25556: A predicate without outer join operato
+triggers::after_insert_trigger_writes_audit_row  # [memory] setup `CREATE OR REPLACE TRIGGER trg_aud AFTER INSERT ON trg_people FOR EACH ROW BEGIN INSERT INTO trg_audit (op) VALUES ('inserted
+triggers::before_insert_row_trigger_modifies_new  # [memory] setup `CREATE OR REPLACE TRIGGER trg_upper BEFORE INSERT ON trg_people FOR EACH ROW BEGIN :NEW.name := UPPER(:NEW.name); END;`: syn
+triggers::before_insert_trigger_multi_event  # [memory] setup `CREATE OR REPLACE TRIGGER trg_multi BEFORE INSERT OR UPDATE ON trg_multi_people FOR EACH ROW BEGIN :NEW.name := TRIM(:NEW.na
+triggers::before_update_trigger_with_when_clause  # [oracle] setup `UPDATE trg_people SET team_id = 99 WHERE id = 3`: ORA-04098: trigger 'CORPUS.TRG_GUARD' is invalid and failed re-validation
+triggers::instead_of_trigger_on_view_redirects_insert  # [memory] setup `CREATE OR REPLACE TRIGGER trg_io INSTEAD OF INSERT ON trg_v FOR EACH ROW BEGIN INSERT INTO trg_base (id, name) VALUES (:NEW.
+triggers::raise_application_error_in_trigger_blocks_dml  # [memory] setup `CREATE OR REPLACE TRIGGER trg_no_del BEFORE DELETE ON trg_people FOR EACH ROW BEGIN RAISE_APPLICATION_ERROR(-20001, 'deletes
+triggers::trigger_body_with_if_statement  # [memory] setup `CREATE OR REPLACE TRIGGER trg_if BEFORE INSERT ON trg_people FOR EACH ROW BEGIN IF :NEW.team_id IS NULL THEN :NEW.team_id :=
+triggers::trigger_referencing_clause_custom_alias  # [memory] setup `CREATE OR REPLACE TRIGGER trg_ref BEFORE INSERT ON trg_people REFERENCING NEW AS n FOR EACH ROW BEGIN :n.name := UPPER(:n.na
+types::dbms_lob_substr  # [memory] columns differ: want [("DBMS_LOB.SUBSTR(TO_CLOB('ABCDEFGH'),3,2)", "CHAR")] got [("DBMS_LOB.\"SUBSTR\"(TO_CLOB('ABCDEFGH'),3,2)", "
+types::rowid_pseudocolumn_is_stable_within_query  # [memory] outcome differs: want rows:
+types::rowid_round_trips_for_refetch  # [memory] outcome differs: want rows:
