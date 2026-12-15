@@ -1,6 +1,6 @@
 # Verification recipes
 
-**Deferred in full during the [Gemini source pass](THROUGH-G20.md).** No Cargo, tests or verification rounds during that assignment. The [source audit](source_progress.py) is independent of this schedule.
+**Deferred in full during the [Grok integration pass](THROUGH-G20.md).** No Cargo, tests or verification rounds during that assignment. The earlier [source audit](source_progress.py) only screens textual evidence.
 
 ## Separate stabilization assignment after G20
 

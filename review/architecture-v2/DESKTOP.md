@@ -33,18 +33,16 @@ Check the exit code after each command. If the existing sibling has unrelated ch
 
 ## Resume point
 
-The [current assignment](THROUGH-G20.md) starts at G05 with the [handoff and checklist](results/THROUGH-G20.md). Keep the completed recovery, accepted work and current architecture decisions. Do not run Cargo in this pass.
+Keep all changes at `6e61bfe`. Use the [Grok integration plan](THROUGH-G20.md), [source traces](results/INTEGRATION.md) and [live work record](results/THROUGH-G20.md). Reopen claims, preserve code and continue through G20. No Cargo or runtime checks.
 
 ## Copy this prompt after pulling
 
 ```text
-/goal Implement the remaining TrixDB architecture work on v2 through G20 inclusive, directly in this checkout. Read AGENTS.md and review/architecture-v2/THROUGH-G20.md first. That file controls this run. Resume from f96a9e6 or its descendants. Preserve all 18 accepted items, existing commits, untracked work and the local tnswire branch. No repeated recovery. Work autonomously until all 52 remaining source items are addressed.
+/goal Finish TrixDB's production integration through G20 inclusive on branch v2. Start from 6e61bfe or its descendants. Read AGENTS.md, review/architecture-v2/THROUGH-G20.md and results/INTEGRATION.md under that directory. Follow the current plan over all earlier prompts. Work directly in the checkout, commit locally and continue across goals without pausing. Preserve existing code, untracked work and the local tnswire branch. No push.
 
-Zero Cargo commands, including metadata, tree and wrappers. No builds, tests, lint, formatting tools, benchmarks, Docker, graph checker or compiler-driven diagnostics, even at the end. I accept a broken build. Defer compilation repair and all execution to a separate stabilization run. Implement the actual functionality now.
+The previous agent achieved 70/70 on a textual checker while public queries still bypassed its new planner and executor. Keep useful work. Independently assess the 52 reopened claims against the full goal specs. Credit working code in place. Never treat the checker, a manifest edge, a re-export or a function with no real caller as proof.
 
-Start with G05 in session/prepared.rs::simple_plan_cached and the validity checks in session/execute.rs. Use the extraction map and the ordered plan. Read the full relevant goal as you reach it. Move the real code, migrate production consumers and remove superseded owners. Preserve existing fast paths. One public API. No parallel v2 layer, re-export-only extractions, invented results or self-fulfilling tests.
+Start by tracing Database::session_with -> Session::prepare -> execute_prepared_inner -> actual cursor and storage read. Make the first implementation commit migrate a real prepared primary-key read and its production consumer. Preserve optimized and generic strategies. Do not redirect all SQL to the incomplete parallel interpreter. Move the mature algorithms, integrate callers and retire duplicate owners. Continue through writes, session state, catalog and language boundaries, facade, both wire protocols, tooling and F1–F4. Fix the unsafe upgrade and false durability receipt.
 
-Commit coherent source slices locally. For each checkpoint, trace the integrated path from its entry point, then record Path, Previous, Witness and Review in the specified SOURCE format. Leave partial items open and keep implementing. Maintain a precise resume line across compaction.
-
-Run python -B review/architecture-v2/source_progress.py at startup, between major moves and at the end. It uses no Cargo. Open items or missing production paths mean continue. Never weaken the audit or count unimplemented functionality as deferred verification. Complete F1–F4 by inspecting the assembled source. Report actual progress, unresolved risks and deferred checks honestly. No push. Stop before G21.
+Zero Cargo commands including metadata, tree and wrappers. No compilers, tests, linters, benchmarks, Docker or verification runs, even at the end. Build breakage is acceptable. Missing implementation stays in scope. Use Git and source inspection. Record real callers, consumed results, retired paths and deferred assertions as you work. Resume from the earliest open dependency after compaction. Stop before G21. Report source-only progress honestly and never claim completion with open implementation gaps.
 ```

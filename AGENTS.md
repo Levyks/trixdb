@@ -20,7 +20,7 @@ TrixDB is a pure-Rust embedded OLTP SQL database with an Oracle-compatible TNS/T
 
 ## Current assignment through G20
 
-[Source implementation plan](review/architecture-v2/THROUGH-G20.md) and [live record](review/architecture-v2/results/THROUGH-G20.md) control this pass. Gemini implements directly. No Cargo commands, wrappers, metadata, dependency checker, compilers, builds, tests, benchmarks, formatting tools, servers or Docker. Use Git, file edits, source searches and `python -B review/architecture-v2/source_progress.py`. Breaking API changes and temporary build failures are accepted. Preserve real production behavior and replace owners in place. Defer all execution to a separate stabilization assignment.
+[Source implementation plan](review/architecture-v2/THROUGH-G20.md) and [live record](review/architecture-v2/results/THROUGH-G20.md) control this pass. Grok implements directly from `6e61bfe`. Follow [production paths](review/architecture-v2/results/INTEGRATION.md) from actual callers and retain working prior changes. No Cargo commands, wrappers, metadata, dependency checker, compilers, builds, tests, benchmarks, formatting tools, servers or Docker. Use Git, file edits and source searches. The old progress checker accepted disconnected code and cannot establish completion. Breaking API changes and temporary build failures are accepted. Preserve real production behavior and replace owners in place. Defer all execution to a separate stabilization assignment.
 
 ## Verification after the source pass
 

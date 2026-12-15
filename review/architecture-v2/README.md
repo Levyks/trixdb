@@ -2,9 +2,9 @@
 
 Build one embedded OLTP database with two independently verified SQL frontends, two optional network protocols and a shared transactional catalog. Keep the existing memory tree, forkable fixtures and redb through the redesign. Make the persistent layout decision with measurements in G31. This is a pre-release engineering plan. Checked goals link to their evidence. The campaign table in VERIFY.md tracks the broader checks still due.
 
-**Start here** — [Gemini source pass through G20](THROUGH-G20.md) · [Desktop prompt](DESKTOP.md) · [Live record](results/THROUGH-G20.md) · [Extraction map](results/EXTRACTION-MAP.md)
+**Start here** — [Grok integration pass through G20](THROUGH-G20.md) · [Desktop prompt](DESKTOP.md) · [Live record](results/THROUGH-G20.md) · [Extraction map](results/EXTRACTION-MAP.md)
 
-Resume from `f96a9e6`. The record has 18 accepted items and 52 open, including the four final source reviews. Start with G05. The source pass supersedes the supervisor workflow, per-goal prompts, numerical order below and verification timing through G20. No Cargo or test runs in this pass. Keep the main queue for qualification after implementation.
+Resume from `6e61bfe`. The record preserves 18 accepted items and reopens 52 for integration review. Start with [the actual prepared query path](results/INTEGRATION.md). The source pass supersedes the supervisor workflow, per-goal prompts, numerical order below and verification timing through G20. No Cargo or test runs in this pass. Keep the main queue for qualification after implementation.
 
 Use the [engineering contract](CONTRACT.md). The [verification schedule](VERIFY.md) and [qualification rules](EVIDENCE.md) resume in a separate stabilization assignment. Keep [opening evidence](results/RECOVERY-G04.md) and the full recorded handoff.
 
