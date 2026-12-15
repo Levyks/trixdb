@@ -1018,11 +1018,13 @@ pub(crate) fn update_tracked(
         if in_place {
             // Dependency-disjoint assignment: row key, partition placement,
             // secondary keys and guard keys are all byte-identical, so the
-            // mutation is exactly one base payload write. The put still
-            // writes the physical row key even when the payload is unchanged,
-            // preserving write-write OCC conflict semantics.
-            let encoded = key_codec::encode_row(&new_values)?;
-            txn.put(located.partition, located.key.clone(), encoded);
+            // mutation is exactly one base payload write.
+            trixdb_executor::rewrite_visible_payload(
+                txn,
+                located.partition,
+                located.key.clone(),
+                &new_values,
+            )?;
         } else {
             let target_partition =
                 find_or_create_partition(txn, storage, catalog, live_catalog, &table, &new_values)?;
@@ -2520,8 +2522,12 @@ pub(crate) fn merge_tracked(
                             .all(|(col_idx, _)| !dependencies.contains(col_idx))
                             && !virtuals.0.iter().any(|(i, _)| dependencies.contains(i));
                         if in_place {
-                            let encoded = key_codec::encode_row(&new_values)?;
-                            txn.put(t_loc.partition, t_loc.key.clone(), encoded);
+                            trixdb_executor::rewrite_visible_payload(
+                                txn,
+                                t_loc.partition,
+                                t_loc.key.clone(),
+                                &new_values,
+                            )?;
                         } else {
                             let target_partition = find_or_create_partition(
                                 txn,

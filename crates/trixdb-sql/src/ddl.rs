@@ -1739,7 +1739,7 @@ fn function_index_column(
                 insert_pos,
                 coerce_value(computed, &table.columns[insert_pos].data_type)?,
             );
-            txn.put(part_id, row_key, key_codec::encode_row(&values)?);
+            trixdb_executor::rewrite_visible_payload(txn, part_id, row_key, &values)?;
         }
     }
     Ok(name)
@@ -3310,8 +3310,7 @@ fn alter_add_columns(
                     )?
                 };
                 values.insert(insert_pos, val);
-                let encoded = key_codec::encode_row(&values)?;
-                txn.put(part_id, row_key, encoded);
+                trixdb_executor::rewrite_visible_payload(txn, part_id, row_key, &values)?;
             }
         }
 
@@ -4185,8 +4184,12 @@ fn alter_modify_columns(
                 }
                 if any_value_changed {
                     for (part_id, row_key, values) in &updated_rows {
-                        let encoded = key_codec::encode_row(values)?;
-                        txn.put(*part_id, row_key.clone(), encoded);
+                        trixdb_executor::rewrite_visible_payload(
+                            txn,
+                            *part_id,
+                            row_key.clone(),
+                            values,
+                        )?;
                     }
                 }
                 raw_rows = Some(updated_rows);

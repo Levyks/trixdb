@@ -5,13 +5,12 @@
 //! - `trixdb-ir` (parser-free typed IR, `EvalCtx`, `RuntimeSlotFrame`, `Program`, `MutationCounts`)
 //! - `trixdb-rowstore` (ordered key codecs, projected decoding, partition bounds, row/index mutations)
 //! - `trixdb-planner` (IR optimization, cost estimation, immutable `Program` lowering)
-//! - `trixdb-executor` (per-execution `Execution` interpreter & unified row writes)
+//! - `trixdb-executor` (per-execution `Execution` interpreter and row publish, rewrite, and delete)
 //! - `trixdb-dialect-oracle` & `trixdb-dialect-mysql` (closed frontend dispatch & diagnostics)
 
 pub mod classify;
 pub mod invocation;
 pub mod lifecycle;
-pub mod mutation;
 
 use std::sync::Arc;
 
@@ -22,7 +21,6 @@ use trixdb_storage::{Storage, Transaction};
 pub use classify::{GuardSqlClass, classify_for_guard, enforce_guard_sql};
 pub use invocation::{Invocation, MAX_NESTED_INVOCATION_DEPTH};
 pub use lifecycle::{LanguageState, LastResult, OpenOptions, Scope, ScopeId, TxnState};
-pub use mutation::{execute_unified_delete, execute_unified_insert};
 
 // Re-export the engine runtime types owned by the engine layer.
 pub use trixdb_catalog::{

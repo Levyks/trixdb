@@ -1,6 +1,6 @@
 //! Immutable [`trixdb_ir::Program`] interpreter, per-execution [`Execution`]
-//! runtime frame, parser-free IR expression evaluator, and unified mutation
-//! runner (T12, G16, G17).
+//! runtime frame, parser-free IR expression evaluator, and the production
+//! row publish, payload rewrite, and delete entry points (T12, G16, G17).
 //!
 //! Enforced acyclic boundary: depends ONLY on `trixdb-core`, `trixdb-ir`,
 //! `trixdb-rowstore`, `trixdb-catalog`, and `trixdb-storage`. Zero `sqlparser`,
@@ -8,14 +8,14 @@
 
 use std::sync::Arc;
 
-use trixdb_catalog::{Catalog, CatalogState, TableDef};
+use trixdb_catalog::{CatalogState, TableDef};
 use trixdb_core::cancel::Cancel;
 use trixdb_core::{DbError, Row, Value};
 use trixdb_ir::{
-    BinaryOp, CompareOp, EvalCtx, ExprId, ExprNode, ExprOp, MutationCounts, Program, ProgramOp,
+    BinaryOp, CompareOp, EvalCtx, ExprId, ExprNode, ExprOp, Program, ProgramOp,
     RuntimeSlotFrame, SubqueryRunner, UnaryOp,
 };
-use trixdb_storage::{Storage, Transaction};
+use trixdb_storage::Transaction;
 
 pub mod volcano;
 
@@ -391,40 +391,6 @@ fn partition_ids_for_table(catalog: &CatalogState, table: &TableDef) -> Vec<u32>
     catalog.partitions(table.id).iter().map(|p| p.id).collect()
 }
 
-/// Unified compiled row write helper routed through `trixdb-rowstore` (G17.B/C).
-/// Validates domains, finds or creates the target partition via the fixed
-/// live-catalog check, writes row + secondary indexes + uniqueness guards, and
-/// returns structured [`MutationCounts`].
-pub fn execute_compiled_insert_row(
-    txn: &mut Transaction,
-    storage: &Storage,
-    catalog: &CatalogState,
-    live_catalog: &Catalog,
-    table: &TableDef,
-    values: Vec<Value>,
-) -> Result<MutationCounts, DbError> {
-    for (col, val) in table.columns.iter().zip(values.iter()) {
-        let domain =
-            trixdb_core::domain::Domain::from_data_type_and_declared(&col.data_type, &col.declared);
-        domain.enforce(col.display_spelling(), val.clone())?;
-    }
-    let part = trixdb_rowstore::mutate::find_or_create_partition(
-        txn,
-        storage,
-        catalog,
-        live_catalog,
-        table,
-        &values,
-    )?;
-    publish_visible_row(txn, catalog, table, part.id, &values)?;
-    Ok(MutationCounts {
-        matched: 0,
-        changed: 0,
-        inserted: 1,
-        deleted: 0,
-    })
-}
-
 /// Where a point lookup reads. Unpartitioned production plans use partition 0.
 pub enum PointRead<'a> {
     Txn(&'a Transaction),
@@ -473,6 +439,21 @@ pub fn read_row_bytes_with(
 ) -> Result<bool, DbError> {
     cancel.check()?;
     source.get_with(partition, key, f)
+}
+
+/// Replace the base-row bytes at an existing key. UPDATE and DDL use this only
+/// when the primary key, partition, secondary keys, and uniqueness guards are
+/// unchanged, so index entries are not rewritten. The put still records a
+/// write-write conflict on that key.
+pub fn rewrite_visible_payload(
+    txn: &mut Transaction,
+    partition: trixdb_core::PartitionId,
+    row_key: Vec<u8>,
+    row: &[Value],
+) -> Result<(), DbError> {
+    let encoded = trixdb_storage::key_codec::encode_row(row)?;
+    txn.put(partition, row_key, encoded);
+    Ok(())
 }
 
 /// Publish one row and its secondary indexes under the committed catalog cut.
