@@ -151,6 +151,7 @@ pub(crate) fn insert_tracked(
         target_columns.len(),
         sequence_currval,
         env.cancel.clone(),
+        env.triggers.and_then(|driver| driver.rights()),
     )?;
     // VALUES expressions evaluate here — once per row at the async boundary —
     // so sequence references allocate exactly once per inserted row in
@@ -628,6 +629,7 @@ fn insert_input_rows(
     width: usize,
     sequence_currval: &mut crate::seqproj::SequenceCurrval,
     cancel: crate::cancel::Cancel,
+    rights: Option<std::sync::Arc<crate::rights::RightsContext>>,
 ) -> Result<InsertInputRows, DbError> {
     let Some(source) = &insert.source else {
         if width == 0 {
@@ -707,6 +709,7 @@ fn insert_input_rows(
                 pending_stat_churn: None,
                 for_update: None,
                 cte_rows: &[],
+                rights: rights.clone(),
             };
             let (schema, rows, deferred) = collect_planned_maybe_deferred(source, &ctx)?;
             if schema.len() != width {
@@ -899,6 +902,7 @@ pub(crate) fn update_tracked(
             binds,
             layout,
             &env.cancel,
+            env.triggers.and_then(|driver| driver.rights()),
         )?),
     };
     // A view of its own, released before the first write.
@@ -1116,6 +1120,7 @@ pub(crate) fn delete_tracked(
             binds,
             layout,
             cancel,
+            trigger_driver.and_then(|driver| driver.rights()),
         )?),
     };
     // A view of its own, released before the first write.
@@ -1425,6 +1430,7 @@ struct DmlSubqueryEval<'a> {
     binds: &'a [Value],
     layout: &'a crate::params::BindLayout,
     cancel: &'a crate::cancel::Cancel,
+    rights: Option<std::sync::Arc<crate::rights::RightsContext>>,
     scalar_cache: Vec<Option<Value>>,
     list_cache: Vec<Option<Vec<Value>>>,
 }
@@ -1441,6 +1447,7 @@ impl<'a> DmlSubqueryEval<'a> {
         binds: &'a [Value],
         layout: &'a crate::params::BindLayout,
         cancel: &'a crate::cancel::Cancel,
+        rights: Option<std::sync::Arc<crate::rights::RightsContext>>,
     ) -> Result<Self, DbError> {
         let catalog_pin = std::sync::Arc::new(catalog.with_security_of(catalog));
         let mut specs = Vec::with_capacity(captures.len());
@@ -1465,6 +1472,7 @@ impl<'a> DmlSubqueryEval<'a> {
                 pending_stat_churn: None,
                 for_update: None,
                 cte_rows: &[],
+                rights: rights.clone(),
             };
             let usage = analyze_query_column_usage(&capture.query, config.dialect);
             let probe_logical = crate::planner::bind::bind_query(&capture.query, &probe_ctx, &usage)?;
@@ -1510,6 +1518,7 @@ impl<'a> DmlSubqueryEval<'a> {
             binds,
             layout,
             cancel,
+            rights,
             scalar_cache: vec![None; n],
             list_cache: vec![None; n],
         })
@@ -1580,6 +1589,7 @@ impl<'a> DmlSubqueryEval<'a> {
                 pending_stat_churn: None,
                 for_update: None,
                 cte_rows: &[],
+                rights: self.rights.clone(),
             };
             let planned =
                 plan_query_with_column_usage(&spec.query, &ctx, &spec.column_usage)?;
@@ -1636,6 +1646,7 @@ impl<'a> DmlSubqueryEval<'a> {
             pending_stat_churn: None,
             for_update: None,
             cte_rows: &[],
+            rights: self.rights.clone(),
         };
         let planned = plan_query_with_column_usage(&spec.query, &ctx, &spec.column_usage)?;
         let mut limits = crate::executor::OperatorLimits::new(
@@ -2070,6 +2081,7 @@ fn materialize_merge_source(
         pending_stat_churn: None,
         for_update: None,
         cte_rows: &[],
+        rights: None,
     };
     let (schema, rows, deferred) = collect_planned_maybe_deferred(&dummy_query, &ctx)?;
     let rows = match deferred {
@@ -2352,6 +2364,7 @@ pub(crate) fn merge_tracked(
             inputs.values,
             inputs.layout,
             &env.cancel,
+            env.triggers.and_then(|driver| driver.rights()),
         )?)
     };
 
@@ -3045,6 +3058,7 @@ pub(crate) fn try_execute_insert_all(
         pending_stat_churn: None,
         for_update: None,
         cte_rows: &[],
+        rights: None,
     };
     let (schema, source_rows, deferred) = collect_planned_maybe_deferred(source_query, &read_ctx)?;
     let source_rows = match deferred {
@@ -3145,6 +3159,7 @@ pub(crate) fn try_execute_insert_all(
             binds,
             effective_layout,
             &env.cancel,
+            env.triggers.and_then(|driver| driver.rights()),
         )?)
     };
 

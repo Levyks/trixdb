@@ -37,6 +37,7 @@ pub mod statistics;
 mod simple_plan;
 pub(crate) mod mysql_vars;
 pub mod mysql_type;
+pub mod rights;
 pub(crate) mod routine;
 pub(crate) mod trigger;
 mod upsert;

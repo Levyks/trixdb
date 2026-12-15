@@ -415,6 +415,8 @@ pub struct ScalarSubqueryRuntime {
     pub binds: Vec<Value>,
     pub layout: crate::params::BindLayout,
     pub cancel: crate::cancel::Cancel,
+    /// The rights stored functions this statement calls run under.
+    pub(crate) rights: std::sync::Arc<crate::rights::RightsContext>,
 }
 
 /// One scalar subquery captured in a projection: the original query AST
@@ -550,6 +552,7 @@ impl ScalarSubqueryEvaluator {
             pending_stat_churn: None,
             for_update: None,
             cte_rows: &[],
+            rights: Some(std::sync::Arc::clone(&self.runtime.rights)),
         };
         let planned =
             crate::planner::plan_query_with_column_usage(&spec.query, &ctx, &spec.column_usage)?;
@@ -628,6 +631,7 @@ impl ScalarSubqueryEvaluator {
             pending_stat_churn: None,
             for_update: None,
             cte_rows: &[],
+            rights: Some(std::sync::Arc::clone(&self.runtime.rights)),
         };
         let planned =
             crate::planner::plan_query_with_column_usage(&spec.query, &ctx, &spec.column_usage)?;

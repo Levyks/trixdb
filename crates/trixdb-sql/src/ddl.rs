@@ -822,6 +822,7 @@ pub fn create_table_as_select(
             pending_stat_churn: None,
             for_update: None,
             cte_rows: &[],
+            rights: None,
         };
         let (schema_meta, rows, deferred) = collect_planned_maybe_deferred(query, &ctx)?;
         let rows = match deferred {
@@ -1376,6 +1377,7 @@ pub fn create_view(
             pending_stat_churn: None,
             for_update: None,
             cte_rows: &[],
+            rights: None,
         };
         let planned = plan_query(&create.query, &ctx)?;
         if planned.deferred.is_some() {
@@ -4566,6 +4568,17 @@ pub fn execute_oracle_ddl_command(
                     });
                 }
             }
+            // AUTHID is honored when it is CURRENT_USER or DEFINER and refused
+            // otherwise, never ignored: a unit does not silently run with
+            // other rights than the ones its text asks for.
+            if matches!(
+                kind,
+                crate::catalog::ProgramUnitKind::Procedure
+                    | crate::catalog::ProgramUnitKind::Function
+                    | crate::catalog::ProgramUnitKind::PackageSpec
+            ) {
+                crate::plsql::unit_invoker_rights(source)?;
+            }
             if *kind == crate::catalog::ProgramUnitKind::Trigger {
                 let header = crate::plsql::parse_trigger(source)?;
                 let (table_schema, table_name) = match header.table.as_slice() {
@@ -4644,6 +4657,15 @@ pub fn execute_oracle_ddl_command(
                 });
             }
             crate::catalog::delete_program_unit(txn, &schema, *kind, &name);
+            // A unit created later under this name starts without grants.
+            if matches!(
+                kind,
+                crate::catalog::ProgramUnitKind::Procedure
+                    | crate::catalog::ProgramUnitKind::Function
+                    | crate::catalog::ProgramUnitKind::PackageSpec
+            ) {
+                crate::security::purge_execute_grants(txn, &schema, &name)?;
+            }
             if *kind == crate::catalog::ProgramUnitKind::PackageSpec {
                 crate::catalog::delete_program_unit(
                     txn,

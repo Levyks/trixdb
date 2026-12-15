@@ -9,7 +9,7 @@ pub mod prepared;
 mod temp;
 pub mod txn;
 
-pub use admission::AdmissionEvent;
+pub use admission::{AdmissionEvent, BatchPath};
 #[cfg(feature = "test-support")]
 pub use admission::AdmissionRecorder;
 pub(crate) use execute::statement_kind_name;
@@ -324,6 +324,7 @@ impl Engine {
             block_cancel: None,
             read_only: false,
             txn_read_only: false,
+            definer_frames: Vec::new(),
         }
     }
 
@@ -768,6 +769,11 @@ pub struct Session {
     pub(super) opened_with: SessionConfig,
     /// A created user, checked against its grants before every statement.
     pub(super) restricted: bool,
+    /// The rights of the stored units running inside this session's current
+    /// statement, innermost last (definer rights; see `crate::rights`). Empty
+    /// outside stored code. Never holds session restrictions: they are read
+    /// from the session when the rights are used.
+    pub(super) definer_frames: Vec<crate::rights::EffectiveRights>,
     pub(super) txn_scope: TxnScope,
     pub(super) txn: Option<Transaction>,
     /// Proof token of a statement frame left behind when an execute future is

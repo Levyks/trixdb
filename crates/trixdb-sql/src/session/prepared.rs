@@ -456,6 +456,7 @@ impl Session {
                     pending_stat_churn: None,
                     for_update: None,
                     cte_rows: &[],
+                    rights: None,
                 };
                 let planned = plan_query(query, &ctx)?;
                 let schema = match &planned.deferred {

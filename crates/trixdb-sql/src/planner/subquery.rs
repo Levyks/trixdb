@@ -209,6 +209,7 @@ pub(crate) fn build_subquery_specs(
             pending_stat_churn: ctx.pending_stat_churn,
             for_update: None,
             cte_rows: &[],
+            rights: ctx.rights.clone(),
         };
         let probe_usage = analyze_query_column_usage(&capture.query, ctx.config.dialect);
         let probe_logical = bind::bind_query(&capture.query, &probe_ctx, &probe_usage)?;
@@ -266,6 +267,10 @@ pub(crate) fn subquery_runtime(ctx: &ReadContext<'_, '_>) -> Result<ScalarSubque
         binds: ctx.binds.to_vec(),
         layout: ctx.layout.clone(),
         cancel: ctx.cancel.clone(),
+        rights: ctx
+            .rights
+            .clone()
+            .unwrap_or_else(|| crate::rights::RightsContext::trusted(ctx.catalog_pin.clone().expect("checked above"))),
     })
 }
 

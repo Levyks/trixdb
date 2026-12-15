@@ -23,9 +23,18 @@ fn run(session: &mut Session, sql: &str) {
         .unwrap_or_else(|error| panic!("{sql}: {error}"));
 }
 
+/// The error of a statement that must fail. A query is lazy: it is read to
+/// the end, because a stored function in it runs, and can be refused, only
+/// when its rows are fetched.
 fn fail(session: &mut Session, sql: &str) -> DbError {
     match session.execute(sql, &[]) {
-        Ok(_) => panic!("{sql}: succeeded"),
+        Ok(execution) => match execution.outcome {
+            trixdb_sql::Outcome::Rows(cursor) => match cursor.into_rows() {
+                Ok(_) => panic!("{sql}: succeeded"),
+                Err(error) => error,
+            },
+            _ => panic!("{sql}: succeeded"),
+        },
         Err(error) => error,
     }
 }
@@ -622,6 +631,824 @@ fn prepared_describe_is_unchanged_by_admission() {
     assert!(is_read_only_session(&error), "{error:?}");
 }
 
+// ============================================================ rights of stored code
+
+/// SCOTT (no principal record: the trusted embedded owner) owns `emp`,
+/// `secret` and `audit`. HR is a created user that owns stored units; BOB can
+/// only log in.
+fn world() -> (Engine, Session) {
+    let engine = Engine::in_memory().unwrap();
+    let mut admin = engine.session(config("SCOTT"));
+    for sql in [
+        "CREATE TABLE emp (id INTEGER PRIMARY KEY, sal INTEGER)",
+        "CREATE TABLE secret (id INTEGER PRIMARY KEY)",
+        "CREATE TABLE audit (n INTEGER)",
+        "INSERT INTO emp VALUES (1, 100)",
+        "INSERT INTO emp VALUES (2, 200)",
+        "INSERT INTO secret VALUES (7)",
+        "COMMIT",
+        "CREATE USER bob IDENTIFIED BY secret",
+        "GRANT CREATE SESSION TO bob",
+        "CREATE USER hr IDENTIFIED BY secret",
+        "GRANT CREATE SESSION TO hr",
+        "CREATE OR REPLACE FUNCTION hr.peek RETURN NUMBER IS n NUMBER; \
+         BEGIN SELECT COUNT(*) INTO n FROM scott.secret; RETURN n; END;",
+        "CREATE OR REPLACE FUNCTION hr.who RETURN VARCHAR2 IS u VARCHAR2(30); \
+         BEGIN SELECT USER INTO u FROM dual; RETURN u; END;",
+    ] {
+        run(&mut admin, sql);
+    }
+    (engine, admin)
+}
+
+fn insufficient(error: &DbError, needle: &str) -> bool {
+    matches!(error, DbError::InsufficientPrivileges(message) if message.contains(needle))
+}
+
+/// Refused for want of a privilege, as the user sees it: either a named
+/// privilege, or the object does not exist for them.
+fn denied(error: &DbError) -> bool {
+    matches!(error, DbError::InsufficientPrivileges(_) | DbError::TableNotFound(_))
+}
+
+#[test]
+fn a_function_needs_execute_and_runs_with_its_owners_rights() {
+    let (engine, mut admin) = world();
+    let mut bob = engine.login(config("BOB")).unwrap();
+
+    // No EXECUTE: refused before the function runs.
+    let error = fail(&mut bob, "SELECT hr.peek() FROM dual");
+    assert!(insufficient(&error, "EXECUTE on HR.PEEK"), "{error:?}");
+
+    // With EXECUTE the body still runs as HR, who cannot read SCOTT.SECRET.
+    run(&mut admin, "GRANT EXECUTE ON hr.peek TO bob");
+    let error = fail(&mut bob, "SELECT hr.peek() FROM dual");
+    assert!(denied(&error), "the body ran with the caller's or no rights: {error:?}");
+
+    // HR may read it: BOB, who may not, reads it through HR's function.
+    run(&mut admin, "GRANT SELECT ON secret TO hr");
+    assert!(denied(&fail(&mut bob, "SELECT id FROM scott.secret")));
+    assert_eq!(number(&mut bob, "SELECT hr.peek() FROM dual"), 1);
+    // USER stays the caller inside the function.
+    run(&mut admin, "GRANT EXECUTE ON hr.who TO bob");
+    assert_eq!(
+        values(&mut bob, "SELECT hr.who() FROM dual")[0][0],
+        Value::Varchar("BOB".into())
+    );
+
+    // A revoke is seen by the next statement, in the function's SQL too.
+    run(&mut admin, "REVOKE SELECT ON secret FROM hr");
+    assert!(denied(&fail(&mut bob, "SELECT hr.peek() FROM dual")));
+    run(&mut admin, "GRANT SELECT ON secret TO hr");
+    run(&mut admin, "REVOKE EXECUTE ON hr.peek FROM bob");
+    let error = fail(&mut bob, "SELECT hr.peek() FROM dual");
+    assert!(insufficient(&error, "EXECUTE on HR.PEEK"), "{error:?}");
+
+    // The owner needs no EXECUTE on its own unit; the embedded owner is not
+    // special for a unit whose owner is a created user.
+    let mut hr = engine.login(config("HR")).unwrap();
+    assert_eq!(number(&mut hr, "SELECT hr.peek() FROM dual"), 1);
+    run(&mut admin, "REVOKE SELECT ON secret FROM hr");
+    assert!(denied(&fail(&mut admin, "SELECT hr.peek() FROM dual")));
+    // EXECUTE ANY PROCEDURE stands in for the grant.
+    run(&mut admin, "GRANT SELECT ON secret TO hr");
+    run(&mut admin, "GRANT EXECUTE ANY PROCEDURE TO bob");
+    assert_eq!(number(&mut bob, "SELECT hr.peek() FROM dual"), 1);
+}
+
+#[test]
+fn a_view_owner_needs_the_privilege_of_the_write_not_just_select() {
+    let (engine, mut admin) = world();
+    for sql in [
+        "GRANT CREATE VIEW TO hr",
+        "GRANT SELECT ON emp TO hr WITH GRANT OPTION",
+        "CREATE OR REPLACE VIEW hr.ev AS SELECT id, sal FROM scott.emp",
+        "GRANT SELECT, INSERT, UPDATE, DELETE ON hr.ev TO bob",
+    ] {
+        run(&mut admin, sql);
+    }
+    let mut bob = engine.login(config("BOB")).unwrap();
+    assert_eq!(count(&mut bob, "SELECT id FROM hr.ev"), 2);
+    // HR holds only SELECT on the base: every write through the view is
+    // refused for the privilege, not for the engine's lack of view DML.
+    for sql in [
+        "INSERT INTO hr.ev VALUES (9, 9)",
+        "UPDATE hr.ev SET sal = 1",
+        "DELETE FROM hr.ev",
+    ] {
+        let error = fail(&mut bob, sql);
+        assert!(insufficient(&error, "view HR.EV"), "{sql}: {error:?}");
+    }
+    // With the write privilege on the base the privilege check passes and the
+    // engine's own limit answers.
+    run(&mut admin, "GRANT INSERT ON emp TO hr WITH GRANT OPTION");
+    let error = fail(&mut bob, "INSERT INTO hr.ev VALUES (9, 9)");
+    assert!(matches!(error, DbError::Unsupported(_)), "{error:?}");
+}
+
+#[test]
+fn returning_needs_select_on_the_target() {
+    let (engine, mut admin) = world();
+    run(&mut admin, "GRANT INSERT, UPDATE, DELETE ON emp TO bob");
+    let mut bob = engine.login(config("BOB")).unwrap();
+    for sql in [
+        "INSERT INTO scott.emp VALUES (9, 9) RETURNING id",
+        "UPDATE scott.emp SET sal = 1 RETURNING id",
+        "DELETE FROM scott.emp WHERE id = 9 RETURNING id",
+    ] {
+        let error = fail(&mut bob, sql);
+        assert!(denied(&error), "{sql}: {error:?}");
+        bob.rollback().unwrap();
+    }
+    // Without RETURNING the same writes pass the privilege check.
+    run(&mut bob, "INSERT INTO scott.emp VALUES (9, 9)");
+    run(&mut bob, "ROLLBACK");
+    // With SELECT the privilege check passes; whatever answers next is the
+    // engine's own, not a refusal.
+    run(&mut admin, "GRANT SELECT ON emp TO bob");
+    for sql in [
+        "INSERT INTO scott.emp VALUES (9, 9) RETURNING id",
+        "UPDATE scott.emp SET sal = 1 RETURNING id",
+        "DELETE FROM scott.emp WHERE id = 9 RETURNING id",
+    ] {
+        if let Err(error) = bob.execute(sql, &[]) {
+            assert!(!denied(&error), "{sql}: {error:?}");
+        }
+        bob.rollback().unwrap();
+    }
+}
+
+#[test]
+fn execute_grants_survive_reopen_follow_revoke_and_drop() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("execute.db");
+    {
+        let engine = Engine::open(&path).unwrap();
+        let mut admin = engine.session(config("SCOTT"));
+        for sql in [
+            "CREATE USER bob IDENTIFIED BY secret",
+            "GRANT CREATE SESSION TO bob",
+            "CREATE USER hr IDENTIFIED BY secret",
+            "CREATE OR REPLACE FUNCTION hr.one RETURN NUMBER IS BEGIN RETURN 1; END;",
+            "GRANT EXECUTE ON hr.one TO bob",
+        ] {
+            run(&mut admin, sql);
+        }
+    }
+    {
+        let engine = Engine::open(&path).unwrap();
+        let mut bob = engine.login(config("BOB")).unwrap();
+        assert_eq!(number(&mut bob, "SELECT hr.one() FROM dual"), 1);
+        let mut admin = engine.session(config("SCOTT"));
+        run(&mut admin, "REVOKE EXECUTE ON hr.one FROM bob");
+        assert!(insufficient(
+            &fail(&mut bob, "SELECT hr.one() FROM dual"),
+            "EXECUTE on HR.ONE"
+        ));
+        run(&mut admin, "GRANT EXECUTE ON hr.one TO bob");
+    }
+    {
+        let engine = Engine::open(&path).unwrap();
+        let mut bob = engine.login(config("BOB")).unwrap();
+        assert_eq!(number(&mut bob, "SELECT hr.one() FROM dual"), 1);
+        // Dropping the unit drops its grants: a new unit of the same name is
+        // not inherited.
+        let mut admin = engine.session(config("SCOTT"));
+        run(&mut admin, "DROP FUNCTION hr.one");
+        run(
+            &mut admin,
+            "CREATE OR REPLACE FUNCTION hr.one RETURN NUMBER IS BEGIN RETURN 2; END;",
+        );
+        assert!(insufficient(
+            &fail(&mut bob, "SELECT hr.one() FROM dual"),
+            "EXECUTE on HR.ONE"
+        ));
+        // A grant on something that does not exist is an error, and a
+        // revoke of one that was never made says so.
+        assert!(matches!(
+            fail(&mut admin, "GRANT EXECUTE ON hr.nothing TO bob"),
+            DbError::Oracle { code: 4042, .. }
+        ));
+        assert!(matches!(
+            fail(&mut admin, "REVOKE EXECUTE ON hr.one FROM bob"),
+            DbError::NotGranted(_)
+        ));
+    }
+}
+
+#[test]
+fn a_user_can_pass_execute_on_only_with_the_grant_option() {
+    let (engine, mut admin) = world();
+    run(&mut admin, "CREATE USER carol IDENTIFIED BY secret");
+    run(&mut admin, "GRANT CREATE SESSION TO carol");
+    run(&mut admin, "GRANT EXECUTE ON hr.who TO bob");
+    let mut bob = engine.login(config("BOB")).unwrap();
+    assert!(matches!(
+        fail(&mut bob, "GRANT EXECUTE ON hr.who TO carol"),
+        DbError::InsufficientPrivileges(_)
+    ));
+    run(&mut admin, "GRANT EXECUTE ON hr.who TO bob WITH GRANT OPTION");
+    run(&mut bob, "GRANT EXECUTE ON hr.who TO carol");
+    let mut carol = engine.login(config("CAROL")).unwrap();
+    assert_eq!(
+        values(&mut carol, "SELECT hr.who() FROM dual")[0][0],
+        Value::Varchar("CAROL".into())
+    );
+    // Revoking the option's holder takes what it passed on.
+    run(&mut admin, "REVOKE EXECUTE ON hr.who FROM bob");
+    assert!(insufficient(
+        &fail(&mut carol, "SELECT hr.who() FROM dual"),
+        "EXECUTE on HR.WHO"
+    ));
+}
+
+#[test]
+fn authid_current_user_is_honored_and_anything_else_is_refused() {
+    let (engine, mut admin) = world();
+    // HR may read SECRET, BOB may not: a definer unit reads it for BOB, an
+    // invoker unit runs as BOB and is refused.
+    run(&mut admin, "GRANT SELECT ON secret TO hr");
+    run(
+        &mut admin,
+        "CREATE OR REPLACE FUNCTION hr.peek_invoker RETURN NUMBER AUTHID CURRENT_USER IS n NUMBER; \
+         BEGIN SELECT COUNT(*) INTO n FROM scott.secret; RETURN n; END;",
+    );
+    run(
+        &mut admin,
+        "CREATE OR REPLACE FUNCTION hr.peek_definer RETURN NUMBER AUTHID DEFINER IS n NUMBER; \
+         BEGIN SELECT COUNT(*) INTO n FROM scott.secret; RETURN n; END;",
+    );
+    run(&mut admin, "GRANT EXECUTE ON hr.peek_invoker TO bob");
+    run(&mut admin, "GRANT EXECUTE ON hr.peek_definer TO bob");
+    let mut bob = engine.login(config("BOB")).unwrap();
+    assert_eq!(number(&mut bob, "SELECT hr.peek_definer() FROM dual"), 1);
+    assert!(denied(&fail(&mut bob, "SELECT hr.peek_invoker() FROM dual")));
+    run(&mut admin, "GRANT SELECT ON secret TO bob");
+    assert_eq!(number(&mut bob, "SELECT hr.peek_invoker() FROM dual"), 1);
+
+    let error = fail(
+        &mut admin,
+        "CREATE OR REPLACE FUNCTION hr.bad RETURN NUMBER AUTHID SOMEONE IS BEGIN RETURN 1; END;",
+    );
+    assert!(matches!(error, DbError::Syntax(_)), "{error:?}");
+}
+
+#[test]
+fn a_dropped_user_takes_its_stored_units_with_it() {
+    let (_engine, mut admin) = world();
+    // Left behind, hr's unit would run unrestricted without a principal.
+    let error = fail(&mut admin, "DROP USER hr");
+    assert!(matches!(error, DbError::Constraint(_)), "{error:?}");
+    run(&mut admin, "DROP USER hr CASCADE");
+    let error = fail(&mut admin, "SELECT hr.peek() FROM dual");
+    assert!(!matches!(error, DbError::InsufficientPrivileges(_)), "{error:?}");
+    assert_eq!(count(&mut admin, "SELECT 1 FROM dual"), 1);
+}
+
+#[test]
+fn procedures_and_packages_check_execute_and_run_as_their_owner() {
+    let (engine, mut admin) = world();
+    for sql in [
+        "CREATE OR REPLACE PROCEDURE hr.note_it IS BEGIN INSERT INTO scott.audit VALUES (1); END;",
+        "CREATE OR REPLACE PACKAGE hr.pk IS PROCEDURE note_it; END;",
+        "CREATE OR REPLACE PACKAGE BODY hr.pk IS PROCEDURE note_it IS BEGIN \
+         INSERT INTO scott.audit VALUES (2); END; END;",
+    ] {
+        run(&mut admin, sql);
+    }
+    let mut bob = engine.login(config("BOB")).unwrap();
+    // CALL, EXEC and blocks need EXECUTE before anything runs.
+    for sql in [
+        "CALL hr.note_it()",
+        "EXEC hr.note_it",
+        "BEGIN hr.note_it; END;",
+        "BEGIN hr.pk.note_it; END;",
+    ] {
+        let error = fail(&mut bob, sql);
+        assert!(insufficient(&error, "EXECUTE on HR."), "{sql}: {error:?}");
+    }
+    assert_eq!(count(&mut admin, "SELECT n FROM audit"), 0);
+    run(&mut admin, "GRANT EXECUTE ON hr.note_it TO bob");
+    // HR may not write AUDIT yet: the procedure fails as HR, whoever calls it.
+    let error = fail(&mut bob, "CALL hr.note_it()");
+    assert!(denied(&error), "{error:?}");
+    bob.rollback().unwrap();
+    run(&mut admin, "GRANT INSERT ON audit TO hr");
+    run(&mut bob, "CALL hr.note_it()");
+    run(&mut bob, "COMMIT");
+    assert_eq!(count(&mut admin, "SELECT n FROM audit"), 1);
+    // A package is granted as a whole.
+    assert!(insufficient(&fail(&mut bob, "CALL hr.pk.note_it()"), "EXECUTE on HR.PK"));
+    run(&mut admin, "GRANT EXECUTE ON hr.pk TO bob");
+    run(&mut bob, "CALL hr.pk.note_it()");
+    run(&mut bob, "COMMIT");
+    assert_eq!(count(&mut admin, "SELECT n FROM audit"), 2);
+}
+
+/// HR owns a trigger on SCOTT.EMP that logs into SCOTT.AUDIT. BOB may insert
+/// into EMP (and, to tell the rights apart, also into AUDIT).
+fn trigger_world() -> (Engine, Session) {
+    let (engine, mut admin) = world();
+    for sql in [
+        "GRANT SELECT, INSERT ON emp TO bob",
+        "GRANT INSERT ON audit TO bob",
+        "GRANT INSERT ON audit TO hr",
+        "CREATE OR REPLACE TRIGGER hr.log_emp AFTER INSERT ON scott.emp FOR EACH ROW \
+         BEGIN INSERT INTO scott.audit VALUES (:NEW.id); END;",
+    ] {
+        run(&mut admin, sql);
+    }
+    (engine, admin)
+}
+
+#[test]
+fn a_trigger_runs_with_its_owners_rights_on_the_grants_current_at_the_statement() {
+    let (engine, mut admin) = trigger_world();
+    let mut bob = engine.login(config("BOB")).unwrap();
+    // The transaction pins its cut with the first statement.
+    assert_eq!(count(&mut bob, "SELECT id FROM scott.emp"), 2);
+    run(&mut bob, "INSERT INTO scott.emp VALUES (10, 1)");
+    assert_eq!(count(&mut admin, "SELECT n FROM audit"), 0, "uncommitted");
+    // HR loses the right the trigger needs while BOB's cut is still pinned.
+    run(&mut admin, "REVOKE INSERT ON audit FROM hr");
+    let error = fail(&mut bob, "INSERT INTO scott.emp VALUES (11, 1)");
+    assert!(denied(&error), "the pinned grants were used: {error:?}");
+    // The failed statement left nothing; the earlier one is still there.
+    run(&mut bob, "ROLLBACK");
+    assert_eq!(count(&mut admin, "SELECT id FROM emp"), 2);
+    // BOB's own right on AUDIT is irrelevant to the trigger.
+    run(&mut admin, "REVOKE INSERT ON audit FROM bob");
+    run(&mut admin, "GRANT INSERT ON audit TO hr");
+    run(&mut bob, "INSERT INTO scott.emp VALUES (12, 1)");
+    run(&mut bob, "COMMIT");
+    assert_eq!(count(&mut admin, "SELECT n FROM audit"), 1);
+}
+
+#[test]
+fn a_trigger_refuses_ddl_and_transaction_control_before_any_effect() {
+    let (engine, mut admin) = world();
+    run(&mut admin, "GRANT SELECT, INSERT ON emp TO bob");
+    for (name, body) in [
+        ("commit", "COMMIT;"),
+        ("rollback", "ROLLBACK;"),
+        ("ddl", "EXECUTE IMMEDIATE 'CREATE TABLE made_by_trigger (a INTEGER)';"),
+        ("truncate", "EXECUTE IMMEDIATE 'TRUNCATE TABLE audit';"),
+        ("grant", "EXECUTE IMMEDIATE 'GRANT SELECT ON emp TO hr';"),
+    ] {
+        run(
+            &mut admin,
+            &format!(
+                "CREATE OR REPLACE TRIGGER hr.t_{name} AFTER INSERT ON scott.emp FOR EACH ROW \
+                 BEGIN {body} END;"
+            ),
+        );
+        let mut session = engine.login(config("BOB")).unwrap();
+        let error = fail(&mut session, "INSERT INTO scott.emp VALUES (50, 1)");
+        assert!(
+            matches!(error, DbError::Oracle { code: 4092, .. }),
+            "{name}: {error:?}"
+        );
+        session.rollback().unwrap();
+        assert_eq!(count(&mut admin, "SELECT id FROM emp"), 2, "{name}: the row stayed");
+        assert!(
+            admin.execute("SELECT * FROM made_by_trigger", &[]).is_err(),
+            "{name}: the DDL ran"
+        );
+        assert_eq!(count(&mut admin, "SELECT n FROM audit"), 0, "{name}");
+        run(&mut admin, &format!("DROP TRIGGER hr.t_{name}"));
+    }
+}
+
+#[test]
+fn blocks_and_calls_are_admitted_but_what_they_write_is_not_exempt() {
+    let (engine, mut admin) = world();
+    run(
+        &mut admin,
+        "CREATE OR REPLACE PROCEDURE scott.put IS BEGIN INSERT INTO scott.audit VALUES (5); END;",
+    );
+    run(&mut admin, "COMMIT");
+    for restriction in RESTRICTIONS {
+        let mut s = engine.session(config("SCOTT"));
+        restriction.applies(&mut s);
+        // Read-only blocks run.
+        run(&mut s, "BEGIN NULL; END;");
+        run(&mut s, "DECLARE n NUMBER; BEGIN SELECT COUNT(*) INTO n FROM emp; END;");
+        // A block, EXECUTE IMMEDIATE, a CALL and a stored procedure that write
+        // are refused, and nothing they began survives.
+        for sql in [
+            "BEGIN INSERT INTO audit VALUES (1); END;",
+            "BEGIN EXECUTE IMMEDIATE 'INSERT INTO audit VALUES (2)'; END;",
+            "BEGIN scott.put; END;",
+            "CALL scott.put()",
+        ] {
+            let error = fail(&mut s, sql);
+            assert!(restriction.matches(&error), "{restriction:?} {sql}: {error:?}");
+        }
+        s.rollback().unwrap();
+        assert_eq!(count(&mut admin, "SELECT n FROM audit"), 0, "{restriction:?}");
+    }
+    // A function in a query reads under either restriction.
+    let mut ro = engine.session(config("SCOTT"));
+    ro.set_read_only(true);
+    run(&mut admin, "GRANT SELECT ON secret TO hr");
+    assert_eq!(number(&mut ro, "SELECT hr.peek() FROM dual"), 1);
+}
+
+#[test]
+fn an_unrestricted_owner_keeps_unrestricted_stored_code() {
+    let (engine, mut admin) = world();
+    // SCOTT has no principal record: its unit runs without checks for a
+    // caller that was granted EXECUTE.
+    run(
+        &mut admin,
+        "CREATE OR REPLACE FUNCTION scott.peek RETURN NUMBER IS n NUMBER; \
+         BEGIN SELECT COUNT(*) INTO n FROM scott.secret; RETURN n; END;",
+    );
+    let mut bob = engine.login(config("BOB")).unwrap();
+    assert!(insufficient(
+        &fail(&mut bob, "SELECT scott.peek() FROM dual"),
+        "EXECUTE on SCOTT.PEEK"
+    ));
+    run(&mut admin, "GRANT EXECUTE ON scott.peek TO bob");
+    assert_eq!(number(&mut bob, "SELECT scott.peek() FROM dual"), 1);
+    assert!(denied(&fail(&mut bob, "SELECT id FROM scott.secret")));
+}
+
+#[test]
+fn a_denied_for_update_leaves_no_lock() {
+    let (engine, mut admin) = world();
+    run(&mut admin, "GRANT SELECT ON emp TO bob");
+    run(
+        &mut admin,
+        "CREATE OR REPLACE FUNCTION hr.picky (x NUMBER) RETURN NUMBER IS n NUMBER; BEGIN \
+         IF x = 2 THEN SELECT COUNT(*) INTO n FROM scott.secret; END IF; RETURN x; END;",
+    );
+    run(&mut admin, "GRANT EXECUTE ON hr.picky TO bob");
+    let mut other = engine.session(config("SCOTT"));
+    for restriction in RESTRICTIONS {
+        let mut s = engine.session(config("SCOTT"));
+        restriction.applies(&mut s);
+        let error = fail(&mut s, "SELECT id FROM emp FOR UPDATE");
+        assert!(restriction.matches(&error), "{restriction:?}: {error:?}");
+        // The statement was refused before locking: NOWAIT does not wait.
+        assert_eq!(count(&mut other, "SELECT id FROM emp FOR UPDATE NOWAIT"), 2);
+        other.rollback().unwrap();
+    }
+    // A denial in the middle of the scan, after the first row was locked,
+    // gives its lock back.
+    let mut bob = engine.login(config("BOB")).unwrap();
+    let error = fail(&mut bob, "SELECT id FROM scott.emp WHERE hr.picky(id) > 0 FOR UPDATE");
+    assert!(denied(&error), "{error:?}");
+    assert_eq!(count(&mut other, "SELECT id FROM emp FOR UPDATE NOWAIT"), 2);
+}
+
+// ----------------------------------------------------------- bind arity
+
+#[test]
+fn bind_arity_is_exact_on_first_and_repeated_text() {
+    let (_engine, mut admin) = setup(false);
+    for round in 0..2 {
+        // The same text twice: the second time it comes from the cache.
+        for (sql, arity) in [
+            ("SELECT id FROM b WHERE id = :1", 1usize),
+            ("SELECT id FROM b WHERE id = 5", 0),
+            ("INSERT INTO b VALUES (:1, :2)", 2),
+        ] {
+            for supplied in [0, arity.saturating_sub(1), arity + 1, arity + 3] {
+                if supplied == arity {
+                    continue;
+                }
+                let binds = vec![Value::Int64(1); supplied];
+                let error = admin.execute(sql, &binds).map(|_| ()).unwrap_err();
+                assert!(
+                    matches!(&error, DbError::TypeMismatch(m) if m.contains("exactly")),
+                    "round {round}: {sql} with {supplied}: {error:?}"
+                );
+            }
+        }
+        assert_eq!(count(&mut admin, "SELECT id FROM b"), 0, "nothing ran");
+        // The right number works, and keeps working after the refusals.
+        run(&mut admin, "INSERT INTO b VALUES (7, 7) ");
+        let ok = admin
+            .execute("SELECT id FROM b WHERE id = :1", &[Value::Int64(7)])
+            .unwrap();
+        assert_eq!(rows(ok).len(), 1);
+        admin.rollback().unwrap();
+    }
+}
+
+#[test]
+fn prepared_and_batch_arity_is_exact_before_any_effect() {
+    let baseline = {
+        let (_engine, mut fresh) = setup(false);
+        next_sequence_and_rowid(&mut fresh)
+    };
+    let (_engine, mut admin) = setup(false);
+    let stmt = admin.prepare("INSERT INTO b VALUES (sq.NEXTVAL, ?)").unwrap();
+    admin.rollback().unwrap();
+    for args in [vec![], vec![Value::Int64(1), Value::Int64(2)]] {
+        let error = admin.execute_prepared(&stmt, &args).map(|_| ()).unwrap_err();
+        assert!(matches!(error, DbError::TypeMismatch(_)), "{error:?}");
+    }
+    let rows_ = vec![vec![Value::Int64(1)], vec![Value::Int64(1), Value::Int64(2)]];
+    let failure = admin.execute_many(&stmt, &rows_).unwrap_err();
+    assert_eq!(failure.row, 1);
+    assert!(matches!(failure.error, DbError::TypeMismatch(_)));
+    assert!(has_no_transaction(&mut admin));
+    admin.rollback().unwrap();
+    assert_eq!(
+        next_sequence_and_rowid(&mut admin),
+        baseline,
+        "a sequence value or rowid was used"
+    );
+}
+
+// ------------------------------------------- transaction state after denial
+
+#[test]
+fn a_refused_statement_leaves_no_transaction_it_opened_and_keeps_one_that_had_work() {
+    let (engine, mut admin) = accounts(false);
+    run(&mut admin, "GRANT SELECT, INSERT ON emp TO bob");
+    let manual = SessionConfig { autocommit: false, ..config("BOB") };
+    let mut bob = engine.login(manual.clone()).unwrap();
+
+    // Statement refused (no privilege on OTHER): the empty transaction it
+    // opened is gone, so SET TRANSACTION is legal again.
+    let error = fail(&mut bob, "INSERT INTO scott.other VALUES (1)");
+    assert!(denied(&error), "{error:?}");
+    assert!(has_no_transaction(&mut bob), "a transaction survived the refusal");
+    bob.rollback().unwrap();
+
+    // The same for a refused batch.
+    let batch = bob.prepare("INSERT INTO scott.emp VALUES (:1, :2)").unwrap();
+    bob.commit().unwrap();
+    run(&mut admin, "REVOKE ALL ON emp FROM bob");
+    let failure = bob.execute_many(&batch, &pairs(2, 40)).unwrap_err();
+    assert_eq!(failure.row, 0);
+    assert!(has_no_transaction(&mut bob), "a transaction survived the refused batch");
+    bob.rollback().unwrap();
+
+    // A transaction that already holds work is not touched by a refusal.
+    run(&mut admin, "GRANT SELECT, INSERT ON emp TO bob");
+    let mut bob = engine.login(manual).unwrap();
+    run(&mut bob, "INSERT INTO scott.emp VALUES (60, 6)");
+    let error = fail(&mut bob, "INSERT INTO scott.other VALUES (1)");
+    assert!(denied(&error), "{error:?}");
+    run(&mut bob, "COMMIT");
+    assert_eq!(count(&mut admin, "SELECT id FROM emp WHERE id = 60"), 1);
+}
+
+#[test]
+fn settings_chosen_before_a_refused_statement_survive_it() {
+    let (engine, mut admin) = accounts(false);
+    run(&mut admin, "GRANT SELECT ON emp TO bob");
+    let mut bob = engine.login(config("BOB")).unwrap();
+    run(&mut bob, "SET TRANSACTION READ ONLY");
+    // Denied for the privilege (not the restriction): BOB cannot see OTHER.
+    let error = fail(&mut bob, "SELECT x FROM scott.other");
+    assert!(denied(&error), "{error:?}");
+    // The read-only transaction chosen first is still in force.
+    let error = fail(&mut bob, "INSERT INTO scott.emp VALUES (8, 8)");
+    assert!(is_read_only_transaction(&error), "{error:?}");
+}
+
+// ----------------------------------------------- ANALYZE and DBMS_STATS agree
+
+#[test]
+fn analyze_and_dbms_stats_are_admitted_and_refused_alike() {
+    let (engine, mut admin) = accounts(false);
+    let mut ro = engine.session(config("SCOTT"));
+    ro.set_read_only(true);
+    run(&mut ro, "ANALYZE TABLE emp COMPUTE STATISTICS");
+    run(&mut ro, "BEGIN DBMS_STATS.GATHER_TABLE_STATS('SCOTT', 'EMP'); END;");
+    let mut rot = engine.session(config("SCOTT"));
+    run(&mut rot, "SET TRANSACTION READ ONLY");
+    run(&mut rot, "ANALYZE TABLE emp COMPUTE STATISTICS");
+    run(&mut rot, "BEGIN DBMS_STATS.GATHER_TABLE_STATS('SCOTT', 'EMP'); END;");
+    // A user without the right gets the same refusal from both.
+    let mut bob = engine.login(config("BOB")).unwrap();
+    let a = fail(&mut bob, "ANALYZE TABLE scott.emp COMPUTE STATISTICS").to_string();
+    let b = fail(&mut bob, "BEGIN DBMS_STATS.GATHER_TABLE_STATS('SCOTT', 'EMP'); END;").to_string();
+    assert_eq!(a, b);
+    assert!(a.contains("insufficient privileges"), "{a}");
+    run(&mut admin, "GRANT ANALYZE ANY TO bob");
+    run(&mut bob, "ANALYZE TABLE scott.emp COMPUTE STATISTICS");
+    run(&mut bob, "BEGIN DBMS_STATS.GATHER_TABLE_STATS('SCOTT', 'EMP'); END;");
+}
+
+#[test]
+fn database_ddl_in_the_oracle_dialect_is_refused_before_any_commit() {
+    let (_engine, mut admin) = setup(false);
+    run(&mut admin, "INSERT INTO b VALUES (1, 1)");
+    for sql in ["CREATE DATABASE other_db", "CREATE SCHEMA other_schema"] {
+        let error = fail(&mut admin, sql);
+        assert!(
+            matches!(error, DbError::Unsupported(_) | DbError::Syntax(_)),
+            "{sql}: {error:?}"
+        );
+    }
+    // Neither committed the pending INSERT.
+    admin.rollback().unwrap();
+    assert_eq!(count(&mut admin, "SELECT id FROM b"), 0);
+}
+
+// -------------------------------------------------- MySQL commands restricted
+
+#[test]
+fn mysql_text_commands_under_a_restricted_principal() {
+    let (engine, mut admin) = accounts(false);
+    let mut bob = mysql_bob(&engine, false);
+    // Session commands change session state only.
+    run(&mut bob, "SET @x = 1");
+    run(&mut bob, "SHOW DATABASES");
+    // DESCRIBE reveals columns: it needs a privilege on the table.
+    let error = fail(&mut bob, "DESCRIBE `SCOTT`.`EMP`");
+    assert!(denied(&error), "{error:?}");
+    run(&mut admin, "GRANT SELECT ON emp TO bob");
+    let mut bob = mysql_bob(&engine, false);
+    // Past the privilege check; whatever the engine answers next is its own.
+    if let Err(error) = bob.execute("DESCRIBE `SCOTT`.`EMP`", &[]) {
+        assert!(!matches!(error, DbError::InsufficientPrivileges(_)), "{error:?}");
+    }
+    // Database DDL needs the system privilege, and read-only refuses first.
+    let error = fail(&mut bob, "CREATE DATABASE nope");
+    assert!(matches!(error, DbError::InsufficientPrivileges(_)), "{error:?}");
+    bob.set_read_only(true);
+    let error = fail(&mut bob, "CREATE DATABASE nope");
+    assert!(is_read_only_session(&error), "{error:?}");
+    let error = fail(&mut bob, "DROP DATABASE nope");
+    assert!(is_read_only_session(&error), "{error:?}");
+    run(&mut bob, "SHOW DATABASES");
+    run(&mut bob, "SET @y = 2");
+}
+
+// -------------------------------------------- same state after either batch path
+
+#[test]
+fn a_batch_leaves_the_same_session_state_on_every_path() {
+    let mut seen = Vec::new();
+    for trigger in [false, true] {
+        let engine = Engine::in_memory().unwrap();
+        let mut oracle_admin = engine.session(oracle());
+        if trigger {
+            run(&mut oracle_admin, "CREATE TABLE other (x NUMBER)");
+            run(
+                &mut oracle_admin,
+                "CREATE OR REPLACE TRIGGER other_trg BEFORE INSERT ON other FOR EACH ROW BEGIN NULL; END;",
+            );
+        }
+        let mut s = engine.session(SessionConfig { schema: "LAB".into(), ..mysql(true) });
+        run(&mut s, "CREATE TABLE t (id INT AUTO_INCREMENT PRIMARY KEY, v INT)");
+        run(&mut s, "INSERT INTO t (v) VALUES (0)");
+        assert_eq!(number(&mut s, "SELECT LAST_INSERT_ID()"), 1);
+        let stmt = s.prepare("INSERT INTO t (v) VALUES (?)").unwrap();
+        let done = s.execute_many(&stmt, &batch_rows(4)).unwrap();
+        assert_eq!(done.affected, 4);
+        let row_count = number(&mut s, "SELECT ROW_COUNT()");
+        let last = number(&mut s, "SELECT LAST_INSERT_ID()");
+        seen.push((row_count, last));
+    }
+    assert_eq!(seen[0], seen[1], "the two paths published different session state");
+    assert_eq!(seen[0].0, 4, "ROW_COUNT is the batch total");
+    assert_eq!(seen[0].1, 2, "LAST_INSERT_ID is the first generated id");
+}
+
+// -------------------------------------------- mid-batch changes, both paths
+
+#[cfg(feature = "test-support")]
+mod batches {
+    use super::*;
+    use std::sync::{Arc, Mutex};
+
+    /// Run `sqls` as the admin session once, after the batch wrote its first
+    /// row.
+    fn after_first_row(
+        session: &mut Session,
+        admin: &Arc<Mutex<Session>>,
+        sqls: &'static [&'static str],
+    ) {
+        let admin = Arc::clone(admin);
+        session.set_batch_observer(Arc::new(move || {
+            let mut admin = admin.lock().unwrap();
+            for sql in sqls {
+                admin
+                    .execute(sql, &[])
+                    .unwrap_or_else(|error| panic!("{sql}: {error}"));
+            }
+        }));
+    }
+
+    type Outcome = (Result<u64, (usize, String)>, usize);
+
+    fn run_insert_batch(trigger: bool, mid_batch: &'static [&'static str]) -> Outcome {
+        let (engine, admin) = accounts(trigger);
+        let admin = Arc::new(Mutex::new(admin));
+        admin
+            .lock()
+            .unwrap()
+            .execute("GRANT SELECT, INSERT ON emp TO bob", &[])
+            .unwrap();
+        let mut bob = engine
+            .login(SessionConfig { autocommit: true, ..config("BOB") })
+            .unwrap();
+        let insert = bob.prepare("INSERT INTO scott.emp VALUES (:1, :2)").unwrap();
+        after_first_row(&mut bob, &admin, mid_batch);
+        let result = bob.execute_many(&insert, &pairs(5, 100));
+        let rows_now = count(&mut admin.lock().unwrap(), "SELECT id FROM emp");
+        (
+            result.map(|r| r.affected).map_err(|f| (f.row, f.error.to_string())),
+            rows_now,
+        )
+    }
+
+    #[test]
+    fn a_revoke_during_a_batch_gives_both_paths_the_same_outcome() {
+        let outcomes: Vec<Outcome> = [false, true]
+            .into_iter()
+            .map(|trigger| run_insert_batch(trigger, &["REVOKE ALL ON emp FROM bob"]))
+            .collect();
+        assert_eq!(outcomes[0], outcomes[1], "{outcomes:?}");
+        // Rows were authorized when the batch started: all or nothing.
+        assert!(
+            matches!(outcomes[0], (Ok(5), 6) | (Err(_), 1)),
+            "a partial batch is visible: {outcomes:?}"
+        );
+    }
+
+    #[test]
+    fn ddl_between_rows_gives_both_paths_the_same_outcome_and_no_partial_rows() {
+        let outcomes: Vec<Outcome> = [false, true]
+            .into_iter()
+            .map(|trigger| run_insert_batch(trigger, &["CREATE TABLE made_mid_batch (a INTEGER)"]))
+            .collect();
+        assert_eq!(outcomes[0], outcomes[1], "{outcomes:?}");
+        assert!(
+            matches!(outcomes[0], (Ok(5), 6) | (Err(_), 1)),
+            "a partial batch is visible: {outcomes:?}"
+        );
+    }
+
+    /// An UPDATE batch whose second row conflicts with another session's
+    /// commit restarts on a refreshed cut; the cut is also a new generation
+    /// (a grant was published meanwhile).
+    #[test]
+    fn a_read_committed_restart_on_a_new_cut_authorizes_again() {
+        for revoke in [false, true] {
+            let (engine, admin) = accounts(false);
+            let admin = Arc::new(Mutex::new(admin));
+            {
+                let mut admin = admin.lock().unwrap();
+                run(&mut admin, "GRANT SELECT, UPDATE ON emp TO bob");
+                run(&mut admin, "INSERT INTO emp VALUES (2, 200)");
+                run(&mut admin, "INSERT INTO emp VALUES (3, 300)");
+                run(&mut admin, "COMMIT");
+            }
+            let mut bob = engine.login(config("BOB")).unwrap();
+            let update = bob
+                .prepare("UPDATE scott.emp SET sal = sal + 1 WHERE id = :1")
+                .unwrap();
+            bob.commit().unwrap();
+            let sqls: &'static [&'static str] = if revoke {
+                &[
+                    "REVOKE UPDATE ON emp FROM bob",
+                    "UPDATE emp SET sal = 999 WHERE id = 2",
+                    "COMMIT",
+                ]
+            } else {
+                &[
+                    "GRANT SELECT ON other TO bob",
+                    "UPDATE emp SET sal = 999 WHERE id = 2",
+                    "COMMIT",
+                ]
+            };
+            after_first_row(&mut bob, &admin, sqls);
+            let rows_ = vec![vec![Value::Int64(1)], vec![Value::Int64(2)], vec![Value::Int64(3)]];
+            let result = bob.execute_many(&update, &rows_);
+            let sal = |id: i64| {
+                number(
+                    &mut admin.lock().unwrap(),
+                    &format!("SELECT sal FROM emp WHERE id = {id}"),
+                )
+            };
+            if revoke {
+                let failure = result.unwrap_err();
+                assert!(denied(&failure.error), "not a refusal: {failure:?}");
+                assert_eq!(failure.row, 1);
+                assert_eq!(sal(1), 100, "the first row was undone");
+                assert_eq!(sal(3), 300);
+            } else {
+                let done = result.unwrap_or_else(|failure| panic!("{failure:?}"));
+                assert_eq!(done.affected, 3);
+                bob.commit().unwrap();
+                assert_eq!(sal(1), 101);
+                assert_eq!(sal(3), 301);
+            }
+            // The restarted row read the other session's committed value.
+            assert_eq!(sal(2), if revoke { 999 } else { 1000 }, "revoke={revoke}");
+        }
+    }
+}
+
 // ================================================================ recorder cases
 
 #[cfg(feature = "test-support")]
@@ -694,22 +1521,96 @@ mod recorded {
         assert_eq!(recorder.events(), vec![Event::Denied, Event::Denied]);
     }
 
+    /// Which path ran is observed, not inferred: the compiled program counts the
+    /// rows it executes, the per-row driver counts the statements it runs.
     #[test]
-    fn an_authorized_batch_is_admitted_and_authorized_once_on_both_paths() {
+    fn an_authorized_batch_runs_on_the_path_its_shape_selects() {
+        use trixdb_sql::session::BatchPath;
+        for (trigger, sequence) in [(false, false), (false, true), (true, false), (true, true)] {
+            let label = format!("trigger={trigger}, sequence={sequence}");
+            let (engine, mut admin) = accounts(trigger);
+            run(&mut admin, "GRANT SELECT, INSERT ON emp TO bob");
+            run(&mut admin, "CREATE SEQUENCE ids");
+            run(&mut admin, "GRANT SELECT ON ids TO bob");
+            let mut bob = engine.login(config("BOB")).unwrap();
+            let sql = if sequence {
+                "INSERT INTO scott.emp VALUES (scott.ids.NEXTVAL + 1000, :1)"
+            } else {
+                "INSERT INTO scott.emp VALUES (:1, :2)"
+            };
+            let insert = bob.prepare(sql).unwrap();
+            bob.commit().unwrap();
+            let recorder = record(&mut bob);
+            let batch: Vec<Vec<Value>> = if sequence {
+                (0..5).map(|i| vec![Value::Int64(i)]).collect()
+            } else {
+                pairs(5, 10)
+            };
+            bob.execute_many(&insert, &batch).unwrap();
+            assert_eq!(
+                recorder.events(),
+                vec![Event::Admitted, Event::Authorized, Event::FirstEffect, Event::Executed],
+                "{label}"
+            );
+            let observed = (
+                recorder.rows_on(BatchPath::CompiledCells),
+                recorder.rows_on(BatchPath::CompiledProgram),
+                recorder.rows_on(BatchPath::PerStatement),
+            );
+            let expected = match (trigger, sequence) {
+                (true, _) => (0, 0, 5),
+                (false, true) => (0, 5, 0),
+                (false, false) => (5, 0, 0),
+            };
+            assert_eq!(observed, expected, "{label}");
+            bob.commit().unwrap();
+        }
+    }
+
+    #[test]
+    fn a_refused_batch_runs_no_row_on_any_path() {
+        use trixdb_sql::session::BatchPath;
         for trigger in [false, true] {
             let (engine, mut admin) = accounts(trigger);
             run(&mut admin, "GRANT SELECT, INSERT ON emp TO bob");
             let mut bob = engine.login(config("BOB")).unwrap();
             let insert = bob.prepare("INSERT INTO scott.emp VALUES (:1, :2)").unwrap();
             bob.commit().unwrap();
+            run(&mut admin, "REVOKE INSERT ON emp FROM bob");
             let recorder = record(&mut bob);
-            bob.execute_many(&insert, &pairs(5, 10)).unwrap();
-            assert_eq!(
-                recorder.events(),
-                vec![Event::Admitted, Event::Authorized, Event::FirstEffect, Event::Executed],
-                "trigger={trigger}"
-            );
+            bob.execute_many(&insert, &pairs(3, 10)).unwrap_err();
+            for path in [
+                BatchPath::CompiledCells,
+                BatchPath::CompiledProgram,
+                BatchPath::PerStatement,
+            ] {
+                assert_eq!(recorder.rows_on(path), 0, "trigger={trigger}, {path:?}");
+            }
         }
+    }
+
+    #[test]
+    fn blocks_and_calls_record_admission_and_a_refusal_records_only_the_denial() {
+        let (engine, mut admin) = world();
+        run(&mut admin, "CREATE OR REPLACE PROCEDURE scott.noop IS BEGIN NULL; END;");
+        let mut s = engine.session(config("SCOTT"));
+        s.set_read_only(true);
+        let recorder = record(&mut s);
+        run(&mut s, "BEGIN NULL; END;");
+        assert_eq!(recorder.take(), vec![Event::Admitted, Event::Authorized]);
+        run(&mut s, "CALL scott.noop()");
+        assert_eq!(recorder.take(), vec![Event::Admitted, Event::Authorized]);
+        // A write inside a block is refused by its own admission.
+        fail(&mut s, "BEGIN INSERT INTO audit VALUES (1); END;");
+        assert_eq!(
+            recorder.take(),
+            vec![Event::Admitted, Event::Authorized, Event::Denied]
+        );
+        // A CALL without EXECUTE stops after admission.
+        let mut bob = engine.login(config("BOB")).unwrap();
+        let recorder = record(&mut bob);
+        fail(&mut bob, "CALL scott.noop()");
+        assert_eq!(recorder.take(), vec![Event::Admitted]);
     }
 
     #[test]

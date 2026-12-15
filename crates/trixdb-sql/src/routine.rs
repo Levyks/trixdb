@@ -9,6 +9,7 @@
 
 use std::borrow::Cow;
 use std::ops::ControlFlow;
+use std::sync::Arc;
 
 use sqlparser::ast::{
     Expr, FunctionArg, FunctionArgExpr, FunctionArguments, ObjectNamePart, Query, SelectItem,
@@ -21,7 +22,8 @@ use trixdb_core::{ColumnMeta, DbError, Row, Value};
 use crate::catalog::{CatalogState, ProgramUnitKind};
 use crate::executor::ScalarSubqueryRuntime;
 use crate::planner::ReadContext;
-use crate::plsql::{DbmsOutputBuffer, PlsqlHost, StoredCode};
+use crate::plsql::{DbmsOutputBuffer, PlsqlHost, StoredCode, UnitIdentity};
+use crate::rights::RightsContext;
 use crate::Dialect;
 
 /// Alias of the first projection item of a lowered routine call; it carries
@@ -199,7 +201,15 @@ pub(crate) fn resolve_callable(
         [ProgramUnitKind::Procedure, ProgramUnitKind::Function]
             .into_iter()
             .find_map(|kind| catalog.program_unit(schema, kind, object))
-            .map(|unit| StoredCode::Sub(unit.source.clone()))
+            .map(|unit| StoredCode::Sub {
+                source: unit.source.clone(),
+                unit: UnitIdentity {
+                    owner: unit.schema.clone(),
+                    name: unit.name.clone(),
+                    invoker_rights: crate::plsql::unit_invoker_rights(&unit.source)
+                        .unwrap_or(false),
+                },
+            })
     };
     let package = |schema: &str, package: &str, qualifier: String| {
         catalog
@@ -207,6 +217,16 @@ pub(crate) fn resolve_callable(
             .map(|body| StoredCode::Package {
                 qualifier,
                 source: body.source.clone(),
+                unit: UnitIdentity {
+                    owner: body.schema.clone(),
+                    name: body.name.clone(),
+                    // AUTHID sits on the package specification.
+                    invoker_rights: catalog
+                        .program_unit(schema, ProgramUnitKind::PackageSpec, package)
+                        .is_some_and(|spec| {
+                            crate::plsql::unit_invoker_rights(&spec.source).unwrap_or(false)
+                        }),
+                },
             })
     };
     let parts: Vec<&str> = name.split('.').collect();
@@ -251,6 +271,41 @@ fn function_target(
     }
     let code = resolve_callable(catalog, current_schema, &name)?;
     is_function(&code, &name).then_some(name)
+}
+
+/// The stored program units a statement (or any other syntax tree) calls as
+/// functions, as `(owner, unit)`, resolved against `catalog` for a session in
+/// `schema`. Used to check `EXECUTE` before the statement runs; the call itself
+/// checks again when it executes.
+pub(crate) fn called_units<V: sqlparser::ast::Visit>(
+    tree: &V,
+    catalog: &CatalogState,
+    dialect: Dialect,
+    schema: &str,
+    package: Option<&str>,
+) -> Vec<(String, String)> {
+    let config = crate::SessionConfig {
+        dialect,
+        schema: schema.to_string(),
+        routine_package: package.map(str::to_string),
+        ..crate::SessionConfig::oracle()
+    };
+    let mut found = Vec::new();
+    let _ = visit_expressions(tree, |expr| {
+        if let Some(parts) = function_name(expr, &config)
+            && let Some(name) = function_target(catalog, schema, package, &parts)
+            && name != GET_DDL
+            && let Some(code) = resolve_callable(catalog, schema, &name)
+        {
+            let unit = code.unit();
+            let identity = (unit.owner.clone(), unit.name.clone());
+            if !found.contains(&identity) {
+                found.push(identity);
+            }
+        }
+        ControlFlow::<()>::Continue(())
+    });
+    found
 }
 
 /// The SQL type a stored function returns, from its `RETURN type` clause.
@@ -309,6 +364,7 @@ pub(crate) fn call_function(
         runtime,
         txn,
         output: DbmsOutputBuffer::new(),
+        frames: vec![Arc::clone(&runtime.rights)],
     };
     if qualified == GET_DDL {
         let text = |index: usize| -> Option<String> {
@@ -333,6 +389,15 @@ struct ReadOnlyHost<'a> {
     runtime: &'a ScalarSubqueryRuntime,
     txn: &'a trixdb_storage::Transaction,
     output: DbmsOutputBuffer,
+    /// The rights of the unit running now, innermost last; the first is the
+    /// calling statement's. Each unit's SQL is checked against its own.
+    frames: Vec<Arc<RightsContext>>,
+}
+
+impl ReadOnlyHost<'_> {
+    fn frame(&self) -> &Arc<RightsContext> {
+        self.frames.last().expect("a frame is always present")
+    }
 }
 
 impl PlsqlHost for ReadOnlyHost<'_> {
@@ -348,6 +413,12 @@ impl PlsqlHost for ReadOnlyHost<'_> {
                 message: "cannot perform a DML operation inside a query".into(),
             });
         };
+        // The SQL of a stored function is checked against the rights of the
+        // function's owner, on the security view of the calling statement.
+        let frame = Arc::clone(self.frame());
+        frame
+            .rights
+            .check_statement(&frame.security, &parsed, &self.runtime.config)?;
         let ctx = ReadContext {
             txn: self.txn,
             frozen: &self.runtime.frozen,
@@ -367,6 +438,7 @@ impl PlsqlHost for ReadOnlyHost<'_> {
             pending_stat_churn: None,
             for_update: None,
             cte_rows: &[],
+            rights: Some(frame),
         };
         crate::planner::collect_planned(query, &ctx)
     }
@@ -396,5 +468,15 @@ impl PlsqlHost for ReadOnlyHost<'_> {
             &self.runtime.config.schema,
             &name.to_uppercase(),
         ))
+    }
+
+    fn enter_routine(&mut self, unit: &UnitIdentity) -> Result<(), DbError> {
+        let next = self.frame().enter(unit)?;
+        self.frames.push(next);
+        Ok(())
+    }
+
+    fn leave_routine(&mut self) {
+        self.frames.pop();
     }
 }

@@ -45,27 +45,34 @@ pub(crate) const SYSTEM_PRIVILEGES: &[&str] = &[
     "ANALYZE ANY",
     "COMMENT ANY TABLE",
     "CREATE ANY INDEX",
+    "CREATE ANY PROCEDURE",
     "CREATE ANY SEQUENCE",
     "CREATE ANY SYNONYM",
     "CREATE ANY TABLE",
+    "CREATE ANY TRIGGER",
     "CREATE ANY VIEW",
+    "CREATE PROCEDURE",
     "CREATE PUBLIC SYNONYM",
     "CREATE ROLE",
     "CREATE SEQUENCE",
     "CREATE SESSION",
     "CREATE SYNONYM",
     "CREATE TABLE",
+    "CREATE TRIGGER",
     "CREATE USER",
     "CREATE VIEW",
     "DELETE ANY TABLE",
     "DROP ANY INDEX",
+    "DROP ANY PROCEDURE",
     "DROP ANY ROLE",
     "DROP ANY SEQUENCE",
     "DROP ANY SYNONYM",
     "DROP ANY TABLE",
+    "DROP ANY TRIGGER",
     "DROP ANY VIEW",
     "DROP PUBLIC SYNONYM",
     "DROP USER",
+    "EXECUTE ANY PROCEDURE",
     "GRANT ANY OBJECT PRIVILEGE",
     "GRANT ANY PRIVILEGE",
     "GRANT ANY ROLE",
@@ -123,6 +130,13 @@ pub enum Privilege {
         class: ObjectClass,
         object: u32,
         action: Action,
+    },
+    /// `EXECUTE` on a stored program unit (procedure, function or package),
+    /// named by its schema and name because program units carry no numeric
+    /// id. Key tag 4 (additive: tags 1-3 are unchanged).
+    Execute {
+        owner: String,
+        name: String,
     },
 }
 
@@ -185,6 +199,12 @@ pub(crate) fn grant_key(grant: &GrantKey) -> Vec<u8> {
             key.extend_from_slice(&object.to_be_bytes());
             key.push(*action as u8);
         }
+        Privilege::Execute { owner, name } => {
+            key.push(4);
+            key.extend_from_slice(owner.as_bytes());
+            key.push(0);
+            key.extend_from_slice(name.as_bytes());
+        }
     }
     key
 }
@@ -214,6 +234,13 @@ pub(crate) fn decode_grant_key(key: &[u8]) -> Result<GrantKey, DbError> {
             object: u32::from_be_bytes([rest[1], rest[2], rest[3], rest[4]]),
             action: *Action::ALL.get(usize::from(rest[5])).ok_or_else(corrupt)?,
         },
+        4 => {
+            let split = rest.iter().position(|byte| *byte == 0).ok_or_else(corrupt)?;
+            Privilege::Execute {
+                owner: String::from_utf8(rest[..split].to_vec()).map_err(|_| corrupt())?,
+                name: String::from_utf8(rest[split + 1..].to_vec()).map_err(|_| corrupt())?,
+            }
+        }
         _ => return Err(corrupt()),
     };
     Ok(GrantKey {
@@ -233,6 +260,24 @@ pub(crate) fn purge_object_grants(
         if matches!(
             decode_grant_key(&key)?.privilege,
             Privilege::Object { class: c, object: o, .. } if c == class && o == object
+        ) {
+            txn.delete(0, key);
+        }
+    }
+    Ok(())
+}
+
+/// Remove every `EXECUTE` grant on a dropped program unit, so a unit created
+/// later under the same name starts with none.
+pub(crate) fn purge_execute_grants(
+    txn: &mut Transaction,
+    owner: &str,
+    name: &str,
+) -> Result<(), DbError> {
+    for (key, _) in txn.scan(0, &[META_GRANT], &[META_GRANT + 1])? {
+        if matches!(
+            decode_grant_key(&key)?.privilege,
+            Privilege::Execute { owner: o, name: n } if o == owner && n == name
         ) {
             txn.delete(0, key);
         }
@@ -406,6 +451,32 @@ impl<'a> Access<'a> {
             || self.has_system("GRANT ANY OBJECT PRIVILEGE")
     }
 
+    fn execute_grant(&self, owner: &str, name: &str, grantable: bool) -> bool {
+        self.grants_held().any(|(grant, option)| {
+            (option || !grantable)
+                && matches!(
+                    &grant.privilege,
+                    Privilege::Execute { owner: o, name: n } if o == owner && n == name
+                )
+        })
+    }
+
+    /// Whether the user may run the program unit `owner.name`: it is the
+    /// user's own, `EXECUTE` is held on it (also through `PUBLIC` or a role),
+    /// or the user holds `EXECUTE ANY PROCEDURE` (the `DBA` role does).
+    pub fn may_execute(&self, owner: &str, name: &str) -> bool {
+        owner == self.user
+            || self.execute_grant(owner, name, false)
+            || self.has_system("EXECUTE ANY PROCEDURE")
+    }
+
+    /// Whether the user may pass `EXECUTE` on `owner.name` on.
+    pub fn may_grant_execute(&self, owner: &str, name: &str) -> bool {
+        owner == self.user
+            || self.execute_grant(owner, name, true)
+            || self.has_system("GRANT ANY OBJECT PRIVILEGE")
+    }
+
     /// Whether the object is visible to this user at all.
     pub fn sees(&self, object: &ObjectRef) -> bool {
         Action::ALL.iter().any(|action| self.may(object, *action))
@@ -421,14 +492,22 @@ impl<'a> Access<'a> {
             });
         }
         if object.class == ObjectClass::View && object.owner != self.user {
-            self.require_view_owner(object, 0)?;
+            self.require_view_owner(object, action, 0)?;
         }
         Ok(())
     }
 
     /// A view runs with its owner's rights. An owner that is a created user
-    /// must still be able to pass those rights on.
-    fn require_view_owner(&self, view: &ObjectRef, depth: usize) -> Result<(), DbError> {
+    /// must still be able to pass those rights on: `SELECT` on every base
+    /// object, and for a write through the view (`action` other than
+    /// `SELECT`) that action on the base object it writes (the first one the
+    /// view names), plus `EXECUTE` on every stored function the view calls.
+    fn require_view_owner(
+        &self,
+        view: &ObjectRef,
+        action: Action,
+        depth: usize,
+    ) -> Result<(), DbError> {
         let denied =
             || DbError::InsufficientPrivileges(format!("view {}.{}", view.owner, view.name));
         let Some(owner) = Access::of(self.catalog, &view.owner) else {
@@ -441,15 +520,31 @@ impl<'a> Access<'a> {
             return Err(denied());
         }
         let parsed = crate::parser::parse_statement(&definition.query_sql, definition.creation.dialect)?;
-        for (schema, name) in relations(&parsed.statement, &definition.creation) {
+        for (position, (schema, name)) in relations(&parsed.statement, &definition.creation)
+            .into_iter()
+            .enumerate()
+        {
             let Some(base) = self.catalog.relation_ref(&schema, &name) else {
                 continue;
             };
-            if !owner.may_grant(&base, Action::Select) {
+            // Only the base object a write lands on needs the write privilege.
+            let needed = if position == 0 { action } else { Action::Select };
+            if !owner.may_grant(&base, Action::Select) || !owner.may_grant(&base, needed) {
                 return Err(denied());
             }
             if base.class == ObjectClass::View && base.owner != view.owner {
-                owner.require_view_owner(&base, depth + 1)?;
+                owner.require_view_owner(&base, needed, depth + 1)?;
+            }
+        }
+        for (unit_owner, unit) in crate::routine::called_units(
+            &parsed.statement,
+            self.catalog,
+            definition.creation.dialect,
+            &definition.creation.schema,
+            None,
+        ) {
+            if !owner.may_execute(&unit_owner, &unit) {
+                return Err(denied());
             }
         }
         Ok(())
@@ -576,6 +671,22 @@ pub(crate) fn authorize(
             system(any)
         }
     };
+    // Reading the rows a write returns is reading: `RETURNING` needs `SELECT`
+    // on the target besides the write privilege. (Vendor evidence: not yet
+    // confirmed against a live Oracle; the conservative reading is kept.)
+    let returning_needs_select = |returning: bool, name: &ObjectName| -> Result<(), DbError> {
+        if !returning {
+            return Ok(());
+        }
+        let (schema, table) = {
+            let (schema, table) = qualified(name, context);
+            catalog.resolve_object_name(&schema, &table)
+        };
+        match catalog.relation_ref(&schema, &table) {
+            Some(object) => access.require(&object, Action::Select),
+            None => Ok(()),
+        }
+    };
     let relation_target = |factor: &sqlparser::ast::TableFactor| match factor {
         sqlparser::ast::TableFactor::Table { name, .. } => Ok(name.clone()),
         _ => Err(DbError::InsufficientPrivileges("this DML target".into())),
@@ -590,13 +701,15 @@ pub(crate) fn authorize(
                 if insert.on.is_some() {
                     data(Some((name, Action::Update)))?;
                 }
-                data(Some((name, Action::Insert)))
+                data(Some((name, Action::Insert)))?;
+                returning_needs_select(insert.returning.is_some(), name)
             }
             _ => Err(DbError::InsufficientPrivileges("this DML target".into())),
         },
         Statement::Update(update) => {
             let name = relation_target(&update.table.relation)?;
-            data(Some((&name, Action::Update)))
+            data(Some((&name, Action::Update)))?;
+            returning_needs_select(update.returning.is_some(), &name)
         }
         Statement::Delete(delete) => {
             let tables = match &delete.from {
@@ -609,7 +722,8 @@ pub(crate) fn authorize(
                     .ok_or_else(|| DbError::InsufficientPrivileges("this DML target".into()))?
                     .relation,
             )?;
-            data(Some((&name, Action::Delete)))
+            data(Some((&name, Action::Delete)))?;
+            returning_needs_select(delete.returning.is_some(), &name)
         }
         Statement::Explain { statement, .. } => authorize(catalog, user, statement, context),
         Statement::Merge(merge) => {
@@ -669,10 +783,42 @@ pub(crate) fn authorize(
             .iter()
             .try_for_each(|table| own_or(&table.name, "DROP ANY TABLE")),
         Statement::Analyze(analyze) => match &analyze.table_name {
-            Some(name) => own_or(name, "ANALYZE ANY"),
+            // Same rule and same refusal as DBMS_STATS.GATHER_TABLE_STATS.
+            Some(name) => {
+                let (schema, table) = qualified(name, context);
+                if schema == user || access.has_system("ANALYZE ANY") {
+                    Ok(())
+                } else {
+                    Err(crate::rights::statistics_denied(&schema, &table))
+                }
+            }
             None => system("ANALYZE ANY"),
         },
         Statement::ShowTables { .. } => Ok(()),
+        // `DESCRIBE` and `SHOW COLUMNS` reveal an object's columns, `SHOW
+        // CREATE` its definition: any privilege on it for the first, `SELECT`
+        // for the second. An object the user cannot see does not exist for them.
+        Statement::ShowColumns { show_options, .. } => {
+            match show_options.show_in.as_ref().and_then(|show| show.parent_name.as_ref()) {
+                Some(name) => {
+                    let (schema, table) = qualified(name, context);
+                    let (schema, table) = catalog.resolve_object_name(&schema, &table);
+                    match catalog.relation_ref(&schema, &table) {
+                        Some(object) if access.sees(&object) => Ok(()),
+                        _ => Err(DbError::TableNotFound(format!("{schema}.{table}"))),
+                    }
+                }
+                None => Ok(()),
+            }
+        }
+        Statement::ShowCreate { obj_name, .. } => {
+            let (schema, table) = qualified(obj_name, context);
+            let (schema, table) = catalog.resolve_object_name(&schema, &table);
+            match catalog.relation_ref(&schema, &table) {
+                Some(object) => access.require(&object, Action::Select),
+                None => Err(DbError::TableNotFound(format!("{schema}.{table}"))),
+            }
+        }
         other => Err(DbError::InsufficientPrivileges(
             crate::session::statement_kind_name(other).to_string(),
         )),

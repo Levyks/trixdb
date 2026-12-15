@@ -295,11 +295,7 @@ impl Session {
     /// MySQL DDL commits what is pending before it runs, whatever happens to
     /// it next.
     fn precommit_for_namespace_ddl(&mut self) -> Result<(), DbError> {
-        if self.txn.is_some() {
-            self.note(AdmissionEvent::PreCommit);
-            self.commit()?;
-        }
-        Ok(())
+        self.precommit_before_ddl(false)
     }
 
     fn mysql_databases(&self) -> Vec<String> {

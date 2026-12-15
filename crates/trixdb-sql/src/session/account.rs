@@ -286,8 +286,7 @@ impl Session {
         permit: &Permit,
         statement: &AccountStatement,
     ) -> Result<(), DbError> {
-        self.note(AdmissionEvent::PreCommit);
-        self.commit()?;
+        self.precommit_before_ddl(true)?;
         let admission = self.engine.inner.schema_admission.clone().write_owned();
         self.ensure_txn()?;
         self.ddl_private_txn = true;
@@ -305,12 +304,20 @@ impl Session {
             }
         };
         self.note(AdmissionEvent::FirstEffect);
+        // The statement is checked against the rights it runs with: the
+        // session's user, or the owner of the stored unit issuing it. `USER`
+        // is not touched; only the copy handed to `apply` names the principal.
+        let rights = self.effective_rights();
+        let mut issuer_config = self.config.clone();
+        if let Some(principal) = &rights.principal {
+            issuer_config.user = principal.clone();
+        }
         let txn = self.txn.as_mut().expect("transaction ensured");
         let partitions = match crate::account::apply(
             txn,
             authorized.cut(),
-            &self.config,
-            self.restricted,
+            &issuer_config,
+            rights.is_restricted(),
             statement,
         ) {
             Ok(partitions) => partitions,

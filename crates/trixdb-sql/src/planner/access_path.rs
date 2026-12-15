@@ -288,6 +288,7 @@ fn lower_node(
                 pending_stat_churn: ctx.pending_stat_churn,
                 for_update: None,
                 cte_rows: &[],
+                rights: ctx.rights.clone(),
             };
             let child_usage = super::QueryColumnUsage::default();
             let sub = lower_query(*view.query, &view_ctx, &child_usage)?;
