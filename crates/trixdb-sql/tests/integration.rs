@@ -95,6 +95,8 @@ mod g03_admission;
 mod g04_auth;
 #[path = "suites/g05_validity.rs"]
 mod g05_validity;
+#[path = "suites/g15_g17_integration.rs"]
+mod g15_g17_integration;
 #[path = "suites/mysql_audit.rs"]
 mod mysql_audit;
 #[path = "suites/oracle_ddl_ext.rs"]

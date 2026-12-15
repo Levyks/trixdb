@@ -2,6 +2,7 @@
 resolver = "3"
 members = [
     "crates/trixdb-core",
+    "crates/trixdb-ir",
     "crates/trixdb-storage",
     "crates/trixdb-sql",
     "crates/trixdb-server-tns",
@@ -18,6 +19,7 @@ repository = "https://github.com/Levyks/trixdb"
 
 [workspace.dependencies]
 trixdb-core = { version = "0.1.0", path = "crates/trixdb-core" }
+trixdb-ir = { version = "0.1.0", path = "crates/trixdb-ir" }
 trixdb-storage = { version = "0.1.0", path = "crates/trixdb-storage", default-features = false }
 trixdb-sql = { version = "0.1.0", path = "crates/trixdb-sql", default-features = false }
 trixdb-server-tns = { version = "0.1.0", path = "crates/trixdb-server-tns", default-features = false }

@@ -2718,6 +2718,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "trixdb-ir"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "trixdb-core",
+]
+
+[[package]]
 name = "trixdb-server-mysql"
 version = "0.1.0"
 dependencies = [
@@ -2768,6 +2776,7 @@ dependencies = [
  "thiserror 2.0.21",
  "tracing",
  "trixdb-core",
+ "trixdb-ir",
  "trixdb-storage",
 ]
 

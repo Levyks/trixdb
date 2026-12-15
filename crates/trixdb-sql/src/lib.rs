@@ -1,5 +1,7 @@
 //! SQL parser, binder, planner, executor, catalog, and partitioning.
 
+pub use trixdb_ir as ir;
+
 pub mod auth;
 pub mod cancel;
 pub mod account;
