@@ -2694,12 +2694,42 @@ dependencies = [
 ]
 
 [[package]]
+name = "trixdb-catalog"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "trixdb-core",
+ "trixdb-ir",
+ "trixdb-storage",
+]
+
+[[package]]
 name = "trixdb-core"
 version = "0.1.0"
 dependencies = [
  "chrono",
  "serde",
  "thiserror 2.0.21",
+]
+
+[[package]]
+name = "trixdb-dialect-mysql"
+version = "0.1.0"
+dependencies = [
+ "sqlparser",
+ "trixdb-catalog",
+ "trixdb-core",
+ "trixdb-ir",
+]
+
+[[package]]
+name = "trixdb-dialect-oracle"
+version = "0.1.0"
+dependencies = [
+ "sqlparser",
+ "trixdb-catalog",
+ "trixdb-core",
+ "trixdb-ir",
 ]
 
 [[package]]
@@ -2720,11 +2750,58 @@ dependencies = [
 ]
 
 [[package]]
+name = "trixdb-engine"
+version = "0.1.0"
+dependencies = [
+ "trixdb-catalog",
+ "trixdb-core",
+ "trixdb-dialect-mysql",
+ "trixdb-dialect-oracle",
+ "trixdb-executor",
+ "trixdb-ir",
+ "trixdb-planner",
+ "trixdb-rowstore",
+ "trixdb-sql",
+ "trixdb-storage",
+]
+
+[[package]]
+name = "trixdb-executor"
+version = "0.1.0"
+dependencies = [
+ "trixdb-catalog",
+ "trixdb-core",
+ "trixdb-ir",
+ "trixdb-rowstore",
+ "trixdb-storage",
+]
+
+[[package]]
 name = "trixdb-ir"
 version = "0.1.0"
 dependencies = [
  "serde",
  "trixdb-core",
+]
+
+[[package]]
+name = "trixdb-planner"
+version = "0.1.0"
+dependencies = [
+ "trixdb-catalog",
+ "trixdb-core",
+ "trixdb-ir",
+]
+
+[[package]]
+name = "trixdb-rowstore"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "trixdb-catalog",
+ "trixdb-core",
+ "trixdb-ir",
+ "trixdb-storage",
 ]
 
 [[package]]
@@ -2777,8 +2854,14 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.21",
  "tracing",
+ "trixdb-catalog",
  "trixdb-core",
+ "trixdb-dialect-mysql",
+ "trixdb-dialect-oracle",
+ "trixdb-executor",
  "trixdb-ir",
+ "trixdb-planner",
+ "trixdb-rowstore",
  "trixdb-storage",
 ]
 
