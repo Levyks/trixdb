@@ -2,12 +2,12 @@
 // and speaks to 11g through 23ai. Run as a single-file program by the harness.
 //
 // One request per line, fields separated by tabs, text as hex of UTF-8:
-//   O id url user password | C id | R id sql (tag value)*
+//   O id url user password [prefetch] | C id | R id sql (tag value)*
 // Every reply ends with the line "END". Replies:
-//   DONE [hex product, hex version after an open]
+//   DONE [hex product, hex version, hex driver version after an open]
 //   AFFECTED n
 //   ERR code phase(P prepare|E execute|F fetch) hex-message rows-delivered
-//   ROWS (hex name:hex type:precision:scale)*   then one "R" line per row
+//   ROWS (hex name:hex type:precision:scale:nullable[0|1|2 unknown])*   then one "R" line per row
 // Cells are typed, with lossless payloads; nothing is a rendered string:
 //   N                      NULL
 //   x<hex unscaled>:<scale>  NUMBER/FLOAT exact decimal (unscaled integer in decimal text, hex-encoded)
@@ -50,7 +50,7 @@ public class OracleBridge {
             String[] f = line.split("\t", -1);
             try {
                 switch (f[0]) {
-                    case "O" -> open(f[1], text(f[2]), text(f[3]), text(f[4]));
+                    case "O" -> open(f[1], text(f[2]), text(f[3]), text(f[4]), f.length > 5 && !f[5].isEmpty() ? f[5] : null);
                     case "C" -> {
                         Connection c = OPEN.remove(f[1]);
                         if (c != null) {
@@ -71,18 +71,20 @@ public class OracleBridge {
         }
     }
 
-    static void open(String id, String url, String user, String password) throws SQLException {
+    static void open(String id, String url, String user, String password, String prefetch) throws SQLException {
         var props = new Properties();
         props.setProperty("user", user);
         props.setProperty("password", password);
         props.setProperty("oracle.net.CONNECT_TIMEOUT", "20000");
         props.setProperty("oracle.jdbc.ReadTimeout", "40000");
+        // Rows per round trip, when the run varies it.
+        if (prefetch != null) props.setProperty("defaultRowPrefetch", prefetch);
         Connection c = DriverManager.getConnection("jdbc:oracle:thin:@//" + url, props);
         c.setAutoCommit(false);
         OPEN.put(id, c);
         var meta = c.getMetaData();
         String version = meta.getDatabaseProductVersion().split("\n")[0];
-        OUT.println("DONE\t" + hex(meta.getDatabaseProductName()) + "\t" + hex(version));
+        OUT.println("DONE\t" + hex(meta.getDatabaseProductName()) + "\t" + hex(version) + "\t" + hex(meta.getDriverVersion()));
     }
 
     static void run(Connection c, String sql, String[] f) throws SQLException {
@@ -139,7 +141,9 @@ public class OracleBridge {
             reply.append('\t').append(hex(meta.getColumnName(i)))
                     .append(':').append(hex(meta.getColumnTypeName(i)))
                     .append(':').append(meta.getPrecision(i))
-                    .append(':').append(meta.getScale(i));
+                    .append(':').append(meta.getScale(i))
+                    .append(':').append(meta.isNullable(i) == ResultSetMetaData.columnNoNulls ? 0
+                            : meta.isNullable(i) == ResultSetMetaData.columnNullable ? 1 : 2);
         }
         int delivered = 0;
         try {

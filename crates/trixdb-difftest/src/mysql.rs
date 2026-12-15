@@ -15,6 +15,7 @@ use crate::case::{Bind, is_query};
 use crate::mysql_sandbox::{Backend, Image, Lessee, OwnedServer, RUNNER_USER, Timing};
 use crate::observe::*;
 use crate::target::{CASE_TIMEOUT, Conn as DiffConn, Env, Target, WIRE_PASSWORD, crash, template_of};
+use crate::variant::{self, Claim, PathCounts};
 
 /// The session SQL mode both sides of a MySQL-dialect run use.
 pub const SQL_MODES: [&str; 6] = [
@@ -51,6 +52,10 @@ pub fn embedded_family(data_type: &DataType) -> Family {
 
 struct Client {
     conn: Conn,
+    /// Binary protocol (COM_STMT_PREPARE / EXECUTE) for every statement the
+    /// server allows in it.
+    prepared: bool,
+    counts: PathCounts,
 }
 
 fn wire_family(kind: ColumnType, flags: ColumnFlags, charset: u16) -> Family {
@@ -180,7 +185,8 @@ fn wire_error(error: &mysql_async::Error, stage: Stage) -> Outcome {
             stage,
             rows_before: 0,
         },
-        other => Outcome::Error { code: 0, message: other.to_string(), stage, rows_before: 0 },
+        // Not a server answer: a fault of the transport or the driver.
+        other => Outcome::failure(stage, format!("driver error: {other}")),
     }
 }
 
@@ -216,7 +222,10 @@ async fn finish<P: mysql_async::prelude::Protocol>(
                 .map(|c| {
                     let family = wire_family(c.column_type(), c.flags(), c.character_set());
                     let mut d = Descriptor::new(&c.name_str(), family, &format!("{:?}", c.column_type()));
-                    d.scale = Some(i32::from(c.decimals()));
+                    if matches!(c.column_type(), ColumnType::MYSQL_TYPE_DECIMAL | ColumnType::MYSQL_TYPE_NEWDECIMAL) {
+                        d.scale = Some(i32::from(c.decimals()));
+                    }
+                    d.nullable = Some(!c.flags().contains(ColumnFlags::NOT_NULL_FLAG));
                     (d, c.column_type())
                 })
                 .collect()
@@ -235,14 +244,7 @@ async fn finish<P: mysql_async::prelude::Protocol>(
             };
             match wire_cell(&row[i], *kind, d.family) {
                 Ok(c) => cells.push(c),
-                Err(m) => {
-                    return Outcome::Error {
-                        code: 0,
-                        message: format!("row {n} column {}: {m}", d.name),
-                        stage: Stage::FirstFetch,
-                        rows_before: n,
-                    };
-                }
+                Err(m) => return Outcome::failure(Stage::FirstFetch, format!("row {n} column {}: {m}", d.name)),
             }
         }
         typed.push(cells);
@@ -250,19 +252,31 @@ async fn finish<P: mysql_async::prelude::Protocol>(
     Outcome::Rows { columns: meta.into_iter().map(|m| m.0).collect(), rows: typed }
 }
 
+/// ER_UNSUPPORTED_PS: the statement cannot be used in the binary protocol.
+const UNSUPPORTED_IN_PS: u16 = 1295;
+
 impl Client {
     async fn execute(&mut self, sql: &str, binds: &[Bind]) -> Outcome {
         let args: Vec<My> = binds.iter().map(wire_bind).collect();
-        if args.is_empty() {
-            match self.conn.query_iter(sql).await {
-                Ok(result) => finish(result, sql).await,
-                Err(e) => wire_error(&e, Stage::Execute),
+        if self.prepared || !args.is_empty() {
+            match self.conn.exec_iter(sql, args.clone()).await {
+                Ok(result) => {
+                    // A bound statement needs the binary protocol even in the text variant.
+                    self.counts.add(if self.prepared { variant::PREPARED_RUNS } else { variant::BOUND_RUNS }, 1);
+                    return finish(result, sql).await;
+                }
+                // Only this one refusal falls back; any other prepare
+                // failure is a result the reference must match.
+                Err(mysql_async::Error::Server(s)) if self.prepared && args.is_empty() && s.code == UNSUPPORTED_IN_PS => {
+                    self.counts.add(variant::PREPARE_FALLBACKS, 1);
+                }
+                Err(e) => return wire_error(&e, Stage::Prepare),
             }
-        } else {
-            match self.conn.exec_iter(sql, args).await {
-                Ok(result) => finish(result, sql).await,
-                Err(e) => wire_error(&e, Stage::Execute),
-            }
+        }
+        self.counts.add(variant::TEXT_RUNS, 1);
+        match self.conn.query_iter(sql).await {
+            Ok(result) => finish(result, sql).await,
+            Err(e) => wire_error(&e, Stage::Execute),
         }
     }
 }
@@ -273,6 +287,12 @@ impl DiffConn for Client {
         // mysql_async prepares, executes and buffers inside one call.
         Caps::MERGED
     }
+    fn paths(&mut self) -> PathCounts {
+        self.counts.clone()
+    }
+    fn reset_paths(&mut self) {
+        self.counts = PathCounts::default();
+    }
     async fn run(&mut self, sql: &str, binds: &[Bind]) -> Outcome {
         tokio::time::timeout(CASE_TIMEOUT, self.execute(sql, binds))
             .await
@@ -280,12 +300,12 @@ impl DiffConn for Client {
     }
 }
 
-async fn connect(options: OptsBuilder) -> Result<Box<dyn DiffConn>, String> {
+async fn connect(options: OptsBuilder, prepared: bool) -> Result<Box<dyn DiffConn>, String> {
     let conn = tokio::time::timeout(CASE_TIMEOUT, Conn::new(Opts::from(options)))
         .await
         .map_err(|_| "connect timeout".to_string())?
         .map_err(|e| format!("connect: {e}"))?;
-    Ok(Box::new(Client { conn }))
+    Ok(Box::new(Client { conn, prepared, counts: PathCounts::default() }))
 }
 
 // ---------------------------------------------------------------------------
@@ -293,18 +313,21 @@ async fn connect(options: OptsBuilder) -> Result<Box<dyn DiffConn>, String> {
 // ---------------------------------------------------------------------------
 
 pub struct MysqlWire {
+    name: String,
+    prepared: bool,
     template: Option<MemoryTemplate>,
     profile: Arc<Profile>,
 }
 
 impl MysqlWire {
-    pub fn new(profile: Arc<Profile>) -> Self {
-        Self { template: None, profile }
+    pub fn new(name: &str, prepared: bool, profile: Arc<Profile>) -> Self {
+        Self { name: name.into(), prepared, template: None, profile }
     }
 }
 
 struct WireEnv {
     db: Database,
+    prepared: bool,
     handle: Option<trixdb::MysqlHandle>,
 }
 
@@ -322,6 +345,7 @@ impl Env for WireEnv {
                 .db_name(Some("corpus"))
                 .user(Some("corpus"))
                 .pass(Some(WIRE_PASSWORD)),
+            self.prepared,
         )
         .await
     }
@@ -335,7 +359,10 @@ impl Env for WireEnv {
 #[async_trait]
 impl Target for MysqlWire {
     fn name(&self) -> &str {
-        "mysql-wire"
+        &self.name
+    }
+    fn claims(&self) -> Vec<Claim> {
+        vec![if self.prepared { Claim::BinaryProtocol } else { Claim::Text }]
     }
     async fn prepare_group(&mut self, _group: &str, seed: &[String]) -> Result<(), String> {
         self.template = Some(template_of(seed, &self.profile).await?);
@@ -345,6 +372,7 @@ impl Target for MysqlWire {
         let template = self.template.as_ref().ok_or("group not prepared")?;
         Ok(Box::new(WireEnv {
             db: template.fork().map_err(|e| e.to_string())?,
+            prepared: self.prepared,
             handle: None,
         }))
     }
@@ -360,11 +388,13 @@ pub struct Reference {
     seed: Vec<String>,
     connections: Arc<AtomicUsize>,
     build: ServerBuild,
+    settings: Settings,
 }
 
 impl Reference {
     /// The only constructor: a fresh container owned by this run. No address,
-    /// credential or container name is accepted from the caller.
+    /// credential or container name is accepted from the caller. The session
+    /// settings are read back from the running server before any case.
     pub async fn launch(backend: Box<dyn Backend>, image: Image) -> Result<(Self, Lessee), String> {
         let name = image.target_name();
         let product = if name == "mariadb" { "mariadb" } else { "mysql" };
@@ -373,11 +403,71 @@ impl Reference {
             product: product.into(),
             version: if owned.version.is_empty() { "unknown".into() } else { owned.version.clone() },
             image_digest: Some(owned.image_id.clone()),
+            detail: owned.version.clone(),
         };
         let server = Arc::new(tokio::sync::Mutex::new(owned));
         let connections = Arc::new(AtomicUsize::new(0));
         let lessee = Lessee { server: server.clone(), connections: connections.clone() };
-        Ok((Self { server, name, seed: Vec::new(), connections, build }, lessee))
+        let settings = match Self::probe(&server).await {
+            Ok(s) => s,
+            Err(e) => {
+                return Err(match lessee.cleanup().await {
+                    Ok(()) => format!("{e} (the owned container was removed)"),
+                    Err(c) => format!("{e}; cleanup failed: {c}"),
+                });
+            }
+        };
+        Ok((Self { server, name, seed: Vec::new(), connections, build, settings }, lessee))
+    }
+
+    /// Open the session the cases run in and read its settings back.
+    async fn probe(server: &Arc<tokio::sync::Mutex<OwnedServer>>) -> Result<Settings, String> {
+        let (port, secret) = {
+            let mut s = server.lock().await;
+            let port = s.reset_case_state().await?;
+            (port, s.runner_password().expose().to_string())
+        };
+        let options = OptsBuilder::default()
+            .ip_or_hostname("127.0.0.1")
+            .tcp_port(port)
+            .user(Some(RUNNER_USER))
+            .pass(Some(secret.clone()));
+        let mut env = ReferenceEnv { options, connections: Arc::new(AtomicUsize::new(0)), secret };
+        let mut conn = env.connect().await?;
+        let read = conn
+            .run(
+                "SELECT @@sql_mode, @@session.time_zone, @@character_set_client, @@character_set_connection, \
+                 @@character_set_results, @@collation_connection",
+                &[],
+            )
+            .await;
+        let Outcome::Rows { rows, .. } = read else {
+            return Err(format!("cannot read the session settings back: {read:?}"));
+        };
+        let text = |i: usize| match rows.first().and_then(|r| r.get(i)) {
+            Some(Cell::Text(t)) => Ok(t.clone()),
+            other => Err(format!("session setting {i} is not text: {other:?}")),
+        };
+        let modes: Vec<String> = text(0)?.split(',').filter(|m| !m.is_empty()).map(str::to_string).collect();
+        let (zone, client, connection, results, collation) = (text(1)?, text(2)?, text(3)?, text(4)?, text(5)?);
+        // What the reference runs with must be what the embedded targets run with.
+        let mut want: Vec<&str> = SQL_MODES.to_vec();
+        want.sort_unstable();
+        let mut got: Vec<&str> = modes.iter().map(String::as_str).collect();
+        got.sort_unstable();
+        if want != got {
+            return Err(format!("the reference session reports sql_mode {got:?}, not the configured {want:?}"));
+        }
+        if zone != "+00:00" {
+            return Err(format!("the reference session reports time_zone {zone:?}, not +00:00"));
+        }
+        Ok(Settings {
+            driver: "mysql_async 0.36 (text and binary protocol)".into(),
+            sql_modes: modes,
+            charset: format!("client {client}; connection {connection}; results {results}; collation {collation}"),
+            zone,
+            nls: Vec::new(),
+        })
     }
 }
 
@@ -397,7 +487,7 @@ impl ReferenceEnv {
 impl Env for ReferenceEnv {
     async fn connect(&mut self) -> Result<Box<dyn DiffConn>, String> {
         self.connections.fetch_add(1, Ordering::Relaxed);
-        let mut conn = connect(self.options.clone()).await.map_err(|e| self.redact(e))?;
+        let mut conn = connect(self.options.clone(), false).await.map_err(|e| self.redact(e))?;
         // Mirror the session settings TrixDB's MySQL dialect runs with.
         for sql in ["SET time_zone = '+00:00'".to_string(), format!("SET sql_mode = '{}'", SQL_MODES.join(","))] {
             if let Outcome::Error { message, .. } = conn.run(&sql, &[]).await {
@@ -418,6 +508,9 @@ impl Target for Reference {
     }
     fn build(&self) -> Option<ServerBuild> {
         Some(self.build.clone())
+    }
+    fn settings(&self) -> Option<Settings> {
+        Some(self.settings.clone())
     }
     /// Seed capture only; nothing is administered here.
     async fn prepare_group(&mut self, _group: &str, seed: &[String]) -> Result<(), String> {

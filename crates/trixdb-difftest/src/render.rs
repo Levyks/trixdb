@@ -99,7 +99,7 @@ pub fn render_cell(cell: &Cell, family: Family, dialect: Dialect) -> String {
                 b.to_string()
             }
         }
-        Cell::ClockChecked => "<clock>".into(),
+        Cell::ClockChecked(_) => "<clock>".into(),
     }
 }
 

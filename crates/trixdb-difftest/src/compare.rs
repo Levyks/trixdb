@@ -81,15 +81,17 @@ pub const CONVERSIONS: &[Conversion] = &[
     Conversion {
         name: "oracle-number-engine-float64",
         reason: "the embedded engine evaluates some NUMBER expressions in 64-bit floating point \
-                 (descriptor native FLOAT64), and oracle-rs hands some NUMBER values over as an f64, where Oracle yields an exact decimal; equal when the \
-                 float's shortest round-trip decimal is that decimal",
+                 (descriptor native FLOAT64) where Oracle yields an exact decimal; equal when the \
+                 float's shortest round-trip decimal is that decimal. Only the engine's own FLOAT64 \
+                 descriptor qualifies: oracle-rs reports a NUMBER as integer or decimal text, \
+                 never as an f64, so a NUMBER column's float is a real difference",
         dialect: Dialect::Oracle,
         equal: |f, a, b| match (a, b) {
             (Cell::Float(x), Cell::Exact(y)) => {
                 both_number(f)
                     && !x.single
                     && x.value().is_finite()
-                    && matches!(f.want.native.as_str(), "FLOAT64" | "NUMBER")
+                    && f.want.native == "FLOAT64"
                     && Decimal::parse(&x.shortest()).is_ok_and(|d| d.minimal() == y.minimal())
             }
             _ => false,
@@ -272,19 +274,29 @@ pub fn compare_rows(
                 return Some(RowDiff {
                     kind: "row-count",
                     detail: format!("row count differs: want {} got {}: want{}\n      got{}", want.len(), got.len(), show_rows(want), show_rows(got)),
-                    canon: format!("{}!={}", want.len(), got.len()),
+                    // The whole of both sets: one known count mismatch cannot
+                    // hide other differences in the rows themselves.
+                    canon: format!("{}!={}|W{}|G{}", want.len(), got.len(), show_canon(want), show_canon(got)),
                 });
             }
+            let mut differing = Vec::new();
             for (i, (a, b)) in want.iter().zip(got).enumerate() {
                 if !row_equal(dialect, wc, gc, a, b, used) {
-                    return Some(RowDiff {
-                        kind: "rows-differ",
-                        detail: format!("row {i} differs (ordered): want {}\n      got  {}", show_row(a), show_row(b)),
-                        canon: format!("{i}:{}|{}", show_row(a), show_row(b)),
-                    });
+                    differing.push((i, a, b));
                 }
             }
-            None
+            let (i, a, b) = *differing.first()?;
+            Some(RowDiff {
+                kind: "rows-differ",
+                detail: format!(
+                    "row {i} differs (ordered): want {}\n      got  {}{}",
+                    show_row(a),
+                    show_row(b),
+                    if differing.len() > 1 { format!("\n      ({} rows differ in all)", differing.len()) } else { String::new() }
+                ),
+                // Every differing row, so a second wrong row changes the signature.
+                canon: differing.iter().map(|(i, a, b)| format!("{i}:{}|{}", show_row(a), show_row(b))).collect::<Vec<_>>().join("\n"),
+            })
         }
         Order::Partial(keys) => {
             let groups = |rows: &[Vec<Cell>]| -> Vec<(Vec<Cell>, Vec<Vec<Cell>>)> {
@@ -303,9 +315,10 @@ pub fn compare_rows(
                 return Some(RowDiff {
                     kind: "group-count",
                     detail: format!("key groups differ: want {} got {}", wg.len(), gg.len()),
-                    canon: format!("{}!={}", wg.len(), gg.len()),
+                    canon: format!("{}!={}|W{}|G{}", wg.len(), gg.len(), show_canon(want), show_canon(got)),
                 });
             }
+            let mut found: Vec<RowDiff> = Vec::new();
             for (i, ((wk, wm), (gk, gm))) in wg.iter().zip(&gg).enumerate() {
                 let key_equal = wk.len() == gk.len()
                     && wk.iter().zip(gk).zip(keys).all(|((x, y), k)| {
@@ -313,21 +326,27 @@ pub fn compare_rows(
                         cells_equal(dialect, &field_for(wc, gc, *k, &dummy), x, y, used)
                     });
                 if !key_equal {
-                    return Some(RowDiff {
+                    found.push(RowDiff {
                         kind: "rows-differ",
                         detail: format!("group {i} key differs: want {} got {}", show_row(wk), show_row(gk)),
                         canon: format!("{i}:{}|{}", show_row(wk), show_row(gk)),
                     });
+                    continue;
                 }
                 if let Some(d) = compare_multiset(dialect, wc, gc, wm, gm, used) {
-                    return Some(RowDiff {
+                    found.push(RowDiff {
                         kind: d.kind,
                         detail: format!("group {i}: {}", d.detail),
                         canon: format!("{i}:{}", d.canon),
                     });
                 }
             }
-            None
+            let first = found.first()?;
+            Some(RowDiff {
+                kind: first.kind,
+                detail: format!("{}{}", first.detail, if found.len() > 1 { format!("\n      ({} groups differ in all)", found.len()) } else { String::new() }),
+                canon: found.iter().map(|d| d.canon.clone()).collect::<Vec<_>>().join("\n"),
+            })
         }
     }
 }
@@ -375,6 +394,7 @@ fn outcome_class(o: &Outcome) -> String {
         Outcome::Affected(n) => format!("affected({n})"),
         Outcome::Done => "done".into(),
         Outcome::Error { code, .. } => format!("error({code})"),
+        Outcome::Fault { stage, .. } => format!("fault({})", stage.label()),
     }
 }
 
@@ -386,7 +406,61 @@ pub fn describe(o: &Outcome, label: impl Fn(u32) -> String) -> String {
         Outcome::Error { code, message, stage, .. } => {
             format!("{} at {}: {message}", label(*code), stage.label())
         }
+        Outcome::Fault { stage, message } => format!("HARNESS FAULT at {}: {message}", stage.label()),
     }
+}
+
+/// Signature kinds that describe the harness or infrastructure, not a result.
+/// They are always failures and never ledgerable.
+pub const HARNESS_FAULT: &str = "harness-fault";
+pub const INFRASTRUCTURE: [&str; 4] = [HARNESS_FAULT, "target-skipped", "fixture-failed", "bad-order-key"];
+
+pub fn is_infrastructure(signature: &str) -> bool {
+    signature.split(':').next().is_some_and(|kind| INFRASTRUCTURE.contains(&kind))
+}
+
+/// Class pairs that name one thing: the engine's 64-bit float is what Oracle
+/// calls BINARY_DOUBLE.
+fn classes_agree(a: &str, b: &str) -> bool {
+    a == b || matches!((a, b), ("FLOAT64", "BINARY_DOUBLE") | ("BINARY_DOUBLE", "FLOAT64"))
+}
+
+/// Column-level differences: names, families, the modelled type class, and
+/// precision, scale and nullability where both sides report them. A class
+/// either side does not model is reported (`class-unmodelled`), not assumed.
+fn columns_differ(wc: &[Descriptor], gc: &[Descriptor], used: &mut BTreeSet<&'static str>) -> Option<(String, String)> {
+    let label = |c: &[Descriptor]| c.iter().map(Descriptor::label).collect::<Vec<_>>().join(", ");
+    let shape = |c: &[Descriptor]| c.iter().map(|d| (d.name.clone(), d.family)).collect::<Vec<_>>();
+    if shape(wc) != shape(gc) {
+        return Some((
+            format!("columns differ: want [{}] got [{}]", label(wc), label(gc)),
+            format!("{:?}|{:?}", shape(wc), shape(gc)),
+        ));
+    }
+    let mut diffs = Vec::new();
+    for (w, g) in wc.iter().zip(gc) {
+        if w.class.is_empty() || g.class.is_empty() {
+            used.insert("class-unmodelled");
+        } else if !classes_agree(&w.class, &g.class) {
+            diffs.push(format!("{}: type {} vs {}", w.name, w.class, g.class));
+        }
+        if let (Some(a), Some(b)) = (w.precision, g.precision)
+            && a != b
+        {
+            diffs.push(format!("{}: precision {a} vs {b}", w.name));
+        }
+        if let (Some(a), Some(b)) = (w.scale, g.scale)
+            && a != b
+        {
+            diffs.push(format!("{}: scale {a} vs {b}", w.name));
+        }
+        if let (Some(a), Some(b)) = (w.nullable, g.nullable)
+            && a != b
+        {
+            diffs.push(format!("{}: nullable {a} vs {b}", w.name));
+        }
+    }
+    (!diffs.is_empty()).then(|| (format!("column descriptors differ (want vs got): {}", diffs.join("; ")), diffs.join("|")))
 }
 
 /// Compare the statement outcomes of two targets.
@@ -405,20 +479,24 @@ pub fn compare_outcomes(
     label: &dyn Fn(u32) -> String,
 ) -> Vec<Mismatch> {
     let mut out = Vec::new();
+    // A fault is nothing the other target can equal: always a failure.
+    for (side, o) in [("want", want.outcome), ("got", got.outcome)] {
+        if let Outcome::Fault { stage, message } = o {
+            out.push(Mismatch::new(
+                *stage,
+                HARNESS_FAULT,
+                format!("harness fault on the {side} side at {}: {message}", stage.label()),
+                format!("{side}:{message}"),
+            ));
+        }
+    }
+    if !out.is_empty() {
+        return out;
+    }
     match (want.outcome, got.outcome) {
         (Outcome::Rows { columns: wc, rows: wr }, Outcome::Rows { columns: gc, rows: gr }) => {
-            let cols = |c: &[Descriptor]| c.iter().map(|d| (d.name.clone(), d.family)).collect::<Vec<_>>();
-            if cols(wc) != cols(gc) {
-                out.push(Mismatch::new(
-                    Stage::Describe,
-                    "columns-differ",
-                    format!(
-                        "columns differ: want [{}] got [{}]",
-                        wc.iter().map(Descriptor::label).collect::<Vec<_>>().join(", "),
-                        gc.iter().map(Descriptor::label).collect::<Vec<_>>().join(", ")
-                    ),
-                    format!("{:?}|{:?}", cols(wc), cols(gc)),
-                ));
+            if let Some((detail, canon)) = columns_differ(wc, gc, used) {
+                out.push(Mismatch::new(Stage::Describe, "columns-differ", detail, canon));
             }
             if let Some(d) = compare_rows(order, dialect, wc, gc, wr, gr, used) {
                 out.push(Mismatch::new(delivery_stage(got.caps), d.kind, d.detail, d.canon));
@@ -476,13 +554,18 @@ pub fn compare_outcomes(
     out
 }
 
-/// Compare two table snapshots (rows as multisets; errors by code only).
+/// Compare two table snapshots (rows as multisets). A snapshot that failed
+/// is a difference unless the case itself removed or renamed tables
+/// (`errors_expected`): then equal error codes agree. A table only one side
+/// captured is a difference either way.
+#[allow(clippy::too_many_arguments)]
 pub fn compare_state(
     kind: &'static str,
     stage: Stage,
     dialect: Dialect,
     want: &State,
     got: &State,
+    errors_expected: bool,
     used: &mut BTreeSet<&'static str>,
     label: &dyn Fn(u32) -> String,
 ) -> Vec<Mismatch> {
@@ -494,11 +577,14 @@ pub fn compare_state(
         };
         match (w, g) {
             (Outcome::Rows { columns: wc, rows: wr }, Outcome::Rows { columns: gc, rows: gr }) => {
+                if let Some((detail, canon)) = columns_differ(wc, gc, used) {
+                    out.push(Mismatch::new(stage, kind, format!("{kind} of {table}: {detail}"), format!("{table}:cols:{canon}")));
+                }
                 if let Some(d) = compare_multiset(dialect, wc, gc, wr, gr, used) {
                     out.push(Mismatch::new(stage, kind, format!("{kind} of {table}: {}", d.detail), format!("{table}:{}", d.canon)));
                 }
             }
-            (Outcome::Error { code: a, .. }, Outcome::Error { code: b, .. }) if a == b => {}
+            (Outcome::Error { code: a, .. }, Outcome::Error { code: b, .. }) if a == b && errors_expected => {}
             (w, g) => out.push(Mismatch::new(
                 stage,
                 kind,
@@ -506,6 +592,9 @@ pub fn compare_state(
                 format!("{table}:{}|{}", outcome_class(w), outcome_class(g)),
             )),
         }
+    }
+    for table in got.keys().filter(|t| !want.contains_key(*t)) {
+        out.push(Mismatch::new(stage, kind, format!("{kind} of {table}: only the target captured it"), format!("{table}:extra")));
     }
     out
 }

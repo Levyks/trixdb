@@ -114,6 +114,7 @@ SELECT SYSDATE FROM DUAL
 
 -- case: current_date_returns_a_value
 -- source: oracle_dates::current_date_returns_a_value
+-- clock: 0
 SELECT CURRENT_DATE FROM DUAL
 -- ok
 -- end

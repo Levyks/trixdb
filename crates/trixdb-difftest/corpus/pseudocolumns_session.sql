@@ -62,8 +62,9 @@ SELECT TO_CHAR(SYSDATE, 'YYYY-MM-DD') FROM DUAL
 
 -- case: systimestamp_shape
 -- source: pseudocolumns_session::systimestamp_shape
-SELECT TO_CHAR(SYSTIMESTAMP, 'YYYY-MM-DD"T"HH24:MI:SS') FROM DUAL
--- expect-regex: ^\d\d\d\d-\d\d-\d\dT\d\d:\d\d:\d\d$
+-- clock: 0
+SELECT SYSTIMESTAMP FROM DUAL
+-- ok
 -- end
 
 -- case: rowid_pseudocolumn

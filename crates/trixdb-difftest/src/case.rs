@@ -416,3 +416,102 @@ pub fn load(dir: &Path) -> Result<Vec<Group>, String> {
         })
         .collect()
 }
+
+fn render_bind(bind: &Bind) -> String {
+    match bind {
+        Bind::Null => "null".into(),
+        Bind::Int(v) => format!("int {v}"),
+        Bind::Float(v) => format!("float {v:?}"),
+        Bind::Str(s) => format!("str {s}"),
+        Bind::Bytes(b) => format!("bytes {}", b.iter().map(|x| format!("{x:02x}")).collect::<String>()),
+        Bind::Date(y, mo, d, h, mi, s) => format!("date {y:04}-{mo:02}-{d:02} {h:02}:{mi:02}:{s:02}"),
+    }
+}
+
+/// One case in the corpus file format, with the fixtures of its group, so a
+/// minimized failure can be saved and run with `--corpus`. Parsing the text
+/// gives the case back (see the round-trip test).
+pub fn render_corpus(group: &Group, case: &Case) -> String {
+    let one_line = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut out = String::new();
+    for f in &group.fixtures {
+        out.push_str(&format!("-- fixture: {}\n", one_line(f)));
+    }
+    out.push_str(&format!("-- case: {}\n", case.name));
+    for step in &case.setup {
+        let (key, sql) = match step {
+            Step::Run(s) => ("setup", s),
+            Step::Tolerated(s) => ("setup?", s),
+            Step::Concurrent(s) => ("concurrent", s),
+            Step::Hold(s) => ("hold", s),
+        };
+        out.push_str(&format!("-- {key}: {}\n", one_line(sql)));
+    }
+    for bind in &case.binds {
+        out.push_str(&format!("-- bind: {}\n", render_bind(bind)));
+    }
+    if let Some(ordered) = case.ordered {
+        out.push_str(if ordered { "-- ordered\n" } else { "-- unordered\n" });
+    }
+    if let Some(keys) = &case.order_keys {
+        out.push_str(&format!("-- order-keys: {}\n", keys.iter().map(ToString::to_string).collect::<Vec<_>>().join(",")));
+    }
+    if !case.clock.is_empty() {
+        let refs: Vec<String> = case
+            .clock
+            .iter()
+            .map(|c| match c {
+                ClockRef::Result(i) => i.to_string(),
+                ClockRef::Stored { table, column } => format!("{table}.{column}"),
+            })
+            .collect();
+        out.push_str(&format!("-- clock: {}\n", refs.join(", ")));
+    }
+    if let Some((q, want)) = &case.verify {
+        out.push_str(&format!("-- verify: {} => {want}\n", one_line(q)));
+    }
+    out.push_str(&case.sql);
+    out.push('\n');
+    let mut ends = true;
+    match &case.expect {
+        Expect::Differential => out.push_str("-- differential\n"),
+        Expect::Ok => out.push_str("-- ok\n"),
+        Expect::RowRegex(re) => out.push_str(&format!("-- expect-regex: {re}\n")),
+        Expect::RowsExactly(n) => out.push_str(&format!("-- rows: {n}\n")),
+        Expect::RowCount(n) => out.push_str(&format!("-- rowcount: {n}\n")),
+        Expect::Error(t) => out.push_str(&format!("-- error: {t}\n")),
+        Expect::Rows(rows) => {
+            out.push_str("-- expect:\n");
+            for r in rows {
+                out.push_str(r);
+                out.push('\n');
+            }
+            out.push_str("-- end\n");
+            ends = false;
+        }
+    }
+    if ends {
+        out.push_str("-- end\n");
+    }
+    out
+}
+
+#[cfg(test)]
+mod render_tests {
+    use super::*;
+
+    #[test]
+    fn a_rendered_case_parses_back_to_the_same_case() {
+        let text = "-- fixture: CREATE TABLE t (a NUMBER)\n-- fixture: INSERT INTO t VALUES (1)\n\
+                    -- case: c\n-- setup: UPDATE t SET a = 2\n-- setup?: DELETE FROM t\n-- bind: int 3\n-- bind: str x y\n\
+                    -- unordered\n-- clock: 0, t.a\n-- verify: SELECT a FROM t => 2\nSELECT a FROM t WHERE a = :1\n-- expect:\n2\n-- end\n\
+                    -- case: d\nSELECT 1 FROM dual\n-- differential\n-- end\n";
+        let group = parse_group("g", text).unwrap();
+        for case in &group.cases {
+            let again = parse_group("g", &render_corpus(&group, case)).unwrap();
+            let back = &again.cases[0];
+            assert_eq!(again.fixtures, group.fixtures);
+            assert_eq!(format!("{back:?}"), format!("{case:?}"));
+        }
+    }
+}

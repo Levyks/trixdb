@@ -185,7 +185,16 @@ pub enum Cell {
     Bool(bool),
     /// A projected clock value that satisfied its case's clock relation (see
     /// `check_clock`). Produced only by relation checking, never by a driver.
-    ClockChecked,
+    ClockChecked(ClockKind),
+}
+
+/// What a clock-checked cell was: a DATE read as a TIMESTAMP (or the other
+/// way round) stays a difference even though the instant is not compared.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum ClockKind {
+    Date,
+    Timestamp,
+    TimestampTz,
 }
 
 impl fmt::Display for Cell {
@@ -224,7 +233,7 @@ impl fmt::Display for Cell {
             Cell::Interval(IntervalParts::YearMonth { months }) => write!(f, "interval-ym:{months}mo"),
             Cell::Interval(IntervalParts::DaySecond { nanos }) => write!(f, "interval-ds:{nanos}ns"),
             Cell::Bool(b) => write!(f, "bool:{b}"),
-            Cell::ClockChecked => write!(f, "clock(checked)"),
+            Cell::ClockChecked(kind) => write!(f, "clock(checked {kind:?})"),
         }
     }
 }
@@ -294,8 +303,13 @@ pub struct Descriptor {
     pub name: String,
     pub family: Family,
     pub native: String,
+    /// The modelled type class (NUMBER, BINARY_DOUBLE, VARCHAR2, CLOB ...)
+    /// or empty where the producer has no model for the type: reported as
+    /// unmodelled, never defaulted.
+    pub class: String,
     pub precision: Option<i32>,
     pub scale: Option<i32>,
+    pub nullable: Option<bool>,
 }
 
 impl Descriptor {
@@ -304,9 +318,15 @@ impl Descriptor {
             name: name.to_string(),
             family,
             native: native.to_string(),
+            class: String::new(),
             precision: None,
             scale: None,
+            nullable: None,
         }
+    }
+    pub fn with_class(mut self, class: &str) -> Self {
+        self.class = class.to_string();
+        self
     }
     pub fn label(&self) -> String {
         format!("({:?}, {})", self.name, self.family.label())
@@ -386,6 +406,7 @@ pub enum Outcome {
     },
     Affected(u64),
     Done,
+    /// A statement failure the server reported, with its vendor code.
     Error {
         code: u32,
         message: String,
@@ -393,13 +414,21 @@ pub enum Outcome {
         /// Rows the driver had delivered when the failure surfaced.
         rows_before: usize,
     },
+    /// A failure of the harness or its driver (timeout, panic, undecodable
+    /// cell, bridge exception, a non-server error). It is never a statement
+    /// outcome: it equals nothing, is always a failure and cannot be ledgered.
+    Fault { stage: Stage, message: String },
 }
 
 impl Outcome {
     /// A failure of the harness or driver while reading a result. Never cell
     /// text: the whole observation fails.
     pub fn failure(stage: Stage, message: impl Into<String>) -> Self {
-        Outcome::Error { code: 0, message: message.into(), stage, rows_before: 0 }
+        Outcome::Fault { stage, message: message.into() }
+    }
+
+    pub fn is_fault(&self) -> bool {
+        matches!(self, Outcome::Fault { .. })
     }
 }
 
@@ -410,8 +439,21 @@ pub type State = BTreeMap<String, Outcome>;
 // Profile and keys
 // ---------------------------------------------------------------------------
 
+/// The settings a reference session actually runs with, as the server and
+/// driver reported them (never assumed from what was requested).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Settings {
+    pub driver: String,
+    pub sql_modes: Vec<String>,
+    pub charset: String,
+    pub zone: String,
+    pub nls: Vec<(String, String)>,
+}
+
 /// Run-local settings every target sees. Replaces the old process-global
-/// MySQL flag.
+/// MySQL flag. Without a reference the settings are the configured ones and
+/// `observed` is false; with one they are what the reference server reported
+/// for the session the cases ran in, and `build` names that server exactly.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Profile {
     pub dialect: Dialect,
@@ -420,26 +462,26 @@ pub struct Profile {
     pub charset: String,
     pub zone: String,
     pub nls: Vec<(String, String)>,
+    pub build: Option<ServerBuild>,
+    pub observed: bool,
 }
 
 impl Profile {
+    /// The configured settings: what the embedded targets run with.
     pub fn new(dialect: Dialect) -> Self {
         match dialect {
             Dialect::Oracle => Self {
                 dialect,
-                driver: "oracle-rs 0.1 (wire); ojdbc11 23.5.0.24.07 (bridge)".into(),
+                driver: "oracle-rs 0.1 (wire)".into(),
                 sql_modes: Vec::new(),
                 charset: "UTF-8 (client)".into(),
                 zone: "+00:00".into(),
-                nls: [
-                    ("NLS_DATE_FORMAT", "YYYY-MM-DD HH24:MI:SS"),
-                    ("NLS_TIMESTAMP_FORMAT", "YYYY-MM-DD HH24:MI:SS.FF"),
-                    ("NLS_TIMESTAMP_TZ_FORMAT", "YYYY-MM-DD HH24:MI:SS.FF TZH:TZM"),
-                    ("NLS_NUMERIC_CHARACTERS", ".,"),
-                ]
-                .iter()
-                .map(|(k, v)| (k.to_string(), v.to_string()))
-                .collect(),
+                nls: crate::oracle::SESSION_NLS
+                    .iter()
+                    .map(|(k, v)| (k.to_string(), v.to_string()))
+                    .collect(),
+                build: None,
+                observed: false,
             },
             Dialect::Mysql => Self {
                 dialect,
@@ -448,18 +490,100 @@ impl Profile {
                 charset: "utf8mb4 (client default)".into(),
                 zone: "+00:00".into(),
                 nls: Vec::new(),
+                build: None,
+                observed: false,
             },
         }
+    }
+
+    /// The profile of a run judged by one real reference server.
+    pub fn observed(dialect: Dialect, build: ServerBuild, settings: Settings) -> Self {
+        Self {
+            dialect,
+            driver: settings.driver,
+            sql_modes: settings.sql_modes,
+            charset: settings.charset,
+            zone: settings.zone,
+            nls: settings.nls,
+            build: Some(build),
+            observed: true,
+        }
+    }
+
+    /// A short digest of every setting that can change a result, so two runs
+    /// on one image with different modes, zone, charset or driver cannot
+    /// share a ledger key.
+    pub fn fingerprint(&self) -> String {
+        let mut modes = self.sql_modes.clone();
+        modes.sort();
+        let mut nls = self.nls.clone();
+        nls.sort();
+        let text = format!("{}|{}|{}|{}|{:?}", self.driver, modes.join(","), self.charset, self.zone, nls);
+        // FNV-1a, 32 bits: a label, not a security boundary.
+        let mut h: u32 = 0x811c_9dc5;
+        for b in text.bytes() {
+            h ^= u32::from(b);
+            h = h.wrapping_mul(0x0100_0193);
+        }
+        format!("{h:08x}")
+    }
+
+    /// The identifier in ledger keys: the reference build plus the settings
+    /// fingerprint, or `golden-<dialect>` when only authored goldens judge.
+    pub fn id(&self) -> String {
+        match &self.build {
+            Some(b) => format!("{}~{}", b.id(), self.fingerprint()),
+            None => format!("golden-{}", if self.dialect.is_mysql() { "mysql" } else { "oracle" }),
+        }
+    }
+
+    /// Whether a run under this profile is evidence about `product`. A MariaDB
+    /// run is never MySQL evidence, nor the reverse.
+    pub fn is_evidence_for(&self, product: &str) -> bool {
+        self.build.as_ref().is_some_and(|b| b.product == product)
+    }
+
+    /// Human-readable block for the run report.
+    pub fn report(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        match &self.build {
+            Some(b) => {
+                out.push(format!("profile: {}", self.id()));
+                out.push(format!(
+                    "  reference: {} {} ({}); image {}",
+                    b.product,
+                    b.version,
+                    if b.detail.is_empty() { "-" } else { &b.detail },
+                    b.image_digest.as_deref().unwrap_or("not a managed image"),
+                ));
+            }
+            None => out.push(format!("profile: {} (no reference server; settings are configured, not observed)", self.id())),
+        }
+        out.push(format!(
+            "  driver {}; charset {}; zone {}{}{}",
+            self.driver,
+            self.charset,
+            self.zone,
+            if self.sql_modes.is_empty() { String::new() } else { format!("; sql_mode {}", self.sql_modes.join(",")) },
+            if self.nls.is_empty() {
+                String::new()
+            } else {
+                format!("; {}", self.nls.iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>().join("; "))
+            },
+        ));
+        out
     }
 }
 
 /// The reference server a run was judged against.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ServerBuild {
     pub product: String,
     pub version: String,
     /// `None` where the server is not a managed image (recorded, not guessed).
     pub image_digest: Option<String>,
+    /// The server's own banner, for the report only.
+    pub detail: String,
 }
 
 impl ServerBuild {
@@ -474,18 +598,6 @@ impl ServerBuild {
             None => "+unmanaged".to_string(),
         };
         format!("{}-{}{digest}", clean(&self.product), clean(&self.version))
-    }
-}
-
-/// The profile identifier in ledger keys: the reference build, or
-/// `golden-<dialect>` when only authored goldens judge the run.
-pub fn profile_id(dialect: Dialect, build: Option<&ServerBuild>) -> String {
-    match build {
-        Some(b) => b.id(),
-        None => format!(
-            "golden-{}",
-            if dialect.is_mysql() { "mysql" } else { "oracle" }
-        ),
     }
 }
 

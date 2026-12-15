@@ -12,6 +12,7 @@ use crate::compare::*;
 use crate::observe::*;
 use crate::render::{legacy_row_matches, render_row};
 use crate::target::{Conn, Env, Target};
+use crate::variant::{self, CaseCtx, Claim, PathCounts, Verdict};
 
 /// Tables every group gets, with the rows the source corpus assumes.
 const BASELINE_ORACLE: &[&str] = &[
@@ -80,6 +81,142 @@ pub struct Observed {
     pub reopened: Option<State>,
     /// Clock relations that did not hold.
     pub relation_errors: Vec<String>,
+    /// Counters of the path the case's own statement took on the case session.
+    pub paths: PathCounts,
+    /// Index probes per captured view: every row found through each index
+    /// must equal the base scan.
+    pub probes: Vec<(&'static str, ProbeReport)>,
+}
+
+/// Index probes of one captured view.
+#[derive(Clone, Debug, Default)]
+pub struct ProbeReport {
+    pub probes: usize,
+    /// Keys not probed (NULL, float, temporal or collation-dependent text).
+    pub skipped: usize,
+    pub errors: Vec<String>,
+    /// Why index metadata could not be read, if so.
+    pub unavailable: Option<String>,
+    /// Index/point/covering scans the engine counted while probing, where the
+    /// connection exposes counters.
+    pub via_index: Option<u64>,
+}
+
+fn sql_literal(cell: &Cell, dialect: Dialect) -> Option<String> {
+    match cell {
+        Cell::Exact(d) => Some(d.plain()),
+        // MySQL text comparison follows the column collation: the base-scan
+        // side could not be reproduced locally.
+        Cell::Text(t) if !dialect.is_mysql() && !t.is_empty() => Some(format!("'{}'", t.replace('\'', "''"))),
+        _ => None,
+    }
+}
+
+fn same_key(a: &Cell, b: &Cell) -> bool {
+    match (a, b) {
+        (Cell::Exact(x), Cell::Exact(y)) => x.minimal() == y.minimal(),
+        _ => a == b,
+    }
+}
+
+/// Read each table's index columns from the dictionary, then look up every
+/// distinct key (and each composite's leading column) through a predicate the
+/// index can serve, and compare with the rows of the base scan.
+async fn probe_indexes(conn: &mut dyn Conn, state: &State, dialect: Dialect) -> ProbeReport {
+    let mut report = ProbeReport::default();
+    let counters = |c: &mut dyn Conn| c.paths();
+    let before = counters(conn);
+    for (table, scanned) in state {
+        let Outcome::Rows { columns, rows } = scanned else { continue };
+        let bare = table.trim_matches(|c| c == '"' || c == '`');
+        let quoted = table.starts_with('"') || table.starts_with('`');
+        let meta = if dialect.is_mysql() {
+            format!(
+                "SELECT index_name, column_name, seq_in_index FROM information_schema.statistics \
+                 WHERE table_schema = DATABASE() AND table_name = '{}' ORDER BY index_name, seq_in_index",
+                bare.replace('\'', "''")
+            )
+        } else {
+            format!(
+                "SELECT index_name, column_name, column_position FROM user_ind_columns \
+                 WHERE table_name = '{}' ORDER BY index_name, column_position",
+                (if quoted { bare.to_string() } else { bare.to_ascii_uppercase() }).replace('\'', "''")
+            )
+        };
+        let listed = match conn.run(&meta, &[]).await {
+            Outcome::Rows { rows, .. } => rows,
+            other => {
+                report.unavailable = Some(format!("index metadata of {table}: {}", describe(&other, |c| format!("code {c}"))));
+                continue;
+            }
+        };
+        let mut indexes: Vec<(String, Vec<String>)> = Vec::new();
+        for row in &listed {
+            let (Some(Cell::Text(index)), Some(Cell::Text(column))) = (row.first(), row.get(1)) else { continue };
+            match indexes.iter_mut().find(|(i, _)| i == index) {
+                Some((_, cols)) => cols.push(column.clone()),
+                None => indexes.push((index.clone(), vec![column.clone()])),
+            }
+        }
+        let position = |name: &str| columns.iter().position(|c| c.name.eq_ignore_ascii_case(name));
+        for (index, cols) in indexes.iter().take(8) {
+            let Some(at): Option<Vec<usize>> = cols.iter().map(|c| position(c)).collect() else {
+                report.errors.push(format!("{table}.{index}: index column not in the table's result"));
+                continue;
+            };
+            // The whole key, and the leading column of a composite.
+            let mut prefixes = vec![at.len()];
+            if at.len() > 1 {
+                prefixes.insert(0, 1);
+            }
+            for take in prefixes {
+                let (keys, names) = (&at[..take], &cols[..take]);
+                let mut seen: Vec<Vec<&Cell>> = Vec::new();
+                for row in rows {
+                    let key: Vec<&Cell> = keys.iter().map(|k| &row[*k]).collect();
+                    if seen.iter().any(|s| s.iter().zip(&key).all(|(a, b)| same_key(a, b))) {
+                        continue;
+                    }
+                    let literals: Option<Vec<String>> = key.iter().map(|c| sql_literal(c, dialect)).collect();
+                    let Some(literals) = literals else {
+                        report.skipped += 1;
+                        continue;
+                    };
+                    seen.push(key.clone());
+                    if seen.len() > 20 {
+                        break;
+                    }
+                    let quote = |c: &str| if dialect.is_mysql() { format!("`{c}`") } else { format!("\"{c}\"") };
+                    let predicate: Vec<String> = names.iter().zip(&literals).map(|(c, l)| format!("{} = {l}", quote(c))).collect();
+                    let sql = format!("SELECT * FROM {table} WHERE {}", predicate.join(" AND "));
+                    let mut found = conn.run(&sql, &[]).await;
+                    report.probes += 1;
+                    let Outcome::Rows { rows: via, .. } = &mut found else {
+                        report.errors.push(format!("{table}.{index}: `{sql}` -> {}", describe(&found, |c| format!("code {c}"))));
+                        continue;
+                    };
+                    via.sort();
+                    let mut expected: Vec<&Vec<Cell>> =
+                        rows.iter().filter(|r| keys.iter().zip(&key).all(|(k, c)| same_key(&r[*k], c))).collect();
+                    expected.sort();
+                    if via.iter().collect::<Vec<_>>() != expected {
+                        report.errors.push(format!(
+                            "{table}.{index} key ({}): the index lookup found {} row(s), the base scan {}",
+                            literals.join(", "),
+                            via.len(),
+                            expected.len()
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    let after = counters(conn);
+    if !before.0.is_empty() || !after.0.is_empty() {
+        let idx = |c: &PathCounts| c.sum(&[variant::POINT_SCANS, variant::INDEX_SCANS, variant::COVERING_SCANS]);
+        report.via_index = Some(idx(&after).saturating_sub(idx(&before)));
+    }
+    report
 }
 
 /// A target's observation of a case: the rollback pass, plus the commit pass
@@ -90,7 +227,19 @@ pub struct Observation {
     pub commit: Option<Observed>,
 }
 
-fn tables(group: &Group, case: &Case, dialect: Dialect) -> BTreeSet<String> {
+/// Tables a case can leave state in: every `CREATE TABLE` of the fixtures,
+/// baseline, setup and the statement itself, named as the snapshot must
+/// select them (unquoted names fold to lower case, quoted ones keep their
+/// quotes and spelling).
+pub fn tables(group: &Group, case: &Case, dialect: Dialect) -> BTreeSet<String> {
+    use std::sync::OnceLock;
+    static CREATE: OnceLock<regex::Regex> = OnceLock::new();
+    let create = CREATE.get_or_init(|| {
+        regex::Regex::new(
+            r#"(?is)\bCREATE\s+(?:OR\s+REPLACE\s+)?(?:GLOBAL\s+TEMPORARY\s+|TEMPORARY\s+)?TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?("(?:[^"]|"")+"|`[^`]+`|[\w$#.]+)"#,
+        )
+        .expect("static pattern")
+    });
     let statements = group
         .fixtures
         .iter()
@@ -102,20 +251,25 @@ fn tables(group: &Group, case: &Case, dialect: Dialect) -> BTreeSet<String> {
         .chain([case.sql.as_str()]);
     let mut names = BTreeSet::new();
     for sql in statements {
-        let words: Vec<&str> = sql.split_whitespace().collect();
-        for (i, w) in words.iter().enumerate() {
-            if w.eq_ignore_ascii_case("TABLE")
-                && words.first().is_some_and(|f| f.eq_ignore_ascii_case("CREATE"))
-            {
-                if let Some(name) = words.get(i + 1) {
-                    let name = name.split('(').next().unwrap_or(name);
-                    names.insert(name.to_ascii_lowercase());
-                }
-                break;
-            }
+        if let Some(found) = create.captures(sql).and_then(|c| c.get(1)) {
+            let name = found.as_str();
+            let quoted = name.starts_with('"') || name.starts_with('`');
+            names.insert(if quoted { name.to_string() } else { name.to_ascii_lowercase() });
         }
     }
     names
+}
+
+/// Whether the case removes or renames tables, so that a table's snapshot
+/// may legitimately fail (and equally on both sides).
+pub fn removes_tables(case: &Case) -> bool {
+    let steps = case.setup.iter().map(|s| match s {
+        Step::Run(s) | Step::Tolerated(s) | Step::Concurrent(s) | Step::Hold(s) => s.as_str(),
+    });
+    steps.chain([case.sql.as_str()]).any(|sql| {
+        let upper = sql.to_ascii_uppercase();
+        upper.contains("DROP") || upper.contains("RENAME") || upper.contains("FLASHBACK") || upper.contains("TRUNCATE")
+    })
 }
 
 async fn snapshot(conn: &mut dyn Conn, names: &BTreeSet<String>) -> State {
@@ -144,6 +298,19 @@ fn as_stage(outcome: Outcome, stage: Stage) -> Outcome {
 // Clock relations
 // ---------------------------------------------------------------------------
 
+/// How far a clock-valued field may be from the observer's clock: the targets
+/// run one after another within seconds, so minutes is already generous.
+pub const CLOCK_TOLERANCE_MINUTES: i64 = 5;
+
+fn clock_kind(cell: &Cell) -> Option<ClockKind> {
+    match cell {
+        Cell::Date(_) => Some(ClockKind::Date),
+        Cell::Timestamp(t) if t.offset_minutes.is_some() => Some(ClockKind::TimestampTz),
+        Cell::Timestamp(_) => Some(ClockKind::Timestamp),
+        _ => None,
+    }
+}
+
 fn clock_ok(cell: &Cell, now: chrono::NaiveDateTime) -> bool {
     let (d, offset) = match cell {
         Cell::Date(d) => (*d, 0i64),
@@ -153,14 +320,19 @@ fn clock_ok(cell: &Cell, now: chrono::NaiveDateTime) -> bool {
     let at = chrono::NaiveDate::from_ymd_opt(d.year, u32::from(d.month), u32::from(d.day))
         .and_then(|date| date.and_hms_opt(u32::from(d.hour), u32::from(d.minute), u32::from(d.second)));
     // The local reading minus its offset is the UTC instant.
-    at.is_some_and(|at| (now - (at - chrono::Duration::minutes(offset))).num_minutes().abs() < 60)
+    at.is_some_and(|at| (now - (at - chrono::Duration::minutes(offset))).num_minutes().abs() < CLOCK_TOLERANCE_MINUTES)
 }
 
 /// Check one declared clock column of a row set: every value must be a
-/// datetime within an hour of the observer's clock. Checked cells become
-/// [`Cell::ClockChecked`]; nothing else in the result is touched.
+/// datetime within minutes of the observer's clock. Checked cells become
+/// [`Cell::ClockChecked`] keeping their kind; nothing else is touched. A
+/// directive that names a result, column or outcome that is not there is an
+/// error, never a silent pass.
 fn check_clock(outcome: &mut Outcome, column: ColumnRef<'_>, now: chrono::NaiveDateTime, label: &str, errors: &mut Vec<String>) {
-    let Outcome::Rows { columns, rows } = outcome else { return };
+    let Outcome::Rows { columns, rows } = outcome else {
+        errors.push(format!("{label}: clock directive but the outcome has no rows ({})", describe(outcome, |c| format!("code {c}"))));
+        return;
+    };
     let index = match column {
         ColumnRef::Index(i) => Some(i),
         ColumnRef::Name(n) => columns.iter().position(|c| c.name.eq_ignore_ascii_case(n)),
@@ -171,9 +343,14 @@ fn check_clock(outcome: &mut Outcome, column: ColumnRef<'_>, now: chrono::NaiveD
     };
     for (n, row) in rows.iter_mut().enumerate() {
         if !clock_ok(&row[i], now) {
-            errors.push(format!("{label}: row {n} value {} is not within an hour of the clock", row[i]));
+            errors.push(format!("{label}: row {n} value {} is not within {CLOCK_TOLERANCE_MINUTES} minutes of the clock", row[i]));
         }
-        row[i] = Cell::ClockChecked;
+        match clock_kind(&row[i]) {
+            Some(kind) => row[i] = Cell::ClockChecked(kind),
+            None => {
+                errors.push(format!("{label}: row {n} value {} is not a date or timestamp", row[i]));
+            }
+        }
     }
 }
 
@@ -197,8 +374,11 @@ fn apply_clocks(case: &Case, obs: &mut Observed) {
                     ("reopened", obs.reopened.as_mut()),
                 ];
                 for (view, state) in views {
-                    if let Some(o) = state.and_then(|s| s.get_mut(table)) {
-                        check_clock(o, ColumnRef::Name(column), now, &format!("{view} {table}.{column}"), &mut errors);
+                    // A view that was captured must hold the named table.
+                    let Some(state) = state.filter(|s| !s.is_empty()) else { continue };
+                    match state.get_mut(table) {
+                        Some(o) => check_clock(o, ColumnRef::Name(column), now, &format!("{view} {table}.{column}"), &mut errors),
+                        None => errors.push(format!("{view}: clock directive names table {table}, which was not captured")),
                     }
                 }
             }
@@ -227,7 +407,7 @@ pub async fn observe(
     for step in &case.setup {
         match step {
             Step::Run(sql) => {
-                if let Outcome::Error { message, .. } = main.run(sql, &[]).await {
+                if let Outcome::Error { message, .. } | Outcome::Fault { message, .. } = main.run(sql, &[]).await {
                     setup_error.get_or_insert((sql.clone(), message));
                 }
             }
@@ -236,14 +416,14 @@ pub async fn observe(
             }
             Step::Hold(sql) => {
                 let mut conn = env.connect().await?;
-                if let Outcome::Error { message, .. } = conn.run(sql, &[]).await {
+                if let Outcome::Error { message, .. } | Outcome::Fault { message, .. } = conn.run(sql, &[]).await {
                     setup_error.get_or_insert((sql.clone(), message));
                 }
                 holders.push(conn);
             }
             Step::Concurrent(sql) => {
                 let mut conn = env.connect().await?;
-                if let Outcome::Error { message, .. } = conn.run(sql, &[]).await {
+                if let Outcome::Error { message, .. } | Outcome::Fault { message, .. } = conn.run(sql, &[]).await {
                     setup_error.get_or_insert((sql.clone(), message));
                 }
                 conn.run("COMMIT", &[]).await;
@@ -251,16 +431,20 @@ pub async fn observe(
             }
         }
     }
+    main.reset_paths();
     let outcome = main.run(&case.sql, &case.binds).await;
+    let paths = main.paths();
     let reuse = main.run(if dialect.is_mysql() { "SELECT 1" } else { "SELECT 1 FROM dual" }, &[]).await;
     let names = tables(group, case, dialect);
     let mutates = case.mutates();
     let (mut verify, mut own, mut independent, mut after_close) = (None, State::new(), State::new(), State::new());
+    let mut probes: Vec<(&'static str, ProbeReport)> = Vec::new();
     let closing;
     match close {
         Close::Rollback => {
             if mutates {
                 own = snapshot(main.as_mut(), &names).await;
+                probes.push(("own", probe_indexes(main.as_mut(), &own, dialect).await));
                 if other.is_none() {
                     other = Some(env.connect().await?);
                 }
@@ -278,6 +462,7 @@ pub async fn observe(
                 let mut fresh = env.connect().await?;
                 fresh.run("ROLLBACK", &[]).await;
                 after_close = snapshot(fresh.as_mut(), &names).await;
+                probes.push(("after-rollback", probe_indexes(fresh.as_mut(), &after_close, dialect).await));
             }
         }
         Close::Commit => {
@@ -286,6 +471,7 @@ pub async fn observe(
             let mut fresh = env.connect().await?;
             fresh.run("ROLLBACK", &[]).await;
             after_close = snapshot(fresh.as_mut(), &names).await;
+            probes.push(("published", probe_indexes(fresh.as_mut(), &after_close, dialect).await));
         }
     }
     drop(main);
@@ -293,7 +479,11 @@ pub async fn observe(
     drop(holders);
     let reopened = match mutates {
         true => match env.durable().await? {
-            Some(mut conn) => Some(snapshot(conn.as_mut(), &names).await),
+            Some(mut conn) => {
+                let state = snapshot(conn.as_mut(), &names).await;
+                probes.push(("reopened", probe_indexes(conn.as_mut(), &state, dialect).await));
+                Some(state)
+            }
             None => None,
         },
         false => None,
@@ -311,6 +501,8 @@ pub async fn observe(
         after_close,
         reopened,
         relation_errors: Vec::new(),
+        paths,
+        probes,
     };
     apply_clocks(case, &mut observed);
     Ok(observed)
@@ -360,6 +552,10 @@ fn describe_legacy(outcome: &Outcome, dialect: Dialect) -> String {
 /// The authored golden, matched as legacy text against the typed outcome.
 pub fn check_expectation(case: &Case, seen: &Observed, dialect: Dialect) -> Vec<Mismatch> {
     let got = &seen.outcome;
+    // A harness fault is reported by `own_checks`; a golden never matches it.
+    if got.is_fault() {
+        return Vec::new();
+    }
     // A failure stays at the stage the target reported; a wrong result is
     // attributed to where the target delivers rows.
     let stage = match got {
@@ -467,13 +663,70 @@ fn outcome_canon(o: &Outcome) -> String {
         Outcome::Rows { rows, .. } => format!("rows({})", rows.len()),
         Outcome::Affected(n) => format!("affected({n})"),
         Outcome::Done => "done".into(),
+        Outcome::Fault { stage, .. } => format!("fault({})", stage.label()),
     }
 }
 
 /// Self-consistency checks that need no reference.
-fn own_checks(seen: &Observation) -> Vec<Mismatch> {
+fn own_checks(seen: &Observation, case: &Case) -> Vec<Mismatch> {
     let mut out = Vec::new();
+    let removes = removes_tables(case);
     for pass in std::iter::once(&seen.rollback).chain(seen.commit.as_ref()) {
+        // Faults of the harness or its drivers, wherever they surfaced.
+        let states: [(&str, Option<&State>); 4] = [
+            ("own", Some(&pass.own)),
+            ("independent", Some(&pass.independent)),
+            ("after-close", Some(&pass.after_close)),
+            ("reopened", pass.reopened.as_ref()),
+        ];
+        let mut named: Vec<(String, &Outcome)> = vec![
+            ("statement".into(), &pass.outcome),
+            ("reuse".into(), &pass.reuse),
+            ("close".into(), &pass.closing),
+        ];
+        named.extend(pass.verify.as_ref().map(|v| ("verify".to_string(), v)));
+        for (view, state) in states {
+            for (table, outcome) in state.into_iter().flatten() {
+                named.push((format!("{view} {table}"), outcome));
+            }
+        }
+        for (what, outcome) in &named {
+            if let Outcome::Fault { stage, message } = outcome {
+                out.push(Mismatch::new(
+                    *stage,
+                    HARNESS_FAULT,
+                    format!("harness fault in {what} at {}: {message}", stage.label()),
+                    format!("{what}:{message}"),
+                ));
+            }
+            // A failed snapshot is a difference unless the case removed tables.
+            if let Outcome::Error { code, .. } = outcome
+                && what.contains(' ')
+                && !removes
+            {
+                out.push(Mismatch::new(
+                    Stage::Execute,
+                    "state-error",
+                    format!("snapshot `{what}` failed with code {code} though the case removes no table"),
+                    format!("{what}:{code}"),
+                ));
+            }
+        }
+        if let (Some(keys), Outcome::Rows { columns, .. }) = (&case.order_keys, &pass.outcome)
+            && let Some(bad) = keys.iter().find(|k| **k >= columns.len())
+        {
+            out.push(Mismatch::new(
+                Stage::Describe,
+                "bad-order-key",
+                format!("-- order-keys names column {bad} but the result has {} column(s)", columns.len()),
+                format!("{bad}/{}", columns.len()),
+            ));
+        }
+        for (view, probe) in &pass.probes {
+            for e in &probe.errors {
+                out.push(Mismatch::new(Stage::Execute, "index-probe", format!("index probe ({view}): {e}"), format!("{view}:{e}")));
+            }
+        }
         if let Some((sql, message)) = &pass.setup_error {
             out.push(Mismatch::new(
                 Stage::Setup,
@@ -548,6 +801,7 @@ pub fn diff(
     used: &mut BTreeSet<&'static str>,
 ) -> Vec<Mismatch> {
     let label = move |c: u32| error_label(c, dialect);
+    let expected = removes_tables(case);
     let mut out = compare_outcomes(
         &case.order(),
         dialect,
@@ -572,10 +826,29 @@ pub fn diff(
         ("state-independent", Stage::Execute, &w.independent, &g.independent),
         ("state-after-rollback", Stage::Rollback, &w.after_close, &g.after_close),
     ] {
-        out.extend(compare_state(kind, stage, dialect, a, b, used, &label));
+        out.extend(compare_state(kind, stage, dialect, a, b, expected, used, &label));
     }
     if let (Some(a), Some(b)) = (&w.reopened, &g.reopened) {
-        out.extend(compare_state("state-reopened", Stage::Rollback, dialect, a, b, used, &label));
+        out.extend(compare_state("state-reopened", Stage::Rollback, dialect, a, b, expected, used, &label));
+    }
+    if let (Some(a), Some(b)) = (&w.verify, &g.verify) {
+        out.extend(
+            compare_outcomes(
+                &Order::Ordered,
+                dialect,
+                OutcomeSide { outcome: a, caps: &w.caps },
+                OutcomeSide { outcome: b, caps: &g.caps },
+                false,
+                used,
+                &label,
+            )
+            .into_iter()
+            .map(|mut m| {
+                m.detail = format!("verify query: {}", m.detail);
+                m.canon = format!("verify|{}", m.canon);
+                m
+            }),
+        );
     }
     if let (Some(wc), Some(gc)) = (&want.commit, &got.commit) {
         out.extend(compare_outcomes(
@@ -587,9 +860,9 @@ pub fn diff(
             used,
             &label,
         ));
-        out.extend(compare_state("state-published", Stage::Commit, dialect, &wc.after_close, &gc.after_close, used, &label));
+        out.extend(compare_state("state-published", Stage::Commit, dialect, &wc.after_close, &gc.after_close, expected, used, &label));
         if let (Some(a), Some(b)) = (&wc.reopened, &gc.reopened) {
-            out.extend(compare_state("state-reopened", Stage::Commit, dialect, a, b, used, &label));
+            out.extend(compare_state("state-reopened", Stage::Commit, dialect, a, b, expected, used, &label));
         }
     }
     out
@@ -628,6 +901,14 @@ pub struct CaseReport {
     pub skipped: Vec<(String, String)>,
     /// Conversions from the named table that equated cells, with counts.
     pub conversions: BTreeMap<&'static str, usize>,
+    /// The case has no authored golden: only a reference or another target judges it.
+    pub differential: bool,
+    /// A reference target executed the case.
+    pub reference_ran: bool,
+    /// Variant claims judged for this case: `(target, claim, verdict)`.
+    pub paths: Vec<(String, Claim, Verdict)>,
+    /// Index probes: `(target, view, report)`.
+    pub probes: Vec<(String, &'static str, ProbeReport)>,
 }
 
 /// Stages a pass actually observed, given what its driver exposes.
@@ -695,7 +976,11 @@ pub async fn run_group(
     let mut reports = Vec::new();
     let mut dirty = false;
     for case in cases {
-        let mut report = CaseReport { id: format!("{}::{}", group.name, case.name), ..Default::default() };
+        let mut report = CaseReport {
+            id: format!("{}::{}", group.name, case.name),
+            differential: matches!(case.expect, Expect::Differential),
+            ..Default::default()
+        };
         let mut first: Option<(String, bool, Observation)> = None;
         for (target, unseeded) in targets.iter_mut().zip(&unseeded) {
             let name = target.name().to_string();
@@ -725,7 +1010,7 @@ pub async fn run_group(
                     report.skipped.push((name.clone(), e.clone()));
                     report.failures.push(Failure::new(
                         &name,
-                        Mismatch::new(Stage::Setup, "target-skipped", format!("target did not run the case: {e}"), "env".to_string()),
+                        Mismatch::new(Stage::Setup, "target-skipped", format!("target did not run the case: {e}"), e.clone()),
                     ));
                     report.observed.insert((name, Stage::Setup));
                     continue;
@@ -735,8 +1020,38 @@ pub async fn run_group(
             for s in observed_stages(&seen) {
                 report.observed.insert((name.clone(), s));
             }
-            let mut found = own_checks(&seen);
+            let mut found = own_checks(&seen, case);
             let mut used = BTreeSet::new();
+            report.reference_ran |= reference;
+            for (view, probe) in &seen.rollback.probes {
+                report.probes.push((name.clone(), view, probe.clone()));
+            }
+            if let Some(commit) = &seen.commit {
+                for (view, probe) in &commit.probes {
+                    report.probes.push((name.clone(), view, probe.clone()));
+                }
+            }
+            let ctx = CaseCtx {
+                query: case.is_query(),
+                mutates: case.mutates(),
+                rows: match &seen.rollback.outcome {
+                    Outcome::Rows { rows, .. } => rows.len(),
+                    _ => 0,
+                },
+                reopened: seen.rollback.reopened.is_some(),
+            };
+            for claim in target.claims() {
+                let verdict = variant::evaluate(claim, &ctx, &seen.rollback.paths);
+                if let Verdict::Violated(why) = &verdict {
+                    found.push(Mismatch::new(
+                        Stage::Execute,
+                        "variant-path",
+                        format!("variant claim {} violated: {why}", claim.label()),
+                        claim.label(),
+                    ));
+                }
+                report.paths.push((name.clone(), claim, verdict));
+            }
             match &first {
                 // Without a reference the authored golden judges every
                 // target; TrixDB is never the source of a golden.
@@ -771,4 +1086,10 @@ pub async fn run_group(
         reports.push(report);
     }
     Ok(reports)
+}
+
+/// Test hook: the clock check of one result column 0 against `now`.
+#[cfg(test)]
+pub(crate) fn check_clock_for_test(outcome: &mut Outcome, now: chrono::NaiveDateTime, errors: &mut Vec<String>) {
+    check_clock(outcome, ColumnRef::Index(0), now, "result", errors);
 }

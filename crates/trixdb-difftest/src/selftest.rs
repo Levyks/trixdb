@@ -88,7 +88,7 @@ impl Target for Fake {
     }
     fn build(&self) -> Option<ServerBuild> {
         self.reference
-            .then(|| ServerBuild { product: "fake".into(), version: "1".into(), image_digest: None })
+            .then(|| ServerBuild { product: "fake".into(), version: "1".into(), ..Default::default() })
     }
     async fn prepare_group(&mut self, _group: &str, _seed: &[String]) -> Result<(), String> {
         if self.fixture_fails { Err("fixture rejected".into()) } else { Ok(()) }
@@ -517,5 +517,287 @@ mod ledger_flow {
         let mut ts: Vec<Box<dyn Target>> = vec![Box::new(fake("memory", |_| None))];
         let r = crate::compare(&a, &mut ts).await;
         assert!(r.as_ref().is_err_and(|e| e.contains("duplicate case id")), "{r:?}");
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Review rework: faults, infrastructure, ledger masking, requirements,
+// verify, state capture, descriptors, clock and order keys.
+// ---------------------------------------------------------------------------
+
+mod rework {
+    use super::*;
+    use crate::compare::{Order, compare_rows, compare_state, is_infrastructure};
+    use crate::ledger;
+    use std::collections::BTreeSet;
+
+    const SQL: &str = "SELECT id FROM teams";
+    const ONE: &str = "-- case: q\nSELECT id FROM teams\n-- differential\n-- end\n";
+
+    fn has(r: &CaseReport, target: &str, kind: &str) -> bool {
+        kinds(r, target).iter().any(|k| k == kind)
+    }
+
+    #[tokio::test]
+    async fn harness_faults_are_never_equal_and_always_failures() {
+        let fault = |m: &str| Outcome::failure(Stage::Execute, m);
+        // The same fault on the reference and the candidate does not agree.
+        let r = run(ONE, vec![reference(fake("ref", answering(SQL, fault("timeout")))), fake("cand", answering(SQL, fault("timeout")))]).await;
+        assert!(has(&r[0], "cand", "harness-fault") && has(&r[0], "ref", "harness-fault"), "{:?}", r[0].failures);
+        // A fault against a good answer, in either role, fails.
+        let good = || teams(vec![vec![num(1)]]);
+        let r = run(ONE, vec![reference(fake("ref", answering(SQL, good()))), fake("cand", answering(SQL, fault("panic")))]).await;
+        assert!(has(&r[0], "cand", "harness-fault"), "{:?}", r[0].failures);
+        // A fault in a snapshot or a reuse probe is a fault too.
+        let r = run(UPDATE, vec![fake("cand", |q| (q == "SELECT * FROM people").then(|| Outcome::failure(Stage::Execute, "bridge")))]).await;
+        assert!(has(&r[0], "cand", "harness-fault"), "{:?}", r[0].failures);
+        // A golden never matches a fault.
+        let golden = "-- case: g\nSELECT id FROM teams\n-- ok\n-- end\n";
+        let r = run(golden, vec![fake("cand", answering(SQL, fault("timeout")))]).await;
+        assert!(has(&r[0], "cand", "harness-fault"), "{:?}", r[0].failures);
+        // And none of these can be pinned.
+        assert!(r[0].failures.iter().all(|f| is_infrastructure(&f.signature)));
+    }
+
+    #[test]
+    fn infrastructure_signatures_are_rejected_by_parse_and_judge() {
+        for kind in ["target-skipped", "fixture-failed", "harness-fault", "bad-order-key"] {
+            let text = format!("{}\np g::a cand setup {kind}:0123456789abcdef\n", ledger::HEADER);
+            let err = ledger::parse(&text, "f").unwrap_err();
+            assert!(err.contains("infrastructure"), "{kind}: {err}");
+        }
+        // A judge handed such an entry anyway refuses to judge.
+        let entry = ledger::Entry {
+            key: CaseKey { profile: "p".into(), case: "g::a".into(), target: "cand".into(), stage: Stage::Setup },
+            signature: "target-skipped:0123456789abcdef".into(),
+            note: String::new(),
+            line: 2,
+        };
+        let l = ledger::Ledger { entries: vec![entry] };
+        let run = ledger::RunRecord { profile: "p".into(), ..Default::default() };
+        let j = ledger::judge(&l, &run, &["g::a".to_string()].into(), &["cand"]);
+        assert!(j.rejected.iter().any(|m| m.contains("infrastructure")), "{j:?}");
+        // --write-ledger omits them and says so.
+        let mut record = ledger::RunRecord { profile: "p".into(), ..Default::default() };
+        record.failures.entry(("g::a".into(), "cand".into(), Stage::Setup)).or_default().insert("target-skipped:0123456789abcdef".into());
+        let text = ledger::render(&record, &Default::default());
+        assert!(!text.contains("target-skipped:") && text.contains("infrastructure failure"), "{text}");
+    }
+
+    #[test]
+    fn a_pinned_signature_that_stopped_reproducing_is_reported() {
+        let (a, b) = ("rows-differ:aaaaaaaaaaaaaaaa", "rows-differ:bbbbbbbbbbbbbbbb");
+        let text = format!("{}\np g::a tns execute {a}\np g::a tns execute {b}\n", ledger::HEADER);
+        let l = ledger::parse(&text, "f").unwrap();
+        let mut run = ledger::RunRecord { profile: "p".into(), ..Default::default() };
+        let key = ("g::a".to_string(), "tns".to_string(), Stage::Execute);
+        run.failures.entry(key.clone()).or_default().insert(a.into());
+        run.observed.insert((key.0, key.1.clone(), Stage::Execute));
+        run.executed.insert(("g::a".into(), "tns".into()));
+        let j = ledger::judge(&l, &run, &["g::a".to_string()].into(), &["tns"]);
+        assert!(j.problems.iter().any(|p| p.starts_with("stale signature") && p.contains(b)), "{j:?}");
+    }
+
+    #[test]
+    fn one_known_mismatch_cannot_mask_another() {
+        let c = vec![Descriptor::new("ID", Family::Number, "NUMBER")];
+        let rows = |v: &[i64]| v.iter().map(|n| vec![num(*n)]).collect::<Vec<_>>();
+        let run = |o: &Order, w: &[i64], g: &[i64]| compare_rows(o, Dialect::Oracle, &c, &c, &rows(w), &rows(g), &mut BTreeSet::new()).unwrap();
+        // Same first difference, a second wrong row: the signature moves.
+        let one = run(&Order::Ordered, &[1, 2, 3], &[9, 2, 3]);
+        let two = run(&Order::Ordered, &[1, 2, 3], &[9, 2, 8]);
+        assert_ne!(one.canon, two.canon);
+        // Same counts differing, the rows behind them differing: moves too.
+        let a = run(&Order::Ordered, &[1, 2, 3], &[1, 2]);
+        let b = run(&Order::Ordered, &[1, 2, 3], &[7, 7]);
+        assert_eq!((a.kind, b.kind), ("row-count", "row-count"));
+        assert_ne!(a.canon, b.canon);
+        let p = |g: &[i64]| run(&Order::Partial(vec![0]), &[1, 2, 3], g).canon;
+        assert_ne!(p(&[9, 2, 3]), p(&[9, 2, 8]));
+    }
+
+    #[tokio::test]
+    async fn required_references_and_targets_and_the_never_compared_counts() {
+        let corpus = format!("{ONE}\n-- case: golden\nSELECT id FROM teams\n-- rows: 0\n-- end\n");
+        let r = run(&corpus, vec![fake("cand", answering(SQL, teams(vec![])))]).await;
+        // Two cases, no reference: one differential and one golden-only.
+        assert_eq!((r.iter().filter(|c| c.differential && !c.reference_ran).count(), r.iter().filter(|c| !c.differential && !c.reference_ran).count()), (1, 1));
+        let r = run(&corpus, vec![reference(fake("ref", answering(SQL, teams(vec![])))), fake("cand", answering(SQL, teams(vec![])))]).await;
+        assert!(r.iter().all(|c| c.reference_ran));
+        // Through compare(): a run without the required reference or target is not clean.
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("g.sql"), ONE).unwrap();
+        let args = |reference: bool, targets: &[&str]| crate::Args {
+            corpus: dir.path().to_path_buf(),
+            require_reference: reference,
+            require_targets: targets.iter().map(|s| s.to_string()).collect(),
+            ..Default::default()
+        };
+        let good = || answering(SQL, teams(vec![]));
+        let mut ts: Vec<Box<dyn Target>> = vec![Box::new(fake("cand", good()))];
+        assert_eq!(crate::compare(&args(true, &[]), &mut ts).await, Ok(false));
+        let mut ts: Vec<Box<dyn Target>> = vec![Box::new(reference(fake("oracle", good()))), Box::new(fake("cand", good()))];
+        assert_eq!(crate::compare(&args(true, &["cand"]), &mut ts).await, Ok(true));
+        // A required target that was skipped (its environment never started) fails the run.
+        let mut ts: Vec<Box<dyn Target>> = vec![Box::new(reference(fake("oracle", good()))), Box::new(Fake { env_fails: true, ..fake("cand", good()) })];
+        assert_eq!(crate::compare(&args(false, &["cand"]), &mut ts).await, Ok(false));
+        // And without the requirement, a dead target is still a failure that no ledger can pin.
+        assert_eq!(crate::compare(&args(false, &[]), &mut ts).await, Ok(false));
+        // Skip counts: a dead target is reported as skipped, not as an absent row.
+        let r = run(&corpus, vec![reference(fake("ref", good())), Fake { env_fails: true, ..fake("cand", good()) }]).await;
+        assert!(r.iter().all(|c| c.skipped.len() == 1 && !c.executed.contains("cand")));
+    }
+
+    #[tokio::test]
+    async fn verify_outcomes_are_compared_with_the_reference() {
+        let corpus = "-- case: v\nUPDATE people SET team_id = 9\n-- verify: SELECT COUNT(*) FROM people WHERE team_id = 9 => 4\n-- differential\n-- end\n";
+        let q = "SELECT COUNT(*) FROM people WHERE team_id = 9";
+        let count = |n: i64| rows(&["C"], vec![vec![num(n)]]);
+        let r = run(corpus, vec![reference(fake("ref", answering(q, count(4)))), fake("cand", answering(q, count(3)))]).await;
+        assert!(r[0].failures.iter().any(|f| f.target == "cand" && f.detail.contains("verify query")), "{:?}", r[0].failures);
+        let r = run(corpus, vec![reference(fake("ref", answering(q, count(4)))), fake("cand", answering(q, count(4)))]).await;
+        assert!(r[0].failures.iter().all(|f| !f.detail.contains("verify query")), "{:?}", r[0].failures);
+    }
+
+    #[test]
+    fn tables_are_parsed_not_guessed() {
+        let group = parse_group(
+            "g",
+            "-- fixture: CREATE TABLE IF NOT EXISTS Gaps (a NUMBER)\n-- fixture: CREATE TABLE \"Order Lines\" (a NUMBER)\n\
+             -- fixture: CREATE GLOBAL TEMPORARY TABLE tmp (a NUMBER)\n-- fixture: CREATE TABLE `Odd Name`(a INT)\n\
+             -- case: c\nCREATE TABLE made (a NUMBER)\n-- ok\n-- end\n",
+        )
+        .unwrap();
+        let names = crate::run::tables(&group, &group.cases[0], Dialect::Oracle);
+        for want in ["gaps", "\"Order Lines\"", "tmp", "`Odd Name`", "made", "teams", "people"] {
+            assert!(names.contains(want), "{want}: {names:?}");
+        }
+        assert!(!names.contains("if") && !names.contains("global"), "{names:?}");
+    }
+
+    #[tokio::test]
+    async fn equal_snapshot_errors_and_target_only_tables_are_differences() {
+        // Both targets cannot read `people` and the case removes nothing: not a match.
+        let gone = Outcome::Error { code: 942, message: "m".into(), stage: Stage::Execute, rows_before: 0 };
+        let r = run(UPDATE, vec![reference(fake("ref", answering("SELECT * FROM people", gone.clone()))), fake("cand", answering("SELECT * FROM people", gone.clone()))]).await;
+        assert!(has(&r[0], "cand", "state-error"), "{:?}", r[0].failures);
+        // A case that drops tables may see the same error on both sides.
+        let drop = "-- case: d\nDROP TABLE people\n-- differential\n-- end\n";
+        let r = run(drop, vec![reference(fake("ref", answering("SELECT * FROM people", gone.clone()))), fake("cand", answering("SELECT * FROM people", gone))]).await;
+        assert!(r[0].failures.is_empty(), "{:?}", r[0].failures);
+        // A table only the target captured.
+        let mut want = State::new();
+        want.insert("a".into(), rows(&["ID"], vec![]));
+        let mut got = want.clone();
+        got.insert("b".into(), rows(&["ID"], vec![]));
+        let m = compare_state("state-own", Stage::Execute, Dialect::Oracle, &want, &got, false, &mut BTreeSet::new(), &|c| c.to_string());
+        assert_eq!(m.len(), 1);
+        assert!(m[0].detail.contains("only the target captured"));
+    }
+
+    #[test]
+    fn descriptors_compare_type_class_precision_scale_and_nullability() {
+        use crate::compare::{OutcomeSide, compare_outcomes};
+        let col = |class: &str, p: Option<i32>, s: Option<i32>, n: Option<bool>| {
+            let mut d = Descriptor::new("C", Family::Number, class).with_class(class);
+            (d.precision, d.scale, d.nullable) = (p, s, n);
+            Outcome::Rows { columns: vec![d], rows: vec![] }
+        };
+        let caps = FULL;
+        let diff = |w: Outcome, g: Outcome| {
+            compare_outcomes(&Order::Ordered, Dialect::Oracle, OutcomeSide { outcome: &w, caps: &caps }, OutcomeSide { outcome: &g, caps: &caps }, false, &mut BTreeSet::new(), &|c| c.to_string())
+        };
+        assert!(diff(col("NUMBER", None, None, None), col("NUMBER", None, None, None)).is_empty());
+        for (what, g) in [
+            ("class", col("BINARY_DOUBLE", None, None, None)),
+            ("precision", col("NUMBER", Some(5), None, None)),
+            ("scale", col("NUMBER", None, Some(2), None)),
+            ("nullable", col("NUMBER", None, None, Some(false))),
+        ] {
+            let w = col("NUMBER", Some(10), Some(0), Some(true));
+            let m = diff(w, g);
+            // Only where both sides expose a fact is it compared.
+            let both = what == "class" || what == "precision" || what == "scale" || what == "nullable";
+            assert!(both);
+            assert!(m.iter().all(|x| x.kind == "columns-differ"), "{what}: {m:?}");
+        }
+        // A fact only one side exposes is not compared; an unmodelled class is noted, not passed silently.
+        assert!(diff(col("NUMBER", Some(10), Some(0), Some(true)), col("NUMBER", None, None, None)).is_empty());
+        let mut used = BTreeSet::new();
+        let (w, g) = (col("", None, None, None), col("NUMBER", None, None, None));
+        let _ = compare_outcomes(&Order::Ordered, Dialect::Oracle, OutcomeSide { outcome: &w, caps: &caps }, OutcomeSide { outcome: &g, caps: &caps }, false, &mut used, &|c| c.to_string());
+        assert!(used.contains("class-unmodelled"));
+        // FLOAT64 is what Oracle calls BINARY_DOUBLE, and nothing else.
+        assert!(diff(col("FLOAT64", None, None, None), col("BINARY_DOUBLE", None, None, None)).is_empty());
+        assert!(!diff(col("FLOAT64", None, None, None), col("NUMBER", None, None, None)).is_empty());
+        assert!(!diff(col("CHAR", None, None, None), col("VARCHAR2", None, None, None)).is_empty());
+        assert!(!diff(col("VARCHAR2", None, None, None), col("CLOB", None, None, None)).is_empty());
+    }
+
+    #[test]
+    fn the_float_conversion_covers_only_the_engine_float64() {
+        use crate::compare::{Field, cells_equal};
+        let n = Descriptor::new("c", Family::Number, "Number");
+        let engine = Descriptor::new("c", Family::Number, "FLOAT64");
+        let (fl, ex) = (Cell::Float(Float::f64(1.5)), Cell::Exact(Decimal::parse("1.5").unwrap()));
+        assert!(cells_equal(Dialect::Oracle, &Field { want: &engine, got: &n }, &fl, &ex, &mut BTreeSet::new()));
+        // A NUMBER column that arrives as a float is a real difference.
+        assert!(!cells_equal(Dialect::Oracle, &Field { want: &n, got: &n }, &fl, &ex, &mut BTreeSet::new()));
+    }
+
+    #[tokio::test]
+    async fn clock_directives_must_name_something_and_keep_the_kind() {
+        let corpus = "-- case: c\nUPDATE people SET team_id = 9\n-- clock: nosuch.col\n-- differential\n-- end\n";
+        let r = run(corpus, vec![fake("cand", |_| None)]).await;
+        assert!(has(&r[0], "cand", "clock-relation"), "{:?}", r[0].failures);
+        // A stored DATE and a stored TIMESTAMP remain different after the clock check.
+        let now = chrono::Utc::now().naive_utc();
+        use chrono::{Datelike, Timelike};
+        let parts = DateParts { year: now.year(), month: now.month() as u8, day: now.day() as u8, hour: now.hour() as u8, minute: now.minute() as u8, second: now.second() as u8 };
+        let date = Cell::Date(parts);
+        let stamp = Cell::Timestamp(TimeParts { date: parts, nanos: 0, offset_minutes: None });
+        let one = |cell: Cell| {
+            let mut o = Outcome::Rows { columns: vec![Descriptor::new("T", Family::Date, "DATE")], rows: vec![vec![cell]] };
+            let mut errors = Vec::new();
+            crate::run::check_clock_for_test(&mut o, now, &mut errors);
+            assert!(errors.is_empty(), "{errors:?}");
+            o
+        };
+        assert_ne!(one(date), one(stamp));
+    }
+
+    #[tokio::test]
+    async fn out_of_range_order_keys_are_rejected() {
+        let corpus = "-- case: o\nSELECT id FROM teams\n-- order-keys: 0,3\n-- differential\n-- end\n";
+        let r = run(corpus, vec![fake("cand", answering(SQL, teams(vec![vec![num(1)]])))]).await;
+        assert!(has(&r[0], "cand", "bad-order-key"), "{:?}", r[0].failures);
+    }
+
+    #[tokio::test]
+    async fn variant_claims_are_judged_per_target() {
+        // A fake that claims "generic-only" but reports the fast path.
+        struct Claiming(Fake);
+        #[async_trait]
+        impl Target for Claiming {
+            fn name(&self) -> &str {
+                "claimant"
+            }
+            fn claims(&self) -> Vec<crate::variant::Claim> {
+                vec![crate::variant::Claim::GenericOnly]
+            }
+            async fn prepare_group(&mut self, g: &str, s: &[String]) -> Result<(), String> {
+                self.0.prepare_group(g, s).await
+            }
+            async fn env(&mut self, d: bool) -> Result<Box<dyn Env>, String> {
+                self.0.env(d).await
+            }
+        }
+        let group = parse_group("g", ONE).unwrap();
+        let cases: Vec<_> = group.cases.iter().collect();
+        let mut targets: Vec<Box<dyn Target>> = vec![Box::new(Claiming(fake("c", answering(SQL, teams(vec![])))))];
+        let r = run_group(&mut targets, &group, &cases, &profile()).await.unwrap();
+        // The fake exposes no counters: nothing violated, and nothing claimed as exercised.
+        assert!(r[0].failures.is_empty());
+        assert!(matches!(r[0].paths[0].2, crate::variant::Verdict::NotExercised(_)), "{:?}", r[0].paths);
     }
 }

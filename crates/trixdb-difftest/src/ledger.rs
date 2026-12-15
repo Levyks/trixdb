@@ -81,6 +81,12 @@ pub fn parse(text: &str, source: &str) -> Result<Ledger, String> {
         if !valid_signature(signature) {
             return Err(format!("{source}:{line}: malformed signature `{signature}`"));
         }
+        if crate::compare::is_infrastructure(signature) {
+            return Err(format!(
+                "{source}:{line}: `{signature}` describes the harness or infrastructure (a skipped target, a \
+                 failed fixture, a harness fault); it is always a failure and cannot be ledgered"
+            ));
+        }
         if !case.contains("::") {
             return Err(format!("{source}:{line}: case id `{case}` is not group::name"));
         }
@@ -146,6 +152,9 @@ pub fn judge(
 ) -> Judgement {
     let mut j = Judgement::default();
     for e in &ledger.entries {
+        if crate::compare::is_infrastructure(&e.signature) {
+            j.rejected.push(format!("line {}: infrastructure signature `{}` cannot be ledgered", e.line, e.signature));
+        }
         if e.key.profile != run.profile {
             j.rejected.push(format!(
                 "line {}: entry is for profile {} but this run is {}",
@@ -197,8 +206,21 @@ pub fn judge(
             j.known += 1;
         } else if !ran {
             j.unexercised += 1;
-        } else if run.failures.contains_key(&key) {
-            // Reported above as a changed signature.
+        } else if let Some(seen) = run.failures.get(&key) {
+            // The key still fails, with other signatures only. Reported as
+            // changed above when unpinned; a pinned sibling must not hide
+            // that this entry no longer reproduces.
+            let still_pinned = seen.iter().all(|sig| ledger.entries.iter().any(|o| o.key == e.key && o.signature == *sig));
+            if still_pinned {
+                j.problems.push(format!(
+                    "stale signature: {} {} {} no longer reproduces {} (run saw {})",
+                    e.key.case,
+                    e.key.target,
+                    e.key.stage.label(),
+                    e.signature,
+                    seen.iter().cloned().collect::<Vec<_>>().join(", ")
+                ));
+            }
         } else if run.observed.contains(&key) {
             j.problems.push(format!(
                 "unexpected pass (fixed): {} {} {}: update the ledger deliberately",
@@ -222,14 +244,22 @@ pub fn judge(
 /// failures, never applied to the ledger a run is judged by.
 pub fn render(run: &RunRecord, notes: &BTreeMap<(String, String, Stage, String), String>) -> String {
     let mut out = format!("{HEADER}\n# profile {}\n", run.profile);
+    let mut infra = 0;
     for ((case, target, stage), sigs) in &run.failures {
         for sig in sigs {
+            if crate::compare::is_infrastructure(sig) {
+                infra += 1;
+                continue;
+            }
             let note = notes
                 .get(&(case.clone(), target.clone(), *stage, sig.clone()))
                 .map(|n| n.replace('\n', " "))
                 .unwrap_or_default();
             out.push_str(&format!("{} {case} {target} {} {sig}  # {note}\n", run.profile, stage.label()));
         }
+    }
+    if infra > 0 {
+        out.push_str(&format!("# {infra} infrastructure failure(s) (skipped target, failed fixture, harness fault) are not ledgerable and are omitted\n"));
     }
     out
 }
