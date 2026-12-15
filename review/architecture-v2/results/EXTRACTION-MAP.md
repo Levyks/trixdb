@@ -1,8 +1,8 @@
 # Extraction map and audit input
 
-**Audit input as of `8edfd1c`. This is not acceptance evidence.** It condenses five read-only audits (AUD-B G04, AUD-C G06-G07, AUD-D G08-G17 map, AUD-E G18-G20; AUD-A G03/G05 is still running). Every audit read source only: nothing was built or run. "Verified" means read in source or computed over non-test code; "inferred" means not traced. Paths are relative to `crates/trixdb-sql/src` unless prefixed. Opus decisions are in the Supervisor decisions section; the status of work is in [THROUGH-G20.md](THROUGH-G20.md).
+**Audit input as of `8edfd1c`. This is not acceptance evidence.** It condenses five read-only audits (AUD-B G04, AUD-C G06-G07, AUD-D G08-G17 map, AUD-E G18-G20, AUD-A G03/G05). Every audit read source only: nothing was built or run. "Verified" means read in source or computed over non-test code; "inferred" means not traced. Paths are relative to `crates/trixdb-sql/src` unless prefixed. Opus decisions are in the Supervisor decisions section; the status of work is in [THROUGH-G20.md](THROUGH-G20.md).
 
-All of G04 (4A-4E), G06 (A-D), G07 (A-D) and G18-G20 (A-C/D) were judged REWORK. The G08-G17 audit produced the map and the T1-T14 order below.
+3A is ACCEPT pending two added tests; 3B, 3C, 3D, G05.A-C, all of G04 (4A-4E), G06 (A-D), G07 (A-D) and G18-G20 (A-C/D) were judged REWORK. The G08-G17 audit produced the map and the T1-T14 order below.
 
 ## Supervisor decisions
 
@@ -12,6 +12,8 @@ All of G04 (4A-4E), G06 (A-D), G07 (A-D) and G18-G20 (A-C/D) were judged REWORK.
 - **D4 Credential version.** The credential version is a digest of the stored verifier record. Leases only come from successful verification against a ticket. Drop invalidates open sessions; rotation affects new opens only.
 - **D5 Base commits.** Commits `9a66756` through `8edfd1c` do not compile `trixdb-sql` (`Principal.name` does not exist; see AUD-B). Earlier run reports therefore do not describe those commits. The pre-G08 baseline is `b773fc0` plus that one build-only patch plus the bench overlay.
 - **D6 Concurrent writers.** Concurrent writers use isolated worktrees. `tnswire` changes live on local branch `trixdb-login-proof` until integrated. The supervisor integrates through a designated Sonnet.
+- **D7 Rights of stored code.** Routines and packages run with definer rights of the owning schema's principal; triggers always do. Anonymous blocks run as the caller. Invoking another schema's routine needs EXECUTE. Nested frames inherit read-only restrictions. `AUTHID CURRENT_USER` is honored if already parsed, otherwise explicitly rejected. G13 persists the policy.
+- **D8 Bind arity.** Bind arity is exact on every path (text cache miss, text cache hit, prepared, batch).
 
 ## Part 1. AUD-D: G08-G17 extraction map
 
@@ -288,3 +290,74 @@ The tnswire sibling has an uncommitted edit in `src/wire.rs`; record its base be
 **Writer assignments.** Freeze first (**G20-W0**): `ColumnDesc`, `Param`, `FetchLimits`/`Batch`, `CursorCancel` and generation, `StreamEvent` and `WorkerRegistry` API, `ShutdownReport`. W0 owns `trixdb-core/src/{types,desc}.rs`, `trixdb-sql/src/{prepared,cancel}.rs`, `session/execute.rs` only for status counters, and new `trixdb-server-core`. Then in parallel: **W1 embedded API** (`crates/trixdb/src/*` new modules, new `trixdb-sql/src/session/classify.rs`, `crates/trixdb/tests`; G18.A-C and G19.A-D); **W2 MySQL** (`crates/trixdb-server-mysql/src/*` and a vendored opensrv patch `finish_with_status` carrying flags and warnings, scoped separately); **W3 TNS** (`crates/trixdb-server-tns/src/*`); **W4 tnswire sibling** (separate repo and review; W3 needs its trait change).
 
 **Required tnswire sibling changes.** Replace `OracleCursor::next_batch(n)` and `is_exhausted` with `fetch(budget) -> Fetched{rows, eof}`; add worker accounting (`BackendSession::settle` or `outstanding`) and fix `drained` counting; add `outstanding_workers` to `ShutdownReport`; honour or remove `Request.cancel`; expose `max_cursors_per_session`, `max_cached_statements`, `max_pending_output_bytes`, write deadline; send an explicit TNS refusal at the session cap; verify `race_break` covers fetch-phase breaks.
+
+## Part 5. AUD-A: G03 and G05 (3A accept with two tests; the rest REWORK)
+
+Read only, working tree at `8edfd1c`; nothing built or run. "Verified" means traced in source; "suspected" means a plausible path not fully confirmed. Paths under `crates/trixdb-sql/src`.
+
+| ID | Verdict |
+|---|---|
+| 3A | ACCEPT, add two tests |
+| 3B, 3C, 3D | REWORK |
+| G05.A, G05.B, G05.C | REWORK |
+
+**3A.** `Session::admit` (`session/admission.rs:199`) runs first on every normal route: `execute_parsed_core_with` (`execute.rs:523`), `execute_batch` (`:1363`), MySQL `create_database`/`drop_database` (`mysql_stmt.rs:213,252`), before any commit, namespace write, transaction, sequence draw, lock or rowid. `execute`, `query`, `execute_prepared`, `execute_synthetic`, `execute_many` reach those. Oracle read-only exceptions (NEXTVAL, DDL) match `effects.rs:66-74`. Add: (1) lock witness: after a denied `FOR UPDATE`, a second session can lock the row with NOWAIT; (2) decide `ANALYZE` (`effects.rs:139` refuses it read-only while `DBMS_STATS.GATHER_TABLE_STATS` is allowed at `block.rs:112` and does the same publish).
+
+**3B (verified unless noted).**
+1. Nested authorization uses stale grants: `check_privileges` merges pinned objects with live grants (`admission.rs:309-310`) but `authorize_nested` calls `security::authorize(parent.cut, ..)` (`admission.rs:154`) on the pin-time grants. Counterexample: SERIALIZABLE user inserts into `t`, trigger inserts into `aud`, admin revokes INSERT on `aud` after the pin; trigger insert succeeds. Fix: `Authorized` carries the `with_security_of(&live)` view, nested checks reuse it.
+2. Stored-function bodies skip authorization: `ReadOnlyHost::query_rows` (`routine.rs:342-373`) plans with no privilege check; no EXECUTE check anywhere in `security.rs`. Counterexample: BOB without SELECT on `scott.emp` runs `SELECT scott.get_sal(1) FROM dual`. Fix per D7.
+3. Arity differs between miss and hit: miss requires exact (`execute.rs:480`, `!=`), hit only `<` (`:373,:438`); `parse_statement_cached` caches before the miss check. Counterexample: `execute("SELECT 1 FROM dual WHERE 1=:1", &[1,2])` fails first, succeeds second. Fix: D8.
+4. Open transaction after a denied statement: `ensure_txn` (`execute.rs:748`) precedes `authorize` (`:838`); denial rolls back only under effective autocommit (`:846`); Oracle defaults off. Counterexample: denied `DELETE FROM scott.emp` then `SET TRANSACTION READ ONLY` gives ORA-01453. `execute_batch` has the same order (`:1366-1368`). Fix: discard an empty transaction opened by this statement.
+5. No vendor evidence for the DDL pre-commit: `execute.rs:761` precommits before the privilege check; `ddl_refused_for_privilege_still_precommits_in_oracle` only comments the claim. `is_ddl()` (`parser.rs:55`) omits `CreateDatabase`, `CreateSchema`, `Analyze` (MySQL path uses `precommit_for_namespace_ddl`).
+6. No test of authorization after an RC refresh or restart (code re-authorizes at `execute.rs:836-838`).
+
+**3C.**
+- Verified: `drive_insert_batch` and the per-row path share `admit`/`authorize` in `execute_batch` (`:1363-1405`).
+- No counter shows which path ran: g03 test `an_authorized_batch_is_admitted_and_authorized_once_on_both_paths` asserts the same event list `[Admitted, Authorized, FirstEffect, Executed]` for both and would pass if the fast path were deleted. Add a compiled-insert-program counter or recorder event; cover the `has_sequence` branch. Mid-batch revoke is untested (`set_batch_observer` unused by g03).
+- Defect (verified): batch token not renewed after an RC refresh. `run_admitted` reuses it only for attempt 0 (`execute.rs:836-837`); a per-row restart refreshes the pin (`:1041`); if DDL changed the generation the next row's `authorized.covers()` (`:1879`) fails with `Internal("authorized against a different catalog cut")`. Fails closed with the wrong error. Fix: re-authorize when the row's pin generation differs.
+- Defect (verified): the fast path updates no session counters; per-row sets `config.row_count` and `last_insert_id` (`execute.rs:1001-1013`), `drive_insert_batch` neither (and registers no namespace), so state after `execute_many` depends on the path.
+- Zero-row and first/middle/last failure positions are fine.
+
+**3D.**
+- Trigger and PL/SQL rights: `TriggerHost::run` passes `env.config.user` (`execute.rs:141-146`), invoker rights; the audit-table pattern fails for a user with INSERT only on the base table. Resolved by D7 and G13 (record as deferred to G13 or implement).
+- Anonymous blocks and `CALL` route to `execute_block` before classification (`execute.rs:235-241`); safety rests on inner statements using `session.execute` (`block.rs:150`); no EXECUTE check.
+- Suspected: DDL inside a trigger body. `authorize_nested` does not reject `changes_schema` or extension DDL, so catalog rows would be written into the user's transaction with no schema admission; commit then fails closed ("catalog writes reached the ordinary commit path") and discards the DML. Unconfirmed that the trigger parser accepts `EXECUTE IMMEDIATE`. Fix: `authorize_nested` rejects schema effects.
+- Suspected: DML through a view. `require_view_owner` (`security.rs:431-460`) checks only the owner's SELECT on base tables even for INSERT/UPDATE/DELETE.
+- The "nested frame cannot switch off read-only" claim has no discriminating case today.
+- Missing tests in `g03_admission.rs`: read-only session or transaction running a PL/SQL block; trigger DML; stored function under a restriction; restricted user with a view or `RETURNING`; MySQL prepared commands (refused as direct-only, acceptable).
+
+**G05 caches found.**
+
+| Cache | Key | Invalidation | Cap |
+|---|---|---|---|
+| `TextCache.entries` (parsed, usage, `simple_plan`, template) | SQL text | whole-cache wipe at 5 scattered sites; `(sql, generation)` tags on plan and template | 128 entries; "bytes" = `len+512`, counts neither plans nor templates |
+| `TextCache.norm_entries` | normalized text | wipe only | 128 entries, 0 bytes counted |
+| `Prepared` handle (plan, template, usage) | handle identity | `ContextFingerprint` plus generation equality | none |
+| Trigger header cache (`trigger.rs:34`, process-global static) | source text | `clear()` above 1024 entries | count only |
+| Regex cache (`expr/oracle.rs:292`, thread-local) | pattern and flags | FIFO | 8 entries |
+| MySQL server prepared map (`server-mysql/session.rs:337`) | statement id | on close | unbounded |
+| View, routine and PL/SQL parses | none | re-parsed each use | n/a |
+
+The trigger cache is a process-global mutable cache (forbidden by CONTRACT for session semantics); a pure parse cache cannot go stale but has no byte cap.
+
+**G05.A.** The A to B to A schema test passes only because `USE` wipes the cache (`mysql_stmt.rs:85`); Oracle `ALTER SESSION SET CURRENT_SCHEMA` untested. Untested: parameters, join, view, index predicate, zone, format, user variable, `LAST_INSERT_ID`, `ROW_COUNT`, `USER`, `UID`, reset, revoke, same-name drop/recreate. `cross_session_prepared_handle_does_not_inherit_creator_user` is tautological (never calls `prepare`; two sessions have separate caches); `prepared_handle_rejects_wrong_engine_and_context_change` asserts only `is_err()`. No concurrency, barrier, cache on/off, byte-cap or hot-hit test.
+
+**G05.B.**
+- Two fingerprints: `ContextFingerprint` (dialect, schema, empty-string policy, two formats) and `DialectFingerprint` (`dialect/mod.rs:97`, no callers). The text cache has none; artifacts are guarded only by a catalog generation integer and manual wipes; no single setter.
+- Prepared-handle context not in the key (verified): `ALTER SESSION SET TIME_ZONE` bakes `time_zone_minutes` into templates (`column_read`, `expr/bind.rs:866`) and the simple-plan decision (`simple_plan.rs:387`); `SESSIONTIMEZONE` (`expr/bind.rs:938-950`) and `LAST_INSERT_ID()` (`:880,:1714`) are not `template_uncacheable` (only the text cache is wiped).
+- Suspected: package context missing from the text key. `routine::lower_query` depends on `config.routine_package`, `enter_package` (`block.rs:199`) mutates it, templates keyed `(sql, generation)` (`execute.rs:815`); two packages with different sibling `helper`s may reuse the first's bound function.
+- Race (verified): `simple_plan_cached` reads live `catalog.generation()` (`prepared.rs:~369`) and `simple_plan` separately pins and compiles against the live catalog, so a plan built on G+1 can be labelled G. Fix: compile on the pinned cut, label with `pinned.generation()` (the template path already does, `execute.rs:810-815,935`).
+- Handle validation vs RC refresh: `execute_prepared_inner` checks generation against `self.pinned_catalog` (`execute.rs:1141-1155`) before `run_admitted` refreshes (`:786`). Counterexample: under RC another session creates a table, then `prepare` uses the live catalog and every `execute_prepared` in the open transaction fails "stale". Result metadata is never revalidated after refresh.
+- AUTO_INCREMENT wipe: every MySQL INSERT changing the generated id wipes the text cache (`execute.rs:1007-1013`); hot hits never stabilize and counters are lost.
+- Byte cap is nominal.
+
+**G05.C.**
+- Identity baked in: `USER`, `UID`, `CURRENT_USER`, `SESSION_USER`, `USER()` become literals (`expr/bind.rs:932,:929,:1235,:1818`), unmarked; `ContextFingerprint` has no user and the engine check is `Arc::ptr_eq`. Counterexample: s1 (U1) prepares `SELECT USER, id FROM t`; s2 same engine and schema executes the handle and gets `'U1'` (FROM DUAL template not confirmed). Fix: `RuntimeSlot::User`/`UserId` filled at statement start, or `template_uncacheable`.
+- Clock, `@var`, `@@var`, ROW_COUNT already set `template_uncacheable`; no slots or per-execution frame. Counters update per row on the fallback path and not at all on the compiled path (see 3C).
+- No typed stale-handle error: wrong engine is `Internal` (`execute.rs:1127`), context mismatch `Unsupported` (`:1132`), stale generation `Internal("stale prepared statement..")` (`:1149`); `DbError` has no variant (links to G09).
+- `execute_batch` validates handles after opening the transaction (`:1397`, before any row). MySQL server prepared map is unbounded.
+
+**Writer split.**
+1. **G03-W1 admission and rights** (first; owns the shared hot file). Owns `session/admission.rs`, `session/execute.rs`, `effects.rs`, `security.rs`, `routine.rs`, `session/block.rs`, `session/mysql_stmt.rs`, `session/txn.rs`, `session/account.rs`, `tests/suites/g03_admission.rs`. Covers 3B items 1-5, 3C renewal and path counter, 3D nested-DDL rejection, plus the 3A/3B/3C/3D tests.
+2. **G05-W1 validity and slots** (starts after G03-W1 merges its `execute.rs` edits). Owns `session/prepared.rs`, crate `prepared.rs`, `dialect/mod.rs` (delete `DialectFingerprint`), `expr/bind.rs`, `planner/bind.rs`, `simple_plan.rs`, `config.rs`, `trigger.rs`, `tests/suites/g05_validity.rs`. One setter and key, pinned-cut compile, user/zone/package context as key or slots, byte caps, typed stale error, bounded server prepared map. Touches `execute.rs` only at ~785-820 and 1001-1013.
+3. **G05-W2 independent tests and counters** (after both). Server-mysql/server-tns wire tests; cache on/off comparison; barrier test with DDL between validation and snapshot; cross-session handle test; records the DDL pre-commit vendor evidence.
