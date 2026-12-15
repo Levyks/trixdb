@@ -435,8 +435,12 @@ pub fn decode_row_projected_into(
     out.clear();
     out.reserve(len);
     for index in 0..len {
-        let decode = needed.get(index).copied().unwrap_or(true);
-        out.push(cursor.value(decode)?);
+        if needed.get(index).copied().unwrap_or(true) {
+            out.push(cursor.value(true)?);
+        } else {
+            cursor.skip()?;
+            out.push(Value::Null);
+        }
     }
     if cursor.pos != payload.len() {
         return Err(DbError::Storage(format!(
@@ -492,7 +496,14 @@ pub fn decode_row_projected_reuse(
             text.push_str(value);
             continue;
         }
-        *slot = cursor.value(needed)?;
+        if needed {
+            *slot = cursor.value(true)?;
+        } else {
+            cursor.skip()?;
+            if !matches!(slot, Value::Null) {
+                *slot = Value::Null;
+            }
+        }
     }
     if cursor.pos != payload.len() {
         return Err(DbError::Storage(format!(
@@ -551,6 +562,37 @@ impl PostcardValueCursor<'_> {
     fn bytes_with_len(&mut self) -> Result<&[u8], DbError> {
         let len = self.varint_usize()?;
         self.take(len)
+    }
+
+    /// Advance past one value without reading it: the lengths are checked,
+    /// the content of a column no one asked for is not.
+    fn skip(&mut self) -> Result<(), DbError> {
+        let variant = self.byte()?;
+        match variant {
+            0 => Ok(()),
+            1 => self.byte().map(drop),
+            2 | 6 | 9 | 10 | 11 => self.skip_varint(),
+            3 => self.take(8).map(drop),
+            4 | 5 | 7 => self.bytes_with_len().map(drop),
+            8 => {
+                self.skip_varint()?;
+                self.skip_varint()
+            }
+            other => Err(DbError::Storage(format!(
+                "unknown row value variant {other}"
+            ))),
+        }
+    }
+
+    fn skip_varint(&mut self) -> Result<(), DbError> {
+        let rest = self.bytes.get(self.pos..).unwrap_or_default();
+        match rest.iter().take(10).position(|byte| byte & 0x80 == 0) {
+            Some(last) => {
+                self.pos += last + 1;
+                Ok(())
+            }
+            None => Err(DbError::Storage("truncated row value".into())),
+        }
     }
 
     fn value(&mut self, decode: bool) -> Result<Value, DbError> {

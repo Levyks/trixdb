@@ -142,9 +142,21 @@ fn order_from_scan(
     else {
         return false;
     };
+    let mut referenced = Vec::new();
+    for expr in projection {
+        crate::executor::collect_expr_columns(expr, &mut referenced);
+    }
     let mut node = plan;
     loop {
         match node {
+            // Numbering rows nothing reads does not depend on their order.
+            PhysicalPlan::Rownum { input, .. } => {
+                let rownum = input.output_schema().len();
+                if referenced.contains(&rownum) || keys.iter().any(|key| key.column == rownum) {
+                    return false;
+                }
+                node = input;
+            }
             PhysicalPlan::Project { input, .. }
             | PhysicalPlan::ProjectWithInputCarry { input, .. }
             | PhysicalPlan::Filter { input, .. }
