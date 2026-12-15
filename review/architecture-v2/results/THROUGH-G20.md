@@ -2,13 +2,29 @@
 
 [Supervisor instructions](../SUPERVISOR.md) · [Opening work](RECOVERY-G04.md) · [Light verification](../THROUGH-G20.md)
 
-**Resume here** — `v2` is at `cee6925`: ext-core (`341c10b`, fix `b7f38dd`) and G04-W1 merged; 4B and 4D recorded (REV-G04A). D5 still explains why earlier run reports do not describe `9a66756`..`8edfd1c`. Audit input: [EXTRACTION-MAP.md](EXTRACTION-MAP.md). Active: G03-W2, G04-W2 (4C/4E correction), G06-W2, G07-W2, G08-W1 re-review, G09-W2, G15-T7, G11-W1. Awaiting merge: 4A (`eng-g04-policy`), 3A and 3C (`4fc24ce`). Sibling: `../tnswire` is on local branch `trixdb-v2` at `3e90f3e`. Subagent transcripts live in `C:\Users\Levyks\.claude\projects\C--Users-Levyks-dev-libs-trixdb\bc1ac292-f008-4b34-9458-27ed0e48f444\subagents\` (the `tasks/*.output` files are empty). Next dispatch: see below. Decisions D10 (one `EvalCtx` replaces `aggregate_values`; slot frame and subquery runner through it), D11 (unsupported operators rejected at bind time) and D12 (diagnostics context per session, never thread-local) are in EXTRACTION-MAP.md; T9 starts after G09 and G03 merge, and G05-W1 follows G03 with its slots delivered with T9.
+**Resume here** (cold start)
+
+- **State.** Feature work is stopped by the user. `v2` is at `6a1ccf7` (merges: ext-core `341c10b`, G04-W1 `cee6925`, G08 `6dd90b8`, G04 policy `a07c8d0`, ir-ops `25b7868`, G03 `d8cedde`, G07 `cf37e99`, G06 `9ec1067`, G09 `1aa03a0`; graph epoch 4 at `6a1ccf7`). The tnswire sibling `../tnswire` is on local branch `trixdb-v2` at `78f0860`. Incremental dev builds are re-enabled (`46dff19`). Nothing is pushed. `cat-format` is an empty marker branch and G11 has no code. Checked: R1, 3A-3D, 4A-4E, G06.A-D, G08.A, G09.A-C (18 of 70; no round was run and G05 is unimplemented). Decisions D1-D12 are in [EXTRACTION-MAP.md](EXTRACTION-MAP.md) (that file is audit input as of `8edfd1c` plus the decisions, not evidence). Subagent transcripts live in `C:\Users\Levyks\.claude\projects\C--Users-Levyks-dev-libs-trixdb\bc1ac292-f008-4b34-9458-27ed0e48f444\subagents\` (the `tasks/*.output` files are empty). Before editing, check `.git/MERGE_HEAD` and wait if a merge is in progress.
+- **Partly done but open.**
+  - G08.B: core leaves moved (`cancel`, `numeric`, `datetime`, `Dialect`, SQL text helpers in `trixdb-core`); `trixdb-ir` holds operators, the sort spec and the `SubqueryRunner` port. The rest of the crate split (T3, T5, T9-T14) is not done.
+  - G08.C: the checker is enforced, with 154 legacy edges tracked in `review/roadmap/graph-exceptions.json` (owners G10-G18); the module-boundary check is interim.
+  - G15: executor and rowstore are parser-free; `planner/logical.rs` and `planner/access_path.rs` still hold sqlparser AST.
+  - G07: layer harness, grid, `g07_compare` and the overlay tool are merged (`bench/`; `layer_baseline --list-grid`), but no grid point was measured on the merged tree and no pair was compared. REV-G07A (against `7db858f`; `ebe4764` addressed pair-order and revision guards, build identity and `copied` honesty without a re-review) found: stale `source.revision` because `build.rs` lacks `rerun-if-changed` for the source tree and no `Cargo.lock` hash (G07.A); `--backend memory` still opens file-backed redb for the write layers, fold cost inside the timed region, one-sided write verification, `insert_single_read_committed` renamed away from the committed baselines (G07.A); no instrumentation A/B build because `test-support` is unconditional, allocator thread slots never recycled, `Role::Client` unused, harness allocations inside the scope, `--pace 0` panics outside `catch_unwind` (G07.B); pooled latency across roles in `partition_retention`, `long_cursor`, `slow_reader`, wrong `slow_reader` contract, alias points `windows`/`linux`/`allocator_default`, `size=1m` scans 100k rows (G07.C); compare does not enforce `order` alternation, baseline/candidate revision difference, release profile or `quick == false`, and recomputes neither achieved throughput nor truncated histograms (G07.D). Grid points not executed: every point on the merged tree, paired comparison, Linux environment point, `exceeds_cache`, `exceeds_ram`, 1M-row, 1k/10k-row-transaction and 1000-partition points. The pre-G08 baseline overlay (`bench/patches/build-fix-principal-name.patch`) still needs the second hunk `Credentials::empty()` to `Credentials::default()` before `g07_overlay.py create` builds `b773fc0`.
+- **Next in order.**
+  1. G05-W1: one validity key and setter, pinned-cut compile (`simple_plan_cached`), execution slots, byte caps, typed stale handles, from the AUD-A findings in EXTRACTION-MAP.md Part 5 (bind `USER`/`UID`/zone/package context, `LAST_INSERT_ID`, `AUTO_INCREMENT` wipe, `DialectFingerprint`, unbounded prepared maps). G05 is unimplemented.
+  2. T9 with decision D10: one `EvalCtx` replaces `aggregate_values`, delivers G05.C's slot frame and moves the `BoundExpr` family to `trixdb-ir`; planner-side instantiation (`planner/mod.rs` `instantiate_*`, `simple_plan.rs` `instantiate_predicate`) is retired.
+  3. T3/T5 catalog crate together with G11 (header, tag registry, inspection, copy-based upgrade), then the remaining T order T6-T14 (EXTRACTION-MAP.md section 1.6).
+- **Known engine defect.** Partitioned inserts in one transaction repeat partition creation per row (`find_or_create_partition` in `crates/trixdb-sql/src/rowstore/mutate.rs`), about 92 ms versus 0.12 ms per row (finding of `partition_load_probe`).
+- **Unverified suspicions to check first in G18-G20 (AUD-E, source reading only).** `TransactionGuard` lets DDL or `COMMIT` end its scope and still reports rollback success; the MySQL stream ends like EOF when its worker panics.
+- **Open evidence.** See the Open evidence list below; no live Oracle/MySQL/MariaDB reference run happened in this campaign.
 
 The earlier completion claim is withdrawn. The previous record is available with `git show 4562a06:review/architecture-v2/results/THROUGH-G20.md`. Its first round reported 29 tests. The second reported three tests but lacked an actual index path observation. The third reported one embedded test and two server compilation checks. Neither socket was exercised in that round. Reuse applicable observations only after reviewing their source and scope.
 
 Use the original goal specifications. A box represents the full implementation of that checkpoint. For each Opus-approved ID the Sonnet recorder appends Path, Previous, Witness and Review in the [required format](../SUPERVISOR.md). Preserve open IDs until all substantive gaps are resolved. Keep broad qualification in the [main queue](../README.md).
 
 ## Dispatch log
+
+No assignment is running. Candidates are listed as `branch tip -> merge`; verdicts are those of the independent reviewers.
 
 | Assignment | Owned paths | Base | State | Candidate | Independent verdict |
 |---|---|---|---|---|---|
@@ -17,29 +33,16 @@ Use the original goal specifications. A box represents the full implementation o
 | AUD-C G06-G07 audit | read-only | `8edfd1c` | done | report | all IDs REWORK |
 | AUD-D G08-G17 map | read-only | `8edfd1c` | done | report (EXTRACTION-MAP.md) | all IDs REWORK |
 | AUD-E G18-G20 audit | read-only | `8edfd1c` | done | report | all IDs REWORK |
-| G03-W1 (3A-3D) | worktree trixdb-wt-g03 branch `eng-g03`; session/admission, execute, routine, effects, security, block, g03 tests | `6bf51c0` | done | `4fc24ce` | 3A and 3C ACCEPT (REV-G03A, awaiting merge); 3B and 3D REWORK |
-| G04-W1 (4B, 4D, part of 4A) | worktree trixdb-eng/trixdb branch `eng-g04`; trixdb-eng/tnswire branch `trixdb-login-proof` | `8edfd1c` | merged `cee6925` | `a30229a` plus tnswire `3e90f3e` | ACCEPT (4B and 4D, REV-G04A) |
-| G06-W1 | worktree trixdb-wt-difftest branch `g06-typed`; `crates/trixdb-difftest` | `8edfd1c` | done | `44f9e1c` | REWORK |
-| G07-W1 | worktree trixdb-wt-bench branch `g07-bench`; `bench/` | `8edfd1c` | done | `7db858f` | REWORK |
-| G08-W1 | worktree trixdb-wt-graph branch `g08-graph`; review/roadmap graph tool | `8edfd1c` | done, merge 3 queued | `f78295b` | ACCEPT (G08.A accepted; mechanism part of G08.C accepted) |
-| G09-W1 | worktree trixdb-wt-diag branch `g09-diag`; core errors, renderers, producers except plsql/ddl/account | `8edfd1c` | done | `8f35953` | REWORK |
-| G04-W2 (4A rest, 4C, 4E) | worktree trixdb-pol/trixdb branch `eng-g04-policy`; trixdb-pol/tnswire branch `trixdb-policy` | `e4b8b94` | done, merge 4 queued | `c55a3f8` plus tnswire `78f0860` | ACCEPT (4A, 4C, 4E; 4E also needs the g06-typed merge) |
-| G08-T2 (leaf modules to trixdb-core) | worktree trixdb-wt-core branch `ext-core` | `6bf51c0` | merged `341c10b` (fix `b7f38dd`) | `0a70bd6` | merged into `cee6925` |
-| G03-W2 (3B, 3D) | continues G03-W1 findings | `4fc24ce` | running | none | pending |
-| G06-W2 | continues G06-W1 findings | `44f9e1c` | running | none | pending |
-| G07-W2 | continues G07-W1 findings | `7db858f` | running | none | pending |
-| G09-W2 | continues G09-W1 findings | `8f35953` | supervisor rework running | `3ed33ac` | rework by supervisor |
-| G15-T7 (BoundExpr operators and subquery port, D1) | worktree trixdb-wt-ir branch `ir-ops` | `0a70bd6` | done, merge 5 queued | `d48e021` | ACCEPT (REV-T7) |
-| G11-W1 (catalog format) | worktree trixdb-wt-cat branch `cat-format` | current `v2` | running | none | pending |
-
-**Next dispatch**
-
-- Independent review of each W1 candidate by a different Sonnet reviewer.
-- Merge G03-W1 (3A and 3C) and G04-W2 4A when ready; the G05 writer waits for the G03 merge, since both edit `session/execute.rs` and the prepared paths.
-- G04-W2: 4A, 4C and 4E policy, protection modes, fixtures, consumers and docs.
-- G06-W2: reference profiles, variants and shrinking.
-- G07-W2: engine spans.
-- T2 and T3 leaf moves after G04, G03 and G05 integrate, then T5 onward (see EXTRACTION-MAP.md).
+| G03-W1/W2 (3A-3D) | `eng-g03`: session/admission, execute, routine, effects, security, block, rights, g03 tests | `6bf51c0` | merged `d8cedde` | `4fc24ce`, `104fa96` | 3A-3D ACCEPT (REV-G03A) |
+| G04-W1 (4B, 4D) | `eng-g04`, tnswire `trixdb-login-proof` | `8edfd1c` | merged `cee6925` | `a30229a` plus tnswire `3e90f3e` | ACCEPT (REV-G04A) |
+| G04-W2 (4A, 4C, 4E) | `eng-g04-policy`, tnswire `trixdb-policy` | `e4b8b94` | merged `a07c8d0` | `c55a3f8` plus tnswire `78f0860` | ACCEPT (REV-G04B); 4E also with `9ec1067` (REV-G06A) |
+| G06-W1/W2 | `g06-typed`, `crates/trixdb-difftest` | `8edfd1c` | merged `9ec1067` | `44f9e1c`, `6909416` | G06.A-D ACCEPT (REV-G06A); live reference runs deferred |
+| G07-W1/W2 | `g07-bench`, `bench/` | `8edfd1c` | merged `cf37e99` | `7db858f`, `ebe4764` | W1 REWORK (REV-G07A); W2 not re-reviewed; G07.A-D open |
+| G08-W1 | `g08-graph`, `review/roadmap` graph tool | `8edfd1c` | merged `6dd90b8`; epoch resets `0e865d0`, `6a1ccf7` | `f78295b`, `221e05e` | G08.A ACCEPT (REV-G08A); mechanism of G08.C accepted, box open |
+| G08-T2 (leaf modules to `trixdb-core`) | `ext-core` | `6bf51c0` | merged `341c10b` (fix `b7f38dd`) | `0a70bd6` | merged; G08.B open |
+| G09-W1/W2 | `g09-diag`: core errors, renderers, producers | `8edfd1c` | merged `1aa03a0` | `8f35953`, `3ed33ac`, `1ea9557`, `b16de7d` | G09.A-C ACCEPT (REV-G09A) |
+| G15-T7 (operators and subquery port, D1) | `ir-ops` | `0a70bd6` | merged `25b7868` (cleanup `2ca3578`) | `d48e021` | ACCEPT (REV-T7); G15 and G08.B open |
+| G11-W1 (catalog format) | `cat-format` | `v2` | abandoned: empty marker, no code | none | none |
 
 **Suites due at integration** (run once on merged `v2`, per D9; extend per assignment)
 
@@ -67,10 +70,26 @@ Items that need a live reference run before they can be claimed; until then they
 
 ## [G06 — Build the equivalence matrix](../G06.md)
 
-- [ ] **G06.A** Typed observations end to end
-- [ ] **G06.B** Owned reference profiles
-- [ ] **G06.C** Exact mismatch tracking
-- [ ] **G06.D** Variant runners, isolation and shrinking
+- [x] **G06.A** Typed observations end to end
+  - Path `trixdb-difftest/src/observe.rs` (`Cell` with exact `Decimal`, `Float`, `DateParts`, `TimeParts`, `IntervalParts`; `Descriptor`, `Family`, `Outcome`, `Stage`, `Profile`, `ServerBuild`, `CaseKey`) is produced directly by every target: `target.rs` (embedded `Value` to `Cell`, TNS), `oracle.rs` (JDBC bridge with typed tags), `mysql.rs` (binary and text protocol); `compare.rs` compares ordered, unordered multiset and partial-order results, descriptors, state snapshots and stage outcomes; `render.rs` regenerates the legacy text only for goldens; `run.rs` captures own, committed and durable state and index probes (`probe_indexes`).
+  - Previous The `" | "`-joined string outcome, the dead `TypedCell`/`compare_typed_rows`, `unclock()` and the process-global `static MYSQL: AtomicBool` are removed (no match under `crates/`); `Profile` carries the dialect and server settings.
+  - Witness `trixdb-difftest/src/selftest.rs` (async cases through fake targets): `changed_type_is_detected`, `null_versus_text_null_and_empty_is_detected`, `duplicate_row_is_detected_in_both_modes`, `swapped_unordered_row_alone_passes_but_swapped_ordered_fails`, `partial_order_compares_equal_key_groups`, `erroneous_state_is_detected_even_when_the_statement_agrees`, `late_failure_is_detected`, `failure_stage_is_compared_only_where_both_drivers_expose_it`, `descriptors_compare_type_class_precision_scale_and_nullability`, `clock_relation_checks_only_the_declared_column`, `equal_snapshot_errors_and_target_only_tables_are_differences`; run at b16de7d: `trixdb-difftest` 109 passed. Index probes executed zero times in the local variant run (the probe code exists in `run.rs` but no local case drove it), so index-probe comparison is unproven. DEFERRED for every live Oracle 11g, Oracle Free, MySQL and MariaDB reference run (check: `trixdb-difftest --managed-oracle <image>` or `--managed-mysql <image>` against a real container, then the ledger written with `--write-ledger`); only the offline engine-only corpus ran (below).
+  - Review 9ec1067 (6909416) REV-G06A, Opus ACCEPT
+- [x] **G06.B** Owned reference profiles
+  - Path `ServerBuild` (product, version, image id, driver) and `Profile` (sql modes, charset, zone, NLS, `observed`) name the reference per run; `mysql_sandbox.rs` owns disposable MySQL, MariaDB, Oracle 11g XE and Oracle Free containers (`SUPPORTED_IMAGES` includes `gvenzl/oracle-xe:11`, `gvenzl/oracle-free:23`; label, nonce, runner password), used by `main.rs` `--managed-mysql` and `--managed-oracle` and by `oracle.rs`; an unowned Oracle needs `TRIXDB_ORACLE_DISPOSABLE=1`; the JDBC jar is an argument (`--ojdbc-jar`).
+  - Previous The Oracle reference that dropped and recreated `CORPUS` on an unowned server with no version provenance and the `AtomicBool` product switch are replaced by the owned lifecycle and the profile.
+  - Witness `mysql_sandbox.rs` unit tests against its fake backend, `oracle.rs` guard test (error names `disposable` and `--managed-oracle`), `selftest.rs` `required_references_and_targets_and_the_never_compared_counts`. DEFERRED for every live Oracle 11g, Oracle Free, MySQL and MariaDB reference run (check: `trixdb-difftest --managed-oracle <image>` or `--managed-mysql <image>` against a real container, then the ledger written with `--write-ledger`); only the offline engine-only corpus ran (below).
+  - Review 9ec1067 (6909416) REV-G06A, Opus ACCEPT
+- [x] **G06.C** Exact mismatch tracking
+  - Path `ledger.rs` v2: one line per expected mismatch `<profile> <group::case> <target> <stage> <kind>:<16 hex>`; `judge` keys every result by (profile, case, target, stage) plus signature, so a new key or a changed signature fails the run and a key is fixed only when that exact key ran clean; `--write-ledger` never overwrites; infrastructure signatures are rejected.
+  - Previous The flat `case` and `case@target` ledger with a bare entry suppressing every target is refused as a historical format (`legacy_and_malformed_ledgers_are_refused`).
+  - Witness `selftest.rs`: `known_failure_passes_new_target_fails_fixed_fails_filter_is_not_fixed`, `changed_signature_in_a_known_case_fails`, `bad_stale_foreign_legacy_and_duplicate_ledgers_are_rejected`, `write_ledger_never_overwrites`, `one_known_mismatch_cannot_mask_another`, `infrastructure_signatures_are_rejected_by_parse_and_judge`, `a_pinned_signature_that_stopped_reproducing_is_reported`, `harness_faults_are_never_equal_and_always_failures`; `ledger.rs` unit tests. No ledger was written for the corpus failures listed in the command log. DEFERRED for every live Oracle 11g, Oracle Free, MySQL and MariaDB reference run (check: `trixdb-difftest --managed-oracle <image>` or `--managed-mysql <image>` against a real container, then the ledger written with `--write-ledger`); only the offline engine-only corpus ran (below).
+  - Review 9ec1067 (6909416) REV-G06A, Opus ACCEPT
+- [x] **G06.D** Variant runners, isolation and shrinking
+  - Path `variant.rs`: `Claim` (Text, Prepared, GenericOnly, CacheOff, ForcedBaseScan, FullDecode, PoisonDecode, Index, NoJoinLookup, NoPruning, Fetch(n), WireFetch(n), HiddenFetch(n), Reopen, WireText, WirePrepared, ...) with `EMBEDDED_SUFFIXES` (prepared, nocache, generic, fullscan, fulldecode, poison, index, nojoin, noprune, unopt, fetch1, fetch2, fetch17, fetchlarge) each setting one `PlanControls` bit, `evaluate` judging a claim per target from `PathCounts`; redb reopen and `MemoryEnv::durable` fork; `gen.rs` `generate(dialect, seed, count, holdout)` for both dialects; `shrink.rs` ddmin plus structural `reductions` and `render`.
+  - Previous The fused `memory-unopt` style, the never-set `poison_decode`/`force_merge_join`, the fixed `fetch_more` of 1000 and the Oracle-only generator are replaced; no shrinker existed.
+  - Witness `selftest.rs` `variant_claims_are_judged_per_target`, `shrink.rs` `reductions_are_structural_and_deterministic`, `gen.rs` and `variant.rs` unit tests, `tests/selftest.rs`; 109 difftest tests at b16de7d. The Index claim cannot be forced and index probes executed zero times in the local variant run. DEFERRED for every live Oracle 11g, Oracle Free, MySQL and MariaDB reference run (check: `trixdb-difftest --managed-oracle <image>` or `--managed-mysql <image>` against a real container, then the ledger written with `--write-ledger`); only the offline engine-only corpus ran (below).
+  - Review 9ec1067 (6909416) REV-G06A, Opus ACCEPT
 
 ## [G07 — Measure the actual baseline](../G07.md)
 
@@ -81,15 +100,31 @@ Items that need a live reference run before they can be claimed; until then they
 
 ## [G08 — Enforce the dependency graph](../G08.md)
 
-- [ ] **G08.A** Resolved dependency graph and negative fixture
+- [x] **G08.A** Resolved dependency graph and negative fixture
+  - Path `review/roadmap/graph.py` -> `review/roadmap/depgraph/{cli,cargo_graph,rustscan,modules,enforce,baseline}.py` with `rules.json` (the G08 table) reads the resolved `cargo metadata` graph per feature configuration, scans module imports, and fails on forbidden package edges, closure-forbidden dependencies, C-backed storage, facade re-exports outside an allowlist, unmapped modules and any violation not covered by a tracked exception in `review/roadmap/graph-exceptions.json` (stale, raised or ownerless exceptions fail). Epoch 4 rules at 6a1ccf7.
+  - Previous No graph tool existed (`review/roadmap/check.py` is only the watchdog). The module-boundary check is labelled INTERIM: the Cargo package graph becomes the final authority only when the engine is split into crates (G08.B and G08.C stay open).
+  - Witness `review/roadmap/depgraph/tests/test_graph.py` (32 tests; include `test_cli_fails_then_passes_with_exceptions_then_stale_and_increase`, `test_forbidden_direct_package_edge`, `test_forbidden_transitive_tokio`, `test_c_backed_engine`, `test_facade_reexport_allowlist`, `test_rules_equal_g08_table`, `test_stale_exception`, `test_count_increase_over_recorded_max`, `test_unmapped_module_fails`) with the negative fixtures under `depgraph/tests/fixtures/`; integrator selftest 32 passed; `graph.py check` exit 0 at 6a1ccf7 with 154 tracked exceptions (package-edge 4, external-dependency 1, closure-forbidden 12, module-edge 102, module-external 12, facade-reexport 23), re-run by the recorder at 6a1ccf7.
+  - Review 6dd90b8 (rules at 6a1ccf7) REV-G08A, Opus ACCEPT
 - [ ] **G08.B** Move shared types and their consumers
 - [ ] **G08.C** Enforce forbidden edges and feature isolation
 
 ## [G09 — Replace cross-vendor error translation](../G09.md)
 
-- [ ] **G09.A** Structured conditions at detection
-- [ ] **G09.B** Independent vendor rendering
-- [ ] **G09.C** Migrate producers and remove cross-vendor mapping
+- [x] **G09.A** Structured conditions at detection
+  - Path `DbError` in `trixdb-core/src/error.rs` stays the semantic condition (decision D3) with structured families (`IdentityFault`, `SequenceFault`, `TemporalFault`, stale-handle and wrong-engine conditions, `Retry`, `outcome_unknown`); `FaultContext { phase, row, span }` and `Fault { condition, context }` carry zero-based row and `Phase` (Connect, Prepare, Execute, Fetch, Commit, Rollback); the session stores the context per statement boundary and clears it at every public entry (1ea9557, decision D12); private detail never reaches client text.
+  - Previous Flat vendor-number construction at detection sites and `DbError::Internal` for stale handles are replaced by conditions; `trixdb-core/src/codes.rs` (the cross-vendor number table) is deleted.
+  - Witness `trixdb-sql/tests/suites/g09_diagnostics.rs`: `stale_and_foreign_handles_are_semantic_conditions`, `distinct_conditions_stay_distinct`, `outcome_unknown_and_retry_are_semantic_for_ambiguous_commits`, `invalidated_session_is_distinct_from_an_ambiguous_commit`, `batch_row_offsets_are_zero_based_internally_and_converted_at_rendering`, `multi_row_failures_report_the_failing_row_per_session`, `private_detail_never_reaches_client_text`, `sequence_exhaustion_and_missing_savepoint_are_not_check_violations`, `aggregate_output_overflow_is_not_a_column_length_error`; trixdb-sql integration 736 passed, 0 failed, 1 ignored at b16de7d.
+  - Review 1aa03a0 (1ea9557, b16de7d) REV-G09A, Opus ACCEPT
+- [x] **G09.B** Independent vendor rendering
+  - Path Each frontend renders independently: `trixdb-sql/src/dialect/oracle/diagnostic.rs` (`diagnose`, `render`) and `dialect/mysql/diagnostic.rs`; both servers call only their own renderer (`trixdb-server-tns/src/convert.rs` -> `dialect::oracle::diagnose/render`, with batch rows converted at rendering; `trixdb-server-mysql/src/convert.rs`); the facade exposes `Diagnostic`, `Fault`, `FaultContext`, `Phase`, `Retry`, `Vendor`.
+  - Previous The one `codes::oracle`/`codes::mysql` table with Oracle-to-MySQL reverse arms (FK 2291/2292, 12899, 1438, 1476, 1722, 2290) and string matching to select a protocol error are removed.
+  - Witness `g09_diagnostics.rs` `every_family_renders_independently_for_both_dialects`, `raw_frontend_errors_never_cross_by_number`, `mysql_declared_narrow_integer_rejects_through_the_oracle_dialect`, `mysql_text_for_range_and_length_without_a_column_carries_no_oracle_wording`, `read_only_transaction_rejects_writes_for_both_renderers`; `g09_vendor_guard.rs` `renderers_never_read_the_other_vendors_number`, `no_vendor_number_table_remains_in_core`, `no_string_matching_selects_a_protocol_error`; server-mysql `convert.rs` `every_emitted_code_is_supported_or_explicitly_unsupported`, `library_sqlstate_agrees_with_the_renderer`. These pin the engine's numbers; vendor numbers without a reference run (open evidence list: Oracle sequence 8003/8004/4002-4010 and 4080, DDL condition mappings, MySQL 1052/1055/1582/1792/1829/3105, 1690 and 1366 texts, VALUE_ERROR versus ORA-01426, ORA-04092 wording) stay DEFERRED to a live reference run.
+  - Review 1aa03a0 (1ea9557, b16de7d) REV-G09A, Opus ACCEPT
+- [x] **G09.C** Migrate producers and remove cross-vendor mapping
+  - Path Producers raise structured conditions; `trixdb-sql/tests/suites/g09_vendor_guard.rs` `raw_vendor_errors_stay_in_frontends_and_the_enumerated_remainder` and `shared_modules_do_not_depend_on_the_frontend_raise_constructors` fail on a raw `DbError::Oracle`/`Mysql` in a shared module and cap the `raise::` call sites of `ddl.rs` (12), `plsql.rs` (44), `account.rs`, `mysql_vars.rs`, `session/{admission,block,execute,mysql_stmt}.rs`; the stale-handle, wrong-engine and ambiguous-commit conditions reach the facade as semantic kinds.
+  - Previous 138 `DbError::Oracle{` and 8 `DbError::Mysql{` production sites outside the frontends are reduced to 15 raw sites, all inside `dialect/{oracle,mysql}` or the Oracle-language modules `expr/oracle.rs`, `expr/json.rs`, `planner/rewrite.rs`, `planner/recursive.rs` (capped at 18, 9, 11 and 7 per the guard, which count helper constructors). Those four modules and the `raise::` users remain retained until the Oracle frontend becomes its own crate (G14).
+  - Witness `g09_vendor_guard.rs` (the five tests), `g09_diagnostics.rs` `ddl_and_binding_conditions_are_structured_for_both_renderers`, `date_arithmetic_and_month_shift_conditions_are_temporal`, `multi_row_failures_report_the_failing_row_per_session`; the graph check records `DbError::Oracle`/`Mysql` module-external exceptions (module-external 12). Vendor-number accuracy is not claimed (see G09.B).
+  - Review 1aa03a0 (1ea9557, b16de7d) REV-G09A, Opus ACCEPT
 
 ## [G10 — Model domains and comparison semantics](../G10.md)
 
@@ -184,6 +219,19 @@ Record commands, revision, target observations, exits, passed, failed, skipped a
 - `trixdb-server-mysql` lib: 3 passed.
 - `trixdb` `network_auth_readonly`: 4 passed.
 - Counts are as reported by the integrating assignment; the recorder did not rerun them. They cover 4B and 4D only; the G05, G17 and G20 rounds stay OPEN.
+
+### Final runs (feature work stopped at `6a1ccf7`)
+
+Counts are as reported by the integrating assignment (transcript `agent-a75927137a89a6a4b.jsonl`); the recorder reran only the graph check.
+
+- On `b16de7d` (tree identical to merge `1aa03a0`): `trixdb-sql` integration 736 passed, 0 failed, 1 ignored; `trixdb-server-tns` 24; `trixdb-server-mysql` 6; `trixdb-difftest` 109.
+- On the merged tree `1aa03a0`: `trixdb` with `tns,tns-smol,mysql` 56 passed across 16 test binaries, 0 failures, with the JDBC, ODP.NET, python-oracledb and both oracle-rs (Tokio and smol) client runs really executed.
+- Bench: `bench build --locked --release --bins` clean.
+- Graph check at `6a1ccf7`: exit 0, 154 legacy violations all covered (package-edge 4, external-dependency 1, closure-forbidden 12, module-edge 102, module-external 12, facade-reexport 23); selftest 32 passed (recorder reran `graph.py check` and confirmed exit 0).
+- Offline corpus on `9ec1067` (engine-only targets; no live Oracle, MySQL or MariaDB server): Oracle (`memory,tns`) 749 cases, 699 passed, 50 failed; MySQL (`mysql,mysql-wire`) 221 cases, 212 passed, 9 failed. Failures were not diagnosed, no ledger was written and no engine failure was fixed.
+  - Oracle failing cases: `ansi_window` (`ratio_to_report`, `cume_dist_over_order`); `binds::float_bind`; `intervals` (`interval_day_to_second_result_column`, `interval_year_to_month_result_column`, `negative_interval_result_column`); `numeric_semantics::power_returns_number`; `oracle_conversion::cast_number_to_float`; `oracle_ddl` (`function_based_index_upper`, `function_based_index_expression`, `unique_function_based_index`); `oracle_dialect::parenthesised_union`; `oracle_features`: `lock_table_nowait_conflict`, `lock_table_free`, 12 `constraint_*` cases (`disable_allows_violation`, `enable_validate_rejects_existing_violation`, `enable_novalidate_checks_new_rows`, `enable_novalidate_keeps_old_rows`, `status_in_dictionary`, `novalidate_status_in_dictionary`, `created_disabled`, `disable_primary_key_allows_duplicates`, `enable_primary_key_rejects_duplicates`, `disable_foreign_key_allows_orphans`, `enable_foreign_key_rejects_orphans`), 7 `rowid_*` cases (`rowid_self_join`, `rowid_join_through_view`, `rowid_delete_by_subquery`, `rowid_update_by_value`, `rowid_text_length`, `rowid_roundtrip_through_char`, `rowid_in_group_by_subquery_join`), `stored_function_in_insert_values`, `stored_function_in_update_set_and_where`, `stored_function_in_delete_where`, `stored_function_in_merge`, `trigger_mutating_table_is_ora_04091`, `trigger_fires_for_merge_insert_and_update`, `trigger_fires_for_insert_all`, `trigger_fires_for_cascaded_delete`, `trigger_before_row_modifies_new_in_merge`, `instead_of_update_trigger_on_view`, `instead_of_delete_trigger_on_view`; `oracle_numbers` (`power`, `sqrt`); `oracle_nvl_decode::nanvl_replaces_nan`; `pseudocolumns_session::alter_session_current_schema_changes_userenv`; `types` (`double_precision`, `real`, `computed_double_stays_number`).
+  - MySQL failing cases: `ddl::create_table_like`, `ddl::rename_table`, `ddl::check_constraint`, `ddl::drop_referenced_table`, `functions::coalesce_ifnull`, `functions::cast_char_decimal`, `types::decimal_scale`, `types::decimal_overflow`, `types::blob_roundtrip`.
+- Not run: the G05, G17 and G20 focused rounds (their lines stay OPEN); every live reference run.
 
 ## Final review
 
