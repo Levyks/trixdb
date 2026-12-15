@@ -20,6 +20,7 @@ pub(crate) mod physical;
 mod recursive;
 mod pivot;
 pub(crate) mod rewrite;
+pub(crate) mod rowid;
 mod semijoin;
 pub(crate) mod subquery;
 
@@ -711,6 +712,13 @@ pub(crate) fn analyze_query_column_usage(
     }
     let _ = visit_expressions(query, |expr| {
         match expr {
+            // ROWID lowers to the key columns, which this pass cannot see.
+            Expr::Identifier(ident)
+                if ident.quote_style.is_none() && ident.value.eq_ignore_ascii_case("ROWID") =>
+            {
+                usage.all_columns = true;
+                usage.unqualified.insert(normalize_ident(ident, dialect));
+            }
             Expr::Identifier(ident) => {
                 usage.unqualified.insert(normalize_ident(ident, dialect));
             }
@@ -719,6 +727,9 @@ pub(crate) fn analyze_query_column_usage(
                     parts.last().expect("compound identifier len checked"),
                     dialect,
                 );
+                if column == "ROWID" {
+                    usage.all_columns = true;
+                }
                 let qualifier_parts = &parts[..parts.len() - 1];
                 let full = qualifier_parts
                     .iter()

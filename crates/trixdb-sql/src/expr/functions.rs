@@ -125,6 +125,8 @@ pub(super) fn builtin_def(dialect: Dialect, name: &str) -> Option<BuiltinDef> {
             "REGEXP_COUNT" => Some(scalar(ScalarFunc::Oracle(OracleFunc::RegexpCount), 2, 4)),
             "BITAND" => Some(scalar(ScalarFunc::Oracle(OracleFunc::BitAnd), 2, 2)),
             "REMAINDER" => Some(scalar(ScalarFunc::Oracle(OracleFunc::Remainder), 2, 2)),
+            "ROWID_ENC" => Some(scalar(ScalarFunc::Oracle(OracleFunc::RowidEnc), 1, 64)),
+            "ROWID_DEC" => Some(scalar(ScalarFunc::Oracle(OracleFunc::RowidDec), 2, 2)),
             "NANVL" => Some(scalar(ScalarFunc::Oracle(OracleFunc::Nanvl), 2, 2)),
             "LNNVL" => Some(scalar(ScalarFunc::Oracle(OracleFunc::Lnnvl), 1, 1)),
             "HEXTORAW" => Some(scalar(ScalarFunc::Oracle(OracleFunc::HexToRaw), 1, 1)),
@@ -239,7 +241,8 @@ pub(super) fn scalar_data_type(func: ScalarFunc, args: &[BoundExpr]) -> DataType
                 fraction_precision: 6,
             },
             OracleFunc::NumToYmInterval => DataType::IntervalYm { precision: 9 },
-            OracleFunc::ToClob => DataType::Varchar { max_len: None },
+            OracleFunc::ToClob | OracleFunc::RowidEnc => DataType::Varchar { max_len: None },
+            OracleFunc::RowidDec => DataType::Varchar { max_len: None },
             OracleFunc::MonthsBetween
             | OracleFunc::BitAnd
             | OracleFunc::Remainder

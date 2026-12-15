@@ -28,7 +28,6 @@ plsql::create_and_call_procedure  # [memory] setup `CREATE OR REPLACE PROCEDURE 
 plsql::function_param_anchored_type  # [memory] setup `CREATE OR REPLACE FUNCTION plq_name(p_id people.id%TYPE) RETURN VARCHAR2 IS r VARCHAR2(100); BEGIN SELECT name INTO r FROM p
 pseudocolumns_session::alter_session_current_schema_changes_userenv  # [memory] setup `ALTER SESSION SET CURRENT_SCHEMA = SYS`: user does not exist: SYS
 pseudocolumns_session::harmless_alter_session_setting_is_accepted  # [memory] setup `ALTER SESSION SET SQL_TRACE = TRUE`: unsupported operation: ALTER SESSION SET SQL_TRACE is not supported
-pseudocolumns_session::rowid_pseudocolumn  # [memory] outcome differs: want rows:
 quoting_identifiers::nq_quote  # [memory] columns differ: want [("NQ'[UNICODEOK]'", "CHAR")] got [("N'UNICODEOK'", "CHAR")]
 quoting_identifiers::q_quote_angle  # [memory] columns differ: want [("Q'<A'B'C>'", "CHAR")] got [("'A''B''C'", "CHAR")]
 quoting_identifiers::q_quote_braces  # [memory] columns differ: want [("Q'{IT'SATEST}'", "CHAR")] got [("'IT''SATEST'", "CHAR")]
@@ -55,5 +54,3 @@ triggers::raise_application_error_in_trigger_blocks_dml  # [memory] setup `CREAT
 triggers::trigger_body_with_if_statement  # [memory] setup `CREATE OR REPLACE TRIGGER trg_if BEFORE INSERT ON trg_people FOR EACH ROW BEGIN IF :NEW.team_id IS NULL THEN :NEW.team_id :=
 triggers::trigger_referencing_clause_custom_alias  # [memory] setup `CREATE OR REPLACE TRIGGER trg_ref BEFORE INSERT ON trg_people REFERENCING NEW AS n FOR EACH ROW BEGIN :n.name := UPPER(:n.na
 types::dbms_lob_substr  # [memory] columns differ: want [("DBMS_LOB.SUBSTR(TO_CLOB('ABCDEFGH'),3,2)", "CHAR")] got [("DBMS_LOB.\"SUBSTR\"(TO_CLOB('ABCDEFGH'),3,2)", "
-types::rowid_pseudocolumn_is_stable_within_query  # [memory] outcome differs: want rows:
-types::rowid_round_trips_for_refetch  # [memory] outcome differs: want rows:

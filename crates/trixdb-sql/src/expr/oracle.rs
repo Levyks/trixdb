@@ -46,6 +46,8 @@ pub(super) fn eval(
             return Ok(Value::Bytes(super::mysql::random_uuid().to_vec()));
         }
         OracleFunc::Lnnvl => return Ok(Value::Bool(values[0].truthy() != Some(true))),
+        OracleFunc::RowidEnc => return rowid_encode(&values),
+        OracleFunc::RowidDec => return rowid_decode(&values),
         OracleFunc::RegexpReplace => return regexp_replace(&values),
         // NULL optional arguments take their defaults.
         OracleFunc::RegexpSubstr | OracleFunc::RegexpInstr
@@ -59,7 +61,11 @@ pub(super) fn eval(
         return Ok(Value::Null);
     }
     match func {
-        OracleFunc::SysGuid | OracleFunc::Lnnvl | OracleFunc::RegexpReplace => {
+        OracleFunc::SysGuid
+        | OracleFunc::Lnnvl
+        | OracleFunc::RegexpReplace
+        | OracleFunc::RowidEnc
+        | OracleFunc::RowidDec => {
             unreachable!("handled above")
         }
         OracleFunc::MonthsBetween => months_between(&values),
@@ -742,4 +748,62 @@ pub(super) fn format_number(value: Decimal, format: &str) -> Result<String, DbEr
     } else {
         format!("{signed:>width$}")
     })
+}
+
+/// `ROWID` text: the primary-key values, each tagged with its type.
+fn rowid_encode(values: &[Value]) -> Result<Value, DbError> {
+    if values.iter().any(Value::is_null) {
+        return Ok(Value::Null);
+    }
+    let mut parts = Vec::with_capacity(values.len());
+    for value in values {
+        parts.push(match value {
+            Value::Int64(n) => format!("i{n}"),
+            Value::Decimal(d) => format!("d{d}"),
+            Value::Timestamp(t) => format!("t{t}"),
+            Value::Varchar(s) => format!(
+                "s{}",
+                s.bytes().map(|b| format!("{b:02X}")).collect::<String>()
+            ),
+            other => {
+                return Err(DbError::Unsupported(format!(
+                    "ROWID over a {other:?} key column"
+                )));
+            }
+        });
+    }
+    Ok(Value::Varchar(format!("AAA{}", parts.join("."))))
+}
+
+fn rowid_decode(values: &[Value]) -> Result<Value, DbError> {
+    let invalid = || DbError::Oracle {
+        code: 1410,
+        message: "invalid ROWID".into(),
+    };
+    if values[0].is_null() {
+        return Ok(Value::Null);
+    }
+    let text = text(&values[0])?;
+    let index = usize::try_from(value_to_i64(&values[1], "ROWID")?).map_err(|_| invalid())?;
+    let body = text.strip_prefix("AAA").ok_or_else(invalid)?;
+    let part = body.split('.').nth(index).ok_or_else(invalid)?;
+    let (tag, rest) = part.split_at_checked(1).ok_or_else(invalid)?;
+    match tag {
+        "i" => rest.parse().map(Value::Int64).map_err(|_| invalid()),
+        "t" => rest.parse().map(Value::Timestamp).map_err(|_| invalid()),
+        "d" => rest
+            .parse()
+            .map(Value::Decimal)
+            .map_err(|_| invalid()),
+        "s" => {
+            let bytes: Option<Vec<u8>> = (0..rest.len())
+                .step_by(2)
+                .map(|i| u8::from_str_radix(rest.get(i..i + 2)?, 16).ok())
+                .collect();
+            String::from_utf8(bytes.ok_or_else(invalid)?)
+                .map(Value::Varchar)
+                .map_err(|_| invalid())
+        }
+        _ => Err(invalid()),
+    }
 }

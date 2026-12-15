@@ -356,6 +356,8 @@ pub enum OracleFunc {
     NumToDsInterval,
     NumToYmInterval,
     ToClob,
+    RowidEnc,
+    RowidDec,
 }
 
 /// NULL propagation for the CONCAT builtin, fixed at bind time from the
