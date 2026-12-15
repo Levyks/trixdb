@@ -2,7 +2,7 @@
 //! type checking, and subquery capture) with zero storage or executor coupling.
 
 use crate::expr::{ScalarFunc, HierarchyPath, WindowOrderKey};
-use crate::planner::logical::HierarchyExtras;
+use crate::expr::HierarchyExtras;
 use crate::executor::{FetchCount, FetchWindow};
 use trixdb_core::Decimal;
 use std::collections::BTreeMap;

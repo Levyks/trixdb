@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Parser-free typed relational IR, plan properties, and mutation accounting shared across TrixDB"
+description = "Parser-free operator enums, sort specification and subquery port shared across TrixDB"
 
 [dependencies]
 trixdb-core.workspace = true

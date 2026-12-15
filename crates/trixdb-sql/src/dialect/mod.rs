@@ -18,7 +18,7 @@ pub mod oracle;
 
 use trixdb_core::Dialect;
 
-pub use trixdb_ir::NullPlacement;
+use trixdb_ir::NullPlacement;
 
 /// String concatenation NULL behavior.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

@@ -1,6 +1,7 @@
 //! Oracle dialect semantics.
 
-use super::{ConcatMode, DialectSemantics, NullPlacement, UniqueNulls};
+use super::{ConcatMode, DialectSemantics, UniqueNulls};
+use trixdb_ir::NullPlacement;
 use trixdb_core::Dialect;
 
 /// Oracle: NULLs sort last ascending and first descending by default;

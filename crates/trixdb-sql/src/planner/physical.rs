@@ -11,9 +11,9 @@ use crate::executor::{
     MergeJoinExec,
     OperatorLimits, ProjectExec, RownumExec, RownumFilterExec, SemiJoinExec, SetOpExec, SetOpKind,
     SortExec,
-    ScanExec, SortKey, UsingCoalesceExec, VecExec,
+    ScanExec, UsingCoalesceExec, VecExec,
 };
-use crate::expr::{AggregateSpec, BoundExpr};
+use crate::expr::{AggregateSpec, BoundExpr, SortKey};
 use trixdb_core::numeric::NumericDomain;
 use crate::rowstore::{LazyScan, UniqueKey, UniqueProbe};
 
@@ -87,7 +87,7 @@ pub(crate) enum PhysicalPlan {
         nocycle: bool,
         has_prior: bool,
         scan_width: usize,
-        extras: Box<super::logical::HierarchyExtras>,
+        extras: Box<crate::expr::HierarchyExtras>,
         output_schema: Vec<ColumnMeta>,
     },
     MergeJoin {

@@ -44,7 +44,7 @@ pub(crate) struct LogicalQuery {
     pub(crate) locks: Option<LogicalLockSpec>,
 }
 
-pub(crate) use crate::expr::SortKey;
+use crate::expr::SortKey;
 
 /// Subquery captures waiting to be lowered into demand-driven runtime evaluators.
 #[derive(Debug, Clone)]
@@ -114,7 +114,7 @@ pub(crate) struct LogicalConjunct {
     pub(crate) expr: BoundExpr,
 }
 
-pub(crate) use crate::expr::HierarchyExtras;
+use crate::expr::HierarchyExtras;
 
 #[derive(Debug, Clone)]
 pub(crate) enum LogicalPlan {

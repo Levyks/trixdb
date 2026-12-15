@@ -480,7 +480,7 @@ impl RangeBounds {
 }
 
 /// Comparison operators; `<>` never produces a contiguous timestamp range.
-pub use trixdb_ir::CompareOp;
+use trixdb_ir::CompareOp;
 
 /// A constant comparison against the partition timestamp column. The
 /// operator is oriented as `partition_column OP micros`.

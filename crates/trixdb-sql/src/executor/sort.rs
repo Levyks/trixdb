@@ -236,7 +236,7 @@ impl Executor for SetOpExec {
     }
 }
 
-pub use crate::expr::SortKey;
+use crate::expr::SortKey;
 
 /// How many rows of a sorted result `FETCH FIRST` keeps.
 #[derive(Debug, Clone, Copy)]

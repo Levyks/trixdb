@@ -54,8 +54,7 @@ pub(crate) fn lower_query(
     }
 
     if logical.order_by.is_some() || logical.window.is_some() {
-        let order_keys = logical.order_by.take().unwrap_or_default();
-        let keys: Vec<SortKey> = order_keys;
+        let keys: Vec<SortKey> = logical.order_by.take().unwrap_or_default();
         let eliminate = logical.window.is_none()
             && (body.scan_ordering.as_ref().is_some_and(|(ordering, scan_desc)| {
                 keys.len() <= ordering.len()

@@ -47,26 +47,6 @@ impl BinaryOp {
     pub fn is_comparison(self) -> bool {
         self.comparison().is_some()
     }
-
-    /// SQL spelling, for diagnostics.
-    pub fn symbol(self) -> &'static str {
-        match self {
-            Self::Eq => "=",
-            Self::NotEq => "<>",
-            Self::Lt => "<",
-            Self::LtEq => "<=",
-            Self::Gt => ">",
-            Self::GtEq => ">=",
-            Self::And => "AND",
-            Self::Or => "OR",
-            Self::Plus => "+",
-            Self::Minus => "-",
-            Self::Multiply => "*",
-            Self::Divide => "/",
-            Self::Modulo => "%",
-            Self::StringConcat => "||",
-        }
-    }
 }
 
 impl From<CompareOp> for BinaryOp {

@@ -15,8 +15,9 @@ use crate::keyutil::{
     index_key_pk_suffix,
     row_key_for_pk_suffix,
 };
+use trixdb_ir::CompareOp;
 use crate::partition::{
-    CompareOp, TimestampComparison, bounds_from_comparisons, prune_partitions,
+    TimestampComparison, bounds_from_comparisons, prune_partitions,
 };
 
 use super::{decode_scanned_row, decode_scanned_row_into};
