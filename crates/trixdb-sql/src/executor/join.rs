@@ -1,6 +1,6 @@
 //! Nested-loop, indexed nested-loop, merge, and hash join operators.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::VecDeque;
 use std::sync::Arc;
 
 use trixdb_core::{ColumnMeta, DataType, DbError, Row, Value};
@@ -11,7 +11,7 @@ use crate::numeric::{
     NumericDomain, domain_value_cmp,
 };
 use super::{
-    Executor, OperatorLimits, RowBuf, estimate_row_bytes,
+    Executor, FxHashMap, OperatorLimits, RowBuf, estimate_row_bytes,
     key_domains_for_types, coerce_key_row, hash_key_row, key_rows_equal,
 };
 
@@ -513,7 +513,7 @@ impl IndexedNestedLoopExec {
                 && self.key_domains[0] == Some(NumericDomain::Int);
             if single_int_key {
                 let key_index = self.left_keys[0];
-                let mut int_map: HashMap<i64, usize> = HashMap::new();
+                let mut int_map: FxHashMap<i64, usize> = FxHashMap::default();
                 for (position, row) in self.chunk_rows.iter().enumerate() {
                     let key = match &row.values[key_index] {
                         Value::Int64(key) => *key,
@@ -535,7 +535,7 @@ impl IndexedNestedLoopExec {
                     }
                 }
             } else {
-                let mut hash_table: HashMap<u64, Vec<usize>> = HashMap::new();
+                let mut hash_table: FxHashMap<u64, Vec<usize>> = FxHashMap::default();
                 for (position, row) in self.chunk_rows.iter().enumerate() {
                     let key_values: Vec<Value> = self
                         .left_keys
@@ -1308,11 +1308,18 @@ impl Executor for MergeJoinExec {
     }
 }
 
+enum JoinHashIndex {
+    Int(FxHashMap<i64, Vec<usize>>),
+    Str(FxHashMap<String, Vec<usize>>),
+    Generic(FxHashMap<u64, Vec<usize>>),
+}
+
 pub struct HashJoinExec {
     left: Box<dyn Executor>,
     right: Option<Box<dyn Executor>>,
     right_rows: Vec<Row>,
-    hash_table: HashMap<u64, Vec<usize>>,
+    hash_index: JoinHashIndex,
+    exact_bucket_match: bool,
     probe_candidates: Vec<usize>,
     probe_index: usize,
     current_left_present: bool,
@@ -1353,7 +1360,7 @@ impl HashJoinExec {
         let right_width = right.schema().len();
         // One comparison domain per key position, chosen once from the static
         // types of both inputs so hash build and probe always agree.
-        let key_domains = left_keys
+        let key_domains: Vec<Option<NumericDomain>> = left_keys
             .iter()
             .zip(&right_keys)
             .map(|(left_index, right_index)| {
@@ -1369,11 +1376,24 @@ impl HashJoinExec {
             .chain(right.schema())
             .cloned()
             .collect();
+        let hash_index = if left_keys.len() == 1 && key_domains[0] == Some(NumericDomain::Int) {
+            JoinHashIndex::Int(FxHashMap::default())
+        } else if left_keys.len() == 1
+            && key_domains[0].is_none()
+            && matches!(left.schema()[left_keys[0]].data_type, DataType::Varchar { .. })
+            && matches!(right.schema()[right_keys[0]].data_type, DataType::Varchar { .. })
+        {
+            JoinHashIndex::Str(FxHashMap::default())
+        } else {
+            JoinHashIndex::Generic(FxHashMap::default())
+        };
+        let exact_bucket_match = !matches!(hash_index, JoinHashIndex::Generic(_));
         Self {
             left,
             right: Some(right),
             right_rows: Vec::new(),
-            hash_table: HashMap::new(),
+            hash_index,
+            exact_bucket_match,
             probe_candidates: Vec::new(),
             probe_index: 0,
             current_left_present: false,
@@ -1418,19 +1438,51 @@ impl HashJoinExec {
             self.limits
                 .account_row(self.examined, buf.as_row(), "hash join build")?;
             let row_index = self.right_rows.len();
-            let key_values = self
-                .right_keys
-                .iter()
-                .map(|index| buf.values()[*index].clone())
-                .collect::<Vec<_>>();
-            let coerced = coerce_key_row(&key_values, &self.key_domains)?;
-            let has_null_key = coerced.iter().any(Value::is_null);
-            if !has_null_key {
-                let hash = hash_key_row(&coerced, &self.key_domains);
-                self.hash_table.entry(hash).or_default().push(row_index);
+            match &mut self.hash_index {
+                JoinHashIndex::Int(int_map) => {
+                    let col = self.right_keys[0];
+                    match &buf.values()[col] {
+                        Value::Int64(k) => {
+                            int_map.entry(*k).or_default().push(row_index);
+                        }
+                        Value::Null => {}
+                        other => {
+                            return Err(DbError::TypeMismatch(format!(
+                                "comparison domain integer input got {other:?}"
+                            )))
+                        }
+                    }
+                }
+                JoinHashIndex::Str(str_map) => {
+                    let col = self.right_keys[0];
+                    match &buf.values()[col] {
+                        Value::Varchar(s) => {
+                            if let Some(bucket) = str_map.get_mut(s.as_str()) {
+                                bucket.push(row_index);
+                            } else {
+                                str_map.insert(s.clone(), vec![row_index]);
+                            }
+                        }
+                        Value::Null => {}
+                        _ => {}
+                    }
+                }
+                JoinHashIndex::Generic(hash_table) => {
+                    let key_values = self
+                        .right_keys
+                        .iter()
+                        .map(|index| buf.values()[*index].clone())
+                        .collect::<Vec<_>>();
+                    let coerced = coerce_key_row(&key_values, &self.key_domains)?;
+                    let has_null_key = coerced.iter().any(Value::is_null);
+                    if !has_null_key {
+                        let hash = hash_key_row(&coerced, &self.key_domains);
+                        hash_table.entry(hash).or_default().push(row_index);
+                    }
+                    self.right_keys_coerced
+                        .push((!has_null_key).then_some(coerced));
+                }
             }
-            self.right_keys_coerced
-                .push((!has_null_key).then_some(coerced));
             self.right_rows.push(buf.to_row());
         }
         self.matched_right = vec![false; self.right_rows.len()];
@@ -1459,6 +1511,9 @@ impl HashJoinExec {
     }
 
     fn key_matches(&self, right_index: usize) -> bool {
+        if self.exact_bucket_match {
+            return true;
+        }
         let Some(probe) = &self.probe_key_values else {
             return false;
         };
@@ -1480,19 +1535,47 @@ impl HashJoinExec {
         self.probe_index = 0;
         self.probe_key_values = None;
         let left = self.left_scratch.values();
-        let key_values = self
-            .left_keys
-            .iter()
-            .map(|index| left[*index].clone())
-            .collect::<Vec<_>>();
-        let coerced = coerce_key_row(&key_values, &self.key_domains)?;
-        if coerced.iter().any(Value::is_null) {
-            return Ok(());
-        }
-        let hash = hash_key_row(&coerced, &self.key_domains);
-        self.probe_key_values = Some(coerced);
-        if let Some(candidates) = self.hash_table.get(&hash) {
-            self.probe_candidates.extend(candidates.iter().copied());
+        match &self.hash_index {
+            JoinHashIndex::Int(int_map) => {
+                let col = self.left_keys[0];
+                match &left[col] {
+                    Value::Int64(k) => {
+                        if let Some(candidates) = int_map.get(k) {
+                            self.probe_candidates.extend_from_slice(candidates);
+                        }
+                    }
+                    Value::Null => {}
+                    other => {
+                        return Err(DbError::TypeMismatch(format!(
+                            "comparison domain integer input got {other:?}"
+                        )))
+                    }
+                }
+            }
+            JoinHashIndex::Str(str_map) => {
+                let col = self.left_keys[0];
+                if let Value::Varchar(s) = &left[col]
+                    && let Some(candidates) = str_map.get(s.as_str())
+                {
+                    self.probe_candidates.extend_from_slice(candidates);
+                }
+            }
+            JoinHashIndex::Generic(hash_table) => {
+                let key_values = self
+                    .left_keys
+                    .iter()
+                    .map(|index| left[*index].clone())
+                    .collect::<Vec<_>>();
+                let coerced = coerce_key_row(&key_values, &self.key_domains)?;
+                if coerced.iter().any(Value::is_null) {
+                    return Ok(());
+                }
+                let hash = hash_key_row(&coerced, &self.key_domains);
+                self.probe_key_values = Some(coerced);
+                if let Some(candidates) = hash_table.get(&hash) {
+                    self.probe_candidates.extend(candidates.iter().copied());
+                }
+            }
         }
         Ok(())
     }
@@ -1580,7 +1663,7 @@ pub(crate) struct LookupJoinExec {
     keep_unmatched: bool,
     inner_width: usize,
     schema: Vec<ColumnMeta>,
-    cache: HashMap<Vec<u8>, Option<Box<[Value]>>>,
+    cache: FxHashMap<Vec<u8>, Option<Box<[Value]>>>,
     cache_bytes: u64,
     key: Vec<u8>,
     inner: Vec<Value>,
@@ -1609,7 +1692,7 @@ impl LookupJoinExec {
             keep_unmatched,
             inner_width,
             schema,
-            cache: HashMap::new(),
+            cache: FxHashMap::default(),
             cache_bytes: 0,
             key: Vec::new(),
             inner: Vec::new(),

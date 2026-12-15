@@ -242,7 +242,7 @@ pub(crate) struct SemiJoinExec {
     /// would exceed the memory budget.
     fallback: BoundExpr,
     eager: u64,
-    set: Option<std::collections::HashSet<Vec<u8>>>,
+    set: Option<super::FxHashSet<Vec<u8>>>,
     set_has_null: bool,
     key: Vec<u8>,
     limits: OperatorLimits,
@@ -289,7 +289,7 @@ impl SemiJoinExec {
         let Some(mut inner) = self.inner.take() else {
             return Ok(());
         };
-        let mut set = std::collections::HashSet::new();
+        let mut set = super::FxHashSet::default();
         let mut row = RowBuf::with_capacity(self.types.len());
         let mut charged = 0u64;
         let mut read = 0u64;

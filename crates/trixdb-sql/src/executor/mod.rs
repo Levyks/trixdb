@@ -19,6 +19,78 @@ pub use window::*;
 
 use trixdb_core::{ColumnMeta, DataType, DbError, Row, Value};
 
+/// Zero-dependency fast non-cryptographic hasher for internal executor hash
+/// tables and buckets (`HashJoinExec`, `HashAggregateExec`, `SemiJoinExec`,
+/// `DistinctExec`, `SetOpExec`).
+#[derive(Clone, Default)]
+pub(crate) struct FxHasher {
+    hash: u64,
+}
+
+impl FxHasher {
+    const K: u64 = 0x517cc1b727220a95;
+
+    #[inline]
+    fn add(&mut self, word: u64) {
+        self.hash = (self.hash.rotate_left(5) ^ word).wrapping_mul(Self::K);
+    }
+}
+
+impl std::hash::Hasher for FxHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.hash
+    }
+
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        let mut i = 0;
+        while i + 8 <= bytes.len() {
+            let word = u64::from_ne_bytes(bytes[i..i + 8].try_into().unwrap());
+            self.add(word);
+            i += 8;
+        }
+        if i + 4 <= bytes.len() {
+            let word = u32::from_ne_bytes(bytes[i..i + 4].try_into().unwrap());
+            self.add(u64::from(word));
+            i += 4;
+        }
+        while i < bytes.len() {
+            self.add(u64::from(bytes[i]));
+            i += 1;
+        }
+    }
+
+    #[inline]
+    fn write_u8(&mut self, i: u8) {
+        self.add(u64::from(i));
+    }
+    #[inline]
+    fn write_u16(&mut self, i: u16) {
+        self.add(u64::from(i));
+    }
+    #[inline]
+    fn write_u32(&mut self, i: u32) {
+        self.add(u64::from(i));
+    }
+    #[inline]
+    fn write_u64(&mut self, i: u64) {
+        self.add(i);
+    }
+    #[inline]
+    fn write_usize(&mut self, i: usize) {
+        self.add(i as u64);
+    }
+    #[inline]
+    fn write_i64(&mut self, i: i64) {
+        self.add(i as u64);
+    }
+}
+
+pub(crate) type FxBuildHasher = std::hash::BuildHasherDefault<FxHasher>;
+pub(crate) type FxHashMap<K, V> = std::collections::HashMap<K, V, FxBuildHasher>;
+pub(crate) type FxHashSet<T> = std::collections::HashSet<T, FxBuildHasher>;
+
 use crate::expr::BoundExpr;
 use crate::numeric::{
     NumericDomain, coerce_key_value, domain_value_eq, domain_value_hash,
@@ -284,7 +356,7 @@ pub(super) fn hash_key_position(
 
 pub(super) fn hash_key_row(values: &[Value], domains: &[Option<NumericDomain>]) -> u64 {
     use std::hash::{Hash, Hasher};
-    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    let mut hasher = FxHasher::default();
     values.len().hash(&mut hasher);
     for (value, domain) in values.iter().zip(domains.iter().copied()) {
         hash_key_position(value, domain, &mut hasher);

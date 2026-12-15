@@ -7,14 +7,14 @@ use trixdb_core::{Decimal, ColumnMeta, DbError, Row, Value};
 use crate::expr::BoundExpr;
 use crate::numeric::NumericDomain;
 use super::{
-    Executor, OperatorLimits, RowBuf, estimate_row_bytes,
-    key_domains_for_types, coerce_key_row, key_rows_equal,
+    Executor, FxHashMap, OperatorLimits, RowBuf, estimate_row_bytes,
+    key_domains_for_types, coerce_key_row, hash_key_row, key_rows_equal,
 };
 
 pub struct DistinctExec {
     input: Box<dyn Executor>,
-    seen: Vec<Row>,
     seen_keys: Vec<Vec<Value>>,
+    seen_buckets: FxHashMap<u64, Vec<usize>>,
     key_domains: Vec<Option<NumericDomain>>,
     distinct_width: Option<usize>,
     limits: OperatorLimits,
@@ -26,8 +26,8 @@ impl DistinctExec {
         let key_domains = key_domains_for_types(input.schema().iter().map(|c| &c.data_type));
         Self {
             input,
-            seen: Vec::new(),
             seen_keys: Vec::new(),
+            seen_buckets: FxHashMap::default(),
             key_domains,
             distinct_width: None,
             limits: OperatorLimits::default(),
@@ -39,8 +39,8 @@ impl DistinctExec {
         let key_domains = key_domains_for_types(input.schema().iter().map(|c| &c.data_type));
         Self {
             input,
-            seen: Vec::new(),
             seen_keys: Vec::new(),
+            seen_buckets: FxHashMap::default(),
             key_domains,
             distinct_width: Some(width),
             limits: OperatorLimits::default(),
@@ -70,16 +70,19 @@ impl Executor for DistinctExec {
             let width = self.distinct_width.unwrap_or(out.values().len());
             let domains = &self.key_domains[..width];
             let key = coerce_key_row(&out.values()[..width], domains)?;
-            let duplicate = self
-                .seen_keys
-                .iter()
-                .any(|seen| key_rows_equal(seen, &key, domains));
+            let hash = hash_key_row(&key, domains);
+            let duplicate = self.seen_buckets.get(&hash).is_some_and(|bucket| {
+                bucket
+                    .iter()
+                    .any(|&idx| key_rows_equal(&self.seen_keys[idx], &key, domains))
+            });
             if !duplicate {
                 let retained = estimate_row_bytes(out.as_row())
                     + key.iter().map(|v| estimate_row_bytes(&Row::new(vec![v.clone()]))).sum::<u64>();
                 self.limits.charge_workspace(retained, "distinct")?;
-                self.seen.push(out.to_row());
+                let idx = self.seen_keys.len();
                 self.seen_keys.push(key);
+                self.seen_buckets.entry(hash).or_default().push(idx);
                 return Ok(true);
             }
         }
@@ -111,7 +114,9 @@ pub struct SetOpExec {
     right: Option<Box<dyn Executor>>,
     schema: Vec<ColumnMeta>,
     right_keys: Vec<Vec<Value>>,
+    right_buckets: FxHashMap<u64, Vec<usize>>,
     seen_left: Vec<Vec<Value>>,
+    left_buckets: FxHashMap<u64, Vec<usize>>,
     key_domains: Vec<Option<NumericDomain>>,
     right_done: bool,
     limits: OperatorLimits,
@@ -132,7 +137,9 @@ impl SetOpExec {
             right: Some(right),
             schema,
             right_keys: Vec::new(),
+            right_buckets: FxHashMap::default(),
             seen_left: Vec::new(),
+            left_buckets: FxHashMap::default(),
             key_domains,
             right_done: false,
             limits: OperatorLimits::default(),
@@ -154,17 +161,21 @@ impl SetOpExec {
             self.examined += 1;
             self.limits.poll_cancel(self.examined)?;
             let key = coerce_key_row(right_buf.values(), &self.key_domains)?;
-            let duplicate = self
-                .right_keys
-                .iter()
-                .any(|seen| key_rows_equal(seen, &key, &self.key_domains));
+            let hash = hash_key_row(&key, &self.key_domains);
+            let duplicate = self.right_buckets.get(&hash).is_some_and(|bucket| {
+                bucket
+                    .iter()
+                    .any(|&idx| key_rows_equal(&self.right_keys[idx], &key, &self.key_domains))
+            });
             if !duplicate {
                 let retained: u64 = key
                     .iter()
                     .map(|v| estimate_row_bytes(&Row::new(vec![v.clone()])))
                     .sum();
                 self.limits.charge_workspace(retained, "set operation")?;
+                let idx = self.right_keys.len();
                 self.right_keys.push(key);
+                self.right_buckets.entry(hash).or_default().push(idx);
             }
         }
         self.right_done = true;
@@ -188,17 +199,19 @@ impl Executor for SetOpExec {
             self.examined += 1;
             self.limits.poll_cancel(self.examined)?;
             let key = coerce_key_row(out.values(), &self.key_domains)?;
-            if self
-                .seen_left
-                .iter()
-                .any(|seen| key_rows_equal(seen, &key, &self.key_domains))
-            {
+            let hash = hash_key_row(&key, &self.key_domains);
+            if self.left_buckets.get(&hash).is_some_and(|bucket| {
+                bucket
+                    .iter()
+                    .any(|&idx| key_rows_equal(&self.seen_left[idx], &key, &self.key_domains))
+            }) {
                 continue;
             }
-            let member = self
-                .right_keys
-                .iter()
-                .any(|right| key_rows_equal(right, &key, &self.key_domains));
+            let member = self.right_buckets.get(&hash).is_some_and(|bucket| {
+                bucket
+                    .iter()
+                    .any(|&idx| key_rows_equal(&self.right_keys[idx], &key, &self.key_domains))
+            });
             let emit = match self.kind {
                 SetOpKind::Intersect => member,
                 SetOpKind::Except => !member,
@@ -209,12 +222,16 @@ impl Executor for SetOpExec {
                     .map(|v| estimate_row_bytes(&Row::new(vec![v.clone()])))
                     .sum();
                 self.limits.charge_workspace(retained, "set operation")?;
+                let idx = self.seen_left.len();
                 self.seen_left.push(key);
+                self.left_buckets.entry(hash).or_default().push(idx);
                 return Ok(true);
             }
             // Non-emitted rows still count as seen for dedupe: Oracle's
             // distinct semantics are about the key, not the emission.
+            let idx = self.seen_left.len();
             self.seen_left.push(key);
+            self.left_buckets.entry(hash).or_default().push(idx);
         }
         Ok(false)
     }

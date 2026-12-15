@@ -1,8 +1,8 @@
 //! Hash aggregation execution operator.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::VecDeque;
 
-use trixdb_core::{ColumnMeta, DbError, Row, Value};
+use trixdb_core::{ColumnMeta, DataType, DbError, Row, Value};
 
 use crate::expr::{AggregateFunc, AggregateSpec, OrderedAggregate, BoundExpr};
 use crate::numeric::{
@@ -10,8 +10,8 @@ use crate::numeric::{
 };
 use crate::values::{NumericOp, numeric_binary};
 use super::{
-    Executor, OperatorLimits, RowBuf, estimate_row_bytes, coerce_key_row, hash_key_row, hash_key_position, key_position_eq,
-    key_rows_equal, collect_expr_columns,
+    Executor, FxHashMap, FxHasher, OperatorLimits, RowBuf, estimate_row_bytes, coerce_key_row,
+    hash_key_row, hash_key_position, key_position_eq, key_rows_equal, collect_expr_columns,
 };
 
 pub struct HashAggregateExec {
@@ -211,13 +211,27 @@ impl HashAggregateExec {
         };
 
         let mut groups: Vec<(Vec<Value>, Row, Vec<AggState>)> = Vec::new();
-        // Single exact-integer key specialization: typed map plus a separate
-        // NULL slot, no per-row key vector, coercion or Value hashing (P3.2).
+        // Single exact-integer / exact-string key specializations: typed map
+        // plus a separate NULL slot, no per-row key vector, coercion or Value
+        // hashing on hot GROUP BY paths (P3.2 / Goal 3).
         let single_int_key = self.group_exprs.len() == 1
             && self.key_domains[0] == Some(NumericDomain::Int);
-        let mut int_map: HashMap<i64, usize> = HashMap::new();
-        let mut int_null_group: Option<usize> = None;
-        let mut hash_table: HashMap<u64, Vec<usize>> = HashMap::new();
+        let single_str_key = !single_int_key
+            && self.group_exprs.len() == 1
+            && self.key_domains[0].is_none()
+            && matches!(self.group_exprs[0].data_type(), DataType::Varchar { .. });
+        let single_key_col = if single_int_key || single_str_key {
+            match &self.group_exprs[0] {
+                BoundExpr::Column { index, .. } => Some(*index),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        let mut int_map: FxHashMap<i64, usize> = FxHashMap::default();
+        let mut str_map: FxHashMap<String, usize> = FxHashMap::default();
+        let mut null_group: Option<usize> = None;
+        let mut hash_table: FxHashMap<u64, Vec<usize>> = FxHashMap::default();
         let mut row_count = 0usize;
         let group_exprs = &self.group_exprs;
         let key_domains = &self.key_domains;
@@ -244,14 +258,25 @@ impl HashAggregateExec {
             row_count += 1;
             limits.poll_cancel(row_count as u64)?;
             let index = if single_int_key {
-                let value = group_exprs[0].eval(row, None)?;
-                let int_key = match value {
-                    Value::Int64(key) => Some(key),
-                    Value::Null => None,
-                    other => {
-                        return Err(DbError::TypeMismatch(format!(
-                            "comparison domain integer input got {other:?}"
-                        )))
+                let int_key = if let Some(col_idx) = single_key_col {
+                    match &row.values[col_idx] {
+                        Value::Int64(key) => Some(*key),
+                        Value::Null => None,
+                        other => {
+                            return Err(DbError::TypeMismatch(format!(
+                                "comparison domain integer input got {other:?}"
+                            )))
+                        }
+                    }
+                } else {
+                    match group_exprs[0].eval(row, None)? {
+                        Value::Int64(key) => Some(key),
+                        Value::Null => None,
+                        other => {
+                            return Err(DbError::TypeMismatch(format!(
+                                "comparison domain integer input got {other:?}"
+                            )))
+                        }
                     }
                 };
                 match int_key {
@@ -270,7 +295,7 @@ impl HashAggregateExec {
                             index
                         }
                     },
-                    None => match int_null_group {
+                    None => match null_group {
                         Some(index) => index,
                         None => {
                             let index = groups.len();
@@ -281,10 +306,77 @@ impl HashAggregateExec {
                                 representative,
                                 aggregates.iter().map(AggState::new).collect(),
                             ));
-                            int_null_group = Some(index);
+                            null_group = Some(index);
                             index
                         }
                     },
+                }
+            } else if single_str_key {
+                let eval_holder;
+                let value_ref = if let Some(col_idx) = single_key_col {
+                    &row.values[col_idx]
+                } else {
+                    eval_holder = group_exprs[0].eval(row, None)?;
+                    &eval_holder
+                };
+                match value_ref {
+                    Value::Varchar(s) => match str_map.get(s.as_str()) {
+                        Some(index) => *index,
+                        None => {
+                            let index = groups.len();
+                            let representative = mask_row(row);
+                            let owned_key = Value::Varchar(s.clone());
+                            charge_group(limits, std::slice::from_ref(&owned_key), &representative, aggregates.len())?;
+                            groups.push((
+                                vec![owned_key],
+                                representative,
+                                aggregates.iter().map(AggState::new).collect(),
+                            ));
+                            str_map.insert(s.clone(), index);
+                            index
+                        }
+                    },
+                    Value::Null => match null_group {
+                        Some(index) => index,
+                        None => {
+                            let index = groups.len();
+                            let representative = mask_row(row);
+                            charge_group(limits, &[Value::Null], &representative, aggregates.len())?;
+                            groups.push((
+                                vec![Value::Null],
+                                representative,
+                                aggregates.iter().map(AggState::new).collect(),
+                            ));
+                            null_group = Some(index);
+                            index
+                        }
+                    },
+                    other => {
+                        let key = vec![other.clone()];
+                        let hash = hash_key_row(&key, key_domains);
+                        let group_index = hash_table.get(&hash).and_then(|candidates| {
+                            candidates.iter().copied().find(|index| {
+                                groups
+                                    .get(*index)
+                                    .is_some_and(|(existing, _, _)| key_rows_equal(existing, &key, key_domains))
+                            })
+                        });
+                        match group_index {
+                            Some(index) => index,
+                            None => {
+                                let index = groups.len();
+                                let representative = mask_row(row);
+                                charge_group(limits, &key, &representative, aggregates.len())?;
+                                groups.push((
+                                    key,
+                                    representative,
+                                    aggregates.iter().map(AggState::new).collect(),
+                                ));
+                                hash_table.entry(hash).or_default().push(index);
+                                index
+                            }
+                        }
+                    }
                 }
             } else {
                 key_scratch.clear();
@@ -405,7 +497,7 @@ pub(super) struct AggState {
     /// seen value, so DISTINCT aggregation is no longer quadratic in the
     /// distinct count. Equality semantics are exactly the linear scan's —
     /// the bucket is a lookup hint, never the decision.
-    distinct_buckets: HashMap<u64, Vec<usize>>,
+    distinct_buckets: FxHashMap<u64, Vec<usize>>,
     /// Order-sensitive aggregates keep their non-null inputs, each with its
     /// `WITHIN GROUP` key values.
     ordered: Option<Box<OrderedState>>,
@@ -496,7 +588,7 @@ impl AggState {
             input_column,
             sum_int: None,
             distinct_seen: Vec::new(),
-            distinct_buckets: HashMap::new(),
+            distinct_buckets: FxHashMap::default(),
             ordered: spec.ordered.as_deref().map(|ordered| {
                 Box::new(OrderedState {
                     spec: ordered.clone(),
@@ -525,7 +617,7 @@ impl AggState {
                 .and_then(|arg| NumericDomain::for_type(&arg.data_type()));
             let identity = coerce_key_value(value.clone(), domain)?;
             use std::hash::Hasher;
-            let mut hasher = std::collections::hash_map::DefaultHasher::new();
+            let mut hasher = FxHasher::default();
             hash_key_position(&identity, domain, &mut hasher);
             let hash = hasher.finish();
             let bucket = self.distinct_buckets.entry(hash).or_default();
