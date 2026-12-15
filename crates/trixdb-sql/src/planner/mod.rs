@@ -117,6 +117,19 @@ pub struct CteRows {
 }
 
 impl<'a, 't> ReadContext<'a, 't> {
+    /// This context planning a body that correlates against `outer`.
+    pub(crate) fn with_subquery_outer<'b>(
+        &'b self,
+        outer: Option<(crate::expr::Scope, Option<std::sync::Arc<Vec<Value>>>)>,
+    ) -> ReadContext<'b, 't>
+    where
+        'a: 'b,
+    {
+        let mut context = self.with_cte_rows(self.cte_rows);
+        context.subquery_outer = outer;
+        context
+    }
+
     /// This context with another set of recursive `WITH` results.
     fn with_cte_rows<'b>(&self, cte_rows: &'b [CteRows]) -> ReadContext<'b, 't>
     where

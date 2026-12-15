@@ -1,4 +1,3 @@
-ansi_joins::lateral_join  # LATERAL derived tables are not implemented
 ansi_joins::natural_join  # Oracle refuses a qualified NATURAL JOIN column (ORA-25155); TrixDB accepts it
 binds::named_bind_reused_twice  # tns only: the listener renumbers placeholders, so an unaliased heading reads :1+:1
 data_dictionary::all_triggers_reports_timing_event_action_type  # row and INSTEAD OF triggers are not implemented (CREATE TRIGGER is rejected)

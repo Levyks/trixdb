@@ -1,4 +1,3 @@
-ansi_joins::lateral_join  # [oracle] corpus disagrees with Oracle: expected rows:
 ansi_joins::natural_join  # [memory] outcome differs: want ORA-25155 at Execute: ORA-25155: column used in NATURAL join cannot have qualifier
 ansi_setops::except  # [oracle] corpus disagrees with Oracle: expected rows:
 binds::date_bind_roundtrip  # [memory] columns differ: want [(":1", "DATE")] got [(":1", "TIMESTAMP")]

@@ -683,3 +683,40 @@ fn keep_dense_rank_aggregates() {
     assert!(rows[0][3].contains('1'), "{rows:?}");
     assert!(rows[1][1].contains('9'), "{rows:?}");
 }
+
+/// LATERAL re-plans the subquery per left row: aggregates, top-N per row,
+/// LEFT padding when it yields nothing, and an ON condition.
+#[test]
+fn lateral_joins_correlate_per_row() {
+    let engine = Engine::in_memory().unwrap();
+    let mut session = engine.session(SessionConfig::oracle());
+    run(&mut session, "CREATE TABLE lt_c (id NUMBER PRIMARY KEY, name VARCHAR2(8))");
+    run(&mut session, "CREATE TABLE lt_o (id NUMBER PRIMARY KEY, c NUMBER, amt NUMBER)");
+    for row in ["(1, 'ann')", "(2, 'bob')", "(3, 'cy')"] {
+        run(&mut session, &format!("INSERT INTO lt_c VALUES {row}"));
+    }
+    for row in ["(1, 1, 5)", "(2, 1, 9)", "(3, 1, 7)", "(4, 2, 4)"] {
+        run(&mut session, &format!("INSERT INTO lt_o VALUES {row}"));
+    }
+    let top2 = query(
+        &mut session,
+        "SELECT c.name, x.amt FROM lt_c c CROSS JOIN LATERAL \
+         (SELECT amt FROM lt_o o WHERE o.c = c.id ORDER BY amt DESC FETCH FIRST 2 ROWS ONLY) x \
+         ORDER BY c.name, x.amt DESC",
+    );
+    assert_eq!(top2.len(), 3, "ann has two, bob one, cy none: {top2:?}");
+    assert!(top2[0][1].contains('9') && top2[1][1].contains('7') && top2[2][1].contains('4'));
+    let padded = query(
+        &mut session,
+        "SELECT c.name, x.amt FROM lt_c c LEFT JOIN LATERAL \
+         (SELECT MAX(amt) amt FROM lt_o o WHERE o.c = c.id) x ON 1 = 1 ORDER BY c.name",
+    );
+    assert_eq!(padded.len(), 3, "{padded:?}");
+    assert_eq!(padded[2][1], "NULL");
+    let filtered = query(
+        &mut session,
+        "SELECT c.name FROM lt_c c LEFT JOIN LATERAL \
+         (SELECT amt FROM lt_o o WHERE o.c = c.id) x ON x.amt > 6 ORDER BY c.name",
+    );
+    assert_eq!(filtered.len(), 4, "ann x2, bob padded, cy padded: {filtered:?}");
+}

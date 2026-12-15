@@ -1546,8 +1546,11 @@ fn bind_table_with_joins<'t>(
     else {
         return Ok(None);
     };
+    let no_constraint = JoinConstraint::None;
     for join in &table.joins {
         let (join_type, constraint) = match &join.join_operator {
+            JoinOperator::CrossApply => (JoinType::Cross, &no_constraint),
+            JoinOperator::OuterApply => (JoinType::Left, &no_constraint),
             JoinOperator::Join(constraint) | JoinOperator::Inner(constraint) => {
                 (JoinType::Inner, constraint)
             }
@@ -1565,6 +1568,21 @@ fn bind_table_with_joins<'t>(
                 )));
             }
         };
+        if let TableFactor::Derived {
+            lateral: true,
+            subquery,
+            alias,
+            ..
+        } = &join.relation
+        {
+            let Some(joined) =
+                bind_lateral_join(left, subquery, alias.as_ref(), join_type, constraint, ctx, binder)?
+            else {
+                return Ok(None);
+            };
+            left = joined;
+            continue;
+        }
         let right_candidate =
             bind_right_join_candidate(&left.scope, &join.relation, constraint, join_type, ctx, binder);
         let Some(right) = bind_table_factor(
@@ -1692,6 +1710,145 @@ fn bind_table_with_joins<'t>(
         };
     }
     Ok(Some(left))
+}
+
+/// `left JOIN LATERAL (subquery) alias`: the subquery is re-planned for each
+/// left row with that row's values substituted for its outer references,
+/// the engine's correlated-subquery mechanism. The left side is read in
+/// full while planning, as a recursive `WITH` is, so the result is a
+/// materialized relation.
+fn bind_lateral_join<'t>(
+    left: BoundRelation,
+    subquery: &Query,
+    alias: Option<&sqlparser::ast::TableAlias>,
+    join_type: JoinType,
+    constraint: &JoinConstraint,
+    ctx: &ReadContext<'_, 't>,
+    binder: &mut Binder<'_>,
+) -> Result<Option<BoundRelation>, DbError> {
+    if binder.defer_binds {
+        binder.template_uncacheable = true;
+        return Ok(None);
+    }
+    if !matches!(join_type, JoinType::Inner | JoinType::Cross | JoinType::Left) {
+        return Err(DbError::Unsupported(
+            "LATERAL supports only INNER, CROSS and LEFT joins".into(),
+        ));
+    }
+    let dialect = ctx.config.dialect;
+    // The shape of the subquery's rows, from a probe bind against the left scope.
+    let used_outer = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let mut probe_ctx = ctx.with_subquery_outer(Some((left.scope.clone(), None)));
+    probe_ctx.explain_only = true;
+    probe_ctx.outer_used_out = Some(used_outer);
+    let usage = analyze_query_column_usage(subquery, dialect);
+    let probe = bind_query_impl(subquery, &probe_ctx, &usage, false)?
+        .ok_or_else(|| DbError::Internal("LATERAL probe produced no plan".into()))?;
+    let mut right_schema = probe.output_schema.clone();
+    if let Some(alias) = alias
+        && !alias.columns.is_empty()
+    {
+        if alias.columns.len() != right_schema.len() {
+            return Err(DbError::Oracle {
+                code: 32038,
+                message: "number of column names does not match the query".into(),
+            });
+        }
+        for (column, name) in right_schema.iter_mut().zip(&alias.columns) {
+            column.name = normalize_ident(&name.name, dialect);
+        }
+    }
+    let qualifier = alias.map(|alias| normalize_ident(&alias.name, dialect));
+    let mut right_scope = Scope::default();
+    for column in &right_schema {
+        right_scope.columns.push(ScopeColumn::new(
+            normalize_derived_column_name(&column.name, dialect),
+            qualifier.clone(),
+            column.data_type.clone(),
+            false,
+        ));
+    }
+    let right_width = right_scope.columns.len();
+    let left_width = left.scope.columns.len();
+    let merged_scope = left.scope.merge(&right_scope);
+    let predicate = match constraint {
+        JoinConstraint::On(expr) => Some(binder.bind(expr, &merged_scope)?),
+        JoinConstraint::None => None,
+        _ => {
+            return Err(DbError::Unsupported(
+                "LATERAL joins take ON or no condition".into(),
+            ));
+        }
+    };
+
+    // Read the left side.
+    let width = left.scope.columns.len();
+    let projection = (0..width)
+        .map(|index| binder.column_read(index, left.scope.columns[index].data_type.clone()))
+        .collect();
+    let logical = LogicalQuery {
+        body: Box::new(left.plan),
+        order_by: None,
+        carry_input_for_order: false,
+        output_schema: left.output_schema.clone(),
+        projection,
+        limit: None,
+        offset: 0,
+        window: None,
+        deferred_projection: None,
+        used_outer: false,
+        locks: None,
+    };
+    let all_columns = QueryColumnUsage {
+        all_columns: true,
+        ..QueryColumnUsage::default()
+    };
+    let optimized = super::optimize::optimize_logical(logical);
+    let physical = super::access_path::lower_query(optimized, ctx, &all_columns)?;
+    let mut left_exec = super::physical::build_query_executor(physical, ctx)?.exec;
+    let mut left_rows = Vec::new();
+    while let Some(row) = left_exec.next_row()? {
+        ctx.cancel.check()?;
+        left_rows.push(row);
+    }
+
+    let mut joined = Vec::new();
+    for left_row in left_rows {
+        ctx.cancel.check()?;
+        let outer = std::sync::Arc::new(left_row.values.clone());
+        let row_ctx = ctx.with_subquery_outer(Some((left.scope.clone(), Some(outer))));
+        let (_, right_rows) = super::collect_planned(subquery, &row_ctx)?;
+        let mut matched = false;
+        for right_row in right_rows {
+            let mut values = left_row.values.clone();
+            values.extend(right_row.values);
+            let row = Row::new(values);
+            let keep = match &predicate {
+                Some(predicate) => predicate.eval(&row, None)?.truthy() == Some(true),
+                None => true,
+            };
+            if keep {
+                matched = true;
+                joined.push(row);
+            }
+        }
+        if !matched && join_type == JoinType::Left {
+            let mut values = left_row.values.clone();
+            values.extend(std::iter::repeat_n(Value::Null, right_width));
+            joined.push(Row::new(values));
+        }
+    }
+    debug_assert_eq!(merged_scope.columns.len(), left_width + right_width);
+    let output_schema = merged_scope.column_meta(true);
+    Ok(Some(BoundRelation {
+        plan: LogicalPlan::Materialized {
+            rows: std::sync::Arc::new(joined),
+            output_schema: output_schema.clone(),
+        },
+        scope: merged_scope,
+        filter: None,
+        output_schema,
+    }))
 }
 
 fn build_using_predicate(
@@ -1883,7 +2040,7 @@ fn bind_table_factor<'t>(
     {
         if *lateral {
             return Err(DbError::Unsupported(
-                "LATERAL derived tables are not supported".into(),
+                "LATERAL is only supported as the right side of a join".into(),
             ));
         }
         let qualifier = alias
