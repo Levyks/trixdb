@@ -18,6 +18,7 @@ pub(crate) mod logical;
 pub(crate) mod optimize;
 pub(crate) mod physical;
 mod recursive;
+mod pivot;
 pub(crate) mod rewrite;
 pub(crate) mod subquery;
 

@@ -153,3 +153,35 @@ fn fetch_first_with_ties_and_percent() {
         ["2"]
     );
 }
+
+#[test]
+fn pivot_and_unpivot() {
+    let (_engine, mut s) = session();
+    assert_eq!(
+        rows(
+            &mut s,
+            "SELECT * FROM (SELECT mgr, id FROM emp WHERE mgr IS NOT NULL) \
+             PIVOT (SUM(id) AS s, COUNT(*) AS n FOR mgr IN (1 AS a, 2))"
+        ),
+        ["6|2|3|1"]
+    );
+    s.execute("CREATE TABLE wide (who VARCHAR2(5), m NUMBER, s NUMBER)", &[])
+        .unwrap();
+    s.execute("INSERT INTO wide VALUES ('Zoe', NULL, 42)", &[])
+        .unwrap();
+    let unpivot = "FROM wide UNPIVOT %N (score FOR subject IN (m AS 'MATH', s))";
+    assert_eq!(
+        rows(&mut s, &format!("SELECT * {}", unpivot.replace("%N", ""))),
+        ["Zoe|S|42"]
+    );
+    assert_eq!(
+        rows(
+            &mut s,
+            &format!(
+                "SELECT subject, score {} ORDER BY subject",
+                unpivot.replace("%N", "INCLUDE NULLS")
+            )
+        ),
+        ["MATH|-", "S|42"]
+    );
+}

@@ -1781,6 +1781,9 @@ fn bind_table_factor<'t>(
     mode: ScanSelectionMode,
     column_usage: &QueryColumnUsage,
 ) -> Result<BoundRelation, DbError> {
+    if let Some(derived) = super::pivot::lower(factor, ctx)? {
+        return bind_table_factor(&derived, ctx, binder, selection, mode, column_usage);
+    }
     if let TableFactor::Derived {
         subquery,
         alias,
