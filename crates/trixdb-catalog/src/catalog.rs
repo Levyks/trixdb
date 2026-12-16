@@ -39,10 +39,7 @@ const META_TABLE_EXT_CATALOG: u8 = 0x21;
 /// Key layout: [0x22, kind, schema..., 0, name...], Value: the source text.
 const META_PROGRAM_UNIT_CATALOG: u8 = 0x22;
 
-pub use crate::creation::{
-    BindSettings, CreationContext, Definition, DefinitionKind, Dependency, DependencyKind,
-    RightsPolicy,
-};
+pub use crate::creation::{BindSettings, CompiledSlot, CreationContext, RightsPolicy};
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ColumnDef {
@@ -363,30 +360,11 @@ pub struct ViewDef {
     /// text re-parses and re-binds against this context at every use, never
     /// the caller's dialect.
     pub creation: crate::creation::CreationContext,
-    /// Recorded dependency identities/versions for dropped/recreated object
-    /// invalidation (G13.B). Legacy views decode with no recorded edges.
-    #[serde(default)]
-    pub references: Arc<[crate::creation::Dependency]>,
 }
 
 impl ViewDef {
     pub fn qualified_name(&self) -> String {
         format!("{}.{}", self.schema, self.name)
-    }
-
-    /// Validate recorded view dependencies against `catalog` (G13.B).
-    pub fn validate_dependencies(&self, catalog: &CatalogState) -> Result<(), DbError> {
-        for reference in self.references.iter() {
-            if !reference.is_valid(catalog) {
-                return Err(DbError::InvalidObject(format!(
-                    "{} has errors: referenced {}.{} changed, was dropped or was recreated",
-                    self.qualified_name(),
-                    reference.target_schema,
-                    reference.target_name
-                )));
-            }
-        }
-        Ok(())
     }
 
     /// The declared spelling when captured, else the canonical key.
@@ -497,44 +475,17 @@ pub struct ProgramUnitDef {
     pub name: String,
     pub kind: ProgramUnitKind,
     pub source: String,
-    /// Stable definition identity (G13.A).
-    pub id: u64,
     /// Captured creation language/schema/settings (G13.A).
     pub creation: crate::creation::CreationContext,
     /// Effective rights policy (`AUTHID`); triggers are always definer rights.
     pub rights: crate::creation::RightsPolicy,
-    /// Stable owner/principal id at creation (G13.A). Zero for legacy units
-    /// or schemas without a registered namespace identity.
+    /// Principal id of the owning user at creation, so a user dropped and
+    /// recreated under the same name is not the definer. Zero for legacy units
+    /// and for owners without a principal record (the embedded owner).
     pub owner_id: u64,
-    /// Revision counter incremented on every CREATE OR REPLACE (G13.B).
-    pub version: u64,
-    /// Recorded dependencies used to validate and invalidate compiled code.
-    pub references: Arc<[crate::creation::Dependency]>,
-}
-
-impl ProgramUnitDef {
-    pub fn definition_kind(&self) -> crate::creation::DefinitionKind {
-        use crate::creation::DefinitionKind;
-        use ProgramUnitKind as Kind;
-        match self.kind {
-            Kind::Procedure => DefinitionKind::Procedure,
-            Kind::Function => DefinitionKind::Function,
-            Kind::PackageSpec | Kind::PackageBody => DefinitionKind::Package,
-            Kind::Trigger => DefinitionKind::Trigger,
-        }
-    }
-
-    pub fn definition(&self) -> crate::creation::Definition {
-        crate::creation::Definition {
-            id: self.id,
-            kind: self.definition_kind(),
-            source: Arc::from(self.source.as_str()),
-            creation: self.creation.clone(),
-            rights: self.rights,
-            owner_id: self.owner_id,
-            references: Arc::clone(&self.references),
-        }
-    }
+    /// The interpreter's compiled form of `source`.
+    #[serde(skip)]
+    pub compiled: crate::creation::CompiledSlot,
 }
 
 /// Persistent definition of an Oracle synonym (`CREATE SYNONYM`).
@@ -746,6 +697,13 @@ impl CatalogState {
         self.tables
             .get(&(schema.to_string(), name.to_string()))
             .cloned()
+    }
+
+    /// Find a table by its stable catalog identity. Physical program
+    /// operators carry table ids, so execution resolves them against the
+    /// pinned cut through this lookup rather than trusting a name.
+    pub fn table_by_id(&self, id: u32) -> Option<Arc<TableDef>> {
+        self.tables.values().find(|table| table.id == id).cloned()
     }
 
     /// Stable user id for a registered namespace, if present.

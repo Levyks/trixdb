@@ -7,7 +7,12 @@ pub use trixdb_catalog::CreationContext;
 /// binding-only [`SessionConfig`] from a persisted [`CreationContext`] (T3).
 pub trait CreationContextExt {
     fn capture(config: &SessionConfig) -> Self;
+    /// For text whose value is stored or constrains stored data: every
+    /// setting is the captured one.
     fn binding_config(&self) -> SessionConfig;
+    /// For defaults and views: the captured language and name scope, with the
+    /// caller's identity, formats and time zone.
+    fn caller_binding_config(&self, caller: &SessionConfig) -> SessionConfig;
 }
 
 impl CreationContextExt for CreationContext {
@@ -41,6 +46,18 @@ impl CreationContextExt for CreationContext {
             row_count: -1,
             operator_budget_bytes: 1 << 30,
             routine_package: None,
+        }
+    }
+
+    fn caller_binding_config(&self, caller: &SessionConfig) -> SessionConfig {
+        SessionConfig {
+            user: caller.user.clone(),
+            date_format: caller.date_format.clone(),
+            timestamp_format: caller.timestamp_format.clone(),
+            time_zone_minutes: caller.time_zone_minutes,
+            time_zone_region: caller.time_zone_region.clone(),
+            session_params: caller.session_params.clone(),
+            ..self.binding_config()
         }
     }
 }

@@ -1,35 +1,13 @@
-//! MySQL-only builtin function names, lookup and signatures (G14.B).
+//! MySQL-only builtin function names, lookup and arity (G14.B).
 //!
-//! The frontend owns which spellings exist, their arity and their evaluation
-//! policy. The engine keeps the typed evaluator for the closed [`Basic`]
+//! The frontend owns which spellings exist and their arity. The engine keeps the typed evaluator for the closed [`Basic`]
 //! operation set so the shared expression evaluator stays dialect-free.
 
-/// Evaluation metadata shared by frontend function registries.
+/// Accepted argument counts of a frontend builtin.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct FunctionSignature {
+pub struct Arity {
     pub min_args: usize,
     pub max_args: usize,
-    /// Arguments are evaluated eagerly in source order.
-    pub strict_args: bool,
-    /// Same inputs/clock yield the same result.
-    pub deterministic: bool,
-    /// Reads the statement clock.
-    pub reads_clock: bool,
-    /// May raise/write outside pure value production.
-    pub has_effects: bool,
-}
-
-impl FunctionSignature {
-    pub const fn pure(min_args: usize, max_args: usize) -> Self {
-        Self {
-            min_args,
-            max_args,
-            strict_args: true,
-            deterministic: true,
-            reads_clock: false,
-            has_effects: false,
-        }
-    }
 }
 
 /// The everyday MySQL scalar operations whose spelling and arity are owned by
@@ -84,8 +62,8 @@ pub enum Basic {
     MakeDate,
 }
 
-/// Resolve a MySQL builtin spelling to its closed operation and signature.
-pub fn lookup_basic(name: &str) -> Option<(Basic, FunctionSignature)> {
+/// Resolve a MySQL builtin spelling to its closed operation and arity.
+pub fn lookup_basic(name: &str) -> Option<(Basic, Arity)> {
     use Basic::*;
     let (func, min, max) = match name {
         "CHAR_LENGTH" | "CHARACTER_LENGTH" => (CharLength, 1, 1),
@@ -136,12 +114,13 @@ pub fn lookup_basic(name: &str) -> Option<(Basic, FunctionSignature)> {
         "MAKEDATE" => (MakeDate, 2, 2),
         _ => return None,
     };
-    Some((func, FunctionSignature::pure(min, max)))
-}
-
-/// Arity helper kept for callers that only need the contract.
-pub fn lookup(name: &str) -> Option<(Basic, usize, usize)> {
-    lookup_basic(name).map(|(func, sig)| (func, sig.min_args, sig.max_args))
+    Some((
+        func,
+        Arity {
+            min_args: min,
+            max_args: max,
+        },
+    ))
 }
 
 #[cfg(test)]

@@ -19,6 +19,7 @@ use trixdb_core::{ColumnMeta, DataType, DbError, Row, Value};
 use crate::catalog::ViewDef;
 use trixdb_core::Dialect;
 use crate::config::SessionConfig;
+use crate::config::CreationContextExt as _;
 use crate::executor::JoinType;
 use crate::expr::{
     AggregateSpec, Binder, BoundExpr, Scope, ScopeColumn, collect_aggregates, contains_aggregate,
@@ -2212,9 +2213,6 @@ fn bind_table_factor<'t>(
             binder.template_uncacheable = true;
             return Ok(None);
         }
-        // A referenced object dropped/recreated under the same name invalidates
-        // the stored view before any rebinding/execution (G13.B).
-        view.validate_dependencies(ctx.catalog)?;
         let key = (object_schema.clone(), object.clone());
         if ctx.view_path.contains(&key) {
             return Err(DbError::InvalidObject(format!(
@@ -2222,8 +2220,7 @@ fn bind_table_factor<'t>(
                 view.qualified_name()
             )));
         }
-        let mut view_config = view.creation.binding_config();
-        view_config.user = ctx.config.user.clone();
+        let view_config = view.creation.caller_binding_config(ctx.config);
         let parsed = crate::parser::parse_statement(&view.query_sql, view_config.dialect)
             .map_err(|error| invalid_view_error(&view, error))?;
         let sqlparser::ast::Statement::Query(query) = parsed.statement else {
@@ -2253,13 +2250,9 @@ fn bind_table_factor<'t>(
             pending_stat_churn: ctx.pending_stat_churn,
             for_update: None,
             cte_rows: &[],
-            // A view runs with its owner's rights in its persisted creation
-            // context: stored functions in its body need EXECUTE for the
-            // owner, not for the caller, and names resolve in the view's
-            // definition scope (G13.B/C).
-            rights: ctx
-                .rights
-                .definer_with_definition(&view.schema, view.creation.clone()),
+            // A view runs with its owner's rights: stored functions in its
+            // body need EXECUTE for the owner, not for the caller.
+            rights: ctx.rights.definer(&view.schema),
             slots: None,
         };
         let view_usage = analyze_query_column_usage(&query, child_ctx.config.dialect);

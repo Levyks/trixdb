@@ -13,8 +13,8 @@ pub mod plan;
 pub mod scope;
 pub use plan::{
     ConflictPolicy, ExprId, ExprNode, ExprOp, ExprProps, JoinKind, MutationCounts, MutationPlan,
-    OutputSlot, Plan, PlanProperties, Program, ProgramOp, Rel, RelId, SetOpKind, SlotId,
-    SubplanId, verify_plan,
+    OutputSlot, Plan, PlanProperties, Program, ProgramOp, RangeBoundProgram, Rel, RelId,
+    SetOpKind, SlotId, SubplanId, verify_plan,
 };
 pub use scope::{Scope, ScopeColumn};
 
@@ -355,9 +355,20 @@ impl<'a> EvalCtx<'a> {
     }
 }
 
+/// Kind of a catalog object a compiled artifact depends on (G05.B).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum ObjectKind {
+    Table,
+    View,
+    Sequence,
+    Synonym,
+    ProgramUnit,
+}
+
 /// Object or negative-resolution dependency recorded during binding (G05.B).
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct ObjectVersion {
+    pub kind: ObjectKind,
     pub schema: String,
     pub name: String,
     /// `None` denotes negative resolution (guards against shadowing by a later CREATE).
@@ -365,11 +376,17 @@ pub struct ObjectVersion {
     pub definition_version: u64,
 }
 
+/// SQL mode bits used while binding (MySQL sql_mode and equivalent policies).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+pub struct ModeBits(pub u64);
+
 /// Immutable binding environment key shared by prepared handles and plan caches (G05.B).
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BindKey {
     pub dialect: Dialect,
     pub schema: String,
+    /// Schema resolution order; the first entry is the current schema.
+    pub search_path: Vec<String>,
     pub empty_string_as_null: bool,
     pub date_format: Option<String>,
     pub timestamp_format: Option<String>,
@@ -377,6 +394,36 @@ pub struct BindKey {
     pub time_zone_region: Option<String>,
     pub routine_package: Option<String>,
     pub semantics_version: u32,
+    /// Version of the language/session-command implementation compiled against.
+    pub language_epoch: u32,
+    /// SQL mode / policy bits that affect binding.
+    pub modes: ModeBits,
+    /// Collation identity used for string literal and comparison binding.
+    pub collation: u32,
+    /// Prepared descriptor parameter shape. `None` means an open parameter.
+    pub bind_types: Vec<Option<DataType>>,
+}
+
+impl BindKey {
+    /// Compare every binding-affecting setting except the parameter type shape.
+    /// A prepared handle carries its own descriptor shape; two sessions with
+    /// identical settings may share it even though their execution values differ.
+    #[inline]
+    pub fn same_context(&self, other: &BindKey) -> bool {
+        self.dialect == other.dialect
+            && self.schema == other.schema
+            && self.search_path == other.search_path
+            && self.empty_string_as_null == other.empty_string_as_null
+            && self.date_format == other.date_format
+            && self.timestamp_format == other.timestamp_format
+            && self.time_zone_minutes == other.time_zone_minutes
+            && self.time_zone_region == other.time_zone_region
+            && self.routine_package == other.routine_package
+            && self.semantics_version == other.semantics_version
+            && self.language_epoch == other.language_epoch
+            && self.modes == other.modes
+            && self.collation == other.collation
+    }
 }
 
 /// Complete validity proof checked against the execution's pinned catalog cut (G05.B).
@@ -393,6 +440,20 @@ impl Validity {
     pub fn matches(&self, engine_id: u64, bind: &BindKey, pinned_generation: u64) -> bool {
         self.engine_id == engine_id
             && self.catalog_generation == pinned_generation
-            && self.bind == *bind
+            && self.bind.same_context(bind)
+    }
+
+    /// Check the conservative generation guard and every recorded object or
+    /// negative-resolution dependency against the execution's pinned cut.
+    #[inline]
+    pub fn matches_with_objects(
+        &self,
+        engine_id: u64,
+        bind: &BindKey,
+        pinned_generation: u64,
+        mut object_matches: impl FnMut(&ObjectVersion) -> bool,
+    ) -> bool {
+        self.matches(engine_id, bind, pinned_generation)
+            && self.objects.iter().all(|object| object_matches(object))
     }
 }

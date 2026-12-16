@@ -316,7 +316,6 @@ impl Engine {
             batch_scope: None,
             txn_generation: 0,
             text_cache: TextCache::new(),
-            trigger_cache: crate::trigger::TriggerHeaderCache::new(),
             instrumentation: std::sync::Arc::new(crate::controls::PlanInstrumentation::new()),
             pending_stat_churn: std::collections::BTreeMap::new(),
             saved_stat_churn: None,
@@ -706,16 +705,8 @@ pub(super) enum SessionIdentity {
 #[derive(Debug)]
 pub(super) struct DefinerFrame {
     pub(super) rights: crate::rights::EffectiveRights,
-    pub(super) outer_schema: String,
-    /// Language/settings the session had before this frame entered, restored
-    /// on every exit path (G13.C). Caller identity and session-scoped state
-    /// are never part of the stored definition's switch.
-    pub(super) outer_dialect: trixdb_core::Dialect,
-    pub(super) outer_empty_string_as_null: bool,
-    pub(super) outer_date_format: Option<String>,
-    pub(super) outer_timestamp_format: Option<String>,
-    pub(super) outer_time_zone_minutes: i16,
-    pub(super) outer_time_zone_region: Option<String>,
+    /// The scope the session had before this frame entered.
+    pub(super) outer: crate::rights::NameScope,
 }
 
 pub struct Session {
@@ -804,9 +795,6 @@ pub struct Session {
     /// committed schema.
     pub(super) txn_generation: u64,
     pub(super) text_cache: TextCache,
-    /// Session-owned compiled trigger definitions keyed by persisted
-    /// definition version and dependency fingerprint (G13.B).
-    pub(super) trigger_cache: crate::trigger::TriggerHeaderCache,
     pub(super) instrumentation: std::sync::Arc<crate::controls::PlanInstrumentation>,
     /// Uncommitted per-table write counts in this transaction, flushed to the
     /// shared `StatisticsStore` only inside `CommitCompletion`.
@@ -869,6 +857,21 @@ impl Session {
 
     pub fn config(&self) -> &SessionConfig {
         &self.config
+    }
+
+    /// Invalidate every per-session compiled artifact after a binding-affecting
+    /// setting change (G05.B). Text, normalized and simple-plan entries share
+    /// this one bounded cache, and prepared handles revalidate their own
+    /// immutable validity proof against the execution's pinned cut.
+    pub(crate) fn clear_plan_caches(&mut self) {
+        self.text_cache = TextCache::new();
+    }
+
+    /// Single setter for every compilation-affecting session setting: mutate
+    /// the configuration and clear cached parse/plan artifacts together.
+    pub(crate) fn update_session_config(&mut self, change: impl FnOnce(&mut SessionConfig)) {
+        change(&mut self.config);
+        self.clear_plan_caches();
     }
 
     /// Refuse statements that change data or definitions, including those

@@ -6,7 +6,6 @@ use sqlparser::ast::{BinaryOperator, Expr, Ident, ObjectName, Statement, Value};
 use sqlparser::dialect::{MySqlDialect, OracleDialect};
 use sqlparser::parser::Parser;
 use trixdb_core::{DbError, IntervalUnit};
-use trixdb_core::sqltext::OriginMap;
 
 use trixdb_core::Dialect;
 use trixdb_core::datetime::parse_timestamp;
@@ -37,9 +36,6 @@ pub struct ParsedStatement {
     /// Immutable original source text as sent (after leading comments), never
     /// rewritten or reconstructed from a formatted AST (G14.C).
     pub original_sql: Arc<str>,
-    /// Byte-accurate origin map from frontend nodes/extensions to the original
-    /// source spans (G14.A/C).
-    pub origin: OriginMap,
     /// Lexical bind-slot assignment fixed at parse time. Every placeholder
     /// occurrence in `statement` is an internal occurrence token resolvable
     /// through this layout; slots can never depend on visitation order.
@@ -186,15 +182,12 @@ impl ParsedStatement {
         bind_layout: crate::params::BindLayout,
         extension: Option<StatementExtension>,
     ) -> Self {
-        let mut origin = OriginMap::default();
-        let _ = origin.record(0, 0, sql.len(), sql.len());
         Self {
             statement: Statement::Discard {
                 object_type: sqlparser::ast::DiscardObject::ALL,
             },
             partition_clause: None,
             original_sql: Arc::from(sql),
-            origin,
             bind_layout,
             account: None,
             for_update_wait: None,
@@ -1235,7 +1228,7 @@ pub fn parse_statement(sql: &str, dialect: Dialect) -> Result<ParsedStatement, D
             if let Some(neutralized) = constraint_text {
                 parse_with(&neutralized)?
             } else if dialect == Dialect::MySql
-                && let Some(respelled) = respell_mysql_mod(base_sql)
+                && let Some(respelled) = trixdb_dialect_mysql::headings::respell_mod(base_sql)
             {
                 // `a MOD b` is MySQL's spelling of `a % b`; sqlparser reads
                 // the keyword as an alias. Same-width respelling keeps the
@@ -1281,16 +1274,19 @@ pub fn parse_statement(sql: &str, dialect: Dialect) -> Result<ParsedStatement, D
     }
     let mut statement = statements.remove(0);
     match &frontend {
-        crate::dialect::Frontend::Oracle(_) => pin_source_headings(&mut statement, original),
-        crate::dialect::Frontend::MySql(_) => pin_mysql_headings(&mut statement, original),
+        crate::dialect::Frontend::Oracle(_) => trixdb_dialect_oracle::headings::pin_headings(
+            &mut statement,
+            original,
+            crate::planner::oracle_heading_of,
+        ),
+        crate::dialect::Frontend::MySql(_) => {
+            trixdb_dialect_mysql::headings::pin_headings(&mut statement, original)
+        }
     }
-    let mut origin = OriginMap::default();
-    origin.record(0, 0, original.len(), original.len())?;
     Ok(ParsedStatement {
         statement,
         partition_clause,
         original_sql: Arc::from(original),
-        origin,
         bind_layout,
         account: None,
         for_update_wait,
@@ -1299,422 +1295,6 @@ pub fn parse_statement(sql: &str, dialect: Dialect) -> Result<ParsedStatement, D
         effects: crate::effects::Effects::NONE,
     }
     .finish())
-}
-
-/// The source text of each item in the select list of the outermost query of
-/// `sql`, or `None` when the text is not a plain `SELECT` this scan can
-/// split. Literals, quoted names, `q'...'` literals and comments are skipped
-/// over; a comment after an item is part of it (Oracle heads the column with
-/// it), one before it is not.
-fn select_item_sources(sql: &str) -> Option<Vec<String>> {
-    let bytes = sql.as_bytes();
-    let mut i = 0;
-    let mut depth = 0usize;
-    let mut items: Vec<String> = Vec::new();
-    let mut item_start: Option<usize> = None;
-    let mut in_list = false;
-    let word_at = |at: usize, word: &str| {
-        bytes.len() >= at + word.len()
-            && bytes[at..at + word.len()].eq_ignore_ascii_case(word.as_bytes())
-            && (at == 0 || !(bytes[at - 1].is_ascii_alphanumeric() || matches!(bytes[at - 1], b'_' | b'$' | b'#')))
-            && bytes
-                .get(at + word.len())
-                .is_none_or(|b| !(b.is_ascii_alphanumeric() || matches!(b, b'_' | b'$' | b'#')))
-    };
-    let finish = |items: &mut Vec<String>, start: Option<usize>, end: usize| {
-        if let Some(start) = start {
-            items.push(sql[start..end].trim().to_string());
-        }
-    };
-    while i < bytes.len() {
-        let c = bytes[i];
-        // Comments.
-        if c == b'-' && bytes.get(i + 1) == Some(&b'-') {
-            let end = sql[i..].find('\n').map_or(bytes.len(), |n| i + n);
-            if in_list && item_start.is_none() {
-                i = end;
-                continue;
-            }
-            i = end;
-            continue;
-        }
-        if c == b'/' && bytes.get(i + 1) == Some(&b'*') {
-            let end = sql[i + 2..].find("*/").map_or(bytes.len(), |n| i + 2 + n + 2);
-            // A hint right after SELECT is not part of the first heading.
-            if in_list && item_start.is_none() {
-                i = end;
-                continue;
-            }
-            i = end;
-            continue;
-        }
-        // Literals and quoted identifiers.
-        if matches!(c, b'q' | b'Q' | b'n' | b'N') && bytes.get(i + 1) == Some(&b'\'') || (matches!(c, b'n' | b'N') && matches!(bytes.get(i + 1), Some(b'q' | b'Q')) && bytes.get(i + 2) == Some(&b'\'')) {
-            let quote = if bytes[i + 1] == b'\'' { i + 1 } else { i + 2 };
-            let is_q = matches!(c, b'q' | b'Q') || quote == i + 2;
-            if is_q && let Some(&open) = bytes.get(quote + 1) {
-                let close = match open {
-                    b'[' => b']',
-                    b'{' => b'}',
-                    b'(' => b')',
-                    b'<' => b'>',
-                    other => other,
-                };
-                let mut j = quote + 2;
-                while j + 1 < bytes.len() && !(bytes[j] == close && bytes[j + 1] == b'\'') {
-                    j += 1;
-                }
-                if in_list && item_start.is_none() {
-                    item_start = Some(i);
-                }
-                i = (j + 2).min(bytes.len());
-                continue;
-            }
-        }
-        if c == b'\'' || c == b'"' {
-            if in_list && item_start.is_none() {
-                item_start = Some(i);
-            }
-            i += 1;
-            while i < bytes.len() {
-                if bytes[i] == c {
-                    if bytes.get(i + 1) == Some(&c) {
-                        i += 2;
-                        continue;
-                    }
-                    break;
-                }
-                i += 1;
-            }
-            i += 1;
-            continue;
-        }
-        match c {
-            b'(' => {
-                if in_list && item_start.is_none() {
-                    item_start = Some(i);
-                }
-                depth += 1;
-            }
-            b')' => {
-                if depth == 0 {
-                    break;
-                }
-                depth -= 1;
-            }
-            b',' if in_list && depth == 0 => {
-                finish(&mut items, item_start.take(), i);
-                i += 1;
-                continue;
-            }
-            b';' if depth == 0 => break,
-            _ if c.is_ascii_whitespace() => {}
-            _ => {
-                if depth == 0 && !in_list && word_at(i, "SELECT") {
-                    in_list = true;
-                    i += 6;
-                    // DISTINCT / UNIQUE / ALL.
-                    loop {
-                        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
-                            i += 1;
-                        }
-                        if word_at(i, "DISTINCT") {
-                            i += 8;
-                        } else if word_at(i, "UNIQUE") {
-                            i += 6;
-                        } else if word_at(i, "ALL") {
-                            i += 3;
-                        } else {
-                            break;
-                        }
-                    }
-                    continue;
-                }
-                if in_list && depth == 0 && (word_at(i, "FROM") || word_at(i, "UNION") || word_at(i, "INTERSECT") || word_at(i, "MINUS")) {
-                    finish(&mut items, item_start.take(), i);
-                    return Some(items);
-                }
-                if in_list && item_start.is_none() {
-                    item_start = Some(i);
-                }
-            }
-        }
-        i += 1;
-    }
-    if in_list {
-        finish(&mut items, item_start.take(), bytes.len());
-        return Some(items);
-    }
-    None
-}
-
-/// Head every unaliased expression column of the outermost query with the
-/// text the client wrote, as Oracle does; the lowering and respelling passes
-/// would otherwise leave the rewritten form.
-fn pin_source_headings(statement: &mut Statement, sql: &str) {
-    use sqlparser::ast::{SelectItem, SetExpr};
-    let Statement::Query(query) = statement else {
-        return;
-    };
-    let mut body = query.body.as_mut();
-    while let SetExpr::SetOperation { left, .. } = body {
-        body = left.as_mut();
-    }
-    let SetExpr::Select(select) = body else {
-        return;
-    };
-    if !select
-        .projection
-        .iter()
-        .any(|item| matches!(item, SelectItem::UnnamedExpr(expr) if !matches!(expr, Expr::Identifier(_) | Expr::CompoundIdentifier(_))))
-    {
-        return;
-    }
-    let Some(items) = select_item_sources(sql) else {
-        return;
-    };
-    if items.len() != select.projection.len() {
-        return;
-    }
-    for (item, source) in select.projection.iter_mut().zip(items) {
-        // Only text the parsed expression cannot reproduce needs pinning: a
-        // comment, which the lexer drops, or a `q'...'` literal, which is
-        // respelled. Anything else heads the same from the expression, and an
-        // alias would hide the item from the plan shortcuts that read it bare.
-        let lossy = source.contains("/*")
-            || source.contains("--")
-            || source.to_ascii_lowercase().contains("q'");
-        if lossy
-            && let SelectItem::UnnamedExpr(expr) = item
-            && !matches!(expr, Expr::Identifier(_) | Expr::CompoundIdentifier(_))
-            && !source.is_empty()
-        {
-            let heading = crate::planner::oracle_heading_of(&source);
-            *item = SelectItem::ExprWithAlias {
-                expr: expr.clone(),
-                alias: sqlparser::ast::Ident::with_quote('"', heading),
-            };
-        }
-    }
-}
-
-/// MySQL heads a result column with the text the client wrote: a column
-/// reference keeps its spelling, an expression is its source text. The
-/// engine's resolution keys are case-folded, so pin the written heading as an
-/// alias (quoted, hence kept exactly).
-fn pin_mysql_headings(statement: &mut Statement, sql: &str) {
-    drop_from_dual(statement);
-    match statement {
-        Statement::Query(query) => pin_query_headings(query, select_item_sources(sql)),
-        // A view or `CREATE TABLE ... AS` names its columns after the
-        // headings of the query that defines it.
-        Statement::CreateView(view) => {
-            pin_query_headings(&mut view.query, select_item_sources(sql));
-        }
-        Statement::CreateTable(create) => {
-            if let Some(query) = create.query.as_mut() {
-                pin_query_headings(query, select_item_sources(sql));
-            }
-        }
-        _ => {}
-    }
-}
-
-fn pin_query_headings(query: &mut sqlparser::ast::Query, sources: Option<Vec<String>>) {
-    use sqlparser::ast::{Ident, SelectItem, SetExpr};
-    // A CTE's columns keep the spelling its body gave them.
-    if let Some(with) = query.with.as_mut() {
-        for cte in &mut with.cte_tables {
-            pin_query_headings(&mut cte.query, None);
-        }
-    }
-    let mut body = query.body.as_mut();
-    while let SetExpr::SetOperation { left, .. } = body {
-        body = left.as_mut();
-    }
-    let SetExpr::Select(select) = body else {
-        return;
-    };
-    let sources = sources.filter(|items| items.len() == select.projection.len());
-    // `information_schema` columns head a result with their own (upper-case)
-    // names, whatever case the client wrote.
-    let info_schema = select.from.iter().any(|from| {
-        std::iter::once(&from.relation)
-            .chain(from.joins.iter().map(|join| &join.relation))
-            .any(|relation| {
-                matches!(relation, sqlparser::ast::TableFactor::Table { name, .. }
-                    if name.0.len() == 2
-                        && name.0[0].to_string().eq_ignore_ascii_case("information_schema"))
-            })
-    });
-    let mut aliases: Vec<String> = Vec::new();
-    for (at, item) in select.projection.iter_mut().enumerate() {
-        if let SelectItem::ExprWithAlias { alias, .. } = item {
-            // The alias as written; `ORDER BY` below is respelled to match.
-            if alias.quote_style.is_none() {
-                aliases.push(alias.value.clone());
-                alias.quote_style = Some('"');
-            }
-            continue;
-        }
-        let SelectItem::UnnamedExpr(expr) = item else {
-            continue;
-        };
-        let heading = match expr {
-            Expr::Identifier(_) | Expr::CompoundIdentifier(_) if info_schema => continue,
-            Expr::Identifier(ident) => ident.value.clone(),
-            Expr::CompoundIdentifier(parts) => match parts.last() {
-                Some(last) => last.value.clone(),
-                None => continue,
-            },
-            // A string literal heads its column with its own text.
-            Expr::Value(literal)
-                if matches!(
-                    &literal.value,
-                    sqlparser::ast::Value::SingleQuotedString(_)
-                        | sqlparser::ast::Value::DoubleQuotedString(_)
-                ) =>
-            {
-                match &literal.value {
-                    sqlparser::ast::Value::SingleQuotedString(text)
-                    | sqlparser::ast::Value::DoubleQuotedString(text) => text.clone(),
-                    _ => continue,
-                }
-            }
-            _ => match sources.as_ref().map(|items| strip_trailing_comment(&items[at])) {
-                Some(source) if !source.is_empty() => source,
-                _ => continue,
-            },
-        };
-        *item = SelectItem::ExprWithAlias {
-            expr: expr.clone(),
-            alias: Ident::with_quote('"', heading),
-        };
-    }
-    // `ORDER BY alias` names the alias whatever its case.
-    if let Some(order_by) = query.order_by.as_mut()
-        && let sqlparser::ast::OrderByKind::Expressions(exprs) = &mut order_by.kind
-    {
-        for order in exprs {
-            if let Expr::Identifier(ident) = &mut order.expr
-                && ident.quote_style.is_none()
-                && let Some(alias) = aliases.iter().find(|a| a.eq_ignore_ascii_case(&ident.value))
-            {
-                *ident = Ident::with_quote('"', alias.clone());
-            }
-        }
-    }
-}
-
-/// The heading text of a select item without a trailing `-- ...` or
-/// `/* ... */` comment.
-fn strip_trailing_comment(item: &str) -> String {
-    let bytes = item.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        match bytes[i] {
-            quote @ (b'\'' | b'"' | b'`') => {
-                i += 1;
-                while i < bytes.len() && bytes[i] != quote {
-                    i += if bytes[i] == b'\\' && quote != b'`' { 2 } else { 1 };
-                }
-                i += 1;
-            }
-            b'-' if bytes.get(i + 1) == Some(&b'-') => return item[..i].trim().to_string(),
-            b'#' => return item[..i].trim().to_string(),
-            b'/' if bytes.get(i + 1) == Some(&b'*') => return item[..i].trim().to_string(),
-            _ => i += 1,
-        }
-    }
-    item.trim().to_string()
-}
-
-/// `MOD` used as an infix operator (not the `MOD(a, b)` call) respelled `%`.
-fn respell_mysql_mod(sql: &str) -> Option<String> {
-    let bytes = sql.as_bytes();
-    let mut out = bytes.to_vec();
-    let mut changed = false;
-    let mut i = 0;
-    let word = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'$');
-    while i < bytes.len() {
-        match bytes[i] {
-            quote @ (b'\'' | b'"' | b'`') => {
-                i += 1;
-                while i < bytes.len() && bytes[i] != quote {
-                    i += if bytes[i] == b'\\' && quote != b'`' { 2 } else { 1 };
-                }
-                i += 1;
-            }
-            b'-' if bytes.get(i + 1) == Some(&b'-') => {
-                while i < bytes.len() && bytes[i] != b'\n' {
-                    i += 1;
-                }
-            }
-            b if word(b) => {
-                let start = i;
-                while i < bytes.len() && word(bytes[i]) {
-                    i += 1;
-                }
-                if sql[start..i].eq_ignore_ascii_case("MOD") && start > 0 {
-                    let next = sql[i..].trim_start().bytes().next();
-                    let previous = sql[..start].trim_end().bytes().last();
-                    // An operator sits between two operands.
-                    if next.is_some_and(|n| n != b'(' && n != b',' && n != b')')
-                        && previous.is_some_and(|p| word(p) || matches!(p, b')' | b'\'' | b'"' | b'`'))
-                    {
-                        out[start..i].copy_from_slice(b"%  ");
-                        changed = true;
-                    }
-                }
-            }
-            _ => i += 1,
-        }
-    }
-    changed.then(|| String::from_utf8(out).ok()).flatten()
-}
-
-/// MySQL accepts `FROM DUAL` as the absence of a table, but only where a
-/// column list does not need one (`SELECT * FROM DUAL` is still an error), so
-/// the clause is dropped from every select whose only source is `DUAL`.
-fn drop_from_dual(statement: &mut Statement) {
-    use sqlparser::ast::{SetExpr, TableFactor, VisitMut, VisitorMut};
-    struct Dual;
-    impl VisitorMut for Dual {
-        type Break = ();
-        fn post_visit_query(&mut self, query: &mut sqlparser::ast::Query) -> std::ops::ControlFlow<()> {
-            fn walk(set: &mut SetExpr) {
-                match set {
-                    SetExpr::Select(select) => {
-                        let only_dual = matches!(
-                            select.from.as_slice(),
-                            [from] if from.joins.is_empty()
-                                && matches!(&from.relation, TableFactor::Table { name, alias: None, .. }
-                                    if name.0.len() == 1
-                                        && name.to_string().eq_ignore_ascii_case("DUAL"))
-                        );
-                        let star = select.projection.iter().any(|item| {
-                            matches!(
-                                item,
-                                sqlparser::ast::SelectItem::Wildcard(_)
-                                    | sqlparser::ast::SelectItem::QualifiedWildcard(..)
-                            )
-                        });
-                        if only_dual && !star {
-                            select.from.clear();
-                        }
-                    }
-                    SetExpr::SetOperation { left, right, .. } => {
-                        walk(left);
-                        walk(right);
-                    }
-                    _ => {}
-                }
-            }
-            walk(&mut query.body);
-            std::ops::ControlFlow::Continue(())
-        }
-    }
-    let _ = statement.visit(&mut Dual);
 }
 
 /// Extract Oracle's `FOR UPDATE ... WAIT <n>` timeout (outside literals/comments)
@@ -2836,22 +2416,5 @@ mod tests {
         assert_eq!(clause.column, "TS");
         assert_eq!(clause.interval_unit, IntervalUnit::Month);
         assert_eq!(clause.retention, Some((IntervalUnit::Month, 6)));
-    }
-}
-
-#[cfg(test)]
-mod heading_scan_tests {
-    use super::select_item_sources;
-
-    #[test]
-    fn splits_items() {
-        assert_eq!(
-            select_item_sources("SELECT q'[O'Reilly]' FROM DUAL"),
-            Some(vec!["q'[O'Reilly]'".to_string()])
-        );
-        assert_eq!(
-            select_item_sources("SELECT 1 /* it's */, f(a, b) x FROM DUAL"),
-            Some(vec!["1 /* it's */".to_string(), "f(a, b) x".to_string()])
-        );
     }
 }

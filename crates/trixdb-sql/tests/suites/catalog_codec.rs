@@ -4,6 +4,7 @@
 
 use trixdb_core::{DataType, IntervalUnit, PartitionMeta, PartitionSpec};
 use trixdb_sql::catalog::{ColumnDef, IndexColumnDef, IndexDef, TableDef};
+use trixdb_sql::config::CreationContextExt as _;
 use trixdb_sql::catalog_codec::{
     decode_partition_meta, decode_sequence, decode_table, decode_view, encode_partition_meta,
     encode_sequence, encode_table, encode_view,
@@ -154,7 +155,6 @@ fn sequence_and_view_roundtrips() {
         query_sql: "SELECT 1 FROM DUAL".into(),
         creation: trixdb_sql::config::CreationContext::capture(&trixdb_sql::SessionConfig::oracle()),
         columns: vec![ColumnDef::visible("X", DataType::Bool, true)],
-        references: std::sync::Arc::from(Vec::new().into_boxed_slice()),
     };
     assert_eq!(decode_view(&encode_view(&view)).unwrap(), view);
 }
@@ -169,7 +169,7 @@ fn legacy_program_unit_source_decodes_with_oracle_context_and_roundtrips() {
     assert_eq!(unit.creation.dialect, trixdb_core::Dialect::Oracle);
     assert_eq!(unit.creation.schema, "APP");
     assert_eq!(unit.rights, trixdb_sql::catalog::RightsPolicy::Definer);
-    assert_eq!(unit.version, 0);
+    assert_eq!(unit.owner_id, 0);
     let encoded = encode_program_unit(&unit);
     let decoded = decode_program_unit(&encoded, "APP", ProgramUnitKind::Procedure, "P").unwrap();
     assert_eq!(decoded, unit);

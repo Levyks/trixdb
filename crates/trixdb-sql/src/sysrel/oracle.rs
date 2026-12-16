@@ -1395,11 +1395,11 @@ impl OracleCursor {
                     .iter()
                     .filter(|unit| unit.kind == crate::catalog::ProgramUnitKind::Trigger)
                 {
-                    let Ok(header) = crate::plsql::parse_trigger(&unit.source) else {
+                    let Ok(header) = crate::trigger::header(unit) else {
                         continue;
                     };
                     let (table_owner, table_name) = match header.table.as_slice() {
-                        [name] => (unit.schema.clone(), name.clone()),
+                        [name] => (unit.creation.schema.clone(), name.clone()),
                         [owner, name] => (owner.clone(), name.clone()),
                         _ => continue,
                     };

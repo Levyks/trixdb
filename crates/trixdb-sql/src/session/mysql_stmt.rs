@@ -4,8 +4,8 @@
 //! with `sqlparser` and answered here instead of going through the planner.
 
 use sqlparser::ast::{
-    Expr, ObjectName, Set, ShowStatementIn, ShowStatementInClause, ShowStatementOptions,
-    Statement, Use,
+    Expr, ObjectName, SelectItem, Set, SetExpr, ShowStatementIn, ShowStatementInClause,
+    ShowStatementOptions, Statement, Use,
 };
 use sqlparser::dialect::MySqlDialect;
 use sqlparser::parser::Parser;
@@ -78,9 +78,11 @@ impl Session {
                 Ok(Some(self.session_done()))
             }
             Statement::Set(Set::SetNames { .. } | Set::SetNamesDefault {}) => {
-                for name in ["CHARACTER_SET_CLIENT", "CHARACTER_SET_CONNECTION", "CHARACTER_SET_RESULTS"] {
-                    self.config.session_params.insert(name.into(), "utf8mb4".into());
-                }
+                self.update_session_config(|config| {
+                    for name in ["CHARACTER_SET_CLIENT", "CHARACTER_SET_CONNECTION", "CHARACTER_SET_RESULTS"] {
+                        config.session_params.insert(name.into(), "utf8mb4".into());
+                    }
+                });
                 Ok(Some(self.session_done()))
             }
             Statement::Use(Use::Object(name) | Use::Database(name) | Use::Schema(name)) => {
@@ -88,9 +90,8 @@ impl Session {
                 if !self.mysql_database_exists(&schema) {
                     return Err(DbError::UnknownSchema(schema));
                 }
-                self.config.schema = schema;
+                self.update_session_config(|config| config.schema = schema);
                 self.namespace_ensured = None;
-                self.text_cache = super::TextCache::new();
                 Ok(Some(self.session_done()))
             }
             Statement::ShowDatabases { show_options, .. } => {
@@ -180,12 +181,14 @@ impl Session {
     }
 
     fn assign_variable(&mut self, name: &str, value: &Expr) -> Result<(), DbError> {
-        let evaluated = self.scalar_of(&value.to_string())?;
+        let evaluated = self.scalar_of(value)?;
         if let Some(user) = name.strip_prefix('@').filter(|n| !n.starts_with('@')) {
-            self.config.session_params.insert(
-                format!("@{}", user.to_uppercase()),
-                crate::mysql_vars::encode_user_variable(&evaluated),
-            );
+            let encoded = crate::mysql_vars::encode_user_variable(&evaluated);
+            self.update_session_config(|config| {
+                config
+                    .session_params
+                    .insert(format!("@{}", user.to_uppercase()), encoded);
+            });
             return Ok(());
         }
         let key = name
@@ -194,15 +197,32 @@ impl Session {
             .next()
             .unwrap_or(name)
             .to_uppercase();
-        self.config
-            .session_params
-            .insert(key, crate::values::value_to_display_string(&evaluated));
+        let rendered = crate::values::value_to_display_string(&evaluated);
+        self.update_session_config(|config| {
+            config.session_params.insert(key, rendered);
+        });
         Ok(())
     }
 
-    /// The value of a constant expression, found by running it as a query.
-    fn scalar_of(&mut self, expression: &str) -> Result<Value, DbError> {
-        let execution = self.execute(&format!("SELECT {expression}"), &[])?;
+    /// The value of a `SET` expression, found by running the parsed
+    /// expression as the select list of a query. It is never formatted back
+    /// to text and parsed again.
+    fn scalar_of(&mut self, expression: &Expr) -> Result<Value, DbError> {
+        let mut probe = Parser::parse_sql(&MySqlDialect {}, "SELECT NULL")
+            .map_err(|error| DbError::Internal(error.to_string()))?;
+        let Some(mut statement) = probe.pop() else {
+            return Err(DbError::Internal("empty SET probe".into()));
+        };
+        if let Statement::Query(query) = &mut statement
+            && let SetExpr::Select(select) = query.body.as_mut()
+        {
+            select.projection = vec![SelectItem::UnnamedExpr(expression.clone())];
+        }
+        // `FROM DUAL` inside a subquery means the same as in any statement.
+        trixdb_dialect_mysql::headings::pin_headings(&mut statement, "");
+        // The text is only the plan-cache key; no statement can be spelled so.
+        let key = format!("\u{1}SET {expression}");
+        let execution = self.execute_synthetic(ParsedStatement::synthetic(statement, &key))?;
         let Outcome::Rows(mut cursor) = execution.outcome else {
             return Ok(Value::Null);
         };
@@ -274,9 +294,8 @@ impl Session {
             return Err(crate::dialect::mysql::raise::database_not_empty(&schema));
         }
         if self.config.schema == schema {
-            self.config.schema = "DEFAULT".into();
+            self.update_session_config(|config| config.schema = "DEFAULT".into());
             self.namespace_ensured = None;
-            self.text_cache = super::TextCache::new();
         }
         self.note(AdmissionEvent::FirstEffect);
         crate::catalog::commit_metadata_mutation(self.engine.storage(), Some(self.engine.catalog()), |txn| {

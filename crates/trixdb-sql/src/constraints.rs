@@ -22,6 +22,7 @@ use trixdb_storage::{FrozenReadView, SIGNAL_CHECK, SIGNAL_PUBLISH, Transaction, 
 use trixdb_core::cancel::Cancel;
 use crate::catalog::{CatalogState, CheckDef, DeleteRule, ForeignKeyDef, TableDef};
 use crate::config::SessionConfig;
+use crate::config::CreationContextExt as _;
 use crate::expr::{Binder, BoundExpr};
 use crate::ident::normalize_ident;
 use crate::planner::{object_name_parts, resolve_schema_name};

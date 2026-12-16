@@ -1047,28 +1047,17 @@ pub fn encode_view(view: &ViewDef) -> Vec<u8> {
     if !view.spelling.is_empty() {
         w.strf(7, &view.spelling);
     }
-    if !view.references.is_empty() {
-        let refs: Vec<Vec<u8>> = view.references.iter().map(encode_dependency).collect();
-        w.raw(8, &encode_nested_list(&refs));
-    }
     envelope(KIND_VIEW, w.out)
 }
 
 pub fn decode_view(data: &[u8]) -> Result<ViewDef, DbError> {
     let body = open_envelope(data, KIND_VIEW)?;
     let r = TlvReader::parse(body)?;
-    r.reject_unknown(&[1, 2, 3, 4, 5, 6, 7, 8])?;
+    r.reject_unknown(&[1, 2, 3, 4, 5, 6, 7])?;
     let columns = decode_nested_list(r.required(5)?)?
         .iter()
         .map(|item| decode_column(item))
         .collect::<Result<Vec<_>, _>>()?;
-    let references = match r.fields.get(&8) {
-        None => Vec::new(),
-        Some(payload) => decode_nested_list(payload)?
-            .iter()
-            .map(|item| decode_dependency(item))
-            .collect::<Result<Vec<_>, _>>()?,
-    };
     Ok(ViewDef {
         id: r.u32f(1)?,
         schema: r.strf(2)?,
@@ -1077,7 +1066,6 @@ pub fn decode_view(data: &[u8]) -> Result<ViewDef, DbError> {
         query_sql: r.strf(4)?,
         creation: decode_creation(r.required(6)?)?,
         columns,
-        references: std::sync::Arc::from(references.into_boxed_slice()),
     })
 }
 
@@ -1121,55 +1109,14 @@ const PROGRAM_UNIT_FORMAT_MAGIC: &[u8; 5] = b"TXPU\x01";
 /// is outside the grammar of any legacy source text.
 pub fn encode_program_unit(unit: &crate::catalog::ProgramUnitDef) -> Vec<u8> {
     let mut w = TlvWriter::default();
-    w.u64f(1, unit.id);
-    w.raw(2, &encode_creation(&unit.creation));
-    w.u8f(3, unit.rights.tag());
-    w.u64f(4, unit.owner_id);
-    w.u64f(5, unit.version);
-    if !unit.references.is_empty() {
-        let refs: Vec<Vec<u8>> = unit
-            .references
-            .iter()
-            .map(encode_dependency)
-            .collect();
-        w.raw(6, &encode_nested_list(&refs));
-    }
-    w.strf(7, &unit.source);
+    w.raw(1, &encode_creation(&unit.creation));
+    w.u8f(2, unit.rights.tag());
+    w.u64f(3, unit.owner_id);
+    w.strf(4, &unit.source);
     let mut out = Vec::with_capacity(PROGRAM_UNIT_FORMAT_MAGIC.len() + w.out.len());
     out.extend_from_slice(PROGRAM_UNIT_FORMAT_MAGIC);
     out.extend_from_slice(&w.out);
     out
-}
-
-fn encode_dependency(dependency: &crate::creation::Dependency) -> Vec<u8> {
-    let mut w = TlvWriter::default();
-    w.strf(1, &dependency.target_schema);
-    w.strf(2, &dependency.target_name);
-    w.u8f(3, dependency.kind.tag());
-    if let Some(id) = dependency.target_id {
-        w.u32f(4, id);
-    }
-    w.u64f(5, dependency.target_version);
-    w.out
-}
-
-fn decode_dependency(data: &[u8]) -> Result<crate::creation::Dependency, DbError> {
-    let r = TlvReader::parse(data)?;
-    r.reject_unknown(&[1, 2, 3, 4, 5])?;
-    let kind_tag = r.u8f(3)?;
-    let kind = crate::creation::DependencyKind::from_tag(kind_tag)
-        .ok_or_else(|| corrupt(format!("unknown dependency kind tag {kind_tag}")))?;
-    let target_id = match r.fields.get(&4) {
-        None => None,
-        Some(_) => Some(r.u32f(4)?),
-    };
-    Ok(crate::creation::Dependency {
-        target_schema: r.strf(1)?,
-        target_name: r.strf(2)?,
-        target_id,
-        target_version: r.u64f(5)?,
-        kind,
-    })
 }
 
 /// Decode a program unit value. Legacy raw-source values decode under their
@@ -1180,65 +1127,34 @@ pub fn decode_program_unit(
     kind: crate::catalog::ProgramUnitKind,
     name: &str,
 ) -> Result<crate::catalog::ProgramUnitDef, DbError> {
-    let Some(body) = data.strip_prefix(PROGRAM_UNIT_FORMAT_MAGIC) else {
-        let source = String::from_utf8(data.to_vec())
-            .map_err(|_| corrupt("invalid UTF-8 in legacy program unit source"))?;
-        let definition_kind = match kind {
-            crate::catalog::ProgramUnitKind::Procedure => {
-                crate::creation::DefinitionKind::Procedure
-            }
-            crate::catalog::ProgramUnitKind::Function => {
-                crate::creation::DefinitionKind::Function
-            }
-            crate::catalog::ProgramUnitKind::PackageSpec
-            | crate::catalog::ProgramUnitKind::PackageBody => {
-                crate::creation::DefinitionKind::Package
-            }
-            crate::catalog::ProgramUnitKind::Trigger => crate::creation::DefinitionKind::Trigger,
-        };
-        return Ok(crate::catalog::ProgramUnitDef {
-            schema: schema.to_string(),
-            name: name.to_string(),
-            kind,
-            source,
-            id: crate::creation::Definition::stable_id(definition_kind, schema, name),
-            creation: crate::creation::CreationContext::new(
-                trixdb_core::Dialect::Oracle,
-                schema,
-                true,
-            ),
-            rights: crate::creation::RightsPolicy::Definer,
-            owner_id: 0,
-            version: 0,
-            references: std::sync::Arc::<[crate::creation::Dependency]>::from(
-                Vec::<crate::creation::Dependency>::new(),
-            ),
-        });
-    };
-    let r = TlvReader::parse(body)?;
-    r.reject_unknown(&[1, 2, 3, 4, 5, 6, 7])?;
-    let rights_tag = r.u8f(3)?;
-    let rights = crate::creation::RightsPolicy::from_tag(rights_tag)
-        .ok_or_else(|| corrupt(format!("unknown rights policy tag {rights_tag}")))?;
-    let references = match r.fields.get(&6) {
-        None => Vec::new(),
-        Some(payload) => decode_nested_list(payload)?
-            .iter()
-            .map(|item| decode_dependency(item))
-            .collect::<Result<Vec<_>, _>>()?,
-    };
-    Ok(crate::catalog::ProgramUnitDef {
+    let unit = |source, creation, rights, owner_id| crate::catalog::ProgramUnitDef {
         schema: schema.to_string(),
         name: name.to_string(),
         kind,
-        source: r.strf(7)?,
-        id: r.u64f(1)?,
-        creation: decode_creation(r.required(2)?)?,
+        source,
+        creation,
         rights,
-        owner_id: r.u64f(4)?,
-        version: r.u64f(5)?,
-        references: std::sync::Arc::from(references.into_boxed_slice()),
-    })
+        owner_id,
+        compiled: Default::default(),
+    };
+    let Some(body) = data.strip_prefix(PROGRAM_UNIT_FORMAT_MAGIC) else {
+        let source = String::from_utf8(data.to_vec())
+            .map_err(|_| corrupt("invalid UTF-8 in legacy program unit source"))?;
+        let creation =
+            crate::creation::CreationContext::new(trixdb_core::Dialect::Oracle, schema, true);
+        return Ok(unit(source, creation, crate::creation::RightsPolicy::Definer, 0));
+    };
+    let r = TlvReader::parse(body)?;
+    r.reject_unknown(&[1, 2, 3, 4])?;
+    let rights_tag = r.u8f(2)?;
+    let rights = crate::creation::RightsPolicy::from_tag(rights_tag)
+        .ok_or_else(|| corrupt(format!("unknown rights policy tag {rights_tag}")))?;
+    Ok(unit(
+        r.strf(4)?,
+        decode_creation(r.required(1)?)?,
+        rights,
+        r.u64f(3)?,
+    ))
 }
 
 pub fn encode_partition_meta(partition: &PartitionMeta) -> Vec<u8> {

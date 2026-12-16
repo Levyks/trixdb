@@ -6,8 +6,7 @@
 //! A failing trigger fails the triggering statement, whose own changes the
 //! engine then undoes.
 
-use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use trixdb_core::{DbError, Value};
 use trixdb_storage::Transaction;
@@ -16,50 +15,12 @@ use crate::catalog::{CatalogState, ProgramUnitDef, ProgramUnitKind, TableDef};
 use crate::plsql::{TriggerEvent, TriggerHeader, TriggerTiming};
 use crate::values::coerce_column;
 
-/// Session-owned compiled trigger header cache keyed by the persisted
-/// definition revision and dependency fingerprint (G13.B). Replacing a unit
-/// or changing a referenced object yields a new key; there is no
-/// process-global cache.
-#[derive(Default)]
-pub(crate) struct TriggerHeaderCache {
-    entries: Mutex<HashMap<(String, String, u64, u64), Arc<TriggerHeader>>>,
-}
-
-impl TriggerHeaderCache {
-    pub(crate) fn new() -> Self {
-        Self::default()
-    }
-
-    pub(crate) fn clear(&self) {
-        self.entries
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .clear();
-    }
-
-    pub(crate) fn header(&self, unit: &ProgramUnitDef) -> Result<Arc<TriggerHeader>, DbError> {
-        let key = (
-            unit.schema.clone(),
-            unit.name.clone(),
-            unit.version,
-            unit.definition().dependency_fingerprint(),
-        );
-        if let Some(cached) = self
-            .entries
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .get(&key)
-            .cloned()
-        {
-            return Ok(cached);
-        }
-        let parsed = Arc::new(crate::plsql::parse_trigger(&unit.source)?);
-        self.entries
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .insert(key, Arc::clone(&parsed));
-        Ok(parsed)
-    }
+/// The parsed header of a stored trigger, compiled once per catalog
+/// definition: replacing or dropping the trigger discards it with the
+/// definition (G13.B).
+pub(crate) fn header(unit: &ProgramUnitDef) -> Result<Arc<TriggerHeader>, DbError> {
+    unit.compiled
+        .get_or_try_init(|| crate::plsql::parse_trigger(&unit.source))
 }
 
 /// Runs one trigger body against row images given as `(COLUMN, value)` pairs
@@ -76,15 +37,6 @@ pub(crate) trait TriggerDriver {
         old: Option<Vec<(String, Value)>>,
         new: Option<Vec<(String, Value)>>,
     ) -> Result<Option<Vec<(String, Value)>>, DbError>;
-
-    /// Resolve the trigger header through session/catalog-owned compiled
-    /// state keyed by definition version and dependency fingerprint.
-    fn cached_trigger_header(
-        &self,
-        unit: &ProgramUnitDef,
-    ) -> Result<Arc<TriggerHeader>, DbError> {
-        Ok(Arc::new(crate::plsql::parse_trigger(&unit.source)?))
-    }
 }
 
 /// The triggers defined on one table and the driver that runs them.
@@ -109,7 +61,7 @@ impl<'a> TableTriggers<'a> {
             .program_units()
             .filter(|unit| unit.kind == ProgramUnitKind::Trigger)
         {
-            let header = driver.cached_trigger_header(unit)?;
+            let header = header(unit)?;
             let (schema, name) = match header.table.as_slice() {
                 [name] => (unit.creation.schema.as_str(), name.as_str()),
                 [schema, name] => (schema.as_str(), name.as_str()),
@@ -221,7 +173,7 @@ pub(crate) fn triggers_on(
         .program_units()
         .filter(|unit| unit.kind == ProgramUnitKind::Trigger)
         .filter(|unit| {
-            crate::plsql::parse_trigger(&unit.source).is_ok_and(|header| {
+            header(unit).is_ok_and(|header| {
                 let (s, t) = match header.table.as_slice() {
                     [t] => (unit.creation.schema.as_str(), t.as_str()),
                     [s, t] => (s.as_str(), t.as_str()),

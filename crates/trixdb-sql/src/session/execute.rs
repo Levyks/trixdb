@@ -52,6 +52,9 @@ pub(crate) struct Precompiled {
     pub(crate) usage: Option<Arc<QueryColumnUsage>>,
     pub(crate) plan: Option<Arc<SimpleSelectPlan>>,
     pub(crate) template: Option<Arc<CompiledQueryTemplate>>,
+    /// Prepared-handle validity proof rechecked against the statement's
+    /// actual pinned cut immediately before effects (G05.B).
+    pub(crate) validity: Option<trixdb_ir::Validity>,
 }
 
 pub(crate) struct PreparedQuery<'a> {
@@ -88,8 +91,43 @@ pub(crate) struct StatementEnv<'a> {
     /// Session values captured once for this statement. Nested statements
     /// receive their own frame.
     pub(crate) slots: &'a trixdb_ir::RuntimeSlotFrame,
-    /// Session-owned compiled trigger headers keyed by version/dependencies.
-    pub(crate) trigger_cache: &'a crate::trigger::TriggerHeaderCache,
+    /// Session state that nested executions of this statement add to.
+    pub(crate) nested: &'a std::cell::RefCell<NestedState>,
+}
+
+/// What trigger bodies share with the statement that fired them (G13.C): the
+/// `DBMS_OUTPUT` buffer and `CURRVAL` state, handed from each nested frame to
+/// the next and merged into the session when the statement ends.
+#[derive(Default)]
+pub(crate) struct NestedState {
+    output: crate::plsql::DbmsOutputBuffer,
+    sequence_currval: crate::seqproj::SequenceCurrval,
+    /// `CURRVAL` as the session had it when the statement started.
+    seeded: std::collections::HashMap<u32, i64>,
+}
+
+impl NestedState {
+    fn seeded(session: &crate::seqproj::SequenceCurrval) -> Self {
+        let mut state = Self::default();
+        state.seeded.clone_from(session);
+        state.sequence_currval.clone_from(session);
+        state
+    }
+
+    /// Apply what nested executions produced; sequences they did not move keep
+    /// the value the statement itself left in the session.
+    fn merge_into(
+        self,
+        output: &mut crate::plsql::DbmsOutputBuffer,
+        currval: &mut crate::seqproj::SequenceCurrval,
+    ) {
+        output.absorb(self.output);
+        for (sequence, value) in self.sequence_currval.iter() {
+            if self.seeded.get(sequence) != Some(value) {
+                currval.insert(*sequence, *value);
+            }
+        }
+    }
 }
 
 impl<'a> StatementEnv<'a> {
@@ -109,7 +147,7 @@ impl<'a> StatementEnv<'a> {
             trigger_depth: std::cell::Cell::new(self.trigger_depth.get()),
             fault_row: std::cell::Cell::new(None),
             slots: self.slots,
-            trigger_cache: self.trigger_cache,
+            nested: self.nested,
         }
     }
 }
@@ -138,36 +176,41 @@ impl crate::trigger::TriggerDriver for SessionTriggers<'_, '_> {
         if depth >= MAX_DEPTH {
             return Err(crate::dialect::oracle::raise::recursive_sql_depth(MAX_DEPTH));
         }
-        // Validate recorded dependencies against the statement's cut before
-        // any trigger effect (G13.B).
-        unit.definition().validate_dependencies(self.env.catalog)?;
         self.env.trigger_depth.set(depth + 1);
         // A trigger body always runs with the rights of the schema that owns
-        // the trigger, under its persisted creation context, on the security
-        // view of the firing statement. Session restrictions carry over.
+        // the trigger, in the language it was created in, on the security view
+        // of the firing statement. Session restrictions carry over.
         let frame = self
             .authorized
             .context()
-            .definer_with_definition(&unit.schema, unit.creation.clone());
+            .trigger_frame(&unit.schema, &unit.creation);
+        let (output, sequence_currval) = {
+            let mut nested = self.env.nested.borrow_mut();
+            (
+                std::mem::take(&mut nested.output),
+                std::mem::take(&mut nested.sequence_currval),
+            )
+        };
         let mut host = TriggerHost {
             env: self.env,
             authorized: self.authorized,
             frames: crate::rights::Frames::new(frame),
             txn,
-            sequence_currval: crate::seqproj::SequenceCurrval::default(),
-            output: crate::plsql::DbmsOutputBuffer::new(),
+            sequence_currval,
+            output,
             instr: Arc::new(crate::controls::PlanInstrumentation::new()),
         };
         let result = crate::plsql::run_trigger(&mut host, header, event, old, new);
+        {
+            let mut nested = self.env.nested.borrow_mut();
+            nested.output = host.output;
+            nested.sequence_currval = host.sequence_currval;
+        }
         self.env.trigger_depth.set(depth);
-        result
-    }
-
-    fn cached_trigger_header(
-        &self,
-        unit: &crate::catalog::ProgramUnitDef,
-    ) -> Result<Arc<crate::plsql::TriggerHeader>, DbError> {
-        self.env.trigger_cache.header(unit)
+        // The outer caller learns which definition failed.
+        result.map_err(|error| {
+            crate::plsql::with_definition_cause(error, &unit.schema, &unit.name)
+        })
     }
 }
 
@@ -187,9 +230,9 @@ struct TriggerHost<'a, 'e> {
 
 impl TriggerHost<'_, '_> {
     fn run(&mut self, sql: &str, binds: &[Value]) -> Result<StatementOutput, DbError> {
-        // Trigger bodies parse and bind under their persisted definition
-        // language/schema/settings context, independent of the firing caller's
-        // dialect (G13.B/C).
+        // Trigger bodies parse and bind in the language they were created in
+        // and resolve names in the frame's schema, whatever dialect the firing
+        // session speaks (G13.B/C).
         let def_config = self.frames.config(self.env.config).into_owned();
         let parsed = crate::parser::parse_statement(sql, def_config.dialect)?;
         let nested = Authorized::authorize_nested(
@@ -212,11 +255,18 @@ impl TriggerHost<'_, '_> {
             trigger_depth: std::cell::Cell::new(self.env.trigger_depth.get()),
             fault_row: std::cell::Cell::new(None),
             slots: &nested_slots,
-            trigger_cache: self.env.trigger_cache,
+            nested: self.env.nested,
         };
         let mut compiled = None;
         let mut churn = Vec::new();
-        let (output, _) = Session::execute_statement(
+        // Triggers this statement fires continue from this body's state.
+        let before = {
+            let mut nested = self.env.nested.borrow_mut();
+            nested.output = std::mem::take(&mut self.output);
+            nested.sequence_currval.clone_from(&self.sequence_currval);
+            nested.sequence_currval.clone()
+        };
+        let executed = Session::execute_statement(
             &def_env,
             &nested,
             &mut *self.txn,
@@ -232,7 +282,17 @@ impl TriggerHost<'_, '_> {
                 instr: &self.instr,
             },
             &mut churn,
-        )?;
+        );
+        {
+            let mut nested = self.env.nested.borrow_mut();
+            self.output = std::mem::take(&mut nested.output);
+            for (sequence, value) in nested.sequence_currval.iter() {
+                if before.get(sequence) != Some(value) {
+                    self.sequence_currval.insert(*sequence, *value);
+                }
+            }
+        }
+        let (output, _) = executed?;
         Ok(output)
     }
 }
@@ -638,6 +698,7 @@ impl Session {
             usage: precompiled_usage,
             plan: precompiled_plan,
             template: precompiled_template,
+            validity: precompiled_validity,
         } = precompiled;
         // One cancellation generation per statement. The signal half lives in
         // the session slot for the wire layer; the token half threads into
@@ -788,6 +849,9 @@ impl Session {
             let catalog = &self.engine.inner.catalog;
             let (snapshot_seq, snapshot, pinned) =
                 self.engine.inner.storage.read_snapshot_with(|| catalog.pin())?;
+            let handle_valid_on_cut = precompiled_validity
+                .as_ref()
+                .is_none_or(|validity| self.validity_matches_cut(validity, &pinned));
             let fast_plan = precompiled_plan
                 .as_ref()
                 .filter(|p| p.has_direct_path())
@@ -797,7 +861,7 @@ impl Session {
                         .filter(|p| p.has_direct_path())
                 });
             if let Some(plan) = fast_plan {
-                if plan.catalog_generation == pinned.generation() {
+                if handle_valid_on_cut && plan.catalog_generation == pinned.generation() {
                     if let Some(st_entry_end) = st_clock()
                         && let Some(start) = st_entry_start
                     {
@@ -901,7 +965,7 @@ impl Session {
                 .or_else(|| self.simple_plan_cached(sql, query, &parsed.bind_layout, &cut_pin)),
             _ => None,
         };
-        let fp = crate::prepared::ContextFingerprint::from_config(&self.config);
+        let bind_key = crate::prepared::ContextFingerprint::from_config(&self.config).to_bind_key();
         let (logical_template, compile_template) = match &parsed.statement {
             Statement::Query(_) => {
                 if is_prepared {
@@ -912,7 +976,10 @@ impl Session {
                     (None, false)
                 } else {
                     let generation = cut_pin.generation();
-                    match self.text_cache.logical_template_get(sql, generation, &fp) {
+                    match self
+                        .text_cache
+                        .logical_template_get(sql, generation, &bind_key)
+                    {
                         Some(cached) => (cached, false),
                         None => (None, true),
                     }
@@ -932,6 +999,21 @@ impl Session {
                 .pinned_catalog
                 .clone()
                 .unwrap_or_else(|| self.engine.inner.catalog.pin());
+            // Revalidate the prepared handle against the cut actually pinned
+            // for this attempt, before authorization, frames or any effect.
+            if let Some(validity) = precompiled_validity.as_ref()
+                && let Some(error) = self.stale_validity_error(validity, &pinned)
+            {
+                self.instrumentation
+                    .stats
+                    .count(&self.instrumentation.stats.program_validation_failures, 1);
+                if is_ddl {
+                    self.discard_ddl_private_txn();
+                } else {
+                    self.discard_opened_transaction(scope_was_idle);
+                }
+                return Err(error);
+            }
             let fresh;
             // A batch's token covers its rows only on the cut it was issued
             // for. A row that restarts, or follows a restart that took a new
@@ -994,6 +1076,12 @@ impl Session {
             let mut newly_compiled_template: Option<Option<Arc<CompiledQueryTemplate>>> = None;
             let mut failed_row = None;
             let statement_slots = self.capture_runtime_slots();
+            // Only trigger bodies read the session's `CURRVAL` through here.
+            let nested = std::cell::RefCell::new(if crate::trigger::any_triggers(&pinned) {
+                NestedState::seeded(&self.sequence_currval)
+            } else {
+                NestedState::default()
+            });
             let result = {
                 let txn = self.txn.as_mut().expect("transaction ensured");
                 let snapshot_seq = txn.snapshot_seq();
@@ -1012,7 +1100,7 @@ impl Session {
                     trigger_depth: std::cell::Cell::new(0),
                     fault_row: std::cell::Cell::new(None),
                     slots: &statement_slots,
-                    trigger_cache: &self.trigger_cache,
+                    nested: &nested,
                 };
                 let outcome = Self::execute_statement(
                     &env,
@@ -1034,6 +1122,10 @@ impl Session {
                 failed_row = env.fault_row.take();
                 outcome
             };
+            // Output and allocated values stay even when the statement failed.
+            nested
+                .into_inner()
+                .merge_into(&mut self.dbms_output, &mut self.sequence_currval);
             let result = result.and_then(|value| {
                 if is_read_committed {
                     let txn = self.txn.as_mut().expect("transaction ensured");
@@ -1053,7 +1145,7 @@ impl Session {
                 self.text_cache.set_logical_template(
                     sql,
                     pinned.generation(),
-                    crate::prepared::ContextFingerprint::from_config(&self.config),
+                    crate::prepared::ContextFingerprint::from_config(&self.config).to_bind_key(),
                     compiled_tpl,
                 );
             }
@@ -1266,12 +1358,18 @@ impl Session {
     /// Whose handle it is: this engine, compiled under this session context.
     fn validate_handle_identity(&self, stmt: &crate::prepared::Prepared) -> Result<(), DbError> {
         let compiled = &stmt.inner;
-        if !Arc::ptr_eq(&compiled.engine, &self.engine.inner) {
+        if !Arc::ptr_eq(&compiled.engine, &self.engine.inner)
+            || compiled.validity.engine_id != self.engine.inner.engine_id
+        {
             return Err(DbError::WrongEngine(
                 "prepared statement belongs to a different engine; forked template children and other databases must prepare their own handles".into(),
             ));
         }
-        if compiled.fingerprint != crate::prepared::ContextFingerprint::from_config(&self.config) {
+        let bind = crate::prepared::ContextFingerprint::from_config(&self.config).to_bind_key();
+        if !compiled.validity.bind.same_context(&bind) {
+            self.instrumentation
+                .stats
+                .count(&self.instrumentation.stats.program_validation_failures, 1);
             return Err(DbError::StaleStatement(
                 trixdb_core::StaleReason::ContextChanged,
             ));
@@ -1279,28 +1377,65 @@ impl Session {
         Ok(())
     }
 
+    /// Whether a compiled artifact's validity proof still matches `cut`.
+    fn validity_matches_cut(
+        &self,
+        validity: &trixdb_ir::Validity,
+        cut: &crate::catalog::CatalogState,
+    ) -> bool {
+        let bind = crate::prepared::ContextFingerprint::from_config(&self.config).to_bind_key();
+        validity.matches_with_objects(
+            self.engine.inner.engine_id,
+            &bind,
+            cut.generation(),
+            |object| crate::session::prepared::object_version_matches(object, cut),
+        )
+    }
+
+    /// Typed stale-handle error for a proof that no longer matches `cut`.
+    fn stale_validity_error(
+        &self,
+        validity: &trixdb_ir::Validity,
+        cut: &crate::catalog::CatalogState,
+    ) -> Option<DbError> {
+        if self.validity_matches_cut(validity, cut) {
+            return None;
+        }
+        let bind = crate::prepared::ContextFingerprint::from_config(&self.config).to_bind_key();
+        if !validity.bind.same_context(&bind) {
+            Some(DbError::StaleStatement(
+                trixdb_core::StaleReason::ContextChanged,
+            ))
+        } else {
+            Some(DbError::StaleStatement(
+                trixdb_core::StaleReason::CatalogChanged {
+                    compiled: validity.catalog_generation,
+                    pinned: cut.generation(),
+                },
+            ))
+        }
+    }
+
     /// Whether the catalog the handle was compiled against is still the one the
-    /// transaction (or the next one after an RC refresh) pins (G05.B).
+    /// transaction (or the next one after an RC refresh) pins, and every
+    /// recorded object dependency still matches that pinned cut (G05.B).
     fn validate_handle_generation(&self, stmt: &crate::prepared::Prepared) -> Result<(), DbError> {
         let compiled = &stmt.inner;
-        let effective_generation = if self.txn.is_some()
+        let cut = if self.txn.is_some()
             && self.effective_isolation() == IsolationLevel::ReadCommitted
             && self.batch_scope.is_none()
         {
-            self.engine.inner.catalog.generation()
+            self.engine.inner.catalog.pin()
         } else {
             self.pinned_catalog
-                .as_ref()
-                .map(|pin| pin.generation())
-                .unwrap_or_else(|| self.engine.inner.catalog.generation())
+                .clone()
+                .unwrap_or_else(|| self.engine.inner.catalog.pin())
         };
-        if compiled.generation != effective_generation {
-            return Err(DbError::StaleStatement(
-                trixdb_core::StaleReason::CatalogChanged {
-                    compiled: compiled.generation,
-                    pinned: effective_generation,
-                },
-            ));
+        if let Some(error) = self.stale_validity_error(&compiled.validity, &cut) {
+            self.instrumentation
+                .stats
+                .count(&self.instrumentation.stats.program_validation_failures, 1);
+            return Err(error);
         }
         Ok(())
     }
@@ -1327,6 +1462,7 @@ impl Session {
                 usage: compiled.column_usage.clone(),
                 plan: compiled.simple_plan.clone(),
                 template: compiled.logical_template.clone(),
+                validity: Some(compiled.validity.clone()),
             },
         )?;
         let status = crate::prepared::SessionStatus {
@@ -1478,6 +1614,7 @@ impl Session {
                 usage: compiled.column_usage.clone(),
                 plan: compiled.simple_plan.clone(),
                 template: compiled.logical_template.clone(),
+                validity: Some(compiled.validity.clone()),
             },
         )?;
         let generated = self.sequence_currval.generated_id.take();
@@ -3027,7 +3164,7 @@ fn instead_of_targets(
     }
     let handled = crate::trigger::triggers_on(catalog, &schema, &object)
         .iter()
-        .filter_map(|unit| crate::plsql::parse_trigger(&unit.source).ok())
+        .filter_map(|unit| crate::trigger::header(unit).ok())
         .any(|header| {
             header.timing == crate::plsql::TriggerTiming::InsteadOf
                 && header
@@ -3120,8 +3257,7 @@ fn instead_of_insert(
     let headers: Vec<_> = crate::trigger::triggers_on(env.catalog, schema, name)
         .iter()
         .filter_map(|unit| {
-            env.trigger_cache
-                .header(unit)
+            crate::trigger::header(unit)
                 .ok()
                 .map(|header| (header, std::sync::Arc::clone(unit)))
         })

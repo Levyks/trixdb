@@ -91,7 +91,7 @@ pub fn call_target(sql: &str) -> Option<String> {
 /// The text of the `RETURN type` clause of a stored function's `CREATE` text.
 pub(crate) use staged::{
     call_function_with_host, parse_trigger, run_trigger, stored_return_type,
-    unit_invoker_rights, validate_package_body,
+    unit_invoker_rights, validate_package_body, with_definition_cause,
 };
 
 /// Who owns a stored program unit and whose rights it runs with.
@@ -105,13 +105,8 @@ pub struct UnitIdentity {
     pub creation: trixdb_catalog::CreationContext,
     /// Persisted rights policy (`AUTHID`); triggers are always definer rights.
     pub rights: trixdb_catalog::RightsPolicy,
-    /// Stable owner/principal id at creation.
+    /// Principal id of the owner at creation; zero when it had none.
     pub owner_id: u64,
-    /// Stable definition id and revision.
-    pub id: u64,
-    pub version: u64,
-    /// Recorded dependencies validated before the unit runs.
-    pub references: std::sync::Arc<[trixdb_catalog::Dependency]>,
 }
 
 impl UnitIdentity {
@@ -284,6 +279,16 @@ mod staged {
 
         pub fn new_line(&mut self) {
             let _ = self.try_new_line();
+        }
+
+        /// Append what a nested execution wrote, under this buffer's limits.
+        pub(crate) fn absorb(&mut self, nested: DbmsOutputBuffer) {
+            for line in &nested.lines {
+                self.put_line(line);
+            }
+            if !nested.current_line.is_empty() {
+                self.put(&nested.current_line);
+            }
         }
 
         pub fn put_line(&mut self, text: &str) {
@@ -1003,13 +1008,12 @@ mod staged {
         handlers: Vec<ExceptionHandler>,
     }
 
-    /// Bound the nested-definition cause chain carried in diagnostics for the
-    /// outer caller (G13.C). The error variant and vendor code are preserved;
-    /// only the message gains the innermost definition context up to a fixed
-    /// bound of eight frames.
+    /// Bound on the definition names a diagnostic carries for the outer
+    /// caller (G13.C). The error variant and vendor code are preserved; only
+    /// the message gains them.
     const MAX_DEFINITION_CAUSE_CHAIN: usize = 8;
 
-    fn with_definition_cause(error: DbError, owner: &str, name: &str) -> DbError {
+    pub(crate) fn with_definition_cause(error: DbError, owner: &str, name: &str) -> DbError {
         let label = format!("{owner}.{name}");
         match error {
             DbError::PlsqlCompile(message)
@@ -3584,6 +3588,7 @@ mod staged {
             subprograms: HashMap::new(),
             packages: HashMap::new(),
             current_package: None,
+            causes: Vec::new(),
         };
 
         match rt.exec_block(&block) {
@@ -3592,8 +3597,14 @@ mod staged {
                 "EXIT or CONTINUE cannot be used outside a loop".into(),
             )),
             Err(ExecSignal::CompileErr(e)) => Err(e),
-            Err(ExecSignal::RuntimeErr(active)) => Err(active.error),
+            Err(ExecSignal::RuntimeErr(active)) => Err(with_causes(active.error, &rt.causes)),
         }
+    }
+
+    fn with_causes(error: DbError, causes: &[super::UnitIdentity]) -> DbError {
+        causes.iter().fold(error, |error, unit| {
+            with_definition_cause(error, &unit.owner, &unit.name)
+        })
     }
 
     pub(crate) fn parse_trigger(source: &str) -> Result<TriggerHeader, DbError> {
@@ -3843,11 +3854,14 @@ mod staged {
             subprograms: HashMap::new(),
             packages: HashMap::new(),
             current_package: None,
+            causes: Vec::new(),
         };
         match rt.exec_block(&block) {
             Ok(_) => {}
             Err(ExecSignal::CompileErr(e)) => return Err(e),
-            Err(ExecSignal::RuntimeErr(active)) => return Err(active.error),
+            Err(ExecSignal::RuntimeErr(active)) => {
+                return Err(with_causes(active.error, &rt.causes));
+            }
         }
         let new_image = rt
             .scopes
@@ -4030,12 +4044,13 @@ mod staged {
             subprograms: HashMap::new(),
             packages: HashMap::new(),
             current_package: None,
+            causes: Vec::new(),
         };
         match rt.call_stored(name, &call_args, true) {
             Ok(Some(value)) => Ok(value),
             Ok(None) => Err(crate::dialect::oracle::raise::not_a_valid_subprogram(&name)),
             Err(ExecSignal::CompileErr(e)) => Err(e),
-            Err(ExecSignal::RuntimeErr(active)) => Err(active.error),
+            Err(ExecSignal::RuntimeErr(active)) => Err(with_causes(active.error, &rt.causes)),
         }
     }
 
@@ -4062,6 +4077,8 @@ mod staged {
         packages: HashMap<String, std::sync::Arc<Vec<std::sync::Arc<StoredSub>>>>,
         /// The package whose member is running, for sibling calls.
         current_package: Option<String>,
+        /// Units the unhandled error has left, innermost first.
+        causes: Vec<super::UnitIdentity>,
     }
 
     impl<'a> PlsqlRuntime<'a> {
@@ -4166,6 +4183,9 @@ mod staged {
                 Err(ExecSignal::RuntimeErr(active)) if !block.handlers.is_empty() => {
                     for handler in &block.handlers {
                         if self.handler_matches(&handler.names, &active) {
+                            // Handled: the units it left are no longer part
+                            // of any diagnostic.
+                            self.causes.clear();
                             let prev_active = self.active_exception.replace(active);
                             let h_res = self.exec_stmt_list(&handler.body);
                             self.active_exception = prev_active;
@@ -5781,16 +5801,12 @@ crate::dialect::oracle::raise::user_exception_with_code(code, exc_name)
             self.call_depth += 1;
             let flow = self.exec_block(&sub.block);
             self.call_depth -= 1;
-            let flow = match flow {
-                Err(ExecSignal::RuntimeErr(mut active)) => {
-                    if let Some(unit) = &sub.unit {
-                        active.error =
-                            with_definition_cause(active.error, &unit.owner, &unit.name);
-                    }
-                    Err(ExecSignal::RuntimeErr(active))
-                }
-                other => other,
-            };
+            if matches!(flow, Err(ExecSignal::RuntimeErr(_)))
+                && let Some(unit) = &sub.unit
+                && self.causes.len() < MAX_DEFINITION_CAUSE_CHAIN
+            {
+                self.causes.push(unit.clone());
+            }
             self.host.enter_package(host_package);
             if sub.unit.is_some() {
                 self.host.leave_routine();

@@ -202,9 +202,6 @@ pub(crate) fn resolve_callable(
         creation: unit.creation.clone(),
         rights: unit.rights,
         owner_id: unit.owner_id,
-        id: unit.id,
-        version: unit.version,
-        references: std::sync::Arc::clone(&unit.references),
     };
     let standalone = |schema: &str, object: &str| {
         [ProgramUnitKind::Procedure, ProgramUnitKind::Function]
@@ -219,40 +216,16 @@ pub(crate) fn resolve_callable(
         catalog
             .program_unit(schema, ProgramUnitKind::PackageBody, package)
             .map(|body| {
-                // AUTHID and the package identity live on the specification.
+                // AUTHID sits on the package specification.
                 let spec = catalog.program_unit(schema, ProgramUnitKind::PackageSpec, package);
-                let mut references = body.references.to_vec();
-                if let Some(spec) = &spec
-                    && !references.iter().any(|reference| {
-                        reference.kind == trixdb_catalog::DependencyKind::ProgramUnit
-                            && reference.target_schema == spec.schema
-                            && reference.target_name == spec.name
-                    })
-                {
-                    references.push(trixdb_catalog::Dependency {
-                        target_schema: spec.schema.clone(),
-                        target_name: spec.name.clone(),
-                        target_id: Some(spec.id as u32),
-                        target_version: spec.version,
-                        kind: trixdb_catalog::DependencyKind::ProgramUnit,
-                    });
+                let mut unit = identity(&body);
+                if let Some(spec) = spec {
+                    unit.rights = spec.rights;
                 }
                 StoredCode::Package {
                     qualifier,
                     source: body.source.clone(),
-                    unit: UnitIdentity {
-                        owner: body.schema.clone(),
-                        name: body.name.clone(),
-                        creation: body.creation.clone(),
-                        rights: spec
-                            .as_ref()
-                            .map(|spec| spec.rights)
-                            .unwrap_or(body.rights),
-                        owner_id: body.owner_id,
-                        id: body.id,
-                        version: body.version,
-                        references: std::sync::Arc::from(references.into_boxed_slice()),
-                    },
+                    unit,
                 }
             })
     };
@@ -391,7 +364,7 @@ pub(crate) fn call_function(
         runtime,
         txn,
         output: DbmsOutputBuffer::new(),
-        frames: crate::rights::Frames::new(Arc::clone(&runtime.rights)),
+        frames: crate::rights::Frames::new(runtime.rights.sql_call()?),
     };
     if qualified == GET_DDL {
         let text = |index: usize| -> Option<String> {

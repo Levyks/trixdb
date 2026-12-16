@@ -16,6 +16,7 @@ use trixdb_storage::{Storage, Transaction};
 
 use crate::catalog::{ColumnDef, IdentityGeneration, TableDef, allocate_table_rowids};
 use crate::config::SessionConfig;
+use crate::config::CreationContextExt as _;
 use crate::expr::{Binder, BoundExpr, ScalarSubqueryCapture, Scope, ScopeColumn};
 use crate::ident::normalize_ident;
 use crate::parser::parse_statement;
@@ -465,7 +466,7 @@ impl InsertProgram {
             .table(&schema, &name)
             .ok_or_else(|| DbError::TableNotFound(format!("{schema}.{name}")))?;
         let target_columns = insert_target_columns(&table, insert, config)?;
-        let mut program = compile_insert_program_for_columns(table, target_columns, catalog)?;
+        let mut program = compile_insert_program_for_columns(table, target_columns, catalog, config)?;
         program.offset_minutes = config.time_zone_minutes;
         Ok(program)
     }
@@ -1914,6 +1915,7 @@ fn compile_insert_program_for_columns(
     table: std::sync::Arc<TableDef>,
     target_columns: Vec<usize>,
     catalog: &crate::catalog::CatalogState,
+    config: &SessionConfig,
 ) -> Result<InsertProgram, DbError> {
     let mut defaults = Vec::with_capacity(table.columns.len());
     for column in &table.columns {
@@ -1922,7 +1924,7 @@ fn compile_insert_program_for_columns(
                 .default_creation
                 .as_ref()
                 .unwrap_or(&table.creation)
-                .binding_config();
+                .caller_binding_config(config);
             // An identity default is the engine's own `NEXTVAL` reference.
             if catalog.column_identity(table.id, &column.name).is_some() {
                 creation_config.dialect = trixdb_core::Dialect::Oracle;
@@ -2305,6 +2307,7 @@ pub(crate) fn merge_tracked(
                     table_arc.clone(),
                     target_cols,
                     env.catalog,
+                    config,
                 )?;
                 let MergeInsertKind::Values(values) = &ins.kind else {
                     return Err(DbError::Unsupported(
@@ -2973,7 +2976,7 @@ fn compile_multi_into(
 ) -> Result<CompiledMultiInto, DbError> {
     let table = resolve_table_by_name(&into.table, catalog, config)?;
     let target_cols = resolve_target_columns(&table, &into.columns, config)?;
-    let program = compile_insert_program_for_columns(table, target_cols, catalog)?;
+    let program = compile_insert_program_for_columns(table, target_cols, catalog, config)?;
     let values = match &into.values {
         None => {
             if source_scope.columns.len() != program.target_columns.len() {

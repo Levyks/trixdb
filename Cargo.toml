@@ -47,7 +47,7 @@ pbkdf2 = "0.12"
 postcard = { version = "1", features = ["alloc"] }
 rand = "0.8"
 redb = "2"
-serde = { version = "1", features = ["derive", "rc"] }
+serde = { version = "1", features = ["derive"] }
 sha1 = "0.10"
 sha2 = "0.10"
 sqlparser = { version = "0.62", features = ["visitor"] }

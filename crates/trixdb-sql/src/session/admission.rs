@@ -15,7 +15,7 @@ use crate::catalog::CatalogState;
 use crate::effects::Effects;
 use crate::parser::ParsedStatement;
 use super::SessionIdentity;
-use crate::rights::{EffectiveRights, RightsContext, RightsSubject};
+use crate::rights::{EffectiveRights, NameScope, RightsContext, RightsSubject};
 
 #[cfg(feature = "test-support")]
 use std::sync::Mutex;
@@ -299,39 +299,15 @@ impl super::Session {
     }
 
     /// A stored unit starts running in this session with `rights`: its SQL is
-    /// checked against them and its unqualified names resolve in its persisted
-    /// definition context (language, schema, captured settings). Only those
-    /// fields and the verified rights change; every exit restores them
-    /// (G13.B/C).
+    /// checked against them, parses in the language the unit was created in
+    /// and resolves names in the frame's schema. Only those fields and the
+    /// rights change; every exit restores them (G13.B/C).
     pub(super) fn push_frame(&mut self, rights: EffectiveRights) {
-        let outer_schema = self.config.schema.clone();
-        let outer_dialect = self.config.dialect;
-        let outer_empty_string_as_null = self.config.empty_string_as_null;
-        let outer_date_format = self.config.date_format.clone();
-        let outer_timestamp_format = self.config.timestamp_format.clone();
-        let outer_time_zone_minutes = self.config.time_zone_minutes;
-        let outer_time_zone_region = self.config.time_zone_region.clone();
-        if let Some(definition) = rights.definition() {
-            self.config.dialect = definition.dialect;
-            self.config.schema = definition.schema.clone();
-            self.config.empty_string_as_null = definition.empty_string_as_null;
-            self.config.date_format = definition.settings.date_format.clone();
-            self.config.timestamp_format = definition.settings.timestamp_format.clone();
-            self.config.time_zone_minutes = definition.settings.time_zone_minutes;
-            self.config.time_zone_region = definition.settings.time_zone_region.clone();
-        } else if let Some(schema) = rights.frame_schema() {
-            self.config.schema = schema.to_string();
+        let outer = NameScope::of(&self.config);
+        if let Some(scope) = rights.scope_change(&self.config) {
+            self.update_session_config(|config| scope.apply(config));
         }
-        self.definer_frames.push(super::DefinerFrame {
-            rights,
-            outer_schema,
-            outer_dialect,
-            outer_empty_string_as_null,
-            outer_date_format,
-            outer_timestamp_format,
-            outer_time_zone_minutes,
-            outer_time_zone_region,
-        });
+        self.definer_frames.push(super::DefinerFrame { rights, outer });
     }
 
     /// The innermost stored unit ended.
@@ -340,25 +316,14 @@ impl super::Session {
     }
 
     /// Drop every frame above `depth`, whatever way they were left, and give
-    /// back the language/name scope the session had before the first of them.
+    /// back the scope the session had before the first of them.
     pub(super) fn unwind_frames(&mut self, depth: usize) {
         if self.definer_frames.len() > depth {
-            let frame = &self.definer_frames[depth];
-            let outer_schema = frame.outer_schema.clone();
-            let outer_dialect = frame.outer_dialect;
-            let outer_empty_string_as_null = frame.outer_empty_string_as_null;
-            let outer_date_format = frame.outer_date_format.clone();
-            let outer_timestamp_format = frame.outer_timestamp_format.clone();
-            let outer_time_zone_minutes = frame.outer_time_zone_minutes;
-            let outer_time_zone_region = frame.outer_time_zone_region.clone();
+            let outer = self.definer_frames[depth].outer.clone();
             self.definer_frames.truncate(depth);
-            self.config.schema = outer_schema;
-            self.config.dialect = outer_dialect;
-            self.config.empty_string_as_null = outer_empty_string_as_null;
-            self.config.date_format = outer_date_format;
-            self.config.timestamp_format = outer_timestamp_format;
-            self.config.time_zone_minutes = outer_time_zone_minutes;
-            self.config.time_zone_region = outer_time_zone_region;
+            if outer != NameScope::of(&self.config) {
+                self.update_session_config(|config| outer.apply(config));
+            }
         }
     }
 

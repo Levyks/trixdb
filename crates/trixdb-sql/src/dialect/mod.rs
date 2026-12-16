@@ -5,7 +5,6 @@
 
 pub use trixdb_dialect_mysql as mysql;
 pub use trixdb_dialect_oracle as oracle;
-pub use trixdb_core::sqltext::OriginMap;
 pub use trixdb_ir::dialect::{
     ConcatMode, DialectSemantics, ParamSlot, SEMANTICS_VERSION, UniqueNulls,
 };
@@ -26,21 +25,6 @@ impl Frontend {
             Dialect::Oracle => Self::Oracle(trixdb_dialect_oracle::OracleProfile::default()),
             Dialect::MySql => Self::MySql(trixdb_dialect_mysql::MysqlProfile::default()),
         }
-    }
-
-    pub fn dialect(&self) -> Dialect {
-        match self {
-            Self::Oracle(_) => Dialect::Oracle,
-            Self::MySql(_) => Dialect::MySql,
-        }
-    }
-
-    pub fn is_oracle(&self) -> bool {
-        matches!(self, Self::Oracle(_))
-    }
-
-    pub fn is_mysql(&self) -> bool {
-        matches!(self, Self::MySql(_))
     }
 
     pub fn semantics(&self) -> DialectSemantics {
@@ -73,18 +57,10 @@ impl Frontend {
         }
     }
 
-    /// Frontend-owned virtual relation naming/qualification rule (G14.B/D).
-    pub fn resolve_virtual_relation(&self, parts: &[String]) -> Option<&'static str> {
-        match self {
-            Self::Oracle(_) => trixdb_dialect_oracle::relations::resolve_virtual_relation(parts),
-            Self::MySql(_) => trixdb_dialect_mysql::relations::resolve_virtual_relation(parts),
-        }
-    }
-
     /// Whether this frontend accepts its native account/session extension
     /// grammar.
     pub fn supports_account_statements(&self) -> bool {
-        self.is_oracle()
+        matches!(self, Self::Oracle(_))
     }
 }
 

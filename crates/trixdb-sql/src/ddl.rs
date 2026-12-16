@@ -31,6 +31,7 @@ use crate::catalog::{
     persist_view, read_sequence_state, scan_partitions, write_partition_bucket_guard,
 };
 use crate::config::SessionConfig;
+use crate::config::CreationContextExt as _;
 use crate::dialect::oracle::raise;
 use trixdb_core::Dialect;
 use crate::constraints::{Declared, referencing};
@@ -1438,13 +1439,6 @@ pub fn create_view(
         None => u32::try_from(allocate_counter_range(storage, "VIEW_ID", 1, 1)?)
             .map_err(|_| DbError::Internal("view id overflow".into()))?,
     };
-    let creation = crate::config::CreationContext::capture(config);
-    let query_statement = sqlparser::ast::Statement::Query(Box::new(create.query.clone()));
-    let references = crate::security::collect_view_dependencies(
-        catalog,
-        &query_statement,
-        &creation,
-    )?;
     let view = ViewDef {
         id,
         schema,
@@ -1452,8 +1446,7 @@ pub fn create_view(
         name,
         query_sql: view_query_sql,
         columns,
-        creation,
-        references: std::sync::Arc::from(references.into_boxed_slice()),
+        creation: crate::config::CreationContext::capture(config),
     };
     crate::catalog::ensure_namespace_in_txn(txn, &view.schema)?;
     persist_view(txn, &view)?;
@@ -3428,241 +3421,6 @@ fn program_unit_object_kind(kind: crate::catalog::ProgramUnitKind) -> ObjectKind
     }
 }
 
-fn program_unit_definition_kind(
-    kind: crate::catalog::ProgramUnitKind,
-) -> crate::catalog::DefinitionKind {
-    use crate::catalog::DefinitionKind;
-    use crate::catalog::ProgramUnitKind as Kind;
-    match kind {
-        Kind::Procedure => DefinitionKind::Procedure,
-        Kind::Function => DefinitionKind::Function,
-        Kind::PackageSpec | Kind::PackageBody => DefinitionKind::Package,
-        Kind::Trigger => DefinitionKind::Trigger,
-    }
-}
-
-/// Record the catalog objects a stored unit references (G13.B). Only targets
-/// that actually exist on the creation cut are recorded, so invalidation
-/// compares a stable identifier/version rather than spelling alone. The scan
-/// is lexical over the stored source and errs on the side of a smaller, sound
-/// dependency set; a replaced or dropped referenced object still fails on
-/// rebind through normal name resolution.
-fn program_unit_dependencies(
-    catalog: &CatalogState,
-    owner_schema: &str,
-    unit_kind: crate::catalog::ProgramUnitKind,
-    source: &str,
-    creation: &crate::config::CreationContext,
-) -> Result<Vec<crate::catalog::Dependency>, DbError> {
-    use crate::catalog::{Dependency, DependencyKind};
-    let mut dependencies: Vec<Dependency> = Vec::new();
-    let mut add = |schema: String, name: String, kind: DependencyKind| {
-        let candidate = match kind {
-            DependencyKind::Table => catalog.table(&schema, &name).map(|table| Dependency {
-                target_schema: schema.clone(),
-                target_name: name.clone(),
-                target_id: Some(table.id),
-                target_version: u64::from(table.id),
-                kind,
-            }),
-            DependencyKind::View => catalog.view(&schema, &name).map(|view| Dependency {
-                target_schema: schema.clone(),
-                target_name: name.clone(),
-                target_id: Some(view.id),
-                target_version: u64::from(view.id),
-                kind,
-            }),
-            DependencyKind::Sequence => catalog.sequence(&schema, &name).map(|sequence| Dependency {
-                target_schema: schema.clone(),
-                target_name: name.clone(),
-                target_id: Some(sequence.id),
-                target_version: u64::from(sequence.id),
-                kind,
-            }),
-            DependencyKind::ProgramUnit => {
-                use crate::catalog::ProgramUnitKind as Kind;
-                [Kind::Function, Kind::Procedure, Kind::PackageSpec]
-                    .into_iter()
-                    .find_map(|kind| {
-                        catalog.program_unit(&schema, kind, &name).map(|unit| Dependency {
-                            target_schema: schema.clone(),
-                            target_name: name.clone(),
-                            target_id: Some(unit.id as u32),
-                            target_version: unit.version,
-                            kind,
-                        })
-                    })
-            }
-        };
-        if let Some(dep) = candidate
-            && !dependencies.iter().any(|existing| {
-                existing.target_schema == dep.target_schema
-                    && existing.target_name == dep.target_name
-                    && existing.kind == dep.kind
-            })
-        {
-            dependencies.push(dep);
-        }
-    };
-    if unit_kind == crate::catalog::ProgramUnitKind::Trigger {
-        let header = crate::plsql::parse_trigger(source)?;
-        let (table_schema, table_name) = match header.table.as_slice() {
-            [table] => (creation.schema.clone(), table.clone()),
-            [schema, table] => (schema.clone(), table.clone()),
-            _ => return Ok(dependencies),
-        };
-        let (schema, name) = catalog.resolve_object_name(&table_schema, &table_name);
-        let kind = if catalog.view(&schema, &name).is_some() {
-            DependencyKind::View
-        } else {
-            DependencyKind::Table
-        };
-        add(schema, name, kind);
-    }
-    // Lexical FROM/JOIN/INTO/UPDATE targets resolve in the definition schema.
-    // Comments and single-quoted literals are skipped so text inside them is
-    // never mistaken for a dependency.
-    let mut scan = String::with_capacity(source.len());
-    let bytes = source.as_bytes();
-    let mut index = 0usize;
-    while index < bytes.len() {
-        match bytes[index] {
-            b'\'' => {
-                index += 1;
-                while index < bytes.len() {
-                    if bytes[index] == b'\'' {
-                        if index + 1 < bytes.len() && bytes[index + 1] == b'\'' {
-                            index += 2;
-                            continue;
-                        }
-                        index += 1;
-                        break;
-                    }
-                    index += 1;
-                }
-                scan.push(' ');
-            }
-            b'-' if index + 1 < bytes.len() && bytes[index + 1] == b'-' => {
-                while index < bytes.len() && bytes[index] != b'\n' {
-                    index += 1;
-                }
-                scan.push(' ');
-            }
-            b'/' if index + 1 < bytes.len() && bytes[index + 1] == b'*' => {
-                index += 2;
-                while index + 1 < bytes.len() && !(bytes[index] == b'*' && bytes[index + 1] == b'/') {
-                    index += 1;
-                }
-                index = (index + 2).min(bytes.len());
-                scan.push(' ');
-            }
-            byte => {
-                scan.push(byte as char);
-                index += 1;
-            }
-        }
-    }
-    let tokens = scan.split(|c: char| {
-        !(c.is_ascii_alphanumeric() || c == '_' || c == '.' || c == '$' || c == '"')
-    });
-    let mut after_reference = false;
-    for raw in tokens {
-        let text = raw.trim_matches('"');
-        if text.is_empty() {
-            continue;
-        }
-        let upper = text.to_ascii_uppercase();
-        if matches!(
-            upper.as_str(),
-            "FROM" | "JOIN" | "INTO" | "UPDATE" | "DELETE"
-        ) {
-            after_reference = true;
-            continue;
-        }
-        if !after_reference {
-            continue;
-        }
-        if matches!(
-            upper.as_str(),
-            "WHERE"
-                | "SET"
-                | "VALUES"
-                | "SELECT"
-                | "ON"
-                | "USING"
-                | "AND"
-                | "OR"
-                | "GROUP"
-                | "ORDER"
-                | "HAVING"
-                | "BEGIN"
-                | "END"
-                | "THEN"
-                | "LOOP"
-                | "RETURN"
-                | "IF"
-                | "DECLARE"
-                | "IS"
-                | "AS"
-        ) {
-            after_reference = false;
-            continue;
-        }
-        after_reference = false;
-        let parts: Vec<&str> = text.split('.').collect();
-        let (schema, name) = match parts.as_slice() {
-            [single] => (creation.schema.clone(), single.to_string()),
-            [schema, object] => (schema.to_string(), object.to_string()),
-            _ => continue,
-        };
-        let (schema, name) = catalog.resolve_object_name(&schema, &name);
-        if catalog.table(&schema, &name).is_some() {
-            add(schema, name, DependencyKind::Table);
-        } else if catalog.view(&schema, &name).is_some() {
-            add(schema, name, DependencyKind::View);
-        } else if catalog.sequence(&schema, &name).is_some() {
-            add(schema, name, DependencyKind::Sequence);
-        } else if catalog
-            .program_unit(&schema, crate::catalog::ProgramUnitKind::Function, &name)
-            .is_some()
-            || catalog
-                .program_unit(&schema, crate::catalog::ProgramUnitKind::Procedure, &name)
-                .is_some()
-            || catalog
-                .program_unit(&schema, crate::catalog::ProgramUnitKind::PackageSpec, &name)
-                .is_some()
-        {
-            add(schema, name, DependencyKind::ProgramUnit);
-        }
-    }
-    // A package body depends on its specification.
-    if unit_kind == crate::catalog::ProgramUnitKind::PackageBody
-        && let Some(spec) = catalog.program_unit(
-            owner_schema,
-            crate::catalog::ProgramUnitKind::PackageSpec,
-            &name_of_source(source).unwrap_or_default(),
-        )
-    {
-        add(spec.schema.clone(), spec.name.clone(), DependencyKind::ProgramUnit);
-    }
-    Ok(dependencies)
-}
-
-/// Last identifier of a `CREATE ... PACKAGE BODY name` header, used for the
-/// package-body -> spec dependency edge.
-fn name_of_source(source: &str) -> Option<String> {
-    let tokens: Vec<&str> = source
-        .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '.' || c == '$'))
-        .filter(|token| !token.is_empty())
-        .collect();
-    let body = tokens.iter().position(|token| token.eq_ignore_ascii_case("PACKAGE"))?;
-    tokens
-        .get(body + 1)
-        .filter(|token| !token.eq_ignore_ascii_case("BODY"))
-        .or_else(|| tokens.get(body + 2))
-        .map(|token| token.to_ascii_uppercase())
-}
-
 fn ensure_constraint_name_available(
     table: &TableDef,
     catalog: &CatalogState,
@@ -4859,23 +4617,12 @@ pub fn execute_oracle_ddl_command(
                     .map(|spec| spec.rights)
                     .unwrap_or(crate::catalog::RightsPolicy::Definer),
             };
-            let owner_id = catalog.namespace_user_id(&schema).unwrap_or(0);
-            let version = catalog
-                .program_unit(&schema, *kind, &name)
-                .map(|previous| previous.version.saturating_add(1))
-                .unwrap_or(1);
-            let id = crate::catalog::Definition::stable_id(
-                program_unit_definition_kind(*kind),
-                &schema,
-                &name,
-            );
-            let references = program_unit_dependencies(
-                catalog,
-                &schema,
-                *kind,
-                source,
-                &creation,
-            )?;
+            // Only a user principal can be a definer; the embedded owner's
+            // schemas have none.
+            let owner_id = catalog
+                .principal(&schema)
+                .filter(|principal| principal.kind == crate::security::PrincipalKind::User)
+                .map_or(0, |principal| principal.id);
             crate::catalog::persist_program_unit(
                 txn,
                 &crate::catalog::ProgramUnitDef {
@@ -4883,12 +4630,10 @@ pub fn execute_oracle_ddl_command(
                     name,
                     kind: *kind,
                     source: source.clone(),
-                    id,
                     creation,
                     rights,
                     owner_id,
-                    version,
-                    references: std::sync::Arc::from(references.into_boxed_slice()),
+                    compiled: Default::default(),
                 },
             );
             Ok(Vec::new())
