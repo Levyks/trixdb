@@ -217,52 +217,87 @@ def compare_reports(a_path: pathlib.Path, b_path: pathlib.Path) -> dict:
     return out
 
 
-def compare_instrumentation(default_path: pathlib.Path, instrument_path: pathlib.Path) -> dict:
-    a = load_report(default_path)
-    b = load_report(instrument_path)
-    a_map = {sample_key(s): s for s in a["samples"]}
-    b_map = {sample_key(s): s for s in b["samples"]}
+def ratio_or_none(num: float, den: float) -> float | None:
+    return num / den if den else None
+
+
+def compare_instrumentation(default_paths: list[pathlib.Path], instrument_paths: list[pathlib.Path]) -> dict:
+    defaults = [load_report(p) for p in default_paths]
+    instruments = [load_report(p) for p in instrument_paths]
+    pairs = len(default_paths)
+    default_maps = [{sample_key(s): s for s in r["samples"]} for r in defaults]
+    instrument_maps = [{sample_key(s): s for s in r["samples"]} for r in instruments]
+    keys = sorted(set.intersection(*(set(m) for m in default_maps + instrument_maps)))
     rows = []
-    for key in sorted(set(a_map) & set(b_map)):
-        sa, sb = a_map[key], b_map[key]
+    for key in keys:
+        elapsed_ratios = []
+        p50_ratios = []
+        p99_ratios = []
+        throughput_ratios = []
+        checksums_equal = True
+        last_default = default_maps[-1][key]
+        last_instrument = instrument_maps[-1][key]
+        for a_map, b_map in zip(default_maps, instrument_maps):
+            sa, sb = a_map[key], b_map[key]
+            if sa["checksum"] != sb["checksum"]:
+                checksums_equal = False
+            r = ratio_or_none(sb["elapsed_ns"], sa["elapsed_ns"])
+            if r is not None:
+                elapsed_ratios.append(r)
+            r = ratio_or_none(sb["latency"]["p50_ns"], sa["latency"]["p50_ns"])
+            if r is not None:
+                p50_ratios.append(r)
+            r = ratio_or_none(sb["latency"]["p99_ns"], sa["latency"]["p99_ns"])
+            if r is not None:
+                p99_ratios.append(r)
+            r = ratio_or_none(sb["achieved_ops_per_s"], sa["achieved_ops_per_s"])
+            if r is not None:
+                throughput_ratios.append(r)
         rows.append({
             "key": key,
-            "elapsed_ratio": sb["elapsed_ns"] / sa["elapsed_ns"] if sa["elapsed_ns"] else None,
-            "p50_ratio": sb["latency"]["p50_ns"] / sa["latency"]["p50_ns"] if sa["latency"]["p50_ns"] else None,
-            "p99_ratio": sb["latency"]["p99_ns"] / sa["latency"]["p99_ns"] if sa["latency"]["p99_ns"] else None,
-            "throughput_ratio": sb["achieved_ops_per_s"] / sa["achieved_ops_per_s"] if sa["achieved_ops_per_s"] else None,
-            "checksums_equal": sa["checksum"] == sb["checksum"],
-            "ops_baseline": sa["ops"],
-            "ops_instrumented": sb["ops"],
-            "allocs_baseline": sa.get("allocs"),
-            "allocs_instrumented": sb.get("allocs"),
-            "bytes_baseline": sa.get("bytes"),
-            "bytes_instrumented": sb.get("bytes"),
-            "high_water_baseline": sa.get("high_water"),
-            "high_water_instrumented": sb.get("high_water"),
-            "retained_baseline": sa.get("retained"),
-            "retained_instrumented": sb.get("retained"),
-            "counters_default_plan": sa.get("counters", {}).get("plan") is not None,
-            "counters_instrumented_plan": sb.get("counters", {}).get("plan") is not None,
-            "counters_instrumented_stages": sb.get("counters", {}).get("stages") is not None,
-            "counters_instrumented_events": sb.get("counters", {}).get("events") is not None,
-            "decoded_columns": sb.get("counters", {}).get("decoded_columns"),
-            "rejected_rows": sb.get("counters", {}).get("rejected_rows"),
-            "flushes": sb.get("counters", {}).get("flushes"),
-            "waits": sb.get("counters", {}).get("waits"),
+            "elapsed_ratios": elapsed_ratios,
+            "elapsed_ratio": statistics.median(elapsed_ratios) if elapsed_ratios else None,
+            "p50_ratios": p50_ratios,
+            "p50_ratio": statistics.median(p50_ratios) if p50_ratios else None,
+            "p99_ratios": p99_ratios,
+            "p99_ratio": statistics.median(p99_ratios) if p99_ratios else None,
+            "throughput_ratio": statistics.median(throughput_ratios) if throughput_ratios else None,
+            "checksums_equal": checksums_equal,
+            "ops_baseline": last_default["ops"],
+            "ops_instrumented": last_instrument["ops"],
+            "allocs_baseline": last_default.get("allocs"),
+            "allocs_instrumented": last_instrument.get("allocs"),
+            "bytes_baseline": last_default.get("bytes"),
+            "bytes_instrumented": last_instrument.get("bytes"),
+            "high_water_baseline": last_default.get("high_water"),
+            "high_water_instrumented": last_instrument.get("high_water"),
+            "retained_baseline": last_default.get("retained"),
+            "retained_instrumented": last_instrument.get("retained"),
+            "counters_default_plan": last_default.get("counters", {}).get("plan") is not None,
+            "counters_instrumented_plan": last_instrument.get("counters", {}).get("plan") is not None,
+            "counters_instrumented_stages": last_instrument.get("counters", {}).get("stages") is not None,
+            "counters_instrumented_events": last_instrument.get("counters", {}).get("events") is not None,
+            "decoded_columns": last_instrument.get("counters", {}).get("decoded_columns"),
+            "decoded_rows": last_instrument.get("counters", {}).get("decoded_rows"),
+            "rejected_rows": last_instrument.get("counters", {}).get("rejected_rows"),
+            "flushes": last_instrument.get("counters", {}).get("flushes"),
+            "waits": last_instrument.get("counters", {}).get("waits"),
         })
     elapsed = [r["elapsed_ratio"] for r in rows if r["elapsed_ratio"] is not None]
     p50 = [r["p50_ratio"] for r in rows if r["p50_ratio"] is not None]
     out = {
-        "baseline": str(default_path.relative_to(ROOT)).replace("\\", "/"),
-        "instrumented": str(instrument_path.relative_to(ROOT)).replace("\\", "/"),
-        "baseline_features": a["manifest"]["features"],
-        "instrumented_features": b["manifest"]["features"],
-        "baseline_source_revision": a["manifest"]["source"]["revision"],
-        "instrumented_source_revision": b["manifest"]["source"]["revision"],
+        "baseline_reports": [str(p.relative_to(ROOT)).replace("\\", "/") for p in default_paths],
+        "instrumented_reports": [str(p.relative_to(ROOT)).replace("\\", "/") for p in instrument_paths],
+        "pairs": pairs,
+        "pairing": "alternating default/instrument quick invocations after a discarded warmup process",
+        "baseline_features": defaults[0]["manifest"]["features"],
+        "instrumented_features": instruments[0]["manifest"]["features"],
+        "baseline_source_revision": defaults[0]["manifest"]["source"]["revision"],
+        "instrumented_source_revision": instruments[0]["manifest"]["source"]["revision"],
         "sample_pairs": len(rows),
         "median_elapsed_ratio": statistics.median(elapsed) if elapsed else None,
         "max_elapsed_ratio": max(elapsed) if elapsed else None,
+        "min_elapsed_ratio": min(elapsed) if elapsed else None,
         "median_p50_ratio": statistics.median(p50) if p50 else None,
         "max_p50_ratio": max(p50) if p50 else None,
         "rows": rows,
@@ -309,15 +344,19 @@ def run(args: argparse.Namespace) -> int:
 
     raw = out_dir / "raw"
     raw.mkdir(parents=True, exist_ok=True)
-    quick = raw / "quick-closed-loop.json"
-    replica = raw / "quick-closed-loop-replica.json"
+    warmup = raw / "warmup-discarded.json"
+    defaults = [raw / f"quick-default-{i}.json" for i in (1, 2, 3)]
+    instruments = [raw / f"quick-instrumented-{i}.json" for i in (1, 2, 3)]
     memory = raw / "quick-memory.json"
     representative = raw / "grid-representative.json"
-    instrumented = raw / "quick-instrumented.json"
+    quick = defaults[0]
+    replica = defaults[1]
 
-    commands = [
-        ("quick_closed_loop", [str(default_bin), "--quick", "--out", str(quick)]),
-        ("quick_closed_loop_replica", [str(default_bin), "--quick", "--out", str(replica)]),
+    commands: list[tuple[str, list[str]]] = [("warmup_discarded", [str(default_bin), "--quick", "--out", str(warmup)])]
+    for i in range(3):
+        commands.append((f"quick_default_{i + 1}", [str(default_bin), "--quick", "--out", str(defaults[i])]))
+        commands.append((f"quick_instrumented_{i + 1}", [str(instrument_bin), "--quick", "--out", str(instruments[i])]))
+    commands.extend([
         ("quick_memory", [str(default_bin), "--quick", "--backend", "memory", "--out", str(memory)]),
         (
             "grid_representative",
@@ -327,18 +366,20 @@ def run(args: argparse.Namespace) -> int:
                 "--out", str(representative),
             ],
         ),
-        ("quick_instrumented", [str(instrument_bin), "--quick", "--out", str(instrumented)]),
-    ]
+    ])
     runs = []
     for name, command in commands:
         print(f"[wave1] {name}: {' '.join(command)}", flush=True)
         rec = run_timed(name, command, out_dir, marker)
+        if name == "warmup_discarded":
+            rec["discarded"] = True
+            rec["discard_reason"] = "process/filesystem warmup; not used for measurements"
         runs.append(rec)
         if rec["exit_code"] != 0:
             print(f"error: {name} exited {rec['exit_code']}; see {rec['stderr']}", file=sys.stderr)
             return 1
 
-    report_paths = [quick, replica, memory, representative, instrumented]
+    report_paths = [warmup, *defaults, *instruments, memory, representative]
     for path in report_paths:
         if not path.exists():
             sys.exit(f"expected report missing: {path}")
@@ -356,15 +397,21 @@ def run(args: argparse.Namespace) -> int:
         print(validation.stderr, file=sys.stderr)
         return validation.returncode
 
-    reproducibility = compare_reports(quick, replica)
-    overhead = compare_instrumentation(quick, instrumented)
-    (out_dir / "reproducibility.json").write_text(json.dumps(reproducibility, indent=1), encoding="utf-8")
+    reproducibility = compare_reports(defaults[0], defaults[1])
+    reproducibility_pairs = [
+        compare_reports(defaults[i], defaults[j]) for i, j in [(0, 1), (1, 2), (0, 2)]
+    ]
+    overhead = compare_instrumentation(defaults, instruments)
+    (out_dir / "reproducibility.json").write_text(
+        json.dumps({"primary_pair": reproducibility, "all_pairs": reproducibility_pairs}, indent=1),
+        encoding="utf-8",
+    )
     (out_dir / "instrumentation-overhead.json").write_text(json.dumps(overhead, indent=1), encoding="utf-8")
 
     primary = load_report(quick)
     memory_report = load_report(memory)
     representative_report = load_report(representative)
-    instrumented_report = load_report(instrumented)
+    instrumented_report = load_report(instruments[0])
     source_ok = (
         primary["manifest"]["source"]["dirty"] == "false"
         and primary["manifest"]["harness"]["dirty"] == "false"
@@ -474,8 +521,10 @@ def run(args: argparse.Namespace) -> int:
         },
         "instrumentation_overhead": {
             "file": str((out_dir / "instrumentation-overhead.json").relative_to(ROOT)).replace("\\", "/"),
+            "pairs": overhead["pairs"],
             "median_elapsed_ratio": overhead["median_elapsed_ratio"],
             "max_elapsed_ratio": overhead["max_elapsed_ratio"],
+            "min_elapsed_ratio": overhead["min_elapsed_ratio"],
             "median_p50_ratio": overhead["median_p50_ratio"],
             "max_p50_ratio": overhead["max_p50_ratio"],
         },
@@ -485,6 +534,7 @@ def run(args: argparse.Namespace) -> int:
             "Instrumented build enables trixdb-sql/trixdb-engine test-support and trixdb-core/stage-profile; trixdb-storage join-profile is disabled, so storage_profile remains null with a reason.",
             "Missing production hooks: visited cells, applied bytes and publication lock acquisition duration have no counter; see missing_counters.",
             "p99 verdicts need >=1000 requests per run; quick runs use 40 requests per thread, so the replica comparison is a pipeline/reproducibility check, not a regression claim.",
+            "A discarded warmup process precedes the three alternating default/instrument pairs; an earlier attempt without it showed cold/order bias and was discarded.",
             "Power policy and background load were queried at manifest time; other workers may toggle build load outside the short timing window (recorded in host.background).",
         ],
     }
