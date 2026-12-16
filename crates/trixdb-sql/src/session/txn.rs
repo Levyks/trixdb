@@ -4,16 +4,6 @@ use std::sync::Arc;
 
 use trixdb_core::DbError;
 
-/// Error for a statement or rollback that arrives after an earlier commit
-/// left its outcome unknown. The statement never ran, so its own outcome is
-/// not unknown; the session simply cannot be used again.
-fn invalidated_session_error(batch_id: Option<u64>) -> DbError {
-    DbError::SessionInvalidated {
-        batch_id,
-        cause: "an earlier commit's outcome is unknown; reopen the session and reconcile".into(),
-    }
-}
-
 use super::*;
 
 /// What a successful [`Session::commit_outcome`] established.
@@ -25,37 +15,22 @@ pub struct CommitSettlement {
 
 impl Session {
     pub(super) fn merge_additive_partitions(&mut self) {
-        let Some(pinned) = self.pinned_catalog.clone() else {
+        let Some(pinned) = self.txn_manager.pinned_catalog.clone() else {
             return;
         };
         let live = self.engine.inner.catalog.pin();
         if let Some(merged) = pinned.merge_additive_partitions(&live) {
-            self.pinned_catalog = Some(Arc::new(merged));
+            self.txn_manager.pinned_catalog = Some(Arc::new(merged));
         }
     }
 
     pub(super) fn ensure_txn(&mut self) -> Result<(), DbError> {
-        if self.txn.is_none() {
-            // Storage snapshot, catalog pin and destructive schema generation
-            // are one publication-gate cut (E1): the generation bump is part
-            // of the commit completion inside the write section, so reading
-            // it inside the same capture means this transaction's snapshot,
-            // object definitions and staleness label can never come from
-            // different logical moments. A transaction either precedes a DDL
-            // publication entirely â€” and is rejected as stale at commit â€” or
-            // follows it entirely, writing correct index entries.
-            let catalog = self.engine.inner.catalog.clone();
-            let generation = self.engine.inner.schema_generation.clone();
-            let (txn, (pinned, captured_generation)) =
-                self.engine.inner.storage.begin_with(move || {
-                    (
-                        catalog.pin(),
-                        generation.load(std::sync::atomic::Ordering::Acquire),
-                    )
-                })?;
-            self.txn = Some(txn);
-            self.pinned_catalog = Some(pinned);
-            self.txn_generation = captured_generation;
+        let began = self.txn_manager.begin_transaction(
+            &self.engine.inner.storage,
+            &self.engine.inner.catalog,
+            &self.engine.inner.schema_generation,
+        )?;
+        if began {
             self.restore_temp_rows();
         }
         Ok(())
@@ -68,150 +43,29 @@ impl Session {
     /// Record that a commit of unknown outcome made this session unusable,
     /// keeping the original batch id for reconciliation.
     pub(super) fn mark_invalidated(&mut self, error: &DbError) {
-        if self.txn_scope.is_fenced() {
-            return;
-        }
-        match error {
-            DbError::CommitOutcomeUnknown { batch_id, .. } => {
-                let token = batch_id.unwrap_or(0);
-                self.txn_scope
-                    .apply_event(trixdb_core::TxnEvent::CommitOutcomeUnknown {
-                        commit_token: token,
-                        batch_id: *batch_id,
-                    })
-                    .expect("non-fenced session accepts an unknown outcome fence");
-            }
-            other => {
-                self.txn_scope.mark_invalidated(other.to_string());
-            }
-        }
+        self.txn_manager.mark_invalidated(error);
     }
 
-    pub(super) fn invalidated_batch_id(&self) -> Option<u64> {
-        self.txn_scope.in_doubt_batch().flatten()
-    }
 
-    /// The refusal of a session fenced by an unknown commit or invalidation.
-    fn fenced_session_error(&self) -> Option<DbError> {
-        if let Some(batch_id) = self.txn_scope.in_doubt_batch() {
-            return Some(invalidated_session_error(batch_id));
-        }
-        if matches!(self.txn_scope, trixdb_core::TxnState::Invalidated { .. }) {
-            return Some(invalidated_session_error(None));
-        }
-        None
-    }
+
+
 
     /// Leave an ordinary scope through the authoritative transition model.
     /// An unknown or invalidated outcome stays put.
     pub(super) fn end_txn_scope(&mut self) {
-        let _ = self.txn_scope.apply_event(trixdb_core::TxnEvent::Rollback);
+        self.txn_manager.end_txn_scope();
     }
 
     pub(super) fn enter_implicit_scope(&mut self) {
-        self.scope_seq = self.scope_seq.wrapping_add(1);
-        let _ = self
-            .txn_scope
-            .apply_event(trixdb_core::TxnEvent::BeginImplicit {
-                scope_id: trixdb_core::ScopeId(self.scope_seq),
-                isolation: self.effective_isolation(),
-            });
+        self.txn_manager.enter_implicit_scope();
     }
 
     pub(super) fn enter_explicit_scope(&mut self) -> Result<(), DbError> {
-        self.scope_seq = self.scope_seq.wrapping_add(1);
-        self.txn_scope
-            .apply_event(trixdb_core::TxnEvent::BeginExplicit {
-                scope_id: trixdb_core::ScopeId(self.scope_seq),
-                isolation: self.effective_isolation(),
-                read_only: self.txn_read_only,
-            })
-            .map(|_| ())
+        self.txn_manager.enter_explicit_scope()
     }
 
     pub(super) fn repair_pending_statement(&mut self) -> Result<(), DbError> {
-        if let Some(error) = self.fenced_session_error() {
-            return Err(error);
-        }
-        if self.poisoned {
-            return Err(DbError::SessionPoisoned);
-        }
-        // A commit accepted before its driving future dropped has its
-        // outcome receiver installed here (E2). Settle it before anything
-        // else: a committed or rejected outcome is a consistent resolution
-        // either way â€” the transaction was consumed at commit entry â€” while
-        // an undecidable outcome invalidates the session instead of letting
-        // anyone guess. When the outcome is still in flight, settle by
-        // waiting: the coordinator resolves every accepted commit exactly
-        // once, so this cannot hang outside coordinator shutdown, which
-        // itself surfaces as an unknown outcome.
-        if self.pending_commit.is_some() {
-            let settled = match self.pending_commit.as_mut() {
-                Some(waiter) => match waiter.try_settle() {
-                    Some(outcome) => Some(outcome),
-                    None => Some(waiter.wait()),
-                },
-                None => None,
-            };
-            self.pending_commit = None;
-            match settled {
-                Some(Err(error))
-                    if matches!(
-                        error,
-                        DbError::CommitOutcomeUnknown { .. } | DbError::RecoveryRequired(_)
-                    ) =>
-                {
-                    self.mark_invalidated(&error);
-                    return Err(DbError::CommitOutcomeUnknown {
-                        batch_id: self.invalidated_batch_id(),
-                        detail: "session is invalidated because a commit outcome is unknown; close it instead of retrying".into(),
-                    });
-                }
-                // Leave `Committing` once the accepted commit has an answer.
-                Some(Err(_)) => {
-                    self.txn_scope
-                        .apply_event(trixdb_core::TxnEvent::CommitRolledBack)?;
-                }
-                _ => {
-                    self.txn_scope
-                        .apply_event(trixdb_core::TxnEvent::CommitSettled)?;
-                }
-            }
-        }
-        // A dropped DDL execute leaves its private transaction behind; the
-        // admission guard dropped with the future, so the staged catalog
-        // writes can never legitimately publish. Discard the transaction
-        // wholesale before any operation â€” including COMMIT â€” can consume it.
-        // The completed Oracle precommit is deliberately untouched.
-        if self.ddl_private_txn {
-            self.discard_ddl_private_txn();
-        }
-        if let Some(token) = self.pending_statement_frame.take()
-            && let Some(txn) = self.txn.as_mut()
-            && let Err(error) = txn.rollback_statement_frame(token)
-        {
-            self.poisoned = true;
-            return Err(error);
-        }
-        // A dropped execute_many leaves its outer batch scope behind
-        // together with the autocommit suppression mode. The inner frame â€”
-        // if any â€” is already undone above; the batch frame sits below it in
-        // the savepoint stack and undoes every row effect of the batch while
-        // preserving work the user committed to the transaction before the
-        // batch started. Both undos run here, synchronously, before any
-        // subsequent operation â€” including COMMIT and SAVEPOINT â€” can
-        // observe or finalize partial batch writes (C).
-        if let Some(batch_frame) = self.batch_scope.take()
-            && let Some(txn) = self.txn.as_mut()
-            && let Err(error) = txn.rollback_statement_frame(batch_frame)
-        {
-            self.poisoned = true;
-            return Err(error);
-        }
-        if let Some(saved) = self.saved_stat_churn.take() {
-            self.pending_stat_churn = saved;
-        }
-        Ok(())
+        self.txn_manager.repair_pending_statement()
     }
 
     pub(super) fn start_transaction(
@@ -291,8 +145,8 @@ impl Session {
         // mode is repaired away with the batch frame itself if the driving
         // future is dropped, so no operation can observe stale suppression.
         self.language.autocommit
-            && !self.txn_scope.is_explicit()
-            && self.batch_scope.is_none()
+            && !self.txn_manager.txn_scope.is_explicit()
+            && self.txn_manager.batch_scope.is_none()
             && self.block_cancel.is_none()
     }
 
@@ -307,15 +161,15 @@ impl Session {
         self.begin_call();
         self.repair_pending_statement()?;
         self.refuse_if_guarded()?;
-        self.txn_isolation = None;
-        self.txn_read_only = false;
-        let Some(mut txn) = self.txn.take() else {
+        self.txn_manager.txn_isolation = None;
+        self.txn_manager.txn_read_only = false;
+        let Some(mut txn) = self.txn_manager.txn.take() else {
             // COMMIT with no active transaction still ends any explicit
             // scope: the transaction is over either way (D3.6).
             let _ = self
-                .txn_scope
+                .txn_manager.txn_scope
                 .apply_event(trixdb_core::TxnEvent::CommitSettled);
-            self.pinned_catalog = None;
+            self.txn_manager.pinned_catalog = None;
             if !self.identity_is_live() {
                 return Err(self.dead_identity_error());
             }
@@ -324,19 +178,19 @@ impl Session {
             });
         };
         let preserved = self.take_temp_writes(&mut txn);
-        self.pinned_catalog = None;
+        self.txn_manager.pinned_catalog = None;
         // The transaction is finished by this commit in every outcome:
         // success settles Committing -> Idle, ordinary failure rolls the
         // scope back to Idle, and an unknown outcome fences InDoubt.
-        self.txn_scope
+        self.txn_manager.txn_scope
             .apply_event(trixdb_core::TxnEvent::CommitStart {
-                commit_token: self.scope_seq,
+                commit_token: self.txn_manager.scope_seq,
             })?;
         let commit_result = self.commit_txn_inner(txn);
         match &commit_result {
             Ok(()) => {
                 let _ = self
-                    .txn_scope
+                    .txn_manager.txn_scope
                     .apply_event(trixdb_core::TxnEvent::CommitSettled);
                 self.temp_rows = preserved;
             }
@@ -346,11 +200,11 @@ impl Session {
                     DbError::CommitOutcomeUnknown { .. } | DbError::RecoveryRequired(_)
                 ) =>
             {
-                self.mark_invalidated(error);
+                self.mark_invalidated(&error);
             }
             Err(_) => {
                 let _ = self
-                    .txn_scope
+                    .txn_manager.txn_scope
                     .apply_event(trixdb_core::TxnEvent::CommitRolledBack);
             }
         }
@@ -364,19 +218,7 @@ impl Session {
     /// DDL failure path and by the drop fence at the next operation entry:
     /// the transaction only ever contains one incomplete statement's writes.
     pub(super) fn discard_ddl_private_txn(&mut self) {
-        self.ddl_private_txn = false;
-        self.pending_statement_frame = None;
-        self.batch_scope = None;
-        self.pinned_catalog = None;
-        self.pending_stat_churn.clear();
-        self.saved_stat_churn = None;
-        self.stat_savepoints.clear();
-        self.end_txn_scope();
-        self.txn_isolation = None;
-        self.txn_read_only = false;
-        if let Some(txn) = self.txn.take() {
-            txn.rollback();
-        }
+        self.txn_manager.discard_ddl_private_txn();
     }
 
     /// Commit a private DDL transaction with its owned exclusive schema
@@ -410,17 +252,17 @@ impl Session {
         let waiter = txn.submit_commit(Some(completion))?;
         // Same ownership transfer as the ordinary path: the outcome survives
         // a dropped DDL future in the session, never in the wind (E2).
-        self.pending_commit = Some(waiter);
+        self.txn_manager.pending_commit = Some(waiter);
         let result = self
-            .pending_commit
+            .txn_manager.pending_commit
             .as_mut()
             .expect("waiter installed")
             .wait();
-        self.pending_commit = None;
+        self.txn_manager.pending_commit = None;
         match &result {
             Ok(_) => {
                 let _ = self
-                    .txn_scope
+                    .txn_manager.txn_scope
                     .apply_event(trixdb_core::TxnEvent::DdlPostcommit);
                 self.temp_rows = preserved;
             }
@@ -430,11 +272,11 @@ impl Session {
                     DbError::CommitOutcomeUnknown { .. } | DbError::RecoveryRequired(_)
                 ) =>
             {
-                self.mark_invalidated(error);
+                self.mark_invalidated(&error);
             }
             Err(_) => {
                 let _ = self
-                    .txn_scope
+                    .txn_manager.txn_scope
                     .apply_event(trixdb_core::TxnEvent::CommitRolledBack);
             }
         }
@@ -443,9 +285,9 @@ impl Session {
     }
 
     fn commit_txn_inner(&mut self, txn: trixdb_storage::Transaction) -> Result<(), DbError> {
-        let pending_churn = std::mem::take(&mut self.pending_stat_churn);
-        self.saved_stat_churn = None;
-        self.stat_savepoints.clear();
+        let pending_churn = std::mem::take(&mut self.txn_manager.pending_stat_churn);
+        self.txn_manager.saved_stat_churn = None;
+        self.txn_manager.stat_savepoints.clear();
         let has_work =
             !txn.context().write_buf.is_empty() || !txn.context().conflict_keys.is_empty();
         if !has_work {
@@ -482,7 +324,7 @@ impl Session {
             .inner
             .schema_generation
             .load(std::sync::atomic::Ordering::Acquire);
-        if current != self.txn_generation {
+        if current != self.txn_manager.txn_generation {
             // Stale writer: reads and writes were shaped by object definitions
             // a destructive DDL replaced. Discard the buffer; a fresh
             // transaction replays against the live schema.
@@ -516,13 +358,13 @@ impl Session {
         let waiter = txn.submit_commit(Some(completion))?;
         // Installed before the first post-acceptance await: dropping this
         // future now can never lose the outcome â€” repair settles it (E2).
-        self.pending_commit = Some(waiter);
+        self.txn_manager.pending_commit = Some(waiter);
         let result = self
-            .pending_commit
+            .txn_manager.pending_commit
             .as_mut()
             .expect("waiter installed")
             .wait();
-        self.pending_commit = None;
+        self.txn_manager.pending_commit = None;
         result?;
         Ok(())
     }
@@ -551,73 +393,25 @@ impl Session {
     /// (a dead identity) use this directly; the guard then finds its scope
     /// gone.
     pub(super) fn rollback_scope(&mut self) -> Result<(), DbError> {
-        if let Some(error) = self.fenced_session_error() {
-            return Err(error);
-        }
-        self.pending_statement_frame = None;
-        self.poisoned = false;
-        self.txn_scope
-            .apply_event(trixdb_core::TxnEvent::Rollback)
-            .map_err(|error| match error {
-                DbError::CommitOutcomeUnknown { batch_id, .. } => {
-                    invalidated_session_error(batch_id)
-                }
-                other => other,
-            })?;
-        self.pinned_catalog = None;
-        self.pending_stat_churn.clear();
-        self.saved_stat_churn = None;
-        self.stat_savepoints.clear();
-        self.ddl_private_txn = false;
-        self.batch_scope = None;
-        self.txn_isolation = None;
-        self.txn_read_only = false;
-        if let Some(txn) = self.txn.take() {
-            txn.rollback();
-        }
-        // No catalog reload here (C3): rollback discards only uncommitted
-        // write-buffer contents, which were never published, so committed
-        // catalog state cannot have changed. Committed DDL and lazy
-        // partition creation publish through their own reload paths, and
-        // read consistency inside a transaction comes from the pin.
-        Ok(())
+        self.txn_manager.rollback_state()
     }
 
     pub fn savepoint(&mut self, name: &str) -> Result<(), DbError> {
         self.begin_call();
         self.repair_pending_statement()?;
         self.ensure_txn()?;
-        if self.txn_scope.is_idle() {
-            self.enter_implicit_scope();
-        }
-        // The name stack lives on `TxnState`. Storage still holds the undo
-        // image, and it is not updated when the name is refused.
-        self.txn_scope.push_savepoint(name.to_string())?;
-        let stored = name.to_ascii_uppercase();
-        self.txn
-            .as_mut()
-            .expect("transaction ensured")
-            .savepoint(stored.clone());
-        self.stat_savepoints
-            .push((stored, self.pending_stat_churn.clone()));
-        Ok(())
+        self.txn_manager.savepoint(name)
     }
 
     pub fn rollback_to_savepoint(&mut self, name: &str) -> Result<(), DbError> {
         self.begin_call();
         self.repair_pending_statement()?;
         self.ensure_txn()?;
-        self.txn_scope.rollback_to_savepoint(name)?;
-        let result = self
-            .txn
-            .as_mut()
-            .expect("transaction ensured")
-            .rollback_to_savepoint(name);
+        let result = self.txn_manager.rollback_to_savepoint(name);
         if let Err(error) = result {
             self.invalidate(format!("savepoint rollback failed: {error}"));
             return Err(error);
         }
-        self.restore_stat_savepoint(name, true);
         Ok(())
     }
 
@@ -628,32 +422,13 @@ impl Session {
     }
 
     pub(super) fn release_savepoint_inner(&mut self, name: &str) -> Result<(), DbError> {
-        self.txn_scope.release_savepoint(name)?;
-        let result = match self.txn.as_mut() {
-            Some(txn) => txn.release_savepoint(name),
-            None => Err(DbError::SavepointMissing(name.to_string())),
-        };
+        let result = self.txn_manager.release_savepoint(name);
         if let Err(error) = result {
             self.invalidate(format!("savepoint release failed: {error}"));
             return Err(error);
         }
-        self.restore_stat_savepoint(name, false);
         Ok(())
     }
 
-    fn restore_stat_savepoint(&mut self, name: &str, keep_named: bool) {
-        let Some(pos) = self
-            .stat_savepoints
-            .iter()
-            .rposition(|(n, _)| n.eq_ignore_ascii_case(name))
-        else {
-            return;
-        };
-        if keep_named {
-            self.pending_stat_churn = self.stat_savepoints[pos].1.clone();
-            self.stat_savepoints.truncate(pos + 1);
-        } else {
-            self.stat_savepoints.truncate(pos);
-        }
-    }
+
 }

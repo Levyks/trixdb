@@ -21,6 +21,7 @@ pub mod expr;
 pub mod password;
 pub mod result;
 pub mod rowstore;
+pub mod transaction;
 pub mod trigger;
 pub mod upsert;
 

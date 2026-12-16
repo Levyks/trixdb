@@ -21,7 +21,7 @@ use txn::CommitSettlement;
 use std::sync::{Arc, Mutex as StdMutex};
 
 use trixdb_core::DbError;
-use trixdb_storage::{Storage, Transaction, key_codec};
+use trixdb_storage::{Storage, key_codec};
 
 use crate::catalog::{Catalog, delete_partition_bucket_guard, scan_partitions};
 use crate::config::{EngineOptions, LanguageState, SessionConfig};
@@ -416,47 +416,28 @@ impl Engine {
             identity: SessionIdentity::Owner,
             config,
             language,
-            txn: None,
-            pending_statement_frame: None,
-            poisoned: false,
+            txn_manager: trixdb_engine::transaction::TransactionManager::new(
+                crate::dialect::semantics_for(opened_dialect).default_isolation,
+                closed,
+            ),
             #[cfg(feature = "test-support")]
             batch_observer: None,
             #[cfg(feature = "test-support")]
             admission_recorder: None,
-            txn_scope: if closed {
-                trixdb_core::TxnState::Invalidated {
-                    reason: "database has been shut down".into(),
-                }
-            } else {
-                trixdb_core::TxnState::Idle
-            },
-            scope_seq: 0,
             last_fault_row: None,
             namespace_ensured: None,
-            pinned_catalog: None,
             cancel_handle: trixdb_core::cancel::CancelHandle::default(),
             cursor_registry: crate::prepared::CursorRegistry::new(),
             sequence_currval: trixdb_executor::seqproj::SequenceCurrval::new(),
-            ddl_private_txn: false,
-            pending_commit: None,
-            batch_scope: None,
-            txn_generation: 0,
             text_cache: TextCache::new(),
             returning: None,
             function_output: Arc::default(),
             instrumentation: std::sync::Arc::new(crate::controls::PlanInstrumentation::new()),
-            pending_stat_churn: std::collections::BTreeMap::new(),
-            saved_stat_churn: None,
-            stat_savepoints: Vec::new(),
-            guard_scope: None,
-            session_isolation: crate::dialect::semantics_for(opened_dialect).default_isolation,
-            txn_isolation: None,
             temp_rows: Default::default(),
             dbms_output: trixdb_dialect_oracle::plsql::DbmsOutputBuffer::new(),
             block_cancel: None,
             request_cancel: None,
             read_only,
-            txn_read_only: false,
             definer_frames: Vec::new(),
         };
         session.refresh_user_id();
@@ -911,22 +892,8 @@ pub struct Session {
     /// outside stored code. Never holds session restrictions: they are read
     /// from the session when the rights are used.
     pub(super) definer_frames: Vec<DefinerFrame>,
-    /// Transaction scope. `InDoubt` and `Invalidated` refuse further work.
-    /// Deleting `trixdb_core::TxnState` stops these transitions.
-    pub(super) txn_scope: trixdb_core::TxnState,
-    pub(super) scope_seq: u64,
-    /// The scope an embedding guard owns (G18.C). While it is the active
-    /// scope, nothing but the guard may commit or roll it back, whether the
-    /// request arrives as SQL, from stored code or through this API.
-    pub(super) guard_scope: Option<trixdb_core::ScopeId>,
-    pub(super) txn: Option<Transaction>,
-    /// Proof token of a statement frame left behind when an execute future is
-    /// dropped mid-statement. Repaired synchronously at the entry of the next
-    /// session operation so partial writes can never become usable.
-    pub(super) pending_statement_frame: Option<trixdb_storage::StatementFrameToken>,
-    /// Set when statement atomicity could not be proved. A poisoned session
-    /// only accepts full rollback; everything else fails.
-    pub(super) poisoned: bool,
+    /// Engine-owned transaction lifecycle, scope, savepoint and repair state.
+    pub(super) txn_manager: trixdb_engine::transaction::TransactionManager,
     /// Test control (per instance): called once after the first row of a batch
     /// insert was written, so a test can synchronise with the batch instead
     /// of sleeping. Absent in production builds.
@@ -940,67 +907,24 @@ pub struct Session {
     /// multi-row loop knew it. Reset when the next statement starts.
     pub(super) last_fault_row: Option<u64>,
     pub(super) sequence_currval: trixdb_executor::seqproj::SequenceCurrval,
-    /// The current transaction is a private DDL transaction started after
-    /// the Oracle implicit precommit (E1). This marker never grants any
-    /// exemption â€” it exists purely so a dropped DDL execute is rolled back
-    /// whole at the next operation instead of leaking half-staged catalog
-    /// writes into an ordinary user commit.
-    pub(super) ddl_private_txn: bool,
-    /// Outcome receiver of an accepted commit whose driving future was
-    /// dropped mid-flight (E2). Installed before the first post-acceptance
-    /// await, so cancellation can never lose the answer: the next session
-    /// operation settles it â€” committed and rejected are both consistent
-    /// resolutions â€” or invalidates when the outcome is undecidable.
-    pub(super) pending_commit: Option<trixdb_storage::CommitWaiter>,
-    /// Outer undo scope of an in-flight `execute_many` batch (E2). While
-    /// present, autocommit is suppressed for inner statements through an
-    /// explicit execution mode â€” never through configuration mutation â€” and
-    /// the token lets the synchronous repair path undo the whole batch (inner
-    /// frame first, then this outer frame) when the driving future is
-    /// dropped. Earlier explicit-transaction work sits below the frame and
-    /// is never touched by batch undo.
-    pub(super) batch_scope: Option<trixdb_storage::StatementFrameToken>,
     /// Whether this session's schema has been registered in the stable
     /// namespace registry. Registration is a one-time mini-transaction per
     /// schema per database; the flag merely avoids re-checking on every
     /// statement of this session.
     /// The schema whose namespace this session registered in storage.
     pub(super) namespace_ensured: Option<String>,
-    /// Immutable catalog cut pinned when the current transaction began (C3).
-    /// Captured inside the same publication critical section as the storage
-    /// snapshot, so object definitions and row visibility can never skew.
-    /// Planning, access paths, virtual tables and transaction reads use this
-    /// pin â€” never the live catalog â€” for the life of the transaction.
-    pub(super) pinned_catalog: Option<Arc<crate::catalog::CatalogState>>,
     /// Session-stable cancellation slot: the wire layer holds a clone and
     /// cancels whatever statement generation is in flight right now.
     pub(super) cancel_handle: trixdb_core::cancel::CancelHandle,
     /// Live streaming cursors owning a read generation. Reset refuses while
     /// non-zero instead of transferring a cursor to the next borrower.
     pub(super) cursor_registry: std::sync::Arc<crate::prepared::CursorRegistry>,
-    /// Destructive schema generation captured when the current transaction
-    /// began. A commit that finds the generation advanced must be rejected:
-    /// the transaction's reads and writes were planned against object
-    /// definitions â€” especially index coverage â€” that no longer describe the
-    /// committed schema.
-    pub(super) txn_generation: u64,
     pub(super) text_cache: TextCache,
     /// Present while a PL/SQL `RETURNING ... INTO` statement runs: the rows it
     /// returns.
     pub(super) returning: Option<Vec<trixdb_core::Row>>,
     pub(super) function_output: Arc<crate::rights::FunctionOutput>,
     pub(super) instrumentation: std::sync::Arc<crate::controls::PlanInstrumentation>,
-    /// Uncommitted per-table write counts in this transaction, flushed to the
-    /// shared `StatisticsStore` only inside `CommitCompletion`.
-    pub(super) pending_stat_churn: std::collections::BTreeMap<u32, u64>,
-    /// Pre-statement / pre-batch snapshot of `pending_stat_churn` for frame undo.
-    pub(super) saved_stat_churn: Option<std::collections::BTreeMap<u32, u64>>,
-    /// Savepoint snapshots of `pending_stat_churn` for `ROLLBACK TO SAVEPOINT`.
-    pub(super) stat_savepoints: Vec<(String, std::collections::BTreeMap<u32, u64>)>,
-    /// Session-default isolation level set by `ALTER SESSION SET ISOLATION_LEVEL`.
-    pub(super) session_isolation: IsolationLevel,
-    /// Per-transaction isolation override set by `SET TRANSACTION ISOLATION LEVEL`.
-    pub(super) txn_isolation: Option<IsolationLevel>,
     /// Rows this session holds in `ON COMMIT PRESERVE ROWS` temporary tables.
     pub(super) temp_rows: temp::TempRows,
     /// `DBMS_OUTPUT` lines, kept between blocks until the client reads them.
@@ -1013,9 +937,8 @@ pub struct Session {
     pub(super) request_cancel: Option<trixdb_core::cancel::Cancel>,
     /// Refuse every statement that would change data or definitions.
     pub(super) read_only: bool,
-    /// `SET TRANSACTION READ ONLY` for the current transaction.
-    pub(super) txn_read_only: bool,
 }
+
 
 pub(super) struct CancelSlotGuard(Option<trixdb_core::cancel::CancelHandle>);
 impl CancelSlotGuard {
@@ -1158,7 +1081,7 @@ impl Session {
     }
 
     pub(super) fn effective_isolation(&self) -> IsolationLevel {
-        self.txn_isolation.unwrap_or(self.session_isolation)
+        self.txn_manager.txn_isolation.unwrap_or(self.txn_manager.session_isolation)
     }
 
     /// The isolation level the current (or next) transaction runs under.
@@ -1168,24 +1091,24 @@ impl Session {
 
     /// Whether this session currently owns an active transaction (G12, G18).
     pub fn in_transaction(&self) -> bool {
-        self.txn.is_some()
+        self.txn_manager.txn.is_some()
     }
 
     /// Typed transaction state (`Idle`, `Active{..}`, `Committing`,
     /// `InDoubt`, `Invalidated`) for callers that need more than a bool (G18.B).
     pub fn transaction_status(&self) -> trixdb_core::TxnState {
-        self.txn_scope.clone()
+        self.txn_manager.txn_scope.clone()
     }
 
     /// Borrow the typed transaction state without cloning the savepoint names.
     pub fn transaction_state(&self) -> &trixdb_core::TxnState {
-        &self.txn_scope
+        &self.txn_manager.txn_scope
     }
 
     /// The active scope identity, if any. One session has at most one active
     /// transaction scope; guards and SQL settlement refer to this same state.
     pub fn active_scope_id(&self) -> Option<trixdb_core::ScopeId> {
-        match self.txn_scope {
+        match self.txn_manager.txn_scope {
             trixdb_core::TxnState::Active { scope_id, .. } => Some(scope_id),
             _ => None,
         }
@@ -1198,7 +1121,7 @@ impl Session {
     pub fn begin_explicit_transaction(&mut self) -> Result<trixdb_core::ScopeId, DbError> {
         self.begin_call();
         self.repair_pending_statement()?;
-        if !self.txn_scope.is_idle() || self.txn.is_some() {
+        if !self.txn_manager.txn_scope.is_idle() || self.txn_manager.txn.is_some() {
             return Err(DbError::Unsupported(
                 "cannot begin a Transaction guard while a transaction is already active".into(),
             ));
@@ -1213,7 +1136,7 @@ impl Session {
     /// it, every other way of ending it is refused.
     pub fn begin_guarded_transaction(&mut self) -> Result<trixdb_core::ScopeId, DbError> {
         let scope = self.begin_explicit_transaction()?;
-        self.guard_scope = Some(scope);
+        self.txn_manager.guard_scope = Some(scope);
         Ok(scope)
     }
 
@@ -1229,10 +1152,10 @@ impl Session {
                 "the guarded transaction scope is no longer active".into(),
             ));
         }
-        self.guard_scope = None;
+        self.txn_manager.guard_scope = None;
         let outcome = self.commit_outcome();
         if outcome.is_err() && self.in_transaction() {
-            self.guard_scope = Some(scope);
+            self.txn_manager.guard_scope = Some(scope);
         }
         outcome
     }
@@ -1241,8 +1164,8 @@ impl Session {
     /// invalidates the session instead of leaving a half-undone transaction
     /// usable. A scope that already ended is left alone.
     pub fn rollback_guarded(&mut self, scope: trixdb_core::ScopeId) -> Result<(), DbError> {
-        if self.guard_scope == Some(scope) {
-            self.guard_scope = None;
+        if self.txn_manager.guard_scope == Some(scope) {
+            self.txn_manager.guard_scope = None;
         }
         if self.active_scope_id().is_some_and(|active| active != scope) {
             return Ok(());
@@ -1256,12 +1179,12 @@ impl Session {
 
     /// Fence the session after a cleanup that could not complete (G18.C).
     pub fn invalidate(&mut self, reason: impl Into<String>) {
-        self.txn_scope.mark_invalidated(reason);
+        self.txn_manager.txn_scope.mark_invalidated(reason);
     }
 
     /// Whether the active scope belongs to a transaction guard.
     pub(super) fn guarded(&self) -> bool {
-        self.guard_scope.is_some() && self.active_scope_id() == self.guard_scope
+        self.txn_manager.guard_scope.is_some() && self.active_scope_id() == self.txn_manager.guard_scope
     }
 
     /// Refuse an attempt to end a guarded scope other than through its guard.

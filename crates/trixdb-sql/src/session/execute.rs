@@ -578,7 +578,7 @@ impl Session {
         result: StatementOutput,
     ) -> crate::prepared::Execution {
         let status = crate::prepared::SessionStatus {
-            in_transaction: self.txn.is_some(),
+            in_transaction: self.txn_manager.txn.is_some(),
             autocommit: self.effective_autocommit(),
             warning_count: self.language.warning_count,
         };
@@ -988,7 +988,7 @@ impl Session {
                 return Ok(StatementOutput::Done(DoneOutput::Affected(0)));
             }
             Statement::Set(sqlparser::ast::Set::SetTransaction { modes, .. }) => {
-                if self.txn.is_some() {
+                if self.txn_manager.txn.is_some() {
                     return Err(crate::dialect::oracle::raise::set_transaction_not_first());
                 }
                 let mut requested_iso: Option<IsolationLevel> = None;
@@ -1026,12 +1026,12 @@ impl Session {
                     }
                 }
                 if let Some(iso) = requested_iso {
-                    self.txn_isolation = Some(iso);
+                    self.txn_manager.txn_isolation = Some(iso);
                 }
                 if read_only {
                     // Every read of a read-only transaction sees one snapshot.
-                    self.txn_isolation = Some(IsolationLevel::Snapshot);
-                    self.txn_read_only = true;
+                    self.txn_manager.txn_isolation = Some(IsolationLevel::Snapshot);
+                    self.txn_manager.txn_read_only = true;
                 }
                 return Ok(StatementOutput::Done(DoneOutput::Affected(0)));
             }
@@ -1057,12 +1057,12 @@ impl Session {
         // snapshot in Idle scope is an implicit transaction (D3.6).
         // Ordinary statements open the storage snapshot lazily here. A fresh
         // snapshot in Idle scope is an implicit transaction (D3.6).
-        let scope_was_idle = self.txn.is_none();
+        let scope_was_idle = self.txn_manager.txn.is_none();
         if scope_was_idle
             && self.effective_autocommit()
             && !self.restricted()
             && self.temp_rows.is_empty()
-            && self.batch_scope.is_none()
+            && self.txn_manager.batch_scope.is_none()
             && !in_block
             && !self.instrumentation.controls.generic_only
             && !self.instrumentation.controls.force_base_scan
@@ -1134,13 +1134,13 @@ impl Session {
             }
         }
         self.ensure_txn()?;
-        if scope_was_idle && self.txn_scope.is_idle() {
+        if scope_was_idle && self.txn_manager.txn_scope.is_idle() {
             self.enter_implicit_scope();
         }
         // Statement boundary through the authoritative TxnState model: READ
         // COMMITTED records its statement cut refresh, snapshot holds its
         // transaction cut. A failed statement later records StatementFailed.
-        self.txn_scope
+        self.txn_manager.txn_scope
             .apply_event(trixdb_core::TxnEvent::StatementStart)?;
 
         // Oracle DDL performs an implicit commit before and after the DDL
@@ -1169,13 +1169,13 @@ impl Session {
             // The transaction opened here is private to this DDL statement:
             // the implicit precommit already finished all user work, so the
             // buffer can only ever hold this statement's own writes.
-            self.ddl_private_txn = true;
+            self.txn_manager.ddl_private_txn = true;
         }
 
         let is_read_committed =
             !is_ddl && self.effective_isolation() == IsolationLevel::ReadCommitted;
         // A batch reads one cut, taken when it starts.
-        if !scope_was_idle && is_read_committed && self.batch_scope.is_none() {
+        if !scope_was_idle && is_read_committed && self.txn_manager.batch_scope.is_none() {
             self.refresh_read_committed()?;
         }
 
@@ -1187,7 +1187,7 @@ impl Session {
             _ => None,
         };
         let cut_pin = self
-            .pinned_catalog
+            .txn_manager.pinned_catalog
             .clone()
             .unwrap_or_else(|| self.engine.inner.catalog.pin());
         let simple_plan = match &parsed.statement {
@@ -1233,7 +1233,7 @@ impl Session {
             // an open transaction, its savepoints and pending rows stay as
             // they were.
             let pinned = self
-                .pinned_catalog
+                .txn_manager.pinned_catalog
                 .clone()
                 .unwrap_or_else(|| self.engine.inner.catalog.pin());
             // Revalidate the prepared handle against the cut actually pinned
@@ -1279,12 +1279,12 @@ impl Session {
                 self.register_namespace(permit)?;
             }
             let frame_token = self
-                .txn
+                .txn_manager.txn
                 .as_mut()
                 .expect("transaction ensured")
                 .push_statement_frame();
-            self.pending_statement_frame = Some(frame_token);
-            let stale_txn = self.txn_generation
+            self.txn_manager.pending_statement_frame = Some(frame_token);
+            let stale_txn = self.txn_manager.txn_generation
                 != self
                     .engine
                     .inner
@@ -1301,9 +1301,9 @@ impl Session {
                 }
                 st_add(&ST_COUNT, 1);
             }
-            let saved_churn = self.pending_stat_churn.clone();
-            if self.batch_scope.is_none() {
-                self.saved_stat_churn = Some(saved_churn.clone());
+            let saved_churn = self.txn_manager.pending_stat_churn.clone();
+            if self.txn_manager.batch_scope.is_none() {
+                self.txn_manager.saved_stat_churn = Some(saved_churn.clone());
             }
             let mut stmt_churn: Vec<(u32, u64)> = Vec::new();
             let rc_retry = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -1327,10 +1327,10 @@ impl Session {
             nested.borrow_mut().returning =
                 (self.returning.is_some() || client_returning).then(Vec::new);
             let result = {
-                let txn = self.txn.as_mut().expect("transaction ensured");
+                let txn = self.txn_manager.txn.as_mut().expect("transaction ensured");
                 let snapshot_seq = txn.snapshot_seq();
                 let sequence_currval = &mut self.sequence_currval;
-                let pending_stat_churn = &self.pending_stat_churn;
+                let pending_stat_churn = &self.txn_manager.pending_stat_churn;
                 let env = StatementEnv {
                     engine: &self.engine,
                     config: &self.language,
@@ -1382,7 +1382,7 @@ impl Session {
             self.function_output.drain_into(&mut self.dbms_output);
             let result = result.and_then(|value| {
                 if is_read_committed {
-                    let txn = self.txn.as_mut().expect("transaction ensured");
+                    let txn = self.txn_manager.txn.as_mut().expect("transaction ensured");
                     if lock_new_writes(txn, &self.engine.inner, frame_token)? {
                         rc_retry.store(true, std::sync::atomic::Ordering::Release);
                         return Err(DbError::SerializationConflict);
@@ -1418,13 +1418,13 @@ impl Session {
             {
                 instr.controls = saved_controls;
             }
-            self.pending_statement_frame = None;
+            self.txn_manager.pending_statement_frame = None;
             let autocommit_active = self.effective_autocommit();
-            let txn = self.txn.as_mut().expect("transaction ensured");
+            let txn = self.txn_manager.txn.as_mut().expect("transaction ensured");
             match result {
                 Ok((mut result, physical_partitions)) => {
                     if let Err(error) = txn.commit_statement_frame(frame_token) {
-                        self.poisoned = true;
+                        self.txn_manager.poisoned = true;
                         return Err(error);
                     }
                     // The statement's catalog writes are complete: derive the
@@ -1435,19 +1435,19 @@ impl Session {
                     }
                     for (table_id, rows) in stmt_churn {
                         if rows > 0 {
-                            *self.pending_stat_churn.entry(table_id).or_default() += rows;
+                            *self.txn_manager.pending_stat_churn.entry(table_id).or_default() += rows;
                         }
                     }
-                    if self.batch_scope.is_none() {
-                        self.saved_stat_churn = None;
+                    if self.txn_manager.batch_scope.is_none() {
+                        self.txn_manager.saved_stat_churn = None;
                     }
                     if is_ddl {
-                        let ddl_txn = self.txn.take().expect("DDL transaction ensured");
-                        self.ddl_private_txn = false;
-                        self.pinned_catalog = None;
+                        let ddl_txn = self.txn_manager.txn.take().expect("DDL transaction ensured");
+                        self.txn_manager.ddl_private_txn = false;
+                        self.txn_manager.pinned_catalog = None;
                         self.end_txn_scope();
-                        self.txn_isolation = None;
-                        self.txn_read_only = false;
+                        self.txn_manager.txn_isolation = None;
+                        self.txn_manager.txn_read_only = false;
                         let admission = schema_write.take().expect("DDL admission held");
                         let ddl_commit = self.commit_ddl_private(ddl_txn, admission, true);
                         if let Err(error) = &ddl_commit {
@@ -1455,7 +1455,7 @@ impl Session {
                                 error,
                                 DbError::CommitOutcomeUnknown { .. } | DbError::RecoveryRequired(_)
                             ) {
-                                self.mark_invalidated(error);
+                                self.mark_invalidated(&error);
                             }
                             return Err(ddl_commit.expect_err("error branch"));
                         }
@@ -1520,11 +1520,11 @@ impl Session {
                         && attempt < MAX_READ_COMMITTED_RESTARTS =>
                 {
                     if let Err(undo_error) = txn.rollback_statement_frame(frame_token) {
-                        self.poisoned = true;
+                        self.txn_manager.poisoned = true;
                         return Err(undo_error);
                     }
-                    self.pending_stat_churn = if self.batch_scope.is_none() {
-                        self.saved_stat_churn.take().unwrap_or(saved_churn)
+                    self.txn_manager.pending_stat_churn = if self.txn_manager.batch_scope.is_none() {
+                        self.txn_manager.saved_stat_churn.take().unwrap_or(saved_churn)
                     } else {
                         saved_churn
                     };
@@ -1537,7 +1537,7 @@ impl Session {
                 }
                 Err(error) => {
                     let _ = self
-                        .txn_scope
+                        .txn_manager.txn_scope
                         .apply_event(trixdb_core::TxnEvent::StatementFailed);
                     if is_ddl {
                         self.discard_ddl_private_txn();
@@ -1553,15 +1553,15 @@ impl Session {
                     }
                     match txn.rollback_statement_frame(frame_token) {
                         Ok(()) => {
-                            self.pending_stat_churn = if self.batch_scope.is_none() {
-                                self.saved_stat_churn.take().unwrap_or(saved_churn)
+                            self.txn_manager.pending_stat_churn = if self.txn_manager.batch_scope.is_none() {
+                                self.txn_manager.saved_stat_churn.take().unwrap_or(saved_churn)
                             } else {
                                 saved_churn
                             };
                             return Err(error);
                         }
                         Err(undo_error) => {
-                            self.poisoned = true;
+                            self.txn_manager.poisoned = true;
                             return Err(undo_error);
                         }
                     }
@@ -1576,7 +1576,7 @@ impl Session {
         let catalog = std::sync::Arc::clone(&self.engine.inner.catalog);
         let generation = std::sync::Arc::clone(&self.engine.inner.schema_generation);
         let (_, (new_pinned, new_gen)) = self
-            .txn
+            .txn_manager.txn
             .as_mut()
             .expect("transaction ensured")
             .refresh_snapshot_with(&self.engine.inner.storage, move || {
@@ -1585,14 +1585,14 @@ impl Session {
                     generation.load(std::sync::atomic::Ordering::Acquire),
                 )
             })?;
-        self.pinned_catalog = Some(new_pinned);
+        self.txn_manager.pinned_catalog = Some(new_pinned);
         // Writes already buffered were shaped by the old definitions: keep
         // their generation so a schema change still rejects them at commit.
-        let written = self.txn.as_ref().is_some_and(|txn| {
+        let written = self.txn_manager.txn.as_ref().is_some_and(|txn| {
             !txn.context().write_buf.is_empty() || !txn.context().conflict_keys.is_empty()
         });
         if !written {
-            self.txn_generation = new_gen;
+            self.txn_manager.txn_generation = new_gen;
         }
         Ok(())
     }
@@ -1664,20 +1664,20 @@ impl Session {
         self.refresh_user_id();
         self.require_live_identity()?;
         let (cancel, slot_guard) = self.open_statement_cancel()?;
-        let scope_was_idle = self.txn.is_none();
+        let scope_was_idle = self.txn_manager.txn.is_none();
         self.ensure_txn()?;
-        if scope_was_idle && self.txn_scope.is_idle() {
+        if scope_was_idle && self.txn_manager.txn_scope.is_idle() {
             self.enter_implicit_scope();
         }
-        self.txn_scope
+        self.txn_manager.txn_scope
             .apply_event(trixdb_core::TxnEvent::StatementStart)?;
         let is_read_committed =
             self.effective_isolation() == IsolationLevel::ReadCommitted;
-        if !scope_was_idle && is_read_committed && self.batch_scope.is_none() {
+        if !scope_was_idle && is_read_committed && self.txn_manager.batch_scope.is_none() {
             self.refresh_read_committed()?;
         }
         let pinned = self
-            .pinned_catalog
+            .txn_manager.pinned_catalog
             .clone()
             .unwrap_or_else(|| self.engine.inner.catalog.pin());
         if let Some(error) = self.stale_validity_error(&program.validity, &pinned) {
@@ -1698,11 +1698,11 @@ impl Session {
             self.register_namespace(&permit)?;
         }
         let frame_token = self
-            .txn
+            .txn_manager.txn
             .as_mut()
             .expect("transaction ensured")
             .push_statement_frame();
-        self.pending_statement_frame = Some(frame_token);
+        self.txn_manager.pending_statement_frame = Some(frame_token);
         self.note(AdmissionEvent::FirstEffect);
         self.sequence_currval.generated_id = None;
         self.sequence_currval.warnings = 0;
@@ -1710,7 +1710,7 @@ impl Session {
         let statement_slots = self.capture_runtime_slots();
         let rights_ctx = authorized.context();
         let result = {
-            let txn = self.txn.as_mut().expect("transaction ensured");
+            let txn = self.txn_manager.txn.as_mut().expect("transaction ensured");
             let snapshot_seq = txn.snapshot_seq();
             let lock_handle = txn.lock_handle();
             let own_write_keys = if txn.is_empty() {
@@ -1745,7 +1745,7 @@ impl Session {
                 cancel: cancel.clone(),
                 storage: Some(self.engine.inner.storage.clone()),
                 catalog_pin: Some(Arc::clone(&pinned)),
-                pending_stat_churn: Some(&self.pending_stat_churn),
+                pending_stat_churn: Some(&self.txn_manager.pending_stat_churn),
                 for_update,
                 rights: crate::rights::as_plan_rights(Arc::clone(&rights_ctx)),
                 slots: Some(&statement_slots),
@@ -1785,11 +1785,11 @@ impl Session {
                 })
             }
         });
-        let txn = self.txn.as_mut().expect("transaction ensured");
+        let txn = self.txn_manager.txn.as_mut().expect("transaction ensured");
         match result {
             Ok(result) => {
                 txn.commit_statement_frame(frame_token)?;
-                self.pending_statement_frame = None;
+                self.txn_manager.pending_statement_frame = None;
                 if self.effective_autocommit() {
                     self.commit()?;
                 }
@@ -1798,7 +1798,7 @@ impl Session {
                 self.language.row_count = -1;
                 self.language.warning_count = self.sequence_currval.warnings;
                 let status = crate::prepared::SessionStatus {
-                    in_transaction: self.txn.is_some(),
+                    in_transaction: self.txn_manager.txn.is_some(),
                     autocommit: self.effective_autocommit(),
                     warning_count: self.language.warning_count,
                 };
@@ -1832,15 +1832,15 @@ impl Session {
             }
             Err(error) => {
                 let _ = self
-                    .txn_scope
+                    .txn_manager.txn_scope
                     .apply_event(trixdb_core::TxnEvent::StatementFailed);
-                self.pending_statement_frame = None;
+                self.txn_manager.pending_statement_frame = None;
                 if self.effective_autocommit() {
                     self.rollback()?;
-                } else if let Some(txn) = self.txn.as_mut()
+                } else if let Some(txn) = self.txn_manager.txn.as_mut()
                     && let Err(undo) = txn.rollback_statement_frame(frame_token)
                 {
-                    self.poisoned = true;
+                    self.txn_manager.poisoned = true;
                     return Err(undo);
                 }
                 Err(error)
@@ -1923,13 +1923,13 @@ impl Session {
     /// recorded object dependency still matches that pinned cut (G05.B).
     fn validate_handle_generation(&self, stmt: &crate::prepared::Prepared) -> Result<(), DbError> {
         let compiled = &stmt.inner;
-        let cut = if self.txn.is_some()
+        let cut = if self.txn_manager.txn.is_some()
             && self.effective_isolation() == IsolationLevel::ReadCommitted
-            && self.batch_scope.is_none()
+            && self.txn_manager.batch_scope.is_none()
         {
             self.engine.inner.catalog.pin()
         } else {
-            self.pinned_catalog
+            self.txn_manager.pinned_catalog
                 .clone()
                 .unwrap_or_else(|| self.engine.inner.catalog.pin())
         };
@@ -1999,7 +1999,7 @@ impl Session {
         let result =
             self.execute_parsed_core_with(&compiled.sql, parsed, args, precompiled, write_program)?;
         let status = crate::prepared::SessionStatus {
-            in_transaction: self.txn.is_some(),
+            in_transaction: self.txn_manager.txn.is_some(),
             autocommit: self.effective_autocommit(),
             warning_count: self.language.warning_count,
         };
@@ -2257,31 +2257,31 @@ impl Session {
             self.register_namespace(&permit).map_err(fail)?;
         }
         let read_committed = self.effective_isolation() == IsolationLevel::ReadCommitted;
-        let had_txn = self.txn.is_some();
+        let had_txn = self.txn_manager.txn.is_some();
         self.ensure_txn().map_err(fail)?;
         if had_txn && read_committed {
             self.refresh_read_committed().map_err(fail)?;
         }
-        if self.txn_scope.is_idle() {
+        if self.txn_manager.txn_scope.is_idle() {
             self.enter_implicit_scope();
         }
         let suppress_batch_undo =
             !had_txn && autocommit && !read_committed && self.temp_rows.is_empty();
         if suppress_batch_undo {
-            self.txn
+            self.txn_manager.txn
                 .as_mut()
                 .expect("transaction ensured")
                 .set_suppress_statement_undo(true);
         }
         let batch_frame = self
-            .txn
+            .txn_manager.txn
             .as_mut()
             .expect("transaction ensured")
             .push_statement_frame();
-        self.pending_statement_frame = None;
-        self.batch_scope = Some(batch_frame);
-        let saved_batch_churn = self.pending_stat_churn.clone();
-        self.saved_stat_churn = Some(saved_batch_churn.clone());
+        self.txn_manager.pending_statement_frame = None;
+        self.txn_manager.batch_scope = Some(batch_frame);
+        let saved_batch_churn = self.txn_manager.pending_stat_churn.clone();
+        self.txn_manager.saved_stat_churn = Some(saved_batch_churn.clone());
         let mut affected_total = 0u64;
         // Matched and changed totals, for statements that report them.
         let mut counts_total: Option<(u64, u64)> = None;
@@ -2297,7 +2297,7 @@ impl Session {
             failure = Some(fail(error));
         }
         let pinned = self
-            .pinned_catalog
+            .txn_manager.pinned_catalog
             .clone()
             .unwrap_or_else(|| self.engine.inner.catalog.pin());
         let authorized = if failure.is_none() {
@@ -2401,19 +2401,19 @@ impl Session {
                 }
             }
         }
-        self.batch_scope = None;
-        let txn = self.txn.as_mut().expect("transaction ensured");
+        self.txn_manager.batch_scope = None;
+        let txn = self.txn_manager.txn.as_mut().expect("transaction ensured");
         txn.set_suppress_statement_undo(false);
         if read_committed && failure.is_none() {
             match lock_new_writes(txn, &self.engine.inner, batch_frame) {
                 Ok(false) => {}
                 Ok(true) if restarts < MAX_READ_COMMITTED_RESTARTS => {
                     if let Err(error) = txn.rollback_statement_frame(batch_frame) {
-                        self.poisoned = true;
+                        self.txn_manager.poisoned = true;
                         return Err(fail(error));
                     }
-                    self.pending_stat_churn =
-                        self.saved_stat_churn.take().unwrap_or(saved_batch_churn);
+                    self.txn_manager.pending_stat_churn =
+                        self.txn_manager.saved_stat_churn.take().unwrap_or(saved_batch_churn);
                     self.discard_opened_transaction(!had_txn);
                     return self.execute_batch(stmt, rows, restarts + 1);
                 }
@@ -2426,14 +2426,14 @@ impl Session {
                 if !suppress_batch_undo
                     && let Err(undo_error) = txn.rollback_statement_frame(batch_frame)
                 {
-                    self.poisoned = true;
+                    self.txn_manager.poisoned = true;
                     return Err(crate::prepared::BatchFailure {
                         row: failure.row,
                         error: undo_error,
                         committed_rows: 0,
                     });
                 }
-                self.pending_stat_churn = self.saved_stat_churn.take().unwrap_or(saved_batch_churn);
+                self.txn_manager.pending_stat_churn = self.txn_manager.saved_stat_churn.take().unwrap_or(saved_batch_churn);
                 // Rolling back the batch frame leaves the transaction empty; one
                 // this batch opened has no reason to exist, whether or not
                 // autocommit is on. A transaction that was open before the
@@ -2443,10 +2443,10 @@ impl Session {
             }
             None => {
                 if let Err(error) = txn.commit_statement_frame(batch_frame) {
-                    self.poisoned = true;
+                    self.txn_manager.poisoned = true;
                     return Err(crate::prepared::BatchFailure::new(0, error));
                 }
-                self.saved_stat_churn = None;
+                self.txn_manager.saved_stat_churn = None;
                 self.note(AdmissionEvent::Executed);
                 self.publish_batch_status(affected_total, first_generated);
                 if autocommit && let Err(error) = self.commit() {
@@ -2485,7 +2485,7 @@ impl Session {
         // the transaction's cut has moved since, the batch is authorized again
         // on the cut it runs on instead of failing.
         let pinned = self
-            .pinned_catalog
+            .txn_manager.pinned_catalog
             .clone()
             .unwrap_or_else(|| self.engine.inner.catalog.pin());
         if !authorized.covers(&pinned) {
@@ -2609,7 +2609,7 @@ impl Session {
                         &mut assign_buf,
                         &mut row_buf,
                     )?;
-                    let txn = self.txn.as_mut().expect("batch transaction ensured");
+                    let txn = self.txn_manager.txn.as_mut().expect("batch transaction ensured");
                     crate::dml::insert_row_effects_parts(
                         txn,
                         &self.engine.inner.storage,
@@ -2643,7 +2643,7 @@ impl Session {
                 }
             }
             if affected > 0 {
-                *self.pending_stat_churn.entry(program.table.id).or_default() += affected;
+                *self.txn_manager.pending_stat_churn.entry(program.table.id).or_default() += affected;
             }
             return Ok(affected);
         }
@@ -2682,7 +2682,7 @@ impl Session {
                 )
                 // Each row of an array insert is its own statement.
                 .and_then(|()| {
-                    let txn = self.txn.as_mut().expect("batch transaction ensured");
+                    let txn = self.txn_manager.txn.as_mut().expect("batch transaction ensured");
                     constraints.verify_written(txn)
                 });
             match row_result {
@@ -2703,7 +2703,7 @@ impl Session {
             self.merge_additive_partitions();
         }
         if affected > 0 {
-            *self.pending_stat_churn.entry(program.table.id).or_default() += affected;
+            *self.txn_manager.pending_stat_churn.entry(program.table.id).or_default() += affected;
         }
         Ok(affected)
     }
@@ -2807,7 +2807,7 @@ impl Session {
             rowid,
             &mut self.sequence_currval,
         )?;
-        let txn = self.txn.as_mut().expect("batch transaction ensured");
+        let txn = self.txn_manager.txn.as_mut().expect("batch transaction ensured");
         crate::dml::insert_row_effects_parts(
             txn,
             &self.engine.inner.storage,

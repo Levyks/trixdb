@@ -24,7 +24,7 @@ impl Session {
             key.first_chunk::<4>()
                 .is_some_and(|id| tables.contains(&u32::from_be_bytes(*id)))
         });
-        if let Some(txn) = self.txn.as_mut() {
+        if let Some(txn) = self.txn_manager.txn.as_mut() {
             for ((partition, key), value) in &self.temp_rows {
                 txn.put(*partition, key.clone(), value.clone());
             }
@@ -37,7 +37,7 @@ impl Session {
         let mut preserved = self.temp_rows.clone();
         let mut tables: BTreeMap<u32, TempTableScope> =
             self.engine.inner.catalog.pin().temporary_tables().collect();
-        if let Some(pinned) = &self.pinned_catalog {
+        if let Some(pinned) = &self.txn_manager.pinned_catalog {
             tables.extend(pinned.temporary_tables());
         }
         for (table_id, scope) in tables {

@@ -233,7 +233,7 @@ impl Session {
 
     fn session_status(&self) -> SessionStatus {
         SessionStatus {
-            in_transaction: self.txn.is_some(),
+            in_transaction: self.txn_manager.txn.is_some(),
             autocommit: self.effective_autocommit(),
             warning_count: self.language.warning_count,
         }

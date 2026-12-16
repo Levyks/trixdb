@@ -794,7 +794,7 @@ impl Session {
         self.language.schema.hash(&mut hasher);
         self.language.dialect.hash(&mut hasher);
         self.read_only.hash(&mut hasher);
-        self.txn_read_only.hash(&mut hasher);
+        self.txn_manager.txn_read_only.hash(&mut hasher);
         self.identity_is_live().hash(&mut hasher);
         trixdb_compiler_port::ResolutionContext {
             engine_id: self.engine.inner.engine_id,
@@ -1379,7 +1379,7 @@ impl Session {
                 if iter.peek().is_none() {
                     return self.execute_many(stmt, &[]);
                 }
-                if self.in_transaction() || !self.txn_scope.is_idle() {
+                if self.in_transaction() || !self.txn_manager.txn_scope.is_idle() {
                     return Err(BatchFailure::new(
                         0,
                         DbError::Unsupported(
@@ -1427,7 +1427,7 @@ impl Session {
                             return Err(failed(failure.row + chunk_start, failure.error));
                         }
                     };
-                    if (self.in_transaction() || !self.txn_scope.is_idle())
+                    if (self.in_transaction() || !self.txn_manager.txn_scope.is_idle())
                         && let Err(error) = self.commit()
                     {
                         return Err(failed(next_index.saturating_sub(1), error));

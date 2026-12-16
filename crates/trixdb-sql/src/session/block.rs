@@ -36,7 +36,7 @@ impl Session {
             if rights.is_restricted() {
                 let live = self.engine.inner.catalog.pin();
                 let cut = self
-                    .pinned_catalog
+                    .txn_manager.pinned_catalog
                     .clone()
                     .unwrap_or_else(|| Arc::clone(&live));
                 let security = cut.with_security_of(&live);
@@ -58,7 +58,7 @@ impl Session {
     /// this session resolves it.
     pub(super) fn names_stored_unit(&self, name: &str) -> bool {
         let catalog = self
-            .pinned_catalog
+            .txn_manager.pinned_catalog
             .clone()
             .unwrap_or_else(|| self.engine.inner.catalog.pin());
         trixdb_dialect_oracle::routine::resolve_callable(&catalog, &self.language.schema, name)
@@ -89,7 +89,7 @@ impl Session {
         if self.guarded() {
             self.ensure_txn()?;
         }
-        let started_in = self.txn.as_ref().map(|txn| txn.txn_id());
+        let started_in = self.txn_manager.txn.as_ref().map(|txn| txn.txn_id());
         if started_in.is_some() {
             self.savepoint(BLOCK_SAVEPOINT)?;
         }
@@ -125,7 +125,7 @@ impl Session {
                     }
                     // The block rolled back to an earlier savepoint: the
                     // transaction is the caller's and stays.
-                    Some(id) if self.txn.as_ref().is_some_and(|txn| txn.txn_id() == id) => {}
+                    Some(id) if self.txn_manager.txn.as_ref().is_some_and(|txn| txn.txn_id() == id) => {}
                     // What is left is the block's own work, also after it
                     // committed or rolled back.
                     _ => self.rollback()?,
@@ -156,7 +156,7 @@ impl Session {
         Ok(Execution {
             outcome: Outcome::Plsql(out_binds),
             status: SessionStatus {
-                in_transaction: self.txn.is_some(),
+                in_transaction: self.txn_manager.txn.is_some(),
                 autocommit: self.effective_autocommit(),
                 warning_count: self.language.warning_count,
             },
@@ -175,7 +175,7 @@ impl Session {
         let permit = self.admit(trixdb_frontend_support::classify::Effects::statistics())?;
         self.ensure_txn()?;
         let catalog = self
-            .pinned_catalog
+            .txn_manager.pinned_catalog
             .clone()
             .unwrap_or_else(|| self.engine.inner.catalog.pin());
         let (schema, name) = catalog.resolve_object_name(schema, name);
@@ -196,7 +196,7 @@ impl Session {
             .block_cancel
             .clone()
             .unwrap_or_else(trixdb_core::cancel::Cancel::never);
-        let txn = self.txn.as_mut().expect("transaction ensured");
+        let txn = self.txn_manager.txn.as_mut().expect("transaction ensured");
         let gathered = trixdb_executor::statistics::gather(txn, catalog, table, &cancel)?;
         catalog.statistics().publish(table.id, gathered);
         Ok(())
@@ -305,7 +305,7 @@ impl PlsqlHost for SessionHost<'_> {
     ) -> Result<Option<trixdb_dialect_oracle::plsql::StoredCode>, DbError> {
         let catalog = self
             .session
-            .pinned_catalog
+            .txn_manager.pinned_catalog
             .clone()
             .unwrap_or_else(|| self.session.engine.inner.catalog.pin());
         Ok(trixdb_dialect_oracle::routine::resolve_callable(
@@ -325,7 +325,7 @@ impl PlsqlHost for SessionHost<'_> {
         // USER stays the session's user.
         let cut = self
             .session
-            .pinned_catalog
+            .txn_manager.pinned_catalog
             .clone()
             .unwrap_or_else(|| self.session.engine.inner.catalog.pin());
         let context = self.session.rights_context(&cut);
@@ -349,7 +349,7 @@ impl PlsqlHost for SessionHost<'_> {
     fn materialized_view(&mut self, name: &str) -> Result<(String, String), DbError> {
         let catalog = self
             .session
-            .pinned_catalog
+            .txn_manager.pinned_catalog
             .clone()
             .unwrap_or_else(|| self.session.engine.inner.catalog.pin());
         let parts: Vec<&str> = name.split('.').collect();

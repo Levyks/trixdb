@@ -266,7 +266,7 @@ impl Session {
     /// streaming cursor keeps the snapshot it already opened.
     pub fn reset(&mut self) -> Result<(), DbError> {
         self.repair_pending_statement()?;
-        self.txn_scope.check_usable()?;
+        self.txn_manager.txn_scope.check_usable()?;
         // Outstanding streaming cursors own a pinned read view and a
         // cancellation generation. Refuse reset while one is alive rather
         // than silently transferring or invalidating it for the next
@@ -282,9 +282,9 @@ impl Session {
             ));
         }
         // A guard that was leaked rather than dropped is recovered here.
-        self.guard_scope = None;
+        self.txn_manager.guard_scope = None;
         self.rollback()?;
-        self.txn_scope.apply_event(trixdb_core::TxnEvent::Reset)?;
+        self.txn_manager.txn_scope.apply_event(trixdb_core::TxnEvent::Reset)?;
         // Rebuild every mutable language/identity/display/last-result value
         // from the immutable opening options: schema, zone, NLS formats,
         // package, display params, MySQL user/system variables, autocommit,
@@ -304,21 +304,21 @@ impl Session {
         instrumentation.stats.reset();
         self.sequence_currval = trixdb_executor::seqproj::SequenceCurrval::new();
         self.namespace_ensured = None;
-        self.pending_stat_churn.clear();
-        self.saved_stat_churn = None;
-        self.stat_savepoints.clear();
-        self.session_isolation = self.language.semantics().default_isolation;
-        self.txn_isolation = None;
-        self.txn_read_only = false;
+        self.txn_manager.pending_stat_churn.clear();
+        self.txn_manager.saved_stat_churn = None;
+        self.txn_manager.stat_savepoints.clear();
+        self.txn_manager.session_isolation = self.language.semantics().default_isolation;
+        self.txn_manager.txn_isolation = None;
+        self.txn_manager.txn_read_only = false;
         self.temp_rows.clear();
         self.dbms_output = trixdb_dialect_oracle::plsql::DbmsOutputBuffer::new();
         self.function_output = Default::default();
-        self.txn_generation = 0;
-        self.scope_seq = 0;
-        self.ddl_private_txn = false;
-        self.batch_scope = None;
-        self.pending_statement_frame = None;
-        self.poisoned = false;
+        self.txn_manager.txn_generation = 0;
+        self.txn_manager.scope_seq = 0;
+        self.txn_manager.ddl_private_txn = false;
+        self.txn_manager.batch_scope = None;
+        self.txn_manager.pending_statement_frame = None;
+        self.txn_manager.poisoned = false;
         Ok(())
     }
 
@@ -377,10 +377,10 @@ impl Session {
                 self.language.time_zone_region = region.clone();
             }
             SessionSetting::Isolation(IsolationSetting::Serializable) => {
-                self.session_isolation = IsolationLevel::Snapshot;
+                self.txn_manager.session_isolation = IsolationLevel::Snapshot;
             }
             SessionSetting::Isolation(IsolationSetting::ReadCommitted) => {
-                self.session_isolation = IsolationLevel::ReadCommitted;
+                self.txn_manager.session_isolation = IsolationLevel::ReadCommitted;
             }
         }
         self.clear_plan_caches();
@@ -395,9 +395,9 @@ impl Session {
         self.precommit_before_ddl(true)?;
         let admission = self.engine.inner.schema_admission.clone().write_owned();
         self.ensure_txn()?;
-        self.ddl_private_txn = true;
+        self.txn_manager.ddl_private_txn = true;
         let pinned = self
-            .pinned_catalog
+            .txn_manager.pinned_catalog
             .clone()
             .unwrap_or_else(|| self.engine.inner.catalog.pin());
         // The cut is fresh under exclusive admission. Which account change the
@@ -419,7 +419,7 @@ impl Session {
         if let Some(who) = &rights.principal {
             issuer_config.user = who.name.clone();
         }
-        let txn = self.txn.as_mut().expect("transaction ensured");
+        let txn = self.txn_manager.txn.as_mut().expect("transaction ensured");
         let partitions = match crate::account::apply(
             txn,
             authorized.cut(),
@@ -433,9 +433,9 @@ impl Session {
                 return Err(error);
             }
         };
-        let txn = self.txn.take().expect("transaction ensured");
-        self.ddl_private_txn = false;
-        self.pinned_catalog = None;
+        let txn = self.txn_manager.txn.take().expect("transaction ensured");
+        self.txn_manager.ddl_private_txn = false;
+        self.txn_manager.pinned_catalog = None;
         self.end_txn_scope();
         // Only dropping objects can invalidate another transaction's writes.
         let destructive = matches!(statement, AccountStatement::DropUser { .. });

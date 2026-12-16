@@ -298,10 +298,10 @@ impl super::Session {
                 self.subject()
                     .map(|who| RightsSubject::new(who.name, who.id)),
                 self.read_only,
-                self.txn_read_only,
+                self.txn_manager.txn_read_only,
             ),
         };
-        base.with_restrictions(self.read_only, self.txn_read_only)
+        base.with_restrictions(self.read_only, self.txn_manager.txn_read_only)
     }
 
     /// A stored unit starts running in this session with `rights`: its SQL is
@@ -341,7 +341,7 @@ impl super::Session {
             self.note(AdmissionEvent::Denied);
             return Err(read_only_session_error());
         }
-        if self.txn_read_only && effects.refused_by_read_only_transaction() {
+        if self.txn_manager.txn_read_only && effects.refused_by_read_only_transaction() {
             self.note(AdmissionEvent::Denied);
             return Err(read_only_transaction_error());
         }
@@ -593,13 +593,13 @@ impl super::Session {
     /// fails, as documented.
     pub(super) fn precommit_before_ddl(&mut self, always: bool) -> Result<(), DbError> {
         self.refuse_if_guarded()?;
-        if always || self.txn.is_some() {
+        if always || self.txn_manager.txn.is_some() {
             self.note(AdmissionEvent::PreCommit);
             self.commit()?;
         }
         // DDL pre-commit policy is recorded through the same transition
         // model (Idle -> Idle, CommitFinished).
-        self.txn_scope
+        self.txn_manager.txn_scope
             .apply_event(trixdb_core::TxnEvent::DdlPrecommit)?;
         Ok(())
     }
@@ -614,16 +614,16 @@ impl super::Session {
         if !was_idle {
             return;
         }
-        self.pending_statement_frame = None;
-        self.pinned_catalog = None;
-        self.pending_stat_churn.clear();
-        self.saved_stat_churn = None;
-        self.stat_savepoints.clear();
+        self.txn_manager.pending_statement_frame = None;
+        self.txn_manager.pinned_catalog = None;
+        self.txn_manager.pending_stat_churn.clear();
+        self.txn_manager.saved_stat_churn = None;
+        self.txn_manager.stat_savepoints.clear();
         // A guarded scope was opened by the guard, not by this statement.
         if !self.guarded() {
             self.end_txn_scope();
         }
-        if let Some(txn) = self.txn.take() {
+        if let Some(txn) = self.txn_manager.txn.take() {
             txn.rollback();
         }
     }
