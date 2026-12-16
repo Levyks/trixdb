@@ -317,7 +317,7 @@ pub fn opaque_key_eq(a: &Value, b: &Value) -> bool {
     }
 }
 
-/// Convert an exact [`Number`] into `Value::Int64` when it is an exact integer
+/// Convert an exact [`crate::Number`] into `Value::Int64` when it is an exact integer
 /// fitting `i64`, otherwise `Value::Decimal`.
 pub fn number_value(decimal: crate::Decimal) -> crate::Value {
     match decimal.to_i64() {

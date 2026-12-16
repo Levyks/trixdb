@@ -1,18 +1,18 @@
-//! Query planning pipeline: AST -> [`LogicalQuery`] ->
+//! Query planning pipeline: AST -> `LogicalQuery` ->
 //! [`trixdb_planner::simplify::optimize_logical`]
-//! -> [`PhysicalQuery`] -> [`build_query_executor`] (`Box<dyn Executor>`).
+//! -> `PhysicalQuery` -> `build_operators` (`Box<dyn Executor>`).
 //!
-//! * [`bind`]: Name resolution, dialect rules, view expansion, type checking,
+//! * `bind`: Name resolution, dialect rules, view expansion, type checking,
 //!   and AST-to-`LogicalPlan` lowering (zero storage or executor coupling).
 //! * `trixdb_planner::logical` / `simplify`: the parser-free logical tree and
 //!   its algebraic rewrites.
-//! * [`access_path`]: Physical decisions (`LogicalPlan -> CompiledQuery`), made
+//! * `access_path`: Physical decisions (`LogicalPlan -> CompiledQuery`), made
 //!   once per program over parameter slots: access paths
 //!   (`trixdb_planner::access`), join algorithm selection and sort elimination.
-//! * [`compiled`]: One execution of a compiled query: slots filled, guards
+//! * `compiled`: One execution of a compiled query: slots filled, guards
 //!   checked, partitions pruned, `PhysicalPlan` assembled.
 //! * `trixdb_executor::PhysicalPlan`: the decided plan and its operators.
-//! * [`program`]: The bound and rewritten form kept for repeated execution.
+//! * `program`: The bound and rewritten form kept for repeated execution.
 
 pub(crate) mod access_path;
 pub(crate) mod bind;
@@ -220,7 +220,7 @@ pub struct PartitionScanTrace {
 }
 
 /// Entrypoint for full query planning: runs AST -> LogicalPlan -> Optimization
-/// -> PhysicalPlan -> Box<dyn Executor>.
+/// -> PhysicalPlan -> `Box<dyn Executor>`.
 pub fn plan_query<'t>(query: &Query, ctx: &ReadContext<'_, 't>) -> Result<PlannedQuery, DbError> {
     let column_usage = analyze_query_column_usage(query, ctx.config.dialect);
     plan_query_with_column_usage(query, ctx, &column_usage)

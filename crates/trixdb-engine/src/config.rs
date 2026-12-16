@@ -238,7 +238,7 @@ impl LanguageState {
         for (name, value) in &self.system_variables {
             system_variables.insert(name.clone(), value.clone());
         }
-        let clock_micros = chrono::Utc::now().timestamp_micros();
+        let clock_micros = trixdb_core::datetime::now_micros();
         trixdb_ir::RuntimeSlotFrame {
             user: self.user.clone(),
             user_id,

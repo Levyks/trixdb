@@ -2889,6 +2889,7 @@ impl Session {
                     ));
                 };
                 let before = prepared_query.instr.stats.snapshot();
+                #[cfg(not(target_arch = "wasm32"))]
                 let started = std::time::Instant::now();
                 let trace = std::sync::Mutex::new(Vec::new());
                 let mut actual_rows = None;
@@ -2937,7 +2938,10 @@ impl Session {
                         drop(plan_query(query, &ctx)?);
                     }
                 }
+                #[cfg(not(target_arch = "wasm32"))]
                 let elapsed_us = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
+                #[cfg(target_arch = "wasm32")]
+                let elapsed_us = 0;
                 let after = prepared_query.instr.stats.snapshot();
                 let trace = trace
                     .into_inner()

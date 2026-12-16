@@ -296,14 +296,10 @@ pub(super) fn eval(
 pub(super) fn random_uuid() -> [u8; 16] {
     use std::hash::{BuildHasher, Hasher};
     use std::sync::atomic::{AtomicU64, Ordering};
-    use std::time::{SystemTime, UNIX_EPOCH};
 
     static NEXT: AtomicU64 = AtomicU64::new(0);
     let sequence = NEXT.fetch_add(1, Ordering::Relaxed);
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|duration| duration.as_nanos() as u64)
-        .unwrap_or(0);
+    let nanos = trixdb_core::datetime::now_micros().max(0) as u64;
     let mut hasher = std::collections::hash_map::RandomState::new().build_hasher();
     hasher.write_u64(sequence);
     hasher.write_u64(nanos);

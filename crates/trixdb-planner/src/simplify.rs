@@ -250,7 +250,7 @@ fn optimize_node<P: PlanPayload>(plan: LogicalPlan<P>) -> LogicalPlan<P> {
 /// Conservative constant folding over deterministic closed literal trees.
 /// Skips CASE (short-circuit error preservation such as `1/0` in dead branches),
 /// columns, sequences, subqueries and aggregates; builtin calls fold by their
-/// declared effects (see [`fold_call`]).
+/// declared effects.
 pub fn fold_constants(expr: BoundExpr) -> BoundExpr {
     match expr.node() {
         ExprKind::Literal(_)

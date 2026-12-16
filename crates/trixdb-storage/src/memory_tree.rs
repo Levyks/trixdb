@@ -629,7 +629,7 @@ impl Iterator for Scan {
     }
 }
 
-/// Reverse cursor over the persistent tree; see [`MemoryTree::scan_reverse`].
+/// Reverse cursor over the persistent tree; see [`Tree::scan_reverse`].
 pub struct ReverseScan {
     /// (branch node, current child index) per level — see [`Scan`].
     frames: Vec<(Arc<Node>, usize)>,

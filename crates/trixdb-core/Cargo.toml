@@ -3,6 +3,8 @@ name = "trixdb-core"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
+description = "Shared values, exact numeric and temporal types, domains, and structured errors for TrixDB"
 
 [dependencies]
 serde.workspace = true
@@ -14,3 +16,8 @@ chrono.workspace = true
 test-support = []
 # Stage spans and counters for layer profiling. Diagnostic builds only.
 stage-profile = []
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+# wasm32-unknown-unknown has no std system clock; read the host wall clock
+# from JavaScript without pulling chrono's js-sys/futures closure.
+wasm-bindgen = "0.2"

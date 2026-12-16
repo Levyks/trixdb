@@ -6,7 +6,7 @@
 
 use trixdb_core::{DbError, Dialect};
 
-/// How a SQL statement interacts with an active [`Transaction`] guard.
+/// How a SQL statement interacts with an active transaction guard.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GuardSqlClass {
     /// `COMMIT`, `ROLLBACK`, `START TRANSACTION`, `SET TRANSACTION`, `SAVEPOINT`.

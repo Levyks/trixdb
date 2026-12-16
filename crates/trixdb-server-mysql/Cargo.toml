@@ -3,6 +3,8 @@ name = "trixdb-server-mysql"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
+description = "MySQL wire protocol listener adapter for TrixDB"
 
 [dependencies]
 trixdb-core.workspace = true

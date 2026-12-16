@@ -1121,8 +1121,7 @@ impl LazyScan {
 
     /// A scan of the keys `path` selects. `reverse` walks each partition
     /// descending; a point lookup ignores it. `output_reachable` mirrors the
-    /// needed mask and permits canonical covering decode, see
-    /// [`analyze_covering`].
+    /// needed mask and permits canonical covering decode.
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         read: std::sync::Arc<FrozenReadView>,

@@ -1,24 +1,25 @@
 #!/usr/bin/env python3
-"""E11/H packaging verification (staged-consumer form).
+"""Packaging verification (staged-consumer form).
 
 Publication is forbidden and the internal crates are not on crates.io, so
 `cargo package` cannot resolve rewritten manifests offline — that residue is
 the documented publish-time gate. What CAN be verified today, and what this
-script proves, is the substantive risk behind finding H: that every crate
-builds standalone, outside the workspace, with concrete dependency versions,
-and that a clean consumer depending only on released-style coordinates can
-use the library with default features and with `tns`.
+script proves, is the substantive risk behind finding H: that every publishable
+crate can be staged standalone, outside the workspace, with concrete dependency
+versions, and that a clean consumer depending only on released-style
+coordinates can use the library with default features and with `tns`.
 
-Method: copy each crate's sources into a staging dir, rewrite the manifest
-exactly as `cargo package` does (workspace inheritance resolved to concrete
-values, workspace deps resolved to versions, internal paths dropped), then
-build and run a consumer binary that depends on `trixdb = "0.1.0"` with
-`[patch.crates-io]` aimed at the staged copies.
+Method: copy each publishable crate's sources into a staging dir, rewrite the
+manifest exactly as `cargo package` does (workspace inheritance resolved to
+concrete values, workspace deps resolved to versions, internal paths dropped),
+also stage the path-patched dependencies (`tnswire`, `opensrv-mysql`,
+`oracle-rs`), then build and run a consumer binary that depends on
+`trixdb = "0.1.0"` with `[patch.crates-io]` aimed at the staged copies.
 
 Usage: python -B review/release/stage_packages.py
 """
 
-import re
+import json
 import shutil
 import subprocess
 import sys
@@ -28,7 +29,27 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent.parent
 TNSWIRE = ROOT.parent / "tnswire"
-WORKSPACE_CRATES = ["trixdb-core", "trixdb-storage", "trixdb-sql", "trixdb-server-tns", "trixdb"]
+WORKSPACE_CRATES = [
+    "trixdb-core",
+    "trixdb-ir",
+    "trixdb-storage",
+    "trixdb-catalog",
+    "trixdb-rowstore",
+    "trixdb-planner",
+    "trixdb-executor",
+    "trixdb-frontend-support",
+    "trixdb-dialect-oracle",
+    "trixdb-dialect-mysql",
+    "trixdb-engine",
+    "trixdb-server-tns",
+    "trixdb-server-mysql",
+    "trixdb",
+]
+PATH_PACKAGES = {
+    "tnswire": TNSWIRE,
+    "opensrv-mysql": ROOT / "vendor" / "opensrv-mysql",
+    "oracle-rs": ROOT / "vendor" / "oracle-rs",
+}
 VERSION = "0.1.0"
 
 
@@ -48,18 +69,24 @@ def load_workspace():
     return package, deps
 
 
-def render_dep(spec, internal_names):
-    """Render a workspace dependency spec as a concrete published-style one."""
+def package_version(manifest_path, fallback):
+    manifest = tomllib.loads(manifest_path.read_text(encoding="utf-8"))
+    version = manifest["package"]["version"]
+    if isinstance(version, dict):
+        return fallback
+    return version
+
+
+def render_dep(spec, crate_dir, ws_package):
+    """Render a dependency spec as a concrete published-style one."""
     if isinstance(spec, str):
         return f'{{ version = "{spec}" }}'
     parts = []
-    name = spec.get("path", "")
-    if spec.get("path") and any(seg in spec["path"] for seg in ["crates/", "../tnswire"]):
-        # Internal path dep: published form keeps only the version.
-        parts.append(f'version = "{spec.get("version", VERSION)}"')
-    else:
-        if "version" in spec:
-            parts.append(f'version = "{spec["version"]}"')
+    if "version" in spec:
+        parts.append(f'version = "{spec["version"]}"')
+    elif spec.get("path"):
+        target = (crate_dir / spec["path"]).resolve()
+        parts.append(f'version = "{package_version(target / "Cargo.toml", ws_package["version"])}"')
     if spec.get("features"):
         feats = ", ".join(f'"{f}"' for f in spec["features"])
         parts.append(f"features = [{feats}]")
@@ -67,11 +94,10 @@ def render_dep(spec, internal_names):
         parts.append("optional = true")
     if spec.get("default-features") is False or spec.get("default_features") is False:
         parts.append("default-features = false")
-    del name
     return "{ " + ", ".join(parts) + " }"
 
 
-def rewrite_manifest(crate_dir, out_dir, ws_package, ws_deps, internal_names):
+def rewrite_manifest(crate_dir, out_dir, ws_package, ws_deps):
     text = (crate_dir / "Cargo.toml").read_text(encoding="utf-8")
     manifest = tomllib.loads(text)
     lines = []
@@ -81,6 +107,8 @@ def rewrite_manifest(crate_dir, out_dir, ws_package, ws_deps, internal_names):
     lines.append(f'edition = "{ws_package["edition"]}"')
     lines.append(f'license = "{ws_package["license"]}"')
     lines.append(f'repository = "{ws_package["repository"]}"')
+    if manifest["package"].get("publish") is False:
+        lines.append("publish = false")
     lines.append("")
 
     def emit_deps(section, deps):
@@ -105,11 +133,11 @@ def rewrite_manifest(crate_dir, out_dir, ws_package, ws_deps, internal_names):
                         merged["features"] = list(dict.fromkeys(merged.get("features", []) + list(value)))
                     else:
                         merged[key] = value
-                lines.append(f"{name} = {render_dep(merged, internal_names)}")
+                lines.append(f"{name} = {render_dep(merged, crate_dir, ws_package)}")
             elif isinstance(spec, str):
                 lines.append(f'{name} = {{ version = "{spec}" }}')
             elif isinstance(spec, dict):
-                rendered = render_dep(spec, internal_names)
+                rendered = render_dep(spec, crate_dir, ws_package)
                 lines.append(f"{name} = {rendered}")
             else:
                 raise SystemExit(f"unsupported dep form for {name}: {spec!r}")
@@ -118,6 +146,11 @@ def rewrite_manifest(crate_dir, out_dir, ws_package, ws_deps, internal_names):
     emit_deps("dependencies", manifest.get("dependencies"))
     emit_deps("dev-dependencies", manifest.get("dev-dependencies"))
     emit_deps("build-dependencies", manifest.get("build-dependencies"))
+    for target, tables in manifest.get("target", {}).items():
+        for kind in ("dependencies", "dev-dependencies", "build-dependencies"):
+            deps = tables.get(kind)
+            if deps:
+                emit_deps(f"target.{json.dumps(target)}.{kind}", deps)
     if manifest.get("features"):
         lines.append("[features]")
         for name, values in manifest["features"].items():
@@ -136,7 +169,7 @@ def copy_sources(crate_dir, out_dir):
             continue
         if item.is_dir():
             continue
-        if item.name in {"Cargo.toml", "Cargo.lock"}:
+        if item.name in {"Cargo.toml", "Cargo.lock"} and rel == Path(item.name):
             continue
         dest = out_dir / rel
         dest.parent.mkdir(parents=True, exist_ok=True)
@@ -145,7 +178,6 @@ def copy_sources(crate_dir, out_dir):
 
 def stage():
     ws_package, ws_deps = load_workspace()
-    internal = set(WORKSPACE_CRATES) | {"tnswire"}
     staged = ROOT / "target" / "staged-packages"
     if staged.exists():
         shutil.rmtree(staged)
@@ -155,13 +187,15 @@ def stage():
         crate_dir = ROOT / "crates" / crate
         out = staged / crate
         copy_sources(crate_dir, out)
-        rewrite_manifest(crate_dir, out, ws_package, ws_deps, internal)
+        rewrite_manifest(crate_dir, out, ws_package, ws_deps)
         paths[crate] = out
-    # tnswire has no workspace inheritance — copy as-is.
-    out = staged / "tnswire"
-    copy_sources(TNSWIRE, out)
-    shutil.copy2(TNSWIRE / "Cargo.toml", out / "Cargo.toml")
-    paths["tnswire"] = out
+    for name, source in PATH_PACKAGES.items():
+        if not source.is_dir():
+            raise SystemExit(f"missing path dependency source: {source}")
+        out = staged / name
+        copy_sources(source, out)
+        shutil.copy2(source / "Cargo.toml", out / "Cargo.toml")
+        paths[name] = out
     return paths
 
 
@@ -181,7 +215,6 @@ edition = "2021"
 
 [dependencies]
 trixdb = {{ version = "{VERSION}"{feature_spec} }}
-tokio = {{ version = "1", features = ["full"] }}
 
 [workspace]
 
@@ -193,20 +226,21 @@ tokio = {{ version = "1", features = ["full"] }}
     src = consumer / "src"
     src.mkdir()
     (src / "main.rs").write_text(
-        """#[tokio::main]
-async fn main() {
-    let db = trixdb::Database::in_memory().expect("open");
-    let mut session = db.session();
-    session
-        .execute("CREATE TABLE smoke(id NUMBER PRIMARY KEY, v VARCHAR(10))", &[])
-        .await
-        .expect("ddl");
-    session
-        .execute("INSERT INTO smoke VALUES(1, 'a')", &[])
-        .await
-        .expect("dml");
-    let result = session.execute("SELECT v FROM smoke WHERE id = 1", &[]).await.expect("select");
-    println!("consumer ok: {result:?}");
+        """use trixdb::{Database, DbError, Outcome, Value};
+
+fn main() -> Result<(), DbError> {
+    let db = Database::in_memory()?;
+    let mut session = db.session()?;
+    session.execute("CREATE TABLE smoke(id NUMBER PRIMARY KEY, v VARCHAR2(10))", &[])?;
+    session.execute("INSERT INTO smoke VALUES(1, 'a')", &[])?;
+    session.commit()?;
+    let Outcome::Rows(rows) = session.execute("SELECT v FROM smoke WHERE id = 1", &[])?.outcome else {
+        panic!("expected rows");
+    };
+    let rows = rows.into_rows()?;
+    assert_eq!(rows[0].values[0], Value::Varchar("a".into()));
+    println!("consumer ok");
+    Ok(())
 }
 """,
         encoding="utf-8",

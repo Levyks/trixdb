@@ -7,10 +7,15 @@
 //! verified again, and only then published by an atomic rename.
 
 use std::collections::BTreeMap;
+#[cfg(feature = "redb")]
 use std::fs::{self, File};
+#[cfg(feature = "redb")]
 use std::io::{Read, Write};
+#[cfg(feature = "redb")]
 use std::path::{Path, PathBuf};
+#[cfg(feature = "redb")]
 use std::sync::atomic::{AtomicU64, Ordering};
+#[cfg(feature = "redb")]
 use std::time::{SystemTime, UNIX_EPOCH};
 
 #[cfg(feature = "redb")]
@@ -25,6 +30,7 @@ use trixdb_rowstore::{
 use trixdb_storage::{LayoutMigrationReport, StorageLayout};
 use trixdb_storage::{Storage, Transaction, Visit, key_codec};
 
+#[cfg(feature = "redb")]
 static NEXT_STAGING: AtomicU64 = AtomicU64::new(1);
 
 /// Upgrade `source` into the empty `dest`, leaving `source` unmodified.
@@ -318,6 +324,7 @@ fn verify_reopened_copy(source: &Storage, dest: &Storage) -> Result<(), DbError>
 // Non-mutating directory handling
 // ---------------------------------------------------------------------------
 
+#[cfg(feature = "redb")]
 #[derive(Debug, PartialEq, Eq)]
 struct EntryMeta {
     rel: PathBuf,
@@ -326,6 +333,7 @@ struct EntryMeta {
     modified: Option<SystemTime>,
 }
 
+#[cfg(feature = "redb")]
 fn push_directory_entry(root: &Path, path: &Path, out: &mut Vec<EntryMeta>) -> Result<(), DbError> {
     let rel = path
         .strip_prefix(root)
@@ -340,6 +348,7 @@ fn push_directory_entry(root: &Path, path: &Path, out: &mut Vec<EntryMeta>) -> R
     Ok(())
 }
 
+#[cfg(feature = "redb")]
 fn collect_entries(root: &Path, dir: &Path, out: &mut Vec<EntryMeta>) -> Result<(), DbError> {
     let mut children: Vec<_> = fs::read_dir(dir)?.collect::<Result<Vec<_>, _>>()?;
     children.sort_by_key(|entry| entry.file_name());
@@ -378,6 +387,7 @@ fn collect_entries(root: &Path, dir: &Path, out: &mut Vec<EntryMeta>) -> Result<
     Ok(())
 }
 
+#[cfg(feature = "redb")]
 fn source_entries(source: &Path) -> Result<Vec<EntryMeta>, DbError> {
     let metadata = fs::symlink_metadata(source)?;
     if !metadata.is_dir() || metadata.file_type().is_symlink() {
@@ -406,6 +416,7 @@ fn source_entries(source: &Path) -> Result<Vec<EntryMeta>, DbError> {
     Ok(entries)
 }
 
+#[cfg(feature = "redb")]
 fn unique_staging_dir(prefix: &str, parent: &Path) -> Result<PathBuf, DbError> {
     for _ in 0..64 {
         let id = NEXT_STAGING.fetch_add(1, Ordering::Relaxed);
@@ -425,11 +436,13 @@ fn unique_staging_dir(prefix: &str, parent: &Path) -> Result<PathBuf, DbError> {
     ))
 }
 
+#[cfg(feature = "redb")]
 struct OwnedDir {
     path: PathBuf,
     remove_on_drop: bool,
 }
 
+#[cfg(feature = "redb")]
 impl OwnedDir {
     fn new(path: PathBuf) -> Self {
         Self {
@@ -443,6 +456,7 @@ impl OwnedDir {
     }
 }
 
+#[cfg(feature = "redb")]
 impl Drop for OwnedDir {
     fn drop(&mut self) {
         if self.remove_on_drop {
@@ -451,6 +465,7 @@ impl Drop for OwnedDir {
     }
 }
 
+#[cfg(feature = "redb")]
 fn copy_file_bounded(source: &Path, target: &Path) -> Result<(), DbError> {
     if let Some(parent) = target.parent() {
         fs::create_dir_all(parent)?;
@@ -471,6 +486,7 @@ fn copy_file_bounded(source: &Path, target: &Path) -> Result<(), DbError> {
 
 /// Copy the complete source directory into a fresh isolated staging directory
 /// after pinning its file list and metadata. The source is only ever read.
+#[cfg(feature = "redb")]
 fn snapshot_source(source: &Path, label: &str) -> Result<(OwnedDir, PathBuf), DbError> {
     let entries = source_entries(source)?;
     let staging_root = unique_staging_dir(label, &std::env::temp_dir())?;
@@ -494,6 +510,7 @@ fn snapshot_source(source: &Path, label: &str) -> Result<(OwnedDir, PathBuf), Db
     Ok((guard, snapshot))
 }
 
+#[cfg(feature = "redb")]
 fn canonicalize_path(path: &Path) -> Result<PathBuf, DbError> {
     fs::canonicalize(path).map_err(|error| {
         DbError::Storage(format!(
@@ -503,6 +520,7 @@ fn canonicalize_path(path: &Path) -> Result<PathBuf, DbError> {
     })
 }
 
+#[cfg(feature = "redb")]
 fn canonicalize_future_path(path: &Path) -> Result<PathBuf, DbError> {
     match fs::canonicalize(path) {
         Ok(resolved) => Ok(resolved),
@@ -524,6 +542,7 @@ fn canonicalize_future_path(path: &Path) -> Result<PathBuf, DbError> {
 /// Validate a directory destination and report whether an empty directory
 /// already occupies it. Aliases of the source, symlinks, non-directories and
 /// non-empty directories are rejected.
+#[cfg(feature = "redb")]
 fn validate_destination(source: &Path, dest: &Path) -> Result<bool, DbError> {
     let source_canon = canonicalize_path(source)?;
     match fs::symlink_metadata(dest) {

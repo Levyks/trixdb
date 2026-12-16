@@ -25,7 +25,7 @@
 //! runs, unqualified table, sequence and routine names, sibling package
 //! members and `CURRENT_SCHEMA` resolve in the owner's schema; an `AUTHID
 //! CURRENT_USER` unit and an anonymous block keep the caller's. That schema is
-//! derived from the frame in exactly one place, [`EffectiveRights::scoped_config`],
+//! derived from the frame in exactly one place, `EffectiveRights::scoped_config`,
 //! so a host that runs nested SQL cannot run it with the rights of one schema
 //! and the names of another.
 

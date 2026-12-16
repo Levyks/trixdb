@@ -178,7 +178,8 @@ pub fn select_item_sources(sql: &str) -> Option<Vec<String>> {
     None
 }
 
-/// Internal type names produced by [`rewrite_interval_types`].
+/// Internal type names emitted by the Oracle frontend's interval and
+/// local-timestamp type rewriting.
 pub const INTERVAL_YM_TYPE: &str = "TRIX$IYM";
 pub const INTERVAL_DS_TYPE: &str = "TRIX$IDS";
 pub const LOCAL_TIMESTAMP_TYPE: &str = "TRIX$LTZ";

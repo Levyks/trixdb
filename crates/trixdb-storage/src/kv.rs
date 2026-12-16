@@ -18,6 +18,7 @@ use std::sync::{Arc, RwLock};
 #[cfg(feature = "redb")]
 use redb::{Database, TableDefinition};
 use serde::{Deserialize, Serialize};
+#[cfg(feature = "redb")]
 use trixdb_core::stage::{self, Stage};
 use trixdb_core::{DbError, PartitionId};
 

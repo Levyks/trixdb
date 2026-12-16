@@ -3,6 +3,7 @@ name = "trixdb-difftest"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
 publish = false
 description = "Neutral differential runner: Oracle vs TrixDB memory, redb and TNS"
 

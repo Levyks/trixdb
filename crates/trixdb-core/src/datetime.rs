@@ -1,10 +1,28 @@
 //! UTC timestamp parsing and formatting helpers.
 
 use crate::DbError;
-use chrono::{DateTime, NaiveDate, NaiveDateTime, NaiveTime, Utc};
+#[cfg(not(target_arch = "wasm32"))]
+use chrono::Utc;
+use chrono::{DateTime, NaiveDate, NaiveDateTime, NaiveTime};
 
 pub fn now_micros() -> i64 {
-    Utc::now().timestamp_micros()
+    #[cfg(target_arch = "wasm32")]
+    {
+        (wasm_clock::now_ms() * 1000.0) as i64
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        Utc::now().timestamp_micros()
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+mod wasm_clock {
+    #[wasm_bindgen::prelude::wasm_bindgen]
+    extern "C" {
+        #[wasm_bindgen::prelude::wasm_bindgen(js_namespace = Date, js_name = now)]
+        pub fn now_ms() -> f64;
+    }
 }
 
 pub fn timestamp_to_string(micros: i64) -> String {

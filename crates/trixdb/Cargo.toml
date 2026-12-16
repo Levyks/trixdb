@@ -3,6 +3,8 @@ name = "trixdb"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
+description = "Synchronous embedded OLTP database facade with Oracle and MySQL frontends, memory and redb storage, and optional wire listeners"
 
 [dependencies]
 trixdb-core.workspace = true

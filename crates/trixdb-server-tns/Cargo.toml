@@ -3,6 +3,8 @@ name = "trixdb-server-tns"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
+description = "Oracle TNS/TTI wire listener adapter for TrixDB over Tokio or smol"
 
 [dependencies]
 trixdb-core.workspace = true

@@ -12,3 +12,6 @@ The unit tests, examples and integration tests are not copied.
 - `AsyncMysqlShim::on_capabilities` reports the negotiated client flags.
 - `AsyncMysqlShim::status_response` supplies the OK packet for login, ping,
   `COM_FIELD_LIST` and unparsed commands.
+- `flate2/rust_backend` is enabled directly so the vendored crate's
+  `mysql_common` dependency does not require a C zlib backend at build time.
+- `RowWriter::start` takes `self` without an unused `mut` binding.

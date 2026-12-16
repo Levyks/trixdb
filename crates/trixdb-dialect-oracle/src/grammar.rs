@@ -697,7 +697,7 @@ fn normalize_explain_plan_for(sql: &str) -> String {
 
 /// A statement that starts with `SELECT`, `WITH`, `UPDATE`, `DELETE` or a
 /// single-table `INSERT INTO` and mentions no lock `WAIT`. It still goes
-/// through the lexical rewrites of [`preprocess_hidden_rowid`].
+/// through the lexical hidden-rowid rewrites.
 pub fn is_plain_statement(sql: &str) -> bool {
     let mut words = sql
         .split(|c: char| c.is_ascii_whitespace() || c == '(')

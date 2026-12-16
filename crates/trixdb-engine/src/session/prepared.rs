@@ -1178,7 +1178,7 @@ impl Session {
     /// chunk of at most `max_rows` rows, requires no pre-existing active
     /// transaction, stops at the first failing row (earlier chunks remain
     /// committed), and reports the global row index and the committed row
-    /// count in [`BatchFailure`].
+    /// count in [`crate::prepared::BatchFailure`].
     pub fn execute_many_stream<I>(
         &mut self,
         stmt: &crate::prepared::Prepared,

@@ -23,7 +23,7 @@ pub type SequenceNumber = u64;
 /// Monotonic logical transaction id used to track row locks and wait-for edges.
 pub type TxnId = u64;
 
-/// Row lock strength in [`LockTable`].
+/// Row lock strength in the transaction layer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LockMode {
     Shared,

@@ -28,5 +28,5 @@ pub fn region_offset_minutes(name: &str, utc_micros: i64) -> Option<i16> {
 
 /// The offset the IANA region `name` has now, or `None` for an unknown region.
 pub fn current_region_offset_minutes(name: &str) -> Option<i16> {
-    region_offset_minutes(name, chrono::Utc::now().timestamp_micros())
+    region_offset_minutes(name, trixdb_core::datetime::now_micros())
 }

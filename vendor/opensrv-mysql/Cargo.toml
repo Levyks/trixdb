@@ -16,6 +16,9 @@ doctest = false
 async-trait = "0.1.52"
 byteorder = "1.4.3"
 chrono = { version = "0.4.20", default-features = false, features = ["std"] }
+# mysql_common disables flate2's default features; select the pure-Rust backend
+# so the vendored server builds standalone without a C zlib dependency.
+flate2 = { version = "1.0", default-features = false, features = ["rust_backend"] }
 mysql_common = { version = "0.32.0", default-features = false }
 nom = "7.1.0"
 pin-project-lite = { version = "0.2.9", optional = true }

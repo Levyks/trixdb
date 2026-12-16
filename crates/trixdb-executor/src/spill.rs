@@ -358,8 +358,7 @@ impl SpillWriter {
 }
 
 /// Sequential reader that verifies framing, checksum, row width and exact
-/// file length. Borrows its file handle from an owner; use [`SpillFileReader`]
-/// for repeated scans of another owner's files.
+/// file length. Borrows its file handle from an owner.
 pub struct SpillReader {
     reader: Option<SpillFileReader>,
     _owned: SpillFile,

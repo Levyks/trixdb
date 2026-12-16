@@ -164,7 +164,7 @@ impl<'a, W: AsyncWrite + Unpin> QueryResultWriter<'a, W> {
     /// Note that if no columns are emitted, any written rows are ignored.
     ///
     /// See [`RowWriter`](struct.RowWriter.html).
-    pub async fn start(mut self, columns: &'a [Column]) -> io::Result<RowWriter<'a, W>> {
+    pub async fn start(self, columns: &'a [Column]) -> io::Result<RowWriter<'a, W>> {
         self.start_with_status(columns, StatusFlags::empty(), 0).await
     }
 
