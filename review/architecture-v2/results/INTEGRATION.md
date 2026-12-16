@@ -19,7 +19,7 @@ Traces at code revision `e115b7c`, updated where the second round (`round2-ir`, 
 ## C. Persistence and stored definitions
 
 - Create: `ddl.rs` -> `CreationContext::capture` -> `persist_program_unit` / table and view codecs under `[0x22][kind][schema][0][name]` and the catalog keys -> commit -> `CatalogDiff::from_write_buf` publishes.
-- Reopen: `Catalog::load` checks the header, then decodes. MySQL `CALL` -> `plsql::mysql_call_as_block` -> `execute_admitted_block` -> `routine::resolve_callable` -> `RightsContext::enter` -> `with_language(&unit.creation)` -> `parsed_subprogram` compiled once. A function in a MySQL query goes through `routine::call_function`; triggers through `SessionTriggers::run`.
+- Reopen: `Catalog::load` checks the header, then decodes. MySQL `CALL` -> `Frontend::procedural_entry` -> `execute_admitted_block` -> `routine::resolve_callable` -> `RightsContext::enter` -> `with_language(&unit.creation)` -> `parsed_subprogram` compiled once. A function in a MySQL query goes through `routine::call_function`; triggers through `SessionTriggers::run`.
 - Keys and assignment: `values::coerce_column` -> `CoercionPlan` -> `Domain::enforce`; writers and probes -> `Domain::canonical_key`; join and group -> `hash_grouped` / `eq_grouped`; predicates -> `compare_in_domain`; sorts and `MIN`/`MAX` -> the column domain.
 - **Upgrade.** `Database::upgrade_catalog` -> `trixdb_engine::upgrade_database_directory` -> `upgrade_catalog_copy`: copies every live partition, verifies records and references, rebuilds row, index and guard keys, reopens, then renames into place. One in-memory transaction.
 
@@ -55,18 +55,18 @@ Manifest edges against the G08 table:
 
 | Module | Holds | Language split today |
 |---|---|---|
-| `parser.rs` | Statement splitting and `ParsedStatement` | Closed `Frontend` dispatch only |
-| `trixdb-dialect-{oracle,mysql}::statement`, `trixdb-dialect-oracle::insert_all` | Reserved markers, pass order, heading pins, classification, `RETURNING INTO`, multitable inserts | Owned by each frontend |
+| `trixdb-sql/src/parser.rs` | `ParsedStatement` | Closed `Frontend` dispatch only |
+| `trixdb-dialect-{oracle,mysql}::{script,binds,statement}`, `trixdb-dialect-oracle::insert_all` | Splitting, procedural entry, bind numbering, markers, heading pins, classification, multitable inserts | Owned by each frontend |
 | `trixdb-dialect-oracle::{grammar,ddl,json_clause,partition}`, `trixdb-dialect-mysql::grammar` | Same-language rewrites and fallback parsers | Owned by each frontend |
-| `trixdb-frontend-support::{bind,classify,origin}` | Placeholder scan and slot assignment, AST classification, parser positions | Neutral; each frontend passes its grammar |
-| `ident.rs`, `dialect/mod.rs` | Name folding, builtins, call and value names, operator lowering, semantics | Delegate to the frontend crates |
-| `ddl.rs` | DDL lowering, stored text; types come from `trixdb-dialect-{oracle,mysql}::types` | Shared, reads `DialectSemantics` |
-| `planner/rewrite.rs`, `planner/recursive.rs` | `WITH` inlining, Oracle `(+)`, recursion | Shared and Oracle rules together |
-| `expr/bind.rs`, `planner/bind.rs` | Binding and coercion, including vendor function lowering | Shared, reads `DialectSemantics` |
+| `trixdb-frontend-support::{bind,classify,origin,script,lower,ddl}` | Scanners, classification, positions, and the lowering ports | Neutral; each frontend passes its rules |
+| `trixdb-dialect-{oracle,mysql}::{functions,lower,table,types}` | Builtin spellings, vendor expression forms, column and constraint lowering | Owned by each frontend |
+| `trixdb-dialect-oracle::{outer_join,rowid,pivot}` | `(+)`, `ROWID` and function-index, `PIVOT` rewrites | Oracle; reads relations through `RelationShapes` |
+| `trixdb-dialect-oracle::plsql` | PL/SQL parser and interpreter behind `PlsqlHost` | Also reads MySQL stored routines and triggers |
+| `ident.rs`, `dialect/mod.rs` | Name folding and the closed dispatch | Delegate to the frontend crates |
+| `trixdb-sql` `ddl.rs`, `expr/bind.rs`, `planner/{bind,rewrite,recursive}.rs` | Resolution, persistence, the shared binder, `WITH` and recursion | Read `DialectSemantics` |
 | `trixdb-dialect-{oracle,mysql}::dictionary` | Typed virtual relations | Owned by each frontend; `trixdb-sql/src/sysrel/mod.rs` is the `RelationHost` |
 | `trixdb-dialect-mysql::{session,variables}` | MySQL session command grammar and system variables | Owned by the frontend; `session/mysql_stmt.rs` runs the commands |
 | `trixdb-dialect-oracle::account` | Oracle account and `ALTER SESSION` grammar | Owned by the frontend; `account.rs` in `trixdb-sql` executes |
-| `plsql.rs`, `routine.rs`, `trigger.rs` | Procedural language and dispatch | Oracle, plus MySQL trigger and routine forms, in `trixdb-sql` |
 
 Traces, from the client's bytes (`Session::execute`, `session/execute.rs`):
 
@@ -76,6 +76,6 @@ Traces, from the client's bytes (`Session::execute`, `session/execute.rs`):
 | `CREATE TABLE` | as above; `preprocess_oracle_ddl` collects hints -> `Statement::CreateTable` -> `ddl::create_table_with_hints(.., original_sql)` -> `stored_text` -> catalog; extension DDL goes to `execute_oracle_ddl_command` | `Statement::CreateTable` -> the same `create_table_with_hints` |
 | Session setting | `ALTER SESSION`: `Frontend::parse_account` -> `ParsedStatement::account` -> `execute_account` -> `alter_session` | `SET`: `try_mysql_session_statement` parses with `MySqlDialect` -> `assign_variable`; `SET autocommit` continues to the statement driver |
 
-Anonymous blocks and `CALL` leave the path before SQL parsing (`is_plsql_block`, `call_statement_as_block`, `mysql_call_as_block`). Lexical fixtures: `oracle_lexical_fixtures`, `mysql_lexical_fixtures` in `parser.rs`.
+Anonymous blocks and `CALL` leave the path before SQL parsing (`Frontend::procedural_entry`). Lexical fixtures: `oracle_lexical_fixtures`, `mysql_lexical_fixtures` in `parser.rs`.
 
 Deferred to stabilization: every compile, lint and feature build (default, minimal, redb, tns, tns-smol, mysql, all, wasm32); all test binaries including `integration` and `integration_test_support`; driver clients; live reference runs; G07 measurements; the three round lines. Start with the action named in the work record.
