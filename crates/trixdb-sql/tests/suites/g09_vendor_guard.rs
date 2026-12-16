@@ -9,20 +9,11 @@
 //! Permitted places:
 //! - the frontend crates `trixdb-dialect-oracle` and `trixdb-dialect-mysql`
 //!   (unbounded);
-//! - `ORACLE_LANGUAGE`: modules that implement Oracle-only language features
-//!   (the recursive-WITH rewrite) and raise conditions that exist nowhere else;
 //! - no list of producers still to be migrated: every other module raises
 //!   structured conditions only, and only `RAISE_USERS` may call the
 //!   frontend `raise` constructors.
 
 use std::path::{Path, PathBuf};
-
-/// Oracle-language implementation modules: raw errors (and the module-local
-/// helpers that build them) are legal here until the Oracle frontend becomes
-/// its own crate. Caps are the actual counts; they only go down.
-const ORACLE_LANGUAGE: &[(&str, usize)] = &[
-    ("trixdb-sql/src/planner/recursive.rs", 7),
-];
 
 /// Modules that implement Oracle- or MySQL-language statements and may call
 /// the frontend `raise` constructors. Every other module is shared and must
@@ -145,7 +136,7 @@ fn raw_sites(text: &str) -> usize {
 }
 
 #[test]
-fn raw_vendor_errors_stay_in_frontends_and_the_enumerated_remainder() {
+fn raw_vendor_errors_stay_in_frontends() {
     let mut failures = Vec::new();
     for (path, text) in all_sources() {
         let n = raw_sites(&text);
@@ -159,15 +150,7 @@ fn raw_vendor_errors_stay_in_frontends_and_the_enumerated_remainder() {
         if in_frontend {
             continue;
         }
-        let allowed = ORACLE_LANGUAGE
-            .iter()
-            .find(|(file, _)| *file == path)
-            .map(|(_, max)| *max);
-        match allowed {
-            Some(max) if n <= max => {}
-            Some(max) => failures.push(format!("{path}: {n} raw vendor errors, at most {max} allowed")),
-            None => failures.push(format!("{path}: {n} raw vendor errors in a shared module")),
-        }
+        failures.push(format!("{path}: {n} raw vendor errors in a shared module"));
     }
     assert!(
         failures.is_empty(),

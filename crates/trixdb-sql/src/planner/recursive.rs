@@ -7,7 +7,7 @@ use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
 use sqlparser::ast::{Cte, Query, SetExpr, SetOperator, SetQuantifier};
-use trixdb_core::{ColumnMeta, DbError, Row};
+use trixdb_core::{ColumnMeta, DbError, Row, Rule};
 
 use super::{
     CteRows, QueryColumnUsage, QueryProgram, ReadContext, analyze_query_column_usage, bind,
@@ -20,15 +20,8 @@ use crate::ident::normalize_ident;
 /// recursions that grow without ever repeating.
 const ROW_LIMIT: usize = 1_000_000;
 
-fn oracle(code: u32, message: &str) -> DbError {
-    DbError::Oracle {
-        code,
-        message: message.into(),
-    }
-}
-
 fn cycle() -> DbError {
-    oracle(32044, "cycle detected while executing recursive WITH query")
+    DbError::Rule(Rule::RecursiveCycle)
 }
 
 /// The branches of a `UNION ALL` tree, left to right.
@@ -43,10 +36,7 @@ fn branches<'q>(body: &'q SetExpr, out: &mut Vec<&'q SetExpr>) -> Result<(), DbE
             branches(left, out)?;
             branches(right, out)
         }
-        SetExpr::SetOperation { .. } => Err(oracle(
-            32040,
-            "recursive WITH clause must use a UNION ALL operation",
-        )),
+        SetExpr::SetOperation { .. } => Err(DbError::Rule(Rule::RecursiveWithoutUnionAll)),
         other => {
             out.push(other);
             Ok(())
@@ -141,7 +131,7 @@ impl RecursiveTable {
 }
 
 fn column_count() -> DbError {
-    oracle(1789, "query block has incorrect number of result columns")
+    DbError::Rule(Rule::RecursiveColumnCount)
 }
 
 /// Compile the members of `cte`, which may read `visible`. The second value is
@@ -179,10 +169,7 @@ pub(super) fn compile(
         .is_break()
     });
     if anchors.is_empty() || recursive.is_empty() {
-        return Err(oracle(
-            32040,
-            "recursive WITH clause needs an anchor and a recursive member",
-        ));
+        return Err(DbError::Rule(Rule::RecursiveWithoutAnchor));
     }
     let branch_query = |branch: &SetExpr| Query {
         body: Box::new(branch.clone()),
@@ -208,7 +195,7 @@ pub(super) fn compile(
     }
     if !cte.alias.columns.is_empty() {
         if cte.alias.columns.len() != table.columns.len() {
-            return Err(oracle(32038, "number of column names does not match the query"));
+            return Err(DbError::Rule(Rule::AliasColumnCount));
         }
         for (column, alias) in table.columns.iter_mut().zip(&cte.alias.columns) {
             column.name = normalize_ident(&alias.name, dialect);

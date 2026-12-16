@@ -137,7 +137,13 @@ fn recursive_with_walks_a_hierarchy_and_reports_cycles() {
             _ => Ok(()),
         })
         .unwrap_err();
-    assert!(error.to_string().contains("ORA-32044"), "{error}");
+    assert!(
+        matches!(
+            error,
+            trixdb_core::DbError::Rule(trixdb_core::Rule::RecursiveCycle)
+        ),
+        "{error}"
+    );
 }
 
 #[test]

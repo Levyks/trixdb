@@ -417,6 +417,11 @@ pub enum Rule {
     SiblingsWithoutConnectBy,
     /// Two entries of one `WITH` list share a name.
     DuplicateWithName,
+    /// A recursive `WITH` query reached a row it had already expanded.
+    RecursiveCycle,
+    RecursiveWithoutUnionAll,
+    RecursiveWithoutAnchor,
+    RecursiveColumnCount,
     SysConnectByPathArguments,
     SysConnectByPathSeparator,
     SelectNotGrouped,
@@ -497,6 +502,10 @@ impl std::fmt::Display for Rule {
             }
             Self::SiblingsWithoutConnectBy => f.write_str("ORDER SIBLINGS BY requires CONNECT BY"),
             Self::DuplicateWithName => f.write_str("duplicate name in WITH clause"),
+            Self::RecursiveCycle => f.write_str("cycle detected while executing recursive WITH query"),
+            Self::RecursiveWithoutUnionAll => f.write_str("recursive WITH clause must use a UNION ALL operation"),
+            Self::RecursiveWithoutAnchor => f.write_str("recursive WITH clause needs an anchor and a recursive member"),
+            Self::RecursiveColumnCount => f.write_str("query block has incorrect number of result columns"),
             Self::SysConnectByPathArguments => {
                 f.write_str("invalid number of arguments to SYS_CONNECT_BY_PATH")
             }
