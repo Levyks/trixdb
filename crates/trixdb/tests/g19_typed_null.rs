@@ -52,3 +52,42 @@ fn in_memory_commit_receipt_is_not_durable() {
     let receipt = guard.commit().unwrap();
     assert!(!receipt.durable);
 }
+
+/// Declared types reach results computed from binds, in any statement shape.
+#[test]
+fn declared_types_type_expressions_set_operations_and_returning() {
+    let db = Database::in_memory().unwrap();
+    let mut session = db.session().unwrap();
+    session
+        .execute("CREATE TABLE t (id NUMBER PRIMARY KEY)", &[])
+        .unwrap();
+    let date_null = || OwnedBind::null(Domain::from_data_type(&DataType::Date).unwrap());
+    for sql in [
+        "SELECT :1 FROM DUAL",
+        "SELECT NVL(:1, NULL) FROM DUAL",
+        "SELECT :1 FROM DUAL UNION ALL SELECT NULL FROM DUAL",
+    ] {
+        let prepared = session.prepare(sql).unwrap();
+        let execution = session
+            .execute_prepared_typed(&prepared, &[date_null()])
+            .unwrap();
+        let trixdb::Outcome::Rows(cursor) = execution.outcome else {
+            panic!("a query returns a cursor");
+        };
+        assert!(
+            matches!(cursor.columns()[0].data_type, DataType::Timestamp { .. } | DataType::Date),
+            "{sql}: {:?}",
+            cursor.columns()[0].data_type
+        );
+    }
+    let typed = session
+        .prepare_typed(
+            "SELECT :1 FROM DUAL",
+            &[trixdb::BoundParam::from_owned_bind(date_null())],
+        )
+        .unwrap();
+    assert!(matches!(
+        typed.describe().columns[0].meta.data_type,
+        DataType::Timestamp { .. } | DataType::Date
+    ));
+}

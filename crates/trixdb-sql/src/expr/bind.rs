@@ -25,6 +25,42 @@ use trixdb_ir::expr::{
     WindowOrderKey, WindowSpec, shift_bound_columns, value_to_i64,
 };
 
+/// A bind value under the type its caller declared, when the value alone would
+/// be read as another type.
+pub(crate) fn typed_bind(value: Value, declared: Option<&DataType>) -> BoundExpr {
+    let literal = BoundExpr::Literal(value);
+    match declared {
+        Some(data_type) if literal.data_type() != *data_type => BoundExpr::Cast {
+            expr: Box::new(literal),
+            data_type: data_type.clone(),
+        },
+        _ => literal,
+    }
+}
+
+/// A placeholder compared against something is read as its value alone: the
+/// declared type matters for results, and a cast would hide the key from
+/// access planning.
+fn untype_compared_bind(ast: &Expr, bound: &mut BoundExpr) {
+    let mut ast = ast;
+    while let Expr::Nested(inner) = ast {
+        ast = inner;
+    }
+    if !matches!(ast, Expr::Value(value) if matches!(value.value, AstValue::Placeholder(_))) {
+        return;
+    }
+    match bound {
+        BoundExpr::Cast { expr, .. } if matches!(**expr, BoundExpr::Literal(_)) => {
+            let value = std::mem::replace(&mut **expr, BoundExpr::Literal(Value::Null));
+            *bound = value;
+        }
+        BoundExpr::BindSlot { data_type, .. } => {
+            *data_type = DataType::Varchar { max_len: None };
+        }
+        _ => {}
+    }
+}
+
 fn bind_like_escape_char(
     escape_char: Option<&sqlparser::ast::ValueWithSpan>,
 ) -> Result<Option<char>, DbError> {
@@ -624,6 +660,8 @@ impl<'a> Binder<'a> {
                         | BinaryOperator::Gt
                         | BinaryOperator::GtEq
                 ) {
+                    untype_compared_bind(left, &mut bound_left);
+                    untype_compared_bind(right, &mut bound_right);
                     normalize_literal(&bound_left, &mut bound_right);
                     normalize_literal(&bound_right, &mut bound_left);
                 }
@@ -666,12 +704,19 @@ impl<'a> Binder<'a> {
                 negated,
                 low,
                 high,
-            } => Ok(BoundExpr::Between {
-                expr: Box::new(self.bind(inner, scope)?),
-                negated: *negated,
-                low: Box::new(self.bind(low, scope)?),
-                high: Box::new(self.bind(high, scope)?),
-            }),
+            } => {
+                let probe = self.bind(inner, scope)?;
+                let mut lower = self.bind(low, scope)?;
+                let mut upper = self.bind(high, scope)?;
+                untype_compared_bind(low, &mut lower);
+                untype_compared_bind(high, &mut upper);
+                Ok(BoundExpr::Between {
+                    expr: Box::new(probe),
+                    negated: *negated,
+                    low: Box::new(lower),
+                    high: Box::new(upper),
+                })
+            }
             Expr::InList {
                 expr: inner,
                 list,
@@ -682,7 +727,8 @@ impl<'a> Binder<'a> {
                     .iter()
                     .map(|item| self.bind(item, scope))
                     .collect::<Result<Vec<_>, _>>()?;
-                for item in &mut items {
+                for (ast, item) in list.iter().zip(&mut items) {
+                    untype_compared_bind(ast, item);
                     normalize_literal(&probe, item);
                 }
                 Ok(BoundExpr::InList {
@@ -1238,7 +1284,11 @@ impl<'a> Binder<'a> {
                 if self.defer_binds {
                     return self.bind_placeholder_slot(text);
                 }
-                self.bind_value_for_placeholder(text)?
+                let value = self.bind_value_for_placeholder(text)?;
+                let declared = crate::params::BindLayout::decode_internal(text)
+                    .and_then(|id| self.layout.occurrence(id))
+                    .and_then(|occurrence| self.layout.declared_type(occurrence.slot as usize));
+                return Ok(typed_bind(value, declared));
             }
             other => {
                 return Err(DbError::Unsupported(format!(
@@ -1266,10 +1316,13 @@ impl<'a> Binder<'a> {
         let occurrence = self.layout.occurrence(id).ok_or_else(|| {
             DbError::Internal(format!("unknown bind occurrence id {id} in this statement"))
         })?;
-        Ok(BoundExpr::BindSlot {
-            index: occurrence.slot as usize,
-            data_type: DataType::Varchar { max_len: None },
-        })
+        let index = occurrence.slot as usize;
+        let data_type = self
+            .layout
+            .declared_type(index)
+            .cloned()
+            .unwrap_or(DataType::Varchar { max_len: None });
+        Ok(BoundExpr::BindSlot { index, data_type })
     }
 
     fn bind_value_for_placeholder(&mut self, text: &str) -> Result<Value, DbError> {
