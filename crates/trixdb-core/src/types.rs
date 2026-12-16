@@ -130,6 +130,7 @@ impl Value {
     /// NULL, mirroring three-valued logic. Numeric values are compared across
     /// Int64/Decimal/Float64 with the promotion rules fixed by the spec.
     pub fn cmp_sql(&self, other: &Self) -> Option<Ordering> {
+        crate::stage::count(crate::stage::Counter::Comparisons, 1);
         if self.is_null() || other.is_null() {
             return None;
         }

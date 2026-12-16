@@ -881,12 +881,14 @@ fn decode_accepted(
         {
             match eval_raw_preds(&raw_row, raw_preds)? {
                 RawEvalResult::Reject => {
+                    trixdb_core::stage::count(trixdb_core::stage::Counter::RawPredicateFailed, 1);
                     if let Some(instr) = instr {
                         instr.stats.count(&instr.stats.projected_row_decodes, 1);
                     }
                     return Ok(false);
                 }
                 RawEvalResult::Accept => {
+                    trixdb_core::stage::count(trixdb_core::stage::Counter::RawPredicatePassed, 1);
                     if let Some(instr) = instr {
                         if needed.is_some() {
                             instr.stats.count(&instr.stats.projected_row_decodes, 1);

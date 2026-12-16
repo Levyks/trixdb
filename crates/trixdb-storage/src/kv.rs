@@ -18,6 +18,7 @@ use std::sync::Mutex;
 #[cfg(feature = "redb")]
 use redb::{Database, TableDefinition};
 use serde::{Deserialize, Serialize};
+use trixdb_core::stage::{self, Stage};
 use trixdb_core::{DbError, PartitionId};
 
 #[cfg(feature = "redb")]
@@ -1180,7 +1181,10 @@ impl RedbKv {
                 table.remove(key.as_slice()).map_err(storage_error)?;
             }
         }
-        write.commit().map_err(storage_error)?;
+        {
+            let _sync = stage::enter(Stage::Sync);
+            write.commit().map_err(storage_error)?;
+        }
         Ok(())
     }
 

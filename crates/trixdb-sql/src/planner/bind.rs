@@ -107,6 +107,7 @@ fn bind_query_impl<'t>(
     column_usage: &QueryColumnUsage,
     defer_binds: bool,
 ) -> Result<Option<LogicalQuery>, DbError> {
+    let _span = trixdb_core::stage::enter(trixdb_core::stage::Stage::Binding);
     let query = &*pin_headings(query, ctx);
     let query = &*super::rewrite::lower_query(query, ctx)?;
     let query = &*super::rowid::lower_query(query, ctx)?;

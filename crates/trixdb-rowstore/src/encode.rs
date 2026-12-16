@@ -37,6 +37,10 @@ pub fn decode_scanned_row_into(
             return Ok(());
         }
         key_codec::decode_row_projected_into(bytes, needed, out)?;
+        if trixdb_core::stage::ENABLED {
+            let decoded = needed.iter().filter(|needed| **needed).count() as u64;
+            trixdb_core::stage::count(trixdb_core::stage::Counter::DecodedColumns, decoded);
+        }
         #[cfg(feature = "test-support")]
         if instr.is_some_and(|instr| instr.controls.poison_decode) {
             for (value, needed) in out.iter_mut().zip(needed.iter().copied()) {
@@ -50,7 +54,9 @@ pub fn decode_scanned_row_into(
         if let Some(instr) = instr {
             instr.stats.count(&instr.stats.full_row_decodes, 1);
         }
-        key_codec::decode_row_into(bytes, out)
+        key_codec::decode_row_into(bytes, out)?;
+        trixdb_core::stage::count(trixdb_core::stage::Counter::DecodedColumns, out.len() as u64);
+        Ok(())
     }
 }
 
@@ -250,6 +256,7 @@ pub fn decode_projected_into(
     col_indices: &[usize],
     out: &mut Vec<Value>,
 ) -> Result<(), DbError> {
+    trixdb_core::stage::count(trixdb_core::stage::Counter::DecodedColumns, col_indices.len() as u64);
     let col_count = key_codec::row_column_count(bytes)?;
     for &idx in col_indices {
         if idx >= col_count {

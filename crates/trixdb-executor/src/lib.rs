@@ -432,6 +432,7 @@ fn run_op(
             fallback,
         } => {
             let empty_row = Row { values: Vec::new() };
+            trixdb_core::stage::count(trixdb_core::stage::Counter::GuardChecks, 1);
             let take_fast = matches!(
                 eval_ir_expr(&program.exprs, *guard, &empty_row, &exec.eval_ctx())?,
                 Value::Bool(true)

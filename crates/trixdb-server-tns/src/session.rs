@@ -408,6 +408,7 @@ impl<R: AsyncRuntime> OracleCursor for TypedCursor<R> {
             self.exhausted = true;
         }
         let mut out = Vec::with_capacity(batch.rows.len());
+        let _encoding = trixdb_core::stage::enter(trixdb_core::stage::Stage::ClientEncoding);
         for row in batch.rows {
             if row.values.len() != self.encoders.len() {
                 return Err(Error::DataConversionError(format!(

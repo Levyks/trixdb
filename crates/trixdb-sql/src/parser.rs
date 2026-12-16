@@ -359,6 +359,7 @@ fn is_identifier_continue(ch: char) -> bool {
 }
 
 pub fn parse_statement(sql: &str, dialect: Dialect) -> Result<ParsedStatement, DbError> {
+    let _span = trixdb_core::stage::enter(trixdb_core::stage::Stage::Parse);
     let sql = skip_leading_comments(sql);
     // Closed frontend dispatch happens once here, at statement compilation
     // entry (G14.B). The rest of parsing and binding receives one frontend.

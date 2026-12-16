@@ -18,7 +18,7 @@ wire = ["trixdb/tns", "dep:oracle-rs"]
 join-profile = ["trixdb-sql/join-profile"]
 # Statement section clocks (trixdb-sql `test-support`). Off by default so Session numbers carry no section
 # timing; build one binary with and one without it for an instrumentation A/B pair.
-instrument = ["trixdb-sql/test-support"]
+instrument = ["trixdb-sql/test-support", "trixdb-core/stage-profile"]
 duckdb = ["dep:duckdb"]
 jemalloc = ["dep:tikv-jemallocator"]
 mimalloc = ["dep:mimalloc"]

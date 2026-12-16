@@ -22,6 +22,7 @@ use opensrv_mysql::{
 use rand::RngCore;
 use tokio::io::AsyncWrite;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
+use trixdb_core::stage::{self, Stage};
 use trixdb_core::{DbError, Fault, FaultContext, Phase};
 use trixdb_core::cancel::{Cancel, CancelSignal};
 use trixdb_engine::{
@@ -615,6 +616,7 @@ async fn stream_outcome(
                                     credits.release();
                                 } else {
                                     let mut encoded = Vec::with_capacity(fetched.rows.len());
+                                    let encoding = stage::enter(Stage::ClientEncoding);
                                     for row in fetched.rows {
                                         let result = encoder.encode_row(row.values).and_then(|cells| {
                                             let bytes = encoder.wire_row_bytes(&cells, mode);
@@ -635,6 +637,7 @@ async fn stream_outcome(
                                             }
                                         }
                                     }
+                                    drop(encoding);
                                     if tx.blocking_send(StreamEvent::Batch(encoded)).is_err() {
                                         accounting.cancelled.fetch_add(1, Ordering::AcqRel);
                                         worker_token.cancel();
@@ -706,6 +709,7 @@ async fn send<W: AsyncWrite + Send + Unpin>(
             while let Some(event) = rx.recv().await {
                 match event {
                     StreamEvent::Batch(rows) => {
+                        let _sink = stage::enter(Stage::Sink);
                         for row in rows {
                             for cell in row {
                                 if let Err(error) = writer.write_col(cell) {

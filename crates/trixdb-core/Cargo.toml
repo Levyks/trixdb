@@ -12,3 +12,5 @@ chrono.workspace = true
 [features]
 # Enables test-only cancellation hooks.
 test-support = []
+# Stage spans and counters for layer profiling. Diagnostic builds only.
+stage-profile = []
