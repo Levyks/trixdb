@@ -1003,3 +1003,148 @@ impl SessionCore {
             .map(|txn| txn.push_statement_frame())
     }
 }
+
+impl<F> Session<F> {
+    pub fn config(&self) -> &LanguageState {
+        self.core.config()
+    }
+
+    pub fn set_read_only(&mut self, read_only: bool) {
+        self.core.set_read_only(read_only);
+    }
+
+    /// Run one client request under the caller's own cancellation token.
+    pub fn run_cancellable<T>(
+        &mut self,
+        cancel: &Cancel,
+        work: impl FnOnce(&mut Session<F>) -> T,
+    ) -> T {
+        struct Restore<'a, F> {
+            session: &'a mut Session<F>,
+            outer: Option<Cancel>,
+        }
+        impl<F> Drop for Restore<'_, F> {
+            fn drop(&mut self) {
+                self.session.core.request_cancel = self.outer.take();
+            }
+        }
+        let outer = self.core.request_cancel.replace(cancel.clone());
+        let scope = Restore {
+            session: self,
+            outer,
+        };
+        work(&mut *scope.session)
+    }
+
+    pub fn cancellation(&self) -> CancelHandle {
+        self.core.cancellation()
+    }
+
+    #[cfg(feature = "test-support")]
+    pub fn set_plan_controls(&mut self, controls: trixdb_ir::controls::PlanControls) {
+        self.core.set_plan_controls(controls);
+    }
+
+    #[cfg(feature = "test-support")]
+    pub fn plan_controls(&self) -> trixdb_ir::controls::PlanControls {
+        self.core.plan_controls()
+    }
+
+    #[cfg(feature = "test-support")]
+    pub fn plan_stats(&self) -> trixdb_ir::controls::PlanStatsSnapshot {
+        self.core.plan_stats()
+    }
+
+    #[cfg(feature = "test-support")]
+    pub fn reset_plan_stats(&mut self) {
+        self.core.reset_plan_stats();
+    }
+
+    pub fn isolation_level(&self) -> IsolationLevel {
+        self.core.effective_isolation(&self.txn_manager)
+    }
+
+    pub fn in_transaction(&self) -> bool {
+        self.txn_manager.txn.is_some()
+    }
+
+    pub fn transaction_status(&self) -> TxnState {
+        self.txn_manager.txn_scope.clone()
+    }
+
+    pub fn transaction_state(&self) -> &TxnState {
+        &self.txn_manager.txn_scope
+    }
+
+    pub fn active_scope_id(&self) -> Option<ScopeId> {
+        self.core.active_scope_id(&self.txn_manager)
+    }
+
+    pub fn begin_explicit_transaction(&mut self) -> Result<ScopeId, DbError> {
+        self.core
+            .begin_explicit_transaction(&mut self.txn_manager)
+    }
+
+    pub fn begin_guarded_transaction(&mut self) -> Result<ScopeId, DbError> {
+        self.core
+            .begin_guarded_transaction(&mut self.txn_manager)
+    }
+
+    pub fn commit_guarded(&mut self, scope: ScopeId) -> Result<CommitSettlement, DbError> {
+        self.core
+            .commit_guarded(&self.engine, &mut self.txn_manager, scope)
+    }
+
+    pub fn rollback_guarded(&mut self, scope: ScopeId) -> Result<(), DbError> {
+        self.core
+            .rollback_guarded(&self.engine, &mut self.txn_manager, scope)
+    }
+
+    pub fn invalidate(&mut self, reason: impl Into<String>) {
+        self.core.invalidate(&mut self.txn_manager, reason);
+    }
+
+    pub fn autocommit(&self) -> bool {
+        self.core.business_autocommit()
+    }
+
+    pub fn set_autocommit(&mut self, enabled: bool) {
+        self.core.set_autocommit(enabled);
+    }
+
+    pub fn commit(&mut self) -> Result<(), DbError> {
+        self.core.commit(&self.engine, &mut self.txn_manager)
+    }
+
+    pub fn commit_outcome(&mut self) -> Result<CommitSettlement, DbError> {
+        self.core
+            .commit_outcome(&self.engine, &mut self.txn_manager)
+    }
+
+    pub fn rollback(&mut self) -> Result<(), DbError> {
+        self.core.rollback(&self.engine, &mut self.txn_manager)
+    }
+
+    pub fn savepoint(&mut self, name: &str) -> Result<(), DbError> {
+        self.core
+            .savepoint(&self.engine, &mut self.txn_manager, name)
+    }
+
+    pub fn rollback_to_savepoint(&mut self, name: &str) -> Result<(), DbError> {
+        self.core
+            .rollback_to_savepoint(&self.engine, &mut self.txn_manager, name)
+    }
+
+    pub fn release_savepoint(&mut self, name: &str) -> Result<(), DbError> {
+        self.core
+            .release_savepoint(&mut self.txn_manager, name)
+    }
+
+    pub fn user(&self) -> &str {
+        &self.core.language.user
+    }
+
+    pub fn current_schema(&self) -> &str {
+        &self.core.language.schema
+    }
+}
