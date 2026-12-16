@@ -462,6 +462,8 @@ pub enum Rule {
     /// A generated column or function-based index calls a nondeterministic
     /// function or reads a session value.
     ImpureExpression,
+    /// A row trigger body read or wrote the table that fired it.
+    MutatingTable(String),
 }
 
 impl std::fmt::Display for Rule {
@@ -580,6 +582,10 @@ impl std::fmt::Display for Rule {
             Self::ImpureExpression => {
                 f.write_str("only pure functions can be specified in a virtual column expression")
             }
+            Self::MutatingTable(name) => write!(
+                f,
+                "table {name} is mutating, trigger/function may not see it"
+            ),
         }
     }
 }

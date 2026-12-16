@@ -32,6 +32,23 @@ index 03ff698..a5ebe02 100644
              }
              RowsReply::Fetch => {
                  wire::write_fetch_end_of_call(&mut buf, code, message, counted, has_more)
+diff --git a/src/server.rs b/src/server.rs
+index 7406611..f395e11 100644
+--- a/src/server.rs
++++ b/src/server.rs
+@@ -2290,6 +2290,12 @@ async fn handle_connection<R: AsyncRuntime>(
+                                 // many from the Execute reply and pulls the
+                                 // rest with Fetch.
+                                 2
++                            } else if !response_completion {
++                                // oracle-rs has no continuation flag and sends
++                                // a prefetch of 1 for statements its classifier
++                                // does not recognize as queries; deliver the
++                                // first batch at its normal query prefetch.
++                                execute.prefetch.max(100) as usize
+                             } else if execute.prefetch == 0 {
+                                 100
+                             } else {
 diff --git a/src/wire.rs b/src/wire.rs
 index 99ea75e..0fd552b 100644
 --- a/src/wire.rs

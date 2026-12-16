@@ -147,6 +147,8 @@ pub enum OracleFunc {
     ToClob,
     RowidEnc,
     RowidDec,
+    RowidToChar,
+    CharToRowid,
     AtTimeZone,
 }
 

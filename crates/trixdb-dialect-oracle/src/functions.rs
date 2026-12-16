@@ -83,6 +83,8 @@ fn oracle_only(name: &str) -> Option<BuiltinDef> {
         "REMAINDER" => Some(scalar(ScalarFunc::Oracle(OracleFunc::Remainder), 2, 2)),
         "ROWID_ENC" => Some(scalar(ScalarFunc::Oracle(OracleFunc::RowidEnc), 1, 64)),
         "ROWID_DEC" => Some(scalar(ScalarFunc::Oracle(OracleFunc::RowidDec), 2, 2)),
+        "ROWIDTOCHAR" => Some(scalar(ScalarFunc::Oracle(OracleFunc::RowidToChar), 1, 1)),
+        "CHARTOROWID" => Some(scalar(ScalarFunc::Oracle(OracleFunc::CharToRowid), 1, 1)),
         "NANVL" => Some(scalar(ScalarFunc::Oracle(OracleFunc::Nanvl), 2, 2)),
         "LNNVL" => Some(scalar(ScalarFunc::Oracle(OracleFunc::Lnnvl), 1, 1)),
         "HEXTORAW" => Some(scalar(ScalarFunc::Oracle(OracleFunc::HexToRaw), 1, 1)),

@@ -75,27 +75,62 @@ pub(crate) fn lower_query<'a>(
         return Ok(Cow::Borrowed(query));
     }
     let mut owned = query.clone();
-    let mut lowering = Lowering { ctx };
+    let mut lowering = Lowering {
+        catalog: ctx.catalog,
+        config: ctx.config,
+    };
     let _ = VisitMut::visit(&mut owned, &mut lowering);
     Ok(Cow::Owned(owned))
 }
 
-struct Lowering<'a, 'c, 't> {
-    ctx: &'a ReadContext<'c, 't>,
+/// Lower stored-function calls in one DML expression to the same marker
+/// scalar subqueries used by query expressions.
+pub(crate) fn lower_expr<'a>(
+    expr: &'a Expr,
+    catalog: &CatalogState,
+    config: &crate::LanguageState,
+) -> Cow<'a, Expr> {
+    let mentions = visit_expressions(expr, |node| match function_name(node, config) {
+        Some(parts)
+            if function_target(
+                catalog,
+                &config.schema,
+                config.routine_package.as_deref(),
+                &parts,
+            )
+            .is_some() =>
+        {
+            ControlFlow::Break(())
+        }
+        _ => ControlFlow::Continue(()),
+    })
+    .is_break();
+    if !mentions {
+        return Cow::Borrowed(expr);
+    }
+    let mut owned = expr.clone();
+    let mut lowering = Lowering { catalog, config };
+    let _ = VisitMut::visit(&mut owned, &mut lowering);
+    Cow::Owned(owned)
 }
 
-impl VisitorMut for Lowering<'_, '_, '_> {
+struct Lowering<'a> {
+    catalog: &'a CatalogState,
+    config: &'a crate::LanguageState,
+}
+
+impl VisitorMut for Lowering<'_> {
     type Break = ();
 
     fn post_visit_expr(&mut self, expr: &mut Expr) -> ControlFlow<()> {
-        let Some(parts) = function_name(expr, self.ctx.config) else {
+        let Some(parts) = function_name(expr, self.config) else {
             return ControlFlow::Continue(());
         };
         let Some(qualified) =
             function_target(
-                self.ctx.catalog,
-                &self.ctx.config.schema,
-                self.ctx.config.routine_package.as_deref(),
+                self.catalog,
+                &self.config.schema,
+                self.config.routine_package.as_deref(),
                 &parts,
             )
         else {

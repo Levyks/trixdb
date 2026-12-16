@@ -112,19 +112,24 @@ pub(crate) fn column_meta(
         }
         // Oracle has no TIME type; the value travels as text.
         DataType::Time { .. } => tnswire::wire::ColumnMeta::varchar(column.name.clone(), 17),
-        DataType::IntervalYm { precision } => {
+        DataType::IntervalYm { precision } if caps.native_intervals => {
             interval_meta(&column.name, 182, 5, *precision as i8, 0)
         }
         DataType::IntervalDs {
             day_precision,
             fraction_precision,
-        } => interval_meta(
+        } if caps.native_intervals => interval_meta(
             &column.name,
             183,
             11,
             *day_precision as i8,
             *fraction_precision as i8,
         ),
+        // Clients that cannot decode the native interval types receive the
+        // Oracle text rendering under a character descriptor.
+        DataType::IntervalYm { .. } | DataType::IntervalDs { .. } => {
+            tnswire::wire::ColumnMeta::varchar(column.name.clone(), 64)
+        }
         DataType::Bytes | DataType::Blob => {
             tnswire::wire::ColumnMeta::raw(column.name.clone(), 2000)
         }
@@ -210,8 +215,9 @@ impl ColumnEncoder {
             }
             DataType::Timestamp { .. } | DataType::TimestampTz { .. } => 12,
             DataType::Time { .. } => 1,
-            DataType::IntervalYm { .. } => 182,
-            DataType::IntervalDs { .. } => 183,
+            DataType::IntervalYm { .. } if caps.native_intervals => 182,
+            DataType::IntervalDs { .. } if caps.native_intervals => 183,
+            DataType::IntervalYm { .. } | DataType::IntervalDs { .. } => 1,
             DataType::Bytes | DataType::Blob => 23,
             DataType::TimestampLtz { .. } => 180,
         };
@@ -254,7 +260,11 @@ impl ColumnEncoder {
                     Some(trixdb_core::datetime::time_to_string(*v))
                 }
                 Value::IntervalYm(v) => Some(trixdb_core::datetime::interval_ym_to_string(*v)),
-                Value::IntervalDs(v) => Some(trixdb_core::datetime::interval_ds_to_string(*v)),
+                Value::IntervalDs(v) => Some(format!(
+                    "{}.{:06}",
+                    trixdb_core::datetime::interval_ds_to_string(*v),
+                    v.unsigned_abs() % 1_000_000
+                )),
                 _ => None,
             };
             if let Some(text) = text {

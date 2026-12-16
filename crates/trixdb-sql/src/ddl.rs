@@ -4154,16 +4154,6 @@ pub fn execute_oracle_ddl_command(
                 if on_view != (header.timing == trixdb_dialect_oracle::plsql::TriggerTiming::InsteadOf) {
                     return Err(raise::trigger_type_for_object(on_view));
                 }
-                if header.timing == trixdb_dialect_oracle::plsql::TriggerTiming::InsteadOf
-                    && header
-                        .events
-                        .iter()
-                        .any(|(event, _)| *event != trixdb_dialect_oracle::plsql::TriggerEvent::Insert)
-                {
-                    return Err(DbError::Unsupported(
-                        "INSTEAD OF triggers are supported for INSERT only".into(),
-                    ));
-                }
             }
             let parts = object_name_parts(name, config)?;
             let (schema, name) = resolve_schema_name(&parts, config);

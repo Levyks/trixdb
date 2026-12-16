@@ -800,10 +800,12 @@ enum PendingRow {
 
 /// Evaluate one `VALUES` row, allocating the sequences it references.
 fn values_row(
+    txn: &Transaction,
     storage: &Storage,
     catalog: &crate::catalog::CatalogState,
     row: Vec<ValuesCell>,
     sequence_currval: &mut crate::seqproj::SequenceCurrval,
+    subq_eval: &mut Option<DmlSubqueryEval<'_>>,
 ) -> Result<Vec<InputCell>, DbError> {
     let exprs: Vec<BoundExpr> = row
         .iter()
@@ -821,7 +823,11 @@ fn values_row(
             ValuesCell::Default => Ok(InputCell::DefaultKeyword),
             ValuesCell::Expr(_) => {
                 let expr = values.next().expect("one materialized per expr");
-                Ok(InputCell::Supplied(expr.eval(&empty)?))
+                let value = match subq_eval {
+                    Some(eval) => eval.eval(txn, expr, &empty)?,
+                    None => expr.eval(&empty)?,
+                };
+                Ok(InputCell::Supplied(value))
             }
         })
         .collect()
@@ -861,9 +867,33 @@ pub(crate) fn insert_tracked(
     // allocate once per row, in row order, before that row's triggers (Q2.2).
     // INSERT SELECT rows arrive already evaluated by the deferred projection of
     // their source query.
-    let rows: Vec<PendingRow> = match input_rows {
-        InsertInputRows::Values(rows) => rows.into_iter().map(PendingRow::Cells).collect(),
-        InsertInputRows::Exprs(rows) => rows.into_iter().map(PendingRow::Exprs).collect(),
+    let (rows, value_captures): (Vec<PendingRow>, Vec<ScalarSubqueryCapture>) = match input_rows {
+        InsertInputRows::Values(rows) => (
+            rows.into_iter().map(PendingRow::Cells).collect(),
+            Vec::new(),
+        ),
+        InsertInputRows::Exprs { rows, captures } => (
+            rows.into_iter().map(PendingRow::Exprs).collect(),
+            captures,
+        ),
+    };
+    let value_frozen = (!value_captures.is_empty())
+        .then(|| std::sync::Arc::new(FrozenReadView::capture(txn)));
+    let mut value_subq_eval = match &value_frozen {
+        None => None,
+        Some(frozen) => Some(DmlSubqueryEval::new(
+            &value_captures,
+            txn,
+            frozen,
+            catalog,
+            Some(storage),
+            config,
+            binds,
+            layout,
+            &env.cancel,
+            env.rights.clone(),
+            env.slots,
+        )?),
     };
 
     let needs_rowid = program.needs_rowid;
@@ -921,7 +951,14 @@ pub(crate) fn insert_tracked(
         };
         let input = match input {
             PendingRow::Cells(cells) => cells,
-            PendingRow::Exprs(row) => values_row(storage, catalog, row, sequence_currval)?,
+            PendingRow::Exprs(row) => values_row(
+                txn,
+                storage,
+                catalog,
+                row,
+                sequence_currval,
+                &mut value_subq_eval,
+            )?,
         };
         let mut row = program
             .prepare_row(storage, catalog, &input, rowid, sequence_currval)?;
@@ -1334,7 +1371,10 @@ pub enum ValuesCell {
 }
 
 pub enum InsertInputRows {
-    Exprs(Vec<Vec<ValuesCell>>),
+    Exprs {
+        rows: Vec<Vec<ValuesCell>>,
+        captures: Vec<ScalarSubqueryCapture>,
+    },
     Values(Vec<Vec<InputCell>>),
 }
 
@@ -1366,6 +1406,7 @@ fn insert_input_rows(
         {
             let mut binder = Binder::new(binds, config, layout);
             binder.allow_sequence_refs = true;
+            binder.allow_scalar_subqueries = true;
             let empty_scope = trixdb_ir::Scope::default();
             let mut rows = Vec::with_capacity(values.rows.len());
             for row in &values.rows {
@@ -1385,7 +1426,14 @@ fn insert_input_rows(
                         cells.push(ValuesCell::Default);
                         continue;
                     }
-                    cells.push(ValuesCell::Expr(binder.bind(expr, &empty_scope)?));
+                    cells.push(ValuesCell::Expr(bind_dml_expr(
+                        &mut binder,
+                        expr,
+                        &empty_scope,
+                        catalog,
+                        config,
+                        None,
+                    )?));
                 }
                 rows.push(cells);
             }
@@ -1407,7 +1455,8 @@ fn insert_input_rows(
                         .collect::<Result<Vec<_>, DbError>>()
                 })
                 .collect::<Result<Vec<_>, DbError>>()?;
-            Ok(InsertInputRows::Exprs(rows))
+            let captures = std::mem::take(&mut binder.scalar_subqueries);
+            Ok(InsertInputRows::Exprs { rows, captures })
         }
         _ => {
             let frozen = std::sync::Arc::new(trixdb_storage::FrozenReadView::capture(txn));
@@ -1528,6 +1577,26 @@ fn return_row(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
+fn bind_dml_expr(
+    binder: &mut Binder<'_>,
+    expr: &Expr,
+    scope: &trixdb_ir::Scope,
+    catalog: &crate::catalog::CatalogState,
+    config: &LanguageState,
+    rowid: Option<(&trixdb_frontend_support::lower::RowAddress, Option<&str>)>,
+) -> Result<trixdb_ir::expr::BoundExpr, DbError> {
+    let routine_lowered = crate::routine::lower_expr(expr, catalog, config);
+    let lowered = rowid.map(|(address, alias)| {
+        trixdb_dialect_oracle::rowid::lower_table_expr(
+            routine_lowered.as_ref(),
+            address.clone(),
+            alias,
+        )
+    });
+    binder.bind(lowered.as_deref().unwrap_or(routine_lowered.as_ref()), scope)
+}
+
 fn compile_update(
     catalog: &crate::catalog::CatalogState,
     config: &LanguageState,
@@ -1537,6 +1606,13 @@ fn compile_update(
     output: &crate::rights::FunctionOutput,
 ) -> Result<(WriteProgram, bool), DbError> {
     let (table, scope) = single_write_table(&update.table, catalog, config)?;
+    let rowid_alias = match &update.table.relation {
+        TableFactor::Table { alias, .. } => alias
+            .as_ref()
+            .map(|a| normalize_ident(&a.name, config.dialect)),
+        _ => None,
+    };
+    let rowid_address = crate::planner::table_row_address(catalog, &table);
     let target = CompiledTarget::compile(catalog, std::sync::Arc::new(table), output)?;
     let table = std::sync::Arc::clone(&target.table);
     let mut binder = Binder::new(inputs.values, config, inputs.layout);
@@ -1558,14 +1634,30 @@ fn compile_update(
             .filter(|index| !table.columns[*index].hidden)
             .ok_or_else(|| DbError::ColumnNotFound(name.clone()))?;
         check_assignable(catalog, &table, &target.virtuals, column_idx)?;
-        let expr = binder.bind(&assignment.value, &scope)?;
+        let expr = bind_dml_expr(
+            &mut binder,
+            &assignment.value,
+            &scope,
+            catalog,
+            config,
+            rowid_address.as_ref().map(|address| (address, rowid_alias.as_deref())),
+        )?;
         assignments.push((column_idx, expr));
     }
     binder.allow_sequence_refs = false;
     let predicate = update
         .selection
         .as_ref()
-        .map(|expr| binder.bind(expr, &scope))
+        .map(|expr| {
+            bind_dml_expr(
+                &mut binder,
+                expr,
+                &scope,
+                catalog,
+                config,
+                rowid_address.as_ref().map(|address| (address, rowid_alias.as_deref())),
+            )
+        })
         .transpose()?;
     let (order_keys, limit) =
         bind_order_limit(&mut binder, &scope, &update.order_by, update.limit.as_ref())?;
@@ -1622,6 +1714,13 @@ fn compile_delete(
         ));
     }
     let (table, scope) = single_write_table(&tables[0], catalog, config)?;
+    let rowid_alias = match &tables[0].relation {
+        TableFactor::Table { alias, .. } => alias
+            .as_ref()
+            .map(|a| normalize_ident(&a.name, config.dialect)),
+        _ => None,
+    };
+    let rowid_address = crate::planner::table_row_address(catalog, &table);
     let target = CompiledTarget::compile(catalog, std::sync::Arc::new(table), output)?;
     let mut binder = Binder::new(inputs.values, config, inputs.layout);
     binder.defer_binds = deferred;
@@ -1630,7 +1729,16 @@ fn compile_delete(
     let predicate = delete
         .selection
         .as_ref()
-        .map(|expr| binder.bind(expr, &scope))
+        .map(|expr| {
+            bind_dml_expr(
+                &mut binder,
+                expr,
+                &scope,
+                catalog,
+                config,
+                rowid_address.as_ref().map(|address| (address, rowid_alias.as_deref())),
+            )
+        })
         .transpose()?;
     let (order_keys, limit) =
         bind_order_limit(&mut binder, &scope, &delete.order_by, delete.limit.as_ref())?;
@@ -1732,6 +1840,7 @@ pub(crate) fn update_tracked(
             layout,
             &env.cancel,
             env.rights.clone(),
+            env.slots,
         )?),
     };
     // Candidate selection from the statement-start frozen overlay. Each
@@ -1930,6 +2039,7 @@ pub(crate) fn delete_tracked(
             layout,
             cancel,
             env.rights.clone(),
+            env.slots,
         )?),
     };
     // Candidate selection from the statement-start frozen overlay, once per
@@ -2224,6 +2334,7 @@ struct DmlSubqueryEval<'a> {
     layout: &'a trixdb_frontend_support::bind::BindLayout,
     cancel: &'a trixdb_core::cancel::Cancel,
     rights: std::sync::Arc<crate::rights::RightsContext>,
+    slots: trixdb_ir::RuntimeSlotFrame,
     scalar_cache: Vec<Option<Value>>,
     list_cache: Vec<Option<Vec<Value>>>,
 }
@@ -2241,6 +2352,7 @@ impl<'a> DmlSubqueryEval<'a> {
         layout: &'a trixdb_frontend_support::bind::BindLayout,
         cancel: &'a trixdb_core::cancel::Cancel,
         rights: std::sync::Arc<crate::rights::RightsContext>,
+        slots: &trixdb_ir::RuntimeSlotFrame,
     ) -> Result<Self, DbError> {
         let catalog_pin = std::sync::Arc::new(catalog.with_security_of(catalog));
         let mut specs = Vec::with_capacity(captures.len());
@@ -2250,6 +2362,12 @@ impl<'a> DmlSubqueryEval<'a> {
                 specs.push(spec);
                 continue;
             }
+            let routine = crate::routine::split_marker(&capture.query);
+            let routine_name = routine.as_ref().map(|(name, _)| name.clone());
+            let effective_query = match &routine {
+                Some((_, args)) => args,
+                None => &*capture.query,
+            };
             let used_outer = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
             let probe_ctx = ReadContext {
                 txn: probe_txn,
@@ -2273,22 +2391,26 @@ impl<'a> DmlSubqueryEval<'a> {
                 rights: rights.clone(),
                 slots: None,
             };
-            let usage = analyze_query_column_usage(&capture.query, config.dialect);
-            let probe_logical = crate::planner::bind::bind_query(&capture.query, &probe_ctx, &usage)?;
+            let usage = analyze_query_column_usage(effective_query, config.dialect);
+            let probe_logical = crate::planner::bind::bind_query(effective_query, &probe_ctx, &usage)?;
             // The probe already reported any bind error.
-            let program = crate::planner::QueryProgram::compile_body(&capture.query, &probe_ctx, &usage)
+            let program = crate::planner::QueryProgram::compile_body(effective_query, &probe_ctx, &usage)
                 .ok()
                 .flatten()
                 .map(std::sync::Arc::new);
             let probe_schema = probe_logical.output_schema;
-            if !capture.first_row_only && probe_schema.len() != 1 {
+            if routine.is_none() && !capture.first_row_only && probe_schema.len() != 1 {
                 return Err(DbError::SubqueryTooManyColumns {
                     found: probe_schema.len(),
                 });
             }
-            let data_type = probe_schema[0].data_type.clone();
-            let correlated = used_outer.load(std::sync::atomic::Ordering::Relaxed);
-            let simple_plan = if capture.list {
+            let data_type = match &routine_name {
+                Some(name) => crate::routine::return_type(catalog, config, name)?,
+                None => probe_schema[0].data_type.clone(),
+            };
+            let correlated =
+                routine.is_some() || used_outer.load(std::sync::atomic::Ordering::Relaxed);
+            let simple_plan = if routine.is_some() || capture.list {
                 None
             } else {
                 program
@@ -2297,8 +2419,8 @@ impl<'a> DmlSubqueryEval<'a> {
                     .map(std::sync::Arc::new)
             };
             let spec = std::sync::Arc::new(crate::subquery_runner::ScalarSubquerySpec {
-                routine: None,
-                query: (*capture.query).clone(),
+                routine: routine_name.clone(),
+                query: effective_query.clone(),
                 outer_scope: capture.outer_scope.clone(),
                 data_type,
                 correlated,
@@ -2322,6 +2444,7 @@ impl<'a> DmlSubqueryEval<'a> {
             layout,
             cancel,
             rights,
+            slots: slots.clone(),
             scalar_cache: vec![None; n],
             list_cache: vec![None; n],
         })
@@ -2340,7 +2463,55 @@ impl<'a> DmlSubqueryEval<'a> {
             return Ok(cached.clone());
         }
         let outer_len = spec.outer_scope.columns.len().min(row.values.len());
-        let val = if let Some(simple) = &spec.simple_plan
+        let val = if let Some(routine) = &spec.routine {
+            let outer_values = std::sync::Arc::new(row.values[..outer_len].to_vec());
+            let ctx = ReadContext {
+                txn,
+                frozen: self.frozen,
+                catalog: &self.catalog_pin,
+                config: self.config,
+                binds: self.binds,
+                layout: self.layout,
+                partition_trace: None,
+                explain_only: false,
+                view_path: &[],
+                instr: None,
+                cancel: self.cancel.clone(),
+                subquery_outer: Some((spec.outer_scope.clone(), Some(outer_values))),
+                outer_used_out: None,
+                storage: self.storage.cloned(),
+                catalog_pin: Some(self.catalog_pin.clone()),
+                pending_stat_churn: None,
+                for_update: None,
+                cte_rows: &[],
+                rights: self.rights.clone(),
+                slots: Some(&self.slots),
+            };
+            let planned = spec.open(&ctx)?;
+            let mut exec = planned.exec;
+            let first = exec.next_row()?;
+            let args = if crate::routine::has_no_args(&spec.query) {
+                Vec::new()
+            } else {
+                first.map(|r| r.values).unwrap_or_default()
+            };
+            let runtime = crate::subquery_runner::ScalarSubqueryRuntime {
+                storage: self
+                    .storage
+                    .cloned()
+                    .ok_or_else(|| DbError::Internal("routine call without storage".into()))?,
+                catalog: std::sync::Arc::clone(&self.catalog_pin),
+                frozen: std::sync::Arc::clone(self.frozen),
+                config: self.config.clone(),
+                binds: self.binds.to_vec(),
+                layout: self.layout.clone(),
+                cancel: self.cancel.clone(),
+                rights: self.rights.clone(),
+                slots: self.slots.clone(),
+            };
+            let value = crate::routine::call_function(&runtime, txn, routine, args)?;
+            trixdb_ir::value::coerce_value(value, &spec.data_type)?
+        } else if let Some(simple) = &spec.simple_plan
             && simple.catalog_generation == self.catalog_pin.generation()
         {
             let row_limit = Some(if spec.first_row_only { 1 } else { 2 });
@@ -2920,7 +3091,14 @@ pub(crate) fn merge_tracked(
     let mut binder = Binder::new(inputs.values, config, inputs.layout);
     binder.allow_sequence_refs = true;
     binder.allow_scalar_subqueries = true;
-    let on_cond = binder.bind(&merge.on, &combined_scope)?;
+    let on_cond = bind_dml_expr(
+        &mut binder,
+        &merge.on,
+        &combined_scope,
+        env.catalog,
+        config,
+        None,
+    )?;
     let on_columns: std::collections::HashSet<usize> = {
         let mut columns = std::collections::HashSet::new();
         let _ = sqlparser::ast::visit_expressions(&merge.on, |expr| {
@@ -2968,7 +3146,16 @@ pub(crate) fn merge_tracked(
         let clause_pred = clause
             .predicate
             .as_ref()
-            .map(|p| binder.bind(p, &combined_scope))
+            .map(|p| {
+                bind_dml_expr(
+                    &mut binder,
+                    p,
+                    &combined_scope,
+                    env.catalog,
+                    config,
+                    None,
+                )
+            })
             .transpose()?;
         match (&clause.clause_kind, &clause.action) {
             (MergeClauseKind::Matched, MergeAction::Update(upd)) => {
@@ -2989,7 +3176,14 @@ pub(crate) fn merge_tracked(
                         return Err(DbError::Rule(trixdb_core::Rule::MergeUpdatesJoinColumn(col_name.to_string())));
                     }
                     check_assignable(env.catalog, &table, &writer.target.virtuals, col_idx)?;
-                    let expr = binder.bind(&assignment.value, &combined_scope)?;
+                    let expr = bind_dml_expr(
+                        &mut binder,
+                        &assignment.value,
+                        &combined_scope,
+                        env.catalog,
+                        config,
+                        None,
+                    )?;
                     let expr =
                         crate::seqproj::resolve_dml_sequence_refs(vec![expr], env.catalog)?
                             .into_iter()
@@ -3000,12 +3194,30 @@ pub(crate) fn merge_tracked(
                 let update_pred = upd
                     .update_predicate
                     .as_ref()
-                    .map(|p| binder.bind(p, &combined_scope))
+                    .map(|p| {
+                        bind_dml_expr(
+                            &mut binder,
+                            p,
+                            &combined_scope,
+                            env.catalog,
+                            config,
+                            None,
+                        )
+                    })
                     .transpose()?;
                 let delete_pred = upd
                     .delete_predicate
                     .as_ref()
-                    .map(|p| binder.bind(p, &combined_scope))
+                    .map(|p| {
+                        bind_dml_expr(
+                            &mut binder,
+                            p,
+                            &combined_scope,
+                            env.catalog,
+                            config,
+                            None,
+                        )
+                    })
                     .transpose()?;
                 clauses.push(BoundMergeClause::MatchedUpdate {
                     clause_pred,
@@ -3051,7 +3263,14 @@ pub(crate) fn merge_tracked(
                             cells.push(ValuesCell::Default);
                             continue;
                         }
-                        let bound = binder.bind(expr, &combined_scope)?;
+                        let bound = bind_dml_expr(
+                            &mut binder,
+                            expr,
+                            &combined_scope,
+                            env.catalog,
+                            config,
+                            None,
+                        )?;
                         let bound = crate::seqproj::resolve_dml_sequence_refs(
                             vec![bound],
                             env.catalog,
@@ -3066,7 +3285,16 @@ pub(crate) fn merge_tracked(
                 let insert_pred = ins
                     .insert_predicate
                     .as_ref()
-                    .map(|p| binder.bind(p, &combined_scope))
+                    .map(|p| {
+                        bind_dml_expr(
+                            &mut binder,
+                            p,
+                            &combined_scope,
+                            env.catalog,
+                            config,
+                            None,
+                        )
+                    })
                     .transpose()?;
                 clauses.push(BoundMergeClause::NotMatchedInsert {
                     clause_pred,
@@ -3099,6 +3327,7 @@ pub(crate) fn merge_tracked(
             inputs.layout,
             &env.cancel,
             env.rights.clone(),
+            env.slots,
         )?)
     };
 
@@ -3646,6 +3875,7 @@ pub(crate) fn try_execute_insert_all(
             effective_layout,
             &env.cancel,
             env.rights.clone(),
+            env.slots,
         )?)
     };
 

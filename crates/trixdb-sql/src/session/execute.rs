@@ -148,6 +148,9 @@ pub(crate) struct NestedState {
     returning: Option<Vec<Row>>,
     /// Descriptors of those rows.
     returning_schema: Vec<ColumnMeta>,
+    /// Tables whose row-level trigger is currently running; a nested body
+    /// may not read them (ORA-04091).
+    mutating_tables: Vec<(String, String)>,
 }
 
 impl NestedState {
@@ -252,6 +255,21 @@ impl crate::trigger::TriggerDriver for SessionTriggers<'_, '_> {
             instr: Arc::new(crate::controls::PlanInstrumentation::new()),
         };
         let definition = format!("{}.{}", unit.schema, unit.name);
+        let mutating = (header.for_each_row
+            && header.timing != trixdb_dialect_oracle::plsql::TriggerTiming::InsteadOf)
+            .then(|| {
+                let (schema, table) = match header.table.as_slice() {
+                    [table] => (unit.creation.schema.clone(), table.clone()),
+                    [schema, table] => (schema.clone(), table.clone()),
+                    _ => return None,
+                };
+                let (schema, table) = self.env.catalog.resolve_object_name(&schema, &table);
+                Some((schema, table))
+            })
+            .flatten();
+        if let Some(pair) = &mutating {
+            self.env.nested.borrow_mut().mutating_tables.push(pair.clone());
+        }
         let result = trixdb_dialect_oracle::plsql::run_trigger(
             &mut host,
             header,
@@ -260,6 +278,9 @@ impl crate::trigger::TriggerDriver for SessionTriggers<'_, '_> {
             new,
             (&definition, &unit.source),
         );
+        if mutating.is_some() {
+            self.env.nested.borrow_mut().mutating_tables.pop();
+        }
         {
             let mut nested = self.env.nested.borrow_mut();
             nested.output = host.output;
@@ -294,6 +315,25 @@ impl TriggerHost<'_, '_> {
         // session speaks (G13.B/C).
         let def_config = self.frames.config(self.env.config).into_owned();
         let parsed = crate::parser::parse_statement(sql, def_config.dialect)?;
+        let mutating = self.env.nested.borrow().mutating_tables.clone();
+        if !mutating.is_empty() {
+            let mut offending = None;
+            let _ = sqlparser::ast::visit_relations(&parsed.statement, |name| {
+                let Ok(parts) = crate::planner::object_name_parts(name, &def_config) else {
+                    return std::ops::ControlFlow::<()>::Continue(());
+                };
+                let (schema, table) = crate::planner::resolve_schema_name(&parts, &def_config);
+                let (schema, table) = self.env.catalog.resolve_object_name(&schema, &table);
+                if mutating.iter().any(|(s, t)| *s == schema && *t == table) {
+                    offending = Some(format!("{schema}.{table}"));
+                    return std::ops::ControlFlow::Break(());
+                }
+                std::ops::ControlFlow::Continue(())
+            });
+            if let Some(table) = offending {
+                return Err(DbError::Rule(trixdb_core::Rule::MutatingTable(table)));
+            }
+        }
         let nested = Authorized::authorize_nested(
             self.authorized,
             self.frames.current(),
@@ -1428,6 +1468,14 @@ impl Session {
                     st_add(&ST_CLOSE, st_elapsed(st_exec_end));
                     if let Some((schema, rows)) = client_rows {
                         return Ok(StatementOutput::Done(DoneOutput::Rows { schema, rows }));
+                    }
+                    if let Statement::Query(query) = &parsed.statement {
+                        retype_projected_bind_columns(
+                            query,
+                            &parsed.bind_layout,
+                            binds,
+                            &mut result,
+                        );
                     }
                     return Ok(result);
                 }
@@ -2892,6 +2940,36 @@ impl Session {
                     Vec::new(),
                 ))
             }
+            Statement::Update(statement)
+                if instead_of_view_target(
+                    catalog_state,
+                    config,
+                    &statement.table,
+                    trixdb_dialect_oracle::plsql::TriggerEvent::Update,
+                )?
+                .is_some() =>
+            {
+                let (view_schema, view_name) = instead_of_view_target(
+                    catalog_state,
+                    config,
+                    &statement.table,
+                    trixdb_dialect_oracle::plsql::TriggerEvent::Update,
+                )?
+                .expect("checked above");
+                let affected = instead_of_update(
+                    env,
+                    &triggers,
+                    txn,
+                    statement,
+                    (&view_schema, &view_name),
+                    &parsed.bind_layout,
+                    binds,
+                )?;
+                Ok((
+                    StatementOutput::Done(DoneOutput::Affected(affected)),
+                    Vec::new(),
+                ))
+            }
             Statement::Update(statement) => {
                 let (table_id, counts) = update_tracked(
                     txn,
@@ -2910,6 +2988,26 @@ impl Session {
                         matched: Some(counts.matched),
                         changed: Some(counts.changed),
                     }),
+                    Vec::new(),
+                ))
+            }
+            Statement::Delete(statement)
+                if instead_of_delete_view_target(catalog_state, config, statement)?.is_some() =>
+            {
+                let (view_schema, view_name) =
+                    instead_of_delete_view_target(catalog_state, config, statement)?
+                        .expect("checked above");
+                let affected = instead_of_delete(
+                    env,
+                    &triggers,
+                    txn,
+                    statement,
+                    (&view_schema, &view_name),
+                    &parsed.bind_layout,
+                    binds,
+                )?;
+                Ok((
+                    StatementOutput::Done(DoneOutput::Affected(affected)),
                     Vec::new(),
                 ))
             }
@@ -3146,6 +3244,88 @@ impl Session {
             ))),
         }
     }
+}
+
+/// A bare open placeholder projected as its own result column has no static
+/// result type; at execution time the supplied value determines it. Without
+/// this, `SELECT :1` would describe every value as text and an encoder could
+/// not represent a temporal or binary bind in its actual type.
+fn retype_projected_bind_columns(
+    query: &sqlparser::ast::Query,
+    layout: &trixdb_frontend_support::bind::BindLayout,
+    binds: &[Value],
+    output: &mut StatementOutput,
+) {
+    if !layout.declared.is_empty() {
+        return;
+    }
+    let sqlparser::ast::SetExpr::Select(select) = query.body.as_ref() else {
+        return;
+    };
+    let schema = match output {
+        StatementOutput::Done(DoneOutput::Rows { schema, .. })
+        | StatementOutput::Stream { schema, .. } => schema,
+        _ => return,
+    };
+    if schema.len() != select.projection.len() {
+        return;
+    }
+    for (column, item) in schema.iter_mut().zip(&select.projection) {
+        let expr = match item {
+            sqlparser::ast::SelectItem::UnnamedExpr(expr) => expr,
+            sqlparser::ast::SelectItem::ExprWithAlias { expr, .. } => expr,
+            _ => continue,
+        };
+        let mut expr = expr;
+        while let sqlparser::ast::Expr::Nested(inner) = expr {
+            expr = inner;
+        }
+        let sqlparser::ast::Expr::Value(value) = expr else {
+            continue;
+        };
+        let sqlparser::ast::Value::Placeholder(text) = &value.value else {
+            continue;
+        };
+        let Some(id) = trixdb_frontend_support::bind::BindLayout::decode_internal(text) else {
+            continue;
+        };
+        let Some(occurrence) = layout.occurrence(id) else {
+            continue;
+        };
+        let slot = occurrence.slot as usize;
+        if layout.declared_type(slot).is_some() {
+            continue;
+        }
+        let Some(bound) = binds.get(slot) else {
+            continue;
+        };
+        if let Some(data_type) = literal_data_type(bound) {
+            column.data_type = data_type;
+        }
+    }
+}
+
+fn literal_data_type(value: &Value) -> Option<DataType> {
+    Some(match value {
+        Value::Null => return None,
+        Value::Bool(_) => DataType::Bool,
+        Value::Int64(_) => DataType::Int64,
+        Value::Float64(_) => DataType::Float64,
+        Value::Decimal(_) => DataType::Decimal {
+            precision: None,
+            scale: None,
+        },
+        Value::Varchar(_) => DataType::Varchar { max_len: None },
+        Value::Timestamp(_) => DataType::timestamp(),
+        Value::TimestampTz { .. } => DataType::TimestampTz { precision: 6 },
+        Value::Time(_) => DataType::Time { precision: 6 },
+        Value::IntervalYm(_) => DataType::IntervalYm { precision: 9 },
+        Value::IntervalDs(_) => DataType::IntervalDs {
+            day_precision: 9,
+            fraction_precision: 6,
+        },
+        Value::Bytes(_) => DataType::Bytes,
+    })
 }
 
 /// The one bind-boundary check every entry path runs before any effect (text on
@@ -3408,6 +3588,296 @@ fn instead_of_targets(
                     .any(|(event, _)| *event == trixdb_dialect_oracle::plsql::TriggerEvent::Insert)
         });
     Ok(handled.then_some((schema, object)))
+}
+
+fn instead_of_view_target(
+    catalog: &crate::catalog::CatalogState,
+    config: &LanguageState,
+    table: &sqlparser::ast::TableWithJoins,
+    event: trixdb_dialect_oracle::plsql::TriggerEvent,
+) -> Result<Option<(String, String)>, DbError> {
+    if !table.joins.is_empty() {
+        return Ok(None);
+    }
+    let sqlparser::ast::TableFactor::Table { name, .. } = &table.relation else {
+        return Ok(None);
+    };
+    let parts = crate::planner::object_name_parts(name, config)?;
+    let (schema, object) = crate::planner::resolve_schema_name(&parts, config);
+    let (schema, object) = catalog.resolve_object_name(&schema, &object);
+    if catalog.view(&schema, &object).is_none() {
+        return Ok(None);
+    }
+    let handled = crate::trigger::triggers_on(catalog, &schema, &object)
+        .iter()
+        .filter_map(|unit| crate::trigger::header(unit).ok())
+        .any(|header| {
+            header.timing == trixdb_dialect_oracle::plsql::TriggerTiming::InsteadOf
+                && header.events.iter().any(|(wanted, _)| *wanted == event)
+        });
+    Ok(handled.then_some((schema, object)))
+}
+
+fn instead_of_delete_view_target(
+    catalog: &crate::catalog::CatalogState,
+    config: &LanguageState,
+    delete: &sqlparser::ast::Delete,
+) -> Result<Option<(String, String)>, DbError> {
+    let tables = match &delete.from {
+        sqlparser::ast::FromTable::WithFromKeyword(tables)
+        | sqlparser::ast::FromTable::WithoutKeyword(tables) => tables,
+    };
+    let [table] = tables.as_slice() else {
+        return Ok(None);
+    };
+    instead_of_view_target(
+        catalog,
+        config,
+        table,
+        trixdb_dialect_oracle::plsql::TriggerEvent::Delete,
+    )
+}
+
+/// Rows of the view as a statement-start read, projected in view column order.
+fn view_rows(
+    env: &StatementEnv<'_>,
+    triggers: &SessionTriggers<'_, '_>,
+    txn: &mut Transaction,
+    schema: &str,
+    name: &str,
+    layout: &trixdb_frontend_support::bind::BindLayout,
+    binds: &[Value],
+) -> Result<Vec<Vec<Value>>, DbError> {
+    let quote = |text: &str| format!("\"{}\"", text.replace('"', "\"\""));
+    let sql = format!(
+        "SELECT * FROM {}.{}",
+        quote(schema),
+        quote(name)
+    );
+    let parsed = crate::parser::parse_statement(&sql, env.config.dialect)?;
+    let Statement::Query(query) = &parsed.statement else {
+        return Err(DbError::Internal("view scan did not parse as a query".into()));
+    };
+    let frozen = std::sync::Arc::new(trixdb_storage::FrozenReadView::capture(txn));
+    let ctx = ReadContext {
+        txn,
+        frozen: &frozen,
+        catalog: env.catalog,
+        config: env.config,
+        binds,
+        layout,
+        partition_trace: None,
+        explain_only: false,
+        view_path: &[],
+        instr: None,
+        cancel: env.cancel.clone(),
+        subquery_outer: None,
+        outer_used_out: None,
+        storage: Some(env.engine.inner.storage.clone()),
+        catalog_pin: Some(env.catalog_pin.clone()),
+        pending_stat_churn: None,
+        for_update: None,
+        cte_rows: &[],
+        rights: triggers.authorized.context(),
+        slots: Some(env.slots),
+    };
+    let (_, rows) = crate::planner::collect_planned(query, &ctx)?;
+    Ok(rows.into_iter().map(|row| row.values).collect())
+}
+
+fn instead_of_event_headers(
+    env: &StatementEnv<'_>,
+    schema: &str,
+    name: &str,
+    event: trixdb_dialect_oracle::plsql::TriggerEvent,
+) -> Vec<(
+    std::sync::Arc<trixdb_dialect_oracle::plsql::TriggerHeader>,
+    std::sync::Arc<crate::catalog::ProgramUnitDef>,
+)> {
+    crate::trigger::triggers_on(env.catalog, schema, name)
+        .iter()
+        .filter_map(|unit| {
+            crate::trigger::header(unit)
+                .ok()
+                .map(|header| (header, std::sync::Arc::clone(unit)))
+        })
+        .filter(|(header, _)| {
+            header.timing == trixdb_dialect_oracle::plsql::TriggerTiming::InsteadOf
+                && header.events.iter().any(|(wanted, _)| *wanted == event)
+        })
+        .collect()
+}
+
+/// `UPDATE` on a view with `INSTEAD OF UPDATE` triggers: each matching view row
+/// is one trigger invocation with `:OLD` and the assigned `:NEW` image.
+fn instead_of_update(
+    env: &StatementEnv<'_>,
+    triggers: &SessionTriggers<'_, '_>,
+    txn: &mut Transaction,
+    update: &sqlparser::ast::Update,
+    (schema, name): (&str, &str),
+    layout: &trixdb_frontend_support::bind::BindLayout,
+    binds: &[Value],
+) -> Result<u64, DbError> {
+    use crate::trigger::TriggerDriver;
+    if update.returning.is_some() {
+        return Err(DbError::Unsupported("RETURNING from an UPDATE of a view".into()));
+    }
+    let view = env
+        .catalog
+        .view(schema, name)
+        .ok_or_else(|| DbError::TableNotFound(format!("{schema}.{name}")))?;
+    let qualifier = match &update.table.relation {
+        sqlparser::ast::TableFactor::Table { alias, .. } => alias
+            .as_ref()
+            .map(|alias| crate::ident::normalize_ident(&alias.name, env.config.dialect)),
+        _ => None,
+    };
+    let scope = crate::catalog_scope::CatalogScope::scope(&*view, qualifier);
+    let inputs = trixdb_frontend_support::bind::BindInputs::new(binds, layout);
+    let mut binder = crate::expr::Binder::new(inputs.values, env.config, inputs.layout);
+    binder.allow_scalar_subqueries = true;
+    let predicate = update
+        .selection
+        .as_ref()
+        .map(|expr| binder.bind(expr, &scope))
+        .transpose()?;
+    let mut assignments = Vec::with_capacity(update.assignments.len());
+    for assignment in &update.assignments {
+        let sqlparser::ast::AssignmentTarget::ColumnName(object) = &assignment.target else {
+            return Err(DbError::Unsupported("tuple UPDATE assignments are not supported".into()));
+        };
+        let parts = crate::planner::object_name_parts(object, env.config)?;
+        let col_name = parts.last().cloned().unwrap_or_default();
+        let index = view
+            .columns
+            .iter()
+            .position(|column| column.name == col_name)
+            .ok_or_else(|| DbError::ColumnNotFound(col_name.clone()))?;
+        let value = binder.bind(&assignment.value, &scope)?;
+        assignments.push((index, value));
+    }
+    let headers = instead_of_event_headers(
+        env,
+        schema,
+        name,
+        trixdb_dialect_oracle::plsql::TriggerEvent::Update,
+    );
+    let rows = view_rows(env, triggers, txn, schema, name, layout, binds)?;
+    let mut affected = 0u64;
+    let empty = Row::new(Vec::new());
+    for values in rows {
+        if values.len() != view.columns.len() {
+            return Err(DbError::Internal("view row width mismatch".into()));
+        }
+        let old_row = Row::new(values.clone());
+        if let Some(predicate) = &predicate
+            && predicate.eval(&old_row)?.truthy() != Some(true)
+        {
+            continue;
+        }
+        let old_image: Vec<(String, Value)> = view
+            .columns
+            .iter()
+            .zip(&values)
+            .map(|(column, value)| (column.name.to_uppercase(), value.clone()))
+            .collect();
+        let mut new_image = old_image.clone();
+        for (index, value) in &assignments {
+            let evaluated = value.eval(&old_row)?;
+            let coerced = crate::values::coerce_column(evaluated, &view.columns[*index])?;
+            new_image[*index].1 = coerced;
+        }
+        let _ = &empty;
+        for (header, unit) in &headers {
+            triggers.run(
+                txn,
+                unit,
+                header,
+                trixdb_dialect_oracle::plsql::TriggerEvent::Update,
+                Some(old_image.clone()),
+                Some(new_image.clone()),
+            )?;
+        }
+        affected += 1;
+    }
+    Ok(affected)
+}
+
+/// `DELETE` on a view with `INSTEAD OF DELETE` triggers: each matching view row
+/// is one trigger invocation with `:OLD`.
+fn instead_of_delete(
+    env: &StatementEnv<'_>,
+    triggers: &SessionTriggers<'_, '_>,
+    txn: &mut Transaction,
+    delete: &sqlparser::ast::Delete,
+    (schema, name): (&str, &str),
+    layout: &trixdb_frontend_support::bind::BindLayout,
+    binds: &[Value],
+) -> Result<u64, DbError> {
+    use crate::trigger::TriggerDriver;
+    if delete.returning.is_some() {
+        return Err(DbError::Unsupported("RETURNING from a DELETE of a view".into()));
+    }
+    let view = env
+        .catalog
+        .view(schema, name)
+        .ok_or_else(|| DbError::TableNotFound(format!("{schema}.{name}")))?;
+    let tables = match &delete.from {
+        sqlparser::ast::FromTable::WithFromKeyword(tables)
+        | sqlparser::ast::FromTable::WithoutKeyword(tables) => tables,
+    };
+    let qualifier = match tables.as_slice().first().map(|table| &table.relation) {
+        Some(sqlparser::ast::TableFactor::Table { alias: Some(alias), .. }) => Some(
+            crate::ident::normalize_ident(&alias.name, env.config.dialect),
+        ),
+        _ => None,
+    };
+    let scope = crate::catalog_scope::CatalogScope::scope(&*view, qualifier);
+    let mut binder = crate::expr::Binder::new(binds, env.config, layout);
+    binder.allow_scalar_subqueries = true;
+    let predicate = delete
+        .selection
+        .as_ref()
+        .map(|expr| binder.bind(expr, &scope))
+        .transpose()?;
+    let headers = instead_of_event_headers(
+        env,
+        schema,
+        name,
+        trixdb_dialect_oracle::plsql::TriggerEvent::Delete,
+    );
+    let rows = view_rows(env, triggers, txn, schema, name, layout, binds)?;
+    let mut affected = 0u64;
+    for values in rows {
+        if values.len() != view.columns.len() {
+            return Err(DbError::Internal("view row width mismatch".into()));
+        }
+        let old_row = Row::new(values.clone());
+        if let Some(predicate) = &predicate
+            && predicate.eval(&old_row)?.truthy() != Some(true)
+        {
+            continue;
+        }
+        let old_image: Vec<(String, Value)> = view
+            .columns
+            .iter()
+            .zip(&values)
+            .map(|(column, value)| (column.name.to_uppercase(), value.clone()))
+            .collect();
+        for (header, unit) in &headers {
+            triggers.run(
+                txn,
+                unit,
+                header,
+                trixdb_dialect_oracle::plsql::TriggerEvent::Delete,
+                Some(old_image.clone()),
+                None,
+            )?;
+        }
+        affected += 1;
+    }
+    Ok(affected)
 }
 
 /// `INSERT` into a view with `INSTEAD OF INSERT` triggers: each source row

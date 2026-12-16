@@ -1558,7 +1558,15 @@ pub(super) fn collect_object_versions(
     let generation = catalog.generation();
     for (schema, object) in relations {
         if catalog.resolve_synonym(&schema, &object).is_some() {
-            record(ObjectKind::Synonym, schema.clone(), object.clone(), None, generation);
+            // A synonym is a present definition without a numeric object id;
+            // Some(0) keeps it distinct from a negative-resolution entry.
+            record(
+                ObjectKind::Synonym,
+                schema.clone(),
+                object.clone(),
+                Some(0),
+                generation,
+            );
         }
         let (resolved_schema, resolved_name) = catalog.resolve_object_name(&schema, &object);
         if let Some(table) = catalog.table(&resolved_schema, &resolved_name) {

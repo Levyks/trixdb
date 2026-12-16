@@ -56,7 +56,10 @@ pub fn scalar_data_type(func: ScalarFunc, args: ExprList<'_>) -> DataType {
             },
             OracleFunc::NumToYmInterval => DataType::IntervalYm { precision: 9 },
             OracleFunc::AtTimeZone => DataType::TimestampTz { precision: 6 },
-            OracleFunc::ToClob | OracleFunc::RowidEnc => DataType::Varchar { max_len: None },
+            OracleFunc::ToClob
+            | OracleFunc::RowidEnc
+            | OracleFunc::RowidToChar
+            | OracleFunc::CharToRowid => DataType::Varchar { max_len: None },
             OracleFunc::RowidDec => DataType::Varchar { max_len: None },
             OracleFunc::MonthsBetween
             | OracleFunc::BitAnd

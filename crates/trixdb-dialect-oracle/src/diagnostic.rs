@@ -152,6 +152,7 @@ fn classify(error: &DbError) -> (u32, String) {
             Rule::TransactionControlInTrigger(_) => 4092,
             Rule::StatisticsUnavailable { .. } => 20000,
             Rule::IndexEnforcesKey(_) => 2429,
+            Rule::MutatingTable(_) => 4091,
             // Numbers below need reference evidence.
             Rule::DefaultWithGenerated => 900,
             Rule::PrimaryKeyColumnNull(_) => 1451,

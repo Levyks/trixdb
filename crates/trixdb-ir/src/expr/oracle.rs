@@ -46,6 +46,8 @@ pub(super) fn eval(
         OracleFunc::RowidEnc => return rowid_encode(&values),
         OracleFunc::AtTimeZone => return at_time_zone(&values),
         OracleFunc::RowidDec => return rowid_decode(&values),
+        OracleFunc::RowidToChar => return rowid_to_char(&values),
+        OracleFunc::CharToRowid => return char_to_rowid(&values),
         OracleFunc::RegexpReplace => return regexp_replace(&values),
         // NULL optional arguments take their defaults.
         OracleFunc::RegexpSubstr | OracleFunc::RegexpInstr
@@ -64,6 +66,8 @@ pub(super) fn eval(
         | OracleFunc::RegexpReplace
         | OracleFunc::RowidEnc
         | OracleFunc::RowidDec
+        | OracleFunc::RowidToChar
+        | OracleFunc::CharToRowid
         | OracleFunc::AtTimeZone => {
             unreachable!("handled above")
         }
@@ -774,7 +778,17 @@ fn rowid_encode(values: &[Value]) -> Result<Value, DbError> {
             }
         });
     }
-    Ok(Value::Varchar(format!("AAA{}", parts.join("."))))
+    let encoded = format!("AAA{}", parts.join("."));
+    // Oracle heap ROWIDs are 18 characters. Pad shorter encodings with a
+    // non-key sentinel the decoder strips.
+    if encoded.len() < 18 {
+        Ok(Value::Varchar(format!(
+            "{encoded}{}",
+            "+".repeat(18 - encoded.len())
+        )))
+    } else {
+        Ok(Value::Varchar(encoded))
+    }
 }
 
 fn rowid_decode(values: &[Value]) -> Result<Value, DbError> {
@@ -785,6 +799,7 @@ fn rowid_decode(values: &[Value]) -> Result<Value, DbError> {
     let text = text(&values[0])?;
     let index = usize::try_from(value_to_i64(&values[1], "ROWID")?).map_err(|_| invalid())?;
     let body = text.strip_prefix("AAA").ok_or_else(invalid)?;
+    let body = body.trim_end_matches('+');
     let part = body.split('.').nth(index).ok_or_else(invalid)?;
     let (tag, rest) = part.split_at_checked(1).ok_or_else(invalid)?;
     match tag {
@@ -805,6 +820,21 @@ fn rowid_decode(values: &[Value]) -> Result<Value, DbError> {
         }
         _ => Err(invalid()),
     }
+}
+
+fn rowid_to_char(values: &[Value]) -> Result<Value, DbError> {
+    if values[0].is_null() {
+        return Ok(Value::Null);
+    }
+    let text = text(&values[0])?;
+    if !text.starts_with("AAA") {
+        return Err(DbError::Function(FunctionFault::InvalidRowId));
+    }
+    Ok(Value::Varchar(text.to_string()))
+}
+
+fn char_to_rowid(values: &[Value]) -> Result<Value, DbError> {
+    rowid_to_char(values)
 }
 
 /// `ts AT TIME ZONE zone`: the same instant, expressed in `zone` (a region
