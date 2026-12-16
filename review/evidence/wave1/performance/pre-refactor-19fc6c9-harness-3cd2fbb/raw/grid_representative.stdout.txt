@@ -1,0 +1,14 @@
+layer        workload                           variant        ops     p50_ns     p99_ns      ops/s     checksum
+RowStore     scan_w12_p3_s100                   Close           40    8259400   10976700        106           ok
+Physical     scan_w12_p3_s100                   Close           40    4770700    7321600        166           ok
+Session      scan_w12_p3_s100                   Close           40    6503900    9944500        126           ok
+Wire         scan_w12_p3_s100                   Close           40   47605300   65333000         20           ok
+Redb         write_chain                        Close           40    1080600    1503200        883           ok
+OrderedKv    write_chain                        Close           40    1222200    2873800        715           ok
+Transaction  write_chain                        Close           40    1276400    1649000        766           ok
+RowStore     write_chain                        Close           40    1218000    2196500        796           ok
+Session      write_chain                        Close           40    1357600    1685200        736           ok
+Session      write_chain                        EndToEnd        40    1495600    1977600        671           ok
+Wire         write_chain                        Close           40    3467700    4232100        287           ok
+Wire         write_chain                        EndToEnd        40   14653000   17006200         69           ok
+Session      pk_read                            Close           40       9900      49800      79665           ok

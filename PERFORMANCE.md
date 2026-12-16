@@ -17,6 +17,77 @@ Before optimizing, declare the service targets, maximum memory, fixture size, of
 - Match isolation, autocommit, transaction size, durability, indexes, statement reuse, typed bind conversion, materialization, connection count and concurrency. Compare immediate durability to SQLite WAL FULL with equivalent acknowledgement semantics. Report relaxed and memory results separately.
 - Generate data and parameters before timing. Validate row count, ordered typed result or multiset, data checksum, errors and final state with an independent implementation. Account for output consumption consistently. Include cache misses and aborted transactions. Reject runs with missing or substituted work.
 
+### Wave 1 frozen baseline
+
+Owner E measured the frozen pre-refactor engine at base `19fc6c9` with the measuring harness at `3cd2fbb` (harness-only commits `f6159db`, `857c2f2`, `7639fd8`, `3cd2fbb`; engine crates unchanged from the base). Source, harness and the adjacent clean `tnswire` at `b17cff6c54f06025a0bb4ace2e47c4018aeb5d34` were all `dirty: false` at build time. Evidence is under
+`review/evidence/wave1/performance/pre-refactor-19fc6c9-harness-3cd2fbb/`; `baseline-manifest.json` has SHA-256
+`3b10a37c6429882466747e438212cc676b83cf236eda92debf981f77c09bf397` (sidecar `baseline-manifest.sha256`). The historical
+`b773fc0` overlay, build-fix patch and `bench/results-*.json` files remain untouched and are listed separately in the manifest.
+
+Recorded controls: seed `5452495844422026`; quick matrix `rows=2000`, `ops=40/thread`, `warmup=10`, `txn_rows=1`,
+`workers=4` (`concurrency=workers2` uses 2), closed-loop, file backend `redb:Immediate`, system allocator, release
+`opt-level=3`, no RUSTFLAGS/LTO, rustc `1.98.0 (88d9e12ae 2026-08-18)`, target `x86_64-pc-windows-msvc`. A separate
+`--backend memory` quick and a representative grid (`writes=rows10`, `projection=surv100`, `environment=cold_start`,
+`--no-matrix`) were also captured. Host: Windows 11 Home build 26300, AMD Ryzen 7 8700F (8 cores/16 logical), 33.95 GB
+RAM, NTFS on PNY CS900 1TB SSD, high-performance power plan; background snapshot at manifest time is recorded in
+`host.background` (`timing_window` names owner E). Product service targets, maximum memory and workload weights are not
+yet declared, so the manifest records them as unavailable and keeps the tradeoff table open; offered rates are
+closed-loop (paced mode supported by `--pace`). Datasets, DDL, row counts and stream SHA-256s are recorded in the manifest
+for pk, wide12, numeric, partition and write-chain/commit-burst inputs.
+
+Quick medians of three timed default runs (`ops=40/thread`, file backend; 0.4–1.5 µs point layers make single-run p99
+noisy):
+
+| Workload | p50 ns | p99 ns | ops/s | allocs | bytes | high-water B | copied B | commit counters |
+|---|---:|---:|---:|---:|---:|---:|---:|---|
+| Redb pk read close | 400 | 800 | 1,731,602 | 81 | 8,160 | 1,760 | null | 0 |
+| OrderedKv pk read close | 800 | 3,200 | 1,089,918 | 121 | 8,996 | 1,760 | null | 0 |
+| Transaction pk read close | 700 | 1,000 | 1,253,918 | 121 | 8,996 | 1,760 | null | 0 |
+| RowStore pk read close | 1,900 | 2,500 | 505,689 | 481 | 44,992 | 1,760 | null | 0 |
+| Physical pk read close | 32,500 | 85,900 | 33,490 | 10,681 | 747,752 | 10,175 | null | 0 |
+| Session pk read close | 5,000 | 5,900 | 193,986 | 1,761 | 202,716 | 4,336 | null | 0 |
+| Wire pk read close | 94,300 | 186,200 | 10,146 | 8,191 | 1,288,135 | 14,789 | null | 0 |
+| Wire pk read end-to-end | 7,988,200 | 9,135,500 | 126 | 39,582 | 9,522,884 | 104,453 | null | 0 |
+| Redb write chain (1 row) | 1,057,400 | 1,644,800 | 933 | 3,439 | 1,924,733 | 57,108 | null | null (no coordinator) |
+| Transaction write chain | 1,044,200 | 1,349,300 | 986 | 5,790 | 2,279,637 | 60,673 | 3,720 | 40 enqueued/applied/published |
+| RowStore write chain | 1,051,400 | 1,246,500 | 973 | 7,312 | 2,532,273 | 72,792 | 3,720 | 40/40/40 |
+| Session write chain close | 1,051,100 | 1,368,600 | 937 | 12,831 | 3,055,393 | 72,914 | 3,720 | 40/40/40 |
+| Wire write chain close | 1,219,500 | 1,687,400 | 793 | 27,411 | 4,893,182 | 83,396 | 3,720 | 40/40/40 |
+| Session scan w12 surv10 | 388,700 | 469,500 | 2,500 | 66,601 | 11,930,120 | 159,976 | null | 0 |
+| Session partition p10 touch1 | 20,900 | 42,700 | 45,413 | 12,961 | 1,391,400 | 8,918 | null | 0 |
+| Session concurrency disjoint (2 workers) | 1,348,300 | 3,518,200 | 1,216 | 17,848 | 4,557,332 | 30,594 | 880 | 80 enqueued/61 published |
+
+Representative grid (`file`): `writes=rows10` (10 rows per transaction, 400 rows over 40 ops) Session close
+p50 1,357,600 ns, 736 ops/s, 45,166 allocs, 8,426,680 copied-alloc bytes, high-water 269,954 B, 37,176 copied
+bytes, 40 commits; `projection=surv100` (400,000 rows) Session close p50 6,503,900 ns, 126 ops/s, 2,072,721 allocs,
+high-water 2,824,218 B; `environment=cold_start` Session pk read p50 9,900 ns, p99 49,800 ns, 79,665 ops/s,
+high-water 212,113 B (process-cold only: OS cache not dropped). Memory quick comparison (same logical work, no
+durability): Redb write chain p50 24,700 ns / 40,879 ops/s vs file 1,057,400 ns / 933 ops/s; Session write chain
+p50 15,000 ns / 64,599 ops/s vs file 1,051,100 ns / 937 ops/s.
+
+Reproducibility: three default quick runs had zero non-timing deviations (identical manifest `comparable`, workload set,
+ops, rows and checksums across 42 samples; 30 artifacts SHA-256 verified; `g07_compare validate` exit 0). Timing varies
+on this shared host at the tiny quick sample size (max elapsed ratio deviation 0.59–1.92 across pairs, p99 4.7–16.6× on
+microsecond samples); an earlier attempt without the discarded warmup was rejected for cold/order bias. Three
+alternating default/instrumented pairs (`--features instrument`: `trixdb-sql/test-support` + `stage-profile`) show
+median elapsed ratio 1.0018 and median p50 ratio 1.0026 (max 1.463) — no measurable median overhead at this sample size,
+but the spread is too wide for a release-precision overhead claim. Instrumented builds supply `counters.plan` (including
+program executions/compiles/fallbacks/lowerings), `decoded_rows`, `variants`, `waits`, `flushes` (where wired) and the
+`Stage::Publication` lock-held duration (`publication_lock_duration_ns`) together with stage spans/events.
+
+Missing counters remain null with an `unavailable` reason. The production hooks requested from A/B (not edited by E):
+
+- **B, `crates/trixdb-storage/src/txn.rs`**: add `applied_bytes` to `CommitMetrics`, incremented over merged write key+value
+  lengths before `kv.apply_batch`; add a publication-lock acquisition wait counter (or stage) around
+  `self.publication.write()`, separate from the existing lock-held `Stage::Publication` span; optionally mirror
+  `Stage::Sync`/flush counts in `CommitMetrics` for non-instrumented builds.
+- **A, `crates/trixdb-executor/src/scan.rs` / `trixdb-rowstore/src/encode.rs` / direct-decode paths**: add a
+  `visited_cells` counter (rows/cells visited per storage scan visitor); count `DecodedColumns` and
+  `rejected_rows` on the direct/program and scan predicate paths where `DecodedColumns` and `RawPredicateFailed` currently
+  stay 0 while PlanStats/returned rows show decoding/rejection (Session direct reads/scans, RowStore scans).
+- `counters.storage_profile` stays unavailable until the bench is built with the `join-profile` feature; full
+  instrumentation A/B over five release pairs and p99 claims remain future work (quick has only 40 requests/thread).
+
 ## Attribute cost before choosing a path
 
 | Layer | Hold constant | Measure separately |

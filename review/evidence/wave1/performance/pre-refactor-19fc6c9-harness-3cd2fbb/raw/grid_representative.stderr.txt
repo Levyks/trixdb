@@ -1,0 +1,4 @@
+grid point projection=surv100
+grid point writes=rows10
+grid point environment=cold_start
+wrote and re-validated C:\Users\Levyks\dev\libs\trixdb-wave1\workers\E\trixdb\review\evidence\wave1\performance\pre-refactor-19fc6c9-harness-3cd2fbb\raw\grid-representative.json (13 samples, 1 unavailable records)
