@@ -4,10 +4,10 @@ Traces at code revision `e115b7c`, updated where the second round (`round2-ir`, 
 
 ## A. Prepared read and generic query
 
-- **Point and index-range reads.** `Database::session_with` -> `Session::prepare` (`trixdb-sql/src/session/prepared.rs`: parse, `compile_simple_select`, `QueryProgram::compile`, `Validity`) -> `execute_prepared` -> validity rechecked on the pinned cut -> `execute_fast_snapshot` / `execute_fast_txn` -> `simple_plan::try_execute_direct_point` -> `trixdb_executor::execute_program` (`PkGet`/`UniqueGet` under `GuardedChoice`) -> `read_row_bytes_with`. Ranges: `choose_index_range` -> `IndexWalk` -> `SimpleRowDecoder`.
+- **Point and index-range reads.** `Database::session_with` -> `Session::prepare` (`trixdb-sql/src/session/prepared.rs`: parse, `QueryProgram::compile_body`, `QueryProgram::direct_select`, `Validity`) -> `execute_prepared` -> validity rechecked on the pinned cut -> `planner::direct::{execute_snapshot, execute_txn}` -> `trixdb_executor::{read_row_bytes_with, unique_index_row_key, IndexWalk}`. A text statement derives its `DirectPlan` once per cache entry (`planner::direct::compile`).
 - **Everything else.** `execute_statement` -> `PreparedQuery::plan` -> `planner/program.rs::QueryProgram` (physical plan compiled once per `PlanKey`) -> `planner/compiled.rs::open_query` -> `trixdb_executor::build_query_executor` -> volcano operators -> `QueryCursor::streaming(..).tracked(..).owned_by(..)`.
 - **Removed.** Per-execution logical-template instantiation, the thread-local evaluation guard, the materializing simple-select path.
-- **Remaining.** `simple_plan.rs`; some shapes planned from the AST each time; lowering still in `trixdb-sql`. `prepare` describes a query from its compiled program and probe-plans only queries that have none. `program_exec::compile_and_execute_plan` is used by `trixdb-engine` callers only.
+- **Remaining.** Some shapes are still planned from the AST each time; lowering is still in `trixdb-sql`. `prepare` describes a query from its compiled program and probe-plans only queries that have none.
 
 ## B. Constrained write and settlement
 

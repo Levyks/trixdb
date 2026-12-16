@@ -266,9 +266,9 @@ Items that need a live reference run before they can be claimed; until then they
 ## [G15 — Finish the typed relational IR](../G15.md)
 
 - [ ] **G15.A** Checked identities, slots and arenas
-  - Gap: the generic pipeline is still `LogicalPlan` trees of `BoundExpr`; `trixdb-ir::Plan` arenas cover point and range access only, without checked domain/param ids or spans.
+  - Gap: the one representation is the `LogicalPlan` tree of `BoundExpr` (the partial `trixdb-ir::Plan` arena and its interpreter are deleted); it has boxed nodes, no checked expression/slot/domain/parameter ids and no source spans.
 - [ ] **G15.B** Operator coverage from scans through recursion
-  - Gap: joins, aggregates, windows, sets, correlation, recursion, hierarchy, locks and virtual relations are not in the IR, and captures still carry parser syntax.
+  - Gap: every family is bound into `LogicalPlan`, but captured subquery bodies still carry parser syntax and there are no per-family verifiers.
 - [ ] **G15.C** Property inference and safe rewrites
   - Gap: property inference is one `DISTINCT` rewrite; no ordering, bound or required-column inference.
 
@@ -277,11 +277,11 @@ Items that need a live reference run before they can be claimed; until then they
 - [ ] **G16.A** Immutable programs and per-call state
   - Gap: `@`/`@@` variables, `CURDATE`, MySQL `USER()`, temporal `+`/`-` over parameters, `FETCH ... PERCENT`, open row limits and other uncacheable shapes are still planned from the AST per execution, and `prepare` probe-plans only those.
 - [ ] **G16.B** Compiled access proofs and guards
-  - Gap: `SELECT`, `UPDATE` and `DELETE` access is compiled once; `MERGE`, the `simple_plan.rs` subquery evaluator and failed key guards still decide per execution, and there is no bounded specialization for cardinality.
+  - Gap: `SELECT`, `UPDATE` and `DELETE` access is compiled once; `MERGE`, the direct subquery evaluator (`planner/direct.rs::execute_with_outer`) and failed key guards still decide per execution, and there is no bounded specialization for cardinality.
 - [ ] **G16.C** Physical fast paths and forceable generic execution
-  - Gap: joins, aggregates, hierarchy and correlated plans are volcano operators built per execution, `execute_program` materializes and there is no streaming limit operator.
+  - Gap: point and index reads are direct plans derived from the bound tree; joins, aggregates, hierarchy and correlated plans are volcano operators built per execution, and there is no general streaming limit operator.
 - [ ] **G16.D** Retire old templates and separate planner and executor
-  - Gap: `simple_plan.rs` remains and lowering has not moved to `trixdb-planner`.
+  - Gap: `simple_plan.rs` and the arena program are deleted; lowering (`planner/{access_path,compiled,direct}.rs`) is still in `trixdb-sql` because it reads `ReadContext` and builds executor plans.
 
 ## [G17 — Unify compiled mutations](../G17.md)
 
