@@ -8,7 +8,7 @@ use std::hint::black_box;
 use std::time::Instant;
 
 use anyhow::Result;
-use trixdb_sql::{Outcome, SessionConfig};
+use trixdb_engine::{Outcome, SessionConfig};
 
 fn main() -> Result<()> {
     let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -31,7 +31,7 @@ async fn run() -> Result<()> {
 
 async fn measure(files: usize) -> Result<()> {
     let dir = tempfile::tempdir()?;
-    let engine = trixdb_sql::Engine::open(dir.path().join("db"))?;
+    let engine = trixdb_engine::Engine::open(dir.path().join("db"))?;
     let mut session = engine.session(SessionConfig::oracle());
     session
         .execute(

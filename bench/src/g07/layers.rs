@@ -20,17 +20,17 @@ use anyhow::{Context, Result, anyhow, bail, ensure};
 use sqlparser::ast::Statement;
 use trixdb_ir::BinaryOp;
 use trixdb_core::Value;
-use trixdb_sql::catalog::{CatalogState, TableDef};
-use trixdb_sql::config::SessionConfig;
+use trixdb_engine::catalog::{CatalogState, TableDef};
+use trixdb_engine::config::SessionConfig;
 use trixdb_executor::operators::RowBuf;
 use trixdb_ir::expr::BoundExpr;
-use trixdb_sql::parser::parse_statement;
-use trixdb_sql::planner::{ReadContext, plan_query};
+use trixdb_engine::parser::parse_statement;
+use trixdb_engine::planner::{ReadContext, plan_query};
 use trixdb_executor::{partitions_for_scan, scan_table_rows};
 use trixdb_planner::access::{choose_access, partition_bounds};
-use trixdb_sql::rowstore::{decode_projected_into, write_row_and_indexes};
+use trixdb_engine::rowstore::{decode_projected_into, write_row_and_indexes};
 use trixdb_core::Dialect;
-use trixdb_sql::{Engine, IsolationLevel, LanguageState, Outcome, Session};
+use trixdb_engine::{Engine, IsolationLevel, LanguageState, Outcome, Session};
 use trixdb_core::PartitionMeta;
 use trixdb_storage::{FrozenReadView, KvSnapshot, OrderedKv, PartitionWrites, RedbDurability, RedbKv, Storage, Transaction, WriteOp};
 
@@ -150,7 +150,7 @@ pub fn pk_plan(env: &Env, table: &TableDef, rows: u64) -> ReadPlan {
         residual_lt: None,
         keys: Some(Arc::new(
             ids.iter()
-                .map(|&id| trixdb_sql::rowstore::row_and_index_keys(table, &pk_row(env.seed, id)).expect("row key").0)
+                .map(|&id| trixdb_engine::rowstore::row_and_index_keys(table, &pk_row(env.seed, id)).expect("row key").0)
                 .collect(),
         )),
         expected_sink: expected,
@@ -431,7 +431,7 @@ struct PhysicalRead {
     plan: ReadPlan,
     e2e: bool,
     held: Option<(Transaction, Arc<FrozenReadView>)>,
-    parsed: Option<trixdb_sql::parser::ParsedStatement>,
+    parsed: Option<trixdb_engine::parser::ParsedStatement>,
     buf: RowBuf,
 }
 
@@ -442,7 +442,7 @@ fn physical_run(
     buf: &mut RowBuf,
     txn: &Transaction,
     frozen: &Arc<FrozenReadView>,
-    parsed: &trixdb_sql::parser::ParsedStatement,
+    parsed: &trixdb_engine::parser::ParsedStatement,
     binds: &[Value],
 ) -> Result<OpOut> {
     let Statement::Query(query) = &parsed.statement else { bail!("not a query") };
@@ -465,7 +465,7 @@ fn physical_run(
         pending_stat_churn: None,
         for_update: None,
         cte_rows: &[],
-        rights: trixdb_sql::rights::RightsContext::trusted(Arc::clone(catalog)),
+        rights: trixdb_engine::rights::RightsContext::trusted(Arc::clone(catalog)),
         slots: None,
     };
     let mut planned = plan_query(query, &ctx)?;
@@ -520,7 +520,7 @@ pub fn physical_read(env: &Env, plan: &ReadPlan, engine: &Engine, config: Sessio
 
 #[cfg(feature = "instrument")]
 pub fn session_extra(session: &Session) -> WorkerExtra {
-    let st = trixdb_sql::session::stmt_section_times();
+    let st = trixdb_engine::session::stmt_section_times();
     let profile = trixdb_storage::profile::take();
     WorkerExtra {
         plan: Some(plan_delta(&session.plan_stats())),
@@ -553,7 +553,7 @@ pub fn session_reset(session: &mut Session) {
     #[cfg(feature = "instrument")]
     {
         session.reset_plan_stats();
-        trixdb_sql::session::reset_stmt_section_times();
+        trixdb_engine::session::reset_stmt_section_times();
     }
     #[cfg(not(feature = "instrument"))]
     let _ = session;
@@ -562,7 +562,7 @@ pub fn session_reset(session: &mut Session) {
 
 struct SessionRead {
     session: Session,
-    prepared: Option<trixdb_sql::prepared::Prepared>,
+    prepared: Option<trixdb_engine::prepared::Prepared>,
     plan: ReadPlan,
     streamed: bool,
 }
@@ -874,7 +874,7 @@ impl Worker for RowStoreWrite {
 
 struct SessionWrite {
     session: Session,
-    insert: Option<trixdb_sql::prepared::Prepared>,
+    insert: Option<trixdb_engine::prepared::Prepared>,
     sets: Arc<Vec<WriteSet>>,
 }
 impl Worker for SessionWrite {

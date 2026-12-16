@@ -1,7 +1,7 @@
 //! Statement overhead ladder: progressively richer statements through the same machinery.
 use std::time::Instant;
 use trixdb_core::Value;
-use trixdb_sql::{Engine, SessionConfig};
+use trixdb_engine::{Engine, SessionConfig};
 
 #[tokio::main]
 async fn main() {
@@ -14,13 +14,13 @@ async fn main() {
     s.commit().unwrap();
 
     let n = 3000u64;
-    async fn measure(s: &mut trixdb_sql::Session, label: &str, sql: &str, n: u64) {
+    async fn measure(s: &mut trixdb_engine::Session, label: &str, sql: &str, n: u64) {
         let q = s.prepare(sql).unwrap();
         for _ in 0..50 { let r = s.execute_prepared(&q, &[]).unwrap(); drop(r); }
         let start = Instant::now();
         for _ in 0..n {
             let r = s.execute_prepared(&q, &[]).unwrap();
-            if let trixdb_sql::prepared::Outcome::Rows(rows) = r.outcome {
+            if let trixdb_engine::prepared::Outcome::Rows(rows) = r.outcome {
                 std::hint::black_box(rows.into_rows().unwrap().len());
             }
         }
@@ -38,7 +38,7 @@ async fn main() {
     let start = Instant::now();
     for _ in 0..n {
         let r = s.execute_prepared(&q, &[Value::Int64(50)]).unwrap();
-        if let trixdb_sql::prepared::Outcome::Rows(rows) = r.outcome {
+        if let trixdb_engine::prepared::Outcome::Rows(rows) = r.outcome {
             std::hint::black_box(rows.into_rows().unwrap().len());
         }
     }

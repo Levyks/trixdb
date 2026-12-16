@@ -142,9 +142,9 @@ fn db_error(e: &DbError, stage: Stage, rows_before: usize, dialect: Dialect) -> 
         code: {
             let context = trixdb_core::FaultContext::default();
             if dialect.is_mysql() {
-                trixdb_sql::dialect::mysql::diagnose(e, &context, &Default::default()).code
+                trixdb_engine::dialect::mysql::diagnose(e, &context, &Default::default()).code
             } else {
-                trixdb_sql::dialect::oracle::diagnose(e, &context, &Default::default()).code
+                trixdb_engine::dialect::oracle::diagnose(e, &context, &Default::default()).code
             }
         },
         message: e.to_string(),

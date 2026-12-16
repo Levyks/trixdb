@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Result, anyhow};
 use trixdb_core::Value;
-use trixdb_sql::PlanStatsSnapshot;
+use trixdb_engine::PlanStatsSnapshot;
 
 use crate::alloc::{self, AllocReport, Role};
 use crate::data::fold_row;
@@ -468,7 +468,7 @@ pub fn to_sample(d: Descriptor, r: RunResult) -> Sample {
     if profile.is_none() {
         unavailable.insert(
             "counters.storage_profile".into(),
-            "trixdb-storage `join-profile` feature is off (build bench with --features trixdb-sql/join-profile) or layer has no storage phases".into(),
+            "trixdb-storage `join-profile` feature is off (build bench with --features trixdb-engine/join-profile) or layer has no storage phases".into(),
         );
     }
     let roles: Vec<RoleSeries> = r

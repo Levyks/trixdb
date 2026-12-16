@@ -2388,7 +2388,7 @@ dependencies = [
  "tokio",
  "trixdb",
  "trixdb-core",
- "trixdb-sql",
+ "trixdb-engine",
 ]
 
 [[package]]
@@ -2500,21 +2500,6 @@ dependencies = [
  "tracing",
  "trixdb-core",
  "trixdb-engine",
-]
-
-[[package]]
-name = "trixdb-sql"
-version = "0.1.0"
-dependencies = [
- "chrono",
- "sqlparser",
- "tempfile",
- "trixdb-core",
- "trixdb-dialect-oracle",
- "trixdb-engine",
- "trixdb-executor",
- "trixdb-ir",
- "trixdb-storage",
 ]
 
 [[package]]

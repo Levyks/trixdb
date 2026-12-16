@@ -2,7 +2,7 @@
 
 use std::time::Instant;
 use trixdb_core::Value;
-use trixdb_sql::{Engine, SessionConfig};
+use trixdb_engine::{Engine, SessionConfig};
 
 fn main() {
     let rt = tokio::runtime::Runtime::new().unwrap();

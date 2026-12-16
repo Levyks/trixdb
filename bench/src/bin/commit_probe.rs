@@ -1,7 +1,7 @@
 //! Commit pipeline stage attribution using built-in counters.
 use std::time::Instant;
 use trixdb_core::Value;
-use trixdb_sql::{Engine, SessionConfig};
+use trixdb_engine::{Engine, SessionConfig};
 
 #[tokio::main]
 async fn main() {

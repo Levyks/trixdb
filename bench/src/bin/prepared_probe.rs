@@ -6,7 +6,7 @@ use std::time::Instant;
 
 use anyhow::Result;
 use trixdb_core::Value;
-use trixdb_sql::{Engine, SessionConfig, prepared::Outcome};
+use trixdb_engine::{Engine, SessionConfig, prepared::Outcome};
 
 fn main() -> Result<()> {
     let runtime = tokio::runtime::Builder::new_multi_thread()

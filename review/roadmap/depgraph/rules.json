@@ -125,9 +125,7 @@
       ]
     },
     "sql-monolith": {
-      "packages": [
-        "trixdb-sql"
-      ],
+      "packages": [],
       "allow": [
         "core",
         "storage",
@@ -172,7 +170,7 @@
     }
   },
   "comments": {
-    "sql-monolith": "Legacy aggregate. It may use any carved-out crate while forwarding; nothing above it may use it (every such edge is a legacy exception).",
+    "sql-monolith": "Removed package placeholder retained for the reviewed G08 component contract tests; the runtime implementation is owned by engine.",
     "frontend-support": "G08.A permits a private frontend-support library for shared AST utilities.",
     "observer": "difftest and bench observe the product from outside and may use any workspace package."
   },
@@ -187,8 +185,7 @@
     "parser_allowed_in": [
       "frontend-support",
       "dialect-oracle",
-      "dialect-mysql",
-      "sql-monolith"
+      "dialect-mysql"
     ],
     "runtime_crates": [
       "tokio",

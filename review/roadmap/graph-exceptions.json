@@ -835,7 +835,7 @@
  "resets": [
   {
    "epoch": 7,
-   "reason": "Consolidate the legacy trixdb-sql runtime implementation into trixdb-engine and leave trixdb-sql as a compatibility re-export for existing tests/bench tools. Removes all package-edge exceptions; updates module exception file paths to crates/trixdb-engine/src and adds one external-dependency exception for the parser modules still physically inside engine pending frontend extraction."
+   "reason": "Consolidate the legacy trixdb-sql runtime implementation into trixdb-engine and remove the trixdb-sql package after migrating tests, examples, benchmark tools and differential harness to engine. Removes all package-edge exceptions; updates module exception file paths to crates/trixdb-engine/src and adds one external-dependency exception for the parser modules still physically inside engine pending frontend extraction."
   }
  ]
 }

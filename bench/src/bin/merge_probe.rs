@@ -3,7 +3,7 @@
 
 use std::time::Instant;
 use trixdb_core::Value;
-use trixdb_sql::{Engine, SessionConfig};
+use trixdb_engine::{Engine, SessionConfig};
 
 fn main() {
     let rt = tokio::runtime::Runtime::new().unwrap();
@@ -26,15 +26,15 @@ fn main() {
             let sql = "SELECT COUNT(*) FROM bench_accounts a JOIN bench_audit t ON t.account_id = a.id WHERE a.branch = 7";
             // correctness cross-check first
             let stock = session.execute(sql, &[]).unwrap();
-            let controls = trixdb_sql::controls::PlanControls {
+            let controls = trixdb_engine::controls::PlanControls {
                 force_merge_join: true,
                 ..Default::default()
             };
             let mut merge_session = engine.session(SessionConfig::oracle());
             merge_session.set_plan_controls(controls);
             let merged = merge_session.execute(sql, &[]).unwrap();
-            let extract = |r: trixdb_sql::Execution| match r.outcome {
-                trixdb_sql::Outcome::Rows(rows) => rows.into_rows().unwrap()[0].values[0].clone(),
+            let extract = |r: trixdb_engine::Execution| match r.outcome {
+                trixdb_engine::Outcome::Rows(rows) => rows.into_rows().unwrap()[0].values[0].clone(),
                 other => panic!("{other:?}"),
             };
             let (stock_count, merge_count) = (extract(stock), extract(merged));

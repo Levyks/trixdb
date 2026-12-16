@@ -3653,9 +3653,8 @@ name = "trixdb"
 version = "0.1.0"
 dependencies = [
  "trixdb-core",
+ "trixdb-engine",
  "trixdb-server-tns",
- "trixdb-sql",
- "trixdb-storage",
 ]
 
 [[package]]
@@ -3679,10 +3678,21 @@ dependencies = [
  "tokio",
  "trixdb",
  "trixdb-core",
+ "trixdb-engine",
+ "trixdb-executor",
  "trixdb-ir",
- "trixdb-sql",
+ "trixdb-planner",
  "trixdb-storage",
  "turso",
+]
+
+[[package]]
+name = "trixdb-catalog"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "trixdb-core",
+ "trixdb-storage",
 ]
 
 [[package]]
@@ -3695,11 +3705,106 @@ dependencies = [
 ]
 
 [[package]]
+name = "trixdb-dialect-mysql"
+version = "0.1.0"
+dependencies = [
+ "sqlparser 0.62.0",
+ "trixdb-catalog",
+ "trixdb-core",
+ "trixdb-frontend-support",
+ "trixdb-ir",
+]
+
+[[package]]
+name = "trixdb-dialect-oracle"
+version = "0.1.0"
+dependencies = [
+ "sqlparser 0.62.0",
+ "trixdb-catalog",
+ "trixdb-core",
+ "trixdb-frontend-support",
+ "trixdb-ir",
+]
+
+[[package]]
+name = "trixdb-engine"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "chrono",
+ "getrandom 0.2.17",
+ "pbkdf2",
+ "postcard",
+ "rand 0.8.8",
+ "regex",
+ "serde",
+ "sha1",
+ "sha2",
+ "sqlparser 0.62.0",
+ "thiserror 2.0.21",
+ "tracing",
+ "trixdb-catalog",
+ "trixdb-core",
+ "trixdb-dialect-mysql",
+ "trixdb-dialect-oracle",
+ "trixdb-executor",
+ "trixdb-frontend-support",
+ "trixdb-ir",
+ "trixdb-planner",
+ "trixdb-rowstore",
+ "trixdb-storage",
+]
+
+[[package]]
+name = "trixdb-executor"
+version = "0.1.0"
+dependencies = [
+ "trixdb-catalog",
+ "trixdb-core",
+ "trixdb-ir",
+ "trixdb-rowstore",
+ "trixdb-storage",
+]
+
+[[package]]
+name = "trixdb-frontend-support"
+version = "0.1.0"
+dependencies = [
+ "sqlparser 0.62.0",
+ "trixdb-core",
+ "trixdb-ir",
+]
+
+[[package]]
 name = "trixdb-ir"
 version = "0.1.0"
 dependencies = [
+ "chrono",
+ "chrono-tz",
+ "regex",
  "serde",
+ "serde_json",
  "trixdb-core",
+]
+
+[[package]]
+name = "trixdb-planner"
+version = "0.1.0"
+dependencies = [
+ "trixdb-catalog",
+ "trixdb-core",
+ "trixdb-ir",
+]
+
+[[package]]
+name = "trixdb-rowstore"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "trixdb-catalog",
+ "trixdb-core",
+ "trixdb-ir",
+ "trixdb-storage",
 ]
 
 [[package]]
@@ -3708,36 +3813,11 @@ version = "0.1.0"
 dependencies = [
  "async-trait",
  "chrono",
- "sqlparser 0.62.0",
  "tnswire",
  "tokio",
  "tracing",
  "trixdb-core",
- "trixdb-sql",
-]
-
-[[package]]
-name = "trixdb-sql"
-version = "0.1.0"
-dependencies = [
- "bytes",
- "chrono",
- "chrono-tz",
- "getrandom 0.2.17",
- "pbkdf2",
- "postcard",
- "rand 0.8.8",
- "regex",
- "serde",
- "serde_json",
- "sha1",
- "sha2",
- "sqlparser 0.62.0",
- "thiserror 2.0.21",
- "tracing",
- "trixdb-core",
- "trixdb-ir",
- "trixdb-storage",
+ "trixdb-engine",
 ]
 
 [[package]]

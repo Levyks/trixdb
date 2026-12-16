@@ -6,7 +6,7 @@ use std::sync::{Arc, Barrier};
 
 use anyhow::{Result, anyhow, bail, ensure};
 use trixdb_core::{Number, Value};
-use trixdb_sql::{Engine, IsolationLevel, Outcome, Session};
+use trixdb_engine::{Engine, IsolationLevel, Outcome, Session};
 
 use crate::data::*;
 use crate::fixture::*;
@@ -219,7 +219,7 @@ fn unsigned_point(ctx: &mut Ctx, rows: u64) -> Result<()> {
     let seed = ctx.env.seed;
     let dir = ctx.scratch.unique_dir("num-unsigned")?;
     let engine = open_engine(ctx.env.file, &dir, "engine.redb")?;
-    let mut s = engine.session(trixdb_sql::SessionConfig { autocommit: true, ..trixdb_sql::SessionConfig::mysql() });
+    let mut s = engine.session(trixdb_engine::SessionConfig { autocommit: true, ..trixdb_engine::SessionConfig::mysql() });
     s.execute(NUM_DDL_UNSIGNED, &[])?;
     let all: Vec<Vec<Value>> = (1..=rows as i64)
         .map(|id| {
@@ -254,7 +254,7 @@ fn unsigned_point(ctx: &mut Ctx, rows: u64) -> Result<()> {
     };
     let env = ctx.env.clone();
     let (w, c) = {
-        let session = engine.session(trixdb_sql::SessionConfig { autocommit: true, ..trixdb_sql::SessionConfig::mysql() });
+        let session = engine.session(trixdb_engine::SessionConfig { autocommit: true, ..trixdb_engine::SessionConfig::mysql() });
         ensure!(session.isolation_level() == IsolationLevel::Snapshot, "mysql session isolation read back {:?}", session.isolation_level());
         session_read_worker_raw(&env, &plan, session)?
     };
@@ -474,7 +474,7 @@ pub fn partition_point(ctx: &mut Ctx, parts: u64, touch: &str) -> Result<()> {
         one_sink: Some(one),
         rows_per_op: count,
     };
-    let session = engine.session(trixdb_sql::SessionConfig { autocommit: true, ..trixdb_sql::SessionConfig::oracle() });
+    let session = engine.session(trixdb_engine::SessionConfig { autocommit: true, ..trixdb_engine::SessionConfig::oracle() });
     let env = ctx.env.clone();
     let (w, c) = session_read_worker(&env, &plan, session, false, IsolationLevel::ReadCommitted, true)?;
     drop(setup);
@@ -511,7 +511,7 @@ pub fn partition_retention_point(ctx: &mut Ctx) -> Result<()> {
         one_sink: Some(one),
         rows_per_op: count,
     };
-    let session = engine.session(trixdb_sql::SessionConfig { autocommit: true, ..trixdb_sql::SessionConfig::oracle() });
+    let session = engine.session(trixdb_engine::SessionConfig { autocommit: true, ..trixdb_engine::SessionConfig::oracle() });
     let env = ctx.env.clone();
     let (reader, c) = session_read_worker(&env, &plan, session, false, IsolationLevel::ReadCommitted, true)?;
     struct Sweeper {
@@ -677,7 +677,7 @@ pub fn concurrency_point(ctx: &mut Ctx, pattern: &str, threads: usize) -> Result
             // Worker 0 holds one cursor over the whole table while the others commit updates.
             let s = mk(IsolationLevel::ReadCommitted)?;
             let batch = 100usize;
-            let mut cursor: Option<trixdb_sql::QueryCursor> = None;
+            let mut cursor: Option<trixdb_engine::QueryCursor> = None;
             workers.push(Box::new(RoleWorker {
                 role: "reader",
                 inner: Box::new(SessionClosure {

@@ -12,7 +12,7 @@ use std::time::Instant;
 
 use anyhow::{Context, Result, anyhow};
 use trixdb_core::Value;
-use trixdb_sql::{
+use trixdb_engine::{
     Engine, EngineOptions, Outcome, Session, SessionConfig,
     prepared::Prepared,
     session::{reset_stmt_section_times, stmt_section_times},
@@ -627,10 +627,10 @@ fn print_report(
     case: &Case,
     total_rows: usize,
     elapsed_ns: u64,
-    sec: &trixdb_sql::session::StmtSectionTimes,
+    sec: &trixdb_engine::session::StmtSectionTimes,
     prof: &[(profile::Phase, u64, u64)],
-    sb: &trixdb_sql::PlanStatsSnapshot,
-    sa: &trixdb_sql::PlanStatsSnapshot,
+    sb: &trixdb_engine::PlanStatsSnapshot,
+    sa: &trixdb_engine::PlanStatsSnapshot,
     allocs: u64,
     reallocs: u64,
     bytes: u64,

@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use anyhow::{Result, anyhow, ensure};
 use trixdb_core::Value;
-use trixdb_sql::{Engine, IsolationLevel, Session};
+use trixdb_engine::{Engine, IsolationLevel, Session};
 
 use crate::data::*;
 use crate::fixture::*;
@@ -146,11 +146,11 @@ impl ReadFix {
         let db = export_raw_redb(&self.engine.storage().kv(), &self.dir.join("raw.redb"), self.file)?;
         Ok(self.raw.get_or_init(|| db).clone())
     }
-    pub fn table(&self, name: &str) -> Result<Arc<trixdb_sql::catalog::TableDef>> {
+    pub fn table(&self, name: &str) -> Result<Arc<trixdb_engine::catalog::TableDef>> {
         self.engine.catalog().pin().table(&self.schema, &name.to_uppercase()).ok_or_else(|| anyhow!("table {name} missing"))
     }
-    pub fn session_config(&self) -> trixdb_sql::SessionConfig {
-        trixdb_sql::SessionConfig { autocommit: true, ..trixdb_sql::SessionConfig::oracle() }
+    pub fn session_config(&self) -> trixdb_engine::SessionConfig {
+        trixdb_engine::SessionConfig { autocommit: true, ..trixdb_engine::SessionConfig::oracle() }
     }
 }
 

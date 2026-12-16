@@ -1,6 +1,6 @@
 use std::time::Instant;
 use trixdb_core::Value;
-use trixdb_sql::{Engine, SessionConfig};
+use trixdb_engine::{Engine, SessionConfig};
 
 #[tokio::main]
 async fn main() {
@@ -17,14 +17,14 @@ async fn main() {
     for _ in 0..3 {
         let start = Instant::now();
         let out = s.execute("SELECT id, amount FROM big ORDER BY id DESC FETCH FIRST 10 ROWS ONLY", &[]).unwrap();
-        let trixdb_sql::prepared::Outcome::Rows(rows) = out.outcome else { panic!() };
+        let trixdb_engine::prepared::Outcome::Rows(rows) = out.outcome else { panic!() };
         let n = rows.into_rows().unwrap().len();
         println!("fetch-first-10 desc: {:?} ({} rows)", start.elapsed(), n);
     }
     // Control: plain desc without fetch-first.
     let start = Instant::now();
     let out = s.execute("SELECT id, amount FROM big ORDER BY id DESC", &[]).unwrap();
-    let trixdb_sql::prepared::Outcome::Rows(rows) = out.outcome else { panic!() };
+    let trixdb_engine::prepared::Outcome::Rows(rows) = out.outcome else { panic!() };
     let n = rows.into_rows().unwrap().len();
     println!("full desc scan+sort: {:?} ({} rows)", start.elapsed(), n);
 }

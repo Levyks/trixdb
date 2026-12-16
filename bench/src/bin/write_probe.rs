@@ -1,7 +1,7 @@
 //! Write-path decomposition: where does bulk-insert time go (memory backend)?
 use std::time::Instant;
 use trixdb_core::Value;
-use trixdb_sql::{Engine, SessionConfig};
+use trixdb_engine::{Engine, SessionConfig};
 
 #[tokio::main]
 async fn main() {

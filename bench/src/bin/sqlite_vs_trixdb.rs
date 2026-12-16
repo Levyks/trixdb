@@ -40,7 +40,7 @@ use rusqlite::Connection;
 use rusqlite::types::{ToSql, ToSqlOutput, Value as LiteValue, ValueRef};
 use serde_json::json;
 use trixdb_core::{Row, Value};
-use trixdb_sql::{Engine, EngineOptions, IsolationLevel, Outcome, Session, SessionConfig, prepared::Prepared};
+use trixdb_engine::{Engine, EngineOptions, IsolationLevel, Outcome, Session, SessionConfig, prepared::Prepared};
 use trixdb_storage::RedbDurability;
 
 const SEED: u64 = 0x5452_4958_4442_2026;

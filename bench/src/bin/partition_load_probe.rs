@@ -6,7 +6,7 @@
 
 use std::time::Instant;
 use trixdb_core::Value;
-use trixdb_sql::{Engine, EngineOptions, SessionConfig};
+use trixdb_engine::{Engine, EngineOptions, SessionConfig};
 use trixdb_storage::{RedbDurability, commit_metrics, reset_commit_metrics};
 
 const DAY: i64 = 86_400_000_000;

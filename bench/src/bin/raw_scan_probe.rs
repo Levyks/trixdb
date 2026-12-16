@@ -2,7 +2,7 @@
 //! scan_visit calls through a frozen read view, no SQL machinery at all.
 
 use std::time::Instant;
-use trixdb_sql::Engine;
+use trixdb_engine::Engine;
 
 fn main() {
     let rt = tokio::runtime::Runtime::new().unwrap();

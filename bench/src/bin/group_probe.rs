@@ -2,7 +2,7 @@
 
 use std::time::Instant;
 use trixdb_core::Value;
-use trixdb_sql::{Engine, SessionConfig};
+use trixdb_engine::{Engine, SessionConfig};
 
 fn main() {
     {
@@ -34,7 +34,7 @@ fn main() {
             let start = Instant::now();
             let result = session.execute(sql, &[]).unwrap();
             times.push(start.elapsed().as_secs_f64() * 1e6);
-            if let trixdb_sql::Outcome::Rows(rows) = result.outcome {
+            if let trixdb_engine::Outcome::Rows(rows) = result.outcome {
                 row_len = rows.into_rows().unwrap().len();
             }
         }
@@ -56,7 +56,7 @@ fn main() {
             let start = Instant::now();
             let result = session.execute(sql, &[]).unwrap();
             times.push(start.elapsed().as_secs_f64() * 1e6);
-            if let trixdb_sql::Outcome::Rows(rows) = result.outcome {
+            if let trixdb_engine::Outcome::Rows(rows) = result.outcome {
                 row_len = rows.into_rows().unwrap().len();
             }
         }

@@ -47,3 +47,16 @@ trixdb-storage = { workspace = true, features = ["fault-injection"] }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 getrandom = { version = "0.2", features = ["js"] }
+
+[[example]]
+name = "join_lab"
+required-features = ["test-support"]
+
+[[test]]
+name = "integration"
+path = "tests/integration.rs"
+
+[[test]]
+name = "integration_test_support"
+path = "tests/integration_test_support.rs"
+required-features = ["test-support"]

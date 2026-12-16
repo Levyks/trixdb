@@ -6,7 +6,7 @@
 
 use std::time::Instant;
 use trixdb_core::Value;
-use trixdb_sql::{Engine, SessionConfig};
+use trixdb_engine::{Engine, SessionConfig};
 
 fn main() {
     let audit_rows: i64 = std::env::args()
@@ -74,7 +74,7 @@ fn main() {
                 times.push(elapsed);
             }
             let rows = match result.outcome {
-                trixdb_sql::Outcome::Rows(rows) => rows.into_rows().unwrap(),
+                trixdb_engine::Outcome::Rows(rows) => rows.into_rows().unwrap(),
                 _ => panic!(),
             };
             if round == 0 {

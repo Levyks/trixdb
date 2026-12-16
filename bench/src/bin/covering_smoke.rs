@@ -2,7 +2,7 @@
 
 use std::time::Instant;
 use trixdb_core::Value;
-use trixdb_sql::{Engine, Outcome, SessionConfig};
+use trixdb_engine::{Engine, Outcome, SessionConfig};
 
 fn main() {
     #[allow(unused_variables)]

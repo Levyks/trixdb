@@ -2,7 +2,7 @@
 //! Small left, large indexed right — LEFT JOIN semantics.
 use std::time::Instant;
 use trixdb_core::Value;
-use trixdb_sql::{Engine, SessionConfig};
+use trixdb_engine::{Engine, SessionConfig};
 
 fn main() {
     for (left_rows, right_rows) in [(10i64, 50_000i64), (500, 50_000)] {

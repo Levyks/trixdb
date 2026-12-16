@@ -1,9 +1,9 @@
 //! File-backend scan/probe cost decomposition: where does the join penalty come from?
 use std::time::Instant;
 use trixdb_core::Value;
-use trixdb_sql::{Engine, SessionConfig};
+use trixdb_engine::{Engine, SessionConfig};
 
-async fn seed(engine: &trixdb_sql::Engine, rows: i64) -> trixdb_sql::Session {
+async fn seed(engine: &trixdb_engine::Engine, rows: i64) -> trixdb_engine::Session {
     let mut s = engine.session(SessionConfig::oracle());
     s.execute("CREATE TABLE acct (id NUMBER PRIMARY KEY, branch NUMBER)", &[]).unwrap();
     s.execute("CREATE TABLE audit (id NUMBER PRIMARY KEY, account_id NUMBER, amount NUMBER)", &[]).unwrap();
@@ -23,7 +23,7 @@ async fn main() {
     let dir = std::env::temp_dir().join(format!("redbprobe-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     // File backend.
-    let file_engine = trixdb_sql::Engine::open(dir.join("probe.redb")).unwrap();
+    let file_engine = trixdb_engine::Engine::open(dir.join("probe.redb")).unwrap();
     let mut fs = seed(&file_engine, 5000).await;
     // Memory backend control.
     let mem_engine = Engine::in_memory().unwrap();
@@ -34,13 +34,13 @@ async fn main() {
         // warmup
         for _ in 0..3 {
             let r = s.execute(join_sql, &[]).unwrap();
-            if let trixdb_sql::prepared::Outcome::Rows(rows) = r.outcome { std::hint::black_box(rows.into_rows()); }
+            if let trixdb_engine::prepared::Outcome::Rows(rows) = r.outcome { std::hint::black_box(rows.into_rows()); }
         }
         let start = Instant::now();
         let n = 200;
         for _ in 0..n {
             let r = s.execute(join_sql, &[]).unwrap();
-            if let trixdb_sql::prepared::Outcome::Rows(rows) = r.outcome { std::hint::black_box(rows.into_rows()); }
+            if let trixdb_engine::prepared::Outcome::Rows(rows) = r.outcome { std::hint::black_box(rows.into_rows()); }
         }
         println!("{label} join: {:.1}us/op", start.elapsed().as_micros() as f64 / n as f64);
     }
@@ -58,13 +58,13 @@ async fn main() {
     for (label, s) in [("file", &mut fs), ("memory", &mut ms)] {
         for _ in 0..3 {
             let r = s.execute(scan_sql, &[]).unwrap();
-            if let trixdb_sql::prepared::Outcome::Rows(rows) = r.outcome { std::hint::black_box(rows.into_rows()); }
+            if let trixdb_engine::prepared::Outcome::Rows(rows) = r.outcome { std::hint::black_box(rows.into_rows()); }
         }
         let start = Instant::now();
         let n = 500;
         for _ in 0..n {
             let r = s.execute(scan_sql, &[]).unwrap();
-            if let trixdb_sql::prepared::Outcome::Rows(rows) = r.outcome { std::hint::black_box(rows.into_rows()); }
+            if let trixdb_engine::prepared::Outcome::Rows(rows) = r.outcome { std::hint::black_box(rows.into_rows()); }
         }
         println!("{label} 1-key index count: {:.2}us/op", start.elapsed().as_micros() as f64 / n as f64);
     }

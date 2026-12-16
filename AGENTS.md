@@ -24,7 +24,7 @@ Run one Cargo command at a time from the repository root using `python -B review
 Example commands for distinct checkpoints, not a sequence to run on every change.
 
 ```sh
-python -B review/roadmap/check.py root 1800 check --locked --workspace --all-targets --features trixdb-sql/test-support
+python -B review/roadmap/check.py root 1800 check --locked --workspace --all-targets --features trixdb-engine/test-support
 python -B review/roadmap/check.py bench 1800 check --locked --all-targets
 python -B review/roadmap/check.py root 900 test --locked -p trixdb --test g05_g16_validity
 python -B review/roadmap/check.py root 1800 test --locked --workspace

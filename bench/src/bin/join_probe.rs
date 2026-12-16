@@ -6,7 +6,7 @@
 
 use std::time::Instant;
 use trixdb_core::Value;
-use trixdb_sql::{Engine, SessionConfig};
+use trixdb_engine::{Engine, SessionConfig};
 
 fn main() {
     let rt = tokio::runtime::Runtime::new().unwrap();
@@ -60,7 +60,7 @@ fn main() {
                 if round >= 1 {
                     times.push(elapsed);
                     let rows = match result.outcome {
-                        trixdb_sql::Outcome::Rows(rows) => rows.into_rows().unwrap(),
+                        trixdb_engine::Outcome::Rows(rows) => rows.into_rows().unwrap(),
                         _ => panic!(),
                     };
                     assert_eq!(rows[0].values[0], Value::Int64(distinct.min(100_000)));

@@ -14,7 +14,6 @@ members = [
     "crates/trixdb-dialect-oracle",
     "crates/trixdb-dialect-mysql",
     "crates/trixdb-engine",
-    "crates/trixdb-sql",
     "crates/trixdb-server-tns",
     "crates/trixdb-server-mysql",
     "crates/trixdb",
@@ -39,7 +38,6 @@ trixdb-frontend-support = { version = "0.1.0", path = "crates/trixdb-frontend-su
 trixdb-dialect-oracle = { version = "0.1.0", path = "crates/trixdb-dialect-oracle" }
 trixdb-dialect-mysql = { version = "0.1.0", path = "crates/trixdb-dialect-mysql" }
 trixdb-engine = { version = "0.1.0", path = "crates/trixdb-engine" }
-trixdb-sql = { version = "0.1.0", path = "crates/trixdb-sql", default-features = false }
 trixdb-server-tns = { version = "0.1.0", path = "crates/trixdb-server-tns", default-features = false }
 trixdb-server-mysql = { version = "0.1.0", path = "crates/trixdb-server-mysql" }
 tnswire = { version = "0.1.0", path = "../tnswire", default-features = false }
