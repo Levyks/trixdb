@@ -20,6 +20,9 @@ jobs:
           repository: Levyks/tnswire
           ref: b80b4617d590c49cea44458c291b5d900126369d
           path: tnswire
+      - name: Apply the verified tnswire patch
+        working-directory: trixdb
+        run: git -C ../tnswire apply patches/tnswire.patch
       - name: Add the wasm target
         run: rustup target add wasm32-unknown-unknown
       - name: Checker self-test
@@ -52,6 +55,9 @@ jobs:
           repository: Levyks/tnswire
           ref: b80b4617d590c49cea44458c291b5d900126369d
           path: tnswire
+      - name: Apply the verified tnswire patch
+        working-directory: trixdb
+        run: git -C ../tnswire apply patches/tnswire.patch
       - name: Add the wasm target
         run: rustup target add wasm32-unknown-unknown
       - name: Build the facade under this feature set
@@ -69,6 +75,9 @@ jobs:
           repository: Levyks/tnswire
           ref: b80b4617d590c49cea44458c291b5d900126369d
           path: tnswire
+      - name: Apply the verified tnswire patch
+        working-directory: trixdb
+        run: git -C ../tnswire apply patches/tnswire.patch
       - name: Facade surface
         working-directory: trixdb
         run: cargo test --locked -p trixdb --test g08_facade_surface

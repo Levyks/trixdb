@@ -1,0 +1,47 @@
+diff --git a/src/buffer.rs b/src/buffer.rs
+index cc6fc7f..9539f6d 100644
+--- a/src/buffer.rs
++++ b/src/buffer.rs
+@@ -184,6 +184,12 @@ impl ReadBuffer {
+         if len == LONG_INDICATOR {
+             let mut result = Vec::new();
+             loop {
++                // oracle-rs 0.1.7 writes one length-prefixed long chunk
++                // without the terminating zero-length chunk. Accept the end
++                // of the frame after a complete chunk as the terminator too.
++                if self.remaining() == 0 {
++                    break;
++                }
+                 let chunk_len = self.read_ub4()? as usize;
+                 if chunk_len == 0 {
+                     break;
+diff --git a/src/lob.rs b/src/lob.rs
+index 03ff698..a5ebe02 100644
+--- a/src/lob.rs
++++ b/src/lob.rs
+@@ -319,8 +319,11 @@ pub fn build_rows_response(
+         buf.write_u8(wire::TTC_MSG_END_OF_RESPONSE);
+     } else {
+         match reply {
++            // A define re-execute from oracle-rs (which negotiates no
++            // response completion) reads the lenient end-of-call layout with
++            // the 20c fields, like every other query response to it.
+             RowsReply::Define => {
+-                wire::write_end_of_call_ext(&mut buf, code, message, counted, has_more, true, 0)
++                wire::write_end_of_call(&mut buf, code, message, counted, has_more, 0)
+             }
+             RowsReply::Fetch => {
+                 wire::write_fetch_end_of_call(&mut buf, code, message, counted, has_more)
+diff --git a/src/wire.rs b/src/wire.rs
+index 99ea75e..0fd552b 100644
+--- a/src/wire.rs
++++ b/src/wire.rs
+@@ -3856,7 +3856,7 @@ pub fn build_error_response_at(
+     buf.freeze()
+ }
+ 
+-fn write_end_of_call(
++pub(crate) fn write_end_of_call(
+     buf: &mut WriteBuffer,
+     error_code: u32,
+     message: Option<&str>,
