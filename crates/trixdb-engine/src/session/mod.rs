@@ -190,7 +190,8 @@ impl Engine {
 
     #[cfg(feature = "redb")]
     pub fn open(path: impl AsRef<std::path::Path>) -> Result<Self, DbError> {
-        Self::new(Storage::redb(path)?)
+        let options = EngineOptions::default();
+        Self::open_with_options(path, options)
     }
 
     #[cfg(feature = "redb")]
@@ -198,10 +199,15 @@ impl Engine {
         path: impl AsRef<std::path::Path>,
         options: EngineOptions,
     ) -> Result<Self, DbError> {
-        Self::new_with_options(
-            Storage::redb_with_durability(path, options.redb_durability)?,
-            options,
-        )
+        let (storage, _) =
+            Storage::open_persistent(path, options.storage_layout, options.redb_durability)?;
+        Self::new_with_options(storage, options)
+    }
+
+    /// Persistent storage layout selected for this engine, or `None` for
+    /// memory/custom backends.
+    pub fn storage_layout(&self) -> Option<trixdb_storage::StorageLayout> {
+        self.inner.storage.layout()
     }
 
     pub fn new(storage: Storage) -> Result<Self, DbError> {

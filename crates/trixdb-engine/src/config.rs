@@ -421,6 +421,13 @@ pub struct EngineOptions {
     pub retention_janitor_interval: Option<std::time::Duration>,
     /// Durability for ordinary persistent redb commits.
     pub redb_durability: trixdb_storage::RedbDurability,
+    /// Explicit persistent storage layout. `None` (the default) opens an
+    /// existing store in its persisted, validated layout and creates a new
+    /// store in the default single-file layout. `Some(layout)` creates a new
+    /// store in that layout or requires an existing store to match exactly;
+    /// mismatches are refused and existing stores are never converted
+    /// implicitly.
+    pub storage_layout: Option<trixdb_storage::StorageLayout>,
     /// Maximum guard entries tracked while building a unique index (K3.4).
     pub unique_build_budget: usize,
 }
@@ -430,6 +437,7 @@ impl Default for EngineOptions {
         Self {
             retention_janitor_interval: Some(std::time::Duration::from_secs(60)),
             redb_durability: trixdb_storage::RedbDurability::Immediate,
+            storage_layout: None,
             unique_build_budget: 1_000_000,
         }
     }

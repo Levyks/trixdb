@@ -21,7 +21,9 @@ use trixdb_core::{DbError, PartitionId};
 use super::key_codec::META_2PC_WAL;
 #[cfg(feature = "fault-injection")]
 use super::kv::FaultMode;
-use super::kv::{KvSnapshot, OrderedKv, RedbKv, StorageLayout, WriteOp, is_storage_private_key};
+use super::kv::{
+    KvSnapshot, OrderedKv, RedbDurability, RedbKv, StorageLayout, WriteOp, is_storage_private_key,
+};
 use super::single_file::{GroupedRedbKv, SingleFileRedbKv};
 
 /// Maximum number of logical keys copied in one atomic destination batch.
@@ -104,6 +106,131 @@ fn storage_error(error: impl std::fmt::Display) -> DbError {
     DbError::Storage(error.to_string())
 }
 
+/// Inspect an existing persistent store root without creating or mutating
+/// anything and return its recorded layout. A missing or empty root yields
+/// `None`; mixed, unknown or malformed entries are refused rather than guessed.
+pub fn detect_persistent_layout(root: impl AsRef<Path>) -> Result<Option<StorageLayout>, DbError> {
+    let root = root.as_ref();
+    match fs::symlink_metadata(root) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.into()),
+        Ok(metadata) => {
+            if metadata.file_type().is_symlink() {
+                return Err(DbError::Storage(format!(
+                    "persistent store path {} is a symbolic link; refusing to guess layout",
+                    root.display()
+                )));
+            }
+            if !metadata.is_dir() {
+                return Err(DbError::Storage(format!(
+                    "persistent store path {} is not a directory",
+                    root.display()
+                )));
+            }
+        }
+    }
+    let mut names = Vec::new();
+    for entry in fs::read_dir(root)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            return Err(DbError::Storage(format!(
+                "persistent store {} contains a non-UTF-8 entry; refusing to guess layout",
+                root.display()
+            )));
+        };
+        names.push(name.to_string());
+    }
+    if names.is_empty() {
+        return Ok(None);
+    }
+    let has_file_per_partition = names
+        .iter()
+        .any(|name| name == "meta.redb" || name == "chunks");
+    let has_single_file = names.iter().any(|name| name == "single.redb");
+    let has_grouped = names.iter().any(|name| name.starts_with("group-"));
+    if has_file_per_partition {
+        validate_store_shape(root, StorageLayout::FilePerPartition)?;
+        return Ok(Some(StorageLayout::FilePerPartition));
+    }
+    if has_single_file {
+        validate_store_shape(root, StorageLayout::SingleFile)?;
+        return Ok(Some(StorageLayout::SingleFile));
+    }
+    if has_grouped {
+        let layout = super::single_file::detect_grouped_layout(root)?;
+        validate_store_shape(root, layout)?;
+        return Ok(Some(layout));
+    }
+    Err(DbError::Storage(format!(
+        "persistent store {} contains unrecognized or ambiguous entries {names:?}; refusing to guess layout",
+        root.display()
+    )))
+}
+
+fn open_layout_raw(
+    root: &Path,
+    layout: StorageLayout,
+    durability: RedbDurability,
+) -> Result<Arc<dyn OrderedKv>, DbError> {
+    match layout {
+        StorageLayout::FilePerPartition => {
+            let kv = RedbKv::open_with_durability(root, durability)?;
+            check_layout(kv.layout(), layout, root)?;
+            Ok(Arc::new(kv))
+        }
+        StorageLayout::SingleFile => {
+            let kv = SingleFileRedbKv::open_with_durability(root, durability)?;
+            check_layout(kv.layout(), layout, root)?;
+            Ok(Arc::new(kv))
+        }
+        StorageLayout::Grouped4 | StorageLayout::Grouped16 | StorageLayout::Grouped64 => {
+            let kv = GroupedRedbKv::open_layout_with_durability(root, layout, durability)?;
+            check_layout(kv.layout(), layout, root)?;
+            Ok(Arc::new(kv))
+        }
+    }
+}
+
+/// Open a persistent store with an explicitly selected layout and durability.
+/// An existing store must match the requested layout; a missing or empty target
+/// is created in that layout. Mismatches and ambiguous roots are refused.
+pub fn open_persistent_layout_with_durability(
+    root: impl AsRef<Path>,
+    layout: StorageLayout,
+    durability: RedbDurability,
+) -> Result<Arc<dyn OrderedKv>, DbError> {
+    let root = root.as_ref();
+    if let Some(existing) = detect_persistent_layout(root)?
+        && existing != layout
+    {
+        return Err(DbError::Storage(format!(
+            "persistent store {} uses layout {existing:?} (id {}), but layout {layout:?} (id {}) was requested; open the recorded layout or migrate explicitly into a new directory",
+            root.display(),
+            existing.id(),
+            layout.id()
+        )));
+    }
+    open_layout_raw(root, layout, durability)
+}
+
+/// Open an existing persistent store with its validated layout, or create a
+/// new store in `default_layout` when `root` is missing or an empty directory.
+pub fn open_persistent_with_default(
+    root: impl AsRef<Path>,
+    default_layout: StorageLayout,
+    durability: RedbDurability,
+) -> Result<(Arc<dyn OrderedKv>, StorageLayout), DbError> {
+    let root = root.as_ref();
+    match detect_persistent_layout(root)? {
+        Some(layout) => Ok((open_layout_raw(root, layout, durability)?, layout)),
+        None => Ok((
+            open_layout_raw(root, default_layout, durability)?,
+            default_layout,
+        )),
+    }
+}
+
 /// Open a persistent store with an explicitly selected layout. The persisted
 /// marker and layout id must match the requested layout; a mismatch is
 /// refused rather than guessed.
@@ -111,24 +238,7 @@ pub fn open_persistent_layout(
     root: impl AsRef<Path>,
     layout: StorageLayout,
 ) -> Result<Arc<dyn OrderedKv>, DbError> {
-    let root = root.as_ref();
-    match layout {
-        StorageLayout::FilePerPartition => {
-            let kv = RedbKv::open(root)?;
-            check_layout(kv.layout(), layout, root)?;
-            Ok(Arc::new(kv))
-        }
-        StorageLayout::SingleFile => {
-            let kv = SingleFileRedbKv::open(root)?;
-            check_layout(kv.layout(), layout, root)?;
-            Ok(Arc::new(kv))
-        }
-        StorageLayout::Grouped4 | StorageLayout::Grouped16 | StorageLayout::Grouped64 => {
-            let kv = GroupedRedbKv::open_grouped(root, layout)?;
-            check_layout(kv.layout(), layout, root)?;
-            Ok(Arc::new(kv))
-        }
-    }
+    open_persistent_layout_with_durability(root, layout, RedbDurability::Immediate)
 }
 
 fn check_layout(
@@ -138,7 +248,7 @@ fn check_layout(
 ) -> Result<(), DbError> {
     if actual != expected {
         return Err(DbError::Storage(format!(
-            "store {} records layout id {} ({actual:?}) but layout id {} ({expected:?}) was requested",
+            "store {} records layout id {} ({actual:?}) but layout id {} ({expected:?}) was requested; open the recorded layout or migrate explicitly into a new directory",
             root.display(),
             actual.id(),
             expected.id()

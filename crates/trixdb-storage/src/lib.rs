@@ -18,16 +18,17 @@ mod txn;
 #[cfg(all(feature = "redb", feature = "fault-injection"))]
 pub use kv::FaultMode;
 pub use kv::{
-    FORMAT_MARKER_KEY, FORMAT_MARKER_VALUE, InMemoryKv, KvPair, KvSnapshot, MemoryImage, OrderedKv,
-    PartitionWrites, RedbDurability, StorageLayout, Visit, Visitor, WriteOp,
-    is_storage_private_key,
+    DEFAULT_PERSISTENT_LAYOUT, FORMAT_MARKER_KEY, FORMAT_MARKER_VALUE, InMemoryKv, KvPair,
+    KvSnapshot, MemoryImage, OrderedKv, PartitionWrites, RedbDurability, StorageLayout, Visit,
+    Visitor, WriteOp, is_storage_private_key,
 };
 #[cfg(feature = "redb")]
 pub use kv::{FaultPoint, PartitionHandle, RedbKv};
 #[cfg(feature = "redb")]
 pub use layout_migration::{
     LAYOUT_MIGRATION_MAX_BATCH_BYTES, LAYOUT_MIGRATION_MAX_BATCH_KEYS, LayoutMigrationReport,
-    migrate_layout, open_persistent_layout,
+    detect_persistent_layout, migrate_layout, open_persistent_layout,
+    open_persistent_layout_with_durability, open_persistent_with_default,
 };
 #[cfg(all(feature = "redb", feature = "fault-injection"))]
 pub use layout_migration::{MigrationFaultPoint, migrate_layout_with_fault};

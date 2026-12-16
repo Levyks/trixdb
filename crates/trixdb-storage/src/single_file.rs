@@ -954,6 +954,107 @@ impl GroupedRedbKv {
     }
 }
 
+/// Read the persisted layout id from a grouped-layout root without guessing.
+/// Every root entry must be a checked grouped file and group zero must carry
+/// the exact grouped format marker and a supported grouped layout id.
+pub(crate) fn detect_grouped_layout(root: &Path) -> Result<StorageLayout, DbError> {
+    let mut saw_zero = false;
+    let mut saw_any = false;
+    for entry in std::fs::read_dir(root).map_err(storage_error)? {
+        let entry = entry.map_err(storage_error)?;
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            return Err(DbError::Storage(format!(
+                "persistent store {} contains a non-UTF-8 entry",
+                root.display()
+            )));
+        };
+        let Some(hex) = name
+            .strip_prefix("group-")
+            .and_then(|rest| rest.strip_suffix(".redb"))
+        else {
+            return Err(DbError::Storage(format!(
+                "persistent store {} contains unexpected entry {name:?} for grouped layout",
+                root.display()
+            )));
+        };
+        if hex.len() != 16 {
+            return Err(DbError::Storage(format!(
+                "persistent store {} contains malformed grouped file name {name:?}",
+                root.display()
+            )));
+        }
+        let group = u64::from_str_radix(hex, 16).map_err(|_| {
+            DbError::Storage(format!(
+                "persistent store {} contains malformed grouped file name {name:?}",
+                root.display()
+            ))
+        })?;
+        if group == 0 {
+            saw_zero = true;
+        }
+        saw_any = true;
+    }
+    if !saw_any || !saw_zero {
+        return Err(DbError::Storage(format!(
+            "persistent store {} is missing group 0 file for grouped layout",
+            root.display()
+        )));
+    }
+    let group_zero = root.join("group-0000000000000000.redb");
+    let db = Database::open(&group_zero).map_err(storage_error)?;
+    let read = db.begin_read().map_err(storage_error)?;
+    let table = read.open_table(KV_TABLE).map_err(storage_error)?;
+    let marker = table
+        .get(&GROUP_MARKER_KEY[..])
+        .map_err(storage_error)?
+        .map(|value| value.value().to_vec());
+    let Some(marker) = marker else {
+        return Err(DbError::Storage(format!(
+            "store {} carries no grouped layout format marker",
+            group_zero.display()
+        )));
+    };
+    if marker != GROUP_MARKER_VALUE {
+        return Err(DbError::Storage(format!(
+            "unsupported layout marker {marker:?} in {}",
+            group_zero.display()
+        )));
+    }
+    let stored_layout = table
+        .get(&GROUP_LAYOUT_KEY[..])
+        .map_err(storage_error)?
+        .map(|value| value.value().to_vec());
+    match stored_layout.as_deref() {
+        Some([id]) => match StorageLayout::from_id(*id) {
+            Some(layout)
+                if matches!(
+                    layout,
+                    StorageLayout::Grouped4 | StorageLayout::Grouped16 | StorageLayout::Grouped64
+                ) =>
+            {
+                Ok(layout)
+            }
+            Some(layout) => Err(DbError::Storage(format!(
+                "store {} records nongrouped layout {layout:?} in grouped file",
+                group_zero.display()
+            ))),
+            None => Err(DbError::Storage(format!(
+                "unsupported grouped layout id {id} in {}",
+                group_zero.display()
+            ))),
+        },
+        Some(bytes) => Err(DbError::Storage(format!(
+            "malformed layout id {bytes:?} in {}",
+            group_zero.display()
+        ))),
+        None => Err(DbError::Storage(format!(
+            "store {} carries no layout id",
+            group_zero.display()
+        ))),
+    }
+}
+
 fn discover_groups(root: &Path, layout: StorageLayout) -> Result<Vec<(u64, PathBuf)>, DbError> {
     let mut found = Vec::new();
     for entry in std::fs::read_dir(root).map_err(storage_error)? {

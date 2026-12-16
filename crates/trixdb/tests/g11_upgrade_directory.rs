@@ -4,7 +4,7 @@
 use std::collections::BTreeMap;
 use std::path::Path;
 
-use trixdb::{Database, Value};
+use trixdb::{Database, StorageLayout, Value};
 
 fn directory_bytes(root: &Path) -> BTreeMap<String, Vec<u8>> {
     fn walk(root: &Path, dir: &Path, out: &mut BTreeMap<String, Vec<u8>>) {
@@ -28,8 +28,11 @@ fn directory_bytes(root: &Path) -> BTreeMap<String, Vec<u8>> {
     out
 }
 
-fn seed_database(path: &Path) {
-    let db = Database::open(path).unwrap();
+fn seed_database_with_layout(path: &Path, layout: Option<StorageLayout>) {
+    let db = match layout {
+        Some(layout) => Database::builder().layout(layout).open(path).unwrap(),
+        None => Database::open(path).unwrap(),
+    };
     let mut session = db.session().unwrap();
     session
         .execute(
@@ -41,6 +44,10 @@ fn seed_database(path: &Path) {
         .execute("INSERT INTO t VALUES (1, 'a')", &[])
         .unwrap();
     session.execute("COMMIT", &[]).unwrap();
+}
+
+fn seed_database(path: &Path) {
+    seed_database_with_layout(path, None);
 }
 
 #[test]
@@ -77,7 +84,7 @@ fn upgrade_publishes_a_verified_copy_and_keeps_the_source() {
 fn inspection_is_non_mutating_and_aliases_are_rejected() {
     let root = tempfile::tempdir().unwrap();
     let source = root.path().join("source");
-    seed_database(&source);
+    seed_database_with_layout(&source, Some(StorageLayout::FilePerPartition));
     let before = directory_bytes(&source);
 
     let report = Database::inspect_catalog(&source).unwrap();

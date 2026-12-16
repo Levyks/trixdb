@@ -118,15 +118,18 @@ pub use trixdb_core::{
     FaultContext, OwnedBind, Phase, Retry, Row, Value, Vendor,
 };
 pub use trixdb_engine::Durability;
+#[cfg(feature = "redb")]
+pub use trixdb_engine::LayoutMigrationReport;
 #[cfg(any(feature = "tns", feature = "tns-smol", feature = "mysql"))]
 pub use trixdb_engine::ListenerAuth;
 pub use trixdb_engine::{
     AuthenticatedIdentity, BatchFailure, BatchMode, BindKind, BindLabel, BindLayout, BoundParam,
-    Cancel, CancelHandle, CancelSignal, CatalogHeader, CatalogInspection, Description,
-    EngineOptions, FetchLimits, FetchedBatch, LanguageState, MutationResult, Outcome, OwnedRowIter,
-    ParameterMeta, Prepared, PrincipalLease, QueryCursor, ResultColumn, ScopeId, Session,
-    SessionConfig, SessionStatus, SpillPolicy, StatementExecution as Execution, StatementKind,
-    StatementRef, SweepReport, TxnState, validate_bound_params,
+    Cancel, CancelHandle, CancelSignal, CatalogHeader, CatalogInspection,
+    DEFAULT_PERSISTENT_LAYOUT, Description, EngineOptions, FetchLimits, FetchedBatch,
+    LanguageState, MutationResult, Outcome, OwnedRowIter, ParameterMeta, Prepared, PrincipalLease,
+    QueryCursor, ResultColumn, ScopeId, Session, SessionConfig, SessionStatus, SpillPolicy,
+    StatementExecution as Execution, StatementKind, StatementRef, StorageLayout, SweepReport,
+    TxnState, validate_bound_params,
 };
 #[cfg(feature = "mysql")]
 pub use trixdb_server_mysql::{MysqlHandle, MysqlOptions};
@@ -249,6 +252,17 @@ impl DatabaseBuilder {
     /// [`Durability::Immediate`]. In-memory databases reject a relaxed mode.
     pub fn durability(mut self, durability: Durability) -> Self {
         self.options.redb_durability = durability;
+        self
+    }
+
+    /// Select the persistent storage layout explicitly. New stores are
+    /// created in `layout`; an existing store must record exactly the same
+    /// layout or the open is refused without modifying it. Without this call,
+    /// existing stores open in their persisted layout (including legacy
+    /// file-per-partition databases) and new stores use the default
+    /// single-file layout.
+    pub fn layout(mut self, layout: StorageLayout) -> Self {
+        self.options.storage_layout = Some(layout);
         self
     }
 
@@ -565,9 +579,20 @@ impl Database {
 
     /// Open or create a persistent database rooted at `path` using validated
     /// builder defaults (immediate durability, default maintenance).
+    ///
+    /// New stores use the default single-file layout. Existing stores keep and
+    /// reopen their recorded layout, including legacy file-per-partition
+    /// stores; mixed or corrupt layouts are refused, never guessed or converted
+    /// implicitly.
     #[cfg(feature = "redb")]
     pub fn open(path: impl AsRef<Path>) -> Result<Self, DbError> {
         Database::builder().open(path)
+    }
+
+    /// Persistent storage layout selected for this database, or `None` for
+    /// in-memory databases.
+    pub fn storage_layout(&self) -> Option<StorageLayout> {
+        self.engine.storage_layout()
     }
 
     /// Create an ephemeral in-memory database intended for tests and embedded
@@ -650,6 +675,30 @@ impl Database {
         dest: impl AsRef<Path>,
     ) -> Result<CatalogInspection, DbError> {
         trixdb_engine::upgrade_database_directory(source.as_ref(), dest.as_ref())
+    }
+
+    /// Migrate an existing persistent database from its recorded layout (for
+    /// example a legacy file-per-partition database) into a fresh destination
+    /// directory `dest` in `target_layout` (normally [`StorageLayout::SingleFile`]).
+    ///
+    /// The source is snapshotted into quarantine and left byte-identical. The
+    /// destination is staged, bounded-batch copied, verified for exact logical
+    /// keys/values/lifecycle, closed, reopened and catalog-loaded before this
+    /// returns. A nonempty/aliased destination or any verification failure is
+    /// refused; a failure after publication rolls the destination back.
+    ///
+    /// Cutover: stop writers, close the source, run this call, inspect the
+    /// report, then open `dest`. Rollback before new writes on `dest`: reopen
+    /// `source`, which remains in its persisted layout; once writers accept
+    /// `dest`, keep `source` as the backup for rollback (writes accepted on
+    /// `dest` after cutover are not replayed into `source`).
+    #[cfg(feature = "redb")]
+    pub fn migrate_layout(
+        source: impl AsRef<Path>,
+        dest: impl AsRef<Path>,
+        target_layout: StorageLayout,
+    ) -> Result<LayoutMigrationReport, DbError> {
+        trixdb_engine::migrate_database_layout(source.as_ref(), dest.as_ref(), target_layout)
     }
 
     /// Start a trusted owner session with the default Oracle profile. One

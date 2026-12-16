@@ -962,6 +962,7 @@ struct InlineCommit {
 
 struct StorageInner {
     kv: Arc<dyn OrderedKv>,
+    layout: Option<crate::StorageLayout>,
     strategy: CommitStrategy,
     current_seq: Arc<AtomicU64>,
     publication: Arc<std::sync::RwLock<Publication>>,
@@ -1097,8 +1098,16 @@ impl Storage {
     /// runs the coordinator, so constructors are safe both inside and outside
     /// an application Tokio runtime.
     pub fn new(kv: Arc<dyn OrderedKv>) -> Result<Self, DbError> {
+        Self::new_with_layout(kv, None)
+    }
+
+    fn new_with_layout(
+        kv: Arc<dyn OrderedKv>,
+        layout: Option<crate::StorageLayout>,
+    ) -> Result<Self, DbError> {
         #[cfg(target_arch = "wasm32")]
         {
+            let _ = layout;
             Ok(Self::inline_memory(kv))
         }
         #[cfg(not(target_arch = "wasm32"))]
@@ -1143,6 +1152,7 @@ impl Storage {
             Ok(Self {
                 inner: Arc::new(StorageInner {
                     kv,
+                    layout,
                     strategy: CommitStrategy::Group {
                         commit_tx: tx.clone(),
                         coordinator: Mutex::new(Some(CoordinatorHandle {
@@ -1178,6 +1188,7 @@ impl Storage {
         Self {
             inner: Arc::new(StorageInner {
                 kv,
+                layout: None,
                 strategy: CommitStrategy::Inline(Arc::new(InlineCommit {
                     state: std::sync::Mutex::new(state),
                 })),
@@ -1204,20 +1215,32 @@ impl Storage {
 
     #[cfg(feature = "redb")]
     pub fn redb(path: impl AsRef<std::path::Path>) -> Result<Self, DbError> {
-        Self::new(Arc::new(crate::kv::RedbKv::open(path)?))
+        Self::redb_with_durability(path, crate::RedbDurability::Immediate)
     }
 
     /// Open persistent storage with an explicitly selected layout. The
     /// persisted marker and layout id must match; the default [`Storage::redb`]
-    /// remains file-per-partition.
+    /// remains explicit file-per-partition compatibility.
     #[cfg(feature = "redb")]
     pub fn redb_with_layout(
         path: impl AsRef<std::path::Path>,
         layout: crate::StorageLayout,
     ) -> Result<Self, DbError> {
-        Self::new(crate::layout_migration::open_persistent_layout(
-            path, layout,
-        )?)
+        let kv = crate::layout_migration::open_persistent_layout(path, layout)?;
+        Self::new_with_layout(kv, Some(layout))
+    }
+
+    /// Explicit layout selection with an ordinary-commit durability mode.
+    #[cfg(feature = "redb")]
+    pub fn redb_with_layout_and_durability(
+        path: impl AsRef<std::path::Path>,
+        layout: crate::StorageLayout,
+        durability: crate::RedbDurability,
+    ) -> Result<Self, DbError> {
+        let kv = crate::layout_migration::open_persistent_layout_with_durability(
+            path, layout, durability,
+        )?;
+        Self::new_with_layout(kv, Some(layout))
     }
 
     /// Open persistent redb storage with an explicit ordinary-commit
@@ -1228,9 +1251,43 @@ impl Storage {
         path: impl AsRef<std::path::Path>,
         durability: crate::RedbDurability,
     ) -> Result<Self, DbError> {
-        Self::new(Arc::new(crate::kv::RedbKv::open_with_durability(
-            path, durability,
-        )?))
+        Self::redb_with_layout_and_durability(
+            path,
+            crate::StorageLayout::FilePerPartition,
+            durability,
+        )
+    }
+
+    /// Open an existing persistent store in its recorded layout, or create a
+    /// new store in the default layout when `path` is missing or empty.
+    /// `layout: Some(layout)` requires the existing store to match exactly.
+    #[cfg(feature = "redb")]
+    pub fn open_persistent(
+        path: impl AsRef<std::path::Path>,
+        layout: Option<crate::StorageLayout>,
+        durability: crate::RedbDurability,
+    ) -> Result<(Self, crate::StorageLayout), DbError> {
+        let (kv, actual) = match layout {
+            Some(layout) => (
+                crate::layout_migration::open_persistent_layout_with_durability(
+                    path, layout, durability,
+                )?,
+                layout,
+            ),
+            None => crate::layout_migration::open_persistent_with_default(
+                path,
+                crate::DEFAULT_PERSISTENT_LAYOUT,
+                durability,
+            )?,
+        };
+        let storage = Self::new_with_layout(kv, Some(actual))?;
+        Ok((storage, actual))
+    }
+
+    /// Layout selected for persistent storage, or `None` for memory/custom
+    /// backends without a recorded on-disk layout.
+    pub fn layout(&self) -> Option<crate::StorageLayout> {
+        self.inner.layout
     }
 
     pub fn kv(&self) -> Arc<dyn OrderedKv> {

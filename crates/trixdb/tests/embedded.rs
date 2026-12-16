@@ -1,4 +1,4 @@
-use trixdb::{Database, DbError, Execution, Outcome, Row, Session, Value};
+use trixdb::{Database, DbError, Execution, Outcome, Row, Session, StorageLayout, Value};
 
 fn collect_rows(result: Execution) -> Result<Vec<Row>, DbError> {
     let Outcome::Rows(mut rows) = result.outcome else {
@@ -378,7 +378,10 @@ fn update_delete_and_secondary_unique_index() {
 #[test]
 fn disk_partitions_file_layout_and_explain_pruning_evidence() {
     let dir = tempfile::tempdir().unwrap();
-    let db = Database::open(dir.path()).unwrap();
+    let db = Database::builder()
+        .layout(StorageLayout::FilePerPartition)
+        .open(dir.path())
+        .unwrap();
     let mut s = db.session().unwrap();
     s.execute(
         "CREATE TABLE disk_events (id NUMBER PRIMARY KEY, ts TIMESTAMP NOT NULL, msg VARCHAR2(20)) \
@@ -443,7 +446,10 @@ fn disk_partitions_file_layout_and_explain_pruning_evidence() {
 #[test]
 fn retention_with_open_reader_snapshot_unlinks_file_after_reader_drops() {
     let dir = tempfile::tempdir().unwrap();
-    let db = Database::open(dir.path()).unwrap();
+    let db = Database::builder()
+        .layout(StorageLayout::FilePerPartition)
+        .open(dir.path())
+        .unwrap();
     let mut setup = db.session().unwrap();
     setup
         .execute(

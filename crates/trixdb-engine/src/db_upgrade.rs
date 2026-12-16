@@ -13,12 +13,16 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use trixdb_catalog::{Catalog, CatalogInspection, CatalogState, TableDef, UpgradeWriter};
+#[cfg(feature = "redb")]
+use trixdb_catalog::Catalog;
+use trixdb_catalog::{CatalogInspection, CatalogState, TableDef, UpgradeWriter};
 use trixdb_core::{DbError, PartitionId};
 use trixdb_rowstore::{
     all_unique_index_guard_range, constraint_guard_keys, encode_guard_owner,
     primary_key_guard_range, row_and_index_keys,
 };
+#[cfg(feature = "redb")]
+use trixdb_storage::{LayoutMigrationReport, StorageLayout};
 use trixdb_storage::{Storage, Transaction, Visit, key_codec};
 
 static NEXT_STAGING: AtomicU64 = AtomicU64::new(1);
@@ -322,6 +326,20 @@ struct EntryMeta {
     modified: Option<SystemTime>,
 }
 
+fn push_directory_entry(root: &Path, path: &Path, out: &mut Vec<EntryMeta>) -> Result<(), DbError> {
+    let rel = path
+        .strip_prefix(root)
+        .map_err(|_| DbError::Storage("database entry escaped its root".into()))?
+        .to_path_buf();
+    out.push(EntryMeta {
+        rel,
+        is_dir: true,
+        len: 0,
+        modified: None,
+    });
+    Ok(())
+}
+
 fn collect_entries(root: &Path, dir: &Path, out: &mut Vec<EntryMeta>) -> Result<(), DbError> {
     let mut children: Vec<_> = fs::read_dir(dir)?.collect::<Result<Vec<_>, _>>()?;
     children.sort_by_key(|entry| entry.file_name());
@@ -341,19 +359,20 @@ fn collect_entries(root: &Path, dir: &Path, out: &mut Vec<EntryMeta>) -> Result<
                 path.display()
             )));
         }
-        let rel = path
-            .strip_prefix(root)
-            .map_err(|_| DbError::Storage("database entry escaped its root".into()))?
-            .to_path_buf();
-        if !file_type.is_dir() {
+        if file_type.is_dir() {
+            push_directory_entry(root, &path, out)?;
+            collect_entries(root, &path, out)?;
+        } else {
+            let rel = path
+                .strip_prefix(root)
+                .map_err(|_| DbError::Storage("database entry escaped its root".into()))?
+                .to_path_buf();
             out.push(EntryMeta {
-                rel: rel.clone(),
+                rel,
                 is_dir: false,
                 len: metadata.len(),
                 modified: metadata.modified().ok(),
             });
-        } else {
-            collect_entries(root, &path, out)?;
         }
     }
     Ok(())
@@ -367,6 +386,14 @@ fn source_entries(source: &Path) -> Result<Vec<EntryMeta>, DbError> {
             source.display()
         )));
     }
+    #[cfg(feature = "redb")]
+    if trixdb_storage::detect_persistent_layout(source)?.is_none() {
+        return Err(DbError::Storage(format!(
+            "no database at {}",
+            source.display()
+        )));
+    }
+    #[cfg(not(feature = "redb"))]
     if !source.join("meta.redb").is_file() {
         return Err(DbError::Storage(format!(
             "no database at {}",
@@ -449,9 +476,12 @@ fn snapshot_source(source: &Path, label: &str) -> Result<(OwnedDir, PathBuf), Db
     let staging_root = unique_staging_dir(label, &std::env::temp_dir())?;
     let guard = OwnedDir::new(staging_root);
     for entry in &entries {
-        let from = source.join(&entry.rel);
         let to = guard.path.join(&entry.rel);
-        copy_file_bounded(&from, &to)?;
+        if entry.is_dir {
+            fs::create_dir_all(&to)?;
+        } else {
+            copy_file_bounded(&source.join(&entry.rel), &to)?;
+        }
     }
     let after = source_entries(source)?;
     if after != entries {
@@ -549,14 +579,24 @@ fn validate_destination(source: &Path, dest: &Path) -> Result<bool, DbError> {
 }
 
 #[cfg(feature = "redb")]
+fn open_snapshot_with_layout(path: &Path, layout: StorageLayout) -> Result<Storage, DbError> {
+    Ok(Storage::open_persistent(
+        path,
+        Some(layout),
+        trixdb_storage::RedbDurability::Immediate,
+    )?
+    .0)
+}
+
+#[cfg(feature = "redb")]
 fn open_snapshot(path: &Path) -> Result<Storage, DbError> {
-    if !path.join("meta.redb").is_file() {
+    let Some(layout) = trixdb_storage::detect_persistent_layout(path)? else {
         return Err(DbError::Storage(format!(
             "no database at {}",
             path.display()
         )));
-    }
-    Storage::redb(path)
+    };
+    open_snapshot_with_layout(path, layout)
 }
 
 /// Inspect the catalog at `path` without mutating the source directory.
@@ -609,8 +649,10 @@ pub fn upgrade_database_directory(
     let partial_guard = OwnedDir::new(partial.clone());
 
     let (_snapshot_guard, snapshot) = snapshot_source(&source, "trixdb-upgrade-snapshot")?;
-    let from = open_snapshot(&snapshot)?;
-    let built = build_copy(&from, &partial);
+    let source_layout = trixdb_storage::detect_persistent_layout(&snapshot)?
+        .ok_or_else(|| DbError::Storage(format!("no database at {}", source.display())))?;
+    let from = open_snapshot_with_layout(&snapshot, source_layout)?;
+    let built = build_copy(&from, &partial, source_layout);
     let closed = from.close();
     let report = built.and_then(|report| closed.map(|()| report))?;
 
@@ -637,15 +679,82 @@ pub fn upgrade_database_directory(
     Ok(report)
 }
 
+/// Migrate a persistent database directory from its recorded layout into a
+/// fresh `dest` in `target_layout`, preserving `source` byte-for-byte.
+///
+/// The layout copy runs in quarantine/staging, verifies every logical key,
+/// value, live partition and drop tombstone before publication, then reopens
+/// the published destination and loads its catalog through the engine before
+/// reporting success. Any failure after publication rolls the destination back
+/// (removing it, or restoring an originally empty directory) so `source`
+/// remains the valid rollback database. To cut over, close writers, run this
+/// function, verify the returned report and open `dest`; to roll back, reopen
+/// `source` in its persisted layout.
 #[cfg(feature = "redb")]
-fn build_copy(source: &Storage, partial: &Path) -> Result<CatalogInspection, DbError> {
-    let target = Storage::redb(partial)?;
+pub fn migrate_database_layout(
+    source: &Path,
+    dest: &Path,
+    target_layout: StorageLayout,
+) -> Result<LayoutMigrationReport, DbError> {
+    let Some(source_layout) = trixdb_storage::detect_persistent_layout(source)? else {
+        return Err(DbError::Storage(format!(
+            "no database at {}",
+            source.display()
+        )));
+    };
+    let dest_existed = match fs::symlink_metadata(dest) {
+        Ok(_) => true,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+        Err(error) => return Err(error.into()),
+    };
+    let report = trixdb_storage::migrate_layout(source, dest, source_layout, target_layout)?;
+    let verification = (|| -> Result<(), DbError> {
+        let (storage, actual) = Storage::open_persistent(
+            dest,
+            Some(target_layout),
+            trixdb_storage::RedbDurability::Immediate,
+        )?;
+        if actual != target_layout {
+            let closed = storage.close();
+            let _ = closed;
+            return Err(DbError::Storage(format!(
+                "migrated store reports layout {actual:?}, expected {target_layout:?}"
+            )));
+        }
+        let loaded = Catalog::load(&storage).map(drop);
+        let closed = storage.close();
+        loaded.and(closed)
+    })();
+    if let Err(error) = verification {
+        rollback_published_layout_destination(dest, dest_existed);
+        return Err(DbError::Storage(format!(
+            "layout migration verification failed; source preserved and destination rolled back: {error}"
+        )));
+    }
+    Ok(report)
+}
+
+#[cfg(feature = "redb")]
+fn rollback_published_layout_destination(dest: &Path, existed: bool) {
+    let _ = fs::remove_dir_all(dest);
+    if existed {
+        let _ = fs::create_dir(dest);
+    }
+}
+
+#[cfg(feature = "redb")]
+fn build_copy(
+    source: &Storage,
+    partial: &Path,
+    target_layout: StorageLayout,
+) -> Result<CatalogInspection, DbError> {
+    let target = open_snapshot_with_layout(partial, target_layout)?;
     let report = upgrade_database_catalog(source, &target);
     let close_target = target.close();
     let report = report?;
     close_target?;
     // The files, not the handles just used, are what gets published.
-    let reopened = Storage::redb(partial)?;
+    let reopened = open_snapshot_with_layout(partial, target_layout)?;
     let loaded = Catalog::load(&reopened).map(drop);
     let verified = loaded.and_then(|()| verify_reopened_copy(source, &reopened));
     let closed = reopened.close();

@@ -6,9 +6,10 @@ use std::path::{Path, PathBuf};
 
 use trixdb_storage::key_codec::meta_partition_key;
 use trixdb_storage::{
-    FORMAT_MARKER_KEY, FORMAT_MARKER_VALUE, GroupedRedbKv, LAYOUT_MIGRATION_MAX_BATCH_BYTES,
-    LAYOUT_MIGRATION_MAX_BATCH_KEYS, OrderedKv, RedbKv, SingleFileRedbKv, StorageLayout, WriteOp,
-    migrate_layout, open_persistent_layout,
+    DEFAULT_PERSISTENT_LAYOUT, FORMAT_MARKER_KEY, FORMAT_MARKER_VALUE, GroupedRedbKv,
+    LAYOUT_MIGRATION_MAX_BATCH_BYTES, LAYOUT_MIGRATION_MAX_BATCH_KEYS, OrderedKv, RedbDurability,
+    RedbKv, SingleFileRedbKv, StorageLayout, WriteOp, detect_persistent_layout, migrate_layout,
+    open_persistent_layout, open_persistent_layout_with_durability, open_persistent_with_default,
 };
 
 const KV_TABLE: redb::TableDefinition<&[u8], &[u8]> = redb::TableDefinition::new("kv");
@@ -660,6 +661,140 @@ fn explicit_layout_selection_validates_persisted_layout_ids() {
         Some(b"single".to_vec())
     );
     reopened.close().unwrap();
+}
+
+#[test]
+fn detection_preserves_legacy_stores_and_defaults_only_new_stores() {
+    assert_eq!(DEFAULT_PERSISTENT_LAYOUT, StorageLayout::SingleFile);
+    let dir = tempfile::tempdir().unwrap();
+
+    let missing = dir.path().join("missing");
+    assert_eq!(detect_persistent_layout(&missing).unwrap(), None);
+    let (fresh, fresh_layout) = open_persistent_with_default(
+        &missing,
+        DEFAULT_PERSISTENT_LAYOUT,
+        RedbDurability::Immediate,
+    )
+    .unwrap();
+    assert_eq!(fresh_layout, StorageLayout::SingleFile);
+    fresh
+        .apply_batch(&[(
+            0,
+            vec![(b"fresh".to_vec(), WriteOp::Put(b"single".to_vec()))],
+        )])
+        .unwrap();
+    fresh.close().unwrap();
+    assert_eq!(
+        detect_persistent_layout(&missing).unwrap(),
+        Some(StorageLayout::SingleFile)
+    );
+    // Asking for another default never converts an existing store.
+    let (reopened, actual) = open_persistent_with_default(
+        &missing,
+        StorageLayout::FilePerPartition,
+        RedbDurability::Immediate,
+    )
+    .unwrap();
+    assert_eq!(actual, StorageLayout::SingleFile);
+    assert_eq!(
+        reopened.snapshot().unwrap().get(0, b"fresh").unwrap(),
+        Some(b"single".to_vec())
+    );
+    reopened.close().unwrap();
+
+    // A legacy marker-only file-per-partition store still opens with default
+    // auto-detection and remains file-per-partition on disk.
+    let legacy = dir.path().join("legacy");
+    build_file_per_partition_source(&legacy);
+    write_marker(
+        &legacy.join("meta.redb"),
+        &FORMAT_MARKER_VALUE[..FORMAT_MARKER_VALUE.len() - 1],
+    );
+    assert_eq!(
+        detect_persistent_layout(&legacy).unwrap(),
+        Some(StorageLayout::FilePerPartition)
+    );
+    let (opened, actual) = open_persistent_with_default(
+        &legacy,
+        StorageLayout::SingleFile,
+        RedbDurability::Immediate,
+    )
+    .unwrap();
+    assert_eq!(actual, StorageLayout::FilePerPartition);
+    assert_eq!(
+        opened.snapshot().unwrap().get(2, b"row-2-a").unwrap(),
+        Some(b"two-a".to_vec())
+    );
+    opened.close().unwrap();
+    assert!(!legacy.join("single.redb").exists());
+    assert_eq!(
+        detect_persistent_layout(&legacy).unwrap(),
+        Some(StorageLayout::FilePerPartition)
+    );
+    let after_open = tree(&legacy);
+    let error = open_persistent_layout_with_durability(
+        &legacy,
+        StorageLayout::SingleFile,
+        RedbDurability::Immediate,
+    )
+    .err()
+    .expect("explicit mismatch must be refused");
+    assert!(error.to_string().contains("uses layout"), "{error}");
+    assert!(error.to_string().contains("migrate explicitly"), "{error}");
+    assert_eq!(tree(&legacy), after_open);
+
+    // Grouped layout detection validates the persisted marker and layout id.
+    let grouped = dir.path().join("grouped");
+    {
+        let kv = GroupedRedbKv::open_grouped(&grouped, StorageLayout::Grouped4).unwrap();
+        kv.apply_batch(&[(0, vec![(b"g".to_vec(), WriteOp::Put(b"four".to_vec()))])])
+            .unwrap();
+        kv.close().unwrap();
+    }
+    assert_eq!(
+        detect_persistent_layout(&grouped).unwrap(),
+        Some(StorageLayout::Grouped4)
+    );
+    let (opened, actual) = open_persistent_with_default(
+        &grouped,
+        StorageLayout::SingleFile,
+        RedbDurability::Immediate,
+    )
+    .unwrap();
+    assert_eq!(actual, StorageLayout::Grouped4);
+    assert_eq!(
+        opened.snapshot().unwrap().get(0, b"g").unwrap(),
+        Some(b"four".to_vec())
+    );
+    opened.close().unwrap();
+
+    // Mixed, incomplete and unrecognized roots are refused instead of guessed.
+    let mixed = dir.path().join("mixed");
+    std::fs::create_dir(&mixed).unwrap();
+    write_marker(&mixed.join("meta.redb"), FORMAT_MARKER_VALUE);
+    std::fs::write(mixed.join("single.redb"), b"conflicting").unwrap();
+    let error = detect_persistent_layout(&mixed).unwrap_err();
+    assert!(error.to_string().contains("unexpected entry"), "{error}");
+
+    let incomplete = dir.path().join("incomplete");
+    std::fs::create_dir(&incomplete).unwrap();
+    std::fs::create_dir(incomplete.join("chunks")).unwrap();
+    let error = detect_persistent_layout(&incomplete).unwrap_err();
+    assert!(error.to_string().contains("missing meta.redb"), "{error}");
+
+    let unknown = dir.path().join("unknown");
+    std::fs::create_dir(&unknown).unwrap();
+    std::fs::write(unknown.join("notes.txt"), b"not a store").unwrap();
+    let error = detect_persistent_layout(&unknown).unwrap_err();
+    assert!(
+        error.to_string().contains("unrecognized or ambiguous"),
+        "{error}"
+    );
+
+    let file = dir.path().join("plain-file");
+    std::fs::write(&file, b"file").unwrap();
+    let error = detect_persistent_layout(&file).unwrap_err();
+    assert!(error.to_string().contains("not a directory"), "{error}");
 }
 
 #[cfg(feature = "fault-injection")]

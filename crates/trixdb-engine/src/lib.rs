@@ -47,7 +47,9 @@ pub use auth::{
 pub use controls::{PlanControls, PlanInstrumentation, PlanStats, PlanStatsSnapshot};
 pub use db_upgrade::upgrade_database_catalog;
 #[cfg(feature = "redb")]
-pub use db_upgrade::{inspect_database_directory, upgrade_database_directory};
+pub use db_upgrade::{
+    inspect_database_directory, migrate_database_layout, upgrade_database_directory,
+};
 pub use dialect::fold_unquoted;
 pub use parser::parse_statement;
 pub use trixdb_catalog::{
@@ -69,7 +71,11 @@ pub use session::prepared::validate_bound_params;
 pub use session::{Engine, IsolationLevel, Session, SweepReport};
 pub use trixdb_core::cancel::{Cancel, CancelHandle, CancelSignal};
 pub use trixdb_frontend_support::bind::{BindLabel, BindLayout};
-pub use trixdb_storage::{MemoryImage, RedbDurability as Durability};
+#[cfg(feature = "redb")]
+pub use trixdb_storage::LayoutMigrationReport;
+pub use trixdb_storage::{
+    DEFAULT_PERSISTENT_LAYOUT, MemoryImage, RedbDurability as Durability, StorageLayout,
+};
 
 /// Oracle client rendering of semantic conditions, for protocol adapters.
 pub mod oracle {

@@ -145,6 +145,24 @@ Oracle and MySQL sessions can address the same tables. Stored domains, constrain
 - Treat an unknown commit outcome as unresolved. Stop using the affected session, recover and reconcile persisted state before retrying. A lost acknowledgement does not establish rollback.
 - Keep backups. Catalog inspection, upgrades and recovery are under qualification. Use disposable copies when evaluating these paths.
 
+### Persistent storage layouts and migration
+
+New persistent stores default to the single-file layout (`single.redb`, layout id 2), the measured simplest qualifying candidate. Existing stores are never converted implicitly: `Database::open` validates the persisted physical shape, format marker and layout id, then opens legacy file-per-partition stores (`meta.redb`/`chunks`, including marker-only legacy format) in their recorded layout. Mixed, unknown, malformed or ambiguous roots fail closed instead of guessing.
+
+Use `Database::builder().layout(StorageLayout::FilePerPartition)` (or `StorageLayout::SingleFile`) to select the layout explicitly. Explicit selection requires an existing store to match that layout and refuses a mismatch without modifying it. Grouped layouts remain available only as explicit selection and are not the default.
+
+To migrate an existing file-per-partition database explicitly, stop writers and run:
+
+```rust
+let report = trixdb::Database::migrate_layout(
+    "legacy-db",
+    "migrated-db",
+    trixdb::StorageLayout::SingleFile,
+)?;
+```
+
+Migration snapshots the source into quarantine (leaving it byte-identical), creates a fresh sibling staging directory, copies logical keys in bounded atomic batches, closes and reopens the staged store, verifies exact logical keys/values/lifecycle plus engine catalog loading, and publishes only on success. Nonempty/aliased destinations and verification failures are refused; failures after publication remove or restore the destination. Cut over by opening `migrated-db` (auto-detected single-file); to roll back before accepting writes on the destination, reopen `legacy-db` in its persisted file-per-partition layout. Keep `legacy-db` as the backup once the destination accepts new writes, since those writes are not replayed backward.
+
 ## Development
 
 Use the [verification guide](AGENTS.md#verification-cadence) for targeted checks. The [benchmark workspace](bench/README.md) isolates reference databases from the embedded engine. Compare only like-for-like builds, durability and workloads.

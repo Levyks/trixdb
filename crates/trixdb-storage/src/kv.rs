@@ -489,6 +489,13 @@ pub enum StorageLayout {
     Grouped64,
 }
 
+/// Default layout for newly created persistent stores. Single-file was the
+/// measured simplest qualifying candidate (one file, fast reopen and bounded
+/// batches at 1/10/100/1,000 partitions) and passed the fault/crash matrix.
+/// Existing stores keep their recorded layout when opened without an explicit
+/// selection.
+pub const DEFAULT_PERSISTENT_LAYOUT: StorageLayout = StorageLayout::SingleFile;
+
 impl StorageLayout {
     pub const ALL: [Self; 5] = [
         Self::FilePerPartition,
