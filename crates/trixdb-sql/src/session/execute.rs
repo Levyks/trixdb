@@ -1966,6 +1966,11 @@ impl Session {
         let compiled = &stmt.inner;
         check_exact_bind_arity(compiled.layout.arity, args)?;
         if let Some(program) = compiled.program.clone() {
+            if !declared.is_empty() {
+                let sql = compiled.sql.clone();
+                let typed = self.prepare_declared(&sql, declared)?;
+                return self.execute_prepared_declared(&typed, args, Vec::new());
+            }
             return self.execute_compiled_program(&program, args);
         }
         let parsed = compiled

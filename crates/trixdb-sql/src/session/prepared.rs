@@ -932,7 +932,7 @@ impl Session {
         })))
     }
 
-    fn prepare_declared(
+    pub(super) fn prepare_declared(
         &mut self,
         sql: &str,
         declared: Vec<Option<trixdb_core::DataType>>,
