@@ -2,10 +2,10 @@
 //! inspection, and copy-based non-destructive upgrade machinery (G11).
 
 use serde::{Deserialize, Serialize};
-use trixdb_core::DbError;
+use trixdb_core::{DbError, PartitionId};
 use trixdb_storage::{Storage, Transaction, is_storage_private_key};
 
-use crate::catalog::Catalog;
+use crate::catalog::{Catalog, CatalogState};
 
 /// Current catalog format major/minor version (G11.B).
 pub const CATALOG_MAJOR: u16 = 2;
@@ -100,6 +100,12 @@ impl CatalogHeader {
 /// absent header is the legacy v1 format (readable, upgraded only through an
 /// explicit copy operation); a present header must be compatible.
 pub fn check_header_in_txn(txn: &Transaction) -> Result<Option<CatalogHeader>, DbError> {
+    if txn.get(0, &[tag_registry::META_UPGRADE_PENDING])?.is_some() {
+        return Err(DbError::Storage(
+            "store is an incomplete catalog upgrade copy; keep using the source and upgrade again"
+                .into(),
+        ));
+    }
     match txn.get(0, &[tag_registry::META_CATALOG_HEADER])? {
         Some(bytes) => {
             let header = CatalogHeader::decode(&bytes)?;
@@ -152,6 +158,8 @@ pub mod tag_registry {
     pub const META_SYNONYM_CATALOG: u8 = 0x20;
     pub const META_TABLE_EXT_CATALOG: u8 = 0x21;
     pub const META_PROGRAM_UNIT_CATALOG: u8 = 0x22;
+    /// Present only in a destination whose copy upgrade has not completed.
+    pub const META_UPGRADE_PENDING: u8 = 0x23;
 
     // Storage-owned key_codec prefixes (included for collision audit).
     pub const KEY_TABLE_CATALOG: u8 = 0x10;
@@ -224,6 +232,40 @@ pub mod tag_registry {
         TagDoc { tag: META_SYNONYM_CATALOG, name: "META_SYNONYM_CATALOG", note: "synonym targets" },
         TagDoc { tag: META_TABLE_EXT_CATALOG, name: "META_TABLE_EXT_CATALOG", note: "table extras [0x21][table_id]" },
         TagDoc { tag: META_PROGRAM_UNIT_CATALOG, name: "META_PROGRAM_UNIT_CATALOG", note: "stored program units [0x22][kind][schema][0][name]" },
+        TagDoc { tag: META_UPGRADE_PENDING, name: "META_UPGRADE_PENDING", note: "incomplete copy-upgrade marker [0x23]" },
+    ];
+
+    /// Records that are not TLV objects. `tag` is the key prefix.
+    pub const RECORD_LAYOUTS: &[TagDoc] = &[
+        TagDoc { tag: META_NAMESPACE_CATALOG, name: "namespace", note: "key [0x1B][schema]; value user id u64 BE" },
+        TagDoc { tag: META_PRINCIPAL, name: "principal", note: "key [0x1C][name]; value [kind 1 user, 2 role][id u64 BE][version u64 BE]; 9-byte legacy value is version 0" },
+        TagDoc { tag: META_GRANT, name: "grant", note: "key [0x1D][grantee u64][grantor u64][privilege 1 system name, 2 role u64, 3 class action object, 4 owner 0 name]; value [option u8][version u64 BE]; 1-byte legacy value is version 0" },
+        TagDoc { tag: META_PASSWORD, name: "password", note: "key [0x1E][user id u64 BE]; value postcard PasswordVerifiers" },
+        TagDoc { tag: META_COMMENT_CATALOG, name: "comment", note: "key [0x1F][1 table, 2 column][schema][0][table]([0][column]); value [0xFF][version u64 BE][text]; bare UTF-8 legacy value is version 0" },
+        TagDoc { tag: META_SYNONYM_CATALOG, name: "synonym", note: "key [0x20][schema][0][name]; value [target schema][0][target name][0][version u64 BE]; legacy value has no version trailer" },
+    ];
+
+    pub const VIEW_FIELDS: &[TagDoc] = &[
+        TagDoc { tag: 1, name: "id", note: "u32" },
+        TagDoc { tag: 2, name: "schema", note: "string" },
+        TagDoc { tag: 3, name: "name", note: "string" },
+        TagDoc { tag: 4, name: "query_sql", note: "stored query text" },
+        TagDoc { tag: 5, name: "columns", note: "nested list of ColumnDef" },
+        TagDoc { tag: 6, name: "creation", note: "CreationContext" },
+        TagDoc { tag: 7, name: "spelling", note: "declared view spelling" },
+        TagDoc { tag: VIEW_DEFINITION_VERSION, name: "definition_version", note: "u64; absent = 0" },
+    ];
+
+    pub const SEQUENCE_FIELDS: &[TagDoc] = &[
+        TagDoc { tag: 1, name: "id", note: "u32" },
+        TagDoc { tag: 2, name: "schema", note: "string" },
+        TagDoc { tag: 3, name: "name", note: "string" },
+        TagDoc { tag: 4, name: "start", note: "i64" },
+        TagDoc { tag: 5, name: "increment", note: "i64" },
+        TagDoc { tag: 6, name: "min_value", note: "optional i64" },
+        TagDoc { tag: 7, name: "max_value", note: "optional i64" },
+        TagDoc { tag: 8, name: "cycle", note: "bool" },
+        TagDoc { tag: SEQUENCE_DEFINITION_VERSION, name: "definition_version", note: "u64; absent = 0" },
     ];
 
     pub const OBJECT_KINDS: &[TagDoc] = &[
@@ -352,6 +394,8 @@ pub mod tag_registry {
 pub struct CatalogInspection {
     pub header: CatalogHeader,
     pub legacy_v1_format: bool,
+    /// The store is the destination of a copy upgrade that never completed.
+    pub incomplete_copy: bool,
     pub table_count: usize,
     pub view_count: usize,
     pub sequence_count: usize,
@@ -375,11 +419,17 @@ pub fn inspect_catalog(storage: &Storage) -> Result<CatalogInspection, DbError> 
             true,
         ),
     };
-    let compatible = header.check_compatible().is_ok();
+    let incomplete_copy = txn
+        .get(0, &[tag_registry::META_UPGRADE_PENDING])?
+        .is_some();
+    let compatible = !incomplete_copy && header.check_compatible().is_ok();
     // Inspect through an unchecked state decode so an incompatible newer
     // header still yields a report rather than an error.
     let state = Catalog::read_state_for_inspection(&txn)?;
     let mut notes = Vec::new();
+    if incomplete_copy {
+        notes.push("incomplete upgrade copy; discard it and upgrade the source again".into());
+    }
     if legacy_v1_format {
         notes.push("v1 catalog without explicit header; eligible for copy-based upgrade to v2.0".into());
     }
@@ -392,6 +442,7 @@ pub fn inspect_catalog(storage: &Storage) -> Result<CatalogInspection, DbError> 
     Ok(CatalogInspection {
         header,
         legacy_v1_format,
+        incomplete_copy,
         table_count: state.tables().count(),
         view_count: state.views().count(),
         sequence_count: state.sequences_list().count(),
@@ -402,20 +453,40 @@ pub fn inspect_catalog(storage: &Storage) -> Result<CatalogInspection, DbError> 
     })
 }
 
-/// Copy-based non-destructive catalog upgrade from `source` to a fresh `dest`
-/// [`Storage`]: copies all partition-0 metadata and user row/index partitions,
-/// writes the v2 `CatalogHeader`, re-decodes and validates `dest`, and leaves
-/// `source` completely untouched (G11.C).
-pub fn upgrade_catalog_copy(source: &Storage, dest: &Storage) -> Result<CatalogInspection, DbError> {
+fn failed(detail: impl std::fmt::Display) -> DbError {
+    DbError::Storage(format!(
+        "catalog upgrade failed: {detail}; the source was not modified"
+    ))
+}
+
+/// Copy every record of `source` into the empty `dest` under the current
+/// catalog header, leaving `source` unmodified (G11.C).
+///
+/// `dest` carries an incomplete-copy marker, refused on open, from before the
+/// first record until the single commit that has verified: every record byte
+/// for byte, the references between catalog objects, whatever `rebuild`
+/// re-derives from the rows, and the decoded catalog contents.
+///
+/// `rebuild` receives the source catalog, the destination transaction and the
+/// partitions holding data. It regenerates the keys derived from row payloads;
+/// the layer that owns the row codec supplies it.
+pub fn upgrade_catalog_copy(
+    source: &Storage,
+    dest: &Storage,
+    rebuild: impl FnOnce(&CatalogState, &mut Transaction, &[PartitionId]) -> Result<(), DbError>,
+) -> Result<CatalogInspection, DbError> {
     let source_report = inspect_catalog(source)?;
     if !source_report.compatible {
-        return Err(DbError::Storage(format!(
-            "cannot upgrade incompatible catalog {:?}",
+        return Err(failed(format_args!(
+            "the source catalog is not readable by this version ({:?})",
             source_report.header
         )));
     }
     let partitions = source.live_partition_ids()?;
     let src_txn = source.begin()?;
+    let state = Catalog::read_state(&src_txn)?;
+    verify_references(&state, &src_txn)?;
+
     // Refuse a destination that already holds data in ANY of its partitions,
     // including partitions absent from the source directory.
     {
@@ -427,61 +498,164 @@ pub fn upgrade_catalog_copy(source: &Storage, dest: &Storage) -> Result<CatalogI
                 Ok(())
             })?;
             if occupied {
-                return Err(DbError::Storage(
-                    "catalog upgrade requires an empty destination; source was not modified".into(),
-                ));
+                return Err(failed("the destination is not empty"));
             }
         }
     }
-    let header_key = [tag_registry::META_CATALOG_HEADER];
-    let logical = |partition: trixdb_core::PartitionId, key: &[u8]| {
-        !is_storage_private_key(partition, key) && !(partition == 0 && key == header_key)
-    };
-    // Every partition must exist before the copying transaction snapshots the
+    // Every partition must exist before a transaction snapshots the
     // destination.
     for partition in &partitions {
         dest.ensure_partition(*partition)?;
     }
+    let pending = vec![tag_registry::META_UPGRADE_PENDING];
+    let mut marker = dest.begin()?;
+    marker.put(0, pending.clone(), Vec::new());
+    marker.commit()?;
+
+    let header_key = [tag_registry::META_CATALOG_HEADER];
+    // Records that are content of the source, as opposed to a backend's
+    // bookkeeping and the header this upgrade writes itself.
+    let logical = |partition: PartitionId, key: &[u8]| {
+        !is_storage_private_key(partition, key)
+            && !(partition == 0 && (key == header_key || key == pending.as_slice()))
+    };
     let mut dst_txn = dest.begin()?;
-    let mut copied = std::collections::BTreeMap::<trixdb_core::PartitionId, u64>::new();
     for partition in &partitions {
-        let mut count = 0u64;
-        // Every content record type is copied verbatim; legacy records are
-        // migrated when decoded.
         src_txn.for_each_key(*partition, &mut |key, value| {
             if logical(*partition, key) {
                 dst_txn.put(*partition, key.to_vec(), value.to_vec());
-                count += 1;
             }
             Ok(())
         })?;
-        copied.insert(*partition, count);
     }
+    dst_txn.delete(0, pending.clone());
     dst_txn.put(0, header_key.to_vec(), CatalogHeader::default().encode());
-    for (partition, expected) in &copied {
+
+    for partition in &partitions {
+        let mut expected = 0u64;
+        src_txn.for_each_key(*partition, &mut |key, value| {
+            if logical(*partition, key) {
+                expected += 1;
+                if dst_txn.get(*partition, key)?.as_deref() != Some(value) {
+                    return Err(failed(format_args!(
+                        "a record of partition {partition} differs in the copy"
+                    )));
+                }
+            }
+            Ok(())
+        })?;
         let mut seen = 0u64;
         dst_txn.for_each_key(*partition, &mut |key, _value| {
             seen += u64::from(logical(*partition, key));
             Ok(())
         })?;
-        if seen != *expected {
-            return Err(DbError::Storage(format!(
-                "catalog upgrade copied {expected} keys in partition {partition} but read back {seen}; destination not published"
+        if seen != expected {
+            return Err(failed(format_args!(
+                "partition {partition} holds {seen} records instead of {expected}"
             )));
         }
     }
-    let decoded = Catalog::read_state(&dst_txn)?;
-    if decoded.tables().count() != source_report.table_count
-        || decoded.views().count() != source_report.view_count
-        || decoded.sequences_list().count() != source_report.sequence_count
-        || decoded.principals().count() != source_report.principal_count
-        || decoded.program_units().count() != source_report.program_unit_count
-    {
-        return Err(DbError::Storage(
-            "catalog upgrade object counts do not match the source; destination not published"
-                .into(),
-        ));
+    rebuild(&state, &mut dst_txn, &partitions)?;
+    let copied = Catalog::read_state(&dst_txn)?;
+    if let Some(kind) = state.contents_difference(&copied) {
+        return Err(failed(format_args!("the copied {kind} differ")));
     }
     dst_txn.commit()?;
+
+    // Reopen from committed state before reporting success.
+    let committed = Catalog::read_state(&dest.begin()?)?;
+    if let Some(kind) = state.contents_difference(&committed) {
+        return Err(failed(format_args!("the committed {kind} differ")));
+    }
     inspect_catalog(dest)
+}
+
+/// Check that catalog records refer only to objects the catalog holds.
+fn verify_references(state: &CatalogState, txn: &Transaction) -> Result<(), DbError> {
+    use crate::principal::{BUILTIN_ROLES, ObjectClass, PUBLIC_ID, Privilege, SYS_ID};
+    use trixdb_storage::key_codec;
+
+    let name_index = |schema: &str, name: &str, id: u32| -> Result<(), DbError> {
+        let stored = txn.get(0, &key_codec::meta_name_index_key(schema, name))?;
+        if stored.as_deref() != Some(id.to_be_bytes().as_slice()) {
+            return Err(failed(format_args!(
+                "the name index of {schema}.{name} does not point at object {id}"
+            )));
+        }
+        Ok(())
+    };
+    for table in state.tables() {
+        name_index(&table.schema, &table.name, table.id)?;
+        for key in &table.foreign_keys {
+            let parent = state.table(&key.parent_schema, &key.parent_table);
+            if parent.is_none_or(|parent| {
+                key.parent_columns
+                    .iter()
+                    .any(|slot| *slot >= parent.columns.len())
+            }) {
+                return Err(failed(format_args!(
+                    "foreign key {} refers to a missing parent",
+                    key.name
+                )));
+            }
+        }
+    }
+    for view in state.views() {
+        name_index(&view.schema, &view.name, view.id)?;
+    }
+    for sequence in state.sequences_list() {
+        crate::catalog::read_sequence_state(txn, sequence.id)?;
+    }
+    for (key, _) in crate::catalog::scan_prefix(txn, 0, &[tag_registry::KEY_PARTITION])? {
+        let table = key
+            .get(1..5)
+            .and_then(|bytes| bytes.try_into().ok())
+            .map(u32::from_be_bytes);
+        if table.and_then(|id| state.table_by_id(id)).is_none() {
+            return Err(failed("partition metadata belongs to no table"));
+        }
+    }
+    for (key, _) in crate::catalog::scan_prefix(txn, 0, &[tag_registry::META_TABLE_EXT_CATALOG])? {
+        let table = key
+            .get(1..5)
+            .and_then(|bytes| bytes.try_into().ok())
+            .map(u32::from_be_bytes)
+            .and_then(|id| state.table_by_id(id))
+            .ok_or_else(|| failed("table extras belong to no table"))?;
+        let Some(extras) = state.table_extras(table.id) else {
+            continue;
+        };
+        for identity in extras.columns.values().filter_map(|c| c.identity.as_ref()) {
+            if state
+                .sequence(&identity.sequence_schema, &identity.sequence_name)
+                .is_none()
+            {
+                return Err(failed(format_args!(
+                    "identity sequence {} is missing",
+                    identity.sequence_name
+                )));
+            }
+        }
+    }
+    let mut holders: std::collections::BTreeSet<u64> = [PUBLIC_ID, SYS_ID].into_iter().collect();
+    holders.extend(BUILTIN_ROLES.iter().map(|(_, id)| *id));
+    holders.extend(state.principals().map(|(_, principal)| principal.id));
+    holders.extend(state.namespaces().into_iter().map(|(_, id)| id));
+    for (grant, _) in state.grants() {
+        let target_known = match &grant.privilege {
+            Privilege::Role(role) => holders.contains(role),
+            Privilege::Object { class, object, .. } => match class {
+                ObjectClass::Table => state.table_by_id(*object).is_some(),
+                ObjectClass::View => state.views().any(|view| view.id == *object),
+                ObjectClass::Sequence => state.sequences_list().any(|s| s.id == *object),
+            },
+            Privilege::System(_) | Privilege::Execute { .. } => true,
+        };
+        if !target_known || !holders.contains(&grant.grantee) || !holders.contains(&grant.grantor) {
+            return Err(failed(format_args!(
+                "a grant refers to a missing principal or object: {grant:?}"
+            )));
+        }
+    }
+    Ok(())
 }

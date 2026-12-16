@@ -604,6 +604,30 @@ impl Database {
         self.memory_template()?.fork()
     }
 
+    /// Report the catalog format and contents of the database at `path`
+    /// without decoding rows or changing the catalog. The database must not be
+    /// open elsewhere.
+    #[cfg(feature = "redb")]
+    pub fn inspect_catalog(path: impl AsRef<Path>) -> Result<CatalogInspection, DbError> {
+        trixdb_engine::inspect_database_directory(path.as_ref())
+    }
+
+    /// Upgrade the database at `source` into a new database at `dest`, which
+    /// must not exist. Every record, row key, index entry and uniqueness guard
+    /// is copied or rebuilt and verified before `dest` appears; `source` keeps
+    /// its contents.
+    ///
+    /// Stop writers before the call. To cut over, open `dest`; to roll back,
+    /// open `source` again, which is only safe while nothing has been written
+    /// to `dest`.
+    #[cfg(feature = "redb")]
+    pub fn upgrade_catalog(
+        source: impl AsRef<Path>,
+        dest: impl AsRef<Path>,
+    ) -> Result<CatalogInspection, DbError> {
+        trixdb_engine::upgrade_database_directory(source.as_ref(), dest.as_ref())
+    }
+
     /// Start a trusted owner session with the default Oracle profile. One
     /// session owns one mutable transaction context and is exclusively
     /// borrowed per operation; there is no hidden global session. A shut-down

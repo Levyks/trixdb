@@ -801,6 +801,26 @@ impl CatalogState {
         &self.statistics
     }
 
+    /// The first kind of persisted object in which the two cuts differ.
+    /// Generation, statistics and compiled caches are not persisted.
+    pub fn contents_difference(&self, other: &CatalogState) -> Option<&'static str> {
+        [
+            ("tables", self.tables == other.tables),
+            ("views", self.views == other.views),
+            ("sequences", self.sequences == other.sequences),
+            ("partitions", self.partitions == other.partitions),
+            ("namespaces", self.namespaces == other.namespaces),
+            ("principals", self.principals == other.principals),
+            ("grants", self.grants == other.grants),
+            ("comments", self.comments == other.comments),
+            ("synonyms", self.synonyms == other.synonyms),
+            ("program units", self.program_units == other.program_units),
+            ("table extras", self.table_extras == other.table_extras),
+        ]
+        .into_iter()
+        .find_map(|(kind, same)| (!same).then_some(kind))
+    }
+
     /// This cut for an independent engine (memory template and its forks).
     /// The immutable definition maps stay shared. Everything that can be
     /// filled or mutated after publication is private to the result:
@@ -2772,5 +2792,109 @@ mod shared_maps {
         let copy = live.clone();
         assert!(Arc::ptr_eq(&copy.principals, &live.principals));
         assert!(Arc::ptr_eq(&copy.tables, &live.tables));
+    }
+}
+
+/// Byte fixtures of persisted records, written out by hand so that they do not
+/// follow the encoders (G11.A).
+#[cfg(test)]
+mod record_fixtures {
+    use super::*;
+    use crate::catalog_codec::{
+        decode_column, decode_program_unit, decode_sequence, decode_view,
+    };
+    use trixdb_core::{Domain, DomainProvenance, Value};
+
+    /// A column as the interrupted format wrote it: tag 7 declaration, no
+    /// typed domain.
+    const COLUMN_TAG7: &[u8] = b"\x01\x00\x00\x00\x01N\
+        \x02\x00\x00\x00\x01\x02\
+        \x03\x00\x00\x00\x01\x01\
+        \x04\x00\x00\x00\x01\x00\
+        \x07\x00\x00\x00\x07tinyint";
+
+    const VIEW: &[u8] = b"\x01\x02\
+        \x01\x00\x00\x00\x04\x00\x00\x00\x09\
+        \x02\x00\x00\x00\x01S\
+        \x03\x00\x00\x00\x01V\
+        \x04\x00\x00\x00\x08SELECT 1\
+        \x05\x00\x00\x00\x04\x00\x00\x00\x00\
+        \x06\x00\x00\x00\x12\x01\x00\x00\x00\x01\x01\x02\x00\x00\x00\x01S\x03\x00\x00\x00\x01\x01";
+
+    const SEQUENCE: &[u8] = b"\x01\x03\
+        \x01\x00\x00\x00\x04\x00\x00\x00\x03\
+        \x02\x00\x00\x00\x01S\
+        \x03\x00\x00\x00\x01Q\
+        \x04\x00\x00\x00\x08\x00\x00\x00\x00\x00\x00\x00\x05\
+        \x05\x00\x00\x00\x08\x00\x00\x00\x00\x00\x00\x00\x02\
+        \x08\x00\x00\x00\x01\x00";
+
+    const PROGRAM_UNIT: &[u8] = b"TXPU\x01\
+        \x01\x00\x00\x00\x12\x01\x00\x00\x00\x01\x01\x02\x00\x00\x00\x01S\x03\x00\x00\x00\x01\x01\
+        \x02\x00\x00\x00\x01\x01\
+        \x03\x00\x00\x00\x08\x00\x00\x00\x00\x00\x00\x00\x2a\
+        \x04\x00\x00\x00\x03src";
+
+    /// Row `(1, 'a', NULL)` in both row formats.
+    const ROW_V1: &[u8] = b"\x01\x03\x02\x02\x05\x01a\x00";
+    const ROW_V2: &[u8] = b"\x02\x03\x00\
+        \x00\x00\x00\x00\x02\x00\x00\x00\x05\x00\x00\x00\x06\x00\x00\x00\
+        \x02\x02\x05\x01a\x00";
+
+    #[test]
+    fn tagged_records_decode_from_fixed_bytes() {
+        let column = decode_column(COLUMN_TAG7).unwrap();
+        assert_eq!(column.domain, Domain::signed(8).unwrap());
+        assert_eq!(column.domain_provenance, DomainProvenance::Declaration);
+
+        let view = decode_view(VIEW).unwrap();
+        assert_eq!((view.id, view.query_sql.as_str()), (9, "SELECT 1"));
+        assert_eq!(view.definition_version, 0);
+
+        let sequence = decode_sequence(SEQUENCE).unwrap();
+        assert_eq!((sequence.id, sequence.start, sequence.increment), (3, 5, 2));
+        assert_eq!(sequence.definition_version, 0);
+
+        let unit =
+            decode_program_unit(PROGRAM_UNIT, "S", ProgramUnitKind::Procedure, "P").unwrap();
+        assert_eq!((unit.owner_id, unit.source.as_str()), (42, "src"));
+        let legacy =
+            decode_program_unit(b"src", "S", ProgramUnitKind::Procedure, "P").unwrap();
+        assert_eq!((legacy.owner_id, legacy.definition_version), (0, 0));
+
+        for row in [ROW_V1, ROW_V2] {
+            assert_eq!(
+                key_codec::decode_row(row).unwrap(),
+                vec![Value::Int64(1), Value::Varchar("a".into()), Value::Null]
+            );
+        }
+    }
+
+    #[test]
+    fn plain_records_decode_with_and_without_a_version() {
+        let synonym = decode_synonym_entry(b"\x20S\x00N", b"T\x00U").unwrap();
+        assert_eq!((synonym.target_name.as_str(), synonym.definition_version), ("U", 0));
+        let synonym =
+            decode_synonym_entry(b"\x20S\x00N", b"T\x00U\x00\x00\x00\x00\x00\x00\x00\x00\x02")
+                .unwrap();
+        assert_eq!((synonym.target_name.as_str(), synonym.definition_version), ("U", 2));
+
+        let principal =
+            crate::principal::decode_principal(b"\x01\x00\x00\x00\x00\x00\x00\x00\x07").unwrap();
+        assert_eq!((principal.id, principal.definition_version), (7, 0));
+        assert!(crate::principal::decode_principal(b"\x01\x00\x00").is_err());
+
+        let grant = crate::principal::decode_grant_key(
+            b"\x1d\x00\x00\x00\x00\x00\x00\x00\x07\xff\xff\xff\xff\xff\xff\xff\xff\x01CREATE TABLE",
+        )
+        .unwrap();
+        assert_eq!(grant.grantee, 7);
+        assert_eq!(crate::principal::decode_grant_value(b"\x01").unwrap(), (true, 0));
+
+        assert_eq!(decode_comment_value(b"hello").unwrap(), ("hello".into(), 0));
+        assert_eq!(
+            decode_comment_value(b"\xff\x00\x00\x00\x00\x00\x00\x00\x03hi").unwrap(),
+            ("hi".into(), 3)
+        );
     }
 }
