@@ -14,7 +14,7 @@ use trixdb_core::{DbError, IdentityFault, IsolationLevel, Rule, ScopeId, TxnEven
 use trixdb_compiler_port::TxnAction;
 use trixdb_storage::{ConflictKey, StatementFrameToken, Transaction, WriteOp};
 
-use crate::config::LanguageState;
+use crate::config::{LanguageState, SessionConfig};
 use crate::engine::{Engine, WriteAdmissionGuard};
 use crate::transaction::{CommitSettlement, TransactionManager};
 use crate::cursor::CursorRegistry;
@@ -329,6 +329,62 @@ impl SessionCore {
                 .retain(|key| *key < start || *key >= end);
         }
         preserved
+    }
+
+    /// Return a pooled session's parser-free runtime state to its opening
+    /// configuration. Refuses active streaming cursors and shared
+    /// instrumentation before mutation, rolls back any active scope, and
+    /// resets language, identity, cancellation, transaction and instrumentation
+    /// state. Frontend-owned caches and definition buffers are cleared by the
+    /// composing caller after this succeeds.
+    pub fn reset(
+        &mut self,
+        engine: &Engine,
+        txn_manager: &mut TransactionManager,
+        config: &SessionConfig,
+    ) -> Result<(), DbError> {
+        txn_manager.repair_pending_statement()?;
+        txn_manager.txn_scope.check_usable()?;
+        if self.cursor_registry.active() > 0 {
+            return Err(DbError::Unsupported(
+                "cannot reset a session while a streaming cursor is open; close it first"
+                    .into(),
+            ));
+        }
+        if Arc::strong_count(&self.instrumentation) != 1 {
+            return Err(DbError::Unsupported(
+                "cannot reset a session while a cursor shares its instrumentation".into(),
+            ));
+        }
+        txn_manager.guard_scope = None;
+        self.rollback(engine, txn_manager)?;
+        txn_manager
+            .txn_scope
+            .apply_event(TxnEvent::Reset)?;
+        self.language = LanguageState::from_config(config);
+        self.refresh_user_id(engine);
+        self.block_cancel = None;
+        self.last_fault_row = None;
+        self.cancel_handle.reset_generation();
+        let instrumentation = Arc::get_mut(&mut self.instrumentation)
+            .expect("strong count checked before state mutation");
+        instrumentation.controls = trixdb_ir::controls::PlanControls::default();
+        instrumentation.stats.reset();
+        self.namespace_ensured = None;
+        txn_manager.pending_stat_churn.clear();
+        txn_manager.saved_stat_churn = None;
+        txn_manager.stat_savepoints.clear();
+        txn_manager.session_isolation = self.language.semantics().default_isolation;
+        txn_manager.txn_isolation = None;
+        txn_manager.txn_read_only = false;
+        self.temp_rows.clear();
+        txn_manager.txn_generation = 0;
+        txn_manager.scope_seq = 0;
+        txn_manager.ddl_private_txn = false;
+        txn_manager.batch_scope = None;
+        txn_manager.pending_statement_frame = None;
+        txn_manager.poisoned = false;
+        Ok(())
     }
 
     pub fn merge_additive_partitions(

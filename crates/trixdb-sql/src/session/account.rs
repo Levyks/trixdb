@@ -260,66 +260,14 @@ impl Session {
     /// stored on the session and are not handed to the next borrower; a
     /// streaming cursor keeps the snapshot it already opened.
     pub fn reset(&mut self) -> Result<(), DbError> {
-        self.repair_pending_statement()?;
-        self.txn_manager.txn_scope.check_usable()?;
-        // Outstanding streaming cursors own a pinned read view and a
-        // cancellation generation. Refuse reset while one is alive rather
-        // than silently transferring or invalidating it for the next
-        // borrower; the caller drops it and retries deterministically.
-        if self.open_streaming_cursors() > 0 {
-            return Err(DbError::Unsupported(
-                "cannot reset a session while a streaming cursor is open; close it first".into(),
-            ));
-        }
-        if std::sync::Arc::strong_count(&self.core.instrumentation) != 1 {
-            return Err(DbError::Unsupported(
-                "cannot reset a session while a cursor shares its instrumentation".into(),
-            ));
-        }
-        // A guard that was leaked rather than dropped is recovered here.
-        self.txn_manager.guard_scope = None;
-        self.rollback()?;
-        self.txn_manager.txn_scope.apply_event(trixdb_core::TxnEvent::Reset)?;
-        // Rebuild every mutable language/identity/display/last-result value
-        // from the immutable opening options: schema, zone, NLS formats,
-        // package, display params, MySQL user/system variables, autocommit,
-        // warning count, LAST_INSERT_ID and ROW_COUNT all return to open.
-        self.core.language = LanguageState::from_config(&self.config);
-        self.refresh_user_id();
+        self.core
+            .reset(&self.engine, &mut self.txn_manager, &self.config)?;
         self.definer_frames.clear();
-        self.core.block_cancel = None;
-        // `read_only` stays: it is a restriction the host put on this
-        // connection, not state a borrower may shed by resetting.
-        self.core.last_fault_row = None;
-        self.core.cancel_handle.reset_generation();
         self.clear_plan_caches();
-        let instrumentation = std::sync::Arc::get_mut(&mut self.core.instrumentation)
-            .expect("strong count checked before state mutation");
-        instrumentation.controls = crate::controls::PlanControls::default();
-        instrumentation.stats.reset();
         self.sequence_currval = trixdb_executor::seqproj::SequenceCurrval::new();
-        self.core.namespace_ensured = None;
-        self.txn_manager.pending_stat_churn.clear();
-        self.txn_manager.saved_stat_churn = None;
-        self.txn_manager.stat_savepoints.clear();
-        self.txn_manager.session_isolation = self.core.language.semantics().default_isolation;
-        self.txn_manager.txn_isolation = None;
-        self.txn_manager.txn_read_only = false;
-        self.core.temp_rows.clear();
         self.dbms_output = trixdb_dialect_oracle::plsql::DbmsOutputBuffer::new();
         self.function_output = Default::default();
-        self.txn_manager.txn_generation = 0;
-        self.txn_manager.scope_seq = 0;
-        self.txn_manager.ddl_private_txn = false;
-        self.txn_manager.batch_scope = None;
-        self.txn_manager.pending_statement_frame = None;
-        self.txn_manager.poisoned = false;
         Ok(())
-    }
-
-    /// Number of live streaming cursors registered on this session.
-    pub(crate) fn open_streaming_cursors(&self) -> usize {
-        self.core.cursor_registry.active()
     }
 
     pub(super) fn execute_account(
