@@ -77,3 +77,43 @@ fn index_statistics_columns_exist_and_are_null() {
     assert!(rows[0][2].is_null(), "distinct_keys honest NULL");
     assert!(rows[0][3].is_null(), "leaf_blocks honest NULL");
 }
+
+#[test]
+fn analyze_publishes_bounded_sample_metadata_and_histogram() {
+    let (engine, mut session) = fixture();
+    for id in 0..5_000i64 {
+        session
+            .execute("INSERT INTO t VALUES(?, ?)", &[Value::Int64(id), Value::Int64(id % 17)])
+            .unwrap();
+    }
+    session.commit().unwrap();
+    session
+        .execute("ANALYZE TABLE t COMPUTE STATISTICS", &[])
+        .unwrap();
+    let state = engine.catalog().pin();
+    let table = state.tables().next().expect("table exists");
+    let stats = state.statistics().get(table.id).expect("statistics published");
+    assert_eq!(stats.rows, 5_000);
+    assert_eq!(stats.definition_version, table.definition_version);
+    assert_eq!(stats.generation, state.generation());
+    assert!(stats.sample_seed != 0);
+    assert!(stats.total_bytes > 0);
+    assert!(stats.sampled_rows <= 4_096);
+    assert!(!stats.is_exact());
+    assert!(stats.confidence_bps() < 10_000);
+    let primary = stats
+        .columns
+        .get(&table.primary_key[0])
+        .expect("primary-key column stats");
+    assert!(!primary.histogram.is_empty());
+    assert!(primary.histogram.len() <= trixdb_catalog::HISTOGRAM_BUCKETS);
+    assert!(primary.min.is_some() && primary.max.is_some());
+
+    // Re-running on the same cut is reproducible.
+    session
+        .execute("ANALYZE TABLE t COMPUTE STATISTICS", &[])
+        .unwrap();
+    let again = state.statistics().get(table.id).unwrap();
+    assert_eq!(again.sample_seed, stats.sample_seed);
+    assert_eq!(again.sampled_rows, stats.sampled_rows);
+}

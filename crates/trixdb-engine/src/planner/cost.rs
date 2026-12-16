@@ -54,6 +54,132 @@ fn table_stats(
         .get_with_pending_churn(table_id, table_version, extra)
 }
 
+#[derive(Default)]
+struct ColumnBounds {
+    equality: Option<Vec<u8>>,
+    lower: Option<(Vec<u8>, bool)>,
+    upper: Option<(Vec<u8>, bool)>,
+}
+
+impl ColumnBounds {
+    fn lower(&mut self, key: Vec<u8>, inclusive: bool) {
+        match &mut self.lower {
+            Some((current, current_inclusive)) => {
+                if key > *current {
+                    *current = key;
+                    *current_inclusive = inclusive;
+                } else if key == *current {
+                    *current_inclusive = *current_inclusive && inclusive;
+                }
+            }
+            None => self.lower = Some((key, inclusive)),
+        }
+    }
+
+    fn upper(&mut self, key: Vec<u8>, inclusive: bool) {
+        match &mut self.upper {
+            Some((current, current_inclusive)) => {
+                if key < *current {
+                    *current = key;
+                    *current_inclusive = inclusive;
+                } else if key == *current {
+                    *current_inclusive = *current_inclusive && inclusive;
+                }
+            }
+            None => self.upper = Some((key, inclusive)),
+        }
+    }
+
+    fn record(&mut self, op: trixdb_ir::CompareOp, key: Vec<u8>) {
+        use trixdb_ir::CompareOp;
+        match op {
+            CompareOp::Eq => self.equality = Some(key),
+            CompareOp::Gt => self.lower(key, false),
+            CompareOp::GtEq => self.lower(key, true),
+            CompareOp::Lt => self.upper(key, false),
+            CompareOp::LtEq => self.upper(key, true),
+            CompareOp::NotEq => {}
+        }
+    }
+}
+
+fn canonical_key(data_type: &trixdb_core::DataType, value: &trixdb_core::Value) -> Option<Vec<u8>> {
+    let domain = trixdb_core::Domain::from_data_type(data_type).ok()?;
+    let canonical = trixdb_core::probe_domain_key(data_type, &domain, value)?;
+    Some(trixdb_catalog::ColumnStats::key_of(&canonical))
+}
+
+fn collect_predicate_bounds(
+    expr: ExprRef<'_>,
+    bounds: &mut std::collections::BTreeMap<usize, ColumnBounds>,
+) {
+    match expr.node() {
+        ExprKind::Binary {
+            left,
+            op: BinaryOp::And,
+            right,
+        } => {
+            collect_predicate_bounds(left, bounds);
+            collect_predicate_bounds(right, bounds);
+        }
+        ExprKind::Binary { left, op, right } => {
+            let Some(comparison) = op.comparison() else {
+                return;
+            };
+            match (left.node(), right.node()) {
+                (
+                    ExprKind::Column {
+                        index, data_type, ..
+                    },
+                    ExprKind::Literal(value),
+                ) => {
+                    if let Some(key) = canonical_key(data_type, value) {
+                        bounds.entry(*index).or_default().record(comparison, key);
+                    }
+                }
+                (
+                    ExprKind::Literal(value),
+                    ExprKind::Column {
+                        index, data_type, ..
+                    },
+                ) => {
+                    if let Some(key) = canonical_key(data_type, value) {
+                        bounds
+                            .entry(*index)
+                            .or_default()
+                            .record(comparison.flip(), key);
+                    }
+                }
+                _ => {}
+            }
+        }
+        ExprKind::Between {
+            expr: subject,
+            negated: false,
+            low,
+            high,
+        } => {
+            if let (
+                ExprKind::Column {
+                    index, data_type, ..
+                },
+                ExprKind::Literal(low),
+                ExprKind::Literal(high),
+            ) = (subject.node(), low.node(), high.node())
+            {
+                let entry = bounds.entry(*index).or_default();
+                if let Some(key) = canonical_key(data_type, low) {
+                    entry.record(trixdb_ir::CompareOp::GtEq, key);
+                }
+                if let Some(key) = canonical_key(data_type, high) {
+                    entry.record(trixdb_ir::CompareOp::LtEq, key);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
 fn estimate_scan(
     scan: &ScanNode,
     ctx: &ReadContext<'_, '_>,
@@ -63,24 +189,29 @@ fn estimate_scan(
     let mut rows = stats.rows;
     // A value that cannot be filled in fails the scan itself; no estimate here.
     let predicate = frame.option(&scan.predicate).ok()?;
-    let mut pending: Vec<ExprRef<'_>> = predicate.iter().map(BoundExpr::as_ref).collect();
-    while let Some(expr) = pending.pop() {
-        let ExprKind::Binary { left, op, right } = expr.node() else {
+    let mut bounds = std::collections::BTreeMap::new();
+    if let Some(predicate) = &predicate {
+        collect_predicate_bounds(predicate.as_ref(), &mut bounds);
+    }
+    for (column_index, column_bounds) in bounds {
+        let Some(column) = stats.columns.get(&column_index) else {
             continue;
         };
-        match (op, left.node(), right.node()) {
-            (BinaryOp::And, _, _) => pending.extend([left, right]),
-            (BinaryOp::Eq, ExprKind::Column { index, data_type, .. }, ExprKind::Literal(value))
-            | (BinaryOp::Eq, ExprKind::Literal(value), ExprKind::Column { index, data_type, .. }) => {
-                if let Some(column) = stats.columns.get(index) {
-                    let value = trixdb_core::Domain::from_data_type(data_type)
-                        .ok()
-                        .and_then(|domain| trixdb_core::probe_domain_key(data_type, &domain, value));
-                    rows = rows.min(column.equality_rows(stats.rows, value.as_ref()));
-                }
-            }
-            _ => {}
-        }
+        let estimate = match column_bounds.equality {
+            Some(key) => column.equality_rows_key(stats.rows, Some(&key)),
+            None => column.range_rows(
+                stats.rows,
+                column_bounds
+                    .lower
+                    .as_ref()
+                    .map(|(key, inclusive)| (key.as_slice(), *inclusive)),
+                column_bounds
+                    .upper
+                    .as_ref()
+                    .map(|(key, inclusive)| (key.as_slice(), *inclusive)),
+            ),
+        };
+        rows = rows.min(estimate);
     }
     Some(OuterEstimate {
         rows,
@@ -104,7 +235,12 @@ pub(super) fn prefer_hash(
     ) else {
         return false;
     };
-    if inner_stats.rows.saturating_mul(HASH_ROW_BYTES) > ctx.config.operator_budget_bytes / 2 {
+    let build_bytes = if inner_stats.total_bytes == 0 {
+        inner_stats.rows.saturating_mul(HASH_ROW_BYTES)
+    } else {
+        inner_stats.total_bytes
+    };
+    if build_bytes > ctx.config.operator_budget_bytes / 2 {
         return false;
     }
     let distinct = |stats: &trixdb_catalog::TableStats, column: usize| {

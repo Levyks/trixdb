@@ -24,7 +24,10 @@ pub use relation::{
     BoundRequest, ColumnFilter, RelationCursor, RelationHost, RelationRequest, RelationSubject,
     TriggerSummary, VirtualRelation,
 };
-pub use statistics::{COMMON_VALUES, ColumnStats, StatisticsStore, TableStats};
+pub use statistics::{
+    COMMON_VALUES, ColumnStats, HISTOGRAM_BUCKETS, HistogramBucket, SAMPLE_BYTES, SAMPLE_ROWS,
+    StatisticsStore, TableStats,
+};
 pub use upgrade::{
     CATALOG_MAJOR, CATALOG_MINOR, CatalogHeader, CatalogInspection, FeatureBits, inspect_catalog,
     tag_registry, upgrade_catalog_copy, UpgradeWriter,
