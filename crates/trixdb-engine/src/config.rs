@@ -200,6 +200,10 @@ impl crate::dialect::BindConfig for LanguageState {
     fn timestamp_format(&self) -> Option<&str> {
         self.timestamp_format.as_deref()
     }
+
+    fn capture_creation(&self) -> trixdb_catalog::CreationContext {
+        CreationContext::capture(self)
+    }
 }
 
 impl LanguageState {

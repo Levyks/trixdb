@@ -9,13 +9,11 @@ use trixdb_core::{DbError, Row, Value};
 use trixdb_storage::Transaction;
 
 use crate::catalog::TableDef;
-use crate::config::LanguageState;
 use crate::dml::{TableWriter, WriteEnv};
 use crate::expr::Binder;
 use trixdb_ir::expr::BoundExpr;
 use crate::ident::normalize_ident;
-use crate::dialect::object_name_parts;
-use crate::dialect::BindConfig as _;
+use crate::dialect::{BindConfig, object_name_parts};
 use crate::rowstore::{ConflictingRow, find_conflicting_row};
 use trixdb_rowstore::values::coerce_column;
 
@@ -34,7 +32,7 @@ pub(crate) enum Upsert {
 pub(crate) fn compile(
     insert: &Insert,
     table: &TableDef,
-    config: &LanguageState,
+    config: &dyn BindConfig,
     inputs: trixdb_frontend_support::bind::BindInputs<'_>,
 ) -> Result<Option<Upsert>, DbError> {
     if insert.on.is_none() && !insert.replace_into && !insert.ignore {
@@ -61,7 +59,7 @@ pub(crate) fn compile(
         .as_ref()
         .and_then(|alias| alias.row_alias.0.last())
         .and_then(|part| part.as_ident())
-        .map(|ident| normalize_ident(ident, config.dialect));
+        .map(|ident| normalize_ident(ident, config.dialect()));
     let existing = table.scope(None);
     let mut rejected = table.scope(Some(row_alias.unwrap_or_else(|| NEW_ROW.into())));
     for column in &mut rejected.columns {

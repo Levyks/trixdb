@@ -15,7 +15,6 @@
 //! [`trixdb_storage::SIGNAL_CHECK`]).
 
 use crate::CatalogScope;
-use crate::config::CreationContextExt as _;
 use std::collections::HashSet;
 use std::sync::Arc;
 
@@ -27,12 +26,10 @@ use trixdb_storage::{FrozenReadView, SIGNAL_CHECK, SIGNAL_PUBLISH, Transaction, 
 
 use trixdb_core::cancel::Cancel;
 use crate::catalog::{CatalogState, CheckDef, DeleteRule, ForeignKeyDef, TableDef};
-use crate::config::LanguageState;
 use crate::expr::Binder;
 use trixdb_ir::expr::BoundExpr;
 use crate::ident::normalize_ident;
-use crate::dialect::{object_name_parts, resolve_schema_name};
-use crate::dialect::BindConfig as _;
+use crate::dialect::{BindConfig, object_name_parts, resolve_schema_name};
 use trixdb_executor::{LocatedRow, partitions_for_scan, scan_table_rows};
 use trixdb_ir::access::AccessPath;
 
@@ -84,7 +81,7 @@ pub(crate) fn define(
     table: &mut TableDef,
     declared: Vec<Declared<'_>>,
     catalog: &CatalogState,
-    config: &LanguageState,
+    config: &dyn BindConfig,
     source: &str,
 ) -> Result<(), DbError> {
     let mut names: HashSet<String> = table.indexes.iter().map(|i| i.name.clone()).collect();
@@ -131,7 +128,7 @@ pub(crate) fn define(
                         &check.expr,
                         config,
                     ),
-                    creation: Some(crate::config::CreationContext::capture(config)),
+                    creation: Some(config.capture_creation()),
                     state: state.normalized(),
                 });
             }
@@ -157,9 +154,9 @@ fn validate_check(
     table: &TableDef,
     column: Option<usize>,
     expr: &Expr,
-    config: &LanguageState,
+    config: &dyn BindConfig,
 ) -> Result<(), DbError> {
-    let frontend = crate::dialect::Frontend::for_dialect(config.dialect);
+    let frontend = config.frontend();
     let mut failure = None;
     let _ = visit_expressions(expr, |node| {
         match node {
@@ -180,7 +177,7 @@ fn validate_check(
             _ => {}
         }
         if let (Some(column), Expr::Identifier(ident)) = (column, node) {
-            let referenced = normalize_ident(ident, config.dialect);
+            let referenced = normalize_ident(ident, config.dialect());
             if table
                 .column_index(&referenced)
                 .is_some_and(|slot| slot != column)
@@ -226,7 +223,7 @@ fn foreign_key(
     columns: Vec<usize>,
     key: &ForeignKeyConstraint,
     catalog: &CatalogState,
-    config: &LanguageState,
+    config: &dyn BindConfig,
 ) -> Result<ForeignKeyDef, DbError> {
     if key.on_update.is_some() || key.match_kind.is_some() || key.characteristics.is_some() {
         return Err(DbError::Unsupported(
@@ -268,7 +265,7 @@ fn foreign_key(
         key.referred_columns
             .iter()
             .map(|ident| {
-                let column = normalize_ident(ident, config.dialect);
+                let column = normalize_ident(ident, config.dialect());
                 parent
                     .column_index(&column)
                     .ok_or(DbError::ColumnNotFound(column))
@@ -449,12 +446,9 @@ fn bind_checks(
         .iter()
         .filter(|check| check.state.enabled)
         .map(|check| {
-            let config = check
-                .creation
-                .as_ref()
-                .unwrap_or(&table.creation)
-                .binding_config();
-            let mut binder = Binder::new(&[], &config, trixdb_frontend_support::bind::BindLayout::empty());
+            let creation = check.creation.as_ref().unwrap_or(&table.creation);
+            let config: &dyn BindConfig = creation;
+            let mut binder = Binder::new(&[], config, trixdb_frontend_support::bind::BindLayout::empty());
             let expr = config
                 .frontend()
                 .parse_scalar_expression(&check.expr_sql)
@@ -468,7 +462,7 @@ fn bind_checks(
                             table.qualified_name()
                         ),
                         &check.expr_sql,
-                        config.dialect,
+                        config.dialect(),
                         error,
                     )
                 })?;

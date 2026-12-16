@@ -10,7 +10,7 @@ use sqlparser::ast::{Expr, Query, SelectItem, SetExpr, Statement};
 use sqlparser::tokenizer::{Token, TokenWithSpan, Tokenizer};
 use trixdb_core::Dialect;
 
-use crate::config::LanguageState;
+use crate::dialect::BindConfig;
 use trixdb_frontend_support::bind::LineIndex;
 use crate::parser::parse_statement;
 
@@ -110,7 +110,7 @@ pub(crate) fn expression(
     source: &str,
     name: Option<&str>,
     expr: &Expr,
-    config: &LanguageState,
+    config: &dyn BindConfig,
 ) -> String {
     written_expression(source, name, expr, config).unwrap_or_else(|| expr.to_string())
 }
@@ -119,9 +119,9 @@ fn written_expression(
     source: &str,
     name: Option<&str>,
     expr: &Expr,
-    config: &LanguageState,
+    config: &dyn BindConfig,
 ) -> Option<String> {
-    let lexemes = lex(source, config.dialect)?;
+    let lexemes = lex(source, config.dialect())?;
     let from = anchor(&lexemes, name);
     let reads_back = |text: &str| {
         config.frontend().parse_scalar_expression(text).is_ok_and(|parsed| parsed == *expr)
@@ -210,6 +210,7 @@ fn unpinned(mut query: Query) -> Query {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::LanguageState;
 
     fn written(source: &str, name: Option<&str>, expr_sql: &str, config: &LanguageState) -> String {
         let expr = config.frontend().parse_scalar_expression(expr_sql).unwrap();

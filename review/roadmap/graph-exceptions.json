@@ -8,7 +8,7 @@
   "closure-forbidden": 0,
   "config-closure": 0,
   "c-backed-engine": 0,
-  "module-edge": 37,
+  "module-edge": 35,
   "module-external": 7,
   "scan-gap": 0,
   "unmapped-package": 0,
@@ -30,19 +30,6 @@
    "from": "constraints",
    "to": "catalog_scope",
    "sites": 1,
-   "files": [
-    "crates/trixdb-engine/src/constraints.rs"
-   ],
-   "owner_goal": "G12",
-   "removal_milestone": "G12 complete: session/config/security state is owned by engine and lower modules receive explicit parameters",
-   "reason": "rowstore -> engine"
-  },
-  {
-   "id": "module-edge:constraints->config",
-   "category": "module-edge",
-   "from": "constraints",
-   "to": "config",
-   "sites": 2,
    "files": [
     "crates/trixdb-engine/src/constraints.rs"
    ],
@@ -493,19 +480,6 @@
    "category": "module-edge",
    "from": "upsert",
    "to": "catalog_scope",
-   "sites": 1,
-   "files": [
-    "crates/trixdb-engine/src/upsert.rs"
-   ],
-   "owner_goal": "G12",
-   "removal_milestone": "G12 complete: session/config/security state is owned by engine and lower modules receive explicit parameters",
-   "reason": "executor -> engine"
-  },
-  {
-   "id": "module-edge:upsert->config",
-   "category": "module-edge",
-   "from": "upsert",
-   "to": "config",
    "sites": 1,
    "files": [
     "crates/trixdb-engine/src/upsert.rs"

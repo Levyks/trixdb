@@ -39,6 +39,89 @@ pub trait BindConfig {
     fn user_variable(&self, name: &str) -> trixdb_core::Value;
     fn date_format(&self) -> Option<&str>;
     fn timestamp_format(&self) -> Option<&str>;
+    fn capture_creation(&self) -> trixdb_catalog::CreationContext;
+}
+
+impl BindConfig for trixdb_catalog::CreationContext {
+    fn frontend(&self) -> Frontend {
+        Frontend::for_dialect(self.dialect)
+    }
+
+    fn dialect(&self) -> Dialect {
+        self.dialect
+    }
+
+    fn semantics(&self) -> DialectSemantics {
+        Frontend::for_dialect(self.dialect).semantics()
+    }
+
+    fn offset_at(&self, utc_micros: i64) -> i16 {
+        self.settings
+            .time_zone_region
+            .as_deref()
+            .and_then(|region| trixdb_ir::zone::region_offset_minutes(region, utc_micros))
+            .unwrap_or(self.settings.time_zone_minutes)
+    }
+
+    fn time_zone_minutes(&self) -> i16 {
+        self.settings.time_zone_minutes
+    }
+
+    fn time_zone_region(&self) -> Option<&str> {
+        self.settings.time_zone_region.as_deref()
+    }
+
+    fn last_insert_id(&self) -> u64 {
+        0
+    }
+
+    fn row_count(&self) -> i64 {
+        -1
+    }
+
+    fn user(&self) -> &str {
+        &self.schema
+    }
+
+    fn user_id(&self) -> u64 {
+        0
+    }
+
+    fn schema(&self) -> &str {
+        &self.schema
+    }
+
+    fn empty_string_as_null(&self) -> bool {
+        self.empty_string_as_null
+    }
+
+    fn system_variable(&self, name: &str) -> Result<trixdb_core::Value, trixdb_core::DbError> {
+        let assigned = std::collections::BTreeMap::new();
+        trixdb_dialect_mysql::variables::system_variable(
+            &trixdb_dialect_mysql::variables::SessionValues {
+                assigned: &assigned,
+                autocommit: false,
+                last_insert_id: 0,
+            },
+            name,
+        )
+    }
+
+    fn user_variable(&self, _name: &str) -> trixdb_core::Value {
+        trixdb_core::Value::Null
+    }
+
+    fn date_format(&self) -> Option<&str> {
+        self.settings.date_format.as_deref()
+    }
+
+    fn timestamp_format(&self) -> Option<&str> {
+        self.settings.timestamp_format.as_deref()
+    }
+
+    fn capture_creation(&self) -> trixdb_catalog::CreationContext {
+        self.clone()
+    }
 }
 
 /// Closed dispatch over the supported SQL frontends (G14.B).
