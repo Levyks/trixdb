@@ -2,7 +2,8 @@
 //! pipelines, chunk-boundary correctness, index scan streaming.
 
 use trixdb_core::Value;
-use trixdb_sql::{Engine, Execution, SessionConfig, prepared::Outcome};
+use trixdb_engine::result::{Execution};
+use trixdb_sql::{Engine, SessionConfig, prepared::Outcome};
 
 fn fixture(rows: i64) -> (Engine, trixdb_sql::Session) {
     let engine = Engine::in_memory().unwrap();
@@ -56,7 +57,7 @@ fn limit_one_reads_bounded_prefix() {
                 while cursor.next_row().unwrap().is_some() {}
             }
             Ok(result) => {
-                let trixdb_sql::Outcome::Rows(mut cursor) = result.outcome else {
+                let trixdb_engine::result::Outcome::Rows(mut cursor) = result.outcome else {
                     panic!("expected rows");
                 };
                 while cursor.next_row().unwrap().is_some() {}

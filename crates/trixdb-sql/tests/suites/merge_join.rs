@@ -5,7 +5,8 @@
 
 use trixdb_core::Value;
 use trixdb_sql::controls::PlanControls;
-use trixdb_sql::{Engine, Execution, SessionConfig, prepared::Outcome};
+use trixdb_engine::result::{Execution};
+use trixdb_sql::{Engine, SessionConfig, prepared::Outcome};
 
 fn rows_of(result: Execution) -> Vec<trixdb_core::Row> {
     match result.outcome {

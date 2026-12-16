@@ -9,7 +9,8 @@ use trixdb_core::{ColumnMeta, DbError, Row, Value};
 use trixdb_dialect_oracle::plsql::{
     DbmsOutputBuffer, PlsqlHost, PlsqlOutBind, VarValue, execute_block_with_host,
 };
-use trixdb_sql::{Engine, Outcome, Session, SessionConfig};
+use trixdb_engine::result::{Outcome};
+use trixdb_sql::{Engine, Session, SessionConfig};
 
 struct SessionHost<'a> {
     session: &'a mut Session,

@@ -14,6 +14,7 @@ pub mod bind_config;
 pub mod compiler;
 pub mod cursor;
 pub mod effects;
+pub mod plsql;
 pub mod profile;
 pub mod query;
 pub mod scope;
@@ -25,6 +26,7 @@ pub use compiler::{
     BindType, CatalogRead, CompileInput, Compiler, Program, ResolutionContext, Source,
 };
 pub use cursor::HostCursor;
+pub use plsql::{PlsqlOutBind, VarValue};
 pub use effects::Effects;
 pub use profile::{
     AccessAction, AccessPlan, AccessTarget, Command, DialectPolicy, DialectPolicyOp,

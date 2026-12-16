@@ -268,7 +268,7 @@ fn cursor_close_and_drop_release_without_error() {
     drop(cursor);
     // Session remains fully usable.
     let result = session.execute("SELECT COUNT(*) FROM s", &[]).unwrap();
-    let trixdb_sql::Outcome::Rows(rows) = result.outcome else {
+    let trixdb_engine::result::Outcome::Rows(rows) = result.outcome else {
         panic!()
     };
     assert_eq!(rows.into_rows().unwrap()[0].values[0], Value::Int64(200));
@@ -279,7 +279,7 @@ fn streaming_matches_one_shot_execution_content() {
     let mut session = fixture();
     // One-shot embedded execution materializes internally Ã¢â‚¬â€ the content must
     // be identical to the streaming cursor's.
-    let trixdb_sql::Outcome::Rows(rows) = session
+    let trixdb_engine::result::Outcome::Rows(rows) = session
         .execute("SELECT id, v FROM s ORDER BY id", &[])
         .unwrap()
         .outcome
@@ -309,7 +309,7 @@ fn cursor_survives_rollback_of_later_work() {
     }
     assert_eq!(rest, expected_rows()[10..]);
     // The table itself must be intact after the rollback too.
-    let trixdb_sql::Outcome::Rows(rows) = session
+    let trixdb_engine::result::Outcome::Rows(rows) = session
         .execute("SELECT COUNT(*) FROM s", &[])
         .unwrap()
         .outcome

@@ -52,7 +52,7 @@ fn setup() -> Engine {
 
 fn exec(session: &mut trixdb_sql::Session, sql: &str) -> u64 {
     match session.execute(sql, &[]).unwrap().outcome {
-        trixdb_sql::Outcome::Mutation(mutation) => mutation.affected,
+        trixdb_engine::result::Outcome::Mutation(mutation) => mutation.affected,
         other => panic!("unexpected result: {other:?}"),
     }
 }

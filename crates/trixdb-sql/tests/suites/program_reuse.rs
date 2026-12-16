@@ -5,7 +5,8 @@
 
 use trixdb_core::Value;
 use trixdb_sql::controls::PlanControls;
-use trixdb_sql::{Engine, Outcome, Session, SessionConfig};
+use trixdb_engine::result::{Outcome};
+use trixdb_sql::{Engine, Session, SessionConfig};
 
 fn rows(session: &mut Session, sql: &str, binds: &[Value]) -> Vec<Vec<Value>> {
     let result = session.execute(sql, binds).unwrap();

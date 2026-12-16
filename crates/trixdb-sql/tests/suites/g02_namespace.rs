@@ -65,7 +65,7 @@ fn ids(session: &mut Session, sql: &str) -> Vec<i64> {
         .collect()
 }
 
-fn changed(e: &trixdb_sql::Execution) -> u64 {
+fn changed(e: &trixdb_engine::result::Execution) -> u64 {
     match &e.outcome {
         trixdb_sql::prepared::Outcome::Mutation(m) => m.affected,
         other => panic!("{other:?}"),

@@ -27,9 +27,8 @@ use trixdb_core::cancel::{Cancel, CancelSignal};
 use trixdb_core::stage::{self, Stage};
 use trixdb_core::{DbError, Fault, FaultContext, Phase};
 use trixdb_engine::cursor::FetchLimits;
-use trixdb_sql::{
-    Engine, MutationResult, Outcome, Prepared, Session, SessionConfig, SessionStatus,
-};
+use trixdb_engine::result::{MutationResult, Outcome, SessionStatus};
+use trixdb_sql::{Engine, Prepared, Session, SessionConfig};
 
 use crate::convert::{ResultMode, RowEncoder, param_value, wire_error, wire_fault};
 
@@ -540,7 +539,7 @@ fn execute_current(
     sql: &str,
     prepared: &Prepared,
     binds: &[trixdb_core::Value],
-) -> Result<(trixdb_sql::StatementExecution, Option<Prepared>), DbError> {
+) -> Result<(trixdb_engine::result::Execution, Option<Prepared>), DbError> {
     match session.execute_prepared(prepared, binds) {
         Err(DbError::StaleStatement(trixdb_core::StaleReason::CatalogChanged { .. })) => {
             let refreshed = session.prepare(sql)?;

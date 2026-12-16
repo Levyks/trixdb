@@ -21,7 +21,7 @@ use tnswire::contract::{BackendSession, Input, Reply, Request, Statement};
 use tnswire::error::Error;
 use tnswire::runtime::{AsyncJoinHandle, AsyncRuntime};
 use tnswire::wire::ColumnMeta;
-use trixdb_sql::Outcome;
+use trixdb_engine::result::Outcome;
 
 use crate::Result;
 use crate::backend::{CancelClaims, TrixdbBackend, TrixdbLimits, execute_batch_cached};

@@ -60,7 +60,7 @@ fn canonical_row(row: &[Value]) -> String {
 fn run_statement(session: &mut Session, sql: &str, ordered: bool) -> Outcome {
     match session.execute(sql, &[]) {
         Ok(result) => match result.outcome {
-            trixdb_sql::Outcome::Rows(_) => {
+            trixdb_engine::result::Outcome::Rows(_) => {
                 let (schema, rows) = rows_and_schema(result);
                 let mut encoded: Vec<String> = rows.iter().map(|row| canonical_row(row)).collect();
                 if !ordered {

@@ -9,7 +9,8 @@
 use std::time::{Duration, Instant};
 
 use trixdb_core::{DbError, Value};
-use trixdb_sql::{Engine, Outcome, Session, SessionConfig};
+use trixdb_engine::result::{Outcome};
+use trixdb_sql::{Engine, Session, SessionConfig};
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();

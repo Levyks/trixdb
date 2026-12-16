@@ -3,7 +3,8 @@
 //! general keyed path.
 
 use trixdb_core::Value;
-use trixdb_sql::{Engine, Execution, SessionConfig, prepared::Outcome};
+use trixdb_engine::result::{Execution};
+use trixdb_sql::{Engine, SessionConfig, prepared::Outcome};
 
 fn rows(result: Execution) -> Vec<trixdb_core::Row> {
     match result.outcome {

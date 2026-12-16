@@ -29,7 +29,7 @@ fn run(session: &mut Session, sql: &str) {
 fn fail(session: &mut Session, sql: &str) -> DbError {
     match session.execute(sql, &[]) {
         Ok(execution) => match execution.outcome {
-            trixdb_sql::Outcome::Rows(cursor) => match cursor.into_rows() {
+            trixdb_engine::result::Outcome::Rows(cursor) => match cursor.into_rows() {
                 Ok(_) => panic!("{sql}: succeeded"),
                 Err(error) => error,
             },

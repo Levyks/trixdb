@@ -60,7 +60,7 @@ fn frontend_query_zero_rows_and_affected_counts() {
         .unwrap()
         .outcome
     {
-        trixdb_sql::Outcome::Mutation(m) => m.affected,
+        trixdb_engine::result::Outcome::Mutation(m) => m.affected,
         other => panic!("expected affected, got {other:?}"),
     };
     assert_eq!(updated, 0);

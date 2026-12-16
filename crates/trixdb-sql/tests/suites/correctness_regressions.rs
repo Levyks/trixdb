@@ -1,5 +1,6 @@
 use trixdb_core::{DataType, DbError, Value};
-use trixdb_sql::{Engine, EngineOptions, Execution, SessionConfig, prepared::Outcome};
+use trixdb_engine::result::{Execution};
+use trixdb_sql::{Engine, EngineOptions, SessionConfig, prepared::Outcome};
 
 fn engine() -> Engine {
     Engine::in_memory().unwrap()

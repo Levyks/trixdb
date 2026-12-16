@@ -216,7 +216,7 @@ fn execute_many_atomic_success() {
     let result = session.execute_many(&stmt, &rows).unwrap();
     assert_eq!(result.affected, 3);
     let check = session.execute("SELECT COUNT(*) FROM items", &[]).unwrap();
-    let trixdb_sql::Outcome::Rows(mut rows_result) = check.outcome else {
+    let trixdb_engine::result::Outcome::Rows(mut rows_result) = check.outcome else {
         panic!("expected rows");
     };
     assert_eq!(
@@ -254,7 +254,7 @@ fn execute_many_failure_undoes_everything() {
     assert_eq!(failure.row, 1, "zero-based failing row index");
     // Nothing applied: row 10 must not exist.
     let check = session.execute("SELECT COUNT(*) FROM items", &[]).unwrap();
-    let trixdb_sql::Outcome::Rows(mut rows_result) = check.outcome else {
+    let trixdb_engine::result::Outcome::Rows(mut rows_result) = check.outcome else {
         panic!("expected rows");
     };
     assert_eq!(

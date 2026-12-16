@@ -62,12 +62,7 @@ pub use trixdb_ir::{EvalCtx, RuntimeSlotFrame, Validity};
 /// One OUT value of a procedural block, with the session's cursor type.
 pub type VarValue = trixdb_dialect_oracle::plsql::VarValue<trixdb_engine::cursor::QueryCursor>;
 pub use config::{EngineOptions, LanguageState, SessionConfig, SpillPolicy};
-pub use prepared::{
-    BatchFailure, BatchMode, BindKind, BoundParam, Description, Execution,
-    Execution as StatementExecution, MutationResult, Outcome,
-    ParameterMeta, Prepared, ResultColumn, SessionStatus, StatementKind,
-    StatementRef,
-};
+pub use prepared::{Prepared, StatementRef};
 pub use session::prepared::validate_bound_params;
 pub use session::{Engine, IsolationLevel, Session, SweepReport};
 pub use trixdb_core::cancel::{Cancel, CancelHandle, CancelSignal};

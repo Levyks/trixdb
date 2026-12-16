@@ -1,5 +1,6 @@
 use trixdb_core::Value;
-use trixdb_sql::{Engine, Execution, SessionConfig, prepared::Outcome};
+use trixdb_engine::result::{Execution};
+use trixdb_sql::{Engine, SessionConfig, prepared::Outcome};
 
 fn row_values(result: Execution) -> Vec<Vec<Value>> {
     let Outcome::Rows(mut rows) = result.outcome else {

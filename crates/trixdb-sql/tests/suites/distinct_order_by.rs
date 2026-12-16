@@ -5,7 +5,8 @@
 //! `SELECT DISTINCT t.a, t.b ... ORDER BY t.b` (Hibernate pagination idiom).
 
 use trixdb_core::Value;
-use trixdb_sql::{Engine, Execution, SessionConfig, prepared::Outcome};
+use trixdb_engine::result::{Execution};
+use trixdb_sql::{Engine, SessionConfig, prepared::Outcome};
 
 fn fixture() -> trixdb_sql::Session {
     let engine = Engine::in_memory().unwrap();

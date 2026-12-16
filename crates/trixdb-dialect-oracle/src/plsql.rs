@@ -8,7 +8,7 @@
 use std::any::Any;
 use std::collections::VecDeque;
 
-use trixdb_core::{ColumnMeta, DbError, Row, Value};
+use trixdb_core::{ColumnMeta, DbError, Row};
 pub use trixdb_compiler_port::HostCursor;
 
 /// A cursor over rows already read, for a host without streaming cursors.
@@ -150,31 +150,7 @@ pub struct TriggerHeader {
     pub body: String,
 }
 
-/// A variable value during block execution. Cursor values hold the streaming
-/// query cursor produced by OPEN FOR; `C` is the cursor as its holder knows it.
-pub enum VarValue<C = Box<dyn HostCursor>> {
-    Null,
-    Scalar(Value),
-    Cursor(C),
-}
-
-impl<C> std::fmt::Debug for VarValue<C> {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            VarValue::Null => write!(f, "Null"),
-            VarValue::Scalar(v) => write!(f, "Scalar({v:?})"),
-            VarValue::Cursor(_) => write!(f, "Cursor(..)"),
-        }
-    }
-}
-
-/// One out-bind produced by the block, keyed by its 1-based positional or
-/// named bind label exactly as the client sent it.
-#[derive(Debug)]
-pub struct PlsqlOutBind<C = Box<dyn HostCursor>> {
-    pub label: String,
-    pub value: VarValue<C>,
-}
+pub use trixdb_compiler_port::{PlsqlOutBind, VarValue};
 
 pub use staged::{DbmsOutputBuffer, PlsqlHost, execute_block_with_host, try_dbms_metadata_get_ddl};
 

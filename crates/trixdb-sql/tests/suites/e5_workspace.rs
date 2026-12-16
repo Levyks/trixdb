@@ -192,7 +192,7 @@ fn in_subquery_respects_operator_budget() {
         )
         .unwrap()
         .outcome;
-    let trixdb_sql::Outcome::Rows(cursor) = outcome else {
+    let trixdb_engine::result::Outcome::Rows(cursor) = outcome else {
         panic!("expected streaming rows cursor");
     };
     let err = cursor.into_rows().unwrap_err();

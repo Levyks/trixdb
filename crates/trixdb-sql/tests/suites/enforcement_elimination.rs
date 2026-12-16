@@ -56,9 +56,9 @@ fn fixture() -> trixdb_sql::Session {
     session
 }
 
-fn scalar(execution: trixdb_sql::Execution) -> Value {
+fn scalar(execution: trixdb_engine::result::Execution) -> Value {
     match execution.outcome {
-        trixdb_sql::Outcome::Rows(rows) => rows.into_rows().unwrap()[0].values[0].clone(),
+        trixdb_engine::result::Outcome::Rows(rows) => rows.into_rows().unwrap()[0].values[0].clone(),
         other => panic!("expected rows, got {other:?}"),
     }
 }
@@ -125,7 +125,7 @@ fn eliminated_filter_still_correct_under_projection() {
             &[],
         )
         .unwrap();
-    let trixdb_sql::Outcome::Rows(rows) = result.outcome else {
+    let trixdb_engine::result::Outcome::Rows(rows) = result.outcome else {
         panic!()
     };
     let ids: Vec<Value> = rows

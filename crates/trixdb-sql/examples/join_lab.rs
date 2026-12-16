@@ -9,7 +9,8 @@
 
 use std::time::Instant;
 use trixdb_core::Value;
-use trixdb_sql::{Engine, Outcome, PlanControls, Session, SessionConfig};
+use trixdb_engine::result::{Outcome};
+use trixdb_sql::{Engine, PlanControls, Session, SessionConfig};
 
 const SQL: &str = "SELECT COUNT(*) FROM bench_accounts a JOIN bench_audit t \
                    ON t.account_id = a.id WHERE a.branch = $1";

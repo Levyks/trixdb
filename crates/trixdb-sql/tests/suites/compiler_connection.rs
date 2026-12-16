@@ -6,7 +6,8 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use trixdb_compiler_port::{CompileInput, Compiler, Program};
 use trixdb_core::{DbError, Fault, FaultContext, Phase, Value};
 use trixdb_sql::compiler::SqlCompiler;
-use trixdb_sql::{Engine, Outcome, SessionConfig};
+use trixdb_engine::result::{Outcome};
+use trixdb_sql::{Engine, SessionConfig};
 
 struct CountingCompiler {
     inner: SqlCompiler,

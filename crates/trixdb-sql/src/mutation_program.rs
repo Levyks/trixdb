@@ -160,7 +160,17 @@ impl WriteProgramSlot {
         config: &dyn BindConfig,
         compile: &mut dyn FnMut(bool) -> Result<(CompiledWriteProgram, bool), DbError>,
     ) -> Result<Arc<WriteProgram>, DbError> {
-        let bind = crate::prepared::ContextFingerprint::from_config(config).to_bind_key();
+        let bind = crate::prepared::ContextFingerprint::from_parts(
+            config.dialect(),
+            config.schema().to_string(),
+            config.empty_string_as_null(),
+            config.date_format().map(str::to_string),
+            config.timestamp_format().map(str::to_string),
+            config.time_zone_minutes(),
+            config.time_zone_region().map(str::to_string),
+            config.routine_package().map(str::to_string),
+        )
+        .to_bind_key();
         let generation = catalog.generation();
         let known = {
             let cached = self.0.lock().unwrap_or_else(|e| e.into_inner());

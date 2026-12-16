@@ -12,7 +12,8 @@
 use std::path::PathBuf;
 
 use trixdb_core::{ColumnMeta, DbError, Value};
-use trixdb_sql::{Engine, EngineOptions, Execution, Outcome, Session, SessionConfig};
+use trixdb_engine::result::{Execution, Outcome};
+use trixdb_sql::{Engine, EngineOptions, Session, SessionConfig};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Backend {

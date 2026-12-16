@@ -5,7 +5,8 @@
 use std::collections::HashSet;
 
 use trixdb_core::Value;
-use trixdb_sql::{Engine, Outcome, Session, SessionConfig};
+use trixdb_engine::result::{Outcome};
+use trixdb_sql::{Engine, Session, SessionConfig};
 
 fn text(value: &Value) -> String {
     match value {

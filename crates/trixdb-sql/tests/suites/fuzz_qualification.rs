@@ -17,10 +17,8 @@ use trixdb_sql::catalog_codec::{
 };
 use trixdb_sql::keyutil::{decode_canonical_key_component, decode_exact_key_component};
 use trixdb_engine::cursor::FetchLimits;
-use trixdb_sql::{
-    Engine, Outcome, Session, SessionConfig, classify_for_guard, enforce_guard_sql,
-    is_plsql_block, is_program_unit_ddl, parse_statement, split_statements, validate_bound_params,
-};
+use trixdb_engine::result::{Outcome};
+use trixdb_sql::{Engine, Session, SessionConfig, classify_for_guard, enforce_guard_sql, is_plsql_block, is_program_unit_ddl, parse_statement, split_statements, validate_bound_params};
 use trixdb_storage::key_codec::{
     RawV2Row, decode_row, decode_row_v2_complement_into, encode_key_component, encode_row,
     row_column_count,
@@ -462,7 +460,7 @@ fn bind_validation_plans_and_expressions_never_panic_on_fuzzed_inputs() {
                 &args
                     .iter()
                     .cloned()
-                    .map(trixdb_sql::BoundParam::value)
+                    .map(trixdb_engine::result::BoundParam::value)
                     .collect::<Vec<_>>(),
             );
             if let Ok(execution) = session.execute_prepared(stmt, &args)

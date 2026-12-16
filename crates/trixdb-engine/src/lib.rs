@@ -19,6 +19,7 @@ pub mod dialect;
 pub mod dml;
 pub mod expr;
 pub mod password;
+pub mod result;
 pub mod rowstore;
 pub mod trigger;
 pub mod upsert;

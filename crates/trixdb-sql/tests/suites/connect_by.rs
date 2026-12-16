@@ -5,7 +5,8 @@
 //! it, and the `LEVEL <= n` row-generator idiom over DUAL.
 
 use trixdb_core::Value;
-use trixdb_sql::{Engine, Execution, SessionConfig, prepared::Outcome};
+use trixdb_engine::result::{Execution};
+use trixdb_sql::{Engine, SessionConfig, prepared::Outcome};
 
 fn fixture() -> trixdb_sql::Session {
     let engine = Engine::in_memory().unwrap();
