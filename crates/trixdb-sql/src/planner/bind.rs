@@ -63,6 +63,9 @@ struct ScanSelectionMode {
     owns_selection: bool,
     needs_rownum: bool,
     desc_order_hint: bool,
+    /// The selection applies to the rows of a `CONNECT BY`, not to the scans
+    /// feeding it, so no filter is pushed into them.
+    below_hierarchy: bool,
 }
 
 fn normalize_derived_column_name(name: &str, _dialect: Dialect) -> String {
@@ -832,6 +835,7 @@ fn bind_select<'t>(
                     owns_selection: simple_owns_selection,
                     needs_rownum: simple_needs_rownum,
                     desc_order_hint: desc_order_hint && simple_table,
+                    below_hierarchy: !select.connect_by.is_empty(),
                 },
                 column_usage,
             )?
@@ -1594,6 +1598,7 @@ fn bind_table_with_joins<'t>(
                 owns_selection: false,
                 needs_rownum: false,
                 desc_order_hint: false,
+                below_hierarchy: mode.below_hierarchy,
             },
             column_usage,
         )?
@@ -2291,6 +2296,7 @@ fn bind_table_factor<'t>(
         // beneath it.
         let mut filters = Vec::new();
         if !mode.needs_rownum
+            && !mode.below_hierarchy
             && let Some(filter) = &bound_filter
         {
             pushable_filters(filter, &columns, &mut filters);

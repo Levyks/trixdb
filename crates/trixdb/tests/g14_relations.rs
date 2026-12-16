@@ -69,4 +69,15 @@ fn pushed_columns_and_filters_match_an_unpushed_scan() {
     );
     assert_eq!(all.len(), 2);
     assert!(all.iter().all(|row| row[1] == text("TABLE")));
+
+    // A hierarchical query filters after the walk, not beneath it.
+    assert_eq!(
+        rows(
+            &mut s,
+            "SELECT table_name FROM user_tables WHERE table_name = 'B' \
+             START WITH table_name = 'A' \
+             CONNECT BY PRIOR table_name = 'A' AND table_name = 'B'"
+        ),
+        vec![vec![text("B")]]
+    );
 }
