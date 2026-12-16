@@ -129,8 +129,9 @@ Never overwrite a committed result: the tool refuses an existing `--out`.
   null with a hook note when the stage counter did not increment on a path that did decode rows.
   `stage-profile` counters (`decoded_columns`, `rejected_rows`, `flushes`, `waits`, `stages`, `events`) require
   `--features instrument`; Session `PlanStats` (`counters.plan`, compile/fallback/variant fields) also require it.
-  `visited_cells`, `applied_bytes` and `publication_lock_duration_ns` have no production counter yet and stay null with
-  the exact hook request (owner B production hooks needed).
+  `publication_lock_duration_ns` is the `Stage::Publication` span (time holding the publication lock after
+  acquisition) in instrumented builds. `visited_cells` and `applied_bytes` have no production counter yet and stay
+  null with the exact hook request (owner B production hooks needed).
 * `grid`: a record per grid point (`ran`, `not_selected`, `skipped` with reason, `failed`). `unavailable`: layer/workload
   combinations that cannot run, with the exact hook needed.
 

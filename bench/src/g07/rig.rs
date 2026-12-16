@@ -469,6 +469,12 @@ pub fn to_sample(d: Descriptor, r: RunResult) -> Sample {
     let flushes = stage_enabled.then(|| {
         r.stages.iter().find(|p| p.phase == "Sync").map(|p| p.calls).unwrap_or(0)
     });
+    // Stage::Publication is entered after acquiring the publication write
+    // lock and dropped while that lock is still held, so its span is the
+    // lock-held duration (not the lock acquisition wait).
+    let publication_lock_duration_ns = stage_enabled.then(|| {
+        r.stages.iter().find(|p| p.phase == "Publication").map(|p| p.nanos).unwrap_or(0)
+    });
     let waits = stage_enabled.then(|| {
         let mut map = BTreeMap::new();
         for stage in ["QueueWait", "ReadGateWait"] {
@@ -500,7 +506,6 @@ pub fn to_sample(d: Descriptor, r: RunResult) -> Sample {
     });
     let visited_cells: Option<u64> = None;
     let applied_bytes: Option<u64> = None;
-    let publication_lock_duration_ns: Option<u64> = None;
     if visited_cells.is_none() {
         unavailable.insert(
             "counters.visited_cells".into(),
@@ -557,10 +562,12 @@ pub fn to_sample(d: Descriptor, r: RunResult) -> Sample {
         "counters.applied_bytes".into(),
         "trixdb-storage CommitMetrics does not expose bytes applied to the KV backend (only keys-cloned bytes); hook request: count applied key+value bytes in the commit coordinator".into(),
     );
-    unavailable.insert(
-        "counters.publication_lock_duration_ns".into(),
-        "publication write-lock acquisition is not timed (Stage::Publication starts after the lock is acquired); hook request: record publication.write() lock wait in the commit coordinator".into(),
-    );
+    if publication_lock_duration_ns.is_none() {
+        unavailable.insert(
+            "counters.publication_lock_duration_ns".into(),
+            "stage-profile feature is off (Stage::Publication records publication-lock-held duration when enabled); lock acquisition wait is not timed (hook request: record publication.write() acquisition in the commit coordinator)".into(),
+        );
+    }
     let stmt = r.extras.iter().filter_map(|e| e.stmt.as_ref()).fold(None::<StmtSections>, |acc, s| {
         let mut a = acc.unwrap_or(StmtSections { entry_nanos: 0, plan_nanos: 0, exec_nanos: 0, close_nanos: 0, statements: 0 });
         a.entry_nanos += s.entry_nanos;
