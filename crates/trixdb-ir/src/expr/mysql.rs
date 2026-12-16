@@ -3,7 +3,7 @@
 use chrono::{DateTime, Months, NaiveDateTime};
 use trixdb_core::{DbError, Row, Value};
 
-use super::BoundExpr;
+use super::ExprList;
 use super::coerce::{value_to_i64, value_to_timestamp_micros};
 use crate::value::value_to_display_string;
 
@@ -178,7 +178,7 @@ fn swap_time(bytes: &[u8], to_binary: bool) -> Vec<u8> {
 
 pub(super) fn eval(
     func: MySqlFunc,
-    args: &[BoundExpr],
+    args: ExprList<'_>,
     row: &Row,
     ctx: &crate::EvalCtx<'_>,
 ) -> Result<Value, DbError> {
