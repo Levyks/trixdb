@@ -4,7 +4,7 @@
 
 use trixdb_catalog::{IndexDef, TableDef};
 use trixdb_catalog::catalog::scan_partitions_visible;
-use trixdb_core::{DbError, PartitionId, PartitionMeta, Value};
+use trixdb_core::{DataType, DbError, PartitionId, PartitionMeta, Value};
 use trixdb_ir::CompareOp;
 use trixdb_ir::access::{AccessPath, KeyBound};
 use trixdb_ir::controls::PlanInstrumentation;
