@@ -1755,10 +1755,10 @@ fn join_order_plan<'a>(
             }
         }
     }
-    let estimate = |mask: u32, local: &[usize], local_predicates: &[(Vec<usize>, u128)]| -> u128 {
+    let estimate = |mask: u64, local: &[usize], local_predicates: &[(Vec<usize>, u128)]| -> u128 {
         let mut rows: u128 = 1;
         for (bit, &factor) in local.iter().enumerate() {
-            if mask & (1 << bit) != 0 {
+            if mask & (1u64 << bit) != 0 {
                 rows = rows.saturating_mul(u128::from(factors[factor].stats.rows));
                 if rows == 0 {
                     return 0;
@@ -1766,7 +1766,7 @@ fn join_order_plan<'a>(
             }
         }
         for (refs, divisor) in local_predicates {
-            if refs.iter().all(|bit| mask & (1 << bit) != 0) {
+            if refs.iter().all(|bit| mask & (1u64 << bit) != 0) {
                 rows = (rows / (*divisor).max(1)).max(1);
             }
         }
@@ -1810,22 +1810,22 @@ fn join_order_plan<'a>(
             let count = 1usize << component.len();
             let mut dp: Vec<Option<(u128, Vec<usize>)>> = vec![None; count];
             for bit in 0..component.len() {
-                let mask = 1u32 << bit;
+                let mask = 1u64 << bit;
                 let rows = estimate(mask, &component, &local_predicates);
-                dp[1usize << bit] = Some((rows, vec![bit]));
+                dp[(1u64 << bit) as usize] = Some((rows, vec![bit]));
             }
-            for mask in 1u32..count as u32 {
+            for mask in 1u64..count as u64 {
                 let Some((cost, order_so_far)) = dp[mask as usize].clone() else {
                     continue;
                 };
                 for next in 0..component.len() {
-                    if mask & (1 << next) != 0 {
+                    if mask & (1u64 << next) != 0 {
                         continue;
                     }
                     let has_edge = predicates.iter().any(|predicate| {
                         predicate.factors.contains(&component[next])
                             && predicate.factors.iter().any(|factor| {
-                                mask & (1
+                                mask & (1u64
                                     << component
                                         .iter()
                                         .position(|member| member == factor)
@@ -1836,7 +1836,7 @@ fn join_order_plan<'a>(
                     if !has_edge {
                         continue;
                     }
-                    let new_mask = mask | (1u32 << next);
+                    let new_mask = mask | (1u64 << next);
                     let rows = estimate(new_mask, &component, &local_predicates);
                     let leaf_rows = factors[component[next]].stats.rows as u128;
                     let new_cost = cost.saturating_add(rows).saturating_add(leaf_rows);
@@ -1865,7 +1865,7 @@ fn join_order_plan<'a>(
             chosen
         } else {
             let mut remaining: Vec<usize> = component.clone();
-            let mut mask = 0u32;
+            let mut mask = 0u64;
             let start = remaining
                 .iter()
                 .copied()
@@ -1874,11 +1874,11 @@ fn join_order_plan<'a>(
                         .iter()
                         .position(|member| *member == factor)
                         .unwrap();
-                    (estimate(1 << bit, &component, &local_predicates), factor)
+                    (estimate(1u64 << bit, &component, &local_predicates), factor)
                 })
                 .expect("component nonempty");
             order.push(start);
-            mask |= 1
+            mask |= 1u64
                 << component
                     .iter()
                     .position(|member| *member == start)
@@ -1896,7 +1896,7 @@ fn join_order_plan<'a>(
                                         .iter()
                                         .position(|member| member == other)
                                         .unwrap();
-                                    mask & (1 << other_bit) != 0
+                                    mask & (1u64 << other_bit) != 0
                                 })
                         })
                     })
@@ -1906,7 +1906,7 @@ fn join_order_plan<'a>(
                             .position(|member| *member == factor)
                             .unwrap();
                         (
-                            estimate(mask | (1 << bit), &component, &local_predicates),
+                            estimate(mask | (1u64 << bit), &component, &local_predicates),
                             factor,
                         )
                     })
@@ -1914,7 +1914,7 @@ fn join_order_plan<'a>(
                 let Some(next) = next else { break };
                 order.push(next);
                 let bit = component.iter().position(|member| *member == next).unwrap();
-                mask |= 1 << bit;
+                mask |= 1u64 << bit;
                 remaining.retain(|&factor| factor != next);
             }
             continue;

@@ -2,7 +2,7 @@
 //!
 //! This crate is deliberately thin: protocol framing, authentication and the
 //! client-specific wire dialects live in `tnswire`; SQL execution lives in
-//! `trixdb-sql`. The adapter converts canonical values and sessions across
+//! `trixdb-engine`. The adapter converts canonical values and sessions across
 //! that boundary.
 
 mod backend;

@@ -18,11 +18,13 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent.parent
 CHECK = ROOT / "review" / "roadmap" / "check.py"
-ROOT_FILES = {"Cargo.toml", "Cargo.lock", "README.md"}
-SCOPE_DIRS = {"crates", "vendor", ".github"}
+ROOT_FILES = {
+    "Cargo.toml", "Cargo.lock", "README.md", "ROADMAP.md", "COMPATIBILITY.md", "AGENTS.md",
+}
+SCOPE_DIRS = {"crates", "vendor", ".github", "patches"}
 
 LOCAL_PATH = re.compile(
-    r"(?:[A-Za-z]:[\\/]Users[\\/]|/home/[A-Za-z0-9_.-]+/|/Users/[A-Za-z0-9_.-]+/)"
+    r"(?:[A-Za-z]:[\\/]+Users[\\/]+|/(?:home|Users)/[A-Za-z0-9_.-]+/)"
 )
 CREDENTIALS = re.compile(
     r"-----BEGIN [A-Z ]*PRIVATE KEY-----\r?\n[A-Za-z0-9+/=]{16,}"

@@ -1366,13 +1366,16 @@ impl OrderedKv for SingleFileRedbKv {
                     });
                 }
             };
+            // The journal is cleared only after every touched group is
+            // durable; relaxed durability cannot be allowed to drop a group
+            // commit whose journal has already been removed.
             if let Err(error) = self.apply_group(
                 *group,
                 &db,
                 writes,
                 &publish_live,
                 &mark_dropped,
-                self.durability.redb(),
+                redb::Durability::Immediate,
             ) {
                 self.in_doubt.store(true, Ordering::Release);
                 return Err(DbError::CommitOutcomeUnknown {

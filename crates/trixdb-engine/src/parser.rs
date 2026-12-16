@@ -714,14 +714,6 @@ pub fn object_name_parts(
     config.frontend().object_name_parts(name)
 }
 
-/// Normalize an object name under an explicit dialect.
-pub fn object_name_parts_for_dialect(
-    name: &ObjectName,
-    dialect: Dialect,
-) -> Result<Vec<String>, trixdb_core::DbError> {
-    Frontend::for_dialect(dialect).object_name_parts(name)
-}
-
 /// Normalize one parsed identifier to its canonical lookup key.
 pub fn normalize_ident(ident: &Ident, dialect: Dialect) -> String {
     Frontend::for_dialect(dialect).normalize_ident(ident)

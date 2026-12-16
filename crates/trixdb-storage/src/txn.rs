@@ -1473,6 +1473,11 @@ impl Storage {
         self.inner.kv.live_partition_ids()
     }
 
+    /// Physical partitions recorded as dropped tombstones.
+    pub fn dropped_partition_ids(&self) -> Result<Vec<PartitionId>, DbError> {
+        self.inner.kv.dropped_partition_ids()
+    }
+
     pub fn mark_partition_dropped(&self, partition: PartitionId) -> Result<(), DbError> {
         self.inner.kv.mark_partition_dropped(partition)
     }
@@ -1746,24 +1751,33 @@ impl Transaction {
         if overlay_empty {
             return snapshot.for_each(partition, visitor);
         }
-        let overlay = self.ctx.write_buf.get(&partition);
-        let mut seen = std::collections::HashSet::new();
+        let Some(overlay) = self.ctx.write_buf.get(&partition) else {
+            return snapshot.for_each(partition, visitor);
+        };
+        let mut buffered = overlay.iter().peekable();
         snapshot.for_each(partition, &mut |key, value| {
-            seen.insert(key.to_vec());
-            match overlay.and_then(|part| part.get(key)) {
-                Some(WriteOp::Delete) => Ok(()),
-                Some(WriteOp::Put(updated)) => visitor(key, updated),
-                None => visitor(key, value),
+            while let Some((buffer_key, _)) = buffered.peek()
+                && buffer_key.as_slice() < key
+            {
+                let (buffer_key, op) = buffered.next().expect("peeked entry");
+                if let WriteOp::Put(updated) = op {
+                    visitor(buffer_key, updated)?;
+                }
             }
+            if let Some((buffer_key, _)) = buffered.peek()
+                && buffer_key.as_slice() == key
+            {
+                let (_, op) = buffered.next().expect("peeked entry");
+                return match op {
+                    WriteOp::Delete => Ok(()),
+                    WriteOp::Put(updated) => visitor(key, updated),
+                };
+            }
+            visitor(key, value)
         })?;
-        if let Some(part) = overlay {
-            for (key, op) in part {
-                if seen.contains(key) {
-                    continue;
-                }
-                if let WriteOp::Put(value) = op {
-                    visitor(key, value)?;
-                }
+        for (key, op) in buffered {
+            if let WriteOp::Put(value) = op {
+                visitor(key, value)?;
             }
         }
         Ok(())

@@ -1048,11 +1048,16 @@ impl<W: AsyncWrite + Send + Unpin> AsyncMysqlShim<W> for TrixdbShim {
                         if let Some(refreshed) = refreshed
                             && let Some(entry) = self.prepared.get_mut(&id)
                         {
-                            self.prepared_bytes = self
+                            let old_cost = statement_cost(&entry.0, &entry.1);
+                            let new_cost = statement_cost(&entry.0, &refreshed);
+                            let next_bytes = self
                                 .prepared_bytes
-                                .saturating_sub(statement_cost(&entry.0, &entry.1))
-                                .saturating_add(statement_cost(&entry.0, &refreshed));
-                            entry.1 = refreshed;
+                                .saturating_sub(old_cost)
+                                .saturating_add(new_cost);
+                            if next_bytes <= self.options.max_statement_bytes {
+                                self.prepared_bytes = next_bytes;
+                                entry.1 = refreshed;
+                            }
                         }
                         self.last_status = executed.status;
                         let fetch_rows = self.options.fetch_rows;

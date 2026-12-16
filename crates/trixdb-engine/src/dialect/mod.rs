@@ -184,7 +184,7 @@ impl BindConfig for CreationBinding {
             Some(region) => region.clone(),
             None => format!("{sign}{:02}:{:02}", abs / 60, abs % 60),
         };
-        let clock_micros = chrono::Utc::now().timestamp_micros();
+        let clock_micros = trixdb_core::datetime::now_micros();
         trixdb_ir::RuntimeSlotFrame {
             user: self.context.schema.clone(),
             user_id: 0,

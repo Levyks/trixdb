@@ -315,9 +315,16 @@ fn verify_copy_with_state(
 #[cfg(feature = "redb")]
 fn verify_reopened_copy(source: &Storage, dest: &Storage) -> Result<(), DbError> {
     let partitions = source.live_partition_ids()?;
+    let dropped = source.dropped_partition_ids()?;
     let source_txn = source.begin()?;
     let state = Catalog::read_state(&source_txn)?;
-    verify_copy_with_state(&state, &source_txn, dest, &partitions)
+    verify_copy_with_state(&state, &source_txn, dest, &partitions)?;
+    if dest.live_partition_ids()? != partitions || dest.dropped_partition_ids()? != dropped {
+        return Err(DbError::Storage(
+            "catalog upgrade changed partition lifecycle state".into(),
+        ));
+    }
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -425,7 +432,7 @@ fn unique_staging_dir(prefix: &str, parent: &Path) -> Result<PathBuf, DbError> {
             .map_err(|_| DbError::Storage("system clock is before the Unix epoch".into()))?
             .as_nanos();
         let path = parent.join(format!("{prefix}-{}-{}-{id}", std::process::id(), nanos));
-        match fs::create_dir(&path) {
+        match create_private_dir(&path) {
             Ok(()) => return Ok(path),
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
             Err(error) => return Err(error.into()),
@@ -465,13 +472,43 @@ impl Drop for OwnedDir {
     }
 }
 
+#[cfg(all(feature = "redb", unix))]
+fn create_private_dir(path: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::DirBuilderExt as _;
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(path)
+}
+
+#[cfg(all(feature = "redb", not(unix)))]
+fn create_private_dir(path: &Path) -> std::io::Result<()> {
+    fs::create_dir_all(path)
+}
+
+#[cfg(all(feature = "redb", unix))]
+fn create_private_file(path: &Path) -> std::io::Result<File> {
+    use std::os::unix::fs::OpenOptionsExt as _;
+    fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(path)
+}
+
+#[cfg(all(feature = "redb", not(unix)))]
+fn create_private_file(path: &Path) -> std::io::Result<File> {
+    File::create(path)
+}
+
 #[cfg(feature = "redb")]
 fn copy_file_bounded(source: &Path, target: &Path) -> Result<(), DbError> {
     if let Some(parent) = target.parent() {
-        fs::create_dir_all(parent)?;
+        create_private_dir(parent)?;
     }
     let mut input = File::open(source)?;
-    let mut output = File::create(target)?;
+    let mut output = create_private_file(target)?;
     let mut buffer = [0u8; 64 * 1024];
     loop {
         let read = input.read(&mut buffer)?;
@@ -494,7 +531,7 @@ fn snapshot_source(source: &Path, label: &str) -> Result<(OwnedDir, PathBuf), Db
     for entry in &entries {
         let to = guard.path.join(&entry.rel);
         if entry.is_dir {
-            fs::create_dir_all(&to)?;
+            create_private_dir(&to)?;
         } else {
             copy_file_bounded(&source.join(&entry.rel), &to)?;
         }

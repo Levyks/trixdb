@@ -1154,6 +1154,7 @@ pub fn upgrade_catalog_copy(
         )));
     }
     let partitions = source.live_partition_ids()?;
+    let dropped_partitions = source.dropped_partition_ids()?;
     let src_txn = source.begin()?;
     let state = Catalog::read_state(&src_txn)?;
     verify_references(&state, &src_txn)?;
@@ -1189,6 +1190,15 @@ pub fn upgrade_catalog_copy(
     install_pending_marker(dest, &pending)?;
     for partition in &partitions {
         dest.ensure_partition(*partition)?;
+    }
+    for partition in &dropped_partitions {
+        if partitions.contains(partition) {
+            return Err(failed(format_args!(
+                "partition {partition} is both live and dropped in the source"
+            )));
+        }
+        dest.ensure_partition(*partition)?;
+        dest.mark_partition_dropped(*partition)?;
     }
 
     let mut writer = UpgradeWriter::new(dest)?;
@@ -1238,6 +1248,13 @@ pub fn upgrade_catalog_copy(
     final_txn.commit()?;
 
     // Reopen from committed state before reporting success.
+    if dest.live_partition_ids()? != partitions
+        || dest.dropped_partition_ids()? != dropped_partitions
+    {
+        return Err(failed(
+            "partition lifecycle differs from the source after copy",
+        ));
+    }
     let committed = Catalog::read_state(&dest.begin()?)?;
     if let Some(kind) = state.contents_difference(&committed) {
         return Err(failed(format_args!("the committed {kind} differ")));

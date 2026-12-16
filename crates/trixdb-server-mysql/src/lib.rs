@@ -1,7 +1,7 @@
 //! MySQL-compatible wire adapter for TrixDB.
 //!
 //! The protocol framing is `opensrv-mysql`'s; SQL execution is
-//! `trixdb-sql`'s, run in the MySQL dialect. This crate converts values and
+//! `trixdb-engine`'s, run in the MySQL dialect. This crate converts values and
 //! sessions across that boundary and authenticates against the verifiers
 //! stored with each user.
 

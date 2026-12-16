@@ -1,7 +1,7 @@
 //! Subquery AST detection and runtime evaluator construction.
 
 use std::ops::Deref;
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex};
 
 use trixdb_core::{DataType, DbError, Domain};
 use trixdb_ir::expr::BoundExpr;
@@ -15,25 +15,32 @@ use super::{QueryColumnUsage, QueryProgram, ReadContext, analyze_query_column_us
 
 /// Planning results of one captured subquery, each tied to the catalog
 /// generation it was derived under. Clones share it.
+type CachedSpec = (u64, Arc<ScalarSubquerySpec>);
+type CachedSemiJoin = (u64, Option<Arc<SemiJoinPlan>>);
+
 #[derive(Clone, Default)]
 pub(crate) struct SubqueryPlanCache {
-    spec: Arc<OnceLock<(u64, Arc<ScalarSubquerySpec>)>>,
-    semi_join: Arc<OnceLock<(u64, Option<Arc<SemiJoinPlan>>)>>,
+    spec: Arc<Mutex<Option<CachedSpec>>>,
+    semi_join: Arc<Mutex<Option<CachedSemiJoin>>>,
 }
 
 impl SubqueryPlanCache {
     fn spec(&self, generation: u64) -> Option<Arc<ScalarSubquerySpec>> {
         self.spec
-            .get()
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .as_ref()
             .filter(|(compiled, _)| *compiled == generation)
             .map(|(_, spec)| Arc::clone(spec))
     }
 
     /// Keep a spec whose body compiled to a program; any other shape depends
-    /// on the execution that planned it.
+    /// on the execution that planned it. A newer catalog generation replaces
+    /// the previous entry instead of leaving the cache stale.
     fn keep_spec(&self, generation: u64, spec: &Arc<ScalarSubquerySpec>) {
         if spec.program.is_some() {
-            let _ = self.spec.set((generation, Arc::clone(spec)));
+            *self.spec.lock().unwrap_or_else(|error| error.into_inner()) =
+                Some((generation, Arc::clone(spec)));
         }
     }
 
@@ -42,13 +49,22 @@ impl SubqueryPlanCache {
         generation: u64,
         derive: impl FnOnce() -> Option<SemiJoinPlan>,
     ) -> Option<Arc<SemiJoinPlan>> {
-        if let Some((compiled, plan)) = self.semi_join.get()
-            && *compiled == generation
         {
-            return plan.clone();
+            let guard = self
+                .semi_join
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            if let Some((compiled, plan)) = guard.as_ref()
+                && *compiled == generation
+            {
+                return plan.clone();
+            }
         }
         let plan = derive().map(Arc::new);
-        let _ = self.semi_join.set((generation, plan.clone()));
+        *self
+            .semi_join
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = Some((generation, plan.clone()));
         plan
     }
 }
@@ -56,8 +72,22 @@ impl SubqueryPlanCache {
 impl std::fmt::Debug for SubqueryPlanCache {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("SubqueryPlanCache")
-            .field("spec", &self.spec.get().is_some())
-            .field("semi_join", &self.semi_join.get().is_some())
+            .field(
+                "spec",
+                &self
+                    .spec
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner())
+                    .is_some(),
+            )
+            .field(
+                "semi_join",
+                &self
+                    .semi_join
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner())
+                    .is_some(),
+            )
             .finish()
     }
 }

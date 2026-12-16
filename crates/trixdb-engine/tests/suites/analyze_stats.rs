@@ -330,6 +330,39 @@ fn join_search_is_deterministic_for_long_chains() {
 }
 
 #[test]
+fn join_search_handles_more_than_32_connected_factors() {
+    let (_engine, mut session) = fixture();
+    for index in 0..33 {
+        session
+            .execute(
+                &format!("CREATE TABLE j{index}(id INTEGER PRIMARY KEY, k INTEGER)"),
+                &[],
+            )
+            .unwrap();
+        session
+            .execute(
+                &format!("INSERT INTO j{index} VALUES(?, ?)"),
+                &[Value::Int64(index), Value::Int64(0)],
+            )
+            .unwrap();
+    }
+    session.commit().unwrap();
+    for index in 0..33 {
+        session
+            .execute(&format!("ANALYZE TABLE j{index} COMPUTE STATISTICS"), &[])
+            .unwrap();
+    }
+    let mut sql = String::from("SELECT j0.id FROM j0");
+    for index in 1..33 {
+        sql.push_str(&format!(" JOIN j{index} ON j{index}.k = j{}.k", index - 1));
+    }
+    let plan = explain(&mut session, &format!("EXPLAIN {sql}"));
+    assert!(plan.contains("PARTITION SCAN"), "{plan}");
+    let result = rows(&mut session, &sql);
+    assert_eq!(result, vec![vec![Value::Int64(0)]]);
+}
+
+#[test]
 fn join_search_preserves_outer_join_barriers() {
     let (_engine, mut session) = fixture();
     for table in ["a", "b", "c"] {

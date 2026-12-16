@@ -360,6 +360,115 @@ fn thin_num_binds(prefix: &[u8]) -> ThinCheck {
     }
 }
 
+/// Guard the OCI Execute (`0x5E`) array iteration count that
+/// `tnswire::wire::parse_execute_request_oci` reads after the SQL text and
+/// uses to preallocate one row vector. The SQL end is located with the same
+/// length-prefixed ASCII-run rule the wire crate uses; an oversized or
+/// truncated frame that cannot be validated is rejected fail-closed.
+fn oci_execute_safe(payload: &[u8], packet_len: usize, full_capture: bool) -> Result<(), String> {
+    const KEYWORDS: [&[u8]; 24] = [
+        b"SELECT",
+        b"INSERT",
+        b"UPDATE",
+        b"DELETE",
+        b"WITH ",
+        b"MERGE ",
+        b"BEGIN",
+        b"DECLARE",
+        b"ALTER",
+        b"CREATE",
+        b"DROP ",
+        b"TRUNCATE",
+        b"COMMENT",
+        b"GRANT ",
+        b"REVOKE",
+        b"RENAME",
+        b"CALL ",
+        b"COMMIT",
+        b"ROLLBACK",
+        b"SAVEPOINT",
+        b"SET ",
+        b"LOCK ",
+        b"REFRESH",
+        b"ANALYZE",
+    ];
+    let graphic_run = |start: usize| -> usize {
+        let mut end = start;
+        while end < payload.len()
+            && (payload[end].is_ascii_graphic()
+                || payload[end] == b' '
+                || payload[end] == b'\n'
+                || payload[end] == b'\t'
+                || payload[end] == b'\r'
+                || payload[end] >= 0x80)
+        {
+            end += 1;
+        }
+        end - start
+    };
+    let is_keyword = |at: usize| -> bool {
+        KEYWORDS.iter().any(|keyword| {
+            payload.len().saturating_sub(at) >= keyword.len()
+                && payload[at..at + keyword.len()].eq_ignore_ascii_case(keyword)
+        })
+    };
+    let trimmed_run = |at: usize, run: usize| -> usize {
+        let mut r = run;
+        while r > 0 && (payload[at + r - 1] == b' ' || payload[at + r - 1] == b'\n') {
+            r -= 1;
+        }
+        r
+    };
+    let mut fallback: Option<usize> = None;
+    let mut sql_end: Option<usize> = None;
+    for at in 4..payload.len() {
+        if !is_keyword(at) {
+            continue;
+        }
+        let run = graphic_run(at);
+        let trimmed = trimmed_run(at, run);
+        let one = payload[at - 1] as usize;
+        let four = u32::from_be_bytes([
+            payload[at - 4],
+            payload[at - 3],
+            payload[at - 2],
+            payload[at - 1],
+        ]) as usize;
+        if trimmed > 0 && (one == trimmed || one == run || four == trimmed || four == run) {
+            sql_end = Some(at + trimmed);
+            break;
+        }
+        if fallback.is_none() {
+            fallback = Some(at + trimmed.max(1));
+        }
+    }
+    let Some(end) = sql_end.or(fallback) else {
+        return if full_capture {
+            Ok(())
+        } else {
+            Err("rejected oversized OCI Execute frame that could not be validated".into())
+        };
+    };
+    let iters = payload
+        .get(end + 4..end + 8)
+        .map(|bytes| u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
+        .unwrap_or(1);
+    if iters > MAX_ARRAY_ITERS {
+        return Err(format!(
+            "rejected OCI Execute with {iters} array iterations (limit {MAX_ARRAY_ITERS})"
+        ));
+    }
+    if iters > 1 {
+        let remaining = packet_len.saturating_sub(end);
+        if iters as usize > remaining {
+            return Err(format!(
+                "rejected OCI Execute with {iters} array iterations for {remaining} remaining frame bytes"
+            ));
+        }
+    }
+    Ok(())
+}
+
 struct HandshakeState {
     did_na: bool,
     proto: ProtocolRequest,
@@ -556,6 +665,10 @@ impl TnsGuard {
                     }
                 }
             }
+            0x5e if self.handshake.oci_dialect => {
+                let check = if had_piggyback { &normalized } else { data };
+                oci_execute_safe(check, self.packet_payload_len, full_capture)?;
+            }
             0x5e if !self.handshake.oci_dialect => match thin_num_binds(&normalized) {
                 ThinCheck::Safe => {}
                 ThinCheck::Unsafe(reason) => return Err(reason),
@@ -659,6 +772,35 @@ mod tests {
         let hostile = oci_reexecute_payload(0x7fff_ffff);
         let error = guard.feed(&packet(&hostile, true)).unwrap_err();
         assert!(error.contains("array iterations"), "{error}");
+    }
+
+    fn oci_execute_payload(iters: u32) -> Vec<u8> {
+        let mut payload = vec![0, 0, 0x03, 0x5e, 0, 0, 0, 0, 8];
+        payload.extend_from_slice(b"SELECT 1");
+        payload.extend_from_slice(&[0, 0, 0, 0]);
+        payload.extend_from_slice(&iters.to_le_bytes());
+        payload.extend_from_slice(&[0u8; 32]);
+        payload
+    }
+
+    #[test]
+    fn rejects_excessive_oci_execute_iterations_before_decoder_runs() {
+        let mut guard = TnsGuard::new();
+        guard.note_accept();
+        guard
+            .feed(&packet(&data_types_oci_payload(), true))
+            .unwrap();
+        guard.feed(&packet(&[0, 0, 0x03, 0x73, 0], true)).unwrap();
+        let valid = oci_execute_payload(2);
+        assert!(guard.feed(&packet(&valid, true)).is_ok());
+        let hostile = oci_execute_payload(0x7fff_ffff);
+        let error = guard.feed(&packet(&hostile, true)).unwrap_err();
+        assert!(error.contains("array iterations"), "{error}");
+        let impossible_shape = oci_execute_payload(100);
+        let mut short = impossible_shape;
+        short.truncate(25);
+        let error = guard.feed(&packet(&short, true)).unwrap_err();
+        assert!(error.contains("remaining frame bytes"), "{error}");
     }
 
     #[test]

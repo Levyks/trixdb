@@ -3,12 +3,12 @@
   "generated_at": "2026-12-14T14:30:43.952962+00:00",
   "generator": "review/oracle/convert_sybil_corpus.py",
   "source": {
-    "root": "C:\\Users\\Levyks\\dev\\libs\\sybil\\tests\\corpus",
+    "root": "external upstream corpus (sybil tests/corpus)",
     "files": 46,
     "cases": 729
   },
   "destination": {
-    "root": "C:\\Users\\Levyks\\dev\\libs\\trixdb\\crates\\trixdb-sql\\tests\\corpus",
+    "root": "crates/trixdb-engine/tests/corpus",
     "format": "sybil-corpus-v1-text-format",
     "baseline_fixture": "_fixture.sql",
     "provenance_comment": "# source: sybil:<group>::<case>"
