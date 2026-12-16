@@ -14,6 +14,8 @@ mod index_range;
 mod inl;
 mod physical;
 mod scan;
+pub mod seqproj;
+pub mod statistics;
 pub mod operators;
 pub mod volcano;
 

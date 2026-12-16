@@ -298,7 +298,7 @@ impl Session {
             .expect("strong count checked before state mutation");
         instrumentation.controls = crate::controls::PlanControls::default();
         instrumentation.stats.reset();
-        self.sequence_currval = crate::seqproj::SequenceCurrval::new();
+        self.sequence_currval = trixdb_executor::seqproj::SequenceCurrval::new();
         self.namespace_ensured = None;
         self.pending_stat_churn.clear();
         self.saved_stat_churn = None;

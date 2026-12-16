@@ -18,7 +18,7 @@ use trixdb_storage::Transaction;
 
 use crate::catalog::{CatalogState, ProgramUnitDef, ProgramUnitKind, TableDef};
 use trixdb_dialect_oracle::plsql::{TriggerEvent, TriggerHeader, TriggerTiming};
-use crate::values::coerce_column;
+use trixdb_rowstore::values::coerce_column;
 
 /// The parsed header of a stored trigger, compiled once per catalog
 /// definition: replacing or dropping the trigger discards it with the
@@ -135,7 +135,7 @@ impl<'a> TableTriggers<'a> {
         }))
     }
 
-    pub(crate) fn observe_sequences(&self, currval: &mut crate::seqproj::SequenceCurrval) {
+    pub(crate) fn observe_sequences(&self, currval: &mut trixdb_executor::seqproj::SequenceCurrval) {
         let allocated = currval.take_fresh();
         if !allocated.is_empty() {
             self.driver.observe_sequences(allocated);

@@ -4,7 +4,7 @@
 
 
 use trixdb_core::{DbError, Value};
-use trixdb_engine::consistency::check_table_consistency;
+use trixdb_rowstore::consistency::check_table_consistency;
 use trixdb_engine::{Engine, prepared::Outcome as Outcome, SessionConfig};
 
 fn engine() -> Engine {

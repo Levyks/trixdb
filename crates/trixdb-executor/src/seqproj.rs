@@ -11,9 +11,9 @@ use std::collections::HashMap;
 use trixdb_core::{DbError, Row};
 use trixdb_storage::Storage;
 
-use crate::catalog::next_sequence_value_committed;
+use trixdb_catalog::next_sequence_value_committed;
 use trixdb_ir::expr::{ExprKind, materialize_sequence_refs, nextval_sequences_in_order};
-use trixdb_executor::DeferredProjection;
+use crate::DeferredProjection;
 
 /// Session CURRVAL state keyed by sequence catalog id. Keys by id rather than
 /// name so values can never leak across a drop/recreate that reuses the name.
@@ -39,7 +39,7 @@ impl SequenceCurrval {
         self.fresh.insert(sequence, value);
     }
 
-    pub(crate) fn take_fresh(&mut self) -> HashMap<u32, i64> {
+    pub fn take_fresh(&mut self) -> HashMap<u32, i64> {
         std::mem::take(&mut self.fresh)
     }
 }
@@ -68,7 +68,7 @@ impl std::ops::DerefMut for SequenceCurrval {
 /// like Oracle.
 pub fn evaluate_deferred_projection(
     storage: &Storage,
-    catalog: &crate::catalog::CatalogState,
+    catalog: &trixdb_catalog::CatalogState,
     deferred: &DeferredProjection,
     rows: Vec<Row>,
     currval: &mut SequenceCurrval,
@@ -113,7 +113,7 @@ pub fn evaluate_deferred_projection(
 /// and nothing is allocated.
 pub fn allocate_for_row_exprs(
     storage: &Storage,
-    catalog: &crate::catalog::CatalogState,
+    catalog: &trixdb_catalog::CatalogState,
     exprs: &[trixdb_ir::expr::BoundExpr],
     currval: &mut SequenceCurrval,
 ) -> Result<Vec<trixdb_ir::expr::BoundExpr>, DbError> {
@@ -147,11 +147,11 @@ pub fn allocate_for_row_exprs(
 /// planner's resolution: ids are captured once; allocation revalidates.
 pub fn resolve_dml_sequence_refs(
     exprs: Vec<trixdb_ir::expr::BoundExpr>,
-    catalog: &crate::catalog::CatalogState,
+    catalog: &trixdb_catalog::CatalogState,
 ) -> Result<Vec<trixdb_ir::expr::BoundExpr>, DbError> {
     fn resolve(
         expr: trixdb_ir::expr::BoundExpr,
-        catalog: &crate::catalog::CatalogState,
+        catalog: &trixdb_catalog::CatalogState,
     ) -> Result<trixdb_ir::expr::BoundExpr, DbError> {
         use trixdb_ir::expr::BoundExpr;
         match expr.node() {

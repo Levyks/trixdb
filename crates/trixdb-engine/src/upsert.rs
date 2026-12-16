@@ -16,7 +16,7 @@ use trixdb_ir::expr::BoundExpr;
 use crate::ident::normalize_ident;
 use crate::planner::object_name_parts;
 use crate::rowstore::{ConflictingRow, find_conflicting_row};
-use crate::values::coerce_column;
+use trixdb_rowstore::values::coerce_column;
 
 /// Qualifier of the rejected row inside `ON DUPLICATE KEY UPDATE`.
 const NEW_ROW: &str = "__NEW_ROW";

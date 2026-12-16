@@ -4,7 +4,7 @@ use trixdb_core::{DataType, DbError, Value};
 
 use trixdb_ir::value::{coerce_value, local_datetime};
 
-pub(crate) fn localize(
+pub fn localize(
     value: Value,
     target: &DataType,
     offset_minutes: i16,
@@ -30,7 +30,7 @@ pub(crate) fn localize(
 /// (G10.B).
 pub fn coerce_column(
     value: Value,
-    column: &crate::catalog::ColumnDef,
+    column: &trixdb_catalog::ColumnDef,
 ) -> Result<Value, DbError> {
     let name = column.display_spelling();
     let converted = coerce_value(value, &column.data_type).map_err(|error| error.with_column(name))?;

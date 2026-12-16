@@ -34,7 +34,7 @@ use trixdb_executor::{
     publish_visible_row as write_row_and_indexes_visible,
     remove_visible_row as delete_row_and_indexes,
 };
-use crate::values::{coerce_column, localize};
+use trixdb_rowstore::values::{coerce_column, localize};
 
 /// Distinguishes how an INSERT input cell was supplied (Q2.1). The states
 /// matter even when the evaluated value is NULL: only omitted columns and the
@@ -383,7 +383,7 @@ impl<'a> TableWriter<'a> {
     }
 
     /// Call once a row's sequence values are allocated, before its triggers.
-    pub(crate) fn observe_sequences(&self, currval: &mut crate::seqproj::SequenceCurrval) {
+    pub(crate) fn observe_sequences(&self, currval: &mut trixdb_executor::seqproj::SequenceCurrval) {
         if let Some(triggers) = &self.triggers {
             triggers.observe_sequences(currval);
         }
@@ -804,7 +804,7 @@ fn values_row(
     storage: &Storage,
     catalog: &crate::catalog::CatalogState,
     row: Vec<ValuesCell>,
-    sequence_currval: &mut crate::seqproj::SequenceCurrval,
+    sequence_currval: &mut trixdb_executor::seqproj::SequenceCurrval,
     subq_eval: &mut Option<DmlSubqueryEval<'_>>,
 ) -> Result<Vec<InputCell>, DbError> {
     let exprs: Vec<BoundExpr> = row
@@ -815,7 +815,7 @@ fn values_row(
         })
         .collect();
     let materialized =
-        crate::seqproj::allocate_for_row_exprs(storage, catalog, &exprs, sequence_currval)?;
+        trixdb_executor::seqproj::allocate_for_row_exprs(storage, catalog, &exprs, sequence_currval)?;
     let empty = Row::new(Vec::new());
     let mut values = materialized.iter();
     row.iter()
@@ -839,7 +839,7 @@ pub(crate) fn insert_tracked(
     config: &LanguageState,
     inputs: trixdb_frontend_support::bind::BindInputs<'_>,
     insert: &Insert,
-    sequence_currval: &mut crate::seqproj::SequenceCurrval,
+    sequence_currval: &mut trixdb_executor::seqproj::SequenceCurrval,
 ) -> Result<(u32, DmlCounts), DbError> {
     let storage = env.storage;
     let catalog = env.catalog;
@@ -1220,7 +1220,7 @@ impl InsertProgram {
         catalog: &crate::catalog::CatalogState,
         input: &[InputCell],
         rowid: Option<i64>,
-        sequence_currval: &mut crate::seqproj::SequenceCurrval,
+        sequence_currval: &mut trixdb_executor::seqproj::SequenceCurrval,
     ) -> Result<Vec<Value>, DbError> {
         let mut assign_buf = Vec::new();
         let mut row = Vec::new();
@@ -1243,7 +1243,7 @@ impl InsertProgram {
         catalog: &crate::catalog::CatalogState,
         input: &[InputCell],
         rowid: Option<i64>,
-        sequence_currval: &mut crate::seqproj::SequenceCurrval,
+        sequence_currval: &mut trixdb_executor::seqproj::SequenceCurrval,
         assignments: &mut Vec<InputCell>,
         row: &mut Vec<Value>,
     ) -> Result<(), DbError> {
@@ -1297,7 +1297,7 @@ impl InsertProgram {
                 }
                 None => {
                     if let Some(bound) = &self.defaults[index] {
-                        let materialized = crate::seqproj::allocate_for_row_exprs(
+                        let materialized = trixdb_executor::seqproj::allocate_for_row_exprs(
                             storage,
                             catalog,
                             std::slice::from_ref(bound),
@@ -1388,7 +1388,7 @@ fn insert_input_rows(
     layout: &trixdb_frontend_support::bind::BindLayout,
     insert: &Insert,
     width: usize,
-    sequence_currval: &mut crate::seqproj::SequenceCurrval,
+    sequence_currval: &mut trixdb_executor::seqproj::SequenceCurrval,
     cancel: trixdb_core::cancel::Cancel,
     rights: std::sync::Arc<crate::rights::RightsContext>,
 ) -> Result<InsertInputRows, DbError> {
@@ -1446,7 +1446,7 @@ fn insert_input_rows(
                         .map(|cell| match cell {
                             ValuesCell::Default => Ok(ValuesCell::Default),
                             ValuesCell::Expr(expr) => Ok(ValuesCell::Expr(
-                                crate::seqproj::resolve_dml_sequence_refs(vec![expr], catalog)?
+                                trixdb_executor::seqproj::resolve_dml_sequence_refs(vec![expr], catalog)?
                                     .into_iter()
                                     .next()
                                     .expect("one in one out"),
@@ -1488,7 +1488,7 @@ fn insert_input_rows(
             }
             let rows = match deferred {
                 Some(deferred) => {
-                    crate::seqproj::evaluate_deferred_projection(
+                    trixdb_executor::seqproj::evaluate_deferred_projection(
                         storage,
                         catalog,
                         &deferred,
@@ -1677,7 +1677,7 @@ fn compile_update(
         .map(|(column_idx, expr)| {
             Ok::<(usize, trixdb_ir::expr::BoundExpr), DbError>((
                 column_idx,
-                crate::seqproj::resolve_dml_sequence_refs(vec![expr], catalog)?
+                trixdb_executor::seqproj::resolve_dml_sequence_refs(vec![expr], catalog)?
                     .into_iter()
                     .next()
                     .expect("one in one out"),
@@ -1786,7 +1786,7 @@ pub(crate) fn update_tracked(
     inputs: trixdb_frontend_support::bind::BindInputs<'_>,
     update: &Update,
     slot: &ProgramSlot,
-    sequence_currval: &mut crate::seqproj::SequenceCurrval,
+    sequence_currval: &mut trixdb_executor::seqproj::SequenceCurrval,
 ) -> Result<(u32, DmlCounts), DbError> {
     let storage = env.storage;
     let catalog = env.catalog;
@@ -1930,7 +1930,7 @@ pub(crate) fn update_tracked(
         let exprs: Vec<trixdb_ir::expr::BoundExpr> =
             assignments.iter().map(|(_, expr)| expr.clone()).collect();
         let materialized =
-            crate::seqproj::allocate_for_row_exprs(storage, catalog, &exprs, sequence_currval)?;
+            trixdb_executor::seqproj::allocate_for_row_exprs(storage, catalog, &exprs, sequence_currval)?;
         for ((column_idx, _), expr) in assignments.iter().zip(&materialized) {
             // Oracle evaluates all assignments against the old row (parallel
             // semantics); MySQL single-table UPDATE is left-to-right.
@@ -2828,7 +2828,7 @@ fn compile_insert_program_for_columns(
                 crate::definitions::instantiate_default(&template, &creation_config, clock)
             })
             .and_then(|bound| {
-                crate::seqproj::resolve_dml_sequence_refs(vec![bound], catalog)
+                trixdb_executor::seqproj::resolve_dml_sequence_refs(vec![bound], catalog)
             })
             .map_err(|error| {
                 crate::definitions::note_definition(
@@ -2951,7 +2951,7 @@ fn materialize_merge_source(
     catalog: &crate::catalog::CatalogState,
     config: &LanguageState,
     inputs: trixdb_frontend_support::bind::BindInputs<'_>,
-    sequence_currval: &mut crate::seqproj::SequenceCurrval,
+    sequence_currval: &mut trixdb_executor::seqproj::SequenceCurrval,
     cancel: &trixdb_core::cancel::Cancel,
     rights: &std::sync::Arc<crate::rights::RightsContext>,
 ) -> Result<MergeSource, DbError> {
@@ -3007,7 +3007,7 @@ fn materialize_merge_source(
     };
     let (schema, rows, deferred) = collect_planned_maybe_deferred(&dummy_query, &ctx)?;
     let rows = match deferred {
-        Some(deferred) => crate::seqproj::evaluate_deferred_projection(
+        Some(deferred) => trixdb_executor::seqproj::evaluate_deferred_projection(
             storage,
             catalog,
             &deferred,
@@ -3025,7 +3025,7 @@ pub(crate) fn merge_tracked(
     config: &LanguageState,
     inputs: trixdb_frontend_support::bind::BindInputs<'_>,
     merge: &Merge,
-    sequence_currval: &mut crate::seqproj::SequenceCurrval,
+    sequence_currval: &mut trixdb_executor::seqproj::SequenceCurrval,
 ) -> Result<(u32, DmlCounts), DbError> {
     if merge.clauses.is_empty() {
         return Err(DbError::Syntax("MERGE requires a WHEN clause".into()));
@@ -3192,7 +3192,7 @@ pub(crate) fn merge_tracked(
                         None,
                     )?;
                     let expr =
-                        crate::seqproj::resolve_dml_sequence_refs(vec![expr], env.catalog)?
+                        trixdb_executor::seqproj::resolve_dml_sequence_refs(vec![expr], env.catalog)?
                             .into_iter()
                             .next()
                             .expect("one in one out");
@@ -3278,7 +3278,7 @@ pub(crate) fn merge_tracked(
                             config,
                             None,
                         )?;
-                        let bound = crate::seqproj::resolve_dml_sequence_refs(
+                        let bound = trixdb_executor::seqproj::resolve_dml_sequence_refs(
                             vec![bound],
                             env.catalog,
                         )?
@@ -3461,7 +3461,7 @@ pub(crate) fn merge_tracked(
                     let mut new_values = old_values.clone();
                     let exprs: Vec<BoundExpr> =
                         assignments.iter().map(|(_, e)| e.clone()).collect();
-                    let materialized = crate::seqproj::allocate_for_row_exprs(
+                    let materialized = trixdb_executor::seqproj::allocate_for_row_exprs(
                         env.storage,
                         env.catalog,
                         &exprs,
@@ -3609,7 +3609,7 @@ pub(crate) fn merge_tracked(
                         ValuesCell::Default => None,
                     })
                     .collect();
-                let materialized = crate::seqproj::allocate_for_row_exprs(
+                let materialized = trixdb_executor::seqproj::allocate_for_row_exprs(
                     env.storage,
                     env.catalog,
                     &exprs,
@@ -3714,7 +3714,7 @@ fn compile_multi_into(
                     continue;
                 }
                 let bound = binder.bind(expr, source_scope)?;
-                let bound = crate::seqproj::resolve_dml_sequence_refs(vec![bound], catalog)?
+                let bound = trixdb_executor::seqproj::resolve_dml_sequence_refs(vec![bound], catalog)?
                     .into_iter()
                     .next()
                     .expect("one in one out");
@@ -3734,7 +3734,7 @@ pub(crate) fn try_execute_insert_all(
     binds: &[Value],
     layout: &trixdb_frontend_support::bind::BindLayout,
     sql: &str,
-    sequence_currval: &mut crate::seqproj::SequenceCurrval,
+    sequence_currval: &mut trixdb_executor::seqproj::SequenceCurrval,
 ) -> Result<Option<MultiInsertOutcome>, DbError> {
     let Some((ast, scanned_layout)) = trixdb_dialect_oracle::insert_all::parse(sql)? else {
         return Ok(None);
@@ -3781,7 +3781,7 @@ pub(crate) fn try_execute_insert_all(
     };
     let (schema, source_rows, deferred) = collect_planned_maybe_deferred(source_query, &read_ctx)?;
     let source_rows = match deferred {
-        Some(deferred) => crate::seqproj::evaluate_deferred_projection(
+        Some(deferred) => trixdb_executor::seqproj::evaluate_deferred_projection(
             env.storage,
             env.catalog,
             &deferred,
@@ -3996,7 +3996,7 @@ fn emit_multi_into_row<'a>(
     target: &CompiledMultiInto,
     source_row: &Row,
     subq_eval: &mut Option<DmlSubqueryEval<'_>>,
-    sequence_currval: &mut crate::seqproj::SequenceCurrval,
+    sequence_currval: &mut trixdb_executor::seqproj::SequenceCurrval,
     writers: &mut std::collections::BTreeMap<u32, TableWriter<'a>>,
     counts_by_table: &mut std::collections::BTreeMap<u32, u64>,
     total_affected: &mut u64,
@@ -4017,7 +4017,7 @@ fn emit_multi_into_row<'a>(
                     ValuesCell::Default => None,
                 })
                 .collect();
-            let materialized = crate::seqproj::allocate_for_row_exprs(
+            let materialized = trixdb_executor::seqproj::allocate_for_row_exprs(
                 env.storage,
                 env.catalog,
                 &exprs,

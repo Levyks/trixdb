@@ -4,7 +4,7 @@
 //! injected corruption into the right divergence bucket.
 
 
-use trixdb_engine::consistency::check_table_consistency;
+use trixdb_rowstore::consistency::check_table_consistency;
 use trixdb_engine::{Engine, SessionConfig};
 
 fn check_now(engine: &Engine, schema: &str, table_name: &str) {

@@ -191,7 +191,7 @@ impl Session {
             .clone()
             .unwrap_or_else(trixdb_core::cancel::Cancel::never);
         let txn = self.txn.as_mut().expect("transaction ensured");
-        let gathered = crate::statistics::gather(txn, catalog, table, &cancel)?;
+        let gathered = trixdb_executor::statistics::gather(txn, catalog, table, &cancel)?;
         catalog.statistics().publish(table.id, gathered);
         Ok(())
     }

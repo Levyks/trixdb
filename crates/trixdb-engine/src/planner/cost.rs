@@ -44,7 +44,7 @@ fn table_stats(
     table_id: u32,
     table_version: u64,
     ctx: &ReadContext<'_, '_>,
-) -> Option<std::sync::Arc<crate::statistics::TableStats>> {
+) -> Option<std::sync::Arc<trixdb_catalog::TableStats>> {
     let extra = ctx
         .pending_stat_churn
         .and_then(|map| map.get(&table_id).copied())
@@ -107,7 +107,7 @@ pub(super) fn prefer_hash(
     if inner_stats.rows.saturating_mul(HASH_ROW_BYTES) > ctx.config.operator_budget_bytes / 2 {
         return false;
     }
-    let distinct = |stats: &crate::statistics::TableStats, column: usize| {
+    let distinct = |stats: &trixdb_catalog::TableStats, column: usize| {
         stats.columns.get(&column).map_or(1, |column| column.distinct)
     };
     let keys = distinct(&inner_stats, inner_key).max(distinct(&outer_stats, outer_key));

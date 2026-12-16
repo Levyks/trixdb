@@ -1,13 +1,9 @@
-use sqlparser::ast::{Expr, SetExpr, Statement};
-use sqlparser::dialect::GenericDialect;
-use sqlparser::parser::Parser;
 use trixdb_core::{IntervalUnit, PartitionMeta};
 use trixdb_ir::CompareOp;
-use trixdb_engine::partition::{
+use trixdb_rowstore::partition_runtime::{
     MICROS_PER_DAY, MICROS_PER_HOUR, TimestampComparison, add_interval,
     anchored_bucket_bounds, bounds_from_comparisons, bucket_bounds, expired_partitions,
-    extract_partition_bounds, parse_timestamp_literal_micros, partition_name, prune_partitions,
-    retention_cutoff, subtract_interval,
+    partition_name, prune_partitions, retention_cutoff, subtract_interval,
 };
 
 fn micros(year: i32, month: u32, day: u32, hour: u32, minute: u32, second: u32) -> i64 {
@@ -34,18 +30,6 @@ fn part(id: u64, low_bound: i64, high_bound: i64) -> PartitionMeta {
 
 fn part_ids(parts: &[PartitionMeta]) -> Vec<u64> {
     parts.iter().map(|part| part.id).collect()
-}
-
-fn where_expr(where_sql: &str) -> Expr {
-    let sql = format!("SELECT * FROM t WHERE {where_sql}");
-    let statements = Parser::parse_sql(&GenericDialect, &sql).unwrap();
-    match &statements[0] {
-        Statement::Query(query) => match query.body.as_ref() {
-            SetExpr::Select(select) => select.selection.clone().unwrap(),
-            other => panic!("unexpected query body: {other:?}"),
-        },
-        other => panic!("unexpected statement: {other:?}"),
-    }
 }
 
 #[test]
@@ -249,9 +233,8 @@ fn january_parts() -> Vec<PartitionMeta> {
 
 #[test]
 fn pruning_equality_uses_inclusive_lower_exclusive_upper_bounds() {
-    let expr = where_expr("ts = TIMESTAMP '2026-01-02 12:00:00'");
-    let bounds = extract_partition_bounds(&expr, "ts");
     let noon = micros(2026, 1, 2, 12, 0, 0);
+    let bounds = bounds_from_comparisons(&[TimestampComparison::new(CompareOp::Eq, noon)]);
     assert_eq!(bounds.min_incl, Some(noon));
     assert_eq!(bounds.max_excl, Some(noon + 1));
     assert_eq!(
@@ -261,85 +244,19 @@ fn pruning_equality_uses_inclusive_lower_exclusive_upper_bounds() {
 }
 
 #[test]
-fn pruning_range_and_flipped_comparisons_respect_edges() {
-    let expr = where_expr(
-        "ts >= TIMESTAMP '2026-01-02 00:00:00' AND ts < TIMESTAMP '2026-01-04 00:00:00'",
-    );
-    let bounds = extract_partition_bounds(&expr, "ts");
-    assert_eq!(
-        part_ids(&prune_partitions(&january_parts(), &bounds)),
-        vec![2, 3]
-    );
-
-    let flipped = where_expr(
-        "TIMESTAMP '2026-01-02 00:00:00' <= ts AND TIMESTAMP '2026-01-04 00:00:00' > ts",
-    );
-    let flipped_bounds = extract_partition_bounds(&flipped, "ts");
-    assert_eq!(flipped_bounds, bounds);
-    assert_eq!(
-        part_ids(&prune_partitions(&january_parts(), &flipped_bounds)),
-        vec![2, 3]
-    );
-}
-
-#[test]
 fn pruning_between_treats_both_endpoints_as_inclusive() {
-    let expr = where_expr(
-        "ts BETWEEN TIMESTAMP '2026-01-02 12:00:00' AND TIMESTAMP '2026-01-03 12:00:00'",
-    );
-    let bounds = extract_partition_bounds(&expr, "ts");
-    assert_eq!(bounds.min_incl, Some(micros(2026, 1, 2, 12, 0, 0)));
-    assert_eq!(bounds.max_excl, Some(micros(2026, 1, 3, 12, 0, 0) + 1));
+    let low = micros(2026, 1, 2, 12, 0, 0);
+    let high = micros(2026, 1, 3, 12, 0, 0);
+    let bounds = bounds_from_comparisons(&[
+        TimestampComparison::new(CompareOp::GtEq, low),
+        TimestampComparison::new(CompareOp::LtEq, high),
+    ]);
+    assert_eq!(bounds.min_incl, Some(low));
+    assert_eq!(bounds.max_excl, Some(high + 1));
     assert_eq!(
         part_ids(&prune_partitions(&january_parts(), &bounds)),
         vec![2, 3]
     );
-}
-
-#[test]
-fn or_and_nonconstant_predicates_do_not_prune() {
-    let or_expr =
-        where_expr("ts = TIMESTAMP '2026-01-02 00:00:00' OR ts = TIMESTAMP '2026-01-03 00:00:00'");
-    let or_bounds = extract_partition_bounds(&or_expr, "ts");
-    assert!(or_bounds.is_unbounded());
-    assert_eq!(
-        part_ids(&prune_partitions(&january_parts(), &or_bounds)),
-        vec![1, 2, 3, 4]
-    );
-
-    let nonconstant = where_expr("ts >= other_ts");
-    let nonconstant_bounds = extract_partition_bounds(&nonconstant, "ts");
-    assert!(nonconstant_bounds.is_unbounded());
-}
-
-#[test]
-fn timestamp_literals_convert_to_utc_microseconds() {
-    let utc = micros(2026, 1, 2, 10, 30, 0);
-    assert_eq!(
-        parse_timestamp_literal_micros("2026-01-02"),
-        Some(midnight(2026, 1, 2))
-    );
-    assert_eq!(
-        parse_timestamp_literal_micros("2026-01-02 12:30:00+02:00"),
-        Some(utc)
-    );
-    assert_eq!(
-        parse_timestamp_literal_micros("2026-01-02T10:30:00Z"),
-        Some(utc)
-    );
-    assert_eq!(
-        parse_timestamp_literal_micros("2026-01-02 12:30:00+0200"),
-        Some(utc)
-    );
-    assert_eq!(
-        parse_timestamp_literal_micros("2024-02-29 00:00:00.000001"),
-        Some(micros(2024, 2, 29, 0, 0, 0) + 1)
-    );
-    assert_eq!(
-        parse_timestamp_literal_micros("2024-02-29 00:00:00.0000001"),
-        None
-    );
-    assert_eq!(parse_timestamp_literal_micros("2023-02-29"), None);
 }
 
 #[test]

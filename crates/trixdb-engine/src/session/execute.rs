@@ -140,7 +140,7 @@ pub(crate) struct StatementEnv<'a> {
 #[derive(Default)]
 pub(crate) struct NestedState {
     output: trixdb_dialect_oracle::plsql::DbmsOutputBuffer,
-    sequence_currval: crate::seqproj::SequenceCurrval,
+    sequence_currval: trixdb_executor::seqproj::SequenceCurrval,
     /// `CURRVAL` as the session had it when the statement started.
     seeded: std::collections::HashMap<u32, i64>,
     /// Present when the caller of the running statement wants its `RETURNING`
@@ -154,7 +154,7 @@ pub(crate) struct NestedState {
 }
 
 impl NestedState {
-    fn seeded(session: &crate::seqproj::SequenceCurrval) -> Self {
+    fn seeded(session: &trixdb_executor::seqproj::SequenceCurrval) -> Self {
         let mut state = Self::default();
         state.seeded.clone_from(session);
         state.sequence_currval.clone_from(session);
@@ -166,7 +166,7 @@ impl NestedState {
     fn merge_into(
         self,
         output: &mut trixdb_dialect_oracle::plsql::DbmsOutputBuffer,
-        currval: &mut crate::seqproj::SequenceCurrval,
+        currval: &mut trixdb_executor::seqproj::SequenceCurrval,
     ) {
         output.absorb(self.output);
         for (sequence, value) in self.sequence_currval.iter() {
@@ -303,7 +303,7 @@ struct TriggerHost<'a, 'e> {
     /// decide the schema the body's names resolve in.
     frames: crate::rights::Frames,
     txn: &'a mut Transaction,
-    sequence_currval: crate::seqproj::SequenceCurrval,
+    sequence_currval: trixdb_executor::seqproj::SequenceCurrval,
     output: trixdb_dialect_oracle::plsql::DbmsOutputBuffer,
     instr: Arc<crate::controls::PlanInstrumentation>,
 }
@@ -2484,11 +2484,11 @@ impl Session {
         let bound: Vec<trixdb_ir::expr::BoundExpr> =
             cells.iter().filter_map(|cell| cell.clone()).collect();
         let bound = if has_sequence {
-            crate::seqproj::resolve_dml_sequence_refs(bound, pinned)?
+            trixdb_executor::seqproj::resolve_dml_sequence_refs(bound, pinned)?
         } else {
             bound
         };
-        let materialized = crate::seqproj::allocate_for_row_exprs(
+        let materialized = trixdb_executor::seqproj::allocate_for_row_exprs(
             &self.engine.inner.storage,
             pinned,
             &bound,
@@ -2541,7 +2541,7 @@ impl Session {
         env: &StatementEnv<'_>,
         authorized: &Authorized<'_>,
         txn: &mut Transaction,
-        sequence_currval: &mut crate::seqproj::SequenceCurrval,
+        sequence_currval: &mut trixdb_executor::seqproj::SequenceCurrval,
         parsed: &ParsedStatement,
         binds: &[Value],
         prepared_query: PreparedQuery<'_>,
@@ -2752,7 +2752,7 @@ impl Session {
                         let trixdb_executor::PlannedQuery { exec, deferred } = planned;
                         if let Some(deferred) = deferred {
                             let (_, input_rows) = collect(exec)?;
-                            let rows = crate::seqproj::evaluate_deferred_projection(
+                            let rows = trixdb_executor::seqproj::evaluate_deferred_projection(
                                 &engine.inner.storage,
                                 catalog_state,
                                 &deferred,
@@ -2785,7 +2785,7 @@ impl Session {
                     // Sequence-projection queries allocate values across the
                     // whole input before projecting; they stay materialized.
                     let (_, input_rows) = collect(exec)?;
-                    let rows = crate::seqproj::evaluate_deferred_projection(
+                    let rows = trixdb_executor::seqproj::evaluate_deferred_projection(
                         &engine.inner.storage,
                         catalog_state,
                         &deferred,
@@ -3313,7 +3313,7 @@ impl Session {
                     return Err(DbError::TableNotFound(format!("{schema}.{name}")));
                 };
                 let gathered =
-                    crate::statistics::gather(txn, catalog_state, &table, &env.cancel)?;
+                    trixdb_executor::statistics::gather(txn, catalog_state, &table, &env.cancel)?;
                 catalog_state.statistics().publish(table.id, gathered);
                 Ok((
                     StatementOutput::Done(DoneOutput::Affected(0)),
@@ -3950,7 +3950,7 @@ fn instead_of_update(
         let mut new_image = old_image.clone();
         for (index, value) in &assignments {
             let evaluated = value.eval(&old_row)?;
-            let coerced = crate::values::coerce_column(evaluated, &view.columns[*index])?;
+            let coerced = trixdb_rowstore::values::coerce_column(evaluated, &view.columns[*index])?;
             new_image[*index].1 = coerced;
         }
         let _ = &empty;
@@ -4157,7 +4157,7 @@ fn instead_of_insert(
             .collect();
         for (index, value) in targets.iter().zip(values) {
             image[*index].1 =
-                crate::values::coerce_column(value, &view.columns[*index])?;
+                trixdb_rowstore::values::coerce_column(value, &view.columns[*index])?;
         }
         for (header, unit) in &headers {
             triggers.run(

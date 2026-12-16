@@ -12,7 +12,7 @@ use trixdb_core::{DbError, PartitionMeta};
 use trixdb_storage::Transaction;
 use trixdb_storage::key_codec;
 
-use crate::catalog::TableDef;
+use trixdb_catalog::TableDef;
 use crate::keyutil::{
     decode_guard_owner, encode_guard_owner, partitioned_primary_key_guard_key,
     row_key_for_pk_suffix, unique_index_guard_key,
@@ -100,7 +100,7 @@ pub fn check_table_consistency(
     let mut expected_guards: BTreeMap<Vec<u8>, Vec<u8>> = BTreeMap::new();
     for (row_key, (partition, payload)) in &actual_rows {
         let row = key_codec::decode_row(payload)?;
-        let (expected_row_key, index_keys) = crate::rowstore::row_and_index_keys(table, &row)?;
+        let (expected_row_key, index_keys) = crate::encode::row_and_index_keys(table, &row)?;
         if &expected_row_key != row_key {
             // The physical row key disagrees with the key its payload would
             // produce — the row is misplaced or doubly represented.

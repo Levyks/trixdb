@@ -964,8 +964,8 @@ pub fn create_table_as_select(
         let (schema_meta, rows, deferred) = collect_planned_maybe_deferred(query, &ctx)?;
         let rows = match deferred {
             Some(deferred) => {
-                let mut currval = crate::seqproj::SequenceCurrval::new();
-                crate::seqproj::evaluate_deferred_projection(
+                let mut currval = trixdb_executor::seqproj::SequenceCurrval::new();
+                trixdb_executor::seqproj::evaluate_deferred_projection(
                     storage,
                     catalog,
                     &deferred,
@@ -1312,7 +1312,7 @@ pub fn create_table_as_select(
                     phys_row.push(Value::Int64(rowid));
                 } else {
                     let raw = src_iter.next().unwrap_or(Value::Null);
-                    let val = crate::values::coerce_column(raw, col)?;
+                    let val = trixdb_rowstore::values::coerce_column(raw, col)?;
                     if !col.nullable && val.is_null() {
                         return Err(DbError::NotNullViolation(format!(
                             "{}.{}",
@@ -1335,7 +1335,7 @@ pub fn create_table_as_select(
                 {
                     part.id
                 } else {
-                    let (low, high) = crate::partition::anchored_bucket_bounds(
+                    let (low, high) = trixdb_rowstore::partition_runtime::anchored_bucket_bounds(
                         ts,
                         spec.interval_unit,
                         spec.interval_count,
@@ -1345,7 +1345,7 @@ pub fn create_table_as_select(
                     storage.ensure_partition(id)?;
                     let part = PartitionMeta {
                         id,
-                        name: crate::partition::partition_name(low, spec.interval_unit),
+                        name: trixdb_rowstore::partition_runtime::partition_name(low, spec.interval_unit),
                         low_bound: low,
                         high_bound: high,
                     };
@@ -1848,7 +1848,7 @@ fn function_index_column(
             let computed = bound.eval(&Row::new(padded))?;
             values.insert(
                 insert_pos,
-                crate::values::coerce_column(computed, &table.columns[insert_pos])?,
+                trixdb_rowstore::values::coerce_column(computed, &table.columns[insert_pos])?,
             );
             trixdb_executor::rewrite_visible_payload(txn, part_id, row_key, &values)?;
         }
@@ -3311,7 +3311,7 @@ fn eval_default_for_existing_row(
     default_sql: Option<&str>,
     creation: &crate::config::CreationContext,
     target_column: &ColumnDef,
-    currval: &mut crate::seqproj::SequenceCurrval,
+    currval: &mut trixdb_executor::seqproj::SequenceCurrval,
 ) -> Result<Value, DbError> {
     let Some(sql) = default_sql else {
         return Ok(Value::Null);
@@ -3321,11 +3321,11 @@ fn eval_default_for_existing_row(
     let mut binder = Binder::new(&[], &creation_config, trixdb_frontend_support::bind::BindLayout::empty());
     binder.allow_sequence_refs = true;
     let bound = binder.bind(&expr, &Scope::default())?;
-    let resolved = crate::seqproj::resolve_dml_sequence_refs(vec![bound], catalog)?;
+    let resolved = trixdb_executor::seqproj::resolve_dml_sequence_refs(vec![bound], catalog)?;
     let materialized =
-        crate::seqproj::allocate_for_row_exprs(storage, catalog, &resolved, currval)?;
+        trixdb_executor::seqproj::allocate_for_row_exprs(storage, catalog, &resolved, currval)?;
     let val = materialized[0].eval(&Row::new(Vec::new()))?;
-    crate::values::coerce_column(val, target_column)
+    trixdb_rowstore::values::coerce_column(val, target_column)
 }
 
 fn shift_slots_for_insert(table: &mut TableDef, insert_pos: usize) {
@@ -3460,7 +3460,7 @@ fn alter_add_columns(
 
         if has_rows {
             let rows = scan_all_table_rows_raw(txn, table)?;
-            let mut currval = crate::seqproj::SequenceCurrval::new();
+            let mut currval = trixdb_executor::seqproj::SequenceCurrval::new();
             let virtual_bound = if let Some(expr) = &virtual_expr {
                 let mut binder =
                     Binder::new(&[], config, trixdb_frontend_support::bind::BindLayout::empty());
@@ -3473,7 +3473,7 @@ fn alter_add_columns(
                     let mut padded = values.clone();
                     padded.insert(insert_pos, Value::Null);
                     let eval_val = bound.eval(&Row::new(padded))?;
-                    crate::values::coerce_column(eval_val, &table.columns[insert_pos])?
+                    trixdb_rowstore::values::coerce_column(eval_val, &table.columns[insert_pos])?
                 } else {
                     eval_default_for_existing_row(
                         storage,
@@ -4361,7 +4361,7 @@ fn alter_modify_columns(
                 target.declared = new_declared;
                 target.set_data_type(new_type)?;
                 for (part_id, row_key, mut values) in rows {
-                    let coerced = crate::values::coerce_column(values[col_idx].clone(), &target)?;
+                    let coerced = trixdb_rowstore::values::coerce_column(values[col_idx].clone(), &target)?;
                     if coerced != values[col_idx] {
                         any_value_changed = true;
                     }

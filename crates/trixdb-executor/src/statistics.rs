@@ -17,8 +17,8 @@ const TRACKED_VALUES: usize = 100_000;
 /// `ANALYZE TABLE`; `DBMS_STATS.GATHER_TABLE_STATS` can call it too.
 pub fn gather(
     txn: &trixdb_storage::Transaction,
-    catalog: &crate::catalog::CatalogState,
-    table: &Arc<crate::catalog::TableDef>,
+    catalog: &trixdb_catalog::CatalogState,
+    table: &Arc<trixdb_catalog::TableDef>,
     cancel: &trixdb_core::cancel::Cancel,
 ) -> Result<TableStats, DbError> {
     let mut wanted: Vec<usize> = table
@@ -33,8 +33,8 @@ pub fn gather(
         needed[*column] = true;
     }
 
-    let partitions = trixdb_executor::partitions_for_scan(txn, catalog, table, &[], None)?;
-    let mut scan = trixdb_executor::LazyScan::new(
+    let partitions = crate::partitions_for_scan(txn, catalog, table, &[], None)?;
+    let mut scan = crate::LazyScan::new(
         Arc::new(trixdb_storage::FrozenReadView::capture(txn)),
         Arc::clone(table),
         partitions,

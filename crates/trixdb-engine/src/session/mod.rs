@@ -25,7 +25,7 @@ use trixdb_storage::{Storage, Transaction, key_codec};
 
 use crate::catalog::{Catalog, delete_partition_bucket_guard, scan_partitions};
 use crate::config::{EngineOptions, LanguageState, SessionConfig};
-use crate::partition::{expired_partitions, retention_cutoff};
+use trixdb_rowstore::partition_runtime::{expired_partitions, retention_cutoff};
 
 pub(crate) type EngineInnerToken = EngineInner;
 
@@ -373,7 +373,7 @@ impl Engine {
             pinned_catalog: None,
             cancel_handle: trixdb_core::cancel::CancelHandle::default(),
             cursor_registry: crate::prepared::CursorRegistry::new(),
-            sequence_currval: crate::seqproj::SequenceCurrval::new(),
+            sequence_currval: trixdb_executor::seqproj::SequenceCurrval::new(),
             ddl_private_txn: false,
             pending_commit: None,
             batch_scope: None,
@@ -876,7 +876,7 @@ pub struct Session {
     /// Zero-based row at which the last statement failed, if its own
     /// multi-row loop knew it. Reset when the next statement starts.
     pub(super) last_fault_row: Option<u64>,
-    pub(super) sequence_currval: crate::seqproj::SequenceCurrval,
+    pub(super) sequence_currval: trixdb_executor::seqproj::SequenceCurrval,
     /// The current transaction is a private DDL transaction started after
     /// the Oracle implicit precommit (E1). This marker never grants any
     /// exemption â€” it exists purely so a dropped DDL execute is rolled back
