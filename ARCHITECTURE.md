@@ -49,6 +49,28 @@ enum Command {
 
 Move in dependency order. Extract request, result, failure and dependency types first. Convert lexical, relational and stored lowering to produce owned commands. Move preparation and cursors, then session, admission and mutation dispatch. Move creation-time compilation out of trigger execution. Wire clients through the facade and delete SQL runtime exports. Tighten package, module, transitive dependency and public export checks in the same changes. Add failing graph fixtures for an engine importing a dialect, a parser hidden behind a re-export, a listener constructing SQL execution state and a runtime entering the memory-only closure. Check real calls alongside graph output.
 
+## Parser and compiler responsibilities
+
+Keep `sqlparser` in the SQL frontend and dialect implementations. Parser-free execution means that the engine consumes resolved operations. The compiler still uses the library to read the original SQL. A small separate compiler-port crate is appropriate if the shared frontend helpers themselves require parser types. Give the contract one owner and keep parser dependencies out of its transitive closure.
+
+| Stage | Reuse first | TrixDB owns |
+|---|---|---|
+| Lex and parse | `sqlparser` tokenizer, locations, dialect hooks, expression and statement parsers, AST and visitors | Session modes, original bind occurrences, precise vendor gaps and diagnostics |
+| Stored languages | Existing SQL expression and statement parsing inside language-specific blocks | Block structure, declarations, scope, control flow, handlers and creation settings |
+| Bind and lower | Existing catalog resolution, domain checks, expression arena and relational and mutation lowering | Typed references, access requirements, effects, descriptor, dependency stamps and original spans |
+| Plan and run | Existing planner, query and mutation programs, operator implementations | One immutable executable program per valid shape and independent per-execution state |
+
+For each hand-written scanner, statement splitter, synthetic SELECT or fallback dialect, test the pinned library's native entry point first. Cover escaped delimiters, comments, nested statements, placeholders, malformed trailing tokens and multibyte source locations. For scalar fragments require complete consumption. Replace wrappers where the library suffices. Where an extension is necessary, isolate it in the owning frontend and test the nearest valid and invalid forms. Never format an AST to execute it again.
+
+### Proving the compiler is connected
+
+Start with a real prepared `SELECT name FROM people WHERE id = ?` and its Oracle bind equivalent. Trace public prepare through the injected compiler, existing binder and planner, then engine open, executor and storage. The output must carry typed operations sufficient to execute without a parsed tree, compiler downcast or SQL replay. Original source may remain for diagnostics, stored definitions and explicit invalidation. A statement category, empty output list or parser tree hidden in `Any` cannot stand in for a query plan.
+
+1. Through the normal composition root, count actual compiler and lowerer calls. Inject a distinctive compile failure and assert that public preparation fails before effects. Restore the real compiler, check output metadata before fetch and execute with two keys returning different values. Include a missing table and wrong bind shape.
+2. Reuse that path for the [stable execution proof](#prepared-execution). Derive settings, collation, privileges, dependencies and validity from the actual pinned context. Demonstrate a cache hit, a settings change and a schema or access change. Exercise both listeners and embedded sessions.
+3. Repeat the connection proof for writes, schema changes, access changes, session and transaction control and invocation. Commands must contain resolved targets and operands. Remove parallel command classifiers and old execution paths after migration. Keep tests that fail if a caller bypasses the port.
+4. For triggers, distinguish compilation during CREATE from lazy loading after reopen. Instrument both. Reuse the catalog's generation-scoped trigger index and cache body compilation per definition. Count index builds separately from body compilations. Repeated writes with many unrelated triggers must avoid rescanning all definitions. Test replacement, drop, reopen and a valid target header with an invalid body. Check that a failure stays scoped to the affected table and event.
+
 ## Binding and planning
 
 1. Preserve the original source buffer, statement ranges, byte spans and quoted spelling. Assign bind slots by lexical occurrence and native repeated-name rules before rewrites. Keep a mapping from generated nodes to original spans. Validate UTF-8 boundaries, offsets, recursion, depth, node count and overflow. Preserve headings independently from expression identity.
