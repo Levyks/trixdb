@@ -121,7 +121,7 @@ pub fn call_target(sql: &str) -> Option<String> {
 
 /// The text of the `RETURN type` clause of a stored function's `CREATE` text.
 pub(crate) use staged::{
-    call_function_with_host, parse_trigger, run_trigger, stored_return_type,
+    call_function_with_host, compile_package_body, compile_subprogram, parse_trigger, run_trigger, stored_return_type,
     unit_invoker_rights, validate_package_body, with_definition_cause,
 };
 
@@ -152,13 +152,19 @@ impl UnitIdentity {
 #[derive(Debug, Clone)]
 pub enum StoredCode {
     /// The `CREATE` text of a standalone procedure or function.
-    Sub { source: String, unit: UnitIdentity },
+    Sub {
+        source: String,
+        unit: UnitIdentity,
+        /// The catalog record, which keeps the compiled form.
+        definition: std::sync::Arc<crate::catalog::ProgramUnitDef>,
+    },
     /// The `CREATE PACKAGE BODY` text of the package the call names a member
     /// of, with the qualifier a sibling call is prefixed by.
     Package {
         qualifier: String,
         source: String,
         unit: UnitIdentity,
+        definition: std::sync::Arc<crate::catalog::ProgramUnitDef>,
     },
 }
 
@@ -3968,26 +3974,57 @@ mod staged {
         Ok(new_image)
     }
 
+    /// A stored procedure or function, parsed once per definition.
+    fn parsed_subprogram(
+        definition: &crate::catalog::ProgramUnitDef,
+    ) -> Result<std::sync::Arc<StoredSub>, DbError> {
+        definition
+            .compiled
+            .get_or_try_init(|| StagedParser::new(&definition.source)?.parse_stored_sub())
+    }
+
+    /// The members of a package body, parsed once per definition. Each use
+    /// sets the qualifier it resolved the package by.
+    fn parsed_package(
+        definition: &crate::catalog::ProgramUnitDef,
+    ) -> Result<std::sync::Arc<Vec<StoredSub>>, DbError> {
+        definition
+            .compiled
+            .get_or_try_init(|| parse_package_body(&definition.source, "").map(|(_, subs)| subs))
+    }
+
+    pub(crate) fn compile_subprogram(
+        definition: &crate::catalog::ProgramUnitDef,
+    ) -> Result<(), DbError> {
+        parsed_subprogram(definition).map(|_| ())
+    }
+
+    pub(crate) fn compile_package_body(
+        definition: &crate::catalog::ProgramUnitDef,
+    ) -> Result<(), DbError> {
+        parsed_package(definition).map(|_| ())
+    }
+
     /// The `RETURN` type text of the function `name` of `code`.
     pub(crate) fn stored_return_type(
         code: &super::StoredCode,
         name: &str,
     ) -> Result<String, DbError> {
-        let sub = match code {
-            super::StoredCode::Sub { source, .. } => StagedParser::new(source)?.parse_stored_sub()?,
-            super::StoredCode::Package {
-                qualifier, source, ..
-            } => {
+        let return_type = match code {
+            super::StoredCode::Sub { definition, .. } => {
+                parsed_subprogram(definition)?.return_type.clone()
+            }
+            super::StoredCode::Package { definition, .. } => {
                 let member = name.rsplit('.').next().unwrap_or(name);
-                parse_package_body(source, qualifier)?
-                    .1
-                    .into_iter()
+                parsed_package(definition)?
+                    .iter()
                     .find(|sub| sub.name == member)
                     .ok_or_else(|| DbError::Syntax(format!("`{name}` is not in the package")))?
+                    .return_type
+                    .clone()
             }
         };
-        sub.return_type
-            .ok_or_else(|| DbError::Syntax("a procedure has no return type".into()))
+        return_type.ok_or_else(|| DbError::Syntax("a procedure has no return type".into()))
     }
 
     /// Check that a package body parses into subprograms the interpreter runs.
@@ -5774,40 +5811,41 @@ crate::dialect::oracle::raise::user_exception_with_code(code, exc_name)
                 .map_err(ExecSignal::CompileErr)?;
             let parsed = match code {
                 None => None,
-                Some(super::StoredCode::Sub { source, unit }) => {
-                    let mut parser = StagedParser::new(&source).map_err(|error| {
+                Some(super::StoredCode::Sub {
+                    unit, definition, ..
+                }) => {
+                    let parsed = parsed_subprogram(&definition).map_err(|error| {
                         ExecSignal::CompileErr(with_definition_cause(
                             error, &unit.owner, &unit.name,
                         ))
                     })?;
-                    let mut sub = parser.parse_stored_sub().map_err(|error| {
-                        ExecSignal::CompileErr(with_definition_cause(
-                            error, &unit.owner, &unit.name,
-                        ))
-                    })?;
+                    let mut sub = StoredSub::clone(&parsed);
                     sub.unit = Some(unit);
                     Some(std::sync::Arc::new(sub))
                 }
                 Some(super::StoredCode::Package {
                     qualifier,
-                    source,
                     unit,
+                    definition,
+                    ..
                 }) => {
                     if !self.packages.contains_key(&qualifier) {
-                        let (_, mut subs) = parse_package_body(&source, &qualifier).map_err(
-                            |error| {
-                                ExecSignal::CompileErr(with_definition_cause(
-                                    error, &unit.owner, &unit.name,
-                                ))
-                            },
-                        )?;
-                        for sub in &mut subs {
-                            sub.unit = Some(unit.clone());
-                        }
-                        self.packages.insert(
-                            qualifier.clone(),
-                            std::sync::Arc::new(subs.into_iter().map(std::sync::Arc::new).collect()),
-                        );
+                        let parsed = parsed_package(&definition).map_err(|error| {
+                            ExecSignal::CompileErr(with_definition_cause(
+                                error, &unit.owner, &unit.name,
+                            ))
+                        })?;
+                        let subs: Vec<_> = parsed
+                            .iter()
+                            .map(|sub| {
+                                let mut sub = sub.clone();
+                                sub.package = Some(qualifier.clone());
+                                sub.unit = Some(unit.clone());
+                                std::sync::Arc::new(sub)
+                            })
+                            .collect();
+                        self.packages
+                            .insert(qualifier.clone(), std::sync::Arc::new(subs));
                     }
                     let member = name.rsplit('.').next().unwrap_or(name);
                     self.packages[&qualifier]

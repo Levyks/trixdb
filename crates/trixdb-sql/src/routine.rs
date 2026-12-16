@@ -208,6 +208,7 @@ pub(crate) fn resolve_callable(
             .map(|unit| StoredCode::Sub {
                 source: unit.source.clone(),
                 unit: identity(&unit),
+                definition: unit,
             })
     };
     let package = |schema: &str, package: &str, qualifier: String| {
@@ -224,6 +225,7 @@ pub(crate) fn resolve_callable(
                     qualifier,
                     source: body.source.clone(),
                     unit,
+                    definition: body,
                 }
             })
     };

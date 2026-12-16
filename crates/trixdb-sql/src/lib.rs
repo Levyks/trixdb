@@ -24,6 +24,7 @@ pub mod executor;
 pub mod expr;
 pub mod ident;
 mod mutation_program;
+mod definitions;
 mod json_clause;
 pub mod params;
 pub mod parser;

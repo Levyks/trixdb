@@ -8,7 +8,7 @@ use sqlparser::ast::{
     AlterColumnOperation, AlterTable, AlterTableOperation, ColumnDef as AstColumnDef,
     ColumnOption, ColumnOptionDef, CommentObject, CreateIndex, CreateTable, CreateTableOptions,
     CreateView, Expr, GeneratedAs, GeneratedExpressionMode, Ident, IndexColumn, ObjectName,
-    ObjectType, OnCommit, RenameTableNameKind, SequenceOptions, TableConstraint, visit_relations,
+    ObjectType, OnCommit, RenameTableNameKind, SequenceOptions, TableConstraint,
 };
 use sqlparser::dialect::OracleDialect;
 use sqlparser::keywords::Keyword;
@@ -1507,13 +1507,7 @@ pub fn create_view(
     };
     crate::catalog::ensure_namespace_in_txn(txn, &view.schema)?;
     persist_view(txn, &view)?;
-    let mut sources = Vec::new();
-    let _ = visit_relations(create.query.as_ref(), |name| {
-        if let Ok(parts) = object_name_parts(name, config) {
-            sources.push(resolve_schema_name(&parts, config));
-        }
-        std::ops::ControlFlow::<()>::Continue(())
-    });
+    let sources = crate::definitions::query_tables(catalog, create.query.as_ref(), &view.creation);
     sync_dependency(
         txn,
         catalog,
@@ -2726,6 +2720,7 @@ pub fn create_synonym(
         name,
         target_schema,
         target_name,
+        definition_version: 0,
     };
     ensure_namespace_in_txn(txn, &schema)?;
     persist_synonym(txn, &synonym)?;
@@ -4702,6 +4697,15 @@ pub fn execute_oracle_ddl_command(
                     .map(|spec| spec.rights)
                     .unwrap_or(crate::catalog::RightsPolicy::Definer),
             };
+            if *kind != crate::catalog::ProgramUnitKind::Trigger {
+                sync_dependency(
+                    txn,
+                    catalog,
+                    DependencyKind::Routine,
+                    &format!("{} {schema}.{name}", kind.object_type()),
+                    &crate::definitions::unit_tables(catalog, source, &creation),
+                )?;
+            }
             // Only a user principal can be a definer; the embedded owner's
             // schemas have none.
             let owner_id = catalog
@@ -4718,6 +4722,7 @@ pub fn execute_oracle_ddl_command(
                     creation,
                     rights,
                     owner_id,
+                    definition_version: 0,
                     compiled: Default::default(),
                 },
             )?;
@@ -4739,6 +4744,28 @@ pub fn execute_oracle_ddl_command(
                 return Err(DbError::DropTargetMissing { kind: program_unit_object_kind(*kind), name: format!("{schema}.{name}") });
             }
             crate::catalog::delete_program_unit(txn, &schema, *kind, &name);
+            if *kind != crate::catalog::ProgramUnitKind::Trigger {
+                sync_dependency(
+                    txn,
+                    catalog,
+                    DependencyKind::Routine,
+                    &format!("{} {schema}.{name}", kind.object_type()),
+                    &[],
+                )?;
+            }
+            if *kind == crate::catalog::ProgramUnitKind::PackageSpec
+                && catalog
+                    .program_unit(&schema, crate::catalog::ProgramUnitKind::PackageBody, &name)
+                    .is_some()
+            {
+                sync_dependency(
+                    txn,
+                    catalog,
+                    DependencyKind::Routine,
+                    &format!("PACKAGE BODY {schema}.{name}"),
+                    &[],
+                )?;
+            }
             if *kind == crate::catalog::ProgramUnitKind::Trigger {
                 sync_dependency(
                     txn,

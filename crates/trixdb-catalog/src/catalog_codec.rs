@@ -1607,6 +1607,7 @@ pub fn encode_program_unit(unit: &crate::catalog::ProgramUnitDef) -> Vec<u8> {
     w.u8f(2, unit.rights.tag());
     w.u64f(3, unit.owner_id);
     w.strf(4, &unit.source);
+    w.u64f(5, unit.definition_version);
     let mut out = Vec::with_capacity(PROGRAM_UNIT_FORMAT_MAGIC.len() + w.out.len());
     out.extend_from_slice(PROGRAM_UNIT_FORMAT_MAGIC);
     out.extend_from_slice(&w.out);
@@ -1621,7 +1622,7 @@ pub fn decode_program_unit(
     kind: crate::catalog::ProgramUnitKind,
     name: &str,
 ) -> Result<crate::catalog::ProgramUnitDef, DbError> {
-    let unit = |source, creation, rights, owner_id| crate::catalog::ProgramUnitDef {
+    let unit = |source, creation, rights, owner_id, definition_version| crate::catalog::ProgramUnitDef {
         schema: schema.to_string(),
         name: name.to_string(),
         kind,
@@ -1629,6 +1630,7 @@ pub fn decode_program_unit(
         creation,
         rights,
         owner_id,
+        definition_version,
         compiled: Default::default(),
     };
     let Some(body) = data.strip_prefix(PROGRAM_UNIT_FORMAT_MAGIC) else {
@@ -1636,10 +1638,11 @@ pub fn decode_program_unit(
             .map_err(|_| corrupt("invalid UTF-8 in legacy program unit source"))?;
         let creation =
             crate::creation::CreationContext::new(trixdb_core::Dialect::Oracle, schema, true);
-        return Ok(unit(source, creation, crate::creation::RightsPolicy::Definer, 0));
+        return Ok(unit(source, creation, crate::creation::RightsPolicy::Definer, 0, 0));
     };
     let r = TlvReader::parse(body)?;
-    r.reject_unknown(&[1, 2, 3, 4])?;
+    r.reject_unknown(&[1, 2, 3, 4, 5])?;
+    let version = if r.required(5).is_ok() { r.u64f(5)? } else { 0 };
     let rights_tag = r.u8f(2)?;
     let rights = crate::creation::RightsPolicy::from_tag(rights_tag)
         .ok_or_else(|| corrupt(format!("unknown rights policy tag {rights_tag}")))?;
@@ -1648,6 +1651,7 @@ pub fn decode_program_unit(
         decode_creation(r.required(1)?)?,
         rights,
         r.u64f(3)?,
+        version,
     ))
 }
 

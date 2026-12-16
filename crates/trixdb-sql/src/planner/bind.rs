@@ -2222,9 +2222,9 @@ fn bind_table_factor<'t>(
             )));
         }
         let view_config = view.creation.caller_binding_config(ctx.config);
-        let parsed = crate::parser::parse_statement(&view.query_sql, view_config.dialect)
+        let parsed = crate::definitions::view_statement(ctx.catalog, &view)
             .map_err(|error| invalid_view_error(&view, error))?;
-        let sqlparser::ast::Statement::Query(query) = parsed.statement else {
+        let sqlparser::ast::Statement::Query(query) = &parsed.statement else {
             return Err(DbError::InvalidObject(format!(
                 "view {} does not contain a SELECT query",
                 view.qualified_name()
@@ -2256,8 +2256,8 @@ fn bind_table_factor<'t>(
             rights: ctx.rights.definer(&view.schema),
             slots: None,
         };
-        let view_usage = analyze_query_column_usage(&query, child_ctx.config.dialect);
-        let inner = bind_query(&query, &child_ctx, &view_usage)
+        let view_usage = analyze_query_column_usage(query, child_ctx.config.dialect);
+        let inner = bind_query(query, &child_ctx, &view_usage)
             .map_err(|error| invalid_view_error(&view, error))?;
         if inner.deferred_projection.is_some() {
             return Err(DbError::Unsupported(

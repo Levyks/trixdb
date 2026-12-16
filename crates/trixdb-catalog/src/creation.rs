@@ -110,6 +110,7 @@ impl RightsPolicy {
 pub enum DefinitionKey {
     View { id: u32, version: u64 },
     Default { table: u32, version: u64, column: usize },
+    Generated { table: u32, version: u64, column: usize },
 }
 
 /// Compiled forms of the stored text of one set of table and view

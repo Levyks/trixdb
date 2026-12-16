@@ -16,7 +16,7 @@ use trixdb_storage::FrozenReadView;
 use trixdb_storage::key_codec;
 use trixdb_storage::{Storage, Transaction};
 
-use crate::catalog::{ColumnDef, DeleteRule, IdentityGeneration, TableDef, allocate_table_rowids};
+use crate::catalog::{ColumnDef, DefinitionKey, DeleteRule, IdentityGeneration, TableDef, allocate_table_rowids};
 use crate::config::LanguageState;
 use crate::mutation_program::{ProgramSlot, WriteExprs, WriteProgram};
 use crate::expr::{Binder, BoundExpr, ScalarSubqueryCapture, Scope, ScopeColumn};
@@ -944,7 +944,12 @@ impl VirtualColumns {
                 .and_then(|extras| extras.generated_creation.as_ref())
                 .unwrap_or(&table.creation);
             let config = creation.binding_config();
-            let expr = parse_default_expr(sql, &config)?;
+            let key = DefinitionKey::Generated {
+                table: table.id,
+                version: table.definition_version,
+                column: index,
+            };
+            let expr = crate::definitions::column_expression(catalog, key, sql, &config)?;
             let mut binder = Binder::new(&[], &config, crate::params::BindLayout::empty());
             columns.push((index, binder.bind(&expr, &scope)?));
         }
@@ -2536,7 +2541,7 @@ fn compile_insert_program_for_columns(
     config: &LanguageState,
 ) -> Result<InsertProgram, DbError> {
     let mut defaults = Vec::with_capacity(table.columns.len());
-    for column in &table.columns {
+    for (index, column) in table.columns.iter().enumerate() {
         if let Some(default_sql) = &column.default_sql {
             let mut creation_config = column
                 .default_creation
@@ -2547,7 +2552,13 @@ fn compile_insert_program_for_columns(
             if catalog.column_identity(table.id, &column.name).is_some() {
                 creation_config.dialect = trixdb_core::Dialect::Oracle;
             }
-            let expr = parse_default_expr(default_sql, &creation_config)?;
+            let key = DefinitionKey::Default {
+                table: table.id,
+                version: table.definition_version,
+                column: index,
+            };
+            let expr =
+                crate::definitions::column_expression(catalog, key, default_sql, &creation_config)?;
             let mut binder =
                 Binder::new(&[], &creation_config, crate::params::BindLayout::empty());
             binder.allow_sequence_refs = true;
