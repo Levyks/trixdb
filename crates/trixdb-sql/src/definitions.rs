@@ -309,8 +309,12 @@ pub(crate) fn unit_is_valid(catalog: &CatalogState, unit: &Arc<ProgramUnitDef>) 
         return false;
     }
     match unit.kind {
-        ProgramUnitKind::Trigger => crate::trigger::header(unit).is_ok_and(|header| {
-            let (schema, name) = match header.table.as_slice() {
+        ProgramUnitKind::Trigger => crate::trigger::header(
+            unit,
+            crate::trigger_compiler::compiler(),
+        )
+        .is_ok_and(|trigger| {
+            let (schema, name) = match trigger.header.table.as_slice() {
                 [name] => (unit.creation.schema.as_str(), name.as_str()),
                 [schema, name] => (schema.as_str(), name.as_str()),
                 _ => return false,

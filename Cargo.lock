@@ -2345,6 +2345,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "trixdb-compiler-port"
+version = "0.1.0"
+dependencies = [
+ "trixdb-catalog",
+ "trixdb-core",
+ "trixdb-ir",
+ "trixdb-storage",
+]
+
+[[package]]
 name = "trixdb-core"
 version = "0.1.0"
 dependencies = [
@@ -2411,6 +2421,7 @@ dependencies = [
  "thiserror 2.0.21",
  "tracing",
  "trixdb-catalog",
+ "trixdb-compiler-port",
  "trixdb-core",
  "trixdb-dialect-mysql",
  "trixdb-dialect-oracle",
@@ -2440,6 +2451,7 @@ version = "0.1.0"
 dependencies = [
  "sqlparser",
  "trixdb-catalog",
+ "trixdb-compiler-port",
  "trixdb-core",
  "trixdb-ir",
 ]
@@ -2525,6 +2537,7 @@ dependencies = [
  "thiserror 2.0.21",
  "tracing",
  "trixdb-catalog",
+ "trixdb-compiler-port",
  "trixdb-core",
  "trixdb-dialect-mysql",
  "trixdb-dialect-oracle",

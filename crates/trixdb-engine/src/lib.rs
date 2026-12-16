@@ -34,3 +34,4 @@ pub use db_upgrade::{
 };
 pub use dialect::fold_unquoted;
 pub use trixdb_executor::spill::SpillPolicy;
+pub use trixdb_compiler_port as compiler_port;

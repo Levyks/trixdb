@@ -11,7 +11,7 @@ use crate::catalog::{
 };
 use crate::dialect::BindConfig;
 use crate::rowstore::find_or_create_partition;
-use trixdb_dialect_oracle::plsql::{TriggerEvent, TriggerTiming};
+use trixdb_compiler_port::{TriggerEvent, TriggerTiming};
 use trixdb_executor::{partitions_for_scan, scan_table_rows};
 use trixdb_executor::{
     publish_visible_row as write_row_and_indexes_visible,

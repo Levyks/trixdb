@@ -14,3 +14,4 @@ pub mod script;
 pub mod stored_text;
 pub use catalog_scope::CatalogScope;
 pub use origin::DefinitionNotes;
+pub use trixdb_compiler_port::Effects as PortEffects;

@@ -21,6 +21,7 @@ join-profile = ["trixdb-storage/join-profile"]
 [dependencies]
 trixdb-core.workspace = true
 trixdb-frontend-support.workspace = true
+trixdb-compiler-port.workspace = true
 trixdb-storage.workspace = true
 trixdb-catalog.workspace = true
 trixdb-ir.workspace = true

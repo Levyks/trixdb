@@ -333,10 +333,13 @@ fn external_edges(
     for unit in catalog.program_units() {
         if unit.kind == crate::catalog::ProgramUnitKind::Trigger {
             // A trigger whose header no longer parses is reported when fired.
-            let Ok(header) = crate::trigger::header(unit) else {
+            let Ok(compiled) = crate::trigger::header(
+                unit,
+                crate::trigger_compiler::compiler(),
+            ) else {
                 continue;
             };
-            let target = match header.table.as_slice() {
+            let target = match compiled.header.table.as_slice() {
                 [name] => (unit.creation.schema.clone(), name.clone()),
                 [schema, name] => (schema.clone(), name.clone()),
                 _ => continue,
@@ -2398,7 +2401,12 @@ pub fn drop_object(
                     });
                     persist_table(txn, &child)?;
                 }
-                for trigger in crate::trigger::triggers_on(catalog, &table.schema, &table.name) {
+                for trigger in crate::trigger::triggers_on(
+                    catalog,
+                    crate::trigger_compiler::compiler(),
+                    &table.schema,
+                    &table.name,
+                ) {
                     crate::catalog::delete_program_unit(
                         txn,
                         &trigger.schema,
