@@ -240,9 +240,9 @@ Items that need a live reference run before they can be claimed; until then they
 ## [G16 — Compile reusable physical programs](../G16.md)
 
 - [ ] **G16.A** Immutable programs and per-call state
-  - Gap: several query shapes are still planned from the AST per execution and `prepare` still runs a probe `plan_query` to describe.
+  - Gap: `@`/`@@` variables, `CURDATE`, MySQL `USER()`, temporal `+`/`-` over parameters, `FETCH ... PERCENT`, open row limits and other uncacheable shapes are still planned from the AST per execution, and `prepare` probe-plans only those.
 - [ ] **G16.B** Compiled access proofs and guards
-  - Gap: access guards are compiled once only for `SELECT`; `UPDATE`/`DELETE`/subquery access is chosen per execution with no bounded specialization.
+  - Gap: `SELECT`, `UPDATE` and `DELETE` access is compiled once; `MERGE`, the `simple_plan.rs` subquery evaluator and failed key guards still decide per execution, and there is no bounded specialization for cardinality.
 - [ ] **G16.C** Physical fast paths and forceable generic execution
   - Gap: joins, aggregates, hierarchy and correlated plans are volcano operators built per execution, `execute_program` materializes and there is no streaming limit operator.
 - [ ] **G16.D** Retire old templates and separate planner and executor

@@ -568,10 +568,10 @@ impl Session {
                 ));
             }
             Statement::Query(query) => {
-                // Bind the physical plan once against a throwaway snapshot
-                // purely for result metadata. The executor is dropped without
-                // pulling a row, so no user data is read, nothing is written
-                // and no partition is created.
+                // Result metadata comes from the compiled program's typed
+                // output, against a throwaway snapshot: nothing is written
+                // and no partition is created. Only a query with no program
+                // is described from operators, which are never pulled.
                 let mut probe = self.engine.inner.storage.begin()?;
                 let nulls: Vec<Value> = vec![Value::Null; parsed.bind_layout.arity];
                 let probe_frozen =
@@ -601,12 +601,6 @@ impl Session {
                     rights: self.rights_context(&pin),
                     slots: None,
                 };
-                let planned = plan_query(query, &ctx)?;
-                let schema = match &planned.deferred {
-                    Some(deferred) => deferred.schema.clone(),
-                    None => planned.exec.schema().to_vec(),
-                };
-                drop(planned);
                 let usage = Arc::new(analyze_query_column_usage(query, self.language.dialect));
                 let simple = compile_simple_select(
                     query,
@@ -617,17 +611,26 @@ impl Session {
                 )
                 .map(Arc::new);
                 // Also kept beside a direct path, for the values it declines.
-                let program = {
-                    let compiled = QueryProgram::compile(query, &ctx, &usage)?;
-                    // The probe context carries no instrumentation.
-                    let stats = &self.instrumentation.stats;
-                    let counter = if compiled.is_some() {
-                        &stats.program_compiles
-                    } else {
-                        &stats.program_uncacheable
-                    };
-                    stats.count(counter, 1);
-                    compiled.map(Arc::new)
+                let program = QueryProgram::compile_body(query, &ctx, &usage)?.map(Arc::new);
+                // The probe context carries no instrumentation.
+                let stats = &self.instrumentation.stats;
+                let counter = if program.is_some() {
+                    &stats.program_compiles
+                } else {
+                    &stats.program_uncacheable
+                };
+                stats.count(counter, 1);
+                // Lowering here keeps the physical plan the first execution
+                // opens.
+                let schema = match &program {
+                    Some(program) => program.describe(&ctx)?,
+                    None => {
+                        let planned = plan_query(query, &ctx)?;
+                        match &planned.deferred {
+                            Some(deferred) => deferred.schema.clone(),
+                            None => planned.exec.schema().to_vec(),
+                        }
+                    }
                 };
                 prepared_usage = Some(usage);
                 prepared_simple = simple;

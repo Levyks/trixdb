@@ -198,6 +198,11 @@ pub enum RuntimeSlot {
     CurrentSchema,
     /// Statement-boundary UTC clock in microseconds since Unix epoch.
     ClockMicros,
+    /// The statement clock as a zoned timestamp at offset zero.
+    ClockUtcZoned,
+    /// The statement clock as a zoned timestamp at the session zone's offset
+    /// for that instant.
+    ClockSessionZoned,
     /// Session time zone display string (`SESSIONTIMEZONE`).
     SessionTimeZone,
     /// Session time zone offset in minutes east of UTC.
@@ -227,6 +232,9 @@ impl RuntimeSlot {
             Self::ClockMicros => DataType::Timestamp {
                 precision: trixdb_core::DEFAULT_TIMESTAMP_PRECISION,
             },
+            Self::ClockUtcZoned | Self::ClockSessionZoned => DataType::TimestampTz {
+                precision: trixdb_core::DEFAULT_TIMESTAMP_PRECISION,
+            },
         }
     }
 
@@ -246,6 +254,8 @@ pub struct RuntimeSlotFrame {
     pub clock_micros: i64,
     pub session_time_zone: String,
     pub time_zone_minutes: i16,
+    /// Session zone offset at `clock_micros`, which a region zone moves.
+    pub clock_offset_minutes: i16,
     pub last_insert_id: i64,
     pub previous_row_count: i64,
     pub user_variables: HashMap<String, Value>,
@@ -260,6 +270,14 @@ impl RuntimeSlotFrame {
             RuntimeSlot::UserId => Value::Int64(self.user_id),
             RuntimeSlot::CurrentSchema => Value::Varchar(self.current_schema.clone()),
             RuntimeSlot::ClockMicros => Value::Timestamp(self.clock_micros),
+            RuntimeSlot::ClockUtcZoned => Value::TimestampTz {
+                utc_micros: self.clock_micros,
+                offset_minutes: 0,
+            },
+            RuntimeSlot::ClockSessionZoned => Value::TimestampTz {
+                utc_micros: self.clock_micros,
+                offset_minutes: self.clock_offset_minutes,
+            },
             RuntimeSlot::SessionTimeZone => Value::Varchar(self.session_time_zone.clone()),
             RuntimeSlot::TimeZoneMinutes => Value::Int64(i64::from(self.time_zone_minutes)),
             RuntimeSlot::LastInsertId => Value::Int64(self.last_insert_id),

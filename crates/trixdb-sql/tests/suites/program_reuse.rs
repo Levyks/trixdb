@@ -109,8 +109,8 @@ fn text_and_prepared_executions_reuse_one_program_and_match_fresh_planning() {
     }
 }
 
-/// `SYSDATE` is a runtime slot of the compiled program; `CURRENT_TIMESTAMP`
-/// carries a zone offset the binder bakes in, so it is planned each time.
+/// The statement clock, zoned or not, is a runtime slot of the compiled
+/// program.
 #[test]
 fn the_statement_clock_is_read_by_each_execution_of_one_program() {
     let engine = Engine::in_memory().unwrap();
@@ -123,9 +123,17 @@ fn the_statement_clock_is_read_by_each_execution_of_one_program() {
     assert_ne!(rows(&mut session, sql, &[]), first);
     assert_eq!(session.plan_stats().program_compiles, 1);
 
-    session.reset_plan_stats();
-    rows(&mut session, "SELECT grp, COUNT(*), CURRENT_TIMESTAMP FROM a GROUP BY grp", &[]);
-    assert_eq!(session.plan_stats().program_uncacheable, 1);
+    for sql in [
+        "SELECT CURRENT_TIMESTAMP FROM a WHERE id <= 2 ORDER BY id",
+        "SELECT SYSTIMESTAMP FROM a WHERE id <= 2 ORDER BY id",
+    ] {
+        session.reset_plan_stats();
+        let first = rows(&mut session, sql, &[]);
+        assert_eq!(first[0], first[1]);
+        std::thread::sleep(std::time::Duration::from_millis(1100));
+        assert_ne!(rows(&mut session, sql, &[]), first, "{sql}");
+        assert_eq!(session.plan_stats().program_compiles, 1, "{sql}");
+    }
 }
 
 /// Correlated, uncorrelated and lateral subqueries compile their body once;
@@ -317,4 +325,54 @@ fn recursive_and_lateral_queries_compile_once_and_see_later_rows() {
         .execute("INSERT INTO a VALUES(41, 1, 'late')", &[])
         .unwrap();
     assert_eq!(rows(&mut session, lateral, &[Value::Int64(0)]).len(), before.len() + 1);
+}
+
+#[test]
+fn compiled_write_access_holds_and_fails_its_guards() {
+    let engine = Engine::in_memory().unwrap();
+    let mut session = seed(&engine);
+    let update = session.prepare("UPDATE a SET grp = grp + 100 WHERE id = ?").unwrap();
+    let delete = session.prepare("DELETE FROM b WHERE aid >= ? AND aid <= ?").unwrap();
+    // A key, a value no row holds, NULL and an inexact value that both fail
+    // the key guard, then a key again.
+    for value in [
+        Value::Int64(3),
+        Value::Int64(400),
+        Value::Null,
+        Value::Varchar("3".into()),
+        Value::Int64(5),
+    ] {
+        session.execute_prepared(&update, &[value]).unwrap();
+    }
+    assert_eq!(
+        rows(&mut session, "SELECT COUNT(*) FROM a WHERE grp >= 200", &[]),
+        vec![vec![Value::Int64(1)]],
+    );
+    assert_eq!(
+        rows(&mut session, "SELECT COUNT(*) FROM a WHERE grp >= 100", &[]),
+        vec![vec![Value::Int64(2)]],
+    );
+    session
+        .execute_prepared(&delete, &[Value::Int64(1), Value::Int64(2)])
+        .unwrap();
+    session
+        .execute_prepared(&delete, &[Value::Null, Value::Int64(20)])
+        .unwrap();
+    assert_eq!(
+        rows(&mut session, "SELECT COUNT(*) FROM b", &[]),
+        vec![vec![Value::Int64(36)]],
+    );
+}
+
+/// `prepare` describes from the compiled plan, which the first execution opens.
+#[test]
+fn preparing_compiles_the_plan_the_executions_open() {
+    let engine = Engine::in_memory().unwrap();
+    let mut session = seed(&engine);
+    let statement = session.prepare(QUERIES[0]).unwrap();
+    session.reset_plan_stats();
+    for value in binds() {
+        session.execute_prepared(&statement, &[value]).unwrap();
+    }
+    assert_eq!(session.plan_stats().plan_lowerings, 0);
 }

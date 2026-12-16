@@ -32,7 +32,7 @@ use crate::planner::{
 use crate::rowstore::find_or_create_partition;
 use trixdb_executor::{partitions_for_scan, scan_table_rows};
 use trixdb_ir::access::AccessPath;
-use trixdb_planner::access::{choose_access, partition_bounds};
+use trixdb_planner::access::AccessTemplate;
 use trixdb_executor::{
     publish_visible_row as write_row_and_indexes_visible,
     remove_visible_row as delete_row_and_indexes,
@@ -1463,6 +1463,7 @@ fn compile_update(
         })
         .collect::<Result<Vec<_>, DbError>>()?;
     let reusable = !binder.template_uncacheable;
+    let access = compile_write_access(&target.table, predicate.as_ref());
     let exprs = WriteExprs {
         assignments,
         predicate,
@@ -1475,6 +1476,7 @@ fn compile_update(
             target,
             captures,
             exprs,
+            access,
         },
         reusable,
     ))
@@ -1512,6 +1514,7 @@ fn compile_delete(
     let returning = bind_returning(&mut binder, &scope, delete.returning.as_deref())?;
     let captures = std::mem::take(&mut binder.scalar_subqueries);
     let reusable = !binder.template_uncacheable;
+    let access = compile_write_access(&target.table, predicate.as_ref());
     let exprs = WriteExprs {
         assignments: Vec::new(),
         predicate,
@@ -1524,9 +1527,17 @@ fn compile_delete(
             target,
             captures,
             exprs,
+            access,
         },
         reusable,
     ))
+}
+
+/// The candidate access of an `UPDATE` or `DELETE`. Subquery conjuncts cannot
+/// select keys: they run only once rows are read.
+fn compile_write_access(table: &TableDef, predicate: Option<&BoundExpr>) -> AccessTemplate {
+    let predicate = predicate.and_then(strip_subquery_conjuncts);
+    AccessTemplate::compile(table, predicate.as_ref(), false)
 }
 
 pub(crate) fn update_tracked(
@@ -1573,14 +1584,9 @@ pub(crate) fn update_tracked(
 
     // Access-path hint only: the scan narrows candidates, it does not filter
     // them, so the full predicate is still evaluated below.
-    let scan_predicate = predicate.as_ref().and_then(strip_subquery_conjuncts);
-    let partitions = partitions_for_scan(
-        txn,
-        catalog,
-        &table,
-        &partition_bounds(&table, scan_predicate.as_ref()),
-        None,
-    )?;
+    let access = program.access(predicate.as_ref(), binds, config, env.slots)?;
+    let partitions =
+        partitions_for_scan(txn, catalog, &table, &access.partition_bounds, None)?;
     // Only subqueries keep a view alive across the writes below: a live view
     // makes the first write copy the transaction's write buffer.
     let frozen = (!captures.is_empty())
@@ -1618,7 +1624,7 @@ pub(crate) fn update_tracked(
             view,
             &table,
             &partitions,
-            &choose_access(&table, scan_predicate.as_ref(), false),
+            &access.path,
             None,
             None,
             &env.cancel,
@@ -1776,14 +1782,9 @@ pub(crate) fn delete_tracked(
     let table = std::sync::Arc::clone(&program.target.table);
     // Access-path hint only: the scan narrows candidates, it does not filter
     // them, so the full predicate is still evaluated below.
-    let scan_predicate = predicate.as_ref().and_then(strip_subquery_conjuncts);
-    let partitions = partitions_for_scan(
-        txn,
-        catalog,
-        &table,
-        &partition_bounds(&table, scan_predicate.as_ref()),
-        None,
-    )?;
+    let access = program.access(predicate.as_ref(), binds, config, env.slots)?;
+    let partitions =
+        partitions_for_scan(txn, catalog, &table, &access.partition_bounds, None)?;
     // Only subqueries keep a view alive across the writes below: a live view
     // makes the first write copy the transaction's write buffer.
     let frozen = (!captures.is_empty())
@@ -1821,7 +1822,7 @@ pub(crate) fn delete_tracked(
             view,
             &table,
             &partitions,
-            &choose_access(&table, scan_predicate.as_ref(), false),
+            &access.path,
             None,
             None,
             cancel,
@@ -2053,7 +2054,7 @@ fn contains_subquery_marker(expr: &BoundExpr) -> bool {
 
 /// The part of a predicate that can steer an access path before subqueries
 /// have run.
-fn strip_subquery_conjuncts(expr: &BoundExpr) -> Option<BoundExpr> {
+pub(crate) fn strip_subquery_conjuncts(expr: &BoundExpr) -> Option<BoundExpr> {
     match expr {
         BoundExpr::Binary {
             left,
