@@ -108,13 +108,19 @@ try {
         "/I$javaPlatformInclude",
         "/link",
         "/INCREMENTAL:NO",
+        "/OPT:REF",
+        "/OPT:ICF",
         "/OUT:$outputDll",
         "/IMPLIB:$linkDir\trixdb_ffi_jni.lib",
-        "/PDB:$linkDir\trixdb_ffi_jni.pdb",
         $staticlib
     )
+    if (-not $Release) {
+        $clArgs += "/PDB:$linkDir\trixdb_ffi_jni.pdb"
+    }
     $clArgs += $nativeLibs
-    $clArgs += "/DEBUG"
+    if (-not $Release) {
+        $clArgs += "/DEBUG"
+    }
 
     $clPath = (Get-Command cl.exe -ErrorAction SilentlyContinue)
     $ErrorActionPreference = "Continue"

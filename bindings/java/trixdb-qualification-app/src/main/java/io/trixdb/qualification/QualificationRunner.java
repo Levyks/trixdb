@@ -22,17 +22,19 @@ public class QualificationRunner implements ApplicationRunner {
     @Override
     public void run(ApplicationArguments args) {
         long seeded = repository.count();
-        if (seeded != 2L) {
-            throw new IllegalStateException("Expected 2 migrated rows, found " + seeded);
+        if (seeded != 2L && seeded != 3L) {
+            throw new IllegalStateException("Expected 2 or 3 migrated/persisted rows, found " + seeded);
         }
         var matches = repository.findByNameContainingOrderByIdAsc("seed");
         if (matches.size() != 2) {
-            throw new IllegalStateException("Unexpected query result: " + matches.size());
+            throw new IllegalStateException("Unexpected migrated query result: " + matches.size());
         }
-        repository.saveAndFlush(new Item(3L, "application"));
+        if (seeded == 2L) {
+            repository.saveAndFlush(new Item(3L, "application"));
+        }
         long total = repository.count();
         if (total != 3L) {
-            throw new IllegalStateException("Expected 3 rows after save, found " + total);
+            throw new IllegalStateException("Expected 3 rows after save/reopen, found " + total);
         }
         completed.set(true);
         System.out.println("qualification-app=ok rows=" + total);

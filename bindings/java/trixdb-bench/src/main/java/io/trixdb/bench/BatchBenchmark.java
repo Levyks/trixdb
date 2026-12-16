@@ -82,14 +82,13 @@ public final class BatchBenchmark {
             session.executeBatchPrepared(seed, rows(1, batchSize), true, 0);
             seed.close();
             TrixPrepared update = session.prepare("UPDATE batch_bench SET label = ? WHERE id = ?");
-            List<ParamRow> batch = updateRows(batchSize);
             for (int warm = 0; warm < 3; warm++) {
-                session.executeBatchPrepared(update, batch, true, 0);
+                session.executeBatchPrepared(update, updateRows(batchSize), true, 0);
             }
             long allocBefore = allocations.getCurrentThreadAllocatedBytes();
             long started = System.nanoTime();
             for (int i = 0; i < ITERATIONS; i++) {
-                session.executeBatchPrepared(update, batch, true, 0);
+                session.executeBatchPrepared(update, updateRows(batchSize), true, 0);
             }
             long elapsed = System.nanoTime() - started;
             long alloc = allocations.getCurrentThreadAllocatedBytes() - allocBefore;

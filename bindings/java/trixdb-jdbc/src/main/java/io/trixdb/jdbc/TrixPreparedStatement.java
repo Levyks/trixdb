@@ -269,8 +269,10 @@ public final class TrixPreparedStatement extends TrixStatement implements Prepar
         if (paramBatch.isEmpty()) {
             return new long[0];
         }
-        List<ParamRow> batch = new ArrayList<>(paramBatch);
-        paramBatch.clear();
+        // Encode the queued snapshot synchronously without copying the list;
+        // the list stays intact for stale-handle retry and is cleared in finally.
+        List<ParamRow> batch = paramBatch;
+        int batchSize = batch.size();
         TrixCancellation.Scope scope = beginScope();
         try {
             if (directOnlySql != null) {
@@ -280,9 +282,9 @@ public final class TrixPreparedStatement extends TrixStatement implements Prepar
             BatchOutcome outcome = withPrepared(p -> connection.session()
                     .executeBatchPreparedWithCancel(scope.token(), p, batch, true, 0));
             long[] exact = outcome.counts();
-            if (exact.length != batch.size()) {
+            if (exact.length != batchSize) {
                 throw new SQLException(
-                        "Native batch returned " + exact.length + " counts for " + batch.size() + " commands",
+                        "Native batch returned " + exact.length + " counts for " + batchSize + " commands",
                         "XX000");
             }
             if (returnGeneratedKeys && outcome.generatedId().isPresent()) {
@@ -305,13 +307,14 @@ public final class TrixPreparedStatement extends TrixStatement implements Prepar
             endScope(scope);
             connection.handleError(err);
             if (err.batchRow().isPresent()) {
-                throw TrixErrorMapper.toBatchUpdateException(err, batch.size());
+                throw TrixErrorMapper.toBatchUpdateException(err, batchSize);
             }
             throw TrixErrorMapper.toSqlException(err);
         } catch (RuntimeException ex) {
             endScope(scope);
             throw ex;
         } finally {
+            batch.clear();
             endScope(scope);
         }
     }
