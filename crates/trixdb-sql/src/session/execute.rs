@@ -3390,6 +3390,9 @@ fn instead_of_insert(
     binds: &[Value],
 ) -> Result<u64, DbError> {
     use crate::trigger::TriggerDriver;
+    if insert.returning.is_some() {
+        return Err(DbError::Unsupported("RETURNING from an INSERT into a view".into()));
+    }
     let view = env
         .catalog
         .view(schema, name)
