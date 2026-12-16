@@ -220,6 +220,37 @@ fn estimate_scan(
     })
 }
 
+/// Statistics-derived estimate attached to an EXPLAIN scan trace.
+#[derive(Default)]
+pub(super) struct ScanEstimate {
+    pub(super) rows: Option<u64>,
+    pub(super) bytes: Option<u64>,
+    pub(super) generation: Option<u64>,
+    pub(super) sample_seed: Option<u64>,
+    pub(super) confidence_bps: Option<u32>,
+}
+
+/// Estimate one physical scan for EXPLAIN without touching row data.
+pub(super) fn scan_explain_estimate(
+    scan: &ScanNode,
+    ctx: &ReadContext<'_, '_>,
+    frame: &Frame<'_>,
+) -> ScanEstimate {
+    let Some(stats) = table_stats(scan.table.id, scan.table.definition_version, ctx) else {
+        return ScanEstimate::default();
+    };
+    let Some(outer) = estimate_scan(scan, ctx, frame) else {
+        return ScanEstimate::default();
+    };
+    ScanEstimate {
+        rows: Some(outer.rows),
+        bytes: Some(outer.rows.saturating_mul(stats.bytes_per_row())),
+        generation: Some(stats.generation),
+        sample_seed: Some(stats.sample_seed),
+        confidence_bps: Some(stats.confidence_bps()),
+    }
+}
+
 /// Whether a hash join over `inner` is expected to beat probing it once per
 /// outer row by at least a fifth, and its build fits the operator budget.
 pub(super) fn prefer_hash(

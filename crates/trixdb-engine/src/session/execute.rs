@@ -2890,13 +2890,31 @@ impl Session {
                         } else {
                             scan.selected_partition_names.join(",")
                         };
+                        let estimate = match scan.estimated_rows {
+                            Some(rows) => format!(
+                                " estimated_rows={} estimated_bytes={} stats_generation={} sample_seed={} confidence_bps={}",
+                                rows,
+                                scan.estimated_bytes.unwrap_or(0),
+                                scan.statistics_generation
+                                    .map(|value| value.to_string())
+                                    .unwrap_or_else(|| "unavailable".to_string()),
+                                scan.statistics_sample_seed
+                                    .map(|value| value.to_string())
+                                    .unwrap_or_else(|| "unavailable".to_string()),
+                                scan.statistics_confidence_bps
+                                    .map(|value| value.to_string())
+                                    .unwrap_or_else(|| "unavailable".to_string()),
+                            ),
+                            None => " estimated_rows=unavailable".to_string(),
+                        };
                         lines.push(format!(
-                            "PARTITION SCAN table={}.{} selected_partitions={} total_partitions={} partitions={}",
+                            "PARTITION SCAN table={}.{} selected_partitions={} total_partitions={} partitions={}{}",
                             scan.schema,
                             scan.table,
                             scan.selected_partitions,
                             scan.total_partitions,
-                            names
+                            names,
+                            estimate
                         ));
                     }
                     lines.push(format!(
@@ -3390,13 +3408,19 @@ fn explain_json(
                 .iter()
                 .map(|name| json_escape(name))
                 .collect();
+            let optional = |value: Option<String>| value.unwrap_or_else(|| "null".to_string());
             format!(
-                "{{\"schema\":{},\"table\":{},\"selected_partitions\":{},\"total_partitions\":{},\"partitions\":[{}]}}",
+                "{{\"schema\":{},\"table\":{},\"selected_partitions\":{},\"total_partitions\":{},\"partitions\":[{}],\"estimated_rows\":{},\"estimated_bytes\":{},\"stats_generation\":{},\"sample_seed\":{},\"confidence_bps\":{}}}",
                 json_escape(&scan.schema),
                 json_escape(&scan.table),
                 scan.selected_partitions,
                 scan.total_partitions,
-                names.join(",")
+                names.join(","),
+                optional(scan.estimated_rows.map(|value| value.to_string())),
+                optional(scan.estimated_bytes.map(|value| value.to_string())),
+                optional(scan.statistics_generation.map(|value| value.to_string())),
+                optional(scan.statistics_sample_seed.map(|value| value.to_string())),
+                optional(scan.statistics_confidence_bps.map(|value| value.to_string()))
             )
         })
         .collect();

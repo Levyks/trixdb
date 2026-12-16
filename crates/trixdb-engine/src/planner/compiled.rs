@@ -692,6 +692,7 @@ fn open_scan(
         } else {
             1
         };
+        let estimate = super::cost::scan_explain_estimate(scan, ctx, frame);
         trace
             .lock()
             .unwrap_or_else(|error| error.into_inner())
@@ -702,6 +703,11 @@ fn open_scan(
                 selected_partition_names: partitions.iter().map(|p| p.name.clone()).collect(),
                 selected_partitions: partitions.len(),
                 total_partitions,
+                estimated_rows: estimate.rows,
+                estimated_bytes: estimate.bytes,
+                statistics_generation: estimate.generation,
+                statistics_sample_seed: estimate.sample_seed,
+                statistics_confidence_bps: estimate.confidence_bps,
             });
     }
     let single_partition = partitions.len() == 1;

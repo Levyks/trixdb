@@ -117,3 +117,46 @@ fn analyze_publishes_bounded_sample_metadata_and_histogram() {
     assert_eq!(again.sample_seed, stats.sample_seed);
     assert_eq!(again.sampled_rows, stats.sampled_rows);
 }
+
+fn explain(session: &mut trixdb_engine::Session, sql: &str) -> String {
+    let result = rows(session, sql);
+    match &result[0][0] {
+        Value::Varchar(text) => text.clone(),
+        other => panic!("explain output was {other:?}"),
+    }
+}
+
+#[test]
+fn explain_reports_statistics_estimates_and_cut_metadata() {
+    let (_engine, mut session) = fixture();
+    for id in 0..100i64 {
+        session
+            .execute("INSERT INTO t VALUES(?, ?)", &[Value::Int64(id), Value::Int64(id % 10)])
+            .unwrap();
+    }
+    session.commit().unwrap();
+    let before = explain(&mut session, "EXPLAIN SELECT id FROM t WHERE id = 5");
+    assert!(
+        before.contains("estimated_rows=unavailable"),
+        "no statistics must be reported honestly: {before}"
+    );
+    session
+        .execute("ANALYZE TABLE t COMPUTE STATISTICS", &[])
+        .unwrap();
+    let after = explain(&mut session, "EXPLAIN SELECT id FROM t WHERE id = 5");
+    assert!(
+        after.contains("estimated_rows=1 estimated_bytes="),
+        "point estimate must use equality selectivity: {after}"
+    );
+    assert!(after.contains("stats_generation="), "{after}");
+    assert!(after.contains("sample_seed="), "{after}");
+    assert!(after.contains("confidence_bps=10000"), "{after}");
+
+    let json = explain(
+        &mut session,
+        "EXPLAIN FORMAT=JSON SELECT id FROM t WHERE id = 5",
+    );
+    assert!(json.contains("\"estimated_rows\":1"), "{json}");
+    assert!(json.contains("\"confidence_bps\":10000"), "{json}");
+    assert!(json.contains("\"stats_generation\":"), "{json}");
+}

@@ -202,6 +202,11 @@ pub struct PartitionScanTrace {
     pub selected_partition_names: Vec<String>,
     pub selected_partitions: usize,
     pub total_partitions: usize,
+    pub estimated_rows: Option<u64>,
+    pub estimated_bytes: Option<u64>,
+    pub statistics_generation: Option<u64>,
+    pub statistics_sample_seed: Option<u64>,
+    pub statistics_confidence_bps: Option<u32>,
 }
 
 /// Entrypoint for full query planning: runs AST -> LogicalPlan -> Optimization
