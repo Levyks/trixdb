@@ -2,7 +2,7 @@
 //!
 //! Coordinates all extracted architecture layers:
 //! - `trixdb-catalog` (immutable schema, codecs, inspection, copy-based upgrades)
-//! - `trixdb-ir` (parser-free typed IR, `EvalCtx`, `RuntimeSlotFrame`, `Program`, `MutationCounts`)
+//! - `trixdb-ir` (parser-free typed IR, `EvalCtx`, `RuntimeSlotFrame`, `Program`)
 //! - `trixdb-rowstore` (ordered key codecs, projected decoding, partition bounds, row/index mutations)
 //! - `trixdb-planner` (IR optimization, cost estimation, immutable `Program` lowering)
 //! - `trixdb-executor` (per-execution `Execution` interpreter and row publish, rewrite, and delete)
@@ -17,7 +17,7 @@ use trixdb_storage::{Storage, Transaction};
 
 pub use classify::{GuardSqlClass, classify_for_guard, enforce_guard_sql};
 pub use invocation::{Invocation, MAX_NESTED_INVOCATION_DEPTH};
-pub use lifecycle::{LanguageState, LastResult, OpenOptions, Scope, ScopeId, TxnState};
+pub use lifecycle::{OpenOptions, Scope, ScopeId, TxnState};
 
 // Re-export the engine runtime types owned by the engine layer.
 pub use trixdb_catalog::{
@@ -25,13 +25,13 @@ pub use trixdb_catalog::{
     FeatureBits, RightsPolicy, inspect_catalog, upgrade_catalog_copy,
 };
 pub use trixdb_ir::controls::{PlanControls, PlanInstrumentation, PlanStats};
-pub use trixdb_ir::{EvalCtx, MutationCounts, MutationPlan, Plan, Program, RuntimeSlotFrame, Validity};
+pub use trixdb_ir::{EvalCtx, Plan, Program, RuntimeSlotFrame, Validity};
 pub use trixdb_sql::auth::{
     AuthenticatedIdentity, DevCredentials, ListenerAuth, LoginTicket, PrincipalLease,
     validate_listener_bind,
 };
 pub use trixdb_sql::prepared::{
-    BatchFailure, BatchMode, BindKind, BoundParam, CursorCancelGuard, Description,
+    BatchFailure, BatchMode, BindKind, BoundParam, Description,
     Execution as StatementExecution, FetchLimits, FetchedBatch, MutationResult, Outcome,
     OwnedRowIter, ParameterMeta, Prepared, QueryCursor, ResultColumn, SessionStatus,
     StatementKind, StatementRef, value_cost,
@@ -40,7 +40,7 @@ pub use trixdb_sql::params::{BindLabel, BindLayout};
 pub use trixdb_sql::session::prepared::validate_bound_params;
 pub use trixdb_core::cancel::{Cancel, CancelHandle, CancelSignal};
 pub use trixdb_sql::{
-    Engine, EngineOptions, IsolationLevel, Session, SessionConfig,
+    Engine, EngineOptions, IsolationLevel, LanguageState, Session, SessionConfig,
 };
 pub use trixdb_sql::session::SweepReport;
 

@@ -2,6 +2,7 @@
 //! type checking, and subquery capture) with zero storage or executor coupling.
 
 use crate::CatalogScope;
+use crate::config::CreationContextExt as _;
 use crate::expr::{ScalarFunc, HierarchyPath, WindowOrderKey};
 use crate::expr::HierarchyExtras;
 use crate::executor::{FetchCount, FetchWindow};
@@ -19,7 +20,7 @@ use trixdb_core::{ColumnMeta, DataType, DbError, Row, Value};
 
 use crate::catalog::ViewDef;
 use trixdb_core::Dialect;
-use crate::config::SessionConfig;
+use crate::config::LanguageState;
 use crate::executor::JoinType;
 use crate::expr::{
     AggregateSpec, Binder, BoundExpr, Scope, ScopeColumn, collect_aggregates, contains_aggregate,
@@ -1607,7 +1608,7 @@ fn bind_table_with_joins<'t>(
             JoinConstraint::Using(columns) => columns
                 .iter()
                 .filter_map(|object| {
-                    object_name_parts(object, &SessionConfig::oracle())
+                    object_name_parts(object, &LanguageState::oracle())
                         .ok()
                         .and_then(|mut parts| parts.pop())
                 })
@@ -1862,7 +1863,7 @@ fn build_using_predicate(
 ) -> Result<BoundExpr, DbError> {
     let mut predicate: Option<BoundExpr> = None;
     for object in columns {
-        let name = object_name_parts(object, &SessionConfig::oracle())?
+        let name = object_name_parts(object, &LanguageState::oracle())?
             .pop()
             .ok_or_else(|| DbError::Syntax("empty USING column".into()))?;
         let l = left.resolve(None, &name)?;

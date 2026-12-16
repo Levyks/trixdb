@@ -158,7 +158,7 @@ pub struct ContextFingerprint {
 
 impl ContextFingerprint {
     /// Capture the unified binding fingerprint from a session configuration (G05.B).
-    pub fn from_config(config: &crate::config::SessionConfig) -> Self {
+    pub fn from_config(config: &crate::config::LanguageState) -> Self {
         Self {
             dialect: config.dialect,
             schema: config.schema.clone(),
@@ -443,6 +443,8 @@ pub struct QueryCursor {
     /// drops first.
     #[allow(dead_code)]
     owner: Option<crate::session::Engine>,
+    /// Present on streaming cursors opened by a session.
+    registration: Option<CursorRegistration>,
 }
 
 enum CursorSource {
@@ -470,6 +472,38 @@ impl QueryCursor {
         if let CursorSource::Streaming { cancel, .. } = &mut self.source {
             *cancel = Some(guard);
         }
+    }
+}
+
+/// Session-owned count of live streaming cursors. Reset refuses while any
+/// cursor still owns a frozen read generation, so a cursor is never silently
+/// transferred to the next pool borrower.
+#[derive(Debug, Default)]
+pub(crate) struct CursorRegistry {
+    active: std::sync::atomic::AtomicUsize,
+}
+
+impl CursorRegistry {
+    pub(crate) fn new() -> std::sync::Arc<Self> {
+        std::sync::Arc::new(Self::default())
+    }
+
+    pub(crate) fn active(&self) -> usize {
+        self.active.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    fn register(self: &std::sync::Arc<Self>) -> CursorRegistration {
+        self.active.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        CursorRegistration(std::sync::Arc::clone(self))
+    }
+}
+
+/// Held by one live streaming cursor.
+struct CursorRegistration(std::sync::Arc<CursorRegistry>);
+
+impl Drop for CursorRegistration {
+    fn drop(&mut self) {
+        self.0.active.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
     }
 }
 
@@ -518,6 +552,7 @@ impl QueryCursor {
             source: CursorSource::Materialized(rows.into()),
             pending_error: None,
             owner: None,
+            registration: None,
         }
     }
 
@@ -535,12 +570,20 @@ impl QueryCursor {
             },
             pending_error: None,
             owner: None,
+            registration: None,
         }
     }
 
     /// Retain `engine` for as long as this streaming cursor lives.
     pub(crate) fn owned_by(mut self, engine: crate::session::Engine) -> Self {
         self.owner = Some(engine);
+        self
+    }
+
+    /// Count this cursor against its session until it is dropped, so a pool
+    /// reset cannot leave it behind for the next borrower.
+    pub(crate) fn tracked(mut self, registry: &std::sync::Arc<CursorRegistry>) -> Self {
+        self.registration = Some(registry.register());
         self
     }
 

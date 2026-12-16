@@ -78,11 +78,11 @@ impl Session {
                 Ok(Some(self.session_done()))
             }
             Statement::Set(Set::SetNames { .. } | Set::SetNamesDefault {}) => {
-                self.update_session_config(|config| {
-                    for name in ["CHARACTER_SET_CLIENT", "CHARACTER_SET_CONNECTION", "CHARACTER_SET_RESULTS"] {
-                        config.session_params.insert(name.into(), "utf8mb4".into());
-                    }
-                });
+                for name in ["CHARACTER_SET_CLIENT", "CHARACTER_SET_CONNECTION", "CHARACTER_SET_RESULTS"] {
+                    self.language
+                        .set_system_variable(name, Value::Varchar("utf8mb4".into()));
+                }
+                self.clear_plan_caches();
                 Ok(Some(self.session_done()))
             }
             Statement::Use(Use::Object(name) | Use::Database(name) | Use::Schema(name)) => {
@@ -90,7 +90,8 @@ impl Session {
                 if !self.mysql_database_exists(&schema) {
                     return Err(DbError::UnknownSchema(schema));
                 }
-                self.update_session_config(|config| config.schema = schema);
+                self.language.schema = schema;
+                self.clear_plan_caches();
                 self.namespace_ensured = None;
                 Ok(Some(self.session_done()))
             }
@@ -183,24 +184,12 @@ impl Session {
     fn assign_variable(&mut self, name: &str, value: &Expr) -> Result<(), DbError> {
         let evaluated = self.scalar_of(&value.to_string())?;
         if let Some(user) = name.strip_prefix('@').filter(|n| !n.starts_with('@')) {
-            let encoded = crate::mysql_vars::encode_user_variable(&evaluated);
-            self.update_session_config(|config| {
-                config
-                    .session_params
-                    .insert(format!("@{}", user.to_uppercase()), encoded);
-            });
+            self.language.set_user_variable(user, evaluated);
+            self.clear_plan_caches();
             return Ok(());
         }
-        let key = name
-            .trim_start_matches("@@")
-            .rsplit('.')
-            .next()
-            .unwrap_or(name)
-            .to_uppercase();
-        let rendered = crate::values::value_to_display_string(&evaluated);
-        self.update_session_config(|config| {
-            config.session_params.insert(key, rendered);
-        });
+        self.language.set_system_variable(name, evaluated);
+        self.clear_plan_caches();
         Ok(())
     }
 
@@ -277,8 +266,9 @@ impl Session {
             // ER_DB_DROP_RMDIR; nothing has been changed.
             return Err(crate::dialect::mysql::raise::database_not_empty(&schema));
         }
-        if self.config.schema == schema {
-            self.update_session_config(|config| config.schema = "DEFAULT".into());
+        if self.language.schema == schema {
+            self.language.schema = "DEFAULT".into();
+            self.clear_plan_caches();
             self.namespace_ensured = None;
         }
         self.note(AdmissionEvent::FirstEffect);
@@ -307,7 +297,7 @@ impl Session {
             }
         }
         names.retain(|n| n != "default");
-        let current = self.config.schema.to_lowercase();
+        let current = self.language.schema.to_lowercase();
         if current != "default" && !names.contains(&current) {
             names.push(current);
         }
@@ -317,7 +307,7 @@ impl Session {
 
     fn mysql_database_exists(&self, schema: &str) -> bool {
         schema.eq_ignore_ascii_case("information_schema")
-            || schema.eq_ignore_ascii_case(&self.config.schema)
+            || schema.eq_ignore_ascii_case(&self.language.schema)
             || self.mysql_databases().iter().any(|n| n.eq_ignore_ascii_case(schema))
     }
 
@@ -325,7 +315,7 @@ impl Session {
         SessionStatus {
             in_transaction: self.txn.is_some(),
             autocommit: self.effective_autocommit(),
-            warning_count: 0,
+            warning_count: self.language.warning_count,
         }
     }
 

@@ -33,7 +33,7 @@ use sqlparser::ast::{
 use trixdb_core::{ColumnMeta, DbError, Row, Value};
 use trixdb_storage::Transaction;
 
-use crate::config::SessionConfig;
+use crate::config::LanguageState;
 use crate::executor::{Executor, collect};
 use crate::expr::BoundExpr;
 use crate::ident::normalize_ident;
@@ -56,7 +56,7 @@ pub struct ReadContext<'a, 't> {
     /// transaction can never mix rows of one schema generation with index
     /// definitions of another.
     pub catalog: &'a crate::catalog::CatalogState,
-    pub config: &'a SessionConfig,
+    pub config: &'a LanguageState,
     pub binds: &'a [Value],
     /// Lexical bind layout fixed at parse time for the executing statement.
     pub layout: &'a crate::params::BindLayout,
@@ -256,7 +256,7 @@ pub(crate) fn plan_from_logical_template<'t>(
 pub(crate) fn instantiate_logical_query(
     template: &logical::LogicalQuery,
     binds: &[Value],
-    config: &SessionConfig,
+    config: &LanguageState,
     slots: &trixdb_ir::RuntimeSlotFrame,
 ) -> Result<logical::LogicalQuery, DbError> {
     let body = Box::new(instantiate_plan((*template.body).clone(), binds, config, slots)?);
@@ -310,7 +310,7 @@ pub(crate) fn instantiate_logical_query(
 fn instantiate_plan(
     plan: logical::LogicalPlan,
     binds: &[Value],
-    config: &SessionConfig,
+    config: &LanguageState,
     slots: &trixdb_ir::RuntimeSlotFrame,
 ) -> Result<logical::LogicalPlan, DbError> {
     use logical::LogicalPlan as P;
@@ -531,7 +531,7 @@ fn instantiate_plan(
 fn instantiate_aggregate_spec(
     mut spec: crate::expr::AggregateSpec,
     binds: &[Value],
-    config: &SessionConfig,
+    config: &LanguageState,
     slots: &trixdb_ir::RuntimeSlotFrame,
 ) -> Result<crate::expr::AggregateSpec, DbError> {
     spec.arg = spec
@@ -549,7 +549,7 @@ fn instantiate_aggregate_spec(
 fn instantiate_window_spec(
     mut spec: crate::expr::WindowSpec,
     binds: &[Value],
-    config: &SessionConfig,
+    config: &LanguageState,
     slots: &trixdb_ir::RuntimeSlotFrame,
 ) -> Result<crate::expr::WindowSpec, DbError> {
     if let crate::expr::WindowFunc::Aggregate(agg) = spec.func {
@@ -576,7 +576,7 @@ fn instantiate_window_spec(
 fn instantiate_expr(
     expr: BoundExpr,
     binds: &[Value],
-    config: &SessionConfig,
+    config: &LanguageState,
     slots: &trixdb_ir::RuntimeSlotFrame,
 ) -> Result<BoundExpr, DbError> {
     if let BoundExpr::BindSlot { index, .. } = expr {
@@ -921,7 +921,7 @@ pub(crate) fn needed_columns_for_table(
 
 pub fn object_name_parts(
     name: &sqlparser::ast::ObjectName,
-    config: &SessionConfig,
+    config: &LanguageState,
 ) -> Result<Vec<String>, DbError> {
     object_name_parts_for_dialect(name, config.dialect)
 }
@@ -942,7 +942,7 @@ pub fn object_name_parts_for_dialect(
     Ok(out)
 }
 
-pub fn resolve_schema_name(parts: &[String], config: &SessionConfig) -> (String, String) {
+pub fn resolve_schema_name(parts: &[String], config: &LanguageState) -> (String, String) {
     match parts {
         [name] => (config.schema.clone(), name.clone()),
         [schema, name] => (schema.clone(), name.clone()),

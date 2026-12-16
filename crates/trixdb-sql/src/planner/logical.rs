@@ -102,7 +102,7 @@ pub(crate) struct LogicalSysRelScan {
 pub(crate) struct LogicalViewScan {
     pub(crate) _view: Arc<ViewDef>,
     pub(crate) query: Box<LogicalQuery>,
-    pub(crate) view_config: crate::config::SessionConfig,
+    pub(crate) view_config: crate::config::LanguageState,
     pub(crate) _scope: Scope,
     pub(crate) bound_filter: Option<BoundExpr>,
 }

@@ -38,7 +38,7 @@ use trixdb_storage::Transaction;
 
 use crate::catalog::CatalogState;
 use trixdb_core::Dialect;
-use crate::config::SessionConfig;
+use crate::config::LanguageState;
 
 /// What the engine offers a system relation at scan time. `txn` is the
 /// transaction-consistent read position — the same frozen snapshot storage
@@ -47,7 +47,7 @@ use crate::config::SessionConfig;
 pub struct ScanContext<'a> {
     pub catalog: &'a CatalogState,
     pub txn: &'a Transaction,
-    pub session: &'a SessionConfig,
+    pub session: &'a LanguageState,
     pub catalog_pin: Option<Arc<CatalogState>>,
     pub cancel: trixdb_core::cancel::Cancel,
     pub explain_only: bool,
@@ -74,7 +74,7 @@ pub(crate) fn scan_access<'a>(
     }
 }
 
-pub(crate) fn session_user(session: &SessionConfig) -> &str {
+pub(crate) fn session_user(session: &LanguageState) -> &str {
     if session.user.is_empty() {
         &session.schema
     } else {
@@ -120,7 +120,7 @@ pub struct ResolvedSystemRelation {
 pub trait SystemRelationProvider: Send + Sync {
     /// Resolve already-dialect-normalized object name parts (as produced by
     /// the parser/identifier layer for this dialect) to a relation.
-    fn resolve(&self, parts: &[String], session: &SessionConfig)
+    fn resolve(&self, parts: &[String], session: &LanguageState)
     -> Option<ResolvedSystemRelation>;
 }
 
@@ -140,7 +140,7 @@ pub fn provider_for(dialect: Dialect) -> &'static dyn SystemRelationProvider {
 pub fn resolve(
     dialect: Dialect,
     parts: &[String],
-    session: &SessionConfig,
+    session: &LanguageState,
 ) -> Option<ResolvedSystemRelation> {
     provider_for(dialect).resolve(parts, session)
 }

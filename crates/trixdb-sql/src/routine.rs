@@ -29,7 +29,7 @@ use trixdb_core::Dialect;
 /// the routine's qualified name as a string literal.
 pub(crate) const MARKER: &str = "TRIXDB$ROUTINE";
 
-fn function_name(expr: &Expr, config: &crate::SessionConfig) -> Option<Vec<String>> {
+fn function_name(expr: &Expr, config: &crate::LanguageState) -> Option<Vec<String>> {
     let Expr::Function(function) = expr else {
         return None;
     };
@@ -56,7 +56,7 @@ fn function_name(expr: &Expr, config: &crate::SessionConfig) -> Option<Vec<Strin
 pub(crate) fn mentions_stored_function(
     query: &Query,
     catalog: &CatalogState,
-    config: &crate::SessionConfig,
+    config: &crate::LanguageState,
 ) -> bool {
     visit_expressions(query, |expr| match function_name(expr, config) {
         Some(parts) if function_target(catalog, &config.schema, config.routine_package.as_deref(), &parts).is_some() => {
@@ -283,11 +283,11 @@ pub(crate) fn called_units<V: sqlparser::ast::Visit>(
     schema: &str,
     package: Option<&str>,
 ) -> Vec<(String, String)> {
-    let config = crate::SessionConfig {
+    let config = crate::LanguageState {
         dialect,
         schema: schema.to_string(),
         routine_package: package.map(str::to_string),
-        ..crate::SessionConfig::oracle()
+        ..crate::LanguageState::oracle()
     };
     let mut found = Vec::new();
     let _ = visit_expressions(tree, |expr| {
@@ -310,7 +310,7 @@ pub(crate) fn called_units<V: sqlparser::ast::Visit>(
 /// The SQL type a stored function returns, from its `RETURN type` clause.
 pub(crate) fn return_type(
     catalog: &CatalogState,
-    config: &crate::SessionConfig,
+    config: &crate::LanguageState,
     qualified: &str,
 ) -> Result<trixdb_core::DataType, DbError> {
     if qualified == GET_DDL {

@@ -76,7 +76,7 @@ pub use trixdb_server_tns::{TokioRuntime, TokioTcpListener};
 pub use trixdb_engine::{
     BatchFailure, BatchMode, BindKind, BindLabel, BindLayout, BoundParam, Cancel, CancelHandle,
     CancelSignal, CatalogHeader, CatalogInspection, Description, EngineOptions, FetchLimits,
-    FetchedBatch, MutationResult, OpenOptions as SessionOptions, Outcome, OwnedRowIter,
+    FetchedBatch, LanguageState, MutationResult, OpenOptions as SessionOptions, Outcome, OwnedRowIter,
     ParameterMeta, Prepared, Program, QueryCursor, ResultColumn, ScopeId, Session, SessionConfig,
     SessionStatus, StatementExecution as Execution, StatementKind, StatementRef, SweepReport,
     TxnState,

@@ -18,7 +18,7 @@ use crate::security::{
     principal_key,
 };
 use trixdb_core::Dialect;
-use crate::SessionConfig;
+use crate::LanguageState;
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum AccountStatement {
@@ -92,7 +92,7 @@ pub enum SessionSetting {
     /// Minutes east of UTC.
     TimeZone(i16, Option<String>),
     Isolation(IsolationSetting),
-    /// A recorded-only parameter: see `SessionConfig::session_params`.
+    /// A recorded-only parameter validated by the display registry.
     Param(String, String),
 }
 
@@ -421,20 +421,7 @@ pub(crate) fn zone_offset(text: &str) -> Option<i16> {
 /// Session parameters that carry no behavior here: NLS names this engine
 /// does not interpret, and tracing/tuning switches with no effect on results.
 fn is_recorded_only_parameter(name: &str) -> bool {
-    name.starts_with("NLS_")
-        || matches!(
-            name,
-            "SQL_TRACE"
-                | "STATISTICS_LEVEL"
-                | "OPTIMIZER_MODE"
-                | "CURSOR_SHARING"
-                | "TRACEFILE_IDENTIFIER"
-                | "TIMED_STATISTICS"
-                | "RECYCLEBIN"
-                | "PLSQL_WARNINGS"
-                | "PLSQL_OPTIMIZE_LEVEL"
-                | "SKIP_UNUSABLE_INDEXES"
-        )
+    crate::config::is_display_parameter(name)
 }
 
 fn alter_session(cursor: &mut Cursor) -> Result<AccountStatement, DbError> {
@@ -638,7 +625,7 @@ fn may_administer(access: &Access<'_>, privilege: &Privilege) -> bool {
 /// or package of that schema.
 fn execute_target(
     catalog: &CatalogState,
-    config: &SessionConfig,
+    config: &LanguageState,
     schema: &Option<String>,
     object: &str,
 ) -> Result<(String, String), DbError> {
@@ -657,7 +644,7 @@ fn execute_target(
 
 fn grant_target(
     catalog: &CatalogState,
-    config: &SessionConfig,
+    config: &LanguageState,
     schema: &Option<String>,
     object: &str,
 ) -> Result<ObjectRef, DbError> {
@@ -673,7 +660,7 @@ fn grant_target(
 pub(crate) fn apply(
     txn: &mut Transaction,
     catalog: &CatalogState,
-    config: &SessionConfig,
+    config: &LanguageState,
     subject: Option<Subject<'_>>,
     statement: &AccountStatement,
 ) -> Result<Vec<u64>, DbError> {
@@ -940,7 +927,7 @@ pub(crate) fn apply(
 fn drop_owned_objects(
     txn: &mut Transaction,
     catalog: &CatalogState,
-    config: &SessionConfig,
+    config: &LanguageState,
     owner: &str,
     cascade: bool,
 ) -> Result<Vec<u64>, DbError> {
@@ -995,7 +982,7 @@ fn drop_owned_objects(
         let dropped = crate::ddl::drop_object(
             txn,
             catalog,
-            &SessionConfig {
+            &LanguageState {
                 dialect: Dialect::Oracle,
                 ..config.clone()
             },

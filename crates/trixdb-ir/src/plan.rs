@@ -410,34 +410,3 @@ pub struct Program {
     pub output: Arc<[OutputSlot]>,
     pub validity: Validity,
 }
-
-/// Unified DML mutation accounting (G17.C): distinguishes matched vs actually
-/// changed vs inserted vs deleted so frontends choose affected-row counts
-/// without inferring from KV writes.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct MutationCounts {
-    pub matched: u64,
-    pub changed: u64,
-    pub inserted: u64,
-    pub deleted: u64,
-}
-
-/// Conflict policy for INSERT / UPSERT / REPLACE / MERGE (G17.C).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub enum ConflictPolicy {
-    Error,
-    Ignore,
-    Replace,
-    Update,
-}
-
-/// Unified compiled mutation plan shared across text, prepared, batch, MERGE,
-/// INSERT ALL, view writes, cascades, and trigger writes (G17.A/B/D).
-#[derive(Debug, Clone, PartialEq)]
-pub struct MutationPlan {
-    pub target_table_id: u32,
-    pub target_version: u64,
-    pub conflict: ConflictPolicy,
-    pub has_triggers: bool,
-    pub has_returning: bool,
-}

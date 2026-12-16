@@ -17,7 +17,7 @@ use trixdb_ir::controls::PlanControls;
 use trixdb_ir::{Plan, RuntimeSlotFrame, Validity};
 
 use crate::catalog::CatalogState;
-use crate::config::SessionConfig;
+use crate::config::LanguageState;
 
 /// Compile `plan` and execute the lowered program.
 ///
@@ -57,7 +57,7 @@ pub fn compile_and_execute_plan(
 /// by callers that resolved specific names during planning.
 pub(crate) fn validity_for(
     engine_id: u64,
-    config: &SessionConfig,
+    config: &LanguageState,
     catalog: &CatalogState,
 ) -> Validity {
     let bind = crate::prepared::ContextFingerprint::from_config(config).to_bind_key();

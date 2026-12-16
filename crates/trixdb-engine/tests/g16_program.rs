@@ -13,10 +13,11 @@ use trixdb_ir::{
     Validity,
 };
 use trixdb_planner::lower_plan;
-use trixdb_sql::{Engine, SessionConfig};
+use trixdb_sql::{Engine, LanguageState, SessionConfig};
 
 fn bind_key(config: &SessionConfig) -> BindKey {
-    trixdb_sql::prepared::ContextFingerprint::from_config(config).to_bind_key()
+    trixdb_sql::prepared::ContextFingerprint::from_config(&LanguageState::from_config(config))
+        .to_bind_key()
 }
 
 fn validity(engine_id: u64, config: &SessionConfig, generation: u64) -> Validity {

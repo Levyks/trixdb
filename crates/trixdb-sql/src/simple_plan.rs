@@ -22,7 +22,7 @@ use trixdb_ir::{
 use trixdb_storage::{FrozenReadView, KvSnapshot, Transaction, key_codec};
 
 use crate::catalog::TableDef;
-use crate::config::SessionConfig;
+use crate::config::LanguageState;
 use crate::controls::PlanInstrumentation;
 use crate::executor::{Executor, RowBuf, compare_values_for_sort};
 use crate::expr::{BoundExpr, Scope};
@@ -263,7 +263,7 @@ fn uniquely_bounded_by_equality(table: &TableDef, predicate: &[SimpleComparison]
 pub(crate) fn compile_simple_select(
     query: &Query,
     catalog: &crate::catalog::CatalogState,
-    config: &SessionConfig,
+    config: &LanguageState,
     layout: &crate::params::BindLayout,
     engine_id: u64,
 ) -> Option<SimpleSelectPlan> {
@@ -275,7 +275,7 @@ pub(crate) fn compile_simple_select(
 pub(crate) fn compile_simple_subquery(
     query: &Query,
     catalog: &crate::catalog::CatalogState,
-    config: &SessionConfig,
+    config: &LanguageState,
     layout: &crate::params::BindLayout,
     outer_scope: &Scope,
 ) -> Option<SimpleSelectPlan> {
@@ -325,7 +325,7 @@ fn parse_constant_simple_limit(query: &Query) -> Option<Option<usize>> {
 fn compile_simple_select_internal(
     query: &Query,
     catalog: &crate::catalog::CatalogState,
-    config: &SessionConfig,
+    config: &LanguageState,
     layout: &crate::params::BindLayout,
     outer_scope: Option<&Scope>,
     allow_subquery_shapes: bool,
@@ -619,7 +619,7 @@ fn compile_direct_point_program(
     spec: &DirectPointSpec,
     table: &TableDef,
     catalog: &crate::catalog::CatalogState,
-    config: &SessionConfig,
+    config: &LanguageState,
     engine_id: u64,
 ) -> Option<Arc<Program>> {
     if table.partition.is_some() {
@@ -1044,7 +1044,7 @@ fn simple_select_shape(select: &Select) -> bool {
         && matches!(select.flavor, SelectFlavor::Standard)
 }
 
-fn inferred_simple_column_name(expr: &Expr, config: &SessionConfig) -> Option<String> {
+fn inferred_simple_column_name(expr: &Expr, config: &LanguageState) -> Option<String> {
     match expr {
         Expr::Identifier(ident) => Some(normalize_ident(ident, config.dialect)),
         Expr::CompoundIdentifier(parts) => parts
@@ -1058,7 +1058,7 @@ fn column_reference(
     expr: &Expr,
     table: &TableDef,
     qualifier: &str,
-    config: &SessionConfig,
+    config: &LanguageState,
 ) -> Option<usize> {
     let column = match expr {
         Expr::Identifier(ident) => normalize_ident(ident, config.dialect),
@@ -1085,7 +1085,7 @@ fn column_reference(
     table.column_index(&column)
 }
 
-fn match_count_star(item: &SelectItem, config: &SessionConfig) -> Option<ColumnMeta> {
+fn match_count_star(item: &SelectItem, config: &LanguageState) -> Option<ColumnMeta> {
     let (expr, output_name) = match item {
         SelectItem::UnnamedExpr(expr) => (expr, "COUNT(*)".to_string()),
         SelectItem::ExprWithAlias { expr, alias } => {
@@ -1117,7 +1117,7 @@ fn match_count_star(item: &SelectItem, config: &SessionConfig) -> Option<ColumnM
     }
 }
 
-fn literal_from_ast(value: &sqlparser::ast::ValueWithSpan, config: &SessionConfig) -> Option<Value> {
+fn literal_from_ast(value: &sqlparser::ast::ValueWithSpan, config: &LanguageState) -> Option<Value> {
     match &value.value {
         AstValue::Number(text, _) => {
             if !text.contains(['.', 'e', 'E']) {
@@ -1178,7 +1178,7 @@ fn literal_data_type(value: &Value) -> DataType {
 fn outer_column_reference(
     expr: &Expr,
     outer: &Scope,
-    config: &SessionConfig,
+    config: &LanguageState,
 ) -> Option<usize> {
     let Expr::CompoundIdentifier(parts) = expr else {
         return None;
@@ -1199,7 +1199,7 @@ fn simple_operand(
     expr: &Expr,
     table: &TableDef,
     qualifier: &str,
-    config: &SessionConfig,
+    config: &LanguageState,
     layout: &crate::params::BindLayout,
     outer_scope: Option<&Scope>,
 ) -> Option<SimpleOperand> {
@@ -1262,7 +1262,7 @@ fn operand_bound(
     operand: &SimpleOperand,
     binds: &[Value],
     outer_row: Option<&[Value]>,
-    config: &SessionConfig,
+    config: &LanguageState,
 ) -> Result<BoundExpr, DbError> {
     match operand {
         SimpleOperand::Column {
@@ -1307,7 +1307,7 @@ fn instantiate_predicate(
     plan: &SimpleSelectPlan,
     binds: &[Value],
     outer_row: Option<&[Value]>,
-    config: &SessionConfig,
+    config: &LanguageState,
 ) -> Result<Option<BoundExpr>, DbError> {
     let mut predicate = None;
     for comparison in &plan.predicate {
@@ -1336,7 +1336,7 @@ pub(crate) fn execute_simple_select(
     plan: &SimpleSelectPlan,
     txn: &Transaction,
     catalog: &crate::catalog::CatalogState,
-    config: &SessionConfig,
+    config: &LanguageState,
     binds: &[Value],
     instr: Option<&crate::controls::PlanInstrumentation>,
     cancel: &trixdb_core::cancel::Cancel,
@@ -1361,7 +1361,7 @@ pub(crate) fn execute_simple_select_with_outer(
     txn: &Transaction,
     frozen_override: Option<&trixdb_storage::FrozenReadView>,
     catalog: &crate::catalog::CatalogState,
-    config: &SessionConfig,
+    config: &LanguageState,
     binds: &[Value],
     outer_row: Option<&[Value]>,
     row_limit: Option<usize>,
@@ -1576,7 +1576,7 @@ fn eval_simple_operand_value<'a>(
     operand: &'a SimpleOperand,
     row_vals: Option<&'a [Value]>,
     binds: &'a [Value],
-    config: &SessionConfig,
+    config: &LanguageState,
 ) -> Result<std::borrow::Cow<'a, Value>, DbError> {
     use std::borrow::Cow;
     match operand {
@@ -1628,7 +1628,7 @@ fn eval_simple_comparison_on_row(
     cmp: &SimpleComparison,
     row_vals: &[Value],
     binds: &[Value],
-    config: &SessionConfig,
+    config: &LanguageState,
 ) -> Result<bool, DbError> {
     let mut left = eval_simple_operand_value(&cmp.left, Some(row_vals), binds, config)?;
     let mut right = eval_simple_operand_value(&cmp.right, Some(row_vals), binds, config)?;
@@ -1654,7 +1654,7 @@ fn eval_simple_cmp_raw(
     raw: &key_codec::RawV2Row<'_>,
     cmp: &SimpleComparison,
     binds: &[Value],
-    config: &SessionConfig,
+    config: &LanguageState,
 ) -> Result<RawEvalResult, DbError> {
     use key_codec::RawCol;
     let (col_idx, col_ty, domain, declared, raw_op, other) = match (&cmp.left, &cmp.right) {
@@ -1735,7 +1735,7 @@ fn eval_residual_and_decode(
     plan: &SimpleSelectPlan,
     residual_indices: &[usize],
     binds: &[Value],
-    config: &SessionConfig,
+    config: &LanguageState,
     instr: Option<&PlanInstrumentation>,
     row_vals: &mut Vec<Value>,
 ) -> Result<bool, DbError> {
@@ -1834,7 +1834,7 @@ fn build_index_range_bounds(
     plan: &SimpleSelectPlan,
     spec: &DirectIndexRangeSpec,
     binds: &[Value],
-    config: &SessionConfig,
+    config: &LanguageState,
 ) -> Result<IndexRangeBuild, DbError> {
     let mut base = key_codec::index_prefix(plan.table.id, spec.index_id);
     let mut start = Vec::with_capacity(base.len() + 24);
@@ -1925,7 +1925,7 @@ fn build_index_range_bounds(
 struct SimpleIndexExec {
     view: Arc<FrozenReadView>,
     plan: Arc<SimpleSelectPlan>,
-    config: SessionConfig,
+    config: LanguageState,
     binds: Vec<Value>,
     instr: Option<Arc<PlanInstrumentation>>,
     cancel: trixdb_core::cancel::Cancel,
@@ -1950,7 +1950,7 @@ impl SimpleIndexExec {
     fn new(
         view: Arc<FrozenReadView>,
         plan: Arc<SimpleSelectPlan>,
-        config: SessionConfig,
+        config: LanguageState,
         binds: Vec<Value>,
         instr: Option<Arc<PlanInstrumentation>>,
         cancel: trixdb_core::cancel::Cancel,
@@ -2130,7 +2130,7 @@ pub(crate) fn execute_fast_snapshot(
     snapshot: &Arc<dyn KvSnapshot>,
     snapshot_seq: u64,
     catalog: &crate::catalog::CatalogState,
-    config: &SessionConfig,
+    config: &LanguageState,
     binds: &[Value],
     instr: Option<&Arc<PlanInstrumentation>>,
     cancel: &trixdb_core::cancel::Cancel,
@@ -2182,7 +2182,7 @@ pub(crate) fn execute_fast_txn(
     plan: &Arc<SimpleSelectPlan>,
     txn: &Transaction,
     catalog: &crate::catalog::CatalogState,
-    config: &SessionConfig,
+    config: &LanguageState,
     binds: &[Value],
     instr: Option<&Arc<PlanInstrumentation>>,
     cancel: &trixdb_core::cancel::Cancel,
@@ -2235,7 +2235,7 @@ fn try_execute_direct_index_range(
     spec: &DirectIndexRangeSpec,
     view: SimpleReadView<'_>,
     make_frozen: impl FnOnce() -> Arc<FrozenReadView>,
-    config: &SessionConfig,
+    config: &LanguageState,
     binds: &[Value],
     instr: Option<&Arc<PlanInstrumentation>>,
     cancel: &trixdb_core::cancel::Cancel,
@@ -2373,7 +2373,7 @@ fn try_execute_direct_point(
     direct: &DirectPointSpec,
     view: SimpleReadView<'_>,
     catalog: &crate::catalog::CatalogState,
-    config: &SessionConfig,
+    config: &LanguageState,
     binds: &[Value],
     instr: Option<&PlanInstrumentation>,
     cancel: &trixdb_core::cancel::Cancel,

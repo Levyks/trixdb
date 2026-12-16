@@ -36,7 +36,7 @@ impl Session {
                 let cut = self.pinned_catalog.clone().unwrap_or_else(|| Arc::clone(&live));
                 let security = cut.with_security_of(&live);
                 if let Some(code) =
-                    crate::routine::resolve_callable(&cut, &self.config.schema, &callee)
+                    crate::routine::resolve_callable(&cut, &self.language.schema, &callee)
                 {
                     let unit = code.unit();
                     rights.check_execute(&security, &unit.owner, &unit.name)?;
@@ -130,7 +130,7 @@ impl Session {
             status: SessionStatus {
                 in_transaction: self.txn.is_some(),
                 autocommit: self.effective_autocommit(),
-                warning_count: 0,
+                warning_count: self.language.warning_count,
             },
         })
     }
@@ -219,7 +219,7 @@ impl PlsqlHost for SessionHost<'_> {
     }
 
     fn schema_name(&self) -> &str {
-        &self.session.config.schema
+        &self.session.language.schema
     }
 
     fn check_cancel(&mut self) -> Result<(), DbError> {
@@ -231,7 +231,7 @@ impl PlsqlHost for SessionHost<'_> {
     }
 
     fn enter_package(&mut self, package: Option<String>) -> Option<String> {
-        std::mem::replace(&mut self.session.config.routine_package, package)
+        std::mem::replace(&mut self.session.language.routine_package, package)
     }
 
     fn stored_subprogram(&mut self, name: &str) -> Result<Option<crate::plsql::StoredCode>, DbError> {
@@ -242,7 +242,7 @@ impl PlsqlHost for SessionHost<'_> {
             .unwrap_or_else(|| self.session.engine.inner.catalog.pin());
         Ok(crate::routine::resolve_callable(
             &catalog,
-            &self.session.config.schema,
+            &self.session.language.schema,
             &name.to_uppercase(),
         ))
     }
@@ -274,7 +274,7 @@ impl PlsqlHost for SessionHost<'_> {
             .unwrap_or_else(|| self.session.engine.inner.catalog.pin());
         let parts: Vec<&str> = name.split('.').collect();
         let (schema, object) = match parts.as_slice() {
-            [object] => (self.session.config.schema.clone(), object.to_uppercase()),
+            [object] => (self.session.language.schema.clone(), object.to_uppercase()),
             [schema, object] => (schema.to_uppercase(), object.to_uppercase()),
             _ => return Err(DbError::Syntax(format!("invalid view name `{name}`"))),
         };

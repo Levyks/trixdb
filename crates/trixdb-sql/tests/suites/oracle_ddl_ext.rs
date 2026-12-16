@@ -15,7 +15,7 @@ use trixdb_sql::ddl::{
 use trixdb_sql::parser::parse_statement;
 use trixdb_sql::prepared::Outcome;
 use trixdb_core::Dialect;
-use trixdb_sql::{Engine, SessionConfig};
+use trixdb_sql::{Engine, LanguageState, SessionConfig};
 
 fn rows(session: &mut trixdb_sql::Session, sql: &str) -> Vec<Vec<Value>> {
     let Outcome::Rows(mut cursor) = session
@@ -32,7 +32,7 @@ fn rows(session: &mut trixdb_sql::Session, sql: &str) -> Vec<Vec<Value>> {
     out
 }
 
-fn run_ddl_via_entrypoints(engine: &Engine, cfg: &SessionConfig, sql: &str) {
+fn run_ddl_via_entrypoints(engine: &Engine, cfg: &LanguageState, sql: &str) {
     let storage = engine.storage();
     let catalog = engine.catalog();
     let mut txn = storage.begin().unwrap();
@@ -286,9 +286,9 @@ fn parser_and_preprocessor_entrypoints_cover_oracle_ddl_extensions() {
 
     // Persistence roundtrip check for comment & synonym via reload.
     let engine = Engine::in_memory().unwrap();
-    let cfg = SessionConfig::oracle();
+    let cfg = LanguageState::oracle();
     engine
-        .session(cfg.clone())
+        .session(SessionConfig::oracle())
         .execute("CREATE TABLE t1 (id NUMBER)", &[])
         .unwrap();
     run_ddl_via_entrypoints(&engine, &cfg, "COMMENT ON TABLE t1 IS 'hello'");

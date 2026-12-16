@@ -11,6 +11,7 @@
 //! [`trixdb_storage::SIGNAL_CHECK`]).
 
 use crate::CatalogScope;
+use crate::config::CreationContextExt as _;
 use std::collections::HashSet;
 use std::sync::Arc;
 
@@ -22,15 +23,12 @@ use trixdb_storage::{FrozenReadView, SIGNAL_CHECK, SIGNAL_PUBLISH, Transaction, 
 
 use trixdb_core::cancel::Cancel;
 use crate::catalog::{CatalogState, CheckDef, DeleteRule, ForeignKeyDef, TableDef};
-use crate::config::SessionConfig;
+use crate::config::LanguageState;
 use crate::expr::{Binder, BoundExpr};
 use crate::ident::normalize_ident;
 use crate::planner::{object_name_parts, resolve_schema_name};
 use crate::rowstore::{partitions_for_scan, scan_table_rows};
-use trixdb_executor::{
-    publish_visible_row as write_row_and_indexes_visible,
-    remove_visible_row as delete_row_and_indexes,
-};
+use trixdb_executor::publish_visible_row as write_row_and_indexes_visible;
 
 /// Signal namespace: a child row referencing this parent key was written.
 const CHILD_ADDED: u8 = b'C';
@@ -78,7 +76,7 @@ pub(crate) fn define(
     table: &mut TableDef,
     declared: Vec<Declared<'_>>,
     catalog: &CatalogState,
-    config: &SessionConfig,
+    config: &LanguageState,
 ) -> Result<(), DbError> {
     let mut names: HashSet<String> = table.indexes.iter().map(|i| i.name.clone()).collect();
     for other in catalog.tables().filter(|t| t.schema == table.schema) {
@@ -135,7 +133,7 @@ fn validate_check(
     table: &TableDef,
     column: Option<usize>,
     expr: &Expr,
-    config: &SessionConfig,
+    config: &LanguageState,
 ) -> Result<(), DbError> {
     let mut failure = None;
     let _ = visit_expressions(expr, |node| {
@@ -207,7 +205,7 @@ fn foreign_key(
     columns: Vec<usize>,
     key: &ForeignKeyConstraint,
     catalog: &CatalogState,
-    config: &SessionConfig,
+    config: &LanguageState,
 ) -> Result<ForeignKeyDef, DbError> {
     if key.on_update.is_some() || key.match_kind.is_some() || key.characteristics.is_some() {
         return Err(DbError::Unsupported(
@@ -573,7 +571,14 @@ fn release_children(
         }
         DeleteRule::Cascade => {
             for row in matches {
-                delete_row_and_indexes(txn, child, row.partition, row.key, &row.values)?;
+                crate::dml::delete_row_effects(
+                    txn,
+                    child,
+                    row.partition,
+                    row.key,
+                    &row.values,
+                    None,
+                )?;
                 removed.push(row.values);
             }
         }
@@ -590,8 +595,16 @@ fn release_children(
                     }
                     values[*slot] = Value::Null;
                 }
+                crate::dml::recompute_virtual_columns(catalog, child, &mut values)?;
                 evaluate_checks(child, &checks, &values)?;
-                delete_row_and_indexes(txn, child, row.partition, row.key, &row.values)?;
+                crate::dml::delete_row_effects(
+                    txn,
+                    child,
+                    row.partition,
+                    row.key,
+                    &row.values,
+                    None,
+                )?;
                 write_row_and_indexes_visible(txn, catalog, child, row.partition, &values)?;
                 removed.push(row.values);
             }

@@ -68,40 +68,68 @@ impl Session {
     /// Record that a commit of unknown outcome made this session unusable,
     /// keeping the original batch id for reconciliation.
     pub(super) fn mark_invalidated(&mut self, error: &DbError) {
-        self.invalidated = true;
-        let token = if let DbError::CommitOutcomeUnknown { batch_id, .. } = error {
-            self.invalidated_batch = *batch_id;
-            batch_id.unwrap_or(0)
-        } else {
-            0
-        };
-        self.txn_scope.mark_in_doubt(token);
+        if self.txn_scope.is_fenced() {
+            return;
+        }
+        match error {
+            DbError::CommitOutcomeUnknown { batch_id, .. } => {
+                let token = batch_id.unwrap_or(0);
+                self.txn_scope
+                    .apply_event(trixdb_core::TxnEvent::CommitOutcomeUnknown {
+                        commit_token: token,
+                        batch_id: *batch_id,
+                    })
+                    .expect("non-fenced session accepts an unknown outcome fence");
+            }
+            other => {
+                self.txn_scope.mark_invalidated(other.to_string());
+            }
+        }
     }
 
-    /// Leave an ordinary scope. An unknown or invalidated outcome stays put.
+    pub(super) fn invalidated_batch_id(&self) -> Option<u64> {
+        self.txn_scope.in_doubt_batch().flatten()
+    }
+
+    /// The refusal of a session fenced by an unknown commit or invalidation.
+    fn fenced_session_error(&self) -> Option<DbError> {
+        if let Some(batch_id) = self.txn_scope.in_doubt_batch() {
+            return Some(invalidated_session_error(batch_id));
+        }
+        if matches!(self.txn_scope, trixdb_core::TxnState::Invalidated { .. }) {
+            return Some(invalidated_session_error(None));
+        }
+        None
+    }
+
+    /// Leave an ordinary scope through the authoritative transition model.
+    /// An unknown or invalidated outcome stays put.
     pub(super) fn end_txn_scope(&mut self) {
-        self.txn_scope.settle_rollback();
+        let _ = self.txn_scope.apply_event(trixdb_core::TxnEvent::Rollback);
     }
 
     pub(super) fn enter_implicit_scope(&mut self) {
         self.scope_seq = self.scope_seq.wrapping_add(1);
-        let _ = self
-            .txn_scope
-            .begin_implicit(trixdb_core::ScopeId(self.scope_seq), self.effective_isolation());
+        let _ = self.txn_scope.apply_event(trixdb_core::TxnEvent::BeginImplicit {
+            scope_id: trixdb_core::ScopeId(self.scope_seq),
+            isolation: self.effective_isolation(),
+        });
     }
 
     pub(super) fn enter_explicit_scope(&mut self) -> Result<(), DbError> {
         self.scope_seq = self.scope_seq.wrapping_add(1);
-        self.txn_scope.begin_explicit(
-            trixdb_core::ScopeId(self.scope_seq),
-            self.effective_isolation(),
-            self.txn_read_only,
-        )
+        self.txn_scope
+            .apply_event(trixdb_core::TxnEvent::BeginExplicit {
+                scope_id: trixdb_core::ScopeId(self.scope_seq),
+                isolation: self.effective_isolation(),
+                read_only: self.txn_read_only,
+            })
+            .map(|_| ())
     }
 
     pub(super) fn repair_pending_statement(&mut self) -> Result<(), DbError> {
-        if self.invalidated {
-            return Err(invalidated_session_error(self.invalidated_batch));
+        if let Some(error) = self.fenced_session_error() {
+            return Err(error);
         }
         if self.poisoned {
             return Err(DbError::SessionPoisoned);
@@ -124,17 +152,28 @@ impl Session {
                 None => None,
             };
             self.pending_commit = None;
-            if let Some(Err(error)) = settled
-                && matches!(
-                    error,
-                    DbError::CommitOutcomeUnknown { .. } | DbError::RecoveryRequired(_)
-                )
-            {
-                self.mark_invalidated(&error);
-                return Err(DbError::CommitOutcomeUnknown {
-                    batch_id: self.invalidated_batch,
-                    detail: "session is invalidated because a commit outcome is unknown; close it instead of retrying".into(),
-                });
+            match settled {
+                Some(Err(error))
+                    if matches!(
+                        error,
+                        DbError::CommitOutcomeUnknown { .. } | DbError::RecoveryRequired(_)
+                    ) =>
+                {
+                    self.mark_invalidated(&error);
+                    return Err(DbError::CommitOutcomeUnknown {
+                        batch_id: self.invalidated_batch_id(),
+                        detail: "session is invalidated because a commit outcome is unknown; close it instead of retrying".into(),
+                    });
+                }
+                // Leave `Committing` once the accepted commit has an answer.
+                Some(Err(_)) => {
+                    self.txn_scope
+                        .apply_event(trixdb_core::TxnEvent::CommitRolledBack)?;
+                }
+                _ => {
+                    self.txn_scope
+                        .apply_event(trixdb_core::TxnEvent::CommitSettled)?;
+                }
             }
         }
         // A dropped DDL execute leaves its private transaction behind; the
@@ -178,7 +217,7 @@ impl Session {
         &mut self,
         modes: &[sqlparser::ast::TransactionMode],
     ) -> Result<(), DbError> {
-        if matches!(self.config.dialect, trixdb_core::Dialect::Oracle) {
+        if matches!(self.language.dialect, trixdb_core::Dialect::Oracle) {
             return Err(DbError::Unsupported(
                 "START TRANSACTION is MySQL syntax; Oracle transactions begin implicitly".into(),
             ));
@@ -210,7 +249,7 @@ impl Session {
     /// commit succeeds; switching to 0 changes the session setting without
     /// opening an eager transaction.
     pub(super) fn apply_autocommit_values(&mut self, values: &[sqlparser::ast::Expr]) -> Result<(), DbError> {
-        if matches!(self.config.dialect, trixdb_core::Dialect::Oracle) {
+        if matches!(self.language.dialect, trixdb_core::Dialect::Oracle) {
             return Err(DbError::Unsupported(
                 "SET autocommit is MySQL syntax".into(),
             ));
@@ -232,9 +271,9 @@ impl Session {
         if enabled {
             // Commit first; the flag flips only if the commit succeeds.
             self.commit()?;
-            self.config.autocommit = true;
+            self.language.autocommit = true;
         } else {
-            self.config.autocommit = false;
+            self.language.autocommit = false;
         }
         Ok(())
     }
@@ -246,7 +285,7 @@ impl Session {
         // statements of execute_many must never commit mid-batch (C). The
         // mode is repaired away with the batch frame itself if the driving
         // future is dropped, so no operation can observe stale suppression.
-        self.config.autocommit
+        self.language.autocommit
             && !self.txn_scope.is_explicit()
             && self.batch_scope.is_none()
             && self.block_cancel.is_none()
@@ -267,7 +306,9 @@ impl Session {
         let Some(mut txn) = self.txn.take() else {
             // COMMIT with no active transaction still ends any explicit
             // scope: the transaction is over either way (D3.6).
-            self.end_txn_scope();
+            let _ = self
+                .txn_scope
+                .apply_event(trixdb_core::TxnEvent::CommitSettled);
             self.pinned_catalog = None;
             if !self.identity_is_live() {
                 return Err(self.dead_identity_error());
@@ -279,20 +320,33 @@ impl Session {
         let preserved = self.take_temp_writes(&mut txn);
         self.pinned_catalog = None;
         // The transaction is finished by this commit in every outcome:
-        // success publishes, failure either discards (ordinary error) or
-        // invalidates the session (unknown outcome â€” no retry is safe).
-        self.end_txn_scope();
+        // success settles Committing -> Idle, ordinary failure rolls the
+        // scope back to Idle, and an unknown outcome fences InDoubt.
+        self.txn_scope
+            .apply_event(trixdb_core::TxnEvent::CommitStart {
+                commit_token: self.scope_seq,
+            })?;
         let commit_result = self.commit_txn_inner(txn);
-        if let Err(error) = &commit_result
-            && matches!(
-                error,
-                DbError::CommitOutcomeUnknown { .. } | DbError::RecoveryRequired(_)
-            )
-        {
-            self.mark_invalidated(error);
-        }
-        if commit_result.is_ok() {
-            self.temp_rows = preserved;
+        match &commit_result {
+            Ok(()) => {
+                let _ = self
+                    .txn_scope
+                    .apply_event(trixdb_core::TxnEvent::CommitSettled);
+                self.temp_rows = preserved;
+            }
+            Err(error)
+                if matches!(
+                    error,
+                    DbError::CommitOutcomeUnknown { .. } | DbError::RecoveryRequired(_)
+                ) =>
+            {
+                self.mark_invalidated(error);
+            }
+            Err(_) => {
+                let _ = self
+                    .txn_scope
+                    .apply_event(trixdb_core::TxnEvent::CommitRolledBack);
+            }
         }
         commit_result?;
         Ok(CommitSettlement {
@@ -357,8 +411,28 @@ impl Session {
             .expect("waiter installed")
             .wait();
         self.pending_commit = None;
+        match &result {
+            Ok(_) => {
+                let _ = self
+                    .txn_scope
+                    .apply_event(trixdb_core::TxnEvent::DdlPostcommit);
+                self.temp_rows = preserved;
+            }
+            Err(error)
+                if matches!(
+                    error,
+                    DbError::CommitOutcomeUnknown { .. } | DbError::RecoveryRequired(_)
+                ) =>
+            {
+                self.mark_invalidated(error);
+            }
+            Err(_) => {
+                let _ = self
+                    .txn_scope
+                    .apply_event(trixdb_core::TxnEvent::CommitRolledBack);
+            }
+        }
         result?;
-        self.temp_rows = preserved;
         Ok(())
     }
 
@@ -463,12 +537,19 @@ impl Session {
 
     pub fn rollback(&mut self) -> Result<(), DbError> {
         self.begin_call();
-        if self.invalidated {
-            return Err(invalidated_session_error(self.invalidated_batch));
+        if let Some(error) = self.fenced_session_error() {
+            return Err(error);
         }
         self.pending_statement_frame = None;
         self.poisoned = false;
-        self.end_txn_scope();
+        self.txn_scope
+            .apply_event(trixdb_core::TxnEvent::Rollback)
+            .map_err(|error| match error {
+                DbError::CommitOutcomeUnknown { batch_id, .. } => {
+                    invalidated_session_error(batch_id)
+                }
+                other => other,
+            })?;
         self.pinned_catalog = None;
         self.pending_stat_churn.clear();
         self.saved_stat_churn = None;

@@ -6,7 +6,7 @@
 
 use trixdb_core::{DbError, Value};
 
-use crate::SessionConfig;
+use crate::LanguageState;
 
 /// The server version the engine reports.
 pub const SERVER_VERSION: &str = "8.4.0-trixdb";
@@ -18,17 +18,14 @@ fn text(value: &str) -> Value {
 }
 
 /// The value of the system variable `name` (upper-case, without `@@`).
-pub(crate) fn system_variable(config: &SessionConfig, name: &str) -> Result<Value, DbError> {
+pub(crate) fn system_variable(config: &LanguageState, name: &str) -> Result<Value, DbError> {
     let name = name
         .strip_prefix("SESSION.")
         .or_else(|| name.strip_prefix("GLOBAL."))
         .or_else(|| name.strip_prefix("LOCAL."))
         .unwrap_or(name);
-    if let Some(set) = config.session_params.get(name) {
-        return Ok(match set.parse::<i64>() {
-            Ok(number) => Value::Int64(number),
-            Err(_) => Value::Varchar(set.clone()),
-        });
+    if let Some(set) = config.system_variables.get(name) {
+        return Ok(set.clone());
     }
     Ok(match name {
         "AUTOCOMMIT" => Value::Int64(i64::from(config.autocommit)),
@@ -68,33 +65,7 @@ pub(crate) fn system_variable(config: &SessionConfig, name: &str) -> Result<Valu
     })
 }
 
-/// A user variable (`@name`) is kept in the session parameters under its
-/// upper-case name with the `@` prefix, as `kind:text`.
-pub(crate) fn encode_user_variable(value: &Value) -> String {
-    match value {
-        Value::Null => "n:".into(),
-        Value::Int64(v) => format!("i:{v}"),
-        Value::Float64(v) => format!("f:{v}"),
-        Value::Decimal(v) => format!("d:{v}"),
-        Value::Varchar(s) => format!("s:{s}"),
-        other => format!("s:{}", crate::values::value_to_display_string(other)),
-    }
-}
-
-pub(crate) fn decode_user_variable(text: &str) -> Value {
-    match text.split_once(':') {
-        Some(("i", v)) => v.parse().map_or(Value::Null, Value::Int64),
-        Some(("f", v)) => v.parse().map_or(Value::Null, Value::Float64),
-        Some(("d", v)) => v.parse().map_or(Value::Null, Value::Decimal),
-        Some(("s", v)) => Value::Varchar(v.to_string()),
-        _ => Value::Null,
-    }
-}
-
 /// The value of user variable `name`, `NULL` when never set.
-pub(crate) fn user_variable(config: &SessionConfig, name: &str) -> Value {
-    config
-        .session_params
-        .get(&format!("@{}", name.to_uppercase()))
-        .map_or(Value::Null, |text| decode_user_variable(text))
+pub(crate) fn user_variable(config: &LanguageState, name: &str) -> Value {
+    config.user_variable(name)
 }

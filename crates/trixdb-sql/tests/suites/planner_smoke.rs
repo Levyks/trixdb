@@ -97,7 +97,7 @@ fn seed() -> (Storage, Catalog) {
 
 fn query_rows(storage: &Storage, catalog: &Catalog, sql: &str) -> Vec<Row> {
     let txn = storage.begin().unwrap();
-    let cfg = config();
+    let cfg = trixdb_sql::LanguageState::from_config(&config());
     let state = catalog.pin();
     let parsed = parse_statement(sql, Dialect::Oracle).unwrap();
     let Statement::Query(query) = parsed.statement else {

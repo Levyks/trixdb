@@ -26,6 +26,7 @@
 //! so a host that runs nested SQL cannot run it with the rights of one schema
 //! and the names of another.
 
+use crate::config::CreationContextExt as _;
 use std::borrow::Cow;
 use std::sync::Arc;
 
@@ -37,7 +38,7 @@ use crate::config::CreationContext;
 use crate::effects::Effects;
 use crate::parser::ParsedStatement;
 use crate::security::{Access, PrincipalKind, Subject};
-use crate::SessionConfig;
+use crate::LanguageState;
 
 /// Why these rights apply.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -125,7 +126,7 @@ impl EffectiveRights {
     /// with the frame's schema as the current schema. `USER` and the other
     /// session identity fields are not touched. This is the one place the
     /// frame decides name resolution.
-    pub(crate) fn scoped_config<'a>(&self, config: &'a SessionConfig) -> Cow<'a, SessionConfig> {
+    pub(crate) fn scoped_config<'a>(&self, config: &'a LanguageState) -> Cow<'a, LanguageState> {
         match self.frame_schema() {
             Some(schema) if schema != config.schema => {
                 let mut scoped = config.clone();
@@ -187,7 +188,7 @@ impl EffectiveRights {
         &self,
         security: &CatalogState,
         parsed: &ParsedStatement,
-        config: &SessionConfig,
+        config: &LanguageState,
     ) -> Result<(), DbError> {
         let Some(who) = &self.principal else {
             return Ok(());
@@ -203,7 +204,7 @@ impl EffectiveRights {
         }
         // Names resolve in the frame's schema, as they do when it runs.
         let config = self.scoped_config(config);
-        let config: &SessionConfig = &config;
+        let config: &LanguageState = &config;
         let context = CreationContext::capture(config);
         match &parsed.extension {
             Some(extension) => crate::security::authorize_extension(
@@ -311,7 +312,7 @@ impl Frames {
     }
 
     /// The session configuration as the current frame sees it.
-    pub(crate) fn config<'a>(&self, session: &'a SessionConfig) -> Cow<'a, SessionConfig> {
+    pub(crate) fn config<'a>(&self, session: &'a LanguageState) -> Cow<'a, LanguageState> {
         self.current().rights.scoped_config(session)
     }
 }

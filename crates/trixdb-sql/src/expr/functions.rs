@@ -1610,15 +1610,15 @@ mod tests {
     use crate::expr::{Binder, Scope};
     use crate::params::BindLayout;
     use trixdb_core::Dialect;
-    use crate::SessionConfig;
+    use crate::LanguageState;
     use sqlparser::ast::{SelectItem, SetExpr, Statement};
     use sqlparser::dialect::{MySqlDialect, OracleDialect};
     use sqlparser::parser::Parser;
 
     fn eval_sql(dialect: Dialect, sql: &str) -> Result<Value, DbError> {
         let config = match dialect {
-            Dialect::Oracle => SessionConfig::oracle(),
-            Dialect::MySql => SessionConfig::mysql(),
+            Dialect::Oracle => LanguageState::oracle(),
+            Dialect::MySql => LanguageState::mysql(),
         };
         let stmts = match dialect {
             Dialect::Oracle => Parser::parse_sql(&OracleDialect {}, sql).unwrap(),
