@@ -432,6 +432,83 @@ fn metric(
     }
 }
 
+/// Both sides' medians without a ratio or verdict: rates, error totals and
+/// values that are zero or absent on one side.
+fn context_metric(name: &str, base: Vec<f64>, cand: Vec<f64>, note: String) -> MetricResult {
+    let (mut b, mut c) = (base, cand);
+    let present = !b.is_empty() && !c.is_empty();
+    MetricResult {
+        metric: name.into(),
+        ratios: Vec::new(),
+        median_ratio: None,
+        ci95: None,
+        baseline_median: present.then(|| median(&mut b)),
+        candidate_median: present.then(|| median(&mut c)),
+        verdict: "info".into(),
+        note,
+    }
+}
+
+/// Time to first row, queue wait, offered and achieved rate and errors
+/// (G07.D). A figure a run could not observe is reported as refused, never
+/// as zero.
+fn request_metrics(b: &[&Sample], c: &[&Sample], allowed: bool, seed: u64) -> Vec<MetricResult> {
+    let mut out = Vec::new();
+    let histograms: [(&str, fn(&Sample) -> Option<&Histogram>, &str); 2] = [
+        ("ttfr", |s| s.ttfr.as_ref(), "a run has no observable first row"),
+        ("queue_wait", |s| s.queue_wait.as_ref(), "a run is closed-loop (no --pace)"),
+    ];
+    for (label, pick, absent) in histograms {
+        let base: Vec<Option<&Histogram>> = b.iter().map(|s| pick(s)).collect();
+        let cand: Vec<Option<&Histogram>> = c.iter().map(|s| pick(s)).collect();
+        for which in ["p50", "p99"] {
+            let name = format!("{label}_{which}_ns");
+            let (Some(base), Some(cand)) = (
+                base.iter().copied().collect::<Option<Vec<_>>>(),
+                cand.iter().copied().collect::<Option<Vec<_>>>(),
+            ) else {
+                out.push(metric(&name, vec![], vec![], false, 0.0, allowed, Some(absent.to_string()), seed));
+                continue;
+            };
+            let fewest = base.iter().chain(cand.iter()).map(|h| h.count).min().unwrap_or(0);
+            let values = |side: &[&Histogram]| -> Vec<f64> { side.iter().map(|h| hist_stat(h, which)).collect() };
+            let (base, cand) = (values(&base), values(&cand));
+            if which == "p99" && fewest < MIN_P99_SAMPLES {
+                let why = format!("p99 refused: only {fewest} observations per run (< {MIN_P99_SAMPLES})");
+                out.push(metric(&name, vec![], vec![], false, 0.0, allowed, Some(why), seed));
+            } else if base.iter().any(|v| *v == 0.0) {
+                out.push(context_metric(&name, base, cand, format!("{fewest} observations per run; zero baseline, no ratio")));
+            } else {
+                let mut m = metric(&name, base, cand, false, P99_THRESHOLD, allowed, None, seed);
+                if m.verdict == "regression" || m.verdict == "review" {
+                    m.verdict = "info".into();
+                }
+                m.note = format!("context only, {fewest} observations per run ({})", m.note);
+                out.push(m);
+            }
+        }
+    }
+    let rate = |side: &[&Sample]| -> Option<Vec<f64>> { side.iter().map(|s| s.offered_ops_per_s).collect() };
+    match (rate(b), rate(c)) {
+        (Some(base), Some(cand)) => out.push(context_metric("offered_ops_per_s", base, cand, "paced target rate".into())),
+        _ => out.push(context_metric("offered_ops_per_s", vec![], vec![], "refused: a run is closed-loop (no --pace)".into())),
+    }
+    out.push(context_metric(
+        "achieved_ops_per_s",
+        b.iter().map(|s| s.achieved_ops_per_s).collect(),
+        c.iter().map(|s| s.achieved_ops_per_s).collect(),
+        "completed operations over elapsed time".into(),
+    ));
+    let total = |side: &[&Sample]| side.iter().map(|s| s.errors).sum::<u64>();
+    out.push(context_metric(
+        "errors",
+        b.iter().map(|s| s.errors as f64).collect(),
+        c.iter().map(|s| s.errors as f64).collect(),
+        format!("total errors across pairs: baseline {}, candidate {}", total(b), total(c)),
+    ));
+    out
+}
+
 /// What a report was built from: revision, dirty-diff hash and overlay identity.
 fn identity(r: &Report) -> String {
     let o = r.manifest.source.overlay.as_ref().map(|v| v.to_string()).unwrap_or_default();
@@ -526,6 +603,7 @@ pub fn compare(pairs: &[Pair], exploratory: bool) -> Result<Comparison, CompareE
             }
             metrics.push(m);
         }
+        metrics.extend(request_metrics(&b, &c, claim_allowed, seed + 2));
         for m in &metrics {
             if m.verdict == "regression" && claim_allowed && (m.metric == "throughput_ops_per_s" || m.metric == "latency_p99_ns") {
                 credible.push(format!("{key}: {} {}", m.metric, m.note));
@@ -554,7 +632,13 @@ pub fn render(c: &Comparison) -> String {
                     "  {:<22} paired median ratio {:.4} (cand/base) CI95 [{:.4}, {:.4}] base {:.1} cand {:.1}  {}: {}\n",
                     m.metric, r, lo, hi, m.baseline_median.unwrap_or(f64::NAN), m.candidate_median.unwrap_or(f64::NAN), m.verdict, m.note
                 )),
-                _ => out.push_str(&format!("  {:<22} {}: {}\n", m.metric, m.verdict, m.note)),
+                _ => match (m.baseline_median, m.candidate_median) {
+                    (Some(base), Some(cand)) => out.push_str(&format!(
+                        "  {:<22} base {:.1} cand {:.1}  {}: {}\n",
+                        m.metric, base, cand, m.verdict, m.note
+                    )),
+                    _ => out.push_str(&format!("  {:<22} {}: {}\n", m.metric, m.verdict, m.note)),
+                },
             }
         }
     }
@@ -704,6 +788,25 @@ mod tests {
         assert_eq!(c.kind, "self_comparison");
         assert!(!c.claim_allowed && c.credible_regressions.is_empty());
         assert!(render(&c).contains("SELF-COMPARISON"));
+    }
+
+    #[test]
+    fn reports_first_row_queue_wait_rates_and_errors() {
+        let d = tmp();
+        for i in 0..5u32 {
+            for (role, order) in [("baseline", (i % 2) as u8), ("candidate", ((i + 1) % 2) as u8)] {
+                let mut s = sample("pk_read", 10_000, 2_000, u64::from(i) * 13);
+                s.ttfr = Some(Histogram::from_ns(vec![500; 2_000]));
+                s.queue_wait = Some(Histogram::from_ns(vec![0; 2_000]));
+                s.offered_ops_per_s = Some(1_000.0);
+                write(d.path(), &report(role, i, order, vec![s]));
+            }
+        }
+        let c = compare(&load_pairs(d.path()).unwrap(), false).unwrap();
+        let text = render(&c);
+        for name in ["ttfr_p50_ns", "queue_wait_p99_ns", "offered_ops_per_s", "achieved_ops_per_s", "errors"] {
+            assert!(text.contains(name), "{name}: {text}");
+        }
     }
 
     #[test]
