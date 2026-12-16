@@ -262,13 +262,22 @@ fn distinct_over_a_unique_key_returns_every_row_once() {
 fn dictionary_and_pivot_queries_compile_once() {
     let engine = Engine::in_memory().unwrap();
     let mut session = seed(&engine);
-    for sql in [
-        "SELECT COUNT(*) FROM user_tables WHERE table_name >= ?",
-        "SELECT * FROM (SELECT grp, id FROM a) PIVOT (COUNT(id) FOR grp IN (0, 1)) WHERE ? IS NOT NULL",
-        "SELECT * FROM (SELECT id, grp FROM a) UNPIVOT (v FOR k IN (id, grp)) WHERE v >= ? ORDER BY v, k",
+    for (sql, value) in [
+        (
+            "SELECT COUNT(*) FROM user_tables WHERE table_name >= ?",
+            Value::Varchar("A".into()),
+        ),
+        (
+            "SELECT * FROM (SELECT grp, id FROM a) PIVOT (COUNT(id) FOR grp IN (0, 1)) WHERE ? IS NOT NULL",
+            Value::Int64(0),
+        ),
+        (
+            "SELECT * FROM (SELECT id, grp FROM a) UNPIVOT (v FOR k IN (id, grp)) WHERE v >= ? ORDER BY v, k",
+            Value::Int64(0),
+        ),
     ] {
         session.reset_plan_stats();
-        let binds = [Value::Varchar("0".into())];
+        let binds = [value];
         let first = rows(&mut session, sql, &binds);
         for _ in 0..2 {
             assert_eq!(rows(&mut session, sql, &binds), first, "{sql}");
