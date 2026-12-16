@@ -35,16 +35,16 @@ fn drop_redundant_distinct<P: PlanPayload>(plan: LogicalPlan<P>) -> LogicalPlan<
             width,
             output_schema,
         } => {
-            let width = width.unwrap_or(output_schema.len());
+            let compared = width.unwrap_or(output_schema.len());
             if unique_keys(&input)
                 .iter()
-                .any(|key| key.iter().all(|position| *position < width))
+                .any(|key| key.iter().all(|position| *position < compared))
             {
                 *input
             } else {
                 LogicalPlan::Distinct {
                     input,
-                    width: Some(width),
+                    width,
                     output_schema,
                 }
             }
