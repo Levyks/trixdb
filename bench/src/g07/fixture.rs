@@ -9,7 +9,7 @@ use std::path::Path;
 use anyhow::{Result, anyhow, bail, ensure};
 use tempfile::TempDir;
 use trixdb_core::{Row, Value};
-use trixdb_engine::{Engine, EngineOptions, IsolationLevel, Outcome, Session, SessionConfig};
+use trixdb_sql::{Engine, EngineOptions, IsolationLevel, Outcome, Session, SessionConfig};
 use trixdb_storage::RedbDurability;
 
 use crate::data::*;
@@ -62,7 +62,7 @@ pub fn configure(session: &mut Session, isolation: IsolationLevel, autocommit: b
     Ok(())
 }
 
-pub fn rows_of(exec: trixdb_engine::Execution) -> Result<Vec<Row>> {
+pub fn rows_of(exec: trixdb_sql::Execution) -> Result<Vec<Row>> {
     match exec.outcome {
         Outcome::Rows(cursor) => Ok(cursor.into_rows()?),
         other => bail!("expected rows, got {other:?}"),

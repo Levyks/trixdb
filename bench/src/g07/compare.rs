@@ -673,6 +673,7 @@ pub mod testing {
             bytes: Some(1),
             copied: None,
             high_water: Some(1),
+            retained: Some(0),
             alloc_threads: Some(vec![ThreadAlloc { slot: 0, role: "harness".into(), allocs: 1, bytes: 1, frees: 0 }]),
             latency: Histogram::from_ns(raw),
             roles: Vec::new(),
@@ -710,6 +711,7 @@ pub mod testing {
                 tool: "test".into(),
                 source: SourceInfo { revision: role.into(), dirty: "false".into(), dirty_diff_sha256: String::new(), overlay: None },
                 tnswire: WireSourceInfo { present: false, revision: String::new(), dirty: "unknown".into(), patch_sha256: String::new() },
+                harness: HarnessSourceInfo { revision: "test".into(), dirty: "false".into(), diff_sha256: String::new() },
                 rustc: "rustc test".into(),
                 profile: "release".into(),
                 opt_level: "3".into(),
@@ -720,6 +722,9 @@ pub mod testing {
                 host: HostInfo {
                     os: "test".into(), arch: "test".into(), family: "test".into(),
                     cpu_model: Opt::none("test"), logical_cpus: Opt::none("test"), ram_bytes: Opt::none("test"),
+                    os_version: Opt::none("test"), os_build: Opt::none("test"), machine_model: Opt::none("test"),
+                    filesystem: Opt::none("test"), device: Opt::none("test"), power_policy: Opt::none("test"),
+                    available_ram_bytes: Opt::none("test"), background: BTreeMap::new(),
                 },
                 seed: 1,
                 datasets: vec![],
@@ -826,7 +831,20 @@ mod tests {
         write_pairs(d.path(), 5, 1.0, 2_000);
         let c = compare(&load_pairs(d.path()).unwrap(), false).unwrap();
         assert!(c.credible_regressions.is_empty());
-        assert!(c.workloads[0].metrics.iter().all(|m| m.verdict == "no_change" || m.verdict == "info"), "{}", render(&c));
+        let bad: Vec<_> = c.workloads[0]
+            .metrics
+            .iter()
+            .filter(|m| !matches!(m.verdict.as_str(), "no_change" | "info" | "refused"))
+            .collect();
+        assert!(bad.is_empty(), "{}", render(&c));
+        for name in ["throughput_ops_per_s", "latency_p50_ns", "latency_p99_ns"] {
+            let m = c.workloads[0].metrics.iter().find(|m| m.metric == name).unwrap();
+            assert_eq!(m.verdict, "no_change", "{name}: {}", render(&c));
+        }
+        for name in ["ttfr_p50_ns", "queue_wait_p50_ns"] {
+            let m = c.workloads[0].metrics.iter().find(|m| m.metric == name).unwrap();
+            assert_eq!(m.verdict, "refused", "{name}: {}", render(&c));
+        }
     }
 
     #[test]

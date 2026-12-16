@@ -3653,8 +3653,8 @@ name = "trixdb"
 version = "0.1.0"
 dependencies = [
  "trixdb-core",
- "trixdb-engine",
  "trixdb-server-tns",
+ "trixdb-sql",
 ]
 
 [[package]]
@@ -3682,6 +3682,7 @@ dependencies = [
  "trixdb-executor",
  "trixdb-ir",
  "trixdb-planner",
+ "trixdb-sql",
  "trixdb-storage",
  "turso",
 ]
@@ -3702,6 +3703,7 @@ dependencies = [
  "chrono",
  "serde",
  "thiserror 2.0.21",
+ "wasm-bindgen",
 ]
 
 [[package]]
@@ -3740,7 +3742,6 @@ dependencies = [
  "serde",
  "sha1",
  "sha2",
- "sqlparser 0.62.0",
  "thiserror 2.0.21",
  "tracing",
  "trixdb-catalog",
@@ -3759,6 +3760,7 @@ dependencies = [
 name = "trixdb-executor"
 version = "0.1.0"
 dependencies = [
+ "postcard",
  "trixdb-catalog",
  "trixdb-core",
  "trixdb-ir",
@@ -3814,11 +3816,42 @@ version = "0.1.0"
 dependencies = [
  "async-trait",
  "chrono",
+ "futures-io",
  "tnswire",
  "tokio",
  "tracing",
  "trixdb-core",
+ "trixdb-sql",
+]
+
+[[package]]
+name = "trixdb-sql"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "chrono",
+ "getrandom 0.2.17",
+ "pbkdf2",
+ "postcard",
+ "rand 0.8.8",
+ "regex",
+ "serde",
+ "sha1",
+ "sha2",
+ "sqlparser 0.62.0",
+ "thiserror 2.0.21",
+ "tracing",
+ "trixdb-catalog",
+ "trixdb-core",
+ "trixdb-dialect-mysql",
+ "trixdb-dialect-oracle",
  "trixdb-engine",
+ "trixdb-executor",
+ "trixdb-frontend-support",
+ "trixdb-ir",
+ "trixdb-planner",
+ "trixdb-rowstore",
+ "trixdb-storage",
 ]
 
 [[package]]

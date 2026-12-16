@@ -229,6 +229,9 @@ pub struct AllocReport {
     pub frees: u64,
     /// Peak of (bytes allocated - bytes freed) inside the scope, process wide.
     pub high_water: u64,
+    /// Net bytes allocated minus freed inside the scope when the scope ended.
+    /// Signed because pre-scope buffers can be freed inside the scope.
+    pub retained: i64,
     pub threads: Vec<ThreadAlloc>,
 }
 
@@ -264,6 +267,7 @@ pub fn end_scope() -> Option<AllocReport> {
         bytes: 0,
         frees: 0,
         high_water: PEAK.load(Relaxed).max(0) as u64,
+        retained: LIVE.load(Relaxed),
         threads: Vec::new(),
     };
     for (index, slot) in SLOTS.iter().enumerate().take(used) {

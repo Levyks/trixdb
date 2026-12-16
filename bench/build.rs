@@ -83,11 +83,20 @@ fn main() {
     }
 
     // Engine source under measurement: crates/ and the workspace manifest only.
-    // The bench overlay is described separately by bench/overlay.json.
+    // The bench overlay and harness are described separately (G07_BENCH_* and
+    // bench/overlay.json) so a dirty harness cannot hide behind clean engine files.
     repo_state("G07_SRC", &root, &["--", "crates", "Cargo.toml", "Cargo.lock"]);
+    repo_state("G07_BENCH", &root, &["--", "bench"]);
     let tnswire = root.parent().unwrap().join("tnswire");
     repo_state("G07_WIRE", &tnswire, &[]);
     emit("G07_WIRE_PRESENT", if tnswire.exists() { "true" } else { "false" });
+    for (key, path) in [
+        ("G07_ROOT_LOCK_SHA256", root.join("Cargo.lock")),
+        ("G07_WIRE_LOCK_SHA256", tnswire.join("Cargo.lock")),
+    ] {
+        let bytes = std::fs::read(&path).unwrap_or_default();
+        emit(key, &if bytes.is_empty() { "absent".to_string() } else { sha(&bytes) });
+    }
 
     let overlay = std::fs::read_to_string(manifest.join("overlay.json")).unwrap_or_default();
     emit("G07_OVERLAY", &overlay.split_whitespace().collect::<Vec<_>>().join(" "));

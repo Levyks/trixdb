@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Result, anyhow};
 use trixdb_core::Value;
-use trixdb_engine::PlanStatsSnapshot;
+use trixdb_sql::PlanStatsSnapshot;
 
 use crate::alloc::{self, AllocReport, Role};
 use crate::data::fold_row;
@@ -114,6 +114,7 @@ pub fn commit_now() -> trixdb_storage::CommitMetrics {
 pub fn commit_delta(a: &trixdb_storage::CommitMetrics, b: &trixdb_storage::CommitMetrics) -> CommitDelta {
     CommitDelta {
         enqueued: b.enqueued - a.enqueued,
+        dequeued: b.dequeued - a.dequeued,
         batches: b.batches - a.batches,
         batch_transactions: b.batch_transactions - a.batch_transactions,
         validations: b.validations - a.validations,
@@ -144,6 +145,14 @@ pub fn plan_delta(s: &PlanStatsSnapshot) -> PlanDelta {
         partitions_pruned: s.partitions_pruned,
         scan_visit_calls: s.scan_visit_calls,
         cost_hash_joins: s.cost_hash_joins,
+        program_executions: s.program_executions,
+        program_validation_failures: s.program_validation_failures,
+        program_fallbacks: s.program_fallbacks,
+        program_compiles: s.program_compiles,
+        program_uncacheable: s.program_uncacheable,
+        program_opens: s.program_opens,
+        subquery_compiles: s.subquery_compiles,
+        plan_lowerings: s.plan_lowerings,
     }
 }
 
@@ -162,6 +171,14 @@ fn add_plan(a: &mut PlanDelta, b: &PlanDelta) {
     a.partitions_pruned += b.partitions_pruned;
     a.scan_visit_calls += b.scan_visit_calls;
     a.cost_hash_joins += b.cost_hash_joins;
+    a.program_executions += b.program_executions;
+    a.program_validation_failures += b.program_validation_failures;
+    a.program_fallbacks += b.program_fallbacks;
+    a.program_compiles += b.program_compiles;
+    a.program_uncacheable += b.program_uncacheable;
+    a.program_opens += b.program_opens;
+    a.subquery_compiles += b.subquery_compiles;
+    a.plan_lowerings += b.plan_lowerings;
 }
 
 /// Run `workers` (one thread each) through warmup then the timed region.
@@ -418,13 +435,13 @@ pub fn hex(v: u64) -> String {
 
 pub fn to_sample(d: Descriptor, r: RunResult) -> Sample {
     let mut unavailable = d.extra_unavailable;
-    let (allocs, bytes, high_water, alloc_threads) = match &r.alloc {
-        Some(a) => (Some(a.allocs), Some(a.bytes), Some(a.high_water), Some(a.threads.clone())),
+    let (allocs, bytes, high_water, retained, alloc_threads) = match &r.alloc {
+        Some(a) => (Some(a.allocs), Some(a.bytes), Some(a.high_water), Some(a.retained), Some(a.threads.clone())),
         None => {
-            for f in ["allocs", "bytes", "high_water", "alloc_threads"] {
+            for f in ["allocs", "bytes", "high_water", "retained", "alloc_threads"] {
                 unavailable.insert(f.into(), "counting allocator not installed in this binary".into());
             }
-            (None, None, None, None)
+            (None, None, None, None, None)
         }
     };
     let copied = if d.copied_unavailable.is_none() { Some(r.commit.payload_bytes_cloned) } else { None };
@@ -440,6 +457,96 @@ pub fn to_sample(d: Descriptor, r: RunResult) -> Sample {
     if plan.is_none() {
         unavailable.insert("counters.plan".into(), "layer does not run through a Session (PlanStats are per session)".into());
     }
+    let stage_enabled = trixdb_core::stage::ENABLED;
+    let decoded_columns = stage_enabled.then(|| r.events.get("DecodedColumns").copied().unwrap_or(0));
+    let rejected_rows = stage_enabled.then(|| r.events.get("RawPredicateFailed").copied().unwrap_or(0));
+    let flushes = stage_enabled.then(|| {
+        r.stages.iter().find(|p| p.phase == "Sync").map(|p| p.calls).unwrap_or(0)
+    });
+    let waits = stage_enabled.then(|| {
+        let mut map = BTreeMap::new();
+        for stage in ["QueueWait", "ReadGateWait"] {
+            let calls = r.stages.iter().find(|p| p.phase == stage).map(|p| p.calls).unwrap_or(0);
+            map.insert(stage.to_string(), calls);
+        }
+        map
+    });
+    let compile_count = plan.as_ref().map(|p| p.program_compiles + p.subquery_compiles);
+    let fallbacks = plan.as_ref().map(|p| p.program_fallbacks);
+    let variants = plan.as_ref().map(|p| {
+        let mut map = BTreeMap::new();
+        for (name, value) in [
+            ("simple_selects", p.simple_selects),
+            ("generic_selects", p.generic_selects),
+            ("point_scans", p.point_scans),
+            ("index_scans", p.index_scans),
+            ("covering_index_scans", p.covering_index_scans),
+            ("full_scans", p.full_scans),
+            ("join_lookup_scans", p.join_lookup_scans),
+            ("program_executions", p.program_executions),
+            ("program_validation_failures", p.program_validation_failures),
+            ("program_opens", p.program_opens),
+            ("plan_lowerings", p.plan_lowerings),
+        ] {
+            map.insert(name.to_string(), value);
+        }
+        map
+    });
+    let visited_cells: Option<u64> = None;
+    let applied_bytes: Option<u64> = None;
+    let publication_lock_duration_ns: Option<u64> = None;
+    if visited_cells.is_none() {
+        unavailable.insert(
+            "counters.visited_cells".into(),
+            "no production counter for visited rows/cells in storage scans (counters.plan.scan_visit_calls counts scan_visit invocations); hook request: count visited rows/cells in the storage scan visitor".into(),
+        );
+    }
+    if decoded_columns.is_none() {
+        unavailable.insert(
+            "counters.decoded_columns".into(),
+            "stage-profile feature is off (build bench with --features instrument to enable trixdb-core/stage-profile)".into(),
+        );
+    }
+    if rejected_rows.is_none() {
+        unavailable.insert(
+            "counters.rejected_rows".into(),
+            "stage-profile feature is off (build bench with --features instrument) or layer has no predicate evaluation counter".into(),
+        );
+    }
+    if variants.is_none() {
+        unavailable.insert(
+            "counters.variants/fallbacks/compile_count".into(),
+            "layer does not run through a Session (PlanStats are per session); compiled-program counters are only in Session samples with --features instrument".into(),
+        );
+    }
+    if flushes.is_none() {
+        unavailable.insert(
+            "counters.flushes".into(),
+            "stage-profile feature is off (Stage::Sync calls require --features instrument)".into(),
+        );
+    }
+    if waits.is_none() {
+        unavailable.insert(
+            "counters.waits".into(),
+            "stage-profile feature is off (wait-stage call counts require --features instrument)".into(),
+        );
+    }
+    unavailable.insert(
+        "counters.conflicts".into(),
+        "workload does not record conflict responses (only contention hot_key/skew points record them)".into(),
+    );
+    unavailable.insert(
+        "counters.retries".into(),
+        "workload does not record retries (only contention hot_key/skew points record them)".into(),
+    );
+    unavailable.insert(
+        "counters.applied_bytes".into(),
+        "trixdb-storage CommitMetrics does not expose bytes applied to the KV backend (only keys-cloned bytes); hook request: count applied key+value bytes in the commit coordinator".into(),
+    );
+    unavailable.insert(
+        "counters.publication_lock_duration_ns".into(),
+        "publication write-lock acquisition is not timed (Stage::Publication starts after the lock is acquired); hook request: record publication.write() lock wait in the commit coordinator".into(),
+    );
     let stmt = r.extras.iter().filter_map(|e| e.stmt.as_ref()).fold(None::<StmtSections>, |acc, s| {
         let mut a = acc.unwrap_or(StmtSections { entry_nanos: 0, plan_nanos: 0, exec_nanos: 0, close_nanos: 0, statements: 0 });
         a.entry_nanos += s.entry_nanos;
@@ -502,6 +609,18 @@ pub fn to_sample(d: Descriptor, r: RunResult) -> Sample {
     if let Some(e) = &r.first_error {
         notes.push(format!("first error: {e}"));
     }
+    let stages = if stage_enabled {
+        Some(r.stages)
+    } else {
+        unavailable.insert("counters.stages".into(), "stage-profile feature is off (build bench with --features instrument)".into());
+        None
+    };
+    let events = if stage_enabled {
+        Some(r.events)
+    } else {
+        unavailable.insert("counters.events".into(), "stage-profile feature is off (build bench with --features instrument)".into());
+        None
+    };
     Sample {
         layer: d.layer,
         workload: d.workload,
@@ -516,6 +635,7 @@ pub fn to_sample(d: Descriptor, r: RunResult) -> Sample {
         bytes,
         copied,
         high_water,
+        retained,
         alloc_threads,
         latency,
         roles,
@@ -529,8 +649,20 @@ pub fn to_sample(d: Descriptor, r: RunResult) -> Sample {
             plan,
             storage_profile: profile,
             stmt_sections: stmt,
-            stages: (!r.stages.is_empty()).then_some(r.stages),
-            events: (!r.events.is_empty()).then_some(r.events),
+            stages,
+            events,
+            visited_cells,
+            decoded_columns,
+            rejected_rows,
+            variants,
+            fallbacks,
+            compile_count,
+            conflicts: None,
+            retries: None,
+            waits,
+            flushes,
+            applied_bytes,
+            publication_lock_duration_ns,
         },
         contract: d.contract,
         checksum: Checksum { expected: hex(d.expected_sink), observed: hex(r.sink), ok },

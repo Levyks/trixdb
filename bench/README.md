@@ -111,21 +111,45 @@ python -B review/roadmap/check.py bench 1800 run --release --bin layer_baseline 
 Never overwrite a committed result: the tool refuses an existing `--out`.
 
 * `manifest`: source revision, `dirty` flag and SHA-256 of `git diff HEAD -- crates Cargo.toml Cargo.lock`, `overlay` (see below),
-  sibling `tnswire` revision/dirty/patch hash, rustc, profile, opt level, cargo features, allocator, OS/arch/CPU/RAM,
-  seed, dataset manifest (rows, DDL, SHA-256 of the generated stream), argv, timer overhead, and `comparable`,
-  the settings two reports must share to be compared.
+  separate harness (`bench/`) revision/dirty/diff hash, sibling `tnswire` revision/dirty/patch hash, rustc, profile,
+  opt level, cargo features, allocator, OS/arch/os_version/os_build/machine/CPU/RAM/available RAM/filesystem/device/power
+  policy/background process and CPU-load snapshot, lockfile hashes (bench, workspace, sibling), seed, dataset manifest
+  (rows, DDL, SHA-256 of the generated stream, including write/partition/commit-burst datasets), argv, timer overhead,
+  and `comparable`, the settings two reports must share to be compared.
 * `samples`: one per layer x workload x variant. Fields include (`layer, workload, seed, threads, ops, rows, elapsed_ns,
-  allocs, bytes, copied, high_water, latency, counters`) plus `variant` (`close` / `end_to_end`), `params`, `ttfr`, `queue_wait`,
+  allocs, bytes, copied, high_water, retained, latency, counters`) plus `variant` (`close` / `end_to_end`), `params`, `ttfr`, `queue_wait`,
   offered/achieved rate, `errors`, `contract` (isolation, autocommit, durability, prepared, result ownership, transaction size,
   sink, which settings were read back), `checksum` (expected from the generator vs observed), and `unavailable`
   (field -> reason). A field that was not measured is `null` with an entry there; nothing is defaulted to 0.
+  `retained` is the signed net bytes allocated minus freed inside the timed scope at scope end (pre-scope buffers may
+  be freed inside it). `counters` also carries structured `visited_cells`, `decoded_columns`, `rejected_rows`,
+  `variants`, `fallbacks`, `compile_count`, `conflicts`, `retries`, `waits`, `flushes`, `applied_bytes` and
+  `publication_lock_duration_ns`; each is null with an `unavailable` entry when the build/layer cannot produce it.
+  `stage-profile` counters (`decoded_columns`, `rejected_rows`, `flushes`, `waits`, `stages`, `events`) require
+  `--features instrument`; Session `PlanStats` (`counters.plan`, compile/fallback/variant fields) also require it.
+  `visited_cells`, `applied_bytes` and `publication_lock_duration_ns` have no production counter yet and stay null with
+  the exact hook request (owner B production hooks needed).
 * `grid`: a record per grid point (`ran`, `not_selected`, `skipped` with reason, `failed`). `unavailable`: layer/workload
   combinations that cannot run, with the exact hook needed.
 
 Allocator counts come from `g07::alloc::CountingAlloc` installed as the binary's global allocator: scoped to the timed region,
 per thread (`alloc_threads`: harness, `worker:N`, and `engine_or_runtime` for threads the engine spawned, i.e. the commit
-coordinator and TNS runtime workers). `high_water` is the peak of live bytes inside the scope across all threads. `copied` is the
-commit coordinator's `payload_bytes_cloned` delta on write paths and null elsewhere.
+coordinator and TNS runtime workers). `high_water` is the peak of live bytes inside the scope across all threads and
+`retained` is the signed net allocated-minus-freed bytes at scope end. `copied` is the commit coordinator's
+`payload_bytes_cloned` delta on write paths and null elsewhere. Raw Redb/OrderedKv writes have no commit coordinator, so
+both `counters.commit` and `copied` are null with that reason.
+
+For the instrumentation overhead A/B pair build the same tree twice and run the same arguments just like the reported
+release build:
+
+```sh
+python -B review/roadmap/check.py bench 3000 build --release --bin layer_baseline --bin g07_compare
+python -B review/roadmap/check.py bench 3000 build --release --features instrument --bin layer_baseline
+```
+
+The Wave 1 baseline runner (`bench/wave1_baseline.py run` / `verify`) produces and checksum-verifies the evidence directory
+under `review/evidence/wave1/performance/`, including the two matching quick invocations and the instrumentation pair.
+It manages the shared timing marker before every timed child process.
 
 ### Layers
 
