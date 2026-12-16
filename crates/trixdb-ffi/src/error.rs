@@ -77,6 +77,8 @@ pub struct TrixError {
     pub message: String,
     pub batch_row: Option<u64>,
     pub batch_committed: Option<u64>,
+    /// Exact affected-row counts of commands executed before a batch failure.
+    pub batch_counts: Vec<u64>,
 }
 
 impl std::fmt::Display for TrixError {
@@ -123,6 +125,7 @@ impl TrixError {
             message: format!("{kind} is closed"),
             batch_row: None,
             batch_committed: None,
+            batch_counts: Vec::new(),
         }
     }
 
@@ -136,6 +139,7 @@ impl TrixError {
             message: message.into(),
             batch_row: None,
             batch_committed: None,
+            batch_counts: Vec::new(),
         }
     }
 
@@ -149,6 +153,7 @@ impl TrixError {
             message: message.into(),
             batch_row: None,
             batch_committed: None,
+            batch_counts: Vec::new(),
         }
     }
 
@@ -173,6 +178,7 @@ impl TrixError {
             message,
             batch_row: None,
             batch_committed: None,
+            batch_counts: Vec::new(),
         }
     }
 

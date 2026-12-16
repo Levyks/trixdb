@@ -13,7 +13,6 @@ import java.sql.SQLNonTransientConnectionException;
 import java.sql.SQLSyntaxErrorException;
 import java.sql.SQLTimeoutException;
 import java.sql.SQLTransactionRollbackException;
-import java.util.Arrays;
 
 /**
  * Maps structured {@link TrixError} diagnostics to JDBC 4.3 {@link SQLException}
@@ -55,15 +54,26 @@ public final class TrixErrorMapper {
     }
 
     public static BatchUpdateException toBatchUpdateException(TrixError err, int batchSize) {
-        int failedRow = err.batchRow().map(Long::intValue).orElse(0);
-        int succeeded = Math.max(0, Math.min(failedRow, batchSize));
-        int[] updateCounts = new int[succeeded];
-        Arrays.fill(updateCounts, 1);
-        return new BatchUpdateException(
+        long[] rawCounts = err.batchCounts();
+        int prefixLength = Math.min(rawCounts.length, batchSize);
+        int[] updateCounts = new int[prefixLength];
+        for (int i = 0; i < prefixLength; i++) {
+            long count = rawCounts[i];
+            if (count > Integer.MAX_VALUE) {
+                updateCounts[i] = java.sql.Statement.SUCCESS_NO_INFO;
+            } else {
+                updateCounts[i] = (int) count;
+            }
+        }
+        long failedRow = err.batchRow().orElse((long) prefixLength);
+        long committedRows = err.batchCommitted().orElse(0L);
+        return new TrixBatchUpdateException(
                 err.message(),
                 err.sqlState(),
                 err.vendorCode(),
                 updateCounts,
+                failedRow,
+                committedRows,
                 toSqlException(err));
     }
 

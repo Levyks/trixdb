@@ -53,7 +53,8 @@ public final class TrixResultSet implements ResultSet {
     private static final long DEFAULT_MAX_BATCH_BYTES = 4L * 1024L * 1024L;
 
     private final Statement statement;
-    private final TrixCursor cursor;
+    private TrixCursor cursor;
+    private final TrixCancellation.Scope scope;
     private final List<ColumnDescriptor> columns;
     private final Map<String, Integer> columnIndexByLowerName;
     private final TrixResultSetMetaData metaData;
@@ -74,9 +75,11 @@ public final class TrixResultSet implements ResultSet {
             TrixCursor cursor,
             int fetchSize,
             int maxRows,
-            boolean closeStatementOnClose) {
+            boolean closeStatementOnClose,
+            TrixCancellation.Scope scope) {
         this.statement = statement;
         this.cursor = cursor;
+        this.scope = scope;
         this.columns = cursor.columns();
         this.columnIndexByLowerName = buildNameMap(this.columns);
         this.metaData = new TrixResultSetMetaData(this.columns);
@@ -97,6 +100,7 @@ public final class TrixResultSet implements ResultSet {
     private TrixResultSet(Statement statement, List<ColumnDescriptor> columns, List<FfiRow> rows) {
         this.statement = statement;
         this.cursor = null;
+        this.scope = null;
         this.columns = List.copyOf(columns);
         this.columnIndexByLowerName = buildNameMap(this.columns);
         this.metaData = new TrixResultSetMetaData(this.columns);
@@ -140,6 +144,7 @@ public final class TrixResultSet implements ResultSet {
         ensureOpen();
         if (maxRows > 0 && totalRowsRead >= maxRows) {
             currentRow = null;
+            releaseNative(false);
             return false;
         }
         while (true) {
@@ -152,6 +157,9 @@ public final class TrixResultSet implements ResultSet {
             }
             if (eof || cursor == null) {
                 currentRow = null;
+                if (eof) {
+                    releaseNative(false);
+                }
                 return false;
             }
             int remaining = maxRows > 0 ? Math.min(fetchSize, maxRows - totalRowsRead) : fetchSize;
@@ -162,11 +170,44 @@ public final class TrixResultSet implements ResultSet {
                 eof = batch.eof();
                 if (currentBatch.isEmpty() && eof) {
                     currentRow = null;
+                    releaseNative(false);
                     return false;
                 }
             } catch (TrixError err) {
                 currentRow = null;
+                currentBatch = List.of();
+                releaseNative(true);
+                if (statement instanceof TrixStatement ts) {
+                    ts.connection.handleError(err);
+                }
                 throw TrixErrorMapper.toSqlException(err);
+            }
+        }
+    }
+
+    private void releaseNative(boolean forceClose) {
+        TrixCursor current = cursor;
+        if (current != null) {
+            cursor = null;
+            try {
+                if (forceClose) {
+                    current.closeChecked();
+                } else {
+                    try {
+                        current.closeChecked();
+                    } catch (TrixError ignored) {
+                        // Exhaustion cleanup; a real fetch error was already surfaced.
+                    }
+                }
+            } finally {
+                current.close();
+            }
+        }
+        if (scope != null) {
+            if (statement instanceof TrixStatement ts) {
+                ts.releaseScope(scope);
+            } else {
+                scope.close();
             }
         }
     }
@@ -180,13 +221,25 @@ public final class TrixResultSet implements ResultSet {
         currentRow = null;
         currentBatch = List.of();
         SQLException failure = null;
-        if (cursor != null) {
+        TrixCursor current = cursor;
+        cursor = null;
+        if (current != null) {
             try {
-                cursor.closeChecked();
+                current.closeChecked();
             } catch (TrixError err) {
                 failure = TrixErrorMapper.toSqlException(err);
+                if (statement instanceof TrixStatement ts) {
+                    ts.connection.handleError(err);
+                }
             } finally {
-                cursor.close();
+                current.close();
+            }
+        }
+        if (scope != null) {
+            if (statement instanceof TrixStatement ts) {
+                ts.releaseScope(scope);
+            } else {
+                scope.close();
             }
         }
         if (closeStatementOnClose && statement != null) {

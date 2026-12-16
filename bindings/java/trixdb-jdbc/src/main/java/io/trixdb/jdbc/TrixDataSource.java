@@ -127,16 +127,32 @@ public final class TrixDataSource implements DataSource, AutoCloseable {
         props.setProperty("fetchSize", Integer.toString(fetchSize));
 
         TrixJdbcUrl parsed = TrixJdbcUrl.parse(url, props);
-        // Pin a lease on the DataSource for non-anonymous URLs so the database stays alive
-        // across zero-connection intervals until the DataSource itself is closed.
+        // Pin a lease on the DataSource for non-anonymous URLs so the database
+        // stays alive across zero-connection intervals until the DataSource
+        // itself is closed. Never keep a pin acquired for a connection attempt
+        // that then failed.
+        boolean createdPin = false;
         if (!parsed.isAnonymousMemory()) {
             synchronized (this) {
                 if (pinnedLease == null) {
                     pinnedLease = registry.acquire(parsed);
+                    createdPin = true;
                 }
             }
         }
-        return TrixDriver.openConnection(parsed, registry);
+        try {
+            return TrixDriver.openConnection(parsed, registry);
+        } catch (SQLException | RuntimeException ex) {
+            if (createdPin) {
+                synchronized (this) {
+                    if (pinnedLease != null) {
+                        pinnedLease.close();
+                        pinnedLease = null;
+                    }
+                }
+            }
+            throw ex;
+        }
     }
 
     private Connection openDirectConnection(String username, String pwd) throws SQLException {

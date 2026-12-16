@@ -83,6 +83,11 @@ public final class TrixConnection implements Connection {
         return dialect;
     }
 
+    /** The SQL dialect profile of this connection's session. */
+    public SqlDialect getDialect() {
+        return dialect;
+    }
+
     String url() {
         return url;
     }
@@ -385,6 +390,17 @@ public final class TrixConnection implements Connection {
         return readOnly;
     }
 
+    private String quoteIdentifier(String identifier) throws SQLException {
+        if (identifier == null || identifier.isBlank()) {
+            throw new SQLException("Identifier cannot be null or blank", "22023");
+        }
+        char quote = dialect == SqlDialect.ORACLE ? '"' : '`';
+        if (identifier.indexOf('\0') >= 0) {
+            throw new SQLException("Identifier cannot contain NUL", "22023");
+        }
+        return quote + identifier.replace(String.valueOf(quote), String.valueOf(quote) + quote) + quote;
+    }
+
     @Override
     public void setCatalog(String catalog) throws SQLException {
         ensureOpen();
@@ -392,10 +408,12 @@ public final class TrixConnection implements Connection {
             return;
         }
         if (dialect == SqlDialect.MY_SQL) {
+            String quoted = quoteIdentifier(catalog);
             try (Statement st = createStatement()) {
-                st.execute("USE " + catalog);
+                st.execute("USE " + quoted);
             }
         }
+        // Oracle profiles have no catalogs; JDBC permits silently ignoring this request.
     }
 
     @Override
@@ -414,11 +432,12 @@ public final class TrixConnection implements Connection {
         if (schema == null || schema.isBlank()) {
             return;
         }
+        String quoted = quoteIdentifier(schema);
         try (Statement st = createStatement()) {
             if (dialect == SqlDialect.ORACLE) {
-                st.execute("ALTER SESSION SET CURRENT_SCHEMA = " + schema);
+                st.execute("ALTER SESSION SET CURRENT_SCHEMA = " + quoted);
             } else {
-                st.execute("USE " + schema);
+                st.execute("USE " + quoted);
             }
         }
     }
@@ -480,11 +499,9 @@ public final class TrixConnection implements Connection {
                 poisoned = true;
                 return false;
             }
-            String probe = dialect == SqlDialect.ORACLE ? "SELECT 1 FROM DUAL" : "SELECT 1";
-            try (TrixCursor c = session.query(probe, List.of())) {
-                c.fetch(1, 4096L);
-            }
-            return true;
+            // The embedded session handle itself is the liveness proof; avoid
+            // issuing a probe query that could pin a transaction snapshot.
+            return !database.isShutdown();
         } catch (RuntimeException ex) {
             return false;
         }
@@ -494,7 +511,13 @@ public final class TrixConnection implements Connection {
     @Override public void clearWarnings() throws SQLException { ensureOpen(); }
     @Override public Map<String, Class<?>> getTypeMap() throws SQLException { ensureOpen(); return Map.of(); }
     @Override public void setTypeMap(Map<String, Class<?>> map) throws SQLException { throw TrixErrorMapper.unsupported("setTypeMap"); }
-    @Override public void setHoldability(int holdability) throws SQLException { ensureOpen(); }
+    @Override
+    public void setHoldability(int holdability) throws SQLException {
+        ensureOpen();
+        if (holdability != ResultSet.HOLD_CURSORS_OVER_COMMIT) {
+            throw TrixErrorMapper.unsupported("holdability=" + holdability);
+        }
+    }
     @Override public int getHoldability() throws SQLException { ensureOpen(); return ResultSet.HOLD_CURSORS_OVER_COMMIT; }
     @Override public Clob createClob() throws SQLException { throw TrixErrorMapper.unsupported("createClob"); }
     @Override public Blob createBlob() throws SQLException { throw TrixErrorMapper.unsupported("createBlob"); }
@@ -520,7 +543,17 @@ public final class TrixConnection implements Connection {
     @Override public String getClientInfo(String name) throws SQLException { ensureOpen(); return clientInfo.getProperty(name); }
     @Override public Properties getClientInfo() throws SQLException { ensureOpen(); Properties p = new Properties(); p.putAll(clientInfo); return p; }
     @Override public void abort(Executor executor) throws SQLException { close(); }
-    @Override public void setNetworkTimeout(Executor executor, int milliseconds) throws SQLException { ensureOpen(); }
+    @Override
+    public void setNetworkTimeout(Executor executor, int milliseconds) throws SQLException {
+        ensureOpen();
+        if (milliseconds < 0) {
+            throw new SQLException("Network timeout must be >= 0", "22023");
+        }
+        if (milliseconds != 0) {
+            throw TrixErrorMapper.unsupported("non-zero network timeout");
+        }
+    }
+
     @Override public int getNetworkTimeout() throws SQLException { ensureOpen(); return 0; }
 
     @Override

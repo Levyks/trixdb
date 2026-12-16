@@ -1,15 +1,30 @@
 package io.trixdb.flyway;
 
+import java.sql.Connection;
+import java.sql.SQLException;
 import org.flywaydb.core.api.configuration.Configuration;
 import org.flywaydb.core.internal.database.base.Database;
 import org.flywaydb.core.internal.database.base.Table;
 import org.flywaydb.core.internal.jdbc.JdbcConnectionFactory;
 import org.flywaydb.core.internal.jdbc.StatementInterceptor;
 
-import java.sql.Connection;
-import java.sql.SQLException;
-
+/**
+ * Flyway {@link Database} implementation for embedded TrixDB.
+ *
+ * <p>Flyway's history-table DML (select, insert, update, delete, baseline)
+ * is inherited from {@link Database} rather than reimplemented. The vendor
+ * {@code MySQLSchema}/{@code OracleSchema} implementations are not usable as
+ * is: their constructors are package-private and their SQL probes reference
+ * dictionary relations or columns TrixDB does not expose (MySQL
+ * triggers/routines/events/sequences, Oracle {@code ALL_MVIEW_LOGS},
+ * {@code ALL_DIMENSIONS}, {@code ALL_QUEUE_TABLES}, {@code ALL_CONTEXT},
+ * and table filters such as {@code IOT_TYPE}/{@code SECONDARY}). The thin
+ * TrixDB schema/table adapters use TrixDB's visible dictionaries and exact
+ * name matching instead.</p>
+ */
 final class TrixFlywayDatabase extends Database<TrixFlywayConnection> {
+    static final String LOCK_TABLE = "TRIXDB_FLYWAY_LOCK";
+
     private final boolean oracleDialect;
 
     TrixFlywayDatabase(
@@ -17,13 +32,12 @@ final class TrixFlywayDatabase extends Database<TrixFlywayConnection> {
             JdbcConnectionFactory jdbcConnectionFactory,
             StatementInterceptor statementInterceptor) {
         super(configuration, jdbcConnectionFactory, statementInterceptor);
-        boolean isOra = false;
-        try {
-            String quote = jdbcMetaData.getIdentifierQuoteString();
-            isOra = "\"".equals(quote);
-        } catch (SQLException ignored) {
+        TrixDialectContext.TrixDialect dialect = TrixDialectContext.fromConnection(rawMainJdbcConnection);
+        if (dialect == null) {
+            dialect = TrixDialectContext.resolve(configuration);
         }
-        this.oracleDialect = isOra;
+        this.oracleDialect = dialect.isOracle();
+        TrixDialectContext.remember(configuration, dialect);
     }
 
     boolean isOracleDialect() {
@@ -37,7 +51,9 @@ final class TrixFlywayDatabase extends Database<TrixFlywayConnection> {
 
     @Override
     public void ensureSupported(Configuration configuration) {
-        // All TrixDB embedded versions are supported
+        // TrixDB's reported product version (0.1.x) is its embedded engine
+        // version, not a vendor server version; vendor minimum-version gates
+        // do not apply.
     }
 
     @Override
@@ -56,13 +72,18 @@ final class TrixFlywayDatabase extends Database<TrixFlywayConnection> {
     }
 
     @Override
-    public String getOpenQuote() {
+    protected String getOpenQuote() {
         return oracleDialect ? "\"" : "`";
     }
 
     @Override
-    public String getCloseQuote() {
+    protected String getCloseQuote() {
         return oracleDialect ? "\"" : "`";
+    }
+
+    @Override
+    protected String getEscapedQuote() {
+        return oracleDialect ? "\"\"" : "``";
     }
 
     @Override
@@ -76,58 +97,61 @@ final class TrixFlywayDatabase extends Database<TrixFlywayConnection> {
     }
 
     @Override
+    public boolean supportsEmptyMigrationDescription() {
+        // Oracle converts '' to NULL and flyway's description column is NOT NULL.
+        return !oracleDialect;
+    }
+
+    @Override
     public String getRawCreateScript(Table table, boolean baseline) {
-        String createSql;
+        String tablespace = configuration.getTablespace() == null
+                ? ""
+                : " TABLESPACE \"" + configuration.getTablespace() + "\"";
         if (oracleDialect) {
-            createSql = "CREATE TABLE " + table + " ("
-                    + "\"installed_rank\" NUMBER(10) NOT NULL, "
-                    + "\"version\" VARCHAR2(50), "
-                    + "\"description\" VARCHAR2(200) NOT NULL, "
-                    + "\"type\" VARCHAR2(20) NOT NULL, "
-                    + "\"script\" VARCHAR2(1000) NOT NULL, "
-                    + "\"checksum\" NUMBER(10), "
-                    + "\"installed_by\" VARCHAR2(100) NOT NULL, "
-                    + "\"installed_on\" TIMESTAMP DEFAULT SYSTIMESTAMP NOT NULL, "
-                    + "\"execution_time\" NUMBER(10) NOT NULL, "
-                    + "\"success\" NUMBER(1) NOT NULL, "
-                    + "PRIMARY KEY (\"installed_rank\")"
-                    + ");\n";
-        } else {
-            createSql = "CREATE TABLE " + table + " ("
-                    + "`installed_rank` INT NOT NULL, "
-                    + "`version` VARCHAR(50), "
-                    + "`description` VARCHAR(200) NOT NULL, "
-                    + "`type` VARCHAR(20) NOT NULL, "
-                    + "`script` VARCHAR(1000) NOT NULL, "
-                    + "`checksum` INT, "
-                    + "`installed_by` VARCHAR(100) NOT NULL, "
-                    + "`installed_on` TIMESTAMP NOT NULL DEFAULT NOW(), "
-                    + "`execution_time` INT NOT NULL, "
-                    + "`success` BOOLEAN NOT NULL, "
-                    + "PRIMARY KEY (`installed_rank`)"
-                    + ");\n";
+            return "CREATE TABLE " + table + " (\n"
+                    + "    \"installed_rank\" INT NOT NULL,\n"
+                    + "    \"version\" VARCHAR2(50),\n"
+                    + "    \"description\" VARCHAR2(200) NOT NULL,\n"
+                    + "    \"type\" VARCHAR2(20) NOT NULL,\n"
+                    + "    \"script\" VARCHAR2(1000) NOT NULL,\n"
+                    + "    \"checksum\" INT,\n"
+                    + "    \"installed_by\" VARCHAR2(100) NOT NULL,\n"
+                    + "    \"installed_on\" TIMESTAMP DEFAULT CURRENT_TIMESTAMP NOT NULL,\n"
+                    + "    \"execution_time\" INT NOT NULL,\n"
+                    + "    \"success\" NUMBER(1) NOT NULL,\n"
+                    + "    CONSTRAINT \"" + table.getName() + "_pk\" PRIMARY KEY (\"installed_rank\")\n"
+                    + ")" + tablespace + ";\n"
+                    + (baseline ? getBaselineStatement(table) + ";\n" : "")
+                    + "CREATE INDEX \"" + table.getSchema().getName() + "\".\""
+                    + table.getName() + "_s_idx\" ON " + table + " (\"success\");\n";
         }
-        return createSql + (baseline ? getBaselineStatement(table) + ";\n" : "");
+        // MySQL profile: keep Flyway's standard history shape; TrixDB's
+        // parser accepts ENGINE=InnoDB and the secondary index statement.
+        String baselineMarker = baseline ? ";\n" + getBaselineStatement(table) : "";
+        return "CREATE TABLE " + table + " (\n"
+                + "    `installed_rank` INT NOT NULL,\n"
+                + "    `version` VARCHAR(50),\n"
+                + "    `description` VARCHAR(200) NOT NULL,\n"
+                + "    `type` VARCHAR(20) NOT NULL,\n"
+                + "    `script` VARCHAR(1000) NOT NULL,\n"
+                + "    `checksum` INT,\n"
+                + "    `installed_by` VARCHAR(100) NOT NULL,\n"
+                + "    `installed_on` TIMESTAMP NOT NULL DEFAULT NOW(),\n"
+                + "    `execution_time` INT NOT NULL,\n"
+                + "    `success` BOOL NOT NULL,\n"
+                + "    CONSTRAINT `" + table.getName() + "_pk` PRIMARY KEY (`installed_rank`)\n"
+                + ")" + tablespace + " ENGINE=InnoDB" + baselineMarker + ";\n"
+                + "CREATE INDEX `" + table.getName() + "_s_idx` ON " + table + " (`success`);";
     }
 
-    @Override
-    public String getSelectStatement(Table table) {
-        return "SELECT " + quote("installed_rank") + ", " + quote("version") + ", "
-                + quote("description") + ", " + quote("type") + ", " + quote("script") + ", "
-                + quote("checksum") + ", " + quote("installed_on") + ", " + quote("installed_by") + ", "
-                + quote("execution_time") + ", " + quote("success") + " "
-                + "FROM " + table + " "
-                + "WHERE " + quote("installed_rank") + " > ? "
-                + "ORDER BY " + quote("installed_rank");
-    }
-
-    @Override
-    public String getInsertStatement(Table table) {
-        return "INSERT INTO " + table + " ("
-                + quote("installed_rank") + ", " + quote("version") + ", "
-                + quote("description") + ", " + quote("type") + ", " + quote("script") + ", "
-                + quote("checksum") + ", " + quote("installed_by") + ", "
-                + quote("execution_time") + ", " + quote("success") + ") "
-                + "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)";
+    Connection openLockConnection() {
+        try {
+            return jdbcConnectionFactory.openConnection();
+        } catch (RuntimeException e) {
+            throw e;
+        } catch (Exception e) {
+            throw new org.flywaydb.core.api.FlywayException(
+                    "Unable to open a TrixDB migration lock connection", e);
+        }
     }
 }

@@ -1,11 +1,15 @@
 package io.trixdb.jdbc;
 
 import io.trixdb.nativeffi.BatchOutcome;
+import io.trixdb.nativeffi.ErrorCode;
+import io.trixdb.nativeffi.ColumnDescriptor;
+import io.trixdb.nativeffi.FfiRow;
 import io.trixdb.nativeffi.FfiParam;
 import io.trixdb.nativeffi.FfiValue;
 import io.trixdb.nativeffi.ParamRow;
 import io.trixdb.nativeffi.SqlTypeTag;
 import io.trixdb.nativeffi.StatementDescription;
+import io.trixdb.nativeffi.StatementKindTag;
 import io.trixdb.nativeffi.TrixCursor;
 import io.trixdb.nativeffi.TrixError;
 import io.trixdb.nativeffi.TrixExecution;
@@ -48,7 +52,9 @@ import java.util.Optional;
  * one native crossing via {@code executeBatchPrepared}.</p>
  */
 public final class TrixPreparedStatement extends TrixStatement implements PreparedStatement {
-    private final TrixPrepared prepared;
+    private TrixPrepared prepared;
+    private final String sql;
+    private final String directOnlySql;
     private final StatementDescription description;
     private final boolean returnGeneratedKeys;
     private final FfiParam[] boundParams;
@@ -61,13 +67,58 @@ public final class TrixPreparedStatement extends TrixStatement implements Prepar
             boolean returnGeneratedKeys) throws SQLException {
         super(connection, fetchSize);
         this.returnGeneratedKeys = returnGeneratedKeys;
+        TrixPrepared handle = null;
+        String fallback = null;
+        StatementDescription desc;
         try {
-            this.prepared = connection.session().prepare(sql);
-            this.description = this.prepared.describe();
-            this.boundParams = new FfiParam[this.description.parameters().size()];
+            handle = connection.session().prepare(sql);
+            desc = handle.describe();
         } catch (TrixError err) {
-            connection.handleError(err);
-            throw TrixErrorMapper.toSqlException(err);
+            if (err.code() == ErrorCode.UNSUPPORTED
+                    && err.message() != null
+                    && err.message().toLowerCase(java.util.Locale.ROOT).contains("direct-only")) {
+                // Direct-only statements (schema/account DDL and session
+                // commands) are executed as text by TrixDB; they still need to
+                // work through JDBC PreparedStatement with zero binds.
+                fallback = sql;
+                desc = new StatementDescription(
+                        StatementKindTag.COMMAND, List.of(), List.of());
+            } else {
+                connection.handleError(err);
+                throw TrixErrorMapper.toSqlException(err);
+            }
+        }
+        this.sql = sql;
+        this.prepared = handle;
+        this.directOnlySql = fallback;
+        this.description = desc;
+        this.boundParams = new FfiParam[desc.parameters().size()];
+    }
+
+    @FunctionalInterface
+    private interface PreparedCall<T> {
+        T call(TrixPrepared handle) throws TrixError;
+    }
+
+    private <T> T withPrepared(PreparedCall<T> call) throws TrixError {
+        try {
+            return call.call(prepared);
+        } catch (TrixError err) {
+            if (directOnlySql != null || err.code() != ErrorCode.STALE_STATEMENT) {
+                throw err;
+            }
+            TrixPrepared fresh = connection.session().prepare(sql);
+            StatementDescription freshDescription = fresh.describe();
+            if (freshDescription.parameters().size() != boundParams.length) {
+                fresh.close();
+                throw err;
+            }
+            TrixPrepared old = prepared;
+            prepared = fresh;
+            if (old != null) {
+                old.close();
+            }
+            return call.call(prepared);
         }
     }
 
@@ -98,13 +149,23 @@ public final class TrixPreparedStatement extends TrixStatement implements Prepar
         ensureOpen();
         clearCurrentResults();
         List<FfiParam> params = snapshotParams();
+        TrixCancellation.Scope scope = beginScope();
         try {
-            TrixCursor cursor = connection.session().queryPrepared(prepared, params);
-            currentResultSet = new TrixResultSet(this, cursor, fetchSize, maxRows, closeOnCompletion);
+            TrixCursor cursor = directOnlySql != null
+                    ? connection.session().queryWithCancel(scope.token(), directOnlySql, List.of())
+                    : withPrepared(p -> connection.session()
+                            .queryPreparedWithCancel(scope.token(), p, params));
+            currentResultSet = new TrixResultSet(
+                    this, cursor, fetchSize, maxRows, closeOnCompletion, scope);
+            currentUpdateCount = -1L;
             return currentResultSet;
         } catch (TrixError err) {
+            endScope(scope);
             connection.handleError(err);
             throw TrixErrorMapper.toSqlException(err);
+        } catch (RuntimeException ex) {
+            endScope(scope);
+            throw ex;
         }
     }
 
@@ -118,17 +179,25 @@ public final class TrixPreparedStatement extends TrixStatement implements Prepar
         ensureOpen();
         clearCurrentResults();
         List<FfiParam> params = snapshotParams();
+        TrixCancellation.Scope scope = beginScope();
         try {
-            TrixExecution exec = connection.session().executePrepared(prepared, params);
-            boolean hasRs = applyExecution(exec, returnGeneratedKeys);
+            TrixExecution exec = directOnlySql != null
+                    ? connection.session().executeWithCancel(scope.token(), directOnlySql, List.of())
+                    : withPrepared(p -> connection.session()
+                            .executePreparedWithCancel(scope.token(), p, params));
+            boolean hasRs = applyExecution(exec, returnGeneratedKeys, scope);
             if (hasRs) {
                 clearCurrentResults();
                 throw new SQLException("PreparedStatement returned a ResultSet from executeUpdate", "07000");
             }
             return currentUpdateCount;
         } catch (TrixError err) {
+            endScope(scope);
             connection.handleError(err);
             throw TrixErrorMapper.toSqlException(err);
+        } catch (RuntimeException ex) {
+            endScope(scope);
+            throw ex;
         }
     }
 
@@ -137,18 +206,29 @@ public final class TrixPreparedStatement extends TrixStatement implements Prepar
         ensureOpen();
         clearCurrentResults();
         List<FfiParam> params = snapshotParams();
+        TrixCancellation.Scope scope = beginScope();
         try {
-            TrixExecution exec = connection.session().executePrepared(prepared, params);
-            return applyExecution(exec, returnGeneratedKeys);
+            TrixExecution exec = directOnlySql != null
+                    ? connection.session().executeWithCancel(scope.token(), directOnlySql, List.of())
+                    : withPrepared(p -> connection.session()
+                            .executePreparedWithCancel(scope.token(), p, params));
+            return applyExecution(exec, returnGeneratedKeys, scope);
         } catch (TrixError err) {
+            endScope(scope);
             connection.handleError(err);
             throw TrixErrorMapper.toSqlException(err);
+        } catch (RuntimeException ex) {
+            endScope(scope);
+            throw ex;
         }
     }
 
     @Override
     public void addBatch() throws SQLException {
         ensureOpen();
+        if (directOnlySql != null) {
+            throw TrixErrorMapper.unsupported("batch for direct-only statements");
+        }
         paramBatch.add(new ParamRow(snapshotParams()));
     }
 
@@ -160,29 +240,69 @@ public final class TrixPreparedStatement extends TrixStatement implements Prepar
 
     @Override
     public int[] executeBatch() throws SQLException {
+        long[] large = executeLargeBatch();
+        int[] counts = new int[large.length];
+        for (int i = 0; i < large.length; i++) {
+            long count = large[i];
+            if (count > Integer.MAX_VALUE) {
+                counts[i] = SUCCESS_NO_INFO;
+            } else {
+                counts[i] = (int) count;
+            }
+        }
+        return counts;
+    }
+
+    @Override
+    public long[] executeLargeBatch() throws SQLException {
         ensureOpen();
         clearCurrentResults();
         if (paramBatch.isEmpty()) {
-            return new int[0];
+            return new long[0];
         }
         List<ParamRow> batch = new ArrayList<>(paramBatch);
         paramBatch.clear();
+        TrixCancellation.Scope scope = beginScope();
         try {
-            BatchOutcome outcome = connection.session().executeBatchPrepared(prepared, batch, true, 0);
-            int[] counts = new int[batch.size()];
-            // If each statement in the batch affected 1 row (common INSERT case), report 1 each;
-            // otherwise report SUCCESS_NO_INFO when total affected != batch size.
-            if (outcome.affected() == batch.size()) {
-                Arrays.fill(counts, 1);
-            } else if (batch.size() == 1) {
-                counts[0] = (int) outcome.affected();
-            } else {
-                Arrays.fill(counts, SUCCESS_NO_INFO);
+            if (directOnlySql != null) {
+                throw TrixErrorMapper.unsupported("batch for direct-only statements");
             }
-            return counts;
+            BatchOutcome outcome = withPrepared(p -> connection.session()
+                    .executeBatchPreparedWithCancel(scope.token(), p, batch, true, 0));
+            long[] exact = outcome.counts();
+            if (exact.length != batch.size()) {
+                throw new SQLException(
+                        "Native batch returned " + exact.length + " counts for " + batch.size() + " commands",
+                        "XX000");
+            }
+            if (returnGeneratedKeys && outcome.generatedId().isPresent()) {
+                ColumnDescriptor keyCol = new ColumnDescriptor(
+                        "GENERATED_KEY",
+                        SqlTypeTag.INT64,
+                        false,
+                        Optional.empty(),
+                        Optional.empty(),
+                        Optional.empty(),
+                        Optional.empty(),
+                        List.of());
+                generatedKeysResultSet = TrixResultSet.inMemory(
+                        this,
+                        List.of(keyCol),
+                        List.of(new FfiRow(List.of(new FfiValue.Int64(outcome.generatedId().get())))));
+            }
+            return exact;
         } catch (TrixError err) {
+            endScope(scope);
             connection.handleError(err);
-            throw TrixErrorMapper.toBatchUpdateException(err, batch.size());
+            if (err.batchRow().isPresent()) {
+                throw TrixErrorMapper.toBatchUpdateException(err, batch.size());
+            }
+            throw TrixErrorMapper.toSqlException(err);
+        } catch (RuntimeException ex) {
+            endScope(scope);
+            throw ex;
+        } finally {
+            endScope(scope);
         }
     }
 
@@ -216,7 +336,9 @@ public final class TrixPreparedStatement extends TrixStatement implements Prepar
         try {
             super.close();
         } finally {
-            prepared.close();
+            if (prepared != null) {
+                prepared.close();
+            }
         }
     }
 

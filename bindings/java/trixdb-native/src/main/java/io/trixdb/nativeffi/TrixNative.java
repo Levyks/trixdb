@@ -46,6 +46,11 @@ public final class TrixNative {
         return TrixdbFfi.trixdbEngineVersion();
     }
 
+    public static TrixCancelToken newCancelToken() {
+        ensureLoaded();
+        return TrixdbFfi.newCancelToken();
+    }
+
     public static TrixDatabase openInMemory() {
         ensureLoaded();
         return TrixdbFfi.openInMemory();

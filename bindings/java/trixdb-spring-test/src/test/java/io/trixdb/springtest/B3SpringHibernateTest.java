@@ -84,7 +84,7 @@ class B3SpringHibernateTest {
             }
             assertEquals(5L, orders.count());
 
-            // Identity ID generation
+            // Sequence ID generation (identity generation is tracked separately)
             AuditLog a1 = audits.saveAndFlush(new AuditLog("BOOT"));
             AuditLog a2 = audits.saveAndFlush(new AuditLog("ORDER_CREATED"));
             assertNotNull(a1.getId());
@@ -118,8 +118,8 @@ class B3SpringHibernateTest {
             assertEquals(6L, afterRollback.getId());
             assertEquals(6L, orders.count());
 
-            // Literal pagination query (proves dialect-native pagination syntax works in engine;
-            // dynamic bound `LIMIT ?` / `FETCH FIRST ? ROWS ONLY` in Session::prepare is tracked as Engine Request #3)
+            // Literal dialect syntax only; genuine Spring Data Pageable is tracked as Engine Request #3
+            // and is exercised by the disabled reproducer in B3BlockedRequirementsTest.
             try (var conn = ds.getConnection();
                  var st = conn.createStatement()) {
                 String pageSql = dialect.equals("mysql")

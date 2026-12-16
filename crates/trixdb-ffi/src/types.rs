@@ -518,6 +518,8 @@ pub struct SessionStateSnapshot {
 pub struct BatchOutcome {
     pub affected: u64,
     pub generated_id: Option<u64>,
+    /// Genuine affected-row count for each submitted command, in input order.
+    pub counts: Vec<u64>,
 }
 
 #[data]

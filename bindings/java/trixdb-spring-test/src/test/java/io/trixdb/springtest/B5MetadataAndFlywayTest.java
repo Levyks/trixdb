@@ -203,6 +203,10 @@ class B5MetadataAndFlywayTest {
                 CREATE TABLE audit_log_seq (
                     next_val BIGINT
                 );
+                CREATE TABLE identity_logs (
+                    id BIGINT AUTO_INCREMENT PRIMARY KEY,
+                    event_type VARCHAR(32) NOT NULL
+                );
                 INSERT INTO audit_log_seq VALUES (1);
                 INSERT INTO shop_orders VALUES (10, 'FlywaySeed', 99.50, 'OPEN', 0);
                 """;

@@ -7,12 +7,14 @@ pub mod error;
 pub mod types;
 
 use std::num::NonZeroUsize;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, RwLock};
 
 use boltffi::export;
 use trixdb::{
-    BatchMode, BoundParam, CancelHandle, Database, Dialect, Durability, FetchLimits,
-    MemoryTemplate, Outcome, Prepared, QueryCursor, Session, StatementRef,
+    BatchMode, BoundParam, Cancel, CancelHandle, CancelSignal, Database, DbError, Dialect,
+    Durability, FetchLimits, MemoryTemplate, Outcome, Prepared, QueryCursor, Session,
+    StatementKind, StatementRef,
 };
 
 pub use error::{ErrorCode, ErrorPhase, RetryKind, TrixError};
@@ -274,6 +276,38 @@ impl TrixTemplate {
     }
 }
 
+/// Detached cancellation token bound to one specific execution.
+///
+/// Unlike [`TrixCancelHandle`], which targets whatever statement is currently
+/// installed on a session, this token cancels only the operation it was passed
+/// to. An idle or stale statement therefore can never cancel another
+/// statement's work.
+#[export]
+pub struct TrixCancelToken {
+    cancel: Cancel,
+    signal: CancelSignal,
+}
+
+#[export]
+impl TrixCancelToken {
+    pub fn cancel(&self) {
+        self.signal.cancel();
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.cancel.is_cancelled()
+    }
+}
+
+/// Create a fresh per-execution cancellation token.
+#[export]
+pub fn new_cancel_token() -> TrixCancelToken {
+    let (cancel, signal) = Cancel::new();
+    TrixCancelToken { cancel, signal }
+}
+
+static BATCH_SAVEPOINT_SEQ: AtomicU64 = AtomicU64::new(1);
+
 /// Lock-free cancellation handle for an in-flight statement on a session.
 #[export]
 pub struct TrixCancelHandle {
@@ -526,7 +560,12 @@ impl TrixSession {
         })
     }
 
-    pub fn execute(&self, sql: String, params: Vec<FfiParam>) -> Result<TrixExecution, TrixError> {
+    fn execute_with_cancel_impl(
+        &self,
+        cancel: &Cancel,
+        sql: String,
+        params: Vec<FfiParam>,
+    ) -> Result<TrixExecution, TrixError> {
         let mut guard = self
             .inner
             .lock()
@@ -537,7 +576,9 @@ impl TrixSession {
         let dialect = session.config().dialect;
         let bound = Self::convert_params(params, dialect)?;
         let execution = session
-            .execute_statement_ref(StatementRef::Sql(&sql), &bound)
+            .run_cancellable(cancel, |s| {
+                s.execute_statement_ref(StatementRef::Sql(&sql), &bound)
+            })
             .map_err(|e| {
                 let ctx = session.last_fault_context();
                 TrixError::from_db_error(e, dialect, Some(ctx), ErrorPhase::Execute)
@@ -545,7 +586,25 @@ impl TrixSession {
         Self::build_execution(execution, dialect)
     }
 
-    pub fn query(&self, sql: String, params: Vec<FfiParam>) -> Result<TrixCursor, TrixError> {
+    pub fn execute(&self, sql: String, params: Vec<FfiParam>) -> Result<TrixExecution, TrixError> {
+        self.execute_with_cancel_impl(&Cancel::never(), sql, params)
+    }
+
+    pub fn execute_with_cancel(
+        &self,
+        token: &TrixCancelToken,
+        sql: String,
+        params: Vec<FfiParam>,
+    ) -> Result<TrixExecution, TrixError> {
+        self.execute_with_cancel_impl(&token.cancel, sql, params)
+    }
+
+    fn query_with_cancel_impl(
+        &self,
+        cancel: &Cancel,
+        sql: String,
+        params: Vec<FfiParam>,
+    ) -> Result<TrixCursor, TrixError> {
         let mut guard = self
             .inner
             .lock()
@@ -556,7 +615,9 @@ impl TrixSession {
         let dialect = session.config().dialect;
         let bound = Self::convert_params(params, dialect)?;
         let cursor = session
-            .query_statement_ref(StatementRef::Sql(&sql), &bound)
+            .run_cancellable(cancel, |s| {
+                s.query_statement_ref(StatementRef::Sql(&sql), &bound)
+            })
             .map_err(|e| {
                 let ctx = session.last_fault_context();
                 TrixError::from_db_error(e, dialect, Some(ctx), ErrorPhase::Execute)
@@ -564,8 +625,22 @@ impl TrixSession {
         Ok(TrixCursor::from_cursor(cursor, dialect))
     }
 
-    pub fn execute_prepared(
+    pub fn query(&self, sql: String, params: Vec<FfiParam>) -> Result<TrixCursor, TrixError> {
+        self.query_with_cancel_impl(&Cancel::never(), sql, params)
+    }
+
+    pub fn query_with_cancel(
         &self,
+        token: &TrixCancelToken,
+        sql: String,
+        params: Vec<FfiParam>,
+    ) -> Result<TrixCursor, TrixError> {
+        self.query_with_cancel_impl(&token.cancel, sql, params)
+    }
+
+    fn execute_prepared_with_cancel_impl(
+        &self,
+        cancel: &Cancel,
         stmt: &TrixPrepared,
         params: Vec<FfiParam>,
     ) -> Result<TrixExecution, TrixError> {
@@ -587,7 +662,9 @@ impl TrixSession {
         let dialect = session.config().dialect;
         let bound = Self::convert_params(params, dialect)?;
         let execution = session
-            .execute_prepared_bound(prepared, &bound)
+            .run_cancellable(cancel, |s| {
+                s.execute_prepared_bound(prepared, &bound)
+            })
             .map_err(|e| {
                 let ctx = session.last_fault_context();
                 TrixError::from_db_error(e, dialect, Some(ctx), ErrorPhase::Execute)
@@ -595,8 +672,26 @@ impl TrixSession {
         Self::build_execution(execution, dialect)
     }
 
-    pub fn query_prepared(
+    pub fn execute_prepared(
         &self,
+        stmt: &TrixPrepared,
+        params: Vec<FfiParam>,
+    ) -> Result<TrixExecution, TrixError> {
+        self.execute_prepared_with_cancel_impl(&Cancel::never(), stmt, params)
+    }
+
+    pub fn execute_prepared_with_cancel(
+        &self,
+        token: &TrixCancelToken,
+        stmt: &TrixPrepared,
+        params: Vec<FfiParam>,
+    ) -> Result<TrixExecution, TrixError> {
+        self.execute_prepared_with_cancel_impl(&token.cancel, stmt, params)
+    }
+
+    fn query_prepared_with_cancel_impl(
+        &self,
+        cancel: &Cancel,
         stmt: &TrixPrepared,
         params: Vec<FfiParam>,
     ) -> Result<TrixCursor, TrixError> {
@@ -618,7 +713,7 @@ impl TrixSession {
         let dialect = session.config().dialect;
         let bound = Self::convert_params(params, dialect)?;
         let cursor = session
-            .query_prepared_bound(prepared, &bound)
+            .run_cancellable(cancel, |s| s.query_prepared_bound(prepared, &bound))
             .map_err(|e| {
                 let ctx = session.last_fault_context();
                 TrixError::from_db_error(e, dialect, Some(ctx), ErrorPhase::Execute)
@@ -626,12 +721,31 @@ impl TrixSession {
         Ok(TrixCursor::from_cursor(cursor, dialect))
     }
 
-    pub fn execute_batch_prepared(
+    pub fn query_prepared(
         &self,
+        stmt: &TrixPrepared,
+        params: Vec<FfiParam>,
+    ) -> Result<TrixCursor, TrixError> {
+        self.query_prepared_with_cancel_impl(&Cancel::never(), stmt, params)
+    }
+
+    pub fn query_prepared_with_cancel(
+        &self,
+        token: &TrixCancelToken,
+        stmt: &TrixPrepared,
+        params: Vec<FfiParam>,
+    ) -> Result<TrixCursor, TrixError> {
+        self.query_prepared_with_cancel_impl(&token.cancel, stmt, params)
+    }
+
+    fn execute_batch_prepared_with_cancel_impl(
+        &self,
+        cancel: &Cancel,
         stmt: &TrixPrepared,
         rows: Vec<ParamRow>,
         atomic: bool,
         chunk_size: u32,
+        cancel_flag: Option<&Cancel>,
     ) -> Result<BatchOutcome, TrixError> {
         let stmt_guard = stmt
             .inner
@@ -650,28 +764,231 @@ impl TrixSession {
             .ok_or_else(|| TrixError::handle_closed("session"))?;
         let dialect = session.config().dialect;
 
-        let mut converted = Vec::with_capacity(rows.len());
-        for row in rows {
-            converted.push(Ok(Self::convert_params(row.params, dialect)?));
+        if !atomic {
+            let mut converted = Vec::with_capacity(rows.len());
+            for row in rows {
+                converted.push(Ok(Self::convert_params(row.params, dialect)?));
+            }
+            let chunk = NonZeroUsize::new(chunk_size.max(1) as usize).unwrap();
+            let mode = BatchMode::ChunkCommit { max_rows: chunk };
+            let result = session
+                .run_cancellable(cancel, |s| {
+                    s.execute_many_bound_stream(prepared, converted, mode)
+                })
+                .map_err(|failure| {
+                    let ctx = session.last_fault_context();
+                    TrixError::from_batch_failure(failure, dialect, Some(ctx))
+                })?;
+            return Ok(BatchOutcome {
+                affected: result.affected,
+                generated_id: result.generated_id,
+                counts: Vec::new(),
+            });
         }
 
-        let mode = if atomic {
-            BatchMode::atomic()
-        } else {
-            let chunk = NonZeroUsize::new(chunk_size.max(1) as usize).unwrap();
-            BatchMode::ChunkCommit { max_rows: chunk }
-        };
+        if rows.is_empty() {
+            let result = session
+                .run_cancellable(cancel, |s| {
+                    s.execute_many_bound_stream(
+                        prepared,
+                        std::iter::empty::<Result<Vec<BoundParam>, DbError>>(),
+                        BatchMode::atomic(),
+                    )
+                })
+                .map_err(|failure| {
+                    let ctx = session.last_fault_context();
+                    TrixError::from_batch_failure(failure, dialect, Some(ctx))
+                })?;
+            return Ok(BatchOutcome {
+                affected: result.affected,
+                generated_id: result.generated_id,
+                counts: Vec::new(),
+            });
+        }
 
-        let result = session
-            .execute_many_bound_stream(prepared, converted, mode)
-            .map_err(|failure| {
+        if !matches!(prepared.describe().kind, StatementKind::Mutation) {
+            return Err(TrixError::from_db_error(
+                DbError::Unsupported(
+                    "execute_many supports one mutation without RETURNING".into(),
+                ),
+                dialect,
+                None,
+                ErrorPhase::Execute,
+            ));
+        }
+
+        let had_txn = session.in_transaction();
+        let configured_autocommit = session.autocommit();
+        let defer_commit = !had_txn && configured_autocommit;
+        let savepoint_name = format!(
+            "TRIXDB_BATCH_SP_{}",
+            BATCH_SAVEPOINT_SEQ.fetch_add(1, Ordering::Relaxed)
+        );
+        if had_txn
+            && let Err(error) = session.savepoint(&savepoint_name)
+        {
+            let ctx = session.last_fault_context();
+            return Err(TrixError::from_db_error(
+                error,
+                dialect,
+                Some(ctx),
+                ErrorPhase::Execute,
+            ));
+        }
+        if defer_commit {
+            session.set_autocommit(false);
+        }
+
+        enum RowFailure {
+            Db(DbError),
+            Local(TrixError),
+        }
+
+        let mut counts: Vec<u64> = Vec::with_capacity(rows.len());
+        let mut affected_total: u64 = 0;
+        let mut first_generated: Option<u64> = None;
+        let mut failure: Option<(usize, RowFailure)> = None;
+
+        for (index, row) in rows.into_iter().enumerate() {
+            if cancel_flag.is_some_and(|flag| flag.is_cancelled()) {
+                failure = Some((index, RowFailure::Db(DbError::Cancelled)));
+                break;
+            }
+            let bound = match Self::convert_params(row.params, dialect) {
+                Ok(bound) => bound,
+                Err(error) => {
+                    failure = Some((index, RowFailure::Local(error)));
+                    break;
+                }
+            };
+            let outcome = session.run_cancellable(cancel, |s| {
+                s.execute_prepared_bound(prepared, &bound)
+            });
+            match outcome {
+                Ok(execution) => match execution.outcome {
+                    Outcome::Mutation(mutation) => {
+                        counts.push(mutation.affected);
+                        affected_total = affected_total.saturating_add(mutation.affected);
+                        if first_generated.is_none() {
+                            first_generated = mutation.generated_id;
+                        }
+                    }
+                    _ => {
+                        failure = Some((
+                            index,
+                            RowFailure::Db(DbError::Unsupported(
+                                "execute_many supports one mutation without RETURNING".into(),
+                            )),
+                        ));
+                        break;
+                    }
+                },
+                Err(error) => {
+                    failure = Some((index, RowFailure::Db(error)));
+                    break;
+                }
+            }
+        }
+
+        if let Some((failed_index, row_failure)) = failure {
+            let cleanup_error = if had_txn {
+                session
+                    .rollback_to_savepoint(&savepoint_name)
+                    .and_then(|()| session.release_savepoint(&savepoint_name))
+                    .err()
+            } else {
+                session.rollback().err()
+            };
+            if defer_commit {
+                session.set_autocommit(true);
+            }
+            if let Some(cleanup_error) = cleanup_error {
+                session.invalidate(format!("batch cleanup failed: {cleanup_error}"));
+                let mut mapped = TrixError::from_db_error(
+                    cleanup_error,
+                    dialect,
+                    None,
+                    ErrorPhase::Rollback,
+                );
+                mapped.batch_row = Some(failed_index as u64);
+                mapped.batch_committed = Some(0);
+                mapped.batch_counts = counts;
+                return Err(mapped);
+            }
+            let mut mapped = match row_failure {
+                RowFailure::Db(error) => {
+                    let ctx = session.last_fault_context();
+                    TrixError::from_db_error(error, dialect, Some(ctx), ErrorPhase::Execute)
+                }
+                RowFailure::Local(error) => error,
+            };
+            mapped.batch_row = Some(failed_index as u64);
+            mapped.batch_committed = Some(0);
+            mapped.batch_counts = counts;
+            return Err(mapped);
+        }
+
+        if had_txn {
+            if let Err(error) = session.release_savepoint(&savepoint_name) {
+                session.invalidate(format!("batch savepoint release failed: {error}"));
                 let ctx = session.last_fault_context();
-                TrixError::from_batch_failure(failure, dialect, Some(ctx))
-            })?;
+                return Err(TrixError::from_db_error(
+                    error,
+                    dialect,
+                    Some(ctx),
+                    ErrorPhase::Execute,
+                ));
+            }
+        } else if configured_autocommit {
+            let commit_result = session.commit();
+            session.set_autocommit(true);
+            if let Err(error) = commit_result {
+                let ctx = session.last_fault_context();
+                return Err(TrixError::from_db_error(
+                    error,
+                    dialect,
+                    Some(ctx),
+                    ErrorPhase::Commit,
+                ));
+            }
+        }
+
         Ok(BatchOutcome {
-            affected: result.affected,
-            generated_id: result.generated_id,
+            affected: affected_total,
+            generated_id: first_generated,
+            counts,
         })
+    }
+
+    pub fn execute_batch_prepared(
+        &self,
+        stmt: &TrixPrepared,
+        rows: Vec<ParamRow>,
+        atomic: bool,
+        chunk_size: u32,
+    ) -> Result<BatchOutcome, TrixError> {
+        let never = Cancel::never();
+        self.execute_batch_prepared_with_cancel_impl(
+            &never, stmt, rows, atomic, chunk_size, None,
+        )
+    }
+
+    pub fn execute_batch_prepared_with_cancel(
+        &self,
+        token: &TrixCancelToken,
+        stmt: &TrixPrepared,
+        rows: Vec<ParamRow>,
+        atomic: bool,
+        chunk_size: u32,
+    ) -> Result<BatchOutcome, TrixError> {
+        self.execute_batch_prepared_with_cancel_impl(
+            &token.cancel,
+            stmt,
+            rows,
+            atomic,
+            chunk_size,
+            Some(&token.cancel),
+        )
     }
 
     pub fn commit(&self) -> Result<(), TrixError> {
