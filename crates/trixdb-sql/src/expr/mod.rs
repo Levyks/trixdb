@@ -36,8 +36,8 @@ pub enum SequenceOp {
 #[derive(Debug, Clone, PartialEq)]
 pub enum BoundExpr {
     Literal(Value),
-    /// Placeholder reference captured in a compiled `LogicalQuery` template and
-    /// instantiated with the caller's runtime bind value before physical lowering.
+    /// Placeholder of a compiled query program; lowering fills in the
+    /// execution's bind value before an operator owns the expression.
     BindSlot {
         index: usize,
         data_type: DataType,
