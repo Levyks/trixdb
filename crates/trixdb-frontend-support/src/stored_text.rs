@@ -6,13 +6,11 @@
 //! accepted only when the frontend reads it back to the same tree as the one
 //! the statement was executed from, so a cut can never change meaning.
 
-use sqlparser::ast::{Expr, Query, SelectItem, SetExpr, Statement};
+use sqlparser::ast::{Expr, Query, SelectItem, SetExpr};
 use sqlparser::tokenizer::{Token, TokenWithSpan, Tokenizer};
-use trixdb_core::Dialect;
+use trixdb_core::DbError;
 
-use crate::dialect::BindConfig;
-use trixdb_frontend_support::bind::LineIndex;
-use crate::parser::parse_statement;
+use crate::bind::LineIndex;
 
 /// One significant token of the original statement.
 struct Lexeme {
@@ -29,8 +27,11 @@ impl Lexeme {
 
 /// Significant tokens of `source`, without whitespace and comments. `None`
 /// when the text does not tokenize under this dialect.
-fn lex(source: &str, dialect: Dialect) -> Option<Vec<Lexeme>> {
-    let tokens: Vec<TokenWithSpan> = Tokenizer::new(crate::dialect::Frontend::for_dialect(dialect).grammar(), source)
+fn lex(
+    source: &str,
+    grammar: &dyn sqlparser::dialect::Dialect,
+) -> Option<Vec<Lexeme>> {
+    let tokens: Vec<TokenWithSpan> = Tokenizer::new(grammar, source)
         .tokenize_with_location()
     .ok()?;
     let index = LineIndex::new(source);
@@ -106,26 +107,27 @@ fn starts_item(lexemes: &[Lexeme], at: usize) -> bool {
 /// The text of `expr` as written in `source`, looked for from the item `name`
 /// introduces. The formatted tree is returned when the statement holds no such
 /// text (a definition the engine built itself).
-pub(crate) fn expression(
+pub fn expression(
     source: &str,
     name: Option<&str>,
     expr: &Expr,
-    config: &dyn BindConfig,
+    grammar: &dyn sqlparser::dialect::Dialect,
+    parse_scalar: &dyn Fn(&str) -> Result<Expr, DbError>,
 ) -> String {
-    written_expression(source, name, expr, config).unwrap_or_else(|| expr.to_string())
+    written_expression(source, name, expr, grammar, parse_scalar)
+        .unwrap_or_else(|| expr.to_string())
 }
 
 fn written_expression(
     source: &str,
     name: Option<&str>,
     expr: &Expr,
-    config: &dyn BindConfig,
+    grammar: &dyn sqlparser::dialect::Dialect,
+    parse_scalar: &dyn Fn(&str) -> Result<Expr, DbError>,
 ) -> Option<String> {
-    let lexemes = lex(source, config.dialect())?;
+    let lexemes = lex(source, grammar)?;
     let from = anchor(&lexemes, name);
-    let reads_back = |text: &str| {
-        config.frontend().parse_scalar_expression(text).is_ok_and(|parsed| parsed == *expr)
-    };
+    let reads_back = |text: &str| parse_scalar(text).is_ok_and(|parsed| parsed == *expr);
     for starts in [follows_keyword, starts_item] {
         for at in (from..lexemes.len()).filter(|&at| starts(&lexemes, at)) {
             for end in balanced_ends(&lexemes, at) {
@@ -141,12 +143,22 @@ fn written_expression(
 
 /// The defining query of a `CREATE ... VIEW ... AS <query>` as written, or the
 /// formatted tree when `source` holds no such text.
-pub(crate) fn view_query(source: &str, query: &Query, dialect: Dialect) -> String {
-    written_query(source, query, dialect).unwrap_or_else(|| query.to_string())
+pub fn view_query(
+    source: &str,
+    query: &Query,
+    grammar: &dyn sqlparser::dialect::Dialect,
+    parse_query: &dyn Fn(&str) -> Result<Query, DbError>,
+) -> String {
+    written_query(source, query, grammar, parse_query).unwrap_or_else(|| query.to_string())
 }
 
-fn written_query(source: &str, query: &Query, dialect: Dialect) -> Option<String> {
-    let lexemes = lex(source, dialect)?;
+fn written_query(
+    source: &str,
+    query: &Query,
+    grammar: &dyn sqlparser::dialect::Dialect,
+    parse_query: &dyn Fn(&str) -> Result<Query, DbError>,
+) -> Option<String> {
+    let lexemes = lex(source, grammar)?;
     let wanted = unpinned(query.clone());
     for at in 1..lexemes.len() {
         if !lexemes[at - 1].is_word("AS") {
@@ -156,9 +168,8 @@ fn written_query(source: &str, query: &Query, dialect: Dialect) -> Option<String
         // end is a candidate, longest first.
         for end in balanced_ends_of_statement(&lexemes, at) {
             let text = source.get(lexemes[at].start..end)?;
-            if let Ok(parsed) = parse_statement(text, dialect)
-                && let Statement::Query(parsed) = parsed.statement
-                && unpinned(*parsed) == wanted
+            if let Ok(parsed) = parse_query(text)
+                && unpinned(parsed) == wanted
             {
                 return Some(text.to_string());
             }
@@ -205,53 +216,4 @@ fn unpinned(mut query: Query) -> Query {
         }
     }
     query
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::LanguageState;
-
-    fn written(source: &str, name: Option<&str>, expr_sql: &str, config: &LanguageState) -> String {
-        let expr = config.frontend().parse_scalar_expression(expr_sql).unwrap();
-        expression(source, name, &expr, config)
-    }
-
-    #[test]
-    fn defaults_and_checks_keep_the_written_text() {
-        let config = LanguageState::oracle();
-        let sql = "CREATE TABLE t (a NUMBER DEFAULT 1  +  /* one */ 2 NOT NULL, \
-                   b NUMBER DEFAULT 1+2, CONSTRAINT c CHECK (a>0   AND b>0))";
-        assert_eq!(
-            written(sql, Some("A"), "1 + 2", &config),
-            "1  +  /* one */ 2"
-        );
-        assert_eq!(written(sql, Some("B"), "1 + 2", &config), "1+2");
-        assert_eq!(
-            written(sql, Some("C"), "a > 0 AND b > 0", &config),
-            "a>0   AND b>0"
-        );
-    }
-
-    #[test]
-    fn view_text_is_the_written_query() {
-        let parsed = parse_statement(
-            "CREATE VIEW v (x) AS select   'é',  q'[;]' /* kept */ from dual",
-            Dialect::Oracle,
-        )
-        .unwrap();
-        let Statement::CreateView(view) = &parsed.statement else {
-            panic!("expected a view");
-        };
-        assert_eq!(
-            view_query(&parsed.original_sql, &view.query, Dialect::Oracle),
-            "select   'é',  q'[;]' /* kept */ from dual"
-        );
-    }
-
-    #[test]
-    fn a_definition_absent_from_the_text_is_formatted() {
-        let config = LanguageState::oracle();
-        assert_eq!(written("ALTER TABLE t ADD a NUMBER", None, "7", &config), "7");
-    }
 }

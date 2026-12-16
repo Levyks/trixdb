@@ -472,6 +472,26 @@ impl Frontend {
     pub fn source_span(&self, sql: &str, error: &trixdb_core::DbError) -> trixdb_core::Span {
         trixdb_frontend_support::origin::source_span(sql, self.grammar(), error)
     }
+    /// The written text of a stored expression, valid for this frontend.
+    pub fn expression_text(&self, source: &str, name: Option<&str>, expr: &Expr) -> String {
+        trixdb_frontend_support::stored_text::expression(
+            source,
+            name,
+            expr,
+            self.grammar(),
+            &|text| self.parse_scalar_expression(text),
+        )
+    }
+
+    /// The written text of a stored view query, valid for this frontend.
+    pub fn view_query_text(&self, source: &str, query: &Query) -> String {
+        trixdb_frontend_support::stored_text::view_query(
+            source,
+            query,
+            self.grammar(),
+            &|text| self.parse_select_query(text),
+        )
+    }
 }
 
 /// Byte span of a missing object name in stored SQL under `dialect`.
@@ -586,4 +606,52 @@ pub fn raw_object_spelling(name: &ObjectName) -> Option<String> {
 /// Convenience helper retaining closed semantics dispatch for callers.
 pub fn semantics_for(dialect: Dialect) -> DialectSemantics {
     Frontend::for_dialect(dialect).semantics()
+}
+
+#[cfg(test)]
+mod stored_text_tests {
+    use super::*;
+
+    fn written(source: &str, name: Option<&str>, expr_sql: &str) -> String {
+        let frontend = Frontend::for_dialect(Dialect::Oracle);
+        let expr = frontend.parse_scalar_expression(expr_sql).unwrap();
+        frontend.expression_text(source, name, &expr)
+    }
+
+    #[test]
+    fn defaults_and_checks_keep_the_written_text() {
+        let sql = "CREATE TABLE t (a NUMBER DEFAULT 1  +  /* one */ 2 NOT NULL, \
+                   b NUMBER DEFAULT 1+2, CONSTRAINT c CHECK (a>0   AND b>0))";
+        assert_eq!(
+            written(sql, Some("A"), "1 + 2"),
+            "1  +  /* one */ 2"
+        );
+        assert_eq!(written(sql, Some("B"), "1 + 2"), "1+2");
+        assert_eq!(
+            written(sql, Some("C"), "a > 0 AND b > 0"),
+            "a>0   AND b>0"
+        );
+    }
+
+    #[test]
+    fn view_text_is_the_written_query() {
+        let parsed = crate::parser::parse_statement(
+            "CREATE VIEW v (x) AS select   '\u{fffd}',  q'[;]' /* kept */ from dual",
+            Dialect::Oracle,
+        )
+        .unwrap();
+        let sqlparser::ast::Statement::CreateView(view) = &parsed.statement else {
+            panic!("expected a view");
+        };
+        let frontend = Frontend::for_dialect(Dialect::Oracle);
+        assert_eq!(
+            frontend.view_query_text(&parsed.original_sql, &view.query),
+            "select   '\u{fffd}',  q'[;]' /* kept */ from dual"
+        );
+    }
+
+    #[test]
+    fn a_definition_absent_from_the_text_is_formatted() {
+        assert_eq!(written("ALTER TABLE t ADD a NUMBER", None, "7"), "7");
+    }
 }

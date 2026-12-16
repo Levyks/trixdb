@@ -387,7 +387,7 @@ pub fn create_table_with_hints(
             column.set_declared(declared_type)?;
         }
         column.default_sql = spec.default.as_ref().map(|expr| {
-            crate::stored_text::expression(source, Some(&ast_column.name.value), expr, config)
+            config.frontend().expression_text(source, Some(&ast_column.name.value), expr)
         });
         if column.default_sql.is_some() {
             column.default_creation = Some(crate::config::CreationContext::capture(config));
@@ -475,12 +475,10 @@ pub fn create_table_with_hints(
                 .columns
                 .entry(pending.col_name.clone())
                 .or_default();
-            column_extras.generated_expr_sql = Some(crate::stored_text::expression(
+            column_extras.generated_expr_sql = Some(config.frontend().expression_text(
                 source,
                 Some(&pending.col_name),
-                &pending.expr,
-                config,
-            ));
+                &pending.expr));
             column_extras.generated_creation =
                 Some(crate::config::CreationContext::capture(config));
         }
@@ -1011,12 +1009,10 @@ pub fn create_table_as_select(
                 }
                 constraints.extend(spec.constraints);
                 let default_sql = spec.default.as_ref().map(|expr| {
-                    crate::stored_text::expression(
+                    config.frontend().expression_text(
                         source,
                         Some(&ast_col.name.value),
-                        expr,
-                        config,
-                    )
+                        expr)
                 });
                 (
                     spec.name,
@@ -1392,7 +1388,7 @@ pub fn create_materialized_view(
             "unsupported CREATE MATERIALIZED VIEW form".into(),
         ));
     }
-    let query_sql = crate::stored_text::view_query(source, &create.query, config.dialect);
+    let query_sql = config.frontend().view_query_text(source, &create.query);
     let parsed = crate::parser::parse_statement(
         &format!("CREATE TABLE {} AS {query_sql}", create.name),
         config.dialect,
@@ -1570,7 +1566,7 @@ pub fn create_view(
         schema,
         spelling: view_spelling.unwrap_or_default(),
         name,
-        query_sql: crate::stored_text::view_query(source, &create.query, config.dialect),
+        query_sql: config.frontend().view_query_text(source, &create.query),
         columns,
         creation: crate::config::CreationContext::capture(config),
         definition_version: 0,
@@ -1832,7 +1828,7 @@ fn function_index_column(
     };
     {
         let column_extras = extras.columns.entry(name.clone()).or_default();
-        column_extras.generated_expr_sql = Some(crate::stored_text::expression(source, None, expr, config));
+        column_extras.generated_expr_sql = Some(config.frontend().expression_text(source, None, expr));
         column_extras.generated_creation =
             Some(crate::config::CreationContext::capture(config));
     }
@@ -3380,7 +3376,7 @@ fn alter_add_columns(
         })?;
         let nullable = spec.nullable;
         let mut default_sql = spec.default.as_ref().map(|expr| {
-            crate::stored_text::expression(source, Some(&ast_col.name.value), expr, config)
+            config.frontend().expression_text(source, Some(&ast_col.name.value), expr)
         });
         let identity_spec = spec
             .identity
@@ -3436,12 +3432,10 @@ fn alter_add_columns(
         if let Some(expr) = &virtual_expr {
             validate_virtual_expr(expr, &table.scope(None), config)?;
             let column_extras = extras.columns.entry(col_name.clone()).or_default();
-            column_extras.generated_expr_sql = Some(crate::stored_text::expression(
+            column_extras.generated_expr_sql = Some(config.frontend().expression_text(
                 source,
                 Some(&ast_col.name.value),
-                expr,
-                config,
-            ));
+                expr));
             column_extras.generated_creation =
                 Some(crate::config::CreationContext::capture(config));
         }
@@ -4407,12 +4401,10 @@ fn alter_modify_columns(
                     table.columns[col_idx].nullable = true;
                 }
                 ColumnEdit::Default(expr) => {
-                    table.columns[col_idx].default_sql = Some(crate::stored_text::expression(
+                    table.columns[col_idx].default_sql = Some(config.frontend().expression_text(
                         source,
                         Some(&item.written.value),
-                        expr,
-                        config,
-                    ));
+                        expr));
                     table.columns[col_idx].default_creation =
                         Some(crate::config::CreationContext::capture(config));
                 }
@@ -4469,12 +4461,10 @@ fn alter_column_op(
                     "parameters are not supported in stored column defaults".into(),
                 ));
             }
-            table.columns[col_idx].default_sql = Some(crate::stored_text::expression(
+            table.columns[col_idx].default_sql = Some(config.frontend().expression_text(
                 source,
                 Some(&column_name.value),
-                value,
-                config,
-            ));
+                value));
             table.columns[col_idx].default_creation =
                 Some(crate::config::CreationContext::capture(config));
             Ok(())

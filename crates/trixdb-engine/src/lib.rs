@@ -26,7 +26,6 @@ pub mod planner;
 pub mod prepared;
 pub mod rowstore;
 pub mod session;
-mod stored_text;
 pub mod subquery_runner;
 pub mod rights;
 pub(crate) mod trigger;

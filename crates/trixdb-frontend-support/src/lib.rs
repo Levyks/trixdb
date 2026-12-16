@@ -8,4 +8,5 @@ pub mod ddl;
 pub mod lower;
 pub mod origin;
 pub mod script;
+pub mod stored_text;
 pub use catalog_scope::CatalogScope;

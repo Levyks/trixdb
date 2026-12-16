@@ -122,11 +122,10 @@ pub(crate) fn define(
                 validate_check(table, column, &check.expr, config)?;
                 checks.push(CheckDef {
                     name,
-                    expr_sql: crate::stored_text::expression(
+                    expr_sql: config.frontend().expression_text(
                         source,
                         written_name.as_deref(),
                         &check.expr,
-                        config,
                     ),
                     creation: Some(config.capture_creation()),
                     state: state.normalized(),
