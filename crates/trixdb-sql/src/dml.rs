@@ -16,7 +16,7 @@ use crate::catalog::{ColumnDef, DefinitionKey, DeleteRule, IdentityGeneration, T
 use crate::config::LanguageState;
 use crate::mutation_program::{ProgramSlot, WriteExprs, WriteProgram};
 use crate::expr::{Binder, ScalarSubqueryCapture};
-use trixdb_ir::expr::{BoundExpr, ExprKind};
+use trixdb_ir::expr::{BoundExpr, ExprKind, ExprRef};
 use trixdb_ir::{Scope, ScopeColumn};
 use crate::ident::normalize_ident;
 use crate::parser::parse_statement;
@@ -2141,8 +2141,8 @@ fn insert_arity_error(found: usize, expected: usize) -> DbError {
     DbError::ColumnCountMismatch { found, expected }
 }
 
-fn contains_subquery_marker(expr: &BoundExpr) -> bool {
-    match expr.node() {
+fn contains_subquery_marker<'a>(expr: impl Into<ExprRef<'a>>) -> bool {
+    match expr.into().node() {
         ExprKind::ScalarSubquery { .. } | ExprKind::ScalarSubqueryEval { .. } => true,
         ExprKind::Literal(_)
         | ExprKind::BindSlot { .. }
@@ -2178,13 +2178,11 @@ fn contains_subquery_marker(expr: &BoundExpr) -> bool {
             conditions,
             else_result,
         } => {
-            operand.as_deref().is_some_and(contains_subquery_marker)
+            operand.is_some_and(contains_subquery_marker)
                 || conditions.iter().any(|(c, r)| {
                     contains_subquery_marker(c) || contains_subquery_marker(r)
                 })
-                || else_result
-                    .as_deref()
-                    .is_some_and(contains_subquery_marker)
+                || else_result.is_some_and(contains_subquery_marker)
         }
         ExprKind::Aggregate(spec) => spec.inputs().any(contains_subquery_marker),
     }
@@ -2192,7 +2190,8 @@ fn contains_subquery_marker(expr: &BoundExpr) -> bool {
 
 /// The part of a predicate that can steer an access path before subqueries
 /// have run.
-pub(crate) fn strip_subquery_conjuncts(expr: &BoundExpr) -> Option<BoundExpr> {
+pub(crate) fn strip_subquery_conjuncts<'a>(expr: impl Into<ExprRef<'a>>) -> Option<BoundExpr> {
+    let expr = expr.into();
     match expr.node() {
         ExprKind::Binary {
             left,
@@ -2207,8 +2206,8 @@ pub(crate) fn strip_subquery_conjuncts(expr: &BoundExpr) -> Option<BoundExpr> {
             (None, Some(r)) => Some(r),
             (None, None) => None,
         },
-        other if contains_subquery_marker(other) => None,
-        other => Some(other.clone()),
+        _ if contains_subquery_marker(expr) => None,
+        _ => Some(expr.to_expr()),
     }
 }
 
@@ -2470,7 +2469,13 @@ impl<'a> DmlSubqueryEval<'a> {
         Ok(values)
     }
 
-    fn eval(&mut self, txn: &Transaction, expr: &BoundExpr, row: &Row) -> Result<Value, DbError> {
+    fn eval<'a>(
+        &mut self,
+        txn: &Transaction,
+        expr: impl Into<ExprRef<'a>>,
+        row: &Row,
+    ) -> Result<Value, DbError> {
+        let expr = expr.into();
         if !contains_subquery_marker(expr) {
             return expr.eval(row);
         }
@@ -2549,10 +2554,9 @@ impl<'a> DmlSubqueryEval<'a> {
                 else_result,
             } => {
                 let lhs = operand
-                    .as_ref()
                     .map(|op| self.eval(txn, op, row))
                     .transpose()?;
-                for (cond, res) in conditions {
+                for (cond, res) in conditions.iter() {
                     let matched = match &lhs {
                         Some(l) => {
                             let rhs = self.eval(txn, cond, row)?;
@@ -2570,8 +2574,8 @@ impl<'a> DmlSubqueryEval<'a> {
                     None => Ok(Value::Null),
                 }
             }
-            other => {
-                let rewritten = self.substitute_subqueries(txn, other.clone(), row)?;
+            _ => {
+                let rewritten = self.substitute_subqueries(txn, expr.to_expr(), row)?;
                 rewritten.eval(row)
             }
         }
@@ -2588,7 +2592,7 @@ impl<'a> DmlSubqueryEval<'a> {
         }
         match expr.node() {
             ExprKind::ScalarSubquery { slot, .. } => {
-                let val = self.eval_scalar(txn, slot, row)?;
+                let val = self.eval_scalar(txn, *slot, row)?;
                 Ok(BoundExpr::literal(val))
             }
             ExprKind::InSubquery {
@@ -2599,73 +2603,17 @@ impl<'a> DmlSubqueryEval<'a> {
                 let ExprKind::ScalarSubquery { slot, .. } = list.node() else {
                     return Err(DbError::Internal("IN subquery marker expected".into()));
                 };
-                let needle = self.substitute_subqueries(txn, *needle, row)?;
-                let vals = self.eval_list(txn, slot, row)?;
-                Ok(BoundExpr::in_list(needle, vals.into_iter().map(BoundExpr::literal).collect(), negated))
+                let needle = self.substitute_subqueries(txn, needle.to_expr(), row)?;
+                let vals = self.eval_list(txn, *slot, row)?;
+                Ok(BoundExpr::in_list(
+                    needle,
+                    vals.into_iter().map(BoundExpr::literal).collect(),
+                    *negated,
+                ))
             }
-            ExprKind::Unary { op, expr } => Ok(BoundExpr::unary(op, self.substitute_subqueries(txn, *expr, row)?)),
-            ExprKind::Binary { left, op, right } => Ok(BoundExpr::binary(self.substitute_subqueries(txn, *left, row)?, op, self.substitute_subqueries(txn, *right, row)?)),
-            ExprKind::IsNull { expr, negated } => Ok(BoundExpr::is_null(self.substitute_subqueries(txn, *expr, row)?, negated)),
-            ExprKind::IsBool {
-                expr,
-                value,
-                negated,
-            } => Ok(BoundExpr::is_bool(self.substitute_subqueries(txn, *expr, row)?, value, negated)),
-            ExprKind::Between {
-                expr,
-                negated,
-                low,
-                high,
-            } => Ok(BoundExpr::between(self.substitute_subqueries(txn, *expr, row)?, negated, self.substitute_subqueries(txn, *low, row)?, self.substitute_subqueries(txn, *high, row)?)),
-            ExprKind::InList {
-                expr,
-                list,
-                negated,
-            } => Ok(BoundExpr::InList {
-                expr: Box::new(self.substitute_subqueries(txn, *expr, row)?),
-                list: list
-                    .into_iter()
-                    .map(|item| self.substitute_subqueries(txn, item, row))
-                    .collect::<Result<Vec<_>, _>>()?,
-                negated,
-            }),
-            ExprKind::Like {
-                expr,
-                negated,
-                pattern,
-                case_insensitive,
-                escape_char,
-            } => Ok(BoundExpr::like(self.substitute_subqueries(txn, *expr, row)?, negated, self.substitute_subqueries(txn, *pattern, row)?, case_insensitive, escape_char)),
-            ExprKind::Scalar { func, args } => Ok(BoundExpr::Scalar {
-                func,
-                args: args
-                    .into_iter()
-                    .map(|arg| self.substitute_subqueries(txn, arg, row))
-                    .collect::<Result<Vec<_>, _>>()?,
-            }),
-            ExprKind::Cast { expr, data_type } => Ok(BoundExpr::cast(self.substitute_subqueries(txn, *expr, row)?, data_type)),
-            ExprKind::Case {
-                operand,
-                conditions,
-                else_result,
-            } => Ok(BoundExpr::Case {
-                operand: operand
-                    .map(|o| self.substitute_subqueries(txn, *o, row).map(Box::new))
-                    .transpose()?,
-                conditions: conditions
-                    .into_iter()
-                    .map(|(c, r)| {
-                        Ok((
-                            self.substitute_subqueries(txn, c, row)?,
-                            self.substitute_subqueries(txn, r, row)?,
-                        ))
-                    })
-                    .collect::<Result<Vec<_>, DbError>>()?,
-                else_result: else_result
-                    .map(|e| self.substitute_subqueries(txn, *e, row).map(Box::new))
-                    .transpose()?,
-            }),
-            other => Ok(other),
+            _ => expr
+                .as_ref()
+                .try_rebuild(|child| self.substitute_subqueries(txn, child.to_expr(), row)),
         }
     }
 }
