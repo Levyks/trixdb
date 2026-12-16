@@ -331,3 +331,46 @@ async fn oracle_rs_abandoned_cursor_then_successful_query() {
     conn.close().await.unwrap();
     listener.stop().await;
 }
+
+/// Declared CLOB and BLOB columns arrive as locators and are read through the
+/// LOB RPC (unrun, G20.B).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn oracle_rs_reads_lobs_through_locators_in_chunks() {
+    use oracle_rs::types::{LobData, LobValue};
+    let db = facade::developer_database();
+    let listener = db.serve_tns("127.0.0.1:0").await.unwrap();
+    let conn = connect(listener.local_addr().port()).await;
+    conn.execute("CREATE TABLE docs (id NUMBER PRIMARY KEY, c CLOB, b BLOB)", &[])
+        .await
+        .unwrap();
+    let text = "abc\u{e9}".repeat(1000);
+    for id in 1..=3 {
+        conn.execute(
+            "INSERT INTO docs VALUES (:1, :2, HEXTORAW('000100'))",
+            &[OracleValue::Integer(id), OracleValue::String(text.clone())],
+        )
+        .await
+        .unwrap();
+    }
+    conn.commit().await.unwrap();
+
+    let result = conn.query("SELECT c, b FROM docs ORDER BY id", &[]).await.unwrap();
+    assert_eq!(result.columns[0].oracle_type, OracleType::Clob);
+    assert_eq!(result.columns[1].oracle_type, OracleType::Blob);
+    let row = &result.rows[0];
+    let Some(OracleValue::Lob(LobValue::Locator(clob))) = row.get(0) else {
+        panic!("CLOB locator");
+    };
+    assert_eq!(clob.size(), 4000);
+    let LobData::String(read) = conn.read_lob(clob).await.unwrap() else {
+        panic!("CLOB text");
+    };
+    assert_eq!(read, text);
+    let Some(OracleValue::Lob(LobValue::Locator(blob))) = row.get(1) else {
+        panic!("BLOB locator");
+    };
+    let LobData::Bytes(bytes) = conn.read_lob(blob).await.unwrap() else {
+        panic!("BLOB bytes");
+    };
+    assert_eq!(&bytes[..], &[0, 1, 0]);
+}

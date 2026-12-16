@@ -102,6 +102,8 @@ fn every_datatype_variant_roundtrips() {
         },
         DataType::timestamp(),
         DataType::Bytes,
+        DataType::Blob,
+        DataType::CLOB,
         DataType::Bool,
     ];
     for ty in types {

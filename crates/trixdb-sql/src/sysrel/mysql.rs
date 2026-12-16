@@ -157,6 +157,7 @@ fn mysql_type_name(data_type: &DataType) -> &'static str {
         DataType::IntervalYm { .. } | DataType::IntervalDs { .. } => "varchar",
         DataType::DateOnly => "date",
         DataType::Bytes => "varbinary",
+        DataType::Blob => "longblob",
         DataType::Bool => "tinyint",
         DataType::Json => "json",
         DataType::Uuid => "uuid",
@@ -201,6 +202,9 @@ fn mysql_column_type(data_type: &DataType) -> String {
                 .collect::<Vec<_>>()
                 .join(",")
         ),
+        DataType::Varchar {
+            max_len: Some(DataType::CLOB_LENGTH),
+        } => "longtext".to_string(),
         DataType::Varchar { max_len: Some(len) } => format!("varchar({len})"),
         DataType::Varchar { max_len: None } => "varchar(65535)".to_string(),
         DataType::Decimal { precision, scale } => match (precision, scale) {

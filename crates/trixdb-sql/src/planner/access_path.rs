@@ -778,7 +778,7 @@ pub(super) fn lookup_types_exactly_compatible(left: &DataType, right: &DataType)
             | (DataType::Date, DataType::Date)
             | (DataType::Timestamp { .. }, DataType::Date)
             | (DataType::Date, DataType::Timestamp { .. })
-            | (DataType::Bytes, DataType::Bytes)
+            | (DataType::Bytes | DataType::Blob, DataType::Bytes | DataType::Blob)
             | (DataType::Bool, DataType::Bool)
     )
 }
@@ -827,7 +827,7 @@ pub(super) fn hash_join_types_compatible(left: &DataType, right: &DataType) -> b
             | (DataType::Date, DataType::Date)
             | (DataType::Timestamp { .. }, DataType::Date)
             | (DataType::Date, DataType::Timestamp { .. })
-            | (DataType::Bytes, DataType::Bytes)
+            | (DataType::Bytes | DataType::Blob, DataType::Bytes | DataType::Blob)
             | (DataType::Bool, DataType::Bool)
     )
 }

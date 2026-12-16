@@ -237,9 +237,14 @@ fn build_typed_reply<R: AsyncRuntime>(
                     trixdb_sql::plsql::VarValue::Cursor(cursor) => {
                         let mut columns = Vec::with_capacity(cursor.schema().len());
                         let mut encoders = Vec::with_capacity(cursor.schema().len());
+                        // A REF CURSOR is fetched without LOB locators.
+                        let inline = DescribeCaps {
+                            lob_locators: false,
+                            ..caps
+                        };
                         for (i, c) in cursor.schema().iter().enumerate() {
-                            encoders.push(ColumnEncoder::new(c, caps)?);
-                            columns.push(column_meta(c, i + 1, caps));
+                            encoders.push(ColumnEncoder::new(c, inline)?);
+                            columns.push(column_meta(c, i + 1, inline));
                         }
                         let cursor_cancel = cursor.cancel_generation();
                         tnswire::contract::PlsqlOutValue::Cursor(Box::new(TypedCursor::new(

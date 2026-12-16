@@ -26,7 +26,7 @@ pub(crate) fn column_type(data_type: &DataType) -> (ColumnType, ColumnFlags) {
         DataType::Decimal { .. } => (MYSQL_TYPE_NEWDECIMAL, none),
         DataType::Float64 => (MYSQL_TYPE_DOUBLE, none),
         DataType::Bool => (MYSQL_TYPE_TINY, none),
-        DataType::Bytes => (MYSQL_TYPE_BLOB, ColumnFlags::BINARY_FLAG),
+        DataType::Bytes | DataType::Blob => (MYSQL_TYPE_BLOB, ColumnFlags::BINARY_FLAG),
         DataType::Timestamp { .. }
         | DataType::Date
         | DataType::TimestampTz { .. }

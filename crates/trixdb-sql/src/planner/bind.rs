@@ -572,6 +572,7 @@ fn unify_branch_type(
             };
             T::Varchar { max_len }
         }
+        (T::Bytes, T::Blob) | (T::Blob, T::Bytes) => T::Blob,
         _ => {
             return Err(DbError::SetOperationTypeMismatch {
                 left: format!("{left:?}"),

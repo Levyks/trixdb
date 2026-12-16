@@ -189,7 +189,7 @@ fn family(data_type: &DataType) -> u8 {
         | DataType::TimestampTz { .. }
         | DataType::Date
         | DataType::DateOnly => 3,
-        DataType::Bytes => 4,
+        DataType::Bytes | DataType::Blob => 4,
         DataType::Bool => 5,
         DataType::Json => 9,
         DataType::Uuid => 10,

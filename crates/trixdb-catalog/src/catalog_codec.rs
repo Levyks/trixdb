@@ -269,6 +269,7 @@ const TYPE_UUID: u8 = 15;
 const TYPE_UNSIGNED: u8 = 16;
 const TYPE_ENUM: u8 = 17;
 const TYPE_TIMESTAMP_LTZ: u8 = 18;
+const TYPE_BLOB: u8 = 19;
 const TYPE_TIMESTAMPTZ: u8 = 10;
 const TYPE_TIME: u8 = 11;
 const TYPE_INTERVAL_YM: u8 = 12;
@@ -333,6 +334,7 @@ pub fn encode_data_type(ty: &DataType) -> Vec<u8> {
         DataType::Date => out.push(TYPE_DATE),
         DataType::DateOnly => out.push(TYPE_DATEONLY),
         DataType::Bytes => out.push(TYPE_BYTES),
+        DataType::Blob => out.push(TYPE_BLOB),
         DataType::Bool => out.push(TYPE_BOOL),
         DataType::Json => out.push(TYPE_JSON),
         DataType::Uuid => out.push(TYPE_UUID),
@@ -434,6 +436,10 @@ fn decode_data_type(data: &[u8]) -> Result<DataType, DbError> {
         TYPE_BYTES => {
             no_trailing(rest, "bytes")?;
             Ok(DataType::Bytes)
+        }
+        TYPE_BLOB => {
+            no_trailing(rest, "blob")?;
+            Ok(DataType::Blob)
         }
         TYPE_BOOL => {
             no_trailing(rest, "bool")?;

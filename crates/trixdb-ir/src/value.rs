@@ -266,7 +266,7 @@ pub fn coerce_value(value: Value, target: &DataType) -> Result<Value, DbError> {
             };
             Value::Timestamp(round_to_precision(utc, *precision)?)
         }
-        DataType::Bytes => match value {
+        DataType::Bytes | DataType::Blob => match value {
             Value::Bytes(v) => Value::Bytes(v),
             Value::Varchar(s) => Value::Bytes(s.into_bytes()),
             other => return type_err(&other, target),
