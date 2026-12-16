@@ -1402,6 +1402,13 @@ impl Storage {
         self.inner.kv.ordinary_commit_durable()
     }
 
+    /// Whether both handles own the same underlying committed store. Copy
+    /// upgrade refuses a source and destination that alias one store.
+    pub fn same_storage(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.inner, &other.inner)
+            || Arc::ptr_eq(&self.inner.kv, &other.inner.kv)
+    }
+
     /// Physical partitions that hold committed data, including partition zero.
     pub fn live_partition_ids(&self) -> Result<Vec<PartitionId>, DbError> {
         self.inner.kv.live_partition_ids()

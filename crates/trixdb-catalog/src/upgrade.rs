@@ -3,7 +3,7 @@
 
 use serde::{Deserialize, Serialize};
 use trixdb_core::{DbError, PartitionId};
-use trixdb_storage::{Storage, Transaction, is_storage_private_key};
+use trixdb_storage::{Storage, Transaction, is_storage_private_key, key_codec};
 
 use crate::catalog::{Catalog, CatalogState};
 
@@ -463,22 +463,148 @@ fn failed(detail: impl std::fmt::Display) -> DbError {
     ))
 }
 
-/// Copy every record of `source` into the empty `dest` under the current
-/// catalog header, leaving `source` unmodified (G11.C).
+/// A destination writer that commits bounded batches while the copy marker is
+/// installed. The destination is private until the complete copy is verified,
+/// so intermediate commits cannot expose a partially upgraded database.
+pub struct UpgradeWriter<'a> {
+    storage: &'a Storage,
+    txn: Option<Transaction>,
+    pending_bytes: usize,
+    limit: usize,
+}
+
+impl<'a> UpgradeWriter<'a> {
+    /// Default commit batch threshold in encoded key and value bytes.
+    pub const DEFAULT_BATCH_BYTES: usize = 1 << 20;
+
+    pub fn new(storage: &'a Storage) -> Result<Self, DbError> {
+        Ok(Self {
+            storage,
+            txn: Some(storage.begin()?),
+            pending_bytes: 0,
+            limit: Self::DEFAULT_BATCH_BYTES,
+        })
+    }
+
+    fn txn(&mut self) -> Result<&mut Transaction, DbError> {
+        if self.txn.is_none() {
+            self.txn = Some(self.storage.begin()?);
+        }
+        Ok(self.txn.as_mut().expect("transaction opened"))
+    }
+
+    pub fn put(
+        &mut self,
+        partition: PartitionId,
+        key: Vec<u8>,
+        value: Vec<u8>,
+    ) -> Result<(), DbError> {
+        self.pending_bytes = self
+            .pending_bytes
+            .saturating_add(key.len())
+            .saturating_add(value.len());
+        self.txn()?.put(partition, key, value);
+        if self.pending_bytes >= self.limit {
+            self.flush()?;
+        }
+        Ok(())
+    }
+
+    pub fn delete(&mut self, partition: PartitionId, key: Vec<u8>) -> Result<(), DbError> {
+        self.pending_bytes = self.pending_bytes.saturating_add(key.len());
+        self.txn()?.delete(partition, key);
+        if self.pending_bytes >= self.limit {
+            self.flush()?;
+        }
+        Ok(())
+    }
+
+    pub fn get(&self, partition: PartitionId, key: &[u8]) -> Result<Option<Vec<u8>>, DbError> {
+        match &self.txn {
+            Some(txn) => txn.get(partition, key),
+            None => Ok(self.storage.committed_get(partition, key)?.1),
+        }
+    }
+
+    pub fn contains_key(&self, partition: PartitionId, key: &[u8]) -> Result<bool, DbError> {
+        match &self.txn {
+            Some(txn) => txn.contains_key(partition, key),
+            None => Ok(self.storage.committed_get(partition, key)?.1.is_some()),
+        }
+    }
+
+    pub fn flush(&mut self) -> Result<(), DbError> {
+        if let Some(txn) = self.txn.take() {
+            txn.commit()?;
+        }
+        self.pending_bytes = 0;
+        Ok(())
+    }
+}
+
+/// Half-open key range of every row, index entry or guard derived from a
+/// table's rows. These records are rebuilt by the row codec owner rather than
+/// copied byte for byte.
+struct DerivedRanges {
+    ranges: Vec<(Vec<u8>, Vec<u8>)>,
+}
+
+impl DerivedRanges {
+    fn new(state: &CatalogState, partition: PartitionId) -> Self {
+        let mut ranges = Vec::new();
+        for table in state.tables() {
+            ranges.push((key_codec::row_prefix(table.id), key_codec::row_prefix_end(table.id)));
+            for index in table.physical_indexes() {
+                ranges.push(key_codec::index_range(table.id, index.id));
+            }
+            if partition == 0 {
+                ranges.push(prefix_range(table.id, tag_registry::KIND_PRIMARY_KEY_GUARD));
+                ranges.push(prefix_range(table.id, tag_registry::KIND_UNIQUE_INDEX_GUARD));
+            }
+        }
+        ranges.sort_by(|left, right| left.0.cmp(&right.0));
+        Self { ranges }
+    }
+
+    fn contains(&self, key: &[u8]) -> bool {
+        let next = self.ranges.partition_point(|(start, _)| start.as_slice() <= key);
+        let Some((_, end)) = next.checked_sub(1).and_then(|index| self.ranges.get(index)) else {
+            return false;
+        };
+        key < end.as_slice()
+    }
+}
+
+fn prefix_range(table_id: u32, kind: u8) -> (Vec<u8>, Vec<u8>) {
+    let mut start = Vec::with_capacity(5);
+    start.extend_from_slice(&table_id.to_be_bytes());
+    start.push(kind);
+    let end = key_codec::prefix_successor(&start).unwrap_or_else(|| {
+        let mut end = start.clone();
+        end.push(0xff);
+        end
+    });
+    (start, end)
+}
+
+/// Copy every logical record of `source` into the empty `dest` under the
+/// current catalog header, leaving `source` unmodified (G11.C).
 ///
 /// `dest` carries an incomplete-copy marker, refused on open, from before the
-/// first record until the single commit that has verified: every record byte
-/// for byte, the references between catalog objects, whatever `rebuild`
-/// re-derives from the rows, and the decoded catalog contents.
-///
-/// `rebuild` receives the source catalog, the destination transaction and the
-/// partitions holding data. It regenerates the keys derived from row payloads;
-/// the layer that owns the row codec supplies it.
+/// first record until the single commit that removes it after `verify`
+/// succeeds. The copy is written in bounded batches; `rebuild` recreates every
+/// row key, index entry and uniqueness guard from validated row payloads;
+/// `verify` compares the logical rows and all derived state of the destination
+/// against the source before that final commit.
 pub fn upgrade_catalog_copy(
     source: &Storage,
     dest: &Storage,
-    rebuild: impl FnOnce(&CatalogState, &mut Transaction, &[PartitionId]) -> Result<(), DbError>,
+    rebuild: impl FnOnce(&CatalogState, &Transaction, &mut UpgradeWriter<'_>, &[PartitionId]) -> Result<(), DbError>,
+    verify: impl FnOnce(&CatalogState, &Transaction, &Storage) -> Result<(), DbError>,
 ) -> Result<CatalogInspection, DbError> {
+    if source.same_storage(dest) {
+        return Err(failed("the source and destination are the same store"));
+    }
     let source_report = inspect_catalog(source)?;
     if !source_report.compatible {
         return Err(failed(format_args!(
@@ -506,16 +632,8 @@ pub fn upgrade_catalog_copy(
             }
         }
     }
-    // Every partition must exist before a transaction snapshots the
-    // destination.
-    for partition in &partitions {
-        dest.ensure_partition(*partition)?;
-    }
-    let pending = vec![tag_registry::META_UPGRADE_PENDING];
-    let mut marker = dest.begin()?;
-    marker.put(0, pending.clone(), Vec::new());
-    marker.commit()?;
 
+    let pending = vec![tag_registry::META_UPGRADE_PENDING];
     let header_key = [tag_registry::META_CATALOG_HEADER];
     // Records that are content of the source, as opposed to a backend's
     // bookkeeping and the header this upgrade writes itself.
@@ -523,48 +641,35 @@ pub fn upgrade_catalog_copy(
         !is_storage_private_key(partition, key)
             && !(partition == 0 && (key == header_key || key == pending.as_slice()))
     };
-    let mut dst_txn = dest.begin()?;
-    for partition in &partitions {
-        src_txn.for_each_key(*partition, &mut |key, value| {
-            if logical(*partition, key) {
-                dst_txn.put(*partition, key.to_vec(), value.to_vec());
-            }
-            Ok(())
-        })?;
-    }
-    dst_txn.delete(0, pending.clone());
-    dst_txn.put(0, header_key.to_vec(), CatalogHeader::default().encode());
 
+    // Install the incomplete marker before creating any destination state or
+    // copying any record, so an interruption at every later boundary leaves a
+    // destination that normal open refuses.
+    install_pending_marker(dest, &pending)?;
     for partition in &partitions {
-        let mut expected = 0u64;
+        dest.ensure_partition(*partition)?;
+    }
+
+    let mut writer = UpgradeWriter::new(dest)?;
+    for partition in &partitions {
+        let derived = DerivedRanges::new(&state, *partition);
         src_txn.for_each_key(*partition, &mut |key, value| {
-            if logical(*partition, key) {
-                expected += 1;
-                if dst_txn.get(*partition, key)?.as_deref() != Some(value) {
-                    return Err(failed(format_args!(
-                        "a record of partition {partition} differs in the copy"
-                    )));
-                }
+            if logical(*partition, key) && !derived.contains(key) {
+                writer.put(*partition, key.to_vec(), value.to_vec())?;
             }
             Ok(())
         })?;
-        let mut seen = 0u64;
-        dst_txn.for_each_key(*partition, &mut |key, _value| {
-            seen += u64::from(logical(*partition, key));
-            Ok(())
-        })?;
-        if seen != expected {
-            return Err(failed(format_args!(
-                "partition {partition} holds {seen} records instead of {expected}"
-            )));
-        }
     }
-    rebuild(&state, &mut dst_txn, &partitions)?;
-    let copied = Catalog::read_state(&dst_txn)?;
-    if let Some(kind) = state.contents_difference(&copied) {
-        return Err(failed(format_args!("the copied {kind} differ")));
-    }
-    dst_txn.commit()?;
+    rebuild(&state, &src_txn, &mut writer, &partitions)?;
+    writer.flush()?;
+    verify(&state, &src_txn, dest)?;
+
+    // Only now, with rows and derived state proved equal, finalize the header
+    // and remove the marker in one commit.
+    let mut final_txn = dest.begin()?;
+    final_txn.delete(0, pending);
+    final_txn.put(0, header_key.to_vec(), CatalogHeader::default().encode());
+    final_txn.commit()?;
 
     // Reopen from committed state before reporting success.
     let committed = Catalog::read_state(&dest.begin()?)?;
@@ -575,6 +680,13 @@ pub fn upgrade_catalog_copy(
     // the real one.
     crate::catalog::assign_missing_owners(dest, &committed)?;
     inspect_catalog(dest)
+}
+
+fn install_pending_marker(dest: &Storage, pending: &[u8]) -> Result<(), DbError> {
+    let mut marker = dest.begin()?;
+    marker.put(0, pending.to_vec(), Vec::new());
+    marker.commit()?;
+    Ok(())
 }
 
 /// Check that catalog records refer only to objects the catalog holds.

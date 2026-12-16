@@ -1,23 +1,45 @@
-//! Copy upgrade of a whole database (G11.C): `trixdb-catalog` copies and
-//! verifies the records, this module rebuilds every key derived from a row
-//! with the current checked encoders.
+//! Copy upgrade and non-mutating inspection of whole database directories.
+//!
+//! A source database is never opened for writing here. Both inspection and
+//! upgrade pin one offline snapshot of the directory, including the partition
+//! directory, in a freshly created staging directory. The upgrade copy is
+//! rebuilt and verified in a second exclusive staging directory, reopened and
+//! verified again, and only then published by an atomic rename.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
+use std::fs::{self, File};
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 
-use trixdb_catalog::{CatalogInspection, CatalogState, TableDef};
+use trixdb_catalog::{Catalog, CatalogInspection, CatalogState, TableDef, UpgradeWriter};
 use trixdb_core::{DbError, PartitionId};
 use trixdb_rowstore::{
     all_unique_index_guard_range, constraint_guard_keys, encode_guard_owner,
     primary_key_guard_range, row_and_index_keys,
 };
-use trixdb_storage::{Storage, Transaction, key_codec};
+use trixdb_storage::{Storage, Transaction, Visit, key_codec};
+
+static NEXT_STAGING: AtomicU64 = AtomicU64::new(1);
 
 /// Upgrade `source` into the empty `dest`, leaving `source` unmodified.
 pub fn upgrade_database_catalog(
     source: &Storage,
     dest: &Storage,
 ) -> Result<CatalogInspection, DbError> {
-    trixdb_catalog::upgrade_catalog_copy(source, dest, rebuild_derived_keys)
+    let partitions = source.live_partition_ids()?;
+    let verify_partitions = partitions.clone();
+    trixdb_catalog::upgrade_catalog_copy(
+        source,
+        dest,
+        |catalog, source_txn, writer, partitions| {
+            rebuild_derived_keys(catalog, source_txn, writer, partitions)
+        },
+        |catalog, source_txn, dest| {
+            verify_copy_with_state(catalog, source_txn, dest, &verify_partitions)
+        },
+    )
 }
 
 fn failed(table: &TableDef, detail: &str) -> DbError {
@@ -27,86 +49,506 @@ fn failed(table: &TableDef, detail: &str) -> DbError {
     ))
 }
 
-/// Re-derive row keys, index entries and uniqueness guards from row payloads.
+struct DerivedRow {
+    row_key: Vec<u8>,
+    index_keys: Vec<(Vec<u8>, u32)>,
+    guards: Vec<Vec<u8>>,
+    owner: Vec<u8>,
+}
+
+fn derive_row(
+    table: &TableDef,
+    partition: PartitionId,
+    values: &[trixdb_core::Value],
+) -> Result<DerivedRow, DbError> {
+    if values.len() != table.columns.len() {
+        return Err(failed(table, "a row does not match the column count"));
+    }
+    for (column, value) in table.columns.iter().zip(values) {
+        if value.is_null() {
+            if !column.nullable {
+                return Err(failed(
+                    table,
+                    &format!("column {} is NULL but NOT NULL", column.name),
+                ));
+            }
+            continue;
+        }
+        let enforced = column
+            .domain
+            .enforce(&column.name, value.clone())
+            .map_err(|error| failed(table, &format!("column {}: {error}", column.name)))?;
+        if enforced != *value {
+            return Err(failed(
+                table,
+                &format!("column {} stores a value outside its declared domain", column.name),
+            ));
+        }
+    }
+    let (row_key, index_keys) = row_and_index_keys(table, values)
+        .map_err(|error| failed(table, &format!("row key: {error}")))?;
+    let guards = constraint_guard_keys(table, values)
+        .map_err(|error| failed(table, &format!("constraint guard: {error}")))?;
+    let owner = encode_guard_owner(partition, 0, &row_key[5..]);
+    let indexes = table
+        .physical_indexes()
+        .map(|index| index.id)
+        .zip(index_keys.into_iter().map(|(key, _)| key))
+        .map(|(id, key)| (key, id))
+        .collect();
+    Ok(DerivedRow {
+        row_key,
+        index_keys: indexes,
+        guards,
+        owner,
+    })
+}
+
+fn scan_rows(
+    txn: &Transaction,
+    table: &TableDef,
+    partition: PartitionId,
+    visitor: &mut dyn FnMut(&[u8], &[u8]) -> Result<Visit, DbError>,
+) -> Result<(), DbError> {
+    let (start, end) = key_codec::table_range(table.id);
+    txn.scan_visit(partition, &start, &end, visitor)
+}
+
+/// Re-derive row keys, index entries and uniqueness guards from validated row
+/// payloads while writing them through the bounded-batch destination writer.
 fn rebuild_derived_keys(
     catalog: &CatalogState,
-    txn: &mut Transaction,
+    source: &Transaction,
+    writer: &mut UpgradeWriter<'_>,
     partitions: &[PartitionId],
 ) -> Result<(), DbError> {
     for table in catalog.tables() {
-        rebuild_table(table, txn, partitions)?;
-    }
-    Ok(())
-}
+        for &partition in partitions {
+            let mut row_count = 0u64;
+            let mut index_counts: BTreeMap<u32, u64> = table
+                .physical_indexes()
+                .map(|index| (index.id, 0))
+                .collect();
+            scan_rows(source, table, partition, &mut |_key, payload| {
+                let values = key_codec::decode_row(payload)
+                    .map_err(|error| failed(table, &format!("row payload: {error}")))?;
+                let derived = derive_row(table, partition, &values)?;
+                // The writer starts empty for row data; a key already
+                // present is a canonical collision between two rows.
+                if writer.contains_key(partition, &derived.row_key)? {
+                    return Err(failed(table, "two rows collide on the primary key"));
+                }
+                for guard in &derived.guards {
+                    if writer.get(0, guard)?.is_some() {
+                        return Err(failed(table, "two rows collide on a unique key"));
+                    }
+                }
+                for (index_key, index_id) in &derived.index_keys {
+                    if !source.contains_key(partition, index_key)? {
+                        return Err(failed(
+                            table,
+                            "an index entry is missing for a row; the source index is inconsistent",
+                        ));
+                    }
+                    if writer.contains_key(partition, index_key)? {
+                        return Err(failed(table, "two rows collide on an index key"));
+                    }
+                    *index_counts.entry(*index_id).or_insert(0) += 1;
+                }
+                writer.put(partition, derived.row_key, payload.to_vec())?;
+                for guard in derived.guards {
+                    writer.put(0, guard, derived.owner.clone())?;
+                }
+                for (index_key, _) in derived.index_keys {
+                    writer.put(partition, index_key, Vec::new())?;
+                }
+                row_count += 1;
+                Ok(Visit::Continue)
+            })?;
 
-fn rebuild_table(
-    table: &TableDef,
-    txn: &mut Transaction,
-    partitions: &[PartitionId],
-) -> Result<(), DbError> {
-    let row_start = key_codec::row_prefix(table.id);
-    let row_end = key_codec::row_prefix_end(table.id);
-    let mut guards: BTreeMap<Vec<u8>, Vec<u8>> = BTreeMap::new();
-    for &partition in partitions {
-        let mut rows = BTreeMap::new();
-        let mut entries = BTreeSet::new();
-        let stored_rows = txn.scan(partition, &row_start, &row_end)?;
-        for (_, payload) in &stored_rows {
-            let values = key_codec::decode_row(payload)?;
-            if values.len() != table.columns.len() {
-                return Err(failed(table, "a row does not match the column count"));
-            }
-            let (row_key, index_keys) = row_and_index_keys(table, &values)?;
-            let owner = encode_guard_owner(partition, 0, &row_key[5..]);
-            for guard in constraint_guard_keys(table, &values)? {
-                if guards.insert(guard, owner.clone()).is_some() {
-                    return Err(failed(table, "two rows collide on a unique key"));
+            for index in table.physical_indexes() {
+                let (start, end) = key_codec::index_range(table.id, index.id);
+                let mut stored = 0u64;
+                source.scan_visit(partition, &start, &end, &mut |_key, _value| {
+                    stored += 1;
+                    Ok(Visit::Continue)
+                })?;
+                let derived = index_counts.get(&index.id).copied().unwrap_or(0);
+                if stored != derived {
+                    return Err(failed(
+                        table,
+                        "index entries do not match the rows; the source index is inconsistent",
+                    ));
                 }
             }
-            entries.extend(index_keys.into_iter().map(|(key, _)| key));
-            if rows.insert(row_key, payload.clone()).is_some() {
-                return Err(failed(table, "two rows collide on the primary key"));
-            }
         }
-        let mut stored_entries = Vec::new();
-        for index in table.physical_indexes() {
-            let (start, end) = key_codec::index_range(table.id, index.id);
-            stored_entries.extend(txn.scan(partition, &start, &end)?.into_iter().map(|e| e.0));
-        }
-        if stored_entries.len() != entries.len() {
-            return Err(failed(table, "index entries do not match the rows"));
-        }
-        for (key, _) in stored_rows {
-            txn.delete(partition, key);
-        }
-        for key in stored_entries {
-            txn.delete(partition, key);
-        }
-        for (key, payload) in rows {
-            txn.put(partition, key, payload);
-        }
-        for key in entries {
-            txn.put(partition, key, Vec::new());
-        }
-    }
-    // Guards of retired owners are reclaimable debt and are not carried over.
-    for (start, end) in [
-        primary_key_guard_range(table.id),
-        all_unique_index_guard_range(table.id),
-    ] {
-        for (key, _) in txn.scan(0, &start, &end)? {
-            txn.delete(0, key);
-        }
-    }
-    for (key, owner) in guards {
-        txn.put(0, key, owner);
     }
     Ok(())
 }
 
-/// Open the persistent store at `path`, which must already exist.
+fn verify_table_partition(
+    table: &TableDef,
+    partition: PartitionId,
+    source: &Transaction,
+    dest: &Transaction,
+    index_counts: &mut BTreeMap<u32, u64>,
+) -> Result<(u64, u64), DbError> {
+    let mut source_rows = 0u64;
+    let mut expected_guards = 0u64;
+    scan_rows(source, table, partition, &mut |_key, payload| {
+        let values = key_codec::decode_row(payload)
+            .map_err(|error| failed(table, &format!("source row payload: {error}")))?;
+        let derived = derive_row(table, partition, &values)?;
+        let stored = dest
+            .get(partition, &derived.row_key)?
+            .ok_or_else(|| failed(table, "a row is missing from the copy"))?;
+        let copy_values = key_codec::decode_row(&stored)
+            .map_err(|error| failed(table, &format!("copy row payload: {error}")))?;
+        if copy_values != values {
+            return Err(failed(table, "a logical row differs in the copy"));
+        }
+        for guard in &derived.guards {
+            match dest.get(0, guard)? {
+                Some(owner) if owner == derived.owner => {}
+                Some(_) => return Err(failed(table, "a constraint guard owner differs in the copy")),
+                None => return Err(failed(table, "a constraint guard is missing from the copy")),
+            }
+            expected_guards += 1;
+        }
+        for (index_key, index_id) in &derived.index_keys {
+            if !dest.contains_key(partition, index_key)? {
+                return Err(failed(table, "an index entry is missing from the copy"));
+            }
+            *index_counts.entry(*index_id).or_insert(0) += 1;
+        }
+        source_rows += 1;
+        Ok(Visit::Continue)
+    })?;
+
+    let mut dest_rows = 0u64;
+    scan_rows(dest, table, partition, &mut |_key, _value| {
+        dest_rows += 1;
+        Ok(Visit::Continue)
+    })?;
+    if dest_rows != source_rows {
+        return Err(failed(
+            table,
+            "the copy holds a different number of rows than the source",
+        ));
+    }
+    for index in table.physical_indexes() {
+        let (start, end) = key_codec::index_range(table.id, index.id);
+        let mut stored = 0u64;
+        dest.scan_visit(partition, &start, &end, &mut |_key, _value| {
+            stored += 1;
+            Ok(Visit::Continue)
+        })?;
+        let expected = index_counts.get(&index.id).copied().unwrap_or(0);
+        if stored != expected {
+            return Err(failed(
+                table,
+                "the copy holds a different number of index entries than the rows derive",
+            ));
+        }
+    }
+    Ok((source_rows, expected_guards))
+}
+
+fn verify_copy_with_state(
+    catalog: &CatalogState,
+    source: &Transaction,
+    dest: &Storage,
+    partitions: &[PartitionId],
+) -> Result<(), DbError> {
+    let dest_txn = dest.begin()?;
+    for table in catalog.tables() {
+        let mut index_counts: BTreeMap<u32, u64> = table
+            .physical_indexes()
+            .map(|index| (index.id, 0))
+            .collect();
+        let mut expected_guards = 0u64;
+        for &partition in partitions {
+            let (_, guards) = verify_table_partition(
+                table,
+                partition,
+                source,
+                &dest_txn,
+                &mut index_counts,
+            )?;
+            expected_guards += guards;
+        }
+        let mut stored_guards = 0u64;
+        for (start, end) in [
+            primary_key_guard_range(table.id),
+            all_unique_index_guard_range(table.id),
+        ] {
+            dest_txn.scan_visit(0, &start, &end, &mut |_key, _value| {
+                stored_guards += 1;
+                Ok(Visit::Continue)
+            })?;
+        }
+        if stored_guards != expected_guards {
+            return Err(failed(
+                table,
+                "the copy holds a different number of constraint guards than the rows derive",
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Re-verify an already closed and reopened destination against its source.
 #[cfg(feature = "redb")]
-fn open_existing(path: &std::path::Path) -> Result<Storage, DbError> {
+fn verify_reopened_copy(source: &Storage, dest: &Storage) -> Result<(), DbError> {
+    let partitions = source.live_partition_ids()?;
+    let source_txn = source.begin()?;
+    let state = Catalog::read_state(&source_txn)?;
+    verify_copy_with_state(&state, &source_txn, dest, &partitions)
+}
+
+// ---------------------------------------------------------------------------
+// Non-mutating directory handling
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, PartialEq, Eq)]
+struct EntryMeta {
+    rel: PathBuf,
+    is_dir: bool,
+    len: u64,
+    modified: Option<SystemTime>,
+}
+
+fn collect_entries(root: &Path, dir: &Path, out: &mut Vec<EntryMeta>) -> Result<(), DbError> {
+    let mut children: Vec<_> = fs::read_dir(dir)?.collect::<Result<Vec<_>, _>>()?;
+    children.sort_by_key(|entry| entry.file_name());
+    for child in children {
+        let path = child.path();
+        let metadata = fs::symlink_metadata(&path)?;
+        let file_type = metadata.file_type();
+        if file_type.is_symlink() {
+            return Err(DbError::Storage(format!(
+                "database directory contains a symbolic link: {}",
+                path.display()
+            )));
+        }
+        if !file_type.is_dir() && !file_type.is_file() {
+            return Err(DbError::Storage(format!(
+                "database directory contains an unsupported file type: {}",
+                path.display()
+            )));
+        }
+        let rel = path
+            .strip_prefix(root)
+            .map_err(|_| DbError::Storage("database entry escaped its root".into()))?
+            .to_path_buf();
+        if !file_type.is_dir() {
+            out.push(EntryMeta {
+                rel: rel.clone(),
+                is_dir: false,
+                len: metadata.len(),
+                modified: metadata.modified().ok(),
+            });
+        } else {
+            collect_entries(root, &path, out)?;
+        }
+    }
+    Ok(())
+}
+
+fn source_entries(source: &Path) -> Result<Vec<EntryMeta>, DbError> {
+    let metadata = fs::symlink_metadata(source)?;
+    if !metadata.is_dir() || metadata.file_type().is_symlink() {
+        return Err(DbError::Storage(format!(
+            "database source {} is not a directory",
+            source.display()
+        )));
+    }
+    if !source.join("meta.redb").is_file() {
+        return Err(DbError::Storage(format!(
+            "no database at {}",
+            source.display()
+        )));
+    }
+    let mut entries = Vec::new();
+    collect_entries(source, source, &mut entries)?;
+    entries.sort_by(|left, right| left.rel.cmp(&right.rel));
+    Ok(entries)
+}
+
+fn unique_staging_dir(prefix: &str, parent: &Path) -> Result<PathBuf, DbError> {
+    for _ in 0..64 {
+        let id = NEXT_STAGING.fetch_add(1, Ordering::Relaxed);
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_err(|_| DbError::Storage("system clock is before the Unix epoch".into()))?
+            .as_nanos();
+        let path = parent.join(format!(
+            "{prefix}-{}-{}-{id}",
+            std::process::id(),
+            nanos
+        ));
+        match fs::create_dir(&path) {
+            Ok(()) => return Ok(path),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Err(DbError::Storage(
+        "could not allocate a fresh staging directory".into(),
+    ))
+}
+
+struct OwnedDir {
+    path: PathBuf,
+    remove_on_drop: bool,
+}
+
+impl OwnedDir {
+    fn new(path: PathBuf) -> Self {
+        Self {
+            path,
+            remove_on_drop: true,
+        }
+    }
+
+    fn keep(mut self) {
+        self.remove_on_drop = false;
+    }
+}
+
+impl Drop for OwnedDir {
+    fn drop(&mut self) {
+        if self.remove_on_drop {
+            let _ = fs::remove_dir_all(&self.path);
+        }
+    }
+}
+
+fn copy_file_bounded(source: &Path, target: &Path) -> Result<(), DbError> {
+    if let Some(parent) = target.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let mut input = File::open(source)?;
+    let mut output = File::create(target)?;
+    let mut buffer = [0u8; 64 * 1024];
+    loop {
+        let read = input.read(&mut buffer)?;
+        if read == 0 {
+            break;
+        }
+        output.write_all(&buffer[..read])?;
+    }
+    output.flush()?;
+    Ok(())
+}
+
+/// Copy the complete source directory into a fresh isolated staging directory
+/// after pinning its file list and metadata. The source is only ever read.
+fn snapshot_source(source: &Path, label: &str) -> Result<(OwnedDir, PathBuf), DbError> {
+    let entries = source_entries(source)?;
+    let staging_root = unique_staging_dir(label, &std::env::temp_dir())?;
+    let guard = OwnedDir::new(staging_root);
+    for entry in &entries {
+        let from = source.join(&entry.rel);
+        let to = guard.path.join(&entry.rel);
+        copy_file_bounded(&from, &to)?;
+    }
+    let after = source_entries(source)?;
+    if after != entries {
+        return Err(DbError::Storage(format!(
+            "database source {} changed while it was being snapshotted; stop writers and retry",
+            source.display()
+        )));
+    }
+    let snapshot = guard.path.clone();
+    Ok((guard, snapshot))
+}
+
+fn canonicalize_path(path: &Path) -> Result<PathBuf, DbError> {
+    fs::canonicalize(path).map_err(|error| {
+        DbError::Storage(format!(
+            "cannot resolve database path {}: {error}",
+            path.display()
+        ))
+    })
+}
+
+fn canonicalize_future_path(path: &Path) -> Result<PathBuf, DbError> {
+    match fs::canonicalize(path) {
+        Ok(resolved) => Ok(resolved),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            let Some(name) = path.file_name() else {
+                return Err(DbError::Storage(
+                    "upgrade destination has no name".into(),
+                ));
+            };
+            let parent = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+            let parent = canonicalize_path(parent)?;
+            Ok(parent.join(name))
+        }
+        Err(error) => Err(error.into()),
+    }
+}
+
+/// Validate a directory destination and report whether an empty directory
+/// already occupies it. Aliases of the source, symlinks, non-directories and
+/// non-empty directories are rejected.
+fn validate_destination(source: &Path, dest: &Path) -> Result<bool, DbError> {
+    let source_canon = canonicalize_path(source)?;
+    match fs::symlink_metadata(dest) {
+        Ok(metadata) => {
+            if metadata.file_type().is_symlink() {
+                return Err(DbError::Storage(format!(
+                    "upgrade destination {} is a symbolic link",
+                    dest.display()
+                )));
+            }
+            if !metadata.is_dir() {
+                return Err(DbError::Storage(format!(
+                    "upgrade destination {} is not a directory",
+                    dest.display()
+                )));
+            }
+            if fs::read_dir(dest)?.next().is_some() {
+                return Err(DbError::Storage(format!(
+                    "upgrade destination {} is not empty",
+                    dest.display()
+                )));
+            }
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
+    }
+    let dest_canon = canonicalize_future_path(dest)?;
+    if dest_canon == source_canon
+        || dest_canon.starts_with(&source_canon)
+        || source_canon.starts_with(&dest_canon)
+    {
+        return Err(DbError::Storage(format!(
+            "upgrade destination {} aliases or contains the source",
+            dest.display()
+        )));
+    }
+    if let Some(name) = dest.file_name() {
+        let mut partial_name = name.to_os_string();
+        partial_name.push(".upgrade-partial");
+        let partial = dest.with_file_name(partial_name);
+        let partial_canon = canonicalize_future_path(&partial)?;
+        if partial_canon == source_canon
+            || partial_canon == dest_canon
+            || partial_canon.starts_with(&source_canon)
+        {
+            return Err(DbError::Storage(format!(
+                "upgrade staging path {} aliases the source",
+                partial.display()
+            )));
+        }
+    }
+    Ok(dest.exists())
+}
+
+#[cfg(feature = "redb")]
+fn open_snapshot(path: &Path) -> Result<Storage, DbError> {
     if !path.join("meta.redb").is_file() {
         return Err(DbError::Storage(format!(
             "no database at {}",
@@ -116,70 +558,103 @@ fn open_existing(path: &std::path::Path) -> Result<Storage, DbError> {
     Storage::redb(path)
 }
 
+/// Inspect the catalog at `path` without mutating the source directory.
+///
+/// The source is snapshotted into an isolated staging directory; redb recovery
+/// and any format bookkeeping run only on that private copy.
 #[cfg(feature = "redb")]
-pub fn inspect_database_directory(path: &std::path::Path) -> Result<CatalogInspection, DbError> {
-    let storage = open_existing(path)?;
+pub fn inspect_database_directory(path: &Path) -> Result<CatalogInspection, DbError> {
+    let source = canonicalize_path(path)?;
+    let (_snapshot_guard, snapshot) = snapshot_source(&source, "trixdb-inspect")?;
+    let storage = open_snapshot(&snapshot)?;
     let report = trixdb_catalog::inspect_catalog(&storage);
-    storage.close()?;
+    let closed = storage.close();
+    closed?;
     report
 }
 
 /// Upgrade the database directory `source` into the new directory `dest`.
 ///
-/// The copy is built beside `dest` and renamed into place only after it has
-/// been verified, closed, reopened and loaded, so `dest` is never partial. A
-/// leftover from an interrupted upgrade is reported, not reused.
+/// The source is snapshotted into an isolated staging directory and never
+/// opened for writing. The copy is built in an exclusively created staging
+/// directory beside `dest` and renamed into place only after it has been
+/// verified, closed, reopened, verified again and loaded, so `dest` is never
+/// partial. A leftover from an interrupted upgrade is reported, not reused.
 #[cfg(feature = "redb")]
 pub fn upgrade_database_directory(
-    source: &std::path::Path,
-    dest: &std::path::Path,
+    source: &Path,
+    dest: &Path,
 ) -> Result<CatalogInspection, DbError> {
     let Some(name) = dest.file_name() else {
         return Err(DbError::Storage("upgrade destination has no name".into()));
     };
+    let source = canonicalize_path(source)?;
+    let dest_existed_empty = validate_destination(&source, dest)?;
     let mut partial_name = name.to_os_string();
     partial_name.push(".upgrade-partial");
     let partial = dest.with_file_name(partial_name);
-    if dest.exists() {
-        return Err(DbError::Storage(format!(
-            "upgrade destination {} already exists",
-            dest.display()
-        )));
+    // Exclusive creation is the ownership claim: an existing path is never
+    // cleaned or reused.
+    match fs::create_dir(&partial) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+            return Err(DbError::Storage(format!(
+                "an incomplete upgrade copy exists at {}; remove it and retry",
+                partial.display()
+            )));
+        }
+        Err(error) => return Err(error.into()),
     }
-    if partial.exists() {
-        return Err(DbError::Storage(format!(
-            "an incomplete upgrade copy exists at {}; remove it and retry",
-            partial.display()
-        )));
-    }
-    let from = open_existing(source)?;
+    let partial_guard = OwnedDir::new(partial.clone());
+
+    let (_snapshot_guard, snapshot) = snapshot_source(&source, "trixdb-upgrade-snapshot")?;
+    let from = open_snapshot(&snapshot)?;
     let built = build_copy(&from, &partial);
     let closed = from.close();
     let report = match built.and_then(|report| closed.map(|()| report)) {
         Ok(report) => report,
-        Err(error) => {
-            // Best effort: a leftover is detected by the next attempt.
-            let _ = std::fs::remove_dir_all(&partial);
-            return Err(error);
-        }
+        Err(error) => return Err(error),
     };
-    std::fs::rename(&partial, dest)?;
+
+    if dest_existed_empty {
+        // Publish over an empty directory only after proving it is still
+        // empty and is still a real directory.
+        let metadata = fs::symlink_metadata(dest)?;
+        if metadata.file_type().is_symlink() || !metadata.is_dir() {
+            return Err(DbError::Storage(format!(
+                "upgrade destination {} changed during the upgrade",
+                dest.display()
+            )));
+        }
+        if fs::read_dir(dest)?.next().is_some() {
+            return Err(DbError::Storage(format!(
+                "upgrade destination {} became non-empty during the upgrade",
+                dest.display()
+            )));
+        }
+        fs::remove_dir(dest)?;
+    }
+    fs::rename(&partial, dest)?;
+    partial_guard.keep();
     Ok(report)
 }
 
 #[cfg(feature = "redb")]
 fn build_copy(
     source: &Storage,
-    partial: &std::path::Path,
+    partial: &Path,
 ) -> Result<CatalogInspection, DbError> {
     let target = Storage::redb(partial)?;
     let report = upgrade_database_catalog(source, &target);
-    target.close()?;
+    let close_target = target.close();
     let report = report?;
+    close_target?;
     // The files, not the handles just used, are what gets published.
     let reopened = Storage::redb(partial)?;
-    let loaded = trixdb_catalog::Catalog::load(&reopened).map(drop);
-    reopened.close()?;
-    loaded?;
+    let loaded = Catalog::load(&reopened).map(drop);
+    let verified = loaded.and_then(|()| verify_reopened_copy(source, &reopened));
+    let closed = reopened.close();
+    verified?;
+    closed?;
     Ok(report)
 }

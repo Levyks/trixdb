@@ -123,3 +123,22 @@ fn upgrade_refuses_inconsistent_sources_and_occupied_destinations() {
     let occupied = legacy_store(true);
     assert!(upgrade_database_catalog(&source, &occupied).is_err());
 }
+
+#[test]
+fn same_count_index_corruption_is_detected() {
+    let source = legacy_store(true);
+    // Replace the one correct index entry with an unrelated key of the same
+    // count, so cardinality alone cannot detect the corruption.
+    let mut cleanup = source.begin().unwrap();
+    let id = [Value::Int64(7)];
+    let correct = key_codec::index_key(1, 1, &[Value::Varchar("a".into())], &[false], &id);
+    let wrong = key_codec::index_key(1, 1, &[Value::Varchar("b".into())], &[false], &id);
+    cleanup.delete(0, correct);
+    cleanup.put(0, wrong, Vec::new());
+    cleanup.commit().unwrap();
+
+    let dest = Storage::in_memory().unwrap();
+    let error = upgrade_database_catalog(&source, &dest).err().expect("corrupt index must fail");
+    assert!(error.to_string().contains("index"), "{error}");
+    assert!(inspect_catalog(&dest).unwrap().incomplete_copy);
+}

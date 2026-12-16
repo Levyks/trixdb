@@ -27,5 +27,5 @@ pub use relation::{
 pub use statistics::{COMMON_VALUES, ColumnStats, StatisticsStore, TableStats};
 pub use upgrade::{
     CATALOG_MAJOR, CATALOG_MINOR, CatalogHeader, CatalogInspection, FeatureBits, inspect_catalog,
-    tag_registry, upgrade_catalog_copy,
+    tag_registry, upgrade_catalog_copy, UpgradeWriter,
 };

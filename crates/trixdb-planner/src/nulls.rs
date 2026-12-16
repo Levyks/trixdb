@@ -40,9 +40,12 @@ fn null_result<'a>(expr: impl Into<ExprRef<'a>>, is_null: &dyn Fn(usize) -> bool
             // Oracle concatenation reads NULL as the empty string.
             BinaryOp::StringConcat => false,
         },
+        // BETWEEN is xpr >= low AND expr <= high. It is NULL when the
+        // operand is NULL (both comparisons are NULL) or when both bounds are
+        // NULL (both comparisons are NULL).
         ExprKind::Between {
             expr, low, high, ..
-        } => inner(expr) || inner(low) || inner(high),
+        } => inner(expr) || (inner(low) && inner(high)),
         ExprKind::Like { expr, pattern, .. } => inner(expr) || inner(pattern),
         ExprKind::InList { expr, list, .. } => !list.is_empty() && inner(expr),
         ExprKind::Scalar { func, args } => {
@@ -81,6 +84,20 @@ pub fn rejects_nulls<'a>(
             negated: false,
             ..
         } => null_result(expr, is_null),
+        // For non-negated BETWEEN a NULL in any operand makes at least one
+        // comparison UNKNOWN, and UNKNOWN AND anything is never TRUE.
+        // Negated BETWEEN is handled only through null_result above: a single
+        // NULL bound can leave BETWEEN FALSE, which makes NOT BETWEEN TRUE.
+        ExprKind::Between {
+            expr,
+            negated: false,
+            low,
+            high,
+        } => {
+            null_result(expr, is_null)
+                || null_result(low, is_null)
+                || null_result(high, is_null)
+        }
         _ => false,
     }
 }
@@ -182,5 +199,30 @@ mod tests {
                 Box::new(binary(column(0), BinaryOp::Eq, one())),
             ));
         assert!(!rejects_nulls(&negated, &second));
+    }
+
+    #[test]
+    fn between_null_rejection_matches_sql_and_for_not() {
+        let second = |index: usize| index == 1;
+        // expr >= NULL makes the non-negated BETWEEN never TRUE.
+        let low_null = BoundExpr::between(column(0), false, column(1), one());
+        assert!(rejects_nulls(&low_null, &second));
+        // NOT BETWEEN can be TRUE when the upper comparison is FALSE.
+        let low_null_not = BoundExpr::between(column(0), true, column(1), one());
+        assert!(!rejects_nulls(&low_null_not, &second));
+        // A NULL operand makes both comparisons NULL, hence NOT BETWEEN NULL.
+        let value_null = BoundExpr::between(column(1), true, column(0), one());
+        assert!(rejects_nulls(&value_null, &second));
+        // Both bounds NULL also yields NULL through AND.
+        let bounds_null = BoundExpr::between(
+            column(0),
+            true,
+            column(1),
+            column(1),
+        );
+        assert!(rejects_nulls(&bounds_null, &second));
+        // Non-negated BETWEEN with either bound NULL cannot be TRUE.
+        let high_null = BoundExpr::between(column(0), false, one(), column(1));
+        assert!(rejects_nulls(&high_null, &second));
     }
 }

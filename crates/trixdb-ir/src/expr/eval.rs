@@ -113,12 +113,16 @@ impl<'a> ExprRef<'a> {
                 let value = expr.eval_ref_ctx(row, ctx)?;
                 let low = low.eval_ref_ctx(row, ctx)?;
                 let high = high.eval_ref_ctx(row, ctx)?;
-                let lower = compare_in_domain(domain.as_ref(), &value, &low)?;
-                let upper = compare_in_domain(domain.as_ref(), &value, &high)?;
+                let lower = compare_in_domain(domain.as_ref(), &value, &low)?
+                    .map(|ordering| ordering != std::cmp::Ordering::Less);
+                let upper = compare_in_domain(domain.as_ref(), &value, &high)?
+                    .map(|ordering| ordering != std::cmp::Ordering::Greater);
+                // BETWEEN is the SQL AND of its two comparisons: FALSE
+                // dominates UNKNOWN, so a false bound still decides the
+                // result when the other bound is NULL.
                 let result = match (lower, upper) {
-                    (Some(lo), Some(hi)) => {
-                        Some(lo != std::cmp::Ordering::Less && hi != std::cmp::Ordering::Greater)
-                    }
+                    (Some(false), _) | (_, Some(false)) => Some(false),
+                    (Some(true), Some(true)) => Some(true),
                     _ => None,
                 };
                 Ok(match result {
@@ -740,4 +744,84 @@ pub fn materialize_sequence_refs<'a>(
         }
         _ => expr.try_rebuild(m)?,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn between_uses_sql_and_semantics_for_null_bounds() {
+        use trixdb_core::Value::{Bool, Int64, Null};
+        let cases = [
+            (Int64(10), false, Some(false)),
+            (Int64(10), true, Some(true)),
+            (Null, false, None),
+            (Null, true, None),
+            (Int64(10), false, Some(false)),
+        ];
+        for (value, negated, expected) in cases {
+            let got = BoundExpr::between(
+                BoundExpr::literal(value.clone()),
+                negated,
+                BoundExpr::literal(Value::Null),
+                BoundExpr::literal(Int64(5)),
+            )
+            .eval(&Row::new(vec![]))
+            .unwrap();
+            assert_eq!(
+                got,
+                expected.map_or(Null, Bool),
+                "value={value:?} negated={negated}"
+            );
+        }
+        // One true bound and one NULL bound is UNKNOWN, and a false bound
+        // dominates UNKNOWN.
+        let low_null = BoundExpr::between(
+            BoundExpr::literal(Int64(10)),
+            false,
+            BoundExpr::literal(Null),
+            BoundExpr::literal(Int64(20)),
+        )
+        .eval(&Row::new(vec![]))
+        .unwrap();
+        assert_eq!(low_null, Null);
+        let high_false = BoundExpr::between(
+            BoundExpr::literal(Int64(10)),
+            false,
+            BoundExpr::literal(Null),
+            BoundExpr::literal(Int64(5)),
+        )
+        .eval(&Row::new(vec![]))
+        .unwrap();
+        assert_eq!(high_false, Bool(false));
+        let high_false_not = BoundExpr::between(
+            BoundExpr::literal(Int64(10)),
+            true,
+            BoundExpr::literal(Null),
+            BoundExpr::literal(Int64(5)),
+        )
+        .eval(&Row::new(vec![]))
+        .unwrap();
+        assert_eq!(high_false_not, Bool(true));
+    }
+
+    #[test]
+    fn between_has_one_evaluation_of_the_operand() {
+        // A bind slot read twice would be observable only through a stateful
+        // evaluator; assert the node shape keeps one child for the operand
+        // and the expression arena evaluates it once per call.
+        let expr = BoundExpr::between(
+            BoundExpr::literal(Value::Int64(10)),
+            false,
+            BoundExpr::literal(Value::Int64(1)),
+            BoundExpr::literal(Value::Int64(20)),
+        );
+        let children = child_exprs(expr.as_ref());
+        assert_eq!(children.len(), 3);
+        assert_eq!(
+            expr.eval(&Row::new(vec![])).unwrap(),
+            Value::Bool(true)
+        );
+    }
 }
