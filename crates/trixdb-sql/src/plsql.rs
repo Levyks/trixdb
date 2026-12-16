@@ -57,37 +57,6 @@ pub fn call_statement_as_block(sql: &str) -> Option<String> {
     Some(format!("BEGIN {call}; END;"))
 }
 
-/// MySQL `CALL [schema.]name[(args)]` as the block that runs the same call,
-/// with the catalog key of the callee. Arguments are read as PL/SQL
-/// expressions. `None` for any other statement or name.
-pub(crate) fn mysql_call_as_block(sql: &str) -> Option<(String, String)> {
-    let rest = trixdb_core::sqltext::skip_leading_comments(sql).trim_end();
-    let rest = rest.trim_end_matches(';').trim_end();
-    let word_end = rest.find(char::is_whitespace)?;
-    if !rest[..word_end].eq_ignore_ascii_case("CALL") {
-        return None;
-    }
-    let call = rest[word_end..].trim_start();
-    let name_end = call
-        .find(|c: char| c == '(' || c.is_whitespace())
-        .unwrap_or(call.len());
-    let mut parts = Vec::new();
-    for part in call[..name_end].split('.') {
-        let part = part.trim_matches('`');
-        let plain = !part.is_empty()
-            && part
-                .chars()
-                .all(|c| c.is_alphanumeric() || matches!(c, '_' | '$' | '#'));
-        if !plain {
-            return None;
-        }
-        parts.push(part.to_uppercase());
-    }
-    let name = parts.join(".");
-    let block = format!("BEGIN {name}{}; END;", &call[name_end..]);
-    Some((block, name))
-}
-
 /// The name `CALL name(args)` or `EXEC name(args)` calls, as the catalog keys
 /// it (unquoted parts upper-cased, quoted parts as written), or `None` when
 /// `sql` is neither form or names nothing.

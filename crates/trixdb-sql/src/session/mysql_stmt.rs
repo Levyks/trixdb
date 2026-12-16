@@ -1,36 +1,16 @@
-//! MySQL session statements: `SET`, `USE`, `SHOW DATABASES` and `DESCRIBE`.
+//! Running MySQL session statements.
 //!
-//! They read or change session state rather than data, so they are parsed
-//! with `sqlparser` and answered here instead of going through the planner.
+//! They read or change session state rather than data, so they are answered
+//! here instead of going through the planner. The MySQL frontend owns their
+//! grammar.
 
-use sqlparser::ast::{
-    Expr, ObjectName, SelectItem, Set, SetExpr, ShowStatementIn, ShowStatementInClause,
-    ShowStatementOptions, Statement, Use,
-};
-use sqlparser::dialect::MySqlDialect;
-use sqlparser::parser::Parser;
+use sqlparser::ast::{Expr, ObjectName};
 use trixdb_core::{ColumnMeta, DataType, DbError, Row, Value};
+use trixdb_dialect_mysql::session::{SessionCommand, like_matches, session_command, value_query};
 
 use super::{AdmissionEvent, Session};
 use crate::parser::ParsedStatement;
 use crate::prepared::{Execution, Outcome, QueryCursor, SessionStatus};
-
-fn first_keyword(sql: &str) -> String {
-    sql.trim_start()
-        .chars()
-        .take_while(char::is_ascii_alphabetic)
-        .collect::<String>()
-        .to_ascii_uppercase()
-}
-
-fn name_text(name: &ObjectName) -> String {
-    name.0
-        .iter()
-        .filter_map(|part| part.as_ident())
-        .map(|ident| ident.value.clone())
-        .collect::<Vec<_>>()
-        .join(".")
-}
 
 impl Session {
     /// Run `sql` when it is a MySQL session statement; `None` otherwise.
@@ -38,147 +18,62 @@ impl Session {
         &mut self,
         sql: &str,
     ) -> Result<Option<Execution>, DbError> {
-        let keyword = first_keyword(sql);
-        let database_ddl = matches!(keyword.as_str(), "CREATE" | "DROP") && {
-            let mut words = sql.split_whitespace().skip(1);
-            matches!(
-                words.next().map(str::to_ascii_uppercase).as_deref(),
-                Some("DATABASE" | "SCHEMA")
-            )
-        };
-        if !database_ddl
-            && !matches!(keyword.as_str(), "SET" | "USE" | "DESCRIBE" | "DESC" | "SHOW")
-        {
-            return Ok(None);
-        }
-        let Ok(mut statements) = Parser::parse_sql(&MySqlDialect {}, sql) else {
+        let Some(command) = session_command(sql) else {
             return Ok(None);
         };
-        if statements.len() != 1 {
-            return Ok(None);
-        }
-        let statement = statements.remove(0);
-        // These run before the statement driver's identity gate. `SET
-        // autocommit` is not handled here: it continues to the driver, whose
-        // commit applies the same rule.
-        let is_autocommit = matches!(&statement, Statement::Set(Set::SingleAssignment { variable, .. })
-            if name_text(variable).eq_ignore_ascii_case("autocommit"));
-        if !is_autocommit {
-            self.require_live_identity()?;
-        }
-        match statement {
-            Statement::Set(Set::SingleAssignment {
-                variable, values, ..
-            }) => {
-                let name = name_text(&variable);
-                if name.eq_ignore_ascii_case("autocommit") || values.len() != 1 {
-                    return Ok(None);
-                }
-                self.assign_variable(&name, &values[0])?;
-                Ok(Some(self.session_done()))
+        // These run before the statement driver's identity gate.
+        self.require_live_identity()?;
+        let done = match command {
+            SessionCommand::Assign { name, value } => {
+                self.assign_variable(&name, &value)?;
+                self.session_done()
             }
-            Statement::Set(Set::SetNames { .. } | Set::SetNamesDefault {}) => {
+            SessionCommand::SetNames => {
                 for name in ["CHARACTER_SET_CLIENT", "CHARACTER_SET_CONNECTION", "CHARACTER_SET_RESULTS"] {
                     self.language
                         .set_system_variable(name, Value::Varchar("utf8mb4".into()));
                 }
                 self.clear_plan_caches();
-                Ok(Some(self.session_done()))
+                self.session_done()
             }
-            Statement::Use(Use::Object(name) | Use::Database(name) | Use::Schema(name)) => {
-                let schema = crate::ident::object_last_name(&name, trixdb_core::Dialect::MySql)?;
+            SessionCommand::Use(name) => {
+                let schema = crate::ident::object_last_name(&name, self.language.dialect)?;
                 if !self.mysql_database_exists(&schema) {
                     return Err(DbError::UnknownSchema(schema));
                 }
                 self.language.schema = schema;
                 self.clear_plan_caches();
                 self.namespace_ensured = None;
-                Ok(Some(self.session_done()))
+                self.session_done()
             }
-            Statement::ShowDatabases { show_options, .. } => {
-                use sqlparser::ast::{ShowStatementFilter, ShowStatementFilterPosition as At};
-                let pattern: Option<String> = match show_options.filter_position {
-                    Some(At::Infix(ShowStatementFilter::Like(p)) | At::Suffix(ShowStatementFilter::Like(p))) => {
-                        Some(p)
-                    }
-                    _ => None,
-                };
+            SessionCommand::ShowDatabases { pattern } => {
                 let mut names = self.mysql_databases();
                 if let Some(pattern) = pattern.as_deref() {
-                    let re = |p: &str| {
-                        p.chars()
-                            .map(|c| match c {
-                                '%' => ".*".to_string(),
-                                '_' => ".".to_string(),
-                                c => regex_escape(c),
-                            })
-                            .collect::<String>()
-                    };
-                    let pattern = format!("(?i)^{}$", re(pattern));
-                    if let Ok(matcher) = regex::Regex::new(&pattern) {
-                        names.retain(|n| matcher.is_match(n));
-                    }
+                    names.retain(|name| like_matches(pattern, name));
                 }
                 let schema = vec![ColumnMeta::new("Database", DataType::Varchar { max_len: None }, false)];
                 let rows = names
                     .into_iter()
                     .map(|n| Row { values: vec![Value::Varchar(n)] })
                     .collect();
-                Ok(Some(self.session_rows(schema, rows)))
+                self.session_rows(schema, rows)
             }
-            Statement::CreateDatabase { db_name, if_not_exists, .. } => {
-                self.create_database(&db_name, if_not_exists)?;
-                Ok(Some(self.session_done()))
-            }
-            Statement::CreateSchema { schema_name, if_not_exists, .. } => {
-                let name = match &schema_name {
-                    sqlparser::ast::SchemaName::Simple(name) => name.clone(),
-                    other => {
-                        return Err(DbError::Unsupported(format!("CREATE SCHEMA form `{other}`")));
-                    }
-                };
+            SessionCommand::CreateDatabase { name, if_not_exists } => {
                 self.create_database(&name, if_not_exists)?;
-                Ok(Some(self.session_done()))
+                self.session_done()
             }
-            Statement::Drop {
-                object_type: sqlparser::ast::ObjectType::Database | sqlparser::ast::ObjectType::Schema,
-                if_exists,
-                names,
-                ..
-            } => {
-                // One name only, as in MariaDB and MySQL (error 1064). Nothing
-                // has been committed or dropped when this is refused.
-                let [name] = names.as_slice() else {
-                    return Err(DbError::Syntax(
-                        "DROP DATABASE takes exactly one database name".into(),
-                    ));
-                };
-                self.drop_database(name, if_exists)?;
-                Ok(Some(self.session_done()))
+            SessionCommand::DropDatabase { name, if_exists } => {
+                self.drop_database(&name, if_exists)?;
+                self.session_done()
             }
-            Statement::ExplainTable { table_name, .. } => {
-                // DESCRIBE is SHOW COLUMNS: build that statement from the name
-                // as parsed (quoting kept) and run it through the shared driver.
-                let sql = format!("SHOW COLUMNS FROM {table_name}");
-                let show = Statement::ShowColumns {
-                    extended: false,
-                    full: false,
-                    show_options: ShowStatementOptions {
-                        show_in: Some(ShowStatementIn {
-                            clause: ShowStatementInClause::FROM,
-                            parent_type: None,
-                            parent_name: Some(table_name),
-                        }),
-                        starts_with: None,
-                        limit: None,
-                        limit_from: None,
-                        filter_position: None,
-                    },
-                };
-                self.execute_synthetic(ParsedStatement::synthetic(show, &sql)).map(Some)
+            SessionCommand::Describe { statement, sql } => {
+                return self
+                    .execute_synthetic(ParsedStatement::synthetic(*statement, &sql))
+                    .map(Some);
             }
-            _ => Ok(None),
-        }
+            SessionCommand::Refused(error) => return Err(error),
+        };
+        Ok(Some(done))
     }
 
     fn assign_variable(&mut self, name: &str, value: &Expr) -> Result<(), DbError> {
@@ -194,21 +89,9 @@ impl Session {
     }
 
     /// The value of a `SET` expression, found by running the parsed
-    /// expression as the select list of a query. It is never formatted back
-    /// to text and parsed again.
+    /// expression as the select list of a query.
     fn scalar_of(&mut self, expression: &Expr) -> Result<Value, DbError> {
-        let mut probe = Parser::parse_sql(&MySqlDialect {}, "SELECT NULL")
-            .map_err(|error| DbError::Internal(error.to_string()))?;
-        let Some(mut statement) = probe.pop() else {
-            return Err(DbError::Internal("empty SET probe".into()));
-        };
-        if let Statement::Query(query) = &mut statement
-            && let SetExpr::Select(select) = query.body.as_mut()
-        {
-            select.projection = vec![SelectItem::UnnamedExpr(expression.clone())];
-        }
-        // `FROM DUAL` inside a subquery means the same as in any statement.
-        trixdb_dialect_mysql::headings::pin_headings(&mut statement, "");
+        let statement = value_query(expression)?;
         // The text is only the plan-cache key; no statement can be spelled so.
         let key = format!("\u{1}SET {expression}");
         let execution = self.execute_synthetic(ParsedStatement::synthetic(statement, &key))?;
@@ -226,7 +109,7 @@ impl Session {
     /// and it does so even when the statement is then refused or finds the
     /// database in place; a read-only refusal comes first and commits nothing.
     fn create_database(&mut self, name: &ObjectName, if_not_exists: bool) -> Result<(), DbError> {
-        let schema = crate::ident::object_last_name(name, trixdb_core::Dialect::MySql)?;
+        let schema = crate::ident::object_last_name(name, self.language.dialect)?;
         let permit = self.admit(trixdb_frontend_support::classify::Effects::schema())?;
         self.precommit_for_namespace_ddl()?;
         // Existence check and registration happen under exclusive schema
@@ -262,7 +145,7 @@ impl Session {
     /// deletion run under exclusive schema admission on one fresh cut, so a
     /// concurrent CREATE TABLE cannot slip in between.
     fn drop_database(&mut self, name: &ObjectName, if_exists: bool) -> Result<(), DbError> {
-        let schema = crate::ident::object_last_name(name, trixdb_core::Dialect::MySql)?;
+        let schema = crate::ident::object_last_name(name, self.language.dialect)?;
         let permit = self.admit(trixdb_frontend_support::classify::Effects::schema())?;
         self.precommit_for_namespace_ddl()?;
         let admission = self.engine.inner.schema_admission.clone().write_owned();
@@ -347,13 +230,5 @@ impl Session {
             outcome: Outcome::Rows(QueryCursor::from_parts(schema, rows)),
             status: self.session_status(),
         }
-    }
-}
-
-fn regex_escape(c: char) -> String {
-    if c.is_alphanumeric() || c == ' ' {
-        c.to_string()
-    } else {
-        format!("\\{c}")
     }
 }

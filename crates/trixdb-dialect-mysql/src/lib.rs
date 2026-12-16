@@ -13,6 +13,7 @@ pub mod raise;
 pub mod relations;
 pub mod types;
 pub mod statement;
+pub mod session;
 pub mod variables;
 
 use trixdb_core::{Dialect, IsolationLevel};

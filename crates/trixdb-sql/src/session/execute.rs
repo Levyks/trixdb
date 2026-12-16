@@ -504,7 +504,7 @@ impl Session {
         }
         // A stored unit keeps its own language: the MySQL caller only names it.
         if self.language.semantics().session_commands
-            && let Some((block, callee)) = crate::plsql::mysql_call_as_block(sql)
+            && let Some((block, callee)) = trixdb_dialect_mysql::session::call_as_block(sql)
             && self.names_stored_unit(&callee)
         {
             return self.execute_admitted_block(&block, binds, Some(callee));
