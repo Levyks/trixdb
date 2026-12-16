@@ -37,6 +37,8 @@ mod constraint_provenance;
 mod core;
 #[path = "suites/correctness_regressions.rs"]
 mod correctness_regressions;
+#[path = "suites/fuzz_qualification.rs"]
+mod fuzz_qualification;
 #[path = "suites/count_sink.rs"]
 mod count_sink;
 #[path = "suites/creation_context.rs"]

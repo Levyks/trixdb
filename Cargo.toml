@@ -37,7 +37,7 @@ trixdb-executor = { version = "0.1.0", path = "crates/trixdb-executor" }
 trixdb-frontend-support = { version = "0.1.0", path = "crates/trixdb-frontend-support" }
 trixdb-dialect-oracle = { version = "0.1.0", path = "crates/trixdb-dialect-oracle" }
 trixdb-dialect-mysql = { version = "0.1.0", path = "crates/trixdb-dialect-mysql" }
-trixdb-engine = { version = "0.1.0", path = "crates/trixdb-engine" }
+trixdb-engine = { version = "0.1.0", path = "crates/trixdb-engine", default-features = false }
 trixdb-server-tns = { version = "0.1.0", path = "crates/trixdb-server-tns", default-features = false }
 trixdb-server-mysql = { version = "0.1.0", path = "crates/trixdb-server-mysql" }
 tnswire = { version = "0.1.0", path = "../tnswire", default-features = false }
