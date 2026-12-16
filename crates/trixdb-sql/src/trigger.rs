@@ -238,3 +238,9 @@ pub(crate) fn may_fire_on(catalog: &CatalogState, schema: &str, table: &str) -> 
     let index = TriggerIndex::of(catalog);
     !index.unparsed.is_empty() || index.get(schema, table).is_some()
 }
+
+/// Whether the cut holds any trigger at all.
+pub(crate) fn any_triggers(catalog: &CatalogState) -> bool {
+    let index = TriggerIndex::of(catalog);
+    !index.unparsed.is_empty() || !index.by_table.is_empty()
+}

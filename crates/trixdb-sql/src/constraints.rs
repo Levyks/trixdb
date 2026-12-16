@@ -6,6 +6,10 @@
 //! self-referencing inserts and deletes behave correctly. A violation fails
 //! the statement, whose frame the session rolls back.
 //!
+//! This module decides which child rows a removed parent key leaves behind.
+//! The referential actions on them are ordinary writes and are applied by the
+//! statement's mutation pipeline (`dml.rs`), so they fire the child's triggers.
+//!
 //! A child insert and a parent delete write no common physical key, so their
 //! race is carried by commit-time signal keys (see
 //! [`trixdb_storage::SIGNAL_CHECK`]).
@@ -27,8 +31,7 @@ use crate::config::LanguageState;
 use crate::expr::{Binder, BoundExpr};
 use crate::ident::normalize_ident;
 use crate::planner::{object_name_parts, resolve_schema_name};
-use crate::rowstore::{partitions_for_scan, scan_table_rows};
-use trixdb_executor::publish_visible_row as write_row_and_indexes_visible;
+use crate::rowstore::{LocatedRow, partitions_for_scan, scan_table_rows};
 
 /// Signal namespace: a child row referencing this parent key was written.
 const CHILD_ADDED: u8 = b'C';
@@ -38,7 +41,7 @@ const PARENT_REMOVED: u8 = b'P';
 
 /// The foreign key `key` of `child`, with display names taken from the
 /// pinned table definitions at the point of detection.
-fn fk_ref(child: &TableDef, parent: &TableDef, key: &ForeignKeyDef) -> Box<ForeignKeyRef> {
+pub(crate) fn fk_ref(child: &TableDef, parent: &TableDef, key: &ForeignKeyDef) -> Box<ForeignKeyRef> {
     let names = |table: &TableDef, slots: &[usize]| {
         slots
             .iter()
@@ -291,8 +294,21 @@ fn foreign_key(
 }
 
 type ReferencingKeys = Vec<(Arc<TableDef>, ForeignKeyDef)>;
-/// A table and the old images of its rows that a referential action changed.
-type Released = Option<(TableDef, Vec<Vec<Value>>)>;
+
+/// Old images of the rows whose referenced keys a write may have taken away.
+/// A deleted key runs the foreign key's `ON DELETE` rule; a key an update
+/// replaced may not have children at all.
+#[derive(Default)]
+pub(crate) struct Removed {
+    pub(crate) deleted: Vec<Vec<Value>>,
+    pub(crate) replaced: Vec<Vec<Value>>,
+}
+
+impl Removed {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.deleted.is_empty() && self.replaced.is_empty()
+    }
+}
 
 /// Tables holding a foreign key that references `parent`, one entry per key.
 pub(crate) fn referencing(
@@ -416,15 +432,15 @@ fn evaluate_checks(table: &TableDef, checks: &[BoundCheck], row: &[Value]) -> Re
 }
 
 /// Constraint work of one DML statement against one table. CHECK constraints
-/// apply as each row is written; referential constraints apply in
-/// [`Statement::finish`].
+/// apply as each row is written; referential constraints apply when the
+/// statement's writer finishes.
 pub(crate) struct Statement<'a> {
     catalog: &'a CatalogState,
     table: TableDef,
     checks: Vec<BoundCheck>,
     referenced_by: Vec<(Arc<TableDef>, ForeignKeyDef)>,
     written: Vec<Vec<Value>>,
-    removed: Vec<Vec<Value>>,
+    removed: Removed,
 }
 
 impl<'a> Statement<'a> {
@@ -435,7 +451,7 @@ impl<'a> Statement<'a> {
             referenced_by: referencing(catalog, table),
             table: table.clone(),
             written: Vec::new(),
-            removed: Vec::new(),
+            removed: Removed::default(),
         })
     }
 
@@ -448,40 +464,29 @@ impl<'a> Statement<'a> {
         Ok(())
     }
 
-    /// A deleted row or the old image of an updated row.
+    /// A deleted row.
     pub(crate) fn row_removed(&mut self, row: &[Value]) {
         if !self.referenced_by.is_empty() {
-            self.removed.push(row.to_vec());
+            self.removed.deleted.push(row.to_vec());
         }
     }
 
-    /// Apply the referential constraints to the rows recorded so far and
-    /// reset, so an array insert can finish each of its rows.
-    pub(crate) fn finish(
-        &mut self,
-        txn: &mut Transaction,
-        cancel: &Cancel,
-    ) -> Result<(), DbError> {
-        verify_parents(txn, self.catalog, &self.table, &std::mem::take(&mut self.written))?;
-        if self.removed.is_empty() {
-            return Ok(());
+    /// The old image of an updated row.
+    pub(crate) fn row_replaced(&mut self, row: &[Value]) {
+        if !self.referenced_by.is_empty() {
+            self.removed.replaced.push(row.to_vec());
         }
-        // Removed parent keys, including those removed by cascades.
-        let mut pending = vec![(self.table.clone(), std::mem::take(&mut self.removed))];
-        while let Some((parent, rows)) = pending.pop() {
-            if rows.is_empty() {
-                continue;
-            }
-            for (child, key) in referencing(self.catalog, &parent) {
-                cancel.check()?;
-                if let Some(next) =
-                    release_children(txn, self.catalog, &parent, &child, &key, &rows, cancel)?
-                {
-                    pending.push(next);
-                }
-            }
-        }
-        Ok(())
+    }
+
+    /// Every row written since the last call references an existing parent.
+    /// An array insert calls this after each of its rows.
+    pub(crate) fn verify_written(&mut self, txn: &mut Transaction) -> Result<(), DbError> {
+        verify_parents(txn, self.catalog, &self.table, &std::mem::take(&mut self.written))
+    }
+
+    /// The old images recorded since the last call.
+    pub(crate) fn take_removed(&mut self) -> Removed {
+        std::mem::take(&mut self.removed)
     }
 }
 
@@ -520,9 +525,10 @@ fn verify_parents(
     Ok(())
 }
 
-/// Apply one foreign key to the parent keys that `rows` no longer provide.
-/// Returns the child rows that were themselves removed or re-keyed.
-fn release_children(
+/// The rows of `child` that reference, through `key`, a parent key `rows` held
+/// and no longer exists. Registers the commit-time signals that make a
+/// concurrent child insert conflict with the removal.
+pub(crate) fn orphaned_rows(
     txn: &mut Transaction,
     catalog: &CatalogState,
     parent: &TableDef,
@@ -530,7 +536,7 @@ fn release_children(
     key: &ForeignKeyDef,
     rows: &[Vec<Value>],
     cancel: &Cancel,
-) -> Result<Released, DbError> {
+) -> Result<Vec<LocatedRow>, DbError> {
     let mut gone = HashSet::new();
     for row in rows {
         let Some((values, bytes)) =
@@ -547,7 +553,7 @@ fn release_children(
         }
     }
     if gone.is_empty() {
-        return Ok(None);
+        return Ok(Vec::new());
     }
     let partitions = partitions_for_scan(txn, catalog, child, None)?;
     let located = scan_table_rows(
@@ -566,54 +572,5 @@ fn release_children(
             matches.push(row);
         }
     }
-    if matches.is_empty() {
-        return Ok(None);
-    }
-    let mut removed = Vec::with_capacity(matches.len());
-    match key.on_delete {
-        DeleteRule::NoAction => {
-            return Err(DbError::ForeignKeyChildExists(fk_ref(child, parent, key)));
-        }
-        DeleteRule::Cascade => {
-            for row in matches {
-                crate::dml::delete_row_effects(
-                    txn,
-                    child,
-                    row.partition,
-                    row.key,
-                    &row.values,
-                    None,
-                )?;
-                removed.push(row.values);
-            }
-        }
-        DeleteRule::SetNull => {
-            let checks = bind_checks(child)?;
-            for row in matches {
-                let mut values = row.values.clone();
-                for slot in &key.columns {
-                    if !child.columns[*slot].nullable {
-                        return Err(DbError::SetNullOnNotNull {
-                            table: child.qualified_name(),
-                            column: child.columns[*slot].display_spelling().to_string(),
-                        });
-                    }
-                    values[*slot] = Value::Null;
-                }
-                crate::dml::recompute_virtual_columns(catalog, child, &mut values)?;
-                evaluate_checks(child, &checks, &values)?;
-                crate::dml::delete_row_effects(
-                    txn,
-                    child,
-                    row.partition,
-                    row.key,
-                    &row.values,
-                    None,
-                )?;
-                write_row_and_indexes_visible(txn, catalog, child, row.partition, &values)?;
-                removed.push(row.values);
-            }
-        }
-    }
-    Ok(Some((child.clone(), removed)))
+    Ok(matches)
 }

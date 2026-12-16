@@ -2126,7 +2126,7 @@ impl Session {
                         &mut constraints,
                         Some(&mut write_scratch),
                     )?;
-                    constraints.finish(txn, &cancel)
+                    constraints.verify_written(txn)
                 })();
                 match row_result {
                     Ok(()) => {
@@ -2182,7 +2182,7 @@ impl Session {
                 // Each row of an array insert is its own statement.
                 .and_then(|()| {
                     let txn = self.txn.as_mut().expect("batch transaction ensured");
-                    constraints.finish(txn, &cancel)
+                    constraints.verify_written(txn)
                 });
             match row_result {
                 Ok(()) => {

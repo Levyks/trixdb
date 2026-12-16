@@ -1294,7 +1294,7 @@ pub fn create_table_as_select(
             stmt_constraints.row_written(&phys_row)?;
             write_row_and_indexes_visible(txn, catalog, &table, partition_id, &phys_row)?;
         }
-        stmt_constraints.finish(txn, &trixdb_core::cancel::Cancel::never())?;
+        stmt_constraints.verify_written(txn)?;
     }
 
     Ok(Some(table))
@@ -3761,7 +3761,7 @@ fn alter_add_constraints(
                     for (_, _, values) in &rows {
                         stmt.row_written(values)?;
                     }
-                    stmt.finish(txn, &trixdb_core::cancel::Cancel::never())?;
+                    stmt.verify_written(txn)?;
                 }
                 table.foreign_keys.push(new_fk);
             }

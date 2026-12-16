@@ -16,7 +16,7 @@ use trixdb_storage::FrozenReadView;
 use trixdb_storage::key_codec;
 use trixdb_storage::{Storage, Transaction};
 
-use crate::catalog::{ColumnDef, IdentityGeneration, TableDef, allocate_table_rowids};
+use crate::catalog::{ColumnDef, DeleteRule, IdentityGeneration, TableDef, allocate_table_rowids};
 use crate::config::LanguageState;
 use crate::expr::{Binder, BoundExpr, ScalarSubqueryCapture, Scope, ScopeColumn};
 use crate::ident::normalize_ident;
@@ -163,16 +163,6 @@ pub(crate) fn delete_row_effects(
     Ok(())
 }
 
-/// Recompute stored virtual columns for a row changed outside [`TableWriter`],
-/// as a referential SET NULL action does.
-pub(crate) fn recompute_virtual_columns(
-    catalog: &crate::catalog::CatalogState,
-    table: &TableDef,
-    values: &mut Vec<Value>,
-) -> Result<(), DbError> {
-    VirtualColumns::compile(catalog, table)?.apply(table, values)
-}
-
 /// Physical effects of one updated row: validate, record the old and new
 /// images, then either rewrite the base payload in place or delete and
 /// reinsert with indexes and partition routing.
@@ -190,7 +180,7 @@ fn update_row_effects(
 ) -> Result<(), DbError> {
     validate_not_null(table, new_values)?;
     constraints.row_written(new_values)?;
-    constraints.row_removed(old_values);
+    constraints.row_replaced(old_values);
     if in_place {
         trixdb_executor::rewrite_visible_payload(
             txn,
@@ -499,14 +489,133 @@ impl<'a> TableWriter<'a> {
         Ok(())
     }
 
-    /// Deferred referential checks and actions for the rows applied so far.
+    /// Referential checks of the rows applied so far, then the actions on the
+    /// children of every parent key they removed.
     pub(crate) fn finish(
         &mut self,
         txn: &mut Transaction,
-        cancel: &trixdb_core::cancel::Cancel,
+        env: &WriteEnv<'a>,
     ) -> Result<(), DbError> {
-        self.constraints.finish(txn, cancel)
+        self.constraints.verify_written(txn)?;
+        let removed = self.constraints.take_removed();
+        if removed.is_empty() {
+            return Ok(());
+        }
+        apply_referential_actions(txn, env, std::sync::Arc::clone(&self.table), removed)
     }
+
+    /// `ON DELETE SET NULL` over one child row, as an update of the key columns.
+    fn set_null(
+        &mut self,
+        txn: &mut Transaction,
+        env: &WriteEnv<'_>,
+        partition: trixdb_core::PartitionId,
+        key: &[u8],
+        old: &[Value],
+        columns: &[usize],
+    ) -> Result<(), DbError> {
+        let mut new = old.to_vec();
+        for slot in columns {
+            let column = &self.table.columns[*slot];
+            if !column.nullable {
+                return Err(DbError::SetNullOnNotNull {
+                    table: self.table.qualified_name(),
+                    column: column.display_spelling().to_string(),
+                });
+            }
+            new[*slot] = Value::Null;
+        }
+        self.update(txn, env, partition, key, old, new, columns)?;
+        Ok(())
+    }
+}
+
+/// Referential actions are ordinary writes of the child table: they take row
+/// locks, recompute virtual columns, check constraints and fire the child's
+/// triggers. The work list is explicit because a self-referencing chain is as
+/// long as the data.
+fn apply_referential_actions<'a>(
+    txn: &mut Transaction,
+    env: &WriteEnv<'a>,
+    parent: std::sync::Arc<TableDef>,
+    removed: crate::constraints::Removed,
+) -> Result<(), DbError> {
+    let mut pending = vec![(parent, removed)];
+    while let Some((parent, removed)) = pending.pop() {
+        for (child, key) in crate::constraints::referencing(env.catalog, &parent) {
+            env.cancel.check()?;
+            let refused = || {
+                DbError::ForeignKeyChildExists(crate::constraints::fk_ref(&child, &parent, &key))
+            };
+            if !removed.replaced.is_empty()
+                && !crate::constraints::orphaned_rows(
+                    txn,
+                    env.catalog,
+                    &parent,
+                    &child,
+                    &key,
+                    &removed.replaced,
+                    &env.cancel,
+                )?
+                .is_empty()
+            {
+                return Err(refused());
+            }
+            if removed.deleted.is_empty() {
+                continue;
+            }
+            let matches = crate::constraints::orphaned_rows(
+                txn,
+                env.catalog,
+                &parent,
+                &child,
+                &key,
+                &removed.deleted,
+                &env.cancel,
+            )?;
+            if matches.is_empty() {
+                continue;
+            }
+            let (event, changed): (TriggerEvent, &[usize]) = match key.on_delete {
+                DeleteRule::NoAction => return Err(refused()),
+                DeleteRule::Cascade => (TriggerEvent::Delete, &[]),
+                DeleteRule::SetNull => (TriggerEvent::Update, &key.columns),
+            };
+            let mut writer = TableWriter::new(env, std::sync::Arc::clone(&child))?;
+            writer.before_statement(txn, event, changed)?;
+            for row in matches {
+                env.cancel.check()?;
+                writer.lock_existing(txn, env, row.partition, &row.key, &row.values)?;
+                let selected = row.values.clone();
+                let Some(old) = writer.current_image(txn, row.partition, &row.key, selected)?
+                else {
+                    continue;
+                };
+                // A trigger of this action may have re-pointed the row.
+                if key.columns.iter().any(|slot| old[*slot] != row.values[*slot]) {
+                    continue;
+                }
+                match key.on_delete {
+                    DeleteRule::SetNull => writer.set_null(
+                        txn,
+                        env,
+                        row.partition,
+                        &row.key,
+                        &old,
+                        &key.columns,
+                    )?,
+                    _ => writer.delete(txn, row.partition, row.key, &old)?,
+                }
+            }
+            writer.constraints.verify_written(txn)?;
+            let next = writer.constraints.take_removed();
+            writer.after_statement(txn, event, changed)?;
+            if !next.is_empty() {
+                pending.push((std::sync::Arc::clone(&child), next));
+            }
+        }
+    }
+    Ok(())
 }
 
 pub(crate) fn acquire_dml_row_lock(
@@ -686,7 +795,7 @@ pub(crate) fn insert_tracked(
     }
     // Deferred checks and statement triggers are not row failures.
     env.clear_row();
-    writer.finish(txn, &env.cancel)?;
+    writer.finish(txn, env)?;
     writer.after_statement(txn, TriggerEvent::Insert, &[])?;
     Ok((table.id, affected))
 }
@@ -1368,7 +1477,7 @@ pub(crate) fn update_tracked(
         }
     }
     env.clear_row();
-    writer.finish(txn, &env.cancel)?;
+    writer.finish(txn, env)?;
     writer.after_statement(txn, TriggerEvent::Update, &changed)?;
     // MySQL reports rows actually changed, Oracle rows matched.
     let affected = if config.dialect == trixdb_core::Dialect::MySql {
@@ -1524,7 +1633,7 @@ pub(crate) fn delete_tracked(
         affected += 1;
     }
     env.clear_row();
-    writer.finish(txn, cancel)?;
+    writer.finish(txn, env)?;
     writer.after_statement(txn, TriggerEvent::Delete, &[])?;
     Ok((
         writer.table().id,
@@ -2935,7 +3044,7 @@ pub(crate) fn merge_tracked(
         }
     }
 
-    writer.finish(txn, &env.cancel)?;
+    writer.finish(txn, env)?;
     for event in &events {
         writer.after_statement(txn, *event, &assigned_columns)?;
     }
@@ -3480,7 +3589,7 @@ pub(crate) fn try_execute_insert_all(
     }
 
     for writer in writers.values_mut() {
-        writer.finish(txn, &env.cancel)?;
+        writer.finish(txn, env)?;
     }
     for writer in writers.values() {
         writer.after_statement(txn, TriggerEvent::Insert, &[])?;
