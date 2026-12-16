@@ -142,7 +142,7 @@ impl QueryProgram {
     }
 
     /// Build the operators of one execution.
-    pub(crate) fn open(&self, ctx: &ReadContext<'_, '_>) -> Result<DbError> {
+    pub(crate) fn open(&self, ctx: &ReadContext<'_, '_>) -> Result<PlannedQuery, DbError> {
         let captured;
         let slots = match ctx.slots {
             Some(slots) => slots,
@@ -175,7 +175,7 @@ pub(crate) struct Frame<'a> {
 }
 
 impl<'a> Frame<'a> {
-    pub(crate) fn new<'c: 'a>(ctx: &ReadContext<'c, '_>) -> Self {
+    pub(crate) fn new<'c: 'a>(ctx: &'a ReadContext<'c, '_>) -> Self {
         Self {
             binds: ctx.binds,
             outer: outer_values(ctx),
