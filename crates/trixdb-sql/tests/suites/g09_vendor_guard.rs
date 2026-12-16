@@ -23,7 +23,7 @@ use std::path::{Path, PathBuf};
 /// only goes down, so a new vendor-numbered constructor cannot be used from
 /// these modules unnoticed.
 const RAISE_USERS: &[(&str, usize)] = &[
-    ("trixdb-sql/src/ddl.rs", 12),
+    ("trixdb-sql/src/ddl.rs", 3),
     ("trixdb-sql/src/account.rs", 1),
     ("trixdb-sql/src/session/admission.rs", 1),
     ("trixdb-sql/src/session/block.rs", 1),

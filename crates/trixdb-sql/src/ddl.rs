@@ -791,7 +791,7 @@ pub fn create_table_as_select(
                     meta.name.clone()
                 };
                 if col_name.is_empty() {
-                    return Err(raise::view_column_alias());
+                    return Err(DbError::Rule(trixdb_core::Rule::ViewColumnNeedsAlias));
                 }
                 (
                     col_name,
@@ -2894,7 +2894,7 @@ fn alter_add_columns(
         if !nullable && default_sql.is_none() && identity_spec.is_none() && virtual_expr.is_none()
             && has_rows
         {
-            return Err(raise::mandatory_column_needs_empty_table());
+            return Err(DbError::Rule(trixdb_core::Rule::MandatoryColumnNeedsEmptyTable));
         }
 
         // Insert visible columns before trailing hidden `_ROWID` if present.
@@ -3481,19 +3481,19 @@ fn alter_drop_columns(
     // Check multi-column constraints referencing dropped columns unless CASCADE.
     let pk_drops = table.primary_key.iter().any(|s| drop_slots.contains(s));
     if pk_drops && table.primary_key.len() > 1 && !cascade {
-        return Err(raise::column_in_multicolumn_constraint());
+        return Err(DbError::Rule(trixdb_core::Rule::ColumnInMultiColumnConstraint));
     }
     for index in &table.indexes {
         if index.columns.iter().any(|c| drop_slots.contains(&c.column_idx))
             && index.columns.len() > 1
             && !cascade
         {
-            return Err(raise::column_in_multicolumn_constraint());
+            return Err(DbError::Rule(trixdb_core::Rule::ColumnInMultiColumnConstraint));
         }
     }
     for fk in &table.foreign_keys {
         if fk.columns.iter().any(|s| drop_slots.contains(s)) && fk.columns.len() > 1 && !cascade {
-            return Err(raise::column_in_multicolumn_constraint());
+            return Err(DbError::Rule(trixdb_core::Rule::ColumnInMultiColumnConstraint));
         }
     }
 
@@ -3803,7 +3803,7 @@ fn alter_modify_columns(
                     None => scan_all_table_rows_raw(txn, table)?,
                 };
                 if !rows.is_empty() && data_type_family(&old_type) != data_type_family(&new_type) {
-                    return Err(raise::modify_datatype_needs_empty_column());
+                    return Err(DbError::Rule(trixdb_core::Rule::ModifyTypeNeedsEmptyColumn));
                 }
                 let mut updated_rows = Vec::with_capacity(rows.len());
                 let mut any_value_changed = false;
@@ -3844,7 +3844,7 @@ fn alter_modify_columns(
                         .iter()
                         .any(|(_, _, v)| v.get(col_idx).is_none_or(Value::is_null))
                     {
-                        return Err(raise::enable_constraint_null_values());
+                        return Err(DbError::Rule(trixdb_core::Rule::ConstraintNullValues));
                     }
                     raw_rows = Some(rows);
                     table.columns[col_idx].nullable = false;
@@ -4014,7 +4014,7 @@ fn alter_rename_table(
     let parts = object_name_parts(target_name, config)?;
     let (target_schema, new_name) = resolve_schema_name(&parts, config);
     if target_schema != table.schema {
-        return Err(raise::rename_other_schema());
+        return Err(DbError::Rule(trixdb_core::Rule::RenameAcrossSchemas));
     }
     if new_name == table.name {
         return Ok(());

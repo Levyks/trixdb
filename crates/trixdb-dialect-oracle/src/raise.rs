@@ -32,26 +32,8 @@ pub fn materialized_view_missing(schema: &str, object: &str) -> DbError {
 }
 
 // Oracle-only DDL rules.
-pub fn view_column_alias() -> DbError {
-    ora(998, "must name this expression with a column alias")
-}
-pub fn mandatory_column_needs_empty_table() -> DbError {
-    ora(1758, "table must be empty to add mandatory (NOT NULL) column")
-}
-pub fn column_in_multicolumn_constraint() -> DbError {
-    ora(12991, "column is referenced in a multi-column constraint")
-}
 pub fn set_unused_primary_key_column() -> DbError {
     ora(12988, "cannot set unused column that is part of primary key")
-}
-pub fn modify_datatype_needs_empty_column() -> DbError {
-    ora(1439, "column to be modified must be empty to change datatype")
-}
-pub fn enable_constraint_null_values() -> DbError {
-    ora(2296, "cannot enable constraint - null values found")
-}
-pub fn rename_other_schema() -> DbError {
-    ora(14047, "ALTER TABLE RENAME may not specify a different schema")
 }
 pub fn package_without_specification(package: &str) -> DbError {
     ora(4067, format!("package {package} has no specification"))

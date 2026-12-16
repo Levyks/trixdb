@@ -422,6 +422,13 @@ pub enum Rule {
     RecursiveWithoutUnionAll,
     RecursiveWithoutAnchor,
     RecursiveColumnCount,
+    /// Table definition changes that the existing columns or rows refuse.
+    ViewColumnNeedsAlias,
+    MandatoryColumnNeedsEmptyTable,
+    ColumnInMultiColumnConstraint,
+    ModifyTypeNeedsEmptyColumn,
+    ConstraintNullValues,
+    RenameAcrossSchemas,
     SysConnectByPathArguments,
     SysConnectByPathSeparator,
     SelectNotGrouped,
@@ -501,6 +508,12 @@ impl std::fmt::Display for Rule {
                 f.write_str("SYS_CONNECT_BY_PATH and CONNECT_BY_ROOT require CONNECT BY")
             }
             Self::SiblingsWithoutConnectBy => f.write_str("ORDER SIBLINGS BY requires CONNECT BY"),
+            Self::ViewColumnNeedsAlias => f.write_str("must name this expression with a column alias"),
+            Self::MandatoryColumnNeedsEmptyTable => f.write_str("table must be empty to add mandatory (NOT NULL) column"),
+            Self::ColumnInMultiColumnConstraint => f.write_str("column is referenced in a multi-column constraint"),
+            Self::ModifyTypeNeedsEmptyColumn => f.write_str("column to be modified must be empty to change datatype"),
+            Self::ConstraintNullValues => f.write_str("cannot enable constraint - null values found"),
+            Self::RenameAcrossSchemas => f.write_str("ALTER TABLE RENAME may not specify a different schema"),
             Self::DuplicateWithName => f.write_str("duplicate name in WITH clause"),
             Self::RecursiveCycle => f.write_str("cycle detected while executing recursive WITH query"),
             Self::RecursiveWithoutUnionAll => f.write_str("recursive WITH clause must use a UNION ALL operation"),
