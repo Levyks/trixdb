@@ -7369,8 +7369,10 @@ crate::raise::user_exception_with_code(code, exc_name)
             Value::Decimal(d) => Some(d.normalize().to_string()),
             Value::Float64(f) => Some(f.to_string()),
             Value::Bool(b) => Some(if *b { "TRUE".into() } else { "FALSE".into() }),
-            Value::Timestamp(us) => chrono::DateTime::from_timestamp_micros(*us)
-                .map(|dt| dt.naive_utc().format("%Y-%m-%d %H:%M:%S").to_string()),
+            // Whole seconds, without the fraction.
+            Value::Timestamp(us) => Some(trixdb_core::datetime::timestamp_to_string(
+                us - us.rem_euclid(1_000_000),
+            )),
             other => Some(format!("{other:?}")),
         }
     }
