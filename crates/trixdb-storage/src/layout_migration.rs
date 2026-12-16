@@ -22,8 +22,10 @@ use super::key_codec::META_2PC_WAL;
 #[cfg(feature = "fault-injection")]
 use super::kv::FaultMode;
 use super::kv::{
-    KvSnapshot, OrderedKv, RedbDurability, RedbKv, StorageLayout, WriteOp, is_storage_private_key,
+    FORMAT_MARKER_KEY, KvSnapshot, LEGACY_FORMAT_MARKER_VALUE, OrderedKv, RedbDurability, RedbKv,
+    StorageLayout, WriteOp, is_storage_private_key,
 };
+use super::redb_file::read_existing_kv_value;
 #[cfg(feature = "grouped-layouts")]
 use super::single_file::GroupedRedbKv;
 use super::single_file::SingleFileRedbKv;
@@ -48,6 +50,11 @@ pub struct LayoutMigrationReport {
     pub value_bytes: u64,
     /// Atomic destination batches applied while staging.
     pub batches: u64,
+    /// True when the destination was published (renamed into place) and
+    /// verified, but the parent-directory durability sync failed afterwards.
+    /// Reopen and verify the destination before switching writers; keep the
+    /// source until that check succeeds.
+    pub durability_uncertain: bool,
 }
 
 /// Test-only fault points for the layout migration matrix. Compiled and
@@ -153,10 +160,26 @@ pub fn detect_persistent_layout(root: impl AsRef<Path>) -> Result<Option<Storage
     let has_grouped = names.iter().any(|name| name.starts_with("group-"));
     if has_file_per_partition {
         validate_store_shape(root, StorageLayout::FilePerPartition)?;
+        let recorded = read_fpp_marker_layout(root)?;
+        if recorded != StorageLayout::FilePerPartition {
+            return Err(DbError::Storage(format!(
+                "persistent store {} records layout id {} ({recorded:?}) in a file-per-partition shape; refusing to open or convert implicitly",
+                root.display(),
+                recorded.id()
+            )));
+        }
         return Ok(Some(StorageLayout::FilePerPartition));
     }
     if has_single_file {
         validate_store_shape(root, StorageLayout::SingleFile)?;
+        let recorded = super::single_file::read_layout_file_marker(&root.join("single.redb"))?;
+        if recorded != StorageLayout::SingleFile {
+            return Err(DbError::Storage(format!(
+                "persistent store {} records layout id {} ({recorded:?}) in a single-file shape; refusing to open or convert implicitly",
+                root.display(),
+                recorded.id()
+            )));
+        }
         return Ok(Some(StorageLayout::SingleFile));
     }
     if has_grouped {
@@ -180,25 +203,89 @@ pub fn detect_persistent_layout(root: impl AsRef<Path>) -> Result<Option<Storage
     )))
 }
 
-fn open_layout_raw(
+/// Read the legacy-or-current format marker from a file-per-partition
+/// `meta.redb` without mutating the store.
+fn read_fpp_marker_layout(root: &Path) -> Result<StorageLayout, DbError> {
+    let path = root.join("meta.redb");
+    let marker = read_existing_kv_value(
+        &path,
+        "file-per-partition metadata file",
+        &FORMAT_MARKER_KEY,
+    )?;
+    let Some(bytes) = marker else {
+        return Err(DbError::Storage(format!(
+            "persistent store {} carries no format marker; refusing to initialize a pre-existing unmarked file",
+            root.display()
+        )));
+    };
+    if bytes.as_slice() == LEGACY_FORMAT_MARKER_VALUE {
+        return Ok(StorageLayout::FilePerPartition);
+    }
+    let Some(suffix) = bytes.strip_prefix(LEGACY_FORMAT_MARKER_VALUE) else {
+        return Err(DbError::Storage(format!(
+            "unsupported store format marker {bytes:?} in {}",
+            path.display()
+        )));
+    };
+    match suffix {
+        [id] => StorageLayout::from_id(*id).ok_or_else(|| {
+            DbError::Storage(format!(
+                "unsupported storage layout id {id} in {}",
+                path.display()
+            ))
+        }),
+        malformed => Err(DbError::Storage(format!(
+            "malformed storage layout id {malformed:?} in {}",
+            path.display()
+        ))),
+    }
+}
+
+fn open_existing_layout_raw(
     root: &Path,
     layout: StorageLayout,
     durability: RedbDurability,
 ) -> Result<Arc<dyn OrderedKv>, DbError> {
     match layout {
         StorageLayout::FilePerPartition => {
-            let kv = RedbKv::open_with_durability(root, durability)?;
+            let kv = RedbKv::open_existing_with_durability(root, durability)?;
             check_layout(kv.layout(), layout, root)?;
             Ok(Arc::new(kv))
         }
         StorageLayout::SingleFile => {
-            let kv = SingleFileRedbKv::open_with_durability(root, durability)?;
+            let kv = SingleFileRedbKv::open_existing_with_durability(root, durability)?;
             check_layout(kv.layout(), layout, root)?;
             Ok(Arc::new(kv))
         }
         #[cfg(feature = "grouped-layouts")]
         StorageLayout::Grouped4 | StorageLayout::Grouped16 | StorageLayout::Grouped64 => {
-            let kv = GroupedRedbKv::open_layout_with_durability(root, layout, durability)?;
+            let kv =
+                GroupedRedbKv::open_grouped_existing_with_durability(root, layout, durability)?;
+            check_layout(kv.layout(), layout, root)?;
+            Ok(Arc::new(kv))
+        }
+    }
+}
+
+fn create_layout_raw(
+    root: &Path,
+    layout: StorageLayout,
+    durability: RedbDurability,
+) -> Result<Arc<dyn OrderedKv>, DbError> {
+    match layout {
+        StorageLayout::FilePerPartition => {
+            let kv = RedbKv::create_with_durability(root, durability)?;
+            check_layout(kv.layout(), layout, root)?;
+            Ok(Arc::new(kv))
+        }
+        StorageLayout::SingleFile => {
+            let kv = SingleFileRedbKv::create_with_durability(root, durability)?;
+            check_layout(kv.layout(), layout, root)?;
+            Ok(Arc::new(kv))
+        }
+        #[cfg(feature = "grouped-layouts")]
+        StorageLayout::Grouped4 | StorageLayout::Grouped16 | StorageLayout::Grouped64 => {
+            let kv = GroupedRedbKv::create_grouped_with_durability(root, layout, durability)?;
             check_layout(kv.layout(), layout, root)?;
             Ok(Arc::new(kv))
         }
@@ -214,17 +301,20 @@ pub fn open_persistent_layout_with_durability(
     durability: RedbDurability,
 ) -> Result<Arc<dyn OrderedKv>, DbError> {
     let root = root.as_ref();
-    if let Some(existing) = detect_persistent_layout(root)?
-        && existing != layout
-    {
-        return Err(DbError::Storage(format!(
-            "persistent store {} uses layout {existing:?} (id {}), but layout {layout:?} (id {}) was requested; open the recorded layout or migrate explicitly into a new directory",
-            root.display(),
-            existing.id(),
-            layout.id()
-        )));
+    match detect_persistent_layout(root)? {
+        Some(existing) => {
+            if existing != layout {
+                return Err(DbError::Storage(format!(
+                    "persistent store {} uses layout {existing:?} (id {}), but layout {layout:?} (id {}) was requested; open the recorded layout or migrate explicitly into a new directory",
+                    root.display(),
+                    existing.id(),
+                    layout.id()
+                )));
+            }
+            open_existing_layout_raw(root, existing, durability)
+        }
+        None => create_layout_raw(root, layout, durability),
     }
-    open_layout_raw(root, layout, durability)
 }
 
 /// Open an existing persistent store with its validated layout, or create a
@@ -236,9 +326,9 @@ pub fn open_persistent_with_default(
 ) -> Result<(Arc<dyn OrderedKv>, StorageLayout), DbError> {
     let root = root.as_ref();
     match detect_persistent_layout(root)? {
-        Some(layout) => Ok((open_layout_raw(root, layout, durability)?, layout)),
+        Some(layout) => Ok((open_existing_layout_raw(root, layout, durability)?, layout)),
         None => Ok((
-            open_layout_raw(root, default_layout, durability)?,
+            create_layout_raw(root, default_layout, durability)?,
             default_layout,
         )),
     }
@@ -283,11 +373,29 @@ pub fn migrate_layout(
     source_layout: StorageLayout,
     target_layout: StorageLayout,
 ) -> Result<LayoutMigrationReport, DbError> {
+    migrate_layout_verified(source, dest, source_layout, target_layout, |_| Ok(()))
+}
+
+/// Storage-only layout export with an engine verification callback that runs
+/// inside the private staging directory after close/reopen/logical checks and
+/// **before** publication. A callback failure leaves the final destination
+/// absent or unchanged and cleans only the still-owned staging area.
+pub fn migrate_layout_verified<F>(
+    source: &Path,
+    dest: &Path,
+    source_layout: StorageLayout,
+    target_layout: StorageLayout,
+    verify_staged: F,
+) -> Result<LayoutMigrationReport, DbError>
+where
+    F: FnOnce(&Path) -> Result<(), DbError>,
+{
     migrate_layout_impl(
         source,
         dest,
         source_layout,
         target_layout,
+        verify_staged,
         #[cfg(feature = "fault-injection")]
         None,
     )
@@ -308,27 +416,44 @@ pub fn migrate_layout_with_fault(
         dest,
         source_layout,
         target_layout,
+        |_| Ok(()),
         Some((point, mode)),
     )
 }
 
-fn migrate_layout_impl(
+fn migrate_layout_impl<F>(
     source: &Path,
     dest: &Path,
     source_layout: StorageLayout,
     target_layout: StorageLayout,
+    verify_staged: F,
     #[cfg(feature = "fault-injection")] armed: Option<(MigrationFaultPoint, FaultMode)>,
-) -> Result<LayoutMigrationReport, DbError> {
+) -> Result<LayoutMigrationReport, DbError>
+where
+    F: FnOnce(&Path) -> Result<(), DbError>,
+{
     if source_layout == target_layout {
         return Err(DbError::Storage(format!(
             "source and target layout are both {source_layout:?}; refusing a no-op layout migration"
         )));
     }
+    let source_meta = fs::symlink_metadata(source).map_err(|error| {
+        DbError::Storage(format!(
+            "cannot inspect layout migration source {}: {error}",
+            source.display()
+        ))
+    })?;
+    if source_meta.file_type().is_symlink() || !source_meta.is_dir() {
+        return Err(DbError::Storage(format!(
+            "layout migration source {} is a symbolic link or not a directory",
+            source.display()
+        )));
+    }
     let source_canon = canonicalize_path(source)?;
-    let dest_existed_empty = validate_destination(&source_canon, dest)?;
+    let dest_state = validate_destination(&source_canon, dest)?;
     validate_store_shape(&source_canon, source_layout)?;
 
-    let (_snapshot_guard, snapshot_root) =
+    let (snapshot_guard, snapshot_root) =
         snapshot_source(&source_canon, "trixdb-layout-migration")?;
     validate_store_shape(&snapshot_root, source_layout)?;
     let source_kv = open_persistent_layout(&snapshot_root, source_layout)?;
@@ -346,7 +471,7 @@ fn migrate_layout_impl(
     let mut partial_name = name.to_os_string();
     partial_name.push(".layout-migration-partial");
     let partial = dest.with_file_name(partial_name);
-    match fs::create_dir(&partial) {
+    match create_private_staging_dir(&partial) {
         Ok(()) => {}
         Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
             return Err(DbError::Storage(format!(
@@ -356,38 +481,75 @@ fn migrate_layout_impl(
         }
         Err(error) => return Err(error.into()),
     }
-    let partial_guard = OwnedDir::new(partial.clone());
+    let partial_guard = match OwnedDir::create(partial.clone()) {
+        Ok(guard) => guard,
+        Err(error) => {
+            let _ = fs::remove_dir(&partial);
+            return Err(error);
+        }
+    };
 
     #[cfg(feature = "fault-injection")]
     let mut fault: PendingFault = armed;
     #[cfg(not(feature = "fault-injection"))]
     let mut fault: PendingFault = ();
 
-    let built = build_staged_copy(
-        source_snapshot.as_ref(),
-        &source_live,
-        &source_dropped,
-        source_layout,
-        target_layout,
-        &partial,
-        &mut fault,
-    );
-    drop(source_snapshot);
-    let closed = source_kv.close();
-    let report = match built {
+    let result: Result<LayoutMigrationReport, DbError> = (|| {
+        partial_guard.verify_owned()?;
+        let built = build_staged_copy(
+            source_snapshot.as_ref(),
+            &source_live,
+            &source_dropped,
+            source_layout,
+            target_layout,
+            &partial,
+            &partial_guard,
+            &mut fault,
+        );
+        drop(source_snapshot);
+        let closed = source_kv.close();
+        let report = match built {
+            Ok(report) => {
+                closed?;
+                report
+            }
+            Err(error) => {
+                let _ = closed;
+                return Err(error);
+            }
+        };
+        partial_guard.verify_owned()?;
+        verify_staged(&partial).map_err(|error| {
+            DbError::Storage(format!(
+                "layout migration verification failed before publication; source preserved and destination was not published: {error}"
+            ))
+        })?;
+        partial_guard.verify_owned()?;
+        let publish = publish_destination(dest, &dest_state, &partial, &partial_guard)?;
+        Ok(LayoutMigrationReport {
+            durability_uncertain: publish.durability_uncertain,
+            ..report
+        })
+    })();
+
+    match result {
         Ok(report) => {
-            closed?;
-            report
+            partial_guard.keep();
+            drop(snapshot_guard);
+            Ok(report)
         }
         Err(error) => {
-            let _ = closed;
-            return Err(error);
+            let cleanup = partial_guard.cleanup();
+            drop(snapshot_guard);
+            match cleanup {
+                Ok(()) => Err(error),
+                Err(cleanup_error) => Err(DbError::Storage(format!(
+                    "{error}; additionally, staging cleanup failed and private staging evidence was left at {}: {cleanup_error}",
+                    partial.display()
+                ))),
+            }
         }
-    };
-
-    publish_destination(dest, dest_existed_empty, &partial)?;
-    partial_guard.keep();
-    Ok(report)
+    }
 }
 
 fn normalize_partitions(
@@ -425,8 +587,10 @@ fn build_staged_copy(
     source_layout: StorageLayout,
     target_layout: StorageLayout,
     staging: &Path,
+    staging_guard: &OwnedDir,
     fault: &mut PendingFault,
 ) -> Result<LayoutMigrationReport, DbError> {
+    staging_guard.verify_owned()?;
     let target = open_persistent_layout(staging, target_layout)?;
     let staged = (|| -> Result<MigrationCounts, DbError> {
         let mut counts =
@@ -458,6 +622,7 @@ fn build_staged_copy(
         }
     };
     drop(target);
+    staging_guard.verify_owned()?;
 
     // Reopen the files just closed and verify the complete logical contents,
     // lifecycle tombstones and persisted layout marker before publication.
@@ -500,6 +665,7 @@ fn build_staged_copy(
         keys_copied: counts.keys,
         value_bytes: counts.bytes,
         batches: counts.batches,
+        durability_uncertain: false,
     })
 }
 
@@ -792,12 +958,56 @@ fn verify_logical_copy(
 // Read-only source snapshot and safe destination publication
 // ---------------------------------------------------------------------------
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ContentDigest {
+    len: u64,
+    hash_a: u64,
+    hash_b: u64,
+}
+
+impl ContentDigest {
+    fn new() -> Self {
+        Self {
+            len: 0,
+            hash_a: 0xcbf2_9ce4_8422_2325,
+            hash_b: 0x8422_2325_cbf2_9ce4,
+        }
+    }
+
+    fn update(&mut self, bytes: &[u8]) {
+        self.len = self.len.wrapping_add(bytes.len() as u64);
+        for &byte in bytes {
+            self.hash_a ^= u64::from(byte);
+            self.hash_a = self.hash_a.wrapping_mul(0x0000_0100_0000_01b3);
+            self.hash_b = self
+                .hash_b
+                .rotate_left(5)
+                .wrapping_add(u64::from(byte))
+                .wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        }
+    }
+}
+
+fn digest_file(path: &Path) -> Result<ContentDigest, DbError> {
+    let mut file = File::open(path)?;
+    let mut digest = ContentDigest::new();
+    let mut buffer = [0u8; 64 * 1024];
+    loop {
+        let read = file.read(&mut buffer)?;
+        if read == 0 {
+            break;
+        }
+        digest.update(&buffer[..read]);
+    }
+    Ok(digest)
+}
+
 #[derive(Debug, PartialEq, Eq)]
 struct EntryMeta {
     rel: PathBuf,
     is_dir: bool,
     len: u64,
-    modified: Option<SystemTime>,
+    digest: Option<ContentDigest>,
 }
 
 fn collect_entries(root: &Path, dir: &Path, out: &mut Vec<EntryMeta>) -> Result<(), DbError> {
@@ -828,15 +1038,16 @@ fn collect_entries(root: &Path, dir: &Path, out: &mut Vec<EntryMeta>) -> Result<
                 rel: rel.clone(),
                 is_dir: true,
                 len: 0,
-                modified: None,
+                digest: None,
             });
             collect_entries(root, &path, out)?;
         } else {
+            let digest = digest_file(&path)?;
             out.push(EntryMeta {
                 rel,
                 is_dir: false,
                 len: metadata.len(),
-                modified: metadata.modified().ok(),
+                digest: Some(digest),
             });
         }
     }
@@ -865,7 +1076,7 @@ fn unique_staging_dir(prefix: &str, parent: &Path) -> Result<PathBuf, DbError> {
             .map_err(|_| DbError::Storage("system clock is before the Unix epoch".into()))?
             .as_nanos();
         let path = parent.join(format!("{prefix}-{}-{}-{id}", std::process::id(), nanos));
-        match create_private_dir(&path) {
+        match create_private_staging_dir(&path) {
             Ok(()) => return Ok(path),
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
             Err(error) => return Err(error.into()),
@@ -876,17 +1087,90 @@ fn unique_staging_dir(prefix: &str, parent: &Path) -> Result<PathBuf, DbError> {
     ))
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct DirIdentity {
+    #[cfg(unix)]
+    dev: u64,
+    #[cfg(unix)]
+    ino: u64,
+    #[cfg(not(unix))]
+    created: Option<SystemTime>,
+}
+
+impl DirIdentity {
+    fn of(path: &Path) -> Result<Self, DbError> {
+        let metadata = fs::symlink_metadata(path)?;
+        if metadata.file_type().is_symlink() || !metadata.is_dir() {
+            return Err(DbError::Storage(format!(
+                "owned staging path {} was replaced or is not a directory",
+                path.display()
+            )));
+        }
+        Ok(Self::from_metadata(&metadata))
+    }
+
+    #[cfg(unix)]
+    fn from_metadata(metadata: &fs::Metadata) -> Self {
+        use std::os::unix::fs::MetadataExt as _;
+        Self {
+            dev: metadata.dev(),
+            ino: metadata.ino(),
+        }
+    }
+
+    #[cfg(not(unix))]
+    fn from_metadata(metadata: &fs::Metadata) -> Self {
+        Self {
+            created: metadata.created().ok(),
+        }
+    }
+
+    fn matches(&self, path: &Path) -> bool {
+        match fs::symlink_metadata(path) {
+            Ok(metadata) if metadata.file_type().is_dir() && !metadata.file_type().is_symlink() => {
+                *self == Self::from_metadata(&metadata)
+            }
+            _ => false,
+        }
+    }
+}
+
 struct OwnedDir {
     path: PathBuf,
+    identity: DirIdentity,
     remove_on_drop: bool,
 }
 
 impl OwnedDir {
-    fn new(path: PathBuf) -> Self {
-        Self {
+    fn create(path: PathBuf) -> Result<Self, DbError> {
+        let identity = DirIdentity::of(&path)?;
+        Ok(Self {
             path,
+            identity,
             remove_on_drop: true,
+        })
+    }
+
+    fn verify_owned(&self) -> Result<(), DbError> {
+        if !self.identity.matches(&self.path) {
+            return Err(DbError::Storage(format!(
+                "owned staging directory {} was replaced; refusing to publish or clean up a foreign path",
+                self.path.display()
+            )));
         }
+        Ok(())
+    }
+
+    /// Explicitly clean only the still-owned private staging area, returning
+    /// errors instead of silently deleting anything else.
+    fn cleanup(mut self) -> Result<(), DbError> {
+        self.remove_on_drop = false;
+        self.verify_owned()?;
+        remove_owned_store_tree(&self.path)?;
+        if self.identity.matches(&self.path) {
+            fs::remove_dir(&self.path)?;
+        }
+        Ok(())
     }
 
     fn keep(mut self) {
@@ -896,10 +1180,91 @@ impl OwnedDir {
 
 impl Drop for OwnedDir {
     fn drop(&mut self) {
-        if self.remove_on_drop {
-            let _ = fs::remove_dir_all(&self.path);
+        if self.remove_on_drop && self.identity.matches(&self.path) {
+            let _ = remove_owned_store_tree(&self.path);
+            let _ = fs::remove_dir(&self.path);
         }
     }
+}
+
+fn is_layout_store_entry_name(name: &str) -> bool {
+    if name == "single.redb" || name == "meta.redb" || name == "chunks" {
+        return true;
+    }
+    if let Some(hex) = name
+        .strip_prefix("group-")
+        .and_then(|rest| rest.strip_suffix(".redb"))
+    {
+        return hex.len() == 16 && hex.bytes().all(|byte| byte.is_ascii_hexdigit());
+    }
+    false
+}
+
+fn is_layout_partition_name(name: &str) -> bool {
+    name.strip_prefix("part_")
+        .and_then(|rest| rest.strip_suffix(".redb"))
+        .is_some_and(|id| !id.is_empty() && id.bytes().all(|byte| byte.is_ascii_digit()))
+}
+
+/// Remove only store files/directories that our own staging copy creates.
+/// Unknown entries are left untouched and reported as a cleanup error so no
+/// third-party path can ever be removed by name.
+fn remove_owned_store_tree(dir: &Path) -> Result<(), DbError> {
+    let mut unknown = Vec::new();
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            unknown.push(entry.path());
+            continue;
+        };
+        let path = entry.path();
+        let metadata = fs::symlink_metadata(&path)?;
+        if metadata.file_type().is_symlink() {
+            unknown.push(path);
+            continue;
+        }
+        if name == "chunks" && metadata.is_dir() {
+            for child in fs::read_dir(&path)? {
+                let child = child?;
+                let child_name = child.file_name();
+                let Some(child_name) = child_name.to_str() else {
+                    unknown.push(child.path());
+                    continue;
+                };
+                let child_path = child.path();
+                let child_meta = fs::symlink_metadata(&child_path)?;
+                if child_meta.file_type().is_symlink()
+                    || !child_meta.is_file()
+                    || !is_layout_partition_name(child_name)
+                {
+                    unknown.push(child_path);
+                    continue;
+                }
+                fs::remove_file(&child_path)?;
+            }
+            if fs::read_dir(&path)?.next().is_some() {
+                unknown.push(path);
+            } else {
+                fs::remove_dir(&path)?;
+            }
+            continue;
+        }
+        if metadata.is_file() && is_layout_store_entry_name(name) {
+            fs::remove_file(&path)?;
+        } else if metadata.is_dir() && is_layout_store_entry_name(name) {
+            unknown.push(path);
+        } else {
+            unknown.push(path);
+        }
+    }
+    if let Some(path) = unknown.first() {
+        return Err(DbError::Storage(format!(
+            "staging area contains a foreign or unexpected entry {}; refusing to remove it",
+            path.display()
+        )));
+    }
+    Ok(())
 }
 
 #[cfg(unix)]
@@ -913,7 +1278,20 @@ fn create_private_dir(path: &Path) -> std::io::Result<()> {
 
 #[cfg(not(unix))]
 fn create_private_dir(path: &Path) -> std::io::Result<()> {
-    fs::create_dir_all(path)
+    fs::create_dir_all(path)?;
+    windows_private::restrict_dir(path)
+}
+
+#[cfg(unix)]
+fn create_private_staging_dir(path: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::DirBuilderExt as _;
+    fs::DirBuilder::new().mode(0o700).create(path)
+}
+
+#[cfg(not(unix))]
+fn create_private_staging_dir(path: &Path) -> std::io::Result<()> {
+    fs::create_dir(path)?;
+    windows_private::restrict_dir(path)
 }
 
 #[cfg(unix)]
@@ -921,50 +1299,145 @@ fn create_private_file(path: &Path) -> std::io::Result<File> {
     use std::os::unix::fs::OpenOptionsExt as _;
     fs::OpenOptions::new()
         .write(true)
-        .create(true)
-        .truncate(true)
+        .create_new(true)
         .mode(0o600)
         .open(path)
 }
 
 #[cfg(not(unix))]
 fn create_private_file(path: &Path) -> std::io::Result<File> {
-    File::create(path)
+    let file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)?;
+    windows_private::restrict_file(path)?;
+    Ok(file)
 }
 
-fn copy_file_bounded(source: &Path, target: &Path) -> Result<(), DbError> {
+#[cfg(windows)]
+mod windows_private {
+    use std::ffi::c_void;
+    use std::io;
+    use std::os::windows::ffi::OsStrExt as _;
+    use std::path::Path;
+
+    #[link(name = "advapi32")]
+    unsafe extern "system" {
+        fn ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            string_sd: *const u16,
+            revision: u32,
+            sd: *mut *mut c_void,
+            size: *mut u32,
+        ) -> i32;
+        fn SetFileSecurityW(
+            filename: *const u16,
+            security_information: u32,
+            security_descriptor: *const c_void,
+        ) -> i32;
+    }
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn LocalFree(memory: *mut c_void) -> *mut c_void;
+    }
+
+    const DACL_SECURITY_INFORMATION: u32 = 0x0000_0004;
+
+    fn apply(path: &Path, sddl_text: &str) -> io::Result<()> {
+        let sddl: Vec<u16> = sddl_text.encode_utf16().chain(std::iter::once(0)).collect();
+        let mut descriptor: *mut c_void = std::ptr::null_mut();
+        let mut size = 0u32;
+        let converted = unsafe {
+            ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                sddl.as_ptr(),
+                1,
+                &mut descriptor,
+                &mut size,
+            )
+        };
+        if converted == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let wide: Vec<u16> = path
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let applied =
+            unsafe { SetFileSecurityW(wide.as_ptr(), DACL_SECURITY_INFORMATION, descriptor) };
+        unsafe {
+            LocalFree(descriptor);
+        }
+        if applied == 0 {
+            Err(io::Error::last_os_error())
+        } else {
+            Ok(())
+        }
+    }
+
+    pub(super) fn restrict_dir(path: &Path) -> io::Result<()> {
+        apply(path, "D:P(A;OICI;FA;;;OW)(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)")
+    }
+
+    pub(super) fn restrict_file(path: &Path) -> io::Result<()> {
+        apply(path, "D:P(A;;FA;;;OW)(A;;FA;;;SY)(A;;FA;;;BA)")
+    }
+}
+
+fn copy_file_bounded(source: &Path, target: &Path) -> Result<ContentDigest, DbError> {
     if let Some(parent) = target.parent() {
         create_private_dir(parent)?;
     }
     let mut input = File::open(source)?;
     let mut output = create_private_file(target)?;
+    let mut digest = ContentDigest::new();
     let mut buffer = [0u8; 64 * 1024];
     loop {
         let read = input.read(&mut buffer)?;
         if read == 0 {
             break;
         }
+        digest.update(&buffer[..read]);
         output.write_all(&buffer[..read])?;
     }
     output.flush()?;
-    Ok(())
+    Ok(digest)
 }
 
 /// Copy the complete source directory into a fresh isolated quarantine
-/// directory after pinning its file list and metadata. The source is only ever
-/// read.
+/// directory after pinning its file list, metadata and content digests. The
+/// source is only ever read; same-size replacements or metadata changes during
+/// the copy are detected by digest/directory comparison and refused.
 fn snapshot_source(source: &Path, label: &str) -> Result<(OwnedDir, PathBuf), DbError> {
+    snapshot_source_with_hook(source, label, || {})
+}
+
+fn snapshot_source_with_hook<F>(
+    source: &Path,
+    label: &str,
+    mut after_copy: F,
+) -> Result<(OwnedDir, PathBuf), DbError>
+where
+    F: FnMut(),
+{
     let entries = source_entries(source)?;
     let staging_root = unique_staging_dir(label, &std::env::temp_dir())?;
-    let guard = OwnedDir::new(staging_root);
+    let guard = OwnedDir::create(staging_root)?;
     for entry in &entries {
         let to = guard.path.join(&entry.rel);
         if entry.is_dir {
             create_private_dir(&to)?;
         } else {
-            copy_file_bounded(&source.join(&entry.rel), &to)?;
+            let copied = copy_file_bounded(&source.join(&entry.rel), &to)?;
+            if Some(copied) != entry.digest {
+                return Err(DbError::Storage(format!(
+                    "layout migration source {} changed while it was being snapshotted (entry {}); stop writers and retry",
+                    source.display(),
+                    entry.rel.display()
+                )));
+            }
         }
     }
+    after_copy();
     let after = source_entries(source)?;
     if after != entries {
         return Err(DbError::Storage(format!(
@@ -1005,12 +1478,18 @@ fn canonicalize_future_path(path: &Path) -> Result<PathBuf, DbError> {
     }
 }
 
+#[derive(Debug, Clone)]
+struct DestinationState {
+    existed_empty: bool,
+    identity: Option<DirIdentity>,
+}
+
 /// Validate a destination directory and report whether an empty directory
 /// already occupies it. Aliases of the source, symlinks, non-directories and
 /// nonempty directories are rejected.
-fn validate_destination(source: &Path, dest: &Path) -> Result<bool, DbError> {
+fn validate_destination(source: &Path, dest: &Path) -> Result<DestinationState, DbError> {
     let source_canon = canonicalize_path(source)?;
-    match fs::symlink_metadata(dest) {
+    let identity = match fs::symlink_metadata(dest) {
         Ok(metadata) => {
             if metadata.file_type().is_symlink() {
                 return Err(DbError::Storage(format!(
@@ -1030,10 +1509,11 @@ fn validate_destination(source: &Path, dest: &Path) -> Result<bool, DbError> {
                     dest.display()
                 )));
             }
+            Some(DirIdentity::of(dest)?)
         }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
         Err(error) => return Err(error.into()),
-    }
+    };
     let dest_canon = canonicalize_future_path(dest)?;
     if dest_canon == source_canon
         || dest_canon.starts_with(&source_canon)
@@ -1060,21 +1540,90 @@ fn validate_destination(source: &Path, dest: &Path) -> Result<bool, DbError> {
             )));
         }
     }
-    Ok(dest.exists())
+    Ok(DestinationState {
+        existed_empty: identity.is_some(),
+        identity,
+    })
 }
 
-fn publish_destination(dest: &Path, existed_empty: bool, partial: &Path) -> Result<(), DbError> {
+struct PublishOutcome {
+    durability_uncertain: bool,
+}
+
+fn sync_staged_tree(dir: &Path) -> Result<(), DbError> {
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let path = entry.path();
+        let metadata = fs::symlink_metadata(&path)?;
+        if metadata.file_type().is_symlink() {
+            return Err(DbError::Storage(format!(
+                "staged store contains a symbolic link: {}",
+                path.display()
+            )));
+        }
+        if metadata.is_dir() {
+            sync_staged_tree(&path)?;
+        } else if metadata.is_file() {
+            let file = fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&path)
+                .map_err(storage_error)?;
+            file.sync_all().map_err(storage_error)?;
+        } else {
+            return Err(DbError::Storage(format!(
+                "staged store contains an unsupported entry: {}",
+                path.display()
+            )));
+        }
+    }
+    #[cfg(unix)]
+    {
+        let file = File::open(dir).map_err(storage_error)?;
+        file.sync_all().map_err(storage_error)?;
+    }
+    Ok(())
+}
+
+fn sync_parent_dir(path: &Path) -> Result<(), DbError> {
+    #[cfg(unix)]
+    {
+        let file = File::open(path).map_err(storage_error)?;
+        file.sync_all().map_err(storage_error)?;
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+    }
+    Ok(())
+}
+
+fn publish_destination(
+    dest: &Path,
+    state: &DestinationState,
+    partial: &Path,
+    guard: &OwnedDir,
+) -> Result<PublishOutcome, DbError> {
+    guard.verify_owned()?;
+    sync_staged_tree(partial)?;
+    guard.verify_owned()?;
     match fs::symlink_metadata(dest) {
         Ok(metadata) => {
-            if !existed_empty {
+            if !state.existed_empty {
                 return Err(DbError::Storage(format!(
-                    "layout migration destination {} became occupied during migration",
+                    "layout migration destination {} became occupied during migration; refusing to overwrite it",
                     dest.display()
                 )));
             }
             if metadata.file_type().is_symlink() || !metadata.is_dir() {
                 return Err(DbError::Storage(format!(
                     "layout migration destination {} changed during migration",
+                    dest.display()
+                )));
+            }
+            if state.identity.as_ref() != Some(&DirIdentity::of(dest)?) {
+                return Err(DbError::Storage(format!(
+                    "layout migration destination {} was replaced during migration; refusing to remove it",
                     dest.display()
                 )));
             }
@@ -1087,7 +1636,7 @@ fn publish_destination(dest: &Path, existed_empty: bool, partial: &Path) -> Resu
             fs::remove_dir(dest)?;
         }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            if existed_empty {
+            if state.existed_empty {
                 return Err(DbError::Storage(format!(
                     "layout migration destination {} disappeared during migration",
                     dest.display()
@@ -1097,7 +1646,19 @@ fn publish_destination(dest: &Path, existed_empty: bool, partial: &Path) -> Resu
         Err(error) => return Err(error.into()),
     }
     fs::rename(partial, dest)?;
-    Ok(())
+    let durability_uncertain = match dest.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => sync_parent_dir(parent).is_err(),
+        _ => false,
+    };
+    if durability_uncertain {
+        tracing::warn!(
+            destination = %dest.display(),
+            "layout migration destination was published but the parent directory sync failed; durability is uncertain"
+        );
+    }
+    Ok(PublishOutcome {
+        durability_uncertain,
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -1298,6 +1859,42 @@ fn validate_store_shape(root: &Path, layout: StorageLayout) -> Result<(), DbErro
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs::FileTimes;
+    use std::time::SystemTime;
+
+    #[test]
+    fn snapshot_refuses_same_size_source_replacement_with_preserved_mtime() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("source");
+        let kv = RedbKv::open(&source).unwrap();
+        kv.ensure_partition(1).unwrap();
+        kv.apply_batch(&[(
+            1,
+            vec![(b"row".to_vec(), WriteOp::Put(b"payload".to_vec()))],
+        )])
+        .unwrap();
+        kv.close().unwrap();
+        let target = source.join("chunks").join("part_1.redb");
+        let metadata = fs::metadata(&target).unwrap();
+        let modified: SystemTime = metadata.modified().unwrap();
+        let error = snapshot_source_with_hook(&source, "trixdb-test-layout-snapshot", || {
+            let mut bytes = fs::read(&target).unwrap();
+            let middle = bytes.len() / 2;
+            bytes[middle] ^= 0x5a;
+            fs::write(&target, &bytes).unwrap();
+            let file = fs::OpenOptions::new().write(true).open(&target).unwrap();
+            file.set_times(FileTimes::new().set_modified(modified))
+                .unwrap();
+        })
+        .err()
+        .expect("same-size source replacement must be refused");
+        assert!(
+            error
+                .to_string()
+                .contains("changed while it was being snapshotted"),
+            "{error}"
+        );
+    }
 
     #[test]
     fn verification_detects_same_count_corruption_and_membership_changes() {

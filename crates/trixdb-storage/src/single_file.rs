@@ -29,6 +29,9 @@ use super::kv::{
     FaultPoint, KV_TABLE, KvPair, KvSnapshot, KvVisitor, OrderedKv, PartitionWrites,
     RedbDurability, StorageLayout, Visit, Visitor, WriteOp,
 };
+use super::redb_file::{
+    create_new_redb_file, open_validated_redb, read_existing_kv_value, read_kv_value_if_present,
+};
 
 const META_PREFIX: u8 = 0x00;
 const DATA_PREFIX: u8 = 0x01;
@@ -153,93 +156,105 @@ struct GroupDb {
     db: Mutex<Option<Database>>,
 }
 
-impl GroupDb {
-    fn open_or_create(
-        path: PathBuf,
-        layout: StorageLayout,
-        create: bool,
-    ) -> Result<Arc<Self>, DbError> {
-        if !create && !path.exists() {
-            return Err(DbError::Storage(format!(
-                "missing layout group file {}",
-                path.display()
-            )));
-        }
-        let db = Database::create(&path).map_err(storage_error)?;
-        {
-            let write = db.begin_write().map_err(storage_error)?;
-            {
-                let _table = write.open_table(KV_TABLE).map_err(storage_error)?;
+fn validate_group_marker(db: &Database, path: &Path, layout: StorageLayout) -> Result<(), DbError> {
+    let marker = read_kv_value_if_present(db, &GROUP_MARKER_KEY)?;
+    let Some(bytes) = marker else {
+        return Err(DbError::Storage(format!(
+            "store {} carries no layout format marker; refusing to initialize a pre-existing unmarked file",
+            path.display()
+        )));
+    };
+    if bytes != GROUP_MARKER_VALUE {
+        return Err(DbError::Storage(format!(
+            "unsupported layout marker {bytes:?} in {}",
+            path.display()
+        )));
+    }
+    let stored_layout = read_kv_value_if_present(db, &GROUP_LAYOUT_KEY)?;
+    match stored_layout.as_deref() {
+        Some([id]) if StorageLayout::from_id(*id) == Some(layout) => Ok(()),
+        Some([id]) => {
+            if let Some(recorded) = StorageLayout::from_id(*id) {
+                Err(DbError::Storage(format!(
+                    "store {} has layout id {}, expected {} ({layout:?})",
+                    path.display(),
+                    recorded.id(),
+                    layout.id()
+                )))
+            } else {
+                Err(DbError::Storage(format!(
+                    "store {} records unknown layout id {id}, expected {} ({layout:?})",
+                    path.display(),
+                    layout.id()
+                )))
             }
-            write.commit().map_err(storage_error)?;
         }
-        let group = Arc::new(Self {
+        Some(bytes) => Err(DbError::Storage(format!(
+            "malformed layout id {bytes:?} in {}",
+            path.display()
+        ))),
+        None => Err(DbError::Storage(format!(
+            "store {} carries no layout id",
+            path.display()
+        ))),
+    }
+}
+
+/// Read the marker and layout id of one single/grouped store file without
+/// mutating it (recovery-required files are inspected on a private copy).
+pub(crate) fn read_layout_file_marker(path: &Path) -> Result<StorageLayout, DbError> {
+    let marker = read_existing_kv_value(path, "layout store file", &GROUP_MARKER_KEY)?;
+    let Some(marker) = marker else {
+        return Err(DbError::Storage(format!(
+            "store {} carries no layout format marker; refusing to initialize a pre-existing unmarked file",
+            path.display()
+        )));
+    };
+    if marker != GROUP_MARKER_VALUE {
+        return Err(DbError::Storage(format!(
+            "unsupported layout marker {marker:?} in {}",
+            path.display()
+        )));
+    }
+    let stored_layout = read_existing_kv_value(path, "layout store file", &GROUP_LAYOUT_KEY)?;
+    match stored_layout.as_deref() {
+        Some([id]) => StorageLayout::from_id(*id).ok_or_else(|| {
+            DbError::Storage(format!(
+                "store {} records unsupported storage layout id {id}",
+                path.display()
+            ))
+        }),
+        Some(bytes) => Err(DbError::Storage(format!(
+            "malformed layout id {bytes:?} in {}",
+            path.display()
+        ))),
+        None => Err(DbError::Storage(format!(
+            "store {} carries no layout id",
+            path.display()
+        ))),
+    }
+}
+
+impl GroupDb {
+    /// Open an existing group file, validating the redb header and TrixDB
+    /// marker/layout id via read-only transactions before any recovery or
+    /// table creation can write to the file.
+    fn open_existing(path: PathBuf, layout: StorageLayout) -> Result<Arc<Self>, DbError> {
+        let (db, ()) = open_validated_redb(&path, "layout group file", |db| {
+            validate_group_marker(db, &path, layout)
+        })?;
+        Ok(Arc::new(Self {
             path,
             db: Mutex::new(Some(db)),
-        });
-        group.bootstrap_or_validate(layout)?;
-        Ok(group)
+        }))
     }
 
-    fn bootstrap_or_validate(&self, layout: StorageLayout) -> Result<(), DbError> {
-        let read = self.begin_read()?;
-        let mut initialize = false;
+    /// Create a brand-new group file exclusively and initialize its marker
+    /// and layout id together with the empty table.
+    fn create_new(path: PathBuf, layout: StorageLayout) -> Result<Arc<Self>, DbError> {
+        let db = create_new_redb_file(&path, "layout group file")?;
         {
-            let table = read.open_table(KV_TABLE).map_err(storage_error)?;
-            let marker = table
-                .get(&GROUP_MARKER_KEY[..])
-                .map_err(storage_error)?
-                .map(|value| value.value().to_vec());
-            let stored_layout = table
-                .get(&GROUP_LAYOUT_KEY[..])
-                .map_err(storage_error)?
-                .map(|value| value.value().to_vec());
-            match marker {
-                Some(bytes) => {
-                    if bytes != GROUP_MARKER_VALUE {
-                        return Err(DbError::Storage(format!(
-                            "unsupported layout marker {bytes:?} in {}",
-                            self.path.display()
-                        )));
-                    }
-                    match stored_layout.as_deref() {
-                        Some([id]) if StorageLayout::from_id(*id) == Some(layout) => {}
-                        Some([id]) => {
-                            return Err(DbError::Storage(format!(
-                                "store {} has layout id {id}, expected {} ({layout:?})",
-                                self.path.display(),
-                                layout.id()
-                            )));
-                        }
-                        Some(bytes) => {
-                            return Err(DbError::Storage(format!(
-                                "malformed layout id {bytes:?} in {}",
-                                self.path.display()
-                            )));
-                        }
-                        None => {
-                            return Err(DbError::Storage(format!(
-                                "store {} carries no layout id",
-                                self.path.display()
-                            )));
-                        }
-                    }
-                }
-                None => {
-                    let mut rows = table.range::<&[u8]>(..).map_err(storage_error)?;
-                    if rows.next().is_some() {
-                        return Err(DbError::Storage(format!(
-                            "store {} is populated but carries no format marker",
-                            self.path.display()
-                        )));
-                    }
-                    initialize = true;
-                }
-            }
-        }
-        drop(read);
-        if initialize {
-            let mut write = self.begin_write()?;
+            let mut write = db.begin_write().map_err(storage_error)?;
             write.set_durability(redb::Durability::Immediate);
             {
                 let mut table = write.open_table(KV_TABLE).map_err(storage_error)?;
@@ -252,7 +267,10 @@ impl GroupDb {
             }
             write.commit().map_err(storage_error)?;
         }
-        Ok(())
+        Ok(Arc::new(Self {
+            path,
+            db: Mutex::new(Some(db)),
+        }))
     }
 
     fn begin_read(&self) -> Result<ReadTransaction, DbError> {
@@ -505,22 +523,58 @@ pub struct SingleFileRedbKv {
 pub type GroupedRedbKv = SingleFileRedbKv;
 
 impl SingleFileRedbKv {
-    /// Open the single-file layout.
+    /// Open an existing store or create a new one in the single-file layout.
+    /// An existing store is always opened read-only-validated; a pre-existing
+    /// unmarked or ambiguous file is refused, never initialized.
     pub fn open(root: impl AsRef<Path>) -> Result<Self, DbError> {
-        Self::open_layout_impl(
-            root.as_ref().to_path_buf(),
-            StorageLayout::SingleFile,
-            RedbDurability::Immediate,
-            #[cfg(feature = "fault-injection")]
-            None,
-        )
+        Self::open_with_durability(root, RedbDurability::Immediate)
     }
 
     pub fn open_with_durability(
         root: impl AsRef<Path>,
         durability: RedbDurability,
     ) -> Result<Self, DbError> {
-        Self::open_layout_impl(
+        Self::open_dispatch(
+            root.as_ref().to_path_buf(),
+            StorageLayout::SingleFile,
+            durability,
+            #[cfg(feature = "fault-injection")]
+            None,
+        )
+    }
+
+    /// Create a brand-new single-file store exclusively. Refuses any
+    /// pre-existing entry in `root`; never initializes or adopts an existing
+    /// file.
+    pub fn create(root: impl AsRef<Path>) -> Result<Self, DbError> {
+        Self::create_with_durability(root, RedbDurability::Immediate)
+    }
+
+    pub fn create_with_durability(
+        root: impl AsRef<Path>,
+        durability: RedbDurability,
+    ) -> Result<Self, DbError> {
+        Self::create_new_impl(
+            root.as_ref().to_path_buf(),
+            StorageLayout::SingleFile,
+            durability,
+            #[cfg(feature = "fault-injection")]
+            None,
+        )
+    }
+
+    /// Open an existing single-file store. Refuses absent, empty, unmarked,
+    /// corrupt or differently-labelled stores without creating or writing any
+    /// file.
+    pub fn open_existing(root: impl AsRef<Path>) -> Result<Self, DbError> {
+        Self::open_existing_with_durability(root, RedbDurability::Immediate)
+    }
+
+    pub fn open_existing_with_durability(
+        root: impl AsRef<Path>,
+        durability: RedbDurability,
+    ) -> Result<Self, DbError> {
+        Self::open_existing_impl(
             root.as_ref().to_path_buf(),
             StorageLayout::SingleFile,
             durability,
@@ -537,12 +591,55 @@ impl SingleFileRedbKv {
     }
 
     #[cfg(feature = "grouped-layouts")]
+    pub fn create_grouped(root: impl AsRef<Path>, layout: StorageLayout) -> Result<Self, DbError> {
+        Self::create_grouped_with_durability(root, layout, RedbDurability::Immediate)
+    }
+
+    #[cfg(feature = "grouped-layouts")]
+    pub fn create_grouped_with_durability(
+        root: impl AsRef<Path>,
+        layout: StorageLayout,
+        durability: RedbDurability,
+    ) -> Result<Self, DbError> {
+        Self::create_new_impl(
+            root.as_ref().to_path_buf(),
+            layout,
+            durability,
+            #[cfg(feature = "fault-injection")]
+            None,
+        )
+    }
+
+    #[cfg(feature = "grouped-layouts")]
+    pub fn open_grouped_existing(
+        root: impl AsRef<Path>,
+        layout: StorageLayout,
+    ) -> Result<Self, DbError> {
+        Self::open_grouped_existing_with_durability(root, layout, RedbDurability::Immediate)
+    }
+
+    #[cfg(feature = "grouped-layouts")]
+    pub fn open_grouped_existing_with_durability(
+        root: impl AsRef<Path>,
+        layout: StorageLayout,
+        durability: RedbDurability,
+    ) -> Result<Self, DbError> {
+        Self::open_existing_impl(
+            root.as_ref().to_path_buf(),
+            layout,
+            durability,
+            #[cfg(feature = "fault-injection")]
+            None,
+        )
+    }
+
+    #[cfg(feature = "grouped-layouts")]
     pub fn open_layout_with_durability(
         root: impl AsRef<Path>,
         layout: StorageLayout,
         durability: RedbDurability,
     ) -> Result<Self, DbError> {
-        Self::open_layout_impl(
+        Self::open_dispatch(
             root.as_ref().to_path_buf(),
             layout,
             durability,
@@ -558,7 +655,7 @@ impl SingleFileRedbKv {
         point: FaultPoint,
         mode: FaultMode,
     ) -> Result<Self, DbError> {
-        Self::open_layout_impl(
+        Self::open_dispatch(
             root.as_ref().to_path_buf(),
             layout,
             RedbDurability::Immediate,
@@ -566,30 +663,70 @@ impl SingleFileRedbKv {
         )
     }
 
-    fn open_layout_impl(
+    fn open_dispatch(
+        root: PathBuf,
+        layout: StorageLayout,
+        durability: RedbDurability,
+        #[cfg(feature = "fault-injection")] armed: Option<GroupedArmedFault>,
+    ) -> Result<Self, DbError> {
+        match detect_root_shape(&root, layout)? {
+            RootShape::Absent | RootShape::Empty => Self::create_new_impl(
+                root,
+                layout,
+                durability,
+                #[cfg(feature = "fault-injection")]
+                armed,
+            ),
+            RootShape::Existing(groups) => open_existing_groups(
+                root,
+                layout,
+                durability,
+                groups,
+                #[cfg(feature = "fault-injection")]
+                armed,
+            ),
+        }
+    }
+
+    fn create_new_impl(
         root: PathBuf,
         layout: StorageLayout,
         durability: RedbDurability,
         #[cfg(feature = "fault-injection")] armed: Option<GroupedArmedFault>,
     ) -> Result<Self, DbError> {
         let divider = layout_divider(layout)?;
-        std::fs::create_dir_all(&root).map_err(storage_error)?;
-        let existing = discover_groups(&root, layout)?;
-        let mut groups = BTreeMap::new();
-        for (group, path) in existing {
-            let db = GroupDb::open_or_create(path, layout, false)?;
-            if groups.insert(group, db).is_some() {
+        match detect_root_shape(&root, layout)? {
+            RootShape::Absent => {
+                if let Some(parent) = root.parent()
+                    && !parent.as_os_str().is_empty()
+                {
+                    std::fs::create_dir_all(parent).map_err(storage_error)?;
+                }
+                match create_store_dir(&root) {
+                    Ok(()) => {}
+                    Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                        if !matches!(detect_root_shape(&root, layout)?, RootShape::Empty) {
+                            return Err(DbError::Storage(format!(
+                                "store root {} changed while creating; refusing to initialize it",
+                                root.display()
+                            )));
+                        }
+                    }
+                    Err(error) => return Err(error.into()),
+                }
+            }
+            RootShape::Empty => {}
+            RootShape::Existing(_) => {
                 return Err(DbError::Storage(format!(
-                    "duplicate layout group {group} in {}",
+                    "store {} already exists; refusing to initialize over existing entries",
                     root.display()
                 )));
             }
         }
-        if let std::collections::btree_map::Entry::Vacant(entry) = groups.entry(0) {
-            let path = root.join(group_file_name(layout, 0));
-            let db = GroupDb::open_or_create(path, layout, true)?;
-            entry.insert(db);
-        }
+        let path = root.join(group_file_name(layout, 0));
+        let group = GroupDb::create_new(path, layout)?;
+        let mut groups = BTreeMap::new();
+        groups.insert(0, group);
         let kv = Self {
             root,
             layout,
@@ -605,8 +742,32 @@ impl SingleFileRedbKv {
             next_batch_id: AtomicU64::new(1),
         };
         kv.load_lifecycle()?;
-        kv.recover_pending_journal()?;
         Ok(kv)
+    }
+
+    fn open_existing_impl(
+        root: PathBuf,
+        layout: StorageLayout,
+        durability: RedbDurability,
+        #[cfg(feature = "fault-injection")] armed: Option<GroupedArmedFault>,
+    ) -> Result<Self, DbError> {
+        let groups = match detect_root_shape(&root, layout)? {
+            RootShape::Existing(groups) => groups,
+            RootShape::Absent | RootShape::Empty => {
+                return Err(DbError::Storage(format!(
+                    "no existing store at {}; refusing to initialize during open-existing",
+                    root.display()
+                )));
+            }
+        };
+        open_existing_groups(
+            root,
+            layout,
+            durability,
+            groups,
+            #[cfg(feature = "fault-injection")]
+            armed,
+        )
     }
 
     #[cfg(feature = "fault-injection")]
@@ -688,7 +849,7 @@ impl SingleFileRedbKv {
             return Ok(existing);
         }
         let path = self.group_path(group);
-        let created = GroupDb::open_or_create(path, self.layout, true)?;
+        let created = GroupDb::create_new(path, self.layout)?;
         let mut groups = self
             .groups
             .write()
@@ -1019,13 +1180,8 @@ pub(crate) fn detect_grouped_layout(root: &Path) -> Result<StorageLayout, DbErro
         )));
     }
     let group_zero = root.join("group-0000000000000000.redb");
-    let db = Database::open(&group_zero).map_err(storage_error)?;
-    let read = db.begin_read().map_err(storage_error)?;
-    let table = read.open_table(KV_TABLE).map_err(storage_error)?;
-    let marker = table
-        .get(&GROUP_MARKER_KEY[..])
-        .map_err(storage_error)?
-        .map(|value| value.value().to_vec());
+    let marker =
+        read_existing_kv_value(&group_zero, "grouped layout group file", &GROUP_MARKER_KEY)?;
     let Some(marker) = marker else {
         return Err(DbError::Storage(format!(
             "store {} carries no grouped layout format marker",
@@ -1038,10 +1194,8 @@ pub(crate) fn detect_grouped_layout(root: &Path) -> Result<StorageLayout, DbErro
             group_zero.display()
         )));
     }
-    let stored_layout = table
-        .get(&GROUP_LAYOUT_KEY[..])
-        .map_err(storage_error)?
-        .map(|value| value.value().to_vec());
+    let stored_layout =
+        read_existing_kv_value(&group_zero, "grouped layout group file", &GROUP_LAYOUT_KEY)?;
     match stored_layout.as_deref() {
         Some([id]) => match StorageLayout::from_id(*id) {
             Some(layout)
@@ -1072,58 +1226,195 @@ pub(crate) fn detect_grouped_layout(root: &Path) -> Result<StorageLayout, DbErro
     }
 }
 
-fn discover_groups(root: &Path, layout: StorageLayout) -> Result<Vec<(u64, PathBuf)>, DbError> {
+#[cfg(unix)]
+fn create_store_dir(path: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::DirBuilderExt as _;
+    std::fs::DirBuilder::new().mode(0o700).create(path)
+}
+
+#[cfg(not(unix))]
+fn create_store_dir(path: &Path) -> std::io::Result<()> {
+    std::fs::create_dir(path)
+}
+
+enum RootShape {
+    Absent,
+    Empty,
+    Existing(Vec<(u64, PathBuf)>),
+}
+
+fn require_layout_file(path: &Path, root: &Path) -> Result<(), DbError> {
+    let metadata = std::fs::symlink_metadata(path).map_err(|error| {
+        DbError::Storage(format!(
+            "cannot inspect store file {}: {error}",
+            path.display()
+        ))
+    })?;
+    if metadata.file_type().is_symlink() || !metadata.is_file() {
+        return Err(DbError::Storage(format!(
+            "store root {} contains a non-regular or linked entry {}",
+            root.display(),
+            path.display()
+        )));
+    }
+    Ok(())
+}
+
+/// Detect the store root exactly once without writing anything. Distinguishes
+/// absent, empty and existing store shapes, and refuses mixed/foreign entries.
+fn detect_root_shape(root: &Path, layout: StorageLayout) -> Result<RootShape, DbError> {
+    match std::fs::symlink_metadata(root) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(RootShape::Absent);
+        }
+        Err(error) => return Err(error.into()),
+        Ok(metadata) => {
+            if metadata.file_type().is_symlink() {
+                return Err(DbError::Storage(format!(
+                    "store root {} is a symbolic link; refusing to open it",
+                    root.display()
+                )));
+            }
+            if !metadata.is_dir() {
+                return Err(DbError::Storage(format!(
+                    "store root {} is not a directory",
+                    root.display()
+                )));
+            }
+        }
+    }
+    let mut children: Vec<_> = std::fs::read_dir(root)
+        .map_err(storage_error)?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(storage_error)?;
+    if children.is_empty() {
+        return Ok(RootShape::Empty);
+    }
+    children.sort_by_key(|entry| entry.file_name());
     let mut found = Vec::new();
-    for entry in std::fs::read_dir(root).map_err(storage_error)? {
-        let entry = entry.map_err(storage_error)?;
+    for entry in children {
         let name = entry.file_name();
         let Some(name) = name.to_str() else {
-            continue;
+            return Err(DbError::Storage(format!(
+                "store root {} contains a non-UTF-8 entry; refusing to guess layout",
+                root.display()
+            )));
         };
         if name == "meta.redb" || name == "chunks" {
             return Err(DbError::Storage(format!(
-                "root {} contains file-per-partition storage; refusing to guess layout",
+                "store root {} contains file-per-partition storage but layout {layout:?} was requested; refusing to guess or convert",
                 root.display()
             )));
         }
-        if name == "single.redb" {
-            if layout != StorageLayout::SingleFile {
-                return Err(DbError::Storage(format!(
-                    "root {} contains single.redb but layout {} was requested",
-                    root.display(),
-                    layout.id()
-                )));
+        match layout {
+            StorageLayout::SingleFile => {
+                if name != "single.redb" {
+                    return Err(DbError::Storage(format!(
+                        "store root {} contains unexpected entry {name:?} for single-file layout",
+                        root.display()
+                    )));
+                }
+                let path = entry.path();
+                require_layout_file(&path, root)?;
+                found.push((0, path));
             }
-            found.push((0, entry.path()));
-            continue;
-        }
-        if let Some(rest) = name.strip_prefix("group-") {
-            let Some(hex) = rest.strip_suffix(".redb") else {
-                continue;
-            };
-            if layout == StorageLayout::SingleFile {
-                return Err(DbError::Storage(format!(
-                    "root {} contains grouped file {name} but single-file layout was requested",
-                    root.display()
-                )));
+            _ => {
+                if name == "single.redb" {
+                    return Err(DbError::Storage(format!(
+                        "store root {} contains single.redb but layout {layout:?} was requested",
+                        root.display()
+                    )));
+                }
+                let Some(hex) = name
+                    .strip_prefix("group-")
+                    .and_then(|rest| rest.strip_suffix(".redb"))
+                    .filter(|hex| hex.len() == 16)
+                else {
+                    return Err(DbError::Storage(format!(
+                        "store root {} contains malformed or foreign entry {name:?} for layout {layout:?}",
+                        root.display()
+                    )));
+                };
+                let group = u64::from_str_radix(hex, 16).map_err(|_| {
+                    DbError::Storage(format!(
+                        "store root {} contains malformed grouped file name {name:?}",
+                        root.display()
+                    ))
+                })?;
+                let max_group = layout_divider(layout)?.map_or(u64::MAX, |divider| {
+                    if divider == 0 {
+                        u64::MAX
+                    } else {
+                        u64::MAX / divider
+                    }
+                });
+                if group > max_group {
+                    return Err(DbError::Storage(format!(
+                        "store root {} contains out-of-range grouped file {name:?} for {layout:?}",
+                        root.display()
+                    )));
+                }
+                let path = entry.path();
+                require_layout_file(&path, root)?;
+                found.push((group, path));
             }
-            if hex.len() != 16 {
-                return Err(DbError::Storage(format!(
-                    "malformed grouped layout file name {name} in {}",
-                    root.display()
-                )));
-            }
-            let group = u64::from_str_radix(hex, 16).map_err(|_| {
-                DbError::Storage(format!(
-                    "malformed grouped layout file name {name} in {}",
-                    root.display()
-                ))
-            })?;
-            found.push((group, entry.path()));
         }
     }
+    if layout != StorageLayout::SingleFile && !found.iter().any(|(group, _)| *group == 0) {
+        return Err(DbError::Storage(format!(
+            "persistent store {} is missing group 0 file for {layout:?}",
+            root.display()
+        )));
+    }
+    if found.is_empty() {
+        return Ok(RootShape::Empty);
+    }
     found.sort_by_key(|(group, _)| *group);
-    Ok(found)
+    Ok(RootShape::Existing(found))
+}
+
+fn open_existing_groups(
+    root: PathBuf,
+    layout: StorageLayout,
+    durability: RedbDurability,
+    existing: Vec<(u64, PathBuf)>,
+    #[cfg(feature = "fault-injection")] armed: Option<GroupedArmedFault>,
+) -> Result<SingleFileRedbKv, DbError> {
+    let divider = layout_divider(layout)?;
+    let mut groups = BTreeMap::new();
+    for (group, path) in existing {
+        let db = GroupDb::open_existing(path, layout)?;
+        if groups.insert(group, db).is_some() {
+            return Err(DbError::Storage(format!(
+                "duplicate layout group {group} in {}",
+                root.display()
+            )));
+        }
+    }
+    if !groups.contains_key(&0) {
+        return Err(DbError::Storage(format!(
+            "persistent store {} is missing group 0 file for layout id {}",
+            root.display(),
+            layout.id()
+        )));
+    }
+    let kv = SingleFileRedbKv {
+        root,
+        layout,
+        divider,
+        groups: RwLock::new(groups),
+        lifecycle: RwLock::new(BTreeMap::new()),
+        consistency: RwLock::new(()),
+        in_doubt: AtomicBool::new(false),
+        durability,
+        #[cfg(feature = "fault-injection")]
+        fault: RwLock::new(armed),
+        #[cfg(feature = "fault-injection")]
+        next_batch_id: AtomicU64::new(1),
+    };
+    kv.load_lifecycle()?;
+    kv.recover_pending_journal()?;
+    Ok(kv)
 }
 
 fn touched_groups(

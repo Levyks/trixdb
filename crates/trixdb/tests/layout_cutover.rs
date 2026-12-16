@@ -376,18 +376,29 @@ fn migration_verification_failure_rolls_back_destination_and_preserves_source() 
     std::fs::create_dir(&empty_dest).unwrap();
     let error = Database::migrate_layout(&source, &empty_dest, StorageLayout::SingleFile)
         .expect_err("corrupt catalog must fail engine verification");
-    assert!(error.to_string().contains("verification failed"), "{error}");
-    assert!(error.to_string().contains("rolled back"), "{error}");
+    assert!(
+        error
+            .to_string()
+            .contains("verification failed before publication"),
+        "{error}"
+    );
+    assert!(error.to_string().contains("source preserved"), "{error}");
     assert!(empty_dest.is_dir());
     assert_eq!(fs_entry_count(&empty_dest), 0);
     assert!(!partial_path(&empty_dest).exists());
     assert_eq!(tree(&source), before, "failed migration preserves source");
 
-    // Originally absent destination is absent again on failure.
+    // Originally absent destination is absent on failure; no unverified store
+    // is ever published at the final path.
     let absent_dest = root.path().join("absent-dest");
     let error = Database::migrate_layout(&source, &absent_dest, StorageLayout::SingleFile)
         .expect_err("corrupt catalog must fail engine verification");
-    assert!(error.to_string().contains("verification failed"), "{error}");
+    assert!(
+        error
+            .to_string()
+            .contains("verification failed before publication"),
+        "{error}"
+    );
     assert!(!absent_dest.exists());
     assert!(!partial_path(&absent_dest).exists());
     assert_eq!(tree(&source), before);

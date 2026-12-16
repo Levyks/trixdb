@@ -12,6 +12,8 @@ mod layout_migration;
 pub mod memory_tree;
 pub mod profile;
 #[cfg(feature = "redb")]
+mod redb_file;
+#[cfg(feature = "redb")]
 mod single_file;
 mod txn;
 
@@ -27,7 +29,7 @@ pub use kv::{FaultPoint, PartitionHandle, RedbKv};
 #[cfg(feature = "redb")]
 pub use layout_migration::{
     LAYOUT_MIGRATION_MAX_BATCH_BYTES, LAYOUT_MIGRATION_MAX_BATCH_KEYS, LayoutMigrationReport,
-    detect_persistent_layout, migrate_layout, open_persistent_layout,
+    detect_persistent_layout, migrate_layout, migrate_layout_verified, open_persistent_layout,
     open_persistent_layout_with_durability, open_persistent_with_default,
 };
 #[cfg(all(feature = "redb", feature = "fault-injection"))]

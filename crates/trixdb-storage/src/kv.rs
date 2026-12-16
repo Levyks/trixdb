@@ -476,7 +476,7 @@ pub const FORMAT_MARKER_KEY: [u8; 1] = [0x1a];
 /// Current marker value: legacy prefix plus the persisted layout id.
 pub const FORMAT_MARKER_VALUE: &[u8] = b"TRIXDB";
 #[cfg(feature = "redb")]
-const LEGACY_FORMAT_MARKER_VALUE: &[u8] = b"TRIXDB";
+pub(crate) const LEGACY_FORMAT_MARKER_VALUE: &[u8] = b"TRIXDB";
 
 /// Persistent storage layout identifier. The layout decides how physical
 /// redb files are mapped to logical partitions; an unknown id is rejected on
@@ -576,6 +576,7 @@ impl RedbDurability {
 #[cfg(feature = "redb")]
 mod redb_backend {
     use super::*;
+    use crate::redb_file::{create_new_redb_file, open_validated_redb, read_kv_value_if_present};
 
     const LIFECYCLE_PENDING: u8 = b'P';
     const LIFECYCLE_LIVE: u8 = b'L';
@@ -638,8 +639,33 @@ mod redb_backend {
     }
 
     impl PartitionHandle {
-        fn open(id: PartitionId, path: PathBuf) -> Result<Self, DbError> {
-            let db = Database::create(&path).map_err(storage_error)?;
+        fn open_existing(id: PartitionId, path: PathBuf) -> Result<Self, DbError> {
+            let (db, ()) = open_validated_redb(&path, "partition file", |_| Ok(()))?;
+            Ok(Self {
+                id,
+                path,
+                db: Mutex::new(Some(db)),
+                unlink_on_drop: AtomicBool::new(false),
+            })
+        }
+
+        fn create_new(id: PartitionId, path: PathBuf) -> Result<Self, DbError> {
+            let db = create_new_redb_file(&path, "partition file")?;
+            // Initialize the singleton KV table in the brand-new file only.
+            // Existing files are never opened with this path.
+            let initialized = (|| -> Result<(), DbError> {
+                let mut write = db.begin_write().map_err(storage_error)?;
+                write.set_durability(redb::Durability::Immediate);
+                {
+                    let _table = write.open_table(KV_TABLE).map_err(storage_error)?;
+                }
+                write.commit().map_err(storage_error)
+            })();
+            if let Err(error) = initialized {
+                drop(db);
+                let _ = std::fs::remove_file(&path);
+                return Err(error);
+            }
             Ok(Self {
                 id,
                 path,
@@ -797,6 +823,157 @@ mod redb_backend {
         snapshot_pre_lock_barrier: RwLock<Option<Arc<std::sync::Barrier>>>,
     }
 
+    #[cfg(unix)]
+    fn create_store_dir(path: &Path) -> std::io::Result<()> {
+        use std::os::unix::fs::DirBuilderExt as _;
+        std::fs::DirBuilder::new().mode(0o700).create(path)
+    }
+
+    #[cfg(not(unix))]
+    fn create_store_dir(path: &Path) -> std::io::Result<()> {
+        std::fs::create_dir(path)
+    }
+
+    enum FppRootShape {
+        Absent,
+        Empty,
+        Existing,
+    }
+
+    fn require_regular_store_entry(path: &Path, root: &Path, label: &str) -> Result<(), DbError> {
+        let metadata = std::fs::symlink_metadata(path)?;
+        if metadata.file_type().is_symlink() || !metadata.is_file() {
+            return Err(DbError::Storage(format!(
+                "store root {} contains a non-regular or linked {label}: {}",
+                root.display(),
+                path.display()
+            )));
+        }
+        Ok(())
+    }
+
+    fn detect_fpp_root(root: &Path) -> Result<FppRootShape, DbError> {
+        match std::fs::symlink_metadata(root) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(FppRootShape::Absent);
+            }
+            Err(error) => return Err(error.into()),
+            Ok(metadata) => {
+                if metadata.file_type().is_symlink() {
+                    return Err(DbError::Storage(format!(
+                        "store root {} is a symbolic link; refusing to open it",
+                        root.display()
+                    )));
+                }
+                if !metadata.is_dir() {
+                    return Err(DbError::Storage(format!(
+                        "store root {} is not a directory",
+                        root.display()
+                    )));
+                }
+            }
+        }
+        let mut entries: Vec<_> = std::fs::read_dir(root)?.collect::<Result<Vec<_>, _>>()?;
+        if entries.is_empty() {
+            return Ok(FppRootShape::Empty);
+        }
+        entries.sort_by_key(|entry| entry.file_name());
+        let mut saw_meta = false;
+        let mut saw_chunks = false;
+        for entry in entries {
+            let name = entry.file_name();
+            let Some(name) = name.to_str() else {
+                return Err(DbError::Storage(format!(
+                    "store root {} contains a non-UTF-8 entry; refusing to guess layout",
+                    root.display()
+                )));
+            };
+            match name {
+                "meta.redb" => {
+                    require_regular_store_entry(&entry.path(), root, "metadata file")?;
+                    saw_meta = true;
+                }
+                "chunks" => {
+                    let metadata = std::fs::symlink_metadata(entry.path())?;
+                    if metadata.file_type().is_symlink() || !metadata.is_dir() {
+                        return Err(DbError::Storage(format!(
+                            "store root {} has a non-directory or linked chunks entry",
+                            root.display()
+                        )));
+                    }
+                    saw_chunks = true;
+                    let mut chunk_entries: Vec<_> =
+                        std::fs::read_dir(entry.path())?.collect::<Result<Vec<_>, _>>()?;
+                    chunk_entries.sort_by_key(|chunk| chunk.file_name());
+                    for chunk in chunk_entries {
+                        let chunk_name = chunk.file_name();
+                        let Some(chunk_name) = chunk_name.to_str() else {
+                            return Err(DbError::Storage(format!(
+                                "store root {} contains a non-UTF-8 chunks entry",
+                                root.display()
+                            )));
+                        };
+                        let valid = chunk_name
+                            .strip_prefix("part_")
+                            .and_then(|rest| rest.strip_suffix(".redb"))
+                            .is_some_and(|id| id.parse::<PartitionId>().is_ok());
+                        if !valid {
+                            return Err(DbError::Storage(format!(
+                                "store root {} contains unexpected chunks entry {chunk_name:?}",
+                                root.display()
+                            )));
+                        }
+                        require_regular_store_entry(&chunk.path(), root, "partition data file")?;
+                    }
+                }
+                other => {
+                    return Err(DbError::Storage(format!(
+                        "store root {} contains unexpected entry {other:?} for file-per-partition layout; refusing to guess or convert",
+                        root.display()
+                    )));
+                }
+            }
+        }
+        if !saw_meta {
+            return Err(DbError::Storage(format!(
+                "store at {} contains no meta.redb; refusing to initialize over a damaged or partial store",
+                root.display()
+            )));
+        }
+        let _ = saw_chunks;
+        Ok(FppRootShape::Existing)
+    }
+
+    fn parse_marker_layout(marker: Option<Vec<u8>>, root: &Path) -> Result<StorageLayout, DbError> {
+        let Some(bytes) = marker else {
+            return Err(DbError::Storage(format!(
+                "store at {} carries no format marker; refusing to initialize or interpret a pre-existing unmarked file",
+                root.display()
+            )));
+        };
+        if bytes == LEGACY_FORMAT_MARKER_VALUE {
+            return Ok(StorageLayout::FilePerPartition);
+        }
+        if let Some(suffix) = bytes.strip_prefix(LEGACY_FORMAT_MARKER_VALUE) {
+            return match suffix {
+                [id] => StorageLayout::from_id(*id).ok_or_else(|| {
+                    DbError::Storage(format!(
+                        "unsupported storage layout id {id} in {}",
+                        root.display()
+                    ))
+                }),
+                malformed => Err(DbError::Storage(format!(
+                    "malformed storage layout id {malformed:?} in {}",
+                    root.display()
+                ))),
+            };
+        }
+        Err(DbError::Storage(format!(
+            "unsupported store format marker {bytes:?} in {}; this build supports only the first supported format",
+            root.display()
+        )))
+    }
+
     impl RedbKv {
         /// Alias for [`RedbKv::open`].
         pub fn new(root: impl AsRef<Path>) -> Result<Self, DbError> {
@@ -805,6 +982,52 @@ mod redb_backend {
 
         pub fn open(root: impl AsRef<Path>) -> Result<Self, DbError> {
             Self::open_with_durability(root, RedbDurability::Immediate)
+        }
+
+        /// Create a brand-new file-per-partition store exclusively. Refuses
+        /// any pre-existing root entries.
+        pub fn create(root: impl AsRef<Path>) -> Result<Self, DbError> {
+            Self::create_new_impl(
+                root.as_ref().to_path_buf(),
+                RedbDurability::Immediate,
+                #[cfg(feature = "fault-injection")]
+                None,
+            )
+        }
+
+        pub fn create_with_durability(
+            root: impl AsRef<Path>,
+            durability: RedbDurability,
+        ) -> Result<Self, DbError> {
+            Self::create_new_impl(
+                root.as_ref().to_path_buf(),
+                durability,
+                #[cfg(feature = "fault-injection")]
+                None,
+            )
+        }
+
+        /// Open an existing file-per-partition store without creating or
+        /// initializing anything on failure.
+        pub fn open_existing(root: impl AsRef<Path>) -> Result<Self, DbError> {
+            Self::open_existing_impl(
+                root.as_ref().to_path_buf(),
+                RedbDurability::Immediate,
+                #[cfg(feature = "fault-injection")]
+                None,
+            )
+        }
+
+        pub fn open_existing_with_durability(
+            root: impl AsRef<Path>,
+            durability: RedbDurability,
+        ) -> Result<Self, DbError> {
+            Self::open_existing_impl(
+                root.as_ref().to_path_buf(),
+                durability,
+                #[cfg(feature = "fault-injection")]
+                None,
+            )
         }
 
         /// Open persistent storage with an explicit ordinary-commit durability
@@ -845,35 +1068,31 @@ mod redb_backend {
             durability: RedbDurability,
             #[cfg(feature = "fault-injection")] armed: Option<ArmedFault>,
         ) -> Result<Self, DbError> {
-            // Never silently create a new meta file when partition files exist
-            // without one: that layout is corruption or a partial copy, and
-            // bootstrapping over it would orphan real data.
-            let meta_path = root.join("meta.redb");
-            if !meta_path.exists() {
-                let chunks = root.join("chunks");
-                let has_partition_files = chunks
-                    .exists()
-                    .then(|| std::fs::read_dir(&chunks).ok())
-                    .flatten()
-                    .into_iter()
-                    .flatten()
-                    .filter_map(Result::ok)
-                    .any(|entry| {
-                        entry.file_name().to_str().is_some_and(|name| {
-                            name.starts_with("part_") && name.ends_with(".redb")
-                        })
-                    });
-                if has_partition_files {
-                    return Err(DbError::Storage(format!(
-                        "store at {} contains partition files but no meta.redb;                      refusing to initialize over a damaged store",
-                        root.display()
-                    )));
-                }
+            match detect_fpp_root(&root)? {
+                FppRootShape::Absent | FppRootShape::Empty => Self::create_new_impl(
+                    root,
+                    durability,
+                    #[cfg(feature = "fault-injection")]
+                    armed,
+                ),
+                FppRootShape::Existing => Self::open_existing_impl(
+                    root,
+                    durability,
+                    #[cfg(feature = "fault-injection")]
+                    armed,
+                ),
             }
-            std::fs::create_dir_all(root.join("chunks"))?;
-            let mut kv = Self {
+        }
+
+        fn new_kv(
+            root: PathBuf,
+            durability: RedbDurability,
+            partitions: BTreeMap<PartitionId, Arc<PartitionHandle>>,
+            #[cfg(feature = "fault-injection")] armed: Option<ArmedFault>,
+        ) -> Self {
+            Self {
                 root,
-                partitions: RwLock::new(BTreeMap::new()),
+                partitions: RwLock::new(partitions),
                 lifecycle: RwLock::new(BTreeMap::new()),
                 consistency: RwLock::new(()),
                 wal_in_doubt: AtomicBool::new(false),
@@ -886,99 +1105,143 @@ mod redb_backend {
                 physical_commits: AtomicU64::new(0),
                 #[cfg(feature = "fault-injection")]
                 snapshot_pre_lock_barrier: RwLock::new(None),
-            };
-            kv.open_partition(0, true)?;
-            // The format marker is validated before any replay, catalog decoding
-            // or orphan cleanup: those steps interpret bytes that are only
-            // meaningful within the supported format.
-            kv.layout = kv.bootstrap_or_validate_format_marker()?;
-            // Roll forward every durable commit-WAL record before classifying or
-            // cleaning partition files. A lazy partition referenced only by an
-            // incomplete committed batch is authoritative WAL data, not an orphan.
-            kv.recover_commit_wal()?;
-            kv.load_partition_lifecycle()?;
-            kv.cleanup_orphaned_partition_files()?;
-            Ok(kv)
+            }
         }
 
-        /// Write the format marker on a genuinely new store, or validate it on
-        /// an existing one. The marker write is a single redb transaction on
-        /// partition zero — atomic either way — so an interrupted initialization
-        /// simply retries on the next open. A store is "populated" when partition
-        /// zero carries any key at all; populated-without-marker is corruption,
-        /// while empty-without-marker is a fresh or interrupted initialization.
-        fn bootstrap_or_validate_format_marker(&self) -> Result<StorageLayout, DbError> {
-            let meta = self.handle(0)?;
-            let read = meta.begin_read()?;
-            let table = read.open_table(KV_TABLE).map_err(storage_error)?;
-            let marker = table
-                .get(&FORMAT_MARKER_KEY[..])
-                .map_err(storage_error)?
-                .map(|value| value.value().to_vec());
-            // A valid marker settles validation with no further I/O (E7d): the
-            // store format is known-good, so the freshness scan is pointless.
-            // Only a MISSING marker needs the populated-vs-fresh distinction,
-            // and the first key in the partition answers it — at most one entry
-            // is ever inspected, never a full count of partition zero.
-            if let Some(bytes) = marker {
-                let layout = if bytes == LEGACY_FORMAT_MARKER_VALUE {
-                    StorageLayout::FilePerPartition
-                } else if let Some(suffix) = bytes.strip_prefix(LEGACY_FORMAT_MARKER_VALUE) {
-                    match suffix {
-                        [id] => StorageLayout::from_id(*id).ok_or_else(|| {
-                            DbError::Storage(format!(
-                                "unsupported storage layout id {id} in {}",
-                                self.root.display()
-                            ))
-                        })?,
-                        malformed => {
-                            return Err(DbError::Storage(format!(
-                                "malformed storage layout id {malformed:?} in {}",
-                                self.root.display()
-                            )));
+        fn create_new_impl(
+            root: PathBuf,
+            durability: RedbDurability,
+            #[cfg(feature = "fault-injection")] armed: Option<ArmedFault>,
+        ) -> Result<Self, DbError> {
+            match detect_fpp_root(&root)? {
+                FppRootShape::Absent => {
+                    if let Some(parent) = root.parent()
+                        && !parent.as_os_str().is_empty()
+                    {
+                        std::fs::create_dir_all(parent)?;
+                    }
+                    match std::fs::create_dir(&root) {
+                        Ok(()) => {}
+                        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                            if !matches!(detect_fpp_root(&root)?, FppRootShape::Empty) {
+                                return Err(DbError::Storage(format!(
+                                    "store root {} changed while creating; refusing to initialize it",
+                                    root.display()
+                                )));
+                            }
                         }
+                        Err(error) => return Err(error.into()),
                     }
-                } else {
-                    return Err(DbError::Storage(format!(
-                        "unsupported store format marker {bytes:?} in {};                  this build supports only the first supported format",
-                        self.root.display()
-                    )));
-                };
-                drop(table);
-                drop(read);
-                return Ok(layout);
-            }
-            let populated = {
-                let mut rows = table.range::<&[u8]>(..).map_err(storage_error)?;
-                match rows.next() {
-                    Some(item) => {
-                        item.map_err(storage_error)?;
-                        true
-                    }
-                    None => false,
                 }
-            };
-            drop(table);
-            drop(read);
-            if populated {
-                Err(DbError::Storage(format!(
-                    "store at {} is populated but carries no format marker;                  refusing to interpret unknown bytes",
-                    self.root.display()
-                )))
-            } else {
-                // Fresh or interrupted initialization: write the marker in one
-                // atomic transaction before admitting SQL writes.
-                let layout = StorageLayout::FilePerPartition;
-                let write = meta.begin_write()?;
+                FppRootShape::Empty => {}
+                FppRootShape::Existing => {
+                    return Err(DbError::Storage(format!(
+                        "store {} already exists; refusing to initialize over existing entries",
+                        root.display()
+                    )));
+                }
+            }
+            create_store_dir(&root.join("chunks")).map_err(storage_error)?;
+            let meta_path = root.join("meta.redb");
+            let db = create_new_redb_file(&meta_path, "metadata partition file")?;
+            let initialized = (|| -> Result<(), DbError> {
+                let mut write = db.begin_write().map_err(storage_error)?;
+                write.set_durability(redb::Durability::Immediate);
                 {
                     let mut table = write.open_table(KV_TABLE).map_err(storage_error)?;
                     table
                         .insert(&FORMAT_MARKER_KEY[..], FORMAT_MARKER_VALUE)
                         .map_err(storage_error)?;
                 }
-                write.commit().map_err(storage_error)?;
-                Ok(layout)
+                write.commit().map_err(storage_error)
+            })();
+            if let Err(error) = initialized {
+                drop(db);
+                let _ = std::fs::remove_file(&meta_path);
+                return Err(error);
             }
+            let mut partitions = BTreeMap::new();
+            partitions.insert(
+                0,
+                Arc::new(PartitionHandle {
+                    id: 0,
+                    path: meta_path,
+                    db: Mutex::new(Some(db)),
+                    unlink_on_drop: AtomicBool::new(false),
+                }),
+            );
+            let kv = Self::new_kv(
+                root,
+                durability,
+                partitions,
+                #[cfg(feature = "fault-injection")]
+                armed,
+            );
+            kv.load_partition_lifecycle()?;
+            Ok(kv)
+        }
+
+        fn open_existing_impl(
+            root: PathBuf,
+            durability: RedbDurability,
+            #[cfg(feature = "fault-injection")] armed: Option<ArmedFault>,
+        ) -> Result<Self, DbError> {
+            let meta_path = root.join("meta.redb");
+            let (meta_db, recorded_layout) =
+                open_validated_redb(&meta_path, "metadata partition file", |db| {
+                    let marker = read_kv_value_if_present(db, &FORMAT_MARKER_KEY)?;
+                    parse_marker_layout(marker, &root)
+                })?;
+            if recorded_layout != StorageLayout::FilePerPartition {
+                drop(meta_db);
+                return Err(DbError::Storage(format!(
+                    "store {} records layout {recorded_layout:?} in a file-per-partition shape; refusing to guess or convert",
+                    root.display()
+                )));
+            }
+            let chunks = root.join("chunks");
+            match std::fs::symlink_metadata(&chunks) {
+                Ok(metadata) => {
+                    if metadata.file_type().is_symlink() || !metadata.is_dir() {
+                        drop(meta_db);
+                        return Err(DbError::Storage(format!(
+                            "store {} has a linked or non-directory chunks entry",
+                            root.display()
+                        )));
+                    }
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    create_store_dir(&chunks).map_err(storage_error)?;
+                }
+                Err(error) => {
+                    drop(meta_db);
+                    return Err(error.into());
+                }
+            }
+            let meta_path_for_handle = meta_path.clone();
+            let mut partitions = BTreeMap::new();
+            partitions.insert(
+                0,
+                Arc::new(PartitionHandle {
+                    id: 0,
+                    path: meta_path_for_handle,
+                    db: Mutex::new(Some(meta_db)),
+                    unlink_on_drop: AtomicBool::new(false),
+                }),
+            );
+            let kv = Self::new_kv(
+                root,
+                durability,
+                partitions,
+                #[cfg(feature = "fault-injection")]
+                armed,
+            );
+            // Marker/layout validation happened above on a validated read path
+            // before any recovery replay, lifecycle cleanup or file creation.
+            kv.recover_commit_wal()?;
+            kv.load_partition_lifecycle()?;
+            kv.cleanup_orphaned_partition_files()?;
+            Ok(kv)
         }
 
         /// The persistent layout recorded by this store.
@@ -1121,20 +1384,19 @@ mod redb_backend {
                 return Ok(existing.clone());
             }
             let path = self.partition_path(partition);
-            if !create_if_missing && !path.exists() {
+            let handle = if path.exists() {
+                // Existing partition files are validated and opened without
+                // any write transaction; table creation is never a side effect
+                // of opening an existing file.
+                Arc::new(PartitionHandle::open_existing(partition, path)?)
+            } else if create_if_missing {
+                Arc::new(PartitionHandle::create_new(partition, path)?)
+            } else {
                 return Err(DbError::Storage(format!(
                     "committed-live partition {partition} file {} is missing",
                     path.display()
                 )));
-            }
-            let handle = Arc::new(PartitionHandle::open(partition, path)?);
-            // Create the singleton KV table if absent. This write transaction is
-            // intentionally tiny and never crosses an await point.
-            let write = handle.begin_write()?;
-            {
-                let _table = write.open_table(KV_TABLE).map_err(storage_error)?;
-            }
-            write.commit().map_err(storage_error)?;
+            };
             Ok(guard.entry(partition).or_insert(handle).clone())
         }
 

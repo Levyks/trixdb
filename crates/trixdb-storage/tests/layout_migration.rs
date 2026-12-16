@@ -13,7 +13,8 @@ use trixdb_storage::{
     DEFAULT_PERSISTENT_LAYOUT, FORMAT_MARKER_KEY, FORMAT_MARKER_VALUE,
     LAYOUT_MIGRATION_MAX_BATCH_BYTES, LAYOUT_MIGRATION_MAX_BATCH_KEYS, OrderedKv, RedbDurability,
     RedbKv, SingleFileRedbKv, StorageLayout, WriteOp, detect_persistent_layout, migrate_layout,
-    open_persistent_layout, open_persistent_layout_with_durability, open_persistent_with_default,
+    migrate_layout_verified, open_persistent_layout, open_persistent_layout_with_durability,
+    open_persistent_with_default,
 };
 
 const KV_TABLE: redb::TableDefinition<&[u8], &[u8]> = redb::TableDefinition::new("kv");
@@ -824,6 +825,279 @@ fn detection_preserves_legacy_stores_and_defaults_only_new_stores() {
     std::fs::write(&file, b"file").unwrap();
     let error = detect_persistent_layout(&file).unwrap_err();
     assert!(error.to_string().contains("not a directory"), "{error}");
+}
+
+#[test]
+fn staged_verification_failure_never_publishes_and_preserves_destination() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("source");
+    build_file_per_partition_source(&source);
+    let before = tree(&source);
+
+    // Absent destination stays absent.
+    let absent = dir.path().join("absent");
+    let error = migrate_layout_verified(
+        &source,
+        &absent,
+        StorageLayout::FilePerPartition,
+        StorageLayout::SingleFile,
+        |staged| {
+            assert!(staged.join("single.redb").is_file());
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt as _;
+                let dir_mode = std::fs::metadata(staged).unwrap().permissions().mode() & 0o777;
+                let file_mode = std::fs::metadata(staged.join("single.redb"))
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777;
+                assert_eq!(dir_mode, 0o700, "staging directory must be private");
+                assert_eq!(file_mode, 0o600, "staged store file must be private");
+            }
+            #[cfg(windows)]
+            {
+                if let Ok(output) = std::process::Command::new("icacls").arg(staged).output()
+                    && output.status.success()
+                {
+                    let text = String::from_utf8_lossy(&output.stdout).to_ascii_uppercase();
+                    assert!(
+                        !text.contains("S-1-1-0") && !text.contains("EVERYONE"),
+                        "staging ACL leaks Everyone: {text}"
+                    );
+                }
+            }
+            Err(trixdb_core::DbError::Storage(
+                "injected catalog load failure".into(),
+            ))
+        },
+    )
+    .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("verification failed before publication"),
+        "{error}"
+    );
+    assert!(error.to_string().contains("source preserved"), "{error}");
+    assert!(!absent.exists(), "unverified store must never appear");
+    assert!(
+        !partial_path(&absent).exists(),
+        "private staging must be cleaned"
+    );
+    assert_eq!(tree(&source), before);
+
+    // Existing empty destination stays empty and untouched.
+    let empty = dir.path().join("empty");
+    std::fs::create_dir(&empty).unwrap();
+    let error = migrate_layout_verified(
+        &source,
+        &empty,
+        StorageLayout::FilePerPartition,
+        StorageLayout::SingleFile,
+        |_| {
+            Err(trixdb_core::DbError::Storage(
+                "injected catalog load failure".into(),
+            ))
+        },
+    )
+    .unwrap_err();
+    assert!(error.to_string().contains("verification failed"), "{error}");
+    assert!(empty.is_dir());
+    assert_eq!(std::fs::read_dir(&empty).unwrap().count(), 0);
+    assert!(!partial_path(&empty).exists());
+    assert_eq!(tree(&source), before);
+}
+
+#[test]
+fn replaced_staging_path_is_not_published_or_removed() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("source");
+    build_file_per_partition_source(&source);
+    let before = tree(&source);
+    let dest = dir.path().join("dest");
+    let moved = dir.path().join("moved-away");
+    let keep = dir.path().join("third-party");
+    let error = migrate_layout_verified(
+        &source,
+        &dest,
+        StorageLayout::FilePerPartition,
+        StorageLayout::SingleFile,
+        |staged| {
+            std::fs::rename(staged, &moved).unwrap();
+            std::fs::create_dir(staged).unwrap();
+            std::fs::write(staged.join("keep.txt"), b"third-party").unwrap();
+            std::fs::create_dir(&keep).unwrap();
+            std::fs::write(keep.join("note.txt"), b"keep").unwrap();
+            Ok(())
+        },
+    )
+    .unwrap_err();
+    assert!(
+        error.to_string().contains("replaced"),
+        "path replacement must be refused: {error}"
+    );
+    assert!(!dest.exists(), "replaced staging must not be published");
+    assert_eq!(
+        std::fs::read(partial_path(&dest).join("keep.txt")).unwrap(),
+        b"third-party",
+        "third-party staging path must not be removed"
+    );
+    assert_eq!(std::fs::read(keep.join("note.txt")).unwrap(), b"keep");
+    assert_eq!(tree(&source), before);
+    std::fs::remove_dir_all(&moved).unwrap();
+}
+
+#[test]
+fn racing_destination_is_refused_without_removing_third_party_entries() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("source");
+    build_file_per_partition_source(&source);
+    let before = tree(&source);
+
+    // Destination appears during staging after initial validation.
+    let dest = dir.path().join("dest-absent");
+    let error = migrate_layout_verified(
+        &source,
+        &dest,
+        StorageLayout::FilePerPartition,
+        StorageLayout::SingleFile,
+        |_| {
+            std::fs::create_dir(&dest).unwrap();
+            std::fs::write(dest.join("third-party.txt"), b"do not remove").unwrap();
+            Ok(())
+        },
+    )
+    .unwrap_err();
+    assert!(error.to_string().contains("became occupied"), "{error}");
+    assert_eq!(
+        std::fs::read(dest.join("third-party.txt")).unwrap(),
+        b"do not remove"
+    );
+    assert!(!dest.join("single.redb").exists());
+    assert!(!partial_path(&dest).exists());
+    assert_eq!(tree(&source), before);
+
+    // Existing empty destination replaced by a different directory.
+    let raced = dir.path().join("dest-raced");
+    std::fs::create_dir(&raced).unwrap();
+    let error = migrate_layout_verified(
+        &source,
+        &raced,
+        StorageLayout::FilePerPartition,
+        StorageLayout::SingleFile,
+        |_| {
+            std::fs::remove_dir(&raced).unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            std::fs::create_dir(&raced).unwrap();
+            std::fs::write(raced.join("third-party.txt"), b"replaced target").unwrap();
+            Ok(())
+        },
+    )
+    .unwrap_err();
+    assert!(
+        error.to_string().contains("changed") || error.to_string().contains("replaced"),
+        "{error}"
+    );
+    assert_eq!(
+        std::fs::read(raced.join("third-party.txt")).unwrap(),
+        b"replaced target",
+        "replaced destination must not be removed"
+    );
+    assert!(!raced.join("single.redb").exists());
+    assert!(!partial_path(&raced).exists());
+    assert_eq!(tree(&source), before);
+}
+
+#[cfg(windows)]
+#[test]
+fn denied_staging_cleanup_surfaces_error_and_leaves_evidence() {
+    use std::os::windows::fs::OpenOptionsExt as _;
+    use std::sync::{Arc, Mutex};
+
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("source");
+    build_file_per_partition_source(&source);
+    let before = tree(&source);
+    let dest = dir.path().join("dest");
+    let held: Arc<Mutex<Option<std::fs::File>>> = Arc::new(Mutex::new(None));
+    let held_inside = Arc::clone(&held);
+    let error = migrate_layout_verified(
+        &source,
+        &dest,
+        StorageLayout::FilePerPartition,
+        StorageLayout::SingleFile,
+        move |staged| {
+            let handle = std::fs::OpenOptions::new()
+                .read(true)
+                .share_mode(0)
+                .open(staged.join("single.redb"))
+                .unwrap();
+            *held_inside.lock().unwrap() = Some(handle);
+            Err(trixdb_core::DbError::Storage(
+                "injected verification failure".into(),
+            ))
+        },
+    )
+    .unwrap_err();
+    assert!(
+        error.to_string().contains("cleanup failed"),
+        "denied cleanup must be surfaced: {error}"
+    );
+    assert!(!dest.exists());
+    let partial = partial_path(&dest);
+    assert!(
+        partial.exists(),
+        "staging evidence must remain when cleanup is denied"
+    );
+    assert_eq!(tree(&source), before);
+    *held.lock().unwrap() = None;
+    std::fs::remove_dir_all(&partial).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn denied_staging_cleanup_surfaces_error_and_leaves_evidence() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("source");
+    build_file_per_partition_source(&source);
+    let before = tree(&source);
+    let dest = dir.path().join("dest");
+    let error = migrate_layout_verified(
+        &source,
+        &dest,
+        StorageLayout::FilePerPartition,
+        StorageLayout::SingleFile,
+        |staged| {
+            let mut permissions = std::fs::metadata(staged).unwrap().permissions();
+            permissions.set_mode(0o500);
+            std::fs::set_permissions(staged, permissions).unwrap();
+            Err(trixdb_core::DbError::Storage(
+                "injected verification failure".into(),
+            ))
+        },
+    )
+    .unwrap_err();
+    let partial = partial_path(&dest);
+    if partial.exists() {
+        let mut permissions = std::fs::metadata(&partial).unwrap().permissions();
+        permissions.set_mode(0o700);
+        std::fs::set_permissions(&partial, permissions).unwrap();
+    }
+    if error.to_string().contains("cleanup failed") {
+        assert!(!dest.exists());
+        assert_eq!(tree(&source), before);
+        if partial.exists() {
+            std::fs::remove_dir_all(&partial).unwrap();
+        }
+    } else {
+        // Running as root can ignore directory mode bits; the cleanup itself
+        // must still have left no destination or staging behind.
+        assert!(!dest.exists());
+        assert!(!partial.exists());
+    }
 }
 
 #[cfg(feature = "fault-injection")]

@@ -4,7 +4,7 @@
 #![cfg(feature = "redb")]
 
 use trixdb_storage::FORMAT_MARKER_VALUE;
-use trixdb_storage::{OrderedKv, RedbKv, WriteOp};
+use trixdb_storage::{OrderedKv, RedbKv, StorageLayout, WriteOp};
 
 const KV_TABLE: redb::TableDefinition<&[u8], &[u8]> = redb::TableDefinition::new("kv");
 
@@ -55,10 +55,9 @@ fn reopening_a_valid_store_preserves_data() {
 }
 
 #[test]
-fn interrupted_initialization_is_retried() {
-    // Simulates a crash after meta.redb was created but before the marker
-    // write committed: an empty meta with no keys is a valid fresh store and
-    // bootstrap must complete it rather than erroring.
+fn unmarked_existing_empty_redb_is_rejected_without_writing() {
+    // A pre-existing valid empty redb file without a TrixDB marker must never
+    // be initialized by an open; this used to be silently bootstrapped.
     let dir = tempfile::tempdir().unwrap();
     {
         let db = redb::Database::create(dir.path().join("meta.redb")).unwrap();
@@ -68,16 +67,19 @@ fn interrupted_initialization_is_retried() {
         }
         write.commit().unwrap();
     }
-    let kv = RedbKv::open(dir.path()).unwrap();
-    kv.apply_batch(&[(0, vec![(vec![0x10, 1], WriteOp::Put(b"x".to_vec()))])])
-        .unwrap();
-    kv.close().unwrap();
-    let kv = RedbKv::open(dir.path()).unwrap();
-    assert_eq!(
-        kv.snapshot().unwrap().get(0, &[0x10, 1]).unwrap(),
-        Some(b"x".to_vec())
+    let before = std::fs::read(dir.path().join("meta.redb")).unwrap();
+    let error = RedbKv::open(dir.path())
+        .err()
+        .expect("unmarked store must fail");
+    assert!(
+        error.to_string().contains("no format marker"),
+        "expected missing-marker error, got: {error}"
     );
-    kv.close().unwrap();
+    assert_eq!(
+        std::fs::read(dir.path().join("meta.redb")).unwrap(),
+        before,
+        "rejected open must not write the unmarked file"
+    );
 }
 
 #[test]
@@ -146,6 +148,28 @@ fn partition_files_without_meta_are_rejected() {
     );
     // And nothing must have been created: no meta.redb appeared.
     assert!(!dir.path().join("meta.redb").exists());
+}
+
+#[test]
+fn legacy_marker_only_store_still_opens_reads_and_keeps_marker() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir(dir.path().join("chunks")).unwrap();
+    let meta = dir.path().join("meta.redb");
+    write_directly(&meta, &[0x1a], b"TRIXDB\x01");
+    write_directly(&meta, &[0x10, 1], b"legacy-data");
+    let before = std::fs::read(&meta).unwrap();
+    let kv = RedbKv::open(dir.path()).unwrap();
+    assert_eq!(kv.layout(), StorageLayout::FilePerPartition);
+    assert_eq!(
+        kv.snapshot().unwrap().get(0, &[0x10, 1]).unwrap(),
+        Some(b"legacy-data".to_vec())
+    );
+    kv.close().unwrap();
+    assert_eq!(
+        std::fs::read(&meta).unwrap(),
+        before,
+        "reading a legacy marker-only store must preserve its marker bytes"
+    );
 }
 
 #[test]
