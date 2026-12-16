@@ -304,7 +304,7 @@ def _finish(entries: list[dict]) -> dict:
     counts = {c: sum(1 for e in entries if e["category"] == c) for c in CATEGORIES}
     return {
         "schema": 1,
-        "purpose": "Legacy dependency-rule exceptions (review/architecture-v2/G08.md). Exact edges only. The count may only shrink; every entry must be deleted by its removal milestone and by G42.",
+        "purpose": "Legacy dependency-rule exceptions (ROADMAP.md#architecture). Exact edges only. The count may only shrink; every entry must be deleted before release.",
         "g42_requirement": "G42 runs the graph check with no exceptions: this file must be empty then.",
         "max": counts,
         "exceptions": entries,

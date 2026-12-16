@@ -1,5 +1,4 @@
-//! TrixDB vs bundled SQLite, exactly four configurations
-//! (review/program/GOAL_3_PERFORMANCE.md, section 1):
+//! TrixDB vs bundled SQLite in four configurations (ROADMAP.md#performance).
 //!
 //!   trixdb-memory  `Engine::in_memory()`
 //!   trixdb-file    `Engine::open_with_options`, `RedbDurability::Immediate`

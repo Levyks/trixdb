@@ -7,6 +7,9 @@ here = Path(__file__).resolve().parent
 sys.path.insert(0, str(here.parent))
 from probes import cargo, stage
 
+if not (here / "01-fixtures.md").is_file():
+    sys.exit("This experiment requires the original fixture design. Use the complete tree at a7c570c.")
+
 lab = stage("review-template-")
 storage = lab / "crates/trixdb-storage/src"
 facade = lab / "crates/trixdb"

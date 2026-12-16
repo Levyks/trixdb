@@ -68,6 +68,8 @@ def audit(opening, work):
 
 
 def main():
+    if not (RESULTS / "THROUGH-G20.md").is_file():
+        raise SystemExit("This audit reads retired work records. Use the complete tree at a7c570c.")
     accepted, remaining, pending, issues = audit(*(
         (RESULTS / name).read_text(encoding="utf-8")
         for name in ("RECOVERY-G04.md", "THROUGH-G20.md")

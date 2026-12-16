@@ -140,8 +140,8 @@ impl Session {
     /// Dropping a populated one would need every table, view, index, trigger,
     /// grant and dependency removed atomically; the earlier implementation
     /// issued one committing DROP per object, so a failure in the middle left a
-    /// half-dropped database. It is refused until G38 can do it atomically (see
-    /// review/architecture-v2/results/G02.md). The emptiness check and the
+    /// half-dropped database. Refuse nonempty databases until removal is atomic.
+    /// The emptiness check and the
     /// deletion run under exclusive schema admission on one fresh cut, so a
     /// concurrent CREATE TABLE cannot slip in between.
     fn drop_database(&mut self, name: &ObjectName, if_exists: bool) -> Result<(), DbError> {

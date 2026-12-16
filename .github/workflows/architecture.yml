@@ -1,4 +1,4 @@
-# Enforces the component boundaries of review/architecture-v2/G08.md.
+# Enforces the component boundaries of ROADMAP.md#architecture.
 name: architecture
 
 on:

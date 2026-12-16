@@ -126,9 +126,7 @@ using (var c = conn.CreateCommand())
 
 Section("connect_by", () =>
 {
-    // CONNECT BY row generation — tracked engine gap (hierarchical queries are
-    // unimplemented in trixdb; see review/oracle/PROGRESS.md). Kept as its own
-    // section so it flips green when the engine lands the feature.
+    // Report hierarchical row generation independently of other query families.
     using (var c = conn.CreateCommand())
     {
         c.CommandText = "SELECT LEVEL FROM DUAL CONNECT BY LEVEL <= 2500 ORDER BY LEVEL";

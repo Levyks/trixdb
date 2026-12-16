@@ -108,6 +108,8 @@ def source_claims(text, ids):
 
 
 def main():
+    if not (RESULTS / "THROUGH-G20.md").is_file():
+        raise SystemExit("This audit reads retired work records. Use the complete tree at a7c570c.")
     original = set(audit(*snapshot(BASE))[0])
     records = [(RESULTS / name).read_text(encoding="utf-8") for name in RECORDS]
     accepted, remaining, rounds, issues = audit(*records)

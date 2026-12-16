@@ -1,5 +1,5 @@
 //! Coverage counts regenerated from the live corpus and compared with the
-//! handoff case index (`review/architecture-v2/CASES.md`): what was added,
+//! reference case index (`crates/trixdb-difftest/CASES.md`): what was added,
 //! removed or renamed, what moved, and which entries are specific to one
 //! target. Nothing here runs a case.
 

@@ -1,6 +1,5 @@
 # Known differences from Oracle 26ai Free (23.26.4). A line `case` covers every
-# target; `case@target` covers one. Each is a justified gap, not an unverified
-# one: see review/oracle/ACCEPTANCE.md.
+# target. `case@target` covers one. See ROADMAP.md#compatibility for verification.
 
 # The engine does not claim to be Oracle: v$version names TrixDB.
 data_dictionary::v_version_banner

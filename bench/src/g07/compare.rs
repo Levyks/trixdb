@@ -16,7 +16,7 @@ use crate::data::Rng;
 use crate::hist::{Histogram, percentile_sorted};
 use crate::report::*;
 
-/// Minimum independent paired runs for a comparative claim (G07.md D).
+/// Minimum independent paired runs for a comparative claim (ROADMAP.md#performance).
 pub const MIN_PAIRS: usize = 5;
 /// Per-run request count below which a p99 is not a claim (it rests on fewer than 10 tail observations).
 pub const MIN_P99_SAMPLES: u64 = 1_000;
@@ -515,7 +515,7 @@ fn identity(r: &Report) -> String {
     format!("{}+{}+{}", r.manifest.source.revision, r.manifest.source.dirty_diff_sha256, o)
 }
 
-/// Pairing rules a comparative claim rests on (G07.md D). Returns `(baseline, candidate)` identities.
+/// Pairing rules a comparative claim rests on (ROADMAP.md#performance). Returns `(baseline, candidate)` identities.
 fn check_pairing(pairs: &[Pair], exploratory: bool) -> Result<(String, String, Vec<String>), CompareError> {
     let mut soft = Vec::new();
     for p in pairs {
@@ -595,7 +595,7 @@ pub fn compare(pairs: &[Pair], exploratory: bool) -> Result<Comparison, CompareE
                 false, threshold, claim_allowed, refusal, seed + 1,
             );
             if !is_claim && which != "p99" && m.verdict != "refused" {
-                // Reported for context; only throughput and p99 carry review thresholds in G07.md.
+                // Reported for context; only throughput and p99 carry review thresholds in ROADMAP.md.
                 m.note = format!("context only ({})", m.note);
                 if m.verdict == "regression" || m.verdict == "review" {
                     m.verdict = "info".into();

@@ -284,7 +284,7 @@ class CargoFixtureTests(Tmp):
 
 
 class SpecTests(unittest.TestCase):
-    """rules.json allow edges equal G08.md's table, plus the named extras only."""
+    """Check allowed edges against the component contract and named extras."""
 
     G08 = {
         "core": [], "storage": ["core"], "catalog": ["core", "storage"], "ir": ["core"],

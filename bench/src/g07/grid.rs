@@ -1,4 +1,4 @@
-//! The G07.md workload grid: every axis and value, with the code that runs it
+//! The benchmark workload grid: every axis and value, with the code that runs it
 //! or an explicit reason it does not. `--list-grid` prints this table; the
 //! report's `grid` section records what happened to each selected point.
 
@@ -58,7 +58,7 @@ pub fn grid() -> Vec<Point> {
     g.push(skip(
         "size",
         "exceeds_ram",
-        "larger-than-RAM is the release-campaign run on a host with known RAM; G07.md schedules it there. The tool accepts --rows for it but it was not run",
+        "larger-than-RAM is the release-campaign run on a host with known RAM; ROADMAP.md schedules it there. The tool accepts --rows for it but it was not run",
         None,
     ));
 

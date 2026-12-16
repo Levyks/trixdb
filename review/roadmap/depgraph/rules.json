@@ -1,6 +1,6 @@
 {
   "schema": 1,
-  "source": "review/architecture-v2/G08.md (A, C) and CONTRACT.md end-state ownership",
+  "source": "ROADMAP.md#architecture",
   "lower_components": [
     "core",
     "storage",
@@ -486,7 +486,7 @@
     }
   },
   "legacy_owners": {
-    "comment": "First match wins. Used only when the initial exception baseline is generated; goals follow review/architecture-v2/G09..G17. scan-gap and unmapped-package categories are never auto-owned: unmapped packages must be mapped.",
+    "comment": "First match wins. Used only when the initial exception baseline is generated; IDs identify the original exception owners. scan-gap and unmapped-package categories are never auto-owned: unmapped packages must be mapped.",
     "rules": [
       {
         "to_component": "engine",

@@ -1,4 +1,4 @@
-//! R1 acceptance scenario (review/roadmap/00-proof.md §R1.2):
+//! Embedded and network acceptance scenario covering
 //! a frozen schema template exercised across TNS and embedded siblings in
 //! both dialects, conflict isolation and enforcement, mid-fetch disconnect,
 //! listener shutdown, seed re-forking, redb reopen and file-template

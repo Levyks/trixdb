@@ -1,4 +1,4 @@
-//! DATE values in keys: the audit-b10419b repair matrix.
+//! DATE values in keys.
 //!
 //! Oracle semantics verified against Oracle Database 23.4
 //! (gvenzl/oracle-free:23.4-slim-faststart):
@@ -7,7 +7,7 @@
 //!   not equal probe 12:34:56.5 and is less than it;
 //! - indexed and unindexed evaluation must agree.
 //!
-//! Coverage required by review/oracle/FINISH.md section 2 "DATE keys": PK,
+//! Coverage includes PK,
 //! secondary and unique indexes, backfill, DML, composite keys, NULLs,
 //! pre-epoch, all comparisons, binds, joins, uniqueness after coercion and
 //! reopen. Descending index columns are exercised where the DDL surface

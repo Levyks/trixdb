@@ -1,35 +1,36 @@
-# TrixDB Agent Guide
+# Working on TrixDB
 
-TrixDB is a pure-Rust embedded OLTP SQL database with an Oracle-compatible TNS/TTI listener. The detailed design authority is the embedded database specification/plan supplied by the user; do not replace the engine with SQL translation or an external database.
+[ROADMAP.md](ROADMAP.md) is the single implementation plan. [README.md](README.md) describes the product. Read the current code and the applicable section before editing. Use one agent in one checkout. No delegation, parallel implementation branches or concurrent build jobs. Ordinary compiler parallelism and concurrency inside database workloads are fine.
 
-## Workspace layout
+## Engineering rules
 
-- `trixdb-core`, `trixdb-storage`, `trixdb-catalog` and `trixdb-rowstore` hold shared types, storage, catalog and row access.
-- `trixdb-dialect-oracle`, `trixdb-dialect-mysql`, `trixdb-ir`, `trixdb-planner`, `trixdb-executor` and `trixdb-engine` are partially extracted. Follow real callers in `trixdb-sql`, which still owns substantial binding, planning, execution and session code.
-- `trixdb` is the embedded facade. `trixdb-server-tns` and `trixdb-server-mysql` are the wire adapters. `trixdb-difftest` contains the comparison harness.
+- Keep the embedded engine synchronous, pure Rust and usable without a runtime. Preserve a wasm-compatible memory build. Keep client libraries and comparison engines out of production dependencies.
+- Parse the supplied dialect directly with `sqlparser` and native extensions. Never translate SQL between dialects. Keep presentation and vendor policy in frontends and adapters. Shared operations have explicit, testable semantics.
+- Use the ordered key codec for keys. Keep storage borrows scoped. Physical writes go through the commit coordinator. Never hold a redb write transaction across statements or an await.
+- Change unshipped APIs in place and migrate every caller. Preserve durable formats or provide verified migration. Delete replaced paths. Keep campaign names, wrappers created only for compatibility and progress comments out of production code. Explain non-obvious ownership, failure and cost decisions where they matter.
+- Inspect Git state first. Preserve unrelated work, lockfile pins and sibling changes. Commit coherent changes locally. No blanket staging, pushes, publication or edits to unrelated repositories. Use only owned disposable data, sockets, directories and reference instances. Never touch an existing container or assume it was created for this run.
+- Compare against independent expectations. Preserve diagnostics, coverage and ledger provenance. A skip, unsupported client, failed build or unavailable server cannot count as a pass.
 
-## Hard rules
+## Verification cadence
 
-- Pure Rust only; no SQLite/duckdb/libsql or C/C++ storage dependency.
-- Never translate SQL strings into another database dialect. Parse `sqlparser::ast` and execute it directly.
-- Never use postcard/bincode/serde_json for KV keys; keys must use the order-preserving codec. Postcard is for row values/catalog values only.
-- Do not hold redb write transactions across `.await` or across SQL statements. Physical writes go through the commit coordinator.
-- The MySQL wire listener is `crates/trixdb-server-mysql` (opensrv-mysql on Tokio, feature `mysql`); see `review/oracle/ACCEPTANCE.md` for what it is verified against.
+Run one Cargo command at a time from the repository root using `python -B review/roadmap/check.py <root|bench|wire> <seconds> <subcommand> ...`. The wrapper terminates the process tree on timeout. Respect a clean locked build once the dependency graph is reconciled.
 
-## Current assignment through G20
+1. **Baseline.** Confirm the matching sibling first. When locks are stale, use the first two checks below without `--locked` once. Inspect both lockfile diffs. Fix related compiler errors as a batch before repeating a failed command. No routine clean builds or wholesale dependency upgrades.
+2. **Implementation.** Write regressions alongside changes. Run the narrowest relevant test target once per coherent behavior change. Let the test build cover compilation. Use a targeted check for major interface moves or an uncertain integration boundary. No automatic commands after individual files or commits. Re-run a failure after a substantive fix. Prefer short reports over repeated full logs.
+3. **Integration.** At the completed architecture boundary run workspace tests, graph checks, feature checks and strict lint. Run crash tests at persistence boundaries and measured release comparisons at performance decisions. Run live comparisons in batches on the affected profiles. Reserve full client, benchmark, soak and portability matrices for qualification. Repeat affected gates after fixes.
+4. **Handoff.** Check the staged diff. Record only the current next action, revision, meaningful results and unresolved blockers in the roadmap. Keep raw evidence separately. Never create agent-specific handoffs or a second task list.
 
-[Source implementation plan](review/architecture-v2/THROUGH-G20.md) and [live record](review/architecture-v2/results/THROUGH-G20.md) control this pass. Continue directly from `1f7e57a` or its descendants. Prefer one maintainable implementation per responsibility. Remove superseded paths, compatibility shims and campaign-specific naming as consumers migrate. Follow [production paths](review/architecture-v2/results/INTEGRATION.md) from actual callers and retain working prior changes. No Cargo commands, wrappers, metadata, dependency checker, compilers, builds, tests, benchmarks, formatting tools, servers or Docker. Use Git, file edits and source searches. The old progress checker accepted disconnected code and cannot establish completion. Breaking API changes and temporary build failures are accepted. Preserve real production behavior and replace owners in place. Defer all execution to a separate stabilization assignment.
-
-## Verification after the source pass
-
-For the v2 rewrite, start at [the roadmap](review/architecture-v2/README.md) and follow [the verification schedule](review/architecture-v2/VERIFY.md). On a new host follow [DESKTOP.md](review/architecture-v2/DESKTOP.md) first. Batch related edits and run focused behavioral checks during implementation. Consolidate workspace, strict lint, feature, driver and benchmark sweeps at campaign boundaries. Always test affected integrity, authorization and recovery invariants. Use the watchdog for Cargo from the TrixDB root, including in the separate benchmark workspace.
+Example commands for distinct checkpoints, not a sequence to run on every change.
 
 ```sh
-python -B review/roadmap/check.py root 1200 test --locked -p trixdb-sql --features test-support --test integration -- cancel_budget:: g02_namespace::
+python -B review/roadmap/check.py root 1800 check --locked --workspace --all-targets --features trixdb-sql/test-support
+python -B review/roadmap/check.py bench 1800 check --locked --all-targets
+python -B review/roadmap/check.py root 900 test --locked -p trixdb --test g05_g16_validity
+python -B review/roadmap/check.py root 1800 test --locked --workspace
+python -B review/roadmap/check.py root 1800 clippy --locked --workspace --all-targets --all-features -- -D warnings
+python -B review/roadmap/check.py root 900 check --locked -p trixdb --no-default-features --target wasm32-unknown-unknown
+python -B review/roadmap/graph.py selftest
+python -B review/roadmap/graph.py check
 ```
 
-The network integration tests use `oracle-rs`, Python `oracledb` thin mode, ODP.NET managed, and Oracle JDBC Thin against `Database::serve_tns("127.0.0.1:0")`; they require no Docker or external Oracle server. The JDBC probe uses `JAVA_HOME` or `PATH`, honors `TRIXDB_OJDBC_JAR`, and otherwise downloads pinned `ojdbc11` 23.5.0.24.07 into the ignored workspace `target/` directory. Both listeners default to catalog-only authentication (there is no default password): provision test accounts through an embedded owner session (`crates/trixdb/tests/support/accounts.rs` is the shared fixture) or explicitly request `development_loopback(..)`, which is refused on any socket not bound to a literal loopback address. Listeners are plaintext: no TLS, and a client that requires native encryption or checksumming is refused.
-
-## Benchmarks
-
-Embedded benchmark harnesses live in the separate `bench/` Cargo workspace so SQLite, GlueSQL, and DuckDB never become dependencies of the pure-Rust database crates. Use `python -B review/roadmap/check.py bench 1800 run --locked --release --bin sqlite_vs_trixdb -- --quick --out <unused-absolute-json-path>` for a smoke benchmark. See `bench/README.md` for methodology and committed baseline/optimized results.
+Adapt package and target names when ownership moves. See the [CI matrix](.github/workflows/architecture.yml) and [benchmark guide](bench/README.md). Keep network tests separate from live vendor comparisons. Use `JAVA_HOME` or `PATH` for Java and `TRIXDB_OJDBC_JAR` for a local JDBC jar. Use explicitly disposable, isolated vendor fixtures with no access to user data.
