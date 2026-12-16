@@ -8,9 +8,9 @@
 
 use trixdb_core::{DataType, DbError, Value};
 use trixdb_sql::catalog::{IdentityGeneration, TempTableScope};
+use trixdb_dialect_oracle::ddl::{OracleDdlCommand, parse_oracle_ddl_statement, preprocess_oracle_ddl};
 use trixdb_sql::ddl::{
-    OracleDdlCommand, alter_table, create_table_with_hints, drop_object, execute_comment,
-    execute_oracle_ddl_command, parse_oracle_ddl_statement, preprocess_oracle_ddl,
+    alter_table, create_table_with_hints, drop_object, execute_comment, execute_oracle_ddl_command,
 };
 use trixdb_sql::parser::parse_statement;
 use trixdb_sql::prepared::Outcome;
@@ -37,10 +37,10 @@ fn run_ddl_via_entrypoints(engine: &Engine, cfg: &LanguageState, sql: &str) {
     let catalog = engine.catalog();
     let mut txn = storage.begin().unwrap();
     let state = catalog.pin();
-    if let Some(cmd) = parse_oracle_ddl_statement(sql, cfg.dialect).unwrap() {
+    if let Some(cmd) = parse_oracle_ddl_statement(sql).unwrap() {
         execute_oracle_ddl_command(&mut txn, storage, &state, cfg, &cmd).unwrap();
     } else {
-        let pre = preprocess_oracle_ddl(sql, cfg.dialect).unwrap();
+        let pre = preprocess_oracle_ddl(sql).unwrap();
         let text = pre.as_ref().map(|p| p.sql.as_str()).unwrap_or(sql);
         let hints = pre.as_ref().map(|p| &p.hints);
         let parsed = parse_statement(text, cfg.dialect).unwrap();
@@ -240,7 +240,6 @@ fn virtual_column_and_oracle_types_and_ora_12899() {
 fn parser_and_preprocessor_entrypoints_cover_oracle_ddl_extensions() {
     let pre = preprocess_oracle_ddl(
         "CREATE TABLE don_demo (id NUMBER, v VARCHAR2(10) DEFAULT ON NULL 'dflt' NOT NULL) TABLESPACE users PCTFREE 10 STORAGE (INITIAL 64K) LOGGING PARALLEL 4 SEGMENT CREATION IMMEDIATE",
-        Dialect::Oracle,
     )
     .unwrap()
     .unwrap();
@@ -248,39 +247,39 @@ fn parser_and_preprocessor_entrypoints_cover_oracle_ddl_extensions() {
     assert!(parse_statement(&pre.sql, Dialect::Oracle).is_ok());
 
     assert!(matches!(
-        parse_oracle_ddl_statement("COMMENT ON TABLE people IS 'staff'", Dialect::Oracle).unwrap(),
+        parse_oracle_ddl_statement("COMMENT ON TABLE people IS 'staff'").unwrap(),
         Some(OracleDdlCommand::CommentOnTable { .. })
     ));
     assert!(matches!(
-        parse_oracle_ddl_statement("COMMENT ON COLUMN people.name IS 'full name'", Dialect::Oracle).unwrap(),
+        parse_oracle_ddl_statement("COMMENT ON COLUMN people.name IS 'full name'").unwrap(),
         Some(OracleDdlCommand::CommentOnColumn { .. })
     ));
     assert!(matches!(
-        parse_oracle_ddl_statement("CREATE OR REPLACE SYNONYM t_syn FOR teams", Dialect::Oracle).unwrap(),
+        parse_oracle_ddl_statement("CREATE OR REPLACE SYNONYM t_syn FOR teams").unwrap(),
         Some(OracleDdlCommand::CreateSynonym { or_replace: true, public: false, .. })
     ));
     assert!(matches!(
-        parse_oracle_ddl_statement("DROP SYNONYM t_syn", Dialect::Oracle).unwrap(),
+        parse_oracle_ddl_statement("DROP SYNONYM t_syn").unwrap(),
         Some(OracleDdlCommand::DropSynonym { .. })
     ));
     assert!(matches!(
-        parse_oracle_ddl_statement("ALTER SEQUENCE s1 INCREMENT BY 2 MAXVALUE 50 NOCYCLE", Dialect::Oracle).unwrap(),
+        parse_oracle_ddl_statement("ALTER SEQUENCE s1 INCREMENT BY 2 MAXVALUE 50 NOCYCLE").unwrap(),
         Some(OracleDdlCommand::AlterSequence { .. })
     ));
     assert!(matches!(
-        parse_oracle_ddl_statement("ALTER TABLE alt_demo ADD (label VARCHAR2(20) DEFAULT 'x')", Dialect::Oracle).unwrap(),
+        parse_oracle_ddl_statement("ALTER TABLE alt_demo ADD (label VARCHAR2(20) DEFAULT 'x')").unwrap(),
         Some(OracleDdlCommand::AlterTable(_))
     ));
     assert!(matches!(
-        parse_oracle_ddl_statement("ALTER TABLE mod_demo MODIFY (label DEFAULT 'revised')", Dialect::Oracle).unwrap(),
+        parse_oracle_ddl_statement("ALTER TABLE mod_demo MODIFY (label DEFAULT 'revised')").unwrap(),
         Some(OracleDdlCommand::AlterTable(_))
     ));
     assert!(matches!(
-        parse_oracle_ddl_statement("ALTER TABLE drop_cols DROP (a, b)", Dialect::Oracle).unwrap(),
+        parse_oracle_ddl_statement("ALTER TABLE drop_cols DROP (a, b)").unwrap(),
         Some(OracleDdlCommand::AlterTable(_))
     ));
     assert!(matches!(
-        parse_oracle_ddl_statement("ALTER TABLE unused_cols SET UNUSED (obsolete)", Dialect::Oracle).unwrap(),
+        parse_oracle_ddl_statement("ALTER TABLE unused_cols SET UNUSED (obsolete)").unwrap(),
         Some(OracleDdlCommand::AlterTable(_))
     ));
 

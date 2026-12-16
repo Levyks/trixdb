@@ -1,7 +1,6 @@
 //! AST-to-IR expression binding.
 
 mod bind;
-mod builtins;
 
 pub use bind::*;
 

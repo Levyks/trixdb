@@ -141,24 +141,21 @@ fn validate_check(
     expr: &Expr,
     config: &LanguageState,
 ) -> Result<(), DbError> {
+    let frontend = crate::dialect::Frontend::for_dialect(config.dialect);
     let mut failure = None;
     let _ = visit_expressions(expr, |node| {
-        let text = node.to_string().to_ascii_uppercase();
         match node {
             Expr::Subquery(_) | Expr::Exists { .. } | Expr::InSubquery { .. } => {
                 failure = Some(DbError::Rule(trixdb_core::Rule::CheckSubquery));
             }
-            Expr::Function(_) | Expr::Identifier(_) => {
-                let head = text.split('(').next().unwrap_or_default();
-                if matches!(
-                    head,
-                    "SYSDATE"
-                        | "SYSTIMESTAMP"
-                        | "CURRENT_DATE"
-                        | "CURRENT_TIMESTAMP"
-                        | "LOCALTIMESTAMP"
-                        | "USER"
-                ) {
+            Expr::Function(call) => {
+                let name = call.name.to_string().to_ascii_uppercase();
+                if frontend.is_nondeterministic_call(&name) {
+                    failure = Some(DbError::Rule(trixdb_core::Rule::CheckSystemVariable));
+                }
+            }
+            Expr::Identifier(ident) if ident.quote_style.is_none() => {
+                if frontend.is_system_value(&ident.value.to_ascii_uppercase()) {
                     failure = Some(DbError::Rule(trixdb_core::Rule::CheckSystemVariable));
                 }
             }

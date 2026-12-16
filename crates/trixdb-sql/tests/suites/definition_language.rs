@@ -231,3 +231,25 @@ fn wrong_dialect_function_is_rejected_by_frontend_binding() {
         .to_string();
     assert!(error.contains("unsupported scalar function"), "{error}");
 }
+
+/// A check or generated column may not call a function whose result can change
+/// for the same row, in either frontend's spelling.
+#[test]
+fn stored_expressions_refuse_the_frontends_nondeterministic_builtins() {
+    let engine = Engine::in_memory().unwrap();
+    let mut oracle = engine.session(SessionConfig::oracle());
+    for sql in [
+        "CREATE TABLE c1 (id RAW(16), CHECK (id <> SYS_GUID()))",
+        "CREATE TABLE c2 (d DATE, CHECK (d < SYSDATE))",
+        "CREATE TABLE c3 (id NUMBER, g RAW(16) GENERATED ALWAYS AS (SYS_GUID()) VIRTUAL)",
+    ] {
+        assert!(oracle.execute(sql, &[]).is_err(), "{sql}");
+    }
+    exec(&mut oracle, "CREATE TABLE c4 (v VARCHAR2(10), CHECK (v = UPPER(v)))");
+    let mut mysql = engine.session(SessionConfig::mysql());
+    assert!(
+        mysql
+            .execute("CREATE TABLE c5 (id VARCHAR(36), CHECK (id <> UUID()))", &[])
+            .is_err()
+    );
+}

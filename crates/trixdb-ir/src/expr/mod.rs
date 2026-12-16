@@ -1,6 +1,7 @@
 //! Bound expressions: the parser-free, executor-free expression tree, its type
 //! inference and its SQL three-valued evaluation.
 
+mod builtin;
 mod coerce;
 mod eval;
 mod functions;
@@ -10,6 +11,7 @@ mod mysql_basic;
 mod oracle;
 mod transform;
 
+pub use builtin::*;
 pub use coerce::*;
 pub use eval::*;
 pub use functions::scalar_data_type;

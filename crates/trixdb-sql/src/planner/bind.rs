@@ -2504,7 +2504,7 @@ fn oracle_heading(text: &str, layout: &crate::params::BindLayout) -> String {
         }
     }
     out = out.replace("DBMS_LOB.\"SUBSTR\"", "DBMS_LOB.SUBSTR");
-    out = crate::json_clause::unfold_heading(&out);
+    out = trixdb_dialect_oracle::json_clause::unfold_heading(&out);
     unspell_keep(&out)
 }
 
