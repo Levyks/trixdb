@@ -51,7 +51,9 @@ pub struct TrixdbShim {
     session: Option<Arc<Mutex<Session>>>,
     cancel_handle: Option<CancelHandle>,
     claims: Arc<CancelClaims>,
-    prepared: HashMap<u32, Prepared>,
+    /// Statement text kept beside each handle so a catalog change can
+    /// prepare it again.
+    prepared: HashMap<u32, (String, Prepared)>,
     next_statement: u32,
     /// Ends the listener's handshake deadline.
     established: Arc<AtomicBool>,
@@ -504,6 +506,26 @@ fn settles_transaction(sql: &str) -> bool {
     }
 }
 
+/// Execute a prepared handle, preparing its text again once when only the
+/// catalog moved since it was compiled, as MySQL does. The stale check runs
+/// before any effect. A changed session context is still reported: preparing
+/// again could resolve names in another database.
+fn execute_current(
+    session: &mut Session,
+    sql: &str,
+    prepared: &Prepared,
+    binds: &[trixdb_core::Value],
+) -> Result<(trixdb_engine::StatementExecution, Option<Prepared>), DbError> {
+    match session.execute_prepared(prepared, binds) {
+        Err(DbError::StaleStatement(trixdb_core::StaleReason::CatalogChanged { .. })) => {
+            let refreshed = session.prepare(sql)?;
+            let execution = session.execute_prepared(&refreshed, binds)?;
+            Ok((execution, Some(refreshed)))
+        }
+        other => other.map(|execution| (execution, None)),
+    }
+}
+
 /// Run one synchronous engine closure on a blocking worker with a bounded
 /// concurrency permit and settlement guard. The session mutex is locked only
 /// inside the worker and dropped before the returned value crosses back.
@@ -519,10 +541,11 @@ async fn run_worker<T: Send + 'static>(
     let token = token.clone();
     tokio::task::spawn_blocking(move || {
         let _active = guard;
+        let mut session = lock(&session);
+        // Checked with the lock held: waiting for it can outlast a disconnect.
         if token.is_cancelled() {
             return Err(unlocated(DbError::Cancelled));
         }
-        let mut session = lock(&session);
         work(&mut session).map_err(|error| Fault::new(error, session.last_fault_context()))
     })
     .await
@@ -820,6 +843,7 @@ impl<W: AsyncWrite + Send + Unpin> AsyncMysqlShim<W> for TrixdbShim {
         let limiter = self.limiter.clone();
         let accounting = Arc::clone(&self.accounting);
         let sql = query.to_string();
+        let text = sql.clone();
         let prepared = run_worker(&limiter, &accounting, &token, session, move |s| s.prepare(&sql))
             .await;
         claim.finish();
@@ -856,7 +880,7 @@ impl<W: AsyncWrite + Send + Unpin> AsyncMysqlShim<W> for TrixdbShim {
                     .collect();
                 self.next_statement = self.next_statement.wrapping_add(1).max(1);
                 let id = self.next_statement;
-                self.prepared.insert(id, prepared);
+                self.prepared.insert(id, (text, prepared));
                 info.reply(id, &params, &columns).await
             }
             Err(fault) => {
@@ -872,7 +896,7 @@ impl<W: AsyncWrite + Send + Unpin> AsyncMysqlShim<W> for TrixdbShim {
         params: ParamParser<'a>,
         results: QueryResultWriter<'a, W>,
     ) -> io::Result<()> {
-        let Some(prepared) = self.prepared.get(&id).cloned() else {
+        let Some((sql, prepared)) = self.prepared.get(&id).cloned() else {
             return results
                 .error(ErrorKind::ER_UNKNOWN_STMT_HANDLER, b"Unknown prepared statement handler")
                 .await;
@@ -915,16 +939,24 @@ impl<W: AsyncWrite + Send + Unpin> AsyncMysqlShim<W> for TrixdbShim {
                     &token,
                     session,
                     move |s| {
-                        let execution = s.execute_prepared(&prepared, &binds)?;
-                        Ok(Executed {
-                            outcome: execution.outcome,
-                            status: execution.status,
-                        })
+                        let (execution, refreshed) = execute_current(s, &sql, &prepared, &binds)?;
+                        Ok((
+                            Executed {
+                                outcome: execution.outcome,
+                                status: execution.status,
+                            },
+                            refreshed,
+                        ))
                     },
                 )
                 .await;
                 match executed {
-                    Ok(executed) => {
+                    Ok((executed, refreshed)) => {
+                        if let Some(refreshed) = refreshed
+                            && let Some(entry) = self.prepared.get_mut(&id)
+                        {
+                            entry.1 = refreshed;
+                        }
                         let fetch_rows = self.options.fetch_rows;
                         let max_batch_bytes = self.options.max_batch_bytes;
                         let max_single_row_bytes = self.options.max_single_row_bytes;

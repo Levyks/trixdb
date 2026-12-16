@@ -1,0 +1,176 @@
+diff --git a/bench/Cargo.toml b/bench/Cargo.toml
+index 5525ed7..501a581 100644
+--- a/bench/Cargo.toml
++++ b/bench/Cargo.toml
+@@ -36,9 +36,6 @@ trixdb = { path = "../crates/trixdb" }
+ # needs durability modes, the parser and the key codec for microbenchmarks.
+ trixdb-sql = { path = "../crates/trixdb-sql" }
+ trixdb-core = { path = "../crates/trixdb-core" }
+-trixdb-ir = { path = "../crates/trixdb-ir" }
+-trixdb-planner = { path = "../crates/trixdb-planner" }
+-trixdb-executor = { path = "../crates/trixdb-executor" }
+ trixdb-storage = { path = "../crates/trixdb-storage" }
+ anyhow = "1"
+ redb = "2"
+diff --git a/bench/src/g07/fixture.rs b/bench/src/g07/fixture.rs
+index 5de6701..0242669 100644
+--- a/bench/src/g07/fixture.rs
++++ b/bench/src/g07/fixture.rs
+@@ -179,7 +179,7 @@ pub mod wire {
+                 schema: USER.into(),
+                 user: USER.into(),
+                 ..SessionConfig::oracle()
+-            })?;
++            });
+             configure(&mut s, isolation, autocommit)?;
+             Ok(s)
+         }
+diff --git a/bench/src/g07/layers.rs b/bench/src/g07/layers.rs
+index b9c9bc0..83f1fd6 100644
+--- a/bench/src/g07/layers.rs
++++ b/bench/src/g07/layers.rs
+@@ -18,19 +18,17 @@ use std::sync::Arc;
+ 
+ use anyhow::{Context, Result, anyhow, bail, ensure};
+ use sqlparser::ast::Statement;
+-use trixdb_ir::BinaryOp;
++use sqlparser::ast::BinaryOperator as BinaryOp;
+ use trixdb_core::Value;
+ use trixdb_sql::catalog::{CatalogState, TableDef};
+ use trixdb_sql::config::SessionConfig;
+-use trixdb_executor::operators::RowBuf;
+-use trixdb_ir::expr::BoundExpr;
++use trixdb_sql::executor::RowBuf;
++use trixdb_sql::expr::BoundExpr;
+ use trixdb_sql::parser::parse_statement;
+ use trixdb_sql::planner::{ReadContext, plan_query};
+-use trixdb_executor::{partitions_for_scan, scan_table_rows};
+-use trixdb_planner::access::{choose_access, partition_bounds};
+-use trixdb_sql::rowstore::{decode_projected_into, write_row_and_indexes};
+-use trixdb_core::Dialect;
+-use trixdb_sql::{Engine, IsolationLevel, LanguageState, Outcome, Session};
++use trixdb_sql::rowstore::{decode_projected_into, partitions_for_scan, scan_table_rows_projected, write_row_and_indexes};
++use trixdb_sql::Dialect;
++use trixdb_sql::{Engine, IsolationLevel, Outcome, Session};
+ use trixdb_core::PartitionMeta;
+ use trixdb_storage::{FrozenReadView, KvSnapshot, OrderedKv, PartitionWrites, RedbDurability, RedbKv, Storage, Transaction, WriteOp};
+ 
+@@ -134,7 +132,6 @@ fn cmp_pred(col: usize, op: BinaryOp, v: i64) -> BoundExpr {
+         left: Box::new(BoundExpr::Column {
+             index: col,
+             data_type: trixdb_core::DataType::Int64,
+-            declared: String::new(),
+         }),
+         op,
+         right: Box::new(BoundExpr::Literal(Value::Int64(v))),
+@@ -366,7 +363,7 @@ struct RowStoreRead {
+     needed: Vec<bool>,
+     held: Option<(Transaction, FrozenReadView)>,
+     e2e: bool,
+-    cancel: trixdb_core::cancel::Cancel,
++    cancel: trixdb_sql::cancel::Cancel,
+ }
+ 
+ impl Worker for RowStoreRead {
+@@ -384,13 +381,13 @@ impl Worker for RowStoreRead {
+         let (view, parts): (&FrozenReadView, &[PartitionMeta]) = if self.e2e {
+             let txn = self.storage.begin()?;
+             let view = FrozenReadView::capture(&txn);
+-            parts_fresh = partitions_for_scan(&txn, &self.catalog, &self.table, &partition_bounds(&self.table, pred), None)?;
++            parts_fresh = partitions_for_scan(&txn, &self.catalog, &self.table, pred)?;
+             fresh = (txn, view);
+             (&fresh.1, &parts_fresh)
+         } else {
+             (&self.held.as_ref().unwrap().1, &self.parts)
+         };
+-        let located = scan_table_rows(view, &self.table, parts, &choose_access(&self.table, pred, false), Some(&self.needed), None, &self.cancel)?;
++        let located = scan_table_rows_projected(view, &self.table, parts, pred, Some(&self.needed), None, &self.cancel)?;
+         let mut out = OpOut::default();
+         let mut projected: Vec<Value> = Vec::with_capacity(self.plan.proj.len());
+         for row in &located {
+@@ -412,7 +409,7 @@ pub fn rowstore_read(env: &Env, plan: &ReadPlan, engine: &Engine, schema: &str,
+     let table = catalog.table(schema, &plan.table.to_uppercase()).ok_or_else(|| anyhow!("table {} not in catalog", plan.table))?;
+     let storage = engine.storage().clone();
+     let probe = storage.begin()?;
+-    let parts = partitions_for_scan(&probe, &catalog, &table, &[], None)?;
++    let parts = partitions_for_scan(&probe, &catalog, &table, None)?;
+     drop(probe);
+     let mut needed = vec![false; plan.ncols];
+     for &c in &plan.proj {
+@@ -423,7 +420,7 @@ pub fn rowstore_read(env: &Env, plan: &ReadPlan, engine: &Engine, schema: &str,
+     }
+     let w: Box<dyn Worker> = Box::new(RowStoreRead {
+         storage, table, parts, catalog, plan: plan.clone(), needed, held: None, e2e,
+-        cancel: trixdb_core::cancel::Cancel::never(),
++        cancel: trixdb_sql::cancel::Cancel::never(),
+     });
+     Ok((vec![w], read_contract(env, "not_applicable", "owned_rows", &[], "snapshot_at_begin_with_write_overlay", None)))
+ }
+@@ -435,7 +432,7 @@ pub fn rowstore_read(env: &Env, plan: &ReadPlan, engine: &Engine, schema: &str,
+ struct PhysicalRead {
+     storage: Storage,
+     catalog: Arc<CatalogState>,
+-    config: LanguageState,
++    config: SessionConfig,
+     plan: ReadPlan,
+     e2e: bool,
+     held: Option<(Transaction, Arc<FrozenReadView>)>,
+@@ -446,7 +443,7 @@ struct PhysicalRead {
+ #[allow(clippy::too_many_arguments)]
+ fn physical_run(
+     catalog: &Arc<CatalogState>,
+-    config: &LanguageState,
++    config: &SessionConfig,
+     buf: &mut RowBuf,
+     txn: &Transaction,
+     frozen: &Arc<FrozenReadView>,
+@@ -465,7 +462,7 @@ fn physical_run(
+         explain_only: false,
+         view_path: &[],
+         instr: None,
+-        cancel: trixdb_core::cancel::Cancel::never(),
++        cancel: trixdb_sql::cancel::Cancel::never(),
+         subquery_outer: None,
+         outer_used_out: None,
+         storage: None,
+@@ -473,8 +470,6 @@ fn physical_run(
+         pending_stat_churn: None,
+         for_update: None,
+         cte_rows: &[],
+-        rights: trixdb_sql::rights::RightsContext::trusted(Arc::clone(catalog)),
+-        slots: None,
+     };
+     let mut planned = plan_query(query, &ctx)?;
+     ensure!(planned.deferred.is_none(), "unexpected deferred projection");
+@@ -512,7 +507,7 @@ pub fn physical_read(env: &Env, plan: &ReadPlan, engine: &Engine, config: Sessio
+     let w: Box<dyn Worker> = Box::new(PhysicalRead {
+         storage: engine.storage().clone(),
+         catalog: engine.catalog().pin(),
+-        config: LanguageState::from_config(&config),
++        config,
+         plan: plan.clone(),
+         e2e,
+         held: None,
+diff --git a/bench/src/g07/points.rs b/bench/src/g07/points.rs
+index cda6946..2875e96 100644
+--- a/bench/src/g07/points.rs
++++ b/bench/src/g07/points.rs
+@@ -166,15 +166,14 @@ fn num_plan(env: &Env, rows: u64, cols: &[usize], names: &[&str], table: &str, e
+ 
+ struct BoundCmp;
+ impl BoundCmp {
+-    fn lt(col: usize, v: i64) -> trixdb_ir::expr::BoundExpr {
+-        use trixdb_ir::expr::BoundExpr;
++    fn lt(col: usize, v: i64) -> trixdb_sql::expr::BoundExpr {
++        use trixdb_sql::expr::BoundExpr;
+         BoundExpr::Binary {
+             left: Box::new(BoundExpr::Column {
+                 index: col,
+                 data_type: trixdb_core::DataType::Int64,
+-                declared: String::new(),
+             }),
+-            op: trixdb_ir::BinaryOp::Lt,
++            op: sqlparser::ast::BinaryOperator::Lt,
+             right: Box::new(BoundExpr::Literal(Value::Int64(v))),
+         }
+     }

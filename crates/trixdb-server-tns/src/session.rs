@@ -551,10 +551,12 @@ impl<R: AsyncRuntime> BackendSession for TrixdbBackend<R> {
                 let joined = runtime
                     .spawn_blocking(move || -> Result<Reply> {
                         let _active = active;
+                        let mut session = session.lock().unwrap_or_else(|e| e.into_inner());
+                        // Checked with the lock held: waiting for it can
+                        // outlast a break.
                         if worker_token.is_cancelled() {
                             return Err(db_error(trixdb_core::DbError::Cancelled));
                         }
-                        let mut session = session.lock().unwrap_or_else(|e| e.into_inner());
                         // The text path: it runs every statement kind,
                         // including DDL, PL/SQL and transaction control that
                         // cannot be prepared.
@@ -607,10 +609,10 @@ impl<R: AsyncRuntime> BackendSession for TrixdbBackend<R> {
                 let joined = runtime
                     .spawn_blocking(move || -> Result<Reply> {
                         let _active = active;
+                        let mut session = session.lock().unwrap_or_else(|e| e.into_inner());
                         if worker_token.is_cancelled() {
                             return Err(db_error(trixdb_core::DbError::Cancelled));
                         }
-                        let mut session = session.lock().unwrap_or_else(|e| e.into_inner());
                         let outcome =
                             execute_batch_cached(&mut session, &statements, &sql, &values)
                                 .map_err(in_phase(trixdb_core::Phase::Prepare))?;

@@ -7,13 +7,16 @@ last pre-G08 commit b773fc0) so the same tools measure both trees.
 
 `create` makes a detached worktree next to the repository (so ../tnswire
 resolves), applies bench/patches/*.patch (build-only fixes, recorded by hash),
-copies the tool files and writes bench/overlay.json in the worktree. build.rs
+copies the tool files and writes bench/overlay.json in the worktree. A tree
+without crates/trixdb-ir predates the engine API the tools are written against,
+so bench/patches/tools/pre-g08-api.patch is applied to the copied files (same
+workloads, that tree's own entry points; recorded by hash too). build.rs
 embeds that file in every report's manifest, so a report states the base
 revision, the patch hashes and the overlay file hashes explicitly; it never
 claims a clean checkout. bench/Cargo.lock is not copied (the old tree resolves
 its own); build without --locked there the first time.
 """
-import argparse, hashlib, json, pathlib, shutil, subprocess, sys
+import argparse, hashlib, json, pathlib, subprocess, sys
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 FILES = ["bench/Cargo.toml", "bench/build.rs", "bench/src/bin/layer_baseline.rs", "bench/src/bin/g07_compare.rs"]
@@ -28,6 +31,17 @@ def patch_bytes(path):
     """The patch as committed: an autocrlf checkout rewrites it to CRLF, which
     `git apply` rejects against LF sources."""
     return pathlib.Path(path).read_bytes().replace(b"\r\n", b"\n")
+
+
+def apply_patch(path, target):
+    subprocess.run(["git", "apply", "--whitespace=nowarn", "-"], cwd=target, check=True, input=patch_bytes(path))
+
+
+def tool_patches(target):
+    """Patches for the copied tool files, needed by trees older than the tools' engine API."""
+    if (target / "crates/trixdb-ir").exists():
+        return []
+    return [ROOT / "bench/patches/tools/pre-g08-api.patch"]
 
 
 def patch_record(path):
@@ -50,20 +64,23 @@ def create(rev, target, refresh=False):
         base = git("rev-parse", "HEAD", cwd=target)
         patches = []
         for patch in sorted((ROOT / "bench/patches").glob("*.patch")):
-            subprocess.run(["git", "apply", "--whitespace=nowarn", "-"], cwd=target, check=True, input=patch_bytes(patch))
+            apply_patch(patch, target)
             patches.append(patch_record(patch))
-    files = []
     srcs = list(FILES)
     for d in DIRS:
         srcs += sorted(str(p.relative_to(ROOT)).replace("\\", "/") for p in (ROOT / d).rglob("*") if p.is_file())
     for rel in srcs:
         dst = target / rel
         dst.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copyfile(ROOT / rel, dst)
-        files.append({"path": rel, "sha256": sha(dst)})
+        # LF, so the tool patches apply whatever this checkout's line endings are.
+        dst.write_bytes(patch_bytes(ROOT / rel))
+    for patch in tool_patches(target):
+        apply_patch(patch, target)
+        patches.append(patch_record(patch))
+    files = [{"path": rel, "sha256": sha(target / rel)} for rel in srcs]
     overlay = {
         "base_revision": base,
-        "base_note": "clean checkout of base_revision plus the build-only patches below; not a pristine tree",
+        "base_note": "clean checkout of base_revision plus the build-only and tool-adaptation patches below; not a pristine tree",
         "patches": patches,
         "overlay_from_revision": git("rev-parse", "HEAD"),
         "overlay_files": files,
