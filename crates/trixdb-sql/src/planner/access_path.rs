@@ -12,7 +12,7 @@ use trixdb_core::{DataType, DbError, Domain};
 use trixdb_executor::UniqueKey;
 use trixdb_ir::BinaryOp;
 use trixdb_ir::Scope;
-use trixdb_ir::expr::{BoundExpr, SortKey};
+use trixdb_ir::expr::{Node, BoundExpr, SortKey};
 use trixdb_ir::spec::JoinType;
 use trixdb_planner::access::{AccessTemplate, ScanOrderKey, equality_key_ordering, probe_shapes};
 use trixdb_planner::logical::{LogicalRightJoinCandidate, LogicalTableScan};
@@ -686,19 +686,7 @@ fn check_unique_lookup(
     // Equalities the key does not use still have to hold.
     for (pair, (left, right)) in left_keys.iter().zip(&right_keys).enumerate() {
         if !pairs.contains(&pair) {
-            let equality = BoundExpr::Binary {
-                left: Box::new(BoundExpr::Column {
-                    index: *left,
-                    data_type: left_scope.columns[*left].data_type.clone(),
-                    declared: left_scope.columns[*left].declared.clone(),
-                }),
-                op: BinaryOp::Eq,
-                right: Box::new(BoundExpr::Column {
-                    index: left_width + right,
-                    data_type: table.columns[*right].data_type.clone(),
-                    declared: table.columns[*right].declared.clone(),
-                }),
-            };
+            let equality = BoundExpr::binary(BoundExpr::column(*left, left_scope.columns[*left].data_type.clone(), left_scope.columns[*left].declared.clone()), BinaryOp::Eq, BoundExpr::column(left_width + right, table.columns[*right].data_type.clone(), table.columns[*right].declared.clone()));
             residual = combine_and(residual, Some(equality));
         }
     }
@@ -802,7 +790,7 @@ enum JoinColumnSide {
 }
 
 fn join_column_side(expr: &BoundExpr, left_width: usize) -> Option<(JoinColumnSide, &DataType)> {
-    let BoundExpr::Column { index, data_type, .. } = expr else {
+    let Node::Column { index, data_type, .. } = expr.node() else {
         return None;
     };
     if *index < left_width {
@@ -845,11 +833,11 @@ fn extract_hash_join(
     let mut residual = None;
 
     for conjunct in conjuncts {
-        let key = if let BoundExpr::Binary {
+        let key = if let Node::Binary {
             left,
             op: BinaryOp::Eq,
             right,
-        } = conjunct
+        } = conjunct.node()
         {
             match (
                 join_column_side(left, left_width),
@@ -884,15 +872,15 @@ fn resolve_scan_position(
     projection: &[BoundExpr],
     output_width: usize,
 ) -> Option<usize> {
-    let BoundExpr::Column { index, .. } = expr else {
+    let Node::Column { index, .. } = expr.node() else {
         return None;
     };
     if *index < output_width {
         if *index < projection.len() {
-            let BoundExpr::Column {
+            let Node::Column {
                 index: scan_position,
                 ..
-            } = projection[*index]
+            } = projection[*index].node()
             else {
                 return None;
             };

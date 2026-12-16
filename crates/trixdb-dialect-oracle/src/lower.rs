@@ -10,6 +10,7 @@ use trixdb_frontend_support::lower::{
 };
 use trixdb_ir::Scope;
 use trixdb_ir::expr::{
+    Node,
     AggregateFunc, AggregateSpec, BoundExpr, KeepInner, OracleFunc, OrderedAggregate,
     ScalarFunc, WindowOrderKey,
 };
@@ -17,10 +18,7 @@ use trixdb_ir::expr::{
 /// A `DATE` literal or clock reading is described as `DATE`; the value
 /// representation is shared with timestamps.
 fn as_date(expr: BoundExpr) -> BoundExpr {
-    BoundExpr::Cast {
-        expr: Box::new(expr),
-        data_type: DataType::Date,
-    }
+    BoundExpr::cast(expr, DataType::Date)
 }
 
 /// An unquoted name read without parentheses; `name` is its folded spelling.
@@ -62,10 +60,7 @@ pub fn expression<H: LowerHost>(
         Expr::AtTimeZone {
             timestamp,
             time_zone,
-        } => Ok(Some(BoundExpr::Scalar {
-            func: ScalarFunc::Oracle(OracleFunc::AtTimeZone),
-            args: vec![host.bind(timestamp, scope)?, host.bind(time_zone, scope)?],
-        })),
+        } => Ok(Some(BoundExpr::scalar(ScalarFunc::Oracle(OracleFunc::AtTimeZone), vec![host.bind(timestamp, scope)?, host.bind(time_zone, scope)?]))),
         _ => Ok(None),
     }
 }
@@ -116,7 +111,7 @@ fn json<H: LowerHost>(
     };
     reject_json_clauses(function, name)?;
     let mut args = host.arguments(function, scope)?;
-    if let Some(BoundExpr::Literal(Value::Varchar(text))) = args.get(2)
+    if let Some(Node::Literal(Value::Varchar(text))) = args.get(2)
         && let Some(clauses) = crate::json_clause::lower(text)
     {
         let clauses = clauses?;
@@ -125,15 +120,9 @@ fn json<H: LowerHost>(
         for default in &clauses.defaults {
             args.push(host.bind(default, scope)?);
         }
-        let call = BoundExpr::Scalar {
-            func: ScalarFunc::Json(func),
-            args,
-        };
+        let call = BoundExpr::scalar(ScalarFunc::Json(func), args);
         return Ok(Some(match &clauses.returning {
-            Some(data_type) => BoundExpr::Cast {
-                expr: Box::new(call),
-                data_type: crate::types::convert_data_type(data_type)?,
-            },
+            Some(data_type) => BoundExpr::cast(call, crate::types::convert_data_type(data_type)?),
             None => call,
         }));
     }
@@ -156,10 +145,10 @@ fn dbms_lob<H: LowerHost>(
             let amount = if args.len() > 1 {
                 args.remove(1)
             } else {
-                BoundExpr::Literal(Value::Int64(32767))
+                BoundExpr::literal(Value::Int64(32767))
             };
             if args.len() == 1 {
-                args.push(BoundExpr::Literal(Value::Int64(1)));
+                args.push(BoundExpr::literal(Value::Int64(1)));
             }
             args.push(amount);
             ScalarFunc::Substr
@@ -170,7 +159,7 @@ fn dbms_lob<H: LowerHost>(
             )));
         }
     };
-    Ok(BoundExpr::Scalar { func, args })
+    Ok(BoundExpr::scalar(func, args))
 }
 
 /// `SYS_CONTEXT('USERENV', key)` for the keys the engine can answer.
@@ -186,8 +175,8 @@ fn sys_context<H: LowerHost>(
         ));
     }
     let literal_string = |expr: &BoundExpr| -> Result<String, DbError> {
-        match expr {
-            BoundExpr::Literal(Value::Varchar(text)) => Ok(text.to_uppercase()),
+        match expr.node() {
+            Node::Literal(Value::Varchar(text)) => Ok(text.to_uppercase()),
             _ => Err(DbError::Unsupported(
                 "SYS_CONTEXT arguments must be string literals".into(),
             )),
@@ -237,14 +226,14 @@ pub fn temporal_arithmetic(
     right: BoundExpr,
 ) -> Result<BoundExpr, (BoundExpr, BoundExpr)> {
     let days = |expr: &BoundExpr| {
-        matches!(expr, BoundExpr::Literal(Value::Null))
+        matches!(expr.node(), Node::Literal(Value::Null))
             || matches!(
                 expr.data_type(),
                 DataType::Int64 | DataType::Decimal { .. } | DataType::Float64
             )
     };
     let temporal = |expr: &BoundExpr| expr.data_type().is_temporal();
-    let scalar = |func, args| BoundExpr::Scalar { func, args };
+    let scalar = |func, args| Node::Scalar { func, args };
     match op {
         BinaryOperator::Plus if temporal(&left) && days(&right) => {
             Ok(scalar(ScalarFunc::DateAddDays, vec![left, right]))
@@ -287,16 +276,16 @@ fn is_timestamp(written: &Expr, bound: &BoundExpr) -> bool {
         _ => {}
     }
     matches!(
-        bound,
-        BoundExpr::Column {
+        bound.node(),
+        Node::Column {
             data_type: DataType::Timestamp { .. }
                 | DataType::TimestampTz { .. }
                 | DataType::TimestampLtz { .. },
             ..
-        } | BoundExpr::Cast {
+        } | Node::Cast {
             data_type: DataType::Timestamp { .. } | DataType::TimestampTz { .. },
             ..
-        } | BoundExpr::Scalar {
+        } | Node::Scalar {
             func: ScalarFunc::ToTimestamp,
             ..
         }
@@ -325,8 +314,8 @@ pub fn ordered_aggregate<H: LowerHost>(
                 return Err(wrong_arguments());
             }
             let separator = match args.get(1) {
-                None | Some(BoundExpr::Literal(Value::Null)) => String::new(),
-                Some(BoundExpr::Literal(Value::Varchar(text))) => text.clone(),
+                None | Some(Node::Literal(Value::Null)) => String::new(),
+                Some(Node::Literal(Value::Varchar(text))) => text.clone(),
                 Some(_) => {
                     return Err(DbError::Unsupported(
                         "the LISTAGG delimiter must be a literal".into(),
@@ -364,10 +353,10 @@ pub fn ordered_aggregate<H: LowerHost>(
                 if args.len() != 1 || keys.len() != 1 {
                     return Err(wrong_arguments());
                 }
-                let fraction = match &args[0] {
-                    BoundExpr::Literal(Value::Int64(v)) => Some(*v as f64),
-                    BoundExpr::Literal(Value::Decimal(v)) => Some(v.to_f64()),
-                    BoundExpr::Literal(Value::Float64(v)) => Some(*v),
+                let fraction = match args[0].node() {
+                    Node::Literal(Value::Int64(v)) => Some(*v as f64),
+                    Node::Literal(Value::Decimal(v)) => Some(v.to_f64()),
+                    Node::Literal(Value::Float64(v)) => Some(*v),
                     _ => None,
                 }
                 .filter(|v| (0.0..=1.0).contains(v))

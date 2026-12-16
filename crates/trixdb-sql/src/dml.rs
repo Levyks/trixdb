@@ -16,7 +16,7 @@ use crate::catalog::{ColumnDef, DefinitionKey, DeleteRule, IdentityGeneration, T
 use crate::config::LanguageState;
 use crate::mutation_program::{ProgramSlot, WriteExprs, WriteProgram};
 use crate::expr::{Binder, ScalarSubqueryCapture};
-use trixdb_ir::expr::BoundExpr;
+use trixdb_ir::expr::{BoundExpr, Node};
 use trixdb_ir::{Scope, ScopeColumn};
 use crate::ident::normalize_ident;
 use crate::parser::parse_statement;
@@ -2142,38 +2142,38 @@ fn insert_arity_error(found: usize, expected: usize) -> DbError {
 }
 
 fn contains_subquery_marker(expr: &BoundExpr) -> bool {
-    match expr {
-        BoundExpr::ScalarSubquery { .. } | BoundExpr::ScalarSubqueryEval { .. } => true,
-        BoundExpr::Literal(_)
-        | BoundExpr::BindSlot { .. }
-        | BoundExpr::RuntimeSlot { .. }
-        | BoundExpr::Outer { .. }
-        | BoundExpr::Column { .. }
-        | BoundExpr::SequenceRef { .. } => false,
-        BoundExpr::AggregateRef(_) => false,
-        BoundExpr::Unary { expr, .. }
-        | BoundExpr::IsNull { expr, .. }
-        | BoundExpr::IsBool { expr, .. }
-        | BoundExpr::Cast { expr, .. } => contains_subquery_marker(expr),
-        BoundExpr::Binary { left, right, .. } => {
+    match expr.node() {
+        Node::ScalarSubquery { .. } | Node::ScalarSubqueryEval { .. } => true,
+        Node::Literal(_)
+        | Node::BindSlot { .. }
+        | Node::RuntimeSlot { .. }
+        | Node::Outer { .. }
+        | Node::Column { .. }
+        | Node::SequenceRef { .. } => false,
+        Node::AggregateRef(_) => false,
+        Node::Unary { expr, .. }
+        | Node::IsNull { expr, .. }
+        | Node::IsBool { expr, .. }
+        | Node::Cast { expr, .. } => contains_subquery_marker(expr),
+        Node::Binary { left, right, .. } => {
             contains_subquery_marker(left) || contains_subquery_marker(right)
         }
-        BoundExpr::Between {
+        Node::Between {
             expr, low, high, ..
         } => {
             contains_subquery_marker(expr)
                 || contains_subquery_marker(low)
                 || contains_subquery_marker(high)
         }
-        BoundExpr::InList { expr, list, .. } => {
+        Node::InList { expr, list, .. } => {
             contains_subquery_marker(expr) || list.iter().any(contains_subquery_marker)
         }
-        BoundExpr::InSubquery { .. } => true,
-        BoundExpr::Like { expr, pattern, .. } => {
+        Node::InSubquery { .. } => true,
+        Node::Like { expr, pattern, .. } => {
             contains_subquery_marker(expr) || contains_subquery_marker(pattern)
         }
-        BoundExpr::Scalar { args, .. } => args.iter().any(contains_subquery_marker),
-        BoundExpr::Case {
+        Node::Scalar { args, .. } => args.iter().any(contains_subquery_marker),
+        Node::Case {
             operand,
             conditions,
             else_result,
@@ -2186,15 +2186,15 @@ fn contains_subquery_marker(expr: &BoundExpr) -> bool {
                     .as_deref()
                     .is_some_and(contains_subquery_marker)
         }
-        BoundExpr::Aggregate(spec) => spec.inputs().any(contains_subquery_marker),
+        Node::Aggregate(spec) => spec.inputs().any(contains_subquery_marker),
     }
 }
 
 /// The part of a predicate that can steer an access path before subqueries
 /// have run.
 pub(crate) fn strip_subquery_conjuncts(expr: &BoundExpr) -> Option<BoundExpr> {
-    match expr {
-        BoundExpr::Binary {
+    match expr.node() {
+        Node::Binary {
             left,
             op: trixdb_ir::BinaryOp::And,
             right,
@@ -2202,11 +2202,7 @@ pub(crate) fn strip_subquery_conjuncts(expr: &BoundExpr) -> Option<BoundExpr> {
             strip_subquery_conjuncts(left),
             strip_subquery_conjuncts(right),
         ) {
-            (Some(l), Some(r)) => Some(BoundExpr::Binary {
-                left: Box::new(l),
-                op: trixdb_ir::BinaryOp::And,
-                right: Box::new(r),
-            }),
+            (Some(l), Some(r)) => Some(BoundExpr::binary(l, trixdb_ir::BinaryOp::And, r)),
             (Some(l), None) => Some(l),
             (None, Some(r)) => Some(r),
             (None, None) => None,
@@ -2478,9 +2474,9 @@ impl<'a> DmlSubqueryEval<'a> {
         if !contains_subquery_marker(expr) {
             return expr.eval(row);
         }
-        match expr {
-            BoundExpr::ScalarSubquery { slot, .. } => self.eval_scalar(txn, *slot, row),
-            BoundExpr::IsNull { expr, negated } => {
+        match expr.node() {
+            Node::ScalarSubquery { slot, .. } => self.eval_scalar(txn, *slot, row),
+            Node::IsNull { expr, negated } => {
                 let value = self.eval(txn, expr, row)?;
                 Ok(Value::Bool(if *negated {
                     !value.is_null()
@@ -2488,12 +2484,12 @@ impl<'a> DmlSubqueryEval<'a> {
                     value.is_null()
                 }))
             }
-            BoundExpr::InSubquery {
+            Node::InSubquery {
                 expr: needle_expr,
                 list,
                 negated,
             } => {
-                let BoundExpr::ScalarSubquery { slot, .. } = list.as_ref() else {
+                let Node::ScalarSubquery { slot, .. } = list.node() else {
                     return Err(DbError::Internal("IN subquery marker expected".into()));
                 };
                 let candidates = self.eval_list(txn, *slot, row)?;
@@ -2515,7 +2511,7 @@ impl<'a> DmlSubqueryEval<'a> {
                     Value::Bool(*negated)
                 })
             }
-            BoundExpr::Binary {
+            Node::Binary {
                 left,
                 op: trixdb_ir::BinaryOp::And,
                 right,
@@ -2531,7 +2527,7 @@ impl<'a> DmlSubqueryEval<'a> {
                     _ => Ok(Value::Null),
                 }
             }
-            BoundExpr::Binary {
+            Node::Binary {
                 left,
                 op: trixdb_ir::BinaryOp::Or,
                 right,
@@ -2547,7 +2543,7 @@ impl<'a> DmlSubqueryEval<'a> {
                     _ => Ok(Value::Null),
                 }
             }
-            BoundExpr::Case {
+            Node::Case {
                 operand,
                 conditions,
                 else_result,
@@ -2590,61 +2586,38 @@ impl<'a> DmlSubqueryEval<'a> {
         if !contains_subquery_marker(&expr) {
             return Ok(expr);
         }
-        match expr {
-            BoundExpr::ScalarSubquery { slot, .. } => {
+        match expr.node() {
+            Node::ScalarSubquery { slot, .. } => {
                 let val = self.eval_scalar(txn, slot, row)?;
-                Ok(BoundExpr::Literal(val))
+                Ok(BoundExpr::literal(val))
             }
-            BoundExpr::InSubquery {
+            Node::InSubquery {
                 expr: needle,
                 list,
                 negated,
             } => {
-                let BoundExpr::ScalarSubquery { slot, .. } = *list else {
+                let Node::ScalarSubquery { slot, .. } = list.node() else {
                     return Err(DbError::Internal("IN subquery marker expected".into()));
                 };
                 let needle = self.substitute_subqueries(txn, *needle, row)?;
                 let vals = self.eval_list(txn, slot, row)?;
-                Ok(BoundExpr::InList {
-                    expr: Box::new(needle),
-                    list: vals.into_iter().map(BoundExpr::Literal).collect(),
-                    negated,
-                })
+                Ok(BoundExpr::in_list(needle, vals.into_iter().map(BoundExpr::literal).collect(), negated))
             }
-            BoundExpr::Unary { op, expr } => Ok(BoundExpr::Unary {
-                op,
-                expr: Box::new(self.substitute_subqueries(txn, *expr, row)?),
-            }),
-            BoundExpr::Binary { left, op, right } => Ok(BoundExpr::Binary {
-                left: Box::new(self.substitute_subqueries(txn, *left, row)?),
-                op,
-                right: Box::new(self.substitute_subqueries(txn, *right, row)?),
-            }),
-            BoundExpr::IsNull { expr, negated } => Ok(BoundExpr::IsNull {
-                expr: Box::new(self.substitute_subqueries(txn, *expr, row)?),
-                negated,
-            }),
-            BoundExpr::IsBool {
+            Node::Unary { op, expr } => Ok(BoundExpr::unary(op, self.substitute_subqueries(txn, *expr, row)?)),
+            Node::Binary { left, op, right } => Ok(BoundExpr::binary(self.substitute_subqueries(txn, *left, row)?, op, self.substitute_subqueries(txn, *right, row)?)),
+            Node::IsNull { expr, negated } => Ok(BoundExpr::is_null(self.substitute_subqueries(txn, *expr, row)?, negated)),
+            Node::IsBool {
                 expr,
                 value,
                 negated,
-            } => Ok(BoundExpr::IsBool {
-                expr: Box::new(self.substitute_subqueries(txn, *expr, row)?),
-                value,
-                negated,
-            }),
-            BoundExpr::Between {
+            } => Ok(BoundExpr::is_bool(self.substitute_subqueries(txn, *expr, row)?, value, negated)),
+            Node::Between {
                 expr,
                 negated,
                 low,
                 high,
-            } => Ok(BoundExpr::Between {
-                expr: Box::new(self.substitute_subqueries(txn, *expr, row)?),
-                negated,
-                low: Box::new(self.substitute_subqueries(txn, *low, row)?),
-                high: Box::new(self.substitute_subqueries(txn, *high, row)?),
-            }),
-            BoundExpr::InList {
+            } => Ok(BoundExpr::between(self.substitute_subqueries(txn, *expr, row)?, negated, self.substitute_subqueries(txn, *low, row)?, self.substitute_subqueries(txn, *high, row)?)),
+            Node::InList {
                 expr,
                 list,
                 negated,
@@ -2656,31 +2629,22 @@ impl<'a> DmlSubqueryEval<'a> {
                     .collect::<Result<Vec<_>, _>>()?,
                 negated,
             }),
-            BoundExpr::Like {
+            Node::Like {
                 expr,
                 negated,
                 pattern,
                 case_insensitive,
                 escape_char,
-            } => Ok(BoundExpr::Like {
-                expr: Box::new(self.substitute_subqueries(txn, *expr, row)?),
-                negated,
-                pattern: Box::new(self.substitute_subqueries(txn, *pattern, row)?),
-                case_insensitive,
-                escape_char,
-            }),
-            BoundExpr::Scalar { func, args } => Ok(BoundExpr::Scalar {
+            } => Ok(BoundExpr::like(self.substitute_subqueries(txn, *expr, row)?, negated, self.substitute_subqueries(txn, *pattern, row)?, case_insensitive, escape_char)),
+            Node::Scalar { func, args } => Ok(BoundExpr::Scalar {
                 func,
                 args: args
                     .into_iter()
                     .map(|arg| self.substitute_subqueries(txn, arg, row))
                     .collect::<Result<Vec<_>, _>>()?,
             }),
-            BoundExpr::Cast { expr, data_type } => Ok(BoundExpr::Cast {
-                expr: Box::new(self.substitute_subqueries(txn, *expr, row)?),
-                data_type,
-            }),
-            BoundExpr::Case {
+            Node::Cast { expr, data_type } => Ok(BoundExpr::cast(self.substitute_subqueries(txn, *expr, row)?, data_type)),
+            Node::Case {
                 operand,
                 conditions,
                 else_result,

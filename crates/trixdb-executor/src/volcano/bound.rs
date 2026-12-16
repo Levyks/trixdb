@@ -3,7 +3,7 @@
 use std::borrow::Cow;
 
 use trixdb_core::{DataType, DbError, Row, Value};
-use trixdb_ir::expr::{self as coerce, BoundExpr, collect_expr_columns, compare_sql_values};
+use trixdb_ir::expr::{Node, self as coerce, BoundExpr, collect_expr_columns, compare_sql_values};
 use trixdb_ir::value::{NumericOp, numeric_binary, value_to_display_string};
 use trixdb_ir::{BinaryOp, CompareOp, EvalCtx};
 
@@ -32,21 +32,21 @@ impl VolcanoExpr for BoundExpr {
     }
 
     fn column_index(&self) -> Option<usize> {
-        match self {
-            BoundExpr::Column { index, .. } => Some(*index),
+        match self.node() {
+            Node::Column { index, .. } => Some(*index),
             _ => None,
         }
     }
 
     fn literal_value(&self) -> Option<&Value> {
-        match self {
-            BoundExpr::Literal(value) => Some(value),
+        match self.node() {
+            Node::Literal(value) => Some(value),
             _ => None,
         }
     }
 
     fn is_aggregate_ref(&self) -> bool {
-        matches!(self, BoundExpr::AggregateRef(_))
+        matches!(self.node(), Node::AggregateRef(_))
     }
 
     fn collect_columns(&self, out: &mut Vec<usize>) {
@@ -54,15 +54,15 @@ impl VolcanoExpr for BoundExpr {
     }
 
     fn null_test(&self) -> Option<(&Self, bool)> {
-        match self {
-            BoundExpr::IsNull { expr, negated } => Some((expr.as_ref(), *negated)),
+        match self.node() {
+            Node::IsNull { expr, negated } => Some((expr.as_ref(), *negated)),
             _ => None,
         }
     }
 
     fn logical_and(&self) -> Option<(&Self, &Self)> {
-        match self {
-            BoundExpr::Binary {
+        match self.node() {
+            Node::Binary {
                 left,
                 op: BinaryOp::And,
                 right,
@@ -72,8 +72,8 @@ impl VolcanoExpr for BoundExpr {
     }
 
     fn logical_or(&self) -> Option<(&Self, &Self)> {
-        match self {
-            BoundExpr::Binary {
+        match self.node() {
+            Node::Binary {
                 left,
                 op: BinaryOp::Or,
                 right,
@@ -83,8 +83,8 @@ impl VolcanoExpr for BoundExpr {
     }
 
     fn comparison(&self) -> Option<(&Self, CompareOp, &Self)> {
-        match self {
-            BoundExpr::Binary { left, op, right } if op.is_comparison() => {
+        match self.node() {
+            Node::Binary { left, op, right } if op.is_comparison() => {
                 Some((left.as_ref(), op.comparison().expect("comparison"), right.as_ref()))
             }
             _ => None,

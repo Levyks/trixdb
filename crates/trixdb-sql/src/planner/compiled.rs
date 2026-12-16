@@ -19,7 +19,7 @@ use trixdb_executor::{
 use trixdb_ir::BinaryOp;
 use trixdb_ir::Scope;
 use trixdb_ir::access::{AccessPath, ProbeShape};
-use trixdb_ir::expr::{AggregateSpec, BoundExpr, HierarchyExtras, SortKey, WindowSpec, child_exprs};
+use trixdb_ir::expr::{Node, AggregateSpec, BoundExpr, HierarchyExtras, SortKey, WindowSpec, child_exprs};
 use trixdb_ir::spec::{FetchWindow, JoinType, SetOperator};
 use trixdb_planner::access::{
     AccessTemplate, choose_access, exactly_enforced, partition_bounds,
@@ -342,7 +342,7 @@ fn open_clauses(
         let strip_exprs = output_schema
             .iter()
             .enumerate()
-            .map(|(index, column)| BoundExpr::Column {
+            .map(|(index, column)| Node::Column {
                 index,
                 data_type: column.data_type.clone(),
                 declared: String::new(),
@@ -493,7 +493,7 @@ fn open_node(
                     })
                     .collect::<Result<Vec<_>, _>>()?;
                 for (column, expr) in schema.iter_mut().zip(&exprs) {
-                    if matches!(expr, BoundExpr::ScalarSubqueryEval { .. }) {
+                    if matches!(expr.node(), Node::ScalarSubqueryEval { .. }) {
                         column.data_type = expr.data_type();
                     }
                 }
@@ -752,7 +752,7 @@ fn open_selection(
     let child = open_node(&selection.input, ctx, frame, reorder)?;
     // A filter the frame's values made trivially true is no filter.
     let is_true =
-        |expr: &BoundExpr| matches!(expr, BoundExpr::Literal(Value::Bool(true)));
+        |expr: &BoundExpr| matches!(expr.node(), Node::Literal(Value::Bool(true)));
     let direct_filter = frame
         .option(&selection.direct_filter)?
         .filter(|expr| !is_true(expr));
@@ -1140,15 +1140,15 @@ fn push_into_joins(plan: &mut PhysicalPlan, predicate: BoundExpr) -> Option<Boun
 /// never raise: comparisons of same-typed columns and literals only.
 fn cannot_fail(expr: &BoundExpr) -> bool {
     let operand = |expr: &BoundExpr| {
-        matches!(expr, BoundExpr::Column { .. } | BoundExpr::Literal(_))
+        matches!(expr.node(), Node::Column { .. } | Node::Literal(_))
     };
     let comparable = |a: &BoundExpr, b: &BoundExpr| {
         operand(a)
             && operand(b)
             && super::access_path::hash_join_types_compatible(&a.data_type(), &b.data_type())
     };
-    match expr {
-        BoundExpr::Binary { left, op, right } => match op {
+    match expr.node() {
+        Node::Binary { left, op, right } => match op {
             BinaryOp::And | BinaryOp::Or => cannot_fail(left) && cannot_fail(right),
             BinaryOp::Eq
             | BinaryOp::NotEq
@@ -1158,11 +1158,11 @@ fn cannot_fail(expr: &BoundExpr) -> bool {
             | BinaryOp::GtEq => comparable(left, right),
             _ => false,
         },
-        BoundExpr::IsNull { expr, .. } => operand(expr),
-        BoundExpr::Between {
+        Node::IsNull { expr, .. } => operand(expr),
+        Node::Between {
             expr, low, high, ..
         } => comparable(expr, low) && comparable(expr, high),
-        BoundExpr::InList { expr, list, .. } => list.iter().all(|item| comparable(expr, item)),
+        Node::InList { expr, list, .. } => list.iter().all(|item| comparable(expr, item)),
         _ => false,
     }
 }
@@ -1246,11 +1246,7 @@ fn push_into_input(plan: &mut PhysicalPlan, conjunct: BoundExpr) {
     }
     if let PhysicalPlan::Filter { predicate, .. } = plan {
         let existing = std::mem::replace(predicate, conjunct.clone());
-        *predicate = BoundExpr::Binary {
-            left: Box::new(existing),
-            op: BinaryOp::And,
-            right: Box::new(conjunct),
-        };
+        *predicate = BoundExpr::binary(existing, BinaryOp::And, conjunct);
         return;
     }
     let output_schema = plan.output_schema().to_vec();
@@ -1267,17 +1263,13 @@ fn push_into_input(plan: &mut PhysicalPlan, conjunct: BoundExpr) {
 
 /// Rebind columns of a joined row to the right input's own row.
 fn unshift_columns(expr: BoundExpr, width: usize) -> Option<BoundExpr> {
-    if let BoundExpr::Column {
+    if let Node::Column {
         index,
         data_type,
         declared,
-    } = expr
+    } = expr.node()
     {
-        return Some(BoundExpr::Column {
-            index: index.checked_sub(width)?,
-            data_type,
-            declared,
-        });
+        return Some(BoundExpr::column(index.checked_sub(width)?, data_type, declared));
     }
     trixdb_ir::expr::map_bound_children(expr, |child| {
         unshift_columns(child, width)
@@ -1287,11 +1279,11 @@ fn unshift_columns(expr: BoundExpr, width: usize) -> Option<BoundExpr> {
 }
 
 pub(super) fn collect_conjuncts<'a>(expr: &'a BoundExpr, out: &mut Vec<&'a BoundExpr>) {
-    if let BoundExpr::Binary {
+    if let Node::Binary {
         left,
         op: BinaryOp::And,
         right,
-    } = expr
+    } = expr.node()
     {
         collect_conjuncts(left, out);
         collect_conjuncts(right, out);
@@ -1302,11 +1294,7 @@ pub(super) fn collect_conjuncts<'a>(expr: &'a BoundExpr, out: &mut Vec<&'a Bound
 
 pub(super) fn combine_and(left: Option<BoundExpr>, right: Option<BoundExpr>) -> Option<BoundExpr> {
     match (left, right) {
-        (Some(left), Some(right)) => Some(BoundExpr::Binary {
-            left: Box::new(left),
-            op: BinaryOp::And,
-            right: Box::new(right),
-        }),
+        (Some(left), Some(right)) => Some(BoundExpr::binary(left, BinaryOp::And, right)),
         (Some(expr), None) | (None, Some(expr)) => Some(expr),
         (None, None) => None,
     }
@@ -1325,8 +1313,8 @@ fn drop_enforced_conjuncts(
 }
 
 pub(super) fn mentions_rownum(expr: &BoundExpr, scope: &Scope) -> bool {
-    match expr {
-        BoundExpr::Column { index, .. } => scope
+    match expr.node() {
+        Node::Column { index, .. } => scope
             .columns
             .get(*index)
             .is_some_and(|column| column.name == "ROWNUM"),
@@ -1340,11 +1328,11 @@ fn split_rownum_predicate(expr: BoundExpr, scope: &Scope) -> (Option<BoundExpr>,
     if !mentions_rownum(&expr, scope) {
         return (Some(expr), None);
     }
-    if let BoundExpr::Binary {
+    if let Node::Binary {
         left,
         op: BinaryOp::And,
         right,
-    } = expr
+    } = expr.node()
     {
         let (left_ordinary, left_rownum) = split_rownum_predicate(*left, scope);
         let (right_ordinary, right_rownum) = split_rownum_predicate(*right, scope);

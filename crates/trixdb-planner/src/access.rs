@@ -7,7 +7,7 @@ use std::collections::BTreeSet;
 use trixdb_catalog::{IndexDef, TableDef};
 use trixdb_core::Value;
 use trixdb_ir::access::{AccessPath, KeyBound, ProbeShape};
-use trixdb_ir::expr::BoundExpr;
+use trixdb_ir::expr::{BoundExpr, Node};
 use trixdb_ir::{BinaryOp, CompareOp};
 
 /// The column comparisons of a predicate's conjuncts. `V` is what a key is
@@ -74,7 +74,7 @@ fn literal_comparisons(predicate: Option<&BoundExpr>, table: &TableDef) -> Compa
     let mut out = Comparisons::default();
     if let Some(predicate) = predicate {
         visit_comparisons(predicate, &mut |column, _, operand, op| {
-            if let BoundExpr::Literal(value) = operand
+            if let Node::Literal(value) = operand.node()
                 && let Some(key) = literal_key(table, column, value)
             {
                 out.record(column, key, op);
@@ -87,13 +87,13 @@ fn literal_comparisons(predicate: Option<&BoundExpr>, table: &TableDef) -> Compa
 /// Whether `expr` has one value per execution that lowering can know only as a
 /// literal once the execution's parameters are filled in.
 fn is_key_operand(expr: &BoundExpr) -> bool {
-    match expr {
-        BoundExpr::Literal(_)
-        | BoundExpr::BindSlot { .. }
-        | BoundExpr::Outer { .. }
-        | BoundExpr::RuntimeSlot { .. } => true,
-        BoundExpr::Unary { expr, .. } => is_key_operand(expr),
-        BoundExpr::Binary { left, op, right } => {
+    match expr.node() {
+        Node::Literal(_)
+        | Node::BindSlot { .. }
+        | Node::Outer { .. }
+        | Node::RuntimeSlot { .. } => true,
+        Node::Unary { expr, .. } => is_key_operand(expr),
+        Node::Binary { left, op, right } => {
             op.comparison().is_none()
                 && !matches!(op, BinaryOp::And | BinaryOp::Or)
                 && is_key_operand(left)
@@ -109,8 +109,8 @@ fn visit_comparisons<'a>(
     expr: &'a BoundExpr,
     record: &mut dyn FnMut(usize, &'a BoundExpr, &'a BoundExpr, CompareOp),
 ) {
-    match expr {
-        BoundExpr::Binary {
+    match expr.node() {
+        Node::Binary {
             left,
             op: BinaryOp::And,
             right,
@@ -118,25 +118,25 @@ fn visit_comparisons<'a>(
             visit_comparisons(left, record);
             visit_comparisons(right, record);
         }
-        BoundExpr::Binary { left, op, right } => {
+        Node::Binary { left, op, right } => {
             let Some(op) = comparison(op) else { return };
             match (left.as_ref(), right.as_ref()) {
-                (BoundExpr::Column { index, .. }, operand) if is_key_operand(operand) => {
+                (Node::Column { index, .. }, operand) if is_key_operand(operand) => {
                     record(*index, left, operand, op);
                 }
-                (operand, BoundExpr::Column { index, .. }) if is_key_operand(operand) => {
+                (operand, Node::Column { index, .. }) if is_key_operand(operand) => {
                     record(*index, right, operand, op.flip());
                 }
                 _ => {}
             }
         }
-        BoundExpr::Between {
+        Node::Between {
             expr,
             negated: false,
             low,
             high,
         } => {
-            if let BoundExpr::Column { index, .. } = expr.as_ref()
+            if let Node::Column { index, .. } = expr.node()
                 && is_key_operand(low)
                 && is_key_operand(high)
             {
@@ -224,7 +224,7 @@ impl AccessTemplate {
         if let Some(predicate) = predicate {
             visit_comparisons(predicate, &mut |column, side, operand, op| {
                 // A literal that is no key now never becomes one.
-                if let BoundExpr::Literal(value) = operand
+                if let Node::Literal(value) = operand.node()
                     && literal_key(table, column, value).is_none()
                 {
                     return;
@@ -454,26 +454,26 @@ fn collect_exact(
     exact: &dyn Fn(&TableDef, usize, &BoundExpr) -> bool,
     stats: &mut ExactStats,
 ) -> bool {
-    match expr {
-        BoundExpr::Binary {
+    match expr.node() {
+        Node::Binary {
             left,
             op: BinaryOp::And,
             right,
         } => {
             collect_exact(left, table, exact, stats) && collect_exact(right, table, exact, stats)
         }
-        BoundExpr::Binary { left, op, right } => {
+        Node::Binary { left, op, right } => {
             let Some(op) = comparison(op) else {
                 return false;
             };
             match (left.as_ref(), right.as_ref()) {
-                (BoundExpr::Column { index, .. }, operand)
+                (Node::Column { index, .. }, operand)
                     if exact(table, *index, operand) =>
                 {
                     stats.record(*index, op);
                     true
                 }
-                (operand, BoundExpr::Column { index, .. })
+                (operand, Node::Column { index, .. })
                     if exact(table, *index, operand) =>
                 {
                     stats.record(*index, op.flip());
@@ -482,13 +482,13 @@ fn collect_exact(
                 _ => false,
             }
         }
-        BoundExpr::Between {
+        Node::Between {
             expr,
             negated: false,
             low,
             high,
         } => {
-            let BoundExpr::Column { index, .. } = expr.as_ref() else {
+            let Node::Column { index, .. } = expr.node() else {
                 return false;
             };
             if !exact(table, *index, low) || !exact(table, *index, high) {
@@ -507,14 +507,14 @@ fn collect_exact(
 /// and one upper bound, or one equality. A forced base scan enforces nothing.
 pub fn exactly_enforced(predicate: &BoundExpr, table: &TableDef, force_base: bool) -> bool {
     enforced(predicate, table, force_base, &|table, column, operand| {
-        matches!(operand, BoundExpr::Literal(value) if literal_key(table, column, value).is_some())
+        matches!(operand.node(), Node::Literal(value) if literal_key(table, column, value).is_some())
     })
 }
 
 /// What a compiled access may treat as an exact key: binding guards it.
 fn is_exact_operand(table: &TableDef, column: usize, operand: &BoundExpr) -> bool {
-    match operand {
-        BoundExpr::Literal(value) => literal_key(table, column, value).is_some(),
+    match operand.node() {
+        Node::Literal(value) => literal_key(table, column, value).is_some(),
         other => is_key_operand(other),
     }
 }

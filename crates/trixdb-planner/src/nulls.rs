@@ -5,7 +5,7 @@
 //! an outer join discards every row the extension added, so the join may stop
 //! adding them.
 
-use trixdb_ir::expr::{BoundExpr, NullBehavior};
+use trixdb_ir::expr::{Node, BoundExpr, NullBehavior};
 use trixdb_ir::spec::JoinType;
 use trixdb_ir::{BinaryOp, UnaryOp};
 
@@ -16,14 +16,14 @@ use crate::logical::{LogicalPlan, PlanPayload};
 /// `false` means "not proven".
 fn null_result(expr: &BoundExpr, is_null: &dyn Fn(usize) -> bool) -> bool {
     let inner = |expr: &BoundExpr| null_result(expr, is_null);
-    match expr {
-        BoundExpr::Column { index, .. } => is_null(*index),
-        BoundExpr::Unary {
+    match expr.node() {
+        Node::Column { index, .. } => is_null(*index),
+        Node::Unary {
             op: UnaryOp::Not | UnaryOp::Minus | UnaryOp::Plus,
             expr,
         } => inner(expr),
-        BoundExpr::Cast { expr, .. } => inner(expr),
-        BoundExpr::Binary { left, op, right } => match op {
+        Node::Cast { expr, .. } => inner(expr),
+        Node::Binary { left, op, right } => match op {
             BinaryOp::Eq
             | BinaryOp::NotEq
             | BinaryOp::Lt
@@ -40,12 +40,12 @@ fn null_result(expr: &BoundExpr, is_null: &dyn Fn(usize) -> bool) -> bool {
             // Oracle concatenation reads NULL as the empty string.
             BinaryOp::StringConcat => false,
         },
-        BoundExpr::Between {
+        Node::Between {
             expr, low, high, ..
         } => inner(expr) || inner(low) || inner(high),
-        BoundExpr::Like { expr, pattern, .. } => inner(expr) || inner(pattern),
-        BoundExpr::InList { expr, list, .. } => !list.is_empty() && inner(expr),
-        BoundExpr::Scalar { func, args } => {
+        Node::Like { expr, pattern, .. } => inner(expr) || inner(pattern),
+        Node::InList { expr, list, .. } => !list.is_empty() && inner(expr),
+        Node::Scalar { func, args } => {
             func.null_behavior() == NullBehavior::Strict && args.iter().any(inner)
         }
         _ => false,
@@ -57,22 +57,22 @@ pub fn rejects_nulls(expr: &BoundExpr, is_null: &dyn Fn(usize) -> bool) -> bool 
     if null_result(expr, is_null) {
         return true;
     }
-    match expr {
-        BoundExpr::Binary {
+    match expr.node() {
+        Node::Binary {
             left,
             op: BinaryOp::And,
             right,
         } => rejects_nulls(left, is_null) || rejects_nulls(right, is_null),
-        BoundExpr::Binary {
+        Node::Binary {
             left,
             op: BinaryOp::Or,
             right,
         } => rejects_nulls(left, is_null) && rejects_nulls(right, is_null),
-        BoundExpr::IsNull {
+        Node::IsNull {
             expr,
             negated: true,
         }
-        | BoundExpr::IsBool {
+        | Node::IsBool {
             expr,
             negated: false,
             ..
@@ -137,19 +137,15 @@ mod tests {
     use trixdb_core::{DataType, Value};
 
     fn column(index: usize) -> Box<BoundExpr> {
-        Box::new(BoundExpr::Column {
-            index,
-            data_type: DataType::Int64,
-            declared: String::new(),
-        })
+        Box::new(BoundExpr::column(index, DataType::Int64, String::new()))
     }
 
     fn one() -> Box<BoundExpr> {
-        Box::new(BoundExpr::Literal(Value::Int64(1)))
+        Box::new(BoundExpr::literal(Value::Int64(1)))
     }
 
     fn binary(left: Box<BoundExpr>, op: BinaryOp, right: Box<BoundExpr>) -> BoundExpr {
-        BoundExpr::Binary { left, op, right }
+        BoundExpr::binary(left, op, right)
     }
 
     #[test]
@@ -162,17 +158,11 @@ mod tests {
             &second
         ));
         assert!(!rejects_nulls(
-            &BoundExpr::IsNull {
-                expr: column(1),
-                negated: false,
-            },
+            &BoundExpr::is_null(column(1), false),
             &second
         ));
         assert!(rejects_nulls(
-            &BoundExpr::IsNull {
-                expr: column(1),
-                negated: true,
-            },
+            &BoundExpr::is_null(column(1), true),
             &second
         ));
         let either = binary(
@@ -182,14 +172,11 @@ mod tests {
         );
         assert!(!rejects_nulls(&either, &second));
         // NOT over an OR that may be FALSE for NULL inputs proves nothing.
-        let negated = BoundExpr::Unary {
-            op: UnaryOp::Not,
-            expr: Box::new(binary(
+        let negated = BoundExpr::unary(UnaryOp::Not, binary(
                 Box::new(equals),
                 BinaryOp::And,
                 Box::new(binary(column(0), BinaryOp::Eq, one())),
-            )),
-        };
+            ));
         assert!(!rejects_nulls(&negated, &second));
     }
 }

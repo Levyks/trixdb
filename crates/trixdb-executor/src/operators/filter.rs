@@ -3,7 +3,7 @@
 
 use trixdb_core::{ColumnMeta, DataType, DbError, Row, Value};
 
-use trixdb_ir::expr::{BoundExpr, SubqueryValues};
+use trixdb_ir::expr::{Node, BoundExpr, SubqueryValues};
 use trixdb_ir::SubqueryRunner;
 use crate::volcano::{Executor, OperatorLimits, RowBuf, estimate_row_bytes};
 
@@ -130,8 +130,8 @@ impl ProjectExec {
         }
         let indexes = expressions
             .iter()
-            .map(|expression| match expression {
-                BoundExpr::Column { index, .. } => Some(*index),
+            .map(|expression| match expression.node() {
+                Node::Column { index, .. } => Some(*index),
                 _ => None,
             })
             .collect::<Option<Vec<_>>>()?;

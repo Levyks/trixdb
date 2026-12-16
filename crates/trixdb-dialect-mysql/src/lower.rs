@@ -15,6 +15,7 @@ use trixdb_frontend_support::lower::{
 };
 use trixdb_ir::Scope;
 use trixdb_ir::expr::{
+    Node,
     AggregateFunc, AggregateSpec, BoundExpr, ConcatMode, JsonFunc, MySqlBasic, MySqlFunc,
     OrderedAggregate,
     ScalarFunc, TimeUnit, WindowOrderKey,
@@ -56,15 +57,9 @@ fn operator<H: LowerHost>(
 ) -> Result<Option<BoundExpr>, DbError> {
     match op {
         BinaryOperator::Arrow | BinaryOperator::LongArrow => {
-            let extracted = BoundExpr::Scalar {
-                func: ScalarFunc::Json(JsonFunc::Extract),
-                args: vec![host.bind(left, scope)?, host.bind(right, scope)?],
-            };
+            let extracted = BoundExpr::scalar(ScalarFunc::Json(JsonFunc::Extract), vec![host.bind(left, scope)?, host.bind(right, scope)?]);
             Ok(Some(if matches!(op, BinaryOperator::LongArrow) {
-                BoundExpr::Scalar {
-                    func: ScalarFunc::Json(JsonFunc::Unquote),
-                    args: vec![extracted],
-                }
+                BoundExpr::scalar(ScalarFunc::Json(JsonFunc::Unquote), vec![extracted])
             } else {
                 extracted
             }))
@@ -126,7 +121,7 @@ fn special_arguments<H: LowerHost>(
         _ => Vec::new(),
     };
     let wrong_arguments = || DbError::TypeMismatch(format!("wrong arguments to function {name}"));
-    let call = |func: MySqlFunc, args: Vec<BoundExpr>| BoundExpr::Scalar {
+    let call = |func: MySqlFunc, args: Vec<BoundExpr>| Node::Scalar {
         func: ScalarFunc::MySql(func),
         args,
     };
@@ -137,12 +132,12 @@ fn special_arguments<H: LowerHost>(
         }
         ("CURDATE", 0) => {
             let instant = host.baked_instant();
-            BoundExpr::Literal(Value::Timestamp(
+            BoundExpr::literal(Value::Timestamp(
                 instant - instant.rem_euclid(86_400_000_000),
             ))
         }
         ("UTC_TIMESTAMP", 0) => host.session_value(SessionValue::Clock),
-        ("DATABASE" | "SCHEMA", 0) => BoundExpr::Literal(if host.schema_name() == "DEFAULT" {
+        ("DATABASE" | "SCHEMA", 0) => BoundExpr::literal(if host.schema_name() == "DEFAULT" {
             // No database selected: tables still live in the default
             // namespace, but the client never chose one.
             Value::Null
@@ -151,22 +146,16 @@ fn special_arguments<H: LowerHost>(
         }),
         ("VERSION", 0) => string_literal(crate::variables::SERVER_VERSION),
         ("USER" | "CURRENT_USER" | "SESSION_USER" | "SYSTEM_USER", 0) if host.defining() => {
-            BoundExpr::Scalar {
-                func: ScalarFunc::Concat(ConcatMode::MysqlPropagateNull),
-                args: vec![
-                    BoundExpr::RuntimeSlot {
-                        slot: trixdb_ir::RuntimeSlot::User,
-                        data_type: DataType::Varchar { max_len: None },
-                    },
+            BoundExpr::scalar(ScalarFunc::Concat(ConcatMode::MysqlPropagateNull), vec![
+                    BoundExpr::runtime_slot(trixdb_ir::RuntimeSlot::User, DataType::Varchar { max_len: None }),
                     string_literal("@%"),
-                ],
-            }
+                ])
         }
         ("USER" | "CURRENT_USER" | "SESSION_USER" | "SYSTEM_USER", 0) => {
             host.mark_unreusable();
             string_literal(format!("{}@%", host.user_name()))
         }
-        ("CONNECTION_ID", 0) => BoundExpr::Literal(Value::Int64(1)),
+        ("CONNECTION_ID", 0) => BoundExpr::literal(Value::Int64(1)),
         ("UNIX_TIMESTAMP", 0) => {
             let now = host.session_value(SessionValue::Clock);
             call(MySqlFunc::UnixTimestamp, vec![now])
