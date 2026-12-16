@@ -21,7 +21,7 @@ use trixdb_ir::{Scope, ScopeColumn};
 use crate::ident::normalize_ident;
 use crate::parser::parse_statement;
 use trixdb_dialect_oracle::insert_all::{MultiTableInsertAst, MultiTableIntoAst};
-use crate::plsql::{TriggerEvent, TriggerTiming};
+use trixdb_dialect_oracle::plsql::{TriggerEvent, TriggerTiming};
 use crate::planner::{
     ReadContext, analyze_query_column_usage, collect_planned_maybe_deferred, object_name_parts,
     resolve_schema_name,

@@ -312,7 +312,7 @@ pub struct RightsContext {
 /// is fetched, after its statement returned.
 #[derive(Debug, Default)]
 pub struct FunctionOutput(
-    Mutex<Vec<crate::plsql::DbmsOutputBuffer>>,
+    Mutex<Vec<trixdb_dialect_oracle::plsql::DbmsOutputBuffer>>,
     /// The definitions the running statement's failure has left so far.
     Mutex<Vec<trixdb_core::DefinitionFrame>>,
 );
@@ -335,7 +335,7 @@ impl FunctionOutput {
         self.1.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
-    pub(crate) fn deliver(&self, written: crate::plsql::DbmsOutputBuffer) {
+    pub(crate) fn deliver(&self, written: trixdb_dialect_oracle::plsql::DbmsOutputBuffer) {
         if written.is_empty() {
             return;
         }
@@ -346,7 +346,7 @@ impl FunctionOutput {
     }
 
     /// Append everything delivered to `buffer`, under its limits.
-    pub(crate) fn drain_into(&self, buffer: &mut crate::plsql::DbmsOutputBuffer) {
+    pub(crate) fn drain_into(&self, buffer: &mut trixdb_dialect_oracle::plsql::DbmsOutputBuffer) {
         let pending = std::mem::take(&mut *self.0.lock().unwrap_or_else(|e| e.into_inner()));
         for written in pending {
             buffer.absorb(written);
@@ -432,7 +432,7 @@ impl RightsContext {
     /// language it was created in.
     pub(crate) fn enter(
         self: &Arc<Self>,
-        unit: &crate::plsql::UnitIdentity,
+        unit: &trixdb_dialect_oracle::plsql::UnitIdentity,
     ) -> Result<Arc<Self>, DbError> {
         self.rights
             .check_execute(&self.security, &unit.owner, &unit.name)?;
@@ -483,7 +483,7 @@ impl Frames {
 
     /// Enter `unit`: `EXECUTE` is checked against the current frame, then the
     /// unit's own frame is pushed.
-    pub(crate) fn enter(&mut self, unit: &crate::plsql::UnitIdentity) -> Result<(), DbError> {
+    pub(crate) fn enter(&mut self, unit: &trixdb_dialect_oracle::plsql::UnitIdentity) -> Result<(), DbError> {
         let next = self.current().enter(unit)?;
         self.stack.push(next);
         Ok(())

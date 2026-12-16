@@ -101,7 +101,7 @@ impl RelationHost for Host<'_, '_> {
     }
 
     fn trigger_summary(&self, unit: &ProgramUnitDef) -> Option<TriggerSummary> {
-        use crate::plsql::{TriggerEvent, TriggerTiming};
+        use trixdb_dialect_oracle::plsql::{TriggerEvent, TriggerTiming};
         let header = crate::trigger::header(unit).ok()?;
         Some(TriggerSummary {
             timing: match header.timing {

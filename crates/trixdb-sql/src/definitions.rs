@@ -634,9 +634,9 @@ pub(crate) fn unit_is_valid(catalog: &CatalogState, unit: &Arc<ProgramUnitDef>) 
             catalog.table(schema, name).is_some() || catalog.view(schema, name).is_some()
         }),
         ProgramUnitKind::Procedure | ProgramUnitKind::Function => {
-            crate::plsql::compile_subprogram(unit).is_ok()
+            trixdb_dialect_oracle::plsql::compile_subprogram(unit).is_ok()
         }
-        ProgramUnitKind::PackageBody => crate::plsql::compile_package_body(unit).is_ok(),
+        ProgramUnitKind::PackageBody => trixdb_dialect_oracle::plsql::compile_package_body(unit).is_ok(),
         ProgramUnitKind::PackageSpec => true,
     }
 }

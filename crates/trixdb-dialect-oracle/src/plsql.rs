@@ -1,9 +1,51 @@
-//! Oracle anonymous PL/SQL blocks: a parser and interpreter that run against
+//! Oracle PL/SQL: the parser and interpreter of anonymous blocks and stored
+//! program units, which run against
 //! a [`PlsqlHost`], which supplies SQL execution, `DBMS_OUTPUT` and
 //! statistics. Constructs outside the implemented grammar fail with an error;
-//! nothing is silently skipped. Stored program units are not implemented.
+//! nothing is silently skipped. Catalog, data and
+//! cursors are reached only through the host.
 
-use trixdb_core::Value;
+use std::any::Any;
+use std::collections::VecDeque;
+
+use trixdb_core::{ColumnMeta, DbError, Row, Value};
+
+/// The result set behind a `REF CURSOR`, supplied by the host.
+pub trait HostCursor: Any {
+    fn schema(&self) -> &[ColumnMeta];
+    fn next_row(&mut self) -> Result<Option<Row>, DbError>;
+    fn into_any(self: Box<Self>) -> Box<dyn Any>;
+}
+
+/// A cursor over rows already read, for a host without streaming cursors.
+#[derive(Debug)]
+pub struct MaterializedCursor {
+    schema: Vec<ColumnMeta>,
+    rows: VecDeque<Row>,
+}
+
+impl MaterializedCursor {
+    pub fn new(schema: Vec<ColumnMeta>, rows: Vec<Row>) -> Self {
+        Self {
+            schema,
+            rows: rows.into(),
+        }
+    }
+}
+
+impl HostCursor for MaterializedCursor {
+    fn schema(&self) -> &[ColumnMeta] {
+        &self.schema
+    }
+
+    fn next_row(&mut self) -> Result<Option<Row>, DbError> {
+        Ok(self.rows.pop_front())
+    }
+
+    fn into_any(self: Box<Self>) -> Box<dyn Any> {
+        self
+    }
+}
 
 fn is_word_byte(byte: u8) -> bool {
     byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'$' || byte == b'#'
@@ -24,7 +66,7 @@ fn utf8_len(first: u8) -> usize {
 }
 
 /// The text of the `RETURN type` clause of a stored function's `CREATE` text.
-pub(crate) use staged::{
+pub use staged::{
     call_function_with_host, compile_package_body, compile_subprogram, parse_trigger, run_trigger, stored_return_type,
     unit_invoker_rights, validate_package_body, with_definition_cause,
 };
@@ -60,7 +102,7 @@ pub enum StoredCode {
         source: String,
         unit: UnitIdentity,
         /// The catalog record, which keeps the compiled form.
-        definition: std::sync::Arc<crate::catalog::ProgramUnitDef>,
+        definition: std::sync::Arc<trixdb_catalog::ProgramUnitDef>,
     },
     /// The `CREATE PACKAGE BODY` text of the package the call names a member
     /// of, with the qualifier a sibling call is prefixed by.
@@ -68,7 +110,7 @@ pub enum StoredCode {
         qualifier: String,
         source: String,
         unit: UnitIdentity,
-        definition: std::sync::Arc<crate::catalog::ProgramUnitDef>,
+        definition: std::sync::Arc<trixdb_catalog::ProgramUnitDef>,
     },
 }
 
@@ -83,7 +125,7 @@ impl StoredCode {
 
 /// When a trigger fires relative to its triggering statement or row.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum TriggerTiming {
+pub enum TriggerTiming {
     Before,
     After,
     InsteadOf,
@@ -91,7 +133,7 @@ pub(crate) enum TriggerTiming {
 
 /// The data-change event a trigger fires on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum TriggerEvent {
+pub enum TriggerEvent {
     Insert,
     Update,
     Delete,
@@ -99,7 +141,7 @@ pub(crate) enum TriggerEvent {
 
 /// A parsed `CREATE TRIGGER`.
 #[derive(Debug, Clone)]
-pub(crate) struct TriggerHeader {
+pub struct TriggerHeader {
     pub timing: TriggerTiming,
     /// Each event with the `UPDATE OF` columns that restrict it (empty: any).
     pub events: Vec<(TriggerEvent, Vec<String>)>,
@@ -114,14 +156,14 @@ pub(crate) struct TriggerHeader {
 }
 
 /// A variable value during block execution. Cursor values hold the streaming
-/// query cursor produced by OPEN FOR.
-pub enum VarValue {
+/// query cursor produced by OPEN FOR; `C` is the cursor as its holder knows it.
+pub enum VarValue<C = Box<dyn HostCursor>> {
     Null,
     Scalar(Value),
-    Cursor(crate::prepared::QueryCursor),
+    Cursor(C),
 }
 
-impl std::fmt::Debug for VarValue {
+impl<C> std::fmt::Debug for VarValue<C> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             VarValue::Null => write!(f, "Null"),
@@ -134,9 +176,9 @@ impl std::fmt::Debug for VarValue {
 /// One out-bind produced by the block, keyed by its 1-based positional or
 /// named bind label exactly as the client sent it.
 #[derive(Debug)]
-pub struct PlsqlOutBind {
+pub struct PlsqlOutBind<C = Box<dyn HostCursor>> {
     pub label: String,
-    pub value: VarValue,
+    pub value: VarValue<C>,
 }
 
 pub use staged::{
@@ -154,8 +196,10 @@ mod staged {
     use sqlparser::parser::Parser as SqlParser;
     use trixdb_core::{ColumnMeta, DbError, Decimal, Row, Value};
 
-    use super::{PlsqlOutBind, TriggerEvent, TriggerHeader, TriggerTiming, VarValue, is_word_byte, utf8_len};
-    use crate::prepared::QueryCursor;
+    use super::{
+        HostCursor, MaterializedCursor, PlsqlOutBind, TriggerEvent, TriggerHeader, TriggerTiming,
+        VarValue, is_word_byte, utf8_len,
+    };
 
     // ------------------------------------------------------------------------
     // Public Host Trait & DBMS_OUTPUT Buffer
@@ -207,7 +251,7 @@ mod staged {
             self.enabled
         }
 
-        pub(crate) fn is_empty(&self) -> bool {
+        pub fn is_empty(&self) -> bool {
             self.lines.is_empty() && self.current_line.is_empty()
         }
 
@@ -226,7 +270,7 @@ mod staged {
         }
 
         /// Append what a nested execution wrote, under this buffer's limits.
-        pub(crate) fn absorb(&mut self, nested: DbmsOutputBuffer) {
+        pub fn absorb(&mut self, nested: DbmsOutputBuffer) {
             for line in &nested.lines {
                 self.put_line(line);
             }
@@ -270,7 +314,7 @@ mod staged {
             if let Some(limit) = self.max_bytes
                 && self.total_bytes + add_bytes > limit
             {
-                return Err(crate::dialect::oracle::raise::buffer_overflow(limit));
+                return Err(crate::raise::buffer_overflow(limit));
             }
             Ok(())
         }
@@ -381,12 +425,16 @@ mod staged {
         }
 
         /// Open a cursor for `OPEN <rc> FOR <query>`. Defaults to materializing
-        /// via [`PlsqlHost::query_rows`] and wrapping in
-        /// [`QueryCursor::from_parts`]; real sessions may override to return a
+        /// via [`PlsqlHost::query_rows`] and wrapping in a
+        /// [`MaterializedCursor`]; real sessions may override to return a
         /// streaming cursor.
-        fn open_cursor(&mut self, sql: &str, binds: &[Value]) -> Result<QueryCursor, DbError> {
+        fn open_cursor(
+            &mut self,
+            sql: &str,
+            binds: &[Value],
+        ) -> Result<Box<dyn HostCursor>, DbError> {
             let (schema, rows) = self.query_rows(sql, binds)?;
-            Ok(QueryCursor::from_parts(schema, rows))
+            Ok(Box::new(MaterializedCursor::new(schema, rows)))
         }
     }
 
@@ -419,7 +467,7 @@ mod staged {
                     ],
                 )?;
                 if rows.is_empty() {
-                    return Err(crate::dialect::oracle::raise::metadata_object_not_found("TABLE", &target_schema, &target_name));
+                    return Err(crate::raise::metadata_object_not_found("TABLE", &target_schema, &target_name));
                 }
                 let mut col_defs = Vec::with_capacity(rows.len());
                 for row in &rows {
@@ -459,7 +507,7 @@ mod staged {
                     ],
                 )?;
                 let Some(row) = rows.first() else {
-                    return Err(crate::dialect::oracle::raise::metadata_object_not_found("VIEW", &target_schema, &target_name));
+                    return Err(crate::raise::metadata_object_not_found("VIEW", &target_schema, &target_name));
                 };
                 let text = value_to_plain_string(&row.values[0]).unwrap_or_default();
                 Ok(format!(
@@ -476,7 +524,7 @@ mod staged {
                     ],
                 )?;
                 let Some(row) = rows.first() else {
-                    return Err(crate::dialect::oracle::raise::metadata_object_not_found("SEQUENCE", &target_schema, &target_name));
+                    return Err(crate::raise::metadata_object_not_found("SEQUENCE", &target_schema, &target_name));
                 };
                 let min_v = value_to_plain_string(&row.values[0]).unwrap_or_else(|| "1".into());
                 let max_v = value_to_plain_string(&row.values[1])
@@ -979,7 +1027,7 @@ mod staged {
     /// the message gains them.
     const MAX_DEFINITION_CAUSE_CHAIN: usize = 8;
 
-    pub(crate) fn with_definition_cause(error: DbError, owner: &str, name: &str) -> DbError {
+    pub fn with_definition_cause(error: DbError, owner: &str, name: &str) -> DbError {
         let label = format!("{owner}.{name}");
         match error {
             DbError::PlsqlCompile(message)
@@ -992,7 +1040,7 @@ mod staged {
             {
                 DbError::InvalidObject(format!("{message} in definition {label}"))
             }
-            other => crate::dialect::oracle::raise::in_definition(other, &label, MAX_DEFINITION_CAUSE_CHAIN),
+            other => crate::raise::in_definition(other, &label, MAX_DEFINITION_CAUSE_CHAIN),
         }
     }
 
@@ -3486,7 +3534,7 @@ mod staged {
 
     fn too_many_rows_signal() -> ExecSignal {
         ExecSignal::RuntimeErr(ActiveException {
-            error: crate::dialect::oracle::raise::too_many_rows(),
+            error: crate::raise::too_many_rows(),
             user_exc_id: None,
         })
     }
@@ -3498,7 +3546,7 @@ mod staged {
     }
 
     struct RefCursorState {
-        cursor: QueryCursor,
+        cursor: Box<dyn HostCursor>,
         found: Option<bool>,
         rowcount: u64,
     }
@@ -3655,7 +3703,7 @@ mod staged {
         })
     }
 
-    pub(crate) fn parse_trigger(source: &str) -> Result<TriggerHeader, DbError> {
+    pub fn parse_trigger(source: &str) -> Result<TriggerHeader, DbError> {
         let mut p = StagedParser::new(source)?;
         p.expect_word("CREATE")?;
         if p.eat_word("OR") {
@@ -3837,7 +3885,7 @@ mod staged {
 
     /// Run a trigger body. `old` and `new` are the row images as
     /// `(COLUMN, value)` pairs; the possibly modified `new` image comes back.
-    pub(crate) fn run_trigger(
+    pub fn run_trigger(
         host: &mut dyn PlsqlHost,
         header: &TriggerHeader,
         event: TriggerEvent,
@@ -3956,7 +4004,7 @@ mod staged {
 
     /// A stored procedure or function, parsed once per definition.
     fn parsed_subprogram(
-        definition: &crate::catalog::ProgramUnitDef,
+        definition: &trixdb_catalog::ProgramUnitDef,
     ) -> Result<std::sync::Arc<StoredSub>, DbError> {
         definition
             .compiled
@@ -3966,27 +4014,27 @@ mod staged {
     /// The members of a package body, parsed once per definition. Each use
     /// sets the qualifier it resolved the package by.
     fn parsed_package(
-        definition: &crate::catalog::ProgramUnitDef,
+        definition: &trixdb_catalog::ProgramUnitDef,
     ) -> Result<std::sync::Arc<Vec<StoredSub>>, DbError> {
         definition
             .compiled
             .get_or_try_init(|| parse_package_body(&definition.source, "").map(|(_, subs)| subs))
     }
 
-    pub(crate) fn compile_subprogram(
-        definition: &crate::catalog::ProgramUnitDef,
+    pub fn compile_subprogram(
+        definition: &trixdb_catalog::ProgramUnitDef,
     ) -> Result<(), DbError> {
         parsed_subprogram(definition).map(|_| ())
     }
 
-    pub(crate) fn compile_package_body(
-        definition: &crate::catalog::ProgramUnitDef,
+    pub fn compile_package_body(
+        definition: &trixdb_catalog::ProgramUnitDef,
     ) -> Result<(), DbError> {
         parsed_package(definition).map(|_| ())
     }
 
     /// The `RETURN` type text of the function `name` of `code`.
-    pub(crate) fn stored_return_type(
+    pub fn stored_return_type(
         code: &super::StoredCode,
         name: &str,
     ) -> Result<String, DbError> {
@@ -4008,7 +4056,7 @@ mod staged {
     }
 
     /// Check that a package body parses into subprograms the interpreter runs.
-    pub(crate) fn validate_package_body(source: &str) -> Result<(), DbError> {
+    pub fn validate_package_body(source: &str) -> Result<(), DbError> {
         parse_package_body(source, "").map(|_| ())
     }
 
@@ -4088,7 +4136,7 @@ mod staged {
     /// `AS`) says `AUTHID CURRENT_USER`. `AUTHID DEFINER` and no clause mean
     /// definer rights; any other `AUTHID` is a syntax error rather than a
     /// silent fallback to definer rights.
-    pub(crate) fn unit_invoker_rights(source: &str) -> Result<bool, DbError> {
+    pub fn unit_invoker_rights(source: &str) -> Result<bool, DbError> {
         let tokens = s_lex(source)?;
         let mut index = 0;
         while let Some(token) = tokens.get(index) {
@@ -4114,7 +4162,7 @@ mod staged {
         Ok(false)
     }
 
-    pub(crate) fn call_function_with_host(
+    pub fn call_function_with_host(
         host: &mut dyn PlsqlHost,
         name: &str,
         args: Vec<Value>,
@@ -4155,7 +4203,7 @@ mod staged {
         };
         match rt.call_stored(name, &call_args, true) {
             Ok(Some(value)) => Ok(value),
-            Ok(None) => Err(crate::dialect::oracle::raise::not_a_valid_subprogram(&name)),
+            Ok(None) => Err(crate::raise::not_a_valid_subprogram(&name)),
             Err(ExecSignal::CompileErr(e)) => {
                 rt.report_origin();
                 Err(e)
@@ -4277,7 +4325,7 @@ mod staged {
                         let init_val = self.init_declared_var(type_spec, default.as_ref())?;
                         if *not_null && is_runtime_val_null(&init_val) {
                             return Err(ExecSignal::RuntimeErr(ActiveException {
-                                error: crate::dialect::oracle::raise::plsql_null_assigned_to_not_null(),
+                                error: crate::raise::plsql_null_assigned_to_not_null(),
                                 user_exc_id: None,
                             }));
                         }
@@ -4553,7 +4601,7 @@ mod staged {
                         return self.exec_stmt_list(eb);
                     }
                     Err(ExecSignal::RuntimeErr(ActiveException {
-                        error: crate::dialect::oracle::raise::case_not_found(),
+                        error: crate::raise::case_not_found(),
                         user_exc_id: None,
                     }))
                 }
@@ -4704,13 +4752,13 @@ mod staged {
                     let code_num = value_to_plsql_i64(&code_val)?;
                     if !(-20999..=-20000).contains(&code_num) {
                         return Err(ExecSignal::RuntimeErr(ActiveException {
-                            error: crate::dialect::oracle::raise::application_error_out_of_range(code_num),
+                            error: crate::raise::application_error_out_of_range(code_num),
                             user_exc_id: None,
                         }));
                     }
                     let msg = value_to_plain_string(&msg_val).unwrap_or_default();
                     Err(ExecSignal::RuntimeErr(ActiveException {
-                        error: crate::dialect::oracle::raise::application_error(code_num.unsigned_abs() as u32, msg),
+                        error: crate::raise::application_error(code_num.unsigned_abs() as u32, msg),
                         user_exc_id: None,
                     }))
                 }
@@ -4785,7 +4833,7 @@ mod staged {
                 {
                     let Some(rc_state) = opt_rc.take() else {
                         return Err(ExecSignal::RuntimeErr(ActiveException {
-                            error: crate::dialect::oracle::raise::invalid_cursor(format!("cursor variable `{var_name}` is not open")),
+                            error: crate::raise::invalid_cursor(format!("cursor variable `{var_name}` is not open")),
                             user_exc_id: None,
                         }));
                     };
@@ -4845,7 +4893,7 @@ mod staged {
                     }
                     if slot.not_null && val.is_null() {
                         return Err(ExecSignal::RuntimeErr(ActiveException {
-                            error: crate::dialect::oracle::raise::plsql_null_assigned_to_not_null(),
+                            error: crate::raise::plsql_null_assigned_to_not_null(),
                             user_exc_id: None,
                         }));
                     }
@@ -4932,7 +4980,7 @@ mod staged {
             if rows.is_empty() {
                 self.last_sql_rowcount = Some(0);
                 return Err(ExecSignal::RuntimeErr(ActiveException {
-                    error: crate::dialect::oracle::raise::no_data_found(),
+                    error: crate::raise::no_data_found(),
                     user_exc_id: None,
                 }));
             }
@@ -4984,7 +5032,7 @@ mod staged {
                 let dyn_sql_val = self.eval_expr(&expr)?;
                 let dyn_sql = value_to_plain_string(&dyn_sql_val).ok_or_else(|| {
                     ExecSignal::RuntimeErr(ActiveException {
-                        error: crate::dialect::oracle::raise::plsql_null_dynamic_sql("dynamic SQL string in OPEN FOR"),
+                        error: crate::raise::plsql_null_dynamic_sql("dynamic SQL string in OPEN FOR"),
                         user_exc_id: None,
                     })
                 })?;
@@ -5031,7 +5079,7 @@ mod staged {
             };
             if is_open {
                 return Err(ExecSignal::RuntimeErr(ActiveException {
-                    error: crate::dialect::oracle::raise::cursor_already_open(format!("PL/SQL: cursor `{name}` already open")),
+                    error: crate::raise::cursor_already_open(format!("PL/SQL: cursor `{name}` already open")),
                     user_exc_id: None,
                 }));
             }
@@ -5209,7 +5257,7 @@ mod staged {
                     let c = self.lookup_cursor_mut(cursor_name).expect("cursor present");
                     if !c.is_open {
                         return Err(ExecSignal::RuntimeErr(ActiveException {
-                            error: crate::dialect::oracle::raise::invalid_cursor(format!("invalid cursor `{cursor_name}`")),
+                            error: crate::raise::invalid_cursor(format!("invalid cursor `{cursor_name}`")),
                             user_exc_id: None,
                         }));
                     }
@@ -5242,7 +5290,7 @@ mod staged {
             {
                 let Some(rc) = opt_rc.as_mut() else {
                     return Err(ExecSignal::RuntimeErr(ActiveException {
-                        error: crate::dialect::oracle::raise::invalid_cursor(format!("invalid cursor `{cursor_name}`")),
+                        error: crate::raise::invalid_cursor(format!("invalid cursor `{cursor_name}`")),
                         user_exc_id: None,
                     }));
                 };
@@ -5270,7 +5318,7 @@ mod staged {
             if let Some(c) = self.lookup_cursor_mut(cursor_name) {
                 if !c.is_open {
                     return Err(ExecSignal::RuntimeErr(ActiveException {
-                        error: crate::dialect::oracle::raise::invalid_cursor(format!("invalid cursor `{cursor_name}`")),
+                        error: crate::raise::invalid_cursor(format!("invalid cursor `{cursor_name}`")),
                         user_exc_id: None,
                     }));
                 }
@@ -5284,7 +5332,7 @@ mod staged {
             {
                 let Some(rc) = opt_rc.take() else {
                     return Err(ExecSignal::RuntimeErr(ActiveException {
-                        error: crate::dialect::oracle::raise::invalid_cursor(format!("invalid cursor `{cursor_name}`")),
+                        error: crate::raise::invalid_cursor(format!("invalid cursor `{cursor_name}`")),
                         user_exc_id: None,
                     }));
                 };
@@ -5463,13 +5511,13 @@ mod staged {
                     };
                     if !c.is_open {
                         return Err(ExecSignal::RuntimeErr(ActiveException {
-                            error: crate::dialect::oracle::raise::invalid_cursor(format!("invalid cursor `{cursor_name}`")),
+                            error: crate::raise::invalid_cursor(format!("invalid cursor `{cursor_name}`")),
                             user_exc_id: None,
                         }));
                     }
                     c.current_locator.clone().ok_or_else(|| {
                         ExecSignal::RuntimeErr(ActiveException {
-                            error: crate::dialect::oracle::raise::invalid_current_row(),
+                            error: crate::raise::invalid_current_row(),
                             user_exc_id: None,
                         })
                     })?
@@ -5509,7 +5557,7 @@ mod staged {
             let dyn_sql_val = self.eval_expr(sql_expr)?;
             let dyn_sql = value_to_plain_string(&dyn_sql_val).ok_or_else(|| {
                 ExecSignal::RuntimeErr(ActiveException {
-                    error: crate::dialect::oracle::raise::plsql_null_dynamic_sql("EXECUTE IMMEDIATE string"),
+                    error: crate::raise::plsql_null_dynamic_sql("EXECUTE IMMEDIATE string"),
                     user_exc_id: None,
                 })
             })?;
@@ -5531,7 +5579,7 @@ mod staged {
                 if rows.is_empty() {
                     self.last_sql_rowcount = Some(0);
                     return Err(ExecSignal::RuntimeErr(ActiveException {
-                        error: crate::dialect::oracle::raise::no_data_found(),
+                        error: crate::raise::no_data_found(),
                         user_exc_id: None,
                     }));
                 }
@@ -5564,9 +5612,9 @@ mod staged {
 
             if let Some(decl) = self.lookup_exception(exc_name) {
                 let error = if let Some(code) = decl.init_code {
-crate::dialect::oracle::raise::user_exception_with_code(code, exc_name)
+crate::raise::user_exception_with_code(code, exc_name)
                 } else {
-                    crate::dialect::oracle::raise::unhandled_user_exception(exc_name)
+                    crate::raise::unhandled_user_exception(exc_name)
                 };
                 return Err(ExecSignal::RuntimeErr(ActiveException {
                     error,
@@ -5575,15 +5623,15 @@ crate::dialect::oracle::raise::user_exception_with_code(code, exc_name)
             }
 
             let error = match exc_name {
-                "NO_DATA_FOUND" => crate::dialect::oracle::raise::no_data_found(),
-                "TOO_MANY_ROWS" => crate::dialect::oracle::raise::too_many_rows(),
+                "NO_DATA_FOUND" => crate::raise::no_data_found(),
+                "TOO_MANY_ROWS" => crate::raise::too_many_rows(),
                 "DUP_VAL_ON_INDEX" => DbError::UniqueViolation("unique constraint violated".into()),
                 "ZERO_DIVIDE" => DbError::DivisionByZero,
-                "VALUE_ERROR" => crate::dialect::oracle::raise::plsql_value_error(""),
-                "INVALID_NUMBER" => crate::dialect::oracle::raise::invalid_number_exception(),
-                "CURSOR_ALREADY_OPEN" => crate::dialect::oracle::raise::cursor_already_open("PL/SQL: cursor already open"),
-                "INVALID_CURSOR" => crate::dialect::oracle::raise::invalid_cursor("invalid cursor"),
-                "CASE_NOT_FOUND" => crate::dialect::oracle::raise::case_not_found(),
+                "VALUE_ERROR" => crate::raise::plsql_value_error(""),
+                "INVALID_NUMBER" => crate::raise::invalid_number_exception(),
+                "CURSOR_ALREADY_OPEN" => crate::raise::cursor_already_open("PL/SQL: cursor already open"),
+                "INVALID_CURSOR" => crate::raise::invalid_cursor("invalid cursor"),
+                "CASE_NOT_FOUND" => crate::raise::case_not_found(),
                 other => {
                     return Err(ExecSignal::CompileErr(DbError::PlsqlCompile(format!(
                         "identifier `{other}` must be declared"
@@ -5856,14 +5904,14 @@ crate::dialect::oracle::raise::user_exception_with_code(code, exc_name)
                 return Ok(None);
             };
             if sub.is_function != want_value {
-                return Err(ExecSignal::CompileErr(crate::dialect::oracle::raise::pls_error(format!( "PLS-00221: '{}' is not a {}", sub.name, if want_value { "function" } else { "procedure" } ))));
+                return Err(ExecSignal::CompileErr(crate::raise::pls_error(format!( "PLS-00221: '{}' is not a {}", sub.name, if want_value { "function" } else { "procedure" } ))));
             }
             if self.call_depth >= 64 {
-                return Err(ExecSignal::CompileErr(crate::dialect::oracle::raise::subprogram_nesting_depth()));
+                return Err(ExecSignal::CompileErr(crate::raise::subprogram_nesting_depth()));
             }
             // Bind arguments: positional first, then by name.
             let wrong_args = || {
-                ExecSignal::CompileErr(crate::dialect::oracle::raise::pls_error(format!( "PLS-00306: wrong number or types of arguments in call to '{}'", sub.name )))
+                ExecSignal::CompileErr(crate::raise::pls_error(format!( "PLS-00306: wrong number or types of arguments in call to '{}'", sub.name )))
             };
             let mut supplied: Vec<Option<&PlsqlExpr>> = vec![None; sub.params.len()];
             let mut positional = 0usize;
@@ -5901,7 +5949,7 @@ crate::dialect::oracle::raise::user_exception_with_code(code, exc_name)
                         }
                         Some(PlsqlExpr::Bind(label)) => StagedTarget::Bind(label.clone()),
                         _ => {
-                            return Err(ExecSignal::CompileErr(crate::dialect::oracle::raise::pls_error(format!( "PLS-00363: expression is not a valid target for the OUT parameter `{}`", param.name ))));
+                            return Err(ExecSignal::CompileErr(crate::raise::pls_error(format!( "PLS-00363: expression is not a valid target for the OUT parameter `{}`", param.name ))));
                         }
                     };
                     copy_back.push((param.name.clone(), target));
@@ -5979,7 +6027,7 @@ crate::dialect::oracle::raise::user_exception_with_code(code, exc_name)
                 match returned {
                     Some(value) => Ok(Some(value)),
                     None => Err(ExecSignal::RuntimeErr(ActiveException {
-                        error: crate::dialect::oracle::raise::function_returned_without_value(),
+                        error: crate::raise::function_returned_without_value(),
                         user_exc_id: None,
                     })),
                 }
@@ -6181,7 +6229,7 @@ crate::dialect::oracle::raise::user_exception_with_code(code, exc_name)
             let Some(active) = &self.active_exception else {
                 return 0;
             };
-            let code = crate::dialect::oracle::code(&active.error);
+            let code = crate::code(&active.error);
             if code == 1403 {
                 100
             } else {
@@ -6193,7 +6241,7 @@ crate::dialect::oracle::raise::user_exception_with_code(code, exc_name)
             let Some(active) = &self.active_exception else {
                 return "ORA-0000: normal, successful completion".to_string();
             };
-            crate::dialect::oracle::sqlerrm(&active.error)
+            crate::sqlerrm(&active.error)
         }
 
         fn eval_cursor_attr(
@@ -6225,7 +6273,7 @@ crate::dialect::oracle::raise::user_exception_with_code(code, exc_name)
                 }
                 if !c.is_open {
                     return Err(ExecSignal::RuntimeErr(ActiveException {
-                        error: crate::dialect::oracle::raise::invalid_cursor(format!("invalid cursor `{cursor}`")),
+                        error: crate::raise::invalid_cursor(format!("invalid cursor `{cursor}`")),
                         user_exc_id: None,
                     }));
                 }
@@ -6247,7 +6295,7 @@ crate::dialect::oracle::raise::user_exception_with_code(code, exc_name)
                 }
                 let Some(rc) = opt_rc.as_ref() else {
                     return Err(ExecSignal::RuntimeErr(ActiveException {
-                        error: crate::dialect::oracle::raise::invalid_cursor(format!("invalid cursor `{cursor}`")),
+                        error: crate::raise::invalid_cursor(format!("invalid cursor `{cursor}`")),
                         user_exc_id: None,
                     }));
                 };
@@ -7045,7 +7093,7 @@ crate::dialect::oracle::raise::user_exception_with_code(code, exc_name)
             // catches a numeric overflow needs a reference run, so an
             // overflow keeps its own number whoever raised it.
             _ => {
-                let code = crate::dialect::oracle::code(err);
+                let code = crate::code(err);
                 code == target_code || (target_code == 100 && code == 1403)
             }
         }
@@ -7086,13 +7134,13 @@ crate::dialect::oracle::raise::user_exception_with_code(code, exc_name)
                     Ok(PlsqlNum::Dec(d))
                 } else {
                     Err(ExecSignal::RuntimeErr(ActiveException {
-                        error: crate::dialect::oracle::raise::plsql_value_error(format!(": character to number conversion error (`{s}`)")),
+                        error: crate::raise::plsql_value_error(format!(": character to number conversion error (`{s}`)")),
                         user_exc_id: None,
                     }))
                 }
             }
             other => Err(ExecSignal::RuntimeErr(ActiveException {
-                error: crate::dialect::oracle::raise::plsql_value_error(format!(" (got {other:?})")),
+                error: crate::raise::plsql_value_error(format!(" (got {other:?})")),
                 user_exc_id: None,
             })),
         }
@@ -7103,13 +7151,13 @@ crate::dialect::oracle::raise::user_exception_with_code(code, exc_name)
             PlsqlNum::Int(i) => Ok(i),
             PlsqlNum::Dec(d) => d.to_i64().or_else(|| d.round_dp_with_strategy(0, trixdb_core::RoundingStrategy::MidpointAwayFromZero).to_i64()).ok_or_else(|| {
                 ExecSignal::RuntimeErr(ActiveException {
-                    error: crate::dialect::oracle::raise::plsql_value_error(": integer overflow"),
+                    error: crate::raise::plsql_value_error(": integer overflow"),
                     user_exc_id: None,
                 })
             }),
             PlsqlNum::Float(f) if f.is_finite() => Ok(f.round() as i64),
             PlsqlNum::Float(_) => Err(ExecSignal::RuntimeErr(ActiveException {
-                error: crate::dialect::oracle::raise::plsql_value_error(""),
+                error: crate::raise::plsql_value_error(""),
                 user_exc_id: None,
             })),
         }
@@ -7619,7 +7667,7 @@ crate::dialect::oracle::raise::user_exception_with_code(code, exc_name)
 
             let err_block = "DECLARE n INT := 9; BEGIN CASE n WHEN 1 THEN NULL; END CASE; END;";
             let err = execute_block_with_host(&mut host, err_block, &[]).unwrap_err();
-            assert_eq!(crate::dialect::oracle::code(&err), 6592);
+            assert_eq!(crate::code(&err), 6592);
         }
 
         #[test]

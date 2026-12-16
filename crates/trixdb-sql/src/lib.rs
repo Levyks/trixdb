@@ -26,7 +26,6 @@ mod definitions;
 pub mod parser;
 pub mod partition;
 pub mod planner;
-pub mod plsql;
 pub mod prepared;
 pub mod rowstore;
 pub mod seqproj;

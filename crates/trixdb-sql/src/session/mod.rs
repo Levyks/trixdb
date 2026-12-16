@@ -389,7 +389,7 @@ impl Engine {
             session_isolation: crate::dialect::semantics_for(opened_dialect).default_isolation,
             txn_isolation: None,
             temp_rows: Default::default(),
-            dbms_output: crate::plsql::DbmsOutputBuffer::new(),
+            dbms_output: trixdb_dialect_oracle::plsql::DbmsOutputBuffer::new(),
             block_cancel: None,
             request_cancel: None,
             read_only,
@@ -941,7 +941,7 @@ pub struct Session {
     /// Rows this session holds in `ON COMMIT PRESERVE ROWS` temporary tables.
     pub(super) temp_rows: temp::TempRows,
     /// `DBMS_OUTPUT` lines, kept between blocks until the client reads them.
-    pub(super) dbms_output: crate::plsql::DbmsOutputBuffer,
+    pub(super) dbms_output: trixdb_dialect_oracle::plsql::DbmsOutputBuffer,
     /// Set while an anonymous block runs: the token all its statements share.
     /// Autocommit waits until the block ends.
     pub(super) block_cancel: Option<trixdb_core::cancel::Cancel>,

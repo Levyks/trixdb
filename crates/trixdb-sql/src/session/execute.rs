@@ -139,7 +139,7 @@ pub(crate) struct StatementEnv<'a> {
 /// the next and merged into the session when the statement ends.
 #[derive(Default)]
 pub(crate) struct NestedState {
-    output: crate::plsql::DbmsOutputBuffer,
+    output: trixdb_dialect_oracle::plsql::DbmsOutputBuffer,
     sequence_currval: crate::seqproj::SequenceCurrval,
     /// `CURRVAL` as the session had it when the statement started.
     seeded: std::collections::HashMap<u32, i64>,
@@ -162,7 +162,7 @@ impl NestedState {
     /// the value the statement itself left in the session.
     fn merge_into(
         self,
-        output: &mut crate::plsql::DbmsOutputBuffer,
+        output: &mut trixdb_dialect_oracle::plsql::DbmsOutputBuffer,
         currval: &mut crate::seqproj::SequenceCurrval,
     ) {
         output.absorb(self.output);
@@ -217,8 +217,8 @@ impl crate::trigger::TriggerDriver for SessionTriggers<'_, '_> {
         &self,
         txn: &mut Transaction,
         unit: &crate::catalog::ProgramUnitDef,
-        header: &crate::plsql::TriggerHeader,
-        event: crate::plsql::TriggerEvent,
+        header: &trixdb_dialect_oracle::plsql::TriggerHeader,
+        event: trixdb_dialect_oracle::plsql::TriggerEvent,
         old: Option<Vec<(String, Value)>>,
         new: Option<Vec<(String, Value)>>,
     ) -> Result<Option<Vec<(String, Value)>>, DbError> {
@@ -252,7 +252,7 @@ impl crate::trigger::TriggerDriver for SessionTriggers<'_, '_> {
             instr: Arc::new(crate::controls::PlanInstrumentation::new()),
         };
         let definition = format!("{}.{}", unit.schema, unit.name);
-        let result = crate::plsql::run_trigger(
+        let result = trixdb_dialect_oracle::plsql::run_trigger(
             &mut host,
             header,
             event,
@@ -268,7 +268,7 @@ impl crate::trigger::TriggerDriver for SessionTriggers<'_, '_> {
         self.env.trigger_depth.set(depth);
         // The outer caller learns which definition failed.
         result.map_err(|error| {
-            crate::plsql::with_definition_cause(error, &unit.schema, &unit.name)
+            trixdb_dialect_oracle::plsql::with_definition_cause(error, &unit.schema, &unit.name)
         })
     }
 }
@@ -283,7 +283,7 @@ struct TriggerHost<'a, 'e> {
     frames: crate::rights::Frames,
     txn: &'a mut Transaction,
     sequence_currval: crate::seqproj::SequenceCurrval,
-    output: crate::plsql::DbmsOutputBuffer,
+    output: trixdb_dialect_oracle::plsql::DbmsOutputBuffer,
     instr: Arc<crate::controls::PlanInstrumentation>,
 }
 
@@ -356,7 +356,7 @@ impl TriggerHost<'_, '_> {
     }
 }
 
-impl crate::plsql::PlsqlHost for TriggerHost<'_, '_> {
+impl trixdb_dialect_oracle::plsql::PlsqlHost for TriggerHost<'_, '_> {
     fn numbered_binds(&self) -> bool {
         self.frames
             .config(self.env.config)
@@ -409,7 +409,7 @@ impl crate::plsql::PlsqlHost for TriggerHost<'_, '_> {
         Ok(rows.unwrap_or_default())
     }
 
-    fn dbms_output(&mut self) -> &mut crate::plsql::DbmsOutputBuffer {
+    fn dbms_output(&mut self) -> &mut trixdb_dialect_oracle::plsql::DbmsOutputBuffer {
         &mut self.output
     }
 
@@ -421,7 +421,7 @@ impl crate::plsql::PlsqlHost for TriggerHost<'_, '_> {
         self.frames.schema(&self.env.config.schema)
     }
 
-    fn stored_subprogram(&mut self, name: &str) -> Result<Option<crate::plsql::StoredCode>, DbError> {
+    fn stored_subprogram(&mut self, name: &str) -> Result<Option<trixdb_dialect_oracle::plsql::StoredCode>, DbError> {
         Ok(crate::routine::resolve_callable(
             self.env.catalog,
             self.frames.schema(&self.env.config.schema),
@@ -429,7 +429,7 @@ impl crate::plsql::PlsqlHost for TriggerHost<'_, '_> {
         ))
     }
 
-    fn enter_routine(&mut self, unit: &crate::plsql::UnitIdentity) -> Result<(), DbError> {
+    fn enter_routine(&mut self, unit: &trixdb_dialect_oracle::plsql::UnitIdentity) -> Result<(), DbError> {
         self.frames.enter(unit)
     }
 
@@ -3391,11 +3391,11 @@ fn instead_of_targets(
         .iter()
         .filter_map(|unit| crate::trigger::header(unit).ok())
         .any(|header| {
-            header.timing == crate::plsql::TriggerTiming::InsteadOf
+            header.timing == trixdb_dialect_oracle::plsql::TriggerTiming::InsteadOf
                 && header
                     .events
                     .iter()
-                    .any(|(event, _)| *event == crate::plsql::TriggerEvent::Insert)
+                    .any(|(event, _)| *event == trixdb_dialect_oracle::plsql::TriggerEvent::Insert)
         });
     Ok(handled.then_some((schema, object)))
 }
@@ -3490,11 +3490,11 @@ fn instead_of_insert(
                 .map(|header| (header, std::sync::Arc::clone(unit)))
         })
         .filter(|(header, _)| {
-            header.timing == crate::plsql::TriggerTiming::InsteadOf
+            header.timing == trixdb_dialect_oracle::plsql::TriggerTiming::InsteadOf
                 && header
                     .events
                     .iter()
-                    .any(|(event, _)| *event == crate::plsql::TriggerEvent::Insert)
+                    .any(|(event, _)| *event == trixdb_dialect_oracle::plsql::TriggerEvent::Insert)
         })
         .collect();
     let mut affected = 0u64;
@@ -3519,7 +3519,7 @@ fn instead_of_insert(
                 txn,
                 unit,
                 header,
-                crate::plsql::TriggerEvent::Insert,
+                trixdb_dialect_oracle::plsql::TriggerEvent::Insert,
                 None,
                 Some(image.clone()),
             )?;

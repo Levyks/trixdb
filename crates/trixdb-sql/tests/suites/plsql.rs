@@ -4,7 +4,7 @@
 //! semantics Ã¢â‚¬â€ the substituted values behave as data, never as text.
 
 use trixdb_core::Value;
-use trixdb_sql::plsql::VarValue;
+use trixdb_dialect_oracle::plsql::VarValue;
 use trixdb_sql::{Engine, SessionConfig, prepared::Outcome};
 
 fn fixture() -> trixdb_sql::Session {
@@ -43,7 +43,7 @@ fn run_block(
     session: &mut trixdb_sql::Session,
     sql: &str,
     binds: &[Value],
-) -> Vec<trixdb_sql::plsql::PlsqlOutBind> {
+) -> Vec<trixdb_dialect_oracle::plsql::PlsqlOutBind<trixdb_sql::prepared::QueryCursor>> {
     let Outcome::Plsql(out_binds) = session
         .execute(sql, binds)
         .unwrap_or_else(|e| panic!("block failed: {e}\n{sql}"))

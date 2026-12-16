@@ -307,7 +307,7 @@ impl Session {
         self.txn_isolation = None;
         self.txn_read_only = false;
         self.temp_rows.clear();
-        self.dbms_output = crate::plsql::DbmsOutputBuffer::new();
+        self.dbms_output = trixdb_dialect_oracle::plsql::DbmsOutputBuffer::new();
         self.function_output = Default::default();
         self.txn_generation = 0;
         self.scope_seq = 0;

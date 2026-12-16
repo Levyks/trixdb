@@ -4,7 +4,9 @@
 use trixdb_core::{ColumnMeta, DbError, Row, Value};
 
 use super::*;
-use crate::plsql::{DbmsOutputBuffer, PlsqlHost, VarValue, execute_block_with_host};
+use trixdb_dialect_oracle::plsql::{
+    DbmsOutputBuffer, HostCursor, PlsqlHost, PlsqlOutBind, VarValue, execute_block_with_host,
+};
 use crate::prepared::{Execution, Outcome, QueryCursor, SessionStatus};
 
 /// Savepoint that makes a failing block undo its own work only.
@@ -126,6 +128,7 @@ impl Session {
         // A returned cursor keeps the block's cancellation generation while
         // the client fetches from it.
         let mut slot_guard = Some(slot_guard);
+        let mut out_binds = session_binds(out_binds)?;
         for bind in &mut out_binds {
             if let VarValue::Cursor(cursor) = &mut bind.value
                 && self.block_cancel.is_none()
@@ -189,6 +192,30 @@ impl Session {
     }
 }
 
+/// The block's OUT binds with the cursors this session opened for them.
+fn session_binds(
+    binds: Vec<PlsqlOutBind>,
+) -> Result<Vec<PlsqlOutBind<QueryCursor>>, DbError> {
+    binds
+        .into_iter()
+        .map(|bind| {
+            let value = match bind.value {
+                VarValue::Null => VarValue::Null,
+                VarValue::Scalar(value) => VarValue::Scalar(value),
+                VarValue::Cursor(cursor) => VarValue::Cursor(
+                    *cursor.into_any().downcast::<QueryCursor>().map_err(|_| {
+                        DbError::Internal("REF CURSOR not opened by this session".into())
+                    })?,
+                ),
+            };
+            Ok(PlsqlOutBind {
+                label: bind.label,
+                value,
+            })
+        })
+        .collect()
+}
+
 struct SessionHost<'a> {
     session: &'a mut Session,
     cancel: trixdb_core::cancel::Cancel,
@@ -236,8 +263,12 @@ impl PlsqlHost for SessionHost<'_> {
         Ok(rows.unwrap_or_default())
     }
 
-    fn open_cursor(&mut self, sql: &str, binds: &[Value]) -> Result<QueryCursor, DbError> {
-        self.cursor(sql, binds)
+    fn open_cursor(
+        &mut self,
+        sql: &str,
+        binds: &[Value],
+    ) -> Result<Box<dyn HostCursor>, DbError> {
+        Ok(Box::new(self.cursor(sql, binds)?))
     }
 
     fn dbms_output(&mut self) -> &mut DbmsOutputBuffer {
@@ -263,7 +294,7 @@ impl PlsqlHost for SessionHost<'_> {
         std::mem::replace(&mut self.session.language.routine_package, package)
     }
 
-    fn stored_subprogram(&mut self, name: &str) -> Result<Option<crate::plsql::StoredCode>, DbError> {
+    fn stored_subprogram(&mut self, name: &str) -> Result<Option<trixdb_dialect_oracle::plsql::StoredCode>, DbError> {
         let catalog = self
             .session
             .pinned_catalog
@@ -276,7 +307,7 @@ impl PlsqlHost for SessionHost<'_> {
         ))
     }
 
-    fn enter_routine(&mut self, unit: &crate::plsql::UnitIdentity) -> Result<(), DbError> {
+    fn enter_routine(&mut self, unit: &trixdb_dialect_oracle::plsql::UnitIdentity) -> Result<(), DbError> {
         // EXECUTE is checked for the rights running now, on the grants current
         // now; the unit then runs with its owner's rights (or the caller's
         // under AUTHID CURRENT_USER), in the language it was created in.

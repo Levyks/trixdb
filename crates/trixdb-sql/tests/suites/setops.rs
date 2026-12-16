@@ -127,7 +127,7 @@ fn numeric_widening_across_branches() {
 #[test]
 fn union_inside_refcursor_block() {
     // The getTableTypes idiom exactly as the driver frames it.
-    use trixdb_sql::plsql::VarValue;
+    use trixdb_dialect_oracle::plsql::VarValue;
     let mut session = fixture();
     let execution = session
         .execute(

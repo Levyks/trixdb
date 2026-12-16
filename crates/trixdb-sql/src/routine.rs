@@ -22,7 +22,7 @@ use trixdb_core::{ColumnMeta, DbError, Row, Value};
 use crate::catalog::{CatalogState, ProgramUnitKind};
 use crate::subquery_runner::ScalarSubqueryRuntime;
 use crate::planner::ReadContext;
-use crate::plsql::{DbmsOutputBuffer, PlsqlHost, StoredCode, UnitIdentity};
+use trixdb_dialect_oracle::plsql::{DbmsOutputBuffer, PlsqlHost, StoredCode, UnitIdentity};
 use trixdb_core::Dialect;
 
 /// Alias of the first projection item of a lowered routine call; it carries
@@ -241,7 +241,7 @@ pub(crate) fn resolve_callable(
 
 /// The unit of the callable `name` when it is a function.
 fn is_function(code: &StoredCode, name: &str) -> bool {
-    crate::plsql::stored_return_type(code, name).is_ok()
+    trixdb_dialect_oracle::plsql::stored_return_type(code, name).is_ok()
 }
 
 /// `DBMS_METADATA.GET_DDL`, served from the dictionary views.
@@ -319,7 +319,7 @@ pub(crate) fn return_type(
     }
     let code = resolve_callable(catalog, &config.schema, qualified)
         .ok_or_else(|| DbError::Internal(format!("stored function {qualified} disappeared")))?;
-    let text = crate::plsql::stored_return_type(&code, qualified)?;
+    let text = trixdb_dialect_oracle::plsql::stored_return_type(&code, qualified)?;
     // `table.column%TYPE` takes the column's type.
     if let Some(anchor) = text.strip_suffix("%TYPE").or_else(|| text.strip_suffix("%type")) {
         let parts: Vec<String> = anchor
@@ -377,10 +377,10 @@ pub(crate) fn call_function(
         let (Some(kind), Some(name)) = (text(0), text(1)) else {
             return Ok(Value::Null);
         };
-        let ddl = crate::plsql::try_dbms_metadata_get_ddl(&mut host, &kind, &name, text(2).as_deref())?;
+        let ddl = trixdb_dialect_oracle::plsql::try_dbms_metadata_get_ddl(&mut host, &kind, &name, text(2).as_deref())?;
         return Ok(Value::Varchar(ddl));
     }
-    let result = crate::plsql::call_function_with_host(&mut host, qualified, args);
+    let result = trixdb_dialect_oracle::plsql::call_function_with_host(&mut host, qualified, args);
     // Lines a function wrote stay even when it failed.
     runtime.rights.output.deliver(host.output);
     result

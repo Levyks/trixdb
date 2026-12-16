@@ -34,7 +34,9 @@ pub use trixdb_sql::auth::{
 pub use trixdb_sql::ident::fold_unquoted;
 pub use trixdb_dialect_oracle::script::{is_plsql_block, is_program_unit_ddl, split_statements};
 pub use trixdb_sql::parser::parse_statement;
-pub use trixdb_sql::plsql::VarValue;
+/// One OUT value of a procedural block, with the session's cursor type.
+pub type VarValue =
+    trixdb_dialect_oracle::plsql::VarValue<trixdb_sql::prepared::QueryCursor>;
 pub use trixdb_sql::prepared::{
     BatchFailure, BatchMode, BindKind, BoundParam, Description,
     Execution as StatementExecution, FetchLimits, FetchedBatch, MutationResult, Outcome,

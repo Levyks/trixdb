@@ -745,7 +745,7 @@ fn trigger_table_schema(
     source: &str,
     context: &CreationContext,
 ) -> Result<String, DbError> {
-    let header = crate::plsql::parse_trigger(source)?;
+    let header = trixdb_dialect_oracle::plsql::parse_trigger(source)?;
     let (schema, table) = match header.table.as_slice() {
         [table] => (context.schema.clone(), table.clone()),
         [schema, table] => (schema.clone(), table.clone()),

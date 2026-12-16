@@ -17,7 +17,7 @@ use trixdb_core::{DbError, Value};
 use trixdb_storage::Transaction;
 
 use crate::catalog::{CatalogState, ProgramUnitDef, ProgramUnitKind, TableDef};
-use crate::plsql::{TriggerEvent, TriggerHeader, TriggerTiming};
+use trixdb_dialect_oracle::plsql::{TriggerEvent, TriggerHeader, TriggerTiming};
 use crate::values::coerce_column;
 
 /// The parsed header of a stored trigger, compiled once per catalog
@@ -25,7 +25,7 @@ use crate::values::coerce_column;
 /// definition (G13.B).
 pub(crate) fn header(unit: &ProgramUnitDef) -> Result<Arc<TriggerHeader>, DbError> {
     unit.compiled
-        .get_or_try_init(|| crate::plsql::parse_trigger(&unit.source))
+        .get_or_try_init(|| trixdb_dialect_oracle::plsql::parse_trigger(&unit.source))
 }
 
 /// Runs one trigger body against row images given as `(COLUMN, value)` pairs

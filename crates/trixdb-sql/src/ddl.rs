@@ -4526,7 +4526,7 @@ pub fn execute_oracle_ddl_command(
             if *kind == crate::catalog::ProgramUnitKind::PackageBody {
                 // Parsing rejects what the interpreter cannot run (package
                 // variables, cursors, initialisation blocks) at creation.
-                crate::plsql::validate_package_body(source)?;
+                trixdb_dialect_oracle::plsql::validate_package_body(source)?;
                 let parts = object_name_parts(name, config)?;
                 let (schema, package) = resolve_schema_name(&parts, config);
                 if catalog
@@ -4545,10 +4545,10 @@ pub fn execute_oracle_ddl_command(
                     | crate::catalog::ProgramUnitKind::Function
                     | crate::catalog::ProgramUnitKind::PackageSpec
             ) {
-                crate::plsql::unit_invoker_rights(source)?;
+                trixdb_dialect_oracle::plsql::unit_invoker_rights(source)?;
             }
             if *kind == crate::catalog::ProgramUnitKind::Trigger {
-                let header = crate::plsql::parse_trigger(source)?;
+                let header = trixdb_dialect_oracle::plsql::parse_trigger(source)?;
                 let (table_schema, table_name) = match header.table.as_slice() {
                     [table] => (config.schema.clone(), table.clone()),
                     [schema, table] => (schema.clone(), table.clone()),
@@ -4562,14 +4562,14 @@ pub fn execute_oracle_ddl_command(
                 if catalog.table(&table_schema, &table_name).is_none() && !on_view {
                     return Err(DbError::TableNotFound(format!("{table_schema}.{table_name}")));
                 }
-                if on_view != (header.timing == crate::plsql::TriggerTiming::InsteadOf) {
+                if on_view != (header.timing == trixdb_dialect_oracle::plsql::TriggerTiming::InsteadOf) {
                     return Err(raise::trigger_type_for_object(on_view));
                 }
-                if header.timing == crate::plsql::TriggerTiming::InsteadOf
+                if header.timing == trixdb_dialect_oracle::plsql::TriggerTiming::InsteadOf
                     && header
                         .events
                         .iter()
-                        .any(|(event, _)| *event != crate::plsql::TriggerEvent::Insert)
+                        .any(|(event, _)| *event != trixdb_dialect_oracle::plsql::TriggerEvent::Insert)
                 {
                     return Err(DbError::Unsupported(
                         "INSTEAD OF triggers are supported for INSERT only".into(),
@@ -4622,7 +4622,7 @@ pub fn execute_oracle_ddl_command(
                 crate::catalog::ProgramUnitKind::Procedure
                 | crate::catalog::ProgramUnitKind::Function
                 | crate::catalog::ProgramUnitKind::PackageSpec => {
-                    if crate::plsql::unit_invoker_rights(source)? {
+                    if trixdb_dialect_oracle::plsql::unit_invoker_rights(source)? {
                         crate::catalog::RightsPolicy::CurrentUser
                     } else {
                         crate::catalog::RightsPolicy::Definer

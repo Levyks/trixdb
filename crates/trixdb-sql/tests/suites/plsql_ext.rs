@@ -6,7 +6,9 @@
 //! against a real trixdb-sql Engine and Session via PlsqlHost.
 
 use trixdb_core::{ColumnMeta, DbError, Row, Value};
-use trixdb_sql::plsql::{DbmsOutputBuffer, PlsqlHost, PlsqlOutBind, VarValue, execute_block_with_host};
+use trixdb_dialect_oracle::plsql::{
+    DbmsOutputBuffer, HostCursor, PlsqlHost, PlsqlOutBind, VarValue, execute_block_with_host,
+};
 use trixdb_sql::{Engine, Outcome, Session, SessionConfig};
 
 struct SessionHost<'a> {
@@ -477,10 +479,13 @@ fn staged_dbms_metadata_get_ddl_and_refcursor_and_txn_control() {
         &[Value::Int64(1), Value::Null],
     )
     .unwrap();
-    let VarValue::Cursor(cursor) = out_rc.remove(0).value else {
+    let VarValue::Cursor(mut cursor) = out_rc.remove(0).value else {
         panic!("expected cursor");
     };
-    let rows = cursor.into_rows().unwrap();
+    let mut rows = Vec::new();
+    while let Some(row) = cursor.next_row().unwrap() {
+        rows.push(row);
+    }
     assert_eq!(rows.len(), 2);
     assert_eq!(rows[0].values[0], Value::Varchar("Ada".into()));
     assert_eq!(rows[1].values[0], Value::Varchar("Grace".into()));

@@ -12,3 +12,7 @@ trixdb-frontend-support.workspace = true
 trixdb-ir.workspace = true
 trixdb-catalog.workspace = true
 sqlparser.workspace = true
+chrono.workspace = true
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+chrono = { workspace = true, features = ["wasmbind"] }
