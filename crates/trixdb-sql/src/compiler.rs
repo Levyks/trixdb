@@ -575,6 +575,20 @@ fn compile_query(input: CompileInput<'_>) -> Result<Arc<Program>, DbError> {
             )
         })?;
     let output = program.describe(&read)?;
+    let mut parameter_meta: Vec<crate::prepared::ParameterMeta> =
+        (0..parsed.bind_layout.arity)
+            .map(|position| crate::prepared::ParameterMeta {
+                position,
+                data_type: parsed.bind_layout.declared_type(position).cloned(),
+                kind: crate::prepared::BindKind::Positional,
+                occurrences: 0,
+            })
+            .collect();
+    crate::session::bind_types::infer(&parsed, &bind_config, catalog, &mut parameter_meta);
+    let parameter_types: Vec<Option<DataType>> = parameter_meta
+        .into_iter()
+        .map(|meta| meta.data_type)
+        .collect();
     let generation = catalog.generation();
     let bind = BindKey {
         dialect: input.context.dialect,
@@ -624,6 +638,7 @@ fn compile_query(input: CompileInput<'_>) -> Result<Arc<Program>, DbError> {
         })),
         output: output.into(),
         layout,
+        parameter_types,
         effects,
         access,
         source,

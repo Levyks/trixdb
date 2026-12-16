@@ -2,7 +2,7 @@
 
 mod account;
 mod admission;
-mod bind_types;
+pub(crate) mod bind_types;
 mod block;
 pub mod execute;
 mod mysql_stmt;

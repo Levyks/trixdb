@@ -876,10 +876,17 @@ impl Session {
                 };
             }
         };
+        self.instrumentation
+            .stats
+            .count(&self.instrumentation.stats.program_compiles, 1);
         let mut parameters: Vec<ParameterMeta> = (0..program.layout.arity)
             .map(|position| ParameterMeta {
                 position,
-                data_type: program.layout.declared_type(position).cloned(),
+                data_type: program
+                    .parameter_types
+                    .get(position)
+                    .and_then(Clone::clone)
+                    .or_else(|| program.layout.declared_type(position).cloned()),
                 kind: BindKind::Positional,
                 occurrences: 0,
             })

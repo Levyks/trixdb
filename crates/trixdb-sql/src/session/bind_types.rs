@@ -13,23 +13,22 @@ use sqlparser::ast::{
 };
 
 use crate::catalog::{CatalogState, TableDef};
-use crate::config::LanguageState;
 use crate::parser::ParsedStatement;
 use crate::prepared::ParameterMeta;
 
 struct Target<'a> {
     table: Arc<TableDef>,
-    config: &'a LanguageState,
+    config: &'a dyn crate::dialect::BindConfig,
     layout: &'a trixdb_frontend_support::bind::BindLayout,
     parameters: &'a mut [ParameterMeta],
 }
 
 /// Fill the types that are still open in `parameters`.
-pub(super) fn infer(
-    parsed: &ParsedStatement,
-    config: &LanguageState,
+pub(crate) fn infer<'a>(
+    parsed: &'a ParsedStatement,
+    config: &'a dyn crate::dialect::BindConfig,
     catalog: &CatalogState,
-    parameters: &mut [ParameterMeta],
+    parameters: &'a mut [ParameterMeta],
 ) {
     if parsed.extension.is_some() || parameters.is_empty() {
         return;
@@ -141,7 +140,7 @@ impl Target<'_> {
             _ => return None,
         };
         self.table
-            .column_index(&crate::parser::normalize_ident(ident, self.config.dialect))
+            .column_index(&crate::parser::normalize_ident(ident, self.config.dialect()))
     }
 
     /// Type the slot of `expr`, when it is a placeholder, from `column`.

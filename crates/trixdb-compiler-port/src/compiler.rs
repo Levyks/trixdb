@@ -114,6 +114,9 @@ pub struct Program {
     pub command: Command,
     pub output: Arc<[ColumnMeta]>,
     pub layout: BindLayout,
+    /// Inferred or declared parameter types by bind slot, independent of the
+    /// caller-declared layout (which records only explicit declarations).
+    pub parameter_types: Vec<Option<DataType>>,
     pub effects: Effects,
     pub access: AccessPlan,
     /// Original source text retained for diagnostics and explicit
