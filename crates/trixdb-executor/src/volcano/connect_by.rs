@@ -3,9 +3,9 @@
 use trixdb_core::{ColumnMeta, DbError, Row, Value};
 
 use super::{
-    Executor, HierarchyExtras, HierarchyPath, OperatorLimits, RowBuf, VolcanoExpr, WindowOrderKey,
-    compare_values_for_sort, estimate_row_bytes,
+    Executor, OperatorLimits, RowBuf, VolcanoExpr, compare_values_for_sort, estimate_row_bytes,
 };
+use trixdb_ir::spec::{HierarchyExtras, HierarchyPath, WindowOrderKey};
 
 pub struct ConnectByExec<E: VolcanoExpr> {
     input: Option<Box<dyn Executor>>,

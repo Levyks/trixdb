@@ -1,115 +1,14 @@
-//! Subquery AST detection, bound expression child traversal, and runtime evaluator construction.
+//! Subquery AST detection and runtime evaluator construction.
 
 use sqlparser::ast::Expr;
 use trixdb_core::{DataType, DbError};
 
 use crate::executor::ScalarSubqueryEvaluator;
 use crate::subquery_runner::{AstSubqueryRunner, ScalarSubqueryRuntime, ScalarSubquerySpec};
-use crate::expr::{BoundExpr, ScalarSubqueryCapture};
+use trixdb_ir::expr::{BoundExpr, SubqueryHandle};
+use crate::expr::ScalarSubqueryCapture;
 
 use super::{ReadContext, analyze_query_column_usage, bind};
-
-pub fn map_bound_children_pub(
-    expr: BoundExpr,
-    transform: impl Fn(BoundExpr) -> Result<BoundExpr, DbError> + Copy,
-) -> Result<BoundExpr, DbError> {
-    let t = transform;
-    Ok(match expr {
-        BoundExpr::Literal(_)
-        | BoundExpr::BindSlot { .. }
-        | BoundExpr::RuntimeSlot { .. }
-        | BoundExpr::Column { .. }
-        | BoundExpr::SequenceRef { .. }
-        | BoundExpr::ScalarSubquery { .. }
-        | BoundExpr::ScalarSubqueryEval { .. }
-        | BoundExpr::AggregateRef(_) => expr,
-        BoundExpr::Unary { op, expr } => BoundExpr::Unary {
-            op,
-            expr: Box::new(t(*expr)?),
-        },
-        BoundExpr::Binary { left, op, right } => BoundExpr::Binary {
-            left: Box::new(t(*left)?),
-            op,
-            right: Box::new(t(*right)?),
-        },
-        BoundExpr::IsNull { expr, negated } => BoundExpr::IsNull {
-            expr: Box::new(t(*expr)?),
-            negated,
-        },
-        BoundExpr::IsBool {
-            expr,
-            value,
-            negated,
-        } => BoundExpr::IsBool {
-            expr: Box::new(t(*expr)?),
-            value,
-            negated,
-        },
-        BoundExpr::Between {
-            expr,
-            negated,
-            low,
-            high,
-        } => BoundExpr::Between {
-            expr: Box::new(t(*expr)?),
-            negated,
-            low: Box::new(t(*low)?),
-            high: Box::new(t(*high)?),
-        },
-        BoundExpr::InList {
-            expr,
-            list,
-            negated,
-        } => BoundExpr::InList {
-            expr: Box::new(t(*expr)?),
-            list: list.into_iter().map(t).collect::<Result<Vec<_>, _>>()?,
-            negated,
-        },
-        BoundExpr::InSubquery {
-            expr,
-            list,
-            negated,
-        } => BoundExpr::InSubquery {
-            expr: Box::new(t(*expr)?),
-            list: Box::new(t(*list)?),
-            negated,
-        },
-        BoundExpr::Like {
-            expr,
-            negated,
-            pattern,
-            case_insensitive,
-            escape_char,
-        } => BoundExpr::Like {
-            expr: Box::new(t(*expr)?),
-            negated,
-            pattern: Box::new(t(*pattern)?),
-            case_insensitive,
-            escape_char,
-        },
-        BoundExpr::Scalar { func, args } => BoundExpr::Scalar {
-            func,
-            args: args.into_iter().map(t).collect::<Result<Vec<_>, _>>()?,
-        },
-        BoundExpr::Cast { expr, data_type } => BoundExpr::Cast {
-            expr: Box::new(t(*expr)?),
-            data_type,
-        },
-        BoundExpr::Case {
-            operand,
-            conditions,
-            else_result,
-        } => BoundExpr::Case {
-            operand: operand.map(|o| t(*o).map(Box::new)).transpose()?,
-            conditions: conditions
-                .into_iter()
-                .map(|(condition, result)| Ok((t(condition)?, t(result)?)))
-                .collect::<Result<Vec<(BoundExpr, BoundExpr)>, DbError>>()?,
-            else_result: else_result.map(|e| t(*e).map(Box::new)).transpose()?,
-        },
-        BoundExpr::Aggregate(spec) => BoundExpr::Aggregate(spec),
-    })
-}
 
 /// Whether an AST expression contains a subquery anywhere.
 pub(crate) fn expr_has_subquery_syntax(expr: &Expr) -> bool {
@@ -277,12 +176,14 @@ pub(crate) fn subquery_runtime(ctx: &ReadContext<'_, '_>) -> Result<ScalarSubque
 pub(crate) fn build_subquery_evaluator(
     captures: &[ScalarSubqueryCapture],
     ctx: &ReadContext<'_, '_>,
-) -> Result<(std::sync::Arc<ScalarSubqueryEvaluator>, Vec<DataType>), DbError> {
+) -> Result<(SubqueryHandle, Vec<DataType>), DbError> {
     let (specs, slot_types) = build_subquery_specs(captures, ctx)?;
     let shapes = specs.iter().map(ScalarSubquerySpec::shape).collect();
     let runtime = subquery_runtime(ctx)?;
     let (cancel, budget) = (runtime.cancel.clone(), runtime.config.operator_budget_bytes);
     let runner = std::sync::Arc::new(AstSubqueryRunner::new(specs, runtime));
-    let evaluator = std::sync::Arc::new(ScalarSubqueryEvaluator::new(shapes, runner, cancel, budget));
+    let evaluator = SubqueryHandle(std::sync::Arc::new(ScalarSubqueryEvaluator::new(
+        shapes, runner, cancel, budget,
+    )));
     Ok((evaluator, slot_types))
 }

@@ -6,9 +6,7 @@
 //! heading can show what the client wrote ([`unfold_heading`]).
 
 use trixdb_core::DbError;
-
-/// Marks the folded clause argument.
-pub(crate) const MARK: &str = "TRIX$JSON:";
+use trixdb_ir::json_spec::{Act, MARK, Spec, Wrapper};
 
 const FUNCTIONS: [&str; 3] = ["JSON_VALUE", "JSON_QUERY", "JSON_EXISTS"];
 const CLAUSE_WORDS: [&str; 9] = [
@@ -178,38 +176,8 @@ pub(crate) fn unfold_heading(heading: &str) -> String {
     out
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub(crate) enum Act {
-    #[default]
-    Unset,
-    Null,
-    Error,
-    Default,
-    EmptyArray,
-    EmptyObject,
-    True,
-    False,
-}
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub(crate) enum Wrapper {
-    #[default]
-    Unset,
-    Without,
-    Unconditional,
-    Conditional,
-}
 
-#[derive(Debug, Clone, Default)]
-pub(crate) struct Spec {
-    /// The `RETURNING` data type, as written.
-    pub returning: Option<String>,
-    pub wrapper: Wrapper,
-    pub on_empty: Act,
-    pub on_error: Act,
-    pub default_empty: Option<String>,
-    pub default_error: Option<String>,
-}
 
 enum Token {
     Word(String),
@@ -375,51 +343,7 @@ pub(crate) fn parse(text: &str) -> Result<Spec, DbError> {
     Ok(spec)
 }
 
-impl Spec {
-    /// The compact form the evaluator reads back: `wrapper|empty|error`.
-    pub(crate) fn encode(&self) -> String {
-        let act = |act: Act| match act {
-            Act::Unset => 'U',
-            Act::Null => 'N',
-            Act::Error => 'E',
-            Act::Default => 'D',
-            Act::EmptyArray => 'A',
-            Act::EmptyObject => 'O',
-            Act::True => 'T',
-            Act::False => 'F',
-        };
-        let wrapper = match self.wrapper {
-            Wrapper::Unset => 'U',
-            Wrapper::Without => 'W',
-            Wrapper::Unconditional => 'A',
-            Wrapper::Conditional => 'C',
-        };
-        format!("{MARK}{wrapper}{}{}", act(self.on_empty), act(self.on_error))
-    }
-}
 
-/// Read an encoded spec: wrapper, empty action, error action.
-pub(crate) fn decode(encoded: &str) -> Option<(Wrapper, Act, Act)> {
-    let body = encoded.strip_prefix(MARK)?;
-    let mut chars = body.chars();
-    let wrapper = match chars.next()? {
-        'W' => Wrapper::Without,
-        'A' => Wrapper::Unconditional,
-        'C' => Wrapper::Conditional,
-        _ => Wrapper::Unset,
-    };
-    let act = |c: char| match c {
-        'N' => Act::Null,
-        'E' => Act::Error,
-        'D' => Act::Default,
-        'A' => Act::EmptyArray,
-        'O' => Act::EmptyObject,
-        'T' => Act::True,
-        'F' => Act::False,
-        _ => Act::Unset,
-    };
-    Some((wrapper, act(chars.next()?), act(chars.next()?)))
-}
 
 #[cfg(test)]
 mod tests {

@@ -37,7 +37,8 @@ use crate::config::LanguageState;
 use crate::dialect::oracle::raise;
 use trixdb_core::Dialect;
 use crate::constraints::{Declared, referencing};
-use crate::expr::{Binder, Scope};
+use crate::expr::Binder;
+use trixdb_ir::Scope;
 use crate::ident::normalize_ident;
 use crate::keyutil::{
     all_unique_index_guard_range, primary_key_guard_range, unique_index_guard_key,
@@ -475,7 +476,7 @@ pub fn create_table_with_hints(
                 .iter()
                 .enumerate()
                 .filter(|(idx, _)| !virtual_indices.contains(idx))
-                .map(|(_, c)| crate::expr::ScopeColumn::new(c.name.clone(), None, c.data_type.clone(), false))
+                .map(|(_, c)| trixdb_ir::ScopeColumn::new(c.name.clone(), None, c.data_type.clone(), false))
                 .collect(),
         };
         for pending in &pending_virtuals {

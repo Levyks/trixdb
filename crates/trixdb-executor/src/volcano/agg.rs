@@ -5,10 +5,11 @@ use std::collections::VecDeque;
 use trixdb_core::numeric::{NumericDomain, coerce_key_value};
 use trixdb_core::{ColumnMeta, DataType, DbError, Domain, Row, Value};
 
+use trixdb_ir::spec::{AggregateFunc, AggregateSpec, OrderedAggregate};
 use super::{
-    AggregateFunc, AggregateSpec, Executor, FxHashMap, FxHasher, OperatorLimits, OrderedAggregate,
-    RowBuf, VolcanoExpr, coerce_key_row, compare_values_for_sort, estimate_row_bytes,
-    hash_key_position, hash_key_row, key_position_eq, key_rows_equal,
+    Executor, FxHashMap, FxHasher, OperatorLimits, RowBuf, VolcanoExpr, coerce_key_row,
+    compare_values_for_sort, estimate_row_bytes, hash_key_position, hash_key_row, key_position_eq,
+    key_rows_equal,
 };
 
 pub struct HashAggregateExec<E: VolcanoExpr> {

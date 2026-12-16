@@ -1,6 +1,6 @@
 //! Parser-free typed relational IR shared across `trixdb-sql` (G08, G15, G16).
 //!
-//! Enforced acyclic boundary: depends ONLY on `trixdb-core` and `serde`.
+//! Enforced acyclic boundary: the only workspace dependency is `trixdb-core`.
 //! Zero `sqlparser`, zero `trixdb-storage`, zero async runtime, zero session refs.
 //!
 //! Everything defined here is used by production code. Operators are closed
@@ -9,8 +9,13 @@
 
 pub mod controls;
 pub mod dialect;
+pub mod expr;
+pub mod json_spec;
 pub mod plan;
 pub mod scope;
+pub mod spec;
+pub mod value;
+pub mod zone;
 pub use plan::{
     ExprId, ExprNode, ExprOp, ExprProps, JoinKind,
     OutputSlot, Plan, PlanProperties, Program, ProgramOp, RangeBoundProgram, RangeProgram, Rel, RelId,

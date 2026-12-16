@@ -208,7 +208,7 @@ impl LanguageState {
     pub fn offset_at(&self, utc_micros: i64) -> i16 {
         self.time_zone_region
             .as_deref()
-            .and_then(|region| region_offset_minutes(region, utc_micros))
+            .and_then(|region| trixdb_ir::zone::region_offset_minutes(region, utc_micros))
             .unwrap_or(self.time_zone_minutes)
     }
 
@@ -253,16 +253,6 @@ impl LanguageState {
             .to_uppercase();
         self.system_variables.insert(key, value);
     }
-}
-
-/// The offset in minutes east of UTC that the IANA region `name` has at
-/// `utc_micros`, or `None` for an unknown region.
-pub fn region_offset_minutes(name: &str, utc_micros: i64) -> Option<i16> {
-    use chrono::{Offset, TimeZone};
-    let zone: chrono_tz::Tz = name.parse().ok()?;
-    let instant = chrono::DateTime::from_timestamp_micros(utc_micros)?;
-    let seconds = zone.offset_from_utc_datetime(&instant.naive_utc()).fix().local_minus_utc();
-    i16::try_from(seconds / 60).ok()
 }
 
 impl SessionConfig {

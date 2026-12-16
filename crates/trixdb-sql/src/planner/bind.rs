@@ -3,9 +3,9 @@
 
 use crate::CatalogScope;
 use crate::config::CreationContextExt as _;
-use crate::expr::{ScalarFunc, HierarchyPath, WindowOrderKey};
-use crate::expr::HierarchyExtras;
-use crate::executor::{FetchCount, FetchWindow};
+use trixdb_ir::expr::{ScalarFunc, HierarchyPath, WindowOrderKey};
+use trixdb_ir::expr::HierarchyExtras;
+use trixdb_ir::spec::{FetchCount, FetchWindow};
 use trixdb_core::Decimal;
 use std::collections::BTreeMap;
 use std::ops::ControlFlow;
@@ -21,17 +21,18 @@ use trixdb_core::{ColumnMeta, DataType, DbError, Row, Value};
 use crate::catalog::ViewDef;
 use trixdb_core::Dialect;
 use crate::config::LanguageState;
-use crate::executor::JoinType;
-use crate::expr::{
-    AggregateSpec, Binder, BoundExpr, Scope, ScopeColumn, collect_aggregates, contains_aggregate,
-};
+use trixdb_ir::spec::JoinType;
+use trixdb_ir::expr::{AggregateSpec, BoundExpr, collect_aggregates, contains_aggregate};
+use crate::expr::Binder;
+use trixdb_ir::{Scope, ScopeColumn};
 use crate::ident::{fold_unquoted, normalize_ident};
 
 use super::logical::{
     ConjunctId, LogicalConjunct, LogicalPlan, LogicalQuery, LogicalRightJoinCandidate, LogicalSetOpKind,
     LogicalSubqueryBatch, LogicalSysRelScan, LogicalTableScan, LogicalViewScan,
 };
-use super::subquery::{expr_has_subquery_syntax, map_bound_children_pub};
+use super::map_bound_children;
+use super::subquery::expr_has_subquery_syntax;
 use super::{
     QueryColumnUsage, ReadContext, analyze_query_column_usage, needed_columns_for_table,
     object_name_parts, object_name_parts_for_dialect, output_reachability_for_table,
@@ -275,7 +276,7 @@ fn bind_query_impl<'t>(
                     bound_expr
                 };
                 let desc = order.options.asc == Some(false);
-                keys.push(crate::expr::SortKey {
+                keys.push(trixdb_ir::expr::SortKey {
                     expr,
                     desc,
                     nulls_first: order
@@ -333,7 +334,7 @@ fn rebase_order_key(
             let target = projection
                 .get(index)
                 .ok_or_else(|| DbError::Internal("ORDER BY output index out of range".into()))?;
-            if crate::expr::contains_sequence_ref(target) {
+            if trixdb_ir::expr::contains_sequence_ref(target) {
                 return Err(DbError::Unsupported(
                     "ORDER BY over a sequence-valued projection column is not supported".into(),
                 ));
@@ -349,7 +350,7 @@ fn rebase_order_key(
             data_type,
             declared,
         }),
-        other => map_bound_children_pub(other, |child| {
+        other => map_bound_children(other, |child| {
             rebase_order_key(child, projection, output_width)
         }),
     }
@@ -456,7 +457,7 @@ fn fetch_window(
     let count = match &fetch.quantity {
         Some(expr) if fetch.percent => {
             let bound = binder.bind(expr, &Scope::default())?;
-            if binder.defer_binds && crate::expr::contains_bind_slot(&bound) {
+            if binder.defer_binds && trixdb_ir::expr::contains_bind_slot(&bound) {
                 binder.template_uncacheable = true;
                 return Ok(None);
             }
@@ -523,7 +524,7 @@ fn limit_offset(query: &Query, binder: &mut Binder<'_>) -> Result<(Option<u64>, 
 
 fn eval_u64_constant(expr: &Expr, binder: &mut Binder<'_>, context: &str) -> Result<u64, DbError> {
     let bound = binder.bind(expr, &Scope::default())?;
-    if binder.defer_binds && crate::expr::contains_bind_slot(&bound) {
+    if binder.defer_binds && trixdb_ir::expr::contains_bind_slot(&bound) {
         binder.template_uncacheable = true;
         return Ok(0);
     }
@@ -949,7 +950,7 @@ fn bind_select<'t>(
         output_exprs.push(expr);
         output_names.push(name);
     }
-    let projection_has_sequences = output_exprs.iter().any(crate::expr::contains_sequence_ref);
+    let projection_has_sequences = output_exprs.iter().any(trixdb_ir::expr::contains_sequence_ref);
 
     let proj_subqueries = if !binder.scalar_subqueries.is_empty() {
         if ctx.subquery_outer.is_some() {
@@ -1152,7 +1153,7 @@ fn grouped_expression_valid(expr: &BoundExpr, group_exprs: &[BoundExpr]) -> bool
     match expr {
         BoundExpr::Literal(_) | BoundExpr::Aggregate(_) | BoundExpr::AggregateRef(_) => true,
         BoundExpr::Column { .. } => false,
-        _ => crate::expr::child_exprs(expr)
+        _ => trixdb_ir::expr::child_exprs(expr)
             .into_iter()
             .all(|child| grouped_expression_valid(child, group_exprs)),
     }

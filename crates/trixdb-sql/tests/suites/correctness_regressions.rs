@@ -529,10 +529,10 @@ fn number_precision_accounts_for_scale_and_negative_scale_rounds() {
         precision: Some(5),
         scale: Some(-2),
     };
-    let value = trixdb_sql::values::coerce_value(Value::Int64(123456), &negative_scale).unwrap();
+    let value = trixdb_ir::value::coerce_value(Value::Int64(123456), &negative_scale).unwrap();
     assert_eq!(value, Value::Int64(123_500));
     let overflow =
-        trixdb_sql::values::coerce_value(Value::Int64(9999999), &negative_scale).unwrap_err();
+        trixdb_ir::value::coerce_value(Value::Int64(9999999), &negative_scale).unwrap_err();
     assert!(matches!(overflow, DbError::OutOfRange { .. }));
     assert_eq!(trixdb_sql::dialect::oracle::code(&overflow), 1438);
 }

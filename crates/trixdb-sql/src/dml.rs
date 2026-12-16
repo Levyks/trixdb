@@ -19,7 +19,9 @@ use trixdb_storage::{Storage, Transaction};
 use crate::catalog::{ColumnDef, DefinitionKey, DeleteRule, IdentityGeneration, TableDef, allocate_table_rowids};
 use crate::config::LanguageState;
 use crate::mutation_program::{ProgramSlot, WriteExprs, WriteProgram};
-use crate::expr::{Binder, BoundExpr, ScalarSubqueryCapture, Scope, ScopeColumn};
+use crate::expr::{Binder, ScalarSubqueryCapture};
+use trixdb_ir::expr::BoundExpr;
+use trixdb_ir::{Scope, ScopeColumn};
 use crate::ident::normalize_ident;
 use crate::parser::parse_statement;
 use crate::plsql::{TriggerEvent, TriggerTiming};
@@ -912,7 +914,7 @@ pub(crate) struct DmlCounts {
 pub(crate) struct InsertProgram {
     pub(crate) table: std::sync::Arc<TableDef>,
     pub(crate) target_columns: Vec<usize>,
-    defaults: Vec<Option<crate::expr::BoundExpr>>,
+    defaults: Vec<Option<trixdb_ir::expr::BoundExpr>>,
     pub(crate) needs_rowid: bool,
     /// Columns whose default also replaces a supplied NULL.
     on_null: Vec<bool>,
@@ -926,7 +928,7 @@ pub(crate) struct InsertProgram {
 }
 
 /// The virtual generated columns of a table, compiled once per statement.
-struct VirtualColumns(Vec<(usize, crate::expr::BoundExpr)>);
+struct VirtualColumns(Vec<(usize, trixdb_ir::expr::BoundExpr)>);
 
 impl VirtualColumns {
     fn compile(
@@ -1203,7 +1205,7 @@ fn insert_target_columns(
 /// boundary so sequence references allocate exactly once per row (Q2.2).
 pub enum ValuesCell {
     Default,
-    Expr(crate::expr::BoundExpr),
+    Expr(trixdb_ir::expr::BoundExpr),
 }
 
 pub enum InsertInputRows {
@@ -1239,7 +1241,7 @@ fn insert_input_rows(
         {
             let mut binder = Binder::new(binds, config, layout);
             binder.allow_sequence_refs = true;
-            let empty_scope = crate::expr::Scope::default();
+            let empty_scope = trixdb_ir::Scope::default();
             let mut rows = Vec::with_capacity(values.rows.len());
             for row in &values.rows {
                 if row.content.len() != width {
@@ -1371,7 +1373,7 @@ pub(crate) fn validate_not_null(table: &TableDef, row: &[Value]) -> Result<(), D
 /// Bind the items of `RETURNING` over the written table.
 fn bind_returning(
     binder: &mut Binder<'_>,
-    scope: &crate::expr::Scope,
+    scope: &trixdb_ir::Scope,
     items: Option<&[SelectItem]>,
 ) -> Result<Vec<BoundExpr>, DbError> {
     items
@@ -1448,7 +1450,7 @@ fn compile_update(
     let assignments = assignments
         .into_iter()
         .map(|(column_idx, expr)| {
-            Ok::<(usize, crate::expr::BoundExpr), DbError>((
+            Ok::<(usize, trixdb_ir::expr::BoundExpr), DbError>((
                 column_idx,
                 crate::seqproj::resolve_dml_sequence_refs(vec![expr], catalog)?
                     .into_iter()
@@ -1664,7 +1666,7 @@ pub(crate) fn update_tracked(
         let original = Row::new(old_values.clone());
         let mut new_values = old_values.clone();
         let mut eval_row = original.clone();
-        let exprs: Vec<crate::expr::BoundExpr> =
+        let exprs: Vec<trixdb_ir::expr::BoundExpr> =
             assignments.iter().map(|(_, expr)| expr.clone()).collect();
         let materialized =
             crate::seqproj::allocate_for_row_exprs(storage, catalog, &exprs, sequence_currval)?;
@@ -1877,10 +1879,10 @@ pub(crate) fn delete_tracked(
 #[allow(clippy::type_complexity)]
 fn bind_order_limit(
     binder: &mut Binder<'_>,
-    scope: &crate::expr::Scope,
+    scope: &trixdb_ir::Scope,
     order_by: &[sqlparser::ast::OrderByExpr],
     limit: Option<&sqlparser::ast::Expr>,
-) -> Result<(Vec<(crate::expr::BoundExpr, bool)>, Option<BoundExpr>), DbError> {
+) -> Result<(Vec<(trixdb_ir::expr::BoundExpr, bool)>, Option<BoundExpr>), DbError> {
     let mut keys = Vec::new();
     for order in order_by {
         keys.push((binder.bind(&order.expr, scope)?, order.options.asc == Some(false)));
@@ -1905,9 +1907,9 @@ fn evaluate_limit(limit: Option<&BoundExpr>) -> Result<Option<u64>, DbError> {
 fn order_and_limit<T>(
     rows: Vec<T>,
     row_of: impl Fn(&T) -> Row,
-    mut eval: impl FnMut(&crate::expr::BoundExpr, &Row) -> Result<Value, DbError>,
-    predicate: Option<&crate::expr::BoundExpr>,
-    order: &[(crate::expr::BoundExpr, bool)],
+    mut eval: impl FnMut(&trixdb_ir::expr::BoundExpr, &Row) -> Result<Value, DbError>,
+    predicate: Option<&trixdb_ir::expr::BoundExpr>,
+    order: &[(trixdb_ir::expr::BoundExpr, bool)],
     limit: Option<u64>,
 ) -> Result<Vec<T>, DbError> {
     let mut keyed = Vec::new();
@@ -1946,7 +1948,7 @@ fn single_write_table(
     table: &TableWithJoins,
     catalog: &crate::catalog::CatalogState,
     config: &LanguageState,
-) -> Result<(TableDef, crate::expr::Scope), DbError> {
+) -> Result<(TableDef, trixdb_ir::Scope), DbError> {
     if !table.joins.is_empty() {
         return Err(DbError::Unsupported(
             "joined UPDATE/DELETE targets are not supported".into(),
@@ -2335,7 +2337,7 @@ impl<'a> DmlSubqueryEval<'a> {
                 let needle = self.eval(txn, needle_expr, row)?;
                 let mut saw_null = needle.is_null();
                 for candidate in &candidates {
-                    match crate::expr::compare_sql_values(&needle, candidate)? {
+                    match trixdb_ir::expr::compare_sql_values(&needle, candidate)? {
                         Some(std::cmp::Ordering::Equal) => return Ok(Value::Bool(!*negated)),
                         None => saw_null = true,
                         _ => {}
@@ -2392,7 +2394,7 @@ impl<'a> DmlSubqueryEval<'a> {
                     let matched = match &lhs {
                         Some(l) => {
                             let rhs = self.eval(txn, cond, row)?;
-                            crate::expr::compare_sql_values(l, &rhs)?
+                            trixdb_ir::expr::compare_sql_values(l, &rhs)?
                                 == Some(std::cmp::Ordering::Equal)
                         }
                         None => self.eval(txn, cond, row)?.truthy() == Some(true),

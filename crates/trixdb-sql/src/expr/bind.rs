@@ -14,16 +14,16 @@ use trixdb_core::datetime::{
     parse_timestamp_tz,
 };
 use crate::ident::normalize_ident;
-use crate::values::{coerce_value, convert_data_type, hex_decode};
+use trixdb_ir::value::{coerce_value, hex_decode};
+use crate::values::convert_data_type;
 
-use super::JsonFunc;
-use trixdb_ir::{BinaryOp, UnaryOp};
-use super::eval::shift_bound_columns;
-use super::functions::{BuiltinKind, builtin_def};
-use super::{MySqlFunc, TimeUnit, 
-    AggregateFunc, AggregateSpec, BoundExpr, ExtractField, FrameBound, ScalarFunc,
-    OrderedAggregate, ScalarSubqueryCapture, Scope, ScopeColumn, SequenceOp, TrimSide, WindowFrame, WindowFunc, WindowOrderKey,
-    WindowSpec, value_to_i64,
+use super::ScalarSubqueryCapture;
+use super::builtins::{BuiltinKind, builtin_def};
+use trixdb_ir::{BinaryOp, Scope, ScopeColumn, UnaryOp};
+use trixdb_ir::expr::{
+    AggregateFunc, AggregateSpec, BoundExpr, ExtractField, FrameBound, JsonFunc, MySqlFunc,
+    OrderedAggregate, ScalarFunc, SequenceOp, TimeUnit, TrimSide, WindowFrame, WindowFunc,
+    WindowOrderKey, WindowSpec, shift_bound_columns, value_to_i64,
 };
 
 fn bind_like_escape_char(
@@ -127,7 +127,7 @@ pub(crate) fn normalize_literal(side: &BoundExpr, literal: &mut BoundExpr) {
     }
     if matches!(data_type, DataType::Uuid | DataType::Enum { .. })
         && let BoundExpr::Literal(value @ Value::Varchar(_)) = literal
-        && let Ok(stored) = crate::values::coerce_value(value.clone(), &data_type)
+        && let Ok(stored) = trixdb_ir::value::coerce_value(value.clone(), &data_type)
     {
         *value = stored;
     }
@@ -812,7 +812,7 @@ impl<'a> Binder<'a> {
                 timestamp,
                 time_zone,
             } if matches!(self.config.dialect, Dialect::Oracle) => Ok(BoundExpr::Scalar {
-                func: ScalarFunc::Oracle(super::OracleFunc::AtTimeZone),
+                func: ScalarFunc::Oracle(trixdb_ir::expr::OracleFunc::AtTimeZone),
                 args: vec![self.bind(timestamp, scope)?, self.bind(time_zone, scope)?],
             }),
             other => Err(DbError::Unsupported(format!(
@@ -848,7 +848,7 @@ impl<'a> Binder<'a> {
         let mut returning = None;
         if oracle
             && let Some(BoundExpr::Literal(Value::Varchar(text))) = args.get(2)
-            && let Some(clauses) = text.strip_prefix(crate::json_clause::MARK)
+            && let Some(clauses) = text.strip_prefix(trixdb_ir::json_spec::MARK)
         {
             let spec = crate::json_clause::parse(clauses)?;
             args.truncate(2);
@@ -2049,8 +2049,8 @@ fn interval_literal(interval: &sqlparser::ast::Interval) -> Result<Value, DbErro
 
 /// `KEEP_FIRST_MAX` and its siblings: the internal spelling the parser gives
 /// `MAX(x) KEEP (DENSE_RANK FIRST ORDER BY ...)`.
-fn keep_aggregate(name: &str) -> Option<(bool, super::KeepInner)> {
-    use super::KeepInner;
+fn keep_aggregate(name: &str) -> Option<(bool, trixdb_ir::expr::KeepInner)> {
+    use trixdb_ir::expr::KeepInner;
     let (first, rest) = if let Some(rest) = name.strip_prefix("KEEP_FIRST_") {
         (true, rest)
     } else {

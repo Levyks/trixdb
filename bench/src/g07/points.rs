@@ -166,8 +166,8 @@ fn num_plan(env: &Env, rows: u64, cols: &[usize], names: &[&str], table: &str, e
 
 struct BoundCmp;
 impl BoundCmp {
-    fn lt(col: usize, v: i64) -> trixdb_sql::expr::BoundExpr {
-        use trixdb_sql::expr::BoundExpr;
+    fn lt(col: usize, v: i64) -> trixdb_ir::expr::BoundExpr {
+        use trixdb_ir::expr::BoundExpr;
         BoundExpr::Binary {
             left: Box::new(BoundExpr::Column {
                 index: col,

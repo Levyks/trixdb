@@ -2,10 +2,10 @@
 
 use std::borrow::Cow;
 
-use trixdb_ir::{BinaryOp, UnaryOp};
+use crate::{BinaryOp, UnaryOp};
 use trixdb_core::{DataType, DbError, Row, Value};
 
-use crate::values::{NumericOp, coerce_value, negate_numeric, numeric_binary, value_to_display_string};
+use crate::value::{NumericOp, coerce_value, negate_numeric, numeric_binary, value_to_display_string};
 
 use super::coerce::compare_sql_values;
 use super::functions::{eval_scalar, scalar_data_type};
@@ -14,12 +14,12 @@ use super::{AggregateFunc, AggregateSpec, BoundExpr, SequenceOp};
 
 impl BoundExpr {
     /// Evaluate for a consumer that only reads the value using the unified D10
-    /// [`trixdb_ir::EvalCtx`] (aggregate values, bind frame, runtime slots,
+    /// [`crate::EvalCtx`] (aggregate values, bind frame, runtime slots,
     /// subquery runner). Column references and literals borrow without allocating.
     pub fn eval_ref_ctx<'a>(
         &'a self,
         row: &'a Row,
-        ctx: &trixdb_ir::EvalCtx<'a>,
+        ctx: &crate::EvalCtx<'a>,
     ) -> Result<Cow<'a, Value>, DbError> {
         match self {
             Self::Literal(value) => Ok(Cow::Borrowed(value)),
@@ -55,11 +55,11 @@ impl BoundExpr {
     /// binds and session slots were filled in when they were built; use
     /// [`Self::eval_ctx`] for an expression that still has slots.
     pub fn eval(&self, row: &Row, aggregate_values: Option<&[Value]>) -> Result<Value, DbError> {
-        self.eval_ctx(row, &trixdb_ir::EvalCtx::from_aggregates(aggregate_values))
+        self.eval_ctx(row, &crate::EvalCtx::from_aggregates(aggregate_values))
     }
 
     /// Nested evaluation keeps binds, runtime slots, aggregates, and the subquery runner.
-    pub fn eval_ctx(&self, row: &Row, ctx: &trixdb_ir::EvalCtx<'_>) -> Result<Value, DbError> {
+    pub fn eval_ctx(&self, row: &Row, ctx: &crate::EvalCtx<'_>) -> Result<Value, DbError> {
         match self {
             Self::Literal(value) => Ok(value.clone()),
             Self::BindSlot { index, .. } => ctx.bind(*index).cloned(),
@@ -70,7 +70,7 @@ impl BoundExpr {
             Self::ScalarSubquery { slot, .. } => ctx.eval_subquery(*slot, row),
             Self::ScalarSubqueryEval {
                 slot, evaluator, ..
-            } => evaluator.eval_slot(*slot, row),
+            } => evaluator.0.eval_slot(*slot, row),
             Self::Column { index, .. } => row.values.get(*index).cloned().ok_or_else(|| {
                 DbError::Internal(format!("row column index {index} out of bounds"))
             }),
@@ -156,7 +156,7 @@ impl BoundExpr {
                 else {
                     return Err(DbError::Internal("IN subquery was not planned".into()));
                 };
-                let candidates = evaluator.eval_list(*slot, row)?;
+                let candidates = evaluator.0.eval_list(*slot, row)?;
                 if candidates.is_empty() {
                     return Ok(Value::Bool(*negated));
                 }
@@ -497,53 +497,6 @@ fn like_match(
         case_insensitive,
         escape_char,
     )
-}
-
-/// Shift every column index in a bound subtree by a constant. Used exactly
-/// once: PRIOR operands bind against the parent half of the CONNECT BY
-/// concatenated evaluation row, whose base is the child half's width. The
-/// transform is total over the tree because the operand's column references
-/// can only mean parent columns — every other leaf kind carries no row index.
-pub fn shift_bound_columns(expr: BoundExpr, shift: usize) -> Result<BoundExpr, DbError> {
-    if let BoundExpr::Column {
-        index,
-        data_type,
-        declared,
-    } = expr
-    {
-        return Ok(BoundExpr::Column {
-            index: index + shift,
-            data_type,
-            declared,
-        });
-    }
-    crate::planner::map_bound_children_pub(expr, |child| shift_bound_columns(child, shift))
-}
-
-/// Demand-driven variant of the scalar-subquery rewrite: placeholders
-/// become self-contained `ScalarSubqueryEval` nodes sharing one evaluator,
-/// so each subquery runs exactly when a consuming expression demands its
-/// value — never for rows or branches that never read it. No row-layout
-/// surgery is involved, which is the point: CASE/COALESCE short-circuit
-/// semantics (Oracle-verified) fall out of ordinary expression evaluation.
-pub fn rewrite_scalar_subqueries_lazy(
-    expr: &BoundExpr,
-    slot_types: &[DataType],
-    evaluator: &std::sync::Arc<crate::executor::ScalarSubqueryEvaluator>,
-) -> Result<BoundExpr, DbError> {
-    if let BoundExpr::ScalarSubquery { slot, data_type } = expr {
-        return Ok(BoundExpr::ScalarSubqueryEval {
-            slot: *slot,
-            data_type: slot_types
-                .get(*slot)
-                .cloned()
-                .unwrap_or_else(|| data_type.clone()),
-            evaluator: std::sync::Arc::clone(evaluator),
-        });
-    }
-    crate::planner::map_bound_children_pub(expr.clone(), |child| {
-        rewrite_scalar_subqueries_lazy(&child, slot_types, evaluator)
-    })
 }
 
 /// Return direct child expressions in deterministic evaluation order. This is
@@ -940,125 +893,4 @@ pub fn materialize_sequence_refs(
             BoundExpr::Aggregate(spec.clone())
         }
     })
-}
-
-impl trixdb_executor::volcano::VolcanoExpr for BoundExpr {
-    fn eval_row(
-        &self,
-        row: &Row,
-        aggregates: Option<&[Value]>,
-    ) -> Result<Value, DbError> {
-        self.eval(row, aggregates)
-    }
-
-    fn eval_borrow<'a>(
-        &'a self,
-        row: &'a Row,
-        aggregates: Option<&[Value]>,
-    ) -> Result<std::borrow::Cow<'a, Value>, DbError> {
-        self.eval_ref(row, aggregates)
-    }
-
-    fn convert_probe(value: &Value, data_type: &DataType) -> Option<Value> {
-        crate::rowstore::convert_probe_value(value, data_type)
-    }
-
-    fn expr_type(&self) -> DataType {
-        BoundExpr::data_type(self)
-    }
-
-    fn column_index(&self) -> Option<usize> {
-        match self {
-            BoundExpr::Column { index, .. } => Some(*index),
-            _ => None,
-        }
-    }
-
-    fn literal_value(&self) -> Option<&Value> {
-        match self {
-            BoundExpr::Literal(value) => Some(value),
-            _ => None,
-        }
-    }
-
-    fn is_aggregate_ref(&self) -> bool {
-        matches!(self, BoundExpr::AggregateRef(_))
-    }
-
-    fn collect_columns(&self, out: &mut Vec<usize>) {
-        super::collect_expr_columns(self, out);
-    }
-
-    fn null_test(&self) -> Option<(&Self, bool)> {
-        match self {
-            BoundExpr::IsNull { expr, negated } => Some((expr.as_ref(), *negated)),
-            _ => None,
-        }
-    }
-
-    fn logical_and(&self) -> Option<(&Self, &Self)> {
-        match self {
-            BoundExpr::Binary {
-                left,
-                op: BinaryOp::And,
-                right,
-            } => Some((left.as_ref(), right.as_ref())),
-            _ => None,
-        }
-    }
-
-    fn logical_or(&self) -> Option<(&Self, &Self)> {
-        match self {
-            BoundExpr::Binary {
-                left,
-                op: BinaryOp::Or,
-                right,
-            } => Some((left.as_ref(), right.as_ref())),
-            _ => None,
-        }
-    }
-
-    fn comparison(&self) -> Option<(&Self, trixdb_ir::CompareOp, &Self)> {
-        match self {
-            BoundExpr::Binary { left, op, right } if op.is_comparison() => {
-                Some((left.as_ref(), op.comparison().expect("comparison"), right.as_ref()))
-            }
-            _ => None,
-        }
-    }
-
-    fn compare_sql(
-        left: &Value,
-        right: &Value,
-    ) -> Result<Option<std::cmp::Ordering>, DbError> {
-        compare_sql_values(left, right)
-    }
-
-    fn value_to_i64(value: &Value, fn_name: &str) -> Result<i64, DbError> {
-        super::value_to_i64(value, fn_name)
-    }
-
-    fn value_to_f64(value: &Value, fn_name: &str) -> Result<f64, DbError> {
-        super::value_to_f64(value, fn_name)
-    }
-
-    fn display(value: &Value) -> String {
-        value_to_display_string(value)
-    }
-
-    fn num_add(left: &Value, right: &Value) -> Result<Value, DbError> {
-        numeric_binary(left, right, NumericOp::Add)
-    }
-
-    fn num_sub(left: &Value, right: &Value) -> Result<Value, DbError> {
-        numeric_binary(left, right, NumericOp::Sub)
-    }
-
-    fn num_mul(left: &Value, right: &Value) -> Result<Value, DbError> {
-        numeric_binary(left, right, NumericOp::Mul)
-    }
-
-    fn num_div(left: &Value, right: &Value) -> Result<Value, DbError> {
-        numeric_binary(left, right, NumericOp::Div)
-    }
 }

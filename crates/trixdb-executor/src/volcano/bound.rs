@@ -1,0 +1,132 @@
+//! [`VolcanoExpr`] for the IR's bound expression.
+
+use std::borrow::Cow;
+
+use trixdb_core::{DataType, DbError, Row, Value};
+use trixdb_ir::expr::{self as coerce, BoundExpr, collect_expr_columns, compare_sql_values};
+use trixdb_ir::value::{NumericOp, numeric_binary, value_to_display_string};
+use trixdb_ir::{BinaryOp, CompareOp};
+
+use super::VolcanoExpr;
+
+impl VolcanoExpr for BoundExpr {
+    fn eval_row(
+        &self,
+        row: &Row,
+        aggregates: Option<&[Value]>,
+    ) -> Result<Value, DbError> {
+        self.eval(row, aggregates)
+    }
+
+    fn eval_borrow<'a>(
+        &'a self,
+        row: &'a Row,
+        aggregates: Option<&[Value]>,
+    ) -> Result<std::borrow::Cow<'a, Value>, DbError> {
+        self.eval_ref(row, aggregates)
+    }
+
+    fn convert_probe(value: &Value, data_type: &DataType) -> Option<Value> {
+        let domain = trixdb_core::Domain::from_data_type(data_type).ok()?;
+        trixdb_rowstore::encode::probe_domain_key(data_type, &domain, value)
+    }
+
+    fn expr_type(&self) -> DataType {
+        BoundExpr::data_type(self)
+    }
+
+    fn column_index(&self) -> Option<usize> {
+        match self {
+            BoundExpr::Column { index, .. } => Some(*index),
+            _ => None,
+        }
+    }
+
+    fn literal_value(&self) -> Option<&Value> {
+        match self {
+            BoundExpr::Literal(value) => Some(value),
+            _ => None,
+        }
+    }
+
+    fn is_aggregate_ref(&self) -> bool {
+        matches!(self, BoundExpr::AggregateRef(_))
+    }
+
+    fn collect_columns(&self, out: &mut Vec<usize>) {
+        collect_expr_columns(self, out);
+    }
+
+    fn null_test(&self) -> Option<(&Self, bool)> {
+        match self {
+            BoundExpr::IsNull { expr, negated } => Some((expr.as_ref(), *negated)),
+            _ => None,
+        }
+    }
+
+    fn logical_and(&self) -> Option<(&Self, &Self)> {
+        match self {
+            BoundExpr::Binary {
+                left,
+                op: BinaryOp::And,
+                right,
+            } => Some((left.as_ref(), right.as_ref())),
+            _ => None,
+        }
+    }
+
+    fn logical_or(&self) -> Option<(&Self, &Self)> {
+        match self {
+            BoundExpr::Binary {
+                left,
+                op: BinaryOp::Or,
+                right,
+            } => Some((left.as_ref(), right.as_ref())),
+            _ => None,
+        }
+    }
+
+    fn comparison(&self) -> Option<(&Self, CompareOp, &Self)> {
+        match self {
+            BoundExpr::Binary { left, op, right } if op.is_comparison() => {
+                Some((left.as_ref(), op.comparison().expect("comparison"), right.as_ref()))
+            }
+            _ => None,
+        }
+    }
+
+    fn compare_sql(
+        left: &Value,
+        right: &Value,
+    ) -> Result<Option<std::cmp::Ordering>, DbError> {
+        compare_sql_values(left, right)
+    }
+
+    fn value_to_i64(value: &Value, fn_name: &str) -> Result<i64, DbError> {
+        coerce::value_to_i64(value, fn_name)
+    }
+
+    fn value_to_f64(value: &Value, fn_name: &str) -> Result<f64, DbError> {
+        coerce::value_to_f64(value, fn_name)
+    }
+
+    fn display(value: &Value) -> String {
+        value_to_display_string(value)
+    }
+
+    fn num_add(left: &Value, right: &Value) -> Result<Value, DbError> {
+        numeric_binary(left, right, NumericOp::Add)
+    }
+
+    fn num_sub(left: &Value, right: &Value) -> Result<Value, DbError> {
+        numeric_binary(left, right, NumericOp::Sub)
+    }
+
+    fn num_mul(left: &Value, right: &Value) -> Result<Value, DbError> {
+        numeric_binary(left, right, NumericOp::Mul)
+    }
+
+    fn num_div(left: &Value, right: &Value) -> Result<Value, DbError> {
+        numeric_binary(left, right, NumericOp::Div)
+    }
+}

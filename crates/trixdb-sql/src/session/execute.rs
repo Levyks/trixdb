@@ -2331,8 +2331,8 @@ impl Session {
         // exactly once per row in first-use order (Q2.2).
         let mut binder = crate::expr::Binder::new(args, &self.language, layout);
         binder.allow_sequence_refs = true;
-        let empty_scope = crate::expr::Scope::default();
-        let mut cells: Vec<Option<crate::expr::BoundExpr>> = Vec::with_capacity(ast_row.content.len());
+        let empty_scope = trixdb_ir::Scope::default();
+        let mut cells: Vec<Option<trixdb_ir::expr::BoundExpr>> = Vec::with_capacity(ast_row.content.len());
         for expr in &ast_row.content {
             if let sqlparser::ast::Expr::Identifier(ident) = expr
                 && ident.quote_style.is_none()
@@ -2343,7 +2343,7 @@ impl Session {
             }
             cells.push(Some(binder.bind(expr, &empty_scope)?));
         }
-        let bound: Vec<crate::expr::BoundExpr> =
+        let bound: Vec<trixdb_ir::expr::BoundExpr> =
             cells.iter().filter_map(|cell| cell.clone()).collect();
         let bound = if has_sequence {
             crate::seqproj::resolve_dml_sequence_refs(bound, pinned)?
@@ -3179,7 +3179,7 @@ fn compile_batch_insert_cells(
     let mut compiled = Vec::with_capacity(ast_row.content.len());
     let empty_binds: [Value; 0] = [];
     let mut binder = crate::expr::Binder::new(&empty_binds, config, layout);
-    let empty_scope = crate::expr::Scope::default();
+    let empty_scope = trixdb_ir::Scope::default();
     let empty_row = Row::new(Vec::new());
     for expr in &ast_row.content {
         if let sqlparser::ast::Expr::Identifier(ident) = expr
@@ -3344,7 +3344,7 @@ fn instead_of_insert(
     let source_rows: Vec<Vec<Value>> = match source.body.as_ref() {
         sqlparser::ast::SetExpr::Values(values) => {
             let mut binder = crate::expr::Binder::new(binds, env.config, layout);
-            let scope = crate::expr::Scope::default();
+            let scope = trixdb_ir::Scope::default();
             let empty = Row::new(Vec::new());
             values
                 .rows

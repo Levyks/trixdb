@@ -42,7 +42,7 @@ pub struct ScalarSubqueryRuntime {
 /// uncorrelated case evaluates once and caches.
 pub struct ScalarSubquerySpec {
     pub query: sqlparser::ast::Query,
-    pub outer_scope: crate::expr::Scope,
+    pub outer_scope: trixdb_ir::Scope,
     pub data_type: DataType,
     pub correlated: bool,
     /// EXISTS evaluation: stop at the first row instead of raising the
@@ -222,7 +222,7 @@ impl SubqueryRunner for AstSubqueryRunner {
                 first.map(|row| row.values).unwrap_or_default()
             };
             let value = crate::routine::call_function(&self.runtime, txn, routine, args)?;
-            return crate::values::coerce_value(value, &spec.data_type);
+            return trixdb_ir::value::coerce_value(value, &spec.data_type);
         }
         let value = match first {
             None => Value::Null,

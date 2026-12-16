@@ -376,13 +376,13 @@ fn eval_spec(
     func: JsonFunc,
     args: &[BoundExpr],
     row: &Row,
-    ctx: &trixdb_ir::EvalCtx<'_>,
+    ctx: &crate::EvalCtx<'_>,
 ) -> Result<Option<Value>, DbError> {
-    use crate::json_clause::{Act, Wrapper};
+    use crate::json_spec::{Act, Wrapper};
     let Some(BoundExpr::Literal(Value::Varchar(encoded))) = args.get(2) else {
         return Ok(None);
     };
-    let Some((wrapper, on_empty, on_error)) = crate::json_clause::decode(encoded) else {
+    let Some((wrapper, on_empty, on_error)) = crate::json_spec::decode(encoded) else {
         return Ok(None);
     };
     let mut defaults = args[3..].iter();
@@ -420,7 +420,7 @@ fn eval_spec(
             }
             Value::Varchar(text) => texts.push(text),
             Value::Bytes(bytes) => texts.push(String::from_utf8_lossy(&bytes).into_owned()),
-            other => texts.push(crate::values::value_to_display_string(&other)),
+            other => texts.push(crate::value::value_to_display_string(&other)),
         }
     }
     let steps = parse_path(&texts[1])?;
@@ -484,7 +484,7 @@ pub(super) fn eval(
     func: JsonFunc,
     args: &[BoundExpr],
     row: &Row,
-    ctx: &trixdb_ir::EvalCtx<'_>,
+    ctx: &crate::EvalCtx<'_>,
 ) -> Result<Value, DbError> {
     if matches!(func, JsonFunc::Value | JsonFunc::Query | JsonFunc::Exists)
         && args.len() > 2
@@ -498,7 +498,7 @@ pub(super) fn eval(
             Value::Null => return Ok(Value::Null),
             Value::Varchar(text) => values.push(text),
             Value::Bytes(bytes) => values.push(String::from_utf8_lossy(&bytes).into_owned()),
-            other => values.push(crate::values::value_to_display_string(&other)),
+            other => values.push(crate::value::value_to_display_string(&other)),
         }
     }
     let text = |s: String| Value::Varchar(s);

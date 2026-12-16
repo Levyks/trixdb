@@ -15,7 +15,8 @@ use trixdb_core::{DbError, Value};
 use crate::catalog::CatalogState;
 use crate::config::LanguageState;
 use crate::dml::CompiledTarget;
-use crate::expr::{BoundExpr, ScalarSubqueryCapture, child_exprs};
+use trixdb_ir::expr::{BoundExpr, child_exprs};
+use crate::expr::ScalarSubqueryCapture;
 
 /// The expressions one execution evaluates.
 #[derive(Clone)]

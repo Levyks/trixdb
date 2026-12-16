@@ -1,8 +1,8 @@
-//! Production volcano operators. `trixdb-sql` monomorphizes them over its
-//! bound expressions and builds every generic query through `build_query_executor`.
+//! Production volcano operators, monomorphized over the IR's bound expression;
+//! `trixdb-sql` builds every generic query through `build_query_executor`.
 
+mod bound;
 mod expr;
-mod model;
 mod runtime;
 
 pub mod agg;
@@ -15,7 +15,6 @@ pub use agg::HashAggregateExec;
 pub use connect_by::ConnectByExec;
 pub use expr::{InlAccess, RowProbe, UniqueLookup, VolcanoExpr};
 pub use join::*;
-pub use model::*;
 pub use runtime::*;
 pub use semi::SemiJoinExec;
 pub use window::WindowExec;

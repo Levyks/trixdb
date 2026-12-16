@@ -10,9 +10,10 @@ use trixdb_core::{ColumnMeta, DataType, DbError, PartitionMeta};
 
 use crate::catalog::{TableDef, scan_partitions_visible};
 use crate::config::LanguageState;
-use crate::executor::JoinType;
-use crate::expr::SortKey;
-use crate::expr::{BoundExpr, Scope, child_exprs};
+use trixdb_ir::spec::JoinType;
+use trixdb_ir::expr::SortKey;
+use trixdb_ir::expr::{BoundExpr, child_exprs};
+use trixdb_ir::Scope;
 use trixdb_core::numeric::NumericDomain;
 use trixdb_core::Domain;
 use crate::rowstore::{AccessDecision, LazyScan, ScanOrderKey, UniqueKey};
@@ -148,7 +149,7 @@ fn order_from_scan(
     };
     let mut referenced = Vec::new();
     for expr in projection {
-        crate::executor::collect_expr_columns(expr, &mut referenced);
+        trixdb_ir::expr::collect_expr_columns(expr, &mut referenced);
     }
     let mut node = plan;
     loop {
@@ -423,7 +424,7 @@ fn lower_node(
                 if !plans.is_empty() {
                     let (evaluator, slot_types) = build_subquery_evaluator(captures, ctx)?;
                     for (conjunct, plan) in plans {
-                        let fallback = crate::expr::rewrite_scalar_subqueries_lazy(
+                        let fallback = trixdb_ir::expr::rewrite_scalar_subqueries_lazy(
                             &conjunct,
                             &slot_types,
                             &evaluator,
@@ -446,7 +447,7 @@ fn lower_node(
                 match (remaining, subqueries) {
                     (Some(predicate), Some(LogicalSubqueryBatch { captures })) => {
                         let (evaluator, slot_types) = build_subquery_evaluator(captures, ctx)?;
-                        Some(crate::expr::rewrite_scalar_subqueries_lazy(
+                        Some(trixdb_ir::expr::rewrite_scalar_subqueries_lazy(
                             &predicate,
                             &slot_types,
                             &evaluator,
@@ -525,7 +526,7 @@ fn lower_node(
             carry_input_for_order,
         } => {
             let lone_count = group_exprs.is_empty()
-                && matches!(specs.as_slice(), [spec] if spec.func == crate::expr::AggregateFunc::Count
+                && matches!(specs.as_slice(), [spec] if spec.func == trixdb_ir::expr::AggregateFunc::Count
                     && spec.arg.is_none()
                     && !spec.distinct);
             let child = lower_node(input, ctx, column_usage, frame, lone_count)?;
@@ -563,7 +564,7 @@ fn lower_node(
                 exprs = exprs
                     .iter()
                     .map(|expr| {
-                        crate::expr::rewrite_scalar_subqueries_lazy(expr, &slot_types, &evaluator)
+                        trixdb_ir::expr::rewrite_scalar_subqueries_lazy(expr, &slot_types, &evaluator)
                     })
                     .collect::<Result<Vec<_>, _>>()?;
                 for (column, expr) in physical_schema.iter_mut().zip(&exprs) {
@@ -1258,7 +1259,7 @@ fn cannot_fail(expr: &BoundExpr) -> bool {
 /// side and filtering that side first cannot change the join's result.
 fn push_conjunct(plan: &mut PhysicalPlan, conjunct: &BoundExpr) -> bool {
     let mut columns = Vec::new();
-    crate::executor::collect_expr_columns(conjunct, &mut columns);
+    trixdb_ir::expr::collect_expr_columns(conjunct, &mut columns);
     let (Some(first), Some(last)) = (
         columns.iter().copied().min(),
         columns.iter().copied().max(),
@@ -1366,7 +1367,7 @@ fn unshift_columns(expr: BoundExpr, width: usize) -> Option<BoundExpr> {
             declared,
         });
     }
-    crate::planner::map_bound_children_pub(expr, |child| {
+    trixdb_ir::expr::map_bound_children(expr, |child| {
         unshift_columns(child, width)
             .ok_or_else(|| DbError::Internal("predicate crosses join inputs".into()))
     })

@@ -5,6 +5,7 @@ use std::collections::VecDeque;
 use trixdb_core::{Decimal, ColumnMeta, DbError, Row, Value};
 
 use trixdb_core::numeric::NumericDomain;
+use trixdb_ir::spec::{FetchCount, FetchWindow};
 use super::{
     Executor, FxHashMap, OperatorLimits, RowBuf, estimate_row_bytes,
     key_domains_for_types, coerce_key_row, hash_key_row, key_rows_equal,
@@ -236,22 +237,7 @@ impl Executor for SetOpExec {
     }
 }
 
-use crate::expr::SortKey;
-
-/// How many rows of a sorted result `FETCH FIRST` keeps.
-#[derive(Debug, Clone, Copy)]
-pub enum FetchCount {
-    Rows(u64),
-    Percent(Decimal),
-}
-
-#[derive(Debug, Clone, Copy)]
-pub struct FetchWindow {
-    pub count: FetchCount,
-    pub offset: u64,
-    /// Also keep the rows whose sort keys equal those of the last one.
-    pub ties: bool,
-}
+use trixdb_ir::expr::SortKey;
 
 pub struct SortExec {
     window: Option<FetchWindow>,

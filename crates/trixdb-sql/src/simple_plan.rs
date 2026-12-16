@@ -26,7 +26,8 @@ use crate::catalog::TableDef;
 use crate::config::LanguageState;
 use crate::controls::PlanInstrumentation;
 use crate::executor::{Executor, compare_values_for_sort};
-use crate::expr::{BoundExpr, Scope};
+use trixdb_ir::expr::BoundExpr;
+use trixdb_ir::Scope;
 use crate::ident::normalize_ident;
 use crate::planner::{object_name_parts, resolve_schema_name};
 use crate::rowstore::{RawEvalResult, scan_table_rows_projected};
@@ -1462,7 +1463,7 @@ fn eval_simple_comparison_on_row(
         }
         _ => {}
     }
-    let Some(ord) = crate::expr::compare_sql_values(&left, &right)? else {
+    let Some(ord) = trixdb_ir::expr::compare_sql_values(&left, &right)? else {
         return Ok(false);
     };
     Ok(cmp.op.holds(ord))

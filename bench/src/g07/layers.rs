@@ -23,7 +23,7 @@ use trixdb_core::Value;
 use trixdb_sql::catalog::{CatalogState, TableDef};
 use trixdb_sql::config::SessionConfig;
 use trixdb_sql::executor::RowBuf;
-use trixdb_sql::expr::BoundExpr;
+use trixdb_ir::expr::BoundExpr;
 use trixdb_sql::parser::parse_statement;
 use trixdb_sql::planner::{ReadContext, plan_query};
 use trixdb_sql::rowstore::{decode_projected_into, partitions_for_scan, scan_table_rows_projected, write_row_and_indexes};

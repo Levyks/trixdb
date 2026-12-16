@@ -5,21 +5,13 @@ use std::sync::Arc;
 
 use trixdb_core::numeric::{NumericDomain, domain_value_cmp};
 use trixdb_core::{ColumnMeta, DataType, DbError, Domain, Row, Value};
+use trixdb_ir::spec::JoinType;
 use trixdb_storage::profile::{Phase, timed};
 
 use super::{
     Executor, FxHashMap, InlAccess, OperatorLimits, RowBuf, RowProbe, UniqueLookup, VolcanoExpr,
     coerce_key_row, estimate_row_bytes, hash_key_row, key_domains_for_types, key_rows_equal,
 };
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum JoinType {
-    Inner,
-    Left,
-    Right,
-    Full,
-    Cross,
-}
 
 /// Correctness-first nested-loop join. The right input is buffered once, while
 /// the left input is consumed incrementally; output rows always use

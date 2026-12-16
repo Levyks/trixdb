@@ -5,13 +5,61 @@ use chrono::{Datelike, NaiveDate, NaiveDateTime, Timelike};
 use trixdb_core::{DataType, DbError, Value};
 
 use super::coerce::{value_to_f64, value_to_i64, value_to_timestamp_micros};
-use crate::values::value_to_display_string;
+use crate::value::value_to_display_string;
 
 const DAY: i64 = 86_400_000_000;
 
-// The closed operation set and its spelling/arity registry are owned by the
-// MySQL frontend crate (G14.B).
-pub use trixdb_dialect_mysql::functions::Basic;
+/// The everyday MySQL scalar operations whose spelling and arity are owned by
+/// the MySQL frontend.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Basic {
+    CharLength,
+    Repeat,
+    Space,
+    Hex,
+    Unhex,
+    Bin,
+    Oct,
+    Ord,
+    Locate,
+    InsertStr,
+    SubstringIndex,
+    Strcmp,
+    Quote,
+    Elt,
+    Field,
+    FindInSet,
+    ConcatWs,
+    Truncate,
+    Exp,
+    Ln,
+    Log,
+    Log10,
+    Log2,
+    Sin,
+    Cos,
+    Tan,
+    Atan,
+    Atan2,
+    Pi,
+    Year,
+    Month,
+    Day,
+    Hour,
+    Minute,
+    Second,
+    DayOfWeek,
+    WeekDay,
+    DayOfYear,
+    DayName,
+    MonthName,
+    Quarter,
+    Date,
+    ToDays,
+    FromDays,
+    TimeToSec,
+    MakeDate,
+}
 
 pub(super) fn basic_data_type(self_: Basic) -> DataType {
     use Basic::*;

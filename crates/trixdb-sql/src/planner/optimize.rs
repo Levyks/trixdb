@@ -6,10 +6,10 @@
 use trixdb_ir::BinaryOp;
 use trixdb_core::{Row, Value};
 
-use crate::expr::BoundExpr;
+use trixdb_ir::expr::BoundExpr;
 
 use super::logical::{LogicalPlan, LogicalQuery};
-use super::map_bound_children_pub;
+use super::map_bound_children;
 
 pub(crate) fn optimize_logical(mut query: LogicalQuery) -> LogicalQuery {
     query.body = Box::new(optimize_plan(*query.body));
@@ -213,7 +213,7 @@ pub(crate) fn fold_constants(expr: BoundExpr) -> BoundExpr {
         _ => {}
     }
 
-    let folded = map_bound_children_pub(expr.clone(), |child| Ok(fold_constants(child)));
+    let folded = map_bound_children(expr.clone(), |child| Ok(fold_constants(child)));
     let Ok(folded) = folded else {
         return expr;
     };

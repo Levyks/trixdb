@@ -10,14 +10,14 @@ use sqlparser::ast::Query;
 use trixdb_core::{DbError, Value};
 
 use crate::config::LanguageState;
-use crate::expr::{
+use trixdb_ir::expr::{
     AggregateSpec, BoundExpr, HierarchyExtras, HierarchyPath, SortKey, WindowFunc, WindowSpec,
     child_exprs,
 };
 
 use super::logical::LogicalQuery;
 use super::{
-    PlannedQuery, QueryColumnUsage, ReadContext, access_path, bind, map_bound_children_pub,
+    PlannedQuery, QueryColumnUsage, ReadContext, access_path, bind, map_bound_children,
     optimize, physical,
 };
 
@@ -211,7 +211,7 @@ impl<'a> Frame<'a> {
             };
             return Ok(BoundExpr::Literal(value));
         }
-        let mapped = map_bound_children_pub(expr, |child| self.fill(child))?;
+        let mapped = map_bound_children(expr, |child| self.fill(child))?;
         Ok(match mapped {
             BoundExpr::Binary {
                 mut left,

@@ -10,7 +10,7 @@ use trixdb_storage::FrozenReadView;
 
 use crate::catalog::{IndexDef, TableDef};
 use crate::controls::PlanInstrumentation;
-use crate::expr::BoundExpr;
+use trixdb_ir::expr::BoundExpr;
 use trixdb_executor::volcano::add_matches;
 use crate::rowstore::{LazyScan, UniqueProbe};
 

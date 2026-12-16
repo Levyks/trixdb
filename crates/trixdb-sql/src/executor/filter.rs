@@ -3,7 +3,7 @@
 
 use trixdb_core::{ColumnMeta, DataType, DbError, Row, Value};
 
-use crate::expr::BoundExpr;
+use trixdb_ir::expr::{BoundExpr, SubqueryValues};
 use trixdb_ir::SubqueryRunner;
 use super::{Executor, OperatorLimits, RowBuf};
 
@@ -277,13 +277,24 @@ impl ScalarSubqueryEvaluator {
         }
     }
 
-    pub fn slot_count(&self) -> usize {
-        self.shapes.len()
+    fn collect_list(&self, slot: usize, row: &Row) -> Result<Vec<Value>, DbError> {
+        self.cancel.check()?;
+        let mut limits = OperatorLimits::new(self.cancel.clone(), self.operator_budget_bytes);
+        let mut values = Vec::new();
+        self.runner.rows(slot, row, &mut |result| {
+            limits.poll_cancel(values.len() as u64)?;
+            limits.charge_workspace(super::estimate_row_bytes(&result), "IN subquery")?;
+            values.push(result.values.into_iter().next().unwrap_or(Value::Null));
+            Ok(())
+        })?;
+        Ok(values)
     }
+}
 
+impl SubqueryValues for ScalarSubqueryEvaluator {
     /// Evaluate one slot against the current expression row. Demand-driven:
     /// invoked exactly when the consuming expression evaluates.
-    pub fn eval_slot(&self, slot: usize, row: &Row) -> Result<Value, DbError> {
+    fn eval_slot(&self, slot: usize, row: &Row) -> Result<Value, DbError> {
         let shape = self.shapes.get(slot).ok_or_else(|| {
             DbError::Internal(format!("scalar subquery slot {slot} out of range"))
         })?;
@@ -302,7 +313,7 @@ impl ScalarSubqueryEvaluator {
     }
 
     /// The single-column result of an `IN` subquery for the current row.
-    pub fn eval_list(&self, slot: usize, row: &Row) -> Result<std::sync::Arc<Vec<Value>>, DbError> {
+    fn eval_list(&self, slot: usize, row: &Row) -> Result<std::sync::Arc<Vec<Value>>, DbError> {
         let shape = self
             .shapes
             .get(slot)
@@ -319,19 +330,6 @@ impl ScalarSubqueryEvaluator {
         }
         Ok(values)
     }
-
-    fn collect_list(&self, slot: usize, row: &Row) -> Result<Vec<Value>, DbError> {
-        self.cancel.check()?;
-        let mut limits = OperatorLimits::new(self.cancel.clone(), self.operator_budget_bytes);
-        let mut values = Vec::new();
-        self.runner.rows(slot, row, &mut |result| {
-            limits.poll_cancel(values.len() as u64)?;
-            limits.charge_workspace(super::estimate_row_bytes(&result), "IN subquery")?;
-            values.push(result.values.into_iter().next().unwrap_or(Value::Null));
-            Ok(())
-        })?;
-        Ok(values)
-    }
 }
 
 impl std::fmt::Debug for ScalarSubqueryEvaluator {
@@ -339,23 +337,6 @@ impl std::fmt::Debug for ScalarSubqueryEvaluator {
         f.debug_struct("ScalarSubqueryEvaluator")
             .field("specs", &self.shapes.len())
             .finish()
-    }
-}
-
-/// Expression identity is semantic, not runtime: two evaluators carrying the
-/// same specs are the same plan element regardless of execution machinery.
-impl PartialEq for ScalarSubqueryEvaluator {
-    fn eq(&self, other: &Self) -> bool {
-        self.shapes.len() == other.shapes.len()
-            && self
-                .shapes
-                .iter()
-                .zip(&other.shapes)
-                .all(|(a, b)| {
-                    a.data_type == b.data_type
-                        && a.correlated == b.correlated
-                        && a.first_row_only == b.first_row_only
-                })
     }
 }
 

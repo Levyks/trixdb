@@ -21,7 +21,7 @@ fn rows(session: &mut Session, sql: &str) -> Vec<String> {
                 .iter()
                 .map(|value| match value {
                     Value::Null => "-".to_string(),
-                    other => trixdb_sql::values::value_to_display_string(other),
+                    other => trixdb_ir::value::value_to_display_string(other),
                 })
                 .collect::<Vec<_>>()
                 .join("|")

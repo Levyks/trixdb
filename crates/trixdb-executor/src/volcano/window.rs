@@ -6,10 +6,8 @@ use std::collections::VecDeque;
 use trixdb_core::{ColumnMeta, DbError, Row, Value};
 
 use super::agg::AggState;
-use super::{
-    AggregateSpec, Executor, FrameBound, OperatorLimits, RowBuf, VolcanoExpr, WindowFunc,
-    WindowSpec, estimate_row_bytes,
-};
+use trixdb_ir::spec::{AggregateSpec, FrameBound, WindowFunc, WindowSpec};
+use super::{Executor, OperatorLimits, RowBuf, VolcanoExpr, estimate_row_bytes};
 
 pub struct WindowExec<E: VolcanoExpr> {
     input: Option<Box<dyn Executor>>,

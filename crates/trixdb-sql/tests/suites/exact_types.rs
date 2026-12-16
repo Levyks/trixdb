@@ -15,7 +15,7 @@ fn query(session: &mut Session, sql: &str) -> Vec<Vec<String>> {
 }
 
 fn text(value: &Value) -> String {
-    trixdb_sql::values::value_to_display_string(value)
+    trixdb_ir::value::value_to_display_string(value)
 }
 
 fn run(session: &mut Session, sql: &str) {

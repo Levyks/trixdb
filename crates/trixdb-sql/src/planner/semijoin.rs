@@ -7,7 +7,9 @@ use sqlparser::ast::{
 use trixdb_core::{DataType, Domain};
 
 use crate::catalog::ColumnDef;
-use crate::expr::{Binder, BoundExpr, ScalarSubqueryCapture, Scope};
+use crate::expr::{Binder, ScalarSubqueryCapture};
+use trixdb_ir::expr::BoundExpr;
+use trixdb_ir::Scope;
 
 use super::access_path::lookup_types_exactly_compatible;
 use super::bind::collect_ast_conjuncts;

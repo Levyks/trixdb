@@ -7,7 +7,7 @@ use super::ReadContext;
 use super::logical::{LogicalPlan, LogicalTableScan};
 use super::program::Frame;
 use crate::catalog::TableDef;
-use crate::expr::BoundExpr;
+use trixdb_ir::expr::BoundExpr;
 
 /// Relative costs, calibrated on the join probe (`examples/join_lab.rs`): one
 /// index probe per outer row, one row reached through it, one inner row read

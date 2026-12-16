@@ -1,65 +1,15 @@
 //! MySQL-only builtin function names, lookup and arity (G14.B).
 //!
-//! The frontend owns which spellings exist and their arity. The engine keeps the typed evaluator for the closed [`Basic`]
-//! operation set so the shared expression evaluator stays dialect-free.
+//! The frontend owns which spellings exist and their arity. The closed operation
+//! set and its evaluator are IR, so evaluation stays dialect-free.
+
+use trixdb_ir::expr::MySqlBasic as Basic;
 
 /// Accepted argument counts of a frontend builtin.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Arity {
     pub min_args: usize,
     pub max_args: usize,
-}
-
-/// The everyday MySQL scalar operations whose spelling and arity are owned by
-/// the MySQL frontend.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Basic {
-    CharLength,
-    Repeat,
-    Space,
-    Hex,
-    Unhex,
-    Bin,
-    Oct,
-    Ord,
-    Locate,
-    InsertStr,
-    SubstringIndex,
-    Strcmp,
-    Quote,
-    Elt,
-    Field,
-    FindInSet,
-    ConcatWs,
-    Truncate,
-    Exp,
-    Ln,
-    Log,
-    Log10,
-    Log2,
-    Sin,
-    Cos,
-    Tan,
-    Atan,
-    Atan2,
-    Pi,
-    Year,
-    Month,
-    Day,
-    Hour,
-    Minute,
-    Second,
-    DayOfWeek,
-    WeekDay,
-    DayOfYear,
-    DayName,
-    MonthName,
-    Quarter,
-    Date,
-    ToDays,
-    FromDays,
-    TimeToSec,
-    MakeDate,
 }
 
 /// Resolve a MySQL builtin spelling to its closed operation and arity.

@@ -8,8 +8,10 @@ use std::sync::Arc;
 use trixdb_core::{ColumnMeta, DataType};
 
 use crate::catalog::{TableDef, ViewDef};
-use crate::executor::JoinType;
-use crate::expr::{AggregateSpec, BoundExpr, ScalarSubqueryCapture, Scope, WindowSpec};
+use trixdb_ir::spec::JoinType;
+use trixdb_ir::expr::{AggregateSpec, BoundExpr, WindowSpec};
+use crate::expr::ScalarSubqueryCapture;
+use trixdb_ir::Scope;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum LogicalSetOpKind {
@@ -36,14 +38,14 @@ pub(crate) struct LogicalQuery {
     pub(crate) limit: Option<u64>,
     pub(crate) offset: u64,
     /// Row limit that needs the sorted result (`WITH TIES`, `PERCENT`).
-    pub(crate) window: Option<crate::executor::FetchWindow>,
+    pub(crate) window: Option<trixdb_ir::spec::FetchWindow>,
     pub(crate) deferred_projection: Option<Vec<BoundExpr>>,
     #[allow(dead_code)]
     pub(crate) used_outer: bool,
     pub(crate) locks: Option<LogicalLockSpec>,
 }
 
-use crate::expr::SortKey;
+use trixdb_ir::expr::SortKey;
 
 /// Identity of one top-level `WHERE` conjunct of a select block: its position
 /// in the flattened `AND` chain. A scan that pushed a conjunct down and the
@@ -121,7 +123,7 @@ pub(crate) struct LogicalConjunct {
     pub(crate) expr: BoundExpr,
 }
 
-use crate::expr::HierarchyExtras;
+use trixdb_ir::expr::HierarchyExtras;
 
 #[derive(Debug, Clone)]
 pub(crate) enum LogicalPlan {

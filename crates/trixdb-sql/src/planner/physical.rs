@@ -7,18 +7,17 @@ use trixdb_core::{ColumnMeta, DataType, DbError, PartitionMeta, Row};
 use crate::catalog::{CatalogState, TableDef};
 use crate::executor::{
     CoerceExec, ConcatExec, ConnectByExec, DistinctExec, Executor, FilterExec, HashAggregateExec,
-    HashJoinExec, IndexedNestedLoopExec, JoinExec, JoinType, LimitExec, LookupJoinExec,
-    MergeJoinExec,
+    HashJoinExec, IndexedNestedLoopExec, JoinExec, LimitExec, LookupJoinExec, MergeJoinExec,
     OperatorLimits, ProjectExec, RownumExec, RownumFilterExec, SemiJoinExec, SetOpExec, SetOpKind,
-    SortExec,
-    ScanExec, UsingCoalesceExec, VecExec,
+    SortExec, ScanExec, UsingCoalesceExec, VecExec,
 };
-use crate::expr::{AggregateSpec, BoundExpr, SortKey};
+use trixdb_ir::spec::JoinType;
+use trixdb_ir::expr::{AggregateSpec, BoundExpr, SortKey};
 use trixdb_core::numeric::NumericDomain;
 use crate::rowstore::{LazyScan, UniqueKey, UniqueProbe};
 
 use super::logical::LogicalSetOpKind;
-use super::{DeferredProjection, PlannedQuery, ReadContext, map_bound_children_pub};
+use super::{DeferredProjection, PlannedQuery, ReadContext, map_bound_children};
 
 pub(crate) struct PhysicalQuery {
     pub(crate) plan: PhysicalPlan,
@@ -37,7 +36,7 @@ pub(crate) struct PhysicalScanSpec {
 pub(crate) enum PhysicalPlan {
     Window {
         input: Box<PhysicalPlan>,
-        specs: Vec<crate::expr::WindowSpec>,
+        specs: Vec<trixdb_ir::expr::WindowSpec>,
         output_schema: Vec<ColumnMeta>,
     },
     Dual {
@@ -87,7 +86,7 @@ pub(crate) enum PhysicalPlan {
         nocycle: bool,
         has_prior: bool,
         scan_width: usize,
-        extras: Box<crate::expr::HierarchyExtras>,
+        extras: Box<trixdb_ir::expr::HierarchyExtras>,
         output_schema: Vec<ColumnMeta>,
     },
     MergeJoin {
@@ -185,7 +184,7 @@ pub(crate) enum PhysicalPlan {
     Sort {
         input: Box<PhysicalPlan>,
         keys: Vec<SortKey>,
-        window: Option<crate::executor::FetchWindow>,
+        window: Option<trixdb_ir::spec::FetchWindow>,
         /// Rows of the sorted result the limit above can consume.
         top: Option<u64>,
         output_schema: Vec<ColumnMeta>,
@@ -638,7 +637,7 @@ pub(crate) fn is_row_local(expr: &BoundExpr) -> bool {
             | BoundExpr::InSubquery { .. }
             | BoundExpr::Aggregate(_)
             | BoundExpr::AggregateRef(_)
-    ) && crate::expr::child_exprs(expr).into_iter().all(is_row_local)
+    ) && trixdb_ir::expr::child_exprs(expr).into_iter().all(is_row_local)
 }
 
 fn resolve_sequence_identities(
@@ -664,7 +663,7 @@ fn resolve_sequence_identities(
                     op,
                 })
             }
-            other => map_bound_children_pub(other, |child| resolve(child, catalog)),
+            other => map_bound_children(other, |child| resolve(child, catalog)),
         }
     }
     exprs

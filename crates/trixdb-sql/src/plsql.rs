@@ -5757,7 +5757,7 @@ crate::dialect::oracle::raise::user_exception_with_code(code, exc_name)
                         ))
                     })?;
                     let list = self.eval_expr(&first.expr)?;
-                    let list = crate::values::value_to_display_string(&list);
+                    let list = trixdb_ir::value::value_to_display_string(&list);
                     for name in list.split(',').map(str::trim).filter(|n| !n.is_empty()) {
                         let (table, query) = self
                             .host

@@ -12,7 +12,7 @@ use trixdb_core::{DbError, Row};
 use trixdb_storage::Storage;
 
 use crate::catalog::next_sequence_value_committed;
-use crate::expr::{materialize_sequence_refs, nextval_sequences_in_order};
+use trixdb_ir::expr::{materialize_sequence_refs, nextval_sequences_in_order};
 use crate::planner::DeferredProjection;
 
 /// Session CURRVAL state keyed by sequence catalog id. Keys by id rather than
@@ -114,10 +114,10 @@ pub fn evaluate_deferred_projection(
 pub fn allocate_for_row_exprs(
     storage: &Storage,
     catalog: &crate::catalog::CatalogState,
-    exprs: &[crate::expr::BoundExpr],
+    exprs: &[trixdb_ir::expr::BoundExpr],
     currval: &mut SequenceCurrval,
-) -> Result<Vec<crate::expr::BoundExpr>, DbError> {
-    if !exprs.iter().any(crate::expr::contains_sequence_ref) {
+) -> Result<Vec<trixdb_ir::expr::BoundExpr>, DbError> {
+    if !exprs.iter().any(trixdb_ir::expr::contains_sequence_ref) {
         return Ok(exprs.to_vec());
     }
     let demands = nextval_sequences_in_order(exprs);
@@ -146,14 +146,14 @@ pub fn allocate_for_row_exprs(
 /// Resolve sequence identities in DML value expressions. Same contract as the
 /// planner's resolution: ids are captured once; allocation revalidates.
 pub fn resolve_dml_sequence_refs(
-    exprs: Vec<crate::expr::BoundExpr>,
+    exprs: Vec<trixdb_ir::expr::BoundExpr>,
     catalog: &crate::catalog::CatalogState,
-) -> Result<Vec<crate::expr::BoundExpr>, DbError> {
+) -> Result<Vec<trixdb_ir::expr::BoundExpr>, DbError> {
     fn resolve(
-        expr: crate::expr::BoundExpr,
+        expr: trixdb_ir::expr::BoundExpr,
         catalog: &crate::catalog::CatalogState,
-    ) -> Result<crate::expr::BoundExpr, DbError> {
-        use crate::expr::BoundExpr;
+    ) -> Result<trixdb_ir::expr::BoundExpr, DbError> {
+        use trixdb_ir::expr::BoundExpr;
         match expr {
             BoundExpr::SequenceRef {
                 sequence_id: None,
@@ -172,7 +172,7 @@ pub fn resolve_dml_sequence_refs(
                     op,
                 })
             }
-            other => crate::planner::map_bound_children_pub(other, |child| resolve(child, catalog)),
+            other => trixdb_ir::expr::map_bound_children(other, |child| resolve(child, catalog)),
         }
     }
     exprs
@@ -183,6 +183,6 @@ pub fn resolve_dml_sequence_refs(
 
 /// Convenience: no rows means no allocation — EXPLAIN, prepare and empty
 /// results consume nothing by construction.
-pub fn row_count_would_allocate(rows: &[Row], exprs: &[crate::expr::BoundExpr]) -> bool {
-    !rows.is_empty() && exprs.iter().any(crate::expr::contains_sequence_ref)
+pub fn row_count_would_allocate(rows: &[Row], exprs: &[trixdb_ir::expr::BoundExpr]) -> bool {
+    !rows.is_empty() && exprs.iter().any(trixdb_ir::expr::contains_sequence_ref)
 }

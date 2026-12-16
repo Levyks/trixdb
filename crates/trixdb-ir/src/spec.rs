@@ -1,8 +1,8 @@
-//! Aggregate, window, and hierarchy descriptors shared by the planner and
-//! the volcano operators. Expression payloads stay generic so SQL owns
-//! `BoundExpr` and this crate owns the algorithms.
+//! Join, sort-window, aggregate, analytic and hierarchy descriptors shared by
+//! the planner and the operators.
 
-use trixdb_core::DataType;
+use trixdb_core::{DataType, Decimal};
+
 
 /// One analytic function call: what to compute and over which window.
 #[derive(Debug, Clone)]
@@ -145,3 +145,27 @@ pub struct HierarchyExtras<E> {
     pub wants_leaf: bool,
 }
 
+/// The join flavor an operator implements.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum JoinType {
+    Inner,
+    Left,
+    Right,
+    Full,
+    Cross,
+}
+
+/// How many rows of a sorted result `FETCH FIRST` keeps.
+#[derive(Debug, Clone, Copy)]
+pub enum FetchCount {
+    Rows(u64),
+    Percent(Decimal),
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct FetchWindow {
+    pub count: FetchCount,
+    pub offset: u64,
+    /// Also keep the rows whose sort keys equal those of the last one.
+    pub ties: bool,
+}

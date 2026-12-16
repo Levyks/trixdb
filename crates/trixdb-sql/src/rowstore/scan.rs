@@ -10,7 +10,7 @@ use crate::catalog::{
     TableDef, scan_partitions_visible,
 };
 use crate::controls::PlanInstrumentation;
-use crate::expr::BoundExpr;
+use trixdb_ir::expr::BoundExpr;
 use crate::keyutil::{
     index_key_pk_suffix,
     row_key_for_pk_suffix,
@@ -1475,7 +1475,7 @@ impl ScanFilter {
         cancel: trixdb_core::cancel::Cancel,
     ) -> Self {
         let mut referenced = Vec::new();
-        crate::expr::collect_expr_columns(&predicate, &mut referenced);
+        trixdb_ir::expr::collect_expr_columns(&predicate, &mut referenced);
         let mut mask = vec![false; width];
         for column in referenced {
             if let Some(slot) = mask.get_mut(column) {

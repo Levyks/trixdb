@@ -405,19 +405,6 @@ fn grant(cursor: &mut Cursor, revoke: bool) -> Result<AccountStatement, DbError>
 }
 
 /// `+HH:MM` or `-HH:MM` as minutes east of UTC.
-pub(crate) fn zone_offset(text: &str) -> Option<i16> {
-    let (sign, rest) = match text.as_bytes().first()? {
-        b'+' => (1, &text[1..]),
-        b'-' => (-1, &text[1..]),
-        _ => return None,
-    };
-    let (hours, minutes) = rest.split_once(':')?;
-    let hours: i16 = hours.parse().ok()?;
-    let minutes: i16 = minutes.parse().ok()?;
-    ((0..=14).contains(&hours) && (0..60).contains(&minutes))
-        .then(|| sign * (hours * 60 + minutes))
-}
-
 /// Session parameters that carry no behavior here: NLS names this engine
 /// does not interpret, and tracing/tuning switches with no effect on results.
 fn is_recorded_only_parameter(name: &str) -> bool {
@@ -452,12 +439,12 @@ fn alter_session(cursor: &mut Cursor) -> Result<AccountStatement, DbError> {
         "TIME_ZONE" => {
             if value == "UTC" {
                 SessionSetting::TimeZone(0, None)
-            } else if let Some(minutes) = zone_offset(&value) {
+            } else if let Some(minutes) = trixdb_ir::zone::zone_offset(&value) {
                 SessionSetting::TimeZone(minutes, None)
             } else {
                 let now = chrono::Utc::now().timestamp_micros();
                 let minutes =
-                    crate::config::region_offset_minutes(&value, now).ok_or_else(|| DbError::UnknownTimeZone(value.to_string()))?;
+                    trixdb_ir::zone::region_offset_minutes(&value, now).ok_or_else(|| DbError::UnknownTimeZone(value.to_string()))?;
                 SessionSetting::TimeZone(minutes, Some(value.clone()))
             }
         }

@@ -37,10 +37,10 @@ use trixdb_storage::Transaction;
 
 use crate::config::LanguageState;
 use crate::executor::{Executor, collect};
-use crate::expr::BoundExpr;
+use trixdb_ir::expr::BoundExpr;
 use crate::ident::normalize_ident;
 
-pub use subquery::map_bound_children_pub;
+use trixdb_ir::expr::map_bound_children;
 pub(crate) use bind::oracle_heading_of;
 pub(crate) use program::QueryProgram;
 
@@ -86,7 +86,7 @@ pub struct ReadContext<'a, 't> {
     /// scope references cascade into, plus the row values to substitute as
     /// literals (None = probe planning, which substitutes NULL purely for
     /// shape validation). `None` for ordinary statement planning.
-    pub subquery_outer: Option<(crate::expr::Scope, Option<std::sync::Arc<Vec<Value>>>)>,
+    pub subquery_outer: Option<(trixdb_ir::Scope, Option<std::sync::Arc<Vec<Value>>>)>,
     /// Correlation observation channel: when planning a subquery body, the
     /// binder's outer-resolution hits are mirrored here so the caller can
     /// distinguish correlated from uncorrelated captures (cache eligibility).
@@ -131,7 +131,7 @@ impl<'a, 't> ReadContext<'a, 't> {
     /// This context planning a body that correlates against `outer`.
     pub(crate) fn with_subquery_outer<'b>(
         &'b self,
-        outer: Option<(crate::expr::Scope, Option<std::sync::Arc<Vec<Value>>>)>,
+        outer: Option<(trixdb_ir::Scope, Option<std::sync::Arc<Vec<Value>>>)>,
     ) -> ReadContext<'b, 't>
     where
         'a: 'b,

@@ -5,7 +5,7 @@ use trixdb_core::{DbError, Row, Value};
 
 use super::BoundExpr;
 use super::coerce::{value_to_i64, value_to_timestamp_micros};
-use crate::values::value_to_display_string;
+use crate::value::value_to_display_string;
 
 const DAY: i64 = 86_400_000_000;
 
@@ -17,7 +17,7 @@ pub enum TimeUnit {
 }
 
 impl TimeUnit {
-    pub(super) fn parse(name: &str) -> Option<Self> {
+    pub fn parse(name: &str) -> Option<Self> {
         Some(match name.to_ascii_uppercase().as_str() {
             "YEAR" => Self::Months(12),
             "QUARTER" => Self::Months(3),
@@ -180,7 +180,7 @@ pub(super) fn eval(
     func: MySqlFunc,
     args: &[BoundExpr],
     row: &Row,
-    ctx: &trixdb_ir::EvalCtx<'_>,
+    ctx: &crate::EvalCtx<'_>,
 ) -> Result<Value, DbError> {
     let values = args
         .iter()

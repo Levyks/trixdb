@@ -7,7 +7,7 @@ use std::cell::RefCell;
 
 use chrono::{DateTime, Datelike, Days, Months, NaiveDate, NaiveDateTime, Timelike};
 use regex::{Regex, RegexBuilder};
-use crate::values::{NumericOp, numeric_binary, value_to_display_string};
+use crate::value::{NumericOp, numeric_binary, value_to_display_string};
 use trixdb_core::{Decimal, DbError, RoundingStrategy, Row, Value};
 
 use super::coerce::{value_to_i64, value_to_timestamp_micros};
@@ -34,7 +34,7 @@ pub(super) fn eval(
     func: OracleFunc,
     args: &[BoundExpr],
     row: &Row,
-    ctx: &trixdb_ir::EvalCtx<'_>,
+    ctx: &crate::EvalCtx<'_>,
 ) -> Result<Value, DbError> {
     let values = args
         .iter()
@@ -832,10 +832,10 @@ fn at_time_zone(values: &[Value]) -> Result<Value, DbError> {
     let zone = text(&values[1])?;
     let offset_minutes = if zone.eq_ignore_ascii_case("UTC") {
         0
-    } else if let Some(minutes) = crate::account::zone_offset(&zone) {
+    } else if let Some(minutes) = crate::zone::zone_offset(&zone) {
         minutes
     } else {
-        crate::config::region_offset_minutes(&zone, utc_micros).ok_or_else(|| DbError::Oracle {
+        crate::zone::region_offset_minutes(&zone, utc_micros).ok_or_else(|| DbError::Oracle {
             code: 1882,
             message: "timezone region not found".into(),
         })?
