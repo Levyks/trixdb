@@ -260,11 +260,29 @@ impl<'a> Binder<'a> {
         }
     }
 
-    fn zoned_timestamp(&mut self, offset_minutes: i16) -> BoundExpr {
+    /// The statement clock with a zone: the session zone's offset at that
+    /// instant (`CURRENT_TIMESTAMP`), or UTC (`SYSTIMESTAMP`).
+    fn zoned_timestamp(&mut self, session_zone: bool) -> BoundExpr {
+        if self.capture_bind_slots {
+            return BoundExpr::RuntimeSlot {
+                slot: if session_zone {
+                    trixdb_ir::RuntimeSlot::ClockSessionZoned
+                } else {
+                    trixdb_ir::RuntimeSlot::ClockUtcZoned
+                },
+                data_type: DataType::TimestampTz {
+                    precision: trixdb_core::DEFAULT_TIMESTAMP_PRECISION,
+                },
+            };
+        }
         self.template_uncacheable = true;
         BoundExpr::Literal(Value::TimestampTz {
             utc_micros: self.statement_instant,
-            offset_minutes,
+            offset_minutes: if session_zone {
+                self.config.offset_at(self.statement_instant)
+            } else {
+                0
+            },
         })
     }
 
@@ -927,6 +945,17 @@ impl<'a> Binder<'a> {
         }
     }
 
+    fn previous_row_count(&self) -> BoundExpr {
+        if self.capture_bind_slots {
+            BoundExpr::RuntimeSlot {
+                slot: trixdb_ir::RuntimeSlot::PreviousRowCount,
+                data_type: DataType::Int64,
+            }
+        } else {
+            BoundExpr::Literal(Value::Int64(self.config.row_count))
+        }
+    }
+
     fn bind_identifier(&mut self, ident: &Ident, scope: &Scope) -> Result<BoundExpr, DbError> {
         let name = normalize_ident(ident, self.config.dialect);
         if ident.quote_style.is_none()
@@ -958,10 +987,10 @@ impl<'a> Binder<'a> {
                     return Ok(self.oracle_date(now, true));
                 }
                 "SYSTIMESTAMP" => {
-                    return Ok(self.zoned_timestamp(0));
+                    return Ok(self.zoned_timestamp(false));
                 }
                 "CURRENT_TIMESTAMP" => {
-                    return Ok(self.zoned_timestamp(self.config.time_zone_minutes));
+                    return Ok(self.zoned_timestamp(true));
                 }
                 // A stable numeric id derived from the session user.
                 "UID" if scope.resolve(None, &name).is_err() => {
@@ -1776,9 +1805,7 @@ impl<'a> Binder<'a> {
             return Ok(self.last_insert_id());
         }
         if name == "ROW_COUNT" && self.config.dialect == Dialect::MySql {
-            // Reads the session's value now, so the plan is not reusable.
-            self.template_uncacheable = true;
-            return Ok(BoundExpr::Literal(Value::Int64(self.config.row_count)));
+            return Ok(self.previous_row_count());
         }
         if matches!(self.config.dialect, Dialect::Oracle)
             && function.name.0.len() == 2
@@ -1903,11 +1930,8 @@ impl<'a> Binder<'a> {
         // SYSTIMESTAMP and CURRENT_TIMESTAMP carry a zone in Oracle.
         if matches!(self.config.dialect, Dialect::Oracle) {
             match name.as_str() {
-                "SYSTIMESTAMP" => return Ok(self.zoned_timestamp(0)),
-                "CURRENT_TIMESTAMP" => {
-                    let offset = self.config.offset_at(self.statement_instant);
-                    return Ok(self.zoned_timestamp(offset));
-                }
+                "SYSTIMESTAMP" => return Ok(self.zoned_timestamp(false)),
+                "CURRENT_TIMESTAMP" => return Ok(self.zoned_timestamp(true)),
                 _ => {}
             }
         }

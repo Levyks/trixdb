@@ -448,13 +448,15 @@ pub(crate) fn capture_runtime_frame(config: &LanguageState) -> trixdb_ir::Runtim
     for (name, value) in &config.system_variables {
         system_variables.insert(name.clone(), value.clone());
     }
+    let clock_micros = chrono::Utc::now().timestamp_micros();
     trixdb_ir::RuntimeSlotFrame {
         user: config.user.clone(),
         user_id,
         current_schema: config.schema.clone(),
-        clock_micros: chrono::Utc::now().timestamp_micros(),
+        clock_micros,
         session_time_zone,
         time_zone_minutes: config.time_zone_minutes,
+        clock_offset_minutes: config.offset_at(clock_micros),
         last_insert_id: i64::try_from(config.last_insert_id).unwrap_or(i64::MAX),
         previous_row_count: config.row_count,
         user_variables,
